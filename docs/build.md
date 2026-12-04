@@ -30,6 +30,17 @@ Same `version.conf` + same mkosi version ⇒ same bytes (modulo documented
 toolchain caveats such as the zfs-dkms module build; see "Known provisional
 items" in README).
 
+## One tree, two artifacts
+
+`build.sh --format all` runs mkosi twice (mkosi emits one format per
+invocation) from identical inputs — same snapshot mirror, seed, and
+`SOURCE_DATE_EPOCH`, back to back. After both builds it cross-checks the
+per-format package manifests (`manifest-disk.json` vs `manifest-tar.json`)
+and fails the build if the package sets differ, so a boot-tested disk image
+and a deployed tarball can never silently diverge. If a manifest is missing
+(e.g. older mkosi naming), the check warns and the same-tree argument rests
+on identical inputs alone — recorded in the build log either way.
+
 To cut a new host release: bump `IMAGE_VERSION` and `SNAPSHOT_DATE` in
 `version.conf`, verify locally (`build.sh`, QEMU test), then commit.
 

@@ -65,18 +65,24 @@ values only, and CI fails on secret patterns (gitleaks).
 
 ## Known provisional items (honest list)
 
-Validated in CI: static checks, image build inputs, QEMU boot to
-`multi-user` + health-gate marker, installer dry-run plan.
+Validated locally and in static checks: shellcheck clean, installer dry-run
+plan (incl. explicit updater handoff), updater dry-run, checksum plumbing,
+SBOM self-test, gitleaks `no leaks found` with tightened config
+(`tests/run-static-checks.sh`: 57 passed). **CI (image build, QEMU boot
+test) must still go green before merge.**
 **Not yet validated, assumed from documentation:**
 
 1. `zfs-dkms` compiles inside the mkosi build (needs headers + gcc overlay;
    falls back to documenting a manual DKMS step if CI proves otherwise).
 2. systemd-boot `+<tries>` UKI filename counting + `systemd-bless-boot good`
-   rename semantics on this firmware — verify on hardware, adjust `updater/`
-   + health-gate unit if the bootloader behaves differently.
+   rename semantics on this firmware — verify on hardware (the updater at
+   least removes stale plain-name and counted UKIs so no old kernel can
+   shadow a new deployment).
 3. mdadm metadata-1.0 ESP mirror readability by this specific firmware, and
    per-disk `efibootmgr` entries surviving BIOS boot-order management.
 4. `atlantic` blacklist fully suppressing the AQC113 (driver name per
    mainline; confirm the PCI ID on hardware).
-5. Real dual-disk `degraded` boot and real `zpool import` gating — QEMU
-   covers neither (see [docs/qemu.md](docs/qemu.md)).
+5. Real dual-disk `degraded` boot, read-only slot operation end to end, and
+   real `zpool import` gating — QEMU covers none of these (see
+   [docs/qemu.md](docs/qemu.md)); the QEMU image boots read-write and
+   exercises only the persist-less fallback paths.

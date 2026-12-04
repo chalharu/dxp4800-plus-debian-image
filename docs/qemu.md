@@ -26,6 +26,10 @@ and the health gate (minus ZFS) succeeded.
 - A/B switching and boot-count fallback: the QEMU image has one rootfs, not
   slots; `+tries` counting and `systemd-bless-boot` fallback need the real
   ESP layout.
+- Read-only slot operation: the QEMU image boots read-write (mkosi single
+  disk, no labels). QEMU therefore exercises the persist-less fallback paths
+  (image-local host keys, skipped ZFS gate) rather than the read-only slot
+  semantics; those are verified by inspection + installer/updater dry-runs.
 - Hardware specifics: Intel I226-V vs Aquantia AQC113 behavior, NVMe quirks,
   fan/watchdog BIOS interaction, ZFS pool import against real pools.
 - `zfs-dkms` module load: the module is compiled at build time, but a real

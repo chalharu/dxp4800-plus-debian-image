@@ -32,13 +32,33 @@ updater/      update.sh --slot auto --image <tar>
   tries are exhausted the bootloader falls back to the previous slot.
 - `degraded` in rootflags: either SSD alone still boots ("limping boot").
 
+## Read-only slots, writable where it matters
+
+- Every UKI carries `ro` on the kernel command line: the booted slot mounts
+  read-only and is sealed `ro=true` at rest by the updater. Nothing on the
+  host is patched in place, ever.
+- What still works on a read-only root:
+  - SSH host keys: generated once per machine into `/persist/ssh` by
+    `dxp4800-firstboot.service` (never overwritten, never written to
+    `/etc/ssh` when `/persist` exists); sshd reads them via
+    `etc/ssh/sshd_config.d/10-persist-hostkeys.conf`, with `/etc/ssh`
+    fallbacks for persist-less environments (QEMU).
+  - DHCPv4 identity stays stable via `ClientIdentifier=mac` (machine-id is
+    transient on a read-only root).
+  - `/var/lib/containers` (Podman graph) and `/staging` are real mounts of
+    `@containers` / `@staging`; `/var/tmp` is tmpfs; the journal stays
+    volatile without `/var/log/journal`.
+- The ZFS pool gate config (`/etc/dxp4800/zfs-pools.conf`) is written into
+  each slot by the updater from site configuration — it is not baked into
+  the image, so the plain image stays testable without pools.
+
 ## Shared, slot-independent state
 
 - `@persist`: SSH host keys (`/persist/ssh`, generated on first boot),
   mdadm.conf copy, site configuration overlays. Mounted at `/persist`.
 - `@staging`: download area for the next image tarball.
-- `@containers`: container storage (Podman graph root can be relocated here
-  by site configuration; the image itself only provides the runtime).
+- `@containers`: container storage, mounted at `/var/lib/containers` (the
+  image only provides the runtime; site configuration may relocate it).
 - `/efi`: the mirrored ESP (systemd-boot + UKIs + loader.conf).
 
 ## What runs where

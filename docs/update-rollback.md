@@ -10,18 +10,28 @@ slot → reboot → automatic fallback on failure. No `apt upgrade`, no
 On the running host (or from rescue with `--root-dev`):
 
 ```sh
-sudo ./updater/update.sh --slot auto --image /persist/staging/dxp4800-host_<ver>.tar
+sudo ./updater/update.sh --slot auto --image /persist/staging/dxp4800-host_<ver>.tar \
+  --sha256 /persist/staging/SHA256SUMS
 sudo reboot
 ```
 
-`--slot auto` picks the non-booted slot. `--dry-run` prints every step
-without changing anything. `--config update.conf` (from site configuration)
-adds UKI signing keys when Secure Boot is introduced later.
+`--slot auto` picks the non-booted slot. `--sha256` (checksum file or
+64-hex digest) verifies the tarball before anything is extracted as root;
+without it the updater prints a loud warning and proceeds only on explicit
+confirmation. `--dry-run` prints every step without changing anything.
+`--config update.conf` (from site configuration) adds UKI signing keys, the
+`POOLS` list, and is written into the slot as
+`/etc/dxp4800/zfs-pools.conf` for the boot health gate. `--ssh-key`
+installs the admin public key into the slot.
 
-What it does: recreates `@slot-<x>` read-write, extracts the tarball, picks
-the newest `vmlinuz`+`initrd` in the slot, builds
-`/EFI/Linux/dxp4800-slot-<x>+<tries>.efi` with ukify (default 3 tries),
-sets `loader.conf` default to the new slot, seals the slot read-only.
+What it does: verifies the checksum, recreates `@slot-<x>` read-write,
+extracts the tarball, installs key/gate config, picks the newest
+`vmlinuz`+`initrd` in the slot, removes BOTH the previous blessed
+(plain-name) and counted UKIs of that slot (a stale plain-name file would
+match the loader default glob and boot an old kernel — or bypass boot
+counting), builds `/EFI/Linux/dxp4800-slot-<x>+<tries>.efi` with ukify
+(`... rootflags=subvol=@slot-<x>,degraded ro`), sets `loader.conf` default
+to the new slot, seals the slot read-only.
 
 ## Rollback (automatic)
 
@@ -40,8 +50,9 @@ set `default` in `/EFI/Linux/../loader/loader.conf` back and reboot.
 ## Hosting updates end-to-end (CI)
 
 `.github/workflows/ci.yml`: lint (shellcheck, yamllint, gitleaks secret
-scan) → `build.sh` (disk + tar, SHA256SUMS) → QEMU boot test (serial marker
-`DXP4800_BOOT_COMPLETE_OK`) → SPDX SBOM + release artifacts. Third-party
-Actions are limited to `actions/checkout`, `actions/upload-artifact`,
-`actions/download-artifact` (pinned tags); gitleaks runs as a pinned binary
-download, mkosi via pip (`MKOSI_VERSION`), QEMU/OVMF via apt.
+scan), `build.sh` (disk + tar, manifest cross-check, SHA256SUMS) → QEMU boot
+test (serial marker `DXP4800_BOOT_COMPLETE_OK`) → SPDX SBOM + release
+artifacts. Third-party Actions are exactly three, each pinned by full commit
+SHA with the reviewed tag in a comment (plus Dependabot to keep them fresh
+and a CI step rejecting mutable refs); gitleaks runs as a checksum-verified
+pinned binary download, mkosi via pip (`MKOSI_VERSION`), QEMU/OVMF via apt.
