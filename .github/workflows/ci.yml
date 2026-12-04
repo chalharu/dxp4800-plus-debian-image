@@ -75,10 +75,11 @@ jobs:
         run: |
           # mkosi verifies APT against the host keyring for non-Ubuntu targets,
           # and assembles UKIs / the ESP with host tools (ukify, bootctl and
-          # the bootloader EFI binaries), separate from the image contents.
+          # the bootloader EFI binaries, mtools for the vfat ESP), separate
+          # from the image contents.
           sudo apt-get update
           sudo apt-get install -y debian-archive-keyring systemd-ukify \
-            systemd-boot systemd-boot-efi
+            systemd-boot systemd-boot-efi mtools
       - name: Build disk + tar artifacts
         run: |
           sudo --preserve-env=HOME,MKOSI_DEBUG \
