@@ -67,7 +67,10 @@ jobs:
       - name: Install mkosi
         run: |
           pipx install "git+https://github.com/systemd/mkosi.git@${MKOSI_SHA}"
-          ~/.local/bin/mkosi --version
+          BIN="$(command -v mkosi)"
+          test -n "${BIN}" || { echo "error: mkosi not on PATH after install" >&2; exit 1; }
+          echo "MKOSI_BIN=${BIN}" >> "${GITHUB_ENV}"
+          mkosi --version
       - name: Build disk + tar artifacts
         run: |
           sudo --preserve-env=HOME \
