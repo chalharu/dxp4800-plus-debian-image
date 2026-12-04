@@ -25,6 +25,22 @@ done
 # the host python3 (python3-pefile is installed by the CI dependencies step).
 echo "finalize: PATH=${PATH}"
 command -v python3 || true
+echo "finalize: identity check (same file via /buildroot and via workspace path):"
+for cand in "${BUILDROOT}"/usr/lib/modules/*/vmlinuz; do
+    [[ -e "${cand}" ]] || continue
+    stat -c '  %n dev=%d ino=%i size=%s' "${cand}" || true
+    # workspace backing path: /work/var/tmp/mkosi-workspace-*/root + suffix.
+    # Must resolve to the SAME file (same dev/ino) if the bind is live.
+    for wsroot in /work/var/tmp/mkosi-workspace-*/root; do
+        [[ -d "${wsroot}" ]] || continue
+        backing="${wsroot}${cand#/buildroot}"
+        if [[ -e "${backing}" ]]; then
+            stat -c '  %n dev=%d ino=%i size=%s' "${backing}" || true
+        else
+            echo "  backing path missing: ${backing}"
+        fi
+    done
+done
 /usr/bin/python3 - "${BUILDROOT}" <<'EOF' || echo "finalize: pefile probe failed ($?)"
 import glob, os, sys
 root = sys.argv[1]
