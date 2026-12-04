@@ -21,10 +21,34 @@ for d in "${BUILDROOT}"/usr/lib/modules/*/; do
     echo "finalize: ${d}:"
     ls -la "${d}" || true
 done
-# Replicate mkosi's KernelType.identify for every vmlinuz candidate, using
-# the host python3 (python3-pefile is installed by the CI dependencies step).
-echo "finalize: PATH=${PATH}"
-command -v python3 || true
+# Decisive experiment: run mkosi's OWN gen_kernel_images with mkosi's own
+# venv python against /buildroot. Two possible outcomes:
+#  - empty result: the glob genuinely sees nothing in this interpreter
+#  - AttributeError (no .sandbox on the stub): the glob MATCHED and execution
+#    reached identify(), proving mkosi's runtime disagrees about context.root
+/usr/bin/python3 - "${BUILDROOT}" <<'EOF' || true
+import glob, os, sys
+print("finalize: host-python glob:", glob.glob(os.path.join(sys.argv[1], "usr/lib/modules/*/vmlinuz*")))
+EOF
+for venvpy in /opt/pipx/venvs/mkosi/bin/python /opt/pipx_bin/mkosi; do
+    [[ -e "${venvpy}" ]] || continue
+    echo "finalize: trying venv interpreter ${venvpy}"
+done
+/opt/pipx/venvs/mkosi/bin/python - "${BUILDROOT}" <<'EOF' || echo "finalize: venv-python replication exited ($?)"
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, "/opt/pipx/venvs/mkosi/lib/python3.12/site-packages")
+import mkosi.bootloader as bl
+print("finalize: mkosi from:", bl.__file__)
+ctx = SimpleNamespace(root=Path(sys.argv[1]), config=SimpleNamespace(tools_tree=None))
+try:
+    print("finalize: gen_kernel_images ->", list(bl.gen_kernel_images(ctx)))
+except AttributeError as e:
+    print(f"finalize: reached identify() (glob matched); stub lacks {e}")
+except Exception as e:
+    print(f"finalize: replication failed: {type(e).__name__}: {e}")
+EOF
 echo "finalize: identity check (same file via /buildroot and via workspace path):"
 for cand in "${BUILDROOT}"/usr/lib/modules/*/vmlinuz; do
     [[ -e "${cand}" ]] || continue
