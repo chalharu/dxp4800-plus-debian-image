@@ -44,10 +44,11 @@ and a deployed tarball can never silently diverge. If a manifest is missing
 (e.g. older mkosi naming), the check warns and the same-tree argument rests
 on identical inputs alone — recorded in the build log either way.
 
-To cut a new host release: bump `IMAGE_VERSION` and `SNAPSHOT_DATE` in
-`version.conf`, verify locally (`build.sh`, QEMU test), then commit and
-push an annotated tag `v<version>` — full procedure in
-[docs/release.md](release.md).
+To cut a new host release: update `SNAPSHOT_DATE` in `version.conf` if you
+want newer packages, verify locally (`build.sh`, QEMU test), then commit
+and push an annotated tag `v<version>` — the tag sets the image version,
+overriding `version.conf`'s `IMAGE_VERSION` during the CI build. Full
+procedure in [docs/release.md](release.md).
 
 ## Image contents (thin host)
 

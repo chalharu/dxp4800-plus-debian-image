@@ -7,19 +7,28 @@ stable version identity.
 
 ## Versioning
 
-- The single source of truth is `IMAGE_VERSION` in `builder/version.conf`.
-- A release is cut by pushing an annotated tag `v<IMAGE_VERSION>`
-  (e.g. `IMAGE_VERSION=0.1.0` ⇔ tag `v0.1.0`). CI refuses to publish when
-  the tag and `IMAGE_VERSION` disagree, so a tag-only or a
-  `version.conf`-only update fails loudly instead of shipping the wrong
-  version.
+- The single source of truth is the tag name. Pushing `v<version>`
+  (e.g. `v0.1.0`, `v0.1.0-rc1`) builds and publishes image version
+  `<version>`: CI overwrites `IMAGE_VERSION` in the workspace with the
+  tag version before building, so no `version.conf` / tag mismatch can
+  occur.
+- `IMAGE_VERSION` in `builder/version.conf` is only the default for
+  local builds. Bumping it alongside the release is recommended so a
+  plain local build matches the latest release, but it is not required
+  for publishing.
+- The Debian snapshot (`SNAPSHOT_DATE`/`SNAPSHOT_TIME`) always comes
+  from `version.conf` at the tagged commit. To ship newer packages,
+  update the snapshot, commit, then tag.
 - Tags containing a hyphen (e.g. `v0.1.0-rc1`) are published as
   **prereleases**.
+- To reproduce a release locally: check out the tag, set
+  `IMAGE_VERSION` in `builder/version.conf` to the tag version, then
+  build as usual.
 
 ## Cutting a release
 
-1. Bump `IMAGE_VERSION` (and `SNAPSHOT_DATE`/`SNAPSHOT_TIME`) in
-   `builder/version.conf` and commit to `main`.
+1. If you want newer packages, update `SNAPSHOT_DATE`/`SNAPSHOT_TIME`
+   in `builder/version.conf` and commit to `main`.
 2. Verify locally first: `./builder/build.sh --format all`, then
    `./tests/qemu-boot-test.sh --image out/dxp4800-host_*.raw`.
 3. Tag the release commit and push the tag:
@@ -61,9 +70,8 @@ assets instead of failing.
 
 - **Build or boot test failed:** fix the cause, then either re-run the
   failed jobs from the Actions UI (same tag) or move on to a new version.
-- **Tag/version mismatch (wrong tag name):** delete the tag locally and
-  remotely, then tag again — never reuse a wrong tag for a different
-  version:
+- **Invalid tag name (not vX.Y.Z):** validation fails before anything
+  builds. Delete the tag locally and remotely, then tag again:
 
   ```sh
   git tag -d v0.1.0
