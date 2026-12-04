@@ -163,8 +163,8 @@ else
     ok "no stale Mirror= pinning"
 fi
 check_grep builder/build.sh 'compare_manifests' "build.sh cross-checks disk/tar manifests"
-check_grep .github/workflows/ci.yml 'actions/checkout@v4' "ci uses checkout tag (commit locked in actions.lock)"
-check_grep .github/workflows/ci.yml 'actions/upload-artifact@v4' "ci uses upload-artifact tag (commit locked in actions.lock)"
+check_grep .github/workflows/ci.yml 'actions/checkout@v7' "ci uses latest-major checkout tag (commit locked in actions.lock)"
+check_grep .github/workflows/ci.yml 'actions/upload-artifact@v7' "ci uses latest-major upload-artifact tag (commit locked in actions.lock)"
 if grep -qE 'uses:[^#]*@[0-9a-f]{40}' .github/workflows/ci.yml; then
     bad "workflow pins SHAs directly (lockfile replaces in-workflow SHA pinning)"
 else
@@ -175,8 +175,8 @@ if [[ -f .github/workflows/actions.lock ]]; then
 else
     bad "actions.lock exists"
 fi
-check_grep .github/workflows/actions.lock 'actions/checkout@v4' "lockfile covers checkout"
-check_grep .github/workflows/actions.lock 'actions/upload-artifact@v4' "lockfile covers upload-artifact"
+check_grep .github/workflows/actions.lock 'actions/checkout@v7' "lockfile covers checkout"
+check_grep .github/workflows/actions.lock 'actions/upload-artifact@v7' "lockfile covers upload-artifact"
 check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile records full commit SHAs"
 if grep -q 'download-artifact' .github/workflows/ci.yml; then
     bad "artifact download round-trip still present (jobs should share one filesystem)"
