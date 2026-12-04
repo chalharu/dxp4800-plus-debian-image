@@ -144,7 +144,12 @@ if grep -q 'cp "${CODE}" "${WORK}/OVMF_VARS.fd"' tests/qemu-boot-test.sh; then
 else
     ok "qemu test no longer abuses CODE as VARS"
 fi
-check_grep builder/build.sh 'compare_manifests' "build.sh cross-checks disk/tar manifests"
+check_grep builder/build.sh 'Snapshot=' "build.sh uses native mkosi Snapshot="
+if grep -rq '^Mirror=' builder/mkosi.conf builder/build.sh; then
+    bad "stale Mirror= pinning (use native Snapshot=)"
+else
+    ok "no stale Mirror= pinning"
+fi
 check_grep .github/workflows/ci.yml 'actions/checkout@[0-9a-f]{40}' "ci pins checkout by SHA"
 check_grep .github/workflows/ci.yml 'actions/upload-artifact@[0-9a-f]{40}' "ci pins upload-artifact by SHA"
 check_grep .github/workflows/ci.yml 'actions/download-artifact@[0-9a-f]{40}' "ci pins download-artifact by SHA"

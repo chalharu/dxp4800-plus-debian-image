@@ -20,9 +20,11 @@ Options: `--format disk|tar|all` (default `all`), `--output-dir DIR`
 
 Single source of truth: `builder/version.conf`.
 
-- `SNAPSHOT_DATE` (+ `SNAPSHOT_TIME`) selects the APT snapshot:
+- `SNAPSHOT_DATE` (+ `SNAPSHOT_TIME`) selects the exact archive timestamp
+  (`YYYYMMDDTHHMMSSZ`, must exist verbatim — see `version.conf`).
   build.sh generates `builder/mkosi.conf.d/99-snapshot.conf` (gitignored)
-  with `Mirror=https://snapshot.debian.org/archive/debian/<date>T<time>Z`.
+  with mkosi's native `Snapshot=` setting, which resolves against
+  `snapshot.debian.org`.
 - `SOURCE_DATE_EPOCH` is derived (midnight UTC of the snapshot day) and
   exported; mkosi clamps file mtimes to it.
 - `Seed=` in `builder/mkosi.conf` fixes repart UUID generation.
