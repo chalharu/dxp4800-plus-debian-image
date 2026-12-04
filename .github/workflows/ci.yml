@@ -78,7 +78,7 @@ jobs:
           # the bootloader EFI binaries), separate from the image contents.
           sudo apt-get update
           sudo apt-get install -y debian-archive-keyring systemd-ukify \
-            systemd-boot-tools systemd-boot-efi
+            systemd-boot systemd-boot-efi
       - name: Build disk + tar artifacts
         run: |
           sudo --preserve-env=HOME \
