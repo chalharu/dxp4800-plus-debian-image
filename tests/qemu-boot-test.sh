@@ -31,19 +31,32 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 SERIAL_LOG="${WORK}/serial.log"
 
-# Locate OVMF firmware (Debian: ovmf package; filenames vary by version).
-CODE_CANDIDATES=(
-    /usr/share/OVMF/OVMF_CODE_4M.fd
-    /usr/share/OVMF/OVMF_CODE.fd
-    /usr/share/edk2-ovmf/x64/OVMF_CODE.fd
-    /usr/share/qemu/OVMF.fd
+# Locate an OVMF (CODE, VARS template) pair. Debian's ovmf package ships
+# versioned pairs (e.g. OVMF_CODE_4M.fd + OVMF_VARS_4M.fd); the VARS template
+# must match the CODE build — using a copy of CODE as VARS is wrong and makes
+# boots fail or behave erratically.
+CODE_VARS_PAIRS=(
+    "/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd"
+    "/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd"
+    "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd:/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"
+    "/usr/share/qemu/OVMF.fd:/usr/share/qemu/OVMF_VARS.fd"
 )
-CODE=""
-for c in "${CODE_CANDIDATES[@]}"; do
-    if [[ -f "${c}" ]]; then CODE="${c}"; break; fi
+CODE=""; VARS_TEMPLATE=""
+for pair in "${CODE_VARS_PAIRS[@]}"; do
+    code="${pair%%:*}"; vars="${pair##*:}"
+    if [[ -f "${code}" ]]; then CODE="${code}"; VARS_TEMPLATE="${vars}"; break; fi
 done
 [[ -n "${CODE}" ]] || { echo "error: no OVMF_CODE firmware found (install package 'ovmf')" >&2; exit 1; }
-cp "${CODE}" "${WORK}/OVMF_VARS.fd" 2>/dev/null || true
+if [[ -f "${VARS_TEMPLATE}" ]]; then
+    cp "${VARS_TEMPLATE}" "${WORK}/OVMF_VARS.fd"
+else
+    # No template for this CODE build: create a zeroed VARS region the size
+    # of CODE. Firmware re-initializes it on first boot; warn so CI logs show
+    # the fallback was used.
+    echo "warning: no OVMF_VARS template for ${CODE}; using zeroed VARS (fallback)" >&2
+    cp --sparse=always /dev/null "${WORK}/OVMF_VARS.fd"
+    truncate -s "$(stat -c %s "${CODE}")" "${WORK}/OVMF_VARS.fd"
+fi
 
 KVM_ARGS=()
 [[ -e /dev/kvm ]] && KVM_ARGS=(-enable-kvm)

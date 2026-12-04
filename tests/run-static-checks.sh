@@ -74,9 +74,9 @@ else
 fi
 
 echo "== updater dry-run =="
-UPLAN="$(./updater/update.sh --slot auto --image out/dxp4800-host_0.1.0.tar --dry-run)"
-for needle in "target slot" "EFI/Linux/dxp4800-slot-" "rootflags=subvol=@slot-" "degraded" "loader" "ro=true"; do
-    if grep -qF "${needle}" <<< "${UPLAN}"; then
+UPLAN="$(./updater/update.sh --slot auto --image out/dxp4800-host_0.1.0.tar --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --dry-run)"
+for needle in "target slot" "EFI/Linux/dxp4800-slot-" "rootflags=subvol=@slot-" "degraded ro" "loader" "ro=true" "zfs-pools.conf" "verify sha256"; do
+    if grep -qF -- "${needle}" <<< "${UPLAN}"; then
         ok "updater plan mentions '${needle}'"
     else
         bad "updater plan missing '${needle}'"
@@ -86,6 +86,74 @@ if ./updater/update.sh --slot c --image x.tar --dry-run >/dev/null 2>&1; then
     bad "updater accepted invalid slot"
 else
     ok "updater refuses invalid slot"
+fi
+
+echo "== installer populate handoff =="
+touch /tmp/dxp4800-fake.tar
+IPLAN="$(./installer/install.sh \
+    --disk1 /dev/disk/by-id/nvme-TEST_SSD_A \
+    --disk2 /dev/disk/by-id/nvme-TEST_SSD_B \
+    --image /tmp/dxp4800-fake.tar \
+    --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --ssh-key config/host.conf.example \
+    --zfs-pools "tank data" --dry-run)"
+rm -f /tmp/dxp4800-fake.tar
+for needle in "--esp" "--root-dev" "--slot a" "--sha256" "zfs-pools" "stays mounted"; do
+    if grep -qF -- "${needle}" <<< "${IPLAN}"; then
+        ok "installer handoff mentions '${needle}'"
+    else
+        bad "installer handoff missing '${needle}'"
+    fi
+done
+
+echo "== review regression checks =="
+check_grep() { # <file> <pattern> <label>
+    if grep -qE "$2" "$1"; then
+        ok "$3"
+    else
+        bad "$3"
+    fi
+}
+check_grep installer/install.sh 'DEV1.*!=.*DEV2' "installer compares resolved devices (alias rejection)"
+check_grep installer/install.sh 'SERIAL' "installer compares disk serials"
+check_grep installer/install.sh 'MOUNTPOINTS|holders' "installer refuses mounted/in-use disks"
+check_grep installer/install.sh 'o TYPE|!= "disk"' "installer requires whole-disk targets"
+check_grep updater/update.sh 'sha256sum' "updater verifies tarball checksum"
+check_grep updater/update.sh 'dxp4800-slot-.*\.efi' "updater removes stale plain-name UKI"
+check_grep updater/update.sh 'zfs-pools\.conf' "updater writes POOLS gate config into slot"
+check_grep updater/update.sh 'blkid.*btrfs' "updater validates btrfs root device"
+check_grep updater/update.sh 'rootflags=subvol=.*degraded ro' "updater bakes read-only root cmdline"
+check_grep updater/update.sh '\-\-ssh-key' "updater installs admin SSH key into slot"
+check_grep builder/mkosi.postinst 'UID|>= 1000|\$3 >=' "postinst uses generic UID check"
+if grep -q 'chalharu' builder/mkosi.postinst; then
+    bad "postinst still contains a personal identifier"
+else
+    ok "postinst contains no personal identifier"
+fi
+[[ -f builder/mkosi.skeleton/etc/ssh/sshd_config.d/10-persist-hostkeys.conf ]] \
+    && grep -q '/persist/ssh' builder/mkosi.skeleton/etc/ssh/sshd_config.d/10-persist-hostkeys.conf \
+    && ok "sshd HostKey points at /persist/ssh" \
+    || bad "sshd HostKey points at /persist/ssh"
+if grep -q 'ProtectHome\|/etc/ssh.*-A\|cp .*etc/ssh' builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot; then
+    bad "firstboot still writes /etc/ssh on the read-only slot"
+else
+    ok "firstboot is persist-only (never writes slot /etc/ssh)"
+fi
+check_grep tests/qemu-boot-test.sh 'OVMF_VARS' "qemu test pairs OVMF CODE with VARS template"
+if grep -q 'cp "${CODE}" "${WORK}/OVMF_VARS.fd"' tests/qemu-boot-test.sh; then
+    bad "qemu test still abuses CODE as VARS"
+else
+    ok "qemu test no longer abuses CODE as VARS"
+fi
+check_grep builder/build.sh 'compare_manifests' "build.sh cross-checks disk/tar manifests"
+check_grep .github/workflows/ci.yml 'actions/checkout@[0-9a-f]{40}' "ci pins checkout by SHA"
+check_grep .github/workflows/ci.yml 'actions/upload-artifact@[0-9a-f]{40}' "ci pins upload-artifact by SHA"
+check_grep .github/workflows/ci.yml 'actions/download-artifact@[0-9a-f]{40}' "ci pins download-artifact by SHA"
+check_grep .github/workflows/ci.yml 'sha256sum -c' "ci verifies gitleaks checksum"
+[[ -f .github/dependabot.yml ]] && ok "dependabot keeps action pins fresh" || bad "dependabot keeps action pins fresh"
+if grep -q 'installer/install' .gitleaks.toml || grep -q 'updater/update' .gitleaks.toml; then
+    bad "gitleaks still blanket-exempts scripts"
+else
+    ok "gitleaks scans scripts (no blanket path exemptions)"
 fi
 
 echo "== sbom generator self-test =="
