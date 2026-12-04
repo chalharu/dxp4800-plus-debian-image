@@ -40,19 +40,4 @@ if compgen -G "${BUILDROOT}/root/.ssh/authorized_keys*" > /dev/null \
     exit 1
 fi
 
-# 4. Make Debian kernels discoverable for UKI generation. mkosi only looks
-# for kernels in /usr/lib/modules/<kver>/vmlinuz*, but Debian's
-# linux-image packages ship vmlinuz in /boot. Copy each installed kernel
-# next to its modules (same bytes, deb-deterministic mtimes preserved by
-# cp -a and later clamped by mkosi's normalization).
-for k in "${BUILDROOT}"/boot/vmlinuz-*; do
-    [[ -e "${k}" ]] || continue
-    kver="${k##*/vmlinuz-}"
-    dest="${BUILDROOT}/usr/lib/modules/${kver}/vmlinuz"
-    if [[ ! -e "${dest}" ]]; then
-        cp -a "${k}" "${dest}"
-        echo "postinst: staged ${kver} kernel for UKI discovery"
-    fi
-done
-
 echo "postinst: OK (no host keys, empty machine-id, no credentials)"
