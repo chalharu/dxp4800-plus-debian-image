@@ -145,6 +145,11 @@ else
     ok "qemu test no longer abuses CODE as VARS"
 fi
 check_grep builder/build.sh 'Snapshot=' "build.sh uses native mkosi Snapshot="
+check_grep builder/mkosi.conf 'UnifiedKernelImages=unsigned' "mkosi builds unsigned UKIs (v27 maps yes->signed!)"
+if grep -qE '^UnifiedKernelImages=yes' builder/mkosi.conf; then
+    bad "mkosi.conf still uses UnifiedKernelImages=yes (means signed in v27)"
+else
+    ok "mkosi.conf avoids UnifiedKernelImages=yes trap"
 if grep -rq '^Mirror=' builder/mkosi.conf builder/build.sh; then
     bad "stale Mirror= pinning (use native Snapshot=)"
 else

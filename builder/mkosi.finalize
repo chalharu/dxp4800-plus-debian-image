@@ -7,93 +7,11 @@
 # /usr/lib/modules/<kver>/vmlinuz*, but Debian's linux-image packages ship
 # vmlinuz in /boot. Copy each installed kernel next to its modules (same
 # bytes; deb-deterministic mtimes preserved by cp -a and later clamped by
-# mkosi's timestamp normalization).
+# mkosi's timestamp normalization). Fail loudly when no kernel is present
+# instead of letting the build die later with a bare "no kernel was found".
 set -euo pipefail
 
 : "${BUILDROOT:?BUILDROOT must be set by mkosi}"
-
-echo "finalize: kernels visible under ${BUILDROOT}/boot:"
-ls -la "${BUILDROOT}/boot" || true
-echo "finalize: modules tree:"
-ls -la "${BUILDROOT}/usr/lib/modules" || true
-for d in "${BUILDROOT}"/usr/lib/modules/*/; do
-    [[ -d "${d}" ]] || continue
-    echo "finalize: ${d}:"
-    ls -la "${d}" || true
-done
-# Decisive experiment: run mkosi's OWN gen_kernel_images with mkosi's own
-# venv python against /buildroot. Two possible outcomes:
-#  - empty result: the glob genuinely sees nothing in this interpreter
-#  - AttributeError (no .sandbox on the stub): the glob MATCHED and execution
-#    reached identify(), proving mkosi's runtime disagrees about context.root
-echo "finalize: effective config (bootloader/uki/snapshot/format):"
-/usr/bin/python3 - <<'EOF' || echo "finalize: config dump failed ($?)"
-import json
-with open("/work/config.json", encoding="utf-8") as fh:
-    cfg = json.load(fh)
-print("finalize: bootloader =", cfg.get("Bootloader"))
-print("finalize: unified_kernel_images =", cfg.get("UnifiedKernelImages"))
-print("finalize: bootable =", cfg.get("Bootable"))
-print("finalize: snapshot =", cfg.get("Snapshot"))
-print("finalize: format =", cfg.get("Format"))
-EOF
-/usr/bin/python3 - "${BUILDROOT}" <<'EOF' || true
-import glob, os, sys
-print("finalize: host-python glob:", glob.glob(os.path.join(sys.argv[1], "usr/lib/modules/*/vmlinuz*")))
-EOF
-for venvpy in /opt/pipx/venvs/mkosi/bin/python /opt/pipx_bin/mkosi; do
-    [[ -e "${venvpy}" ]] || continue
-    echo "finalize: trying venv interpreter ${venvpy}"
-done
-/opt/pipx/venvs/mkosi/bin/python - "${BUILDROOT}" <<'EOF' || echo "finalize: venv-python replication exited ($?)"
-import sys
-from pathlib import Path
-from types import SimpleNamespace
-sys.path.insert(0, "/opt/pipx/venvs/mkosi/lib/python3.12/site-packages")
-import mkosi.bootloader as bl
-print("finalize: mkosi from:", bl.__file__)
-ctx = SimpleNamespace(root=Path(sys.argv[1]), config=SimpleNamespace(tools_tree=None))
-try:
-    print("finalize: gen_kernel_images ->", list(bl.gen_kernel_images(ctx)))
-except AttributeError as e:
-    print(f"finalize: reached identify() (glob matched); stub lacks {e}")
-except Exception as e:
-    print(f"finalize: replication failed: {type(e).__name__}: {e}")
-EOF
-echo "finalize: identity check (same file via /buildroot and via workspace path):"
-for cand in "${BUILDROOT}"/usr/lib/modules/*/vmlinuz; do
-    [[ -e "${cand}" ]] || continue
-    stat -c '  %n dev=%d ino=%i size=%s' "${cand}" || true
-    # workspace backing path: /work/var/tmp/mkosi-workspace-*/root + suffix.
-    # Must resolve to the SAME file (same dev/ino) if the bind is live.
-    for wsroot in /work/var/tmp/mkosi-workspace-*/root; do
-        [[ -d "${wsroot}" ]] || continue
-        backing="${wsroot}${cand#/buildroot}"
-        if [[ -e "${backing}" ]]; then
-            stat -c '  %n dev=%d ino=%i size=%s' "${backing}" || true
-        else
-            echo "  backing path missing: ${backing}"
-        fi
-    done
-done
-/usr/bin/python3 - "${BUILDROOT}" <<'EOF' || echo "finalize: pefile probe failed ($?)"
-import glob, os, sys
-root = sys.argv[1]
-try:
-    import pefile
-except ImportError as e:
-    print(f"finalize: pefile unavailable: {e}")
-    sys.exit(0)
-found = glob.glob(os.path.join(root, "usr/lib/modules/*/vmlinuz*"))
-print(f"finalize: glob matches: {found}")
-for kimg in found:
-    try:
-        pe = pefile.PE(kimg, fast_load=True)
-        sections = sorted(s.Name.decode().strip("\0") for s in pe.sections)
-        print(f"finalize: {kimg} sections: {sections}")
-    except Exception as e:
-        print(f"finalize: {kimg} not a PE ({type(e).__name__}); mkosi treats as raw kernel")
-EOF
 
 staged=0
 for k in "${BUILDROOT}"/boot/vmlinuz-*; do
@@ -103,11 +21,8 @@ for k in "${BUILDROOT}"/boot/vmlinuz-*; do
     if [[ ! -e "${dest}" ]]; then
         cp -a "${k}" "${dest}"
         echo "finalize: staged ${kver} kernel for UKI discovery"
-        staged=$((staged + 1))
-    else
-        echo "finalize: ${kver} kernel already staged"
-        staged=$((staged + 1))
     fi
+    staged=$((staged + 1))
 done
 
 if [[ "${staged}" -eq 0 ]]; then
