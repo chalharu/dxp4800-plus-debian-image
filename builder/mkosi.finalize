@@ -23,6 +23,8 @@ for d in "${BUILDROOT}"/usr/lib/modules/*/; do
 done
 # Replicate mkosi's KernelType.identify for every vmlinuz candidate, using
 # the host python3 (python3-pefile is installed by the CI dependencies step).
+echo "finalize: PATH=${PATH}"
+command -v python3 || true
 /usr/bin/python3 - "${BUILDROOT}" <<'EOF' || echo "finalize: pefile probe failed ($?)"
 import glob, os, sys
 root = sys.argv[1]

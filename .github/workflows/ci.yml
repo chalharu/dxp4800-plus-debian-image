@@ -85,7 +85,7 @@ jobs:
           # discovery. Drop after the build goes green.
           MKOSI_DEBUG: "1"
         run: |
-          sudo --preserve-env=HOME \
+          sudo --preserve-env=HOME,MKOSI_DEBUG \
             env "MKOSI_BIN=${MKOSI_BIN}" \
             ./builder/build.sh --format all --output-dir "${GITHUB_WORKSPACE}/out"
           ls -l out/
