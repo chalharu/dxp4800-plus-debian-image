@@ -31,6 +31,10 @@ jobs:
       # (generated with `gh actions-lock`); keep tag refs here readable.
       - uses: actions/checkout@v4.4.0
       - name: Verify actions lockfile is current
+        env:
+          # gh-actions-lock resolves tags via the API; authenticate with the
+          # read-only workflow token (default permissions are contents: read).
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh extension install github/gh-actions-lock
           gh actions-lock --no-fix
