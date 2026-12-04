@@ -211,6 +211,18 @@ if [[ "$(grep -c 'contents: write' .github/workflows/ci.yml)" -eq 1 ]]; then
 else
     bad "write permission granted exactly once (release job only)"
 fi
+# ghalint job_secrets: secrets must live in step-level env, never in
+# job-level env (job-level values sit at 6-space indent, step-level at 10).
+if grep -qE '^      GH_TOKEN:' .github/workflows/ci.yml; then
+    bad "secret in job-level env (ghalint job_secrets)"
+else
+    ok "secrets only in step-level env (ghalint job_secrets)"
+fi
+if awk 'length > 80 {found=1} END {exit !found}' docs/release.md; then
+    bad "docs/release.md has overlong lines (markdownlint MD013)"
+else
+    ok "docs/release.md respects 80-char lines (markdownlint MD013)"
+fi
 if [[ -f docs/release.md ]]; then
     ok "docs/release.md exists"
 else

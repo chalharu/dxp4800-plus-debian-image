@@ -23,10 +23,12 @@ stable version identity.
 2. Verify locally first: `./builder/build.sh --format all`, then
    `./tests/qemu-boot-test.sh --image out/dxp4800-host_*.raw`.
 3. Tag the release commit and push the tag:
+
    ```sh
    git tag -a v0.1.0 -m "dxp4800-host 0.1.0"
    git push origin v0.1.0
    ```
+
 4. The `ci` workflow runs `lint` → `build-test` (build, manifest
    cross-check, SHA256SUMS, QEMU boot test, SPDX SBOM) → `publish-release`.
    On success the tag page carries the Release with these assets:
@@ -46,7 +48,8 @@ stable version identity.
 Fetch `dxp4800-host_<version>.tar` and `SHA256SUMS` from the Release, then:
 
 ```sh
-sudo ./updater/update.sh --slot auto --image dxp4800-host_<version>.tar --sha256 SHA256SUMS
+sudo ./updater/update.sh --slot auto \
+  --image dxp4800-host_<version>.tar --sha256 SHA256SUMS
 sudo reboot
 ```
 
@@ -61,12 +64,14 @@ assets instead of failing.
 - **Tag/version mismatch (wrong tag name):** delete the tag locally and
   remotely, then tag again — never reuse a wrong tag for a different
   version:
+
   ```sh
   git tag -d v0.1.0
   git push origin :refs/tags/v0.1.0
   git tag -a v0.1.0 -m "dxp4800-host 0.1.0"
   git push origin v0.1.0
   ```
+
 - **Publish step failed after tests passed:** fix the workflow, push the
   fix to `main`, then re-run the failed `publish-release` job from the
   Actions UI, or delete and re-push the tag as above.
