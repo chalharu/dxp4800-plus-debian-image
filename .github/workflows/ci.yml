@@ -107,7 +107,7 @@ jobs:
           # from the image contents. QEMU + OVMF for the boot test.
           sudo apt-get update
           sudo apt-get install -y debian-archive-keyring systemd-ukify \
-            systemd-boot systemd-boot-efi mtools qemu-system-x86 ovmf
+            systemd-boot systemd-boot-efi mtools qemu-system-x86 ovmf zstd
       - name: Build disk + tar artifacts
         run: |
           sudo --preserve-env=HOME,MKOSI_DEBUG \
@@ -117,8 +117,12 @@ jobs:
           # build.sh runs mkosi under sudo; hand the artifacts back to the runner
           sudo chown -R "$(id -u):$(id -g)" out/
       - name: Checksums
+        # Hash exactly the release/handoff set: mkosi also emits split UKI
+        # artifacts (.efi/.initrd/.vmlinuz) and a convenience symlink that
+        # are build byproducts, not distributed files. A missing artifact
+        # fails this step (unmatched globs stay literal with nullglob off).
         run: |
-          (cd out && sha256sum dxp4800-host_* > SHA256SUMS)
+          (cd out && sha256sum dxp4800-host_*.raw dxp4800-host_*.tar > SHA256SUMS)
           cat out/SHA256SUMS
       - name: QEMU boot test
         env:
