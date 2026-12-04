@@ -177,15 +177,48 @@ else
 fi
 check_grep .github/workflows/actions.lock 'actions/checkout@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers checkout"
 check_grep .github/workflows/actions.lock 'actions/upload-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers upload-artifact"
+check_grep .github/workflows/actions.lock 'actions/download-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers download-artifact"
 check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile records full commit SHAs"
-if grep -q 'download-artifact' .github/workflows/ci.yml; then
-    bad "artifact download round-trip still present (jobs should share one filesystem)"
+# The only artifact handoff is tag-scoped: build-test uploads once for CI
+# debugging, and only the tag-only publish-release job downloads it (same
+# workflow run, re-verified via SHA256SUMS before publishing).
+if [[ "$(grep -c 'download-artifact' .github/workflows/ci.yml)" -eq 1 ]]; then
+    ok "single tag-only artifact handoff (build-test -> publish-release)"
 else
-    ok "no artifact download round-trips (single build-test-release job)"
+    bad "artifact handoff must appear exactly once (publish-release only)"
 fi
 check_grep tests/qemu-boot-test.sh 'kill -0' "qemu test polls and exits early on marker"
 check_grep tests/qemu-boot-test.sh 'QEMU_ARTIFACT_DIR' "qemu test preserves serial log for CI"
 check_grep .github/workflows/ci.yml 'sha256sum -c' "ci verifies gitleaks checksum"
+
+echo "== release distribution checks =="
+check_grep .github/workflows/ci.yml 'publish-release' "release job exists"
+check_grep .github/workflows/ci.yml "tags:.*'v\*'" "tag pushes trigger the pipeline"
+check_grep .github/workflows/ci.yml 'GITHUB_REF_NAME' "tag name is inspected"
+check_grep .github/workflows/ci.yml 'IMAGE_VERSION' "tag is checked against IMAGE_VERSION"
+check_grep .github/workflows/ci.yml 'sha256sum -c SHA256SUMS' "handoff re-verified before publish"
+check_grep .github/workflows/ci.yml 'gh release create' "release created with gh CLI (no third-party release action)"
+check_grep .github/workflows/ci.yml 'gh release upload' "assets uploaded with gh CLI"
+check_grep .github/workflows/ci.yml '\-\-clobber' "re-runs clobber assets (idempotent)"
+check_grep .github/workflows/ci.yml 'prerelease' "hyphenated tags published as prerelease"
+check_grep .github/workflows/ci.yml '\.zst' "raw image distributed zstd-compressed"
+check_grep .github/workflows/ci.yml '2147483648' "2 GiB per-asset limit enforced"
+check_grep .github/workflows/ci.yml 'sbom-.*\.spdx\.json' "SBOM is a release asset"
+check_grep .github/workflows/ci.yml 'manifest-' "mkosi manifest is a release asset"
+check_grep .github/workflows/ci.yml 'SHA256SUMS' "SHA256SUMS is a release asset"
+if [[ "$(grep -c 'contents: write' .github/workflows/ci.yml)" -eq 1 ]]; then
+    ok "write permission granted exactly once (release job only)"
+else
+    bad "write permission granted exactly once (release job only)"
+fi
+if [[ -f docs/release.md ]]; then
+    ok "docs/release.md exists"
+else
+    bad "docs/release.md exists"
+fi
+check_grep docs/release.md 'git tag -a' "release docs cover annotated tagging"
+check_grep docs/release.md 'git push origin :refs/tags' "release docs cover tag redo"
+check_grep README.md 'docs/release.md' "README links to release procedure"
 if [[ -f .github/dependabot.yml ]]; then
     bad "dependabot.yml is redundant (Renovate owns all updates)"
 else

@@ -50,6 +50,13 @@ Architecture overview: [docs/architecture.md](docs/architecture.md).
 Install (from a live USB, dry-run first): see [docs/install.md](docs/install.md).
 Update (on the host): `sudo ./updater/update.sh --slot auto --image <tar>`.
 
+## Distribution
+
+Host images are distributed as [GitHub Releases](docs/release.md):
+versioned, permanent, and fetchable without authentication. CI debug
+artifacts are not a distribution channel. To cut a release, see
+[docs/release.md](docs/release.md).
+
 ## BIOS prerequisites (summary)
 
 Internal 128 GiB UGOS SSD disabled, hardware watchdog disabled, fan on BIOS
