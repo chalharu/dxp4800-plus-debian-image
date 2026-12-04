@@ -59,7 +59,11 @@ else
 fi
 
 KVM_ARGS=()
-[[ -e /dev/kvm ]] && KVM_ARGS=(-enable-kvm)
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    KVM_ARGS=(-enable-kvm)
+else
+    echo "warning: /dev/kvm not usable (missing or permission denied); falling back to TCG (slower)" >&2
+fi
 
 echo "booting ${IMAGE} (timeout ${TIMEOUT}s, serial -> ${SERIAL_LOG})"
 # shellcheck disable=SC2086
