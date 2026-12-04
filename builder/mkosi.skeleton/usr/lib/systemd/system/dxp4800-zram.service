@@ -1,0 +1,15 @@
+[Unit]
+Description=DXP4800 zram swap device
+Documentation=file:/etc/default/dxp4800-zram
+DefaultDependencies=no
+Before=swap.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/zram-setup
+ExecStop=/sbin/swapoff /dev/zram0
+RemainAfterExit=yes
+EnvironmentFile=-/etc/default/dxp4800-zram
+
+[Install]
+WantedBy=swap.target

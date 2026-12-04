@@ -1,0 +1,16 @@
+[Unit]
+Description=DXP4800 first-boot provisioning (SSH host keys)
+Documentation=file:/etc/dxp4800/README
+# Runs on every boot but is idempotent: existing keys are never touched.
+# (No Condition: key presence is decided by the script itself —
+# /persist/ssh on hardware, /etc/ssh fallback without /persist.)
+After=local-fs.target
+Before=sshd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/firstboot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

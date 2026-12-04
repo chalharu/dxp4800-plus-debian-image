@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# Static verification gate: shellcheck, syntax, YAML lint, installer dry-run
+# golden plan, updater dry-run smoke test, SBOM generator self-test.
+#
+# Usage: run-static-checks.sh   (exit 0 iff everything passes)
+set -euo pipefail
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${REPO_ROOT}"
+
+PASS=0; FAIL=0
+ok()   { echo "ok   - $*"; PASS=$((PASS+1)); }
+bad()  { echo "FAIL - $*"; FAIL=$((FAIL+1)); }
+
+echo "== shellcheck =="
+if command -v shellcheck >/dev/null 2>&1; then
+    if shellcheck -S warning builder/build.sh builder/mkosi.postinst \
+            installer/install.sh updater/update.sh \
+            tests/qemu-boot-test.sh tests/run-static-checks.sh \
+            builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
+            builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
+            builder/mkosi.skeleton/usr/libexec/dxp4800/zram-setup; then
+        ok "shellcheck clean"
+    else
+        bad "shellcheck reported issues"
+    fi
+else
+    bad "shellcheck not installed"
+fi
+
+echo "== bash syntax =="
+SYNTAX_OK=1
+while IFS= read -r f; do
+    bash -n "$f" || { SYNTAX_OK=0; echo "syntax error: $f"; }
+done < <(git ls-files '*.sh' 2>/dev/null || find . -name '*.sh' -not -path './.git/*')
+if [[ "${SYNTAX_OK}" -eq 1 ]]; then
+    ok "bash -n clean"
+else
+    bad "bash syntax errors"
+fi
+
+echo "== yamllint =="
+if command -v yamllint >/dev/null 2>&1; then
+    if yamllint -c .yamllint.yml .github/workflows/ 2>/dev/null; then
+        ok "yamllint clean"
+    else
+        bad "yamllint reported issues"
+    fi
+else
+    echo "skip - yamllint not installed"
+fi
+
+echo "== installer dry-run plan =="
+PLAN="$(./installer/install.sh \
+    --disk1 /dev/disk/by-id/nvme-TEST_SSD_A \
+    --disk2 /dev/disk/by-id/nvme-TEST_SSD_B \
+    --dry-run)"
+for needle in "@slot-a" "@slot-b" "@persist" "@staging" "@containers" \
+              "32G" "64G" "mdadm RAID1" "metadata 1.0" "degraded" \
+              "dxp4800-root" "ESP_DXP4800" "qgroup"; do
+    if grep -qF "${needle}" <<< "${PLAN}"; then
+        ok "installer plan mentions '${needle}'"
+    else
+        bad "installer plan missing '${needle}'"
+    fi
+done
+# Dry-run must refuse bare device names.
+if ./installer/install.sh --disk1 /dev/sda --disk2 /dev/sdb --dry-run >/dev/null 2>&1; then
+    bad "installer accepted bare /dev/sdX names"
+else
+    ok "installer refuses bare /dev/sdX names"
+fi
+# Dry-run must refuse identical disks.
+if ./installer/install.sh --disk1 /dev/disk/by-id/nvme-X --disk2 /dev/disk/by-id/nvme-X --dry-run >/dev/null 2>&1; then
+    bad "installer accepted identical disks"
+else
+    ok "installer refuses identical disks"
+fi
+
+echo "== updater dry-run =="
+UPLAN="$(./updater/update.sh --slot auto --image out/dxp4800-host_0.1.0.tar --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --dry-run)"
+for needle in "target slot" "EFI/Linux/dxp4800-slot-" "rootflags=subvol=@slot-" "degraded ro" "loader" "ro=true" "zfs-pools.conf" "verify sha256"; do
+    if grep -qF -- "${needle}" <<< "${UPLAN}"; then
+        ok "updater plan mentions '${needle}'"
+    else
+        bad "updater plan missing '${needle}'"
+    fi
+done
+if ./updater/update.sh --slot c --image x.tar --dry-run >/dev/null 2>&1; then
+    bad "updater accepted invalid slot"
+else
+    ok "updater refuses invalid slot"
+fi
+
+echo "== installer populate handoff =="
+touch /tmp/dxp4800-fake.tar
+IPLAN="$(./installer/install.sh \
+    --disk1 /dev/disk/by-id/nvme-TEST_SSD_A \
+    --disk2 /dev/disk/by-id/nvme-TEST_SSD_B \
+    --image /tmp/dxp4800-fake.tar \
+    --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --ssh-key config/host.conf.example \
+    --zfs-pools "tank data" --dry-run)"
+rm -f /tmp/dxp4800-fake.tar
+for needle in "--esp" "--root-dev" "--slot a" "--sha256" "zfs-pools" "stays mounted"; do
+    if grep -qF -- "${needle}" <<< "${IPLAN}"; then
+        ok "installer handoff mentions '${needle}'"
+    else
+        bad "installer handoff missing '${needle}'"
+    fi
+done
+
+echo "== review regression checks =="
+check_grep() { # <file> <pattern> <label>
+    if grep -qE "$2" "$1"; then
+        ok "$3"
+    else
+        bad "$3"
+    fi
+}
+check_grep installer/install.sh 'DEV1.*!=.*DEV2' "installer compares resolved devices (alias rejection)"
+check_grep installer/install.sh 'SERIAL' "installer compares disk serials"
+check_grep installer/install.sh 'MOUNTPOINTS|holders' "installer refuses mounted/in-use disks"
+check_grep installer/install.sh 'o TYPE|!= "disk"' "installer requires whole-disk targets"
+check_grep updater/update.sh 'sha256sum' "updater verifies tarball checksum"
+check_grep updater/update.sh 'dxp4800-slot-.*\.efi' "updater removes stale plain-name UKI"
+check_grep updater/update.sh 'zfs-pools\.conf' "updater writes POOLS gate config into slot"
+check_grep updater/update.sh 'blkid.*btrfs' "updater validates btrfs root device"
+check_grep updater/update.sh 'rootflags=subvol=.*degraded ro' "updater bakes read-only root cmdline"
+check_grep updater/update.sh '\-\-ssh-key' "updater installs admin SSH key into slot"
+check_grep builder/mkosi.postinst 'UID|>= 1000|[$]3 >=' "postinst uses generic UID check"
+if grep -q 'chalharu' builder/mkosi.postinst; then
+    bad "postinst still contains a personal identifier"
+else
+    ok "postinst contains no personal identifier"
+fi
+if [[ -f builder/mkosi.skeleton/etc/ssh/sshd_config.d/10-persist-hostkeys.conf ]] \
+    && grep -q '/persist/ssh' builder/mkosi.skeleton/etc/ssh/sshd_config.d/10-persist-hostkeys.conf; then
+    ok "sshd HostKey points at /persist/ssh"
+else
+    bad "sshd HostKey points at /persist/ssh"
+fi
+if grep -q 'ProtectHome\|/etc/ssh.*-A\|cp .*etc/ssh' builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot; then
+    bad "firstboot still writes /etc/ssh on the read-only slot"
+else
+    ok "firstboot is persist-only (never writes slot /etc/ssh)"
+fi
+check_grep tests/qemu-boot-test.sh 'OVMF_VARS' "qemu test pairs OVMF CODE with VARS template"
+if grep -qF "cp \"\${CODE}\" \"\${WORK}/OVMF_VARS.fd\"" tests/qemu-boot-test.sh; then
+    bad "qemu test still abuses CODE as VARS"
+else
+    ok "qemu test no longer abuses CODE as VARS"
+fi
+check_grep builder/build.sh 'Snapshot=' "build.sh uses native mkosi Snapshot="
+check_grep builder/mkosi.conf 'UnifiedKernelImages=unsigned' "mkosi builds unsigned UKIs (v27 maps yes->signed!)"
+if grep -qE '^UnifiedKernelImages=yes' builder/mkosi.conf; then
+    bad "mkosi.conf still uses UnifiedKernelImages=yes (means signed in v27)"
+else
+    ok "mkosi.conf avoids UnifiedKernelImages=yes trap"
+fi
+if grep -rq '^Mirror=' builder/mkosi.conf builder/build.sh; then
+    bad "stale Mirror= pinning (use native Snapshot=)"
+else
+    ok "no stale Mirror= pinning"
+fi
+check_grep builder/build.sh 'compare_manifests' "build.sh cross-checks disk/tar manifests"
+check_grep .github/workflows/ci.yml 'actions/checkout@v[0-9]+\.[0-9]+\.[0-9]+' "ci pins a full-semver checkout tag (Renovate-safe; commit locked in actions.lock)"
+check_grep .github/workflows/ci.yml 'actions/upload-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "ci pins a full-semver upload-artifact tag (Renovate-safe)"
+if grep -qE 'uses:[^#]*@[0-9a-f]{40}' .github/workflows/ci.yml; then
+    bad "workflow pins SHAs directly (lockfile replaces in-workflow SHA pinning)"
+else
+    ok "workflow uses tags; commits locked in actions.lock"
+fi
+if [[ -f .github/workflows/actions.lock ]]; then
+    ok "actions.lock exists"
+else
+    bad "actions.lock exists"
+fi
+check_grep .github/workflows/actions.lock 'actions/checkout@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers checkout"
+check_grep .github/workflows/actions.lock 'actions/upload-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers upload-artifact"
+check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile records full commit SHAs"
+if grep -q 'download-artifact' .github/workflows/ci.yml; then
+    bad "artifact download round-trip still present (jobs should share one filesystem)"
+else
+    ok "no artifact download round-trips (single build-test-release job)"
+fi
+check_grep tests/qemu-boot-test.sh 'kill -0' "qemu test polls and exits early on marker"
+check_grep tests/qemu-boot-test.sh 'QEMU_ARTIFACT_DIR' "qemu test preserves serial log for CI"
+check_grep .github/workflows/ci.yml 'sha256sum -c' "ci verifies gitleaks checksum"
+if [[ -f .github/dependabot.yml ]]; then
+    bad "dependabot.yml is redundant (Renovate owns all updates)"
+else
+    ok "single update bot (Renovate)"
+fi
+if [[ -f renovate.json ]]; then
+    ok "renovate.json exists"
+else
+    bad "renovate.json exists"
+fi
+check_grep renovate.json 'gitleaks/gitleaks' "renovate tracks gitleaks"
+check_grep renovate.json 'systemd/mkosi' "renovate tracks mkosi"
+if grep -q '"enabledManagers"' renovate.json; then
+    bad "renovate must not restrict managers (github-actions needed for lockfile)"
+else
+    ok "renovate manages all defaults incl. github-actions"
+fi
+if grep -q 'installer/install' .gitleaks.toml || grep -q 'updater/update' .gitleaks.toml; then
+    bad "gitleaks still blanket-exempts scripts"
+else
+    ok "gitleaks scans scripts (no blanket path exemptions)"
+fi
+
+echo "== sbom generator self-test =="
+cat > /tmp/manifest-test.json <<'JSON'
+{"packages": [{"name": "systemd", "version": "257.7-1"}, {"name": "podman", "version": "5.0.0-1"}]}
+JSON
+if python3 tools/sbom-generate.py --manifest /tmp/manifest-test.json \
+        --image-version 0.1.0-test --image-checksum deadbeef \
+        --output /tmp/sbom-test.spdx.json \
+    && grep -q "SPDXRef-Package-systemd" /tmp/sbom-test.spdx.json \
+    && python3 -c "import json; json.load(open('/tmp/sbom-test.spdx.json'))"; then
+    ok "sbom generator produces valid SPDX JSON"
+else
+    bad "sbom generator self-test failed"
+fi
+rm -f /tmp/manifest-test.json /tmp/sbom-test.spdx.json
+
+echo ""
+echo "static checks: ${PASS} passed, ${FAIL} failed"
+[[ "${FAIL}" -eq 0 ]]

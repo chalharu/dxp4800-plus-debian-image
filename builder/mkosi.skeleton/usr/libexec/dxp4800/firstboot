@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# First-boot provisioning: generate SSH host keys ON the machine, in /persist.
+#
+# Key material must never be baked into the image (see mkosi.postinst, which
+# refuses images containing host keys). The booted slot is mounted read-only,
+# so /etc/ssh is never written here: keys live in /persist/ssh and sshd reads
+# them from there (etc/ssh/sshd_config.d/10-persist-hostkeys.conf). Existing
+# keys are always kept as-is, so a key generated for a previous slot (or a
+# key placed by site configuration) survives and is never overwritten.
+#
+# Fallback: without a usable /persist (e.g. the single-disk QEMU test image,
+# whose root is read-write), keys are generated image-locally via ssh-keygen.
+set -euo pipefail
+
+PERSIST_SSH="/persist/ssh"
+
+if mkdir -p "${PERSIST_SSH}" 2>/dev/null && touch "${PERSIST_SSH}/.writable" 2>/dev/null; then
+    rm -f "${PERSIST_SSH}/.writable"
+    for type in ed25519 rsa; do
+        key="${PERSIST_SSH}/ssh_host_${type}_key"
+        if [[ -f "${key}" ]]; then
+            echo "dxp4800-firstboot: ${key} already present, keeping"
+        elif [[ "${type}" == "rsa" ]]; then
+            echo "dxp4800-firstboot: generating ${key}"
+            ssh-keygen -q -t rsa -b 3072 -N "" -f "${key}"
+        else
+            echo "dxp4800-firstboot: generating ${key}"
+            ssh-keygen -q -t "${type}" -N "" -f "${key}"
+        fi
+    done
+    chmod 600 "${PERSIST_SSH}"/ssh_host_*_key
+    chmod 644 "${PERSIST_SSH}"/ssh_host_*_key.pub
+else
+    echo "dxp4800-firstboot: /persist unavailable, generating image-local host keys"
+    ssh-keygen -A
+fi
+
+echo "dxp4800-firstboot: done" > /dev/console

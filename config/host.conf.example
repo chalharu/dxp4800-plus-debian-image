@@ -1,0 +1,26 @@
+# Example host configuration (DUMMY VALUES — replace in site configuration).
+#
+# This file documents every knob the installer/updater reads from site
+# configuration. Copy it to the private configuration repository, fill in real
+# values there, and NEVER commit real values to this public repository —
+# not even encrypted. Pass it with installer --ssh-key / updater --config.
+#
+# Generic defaults compiled into the image are: hostname "dxp4800",
+# ZFS ARC max 2 GiB, zram 4 GiB (zstd).
+
+# Hostname applied by site configuration after install (image default: dxp4800).
+HOSTNAME="nas-example"
+
+# ZFS ARC ceiling in bytes (image default compiled in: 2147483648 = 2 GiB).
+# Applied by writing /etc/modprobe.d/99-site-zfs.conf on the machine, e.g.:
+#   options zfs zfs_arc_max=2147483648
+ZFS_ARC_MAX="2147483648"
+
+# zram size in MiB (image default: 4096). Applied via /etc/default/dxp4800-zram.
+ZRAM_SIZE_MB="4096"
+
+# Admin SSH public key. The installer copies the referenced file into the
+# deployed slot (installer --ssh-key). The placeholder below is a DUMMY key:
+# it decodes to "this-is-a-dummy-key-do-not-use-it" and must be replaced.
+# NEVER commit a real public key to this repository.
+ADMIN_SSH_PUBLIC_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHRoaXMtaXMtYS1kdW1teS1rZXktZG8tbm90LXVzZS1pdA== placeholder@example.invalid"

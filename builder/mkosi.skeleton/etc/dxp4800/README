@@ -1,0 +1,17 @@
+# /etc/dxp4800 — site configuration drop-in directory.
+#
+# This directory is EMPTY in the shipped image on purpose. All machine-
+# specific configuration lives in the separate private repository and is
+# applied by the installer/updater, never baked into the image:
+#
+#   zfs-pools.conf    optional: POOLS="tank data" — pools the boot health
+#                     gate (dxp4800-boot-complete.service) requires to import
+#                     before a new slot is blessed as good. Absent or empty
+#                     means "no ZFS gate", so the plain image stays testable.
+#   uki-signing.conf  optional: SecureBootPrivateKey= / SecureBootCertificate=
+#                     paths for ukify --secure-boot-*. Absent means unsigned
+#                     UKIs (Secure Boot is OFF by design).
+#   authorized_keys.d/ optional: admin public keys installed by the
+#                     installer (--ssh-key). Never committed here.
+#
+# See config/*.example for annotated templates with dummy values.

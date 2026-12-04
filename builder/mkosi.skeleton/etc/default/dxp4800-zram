@@ -1,0 +1,8 @@
+# DXP4800 zram swap (no swap partition; zram instead).
+#
+# Defaults target 8 GiB RAM: 4 GiB zstd-compressed zram.
+# Override by editing this file on the machine (site configuration may manage
+# it); changes apply at next boot via dxp4800-zram.service.
+ZRAM_SIZE_MB=4096
+ZRAM_ALGO=zstd
+ZRAM_PRIORITY=100

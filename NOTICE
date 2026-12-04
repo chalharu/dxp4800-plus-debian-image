@@ -1,0 +1,28 @@
+NOTICE
+======
+
+Unofficial project. This repository is a personal, unofficial project for the
+UGREEN DXP4800 Plus and is not affiliated with, sponsored, or endorsed by
+UGREEN. "UGREEN" and "DXP4800 Plus" are trademarks of their respective owner;
+no trademark rights are granted by this repository.
+
+License scope
+-------------
+The MIT License (LICENSE) in this repository applies ONLY to the original
+works in this repository: build/install/update scripts, configuration
+templates, CI workflows, tests, tools, and documentation.
+
+It does NOT apply to:
+- Debian and third-party packages contained in built images. Those remain
+  under their respective licenses (GPL, LGPL, Apache-2.0, BSD, etc.). See the
+  SPDX SBOM published with each CI build for the package inventory, and the
+  per-package copyright files under /usr/share/doc/<package>/ in the image.
+- Firmware, microcode, or vendor binaries, if any are pulled in as package
+  dependencies at build time.
+
+No warranty
+-----------
+As stated in the MIT License, the software is provided "AS IS", without
+warranty of any kind. Disk-layout scripts can destroy data; always verify
+targets and keep backups. The authors are not responsible for data loss,
+hardware issues, or warranty implications of replacing the vendor OS.

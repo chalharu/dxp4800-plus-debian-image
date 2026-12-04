@@ -1,0 +1,144 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  # mkosi is NOT published on PyPI; install from the pinned git tag commit.
+  # SHA verified 2026-12-04 via `git ls-remote` (tag v27.1 -> commit).
+  MKOSI_VERSION: "27.1"
+  MKOSI_SHA: "ecf7f5702bb2052b7a69cab3fe7d37bc3b9ad77b"
+  GITLEAKS_VERSION: "8.30.1"
+jobs:
+  lint:
+    name: lint and static checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # Action versions are locked by .github/workflows/actions.lock
+      # (generated with `gh actions-lock`); keep tag refs here readable.
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify actions lockfile is current
+        env:
+          # gh-actions-lock resolves tags via the API; authenticate with the
+          # read-only workflow token (default permissions are contents: read).
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh extension install github/gh-actions-lock
+          gh actions-lock --no-fix
+      - name: Install linters
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          pip install --disable-pip-version-check yamllint
+      - name: Secret scan (gitleaks, checksum-verified)
+        run: |
+          cd /tmp
+          curl -sSL -o "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSL -o "gitleaks_${GITLEAKS_VERSION}_checksums.txt" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            "gitleaks_${GITLEAKS_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" gitleaks
+          /tmp/gitleaks detect --source "${GITHUB_WORKSPACE}" \
+            --config "${GITHUB_WORKSPACE}/.gitleaks.toml" --verbose
+      - name: Static checks
+        run: ./tests/run-static-checks.sh
+  # Build, boot-test and SBOM run in ONE job on ONE runner: the stages are
+  # strictly sequential anyway, so splitting them only adds multi-gigabyte
+  # artifact upload/download round-trips and queue waits with zero
+  # parallelism benefit. Everything shares the workspace filesystem.
+  build-test-release:
+    name: build, boot-test and release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    needs: [lint]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install mkosi
+        run: |
+          pipx install "git+https://github.com/systemd/mkosi.git@${MKOSI_SHA}"
+          BIN="$(command -v mkosi)"
+          test -n "${BIN}" || { echo "error: mkosi not on PATH after install" >&2; exit 1; }
+          echo "MKOSI_BIN=${BIN}" >> "${GITHUB_ENV}"
+          mkosi --version
+      - name: Install build and test dependencies
+        run: |
+          # mkosi verifies APT against the host keyring for non-Ubuntu targets,
+          # and assembles UKIs / the ESP with host tools (ukify, bootctl and
+          # the bootloader EFI binaries, mtools for the vfat ESP), separate
+          # from the image contents. QEMU + OVMF for the boot test.
+          sudo apt-get update
+          sudo apt-get install -y debian-archive-keyring systemd-ukify \
+            systemd-boot systemd-boot-efi mtools qemu-system-x86 ovmf
+      - name: Build disk + tar artifacts
+        run: |
+          sudo --preserve-env=HOME,MKOSI_DEBUG \
+            env "MKOSI_BIN=${MKOSI_BIN}" \
+            ./builder/build.sh --format all --output-dir "${GITHUB_WORKSPACE}/out"
+          ls -l out/
+          # build.sh runs mkosi under sudo; hand the artifacts back to the runner
+          sudo chown -R "$(id -u):$(id -g)" out/
+      - name: Checksums
+        run: |
+          (cd out && sha256sum dxp4800-host_* > SHA256SUMS)
+          cat out/SHA256SUMS
+      - name: QEMU boot test
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          raws=(out/dxp4800-host_*.raw)
+          RAW="${raws[0]}"
+          [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in out/" >&2; exit 1; }
+          echo "testing ${RAW}"
+          ./tests/qemu-boot-test.sh --image "${RAW}" --timeout 600
+      - name: Generate SPDX SBOM
+        run: |
+          MANIFEST="out/manifest-disk.json"
+          if [[ ! -f "${MANIFEST}" ]]; then
+            for m in out/*.manifest.json; do
+              if [[ -f "${m}" ]]; then MANIFEST="${m}"; break; fi
+            done
+          fi
+          echo "manifest: ${MANIFEST}"
+          test -f "${MANIFEST}"
+          VERSION="$(grep -E '^IMAGE_VERSION=' builder/version.conf | cut -d= -f2)"
+          CHECKSUM="$(sha256sum out/dxp4800-host_*.raw | head -n 1 | cut -d' ' -f1)"
+          python3 tools/sbom-generate.py --manifest "${MANIFEST}" \
+            --image-version "${VERSION}" --image-checksum "${CHECKSUM}" \
+            --output "out/sbom-${VERSION}.spdx.json"
+          sed -i "s/1970-01-01T00:00:00Z/$(date -u +%Y-%m-%dT%H:%M:%SZ)/" "out/sbom-${VERSION}.spdx.json"
+          python3 -c "import json; json.load(open('out/sbom-${VERSION}.spdx.json')); print('SBOM JSON valid')"
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dxp4800-host-release
+          path: |
+            out/dxp4800-host_*.raw
+            out/dxp4800-host_*.tar
+            out/SHA256SUMS
+            out/sbom-*.spdx.json
+          retention-days: 90
+      - name: Upload QEMU serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: qemu-serial-log
+          path: qemu-artifacts/
+          retention-days: 14

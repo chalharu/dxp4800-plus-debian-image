@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# mkosi finalize script. Runs after all packages, skeleton trees and the
+# post-install script, immediately before UKI generation, with $BUILDROOT
+# pointing at the image root.
+#
+# Make Debian kernels discoverable for UKI generation: mkosi only looks in
+# /usr/lib/modules/<kver>/vmlinuz*, but Debian's linux-image packages ship
+# vmlinuz in /boot. Copy each installed kernel next to its modules (same
+# bytes; deb-deterministic mtimes preserved by cp -a and later clamped by
+# mkosi's timestamp normalization). Fail loudly when no kernel is present
+# instead of letting the build die later with a bare "no kernel was found".
+set -euo pipefail
+
+: "${BUILDROOT:?BUILDROOT must be set by mkosi}"
+
+staged=0
+for k in "${BUILDROOT}"/boot/vmlinuz-*; do
+    [[ -e "${k}" ]] || continue
+    kver="${k##*/vmlinuz-}"
+    dest="${BUILDROOT}/usr/lib/modules/${kver}/vmlinuz"
+    if [[ ! -e "${dest}" ]]; then
+        cp -a "${k}" "${dest}"
+        echo "finalize: staged ${kver} kernel for UKI discovery"
+    fi
+    staged=$((staged + 1))
+done
+
+if [[ "${staged}" -eq 0 ]]; then
+    echo "finalize: ERROR: no kernel found in ${BUILDROOT}/boot" >&2
+    exit 1
+fi

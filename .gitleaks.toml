@@ -1,0 +1,17 @@
+# gitleaks configuration: fail CI on any secret committed to this repo.
+# This is a PUBLIC repository: no secrets, no personal keys, no hostnames,
+# IPs, or emails — not even encrypted. See README "Non-goals".
+#
+# The allowlist below is deliberately narrow: only the exact dummy placeholder
+# values used by config/*.example and referenced in docs. Script and workflow
+# paths are NOT blanket-exempted, so committed code is fully scanned.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "dummy placeholders used by *.example templates (exact values only)"
+paths = ['''config/.*\.example$''']
+regexes = [
+  '''placeholder@example\.invalid''',
+  '''AAAAC3NzaC1lZDI1NTE5AAAAIHRoaXMtaXMtYS1kdW1teS1rZXktZG8tbm90LXVzZS1pdA==''',
+]
