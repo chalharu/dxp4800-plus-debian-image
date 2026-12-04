@@ -45,7 +45,9 @@ and a deployed tarball can never silently diverge. If a manifest is missing
 on identical inputs alone — recorded in the build log either way.
 
 To cut a new host release: bump `IMAGE_VERSION` and `SNAPSHOT_DATE` in
-`version.conf`, verify locally (`build.sh`, QEMU test), then commit.
+`version.conf`, verify locally (`build.sh`, QEMU test), then commit and
+push an annotated tag `v<version>` — full procedure in
+[docs/release.md](release.md).
 
 ## Image contents (thin host)
 

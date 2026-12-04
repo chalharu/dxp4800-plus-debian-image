@@ -2,6 +2,10 @@ name: ci
 on:
   push:
     branches: [main]
+    # Tag pushes (v*) run the full pipeline and publish a GitHub Release.
+    # The Release is the supported distribution channel; CI artifacts are
+    # debug-only (90-day retention, no stable URL).
+    tags: ['v*']
   pull_request:
     branches: [main]
 permissions:
@@ -55,12 +59,15 @@ jobs:
             --config "${GITHUB_WORKSPACE}/.gitleaks.toml" --verbose
       - name: Static checks
         run: ./tests/run-static-checks.sh
-  # Build, boot-test and SBOM run in ONE job on ONE runner: the stages are
+  # Build and boot-test run in ONE job on ONE runner: the stages are
   # strictly sequential anyway, so splitting them only adds multi-gigabyte
   # artifact upload/download round-trips and queue waits with zero
   # parallelism benefit. Everything shares the workspace filesystem.
-  build-test-release:
-    name: build, boot-test and release
+  # The tag-only publish-release job below then downloads this job's exact
+  # artifacts (same workflow run) and publishes them as a GitHub Release,
+  # so what is tested is byte-for-byte what is distributed.
+  build-test:
+    name: build, boot-test and CI debug artifacts
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     needs: [lint]
@@ -125,7 +132,10 @@ jobs:
             --output "out/sbom-${VERSION}.spdx.json"
           sed -i "s/1970-01-01T00:00:00Z/$(date -u +%Y-%m-%dT%H:%M:%SZ)/" "out/sbom-${VERSION}.spdx.json"
           python3 -c "import json; json.load(open('out/sbom-${VERSION}.spdx.json')); print('SBOM JSON valid')"
-      - name: Upload release artifacts
+      - name: Upload CI debug artifacts
+        # Debug only (90-day retention, no stable URL). The supported
+        # distribution channel is the GitHub Release published by the
+        # tag-only publish-release job from these exact artifacts.
         uses: actions/upload-artifact@v7.0.2
         with:
           name: dxp4800-host-release
@@ -134,6 +144,7 @@ jobs:
             out/dxp4800-host_*.tar
             out/SHA256SUMS
             out/sbom-*.spdx.json
+            out/manifest-*.json
           retention-days: 90
       - name: Upload QEMU serial log on failure
         if: failure()
@@ -142,3 +153,157 @@ jobs:
           name: qemu-serial-log
           path: qemu-artifacts/
           retention-days: 14
+  # Tag-only publisher: downloads the EXACT artifacts the build-test job
+  # built and QEMU-tested in this workflow run, re-verifies them, then
+  # publishes a GitHub Release with the runner's gh CLI (no third-party
+  # release actions). Re-running the workflow on the same tag is safe:
+  # an existing Release gets its notes refreshed and its assets clobbered.
+  # This is the ONLY job with write access; everything else stays read-only.
+  publish-release:
+    name: publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [lint, build-test]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7.0.0
+        with:
+          name: dxp4800-host-release
+          path: dist
+      - name: Check tag matches IMAGE_VERSION
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="$(grep -E '^IMAGE_VERSION=' builder/version.conf | cut -d= -f2)"
+          echo "tag=${TAG} IMAGE_VERSION=${VERSION}"
+          [[ -n "${VERSION}" ]] || { echo "error: IMAGE_VERSION is empty" >&2; exit 1; }
+          [[ "${TAG}" == "v${VERSION}" ]] \
+            || { echo "error: tag ${TAG} != v${VERSION} (tag and version.conf out of sync)" >&2; exit 1; }
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          if [[ "${TAG}" == *"-"* ]]; then
+            echo "hyphenated tag: will publish as prerelease"
+            echo "PRERELEASE=true" >> "${GITHUB_ENV}"
+          else
+            echo "PRERELEASE=false" >> "${GITHUB_ENV}"
+          fi
+      - name: Re-verify checksums after artifact handoff
+        run: |
+          ls -l dist/
+          (cd dist && sha256sum -c SHA256SUMS)
+      - name: Stage and validate release assets
+        run: |
+          VERSION="${VERSION:?VERSION not set by tag check}"
+          TARBALL="dxp4800-host_${VERSION}.tar"
+          SBOM="sbom-${VERSION}.spdx.json"
+          SNAPSHOT_DATE="$(grep -E '^SNAPSHOT_DATE=' builder/version.conf | cut -d= -f2)"
+          SNAPSHOT_TIME="$(grep -E '^SNAPSHOT_TIME=' builder/version.conf | cut -d= -f2)"
+          echo "SNAPSHOT=${SNAPSHOT_DATE}T${SNAPSHOT_TIME}Z" >> "${GITHUB_ENV}"
+          # Mandatory handoff assets must exist and be non-empty.
+          for f in "${TARBALL}" "dxp4800-host_${VERSION}.raw" "${SBOM}" SHA256SUMS; do
+            [[ -s "dist/${f}" ]] || { echo "error: missing or empty handoff asset: dist/${f}" >&2; exit 1; }
+          done
+          # Publish one versioned mkosi manifest: prefer the disk manifest
+          # (the SBOM input); fall back to the tar manifest.
+          if [[ -s dist/manifest-disk.json ]]; then
+            cp dist/manifest-disk.json "dist/manifest-${VERSION}.json"
+          elif [[ -s dist/manifest-tar.json ]]; then
+            cp dist/manifest-tar.json "dist/manifest-${VERSION}.json"
+          else
+            echo "error: no mkosi manifest (manifest-*.json) handed off" >&2; exit 1
+          fi
+          python3 -c "import json; json.load(open('dist/manifest-${VERSION}.json')); \
+            json.load(open('dist/${SBOM}')); print('manifest + SBOM are valid JSON')"
+          # The tarball (not the raw image) is the deployment payload; ship
+          # the raw image zstd-compressed for QEMU / rescue use. GitHub caps
+          # one asset at 2 GiB: if the compressed image still exceeds it,
+          # publish everything else and skip only the raw image, loudly.
+          if command -v zstd >/dev/null 2>&1; then :; else sudo apt-get update && sudo apt-get install -y zstd; fi
+          (cd dist && zstd -19 --rm "dxp4800-host_${VERSION}.raw")
+          RAWZST="dxp4800-host_${VERSION}.raw.zst"
+          [[ -s "dist/${RAWZST}" ]] || { echo "error: zstd produced no output" >&2; exit 1; }
+          SKIP_RAW="false"
+          if [[ "$(stat -c%s "dist/${RAWZST}")" -gt 2147483648 ]]; then
+            echo "::warning::compressed raw image exceeds the 2 GiB per-asset limit; publishing without it"
+            rm -f "dist/${RAWZST}"
+            SKIP_RAW="true"
+          fi
+          echo "SKIP_RAW=${SKIP_RAW}" >> "${GITHUB_ENV}"
+          # Publish a SHA256SUMS covering exactly the published files (the
+          # handoff itself was already verified against the build-time file).
+          FILES=( "${TARBALL}" "${SBOM}" "manifest-${VERSION}.json" )
+          if [[ "${SKIP_RAW}" != "true" ]]; then FILES+=( "${RAWZST}" ); fi
+          (cd dist && sha256sum "${FILES[@]}" > SHA256SUMS && cat SHA256SUMS)
+          TARBALL_SHA="$(awk '$2 ~ /\.tar$/ {print $1}' dist/SHA256SUMS | head -n 1)"
+          [[ "${TARBALL_SHA}" =~ ^[0-9a-f]{64}$ ]] \
+            || { echo "error: no tarball checksum in SHA256SUMS" >&2; exit 1; }
+          echo "TARBALL_SHA=${TARBALL_SHA}" >> "${GITHUB_ENV}"
+          ls -l dist/
+      - name: Compose release notes
+        run: |
+          VERSION="${VERSION:?VERSION not set by tag check}"
+          cat > release-notes.md <<EOF
+          ## dxp4800-host ${VERSION}
+
+          Pre-verified host image: built from this tag's commit and QEMU
+          boot-tested in the publishing workflow run before upload.
+
+          - Image version: \`${VERSION}\`
+          - Debian snapshot: \`${SNAPSHOT}\` (\`snapshot.debian.org/archive/debian/<timestamp>/\`)
+          - Slot tarball SHA256: \`${TARBALL_SHA}\`
+
+          ### Deploy
+
+          Fetch \`dxp4800-host_${VERSION}.tar\` and \`SHA256SUMS\` from this
+          Release, then on the host (or from rescue):
+
+          \`\`\`sh
+          sudo ./updater/update.sh --slot auto --image dxp4800-host_${VERSION}.tar --sha256 SHA256SUMS
+          sudo reboot
+          \`\`\`
+
+          ### Assets
+
+          - \`dxp4800-host_${VERSION}.tar\` — slot deployment payload (the updater input)
+          - \`dxp4800-host_${VERSION}.raw.zst\` — zstd-compressed disk image for QEMU / rescue use
+            (omitted only if it exceeds the 2 GiB per-asset limit)
+          - \`SHA256SUMS\` — checksums of every published asset (verify before deploying)
+          - \`sbom-${VERSION}.spdx.json\` — SPDX SBOM of the image package set
+          - \`manifest-${VERSION}.json\` — mkosi package manifest the SBOM was generated from
+
+          > **Disclaimer.** Unofficial, personal project: not affiliated with,
+          > sponsored, or endorsed by UGREEN (see NOTICE). Debian packages
+          > inside the image keep their own licenses.
+          EOF
+          cat release-notes.md
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${VERSION:?VERSION not set by tag check}"
+          ASSETS=(
+            "dist/dxp4800-host_${VERSION}.tar"
+            dist/SHA256SUMS
+            "dist/sbom-${VERSION}.spdx.json"
+            "dist/manifest-${VERSION}.json"
+          )
+          if [[ "${SKIP_RAW}" != "true" ]]; then
+            ASSETS+=( "dist/dxp4800-host_${VERSION}.raw.zst" )
+          fi
+          for f in "${ASSETS[@]}"; do
+            [[ -s "${f}" ]] || { echo "error: release asset missing: ${f}" >&2; exit 1; }
+            echo "$(stat -c%s "${f}") ${f}"
+          done
+          CREATE_ARGS=(--title "dxp4800-host ${VERSION}" --notes-file release-notes.md --generate-notes --verify-tag)
+          if [[ "${PRERELEASE}" == "true" ]]; then CREATE_ARGS+=(--prerelease); fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "release ${TAG} already exists; refreshing notes and clobbering assets"
+            gh release edit "${TAG}" --title "dxp4800-host ${VERSION}" --notes-file release-notes.md
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+          else
+            gh release create "${TAG}" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
+          fi
