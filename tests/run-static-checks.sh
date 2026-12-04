@@ -195,7 +195,9 @@ echo "== release distribution checks =="
 check_grep .github/workflows/ci.yml 'publish-release' "release job exists"
 check_grep .github/workflows/ci.yml "tags:.*'v\*'" "tag pushes trigger the pipeline"
 check_grep .github/workflows/ci.yml 'GITHUB_REF_NAME' "tag name is inspected"
-check_grep .github/workflows/ci.yml 'IMAGE_VERSION' "tag is checked against IMAGE_VERSION"
+check_grep .github/workflows/ci.yml 'Derive version from tag' "version is derived from the tag"
+check_grep .github/workflows/ci.yml 'overriding IMAGE_VERSION' "tag overwrites version.conf IMAGE_VERSION for the build"
+check_grep .github/workflows/ci.yml 'vX\.Y\.Z' "tag version format is validated"
 check_grep .github/workflows/ci.yml 'sha256sum -c SHA256SUMS' "handoff re-verified before publish"
 check_grep .github/workflows/ci.yml 'gh release create' "release created with gh CLI (no third-party release action)"
 check_grep .github/workflows/ci.yml 'gh release upload' "assets uploaded with gh CLI"
@@ -229,6 +231,7 @@ else
     bad "docs/release.md exists"
 fi
 check_grep docs/release.md 'git tag -a' "release docs cover annotated tagging"
+check_grep docs/release.md 'single source of truth is the tag' "release docs declare the tag as version source"
 check_grep docs/release.md 'git push origin :refs/tags' "release docs cover tag redo"
 check_grep README.md 'docs/release.md' "README links to release procedure"
 if [[ -f .github/dependabot.yml ]]; then
