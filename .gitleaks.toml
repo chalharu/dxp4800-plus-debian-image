@@ -1,0 +1,18 @@
+# gitleaks configuration: fail CI on any secret committed to this repo.
+# This is a PUBLIC repository: no secrets, no personal keys, no hostnames,
+# IPs, or emails — not even encrypted. See README "Non-goals".
+[extend]
+useDefault = true
+
+[allowlist]
+description = "dummy placeholders used by *.example templates"
+paths = [
+  '''config/.*\.example$''',
+  '''.*\.md$''',
+  '''installer/install\.sh''',
+  '''updater/update\.sh''',
+]
+regexes = [
+  '''placeholder@example\.invalid''',
+  '''AAAAC3NzaC1lZDI1NTE5AAAAIHRoaXMtaXMtYS1kdW1teS1rZXktZG8tbm90LXVzZS1pdA==''',
+]
