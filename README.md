@@ -65,12 +65,13 @@ values only, and CI fails on secret patterns (gitleaks).
 
 ## Known provisional items (honest list)
 
-Validated locally and in static checks: shellcheck clean, installer dry-run
-plan (incl. explicit updater handoff), updater dry-run, checksum plumbing,
-SBOM self-test, gitleaks `no leaks found` with tightened config
-(`tests/run-static-checks.sh`: 57 passed). **CI (image build, QEMU boot
-test) must still go green before merge.**
-**Not yet validated, assumed from documentation:**
+Validated in CI (2026-12-04, run green): static checks, reproducible
+snapshot-pinned image build (disk + tar from one tree, manifest
+cross-checked), QEMU/OVMF boot to `multi-user` + health-gate marker
+(`DXP4800_BOOT_COMPLETE_OK` under TCG), installer dry-run plan,
+updater dry-run, checksum plumbing, SBOM self-test + SPDX release artifact,
+gitleaks `no leaks found` with tightened config.
+**Not yet validated, assumed from documentation or deferred to hardware:**
 
 1. `zfs-dkms` compiles inside the mkosi build (needs headers + gcc overlay;
    falls back to documenting a manual DKMS step if CI proves otherwise).
