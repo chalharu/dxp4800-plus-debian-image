@@ -1,0 +1,15 @@
+[Unit]
+Description=DXP4800 boot health gate and boot-assessment blessing
+Documentation=file:/etc/dxp4800/README
+# Runs late in every boot, after the base system is up. It never blocks the
+# boot: on failure it exits non-zero *without* blessing, so a bad slot exhausts
+# its boot-attempt counter and the bootloader falls back to the previous slot.
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/boot-complete
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

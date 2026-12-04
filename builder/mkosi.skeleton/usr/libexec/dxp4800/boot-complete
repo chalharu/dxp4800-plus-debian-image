@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Boot health gate for A/B slots.
+#
+# Success criteria for blessing a freshly booted slot:
+#   1. Base system is up (this service runs After=multi-user.target).
+#   2. If /etc/dxp4800/zfs-pools.conf lists POOLS, every pool must be
+#      imported (imported on demand) and healthy.
+#
+# On success: best-effort `systemd-bless-boot good` (absent outside boot
+# counting, e.g. QEMU) + DXP4800_BOOT_COMPLETE_OK marker on the console.
+# On failure: marker of failure on the console, exit 1 WITHOUT blessing, so
+# the bootloader's attempt counter keeps counting down and falls back to the
+# previous slot. The boot itself is never blocked by this service.
+set -u
+
+fail() {
+    echo "DXP4800_BOOT_COMPLETE_FAIL: $*" > /dev/console
+    exit 1
+}
+
+POOLS=""
+if [[ -f /etc/dxp4800/zfs-pools.conf ]]; then
+    # shellcheck disable=SC1091
+    source /etc/dxp4800/zfs-pools.conf
+fi
+
+if [[ -n "${POOLS:-}" ]]; then
+    command -v zpool >/dev/null 2>&1 || fail "zpool(8) missing but POOLS is set"
+    # shellcheck disable=SC2086
+    for pool in ${POOLS}; do
+        if ! zpool list -H -o name 2>/dev/null | grep -qx "${pool}"; then
+            echo "dxp4800-boot-complete: importing pool ${pool}" > /dev/console
+            zpool import -o cachefile=none "${pool}" \
+                || fail "cannot import ZFS pool '${pool}'"
+        fi
+        state="$(zpool list -H -o health "${pool}" 2>/dev/null || echo UNKNOWN)"
+        [[ "${state}" == "ONLINE" || "${state}" == "DEGRADED" ]] \
+            || fail "pool '${pool}' health is ${state}"
+    done
+else
+    echo "dxp4800-boot-complete: no POOLS configured, skipping ZFS gate" > /dev/console
+fi
+
+if command -v systemd-bless-boot >/dev/null 2>&1; then
+    if systemd-bless-boot good 2>/dev/console; then
+        echo "dxp4800-boot-complete: blessed via systemd-bless-boot" > /dev/console
+    else
+        echo "dxp4800-boot-complete: no active boot counting (expected outside A/B boot)" > /dev/console
+    fi
+fi
+
+echo "DXP4800_BOOT_COMPLETE_OK" > /dev/console
+exit 0

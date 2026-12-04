@@ -1,0 +1,9 @@
+# Only the 2.5GbE port (Intel I226-V, driver igc) is managed. The 10GbE
+# Aquantia AQC113 port (driver atlantic) is blacklisted via modprobe and
+# intentionally has no .network file, so it stays unmanaged if it ever
+# appears (e.g. driver built-in on some kernel).
+[Match]
+Driver=igc
+
+[Network]
+DHCP=yes

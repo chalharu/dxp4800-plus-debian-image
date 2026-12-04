@@ -1,0 +1,14 @@
+# DXP4800 Plus host fstab.
+#
+# The root filesystem itself is mounted by the kernel (root= + rootflags in
+# the UKI command line select the active A/B slot subvolume), so only the
+# shared filesystems are listed here.
+#
+# LABELs are created by installer/install.sh:
+#   dxp4800-root  btrfs RAID1 across both OS SSDs
+#   ESP_DXP4800   vfat on the mdadm RAID1 (metadata 1.0) mirror of both ESPs
+#
+# `nofail` keeps the image bootable in environments without these labels
+# (notably the single-disk QEMU test image built by mkosi).
+LABEL=dxp4800-root  /persist  btrfs  defaults,subvol=@persist,degraded,nofail,x-systemd.device-timeout=10  0  0
+LABEL=ESP_DXP4800   /efi      vfat   defaults,nofail,x-systemd.device-timeout=10                              0  2

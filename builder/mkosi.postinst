@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# mkosi post-installation script. Runs with $BUILDROOT pointing at the image
+# root under construction.
+#
+# Guarantees for every image:
+#   1. No SSH host keys are baked into the image. Host keys are generated on
+#      first boot on the real machine by dxp4800-firstboot.service and stored
+#      under /persist (or /etc/ssh when /persist is unavailable, e.g. QEMU).
+#   2. /etc/machine-id is empty so each machine (and each QEMU run) gets a
+#      unique ID on first boot instead of sharing the build-time ID.
+#   3. No default user, password, or authorized_keys material exists.
+set -euo pipefail
+
+: "${BUILDROOT:?BUILDROOT must be set by mkosi}"
+
+echo "postinst: scrubbing machine-specific state from ${BUILDROOT}"
+
+# 1. Never ship host keys.
+rm -f "${BUILDROOT}"/etc/ssh/ssh_host_* 2>/dev/null || true
+
+# 2. Never ship a fixed machine-id.
+if [[ -f "${BUILDROOT}/etc/machine-id" ]]; then
+    : > "${BUILDROOT}/etc/machine-id"
+fi
+
+# 3. Fail the build if personal credentials slipped into the skeleton.
+if [[ -f "${BUILDROOT}/etc/passwd" ]] && grep -Eq '^(admin|nas|ugreen|chalharu):' "${BUILDROOT}/etc/passwd"; then
+    echo "postinst: refusing: unexpected user entry in /etc/passwd" >&2
+    exit 1
+fi
+if compgen -G "${BUILDROOT}/root/.ssh/authorized_keys*" > /dev/null \
+    || compgen -G "${BUILDROOT}/etc/ssh/*.pub" > /dev/null \
+    || compgen -G "${BUILDROOT}/home/*/.ssh/authorized_keys" > /dev/null; then
+    echo "postinst: refusing: authorized_keys/key material must not be baked into the image" >&2
+    exit 1
+fi
+
+echo "postinst: OK (no host keys, empty machine-id, no credentials)"

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Set up the zram swap device from /etc/default/dxp4800-zram.
+set -euo pipefail
+
+SIZE_MB="${ZRAM_SIZE_MB:-4096}"
+ALGO="${ZRAM_ALGO:-zstd}"
+PRIORITY="${ZRAM_PRIORITY:-100}"
+
+modprobe zram num_devices=1
+if [[ -e /sys/block/zram0/comp_algorithm ]]; then
+    echo "${ALGO}" > /sys/block/zram0/comp_algorithm || true
+fi
+echo "$((SIZE_MB * 1024 * 1024))" > /sys/block/zram0/disksize
+mkswap -L zram0 /dev/zram0 >/dev/null
+swapon -p "${PRIORITY}" /dev/zram0
+echo "dxp4800-zram: ${SIZE_MB} MiB (${ALGO}) active on /dev/zram0" > /dev/console
