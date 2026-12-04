@@ -84,21 +84,37 @@ MKOSI_BIN="${MKOSI_BIN:-mkosi}"
 
 build_one() {
     local fmt="$1"
+    # Each format builds into its own output directory: mkosi records build
+    # history per output directory, and sharing one directory between the
+    # disk and tar invocations makes the second build exit silently as
+    # "already built". Artifacts are consolidated into OUTPUT_DIR afterwards.
+    local subdir="${OUTPUT_DIR}/.${fmt}"
+    mkdir -p "${subdir}"
     echo "==> mkosi build (format=${fmt})"
     # MKOSI_DEBUG=1 enables mkosi --debug (verbose step/command logging).
     if [[ "${MKOSI_DEBUG:-0}" == "1" ]]; then
-        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --debug --format="${fmt}" --output-directory="${OUTPUT_DIR}")
+        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --debug --format="${fmt}" --output-directory="${subdir}")
     else
-        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --format="${fmt}" --output-directory="${OUTPUT_DIR}")
+        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --format="${fmt}" --output-directory="${subdir}")
     fi
-    # A build may (re)write its package manifest next to the artifact. Move it
-    # aside immediately so the disk and tar manifests never clobber each other.
-    local newest
-    newest="$(ls -t "${OUTPUT_DIR}"/*.manifest* 2>/dev/null | head -n 1 || true)"
-    if [[ -n "${newest}" && "${newest}" != "${OUTPUT_DIR}/manifest-${fmt}.json" ]]; then
-        mv "${newest}" "${OUTPUT_DIR}/manifest-${fmt}.json"
-        echo "manifest (${fmt}): $(basename "${newest}") -> manifest-${fmt}.json"
+    # A build may (re)write its package manifest next to the artifact.
+    local m
+    for m in "${subdir}"/*.manifest*; do
+        [[ -e "${m}" ]] || continue
+        mv "${m}" "${OUTPUT_DIR}/manifest-${fmt}.json"
+        echo "manifest (${fmt}): $(basename "${m}") -> manifest-${fmt}.json"
+    done
+    # Fail loudly if the expected artifact is missing (never silently
+    # continue with a half-built set).
+    if ! compgen -G "${subdir}/dxp4800-host*" > /dev/null; then
+        echo "error: no dxp4800-host* artifact produced for format=${fmt} in ${subdir}" >&2
+        ls -la "${subdir}" >&2 || true
+        exit 1
     fi
+    # Consolidate versioned artifacts (and the unversioned convenience
+    # symlink mkosi maintains) into the shared output directory.
+    mv "${subdir}"/dxp4800-host* "${OUTPUT_DIR}/"
+    rmdir "${subdir}" 2>/dev/null || true
 }
 
 # Both artifacts must come from the same package set: same snapshot, same
