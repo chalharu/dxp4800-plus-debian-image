@@ -30,7 +30,7 @@ qemu*.log
 serial*.log
 
 # Host-specific / local configuration
-# (belongs in the private dxp4800-plus-homelab repository)
+# (belongs in site-specific private configuration, never committed here)
 config/local/
 *.local
 *.local.*

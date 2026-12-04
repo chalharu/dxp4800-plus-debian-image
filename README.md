@@ -62,7 +62,7 @@ artifacts are not a distribution channel. To cut a release, see
 Internal 128 GiB UGOS SSD disabled, hardware watchdog disabled, fan on BIOS
 SmartFan, UEFI with Secure Boot OFF. Full checklist: [docs/install.md](docs/install.md).
 
-## Non-goals (belong to the private `dxp4800-plus-homelab` repo, never here)
+## Non-goals (belong in site-specific private configuration, never here)
 
 Hostnames, IP addresses, usernames, emails, serials, MACs; any secrets
 (plaintext OR encrypted); personal SSH keys; concrete service definitions
