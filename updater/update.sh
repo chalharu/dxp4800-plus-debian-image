@@ -2,34 +2,44 @@
 # DXP4800 Plus updater: deploy a new image tarball into the inactive A/B slot.
 #
 # Usage:
-#   update.sh --slot a|b|auto --image <tarball> [--root-dev /dev/...]
-#             [--esp /efi] [--tries N] [--config update.conf] [--dry-run] [--yes]
+#   update.sh --slot a|b|auto --image <tarball> [--sha256 <file|hex>]
+#             [--ssh-key key.pub] [--root-dev /dev/...] [--esp /efi]
+#             [--tries N] [--config update.conf] [--dry-run] [--yes]
 #
 # Flow:
 #   1. Resolve target slot (auto = the one NOT currently booted).
-#   2. Recreate @slot-<x> (read-write), extract the tarball into it.
-#   3. Build a UKI with ukify from the slot's kernel+initrd. The kernel
-#      command line pins the slot: root=LABEL=dxp4800-root
-#      rootflags=subvol=@slot-<x>,degraded
+#   2. Verify the tarball against --sha256 when given (CI publishes
+#      SHA256SUMS next to every image; deploying unverified bytes as root
+#      is refused by policy, hence the loud warning when omitted).
+#   3. Recreate @slot-<x> (read-write), extract the tarball, install the
+#      admin SSH key and the ZFS pool gate config when provided.
+#   4. Build a UKI with ukify from the slot's kernel+initrd. The kernel
+#      command line pins the slot and mounts it read-only:
+#      root=LABEL=dxp4800-root rootflags=subvol=@slot-<x>,degraded ro
 #      The UKI is installed as /EFI/Linux/dxp4800-slot-<x>+<tries>.efi so
-#      systemd-boot automatic boot assessment counts attempts; the previous
-#      slot's plain (uncounted) UKI stays as the fallback.
-#   4. Point loader.conf `default` at the new slot glob and set the slot
-#      read-only.
+#      systemd-boot automatic boot assessment counts attempts; BOTH the old
+#      counted and the old blessed (plain-name) UKIs of the slot are removed
+#      first so a stale kernel can never shadow the new deployment.
+#   5. Point loader.conf `default` at the new slot glob and seal the slot
+#      read-only (read-only at rest; the booted slot mounts read-only too —
+#      runtime state lives in /persist, /run and tmpfs, see docs).
 #
 # Rollback: dxp4800-boot-complete.service (inside the image) blesses a healthy
 # boot via `systemd-bless-boot good`. If the new slot never reports healthy,
-# the bootloader exhausts its tries and falls back to the old slot.
+# the bootloader's attempt counter falls back to the previous slot.
 set -euo pipefail
 
-SLOT="auto"; IMAGE=""; ROOT_DEV=""; ESP="/efi"; TRIES=3; CONFIG=""; DRY_RUN=0; ASSUME_YES=0
+SLOT="auto"; IMAGE=""; IMAGE_SHA256=""; SSH_KEY=""
+ROOT_DEV=""; ESP="/efi"; TRIES=3; CONFIG=""; DRY_RUN=0; ASSUME_YES=0
 
-usage() { sed -n '2,21p' "$0"; }
+usage() { sed -n '2,25p' "$0"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --slot) SLOT="${2:?}"; shift 2 ;;
         --image) IMAGE="${2:?}"; shift 2 ;;
+        --sha256) IMAGE_SHA256="${2:?}"; shift 2 ;;
+        --ssh-key) SSH_KEY="${2:?}"; shift 2 ;;
         --root-dev) ROOT_DEV="${2:?}"; shift 2 ;;
         --esp) ESP="${2:?}"; shift 2 ;;
         --tries) TRIES="${2:?}"; shift 2 ;;
@@ -44,6 +54,8 @@ done
 [[ -n "${IMAGE}" ]] || { echo "error: --image <tarball> is required" >&2; exit 2; }
 [[ "${SLOT}" == a || "${SLOT}" == b || "${SLOT}" == auto ]] \
     || { echo "error: --slot must be a, b, or auto" >&2; exit 2; }
+[[ "${TRIES}" =~ ^[0-9]+$ && "${TRIES}" -ge 1 ]] \
+    || { echo "error: --tries must be a positive integer" >&2; exit 2; }
 
 run() {
     if [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -72,7 +84,7 @@ if [[ "${SLOT}" == "auto" ]]; then
     esac
 fi
 
-# Allow overriding the block device / ESP for testing and rescue.
+# Allow overriding the block device / ESP for installers and rescue.
 if [[ -z "${ROOT_DEV}" ]]; then
     ROOT_DEV="$(findmnt -n -o SOURCE / 2>/dev/null || echo "")"
     if [[ -z "${ROOT_DEV}" ]]; then
@@ -80,22 +92,41 @@ if [[ -z "${ROOT_DEV}" ]]; then
     fi
 fi
 
-# Optional external signing hook (Secure Boot is OFF; keys live outside the
-# repo when signing is introduced later). Format: KEY=path lines, e.g.
-#   SecureBootPrivateKey=/etc/dxp4800/uki-signing/db.key
-#   SecureBootCertificate=/etc/dxp4800/uki-signing/db.crt
+# Optional external site configuration (keys for future Secure Boot signing,
+# POOLS for the boot health gate). Lives outside this repo.
+POOLS=""
 SIGN_ARGS=()
 if [[ -n "${CONFIG}" ]]; then
     [[ -f "${CONFIG}" ]] || { echo "error: config file not found: ${CONFIG}" >&2; exit 2; }
     # shellcheck disable=SC1090
     source "${CONFIG}"
-    [[ -n "${SecureBootPrivateKey:-}" ]] && SIGN_ARGS+=(--secure-boot-private-key="${SecureBootPrivateKey}")
-    [[ -n "${SecureBootCertificate:-}" ]] && SIGN_ARGS+=(--secure-boot-certificate="${SecureBootCertificate}")
+    [[ -z "${SecureBootPrivateKey:-}" ]] || SIGN_ARGS+=(--secure-boot-private-key="${SecureBootPrivateKey}")
+    [[ -z "${SecureBootCertificate:-}" ]] || SIGN_ARGS+=(--secure-boot-certificate="${SecureBootCertificate}")
 fi
 
 TARGET_SUBVOL="@slot-${SLOT}"
 NEW_UKI="dxp4800-slot-${SLOT}+${TRIES}.efi"
-CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=${TARGET_SUBVOL},degraded rw console=ttyS0,115200n8"
+CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=${TARGET_SUBVOL},degraded ro console=ttyS0,115200n8"
+
+verify_tarball() {
+    # $1 = tarball, $2 = --sha256 value (file or hex). Returns 0 iff matching.
+    local tarball="$1" want="$2" expected actual
+    if [[ -f "${want}" ]]; then
+        expected="$(awk '{print $1}' "${want}" | head -n 1)"
+    else
+        expected="${want}"
+    fi
+    [[ "${expected}" =~ ^[0-9a-fA-F]{64}$ ]] \
+        || { echo "error: --sha256 is neither a checksum file nor a 64-hex digest" >&2; return 2; }
+    actual="$(sha256sum "${tarball}" | awk '{print $1}')"
+    if [[ "${actual,,}" != "${expected,,}" ]]; then
+        echo "error: checksum mismatch for ${tarball}" >&2
+        echo "  expected: ${expected}" >&2
+        echo "  actual:   ${actual}" >&2
+        return 1
+    fi
+    echo "checksum OK (${actual})"
+}
 
 echo "=== DXP4800 Plus updater ==="
 echo "active slot : ${ACTIVE}"
@@ -113,10 +144,25 @@ fi
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "--- dry-run plan ---"
+    if [[ -n "${IMAGE_SHA256}" ]]; then
+        echo "  [dry-run] verify sha256 of ${IMAGE} against ${IMAGE_SHA256}"
+    else
+        echo "  [dry-run] WARNING: no --sha256 given; integrity would NOT be verified"
+    fi
     echo "  [dry-run] recreate btrfs subvolume ${TARGET_SUBVOL} (rw) on ${ROOT_DEV}"
     echo "  [dry-run] extract ${IMAGE} into ${TARGET_SUBVOL}"
+    if [[ -n "${SSH_KEY}" ]]; then
+        echo "  [dry-run] install ${SSH_KEY} -> ${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d/admin.pub"
+    fi
+    if [[ -n "${POOLS}" ]]; then
+        # shellcheck disable=SC2086
+        echo "  [dry-run] write ${TARGET_SUBVOL}/etc/dxp4800/zfs-pools.conf (POOLS=\"${POOLS}\")"
+    else
+        echo "  [dry-run] no POOLS configured; slot ships without zfs-pools.conf (ZFS gate skipped)"
+    fi
     echo "  [dry-run] ukify build --linux=<slot>/boot/vmlinuz-* --initrd=<slot>/boot/initrd.img-* --cmdline='${CMDLINE}' --output=${ESP}/EFI/Linux/${NEW_UKI}"
-    echo "  [dry-run] remove stale dxp4800-slot-${SLOT}+*.efi, set loader default to 'dxp4800-slot-${SLOT}*'"
+    echo "  [dry-run] remove stale ${ESP}/EFI/Linux/dxp4800-slot-${SLOT}.efi and dxp4800-slot-${SLOT}+*.efi"
+    echo "  [dry-run] set loader default to 'dxp4800-slot-${SLOT}*'"
     echo "  [dry-run] btrfs property set ${TARGET_SUBVOL} ro=true"
     echo "--- end of plan (dry-run: no changes made) ---"
     exit 0
@@ -124,6 +170,15 @@ fi
 
 if [[ ! -f "${IMAGE}" ]]; then
     echo "error: image tarball not found: ${IMAGE}" >&2; exit 2
+fi
+if [[ -n "${SSH_KEY}" && ! -f "${SSH_KEY}" ]]; then
+    echo "error: ssh key file not found: ${SSH_KEY}" >&2; exit 2
+fi
+
+if [[ -n "${IMAGE_SHA256}" ]]; then
+    verify_tarball "${IMAGE}" "${IMAGE_SHA256}" || exit 1
+else
+    echo "WARNING: no --sha256 given; deploying ${IMAGE} WITHOUT integrity verification" >&2
 fi
 
 if [[ "${ASSUME_YES}" -ne 1 ]]; then
@@ -133,6 +188,15 @@ fi
 
 command -v btrfs >/dev/null || { echo "error: btrfs missing" >&2; exit 1; }
 command -v ukify >/dev/null || { echo "error: ukify missing (package systemd-ukify)" >&2; exit 1; }
+
+if ! blkid -o value -s TYPE "${ROOT_DEV}" 2>/dev/null | grep -qx "btrfs"; then
+    echo "error: ${ROOT_DEV} is not a btrfs filesystem (refusing to deploy)" >&2
+    exit 1
+fi
+if [[ ! -d "${ESP}/EFI" ]]; then
+    echo "error: ESP mountpoint ${ESP} has no EFI directory (is the ESP mounted?)" >&2
+    exit 1
+fi
 
 MNT="$(mktemp -d)"
 trap 'umount "${MNT}" 2>/dev/null || true; rmdir "${MNT}" 2>/dev/null || true' EXIT
@@ -149,6 +213,23 @@ btrfs subvolume create "${MNT}/${TARGET_SUBVOL}"
 echo "==> extracting image tarball"
 tar --numeric-owner -xpf "${IMAGE}" -C "${MNT}/${TARGET_SUBVOL}"
 
+if [[ -n "${SSH_KEY}" ]]; then
+    echo "==> installing admin SSH key into slot"
+    mkdir -p "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d"
+    cp "${SSH_KEY}" "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d/admin.pub"
+    chmod 644 "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d/admin.pub"
+    echo "    NOTE: map the key to the admin user in site configuration; the"
+    echo "    image itself defines no users (see docs/install.md)."
+fi
+
+if [[ -n "${POOLS}" ]]; then
+    echo "==> writing ZFS pool gate config into slot (POOLS=\"${POOLS}\")"
+    mkdir -p "${MNT}/${TARGET_SUBVOL}/etc/dxp4800"
+    printf '# Generated by updater/update.sh from site configuration.\nPOOLS="%s"\n' "${POOLS}" \
+        > "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/zfs-pools.conf"
+    chmod 644 "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/zfs-pools.conf"
+fi
+
 KERNEL="$(ls -1 "${MNT}/${TARGET_SUBVOL}"/boot/vmlinuz-* 2>/dev/null | sort -V | tail -n 1 || true)"
 INITRD="$(ls -1 "${MNT}/${TARGET_SUBVOL}"/boot/initrd.img-* 2>/dev/null | sort -V | tail -n 1 || true)"
 [[ -n "${KERNEL}" && -n "${INITRD}" ]] \
@@ -164,6 +245,10 @@ UKI_ARGS+=("${SIGN_ARGS[@]}")
 
 echo "==> building UKI ${NEW_UKI}"
 mkdir -p "${ESP}/EFI/Linux"
+# Remove BOTH the previous blessed (plain-name) and counted UKIs of this
+# slot: a stale plain-name file would match the loader default glob and boot
+# an old kernel with the new rootfs (or bypass boot counting entirely).
+rm -f "${ESP}/EFI/Linux/dxp4800-slot-${SLOT}.efi"
 rm -f "${ESP}"/EFI/Linux/dxp4800-slot-"${SLOT}"+*.efi
 ukify "${UKI_ARGS[@]}"
 
