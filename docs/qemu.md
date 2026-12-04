@@ -3,6 +3,12 @@
 Run: `./tests/qemu-boot-test.sh --image out/dxp4800-host_<ver>.raw`
 (CI runs this automatically after every build.)
 
+The test boots the mkosi disk image under QEMU/KVM (or TCG fallback), captures
+the serial console, and polls it while QEMU runs: success is reported the
+moment `DXP4800_BOOT_COMPLETE_OK` appears — the full `--timeout` is only the
+give-up deadline, not a fixed wait. On failure the serial tail is printed and
+(`QEMU_ARTIFACT_DIR` set in CI) the full log is uploaded as an artifact.
+
 The test boots the mkosi disk image under QEMU/KVM (or TCG fallback) with
 OVMF UEFI firmware, no network, and passes iff the serial log contains
 `DXP4800_BOOT_COMPLETE_OK` — i.e. the kernel booted, systemd reached

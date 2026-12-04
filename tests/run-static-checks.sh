@@ -156,11 +156,31 @@ if grep -rq '^Mirror=' builder/mkosi.conf builder/build.sh; then
 else
     ok "no stale Mirror= pinning"
 fi
-check_grep .github/workflows/ci.yml 'actions/checkout@[0-9a-f]{40}' "ci pins checkout by SHA"
-check_grep .github/workflows/ci.yml 'actions/upload-artifact@[0-9a-f]{40}' "ci pins upload-artifact by SHA"
-check_grep .github/workflows/ci.yml 'actions/download-artifact@[0-9a-f]{40}' "ci pins download-artifact by SHA"
+check_grep builder/build.sh 'compare_manifests' "build.sh cross-checks disk/tar manifests"
+check_grep .github/workflows/ci.yml 'actions/checkout@v4' "ci uses checkout tag (commit locked in actions.lock)"
+check_grep .github/workflows/ci.yml 'actions/upload-artifact@v4' "ci uses upload-artifact tag (commit locked in actions.lock)"
+if grep -qE 'uses:[^#]*@[0-9a-f]{40}' .github/workflows/ci.yml; then
+    bad "workflow pins SHAs directly (lockfile replaces in-workflow SHA pinning)"
+else
+    ok "workflow uses tags; commits locked in actions.lock"
+fi
+[[ -f .github/workflows/actions.lock ]] && ok "actions.lock exists" || bad "actions.lock exists"
+check_grep .github/workflows/actions.lock 'actions/checkout@v4' "lockfile covers checkout"
+check_grep .github/workflows/actions.lock 'actions/upload-artifact@v4' "lockfile covers upload-artifact"
+check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile records full commit SHAs"
+if grep -q 'download-artifact' .github/workflows/ci.yml; then
+    bad "artifact download round-trip still present (jobs should share one filesystem)"
+else
+    ok "no artifact download round-trips (single build-test-release job)"
+fi
+check_grep tests/qemu-boot-test.sh 'kill -0' "qemu test polls and exits early on marker"
+check_grep tests/qemu-boot-test.sh 'QEMU_ARTIFACT_DIR' "qemu test preserves serial log for CI"
 check_grep .github/workflows/ci.yml 'sha256sum -c' "ci verifies gitleaks checksum"
 [[ -f .github/dependabot.yml ]] && ok "dependabot keeps action pins fresh" || bad "dependabot keeps action pins fresh"
+[[ -f renovate.json ]] && ok "renovate.json exists" || bad "renovate.json exists"
+check_grep renovate.json 'gitleaks/gitleaks' "renovate tracks gitleaks"
+check_grep renovate.json 'systemd/mkosi' "renovate tracks mkosi"
+check_grep renovate.json 'github-actions' "renovate scopes out github-actions (Dependabot+lockfile own them)"
 if grep -q 'installer/install' .gitleaks.toml || grep -q 'updater/update' .gitleaks.toml; then
     bad "gitleaks still blanket-exempts scripts"
 else

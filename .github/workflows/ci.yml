@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # mkosi is NOT published on PyPI; install from the git tag below.
+  # mkosi is NOT published on PyPI; install from the pinned git tag commit.
   # SHA verified 2026-12-04 via `git ls-remote` (tag v27.1 -> commit).
   MKOSI_VERSION: "27.1"
   MKOSI_SHA: "ecf7f5702bb2052b7a69cab3fe7d37bc3b9ad77b"
@@ -27,16 +27,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      # Pinned by full commit SHA (comment records the reviewed tag).
-      # Verified 2026-12-04 via `git ls-remote` against upstream tags.
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-      - name: Reject mutable action references
+      # Action versions are locked by .github/workflows/actions.lock
+      # (generated with `gh actions-lock`); keep tag refs here readable.
+      - uses: actions/checkout@v4.4.0
+      - name: Verify actions lockfile is current
         run: |
-          if grep -RInE 'uses:[^#]*@(v[0-9]|main|master|latest)' .github/workflows/; then
-            echo "error: mutable action reference found; pin full commit SHAs" >&2
-            exit 1
-          fi
-          echo "action references are SHA-pinned"
+          gh extension install github/gh-actions-lock
+          gh actions-lock --no-fix
       - name: Install linters
         run: |
           sudo apt-get update
@@ -57,13 +54,17 @@ jobs:
       - name: Static checks
         run: ./tests/run-static-checks.sh
 
-  build:
-    name: build image
+  # Build, boot-test and SBOM run in ONE job on ONE runner: the stages are
+  # strictly sequential anyway, so splitting them only adds multi-gigabyte
+  # artifact upload/download round-trips and queue waits with zero
+  # parallelism benefit. Everything shares the workspace filesystem.
+  build-test-release:
+    name: build, boot-test and release
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 40
     needs: [lint]
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: actions/checkout@v4.4.0
       - name: Install mkosi
         run: |
           pipx install "git+https://github.com/systemd/mkosi.git@${MKOSI_SHA}"
@@ -71,15 +72,15 @@ jobs:
           test -n "${BIN}" || { echo "error: mkosi not on PATH after install" >&2; exit 1; }
           echo "MKOSI_BIN=${BIN}" >> "${GITHUB_ENV}"
           mkosi --version
-      - name: Install build dependencies
+      - name: Install build and test dependencies
         run: |
           # mkosi verifies APT against the host keyring for non-Ubuntu targets,
           # and assembles UKIs / the ESP with host tools (ukify, bootctl and
           # the bootloader EFI binaries, mtools for the vfat ESP), separate
-          # from the image contents.
+          # from the image contents. QEMU + OVMF for the boot test.
           sudo apt-get update
           sudo apt-get install -y debian-archive-keyring systemd-ukify \
-            systemd-boot systemd-boot-efi mtools
+            systemd-boot systemd-boot-efi mtools qemu-system-x86 ovmf
       - name: Build disk + tar artifacts
         run: |
           sudo --preserve-env=HOME,MKOSI_DEBUG \
@@ -92,48 +93,14 @@ jobs:
         run: |
           (cd out && sha256sum dxp4800-host_* > SHA256SUMS)
           cat out/SHA256SUMS
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
-        with:
-          name: dxp4800-host-image
-          path: |
-            out/dxp4800-host_*
-            out/manifest-*.json
-            out/SHA256SUMS
-          retention-days: 14
-
-  qemu-boot-test:
-    name: qemu boot test
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    needs: [build]
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-      - name: Install QEMU and OVMF
+      - name: QEMU boot test
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
-        with:
-          name: dxp4800-host-image
-          path: out
-      - name: Boot test
-        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
           RAW="$(ls out/dxp4800-host_*.raw | head -n 1)"
           echo "testing ${RAW}"
           ./tests/qemu-boot-test.sh --image "${RAW}" --timeout 600
-
-  sbom:
-    name: sbom and release artifacts
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    needs: [build, qemu-boot-test]
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
-        with:
-          name: dxp4800-host-image
-          path: out
       - name: Generate SPDX SBOM
         run: |
           MANIFEST="$(ls out/manifest-disk.json 2>/dev/null || ls out/*.manifest.json 2>/dev/null | head -n 1)"
@@ -147,7 +114,7 @@ jobs:
           sed -i "s/1970-01-01T00:00:00Z/$(date -u +%Y-%m-%dT%H:%M:%SZ)/" "out/sbom-${VERSION}.spdx.json"
           python3 -c "import json; json.load(open('out/sbom-${VERSION}.spdx.json')); print('SBOM JSON valid')"
       - name: Upload release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: dxp4800-host-release
           path: |
@@ -156,3 +123,10 @@ jobs:
             out/SHA256SUMS
             out/sbom-*.spdx.json
           retention-days: 90
+      - name: Upload QEMU serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: qemu-serial-log
+          path: qemu-artifacts/
+          retention-days: 14

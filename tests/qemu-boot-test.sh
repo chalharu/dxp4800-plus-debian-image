@@ -6,6 +6,11 @@
 # Boots the image with OVMF (UEFI), captures the serial console, and passes
 # iff the in-image health gate prints DXP4800_BOOT_COMPLETE_OK.
 #
+# The serial log is polled while QEMU runs: success is reported the moment the
+# marker appears (no waiting out the full --timeout). --timeout is only the
+# give-up deadline. If QEMU_ARTIFACT_DIR is set, serial.log is copied there
+# for CI failure diagnostics.
+#
 # Coverage (see docs/qemu.md): verifies kernel, initrd, systemd boot to
 # multi-user, first-boot key generation tolerance, and the health-gate path
 # WITHOUT the ZFS gate (no pools configured). It does NOT reproduce the real
@@ -13,13 +18,16 @@
 # efibootmgr entries, no Aquantia/I226-V NICs, no A/B slot switching.
 set -euo pipefail
 
+MARKER="DXP4800_BOOT_COMPLETE_OK"
+POLL_INTERVAL=5
+
 IMAGE=""; TIMEOUT=300
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --image) IMAGE="${2:?}"; shift 2 ;;
         --timeout) TIMEOUT="${2:?}"; shift 2 ;;
-        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
         *) echo "error: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -65,24 +73,53 @@ else
     echo "warning: /dev/kvm not usable (missing or permission denied); falling back to TCG (slower)" >&2
 fi
 
-echo "booting ${IMAGE} (timeout ${TIMEOUT}s, serial -> ${SERIAL_LOG})"
+save_artifact() {
+    if [[ -n "${QEMU_ARTIFACT_DIR:-}" && -f "${SERIAL_LOG}" ]]; then
+        mkdir -p "${QEMU_ARTIFACT_DIR}"
+        cp "${SERIAL_LOG}" "${QEMU_ARTIFACT_DIR}/serial.log"
+    fi
+}
+
+echo "booting ${IMAGE} (deadline ${TIMEOUT}s, polling every ${POLL_INTERVAL}s)"
 # shellcheck disable=SC2086
-timeout "${TIMEOUT}" qemu-system-x86_64 \
+qemu-system-x86_64 \
     -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
     -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
     -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd" \
     -drive "file=${IMAGE},format=raw,if=virtio" \
     -net none -nographic -serial "file:${SERIAL_LOG}" \
-    -no-reboot || true
+    -no-reboot &
+QEMU_PID=$!
+stop_qemu() {
+    kill "${QEMU_PID}" 2>/dev/null || true
+    wait "${QEMU_PID}" 2>/dev/null || true
+}
+
+START="${SECONDS}"
+while true; do
+    if grep -qF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
+        echo "PASS: boot-complete marker observed after $((SECONDS - START))s"
+        save_artifact
+        stop_qemu
+        exit 0
+    fi
+    if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+        echo "qemu exited before printing the marker" >&2
+        break
+    fi
+    if (( SECONDS - START >= TIMEOUT )); then
+        echo "deadline reached (${TIMEOUT}s) without marker" >&2
+        break
+    fi
+    sleep "${POLL_INTERVAL}"
+done
+
+stop_qemu
+save_artifact
 
 echo "--- serial tail ---"
 tail -n 40 "${SERIAL_LOG}" || true
 echo "-------------------"
 
-if grep -q "DXP4800_BOOT_COMPLETE_OK" "${SERIAL_LOG}"; then
-    echo "PASS: boot-complete marker observed"
-    exit 0
-fi
-
-echo "FAIL: DXP4800_BOOT_COMPLETE_OK not found in serial log" >&2
+echo "FAIL: ${MARKER} not found in serial log" >&2
 exit 1
