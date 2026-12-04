@@ -1,0 +1,53 @@
+# Build artifacts
+out/
+output/
+build/
+dist/
+*.img
+*.raw
+*.qcow2
+*.iso
+*.vhd*
+*.tar
+*.tar.*
+*.zst
+*.xz
+*.gz
+
+# Image builder caches
+mkosi.output/
+mkosi.cache/
+mkosi.builddir/
+.cache/
+__pycache__/
+.venv/
+
+# QEMU test runtime
+OVMF_VARS*.fd
+qemu*.log
+*.swtpm/
+serial*.log
+
+# Host-specific / local configuration
+# (belongs in the private dxp4800-plus-homelab repository)
+config/local/
+*.local
+*.local.*
+local.conf
+
+# Secrets: never commit to this public repository, not even encrypted
+.env
+.env.*
+!.env.example
+*.key
+*.agekey
+*id_rsa*
+*id_ed25519*
+secrets/
+*.enc.*
+identity.txt
+
+# Misc
+*.log
+*~
+.DS_Store
