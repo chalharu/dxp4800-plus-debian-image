@@ -81,12 +81,58 @@ build_one() {
     local fmt="$1"
     echo "==> mkosi build (format=${fmt})"
     (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --format="${fmt}" --output-directory="${OUTPUT_DIR}")
+    # A build may (re)write its package manifest next to the artifact. Move it
+    # aside immediately so the disk and tar manifests never clobber each other.
+    local newest
+    newest="$(ls -t "${OUTPUT_DIR}"/*.manifest* 2>/dev/null | head -n 1 || true)"
+    if [[ -n "${newest}" && "${newest}" != "${OUTPUT_DIR}/manifest-${fmt}.json" ]]; then
+        mv "${newest}" "${OUTPUT_DIR}/manifest-${fmt}.json"
+        echo "manifest (${fmt}): $(basename "${newest}") -> manifest-${fmt}.json"
+    fi
+}
+
+# Both artifacts must come from the same package set: same snapshot, same
+# seed, same SOURCE_DATE_EPOCH, back to back. Comparing the two manifests
+# catches accidental input drift between the disk and tar invocations (they
+# are separate mkosi runs because mkosi emits one format per invocation).
+compare_manifests() {
+    local a="${OUTPUT_DIR}/manifest-disk.json" b="${OUTPUT_DIR}/manifest-tar.json"
+    if [[ ! -f "${a}" || ! -f "${b}" ]]; then
+        echo "warning: manifest pair incomplete (disk/tar); skipping cross-check" >&2
+        echo "  (the same-tree argument then rests on identical build inputs)"
+        return 0
+    fi
+    python3 - "${a}" "${b}" <<'EOF'
+import json, sys
+def pkgs(path):
+    with open(path, encoding="utf-8") as fh:
+        m = json.load(fh)
+    items = m.get("packages", m.get("Packages", m)) if isinstance(m, dict) else m
+    out = {}
+    for p in items if isinstance(items, list) else []:
+        if isinstance(p, dict):
+            out[p.get("name", "?")] = p.get("version", "?")
+        else:
+            out[str(p)] = "?"
+    return out
+a, b = pkgs(sys.argv[1]), pkgs(sys.argv[2])
+if a == b:
+    print(f"manifests agree ({len(a)} packages): disk and tar share one tree")
+    sys.exit(0)
+only_a, only_b = sorted(set(a) - set(b)), sorted(set(b) - set(a))
+diff = sorted(n for n in set(a) & set(b) if a[n] != b[n])
+print("error: disk/tar manifests disagree — artifacts are NOT from one tree", file=sys.stderr)
+for n in only_a: print(f"  disk-only: {n}={a[n]}", file=sys.stderr)
+for n in only_b: print(f"  tar-only:  {n}={b[n]}", file=sys.stderr)
+for n in diff: print(f"  version skew: {n} disk={a[n]} tar={b[n]}", file=sys.stderr)
+sys.exit(1)
+EOF
 }
 
 case "${FORMAT}" in
     disk) build_one disk ;;
     tar)  build_one tar ;;
-    all)  build_one disk; build_one tar ;;
+    all)  build_one disk; build_one tar; compare_manifests ;;
 esac
 
 echo "==> artifacts in ${OUTPUT_DIR}:"

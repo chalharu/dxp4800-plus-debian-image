@@ -23,9 +23,14 @@ if [[ -f "${BUILDROOT}/etc/machine-id" ]]; then
     : > "${BUILDROOT}/etc/machine-id"
 fi
 
-# 3. Fail the build if personal credentials slipped into the skeleton.
-if [[ -f "${BUILDROOT}/etc/passwd" ]] && grep -Eq '^(admin|nas|ugreen|chalharu):' "${BUILDROOT}/etc/passwd"; then
-    echo "postinst: refusing: unexpected user entry in /etc/passwd" >&2
+# 3. Fail the build if unexpected login-capable accounts exist. Only the
+# fixed system accounts (UID < 1000, plus `nobody` at 65534) may be present:
+# any regular user (UID >= 1000) means site/personal configuration leaked
+# into the image.
+if [[ -f "${BUILDROOT}/etc/passwd" ]] && \
+    awk -F: '$3 >= 1000 && $1 != "nobody" { print }' "${BUILDROOT}/etc/passwd" | grep -q .; then
+    echo "postinst: refusing: regular user account(s) baked into the image:" >&2
+    awk -F: '$3 >= 1000 && $1 != "nobody" { print "  " $0 }' "${BUILDROOT}/etc/passwd" >&2
     exit 1
 fi
 if compgen -G "${BUILDROOT}/root/.ssh/authorized_keys*" > /dev/null \

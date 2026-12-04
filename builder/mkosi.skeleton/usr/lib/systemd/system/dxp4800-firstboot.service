@@ -1,8 +1,9 @@
 [Unit]
 Description=DXP4800 first-boot provisioning (SSH host keys)
 Documentation=file:/etc/dxp4800/README
-# Run exactly once per machine: skipped when host keys already exist.
-ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key
+# Runs on every boot but is idempotent: existing keys are never touched.
+# (No Condition: key presence is decided by the script itself —
+# /persist/ssh on hardware, /etc/ssh fallback without /persist.)
 After=local-fs.target
 Before=sshd.service
 

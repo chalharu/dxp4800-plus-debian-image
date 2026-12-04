@@ -7,3 +7,9 @@ Driver=igc
 
 [Network]
 DHCP=yes
+
+# Stable DHCPv4 identity across boots: /etc/machine-id is empty on the
+# read-only root (systemd falls back to a transient ID), so keying the
+# client identifier to the MAC keeps the lease stable instead.
+[DHCPv4]
+ClientIdentifier=mac
