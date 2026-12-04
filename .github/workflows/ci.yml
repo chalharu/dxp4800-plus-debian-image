@@ -71,11 +71,12 @@ jobs:
           test -n "${BIN}" || { echo "error: mkosi not on PATH after install" >&2; exit 1; }
           echo "MKOSI_BIN=${BIN}" >> "${GITHUB_ENV}"
           mkosi --version
-      - name: Install Debian archive keyring
+      - name: Install build dependencies
         run: |
-          # mkosi verifies APT against the host keyring for non-Ubuntu targets.
+          # mkosi verifies APT against the host keyring for non-Ubuntu targets,
+          # and assembles UKIs with the host ukify (tools side, not the image).
           sudo apt-get update
-          sudo apt-get install -y debian-archive-keyring
+          sudo apt-get install -y debian-archive-keyring systemd-ukify
       - name: Build disk + tar artifacts
         run: |
           sudo --preserve-env=HOME \
