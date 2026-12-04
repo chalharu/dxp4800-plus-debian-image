@@ -10,9 +10,7 @@ useDefault = true
 
 [allowlist]
 description = "dummy placeholders used by *.example templates (exact values only)"
-paths = [
-  '''config/.*\.example$''',
-]
+paths = ['''config/.*\.example$''']
 regexes = [
   '''placeholder@example\.invalid''',
   '''AAAAC3NzaC1lZDI1NTE5AAAAIHRoaXMtaXMtYS1kdW1teS1rZXktZG8tbm90LXVzZS1pdA==''',

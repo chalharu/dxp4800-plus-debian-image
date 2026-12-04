@@ -1,8 +1,0 @@
-# Keep SHA-pinned Actions fresh: Dependabot opens update PRs that move the
-# SHA and the version comment together. Review them like any dependency.
-version: 2
-updates:
-  - package-ecosystem: github-actions
-    directory: /
-    schedule:
-      interval: weekly

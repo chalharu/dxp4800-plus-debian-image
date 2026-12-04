@@ -230,8 +230,18 @@ if [[ -n "${POOLS}" ]]; then
     chmod 644 "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/zfs-pools.conf"
 fi
 
-KERNEL="$(ls -1 "${MNT}/${TARGET_SUBVOL}"/boot/vmlinuz-* 2>/dev/null | sort -V | tail -n 1 || true)"
-INITRD="$(ls -1 "${MNT}/${TARGET_SUBVOL}"/boot/initrd.img-* 2>/dev/null | sort -V | tail -n 1 || true)"
+pick_latest() {
+    # Print the version-sorted last of the glob matches, or nothing.
+    # (ls output must never be parsed; see shellcheck SC2012.)
+    local pattern="$1" match="" m
+    while IFS= read -r m; do
+        match="${m}"
+    done < <(compgen -G "${pattern}" 2>/dev/null | sort -V || true)
+    printf '%s' "${match}"
+}
+
+KERNEL="$(pick_latest "${MNT}/${TARGET_SUBVOL}/boot/vmlinuz-*")"
+INITRD="$(pick_latest "${MNT}/${TARGET_SUBVOL}/boot/initrd.img-*")"
 [[ -n "${KERNEL}" && -n "${INITRD}" ]] \
     || { echo "error: no kernel/initrd found in deployed slot" >&2; exit 1; }
 echo "kernel: ${KERNEL##*/}"

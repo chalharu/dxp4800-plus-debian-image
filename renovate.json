@@ -1,35 +1,27 @@
 {
-  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended"],
-  "description": "Automated dependency updates. Scope is deliberately narrow: GitHub Actions tags stay readable in workflow files with commits locked in .github/workflows/actions.lock, and both are managed by Dependabot (which regenerates lockfile entries natively). Renovate only tracks tool versions that Dependabot cannot see: the gitleaks binary and the mkosi git revision used by CI.",
-  "enabledManagers": ["regex"],
-  "packageRules": [
-    {
-      "description": "Never let Renovate touch GitHub Actions: workflow tags plus actions.lock are Dependabot's job.",
-      "matchManagers": ["github-actions"],
-      "enabled": false
-    }
-  ],
-  "customManagers": [
-    {
-      "customType": "regex",
-      "description": "Track gitleaks binary releases used by the CI secret scan",
-      "managerFilePatterns": ["/(^|/)\\.github\\/workflows\\/ci\\.ya?ml$/"],
-      "matchStrings": ["GITLEAKS_VERSION:\\s*\"(?<currentValue>[^\"]+)\""],
-      "depNameTemplate": "gitleaks/gitleaks",
-      "datasourceTemplate": "github-releases",
-      "extractVersionTemplate": "^v(?<version>.*)$"
-    },
-    {
-      "customType": "regex",
-      "description": "Track mkosi releases used for image builds (tag plus commit SHA pair). Review the PR: verify the SHA with `git ls-remote https://github.com/systemd/mkosi.git refs/tags/<tag>` before merging.",
-      "managerFilePatterns": ["/(^|/)\\.github\\/workflows\\/ci\\.ya?ml$/"],
-      "matchStrings": [
-        "MKOSI_VERSION:\\s*\"(?<currentValue>[^\"]+)\"[\\s\\S]*?MKOSI_SHA:\\s*\"(?<currentDigest>[0-9a-f]{40})\""
-      ],
-      "depNameTemplate": "systemd/mkosi",
-      "datasourceTemplate": "github-tags",
-      "extractVersionTemplate": "^v(?<version>.*)$"
-    }
-  ]
+	"$schema": "https://docs.renovatebot.com/renovate-schema.json",
+	"description": "Automated dependency updates. The github-actions manager updates workflow tags and regenerates .github/workflows/actions.lock via gh actions-lock (verified lockfile support). The regex managers cover tool versions that have no package files: the gitleaks binary and the mkosi git revision used by CI.",
+	"extends": ["config:recommended"],
+	"customManagers": [
+		{
+			"customType": "regex",
+			"description": "Track gitleaks binary releases used by the CI secret scan",
+			"managerFilePatterns": ["/(^|/)\\.github\\/workflows\\/ci\\.ya?ml$/"],
+			"matchStrings": ["GITLEAKS_VERSION:\\s*\"(?<currentValue>[^\"]+)\""],
+			"depNameTemplate": "gitleaks/gitleaks",
+			"datasourceTemplate": "github-releases",
+			"extractVersionTemplate": "^v(?<version>.*)$"
+		},
+		{
+			"customType": "regex",
+			"description": "Track mkosi releases used for image builds (tag plus commit SHA pair). Review the PR: verify the SHA with `git ls-remote https://github.com/systemd/mkosi.git refs/tags/<tag>` before merging.",
+			"managerFilePatterns": ["/(^|/)\\.github\\/workflows\\/ci\\.ya?ml$/"],
+			"matchStrings": [
+				"MKOSI_VERSION:\\s*\"(?<currentValue>[^\"]+)\"[\\s\\S]*?MKOSI_SHA:\\s*\"(?<currentDigest>[0-9a-f]{40})\""
+			],
+			"depNameTemplate": "systemd/mkosi",
+			"datasourceTemplate": "github-tags",
+			"extractVersionTemplate": "^v(?<version>.*)$"
+		}
+	]
 }

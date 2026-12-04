@@ -16,11 +16,15 @@ import sys
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--manifest", required=True,
-                        help="mkosi manifest JSON (ManifestFormat=json output)")
+    parser.add_argument(
+        "--manifest",
+        required=True,
+        help="mkosi manifest JSON (ManifestFormat=json output)",
+    )
     parser.add_argument("--image-version", required=True)
-    parser.add_argument("--image-checksum", required=True,
-                        help="SHA256 of the built image artifact")
+    parser.add_argument(
+        "--image-checksum", required=True, help="SHA256 of the built image artifact"
+    )
     parser.add_argument("--output", required=True)
     return parser.parse_args()
 

@@ -33,7 +33,11 @@ SYNTAX_OK=1
 while IFS= read -r f; do
     bash -n "$f" || { SYNTAX_OK=0; echo "syntax error: $f"; }
 done < <(git ls-files '*.sh' 2>/dev/null || find . -name '*.sh' -not -path './.git/*')
-[[ "${SYNTAX_OK}" -eq 1 ]] && ok "bash -n clean" || bad "bash syntax errors"
+if [[ "${SYNTAX_OK}" -eq 1 ]]; then
+    ok "bash -n clean"
+else
+    bad "bash syntax errors"
+fi
 
 echo "== yamllint =="
 if command -v yamllint >/dev/null 2>&1; then
@@ -123,23 +127,25 @@ check_grep updater/update.sh 'zfs-pools\.conf' "updater writes POOLS gate config
 check_grep updater/update.sh 'blkid.*btrfs' "updater validates btrfs root device"
 check_grep updater/update.sh 'rootflags=subvol=.*degraded ro' "updater bakes read-only root cmdline"
 check_grep updater/update.sh '\-\-ssh-key' "updater installs admin SSH key into slot"
-check_grep builder/mkosi.postinst 'UID|>= 1000|\$3 >=' "postinst uses generic UID check"
+check_grep builder/mkosi.postinst 'UID|>= 1000|[$]3 >=' "postinst uses generic UID check"
 if grep -q 'chalharu' builder/mkosi.postinst; then
     bad "postinst still contains a personal identifier"
 else
     ok "postinst contains no personal identifier"
 fi
-[[ -f builder/mkosi.skeleton/etc/ssh/sshd_config.d/10-persist-hostkeys.conf ]] \
-    && grep -q '/persist/ssh' builder/mkosi.skeleton/etc/ssh/sshd_config.d/10-persist-hostkeys.conf \
-    && ok "sshd HostKey points at /persist/ssh" \
-    || bad "sshd HostKey points at /persist/ssh"
+if [[ -f builder/mkosi.skeleton/etc/ssh/sshd_config.d/10-persist-hostkeys.conf ]] \
+    && grep -q '/persist/ssh' builder/mkosi.skeleton/etc/ssh/sshd_config.d/10-persist-hostkeys.conf; then
+    ok "sshd HostKey points at /persist/ssh"
+else
+    bad "sshd HostKey points at /persist/ssh"
+fi
 if grep -q 'ProtectHome\|/etc/ssh.*-A\|cp .*etc/ssh' builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot; then
     bad "firstboot still writes /etc/ssh on the read-only slot"
 else
     ok "firstboot is persist-only (never writes slot /etc/ssh)"
 fi
 check_grep tests/qemu-boot-test.sh 'OVMF_VARS' "qemu test pairs OVMF CODE with VARS template"
-if grep -q 'cp "${CODE}" "${WORK}/OVMF_VARS.fd"' tests/qemu-boot-test.sh; then
+if grep -qF "cp \"\${CODE}\" \"\${WORK}/OVMF_VARS.fd\"" tests/qemu-boot-test.sh; then
     bad "qemu test still abuses CODE as VARS"
 else
     ok "qemu test no longer abuses CODE as VARS"
@@ -164,7 +170,11 @@ if grep -qE 'uses:[^#]*@[0-9a-f]{40}' .github/workflows/ci.yml; then
 else
     ok "workflow uses tags; commits locked in actions.lock"
 fi
-[[ -f .github/workflows/actions.lock ]] && ok "actions.lock exists" || bad "actions.lock exists"
+if [[ -f .github/workflows/actions.lock ]]; then
+    ok "actions.lock exists"
+else
+    bad "actions.lock exists"
+fi
 check_grep .github/workflows/actions.lock 'actions/checkout@v4' "lockfile covers checkout"
 check_grep .github/workflows/actions.lock 'actions/upload-artifact@v4' "lockfile covers upload-artifact"
 check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile records full commit SHAs"
@@ -176,11 +186,23 @@ fi
 check_grep tests/qemu-boot-test.sh 'kill -0' "qemu test polls and exits early on marker"
 check_grep tests/qemu-boot-test.sh 'QEMU_ARTIFACT_DIR' "qemu test preserves serial log for CI"
 check_grep .github/workflows/ci.yml 'sha256sum -c' "ci verifies gitleaks checksum"
-[[ -f .github/dependabot.yml ]] && ok "dependabot keeps action pins fresh" || bad "dependabot keeps action pins fresh"
-[[ -f renovate.json ]] && ok "renovate.json exists" || bad "renovate.json exists"
+if [[ -f .github/dependabot.yml ]]; then
+    bad "dependabot.yml is redundant (Renovate owns all updates)"
+else
+    ok "single update bot (Renovate)"
+fi
+if [[ -f renovate.json ]]; then
+    ok "renovate.json exists"
+else
+    bad "renovate.json exists"
+fi
 check_grep renovate.json 'gitleaks/gitleaks' "renovate tracks gitleaks"
 check_grep renovate.json 'systemd/mkosi' "renovate tracks mkosi"
-check_grep renovate.json 'github-actions' "renovate scopes out github-actions (Dependabot+lockfile own them)"
+if grep -q '"enabledManagers"' renovate.json; then
+    bad "renovate must not restrict managers (github-actions needed for lockfile)"
+else
+    ok "renovate manages all defaults incl. github-actions"
+fi
 if grep -q 'installer/install' .gitleaks.toml || grep -q 'updater/update' .gitleaks.toml; then
     bad "gitleaks still blanket-exempts scripts"
 else

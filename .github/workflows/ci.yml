@@ -1,35 +1,33 @@
----
 name: ci
-
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
-
 permissions:
   contents: read
-
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
-
 env:
   # mkosi is NOT published on PyPI; install from the pinned git tag commit.
   # SHA verified 2026-12-04 via `git ls-remote` (tag v27.1 -> commit).
   MKOSI_VERSION: "27.1"
   MKOSI_SHA: "ecf7f5702bb2052b7a69cab3fe7d37bc3b9ad77b"
   GITLEAKS_VERSION: "8.30.1"
-
 jobs:
   lint:
     name: lint and static checks
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       # Action versions are locked by .github/workflows/actions.lock
       # (generated with `gh actions-lock`); keep tag refs here readable.
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - name: Verify actions lockfile is current
         env:
           # gh-actions-lock resolves tags via the API; authenticate with the
@@ -57,7 +55,6 @@ jobs:
             --config "${GITHUB_WORKSPACE}/.gitleaks.toml" --verbose
       - name: Static checks
         run: ./tests/run-static-checks.sh
-
   # Build, boot-test and SBOM run in ONE job on ONE runner: the stages are
   # strictly sequential anyway, so splitting them only adds multi-gigabyte
   # artifact upload/download round-trips and queue waits with zero
@@ -67,8 +64,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     needs: [lint]
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - name: Install mkosi
         run: |
           pipx install "git+https://github.com/systemd/mkosi.git@${MKOSI_SHA}"
@@ -102,14 +103,21 @@ jobs:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
-          RAW="$(ls out/dxp4800-host_*.raw | head -n 1)"
+          raws=(out/dxp4800-host_*.raw)
+          RAW="${raws[0]}"
+          [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in out/" >&2; exit 1; }
           echo "testing ${RAW}"
           ./tests/qemu-boot-test.sh --image "${RAW}" --timeout 600
       - name: Generate SPDX SBOM
         run: |
-          MANIFEST="$(ls out/manifest-disk.json 2>/dev/null || ls out/*.manifest.json 2>/dev/null | head -n 1)"
+          MANIFEST="out/manifest-disk.json"
+          if [[ ! -f "${MANIFEST}" ]]; then
+            for m in out/*.manifest.json; do
+              if [[ -f "${m}" ]]; then MANIFEST="${m}"; break; fi
+            done
+          fi
           echo "manifest: ${MANIFEST}"
-          test -n "${MANIFEST}"
+          test -f "${MANIFEST}"
           VERSION="$(grep -E '^IMAGE_VERSION=' builder/version.conf | cut -d= -f2)"
           CHECKSUM="$(sha256sum out/dxp4800-host_*.raw | head -n 1 | cut -d' ' -f1)"
           python3 tools/sbom-generate.py --manifest "${MANIFEST}" \

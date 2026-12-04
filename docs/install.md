@@ -12,7 +12,7 @@ Target: UGREEN DXP4800 Plus with 2x 256 GiB-class NVMe OS SSDs.
       not do fan control.
 - [ ] Boot mode: UEFI, Secure Boot OFF (UKIs are unsigned by design).
 - [ ] Boot order: allow UEFI entries created by the installer
-      ("DXP4800 (<disk>)" per SSD); keep a USB boot option for rescue.
+      (`DXP4800 (<disk-id>)` per SSD); keep a USB boot option for rescue.
 
 ## Procedure
 
@@ -21,13 +21,16 @@ Target: UGREEN DXP4800 Plus with 2x 256 GiB-class NVMe OS SSDs.
 2. Identify the two OS SSDs by STABLE name: `ls -l /dev/disk/by-id/`.
    Confirm the internal 128 GiB drive and data HDDs are NOT among them.
 3. Dry-run first (no changes, prints the full plan; also enforced in CI):
+
    ```sh
    ./installer/install.sh \
      --disk1 /dev/disk/by-id/nvme-<SSD-A> \
      --disk2 /dev/disk/by-id/nvme-<SSD-B> \
      --dry-run
    ```
+
 4. Real run (prints plan, then requires typing `YES`, or `--yes`):
+
    ```sh
    sudo ./installer/install.sh \
      --disk1 /dev/disk/by-id/nvme-<SSD-A> \
@@ -37,6 +40,7 @@ Target: UGREEN DXP4800 Plus with 2x 256 GiB-class NVMe OS SSDs.
      --ssh-key /path/to/admin.pub \
      --zfs-pools "tank data"
    ```
+
    `--image` populates `@slot-a` via the updater (with the ESP still
    mounted and explicit `--esp`/`--root-dev` handed over — no guessing);
    `--sha256` verifies the tarball before extraction (file or 64-hex

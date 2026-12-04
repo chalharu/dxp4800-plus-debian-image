@@ -3,7 +3,7 @@
 Three separated parts. The image builder never touches disks; the installer
 never builds packages; the updater never formats anything.
 
-```
+```text
 builder/      mkosi config + skeleton + build.sh
    |  produces: out/dxp4800-host_<ver>.raw   (QEMU test, single disk)
    |            out/dxp4800-host_<ver>.tar   (deploy payload)
@@ -64,8 +64,8 @@ updater/      update.sh --slot auto --image <tar>
 ## What runs where
 
 | Piece | Runs on | Needs root | Touches |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | builder/build.sh | CI / admin workstation | yes (mkosi) | `out/` only |
-| installer/install.sh | Live USB / rescue on target | yes | the 2 named disks only |
-| updater/update.sh | Live host slot | yes | inactive slot + ESP |
-| firstboot / boot-complete | Target host (image) | yes (units) | host keys, bless |
+| installer/install.sh | live USB / rescue | yes | 2 named disks only |
+| updater/update.sh | live host slot | yes | inactive slot + ESP |
+| firstboot / boot-complete | on target host | yes (units) | host keys, bless |
