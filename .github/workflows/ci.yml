@@ -80,6 +80,10 @@ jobs:
           sudo apt-get install -y debian-archive-keyring systemd-ukify \
             systemd-boot systemd-boot-efi
       - name: Build disk + tar artifacts
+        env:
+          # Temporary: full mkosi debug logging while diagnosing kernel
+          # discovery. Drop after the build goes green.
+          MKOSI_DEBUG: "1"
         run: |
           sudo --preserve-env=HOME \
             env "MKOSI_BIN=${MKOSI_BIN}" \

@@ -85,7 +85,12 @@ MKOSI_BIN="${MKOSI_BIN:-mkosi}"
 build_one() {
     local fmt="$1"
     echo "==> mkosi build (format=${fmt})"
-    (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --format="${fmt}" --output-directory="${OUTPUT_DIR}")
+    # MKOSI_DEBUG=1 enables mkosi --debug (verbose step/command logging).
+    if [[ "${MKOSI_DEBUG:-0}" == "1" ]]; then
+        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --debug --format="${fmt}" --output-directory="${OUTPUT_DIR}")
+    else
+        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --format="${fmt}" --output-directory="${OUTPUT_DIR}")
+    fi
     # A build may (re)write its package manifest next to the artifact. Move it
     # aside immediately so the disk and tar manifests never clobber each other.
     local newest
