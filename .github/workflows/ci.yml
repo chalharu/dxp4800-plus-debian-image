@@ -86,6 +86,8 @@ jobs:
             env "MKOSI_BIN=${MKOSI_BIN}" \
             ./builder/build.sh --format all --output-dir "${GITHUB_WORKSPACE}/out"
           ls -l out/
+          # build.sh runs mkosi under sudo; hand the artifacts back to the runner
+          sudo chown -R "$(id -u):$(id -g)" out/
       - name: Checksums
         run: |
           (cd out && sha256sum dxp4800-host_* > SHA256SUMS)
