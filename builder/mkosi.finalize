@@ -26,6 +26,17 @@ done
 #  - empty result: the glob genuinely sees nothing in this interpreter
 #  - AttributeError (no .sandbox on the stub): the glob MATCHED and execution
 #    reached identify(), proving mkosi's runtime disagrees about context.root
+echo "finalize: effective config (bootloader/uki/snapshot/format):"
+/usr/bin/python3 - <<'EOF' || echo "finalize: config dump failed ($?)"
+import json
+with open("/work/config.json", encoding="utf-8") as fh:
+    cfg = json.load(fh)
+print("finalize: bootloader =", cfg.get("Bootloader"))
+print("finalize: unified_kernel_images =", cfg.get("UnifiedKernelImages"))
+print("finalize: bootable =", cfg.get("Bootable"))
+print("finalize: snapshot =", cfg.get("Snapshot"))
+print("finalize: format =", cfg.get("Format"))
+EOF
 /usr/bin/python3 - "${BUILDROOT}" <<'EOF' || true
 import glob, os, sys
 print("finalize: host-python glob:", glob.glob(os.path.join(sys.argv[1], "usr/lib/modules/*/vmlinuz*")))
