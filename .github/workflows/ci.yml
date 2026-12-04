@@ -74,7 +74,7 @@ jobs:
       - name: Build disk + tar artifacts
         run: |
           sudo --preserve-env=HOME \
-            env "MKOSI_BIN=${HOME}/.local/bin/mkosi" \
+            env "MKOSI_BIN=${MKOSI_BIN}" \
             ./builder/build.sh --format all --output-dir "${GITHUB_WORKSPACE}/out"
           ls -l out/
       - name: Checksums
