@@ -48,6 +48,8 @@ stable version identity.
    - `SHA256SUMS` — checksums of every published asset
    - `sbom-<version>.spdx.json` — SPDX SBOM of the image package set
    - `manifest-<version>.json` — mkosi package manifest the SBOM came from
+    (mkosi's split UKI artifacts — `.efi`, `.initrd`, `.vmlinuz` — are
+    build byproducts and are not published)
 5. The published files are byte-for-byte the files the `build-test` job in
    the same workflow run built and boot-tested: the publisher re-verifies
    `SHA256SUMS` after the artifact handoff and aborts on any mismatch.

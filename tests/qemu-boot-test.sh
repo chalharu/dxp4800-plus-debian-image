@@ -81,9 +81,13 @@ save_artifact() {
 }
 
 echo "booting ${IMAGE} (deadline ${TIMEOUT}s, polling every ${POLL_INTERVAL}s)"
+# -snapshot: guest writes go to a temporary overlay; the image file itself is
+# never modified, so the tested bytes stay identical to the published bytes
+# (CI re-verifies SHA256SUMS after this test).
 # shellcheck disable=SC2086
 qemu-system-x86_64 \
     -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
+    -snapshot \
     -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
     -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd" \
     -drive "file=${IMAGE},format=raw,if=virtio" \

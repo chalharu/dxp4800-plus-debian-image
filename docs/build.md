@@ -3,15 +3,23 @@
 Prerequisites: Linux x86-64, `mkosi` at the pinned git commit (see
 `MKOSI_SHA` in `.github/workflows/ci.yml`; mkosi publishes no PyPI
 releases — install via `pipx install git+https://github.com/systemd/mkosi.git@<sha>`),
-root or user-namespace support, ~10 GiB free space.
+root or user-namespace support, `zstd`, ~10 GiB free space.
 
 ```sh
 ./builder/build.sh --format all
 ls out/
-# dxp4800-host_0.1.0.raw   bootable disk image (QEMU)
+# dxp4800-host_0.1.0.raw   bootable disk image (QEMU; also the rescue image)
 # dxp4800-host_0.1.0.tar   rootfs payload (updater)
-# dxp4800-host_0.1.0.manifest.json
+# manifest-disk.json, manifest-tar.json   per-format package manifests
+# SHA256SUMS, sbom-<version>.spdx.json   added by CI after the build
 ```
+
+mkosi v27 emits extras alongside these: a zstd-compressed tar
+(`.tar.zst`, expanded to the plain `.tar` above by `build.sh` because
+the updater consumes plain tarballs) and split UKI artifacts
+(`.efi`, `.initrd`, `.vmlinuz`) plus an unversioned convenience
+symlink — build byproducts that are neither checksummed nor
+distributed.
 
 Options: `--format disk|tar|all` (default `all`), `--output-dir DIR`
 (default `out/`), `MKOSI_BIN` env to point at a specific mkosi binary.

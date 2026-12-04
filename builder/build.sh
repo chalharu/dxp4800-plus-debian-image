@@ -161,5 +161,25 @@ case "${FORMAT}" in
     all)  build_one disk; build_one tar; compare_manifests ;;
 esac
 
+# mkosi v27 emits the tar image zstd-compressed (.tar.zst) and maintains an
+# unversioned convenience symlink to it; the updater consumes a plain tarball,
+# so expand .tar.zst to .tar here and drop the now-redundant files. A plain
+# .tar output (other mkosi versions) passes through untouched.
+for z in "${OUTPUT_DIR}"/dxp4800-host_*.tar.zst; do
+    [[ -e "${z}" ]] || continue
+    if ! command -v zstd >/dev/null 2>&1; then
+        echo "error: zstd is required to expand ${z##*/} to a plain tarball" >&2
+        exit 1
+    fi
+    echo "==> expanding ${z##*/} to plain tar"
+    zstd -dc "${z}" > "${z%.zst}" && rm -f "${z}"
+done
+# Drop mkosi's unversioned convenience symlink: after consolidating two
+# formats it would dangle at (or ambiguously alias) one format's output.
+# Release files are always versioned, so nothing references it.
+if [[ -L "${OUTPUT_DIR}/dxp4800-host_${IMAGE_VERSION}" ]]; then
+    rm -f "${OUTPUT_DIR}/dxp4800-host_${IMAGE_VERSION}"
+fi
+
 echo "==> artifacts in ${OUTPUT_DIR}:"
 ls -l "${OUTPUT_DIR}"

@@ -198,6 +198,14 @@ check_grep .github/workflows/ci.yml 'GITHUB_REF_NAME' "tag name is inspected"
 check_grep .github/workflows/ci.yml 'Derive version from tag' "version is derived from the tag"
 check_grep .github/workflows/ci.yml 'overriding IMAGE_VERSION' "tag overwrites version.conf IMAGE_VERSION for the build"
 check_grep .github/workflows/ci.yml 'vX\.Y\.Z' "tag version format is validated"
+check_grep .github/workflows/ci.yml 'sha256sum dxp4800-host_\*\.raw dxp4800-host_\*\.tar' "checksums cover exactly the release set (raw + tar)"
+if grep -qE 'sha256sum dxp4800-host_\* >' .github/workflows/ci.yml; then
+    bad "checksums use a catch-all glob (would capture undistributed byproducts)"
+else
+    ok "checksums avoid catch-all globs"
+fi
+check_grep tests/qemu-boot-test.sh '\-snapshot' "qemu test leaves the image file untouched (snapshot mode)"
+check_grep builder/build.sh 'tar\.zst' "build.sh expands mkosi-compressed tar to plain .tar"
 check_grep .github/workflows/ci.yml 'sha256sum -c SHA256SUMS' "handoff re-verified before publish"
 check_grep .github/workflows/ci.yml 'gh release create' "release created with gh CLI (no third-party release action)"
 check_grep .github/workflows/ci.yml 'gh release upload' "assets uploaded with gh CLI"
