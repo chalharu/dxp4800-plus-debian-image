@@ -1,0 +1,47 @@
+# Build (local)
+
+Prerequisites: Linux x86-64, `mkosi` (see pinned version in
+`.github/workflows/ci.yml`, `MKOSI_VERSION`), root or user-namespace support,
+~10 GiB free space.
+
+```sh
+./builder/build.sh --format all
+ls out/
+# dxp4800-host_0.1.0.raw   bootable disk image (QEMU)
+# dxp4800-host_0.1.0.tar   rootfs payload (updater)
+# dxp4800-host_0.1.0.manifest.json
+```
+
+Options: `--format disk|tar|all` (default `all`), `--output-dir DIR`
+(default `out/`), `MKOSI_BIN` env to point at a specific mkosi binary.
+
+## Reproducibility
+
+Single source of truth: `builder/version.conf`.
+
+- `SNAPSHOT_DATE` (+ `SNAPSHOT_TIME`) selects the APT snapshot:
+  build.sh generates `builder/mkosi.conf.d/99-snapshot.conf` (gitignored)
+  with `Mirror=https://snapshot.debian.org/archive/debian/<date>T<time>Z`.
+- `SOURCE_DATE_EPOCH` is derived (midnight UTC of the snapshot day) and
+  exported; mkosi clamps file mtimes to it.
+- `Seed=` in `builder/mkosi.conf` fixes repart UUID generation.
+
+Same `version.conf` + same mkosi version ⇒ same bytes (modulo documented
+toolchain caveats such as the zfs-dkms module build; see "Known provisional
+items" in README).
+
+To cut a new host release: bump `IMAGE_VERSION` and `SNAPSHOT_DATE` in
+`version.conf`, verify locally (`build.sh`, QEMU test), then commit.
+
+## Image contents (thin host)
+
+Kernel (`linux-image-amd64`), systemd + networkd/resolved, systemd-boot
+tooling, `ukify`, `mdadm`, `btrfs-progs`, OpenZFS (`zfsutils-linux`,
+`zfs-dkms` built with `linux-headers-amd64` + build-time gcc/make),
+`podman` (+ `passt`), `openssh-server`, `efibootmgr`, `dosfstools`,
+`iproute2`, `ca-certificates`. First-boot units generate host keys and drive
+the boot health gate; zram swap replaces a swap partition.
+
+Deliberately excluded: `rtslib-fb`, `smartmontools` (application/tooling
+layer belongs in containers or site config, not the host), any default user,
+password, key, or site-specific value (enforced by `mkosi.postinst`).

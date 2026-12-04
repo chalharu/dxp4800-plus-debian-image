@@ -1,0 +1,32 @@
+# QEMU boot test: what it proves and what it does not
+
+Run: `./tests/qemu-boot-test.sh --image out/dxp4800-host_<ver>.raw`
+(CI runs this automatically after every build.)
+
+The test boots the mkosi disk image under QEMU/KVM (or TCG fallback) with
+OVMF UEFI firmware, no network, and passes iff the serial log contains
+`DXP4800_BOOT_COMPLETE_OK` — i.e. the kernel booted, systemd reached
+`multi-user.target`, first-boot key provisioning tolerated the environment,
+and the health gate (minus ZFS) succeeded.
+
+## Reproduced in QEMU
+
+- UEFI boot via systemd-boot + UKI (same UKI mechanism as hardware).
+- Kernel + initrd + systemd startup to multi-user.
+- First-boot unit behavior without `/persist` (image-local key generation).
+- Health-gate code path with no `POOLS` configured (ZFS gate skipped).
+
+## NOT reproduced (hardware-only, see README provisional items)
+
+- Dual-SSD layout: QEMU boots a single disk. The mdadm ESP mirror
+  (metadata 1.0), btrfs RAID1 across two devices, per-disk UEFI entries, and
+  single-SSD `degraded` boot are created only by `installer/install.sh` and
+  require real hardware (or a two-disk QEMU setup with the installer — not
+  yet automated in CI).
+- A/B switching and boot-count fallback: the QEMU image has one rootfs, not
+  slots; `+tries` counting and `systemd-bless-boot` fallback need the real
+  ESP layout.
+- Hardware specifics: Intel I226-V vs Aquantia AQC113 behavior, NVMe quirks,
+  fan/watchdog BIOS interaction, ZFS pool import against real pools.
+- `zfs-dkms` module load: the module is compiled at build time, but a real
+  `zpool import` only happens on hardware with pools configured.
