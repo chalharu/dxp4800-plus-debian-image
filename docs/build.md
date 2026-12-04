@@ -1,8 +1,9 @@
 # Build (local)
 
-Prerequisites: Linux x86-64, `mkosi` (see pinned version in
-`.github/workflows/ci.yml`, `MKOSI_VERSION`), root or user-namespace support,
-~10 GiB free space.
+Prerequisites: Linux x86-64, `mkosi` at the pinned git commit (see
+`MKOSI_SHA` in `.github/workflows/ci.yml`; mkosi publishes no PyPI
+releases — install via `pipx install git+https://github.com/systemd/mkosi.git@<sha>`),
+root or user-namespace support, ~10 GiB free space.
 
 ```sh
 ./builder/build.sh --format all

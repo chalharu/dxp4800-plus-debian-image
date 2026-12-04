@@ -55,4 +55,5 @@ test (serial marker `DXP4800_BOOT_COMPLETE_OK`) → SPDX SBOM + release
 artifacts. Third-party Actions are exactly three, each pinned by full commit
 SHA with the reviewed tag in a comment (plus Dependabot to keep them fresh
 and a CI step rejecting mutable refs); gitleaks runs as a checksum-verified
-pinned binary download, mkosi via pip (`MKOSI_VERSION`), QEMU/OVMF via apt.
+pinned binary download, mkosi from its pinned git commit (`MKOSI_SHA`;
+mkosi ships no PyPI releases), QEMU/OVMF via apt.
