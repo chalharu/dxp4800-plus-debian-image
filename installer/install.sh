@@ -3,7 +3,8 @@
 #
 # Usage:
 #   install.sh --disk1 /dev/disk/by-id/<id1> --disk2 /dev/disk/by-id/<id2> \
-#              [--image out/dxp4800-host_<ver>.tar] [--ssh-key key.pub] \
+#              [--image out/dxp4800-host_<ver>.tar] [--sha256 <file|hex>] \
+#              [--ssh-key key.pub] [--zfs-pools "tank data"] \
 #              [--dry-run] [--yes]
 #
 # Layout per SSD (256 GiB-class NVMe only; anything else is refused):
@@ -13,25 +14,28 @@
 # Subvolumes (btrfs qgroup limits): @slot-a 32GiB, @slot-b 32GiB,
 # @persist 32GiB, @staging 32GiB, @containers 64GiB.
 #
-# Safety: only the two explicitly named disks are ever touched. The internal
-# 128 GiB UGOS SSD and data HDDs are rejected by capacity/rotation checks.
-# Nothing destructive runs without an explicit plan print plus --yes (or an
-# interactive "YES" confirmation). --dry-run prints the plan and exits 0
-# without touching anything.
+# Safety: only the two explicitly named disks are ever touched. Aliases of a
+# single disk, mounted/in-use disks, the internal 128 GiB UGOS SSD and data
+# HDDs are all rejected. Nothing destructive runs without an explicit plan
+# print plus --yes (or an interactive "YES" confirmation). --dry-run prints
+# the plan and exits 0 without touching anything.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-DISK1=""; DISK2=""; IMAGE=""; SSH_KEY=""; DRY_RUN=0; ASSUME_YES=0
+DISK1=""; DISK2=""; IMAGE=""; IMAGE_SHA256=""; SSH_KEY=""; ZFS_POOLS=""
+DRY_RUN=0; ASSUME_YES=0
 
-usage() { sed -n '2,22p' "$0"; }
+usage() { sed -n '2,20p' "$0"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --disk1) DISK1="${2:?}"; shift 2 ;;
         --disk2) DISK2="${2:?}"; shift 2 ;;
         --image) IMAGE="${2:?}"; shift 2 ;;
+        --sha256) IMAGE_SHA256="${2:?}"; shift 2 ;;
         --ssh-key) SSH_KEY="${2:?}"; shift 2 ;;
+        --zfs-pools) ZFS_POOLS="${2:?}"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         --yes) ASSUME_YES=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -52,8 +56,18 @@ done
 DEV1="$(readlink -f "${DISK1}" 2>/dev/null || echo "${DISK1}")"
 DEV2="$(readlink -f "${DISK2}" 2>/dev/null || echo "${DISK2}")"
 
+# Same physical disk under two aliases: resolve-then-compare catches this even
+# when the by-id strings differ. Works in dry-run too (no probing needed).
+[[ "${DEV1}" != "${DEV2}" ]] \
+    || { echo "error: ${DISK1} and ${DISK2} resolve to the same device (${DEV1}); aliases of one disk are rejected" >&2; exit 2; }
+
 if [[ -n "${IMAGE}" && ! -f "${IMAGE}" ]]; then
     echo "error: image tarball not found: ${IMAGE}" >&2; exit 2
+fi
+if [[ -n "${IMAGE_SHA256}" && ! -f "${IMAGE_SHA256}" ]]; then
+    # Not a file: must look like a hex digest (checked again by the updater).
+    [[ "${IMAGE_SHA256}" =~ ^[0-9a-fA-F]{64}$ ]] \
+        || { echo "error: --sha256 must be a file or a 64-hex digest" >&2; exit 2; }
 fi
 if [[ -n "${SSH_KEY}" && ! -f "${SSH_KEY}" ]]; then
     echo "error: ssh key file not found: ${SSH_KEY}" >&2; exit 2
@@ -69,31 +83,56 @@ ESP_LABEL="ESP_DXP4800"
 MIN_BYTES=240000000000
 MAX_BYTES=275000000000
 
+block_base() {
+    # Whole-disk sysfs base for a device path (nvme0n1, sda, ...).
+    local base; base="$(basename "$1")"
+    while [[ ! -e "/sys/block/${base}" && "${base}" == *p[0-9]* ]]; do
+        base="${base%p[0-9]*}"
+    done
+    echo "${base}"
+}
+
 describe_disk() {
     local dev="$1"
-    local size=0 rot="?" model="?" tran="?"
+    local size=0 rot="?" model="?" tran="?" dtype="?" serial="?"
     if [[ -b "${dev}" ]]; then
         size="$(blockdev --getsize64 "${dev}" 2>/dev/null || echo 0)"
-        local base; base="$(basename "${dev}")"
-        # Resolve partitions/stacked devices (e.g. nvme0n1p1) to whole disk.
-        while [[ ! -e "/sys/block/${base}" && "${base}" == *p[0-9]* ]]; do
-            base="${base%p[0-9]*}"
-        done
+        local base; base="$(block_base "${dev}")"
         if [[ -e "/sys/block/${base}/queue/rotational" ]]; then
             rot="$(cat "/sys/block/${base}/queue/rotational")"
         fi
         model="$(cat "/sys/block/${base}/device/model" 2>/dev/null | tr -d ' ' || echo unknown)"
         tran="$(lsblk -dn -o TRAN "${dev}" 2>/dev/null | tr -d ' ' || echo unknown)"
+        dtype="$(lsblk -dn -o TYPE "${dev}" 2>/dev/null | tr -d ' ' || echo unknown)"
+        serial="$(lsblk -dn -o SERIAL "${dev}" 2>/dev/null | tr -d ' ' || echo unknown)"
     fi
-    echo "${size} ${rot} ${model} ${tran}"
+    echo "${size} ${rot} ${model} ${tran} ${dtype} ${serial}"
+}
+
+disk_in_use() {
+    # Prints reasons a disk is busy; empty output means free.
+    local dev="$1" base
+    base="$(block_base "${dev}")"
+    local mounts holders
+    mounts="$(lsblk -rn -o MOUNTPOINTS "${dev}" 2>/dev/null | grep -v '^$' || true)"
+    [[ -z "${mounts}" ]] || echo "mounted at: $(tr '\n' ' ' <<< "${mounts}")"
+    if [[ -d "/sys/block/${base}/holders" ]]; then
+        holders="$(ls -A "/sys/block/${base}/holders" 2>/dev/null || true)"
+        [[ -z "${holders}" ]] || echo "held by: $(tr '\n' ' ' <<< "${holders}")"
+    fi
 }
 
 check_disk() {
-    local name="$1" dev="$2" ok=0
-    read -r size rot model tran <<< "$(describe_disk "${dev}")"
-    echo "  ${name}: ${dev}  size=${size} rotational=${rot} model=${model} tran=${tran}"
+    local name="$1" dev="$2" ok=0 reason
+    local size rot model tran dtype serial
+    read -r size rot model tran dtype serial <<< "$(describe_disk "${dev}")"
+    echo "  ${name}: ${dev}  size=${size} rotational=${rot} model=${model} tran=${tran} type=${dtype} serial=${serial}"
     if [[ ! -b "${dev}" ]]; then
         echo "    -> NOT FOUND as block device"; return 1
+    fi
+    if [[ "${dtype}" != "disk" ]]; then
+        echo "    -> REJECTED: not a whole disk (type=${dtype}); partitions must not be passed"
+        ok=1
     fi
     if (( size < MIN_BYTES || size > MAX_BYTES )); then
         echo "    -> REJECTED: size outside 256 GiB-class window [${MIN_BYTES}, ${MAX_BYTES}]"
@@ -102,6 +141,10 @@ check_disk() {
     fi
     if [[ "${rot}" == "1" ]]; then
         echo "    -> REJECTED: rotational device (HDD), OS SSDs must be NVMe/SSD"
+        ok=1
+    fi
+    if reason="$(disk_in_use "${dev}")"; [[ -n "${reason}" ]]; then
+        echo "    -> REJECTED: disk is in use (${reason}); unmount/deactivate first"
         ok=1
     fi
     return "${ok}"
@@ -115,22 +158,36 @@ run() {
     fi
 }
 
+populate_args=()
+if [[ -n "${IMAGE}" ]]; then
+    populate_args+=(--slot a --image "${IMAGE}")
+    [[ -z "${IMAGE_SHA256}" ]] || populate_args+=(--sha256 "${IMAGE_SHA256}")
+    [[ -z "${SSH_KEY}" ]] || populate_args+=(--ssh-key "${SSH_KEY}")
+fi
+
 echo "=== DXP4800 Plus installer ==="
 echo "Target disks:"
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "  (dry-run: device probing skipped; plan assumes 256 GiB-class NVMe SSDs)"
     echo "  disk1: ${DISK1} (resolves to ${DEV1})"
     echo "  disk2: ${DISK2} (resolves to ${DEV2})"
+    echo "  (dry-run: alias/serial/in-use checks run against real devices only)"
 else
     FAIL=0
     check_disk "disk1" "${DEV1}" || FAIL=1
     check_disk "disk2" "${DEV2}" || FAIL=1
+    S1="$(lsblk -dn -o SERIAL "${DEV1}" 2>/dev/null | tr -d ' ' || true)"
+    S2="$(lsblk -dn -o SERIAL "${DEV2}" 2>/dev/null | tr -d ' ' || true)"
+    if [[ -n "${S1}" && "${S1}" == "${S2}" ]]; then
+        echo "  -> REJECTED: both disks report serial ${S1}; same physical disk twice"
+        FAIL=1
+    fi
     if [[ "${FAIL}" -ne 0 ]]; then
         echo "error: disk validation failed, aborting (no changes made)" >&2
         exit 1
     fi
     echo "Other disks present on this machine (will NOT be touched):"
-    lsblk -dn -o NAME,SIZE,MODEL,TRAN 2>/dev/null | awk -v a="$(basename "${DEV1}")" -v b="$(basename "${DEV2}")" '$1 != a && $1 != b' || true
+    lsblk -dn -o NAME,SIZE,MODEL,TRAN 2>/dev/null | awk -v a="$(block_base "${DEV1}")" -v b="$(block_base "${DEV2}")" '$1 != a && $1 != b' || true
 fi
 
 echo ""
@@ -147,13 +204,17 @@ cat <<PLAN
                            @persist ${PERSIST_Q}, @staging ${STAGING_Q},
                            @containers ${CONTAINERS_Q}
     boot: UKI per slot in /EFI/Linux (dxp4800-slot-<a|b>[+tries].efi),
-          kernel cmdline root=LABEL=${ROOT_LABEL} rootflags=subvol=@slot-<x>,degraded
+          kernel cmdline root=LABEL=${ROOT_LABEL} rootflags=subvol=@slot-<x>,degraded ro
+          slots sealed read-only at rest; booted slot mounts read-only, SSH
+          host keys live in /persist/ssh (see docs/architecture.md)
 PLAN
 if [[ -n "${IMAGE}" ]]; then
     echo "  populate: extract ${IMAGE} into @slot-a via updater/update.sh"
-fi
-if [[ -n "${SSH_KEY}" ]]; then
-    echo "  ssh-key: install ${SSH_KEY} as admin authorized_keys in @slot-a"
+    echo "    command: updater/update.sh ${populate_args[*]} --esp <mounted ESP> --root-dev <btrfs member> --yes"
+    echo "             (ESP stays mounted for the updater; explicit paths, no guessing)"
+    [[ -z "${IMAGE_SHA256}" ]] && echo "    WARNING: no --sha256 given; tarball integrity will NOT be verified"
+    [[ -n "${SSH_KEY}" ]] && echo "    ssh-key: ${SSH_KEY} -> slot /etc/dxp4800/authorized_keys.d/admin.pub"
+    [[ -n "${ZFS_POOLS}" ]] && echo "    zfs-pools: '${ZFS_POOLS}' -> slot /etc/dxp4800/zfs-pools.conf"
 fi
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "--- end of plan (dry-run: no changes made) ---"
@@ -218,6 +279,7 @@ run umount "${MNT}"
 run rmdir "${MNT}"
 
 echo "==> installing systemd-boot to ESP and registering per-disk UEFI entries"
+echo "    (ESP stays mounted until slot population finishes)"
 ESP_MNT="$(mktemp -d)"
 run mount "${MD_ESP}" "${ESP_MNT}"
 run bootctl --esp-path="${ESP_MNT}" install
@@ -226,30 +288,27 @@ for disk in "${DEV1}" "${DEV2}"; do
         --label "DXP4800 (${disk##*/})" \
         --loader '\EFI\systemd\systemd-bootx64.efi'
 done
-run umount "${ESP_MNT}"
-run rmdir "${ESP_MNT}"
 
 if [[ -n "${IMAGE}" ]]; then
     echo "==> populating @slot-a from ${IMAGE}"
-    "${SCRIPT_DIR}/../updater/update.sh" --slot a --image "${IMAGE}" --yes
+    echo "    (explicit --esp/--root-dev handoff to the updater)"
+    POOLS_CONF=""
+    config_args=()
+    if [[ -n "${ZFS_POOLS}" ]]; then
+        POOLS_CONF="$(mktemp)"
+        printf 'POOLS="%s"\n' "${ZFS_POOLS}" > "${POOLS_CONF}"
+        config_args=(--config "${POOLS_CONF}")
+    fi
+    "${SCRIPT_DIR}/../updater/update.sh" "${populate_args[@]}" \
+        "${config_args[@]}" \
+        --esp "${ESP_MNT}" --root-dev "${P2A}" --yes
+    [[ -z "${POOLS_CONF}" ]] || rm -f "${POOLS_CONF}"
 fi
 
-if [[ -n "${SSH_KEY}" ]]; then
-    echo "==> installing admin SSH key into @slot-a"
-    SLOT_MNT="$(mktemp -d)"
-    run mount -o "subvol=@slot-a,degraded" "${P2A}" "${SLOT_MNT}"
-    if [[ "${DRY_RUN}" -eq 0 ]]; then
-        mkdir -p "${SLOT_MNT}/etc/dxp4800/authorized_keys.d"
-        cp "${SSH_KEY}" "${SLOT_MNT}/etc/dxp4800/authorized_keys.d/admin.pub"
-        chmod 644 "${SLOT_MNT}/etc/dxp4800/authorized_keys.d/admin.pub"
-    fi
-    run umount "${SLOT_MNT}"
-    run rmdir "${SLOT_MNT}"
-    echo "    NOTE: map the key to the admin user in site configuration; the"
-    echo "    image itself defines no users (see docs/install.md)."
-fi
+run umount "${ESP_MNT}"
+run rmdir "${ESP_MNT}"
 
 echo ""
-echo "Installer finished. Next: boot entry selection is handled by"
+echo "Installer finished. Boot entry selection is handled by"
 echo "updater/update.sh (A/B default + boot counting). Plan output above is"
 echo "also produced with --dry-run for CI verification."

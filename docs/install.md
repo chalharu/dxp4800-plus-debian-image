@@ -33,18 +33,24 @@ Target: UGREEN DXP4800 Plus with 2x 256 GiB-class NVMe OS SSDs.
      --disk1 /dev/disk/by-id/nvme-<SSD-A> \
      --disk2 /dev/disk/by-id/nvme-<SSD-B> \
      --image out/dxp4800-host_<ver>.tar \
-     --ssh-key /path/to/admin.pub
+     --sha256 out/SHA256SUMS \
+     --ssh-key /path/to/admin.pub \
+     --zfs-pools "tank data"
    ```
-   `--image` populates `@slot-a` via the updater; `--ssh-key` stages the
-   admin public key under `/etc/dxp4800/authorized_keys.d/` in the slot
-   (user mapping is site configuration, not this repo).
+   `--image` populates `@slot-a` via the updater (with the ESP still
+   mounted and explicit `--esp`/`--root-dev` handed over — no guessing);
+   `--sha256` verifies the tarball before extraction (file or 64-hex
+   digest); `--ssh-key` stages the admin public key in the slot;
+   `--zfs-pools` writes the boot health-gate config into the slot.
 
 ## Safety rules (enforced by the script)
 
 - Only `/dev/disk/by-id/*` names are accepted; bare `/dev/sdX` is refused.
-- Disks must be 240–275 GB and non-rotational → the 128 GiB UGOS SSD and
-  HDDs are rejected and abort the run before anything is written.
-- The two disks must differ; every other disk is listed as "NOT touched".
+- Both names must resolve (after `readlink -f`) to different devices, and
+  the reported disk serials must differ — aliases of one disk are rejected.
+- Targets must be whole disks (`lsblk` TYPE `disk`, not partitions),
+  240–275 GB and non-rotational → the 128 GiB UGOS SSD and HDDs are rejected.
+- Neither target may be mounted or otherwise in use (mounts, md holders).
 - Plan is always printed; destructive steps need `--yes` or interactive YES.
 - ESP mirror uses mdadm metadata 1.0 so each member still looks like a plain
   FAT32 ESP to firmware; UEFI entries are registered per SSD so either disk
