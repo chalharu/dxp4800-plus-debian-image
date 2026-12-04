@@ -150,6 +150,7 @@ if grep -qE '^UnifiedKernelImages=yes' builder/mkosi.conf; then
     bad "mkosi.conf still uses UnifiedKernelImages=yes (means signed in v27)"
 else
     ok "mkosi.conf avoids UnifiedKernelImages=yes trap"
+fi
 if grep -rq '^Mirror=' builder/mkosi.conf builder/build.sh; then
     bad "stale Mirror= pinning (use native Snapshot=)"
 else
