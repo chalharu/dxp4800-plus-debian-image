@@ -29,3 +29,33 @@ if [[ "${staged}" -eq 0 ]]; then
     echo "finalize: ERROR: no kernel found in ${BUILDROOT}/boot" >&2
     exit 1
 fi
+
+# Regenerate module metadata for the out-of-tree it87 sensor module that
+# mkosi.build staged into updates/ (the tree is only complete now that the
+# build results are merged). Without this, `modprobe it87` and the
+# modules-load.d entry would not resolve, and the hwmon-vid dependency
+# would not be recorded. Fail loudly if the module or its dep entry is
+# missing: the image must never silently ship without working sensors.
+mapfile -t kvers < <(ls "${BUILDROOT}/usr/lib/modules/")
+if [[ "${#kvers[@]}" -ne 1 ]]; then
+    echo "finalize: ERROR: expected exactly one kernel module tree," \
+        "found: ${kvers[*]:-<none>}" >&2
+    exit 1
+fi
+kver="${kvers[0]}"
+if [[ ! -f "${BUILDROOT}/usr/lib/modules/${kver}/updates/it87.ko" ]]; then
+    echo "finalize: ERROR: updates/it87.ko missing for ${kver}" \
+        "(mkosi.build did not stage the sensor module)" >&2
+    exit 1
+fi
+if ! command -v depmod >/dev/null 2>&1; then
+    echo "finalize: ERROR: depmod not found on the build host" \
+        "(install package 'kmod')" >&2
+    exit 1
+fi
+depmod -b "${BUILDROOT}" -a "${kver}"
+if ! grep -q "updates/it87.ko" "${BUILDROOT}/usr/lib/modules/${kver}/modules.dep"; then
+    echo "finalize: ERROR: modules.dep has no it87 entry for ${kver}" >&2
+    exit 1
+fi
+echo "finalize: depmod done for ${kver} (it87.ko indexed)"
