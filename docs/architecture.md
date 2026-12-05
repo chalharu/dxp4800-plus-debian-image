@@ -69,3 +69,29 @@ updater/      update.sh --slot auto --image <tar>
 | installer/install.sh | live USB / rescue | yes | 2 named disks only |
 | updater/update.sh | live host slot | yes | inactive slot + ESP |
 | firstboot / boot-complete | on target host | yes (units) | host keys, bless |
+
+## Hardware monitoring (read-only)
+
+What the OS can see, and who owns control:
+
+- Standard mainline drivers (no configuration needed): `coretemp`
+  (CPU), `spd5118` (DDR5 temperature), `nvme` (SSDs), `acpitz`
+  (ACPI thermal zone). `atlantic` (AQC113 PHY/MAC temperature)
+  exists upstream, but this image blacklists it
+  (`builder/mkosi.skeleton/etc/modprobe.d/disable-aqc113.conf`), so
+  that sensor stays unavailable unless site configuration re-enables
+  the NIC.
+- Bundled `it87` module (ITE IT8613E Super-I/O, ISA 0xa30): `fan2` /
+  `fan3` speeds, `temp1` (Intel PECI) / `temp2` (thermal diode),
+  voltages (`in0`–`in5`, `3VSB`, `Vbat`, `+3.3V`). The in-kernel
+  `it87` does not cover this chip, so the image compiles the pinned
+  out-of-tree fork at build time (`builder/it87-driver.conf`,
+  `builder/mkosi.build`) and loads it via
+  `etc/modules-load.d/it87.conf`. Provenance (never a floating ref):
+  upstream URL + tag + commit + tarball SHA256, verified on download
+  and again inside the build; see [docs/build.md](build.md).
+- Control stays out of scope: fan control is BIOS SmartFan
+  (see [docs/install.md](install.md)). The OS never writes `pwm*` —
+  no daemon, no fancontrol, no PWM-writing unit exists in the image
+  (enforced by static checks). Sensor labels and thresholds belong to
+  site configuration, not to this image.

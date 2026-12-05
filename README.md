@@ -94,3 +94,8 @@ gitleaks `no leaks found` with tightened config.
    real `zpool import` gating — QEMU covers none of these (see
    [docs/qemu.md](docs/qemu.md)); the QEMU image boots read-write and
    exercises only the persist-less fallback paths.
+6. `it87` sensor readout on real hardware from the image-bundled module:
+   the module build, `updates/` install, depmod indexing and autoload
+   entry are verified in CI, and the same driver version was proven via
+   DKMS on 2026-12-05 (fan2/fan3 RPM, SIO temperatures, voltages) — but
+   readout from the image-bundled module on hardware is still pending.

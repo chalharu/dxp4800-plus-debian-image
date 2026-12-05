@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# mkosi build script: compile the pinned out-of-tree it87 hwmon module
+# against the image kernel and stage it for inclusion.
+#
+# Inputs (staged by builder/build.sh before mkosi runs):
+#   $SRCDIR/it87-driver.conf .... pin record (URL/TAG/COMMIT/SHA256)
+#   $SRCDIR/.it87-driver.tar.gz . downloaded upstream tarball (verified)
+#
+# Split execution: verification and file staging run on the build host
+# (full toolchain: python3, tar, sha256sum), while compilation runs INSIDE
+# the image via mkosi-chroot. The image kernel headers use absolute
+# in-image paths (/usr/src/...), so a host-side make cannot consume them;
+# inside the chroot the image kernel tree, its headers and the build
+# overlay (gcc/make from BuildPackages) resolve normally. No network is
+# used here: build scripts run with networking off, so the tarball arrives
+# via the source tree.
+#
+# The module is installed into $DESTDIR/usr/lib/modules/<kver>/updates/;
+# mkosi copies $DESTDIR into the image after this script. depmod runs later
+# in mkosi.finalize, once the module tree is complete.
+#
+# Any failure aborts the whole image build: the image must never silently
+# ship without the sensor module.
+set -euo pipefail
+
+: "${SRCDIR:?mkosi.build must run under mkosi (SRCDIR unset)}"
+: "${BUILDROOT:?mkosi.build must run under mkosi (BUILDROOT unset)}"
+: "${DESTDIR:?mkosi.build must run under mkosi (DESTDIR unset)}"
+: "${CHROOT_DESTDIR:?mkosi.build must run under mkosi (CHROOT_DESTDIR unset)}"
+
+# shellcheck disable=SC1091
+source "${SRCDIR}/it87-driver.conf"
+: "${IT87_TAG:?IT87_TAG must be set in it87-driver.conf}"
+: "${IT87_COMMIT:?IT87_COMMIT must be set in it87-driver.conf}"
+: "${IT87_SHA256:?IT87_SHA256 must be set in it87-driver.conf}"
+
+TARBALL="${SRCDIR}/.it87-driver.tar.gz"
+if [[ ! -f "${TARBALL}" ]]; then
+    echo "mkosi.build(it87): missing ${TARBALL}: build via builder/build.sh" >&2
+    exit 1
+fi
+
+echo "mkosi.build(it87): verifying ${TARBALL}"
+echo "${IT87_SHA256}  ${TARBALL}" | sha256sum -c -
+# GitHub codeload tarballs embed the archived commit in the pax 'comment'
+# header of the first member: prove the bytes are really the pinned commit,
+# not just bytes with the right hash.
+TARBALL_COMMIT="$(python3 - "${TARBALL}" <<'EOF'
+import sys
+import tarfile
+with tarfile.open(sys.argv[1]) as t:
+    print(t.getmembers()[0].pax_headers.get("comment", ""))
+EOF
+)"
+if [[ "${TARBALL_COMMIT}" != "${IT87_COMMIT}" ]]; then
+    echo "mkosi.build(it87): commit mismatch:" \
+        "tarball pax comment '${TARBALL_COMMIT}' != pinned ${IT87_COMMIT}" >&2
+    exit 1
+fi
+
+# Stage the two build inputs where the chroot can see them: $DESTDIR is
+# bind-mounted into the image (as $CHROOT_DESTDIR). Removed at the end so
+# only it87.ko enters the image.
+WORK="${DESTDIR}/.it87-src"
+CHROOT_WORK="${CHROOT_DESTDIR}/.it87-src"
+rm -rf "${WORK}"
+mkdir -p "${WORK}"
+# Extract only the two build inputs. The tarball also carries upstream CI
+# build artifacts (.o/.ko) that must never enter this build.
+tar -xzf "${TARBALL}" -C "${WORK}" \
+    --wildcards --strip-components=2 \
+    '*/it87/it87.c' '*/it87/Makefile'
+[[ -f "${WORK}/it87.c" && -f "${WORK}/Makefile" ]] || {
+    echo "mkosi.build(it87): it87.c/Makefile not found in ${TARBALL}" >&2
+    exit 1
+}
+
+# Exactly one kernel must be installed in the image: the module is built
+# for it, and the CI tarball check asserts the same single-kernel layout.
+mapfile -t KVERS < <(ls "${BUILDROOT}/usr/lib/modules/")
+if [[ "${#KVERS[@]}" -ne 1 ]]; then
+    echo "mkosi.build(it87): expected exactly one kernel in the image," \
+        "found: ${KVERS[*]:-<none>}" >&2
+    exit 1
+fi
+KVER="${KVERS[0]}"
+echo "mkosi.build(it87): target kernel ${KVER}"
+
+# Pre-check on the host that the image kernel build tree exists; the real
+# build below runs inside the image (absolute in-image path).
+if [[ ! -e "${BUILDROOT}/lib/modules/${KVER}/build" ]]; then
+    echo "mkosi.build(it87): missing kernel build tree for ${KVER}" \
+        "(linux-headers-amd64 not installed?)" >&2
+    exit 1
+fi
+
+# TARGET= pins the upstream Makefile to the image kernel (its default is
+# `uname -r`, i.e. the build host). DRIVER_VERSION= keeps the baked-in
+# version string deterministic instead of "unknown".
+mkosi-chroot make -j"$(nproc)" -C "/lib/modules/${KVER}/build" \
+    "M=${CHROOT_WORK}" "TARGET=${KVER}" "DRIVER_VERSION=${IT87_TAG}" modules
+if [[ ! -s "${WORK}/it87.ko" ]]; then
+    echo "mkosi.build(it87): it87.ko missing after build" >&2
+    exit 1
+fi
+# Prove the module was built FOR the image kernel, not the build host's:
+# vermagic is baked into the .ko at compile time (grep -a: no extra tools).
+VERMAGIC="$(grep -a -o 'vermagic=[^ ]*' "${WORK}/it87.ko" | head -n 1)"
+if [[ "${VERMAGIC}" != "vermagic=${KVER}"* ]]; then
+    echo "mkosi.build(it87): vermagic mismatch: '${VERMAGIC}'" \
+        "(expected vermagic=${KVER}...)" >&2
+    exit 1
+fi
+echo "mkosi.build(it87): built ${VERMAGIC}"
+
+# updates/ shadows any same-named stock module via depmod search order and
+# matches the conventional out-of-tree install location.
+mkdir -p "${DESTDIR}/usr/lib/modules/${KVER}/updates"
+cp "${WORK}/it87.ko" "${DESTDIR}/usr/lib/modules/${KVER}/updates/it87.ko"
+rm -rf "${WORK}"
+echo "mkosi.build(it87): staged updates/it87.ko for ${KVER}"

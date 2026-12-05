@@ -14,7 +14,8 @@ bad()  { echo "FAIL - $*"; FAIL=$((FAIL+1)); }
 
 echo "== shellcheck =="
 if command -v shellcheck >/dev/null 2>&1; then
-    if shellcheck -S warning builder/build.sh builder/mkosi.postinst \
+    if shellcheck -S warning builder/build.sh builder/mkosi.build \
+            builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh \
             tests/qemu-boot-test.sh tests/run-static-checks.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
@@ -264,6 +265,54 @@ if grep -q 'installer/install' .gitleaks.toml || grep -q 'updater/update' .gitle
 else
     ok "gitleaks scans scripts (no blanket path exemptions)"
 fi
+
+echo "== it87 sensor module =="
+if [[ -f builder/it87-driver.conf ]]; then
+    ok "it87 pin file exists"
+else
+    bad "it87 pin file exists"
+fi
+# NOTE: anchored (^...=) patterns: the re-pin instructions inside the pin
+# file mention the same variable names, so unanchored matches lie.
+check_grep builder/it87-driver.conf '^IT87_UPSTREAM_URL=https://github\.com/IT-Kuny/UGREEN-DXP-FAN-NAS-Driver/archive/refs/tags/v[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz$' "it87 pin: URL is the pinned tag tarball"
+check_grep builder/it87-driver.conf '^IT87_TAG=v[0-9]+\.[0-9]+\.[0-9]+$' "it87 pin: TAG is vX.Y.Z"
+check_grep builder/it87-driver.conf '^IT87_COMMIT=[0-9a-f]{40}$' "it87 pin: COMMIT is 40-hex"
+check_grep builder/it87-driver.conf '^IT87_SHA256=[0-9a-f]{64}$' "it87 pin: SHA256 is 64-hex"
+if TAG="$(grep -E '^IT87_TAG=' builder/it87-driver.conf | cut -d= -f2)" \
+    && grep -qF "refs/tags/${TAG}.tar.gz" builder/it87-driver.conf; then
+    ok "it87 pin: URL embeds the pinned TAG (${TAG})"
+else
+    bad "it87 pin: URL embeds the pinned TAG"
+fi
+if [[ -f builder/mkosi.skeleton/etc/modules-load.d/it87.conf ]] \
+    && grep -qx 'it87' builder/mkosi.skeleton/etc/modules-load.d/it87.conf; then
+    ok "it87 autoload entry exists in skeleton (modules-load.d)"
+else
+    bad "it87 autoload entry exists in skeleton (modules-load.d)"
+fi
+if [[ "$(ls builder/mkosi.skeleton/etc/modules-load.d/)" == "it87.conf" ]]; then
+    ok "modules-load.d ships only it87 (no smuggled modules)"
+else
+    bad "modules-load.d ships only it87 (no smuggled modules)"
+fi
+check_grep builder/build.sh 'it87-driver\.conf' "build.sh reads the it87 pin file"
+check_grep builder/build.sh 'sha256sum -c' "build.sh verifies the it87 tarball hash"
+check_grep builder/build.sh 'IT87_STAGED_COMMIT.*IT87_COMMIT' "build.sh verifies the tarball commit"
+check_grep builder/mkosi.build 'it87-driver\.conf' "mkosi.build re-verifies the it87 pin"
+check_grep builder/mkosi.build 'updates' "mkosi.build installs it87.ko to updates/"
+check_grep builder/mkosi.build 'vermagic' "mkosi.build proves the module targets the image kernel"
+check_grep builder/mkosi.build 'mkosi-chroot make' "mkosi.build compiles inside the image (chroot, absolute header paths)"
+check_grep builder/mkosi.finalize 'depmod' "finalize regenerates module metadata (depmod)"
+check_grep builder/mkosi.finalize 'updates/it87\.ko' "finalize refuses images without it87.ko"
+# Read-only monitoring only: no daemon, no fancontrol, no PWM writers in
+# the image definition. (Docs may name these to say they are excluded;
+# builder/ must not contain them at all.)
+if grep -rqE 'fancontrol|fan-control|ugreen-fan|pwmconfig' builder/; then
+    bad "image definition references fan control (builder/ must be control-free)"
+else
+    ok "image definition is control-free (no daemon/fancontrol/pwmconfig)"
+fi
+check_grep NOTICE 'it87' "NOTICE discloses the it87 module"
 
 echo "== sbom generator self-test =="
 cat > /tmp/manifest-test.json <<'JSON'

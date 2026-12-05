@@ -40,6 +40,41 @@ source "${SCRIPT_DIR}/version.conf"
 : "${SNAPSHOT_DATE:?SNAPSHOT_DATE must be set in version.conf}"
 SNAPSHOT_TIME="${SNAPSHOT_TIME:-000000}"
 
+# Pinned out-of-tree it87 driver (ITE IT8613E sensors): the tarball is
+# fetched here on the host (build scripts run without network) and staged
+# next to this script, where mkosi.build picks it up via $SRCDIR and
+# re-verifies hash + commit before compiling. The staging file is
+# re-downloaded on every build and removed on exit (trap + gitignore), so
+# it can never go stale or be committed.
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/it87-driver.conf"
+: "${IT87_UPSTREAM_URL:?IT87_UPSTREAM_URL must be set in it87-driver.conf}"
+: "${IT87_TAG:?IT87_TAG must be set in it87-driver.conf}"
+: "${IT87_COMMIT:?IT87_COMMIT must be set in it87-driver.conf}"
+: "${IT87_SHA256:?IT87_SHA256 must be set in it87-driver.conf}"
+IT87_STAGING="${SCRIPT_DIR}/.it87-driver.tar.gz"
+cleanup_it87_staging() { rm -f "${IT87_STAGING}"; }
+trap cleanup_it87_staging EXIT
+echo "==> fetching pinned it87 driver (${IT87_TAG})"
+curl -fsSL -o "${IT87_STAGING}" "${IT87_UPSTREAM_URL}"
+echo "${IT87_SHA256}  ${IT87_STAGING}" | sha256sum -c -
+# Fail fast on a commit mismatch here too (mkosi.build repeats this proof
+# inside the image build): the codeload tarball embeds the archived commit
+# in the pax 'comment' header.
+IT87_STAGED_COMMIT="$(python3 - "${IT87_STAGING}" <<'EOF'
+import sys
+import tarfile
+with tarfile.open(sys.argv[1]) as t:
+    print(t.getmembers()[0].pax_headers.get("comment", ""))
+EOF
+)"
+if [[ "${IT87_STAGED_COMMIT}" != "${IT87_COMMIT}" ]]; then
+    echo "error: it87 tarball commit '${IT87_STAGED_COMMIT}'" \
+        "!= pinned ${IT87_COMMIT}" >&2
+    exit 1
+fi
+echo "it87 driver: ${IT87_TAG} @ ${IT87_COMMIT} (verified)"
+
 if ! [[ "${SNAPSHOT_DATE}" =~ ^[0-9]{8}$ ]]; then
     echo "error: SNAPSHOT_DATE must be YYYYMMDD, got: ${SNAPSHOT_DATE}" >&2
     exit 2
