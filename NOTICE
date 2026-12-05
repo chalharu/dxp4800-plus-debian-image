@@ -14,9 +14,18 @@ templates, CI workflows, tests, tools, and documentation.
 
 It does NOT apply to:
 - Debian and third-party packages contained in built images. Those remain
-  under their respective licenses (GPL, LGPL, Apache-2.0, BSD, etc.). See the
-  SPDX SBOM published with each CI build for the package inventory, and the
-  per-package copyright files under /usr/share/doc/<package>/ in the image.
+  under their respective licenses (GPL, LGPL, Apache-2.0, BSD, etc.). See
+  the SPDX SBOM published with each CI build for the package inventory,
+  and the per-package copyright files under /usr/share/doc/<package>/
+  in the image. (The SBOM covers dpkg packages only; the it87 module
+  below is not a package — its provenance is builder/it87-driver.conf.)
+- The out-of-tree `it87` sensor module compiled into the image at build
+  time (v2.1.0, from
+  https://github.com/IT-Kuny/UGREEN-DXP-FAN-NAS-Driver, pinned by
+  URL/tag/commit/SHA256 in `builder/it87-driver.conf`). The driver
+  source (`it87.c`) carries SPDX `GPL-2.0-or-later` (a mainline it87
+  snapshot plus UGREEN patches); the upstream project's own LICENSE
+  is GPL-3.0. Either way it is not MIT: see the upstream repository.
 - Firmware, microcode, or vendor binaries, if any are pulled in as package
   dependencies at build time.
 

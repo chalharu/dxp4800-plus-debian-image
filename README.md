@@ -90,6 +90,11 @@ gitleaks `no leaks found` with tightened config.
    per-disk `efibootmgr` entries surviving BIOS boot-order management.
 4. `atlantic` blacklist fully suppressing the AQC113 (driver name per
    mainline; confirm the PCI ID on hardware).
+5. `it87` sensor readout on real hardware from the image-bundled module:
+   the module build, `updates/` install, depmod indexing and autoload
+   entry are verified in CI, and the same driver version was proven via
+   DKMS on 2026-12-05 (fan2/fan3 RPM, SIO temperatures, voltages) — but
+   readout from the image-bundled module on hardware is still pending.
 5. Real dual-disk `degraded` boot, read-only slot operation end to end, and
    real `zpool import` gating — QEMU covers none of these (see
    [docs/qemu.md](docs/qemu.md)); the QEMU image boots read-write and

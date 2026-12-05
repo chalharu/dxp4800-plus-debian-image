@@ -9,7 +9,8 @@ Target: UGREEN DXP4800 Plus with 2x 256 GiB-class NVMe OS SSDs.
 - [ ] Hardware watchdog: DISABLED (the OS never pets it; enabled watchdog =
       surprise resets). OS-side watchdog is not configured either.
 - [ ] Fan control: BIOS SmartFan (e.g. Full/Auto as preferred). The OS does
-      not do fan control.
+      not do fan control. (The OS only *reads* sensors, including the
+      bundled `it87` module — see docs/architecture.md.)
 - [ ] Boot mode: UEFI, Secure Boot OFF (UKIs are unsigned by design).
 - [ ] Boot order: allow UEFI entries created by the installer
       (`DXP4800 (<disk-id>)` per SSD); keep a USB boot option for rescue.

@@ -3,7 +3,9 @@
 Prerequisites: Linux x86-64, `mkosi` at the pinned git commit (see
 `MKOSI_SHA` in `.github/workflows/ci.yml`; mkosi publishes no PyPI
 releases — install via `pipx install git+https://github.com/systemd/mkosi.git@<sha>`),
-root or user-namespace support, `zstd`, ~10 GiB free space.
+root or user-namespace support, `zstd`, `gcc` + `make` (the it87 sensor
+module is compiled on the build host against the image kernel headers),
+~10 GiB free space.
 
 ```sh
 ./builder/build.sh --format all
@@ -26,13 +28,23 @@ Options: `--format disk|tar|all` (default `all`), `--output-dir DIR`
 
 ## Reproducibility
 
-Single source of truth: `builder/version.conf`.
+Single sources of truth: `builder/version.conf` (Debian snapshot +
+image version) and `builder/it87-driver.conf` (sensor module source).
 
 - `SNAPSHOT_DATE` (+ `SNAPSHOT_TIME`) selects the exact archive timestamp
   (`YYYYMMDDTHHMMSSZ`, must exist verbatim — see `version.conf`).
   build.sh generates `builder/mkosi.conf.d/99-snapshot.conf` (gitignored)
   with mkosi's native `Snapshot=` setting, which resolves against
   `snapshot.debian.org`.
+- `IT87_UPSTREAM_URL` / `IT87_TAG` / `IT87_COMMIT` / `IT87_SHA256` pin
+  the it87 driver tarball byte-for-byte. `build.sh` downloads exactly
+  that URL onto the host (build scripts run without network), refuses
+  any SHA256 mismatch, and cross-checks the commit SHA embedded in the
+  tarball's pax headers against `IT87_COMMIT`; `builder/mkosi.build`
+  repeats both proofs inside the image build before compiling. Tags at
+  the upstream repository are immutable once published; to adopt a new
+  driver release, follow the re-pin procedure in `it87-driver.conf`
+  (never point the pin at a branch).
 - `SOURCE_DATE_EPOCH` is derived (midnight UTC of the snapshot day) and
   exported; mkosi clamps file mtimes to it.
 - `Seed=` in `builder/mkosi.conf` fixes repart UUID generation.
@@ -67,6 +79,20 @@ tooling, `ukify`, `mdadm`, `btrfs-progs`, OpenZFS (`zfsutils-linux`,
 `iproute2`, `ca-certificates`. First-boot units generate host keys and drive
 the boot health gate; zram swap replaces a swap partition.
 
+Out-of-tree sensor module: `it87` (ITE IT8613E Super-I/O — fan speeds,
+SIO temperatures, voltages; see
+[docs/architecture.md](architecture.md)). It is NOT a dpkg package:
+`builder/mkosi.build` compiles the pinned driver sources against the
+image kernel headers, installs `it87.ko` under
+`usr/lib/modules/<kver>/updates/`, and `builder/mkosi.finalize` runs
+`depmod` so `modprobe it87` (and its `hwmon-vid` dependency) resolves.
+The module ships in both the disk and the tar artifacts (same tree,
+same build). The SPDX SBOM covers dpkg packages only — the module's
+provenance is `builder/it87-driver.conf` (URL/tag/commit/SHA256) plus
+the build log, which records the verified pin for every build.
+
 Deliberately excluded: `rtslib-fb`, `smartmontools` (application/tooling
 layer belongs in containers or site config, not the host), any default user,
-password, key, or site-specific value (enforced by `mkosi.postinst`).
+password, key, or site-specific value (enforced by `mkosi.postinst`) —
+and any fan control: no daemon, no fancontrol, no PWM writes (enforced by
+static checks; BIOS SmartFan owns the fans).
