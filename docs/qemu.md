@@ -36,8 +36,9 @@ and the health gate (minus ZFS) succeeded.
   disk, no labels). QEMU therefore exercises the persist-less fallback paths
   (image-local host keys, skipped ZFS gate) rather than the read-only slot
   semantics; those are verified by inspection + installer/updater dry-runs.
-- Hardware specifics: Intel I226-V vs Aquantia AQC113 behavior, NVMe quirks, fan/watchdog BIOS interaction, ZFS pool import
-  against real pools.
+- Hardware specifics: Intel I226-V vs Aquantia AQC113 behavior, NVMe
+  quirks, fan/watchdog BIOS interaction, ZFS pool import against
+  real pools.
 - `zfs-dkms` module load: the module is compiled at build time, but a real
   `zpool import` only happens on hardware with pools configured.
 
