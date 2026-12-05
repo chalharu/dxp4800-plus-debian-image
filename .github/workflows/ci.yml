@@ -105,9 +105,13 @@ jobs:
           # and assembles UKIs / the ESP with host tools (ukify, bootctl and
           # the bootloader EFI binaries, mtools for the vfat ESP), separate
           # from the image contents. QEMU + OVMF for the boot test.
+          # gcc/make compile the out-of-tree it87 sensor module on the host
+          # against the image kernel headers (see builder/mkosi.build);
+          # kmod provides the host depmod that indexes it (mkosi.finalize).
           sudo apt-get update
           sudo apt-get install -y debian-archive-keyring systemd-ukify \
-            systemd-boot systemd-boot-efi mtools qemu-system-x86 ovmf zstd
+            systemd-boot systemd-boot-efi mtools qemu-system-x86 ovmf zstd \
+            gcc make kmod
       - name: Build disk + tar artifacts
         run: |
           sudo --preserve-env=HOME,MKOSI_DEBUG \
@@ -124,6 +128,39 @@ jobs:
         run: |
           (cd out && sha256sum dxp4800-host_*.raw dxp4800-host_*.tar > SHA256SUMS)
           cat out/SHA256SUMS
+      - name: Verify it87 sensor module in tarball
+        # The tarball is the deployment payload: prove the image kernel
+        # carries the pinned sensor module with depmod metadata, in exactly
+        # one updates/ location (mirrors the single-kernel assertions in
+        # builder/mkosi.build and builder/mkosi.finalize).
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source builder/it87-driver.conf
+          : "${IT87_TAG:?IT87_TAG must be set in it87-driver.conf}"
+          tars=(out/dxp4800-host_*.tar)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar in out/" >&2; exit 1; }
+          mapfile -t KO_PATHS < <(tar tf "${TARBALL}" \
+            | grep -E '(^|\./)usr/lib/modules/[^/]+/updates/it87\.ko$' || true)
+          if [[ "${#KO_PATHS[@]}" -ne 1 ]]; then
+            echo "error: expected exactly one updates/it87.ko in ${TARBALL}," \
+              "found: ${KO_PATHS[*]:-<none>}" >&2
+            exit 1
+          fi
+          echo "it87 module: ${KO_PATHS[0]}"
+          KO="${KO_PATHS[0]#./}"
+          KVER="$(cut -d/ -f4 <<< "${KO}")"
+          if [[ ! "${KVER}" =~ ^[0-9]+\.[0-9]+ ]]; then
+            echo "error: cannot parse kernel version from ${KO}" >&2; exit 1
+          fi
+          # depmod must have indexed the module during the build (finalize):
+          # without the modules.dep entry, modprobe it87 would not resolve.
+          DEP="${KO_PATHS[0]%updates/it87.ko}modules.dep"
+          if ! tar xOf "${TARBALL}" "${DEP}" | grep -q "updates/it87.ko"; then
+            echo "error: modules.dep for ${KVER} has no it87 entry" >&2; exit 1
+          fi
+          echo "it87.ko present for kernel ${KVER} and indexed in modules.dep"
       - name: QEMU boot test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
