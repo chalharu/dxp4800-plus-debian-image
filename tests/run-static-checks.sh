@@ -301,6 +301,7 @@ check_grep builder/build.sh 'IT87_STAGED_COMMIT.*IT87_COMMIT' "build.sh verifies
 check_grep builder/mkosi.build 'it87-driver\.conf' "mkosi.build re-verifies the it87 pin"
 check_grep builder/mkosi.build 'updates' "mkosi.build installs it87.ko to updates/"
 check_grep builder/mkosi.build 'vermagic' "mkosi.build proves the module targets the image kernel"
+check_grep builder/mkosi.build 'mkosi-chroot make' "mkosi.build compiles inside the image (chroot, absolute header paths)"
 check_grep builder/mkosi.finalize 'depmod' "finalize regenerates module metadata (depmod)"
 check_grep builder/mkosi.finalize 'updates/it87\.ko' "finalize refuses images without it87.ko"
 # Read-only monitoring only: no daemon, no fancontrol, no PWM writers in

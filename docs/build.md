@@ -83,9 +83,11 @@ Out-of-tree sensor module: `it87` (ITE IT8613E Super-I/O — fan speeds,
 SIO temperatures, voltages; see
 [docs/architecture.md](architecture.md)). It is NOT a dpkg package:
 `builder/mkosi.build` compiles the pinned driver sources against the
-image kernel headers, installs `it87.ko` under
-`usr/lib/modules/<kver>/updates/`, and `builder/mkosi.finalize` runs
-`depmod` so `modprobe it87` (and its `hwmon-vid` dependency) resolves.
+image kernel headers (compilation itself runs inside the image via
+`mkosi-chroot`, because the header tree uses absolute in-image paths),
+installs `it87.ko` under `usr/lib/modules/<kver>/updates/`, and
+`builder/mkosi.finalize` runs `depmod` so `modprobe it87` (and its
+`hwmon-vid` dependency) resolves.
 The module ships in both the disk and the tar artifacts (same tree,
 same build). The SPDX SBOM covers dpkg packages only — the module's
 provenance is `builder/it87-driver.conf` (URL/tag/commit/SHA256) plus

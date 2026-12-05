@@ -6,11 +6,14 @@
 #   $SRCDIR/it87-driver.conf .... pin record (URL/TAG/COMMIT/SHA256)
 #   $SRCDIR/.it87-driver.tar.gz . downloaded upstream tarball (verified)
 #
-# This script runs with the build overlay mounted on top of $BUILDROOT, so
-# the image kernel headers (linux-headers-amd64, a regular Package) are
-# visible under $BUILDROOT while the compiler (gcc/make, BuildPackages)
-# comes from the host. No network is used here: build scripts run with
-# networking off, so the tarball arrives via the source tree.
+# Split execution: verification and file staging run on the build host
+# (full toolchain: python3, tar, sha256sum), while compilation runs INSIDE
+# the image via mkosi-chroot. The image kernel headers use absolute
+# in-image paths (/usr/src/...), so a host-side make cannot consume them;
+# inside the chroot the image kernel tree, its headers and the build
+# overlay (gcc/make from BuildPackages) resolve normally. No network is
+# used here: build scripts run with networking off, so the tarball arrives
+# via the source tree.
 #
 # The module is installed into $DESTDIR/usr/lib/modules/<kver>/updates/;
 # mkosi copies $DESTDIR into the image after this script. depmod runs later
@@ -23,6 +26,7 @@ set -euo pipefail
 : "${SRCDIR:?mkosi.build must run under mkosi (SRCDIR unset)}"
 : "${BUILDROOT:?mkosi.build must run under mkosi (BUILDROOT unset)}"
 : "${DESTDIR:?mkosi.build must run under mkosi (DESTDIR unset)}"
+: "${CHROOT_DESTDIR:?mkosi.build must run under mkosi (CHROOT_DESTDIR unset)}"
 
 # shellcheck disable=SC1091
 source "${SRCDIR}/it87-driver.conf"
@@ -54,8 +58,13 @@ if [[ "${TARBALL_COMMIT}" != "${IT87_COMMIT}" ]]; then
     exit 1
 fi
 
-WORK="$(mktemp -d)"
-trap 'rm -rf "${WORK}"' EXIT
+# Stage the two build inputs where the chroot can see them: $DESTDIR is
+# bind-mounted into the image (as $CHROOT_DESTDIR). Removed at the end so
+# only it87.ko enters the image.
+WORK="${DESTDIR}/.it87-src"
+CHROOT_WORK="${CHROOT_DESTDIR}/.it87-src"
+rm -rf "${WORK}"
+mkdir -p "${WORK}"
 # Extract only the two build inputs. The tarball also carries upstream CI
 # build artifacts (.o/.ko) that must never enter this build.
 tar -xzf "${TARBALL}" -C "${WORK}" \
@@ -77,31 +86,19 @@ fi
 KVER="${KVERS[0]}"
 echo "mkosi.build(it87): target kernel ${KVER}"
 
-# Resolve the kernel build tree inside the image. lib/modules/<kver>/build
-# is a symlink into /usr/src (usually absolute): re-root it under $BUILDROOT
-# so the host compiler can use the image headers.
-BUILD_LINK="${BUILDROOT}/lib/modules/${KVER}/build"
-if [[ ! -e "${BUILD_LINK}" ]]; then
-    echo "mkosi.build(it87): missing kernel build link ${BUILD_LINK}" \
+# Pre-check on the host that the image kernel build tree exists; the real
+# build below runs inside the image (absolute in-image path).
+if [[ ! -e "${BUILDROOT}/lib/modules/${KVER}/build" ]]; then
+    echo "mkosi.build(it87): missing kernel build tree for ${KVER}" \
         "(linux-headers-amd64 not installed?)" >&2
-    exit 1
-fi
-LINK_TARGET="$(readlink "${BUILD_LINK}")"
-if [[ "${LINK_TARGET}" = /* ]]; then
-    KDIR="${BUILDROOT}${LINK_TARGET}"
-else
-    KDIR="${BUILD_LINK%/*}/${LINK_TARGET}"
-fi
-if [[ ! -f "${KDIR}/Makefile" ]]; then
-    echo "mkosi.build(it87): kernel headers incomplete at ${KDIR}" >&2
     exit 1
 fi
 
 # TARGET= pins the upstream Makefile to the image kernel (its default is
 # `uname -r`, i.e. the build host). DRIVER_VERSION= keeps the baked-in
 # version string deterministic instead of "unknown".
-make -j"$(nproc)" -C "${KDIR}" M="${WORK}" \
-    TARGET="${KVER}" DRIVER_VERSION="${IT87_TAG}" modules
+mkosi-chroot make -j"$(nproc)" -C "/lib/modules/${KVER}/build" \
+    "M=${CHROOT_WORK}" "TARGET=${KVER}" "DRIVER_VERSION=${IT87_TAG}" modules
 if [[ ! -s "${WORK}/it87.ko" ]]; then
     echo "mkosi.build(it87): it87.ko missing after build" >&2
     exit 1
@@ -120,4 +117,5 @@ echo "mkosi.build(it87): built ${VERMAGIC}"
 # matches the conventional out-of-tree install location.
 mkdir -p "${DESTDIR}/usr/lib/modules/${KVER}/updates"
 cp "${WORK}/it87.ko" "${DESTDIR}/usr/lib/modules/${KVER}/updates/it87.ko"
+rm -rf "${WORK}"
 echo "mkosi.build(it87): staged updates/it87.ko for ${KVER}"
