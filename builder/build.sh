@@ -43,8 +43,9 @@ SNAPSHOT_TIME="${SNAPSHOT_TIME:-000000}"
 # Pinned out-of-tree it87 driver (ITE IT8613E sensors): the tarball is
 # fetched here on the host (build scripts run without network) and staged
 # next to this script, where mkosi.build picks it up via $SRCDIR and
-# re-verifies hash + commit before compiling. Stale staging files fail the
-# build rather than silently rebuilding old sources (see below).
+# re-verifies hash + commit before compiling. The staging file is
+# re-downloaded on every build and removed on exit (trap + gitignore), so
+# it can never go stale or be committed.
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/it87-driver.conf"
 : "${IT87_UPSTREAM_URL:?IT87_UPSTREAM_URL must be set in it87-driver.conf}"
