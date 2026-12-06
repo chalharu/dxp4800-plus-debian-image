@@ -161,6 +161,24 @@ jobs:
             echo "error: modules.dep for ${KVER} has no it87 entry" >&2; exit 1
           fi
           echo "it87.ko present for kernel ${KVER} and indexed in modules.dep"
+      - name: Verify console login files in tarball
+        # getty@tty1 execs /usr/bin/login with /usr/lib/pam.d/login (both in
+        # the login package): without them the console respawns forever while
+        # SSH stays fine, exactly the silent split seen on hardware.
+        run: |
+          set -euo pipefail
+          tars=(out/dxp4800-host_*.tar)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar in out/" >&2; exit 1; }
+          for f in usr/bin/login usr/lib/pam.d/login; do
+            if tar tf "${TARBALL}" | grep -qE "(^|\./)${f}$"; then
+              echo "login file present: ${f}"
+            else
+              echo "error: ${f} missing from ${TARBALL} (login package?)" >&2
+              exit 1
+            fi
+          done
+          echo "login file set complete in ${TARBALL}"
       - name: QEMU boot test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts

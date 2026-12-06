@@ -155,6 +155,11 @@ else
     ok "qemu test no longer abuses CODE as VARS"
 fi
 check_grep builder/build.sh 'Snapshot=' "build.sh uses native mkosi Snapshot="
+check_grep builder/mkosi.conf '^[[:space:]]+login,$' "mkosi ships the login package (console logins)"
+check_grep tests/qemu-boot-test.sh "can't exec /bin/login" "plain QEMU test fails on getty login exec failures"
+check_grep .github/workflows/ci.yml 'usr/bin/login' "ci proves login files exist in the tarball"
+check_grep docs/qemu.md "can't exec /bin/login" "qemu docs cover the getty regression"
+check_grep docs/build.md 'usr/lib/pam.d/login' "build docs name the login package contents"
 check_grep builder/mkosi.conf 'UnifiedKernelImages=unsigned' "mkosi builds unsigned UKIs (v27 maps yes->signed!)"
 if grep -qE '^UnifiedKernelImages=yes' builder/mkosi.conf; then
     bad "mkosi.conf still uses UnifiedKernelImages=yes (means signed in v27)"
