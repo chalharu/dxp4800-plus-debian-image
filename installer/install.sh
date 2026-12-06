@@ -234,8 +234,7 @@ fi
 # here — after the dry-run exit, before the YES gate — so a missing tool
 # aborts up front naming its package instead of failing mid-layout.
 # (ukify/objcopy run inside update.sh but are checked here too so one
-# pass covers the whole install. bootctl is required only while this
-# installer still invokes it; see below.)
+# pass covers the whole install.)
 require() { # <command> <package>
     command -v "$1" >/dev/null 2>&1 \
         || { echo "error: $1 missing (install package '$2' on the Live/rescue host)" >&2; exit 1; }
