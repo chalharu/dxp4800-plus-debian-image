@@ -14,6 +14,10 @@
 #     shell /bin/bash, home directory created, UID in the normal-user
 #     range. Rejects names outside ^[a-z_][a-z0-9_-]{0,31}$ and refuses to
 #     touch system accounts (existing UID < 1000 or nobody).
+#   - etc/dxp4800/authorized_keys.d/admin.pub owned by <name> (mode 644,
+#     directory 755): sshd StrictModes refused key auth on hardware until
+#     the logging-in user owned this tree (root ownership did not pass),
+#     so ownership is enforced here, not left to whoever staged the key.
 #   - etc/ssh/sshd_config.d/50-site-admin.conf: `Match User <name>` forcing
 #     AuthorizedKeysFile to the staged admin.pub. The file deliberately
 #     contains ONLY the Match block: image posture (PasswordAuthentication
@@ -27,6 +31,14 @@
 #     password challenge could never succeed; NOPASSWD keeps sudo usable
 #     for the key login this account is made for.
 set -euo pipefail
+
+# See updater/update.sh: `su` (without `-`) shells lack /usr/sbin, where
+# useradd lives. Normalize before the command -v check below so the error
+# names a genuinely-missing package, never a PATH gap.
+if [[ ":${PATH}:" != *":/usr/sbin:"* ]]; then
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}"
+    export PATH
+fi
 
 ROOT=""; USER=""; SSH_KEY=""
 
@@ -107,4 +119,26 @@ if grep -rqE 'PasswordAuthentication|PermitRootLogin' "${DROPIN}" "${SUDOERS}"; 
 fi
 grep -qx "Match User ${USER}" "${DROPIN}" || { echo "error: Match line missing" >&2; exit 1; }
 grep -qx "${USER} ALL=(ALL) NOPASSWD:ALL" "${SUDOERS}" || { echo "error: sudoers line missing" >&2; exit 1; }
+
+# sshd StrictModes refuses key auth unless every authorized_keys path
+# component is owned by root or the logging-in user and not group/world
+# writable. On hardware, key auth was refused with
+# "Authentication refused: bad ownership or modes" until this tree was
+# owned by the admin user itself (root ownership did NOT suffice), so
+# ownership is enforced here — not left to whoever staged admin.pub.
+AKD="${ROOT}/etc/dxp4800/authorized_keys.d"
+mkdir -p "${AKD}"
+if [[ ! -f "${AKD}/admin.pub" ]]; then
+    echo "provision-admin: staging ${SSH_KEY} as ${AKD}/admin.pub"
+    cp "${SSH_KEY}" "${AKD}/admin.pub"
+fi
+ADMIN_UID="$(awk -F: -v u="${USER}" '$1 == u {print $3}' "${PASSWD}")"
+ADMIN_GID="$(awk -F: -v u="${USER}" '$1 == u {print $4}' "${PASSWD}")"
+[[ -n "${ADMIN_UID}" && -n "${ADMIN_GID}" ]] \
+    || { echo "error: cannot resolve uid/gid for ${USER} in ${PASSWD}" >&2; exit 1; }
+chown -R "${ADMIN_UID}:${ADMIN_GID}" "${AKD}" \
+    || { echo "error: cannot chown ${AKD} to ${USER} (run as root)" >&2; exit 1; }
+chmod 755 "${AKD}"
+chmod 644 "${AKD}/admin.pub"
+echo "provision-admin: ${AKD} owned by ${USER} (${ADMIN_UID}:${ADMIN_GID}), modes 755/644"
 echo "provision-admin: done for ${USER}"
