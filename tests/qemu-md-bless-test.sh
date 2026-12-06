@@ -159,9 +159,13 @@ echo "members: ${LOOP1}p1 + ${LOOP2}p1"
 # NOTE: no `yes | mdadm` pipe here: under `set -o pipefail`, yes(1) dies of
 # SIGPIPE once mdadm has read its answer, failing the pipeline. A finite
 # printf answers every prompt with no producer left running.
+# --bitmap=none mirrors installer/install.sh exactly (a bitmap on a 512M
+# ESP mirror is pointless, and its prompt would hang non-interactive use).
 printf 'yes\nyes\nyes\n' | "${SUDO[@]}" mdadm --create /dev/md0 --metadata=1.0 \
-    --level=1 --raid-devices=2 "${LOOP1}p1" "${LOOP2}p1" >/dev/null
+    --bitmap=none --level=1 --raid-devices=2 "${LOOP1}p1" "${LOOP2}p1" >/dev/null
 MD="/dev/md0"
+echo "--- member superblocks as mdadm sees them: ---"
+"${SUDO[@]}" mdadm --examine "${LOOP1}p1" "${LOOP2}p1" 2>&1 | grep -E '^(mdadm|/dev| +Magic| +Version| +UUID| +Name| +Creation| +Raid Level| +Raid Devices| +Checksum|Update Time|Events|Array Size|Used Dev Size|Superblock|State|Device Role|Internal Bitmap)' || true
 "${SUDO[@]}" mkfs.vfat -F 32 -n ESP_DXP4800 "${MD}" >/dev/null
 "${SUDO[@]}" mkdir -p "${WORK}/md"
 "${SUDO[@]}" mount "${MD}" "${WORK}/md"
@@ -170,6 +174,13 @@ MD="/dev/md0"
 ASSEMBLED="yes"
 "${SUDO[@]}" mdadm --stop "${MD}"
 ASSEMBLED="no"
+# Sanity: the mirror must re-assemble on the creating host before the guest
+# ever sees it — a bad superblock fails here in seconds instead of after a
+# 10-minute QEMU timeout.
+"${SUDO[@]}" mdadm --assemble "${MD}" "${LOOP1}p1" "${LOOP2}p1" \
+    || { echo "error: freshly created mirror does not re-assemble on this host" >&2; exit 1; }
+"${SUDO[@]}" mdadm --detail "${MD}" | grep -E 'State :' || true
+"${SUDO[@]}" mdadm --stop "${MD}"
 "${SUDO[@]}" losetup -d "${LOOP1}"; "${SUDO[@]}" losetup -d "${LOOP2}"
 LOOP1=""; LOOP2=""
 echo "md ESP populated with counted UKI ${COUNTED}"
