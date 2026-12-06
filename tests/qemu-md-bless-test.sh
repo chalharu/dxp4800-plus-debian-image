@@ -230,6 +230,21 @@ fail() {
 }
 say "members vda1/vdb1 block state:"
 lsblk /dev/vda /dev/vdb > /dev/console 2>&1 || fail "vda/vdb not visible"
+# Sector geometry the kernel uses to locate the v1.0 superblock
+# ((sectors-16)&~7): if this differs from the host view, the kernel reads
+# the wrong bytes and rejects a perfectly good superblock.
+for d in vda vda1 vdb vdb1; do
+    say "${d}: sectors=$(blockdev --getsz /dev/${d} 2>&1) logical-ss=$(blockdev --getss /dev/${d} 2>&1)"
+done
+# Read exactly what the kernel's super_1_load reads for v1.0
+# (sb_start = (sectors-16)&~7, 4K): if this is not a valid superblock
+# here, the guest sees different geometry than the host that wrote it.
+for d in vda1 vdb1; do
+    sz="$(blockdev --getsz /dev/${d} 2>/dev/null || echo 0)"
+    off="$(( (sz - 16) & ~7 ))"
+    say "${d}: kernel sb_start=${off} (sectors=${sz})"
+    dd if="/dev/${d}" bs=512 skip="${off}" count=8 2>/dev/null | xxd | head -n 3 > /dev/console 2>&1 || true
+done
 # Belt-and-braces: if anything (e.g. gpt-auto) mounted a member, free it —
 # the kernel will not import a busy device into the array.
 umount /boot 2>/dev/null || true
