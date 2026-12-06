@@ -52,6 +52,11 @@ updater/      update.sh --slot auto --image <tar>
     `/etc/ssh` when `/persist` exists); sshd reads them via
     `etc/ssh/sshd_config.d/10-persist-hostkeys.conf`, with `/etc/ssh`
     fallbacks for persist-less environments (QEMU).
+  - First-boot ordering is weak (`After=persist.mount`, never Requires:
+    persist-less boots must still reach the fallback) and every run
+    appends its outcome to `/persist/dxp4800-firstboot.log` (boot id,
+    mount state, key fingerprints) so a future empty-`/persist`
+    incident stays diagnosable after the volatile journal is gone.
   - DHCPv4 identity stays stable via `ClientIdentifier=mac` (machine-id is
     transient on a read-only root).
   - `/var/lib/containers` (Podman graph) and `/staging` are real mounts of

@@ -212,7 +212,18 @@ check_grep updater/update.sh 'zfs-pools\.conf' "updater writes POOLS gate config
 check_grep updater/update.sh 'blkid.*btrfs' "updater validates btrfs root device"
 check_grep updater/update.sh 'rootflags=subvol=.*degraded ro' "updater bakes read-only root cmdline"
 check_grep updater/update.sh '\-\-ssh-key' "updater installs admin SSH key into slot"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'dxp4800-firstboot\.log' "firstboot leaves a trace log on /persist"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'boot_id' "firstboot trace records the boot id"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'FAILED before completing' "firstboot records failures, not just success"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'ssh-keygen -lf' "firstboot trace fingerprints kept keys"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-firstboot.service 'After=local-fs.target persist.mount' "firstboot orders after persist.mount"
+check_grep docs/architecture.md 'dxp4800-firstboot\.log' "architecture docs cover the firstboot trace"
 check_grep builder/mkosi.postinst 'UID|>= 1000|[$]3 >=' "postinst uses generic UID check"
+if grep -q 'RequiresMountsFor' builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-firstboot.service; then
+    bad "firstboot must not Require /persist (QEMU fallback would break)"
+else
+    ok "firstboot keeps the persist-less fallback (no RequiresMountsFor)"
+fi
 if grep -q 'chalharu' builder/mkosi.postinst; then
     bad "postinst still contains a personal identifier"
 else

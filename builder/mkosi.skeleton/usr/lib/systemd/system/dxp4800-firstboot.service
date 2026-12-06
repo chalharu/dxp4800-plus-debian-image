@@ -4,7 +4,12 @@ Documentation=file:/etc/dxp4800/README
 # Runs on every boot but is idempotent: existing keys are never touched.
 # (No Condition: key presence is decided by the script itself —
 # /persist/ssh on hardware, /etc/ssh fallback without /persist.)
-After=local-fs.target
+# Weak ordering after the shared mount (After, never Requires): on hardware
+# the script must see the real /persist, but persist-less environments
+# (single-disk QEMU image) must still reach the image-local fallback, so
+# a missing /persist mount must not fail this unit. Every run appends its
+# outcome to /persist/dxp4800-firstboot.log for post-hoc diagnosis.
+After=local-fs.target persist.mount
 Before=sshd.service
 
 [Service]
