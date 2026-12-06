@@ -103,6 +103,16 @@ START="${SECONDS}"
 while true; do
     if grep -qF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
         echo "PASS: boot-complete marker observed after $((SECONDS - START))s"
+        # Uncounted QEMU boot must take the explicit skip path (never bless,
+        # never gate-fail): locks the non-counted branch of boot-complete.
+        if grep -qF "no active boot counting" "${SERIAL_LOG}" 2>/dev/null; then
+            echo "PASS: uncounted boot took the explicit skip path"
+        else
+            echo "FAIL: boot-complete marker without the uncounted-skip line" >&2
+            save_artifact
+            stop_qemu
+            exit 1
+        fi
         save_artifact
         stop_qemu
         exit 0

@@ -30,8 +30,13 @@ updater/      update.sh --slot auto --image <tar>
 - `dxp4800-boot-complete.service` (inside the image) runs after
   `multi-user.target` on every boot. It checks base health plus the optional
   ZFS pool gate (`/etc/dxp4800/zfs-pools.conf`, absent = skipped), then runs
-  `systemd-bless-boot good`. A failed slot is never blessed, so after its
-  tries are exhausted the bootloader falls back to the previous slot.
+  `/usr/lib/systemd/systemd-bless-boot good` (absolute path; shipped by the
+  `systemd-boot` package). A counted boot is detected via the
+  `LoaderBootCountPath` EFI variable: there, a missing/failing bless is a
+  gate failure (no OK marker, exit 1), never a silent skip. Outside counting
+  (plain UKI names, e.g. QEMU) the skip is expected. A failed slot is never
+  blessed, so after its tries are exhausted the bootloader falls back to the
+  previous slot.
 - `degraded` in rootflags: either SSD alone still boots ("limping boot").
 
 ## Read-only slots, writable where it matters

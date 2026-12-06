@@ -20,7 +20,14 @@ and the health gate (minus ZFS) succeeded.
 - UEFI boot via systemd-boot + UKI (same UKI mechanism as hardware).
 - Kernel + initrd + systemd startup to multi-user.
 - First-boot unit behavior without `/persist` (image-local key generation).
-- Health-gate code path with no `POOLS` configured (ZFS gate skipped).
+- Health-gate code path with no `POOLS` configured (ZFS gate skipped),
+  including the explicit uncounted-boot skip (`no active boot counting`):
+  the plain QEMU boot asserts that skip line, so a regression toward
+  silent behavior fails the test.
+- Boot counting itself (`tests/qemu-bless-test.sh`, CI-only): boots a
+  writable copy of the image with the UKI renamed to the counted form,
+  asserts the `blessed via systemd-bless-boot` line (a skip must not
+  pass), then asserts the UKI was renamed back to its plain name.
 
 ## NOT reproduced (hardware-only, see README provisional items)
 

@@ -161,6 +161,34 @@ jobs:
             echo "error: modules.dep for ${KVER} has no it87 entry" >&2; exit 1
           fi
           echo "it87.ko present for kernel ${KVER} and indexed in modules.dep"
+      - name: Verify boot-counting (bless) files in tarball
+        # The A/B bless path is only real if the image carries the
+        # systemd-bless-boot binary, its service and its generator (all in
+        # the systemd-boot package): a missing binary used to make
+        # boot-complete skip silently while the attempt counter expired.
+        # The listing is materialized once (no tar|grep pipe: under
+        # pipefail, grep -q quitting early reads as failure via SIGPIPE)
+        # so a failure can print the closest entries for diagnosis.
+        run: |
+          set -euo pipefail
+          tars=(out/dxp4800-host_*.tar)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar in out/" >&2; exit 1; }
+          tar tf "${TARBALL}" > /tmp/tar-list.txt
+          echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
+          for f in usr/lib/systemd/systemd-bless-boot \
+                   usr/lib/systemd/system/systemd-bless-boot.service \
+                   usr/lib/systemd/system-generators/systemd-bless-boot-generator; do
+            if grep -qE "(^|\./)${f}$" /tmp/tar-list.txt; then
+              echo "bless file present: $(grep -E "(^|\./)${f}$" /tmp/tar-list.txt | head -n 1)"
+            else
+              echo "error: ${f} missing from ${TARBALL} (systemd-boot package?)" >&2
+              echo "--- systemd entries actually in the tarball: ---" >&2
+              grep -E 'systemd-bless|systemd/boot|system-generators' /tmp/tar-list.txt >&2 || echo "(none)" >&2
+              exit 1
+            fi
+          done
+          echo "bless file set complete in ${TARBALL}"
       - name: QEMU boot test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
@@ -171,6 +199,20 @@ jobs:
           [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in out/" >&2; exit 1; }
           echo "testing ${RAW}"
           ./tests/qemu-boot-test.sh --image "${RAW}" --timeout 600
+      - name: QEMU boot-counting (bless) test
+        # Counted-UKI boot must end blessed (UKI renamed to the plain name),
+        # never silently skipped: the regression that let the attempt counter
+        # expire on hardware. Runs on a writable copy; the original stays
+        # untouched (re-verified by SHA256SUMS at publish time).
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          raws=(out/dxp4800-host_*.raw)
+          RAW="${raws[0]}"
+          [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in out/" >&2; exit 1; }
+          echo "testing boot counting on ${RAW}"
+          ./tests/qemu-bless-test.sh --image "${RAW}" --timeout 600
       - name: Generate SPDX SBOM
         run: |
           MANIFEST="out/manifest-disk.json"
