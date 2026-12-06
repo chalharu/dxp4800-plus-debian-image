@@ -151,7 +151,7 @@ MD="/dev/md0"
 "${SUDO[@]}" mkfs.vfat -F 32 -n ESP_DXP4800 "${MD}" >/dev/null
 "${SUDO[@]}" mkdir -p "${WORK}/md"
 "${SUDO[@]}" mount "${MD}" "${WORK}/md"
-"${SUDO[@]}" cp -a "${STAGE}/." "${WORK}/md/"
+"${SUDO[@]}" cp -r "${STAGE}/." "${WORK}/md/"  # plain cp: vfat has no ownership to preserve (install.sh does the same)
 "${SUDO[@]}" umount "${WORK}/md"
 ASSEMBLED="yes"
 "${SUDO[@]}" mdadm --stop "${MD}"

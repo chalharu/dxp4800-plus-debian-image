@@ -151,7 +151,7 @@ printf '%s\n' "[Match]" "Name=en* eth*" "" "[Network]" "DHCP=yes" \
 "${SUDO[@]}" mkfs.vfat -F 32 -n ESP_DXP4800 "${P1}" >/dev/null
 "${SUDO[@]}" mkdir -p "${WORK}/esp-mnt"
 "${SUDO[@]}" mount "${P1}" "${WORK}/esp-mnt"
-"${SUDO[@]}" cp -a "${ESPDIR}/." "${WORK}/esp-mnt/"
+"${SUDO[@]}" cp -r "${ESPDIR}/." "${WORK}/esp-mnt/"  # plain cp: vfat has no ownership to preserve
 "${SUDO[@]}" umount "${WORK}/esp-mnt"
 "${SUDO[@]}" losetup -d "${LOOP}"
 LOOP=""
