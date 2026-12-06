@@ -182,6 +182,9 @@ jobs:
           LOOP="$(sudo losetup --show -f "${LOOP_IMG}")"
           echo "loop device: ${LOOP}"
           ESPDIR="$(mktemp -d)"
+          # update.sh deploys into a mounted ESP (installer-created, with an
+          # EFI tree); emulate that mountpoint here.
+          mkdir -p "${ESPDIR}/EFI"
           cleanup() {
             sudo umount "${LOOP}" 2>/dev/null || true
             sudo losetup -d "${LOOP}" 2>/dev/null || true
