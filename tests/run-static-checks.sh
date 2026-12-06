@@ -134,6 +134,14 @@ check_grep installer/install.sh 'FAILED=0' "installer arms the trap only on fail
 check_grep installer/install.sh 'mkfs\.btrfs -f' "installer re-formats btrfs without prompting"
 check_grep updater/update.sh 'require btrfs btrfs-progs' "updater pre-checks btrfs with package hint"
 check_grep updater/update.sh 'require objcopy binutils' "updater pre-checks objcopy with package hint"
+# Pipefail trap: `producer | grep -q` reads as failure when grep quits
+# early (SIGPIPE 141 on the producer). Live pipes into grep -q are banned
+# in installer/update.sh (capture, then grep the variable/herestring).
+if grep -v '^[[:space:]]*#' installer/install.sh updater/update.sh | grep -E '\| grep -q'; then
+    bad "live pipe into grep -q in installer/update.sh (SIGPIPE under pipefail)"
+else
+    ok "no live pipe into grep -q in installer/update.sh"
+fi
 check_grep docs/install.md 'systemd-ukify' "install docs list systemd-ukify"
 check_grep docs/install.md 'binutils' "install docs list binutils"
 check_grep docs/install.md 'parted' "install docs list parted"

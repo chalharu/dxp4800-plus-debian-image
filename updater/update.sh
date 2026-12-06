@@ -204,10 +204,11 @@ if [[ "${ASSUME_YES}" -ne 1 ]]; then
     [[ "${confirm}" == "YES" ]] || { echo "aborted (no changes made)"; exit 1; }
 fi
 
-if ! blkid -o value -s TYPE "${ROOT_DEV}" 2>/dev/null | grep -qx "btrfs"; then
-    echo "error: ${ROOT_DEV} is not a btrfs filesystem (refusing to deploy)" >&2
-    exit 1
-fi
+# NOTE: no `blkid | grep -q` pipe here: under `set -o pipefail`, grep -q
+# quitting early on a match kills the producer with SIGPIPE (exit 141),
+# which would read as "no match". Compare the captured value instead.
+[[ "$(blkid -o value -s TYPE "${ROOT_DEV}" 2>/dev/null || true)" == "btrfs" ]] \
+    || { echo "error: ${ROOT_DEV} is not a btrfs filesystem (refusing to deploy)" >&2; exit 1; }
 if [[ ! -d "${ESP}/EFI" ]]; then
     echo "error: ESP mountpoint ${ESP} has no EFI directory (is the ESP mounted?)" >&2
     exit 1

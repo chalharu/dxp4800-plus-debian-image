@@ -330,7 +330,12 @@ fi
 for part in "${P1A}" "${P1B}" "${P2A}" "${P2B}" "${P3A}" "${P3B}"; do
     while IFS= read -r array; do
         [[ -n "${array}" ]] || continue
-        if mdadm --detail "${array}" 2>/dev/null | grep -qF "${part}"; then
+        # NOTE: no `mdadm --detail | grep -q` pipe here: under
+        # `set -o pipefail`, grep -q quitting early on a match kills mdadm
+        # with SIGPIPE (exit 141), which would read as "no match" and skip
+        # the stop. Capture first, then grep the variable.
+        detail="$(mdadm --detail "${array}" 2>/dev/null || true)"
+        if grep -qF -- "${part}" <<< "${detail}"; then
             echo "==> stopping stale array ${array} holding ${part}"
             run mdadm --stop "${array}"
         fi
