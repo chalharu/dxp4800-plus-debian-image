@@ -13,7 +13,9 @@ installer/    install.sh --disk1 --disk2 [--image] [--ssh-key]
    |           @slot-a @slot-b @persist @staging @containers (+ quotas)
    |           + 16 GiB reserved p3 per SSD (ZFS SLOG; created empty only,
    |           never formatted/mounted/assembled here)
-   |           systemd-boot + per-disk UEFI entries
+   |           systemd-boot (manual file layout: bootctl cannot drive md
+|           devices — installer copies EFI/systemd, EFI/BOOT, EFI/Linux,
+|           loader itself) + per-disk UEFI entries
    |  optionally calls updater/ to populate @slot-a
    v
 updater/      update.sh --slot auto --image <tar>

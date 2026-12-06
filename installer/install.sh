@@ -200,7 +200,8 @@ cat <<PLAN
   ${DEV1} + ${DEV2}:
     p1  1 GiB, type EF00  -> mdadm RAID1 ${MD_ESP} (metadata 1.0, appears as
                            plain FAT32 to firmware), mkfs.vfat -F32 -n ${ESP_LABEL}
-                           systemd-boot installed once; UEFI boot entries
+                           systemd-boot files copied manually (bootctl cannot
+                           drive md devices); UEFI boot entries
                            registered separately for each SSD
     p2  rest minus trailing 16 GiB, type 8300 -> btrfs RAID1 (-d raid1 -m raid1, label ${ROOT_LABEL})
                            degraded mount option so one SSD boots alone
@@ -290,9 +291,20 @@ run rmdir "${MNT}"
 
 echo "==> installing systemd-boot to ESP and registering per-disk UEFI entries"
 echo "    (ESP stays mounted until slot population finishes)"
+echo "    Manual file layout: bootctl cannot install onto an md device"
+echo "    (\"not located on a partitioned block device\"), so install.sh"
+echo "    copies the bootloader files itself. loader.conf stays the"
+echo "    updater's job (written when the slot UKI is deployed)."
 ESP_MNT="$(mktemp -d)"
 run mount "${MD_ESP}" "${ESP_MNT}"
-run bootctl --esp-path="${ESP_MNT}" install
+# systemd-bootx64.efi ships in the systemd-boot-efi package at this path
+# on the Live/rescue host (Debian trixie and Ubuntu noble alike).
+BOOTX64_SRC="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
+[[ -f "${BOOTX64_SRC}" ]] \
+    || { echo "error: ${BOOTX64_SRC} missing (install package 'systemd-boot-efi')" >&2; exit 1; }
+run mkdir -p "${ESP_MNT}/EFI/systemd" "${ESP_MNT}/EFI/BOOT" "${ESP_MNT}/EFI/Linux" "${ESP_MNT}/loader"
+run cp "${BOOTX64_SRC}" "${ESP_MNT}/EFI/systemd/systemd-bootx64.efi"
+run cp "${BOOTX64_SRC}" "${ESP_MNT}/EFI/BOOT/BOOTX64.EFI"
 for disk in "${DEV1}" "${DEV2}"; do
     run efibootmgr --create --disk "${disk}" --part 1 \
         --label "DXP4800 (${disk##*/})" \
