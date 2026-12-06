@@ -26,7 +26,8 @@ automatic fallback to the old slot on failure.
   [docs/tool-selection.md](docs/tool-selection.md).
 - `installer/` — `install.sh`: one-time disk layout on 2× 256 GiB NVMe
   (ESP mdadm RAID1 + btrfs RAID1 with `@slot-a/b`, `@persist`, `@staging`,
-  `@containers`, quotas, systemd-boot + per-disk UEFI entries).
+  `@containers`, quotas, + reserved 16 GiB p3 per SSD for ZFS SLOG
+  created empty only, systemd-boot + per-disk UEFI entries).
   See [docs/install.md](docs/install.md).
 - `updater/` — `update.sh`: deploy tarball to the inactive slot, build UKI
   with ukify, switch boot default with boot counting, seal slot read-only.

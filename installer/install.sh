@@ -9,7 +9,11 @@
 #
 # Layout per SSD (256 GiB-class NVMe only; anything else is refused):
 #   p1  1 GiB   EFI System Partition, mirrored with mdadm RAID1 (metadata 1.0)
-#   p2  rest    btrfs RAID1 across both disks (label dxp4800-root)
+#   p2  rest minus trailing 16 GiB  btrfs RAID1 across both disks
+#               (label dxp4800-root)
+#   p3  16 GiB  reserved for ZFS SLOG (mirrored log vdev); created empty only,
+#               never formatted, mounted, or consumed by this installer
+#               (log vdev assembly lives in site configuration, not here)
 #
 # Subvolumes (btrfs qgroup limits): @slot-a 32GiB, @slot-b 32GiB,
 # @persist 32GiB, @staging 32GiB, @containers 64GiB.
@@ -26,7 +30,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 DISK1=""; DISK2=""; IMAGE=""; IMAGE_SHA256=""; SSH_KEY=""; ZFS_POOLS=""
 DRY_RUN=0; ASSUME_YES=0
 
-usage() { sed -n '2,20p' "$0"; }
+usage() { sed -n '2,25p' "$0"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -198,8 +202,11 @@ cat <<PLAN
                            plain FAT32 to firmware), mkfs.vfat -F32 -n ${ESP_LABEL}
                            systemd-boot installed once; UEFI boot entries
                            registered separately for each SSD
-    p2  rest, type 8300  -> btrfs RAID1 (-d raid1 -m raid1, label ${ROOT_LABEL})
+    p2  rest minus trailing 16 GiB, type 8300 -> btrfs RAID1 (-d raid1 -m raid1, label ${ROOT_LABEL})
                            degraded mount option so one SSD boots alone
+    p3  16 GiB, type 8300 (dxp4800-slog) -> reserved for ZFS SLOG
+                           (mirrored log vdev); created empty only, never
+                           formatted or mounted here
     subvolumes (qgroup limits): @slot-a ${SLOT_Q}, @slot-b ${SLOT_Q},
                            @persist ${PERSIST_Q}, @staging ${STAGING_Q},
                            @containers ${CONTAINERS_Q}
@@ -239,7 +246,10 @@ for dev in "${DEV1}" "${DEV2}"; do
     run wipefs -a "${dev}"
     run sgdisk --zap-all "${dev}"
     run sgdisk -n 1:0:+1GiB -t 1:EF00 -c 1:ESP_DXP4800 "${dev}"
-    run sgdisk -n 2:0:0     -t 2:8300 -c 2:dxp4800-root "${dev}"
+    run sgdisk -n 2:0:-16GiB -t 2:8300 -c 2:dxp4800-root "${dev}"
+    run sgdisk -n 3:0:0      -t 3:8300 -c 3:dxp4800-slog "${dev}"
+    # p3 (dxp4800-slog) is intentionally left untouched from here on: no
+    # filesystem, no mount, no ZFS membership — reservation only.
 done
 run partprobe "${DEV1}" "${DEV2}"
 run udevadm settle

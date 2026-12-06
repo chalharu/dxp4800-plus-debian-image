@@ -25,7 +25,8 @@ and the health gate (minus ZFS) succeeded.
 ## NOT reproduced (hardware-only, see README provisional items)
 
 - Dual-SSD layout: QEMU boots a single disk. The mdadm ESP mirror
-  (metadata 1.0), btrfs RAID1 across two devices, per-disk UEFI entries, and
+  (metadata 1.0), btrfs RAID1 across two devices, reserved 16 GiB SLOG
+  p3 per SSD, per-disk UEFI entries, and
   single-SSD `degraded` boot are created only by `installer/install.sh` and
   require real hardware (or a two-disk QEMU setup with the installer — not
   yet automated in CI).

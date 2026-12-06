@@ -11,6 +11,8 @@ builder/      mkosi config + skeleton + build.sh
 installer/    install.sh --disk1 --disk2 [--image] [--ssh-key]
    |  creates: ESP mdadm RAID1 (metadata 1.0) + btrfs RAID1 layout
    |           @slot-a @slot-b @persist @staging @containers (+ quotas)
+   |           + 16 GiB reserved p3 per SSD (ZFS SLOG; created empty only,
+   |           never formatted/mounted/assembled here)
    |           systemd-boot + per-disk UEFI entries
    |  optionally calls updater/ to populate @slot-a
    v
