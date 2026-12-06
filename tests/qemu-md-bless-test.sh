@@ -164,6 +164,12 @@ echo "members: ${LOOP1}p1 + ${LOOP2}p1"
 printf 'yes\nyes\nyes\n' | "${SUDO[@]}" mdadm --create /dev/md0 --metadata=1.0 \
     --bitmap=none --level=1 --raid-devices=2 "${LOOP1}p1" "${LOOP2}p1" >/dev/null
 MD="/dev/md0"
+# Dump the raw v1.0 superblock region for diagnosis (sector math is part of
+# the validation: superblock must sit at (sectors-16)&~7 with matching
+# recorded offset, sane max_dev, zero pads, correct checksum).
+SB_DUMP_SKIP="$((ESP_SIZE - 16))"
+echo "--- raw superblock bytes (member A, last 8 sectors) ---"
+"${SUDO[@]}" dd if="${LOOP1}p1" bs=512 skip="${SB_DUMP_SKIP}" count=8 2>/dev/null | xxd | head -20 || true
 # Wait for the initial sync to finish: stopping mid-resync leaves a
 # resyncing-state superblock that a different kernel version may refuse to
 # import (observed: written under 6.8, rejected by 6.12). A fully clean
@@ -228,6 +234,17 @@ lsblk /dev/vda /dev/vdb > /dev/console 2>&1 || fail "vda/vdb not visible"
 # the kernel will not import a busy device into the array.
 umount /boot 2>/dev/null || true
 mddev=""
+# Probe first: superblock-free --build tells device-level problems apart
+# from superblock-validation ones (the observed 6.12 rejection happens at
+# validation). Torn down right after; the real assembly below is what /efi
+# ends up on.
+if out="$(mdadm --build /dev/md9 --level=1 --raid-devices=2 /dev/vda1 /dev/vdb1 2>&1)"; then
+    say "build probe: md9 assembled without superblock: ${out}"
+    say "build probe: $(cat /proc/mdstat | tr '\n' ' ')"
+    mdadm --stop /dev/md9 2>&1 || true
+else
+    say "build probe: even superblock-free assembly failed: ${out}"
+fi
 if grep -qE '^md[0-9]+ : active' /proc/mdstat 2>/dev/null; then
     mddev="/dev/$(grep -oE '^md[0-9]+' /proc/mdstat | head -n 1)"
     say "reusing auto-assembled ${mddev} (initrd/udev incremental assembly)"
