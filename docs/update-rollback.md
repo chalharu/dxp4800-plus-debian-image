@@ -30,7 +30,9 @@ see [docs/install.md](install.md)).
 
 What it does: verifies the checksum, recreates `@slot-<x>` read-write,
 extracts the tarball, installs key/gate config, picks the newest
-`vmlinuz`+`initrd` in the slot, removes BOTH the previous blessed
+`vmlinuz` plus its initrd (a loose `initrd.img-*`, or `.initrd`
+extracted from the bundled UKI when the tarball ships none — see the
+`/boot` contract in [docs/build.md](build.md)), removes BOTH the previous blessed
 (plain-name) and counted UKIs of that slot (a stale plain-name file would
 match the loader default glob and boot an old kernel — or bypass boot
 counting), builds `/EFI/Linux/dxp4800-slot-<x>+<tries>.efi` with ukify

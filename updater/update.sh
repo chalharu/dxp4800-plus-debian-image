@@ -174,6 +174,20 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     else
         echo "  [dry-run] no POOLS configured; slot ships without zfs-pools.conf (ZFS gate skipped)"
     fi
+    # Initrd source probe: mirror the deploy-time decision so a tarball
+    # without any initrd source fails here, not halfway through a deploy.
+    if TAR_LIST="$(tar tf "${IMAGE}" 2>/dev/null)"; then
+        if grep -qE '(^|\./)boot/initrd\.img-' <<< "${TAR_LIST}"; then
+            echo "  [dry-run] initrd: loose boot/initrd.img-* present in tarball"
+        elif grep -qE '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' <<< "${TAR_LIST}"; then
+            echo "  [dry-run] initrd: extract .initrd from bundled UKI via objcopy (no loose initrd in tarball)"
+        else
+            echo "error: tarball has no initrd source (neither boot/initrd.img-* nor a bundled boot/EFI/Linux/dxp4800-host-*.efi)" >&2
+            exit 2
+        fi
+    else
+        echo "  [dry-run] initrd: image not listable here; source decided at deploy time"
+    fi
     echo "  [dry-run] ukify build --linux=<slot>/boot/vmlinuz-* --initrd=<slot>/boot/initrd.img-* --cmdline='${CMDLINE}' --output=${ESP}/EFI/Linux/${NEW_UKI}"
     echo "  [dry-run] remove stale ${ESP}/EFI/Linux/dxp4800-slot-${SLOT}.efi and dxp4800-slot-${SLOT}+*.efi"
     echo "  [dry-run] set loader default to 'dxp4800-slot-${SLOT}*'"
@@ -260,8 +274,33 @@ pick_latest() {
 
 KERNEL="$(pick_latest "${MNT}/${TARGET_SUBVOL}/boot/vmlinuz-*")"
 INITRD="$(pick_latest "${MNT}/${TARGET_SUBVOL}/boot/initrd.img-*")"
-[[ -n "${KERNEL}" && -n "${INITRD}" ]] \
-    || { echo "error: no kernel/initrd found in deployed slot" >&2; exit 1; }
+[[ -n "${KERNEL}" ]] \
+    || { echo "error: no kernel (boot/vmlinuz-*) found in deployed slot" >&2; exit 1; }
+if [[ -z "${INITRD}" ]]; then
+    # Current build format: the initrd ships ONLY inside the bundled UKI
+    # (boot/EFI/Linux/dxp4800-host-<kver>.efi, .initrd section; its
+    # .cmdline is the raw-image console default, never slot boot params —
+    # see docs/build.md "/boot contract"). Materialize a loose
+    # boot/initrd.img-<kver> from it so ukify below sees its documented
+    # input. Pair with the deployed kernel version when possible.
+    KVER="${KERNEL##*/vmlinuz-}"
+    SLOT_BOOT="${MNT}/${TARGET_SUBVOL}/boot"
+    BUNDLED=""
+    [[ -f "${SLOT_BOOT}/EFI/Linux/dxp4800-host-${KVER}.efi" ]] \
+        && BUNDLED="${SLOT_BOOT}/EFI/Linux/dxp4800-host-${KVER}.efi"
+    [[ -z "${BUNDLED}" ]] \
+        && BUNDLED="$(pick_latest "${SLOT_BOOT}/EFI/Linux/dxp4800-host-*.efi")"
+    [[ -n "${BUNDLED}" ]] \
+        || { echo "error: no loose initrd (boot/initrd.img-*) and no bundled UKI (boot/EFI/Linux/dxp4800-host-*.efi) in deployed slot" >&2; exit 1; }
+    command -v objcopy >/dev/null \
+        || { echo "error: objcopy missing (install package 'binutils'): needed to extract .initrd from ${BUNDLED##*/}" >&2; exit 1; }
+    echo "==> extracting initrd from bundled UKI ${BUNDLED##*/}"
+    INITRD="${SLOT_BOOT}/initrd.img-${KVER}"
+    objcopy -O binary --only-section=.initrd "${BUNDLED}" "${INITRD}" \
+        || { echo "error: cannot extract .initrd from ${BUNDLED} (bundled UKI without an .initrd section?)" >&2; exit 1; }
+    [[ -s "${INITRD}" ]] \
+        || { echo "error: extracted initrd is empty: ${INITRD}" >&2; exit 1; }
+fi
 echo "kernel: ${KERNEL##*/}"
 echo "initrd: ${INITRD##*/}"
 
