@@ -8,14 +8,17 @@
 #      the single UKI under EFI/Linux/ to the counted form <stub>+3.efi
 #      (the same single-number form updater/update.sh installs).
 #   2. Point loader/loader.conf `default` at the counted file and patch the
-#      copy's /etc/fstab so the guest mounts THIS ESP at /efi
-#      (PARTUUID-based, test-copy-only: the shipped fstab targets the
-#      hardware mdadm ESP by LABEL and would not match here).
+#      copy's /etc/fstab so the guest mounts THIS ESP at /efi by kernel
+#      device path (/dev/vda1: the script boots a single virtio disk, so
+#      the ESP is always the first partition and the node exists without
+#      waiting for udev symlinks. Test-copy-only: the shipped fstab
+#      targets the hardware mdadm ESP by LABEL and would not match here).
 #   3. Boot the copy under OVMF (writable, no -snapshot), wait for
 #      DXP4800_BOOT_COMPLETE_OK *and* the "blessed via systemd-bless-boot"
 #      console line (a silent skip must NOT pass this test).
 #   4. Re-mount the ESP and assert the UKI was renamed back to the plain
-#      name with no `+` file left: that rename IS the bless.
+#      name with no `+` file left: that rename IS the bless. The ESP state
+#      is dumped even on failure so a red run stays diagnosable.
 #
 # Fails (non-zero) when: no UKI found, boot marker missing, bless line
 # missing (e.g. bless binary absent from the image), or the counted file
@@ -57,22 +60,21 @@ cp --reflink=auto "${IMAGE}" "${COPY}"
 # --- partition map -------------------------------------------------------
 SECTOR_SIZE="$(sfdisk -d "${COPY}" | awk -F'[ :]+' '/sector-size/ {print $NF; exit}')"
 [[ "${SECTOR_SIZE}" =~ ^[0-9]+$ ]] || SECTOR_SIZE=512
-ESP_START=""; ESP_SIZE=""; ESP_UUID=""; ROOT_START=""; ROOT_SIZE=0
+ESP_START=""; ESP_SIZE=""; ROOT_START=""; ROOT_SIZE=0
 while IFS= read -r line; do
     [[ "${line}" =~ ^[^:]+[0-9]+[[:space:]]*: ]] || continue
     start="$(sed -n 's/.*start=[[:space:]]*\([0-9]*\).*/\1/p' <<< "${line}")"
     size="$(sed -n 's/.*size=[[:space:]]*\([0-9]*\).*/\1/p' <<< "${line}")"
     type="$(sed -n 's/.*type=\([^,]*\).*/\1/p' <<< "${line}" | tr '[:lower:]' '[:upper:]')"
-    uuid="$(sed -n 's/.*uuid=\([^,]*\).*/\1/p' <<< "${line}")"
     if [[ "${type}" == "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" ]]; then
-        ESP_START="${start}"; ESP_SIZE="${size}"; ESP_UUID="${uuid}"
+        ESP_START="${start}"; ESP_SIZE="${size}"
     elif (( size > ROOT_SIZE )); then
         ROOT_START="${start}"; ROOT_SIZE="${size}"
     fi
 done < <(sfdisk -d "${COPY}")
-[[ -n "${ESP_START}" && -n "${ROOT_START}" && -n "${ESP_UUID}" ]] \
+[[ -n "${ESP_START}" && -n "${ROOT_START}" ]] \
     || { echo "error: ESP or root partition not found in ${COPY} (sfdisk -d output unexpected)" >&2; exit 2; }
-echo "ESP: start=${ESP_START} size=${ESP_SIZE} uuid=${ESP_UUID} (sector=${SECTOR_SIZE})"
+echo "ESP: start=${ESP_START} size=${ESP_SIZE} (sector=${SECTOR_SIZE})"
 echo "root: start=${ROOT_START} size=${ROOT_SIZE}"
 
 ESP_OFF=$((ESP_START * SECTOR_SIZE)); ESP_LIM=$((ESP_SIZE * SECTOR_SIZE))
@@ -107,9 +109,11 @@ trap 'root_cleanup; cleanup_work' EXIT
 FSTAB="${WORK}/root/etc/fstab"
 [[ -f "${FSTAB}" ]] || { echo "error: no etc/fstab in guest root" >&2; exit 1; }
 # Comment out the hardware /efi line (LABEL=ESP_DXP4800, mdadm mirror) and
-# mount this copy's ESP by PARTUUID instead. Test-copy-only change.
+# mount this copy's ESP by kernel device path instead (/dev/vda1: this
+# script boots exactly one virtio disk, so the ESP is its first partition;
+# the devtmpfs node exists long before udev symlinks). Test-copy-only.
 "${SUDO[@]}" sed -i -E 's|^([[:space:]]*[^#[:space:]].*[[:space:]]/efi[[:space:]])|# bless-test disabled: \1|' "${FSTAB}"
-printf 'PARTUUID=%s  /efi  vfat  defaults,nofail  0  2\n' "${ESP_UUID}" | "${SUDO[@]}" tee -a "${FSTAB}" >/dev/null
+printf '/dev/vda1  /efi  vfat  defaults,nofail  0  2\n' | "${SUDO[@]}" tee -a "${FSTAB}" >/dev/null
 echo "--- guest fstab /efi lines ---"
 grep -E '/efi' "${FSTAB}" || true
 "${SUDO[@]}" umount "${WORK}/root"
@@ -186,43 +190,47 @@ done
 stop_qemu
 save_artifact
 
+# --- post-boot ESP state (always dumped, even on failure) ------------------
+"${SUDO[@]}" mount -o "loop,offset=${ESP_OFF},sizelimit=${ESP_LIM},ro" "${COPY}" "${WORK}/esp" \
+    || { echo "FAIL: cannot re-mount ESP for inspection" >&2; exit 1; }
+mapfile -t AFTER < <(ls "${WORK}/esp"/EFI/Linux/ || true)
+"${SUDO[@]}" umount "${WORK}/esp"
+echo "EFI/Linux after boot: ${AFTER[*]:-<empty>}"
+
+FAILURES=0
 if [[ "${BOOTED}" -ne 1 ]]; then
     echo "--- serial tail ---"
     tail -n 40 "${SERIAL_LOG}" || true
     echo "-------------------"
     echo "FAIL: ${MARKER} not found in serial log" >&2
-    exit 1
+    FAILURES=1
+else
+    echo "boot-complete marker observed after $((SECONDS - START))s"
 fi
-echo "boot-complete marker observed after $((SECONDS - START))s"
-if ! grep -qF "${BLESSED}" "${SERIAL_LOG}"; then
-    echo "--- serial tail ---"
-    tail -n 40 "${SERIAL_LOG}" || true
-    echo "-------------------"
+if ! grep -qF "${BLESSED}" "${SERIAL_LOG}" 2>/dev/null; then
     echo "FAIL: bless line '${BLESSED}' missing: the counted boot was skipped, not blessed" >&2
-    exit 1
+    FAILURES=1
+else
+    echo "bless line observed: counted boot was blessed, not skipped"
 fi
-echo "bless line observed: counted boot was blessed, not skipped"
-
-# --- post-boot ESP: counted file must be gone, plain name back ------------
-"${SUDO[@]}" mount -o "loop,offset=${ESP_OFF},sizelimit=${ESP_LIM},ro" "${COPY}" "${WORK}/esp"
-mapfile -t AFTER < <(ls "${WORK}/esp"/EFI/Linux/ || true)
-"${SUDO[@]}" umount "${WORK}/esp"
-echo "EFI/Linux after boot: ${AFTER[*]}"
 leftover=0
 for f in "${AFTER[@]}"; do
     if [[ "${f}" == *"+"* ]]; then
-        echo "FAIL: counted UKI still present after bless: ${f}" >&2
+        echo "FAIL: counted UKI still present after boot: ${f}" >&2
         leftover=1
     fi
 done
-[[ "${leftover}" -eq 0 ]] || exit 1
+[[ "${leftover}" -eq 0 ]] || FAILURES=1
 found=0
 for f in "${AFTER[@]}"; do
     [[ "${f}" == "${UKI_BASE}" ]] && found=1
 done
 if [[ "${found}" -ne 1 ]]; then
     echo "FAIL: plain UKI ${UKI_BASE} not restored by bless (files: ${AFTER[*]})" >&2
-    exit 1
+    FAILURES=1
 fi
 
+if [[ "${FAILURES}" -ne 0 ]]; then
+    exit 1
+fi
 echo "PASS: counted UKI ${COUNTED} renamed back to ${UKI_BASE} by bless"
