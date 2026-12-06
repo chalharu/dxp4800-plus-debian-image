@@ -121,6 +121,18 @@ check_grep() { # <file> <pattern> <label>
 }
 check_grep installer/install.sh 'DEV1.*!=.*DEV2' "installer compares resolved devices (alias rejection)"
 check_grep installer/install.sh 'dxp4800-slog' "installer creates reserved p3 (dxp4800-slog)"
+check_grep installer/install.sh 'systemd-bootx64\.efi' "installer stages the bootloader binary path"
+check_grep installer/install.sh 'EFI/systemd/systemd-bootx64\.efi' "installer copies the bootloader to EFI/systemd"
+check_grep installer/install.sh 'EFI/BOOT/BOOTX64\.EFI' "installer copies the fallback bootloader to EFI/BOOT"
+check_grep installer/install.sh 'EFI/Linux.*loader' "installer creates the UKI and loader directories"
+check_grep installer/install.sh 'systemd-boot-efi' "installer names the package providing the bootloader"
+check_grep installer/install.sh 'efibootmgr --create' "installer still registers per-disk UEFI entries"
+check_grep installer/install.sh 'loader\.conf stays the' "installer leaves loader.conf to the updater"
+if grep -qE '(^|[[:space:]])run bootctl|bootctl --' installer/install.sh; then
+    bad "installer still invokes bootctl (cannot drive md devices)"
+else
+    ok "installer no longer invokes bootctl"
+fi
 check_grep installer/install.sh '2:0:-16GiB' "installer shrinks p2 to reserve trailing 16 GiB"
 check_grep installer/install.sh 'SERIAL' "installer compares disk serials"
 check_grep installer/install.sh 'MOUNTPOINTS|holders' "installer refuses mounted/in-use disks"
