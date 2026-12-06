@@ -228,26 +228,13 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     exit 0
 fi
 
-echo ""
-if [[ "${ASSUME_YES}" -eq 1 ]]; then
-    echo "Proceeding (--yes given)."
-else
-    echo "WARNING: the next step DESTROYS all data on ${DEV1} and ${DEV2}."
-    read -r -p "Type YES in capitals to continue: " confirm
-    [[ "${confirm}" == "YES" ]] || { echo "aborted (no changes made)"; exit 1; }
-fi
-
-command -v sgdisk >/dev/null || { echo "error: sgdisk (gdisk) missing" >&2; exit 1; }
-command -v mdadm >/dev/null || { echo "error: mdadm missing" >&2; exit 1; }
-command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing" >&2; exit 1; }
-
 # All host commands this installer (and the updater it calls) invoke,
 # with the package that provides each on a Debian 13 live host. Checked
 # here — after the dry-run exit, before the YES gate — so a missing tool
 # aborts up front naming its package instead of failing mid-layout.
-# (bootctl is intentionally absent: the ESP is laid out by hand because
-# bootctl cannot drive md devices. ukify/objcopy run inside update.sh but
-# are checked here too so one pass covers the whole install.)
+# (ukify/objcopy run inside update.sh but are checked here too so one
+# pass covers the whole install. bootctl is required only while this
+# installer still invokes it; see below.)
 require() { # <command> <package>
     command -v "$1" >/dev/null 2>&1 \
         || { echo "error: $1 missing (install package '$2' on the Live/rescue host)" >&2; exit 1; }
@@ -296,6 +283,16 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+
+echo ""
+if [[ "${ASSUME_YES}" -eq 1 ]]; then
+    echo "Proceeding (--yes given)."
+else
+    echo "WARNING: the next step DESTROYS all data on ${DEV1} and ${DEV2}."
+    read -r -p "Type YES in capitals to continue: " confirm
+    [[ "${confirm}" == "YES" ]] || { echo "aborted (no changes made)"; exit 1; }
+fi
+
 
 for dev in "${DEV1}" "${DEV2}"; do
     echo "==> partitioning ${dev}"
