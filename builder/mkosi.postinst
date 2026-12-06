@@ -32,11 +32,15 @@ fi
 # 3. Fail the build if unexpected login-capable accounts exist. Only the
 # fixed system accounts (UID < 1000, plus `nobody` at 65534) may be present:
 # any regular user (UID >= 1000) means site/personal configuration leaked
-# into the image.
-if [[ -f "${BUILDROOT}/etc/passwd" ]] && \
-    awk -F: '$3 >= 1000 && $1 != "nobody" { print }' "${BUILDROOT}/etc/passwd" | grep -q .; then
+# into the image. (Capture-then-test: piping awk straight into grep -q
+# races under pipefail when grep quits early — see SC2337.)
+BAD_USERS=""
+if [[ -f "${BUILDROOT}/etc/passwd" ]]; then
+    BAD_USERS="$(awk -F: '$3 >= 1000 && $1 != "nobody" { print }' "${BUILDROOT}/etc/passwd")"
+fi
+if [[ -n "${BAD_USERS}" ]]; then
     echo "postinst: refusing: regular user account(s) baked into the image:" >&2
-    awk -F: '$3 >= 1000 && $1 != "nobody" { print "  " $0 }' "${BUILDROOT}/etc/passwd" >&2
+    while IFS= read -r line; do echo "  ${line}" >&2; done <<< "${BAD_USERS}"
     exit 1
 fi
 if compgen -G "${BUILDROOT}/root/.ssh/authorized_keys*" > /dev/null \

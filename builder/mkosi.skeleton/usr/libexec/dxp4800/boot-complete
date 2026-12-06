@@ -173,7 +173,10 @@ if [[ -n "${POOLS:-}" ]]; then
     command -v zpool >/dev/null 2>&1 || fail "zpool(8) missing but POOLS is set"
     # shellcheck disable=SC2086
     for pool in ${POOLS}; do
-        if ! zpool list -H -o name 2>/dev/null | grep -qx "${pool}"; then
+        # Capture-then-grep (never `zpool list | grep -q`: grep -q quitting
+        # early kills the producer with SIGPIPE under pipefail — see SC2337).
+        POOL_LIST="$(zpool list -H -o name 2>/dev/null || true)"
+        if ! grep -qx "${pool}" <<< "${POOL_LIST}"; then
             log "importing pool ${pool}"
             zpool import -o cachefile=none "${pool}" \
                 || fail "cannot import ZFS pool '${pool}'"

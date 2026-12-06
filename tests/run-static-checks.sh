@@ -138,12 +138,14 @@ tar -cf /tmp/case-loose.tar -C "${TDIR}/loose" boot
 tar -cf /tmp/case-bundled.tar -C "${TDIR}/bundled" boot
 tar -cf /tmp/case-bare.tar -C "${TDIR}/bare" boot
 rm -rf "${TDIR}"
-if ./updater/update.sh --slot a --image /tmp/case-loose.tar --dry-run 2>/dev/null | grep -q "initrd: loose"; then
+CASE_OUT="$(./updater/update.sh --slot a --image /tmp/case-loose.tar --dry-run 2>/dev/null || true)"
+if grep -q "initrd: loose" <<< "${CASE_OUT}"; then
     ok "updater dry-run sees the loose initrd"
 else
     bad "updater dry-run sees the loose initrd"
 fi
-if ./updater/update.sh --slot a --image /tmp/case-bundled.tar --dry-run 2>/dev/null | grep -q "extract .initrd from bundled UKI"; then
+CASE_OUT="$(./updater/update.sh --slot a --image /tmp/case-bundled.tar --dry-run 2>/dev/null || true)"
+if grep -q "extract .initrd from bundled UKI" <<< "${CASE_OUT}"; then
     ok "updater dry-run plans objcopy extraction from the bundled UKI"
 else
     bad "updater dry-run plans objcopy extraction from the bundled UKI"
@@ -214,13 +216,23 @@ check_grep installer/install.sh 'FAILED=0' "installer arms the trap only on fail
 check_grep installer/install.sh 'mkfs\.btrfs -f' "installer re-formats btrfs without prompting"
 check_grep updater/update.sh 'require btrfs btrfs-progs' "updater pre-checks btrfs with package hint"
 check_grep updater/update.sh 'require objcopy binutils' "updater pre-checks objcopy with package hint"
-# Pipefail trap: `producer | grep -q` reads as failure when grep quits
-# early (SIGPIPE 141 on the producer). Live pipes into grep -q are banned
-# in installer/update.sh (capture, then grep the variable/herestring).
-if grep -v '^[[:space:]]*#' installer/install.sh updater/update.sh | grep -E '\| grep -q'; then
-    bad "live pipe into grep -q in installer/update.sh (SIGPIPE under pipefail)"
+# Pipefail trap: `producer | grep -q/-m/-L` reads as failure when grep quits
+# early (SIGPIPE 141 on the producer; linter-service flags it as SC2337).
+# Live pipes into grep -q are banned in every repo shell script and in the
+# workflow run: blocks (capture, then grep the variable/herestring).
+# (Full-line comments are excluded: they document the ban itself.)
+if grep -v '^[[:space:]]*#' installer/install.sh updater/update.sh updater/provision-admin.sh \
+        builder/build.sh builder/mkosi.build builder/mkosi.postinst builder/mkosi.finalize \
+        tests/*.sh builder/mkosi.skeleton/usr/libexec/dxp4800/* \
+    | grep -E '[^|]\| grep -[qmL]'; then
+    bad "live pipe into grep -q/-m/-L (SIGPIPE under pipefail, SC2337)"
 else
-    ok "no live pipe into grep -q in installer/update.sh"
+    ok "no live pipe into grep -q/-m/-L in shell scripts"
+fi
+if grep -E '^\s*[^#]*\| grep -[qmL]' .github/workflows/ci.yml; then
+    bad "live pipe into grep -q/-m/-L in ci.yml run blocks (SC2337)"
+else
+    ok "no live pipe into grep -q/-m/-L in ci.yml"
 fi
 check_grep docs/install.md 'systemd-ukify' "install docs list systemd-ukify"
 check_grep docs/install.md 'binutils' "install docs list binutils"

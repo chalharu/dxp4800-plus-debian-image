@@ -164,8 +164,11 @@ jobs:
           fi
           # depmod must have indexed the module during the build (finalize):
           # without the modules.dep entry, modprobe it87 would not resolve.
+          # (Capture-then-grep: piping tar straight into grep -q races under
+          # pipefail when grep quits early — see SC2337.)
           DEP="${KO_PATHS[0]%updates/it87.ko}modules.dep"
-          if ! tar xOf "${TARBALL}" "${DEP}" | grep -q "updates/it87.ko"; then
+          DEP_CONTENT="$(tar xOf "${TARBALL}" "${DEP}")"
+          if ! grep -q "updates/it87.ko" <<< "${DEP_CONTENT}"; then
             echo "error: modules.dep for ${KVER} has no it87 entry" >&2; exit 1
           fi
           echo "it87.ko present for kernel ${KVER} and indexed in modules.dep"
