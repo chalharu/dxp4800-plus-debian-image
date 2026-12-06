@@ -23,7 +23,10 @@ confirmation. `--dry-run` prints every step without changing anything.
 `--config update.conf` (from site configuration) adds UKI signing keys, the
 `POOLS` list, and is written into the slot as
 `/etc/dxp4800/zfs-pools.conf` for the boot health gate. `--ssh-key`
-installs the admin public key into the slot.
+installs the admin public key into the slot; with `--admin-user <name>`
+the updater additionally provisions that key-only login (user +
+`Match User` sshd mapping + NOPASSWD sudo, posture unchanged —
+see [docs/install.md](install.md)).
 
 What it does: verifies the checksum, recreates `@slot-<x>` read-write,
 extracts the tarball, installs key/gate config, picks the newest

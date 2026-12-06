@@ -54,6 +54,14 @@ updater/      update.sh --slot auto --image <tar>
   each slot by the updater from site configuration — it is not baked into
   the image, so the plain image stays testable without pools.
 
+## Who can log in (bootstrap)
+
+The image defines no users, passwords or keys. The updater's
+`--ssh-key` + `--admin-user` pair is the only login bootstrap: key-only
+account (locked password), `Match User` key mapping, NOPASSWD sudo —
+with SSH posture (`PasswordAuthentication no`, `PermitRootLogin no`)
+unchanged. Details in [docs/install.md](install.md) ("First login").
+
 ## Shared, slot-independent state
 
 - `@persist`: SSH host keys (`/persist/ssh`, generated on first boot),

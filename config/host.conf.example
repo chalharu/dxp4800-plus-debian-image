@@ -24,3 +24,8 @@ ZRAM_SIZE_MB="4096"
 # it decodes to "this-is-a-dummy-key-do-not-use-it" and must be replaced.
 # NEVER commit a real public key to this repository.
 ADMIN_SSH_PUBLIC_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHRoaXMtaXMtYS1kdW1teS1rZXktZG8tbm90LXVzZS1pdA== placeholder@example.invalid"
+
+# Primary admin username. The image itself defines no users; pass this with
+# updater --admin-user together with --ssh-key to provision the key-only
+# login (sshd Match mapping + NOPASSWD sudo). DUMMY value.
+ADMIN_USER="admin"

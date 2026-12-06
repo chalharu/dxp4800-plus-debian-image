@@ -3,8 +3,8 @@
 #
 # Usage:
 #   update.sh --slot a|b|auto --image <tarball> [--sha256 <file|hex>]
-#             [--ssh-key key.pub] [--root-dev /dev/...] [--esp /efi]
-#             [--tries N] [--config update.conf] [--dry-run] [--yes]
+#             [--ssh-key key.pub] [--admin-user <name>] [--root-dev /dev/...]
+#             [--esp /efi] [--tries N] [--config update.conf] [--dry-run] [--yes]
 #
 # Flow:
 #   1. Resolve target slot (auto = the one NOT currently booted).
@@ -12,7 +12,9 @@
 #      SHA256SUMS next to every image; deploying unverified bytes as root
 #      is refused by policy, hence the loud warning when omitted).
 #   3. Recreate @slot-<x> (read-write), extract the tarball, install the
-#      admin SSH key and the ZFS pool gate config when provided.
+#      admin SSH key, provision the admin user when --admin-user is given
+#      (key-only account + sshd Match mapping + NOPASSWD sudo), and write
+#      the ZFS pool gate config when provided.
 #   4. Build a UKI with ukify from the slot's kernel+initrd. The kernel
 #      command line pins the slot and mounts it read-only:
 #      root=LABEL=dxp4800-root rootflags=subvol=@slot-<x>,degraded ro
@@ -29,10 +31,12 @@
 # the bootloader's attempt counter falls back to the previous slot.
 set -euo pipefail
 
-SLOT="auto"; IMAGE=""; IMAGE_SHA256=""; SSH_KEY=""
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+SLOT="auto"; IMAGE=""; IMAGE_SHA256=""; SSH_KEY=""; ADMIN_USER=""
 ROOT_DEV=""; ESP="/efi"; TRIES=3; CONFIG=""; DRY_RUN=0; ASSUME_YES=0
 
-usage() { sed -n '2,25p' "$0"; }
+usage() { sed -n '2,27p' "$0"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -40,6 +44,7 @@ while [[ $# -gt 0 ]]; do
         --image) IMAGE="${2:?}"; shift 2 ;;
         --sha256) IMAGE_SHA256="${2:?}"; shift 2 ;;
         --ssh-key) SSH_KEY="${2:?}"; shift 2 ;;
+        --admin-user) ADMIN_USER="${2:?}"; shift 2 ;;
         --root-dev) ROOT_DEV="${2:?}"; shift 2 ;;
         --esp) ESP="${2:?}"; shift 2 ;;
         --tries) TRIES="${2:?}"; shift 2 ;;
@@ -52,6 +57,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "${IMAGE}" ]] || { echo "error: --image <tarball> is required" >&2; exit 2; }
+if [[ -n "${ADMIN_USER}" ]]; then
+    [[ -n "${SSH_KEY}" ]] \
+        || { echo "error: --admin-user requires --ssh-key (the key mapped to that user)" >&2; exit 2; }
+    [[ "${ADMIN_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] \
+        || { echo "error: --admin-user must match ^[a-z_][a-z0-9_-]{0,31}$" >&2; exit 2; }
+fi
 [[ "${SLOT}" == a || "${SLOT}" == b || "${SLOT}" == auto ]] \
     || { echo "error: --slot must be a, b, or auto" >&2; exit 2; }
 [[ "${TRIES}" =~ ^[0-9]+$ && "${TRIES}" -ge 1 ]] \
@@ -154,6 +165,9 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     if [[ -n "${SSH_KEY}" ]]; then
         echo "  [dry-run] install ${SSH_KEY} -> ${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d/admin.pub"
     fi
+    if [[ -n "${ADMIN_USER}" ]]; then
+        echo "  [dry-run] provision admin user ${ADMIN_USER} (key-only, sshd Match, NOPASSWD sudo)"
+    fi
     if [[ -n "${POOLS}" ]]; then
         # shellcheck disable=SC2086
         echo "  [dry-run] write ${TARGET_SUBVOL}/etc/dxp4800/zfs-pools.conf (POOLS=\"${POOLS}\")"
@@ -218,8 +232,12 @@ if [[ -n "${SSH_KEY}" ]]; then
     mkdir -p "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d"
     cp "${SSH_KEY}" "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d/admin.pub"
     chmod 644 "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d/admin.pub"
-    echo "    NOTE: map the key to the admin user in site configuration; the"
-    echo "    image itself defines no users (see docs/install.md)."
+fi
+
+if [[ -n "${ADMIN_USER}" ]]; then
+    echo "==> provisioning admin user ${ADMIN_USER} into slot"
+    "${SCRIPT_DIR}/provision-admin.sh" --root "${MNT}/${TARGET_SUBVOL}" \
+        --user "${ADMIN_USER}" --ssh-key "${SSH_KEY}"
 fi
 
 if [[ -n "${POOLS}" ]]; then
