@@ -59,8 +59,11 @@ cleanup() {
         "${SUDO[@]}" userdel -r "${TEMP_USER}" 2>/dev/null || true
     fi
     # Fixture trees may hold root-owned files (sudo provisioning, key dirs
-    # with 644/440 modes): remove privileged so the temp dir never leaks.
+    # with 644/440 modes): remove privileged so the temp dirs never leak.
     "${SUDO[@]}" rm -rf "${FAKE}" 2>/dev/null || rm -rf "${FAKE}" || true
+    if [[ -n "${AUTHBASE:-}" ]]; then
+        "${SUDO[@]}" rm -rf "${AUTHBASE}" 2>/dev/null || true
+    fi
 }
 trap cleanup EXIT
 
@@ -253,6 +256,14 @@ done
 echo "== live sshd key-auth (StrictModes proof) =="
 # sshd -T only parses; the hardware regression (bad ownership/modes) passed
 # parsing. This section boots a real fixture sshd and logs into it.
+#
+# The fixture lives under /run (root-owned, never group/world-writable),
+# NOT under /tmp: sshd StrictModes checks every component of the resolved
+# key path, and /tmp is mode 1777, so a /tmp fixture would be refused for
+# the wrong reason and mask the real verdict.
+AUTHBASE="/run/dxptest-auth-$$"
+"${SUDO[@]}" mkdir -p "${AUTHBASE}"
+"${SUDO[@]}" chown "$(id -u):$(id -g)" "${AUTHBASE}"
 ME_UID="$(id -u)"; ME_NAME="$(id -un)"
 if [[ "${ME_UID}" -ge 1000 && "${ME_NAME}" != "nobody" ]]; then
     TESTU="${ME_NAME}"; TESTU_UID="${ME_UID}"; TESTU_GID="$(id -g)"
@@ -263,7 +274,7 @@ else
     TEMP_USER="${TESTU}"
     TESTU_UID="$(id -u "${TESTU}")"; TESTU_GID="$(id -g "${TESTU}")"
 fi
-SLOT2="${FAKE}/slot2"
+SLOT2="${AUTHBASE}/slot2"
 mkdir -p "${SLOT2}/etc/ssh/sshd_config.d" "${SLOT2}/etc/sudoers.d" "${SLOT2}/home/${TESTU}"
 cat > "${SLOT2}/etc/passwd" <<EOF
 root:x:0:0:root:/root:/bin/bash
@@ -338,14 +349,20 @@ else
     bad "fixture sshd started (see ${FAKE}/sshd.log)"
 fi
 if [[ -n "${STARTED_PORT}" ]]; then
-    if ssh -i "${FAKE}/authkey" -p "${STARTED_PORT}" \
+    # Capture-then-grep (never `ssh | grep -q`: grep -q quitting early can
+    # SIGPIPE the producer under pipefail and flake the verdict).
+    SSH_PROBE="$(ssh -i "${FAKE}/authkey" -p "${STARTED_PORT}" \
             -o BatchMode=yes -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
-            "${TESTU}@127.0.0.1" "echo SSH_AUTH_OK" 2>"${FAKE}/ssh.out" | grep -qx 'SSH_AUTH_OK'; then
+            "${TESTU}@127.0.0.1" "echo SSH_AUTH_OK" 2>"${FAKE}/ssh.out" || true)"
+    if grep -qx 'SSH_AUTH_OK' <<< "${SSH_PROBE}"; then
         ok "key login as ${TESTU} succeeds against fixture sshd"
     else
         bad "key login as ${TESTU} succeeds against fixture sshd"
         tail -n 5 "${FAKE}/ssh.out" || true
+        echo "--- fixture sshd log tail ---"
+        "${SUDO[@]}" cat "${FAKE}/sshd.log" 2>/dev/null | tail -n 15 || true
+        echo "-----------------------------"
     fi
     ssh-keygen -t ed25519 -N "" -f "${FAKE}/wrongkey" -q
     if ssh -i "${FAKE}/wrongkey" -p "${STARTED_PORT}" \
