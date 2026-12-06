@@ -17,8 +17,8 @@
 #      DXP4800_BOOT_COMPLETE_OK *and* the "blessed via systemd-bless-boot"
 #      console line (a silent skip must NOT pass this test).
 #   4. Re-mount the ESP and assert the UKI was renamed back to the plain
-#      name with no `+` file left: that rename IS the bless. The ESP state
-#      is dumped even on failure so a red run stays diagnosable.
+#      name (the counted file is gone): that rename IS the bless. The ESP
+#      state is dumped even on failure so a red run stays diagnosable.
 #
 # Fails (non-zero) when: no UKI found, boot marker missing, bless line
 # missing (e.g. bless binary absent from the image), or the counted file
@@ -213,9 +213,12 @@ if ! grep -qF "${BLESSED}" "${SERIAL_LOG}" 2>/dev/null; then
 else
     echo "bless line observed: counted boot was blessed, not skipped"
 fi
+# The counted name is gone only when bless renamed it back: the plain
+# Debian kernel version itself contains '+' (6.12.113+deb13), so match the
+# exact counted file instead of any '+'.
 leftover=0
 for f in "${AFTER[@]}"; do
-    if [[ "${f}" == *"+"* ]]; then
+    if [[ "${f}" == "${COUNTED}" ]]; then
         echo "FAIL: counted UKI still present after boot: ${f}" >&2
         leftover=1
     fi
