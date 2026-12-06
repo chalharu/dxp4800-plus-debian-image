@@ -391,11 +391,13 @@ UKI_ARGS=(build --linux="${KERNEL}" --initrd="${INITRD}"
 # generic "Debian GNU/Linux" and operators cannot tell slot-a from slot-b
 # in the systemd-boot menu. ukify embeds this file as the UKI .osrel
 # section; bootctl list / the menu then show "DXP4800 slot-<x> (<ver>)".
+# (ukify takes the file with @path syntax: a bare path would be embedded
+# as literal text, see ukify resolve_at_path/Section.create.)
 OSREL_TMP="$(mktemp)"
 printf '%s\n' "NAME=DXP4800" "ID=dxp4800" \
     "VERSION=${IMAGE_VERSION} slot ${SLOT}" "VERSION_ID=${IMAGE_VERSION}" \
     "PRETTY_NAME=\"DXP4800 slot-${SLOT} (${IMAGE_VERSION})\"" > "${OSREL_TMP}"
-UKI_ARGS+=(--os-release="${OSREL_TMP}")
+UKI_ARGS+=(--os-release="@${OSREL_TMP}")
 # Unsigned by default (Secure Boot OFF). Signing keys, when introduced, come
 # from external site configuration only (see --config).
 UKI_ARGS+=("${SIGN_ARGS[@]}")
