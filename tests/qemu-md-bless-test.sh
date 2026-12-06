@@ -262,6 +262,9 @@ out="$(mount "${mddev}" /efi 2>&1)" \
 say "mounted: $(findmnt -n -o SOURCE,FSTYPE,OPTIONS /efi 2>&1 || echo findmnt-failed)"
 SCRIPT
 "${SUDO[@]}" chmod +x "${WORK}/root/usr/local/sbin/test-md-efi.sh"
+echo "--- injected guest script (first 45 lines) ---"
+cat "${WORK}/root/usr/local/sbin/test-md-efi.sh" | head -n 45 || true
+echo "--- end of injected guest script ---"
 "${SUDO[@]}" tee "${WORK}/root/etc/systemd/system/test-md-efi.service" >/dev/null <<'UNIT'
 [Unit]
 Description=Test-only mdadm ESP assembly for the md-bless QEMU test
