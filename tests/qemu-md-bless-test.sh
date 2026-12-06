@@ -164,6 +164,11 @@ echo "members: ${LOOP1}p1 + ${LOOP2}p1"
 printf 'yes\nyes\nyes\n' | "${SUDO[@]}" mdadm --create /dev/md0 --metadata=1.0 \
     --bitmap=none --level=1 --raid-devices=2 "${LOOP1}p1" "${LOOP2}p1" >/dev/null
 MD="/dev/md0"
+# Wait for the initial sync to finish: stopping mid-resync leaves a
+# resyncing-state superblock that a different kernel version may refuse to
+# import (observed: written under 6.8, rejected by 6.12). A fully clean
+# array has no such skew.
+"${SUDO[@]}" mdadm --wait "${MD}" || true
 echo "--- member superblocks as mdadm sees them: ---"
 "${SUDO[@]}" mdadm --examine "${LOOP1}p1" "${LOOP2}p1" 2>&1 | grep -E '^(mdadm|/dev| +Magic| +Version| +UUID| +Name| +Creation| +Raid Level| +Raid Devices| +Checksum|Update Time|Events|Array Size|Used Dev Size|Superblock|State|Device Role|Internal Bitmap)' || true
 "${SUDO[@]}" mkfs.vfat -F 32 -n ESP_DXP4800 "${MD}" >/dev/null
@@ -180,6 +185,7 @@ ASSEMBLED="no"
 "${SUDO[@]}" mdadm --assemble "${MD}" "${LOOP1}p1" "${LOOP2}p1" \
     || { echo "error: freshly created mirror does not re-assemble on this host" >&2; exit 1; }
 "${SUDO[@]}" mdadm --detail "${MD}" | grep -E 'State :' || true
+"${SUDO[@]}" mdadm --wait "${MD}" || true
 "${SUDO[@]}" mdadm --stop "${MD}"
 "${SUDO[@]}" losetup -d "${LOOP1}"; "${SUDO[@]}" losetup -d "${LOOP2}"
 LOOP1=""; LOOP2=""
@@ -212,6 +218,8 @@ fail() {
     say "FAILED: $*"
     say "--- /proc/mdstat:"; cat /proc/mdstat > /dev/console 2>/dev/null || true
     say "--- lsblk:"; lsblk > /dev/console 2>/dev/null || true
+    say "--- mdadm examine vda1:"; mdadm --examine /dev/vda1 > /dev/console 2>&1 || true
+    say "--- mdadm examine vdb1:"; mdadm --examine /dev/vdb1 > /dev/console 2>&1 || true
     exit 1
 }
 say "members vda1/vdb1 block state:"
