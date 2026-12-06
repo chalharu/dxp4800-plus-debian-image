@@ -58,7 +58,8 @@ PLAN="$(./installer/install.sh \
     --dry-run)"
 for needle in "@slot-a" "@slot-b" "@persist" "@staging" "@containers" \
               "32G" "64G" "mdadm RAID1" "metadata 1.0" "degraded" \
-              "dxp4800-root" "ESP_DXP4800" "qgroup"; do
+              "dxp4800-root" "dxp4800-slog" "16 GiB" "SLOG" \
+              "ESP_DXP4800" "qgroup"; do
     if grep -qF "${needle}" <<< "${PLAN}"; then
         ok "installer plan mentions '${needle}'"
     else
@@ -119,6 +120,8 @@ check_grep() { # <file> <pattern> <label>
     fi
 }
 check_grep installer/install.sh 'DEV1.*!=.*DEV2' "installer compares resolved devices (alias rejection)"
+check_grep installer/install.sh 'dxp4800-slog' "installer creates reserved p3 (dxp4800-slog)"
+check_grep installer/install.sh '2:0:-16GiB' "installer shrinks p2 to reserve trailing 16 GiB"
 check_grep installer/install.sh 'SERIAL' "installer compares disk serials"
 check_grep installer/install.sh 'MOUNTPOINTS|holders' "installer refuses mounted/in-use disks"
 check_grep installer/install.sh 'o TYPE|!= "disk"' "installer requires whole-disk targets"

@@ -2,6 +2,18 @@
 
 Target: UGREEN DXP4800 Plus with 2x 256 GiB-class NVMe OS SSDs.
 
+## Layout (per OS SSD; OS design doc 4th edition)
+
+- p1: 1 GiB, type EF00 — ESP, mirrored with mdadm RAID1 (metadata 1.0).
+- p2: rest minus trailing 16 GiB, type 8300 — btrfs RAID1 across both
+  disks (label `dxp4800-root`; subvolumes `@slot-a`/`@slot-b`/`@persist`/
+  `@staging`/`@containers` with quotas).
+- p3: 16 GiB, type 8300 (`dxp4800-slog`) — reserved for the ZFS SLOG
+  (mirrored log vdev). The installer creates it empty only: no
+  filesystem, no mount, no ZFS membership. Assembling the log vdev is
+  site configuration's job (sister homelab repository), never this
+  image's.
+
 ## BIOS prerequisites (checklist — set these by hand, no code does this)
 
 - [ ] Internal 128 GiB SSD (factory UGOS drive): DISABLED in BIOS (kept
