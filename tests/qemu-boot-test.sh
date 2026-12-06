@@ -113,6 +113,16 @@ while true; do
             stop_qemu
             exit 1
         fi
+        # getty@tty1 must never flap on a missing /bin/login: without the
+        # login package the console has no credential prompt (SSH is
+        # unaffected, it never execs /bin/login).
+        if grep -qF "can't exec /bin/login" "${SERIAL_LOG}" 2>/dev/null; then
+            echo "FAIL: getty@tty1 cannot exec /bin/login (login package missing?)" >&2
+            save_artifact
+            stop_qemu
+            exit 1
+        fi
+        echo "PASS: no getty /bin/login exec failures in serial log"
         save_artifact
         stop_qemu
         exit 0

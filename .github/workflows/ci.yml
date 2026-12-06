@@ -213,6 +213,31 @@ jobs:
           [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in out/" >&2; exit 1; }
           echo "testing boot counting on ${RAW}"
           ./tests/qemu-bless-test.sh --image "${RAW}" --timeout 600
+      - name: Verify console login files in tarball
+        # getty@tty1 execs /usr/bin/login with /etc/pam.d/login (both in
+        # the login package): without them the console respawns forever while
+        # SSH stays fine, exactly the silent split seen on hardware.
+        # The listing is materialized once (no tar|grep pipe: under
+        # pipefail, grep -q quitting early reads as failure via SIGPIPE)
+        # so a failure can print the closest entries for diagnosis.
+        run: |
+          set -euo pipefail
+          tars=(out/dxp4800-host_*.tar)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar in out/" >&2; exit 1; }
+          tar tf "${TARBALL}" > /tmp/tar-list.txt
+          echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
+          for f in usr/bin/login etc/pam.d/login; do
+            if grep -qE "(^|\./)${f}$" /tmp/tar-list.txt; then
+              echo "login file present: $(grep -E "(^|\./)${f}$" /tmp/tar-list.txt | head -n 1)"
+            else
+              echo "error: ${f} missing from ${TARBALL} (login package?)" >&2
+              echo "--- login entries actually in the tarball: ---" >&2
+              grep -E 'bin/login|pam.d/login' /tmp/tar-list.txt >&2 || echo "(none)" >&2
+              exit 1
+            fi
+          done
+          echo "login file set complete in ${TARBALL}"
       - name: Generate SPDX SBOM
         run: |
           MANIFEST="out/manifest-disk.json"

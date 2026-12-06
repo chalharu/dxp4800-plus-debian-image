@@ -19,6 +19,10 @@ and the health gate (minus ZFS) succeeded.
 
 - UEFI boot via systemd-boot + UKI (same UKI mechanism as hardware).
 - Kernel + initrd + systemd startup to multi-user.
+- Console getty health: `getty@tty1` must never log `can't exec /bin/login`
+  (the `login` package ships `/usr/bin/login` + `/etc/pam.d/login`;
+  without it getty respawns forever and no console credential prompt
+  exists). The plain boot test fails the run if that line appears.
 - First-boot unit behavior without `/persist` (image-local key generation).
 - Health-gate code path with no `POOLS` configured (ZFS gate skipped),
   including the explicit uncounted-boot skip (`no active boot counting`):
