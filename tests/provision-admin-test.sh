@@ -264,16 +264,15 @@ echo "== live sshd key-auth (StrictModes proof) =="
 AUTHBASE="/run/dxptest-auth-$$"
 "${SUDO[@]}" mkdir -p "${AUTHBASE}"
 "${SUDO[@]}" chown "$(id -u):$(id -g)" "${AUTHBASE}"
-ME_UID="$(id -u)"; ME_NAME="$(id -un)"
-if [[ "${ME_UID}" -ge 1000 && "${ME_NAME}" != "nobody" ]]; then
-    TESTU="${ME_NAME}"; TESTU_UID="${ME_UID}"; TESTU_GID="$(id -g)"
-else
-    # Running as root (or a system account): create a throwaway login user.
-    TESTU="dxptest$(id -u)$$"
-    "${SUDO[@]}" useradd -m -s /bin/bash -U "${TESTU}"
-    TEMP_USER="${TESTU}"
-    TESTU_UID="$(id -u "${TESTU}")"; TESTU_GID="$(id -g "${TESTU}")"
-fi
+# Always test as a throwaway user, never as the invoking account: that
+# account may itself be password-locked (CI's `runner` is), which sshd
+# refuses even for key auth when UsePAM is off. The temp account gets `*`
+# (password login impossible, account not locked) so only the key matters.
+TESTU="dxptest$$"
+"${SUDO[@]}" useradd -m -s /bin/bash -U "${TESTU}"
+TEMP_USER="${TESTU}"
+"${SUDO[@]}" usermod -p '*' "${TESTU}"
+TESTU_UID="$(id -u "${TESTU}")"; TESTU_GID="$(id -g "${TESTU}")"
 SLOT2="${AUTHBASE}/slot2"
 mkdir -p "${SLOT2}/etc/ssh/sshd_config.d" "${SLOT2}/etc/sudoers.d" "${SLOT2}/home/${TESTU}"
 cat > "${SLOT2}/etc/passwd" <<EOF
