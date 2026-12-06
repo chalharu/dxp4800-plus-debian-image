@@ -76,7 +76,8 @@ Kernel (`linux-image-amd64`), systemd + networkd/resolved, systemd-boot
 (incl. `systemd-bless-boot` for A/B boot assessment) + `ukify`, `mdadm`,
 `btrfs-progs`, OpenZFS (`zfsutils-linux`,
 `zfs-dkms` built with `linux-headers-amd64` + build-time gcc/make),
-`podman` (+ `passt`), `openssh-server`, `efibootmgr`, `dosfstools`,
+`podman` (+ `passt`), `openssh-server`, `sudo` (NOPASSWD for the
+updater-provisioned admin user only), `efibootmgr`, `dosfstools`,
 `iproute2`, `ca-certificates`. First-boot units generate host keys and drive
 the boot health gate; zram swap replaces a swap partition.
 

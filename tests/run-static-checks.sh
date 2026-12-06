@@ -16,8 +16,9 @@ echo "== shellcheck =="
 if command -v shellcheck >/dev/null 2>&1; then
     if shellcheck -S warning builder/build.sh builder/mkosi.build \
             builder/mkosi.postinst builder/mkosi.finalize \
-            installer/install.sh updater/update.sh \
+            installer/install.sh updater/update.sh updater/provision-admin.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/run-static-checks.sh \
+            tests/provision-admin-test.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
             builder/mkosi.skeleton/usr/libexec/dxp4800/zram-setup; then
@@ -93,6 +94,12 @@ if ./updater/update.sh --slot c --image x.tar --dry-run >/dev/null 2>&1; then
 else
     ok "updater refuses invalid slot"
 fi
+APLAN="$(./updater/update.sh --slot a --image out/dxp4800-host_0.1.0.tar --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --ssh-key config/host.conf.example --admin-user admin --dry-run)"
+if grep -qF "provision admin user admin" <<< "${APLAN}"; then
+    ok "updater dry-run plans the admin bootstrap"
+else
+    bad "updater dry-run plans the admin bootstrap"
+fi
 
 echo "== installer populate handoff =="
 touch /tmp/dxp4800-fake.tar
@@ -110,6 +117,13 @@ for needle in "--esp" "--root-dev" "--slot a" "--sha256" "zfs-pools" "stays moun
         bad "installer handoff missing '${needle}'"
     fi
 done
+
+echo "== admin provisioning test =="
+if ./tests/provision-admin-test.sh; then
+    ok "provision-admin functional test passed"
+else
+    bad "provision-admin functional test failed"
+fi
 
 echo "== review regression checks =="
 check_grep() { # <file> <pattern> <label>
@@ -202,6 +216,21 @@ else
 fi
 check_grep tests/qemu-boot-test.sh 'kill -0' "qemu test polls and exits early on marker"
 check_grep tests/qemu-boot-test.sh 'QEMU_ARTIFACT_DIR' "qemu test preserves serial log for CI"
+check_grep builder/mkosi.conf '^[[:space:]]+sudo,$' "mkosi ships the sudo package (NOPASSWD for the provisioned admin)"
+check_grep updater/update.sh '\-\-admin-user' "updater provisions the admin user into the slot"
+check_grep updater/update.sh 'admin-user requires --ssh-key' "updater refuses --admin-user without --ssh-key"
+check_grep updater/update.sh 'provision-admin\.sh' "updater delegates login bootstrap to provision-admin.sh"
+check_grep updater/provision-admin.sh 'useradd --prefix' "provisioning creates the user without chroot (works in CI)"
+check_grep updater/provision-admin.sh 'usermod --prefix.*--lock' "provisioned account is password-locked (key-only)"
+check_grep updater/provision-admin.sh '/bin/bash' "provisioned account gets a login shell"
+check_grep updater/provision-admin.sh 'Match User' "provisioning maps the key via Match User"
+check_grep updater/provision-admin.sh 'AuthorizedKeysFile /etc/dxp4800/authorized_keys.d/admin.pub' "Match points at the staged admin.pub"
+check_grep updater/provision-admin.sh 'NOPASSWD' "provisioned admin gets NOPASSWD sudo"
+check_grep docs/install.md 'First login' "install docs explain the first login"
+check_grep docs/install.md '\-\-admin-user' "install docs cover --admin-user"
+check_grep config/host.conf.example 'ADMIN_USER' "host.conf.example documents ADMIN_USER"
+check_grep .github/workflows/ci.yml 'openssh-server' "ci installs openssh-server for the sshd -T proof"
+check_grep tests/run-static-checks.sh 'provision-admin-test' "static gate runs the provisioning test"
 check_grep .github/workflows/ci.yml 'sha256sum -c' "ci verifies gitleaks checksum"
 
 echo "== release distribution checks =="

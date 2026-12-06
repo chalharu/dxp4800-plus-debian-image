@@ -60,6 +60,33 @@ Target: UGREEN DXP4800 Plus with 2x 256 GiB-class NVMe OS SSDs.
    digest); `--ssh-key` stages the admin public key in the slot;
    `--zfs-pools` writes the boot health-gate config into the slot.
 
+## First login (the image defines no users)
+
+The image ships with no user, no password and no authorized_keys by
+design (enforced at build time). The machine becomes reachable exactly
+one way:
+
+- Deploy with **both** `--ssh-key` and `--admin-user`: the updater
+  stages the key at `/etc/dxp4800/authorized_keys.d/admin.pub` in the
+  slot, creates the key-only account (`--admin-user`, locked password,
+  `/bin/bash`, home directory), maps the key to it via
+  `/etc/ssh/sshd_config.d/50-site-admin.conf`
+  (`Match User <name>` → `AuthorizedKeysFile .../admin.pub`), and grants
+  it NOPASSWD sudo (`/etc/sudoers.d/50-site-admin`, safe because the
+  password is locked and SSH is the only credential).
+- SSH posture never changes: `PasswordAuthentication no`,
+  `PermitRootLogin no` (see `docs/architecture.md`).
+
+```sh
+ssh <admin-user>@<host>   # key from --ssh-key, e.g. host/ssh/admin.pub
+sudo -i                   # NOPASSWD for the provisioned admin user
+```
+
+Without `--admin-user` the key is staged but mapped to nobody and the
+slot has no login — re-run the updater (or deploy.sh) with both flags.
+Console login (`login` package) exists for rescue, but there is no
+console credential either: first access is always the SSH key above.
+
 ## Safety rules (enforced by the script)
 
 - Only `/dev/disk/by-id/*` names are accepted; bare `/dev/sdX` is refused.
