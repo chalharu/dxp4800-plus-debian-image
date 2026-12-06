@@ -100,7 +100,7 @@ and any fan control: no daemon, no fancontrol, no PWM writes (enforced by
 static checks; BIOS SmartFan owns the fans).
 
 Console logins use the `login` package (`/usr/bin/login`,
-`/usr/lib/pam.d/login` from the util-linux source): without it
+`/etc/pam.d/login` from the util-linux source): without it
 `getty@tty1` respawns forever (`can't exec /bin/login`) and no console
 credential prompt exists. SSH never uses `/bin/login` (openssh-server
 carries its own PAM stack), which is why only the console broke.
