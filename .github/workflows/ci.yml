@@ -161,6 +161,33 @@ jobs:
             echo "error: modules.dep for ${KVER} has no it87 entry" >&2; exit 1
           fi
           echo "it87.ko present for kernel ${KVER} and indexed in modules.dep"
+      - name: QEMU boot test
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          raws=(out/dxp4800-host_*.raw)
+          RAW="${raws[0]}"
+          [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in out/" >&2; exit 1; }
+          echo "testing ${RAW}"
+          ./tests/qemu-boot-test.sh --image "${RAW}" --timeout 600
+      - name: Generate SPDX SBOM
+        run: |
+          MANIFEST="out/manifest-disk.json"
+          if [[ ! -f "${MANIFEST}" ]]; then
+            for m in out/*.manifest.json; do
+              if [[ -f "${m}" ]]; then MANIFEST="${m}"; break; fi
+            done
+          fi
+          echo "manifest: ${MANIFEST}"
+          test -f "${MANIFEST}"
+          VERSION="$(grep -E '^IMAGE_VERSION=' builder/version.conf | cut -d= -f2)"
+          CHECKSUM="$(sha256sum out/dxp4800-host_*.raw | head -n 1 | cut -d' ' -f1)"
+          python3 tools/sbom-generate.py --manifest "${MANIFEST}" \
+            --image-version "${VERSION}" --image-checksum "${CHECKSUM}" \
+            --output "out/sbom-${VERSION}.spdx.json"
+          sed -i "s/1970-01-01T00:00:00Z/$(date -u +%Y-%m-%dT%H:%M:%SZ)/" "out/sbom-${VERSION}.spdx.json"
+          python3 -c "import json; json.load(open('out/sbom-${VERSION}.spdx.json')); print('SBOM JSON valid')"
       - name: Updater slot-apply test on current tarball
         # The deploy path the hardware bug came from: apply update.sh to the
         # just-built tarball (current /boot layout, no loose initrd) and
@@ -199,33 +226,6 @@ jobs:
             || { echo "error: loader default not pointed at slot a" >&2; exit 1; }
           echo "slot UKI generated from current tarball:"
           ls -l "${ESPDIR}/EFI/Linux/"
-      - name: QEMU boot test
-        env:
-          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
-        run: |
-          mkdir -p "${QEMU_ARTIFACT_DIR}"
-          raws=(out/dxp4800-host_*.raw)
-          RAW="${raws[0]}"
-          [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in out/" >&2; exit 1; }
-          echo "testing ${RAW}"
-          ./tests/qemu-boot-test.sh --image "${RAW}" --timeout 600
-      - name: Generate SPDX SBOM
-        run: |
-          MANIFEST="out/manifest-disk.json"
-          if [[ ! -f "${MANIFEST}" ]]; then
-            for m in out/*.manifest.json; do
-              if [[ -f "${m}" ]]; then MANIFEST="${m}"; break; fi
-            done
-          fi
-          echo "manifest: ${MANIFEST}"
-          test -f "${MANIFEST}"
-          VERSION="$(grep -E '^IMAGE_VERSION=' builder/version.conf | cut -d= -f2)"
-          CHECKSUM="$(sha256sum out/dxp4800-host_*.raw | head -n 1 | cut -d' ' -f1)"
-          python3 tools/sbom-generate.py --manifest "${MANIFEST}" \
-            --image-version "${VERSION}" --image-checksum "${CHECKSUM}" \
-            --output "out/sbom-${VERSION}.spdx.json"
-          sed -i "s/1970-01-01T00:00:00Z/$(date -u +%Y-%m-%dT%H:%M:%SZ)/" "out/sbom-${VERSION}.spdx.json"
-          python3 -c "import json; json.load(open('out/sbom-${VERSION}.spdx.json')); print('SBOM JSON valid')"
       - name: Upload CI debug artifacts
         # Debug only (90-day retention, no stable URL). The supported
         # distribution channel is the GitHub Release published by the
