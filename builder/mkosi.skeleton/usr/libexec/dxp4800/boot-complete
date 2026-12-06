@@ -80,14 +80,38 @@ current_slot() {
 }
 
 manual_bless() {
-    # Rename the counted UKI(s) of the current slot back to the plain name
-    # directly on the mounted ESP. Used only when systemd-bless-boot itself
-    # failed (e.g. /efi on an md mirror it cannot resolve). Returns 0 only
-    # after verifying the rename; anything else is a gate failure.
+    # Rename the counted UKI(s) back to the plain name directly on the
+    # mounted ESP. Used only when systemd-bless-boot itself failed (e.g.
+    # /efi on an md mirror it cannot resolve). Returns 0 only after
+    # verifying the rename; anything else is a gate failure.
     local slot f plain renamed=0
     slot="$(current_slot)"
-    [[ "${slot}" == "a" || "${slot}" == "b" ]] \
-        || { log "manual bless: cannot determine slot from cmdline"; return 1; }
+    if [[ ! "${slot}" == "a" && ! "${slot}" == "b" ]]; then
+        # No A/B slot in the cmdline (raw test images): without a slot to
+        # scope by, only a single counted file is safe to touch. Anything
+        # else (zero, or several) is a gate failure, never a guess.
+        log "manual bless: no slot in cmdline; single-file fallback"
+        local count=0 single=""
+        for f in "${EFI_MNT}"/EFI/Linux/*+*.efi; do
+            [[ -e "${f}" ]] || continue
+            count=$((count + 1)); single="${f}"
+        done
+        [[ "${count}" -eq 1 ]] \
+            || { log "manual bless: ${count} counted files without slot scope, refusing"; return 1; }
+        [[ "$(basename "${single}")" == dxp4800-*+*.efi ]] \
+            || { log "manual bless: refusing foreign file $(basename "${single}")"; return 1; }
+        # Strip only the trailing +<tries> (shortest suffix: the kernel
+        # version itself contains '+', e.g. 6.12.113+deb13).
+        local base
+        base="$(basename "${single}")"
+        plain="${EFI_MNT}/EFI/Linux/${base%+*}.efi"
+        log "manual bless: renaming $(basename "${single}") -> $(basename "${plain}")"
+        mv "${single}" "${plain}" || return 1
+        [[ -s "${plain}" && ! -e "${single}" ]] \
+            || { log "manual bless: verification failed"; return 1; }
+        log "manual bless: verified $(basename "${plain}") in place"
+        return 0
+    fi
     if [[ ! -d "${EFI_MNT}/EFI/Linux" ]]; then
         log "manual bless: ${EFI_MNT}/EFI/Linux is not a mounted ESP"
         findmnt "${EFI_MNT}" 2>&1 || true

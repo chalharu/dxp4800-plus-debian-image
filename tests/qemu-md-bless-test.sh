@@ -69,6 +69,18 @@ COPY="${WORK}/disk1.raw"
 DISK2="${WORK}/disk2.raw"
 echo "work dir: ${WORK}"
 
+# losetup -P creates partition nodes asynchronously via udev; a use that is
+# too quick (notably mdadm on ${LOOP}p1) fails with "No such device".
+wait_for_part() { # $1 = partition device node
+    local _
+    for _ in $(seq 1 30); do
+        [[ -b "$1" ]] && return 0
+        sleep 1
+    done
+    echo "error: partition device $1 never appeared" >&2
+    return 1
+}
+
 LOOP1=""; LOOP2=""; MD=""; ASSEMBLED="no"
 cleanup() {
     if [[ "${ASSEMBLED}" == "yes" ]]; then
@@ -141,6 +153,8 @@ EOF
 "${SUDO[@]}" modprobe raid1 2>/dev/null || true
 LOOP1="$("${SUDO[@]}" losetup --show -fP "${COPY}")"
 LOOP2="$("${SUDO[@]}" losetup --show -fP "${DISK2}")"
+wait_for_part "${LOOP1}p1"
+wait_for_part "${LOOP2}p1"
 echo "members: ${LOOP1}p1 + ${LOOP2}p1"
 # NOTE: no `yes | mdadm` pipe here: under `set -o pipefail`, yes(1) dies of
 # SIGPIPE once mdadm has read its answer, failing the pipeline. A finite
@@ -171,23 +185,37 @@ FSTAB="${WORK}/root/etc/fstab"
 "${SUDO[@]}" sed -i -E 's|^([[:space:]]*[^#[:space:]].*[[:space:]]/efi[[:space:]])|# md-test disabled: \1|' "${FSTAB}"
 "${SUDO[@]}" tee "${WORK}/root/usr/local/sbin/test-md-efi.sh" >/dev/null <<'SCRIPT'
 #!/usr/bin/env bash
-# Test-only: assemble the mdadm RAID1 (metadata 1.0) ESP mirror the way
-# installer/install.sh lays it out, then mount it at /efi. Every step is
-# echoed to the console so a red run shows where assembly broke.
-exec_console() { echo "test-md-efi: $*" > /dev/console 2>/dev/null || true; echo "test-md-efi: $*"; }
-exec_console "assembling /dev/vda1 + /dev/vdb1 into /dev/md0"
-if mdadm --assemble /dev/md0 /dev/vda1 /dev/vdb1; then
-    exec_console "array assembled: $(mdadm --detail --brief /dev/md0 2>/dev/null || echo detail-unavailable)"
-else
-    exec_console "ASSEMBLE FAILED"
+# Test-only: mount the mdadm RAID1 (metadata 1.0) ESP mirror the way
+# installer/install.sh lays it out, at /efi, before multi-user.target so
+# dxp4800-boot-complete sees the same md-backed /efi as hardware. Every
+# step is echoed to the console so a red run shows where assembly broke
+# (service stdout only reaches the volatile journal); command output is
+# captured and re-logged instead of piped (no SIGPIPE flakes).
+say() { echo "test-md-efi: $*" > /dev/console 2>/dev/null || true; echo "test-md-efi: $*"; }
+fail() {
+    say "FAILED: $*"
+    say "--- /proc/mdstat:"; cat /proc/mdstat > /dev/console 2>/dev/null || true
+    say "--- lsblk:"; lsblk > /dev/console 2>/dev/null || true
     exit 1
+}
+say "members vda1/vdb1 block state:"
+lsblk /dev/vda /dev/vdb > /dev/console 2>&1 || fail "vda/vdb not visible"
+mddev=""
+if grep -qE '^md[0-9]+ : active' /proc/mdstat 2>/dev/null; then
+    mddev="/dev/$(grep -oE '^md[0-9]+' /proc/mdstat | head -n 1)"
+    say "reusing auto-assembled ${mddev} (initrd/udev incremental assembly)"
 fi
-if mount /dev/md0 /efi; then
-    exec_console "mounted: $(findmnt -n -o SOURCE,FSTYPE /efi)"
-else
-    exec_console "MOUNT FAILED"
-    exit 1
+if [[ -z "${mddev}" ]]; then
+    say "assembling /dev/vda1 + /dev/vdb1 into /dev/md0"
+    out="$(mdadm --assemble --verbose /dev/md0 /dev/vda1 /dev/vdb1 2>&1)" \
+        || { say "mdadm output: ${out}"; fail "mdadm --assemble failed"; }
+    say "mdadm output: ${out}"
+    mddev=/dev/md0
 fi
+say "mounting ${mddev} at /efi"
+out="$(mount "${mddev}" /efi 2>&1)" \
+    || { say "mount output: ${out}"; fail "mount ${mddev} at /efi failed"; }
+say "mounted: $(findmnt -n -o SOURCE,FSTYPE,OPTIONS /efi 2>&1 || echo findmnt-failed)"
 SCRIPT
 "${SUDO[@]}" chmod +x "${WORK}/root/usr/local/sbin/test-md-efi.sh"
 "${SUDO[@]}" tee "${WORK}/root/etc/systemd/system/test-md-efi.service" >/dev/null <<'UNIT'
@@ -307,6 +335,8 @@ fi
 # --- post-boot: re-assemble the mirror read-only and check the rename ---------
 LOOP1="$("${SUDO[@]}" losetup --show -fP "${COPY}")"
 LOOP2="$("${SUDO[@]}" losetup --show -fP "${DISK2}")"
+wait_for_part "${LOOP1}p1"
+wait_for_part "${LOOP2}p1"
 "${SUDO[@]}" mdadm --assemble --readonly /dev/md0 "${LOOP1}p1" "${LOOP2}p1"
 MD="/dev/md0"; ASSEMBLED="yes"
 "${SUDO[@]}" mount -o ro /dev/md0 "${WORK}/md"

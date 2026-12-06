@@ -70,6 +70,18 @@ if [[ "$(id -u)" -ne 0 ]]; then
     SUDO=(sudo)
 fi
 
+# losetup -P creates partition nodes asynchronously via udev; a use that is
+# too quick fails with "No such device".
+wait_for_part() { # $1 = partition device node
+    local _
+    for _ in $(seq 1 30); do
+        [[ -b "$1" ]] && return 0
+        sleep 1
+    done
+    echo "error: partition device $1 never appeared" >&2
+    return 1
+}
+
 WORK="$(mktemp -d)"
 SERIAL_LOG="${WORK}/serial.log"
 RAW="${WORK}/deployed.raw"
@@ -101,6 +113,8 @@ type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=root
 EOF
 LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")"
 echo "loop device: ${LOOP}"
+wait_for_part "${LOOP}p1"
+wait_for_part "${LOOP}p2"
 P1="${LOOP}p1"; P2="${LOOP}p2"
 
 "${SUDO[@]}" mkfs.btrfs -f -L dxp4800-root "${P2}" >/dev/null
