@@ -215,7 +215,8 @@ jobs:
           cleanup() {
             sudo umount "${LOOP}" 2>/dev/null || true
             sudo losetup -d "${LOOP}" 2>/dev/null || true
-            rm -rf "${ESPDIR}" "${LOOP_IMG}" /tmp/tar.sums
+            # ESPDIR holds root-owned slot files (update.sh ran under sudo).
+            sudo rm -rf "${ESPDIR}" "${LOOP_IMG}" /tmp/tar.sums
           }
           trap cleanup EXIT
           sudo ./updater/update.sh --slot a --image "${TARBALL}" \
