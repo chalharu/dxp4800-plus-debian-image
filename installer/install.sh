@@ -241,6 +241,62 @@ command -v sgdisk >/dev/null || { echo "error: sgdisk (gdisk) missing" >&2; exit
 command -v mdadm >/dev/null || { echo "error: mdadm missing" >&2; exit 1; }
 command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing" >&2; exit 1; }
 
+# All host commands this installer (and the updater it calls) invoke,
+# with the package that provides each on a Debian 13 live host. Checked
+# here — after the dry-run exit, before the YES gate — so a missing tool
+# aborts up front naming its package instead of failing mid-layout.
+# (bootctl is intentionally absent: the ESP is laid out by hand because
+# bootctl cannot drive md devices. ukify/objcopy run inside update.sh but
+# are checked here too so one pass covers the whole install.)
+require() { # <command> <package>
+    command -v "$1" >/dev/null 2>&1 \
+        || { echo "error: $1 missing (install package '$2' on the Live/rescue host)" >&2; exit 1; }
+}
+require sgdisk gdisk
+require wipefs util-linux
+require lsblk util-linux
+require blkid util-linux
+require blockdev util-linux
+require partprobe parted
+require udevadm systemd
+require mdadm mdadm
+require mkfs.vfat dosfstools
+require mkfs.btrfs btrfs-progs
+require btrfs btrfs-progs
+require efibootmgr efibootmgr
+require ukify systemd-ukify
+require objcopy binutils
+require tar tar
+require sha256sum coreutils
+# bootctl only while the installer still invokes it (manual ESP layout
+# removes that call; the check follows the code in any merge order).
+if grep -qE '(^|[[:space:]])run bootctl|bootctl --' "${SCRIPT_DIR}/install.sh"; then
+    require bootctl systemd-boot
+fi
+
+# Re-run safety: any failure below leaves mounts and the freshly created
+# array behind, which would block the next run ("in use" rejections).
+# This trap undoes exactly what THIS run created (nothing else), so after
+# a failure the machine is back to a re-runnable state. Dry-run exits
+# before this point, so the trap never fires there.
+FAILED=1; CREATED_MD=0; MOUNTED_MNT=""; MOUNTED_ESP=""
+cleanup() {
+    [[ "${FAILED:-1}" -eq 1 ]] || return 0
+    if [[ -n "${MOUNTED_ESP:-}" ]]; then
+        echo "cleanup: unmounting ${MOUNTED_ESP}"
+        umount "${MOUNTED_ESP}" 2>/dev/null || true
+    fi
+    if [[ -n "${MOUNTED_MNT:-}" ]]; then
+        echo "cleanup: unmounting ${MOUNTED_MNT}"
+        umount "${MOUNTED_MNT}" 2>/dev/null || true
+    fi
+    if [[ "${CREATED_MD:-0}" -eq 1 && -e "${MD_ESP}" ]]; then
+        echo "cleanup: stopping ${MD_ESP} created by this run"
+        mdadm --stop "${MD_ESP}" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+
 for dev in "${DEV1}" "${DEV2}"; do
     echo "==> partitioning ${dev}"
     run wipefs -a "${dev}"
@@ -255,25 +311,47 @@ run partprobe "${DEV1}" "${DEV2}"
 run udevadm settle
 
 P1A="${DEV1}p1"; P1B="${DEV2}p1"; P2A="${DEV1}p2"; P2B="${DEV2}p2"
-[[ "${DEV1}" == /dev/nvme* || "${DEV1}" == /dev/mmcblk* ]] || { P1A="${DEV1}1"; P2A="${DEV1}2"; }
-[[ "${DEV2}" == /dev/nvme* || "${DEV2}" == /dev/mmcblk* ]] || { P1B="${DEV2}1"; P2B="${DEV2}2"; }
+P3A="${DEV1}p3"; P3B="${DEV2}p3"
+[[ "${DEV1}" == /dev/nvme* || "${DEV1}" == /dev/mmcblk* ]] || { P1A="${DEV1}1"; P2A="${DEV1}2"; P3A="${DEV1}3"; }
+[[ "${DEV2}" == /dev/nvme* || "${DEV2}" == /dev/mmcblk* ]] || { P1B="${DEV2}1"; P2B="${DEV2}2"; P3B="${DEV2}3"; }
 # SATA SSDs use plain numeric suffixes as well.
 if [[ "${DEV1}" == /dev/sd* || "${DEV1}" == /dev/vd* || "${DEV1}" == /dev/hd* ]]; then
-    P1A="${DEV1}1"; P2A="${DEV1}2"
+    P1A="${DEV1}1"; P2A="${DEV1}2"; P3A="${DEV1}3"
 fi
 if [[ "${DEV2}" == /dev/sd* || "${DEV2}" == /dev/vd* || "${DEV2}" == /dev/hd* ]]; then
-    P1B="${DEV2}1"; P2B="${DEV2}2"
+    P1B="${DEV2}1"; P2B="${DEV2}2"; P3B="${DEV2}3"
 fi
 
+# A previous run (or the old OS) may have left md superblocks on these
+# partitions; the partprobe above lets udev auto-assemble them, which would
+# make mdadm --create fail with "Device or resource busy". Stop any array
+# holding OUR partitions, then wipe every stale signature (p3 included: it
+# must stay pristine for the future SLOG).
+for part in "${P1A}" "${P1B}" "${P2A}" "${P2B}" "${P3A}" "${P3B}"; do
+    while IFS= read -r array; do
+        [[ -n "${array}" ]] || continue
+        if mdadm --detail "${array}" 2>/dev/null | grep -qF "${part}"; then
+            echo "==> stopping stale array ${array} holding ${part}"
+            run mdadm --stop "${array}"
+        fi
+    done < <(mdadm --detail --scan 2>/dev/null | awk '{print $2}' || true)
+    echo "==> wiping stale signatures on ${part}"
+    run wipefs -a "${part}"
+done
+
 echo "==> creating ESP mirror ${MD_ESP} (RAID1, metadata 1.0)"
-run mdadm --create "${MD_ESP}" --metadata=1.0 --level=1 --raid-devices=2 "${P1A}" "${P1B}"
+# --bitmap=none: a bitmap prompt would otherwise stop the script waiting
+# for input. Signatures were wiped above, so no second prompt can appear.
+run mdadm --create "${MD_ESP}" --metadata=1.0 --bitmap=none --level=1 --raid-devices=2 "${P1A}" "${P1B}"
+CREATED_MD=1
 run mkfs.vfat -F 32 -n "${ESP_LABEL}" "${MD_ESP}"
 
 echo "==> creating btrfs RAID1 filesystem (label ${ROOT_LABEL})"
-run mkfs.btrfs -d raid1 -m raid1 -L "${ROOT_LABEL}" "${P2A}" "${P2B}"
+run mkfs.btrfs -f -d raid1 -m raid1 -L "${ROOT_LABEL}" "${P2A}" "${P2B}"
 
 MNT="$(mktemp -d)"
 run mount -o degraded "${P2A}" "${MNT}"
+MOUNTED_MNT="${MNT}"
 run btrfs quota enable "${MNT}"
 for sv in slot-a slot-b persist staging containers; do
     run btrfs subvolume create "${MNT}/@${sv}"
@@ -286,12 +364,14 @@ run btrfs qgroup limit "${CONTAINERS_Q}" "${MNT}/@containers"
 run mkdir -p "${MNT}/@persist/mdadm" "${MNT}/@persist/ssh"
 run mdadm --detail --scan > "${MNT}/@persist/mdadm/mdadm.conf" || true
 run umount "${MNT}"
+MOUNTED_MNT=""
 run rmdir "${MNT}"
 
 echo "==> installing systemd-boot to ESP and registering per-disk UEFI entries"
 echo "    (ESP stays mounted until slot population finishes)"
 ESP_MNT="$(mktemp -d)"
 run mount "${MD_ESP}" "${ESP_MNT}"
+MOUNTED_ESP="${ESP_MNT}"
 run bootctl --esp-path="${ESP_MNT}" install
 for disk in "${DEV1}" "${DEV2}"; do
     run efibootmgr --create --disk "${disk}" --part 1 \
@@ -316,7 +396,10 @@ if [[ -n "${IMAGE}" ]]; then
 fi
 
 run umount "${ESP_MNT}"
+MOUNTED_ESP=""
 run rmdir "${ESP_MNT}"
+
+FAILED=0
 
 echo ""
 echo "Installer finished. Boot entry selection is handled by"
