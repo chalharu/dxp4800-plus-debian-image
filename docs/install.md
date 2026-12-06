@@ -29,8 +29,30 @@ Target: UGREEN DXP4800 Plus with 2x 256 GiB-class NVMe OS SSDs.
 
 ## Procedure
 
-1. Boot a Debian 13 live USB (needs `mdadm`, `btrfs-progs`, `dosfstools`,
-   `efibootmgr`, `sgdisk`).
+1. Boot a Debian 13 live USB with these packages installed (every
+   command `install.sh` / `update.sh` invokes; a missing tool aborts
+   up front naming its package):
+
+   - `mdadm` — ESP mirror create/stop.
+   - `btrfs-progs` — root filesystem, subvolumes, quotas.
+   - `dosfstools` — ESP `mkfs.vfat`.
+   - `efibootmgr` — per-SSD UEFI entries.
+   - `gdisk` — `sgdisk` partitioning.
+   - `parted` — `partprobe` partition re-read.
+   - `systemd-boot-efi` — bootloader binary copied to the ESP
+     (`bootctl` itself is never used: it cannot drive md devices, so
+     the installer lays out the ESP by hand).
+   - `systemd-ukify` — slot UKI build.
+   - `binutils` — `objcopy` initrd extraction from the bundled UKI.
+   - `git` — cloning this repository.
+
+   ```sh
+   sudo apt-get update
+   sudo apt-get install -y mdadm btrfs-progs dosfstools efibootmgr \
+     gdisk parted systemd-boot-efi systemd-ukify binutils git
+   git clone <this-repository-url>
+   ```
+
 2. Identify the two OS SSDs by STABLE name: `ls -l /dev/disk/by-id/`.
    Confirm the internal 128 GiB drive and data HDDs are NOT among them.
 3. Dry-run first (no changes, prints the full plan; also enforced in CI):
@@ -96,6 +118,11 @@ console credential either: first access is always the SSH key above.
   240–275 GB and non-rotational → the 128 GiB UGOS SSD and HDDs are rejected.
 - Neither target may be mounted or otherwise in use (mounts, md holders).
 - Plan is always printed; destructive steps need `--yes` or interactive YES.
+- `mdadm --create` runs fully non-interactive (`--bitmap=none`, stale
+  signatures wiped, auto-assembled stale arrays stopped first): no
+  prompts, ever, besides the installer's own YES gate.
+- On any failure the installer unmounts what it mounted and stops the
+  array it created, then exits — just fix the cause and re-run.
 - ESP mirror uses mdadm metadata 1.0 so each member still looks like a plain
   FAT32 ESP to firmware; UEFI entries are registered per SSD so either disk
   boots alone (`degraded` rootflags).

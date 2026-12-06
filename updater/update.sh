@@ -196,6 +196,24 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     exit 0
 fi
 
+# All host commands this updater invokes, with the package providing each.
+# Checked here — after the dry-run exit, before anything is verified or
+# mounted — so a missing tool aborts up front naming its package.
+# (objcopy/binutils is for the bundled-UKI initrd fallback; useradd for
+# --admin-user is checked inside provision-admin.sh itself.)
+require() { # <command> <package>
+    command -v "$1" >/dev/null 2>&1 \
+        || { echo "error: $1 missing (install package '$2' on the deploying host)" >&2; exit 1; }
+}
+require btrfs btrfs-progs
+require ukify systemd-ukify
+require objcopy binutils
+require tar tar
+require sha256sum coreutils
+require blkid util-linux
+require mount util-linux
+require umount util-linux
+
 if [[ ! -f "${IMAGE}" ]]; then
     echo "error: image tarball not found: ${IMAGE}" >&2; exit 2
 fi
@@ -214,13 +232,11 @@ if [[ "${ASSUME_YES}" -ne 1 ]]; then
     [[ "${confirm}" == "YES" ]] || { echo "aborted (no changes made)"; exit 1; }
 fi
 
-command -v btrfs >/dev/null || { echo "error: btrfs missing" >&2; exit 1; }
-command -v ukify >/dev/null || { echo "error: ukify missing (package systemd-ukify)" >&2; exit 1; }
-
-if ! blkid -o value -s TYPE "${ROOT_DEV}" 2>/dev/null | grep -qx "btrfs"; then
-    echo "error: ${ROOT_DEV} is not a btrfs filesystem (refusing to deploy)" >&2
-    exit 1
-fi
+# NOTE: no `blkid | grep -q` pipe here: under `set -o pipefail`, grep -q
+# quitting early on a match kills the producer with SIGPIPE (exit 141),
+# which would read as "no match". Compare the captured value instead.
+[[ "$(blkid -o value -s TYPE "${ROOT_DEV}" 2>/dev/null || true)" == "btrfs" ]] \
+    || { echo "error: ${ROOT_DEV} is not a btrfs filesystem (refusing to deploy)" >&2; exit 1; }
 if [[ ! -d "${ESP}/EFI" ]]; then
     echo "error: ESP mountpoint ${ESP} has no EFI directory (is the ESP mounted?)" >&2
     exit 1

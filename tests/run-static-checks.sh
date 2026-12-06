@@ -176,6 +176,32 @@ if grep -qE '(^|[[:space:]])run bootctl|bootctl --' installer/install.sh; then
 else
     ok "installer no longer invokes bootctl"
 fi
+check_grep installer/install.sh 'require partprobe parted' "installer names the package for partprobe"
+check_grep installer/install.sh 'require ukify systemd-ukify' "installer pre-checks the updater's ukify"
+check_grep installer/install.sh 'require objcopy binutils' "installer pre-checks the updater's objcopy"
+check_grep installer/install.sh 'require sha256sum coreutils' "installer pre-checks tarball tooling"
+check_grep installer/install.sh '\-\-bitmap=none' "mdadm create is non-interactive (no bitmap prompt)"
+check_grep installer/install.sh 'wiping stale signatures' "installer wipes stale signatures before mdadm create"
+check_grep installer/install.sh 'mdadm --stop' "installer stops stale auto-assembled arrays"
+check_grep installer/install.sh 'trap cleanup EXIT' "installer cleans up mounts and arrays on failure"
+check_grep installer/install.sh 'CREATED_MD=1' "installer tracks the array it created"
+check_grep installer/install.sh 'FAILED=0' "installer arms the trap only on failure"
+check_grep installer/install.sh 'mkfs\.btrfs -f' "installer re-formats btrfs without prompting"
+check_grep updater/update.sh 'require btrfs btrfs-progs' "updater pre-checks btrfs with package hint"
+check_grep updater/update.sh 'require objcopy binutils' "updater pre-checks objcopy with package hint"
+# Pipefail trap: `producer | grep -q` reads as failure when grep quits
+# early (SIGPIPE 141 on the producer). Live pipes into grep -q are banned
+# in installer/update.sh (capture, then grep the variable/herestring).
+if grep -v '^[[:space:]]*#' installer/install.sh updater/update.sh | grep -E '\| grep -q'; then
+    bad "live pipe into grep -q in installer/update.sh (SIGPIPE under pipefail)"
+else
+    ok "no live pipe into grep -q in installer/update.sh"
+fi
+check_grep docs/install.md 'systemd-ukify' "install docs list systemd-ukify"
+check_grep docs/install.md 'binutils' "install docs list binutils"
+check_grep docs/install.md 'parted' "install docs list parted"
+check_grep docs/install.md 'git clone' "install docs cover fetching the repo"
+check_grep docs/install.md 're-run' "install docs promise re-runnability"
 check_grep installer/install.sh '2:0:-16GiB' "installer shrinks p2 to reserve trailing 16 GiB"
 check_grep installer/install.sh 'SERIAL' "installer compares disk serials"
 check_grep installer/install.sh 'MOUNTPOINTS|holders' "installer refuses mounted/in-use disks"
