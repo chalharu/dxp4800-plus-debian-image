@@ -32,22 +32,43 @@ and the health gate (minus ZFS) succeeded.
   writable copy of the image with the UKI renamed to the counted form,
   asserts the `blessed via systemd-bless-boot` line (a skip must not
   pass), then asserts the UKI was renamed back to its plain name.
+- Boot counting on an md-backed ESP (`tests/qemu-md-bless-test.sh`,
+  CI-only): like the plain bless test, but the guest's `/efi` is a
+  metadata-1.0 mdadm RAID1 mirror across two virtual disks — the hardware
+  layout where systemd-bless-boot cannot resolve the ESP. Proves the
+  counted boot still ends blessed via boot-complete's verified manual
+  rename fallback (either `blessed via` path passes), and that the
+  counted file is renamed back on the array itself.
+- Deployed-slot acceptance (`tests/qemu-deployed-slot-test.sh`, CI-only):
+  deploys the tarball with the real `updater/update.sh` (with
+  `--admin-user`), builds a bootable disk around it (@slot-a + @persist,
+  matching installer subvolumes), boots it, and proves the three
+  acceptance criteria with no hands: `/persist` mounted (serial marker +
+  guest `findmnt`), admin SSH key login over a forwarded port (real sshd,
+  real key), and the UKI blessed (guest `/efi` inspection). Reads the
+  bless reason back from the guest journal, so the observability path is
+  exercised too. The only test-only intrusion is a DHCP network file for
+  the virtio NIC; everything else is exactly what the updater deployed.
 
 ## NOT reproduced (hardware-only, see README provisional items)
 
-- Dual-SSD layout: QEMU boots a single disk. The mdadm ESP mirror
-  (metadata 1.0), btrfs RAID1 across two devices, reserved 16 GiB SLOG
-  p3 per SSD, per-disk UEFI entries, and
-  single-SSD `degraded` boot are created only by `installer/install.sh` and
-  require real hardware (or a two-disk QEMU setup with the installer — not
-  yet automated in CI).
-- A/B switching and boot-count fallback: the QEMU image has one rootfs, not
-  slots; `+tries` counting and `systemd-bless-boot` fallback need the real
-  ESP layout.
-- Read-only slot operation: the QEMU image boots read-write (mkosi single
-  disk, no labels). QEMU therefore exercises the persist-less fallback paths
-  (image-local host keys, skipped ZFS gate) rather than the read-only slot
-  semantics; those are verified by inspection + installer/updater dry-runs.
+- Dual-SSD layout: the plain boot/bless tests boot a single disk. The
+  mdadm ESP mirror (metadata 1.0), btrfs RAID1 across two devices,
+  reserved 16 GiB SLOG p3 per SSD, per-disk UEFI entries, and
+  single-SSD `degraded` boot are created only by `installer/install.sh`
+  and require real hardware (or a two-disk QEMU setup with the installer —
+  not yet automated in CI). The md-bless and deployed-slot tests narrow
+  this gap (md ESP assembly, installer-parity subvolumes) but still use
+  virtual disks on one host.
+- A/B switching and boot-count fallback across two populated slots: the
+  deployed-slot test boots one deployed slot (counted, with fallback
+  available); two populated slots plus counter exhaustion still need the
+  real ESP layout.
+- Read-only slot operation outside the deployed-slot test: the plain
+  boot/bless images boot read-write (mkosi single disk, no labels) and
+  therefore exercise the persist-less fallback paths (image-local host
+  keys, skipped ZFS gate) rather than read-only slot semantics; the
+  deployed-slot test boots its slot read-only with @persist mounted.
 - Hardware specifics: Intel I226-V vs Aquantia AQC113 behavior, NVMe
   quirks, fan/watchdog BIOS interaction, ZFS pool import against
   real pools.

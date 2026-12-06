@@ -109,6 +109,30 @@ slot has no login — re-run the updater (or deploy.sh) with both flags.
 Console login (`login` package) exists for rescue, but there is no
 console credential either: first access is always the SSH key above.
 
+## First boot after deploy (automatic — no hands on the machine)
+
+The first reboot into a freshly deployed slot must reach this state with
+no manual assistance:
+
+- `/persist` is mounted (shared subvolume; SSH host keys are generated
+  there by `dxp4800-firstboot.service`, outcome traced in
+  `/persist/dxp4800-firstboot.log`).
+- The admin user logs in over SSH with the `--ssh-key` key (sshd reads
+  its host keys from `/persist/ssh`; the key file is owned by the admin
+  user because sshd StrictModes refuses root-owned key trees).
+- The UKI is blessed: the counted `dxp4800-slot-<x>+<tries>.efi` is
+  renamed back to the plain name by `dxp4800-boot-complete.service`
+  (systemd-bless-boot, or its verified manual rename fallback when the
+  ESP sits on the md mirror). The reason is always visible afterwards via
+  `journalctl -u dxp4800-boot-complete`.
+- The systemd-boot menu shows the slot and image version
+  (`DXP4800 slot-<x> (<version>)`) instead of a generic Debian entry.
+
+If any of the above needed a manual assist on hardware (creating
+`/persist` by hand, re-chowning keys, renaming the UKI, fixing the
+boot entry), that is a **bug**, not a procedure: report it with the
+journal and serial log instead of working around it.
+
 ## Safety rules (enforced by the script)
 
 - Only `/dev/disk/by-id/*` names are accepted; bare `/dev/sdX` is refused.

@@ -17,7 +17,8 @@ if command -v shellcheck >/dev/null 2>&1; then
     if shellcheck -S warning builder/build.sh builder/mkosi.build \
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
-            tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/run-static-checks.sh \
+            tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
+            tests/qemu-deployed-slot-test.sh tests/run-static-checks.sh \
             tests/provision-admin-test.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
@@ -99,6 +100,30 @@ if grep -qF "provision admin user admin" <<< "${APLAN}"; then
     ok "updater dry-run plans the admin bootstrap"
 else
     bad "updater dry-run plans the admin bootstrap"
+fi
+if grep -qF "os-release" <<< "${APLAN}"; then
+    ok "updater dry-run plans the slot os-release embedding"
+else
+    bad "updater dry-run plans the slot os-release embedding"
+fi
+
+echo "== sbin-less PATH dry-run (item 4) =="
+# `su` without `-` leaves /usr/sbin out of PATH; blkid/useradd/mdadm then
+# look "missing". Both scripts normalize PATH up front and run the SAME
+# require() gate in dry-run as in a real run, so these must succeed with a
+# minimal PATH wherever the named packages are installed.
+if PATH=/usr/bin:/bin ./installer/install.sh \
+    --disk1 /dev/disk/by-id/nvme-TEST_SSD_A \
+    --disk2 /dev/disk/by-id/nvme-TEST_SSD_B \
+    --dry-run >/dev/null 2>&1; then
+    ok "installer dry-run passes with sbin-less PATH"
+else
+    bad "installer dry-run passes with sbin-less PATH"
+fi
+if PATH=/usr/bin:/bin ./updater/update.sh --slot a --image out/dxp4800-host_0.1.0.tar --dry-run >/dev/null 2>&1; then
+    ok "updater dry-run passes with sbin-less PATH"
+else
+    bad "updater dry-run passes with sbin-less PATH"
 fi
 
 echo "== updater initrd source probe =="
@@ -322,6 +347,40 @@ check_grep docs/build.md '/boot contract' "build docs state the /boot contract"
 check_grep docs/update-rollback.md 'bundled UKI' "rollback docs mention the initrd fallback"
 check_grep .github/workflows/ci.yml 'slot-apply' "ci applies the updater to the current tarball"
 check_grep .github/workflows/ci.yml 'sha256sum -c' "ci verifies gitleaks checksum"
+# alpha.6 hardware findings (one assertion per fix, so a silent revert fails
+# the gate with a named reason).
+check_grep updater/update.sh 'usr/sbin' "updater normalizes PATH for sbin tools (su-without-dash shells)"
+check_grep installer/install.sh 'usr/sbin' "installer normalizes PATH for sbin tools"
+check_grep updater/provision-admin.sh 'usr/sbin' "provision-admin normalizes PATH for sbin tools"
+check_grep updater/update.sh 'ensure_slot_mountpoints' "updater ensures fstab mountpoints in the slot"
+check_grep updater/update.sh 'no etc/fstab in deployed slot' "updater refuses slots without fstab"
+check_grep installer/install.sh 'verifying slot-a fstab mountpoints' "installer re-verifies slot-a mountpoints"
+check_grep builder/mkosi.postinst 'fstab mountpoints ensured' "postinst ships fstab mountpoints in the image"
+check_grep builder/mkosi.postinst 'BUILDROOT.\$\{mp\}' "postinst derives mountpoints from the image fstab"
+check_grep updater/update.sh 'os-release' "updater embeds a slot os-release in the UKI"
+check_grep updater/update.sh 'PRETTY_NAME=\\"DXP4800 slot-' "updater display name carries slot and version"
+check_grep .github/workflows/ci.yml 'slot-osrel' "ci proves the slot UKI display name from .osrel"
+check_grep updater/provision-admin.sh 'chown -R' "provisioning enforces key-tree ownership (StrictModes)"
+check_grep updater/provision-admin.sh 'bad ownership or modes' "provisioning documents the StrictModes lesson"
+check_grep updater/update.sh 'StrictModes' "updater documents the ownership rule for staged keys"
+check_grep tests/provision-admin-test.sh 'SSH_AUTH_OK' "provision test performs a live ssh login (sshd -T was not enough)"
+check_grep tests/provision-admin-test.sh 'mount --bind' "provision test exposes the key tree at the absolute Match path"
+check_grep tests/provision-admin-test.sh 'refuses a wrong key' "provision test proves a wrong key is refused"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'journal' "boot-complete logs to the journal, not only the console"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'manual_bless' "boot-complete falls back to a manual rename on md ESPs"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'manual rename fallback' "boot-complete names the fallback path in the log"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'persist mounted' "boot-complete reports the /persist state (informational, never a gate)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'systemd-bless-boot exit=' "boot-complete logs the bless exit status and stderr"
+check_grep tests/qemu-md-bless-test.sh 'mdadm --create' "md bless test builds a metadata-1.0 ESP mirror"
+check_grep tests/qemu-md-bless-test.sh 'test-md-efi' "md bless test assembles the mirror in the guest"
+check_grep .github/workflows/ci.yml 'qemu-md-bless-test' "ci runs the md-ESP bless test"
+check_grep tests/qemu-deployed-slot-test.sh 'SSH_LOGIN_OK' "deployed-slot test logs in over SSH"
+check_grep tests/qemu-deployed-slot-test.sh 'journalctl -u dxp4800-boot-complete' "deployed-slot test reads the bless reason from the guest journal"
+check_grep tests/qemu-deployed-slot-test.sh 'findmnt -n -o SOURCE /persist' "deployed-slot test proves /persist mounted in the guest"
+check_grep .github/workflows/ci.yml 'qemu-deployed-slot-test' "ci runs the deployed-slot acceptance test"
+check_grep docs/update-rollback.md 'First boot after deploy' "rollback docs state the automatic first-boot state"
+check_grep docs/update-rollback.md 'manual assist' "rollback docs treat manual assists as bugs"
+check_grep docs/install.md 'First boot' "install docs state the automatic first-boot state"
 
 echo "== release distribution checks =="
 check_grep .github/workflows/ci.yml 'publish-release' "release job exists"

@@ -45,11 +45,34 @@ to the new slot, seals the slot read-only.
 2. On a healthy boot, `dxp4800-boot-complete.service` (health gate: base
    system + optional ZFS pool import from `/etc/dxp4800/zfs-pools.conf`)
    runs `/usr/lib/systemd/systemd-bless-boot good`, clearing the counter
-   (the counted UKI file is renamed back to its plain name).
+   (the counted UKI file is renamed back to its plain name). When the ESP
+   sits on the mdadm mirror and systemd-bless-boot cannot resolve it, the
+   service renames the counted file itself and only reports success after
+   verifying the rename — fail-closed either way.
 3. If the slot never reports healthy (failed health gate, crash loop, bad
    kernel), the counter hits zero and systemd-boot falls back to the previous
    slot's uncounted UKI. The old slot is never modified during an update, so
    fallback is always to a known-good root.
+
+## First boot after deploy (automatic — no hands on the machine)
+
+The first reboot into a freshly deployed slot must reach this state with
+no manual assistance:
+
+- `/persist` is mounted (the updater guarantees every fstab mountpoint
+  exists in the deployed slot; the booted slot is read-only so systemd
+  cannot create them at runtime).
+- The admin user logs in over SSH with the deployed key (the key tree is
+  owned by that user; sshd StrictModes refuses anything else).
+- The UKI is blessed (see above) and the systemd-boot menu entry names
+  the slot and image version (`DXP4800 slot-<x> (<version>)`).
+
+If any of the above needed a manual assist on hardware, that is a **bug**,
+not a procedure: record `journalctl -u dxp4800-boot-complete`,
+`journalctl -u dxp4800-firstboot` and the serial/console log, then report
+it. Every item is covered by an automated QEMU regression test (see
+below); a passing CI with a failing machine means the harness is missing
+a delta — extend the harness, not the runbook.
 
 Manual rollback: at the systemd-boot menu pick the previous slot's UKI, or
 set `default` in `/EFI/Linux/../loader/loader.conf` back and reboot.
