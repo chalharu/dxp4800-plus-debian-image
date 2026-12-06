@@ -70,7 +70,11 @@ if [[ "${SHELL_GOT}" == "/bin/bash" ]]; then
 else
     bad "admin shell is '${SHELL_GOT}', want /bin/bash"
 fi
-[[ -d "${SLOT}/home/admin" ]] && ok "admin home directory created" || bad "admin home directory created"
+if [[ -d "${SLOT}/home/admin" ]]; then
+    ok "admin home directory created"
+else
+    bad "admin home directory created"
+fi
 SHADOW_FIELD="$(awk -F: '$1 == "admin" {print $2}' "${SLOT}/etc/shadow")"
 if [[ "${SHADOW_FIELD}" == "!"* || "${SHADOW_FIELD}" == "*" ]]; then
     ok "admin password is locked (key-only: '${SHADOW_FIELD}')"
@@ -92,10 +96,16 @@ if grep -qE 'PasswordAuthentication|PermitRootLogin' "${DROPIN}" "${SUDOERS}"; t
 else
     ok "provisioned files leak no posture directives"
 fi
-grep -qx 'admin ALL=(ALL) NOPASSWD:ALL' "${SUDOERS}" \
-    && ok "sudoers holds the NOPASSWD line" || bad "sudoers holds the NOPASSWD line"
-[[ "$(stat -c %a "${SUDOERS}")" == "440" ]] \
-    && ok "sudoers mode is 440" || bad "sudoers mode is 440"
+if grep -qx 'admin ALL=(ALL) NOPASSWD:ALL' "${SUDOERS}"; then
+    ok "sudoers holds the NOPASSWD line"
+else
+    bad "sudoers holds the NOPASSWD line"
+fi
+if [[ "$(stat -c %a "${SUDOERS}")" == "440" ]]; then
+    ok "sudoers mode is 440"
+else
+    bad "sudoers mode is 440"
+fi
 if command -v visudo >/dev/null 2>&1; then
     if visudo -c -q -f "${SUDOERS}"; then
         ok "visudo accepts the sudoers drop-in"
@@ -119,15 +129,21 @@ else
 fi
 
 echo "== negatives =="
-./updater/provision-admin.sh --root "${SLOT}" --user root --ssh-key "${KEY}" >/dev/null 2>&1 \
-    && bad "provision-admin refuses the system account root" \
-    || ok "provision-admin refuses the system account root"
-./updater/provision-admin.sh --root "${SLOT}" --user 'bad;name' --ssh-key "${KEY}" >/dev/null 2>&1 \
-    && bad "provision-admin refuses invalid usernames" \
-    || ok "provision-admin refuses invalid usernames"
-./updater/update.sh --slot a --image /tmp/nonexistent.tar --admin-user admin --dry-run >/dev/null 2>&1 \
-    && bad "update.sh rejects --admin-user without --ssh-key" \
-    || ok "update.sh rejects --admin-user without --ssh-key"
+if ./updater/provision-admin.sh --root "${SLOT}" --user root --ssh-key "${KEY}" >/dev/null 2>&1; then
+    bad "provision-admin refuses the system account root"
+else
+    ok "provision-admin refuses the system account root"
+fi
+if ./updater/provision-admin.sh --root "${SLOT}" --user 'bad;name' --ssh-key "${KEY}" >/dev/null 2>&1; then
+    bad "provision-admin refuses invalid usernames"
+else
+    ok "provision-admin refuses invalid usernames"
+fi
+if ./updater/update.sh --slot a --image /tmp/nonexistent.tar --admin-user admin --dry-run >/dev/null 2>&1; then
+    bad "update.sh rejects --admin-user without --ssh-key"
+else
+    ok "update.sh rejects --admin-user without --ssh-key"
+fi
 
 echo "== sshd -T scoping (Debian layout) =="
 MAIN="${FAKE}/sshd_config"
@@ -151,8 +167,11 @@ else
 fi
 ADMIN_AUTH="$(sshd -T -f "${MAIN}" -C user=admin,host=x,addr=127.0.0.1 2>/dev/null | awk '/^authorizedkeysfile/ {print $2}')"
 BOB_AUTH="$(sshd -T -f "${MAIN}" -C user=bob,host=x,addr=127.0.0.1 2>/dev/null | awk '/^authorizedkeysfile/ {print $2}')"
-[[ "${ADMIN_AUTH}" == "/etc/dxp4800/authorized_keys.d/admin.pub" ]] \
-    && ok "admin resolves to the staged key file" || bad "admin resolves to '${ADMIN_AUTH}'"
+if [[ "${ADMIN_AUTH}" == "/etc/dxp4800/authorized_keys.d/admin.pub" ]]; then
+    ok "admin resolves to the staged key file"
+else
+    bad "admin resolves to '${ADMIN_AUTH}'"
+fi
 # Default lookup (Debian: two entries, Ubuntu: one) — the point is that a
 # non-mapped user is NOT redirected to the staged key file.
 if [[ "${BOB_AUTH}" == ".ssh/authorized_keys"* && "${BOB_AUTH}" != *"admin.pub"* ]]; then
