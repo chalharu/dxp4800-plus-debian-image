@@ -23,11 +23,16 @@ confirmation. `--dry-run` prints every step without changing anything.
 `--config update.conf` (from site configuration) adds UKI signing keys, the
 `POOLS` list, and is written into the slot as
 `/etc/dxp4800/zfs-pools.conf` for the boot health gate. `--ssh-key`
-installs the admin public key into the slot.
+installs the admin public key into the slot; with `--admin-user <name>`
+the updater additionally provisions that key-only login (user +
+`Match User` sshd mapping + NOPASSWD sudo, posture unchanged —
+see [docs/install.md](install.md)).
 
 What it does: verifies the checksum, recreates `@slot-<x>` read-write,
 extracts the tarball, installs key/gate config, picks the newest
-`vmlinuz`+`initrd` in the slot, removes BOTH the previous blessed
+`vmlinuz` plus its initrd (a loose `initrd.img-*`, or `.initrd`
+extracted from the bundled UKI when the tarball ships none — see the
+`/boot` contract in [docs/build.md](build.md)), removes BOTH the previous blessed
 (plain-name) and counted UKIs of that slot (a stale plain-name file would
 match the loader default glob and boot an old kernel — or bypass boot
 counting), builds `/EFI/Linux/dxp4800-slot-<x>+<tries>.efi` with ukify
@@ -39,7 +44,8 @@ to the new slot, seals the slot read-only.
 1. Bootloader boots the `+<tries>` UKI, decrementing the counter each attempt.
 2. On a healthy boot, `dxp4800-boot-complete.service` (health gate: base
    system + optional ZFS pool import from `/etc/dxp4800/zfs-pools.conf`)
-   runs `systemd-bless-boot good`, clearing the counter.
+   runs `/usr/lib/systemd/systemd-bless-boot good`, clearing the counter
+   (the counted UKI file is renamed back to its plain name).
 3. If the slot never reports healthy (failed health gate, crash loop, bad
    kernel), the counter hits zero and systemd-boot falls back to the previous
    slot's uncounted UKI. The old slot is never modified during an update, so

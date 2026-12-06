@@ -3,8 +3,8 @@
 #
 # Usage:
 #   update.sh --slot a|b|auto --image <tarball> [--sha256 <file|hex>]
-#             [--ssh-key key.pub] [--root-dev /dev/...] [--esp /efi]
-#             [--tries N] [--config update.conf] [--dry-run] [--yes]
+#             [--ssh-key key.pub] [--admin-user <name>] [--root-dev /dev/...]
+#             [--esp /efi] [--tries N] [--config update.conf] [--dry-run] [--yes]
 #
 # Flow:
 #   1. Resolve target slot (auto = the one NOT currently booted).
@@ -12,7 +12,9 @@
 #      SHA256SUMS next to every image; deploying unverified bytes as root
 #      is refused by policy, hence the loud warning when omitted).
 #   3. Recreate @slot-<x> (read-write), extract the tarball, install the
-#      admin SSH key and the ZFS pool gate config when provided.
+#      admin SSH key, provision the admin user when --admin-user is given
+#      (key-only account + sshd Match mapping + NOPASSWD sudo), and write
+#      the ZFS pool gate config when provided.
 #   4. Build a UKI with ukify from the slot's kernel+initrd. The kernel
 #      command line pins the slot and mounts it read-only:
 #      root=LABEL=dxp4800-root rootflags=subvol=@slot-<x>,degraded ro
@@ -29,10 +31,12 @@
 # the bootloader's attempt counter falls back to the previous slot.
 set -euo pipefail
 
-SLOT="auto"; IMAGE=""; IMAGE_SHA256=""; SSH_KEY=""
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+SLOT="auto"; IMAGE=""; IMAGE_SHA256=""; SSH_KEY=""; ADMIN_USER=""
 ROOT_DEV=""; ESP="/efi"; TRIES=3; CONFIG=""; DRY_RUN=0; ASSUME_YES=0
 
-usage() { sed -n '2,25p' "$0"; }
+usage() { sed -n '2,27p' "$0"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -40,6 +44,7 @@ while [[ $# -gt 0 ]]; do
         --image) IMAGE="${2:?}"; shift 2 ;;
         --sha256) IMAGE_SHA256="${2:?}"; shift 2 ;;
         --ssh-key) SSH_KEY="${2:?}"; shift 2 ;;
+        --admin-user) ADMIN_USER="${2:?}"; shift 2 ;;
         --root-dev) ROOT_DEV="${2:?}"; shift 2 ;;
         --esp) ESP="${2:?}"; shift 2 ;;
         --tries) TRIES="${2:?}"; shift 2 ;;
@@ -52,6 +57,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "${IMAGE}" ]] || { echo "error: --image <tarball> is required" >&2; exit 2; }
+if [[ -n "${ADMIN_USER}" ]]; then
+    [[ -n "${SSH_KEY}" ]] \
+        || { echo "error: --admin-user requires --ssh-key (the key mapped to that user)" >&2; exit 2; }
+    [[ "${ADMIN_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] \
+        || { echo "error: --admin-user must match ^[a-z_][a-z0-9_-]{0,31}$" >&2; exit 2; }
+fi
 [[ "${SLOT}" == a || "${SLOT}" == b || "${SLOT}" == auto ]] \
     || { echo "error: --slot must be a, b, or auto" >&2; exit 2; }
 [[ "${TRIES}" =~ ^[0-9]+$ && "${TRIES}" -ge 1 ]] \
@@ -154,11 +165,28 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     if [[ -n "${SSH_KEY}" ]]; then
         echo "  [dry-run] install ${SSH_KEY} -> ${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d/admin.pub"
     fi
+    if [[ -n "${ADMIN_USER}" ]]; then
+        echo "  [dry-run] provision admin user ${ADMIN_USER} (key-only, sshd Match, NOPASSWD sudo)"
+    fi
     if [[ -n "${POOLS}" ]]; then
         # shellcheck disable=SC2086
         echo "  [dry-run] write ${TARGET_SUBVOL}/etc/dxp4800/zfs-pools.conf (POOLS=\"${POOLS}\")"
     else
         echo "  [dry-run] no POOLS configured; slot ships without zfs-pools.conf (ZFS gate skipped)"
+    fi
+    # Initrd source probe: mirror the deploy-time decision so a tarball
+    # without any initrd source fails here, not halfway through a deploy.
+    if TAR_LIST="$(tar tf "${IMAGE}" 2>/dev/null)"; then
+        if grep -qE '(^|\./)boot/initrd\.img-' <<< "${TAR_LIST}"; then
+            echo "  [dry-run] initrd: loose boot/initrd.img-* present in tarball"
+        elif grep -qE '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' <<< "${TAR_LIST}"; then
+            echo "  [dry-run] initrd: extract .initrd from bundled UKI via objcopy (no loose initrd in tarball)"
+        else
+            echo "error: tarball has no initrd source (neither boot/initrd.img-* nor a bundled boot/EFI/Linux/dxp4800-host-*.efi)" >&2
+            exit 2
+        fi
+    else
+        echo "  [dry-run] initrd: image not listable here; source decided at deploy time"
     fi
     echo "  [dry-run] ukify build --linux=<slot>/boot/vmlinuz-* --initrd=<slot>/boot/initrd.img-* --cmdline='${CMDLINE}' --output=${ESP}/EFI/Linux/${NEW_UKI}"
     echo "  [dry-run] remove stale ${ESP}/EFI/Linux/dxp4800-slot-${SLOT}.efi and dxp4800-slot-${SLOT}+*.efi"
@@ -167,6 +195,24 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "--- end of plan (dry-run: no changes made) ---"
     exit 0
 fi
+
+# All host commands this updater invokes, with the package providing each.
+# Checked here — after the dry-run exit, before anything is verified or
+# mounted — so a missing tool aborts up front naming its package.
+# (objcopy/binutils is for the bundled-UKI initrd fallback; useradd for
+# --admin-user is checked inside provision-admin.sh itself.)
+require() { # <command> <package>
+    command -v "$1" >/dev/null 2>&1 \
+        || { echo "error: $1 missing (install package '$2' on the deploying host)" >&2; exit 1; }
+}
+require btrfs btrfs-progs
+require ukify systemd-ukify
+require objcopy binutils
+require tar tar
+require sha256sum coreutils
+require blkid util-linux
+require mount util-linux
+require umount util-linux
 
 if [[ ! -f "${IMAGE}" ]]; then
     echo "error: image tarball not found: ${IMAGE}" >&2; exit 2
@@ -186,13 +232,11 @@ if [[ "${ASSUME_YES}" -ne 1 ]]; then
     [[ "${confirm}" == "YES" ]] || { echo "aborted (no changes made)"; exit 1; }
 fi
 
-command -v btrfs >/dev/null || { echo "error: btrfs missing" >&2; exit 1; }
-command -v ukify >/dev/null || { echo "error: ukify missing (package systemd-ukify)" >&2; exit 1; }
-
-if ! blkid -o value -s TYPE "${ROOT_DEV}" 2>/dev/null | grep -qx "btrfs"; then
-    echo "error: ${ROOT_DEV} is not a btrfs filesystem (refusing to deploy)" >&2
-    exit 1
-fi
+# NOTE: no `blkid | grep -q` pipe here: under `set -o pipefail`, grep -q
+# quitting early on a match kills the producer with SIGPIPE (exit 141),
+# which would read as "no match". Compare the captured value instead.
+[[ "$(blkid -o value -s TYPE "${ROOT_DEV}" 2>/dev/null || true)" == "btrfs" ]] \
+    || { echo "error: ${ROOT_DEV} is not a btrfs filesystem (refusing to deploy)" >&2; exit 1; }
 if [[ ! -d "${ESP}/EFI" ]]; then
     echo "error: ESP mountpoint ${ESP} has no EFI directory (is the ESP mounted?)" >&2
     exit 1
@@ -218,8 +262,12 @@ if [[ -n "${SSH_KEY}" ]]; then
     mkdir -p "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d"
     cp "${SSH_KEY}" "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d/admin.pub"
     chmod 644 "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d/admin.pub"
-    echo "    NOTE: map the key to the admin user in site configuration; the"
-    echo "    image itself defines no users (see docs/install.md)."
+fi
+
+if [[ -n "${ADMIN_USER}" ]]; then
+    echo "==> provisioning admin user ${ADMIN_USER} into slot"
+    "${SCRIPT_DIR}/provision-admin.sh" --root "${MNT}/${TARGET_SUBVOL}" \
+        --user "${ADMIN_USER}" --ssh-key "${SSH_KEY}"
 fi
 
 if [[ -n "${POOLS}" ]]; then
@@ -242,8 +290,33 @@ pick_latest() {
 
 KERNEL="$(pick_latest "${MNT}/${TARGET_SUBVOL}/boot/vmlinuz-*")"
 INITRD="$(pick_latest "${MNT}/${TARGET_SUBVOL}/boot/initrd.img-*")"
-[[ -n "${KERNEL}" && -n "${INITRD}" ]] \
-    || { echo "error: no kernel/initrd found in deployed slot" >&2; exit 1; }
+[[ -n "${KERNEL}" ]] \
+    || { echo "error: no kernel (boot/vmlinuz-*) found in deployed slot" >&2; exit 1; }
+if [[ -z "${INITRD}" ]]; then
+    # Current build format: the initrd ships ONLY inside the bundled UKI
+    # (boot/EFI/Linux/dxp4800-host-<kver>.efi, .initrd section; its
+    # .cmdline is the raw-image console default, never slot boot params —
+    # see docs/build.md "/boot contract"). Materialize a loose
+    # boot/initrd.img-<kver> from it so ukify below sees its documented
+    # input. Pair with the deployed kernel version when possible.
+    KVER="${KERNEL##*/vmlinuz-}"
+    SLOT_BOOT="${MNT}/${TARGET_SUBVOL}/boot"
+    BUNDLED=""
+    [[ -f "${SLOT_BOOT}/EFI/Linux/dxp4800-host-${KVER}.efi" ]] \
+        && BUNDLED="${SLOT_BOOT}/EFI/Linux/dxp4800-host-${KVER}.efi"
+    [[ -z "${BUNDLED}" ]] \
+        && BUNDLED="$(pick_latest "${SLOT_BOOT}/EFI/Linux/dxp4800-host-*.efi")"
+    [[ -n "${BUNDLED}" ]] \
+        || { echo "error: no loose initrd (boot/initrd.img-*) and no bundled UKI (boot/EFI/Linux/dxp4800-host-*.efi) in deployed slot" >&2; exit 1; }
+    command -v objcopy >/dev/null \
+        || { echo "error: objcopy missing (install package 'binutils'): needed to extract .initrd from ${BUNDLED##*/}" >&2; exit 1; }
+    echo "==> extracting initrd from bundled UKI ${BUNDLED##*/}"
+    INITRD="${SLOT_BOOT}/initrd.img-${KVER}"
+    objcopy -O binary --only-section=.initrd "${BUNDLED}" "${INITRD}" \
+        || { echo "error: cannot extract .initrd from ${BUNDLED} (bundled UKI without an .initrd section?)" >&2; exit 1; }
+    [[ -s "${INITRD}" ]] \
+        || { echo "error: extracted initrd is empty: ${INITRD}" >&2; exit 1; }
+fi
 echo "kernel: ${KERNEL##*/}"
 echo "initrd: ${INITRD##*/}"
 

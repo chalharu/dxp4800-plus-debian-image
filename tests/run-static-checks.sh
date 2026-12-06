@@ -16,8 +16,9 @@ echo "== shellcheck =="
 if command -v shellcheck >/dev/null 2>&1; then
     if shellcheck -S warning builder/build.sh builder/mkosi.build \
             builder/mkosi.postinst builder/mkosi.finalize \
-            installer/install.sh updater/update.sh \
-            tests/qemu-boot-test.sh tests/run-static-checks.sh \
+            installer/install.sh updater/update.sh updater/provision-admin.sh \
+            tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/run-static-checks.sh \
+            tests/provision-admin-test.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
             builder/mkosi.skeleton/usr/libexec/dxp4800/zram-setup; then
@@ -93,6 +94,41 @@ if ./updater/update.sh --slot c --image x.tar --dry-run >/dev/null 2>&1; then
 else
     ok "updater refuses invalid slot"
 fi
+APLAN="$(./updater/update.sh --slot a --image out/dxp4800-host_0.1.0.tar --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --ssh-key config/host.conf.example --admin-user admin --dry-run)"
+if grep -qF "provision admin user admin" <<< "${APLAN}"; then
+    ok "updater dry-run plans the admin bootstrap"
+else
+    bad "updater dry-run plans the admin bootstrap"
+fi
+
+echo "== updater initrd source probe =="
+TDIR="$(mktemp -d)"
+mkdir -p "${TDIR}/loose/boot" "${TDIR}/bundled/boot/EFI/Linux" "${TDIR}/bare/boot"
+echo kernel > "${TDIR}/loose/boot/vmlinuz-6.12.0-test"
+echo initrd > "${TDIR}/loose/boot/initrd.img-6.12.0-test"
+echo kernel > "${TDIR}/bundled/boot/vmlinuz-6.12.0-test"
+echo fakeuki > "${TDIR}/bundled/boot/EFI/Linux/dxp4800-host-6.12.0-test.efi"
+echo kernel > "${TDIR}/bare/boot/vmlinuz-6.12.0-test"
+tar -cf /tmp/case-loose.tar -C "${TDIR}/loose" boot
+tar -cf /tmp/case-bundled.tar -C "${TDIR}/bundled" boot
+tar -cf /tmp/case-bare.tar -C "${TDIR}/bare" boot
+rm -rf "${TDIR}"
+if ./updater/update.sh --slot a --image /tmp/case-loose.tar --dry-run 2>/dev/null | grep -q "initrd: loose"; then
+    ok "updater dry-run sees the loose initrd"
+else
+    bad "updater dry-run sees the loose initrd"
+fi
+if ./updater/update.sh --slot a --image /tmp/case-bundled.tar --dry-run 2>/dev/null | grep -q "extract .initrd from bundled UKI"; then
+    ok "updater dry-run plans objcopy extraction from the bundled UKI"
+else
+    bad "updater dry-run plans objcopy extraction from the bundled UKI"
+fi
+if ./updater/update.sh --slot a --image /tmp/case-bare.tar --dry-run >/dev/null 2>&1; then
+    bad "updater dry-run accepted a tarball with no initrd source"
+else
+    ok "updater dry-run refuses a tarball with no initrd source"
+fi
+rm -f /tmp/case-loose.tar /tmp/case-bundled.tar /tmp/case-bare.tar
 
 echo "== installer populate handoff =="
 touch /tmp/dxp4800-fake.tar
@@ -111,6 +147,13 @@ for needle in "--esp" "--root-dev" "--slot a" "--sha256" "zfs-pools" "stays moun
     fi
 done
 
+echo "== admin provisioning test =="
+if ./tests/provision-admin-test.sh; then
+    ok "provision-admin functional test passed"
+else
+    bad "provision-admin functional test failed"
+fi
+
 echo "== review regression checks =="
 check_grep() { # <file> <pattern> <label>
     if grep -qE "$2" "$1"; then
@@ -121,6 +164,44 @@ check_grep() { # <file> <pattern> <label>
 }
 check_grep installer/install.sh 'DEV1.*!=.*DEV2' "installer compares resolved devices (alias rejection)"
 check_grep installer/install.sh 'dxp4800-slog' "installer creates reserved p3 (dxp4800-slog)"
+check_grep installer/install.sh 'systemd-bootx64\.efi' "installer stages the bootloader binary path"
+check_grep installer/install.sh 'EFI/systemd/systemd-bootx64\.efi' "installer copies the bootloader to EFI/systemd"
+check_grep installer/install.sh 'EFI/BOOT/BOOTX64\.EFI' "installer copies the fallback bootloader to EFI/BOOT"
+check_grep installer/install.sh 'EFI/Linux.*loader' "installer creates the UKI and loader directories"
+check_grep installer/install.sh 'systemd-boot-efi' "installer names the package providing the bootloader"
+check_grep installer/install.sh 'efibootmgr --create' "installer still registers per-disk UEFI entries"
+check_grep installer/install.sh 'loader\.conf stays the' "installer leaves loader.conf to the updater"
+if grep -qE '(^|[[:space:]])run bootctl|bootctl --' installer/install.sh; then
+    bad "installer still invokes bootctl (cannot drive md devices)"
+else
+    ok "installer no longer invokes bootctl"
+fi
+check_grep installer/install.sh 'require partprobe parted' "installer names the package for partprobe"
+check_grep installer/install.sh 'require ukify systemd-ukify' "installer pre-checks the updater's ukify"
+check_grep installer/install.sh 'require objcopy binutils' "installer pre-checks the updater's objcopy"
+check_grep installer/install.sh 'require sha256sum coreutils' "installer pre-checks tarball tooling"
+check_grep installer/install.sh '\-\-bitmap=none' "mdadm create is non-interactive (no bitmap prompt)"
+check_grep installer/install.sh 'wiping stale signatures' "installer wipes stale signatures before mdadm create"
+check_grep installer/install.sh 'mdadm --stop' "installer stops stale auto-assembled arrays"
+check_grep installer/install.sh 'trap cleanup EXIT' "installer cleans up mounts and arrays on failure"
+check_grep installer/install.sh 'CREATED_MD=1' "installer tracks the array it created"
+check_grep installer/install.sh 'FAILED=0' "installer arms the trap only on failure"
+check_grep installer/install.sh 'mkfs\.btrfs -f' "installer re-formats btrfs without prompting"
+check_grep updater/update.sh 'require btrfs btrfs-progs' "updater pre-checks btrfs with package hint"
+check_grep updater/update.sh 'require objcopy binutils' "updater pre-checks objcopy with package hint"
+# Pipefail trap: `producer | grep -q` reads as failure when grep quits
+# early (SIGPIPE 141 on the producer). Live pipes into grep -q are banned
+# in installer/update.sh (capture, then grep the variable/herestring).
+if grep -v '^[[:space:]]*#' installer/install.sh updater/update.sh | grep -E '\| grep -q'; then
+    bad "live pipe into grep -q in installer/update.sh (SIGPIPE under pipefail)"
+else
+    ok "no live pipe into grep -q in installer/update.sh"
+fi
+check_grep docs/install.md 'systemd-ukify' "install docs list systemd-ukify"
+check_grep docs/install.md 'binutils' "install docs list binutils"
+check_grep docs/install.md 'parted' "install docs list parted"
+check_grep docs/install.md 'git clone' "install docs cover fetching the repo"
+check_grep docs/install.md 're-run' "install docs promise re-runnability"
 check_grep installer/install.sh '2:0:-16GiB' "installer shrinks p2 to reserve trailing 16 GiB"
 check_grep installer/install.sh 'SERIAL' "installer compares disk serials"
 check_grep installer/install.sh 'MOUNTPOINTS|holders' "installer refuses mounted/in-use disks"
@@ -131,7 +212,18 @@ check_grep updater/update.sh 'zfs-pools\.conf' "updater writes POOLS gate config
 check_grep updater/update.sh 'blkid.*btrfs' "updater validates btrfs root device"
 check_grep updater/update.sh 'rootflags=subvol=.*degraded ro' "updater bakes read-only root cmdline"
 check_grep updater/update.sh '\-\-ssh-key' "updater installs admin SSH key into slot"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'dxp4800-firstboot\.log' "firstboot leaves a trace log on /persist"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'boot_id' "firstboot trace records the boot id"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'FAILED before completing' "firstboot records failures, not just success"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'ssh-keygen -lf' "firstboot trace fingerprints kept keys"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-firstboot.service 'After=local-fs.target persist.mount' "firstboot orders after persist.mount"
+check_grep docs/architecture.md 'dxp4800-firstboot\.log' "architecture docs cover the firstboot trace"
 check_grep builder/mkosi.postinst 'UID|>= 1000|[$]3 >=' "postinst uses generic UID check"
+if grep -q 'RequiresMountsFor' builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-firstboot.service; then
+    bad "firstboot must not Require /persist (QEMU fallback would break)"
+else
+    ok "firstboot keeps the persist-less fallback (no RequiresMountsFor)"
+fi
 if grep -q 'chalharu' builder/mkosi.postinst; then
     bad "postinst still contains a personal identifier"
 else
@@ -154,7 +246,21 @@ if grep -qF "cp \"\${CODE}\" \"\${WORK}/OVMF_VARS.fd\"" tests/qemu-boot-test.sh;
 else
     ok "qemu test no longer abuses CODE as VARS"
 fi
+check_grep builder/mkosi.conf '^[[:space:]]+systemd-boot,$' "mkosi ships the systemd-boot package (bless binary/service/generator)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete '/usr/lib/systemd/systemd-bless-boot' "boot-complete calls bless by absolute path"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'LoaderBootCountPath' "boot-complete detects counted boots via the loader EFI variable"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'counted boot without' "boot-complete gate-fails a counted boot without bless"
+check_grep tests/qemu-bless-test.sh 'blessed via systemd-bless-boot' "bless QEMU test requires the bless line (skip must not pass)"
+check_grep tests/qemu-bless-test.sh 'COUNTED.*\+3\.efi' "bless QEMU test boots a counted (+3) UKI copy"
+check_grep tests/qemu-boot-test.sh 'no active boot counting' "plain QEMU test locks the uncounted-skip path"
+check_grep .github/workflows/ci.yml 'qemu-bless-test' "ci runs the boot-counting QEMU test"
+check_grep .github/workflows/ci.yml 'systemd-bless-boot' "ci proves bless files exist in the tarball"
 check_grep builder/build.sh 'Snapshot=' "build.sh uses native mkosi Snapshot="
+check_grep builder/mkosi.conf '^[[:space:]]+login,$' "mkosi ships the login package (console logins)"
+check_grep tests/qemu-boot-test.sh "can't exec /bin/login" "plain QEMU test fails on getty login exec failures"
+check_grep .github/workflows/ci.yml 'usr/bin/login' "ci proves login files exist in the tarball"
+check_grep docs/qemu.md "can't exec /bin/login" "qemu docs cover the getty regression"
+check_grep docs/build.md 'etc/pam.d/login' "build docs name the login package contents"
 check_grep builder/mkosi.conf 'UnifiedKernelImages=unsigned' "mkosi builds unsigned UKIs (v27 maps yes->signed!)"
 if grep -qE '^UnifiedKernelImages=yes' builder/mkosi.conf; then
     bad "mkosi.conf still uses UnifiedKernelImages=yes (means signed in v27)"
@@ -193,6 +299,28 @@ else
 fi
 check_grep tests/qemu-boot-test.sh 'kill -0' "qemu test polls and exits early on marker"
 check_grep tests/qemu-boot-test.sh 'QEMU_ARTIFACT_DIR' "qemu test preserves serial log for CI"
+check_grep builder/mkosi.conf '^[[:space:]]+sudo,$' "mkosi ships the sudo package (NOPASSWD for the provisioned admin)"
+check_grep updater/update.sh '\-\-admin-user' "updater provisions the admin user into the slot"
+check_grep updater/update.sh 'admin-user requires --ssh-key' "updater refuses --admin-user without --ssh-key"
+check_grep updater/update.sh 'provision-admin\.sh' "updater delegates login bootstrap to provision-admin.sh"
+check_grep updater/provision-admin.sh 'useradd --prefix' "provisioning creates the user without chroot (works in CI)"
+check_grep updater/provision-admin.sh 'usermod --prefix.*--lock' "provisioned account is password-locked (key-only)"
+check_grep updater/provision-admin.sh '/bin/bash' "provisioned account gets a login shell"
+check_grep updater/provision-admin.sh 'Match User' "provisioning maps the key via Match User"
+check_grep updater/provision-admin.sh 'AuthorizedKeysFile /etc/dxp4800/authorized_keys.d/admin.pub' "Match points at the staged admin.pub"
+check_grep updater/provision-admin.sh 'NOPASSWD' "provisioned admin gets NOPASSWD sudo"
+check_grep docs/install.md 'First login' "install docs explain the first login"
+check_grep docs/install.md '\-\-admin-user' "install docs cover --admin-user"
+check_grep config/host.conf.example 'ADMIN_USER' "host.conf.example documents ADMIN_USER"
+check_grep .github/workflows/ci.yml 'openssh-server' "ci installs openssh-server for the sshd -T proof"
+check_grep tests/run-static-checks.sh 'provision-admin-test' "static gate runs the provisioning test"
+check_grep updater/update.sh 'only-section=.initrd' "updater extracts .initrd from the bundled UKI"
+check_grep updater/update.sh 'objcopy missing' "updater pre-checks objcopy with a package hint"
+check_grep updater/update.sh 'no loose initrd.*no bundled UKI' "updater fails loudly with no initrd source"
+check_grep updater/update.sh 'initrd: extract .initrd from bundled UKI' "updater dry-run reports the extraction plan"
+check_grep docs/build.md '/boot contract' "build docs state the /boot contract"
+check_grep docs/update-rollback.md 'bundled UKI' "rollback docs mention the initrd fallback"
+check_grep .github/workflows/ci.yml 'slot-apply' "ci applies the updater to the current tarball"
 check_grep .github/workflows/ci.yml 'sha256sum -c' "ci verifies gitleaks checksum"
 
 echo "== release distribution checks =="

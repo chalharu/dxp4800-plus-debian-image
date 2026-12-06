@@ -10,29 +10,57 @@
 #
 # Fallback: without a usable /persist (e.g. the single-disk QEMU test image,
 # whose root is read-write), keys are generated image-locally via ssh-keygen.
+#
+# Observability (alpha.4 lesson): the first hardware boot left /persist/ssh
+# empty for reasons the volatile journal could not retain, while the second
+# boot worked. Reproduction is unconfirmed, so this script makes no claim to
+# fix a root cause: instead every run appends a timestamped outcome line to
+# /persist/dxp4800-firstboot.log (best effort; the log itself is skipped when
+# /persist is unusable), and the unit orders explicitly after persist.mount.
+# A future empty-/persist incident can then be told apart (log present vs
+# absent, mount state recorded) instead of vanishing with the journal.
 set -euo pipefail
 
 PERSIST_SSH="/persist/ssh"
+STATUS_LOG="/persist/dxp4800-firstboot.log"
+
+persist_state() {
+    findmnt -n -o SOURCE,FSTYPE,OPTIONS /persist 2>/dev/null || echo "not-mounted"
+}
+
+record() {
+    # Console (volatile) + append-only status log on /persist (survives).
+    local line="dxp4800-firstboot: $*"
+    echo "${line}" > /dev/console || true
+    if touch "${STATUS_LOG}" 2>/dev/null; then
+        echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown) persist=[$(persist_state)] $*" >> "${STATUS_LOG}" 2>/dev/null || true
+    fi
+}
+
+trap 'record "FAILED before completing (see console/journal for the failing step)"' ERR
+
+record "starting"
 
 if mkdir -p "${PERSIST_SSH}" 2>/dev/null && touch "${PERSIST_SSH}/.writable" 2>/dev/null; then
     rm -f "${PERSIST_SSH}/.writable"
     for type in ed25519 rsa; do
         key="${PERSIST_SSH}/ssh_host_${type}_key"
         if [[ -f "${key}" ]]; then
-            echo "dxp4800-firstboot: ${key} already present, keeping"
+            fp="$(ssh-keygen -lf "${key}.pub" 2>/dev/null || echo "fingerprint-unavailable")"
+            record "${key} already present, keeping (${fp})"
         elif [[ "${type}" == "rsa" ]]; then
-            echo "dxp4800-firstboot: generating ${key}"
+            record "generating ${key}"
             ssh-keygen -q -t rsa -b 3072 -N "" -f "${key}"
         else
-            echo "dxp4800-firstboot: generating ${key}"
+            record "generating ${key}"
             ssh-keygen -q -t "${type}" -N "" -f "${key}"
         fi
     done
     chmod 600 "${PERSIST_SSH}"/ssh_host_*_key
     chmod 644 "${PERSIST_SSH}"/ssh_host_*_key.pub
+    record "done: keys ensured in ${PERSIST_SSH}"
 else
-    echo "dxp4800-firstboot: /persist unavailable, generating image-local host keys"
+    record "/persist unavailable, generating image-local host keys"
     ssh-keygen -A
+    record "done: image-local host keys generated"
 fi
-
-echo "dxp4800-firstboot: done" > /dev/console

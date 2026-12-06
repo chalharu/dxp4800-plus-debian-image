@@ -70,12 +70,32 @@ and push an annotated tag `v<version>` — the tag sets the image version,
 overriding `version.conf`'s `IMAGE_VERSION` during the CI build. Full
 procedure in [docs/release.md](release.md).
 
+## /boot contract (build ↔ updater)
+
+The tarball guarantees under `boot/`:
+
+- `vmlinuz-<kver>` (exactly one kernel; the build fails otherwise),
+- the initrd EITHER as a loose `boot/initrd.img-<kver>` OR only inside
+  the bundled UKI `boot/EFI/Linux/dxp4800-host-<kver>.efi` (its `.initrd`
+  section; the bundled `.cmdline` is the raw-image console default,
+  never slot boot parameters).
+
+The updater always builds the slot UKI from a loose kernel+initrd pair
+with the slot command line (`root=LABEL=dxp4800-root
+rootflags=subvol=@slot-<x>,degraded ro`): when no loose initrd ships,
+it extracts `.initrd` from the bundled UKI with
+`objcopy -O binary --only-section=.initrd` (needs `binutils` on the
+deploying host) and fails loudly when neither source exists — including
+in `--dry-run`, which reports the detected source.
+
 ## Image contents (thin host)
 
 Kernel (`linux-image-amd64`), systemd + networkd/resolved, systemd-boot
-tooling, `ukify`, `mdadm`, `btrfs-progs`, OpenZFS (`zfsutils-linux`,
+(incl. `systemd-bless-boot` for A/B boot assessment) + `ukify`, `mdadm`,
+`btrfs-progs`, OpenZFS (`zfsutils-linux`,
 `zfs-dkms` built with `linux-headers-amd64` + build-time gcc/make),
-`podman` (+ `passt`), `openssh-server`, `efibootmgr`, `dosfstools`,
+`podman` (+ `passt`), `openssh-server`, `sudo` (NOPASSWD for the
+updater-provisioned admin user only), `efibootmgr`, `dosfstools`,
 `iproute2`, `ca-certificates`. First-boot units generate host keys and drive
 the boot health gate; zram swap replaces a swap partition.
 
@@ -98,3 +118,9 @@ layer belongs in containers or site config, not the host), any default user,
 password, key, or site-specific value (enforced by `mkosi.postinst`) —
 and any fan control: no daemon, no fancontrol, no PWM writes (enforced by
 static checks; BIOS SmartFan owns the fans).
+
+Console logins use the `login` package (`/usr/bin/login`,
+`/etc/pam.d/login` from the util-linux source): without it
+`getty@tty1` respawns forever (`can't exec /bin/login`) and no console
+credential prompt exists. SSH never uses `/bin/login` (openssh-server
+carries its own PAM stack), which is why only the console broke.

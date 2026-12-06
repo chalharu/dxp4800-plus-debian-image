@@ -13,7 +13,9 @@ installer/    install.sh --disk1 --disk2 [--image] [--ssh-key]
    |           @slot-a @slot-b @persist @staging @containers (+ quotas)
    |           + 16 GiB reserved p3 per SSD (ZFS SLOG; created empty only,
    |           never formatted/mounted/assembled here)
-   |           systemd-boot + per-disk UEFI entries
+   |           systemd-boot (manual file layout: bootctl cannot drive md
+|           devices — installer copies EFI/systemd, EFI/BOOT, EFI/Linux,
+|           loader itself) + per-disk UEFI entries
    |  optionally calls updater/ to populate @slot-a
    v
 updater/      update.sh --slot auto --image <tar>
@@ -30,8 +32,13 @@ updater/      update.sh --slot auto --image <tar>
 - `dxp4800-boot-complete.service` (inside the image) runs after
   `multi-user.target` on every boot. It checks base health plus the optional
   ZFS pool gate (`/etc/dxp4800/zfs-pools.conf`, absent = skipped), then runs
-  `systemd-bless-boot good`. A failed slot is never blessed, so after its
-  tries are exhausted the bootloader falls back to the previous slot.
+  `/usr/lib/systemd/systemd-bless-boot good` (absolute path; shipped by the
+  `systemd-boot` package). A counted boot is detected via the
+  `LoaderBootCountPath` EFI variable: there, a missing/failing bless is a
+  gate failure (no OK marker, exit 1), never a silent skip. Outside counting
+  (plain UKI names, e.g. QEMU) the skip is expected. A failed slot is never
+  blessed, so after its tries are exhausted the bootloader falls back to the
+  previous slot.
 - `degraded` in rootflags: either SSD alone still boots ("limping boot").
 
 ## Read-only slots, writable where it matters
@@ -45,6 +52,11 @@ updater/      update.sh --slot auto --image <tar>
     `/etc/ssh` when `/persist` exists); sshd reads them via
     `etc/ssh/sshd_config.d/10-persist-hostkeys.conf`, with `/etc/ssh`
     fallbacks for persist-less environments (QEMU).
+  - First-boot ordering is weak (`After=persist.mount`, never Requires:
+    persist-less boots must still reach the fallback) and every run
+    appends its outcome to `/persist/dxp4800-firstboot.log` (boot id,
+    mount state, key fingerprints) so a future empty-`/persist`
+    incident stays diagnosable after the volatile journal is gone.
   - DHCPv4 identity stays stable via `ClientIdentifier=mac` (machine-id is
     transient on a read-only root).
   - `/var/lib/containers` (Podman graph) and `/staging` are real mounts of
@@ -53,6 +65,14 @@ updater/      update.sh --slot auto --image <tar>
 - The ZFS pool gate config (`/etc/dxp4800/zfs-pools.conf`) is written into
   each slot by the updater from site configuration — it is not baked into
   the image, so the plain image stays testable without pools.
+
+## Who can log in (bootstrap)
+
+The image defines no users, passwords or keys. The updater's
+`--ssh-key` + `--admin-user` pair is the only login bootstrap: key-only
+account (locked password), `Match User` key mapping, NOPASSWD sudo —
+with SSH posture (`PasswordAuthentication no`, `PermitRootLogin no`)
+unchanged. Details in [docs/install.md](install.md) ("First login").
 
 ## Shared, slot-independent state
 
