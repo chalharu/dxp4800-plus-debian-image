@@ -9,6 +9,12 @@
 #   2. /etc/machine-id is empty so each machine (and each QEMU run) gets a
 #      unique ID on first boot instead of sharing the build-time ID.
 #   3. No default user, password, or authorized_keys material exists.
+#   4. Every mountpoint the image fstab requires exists as a directory. The
+#      booted slot mounts read-only, so systemd cannot create them at
+#      runtime; a tarball missing /persist once broke SSH and firstboot on
+#      hardware while the installer-built slot worked. (updater/update.sh
+#      and installer/install.sh re-ensure the same set from the deployed
+#      fstab as belt-and-braces; this is the image-side root guarantee.)
 set -euo pipefail
 
 : "${BUILDROOT:?BUILDROOT must be set by mkosi}"
@@ -41,3 +47,13 @@ if compgen -G "${BUILDROOT}/root/.ssh/authorized_keys*" > /dev/null \
 fi
 
 echo "postinst: OK (no host keys, empty machine-id, no credentials)"
+
+# 4. Ship every fstab mountpoint as a directory. Parsed from the image fstab
+# (not hardcoded) so /efi and future entries are covered too; tmpfs targets
+# like /var/tmp already exist in the base tree and mkdir -p is a no-op.
+while read -r fs mp rest || [[ -n "${fs:-}" ]]; do
+    [[ -z "${fs:-}" || "${fs}" == \#* ]] && continue
+    [[ "${mp:-}" == /* ]] || continue
+    mkdir -p "${BUILDROOT}${mp}"
+done < "${BUILDROOT}/etc/fstab"
+echo "postinst: fstab mountpoints ensured"
