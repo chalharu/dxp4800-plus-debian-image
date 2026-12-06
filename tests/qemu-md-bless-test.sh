@@ -79,6 +79,8 @@ cleanup() {
     "${SUDO[@]}" umount "${WORK}/esp-orig" 2>/dev/null || true
     if [[ -n "${LOOP1}" ]]; then "${SUDO[@]}" losetup -d "${LOOP1}" 2>/dev/null || true; fi
     if [[ -n "${LOOP2}" ]]; then "${SUDO[@]}" losetup -d "${LOOP2}" 2>/dev/null || true; fi
+    # The guest-root patch step writes root-owned files under WORK.
+    "${SUDO[@]}" rm -rf "${WORK}" 2>/dev/null || rm -rf "${WORK}" || true
 }
 trap cleanup EXIT
 

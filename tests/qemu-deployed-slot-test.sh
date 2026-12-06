@@ -82,6 +82,9 @@ cleanup() {
     if [[ -n "${LOOP:-}" ]]; then
         "${SUDO[@]}" losetup -d "${LOOP}" 2>/dev/null || true
     fi
+    # update.sh runs privileged and leaves root-owned files under WORK;
+    # remove privileged so the temp dir never leaks.
+    "${SUDO[@]}" rm -rf "${WORK}" 2>/dev/null || rm -rf "${WORK}" || true
 }
 trap cleanup EXIT
 
@@ -114,6 +117,17 @@ if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
 "${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot a --image "${TAR}" \
     "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" \
     --ssh-key "${ADMIN_PUB}" --admin-user admin --tries 3 --yes
+
+# Bootloader binaries: on hardware installer/install.sh lays these from the
+# host systemd-boot-efi package (bootctl cannot drive md); the harness does
+# the same so the disk boots without a full installer run. update.sh only
+# owns EFI/Linux (UKI) + loader/ (default).
+BOOTX64_SRC="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
+[[ -f "${BOOTX64_SRC}" ]] \
+    || { echo "error: ${BOOTX64_SRC} missing (install package 'systemd-boot-efi')" >&2; exit 1; }
+"${SUDO[@]}" mkdir -p "${ESPDIR}/EFI/systemd" "${ESPDIR}/EFI/BOOT"
+"${SUDO[@]}" cp "${BOOTX64_SRC}" "${ESPDIR}/EFI/systemd/systemd-bootx64.efi"
+"${SUDO[@]}" cp "${BOOTX64_SRC}" "${ESPDIR}/EFI/BOOT/BOOTX64.EFI"
 
 # --- 3. test-only DHCP (virtio NIC) + mountpoint asserts --------------------
 "${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
@@ -214,18 +228,24 @@ while true; do
             break
         fi
         # SSH acceptance: the admin key login must work against the guest.
-        # (Capture-then-grep, never `ssh | grep -q`: grep -q quitting early
-        # can SIGPIPE the producer under pipefail and flake the verdict.)
-        SSH_OUT="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
-            -o BatchMode=yes -o StrictHostKeyChecking=no \
-            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
-            "admin@127.0.0.1" "echo SSH_LOGIN_OK" 2>/dev/null || true)"
-        if grep -qx 'SSH_LOGIN_OK' <<< "${SSH_OUT}"; then
-            echo "PASS: admin SSH key login works"
-        else
-            echo "FAIL: admin SSH key login failed" >&2
-            break
-        fi
+        # Polled until the deadline (sshd/DHCP can lag multi-user.target);
+        # capture-then-grep, never `ssh | grep -q` (grep -q quitting early
+        # can SIGPIPE the producer under pipefail and flake the verdict).
+        while true; do
+            SSH_OUT="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+                -o BatchMode=yes -o StrictHostKeyChecking=no \
+                -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+                "admin@127.0.0.1" "echo SSH_LOGIN_OK" 2>/dev/null || true)"
+            if grep -qx 'SSH_LOGIN_OK' <<< "${SSH_OUT}"; then
+                echo "PASS: admin SSH key login works"
+                break
+            fi
+            if (( SECONDS - START >= TIMEOUT )); then
+                echo "FAIL: admin SSH key login never succeeded" >&2
+                break 2
+            fi
+            sleep "${POLL_INTERVAL}"
+        done
         # Acceptance probes inside the guest.
         PERSIST_SRC="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
             -o BatchMode=yes -o StrictHostKeyChecking=no \
@@ -263,9 +283,10 @@ while true; do
         save_artifact
         stop_qemu
         echo "PASS: deployed slot boots with /persist, SSH and bless"
+        save_artifact
+        stop_qemu
         trap - EXIT
         cleanup
-        rm -rf "${WORK}"
         exit 0
     fi
     if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
