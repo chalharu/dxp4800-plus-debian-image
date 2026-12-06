@@ -183,6 +183,11 @@ FSTAB="${WORK}/root/etc/fstab"
 # here either: the guest unit below does what the real boot does (assemble
 # the mirror, then mount), so the fstab entry is replaced by the unit.
 "${SUDO[@]}" sed -i -E 's|^([[:space:]]*[^#[:space:]].*[[:space:]]/efi[[:space:]])|# md-test disabled: \1|' "${FSTAB}"
+# Without a /boot entry, systemd-gpt-auto-generator mounts the first ESP it
+# finds (a mirror member) at /boot — and the kernel then refuses to import
+# the busy member into the array ("not a valid v1.0 superblock"). A noauto
+# entry suppresses the generator without mounting anything.
+printf '/dev/vda1  /boot  vfat  noauto  0  2\n' | "${SUDO[@]}" tee -a "${FSTAB}" >/dev/null
 "${SUDO[@]}" tee "${WORK}/root/usr/local/sbin/test-md-efi.sh" >/dev/null <<'SCRIPT'
 #!/usr/bin/env bash
 # Test-only: mount the mdadm RAID1 (metadata 1.0) ESP mirror the way
@@ -200,6 +205,9 @@ fail() {
 }
 say "members vda1/vdb1 block state:"
 lsblk /dev/vda /dev/vdb > /dev/console 2>&1 || fail "vda/vdb not visible"
+# Belt-and-braces: if anything (e.g. gpt-auto) mounted a member, free it —
+# the kernel will not import a busy device into the array.
+umount /boot 2>/dev/null || true
 mddev=""
 if grep -qE '^md[0-9]+ : active' /proc/mdstat 2>/dev/null; then
     mddev="/dev/$(grep -oE '^md[0-9]+' /proc/mdstat | head -n 1)"
