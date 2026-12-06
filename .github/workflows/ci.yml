@@ -166,8 +166,9 @@ jobs:
         # systemd-bless-boot binary, its service and its generator (all in
         # the systemd-boot package): a missing binary used to make
         # boot-complete skip silently while the attempt counter expired.
-        # The listing is materialized once (no tar|grep pipe) so a failure
-        # can print the closest entries for diagnosis.
+        # The listing is materialized once (no tar|grep pipe: under
+        # pipefail, grep -q quitting early reads as failure via SIGPIPE)
+        # so a failure can print the closest entries for diagnosis.
         run: |
           set -euo pipefail
           tars=(out/dxp4800-host_*.tar)
