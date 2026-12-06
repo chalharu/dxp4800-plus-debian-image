@@ -39,7 +39,8 @@ to the new slot, seals the slot read-only.
 1. Bootloader boots the `+<tries>` UKI, decrementing the counter each attempt.
 2. On a healthy boot, `dxp4800-boot-complete.service` (health gate: base
    system + optional ZFS pool import from `/etc/dxp4800/zfs-pools.conf`)
-   runs `systemd-bless-boot good`, clearing the counter.
+   runs `/usr/lib/systemd/systemd-bless-boot good`, clearing the counter
+   (the counted UKI file is renamed back to its plain name).
 3. If the slot never reports healthy (failed health gate, crash loop, bad
    kernel), the counter hits zero and systemd-boot falls back to the previous
    slot's uncounted UKI. The old slot is never modified during an update, so

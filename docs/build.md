@@ -73,7 +73,8 @@ procedure in [docs/release.md](release.md).
 ## Image contents (thin host)
 
 Kernel (`linux-image-amd64`), systemd + networkd/resolved, systemd-boot
-tooling, `ukify`, `mdadm`, `btrfs-progs`, OpenZFS (`zfsutils-linux`,
+(incl. `systemd-bless-boot` for A/B boot assessment) + `ukify`, `mdadm`,
+`btrfs-progs`, OpenZFS (`zfsutils-linux`,
 `zfs-dkms` built with `linux-headers-amd64` + build-time gcc/make),
 `podman` (+ `passt`), `openssh-server`, `efibootmgr`, `dosfstools`,
 `iproute2`, `ca-certificates`. First-boot units generate host keys and drive

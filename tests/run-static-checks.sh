@@ -17,7 +17,7 @@ if command -v shellcheck >/dev/null 2>&1; then
     if shellcheck -S warning builder/build.sh builder/mkosi.build \
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh \
-            tests/qemu-boot-test.sh tests/run-static-checks.sh \
+            tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/run-static-checks.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
             builder/mkosi.skeleton/usr/libexec/dxp4800/zram-setup; then
@@ -154,6 +154,15 @@ if grep -qF "cp \"\${CODE}\" \"\${WORK}/OVMF_VARS.fd\"" tests/qemu-boot-test.sh;
 else
     ok "qemu test no longer abuses CODE as VARS"
 fi
+check_grep builder/mkosi.conf '^[[:space:]]+systemd-boot,$' "mkosi ships the systemd-boot package (bless binary/service/generator)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete '/usr/lib/systemd/systemd-bless-boot' "boot-complete calls bless by absolute path"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'LoaderBootCountPath' "boot-complete detects counted boots via the loader EFI variable"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'counted boot without' "boot-complete gate-fails a counted boot without bless"
+check_grep tests/qemu-bless-test.sh 'blessed via systemd-bless-boot' "bless QEMU test requires the bless line (skip must not pass)"
+check_grep tests/qemu-bless-test.sh 'COUNTED.*\+3\.efi' "bless QEMU test boots a counted (+3) UKI copy"
+check_grep tests/qemu-boot-test.sh 'no active boot counting' "plain QEMU test locks the uncounted-skip path"
+check_grep .github/workflows/ci.yml 'qemu-bless-test' "ci runs the boot-counting QEMU test"
+check_grep .github/workflows/ci.yml 'systemd-bless-boot' "ci proves bless files exist in the tarball"
 check_grep builder/build.sh 'Snapshot=' "build.sh uses native mkosi Snapshot="
 check_grep builder/mkosi.conf 'UnifiedKernelImages=unsigned' "mkosi builds unsigned UKIs (v27 maps yes->signed!)"
 if grep -qE '^UnifiedKernelImages=yes' builder/mkosi.conf; then

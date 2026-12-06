@@ -6,16 +6,34 @@
 #   2. If /etc/dxp4800/zfs-pools.conf lists POOLS, every pool must be
 #      imported (imported on demand) and healthy.
 #
-# On success: best-effort `systemd-bless-boot good` (absent outside boot
-# counting, e.g. QEMU) + DXP4800_BOOT_COMPLETE_OK marker on the console.
+# On success: `systemd-bless-boot good` via its ABSOLUTE path
+# (/usr/lib/systemd/systemd-bless-boot, shipped by the systemd-boot
+# package) + DXP4800_BOOT_COMPLETE_OK marker on the console.
 # On failure: marker of failure on the console, exit 1 WITHOUT blessing, so
 # the bootloader's attempt counter keeps counting down and falls back to the
 # previous slot. The boot itself is never blocked by this service.
+#
+# Boot-counting context: a counted boot is detected through the
+# LoaderBootCountPath EFI variable that systemd-boot sets when it boots a
+# counter-suffixed UKI (dxp4800-slot-<x>+<tries>.efi). In a counted boot a
+# missing/failing bless is a GATE FAILURE (no OK marker, exit 1): silently
+# skipping it would let the counter expire into the empty previous slot.
+# Outside counting (QEMU single-disk image, plain UKI names) skipping bless
+# is expected and stays a success.
 set -u
+
+BLESS_BIN="/usr/lib/systemd/systemd-bless-boot"
+# Vendor UUID 4a67b082-0a4c-41cf-b6c7-440b29bb8c4f per systemd-bless-boot(8):
+# present only when the boot loader booted a counted entry.
+BOOT_COUNT_EFIVAR="/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 
 fail() {
     echo "DXP4800_BOOT_COMPLETE_FAIL: $*" > /dev/console
     exit 1
+}
+
+boot_counted_active() {
+    [[ -e "${BOOT_COUNT_EFIVAR}" ]]
 }
 
 POOLS=""
@@ -41,12 +59,16 @@ else
     echo "dxp4800-boot-complete: no POOLS configured, skipping ZFS gate" > /dev/console
 fi
 
-if command -v systemd-bless-boot >/dev/null 2>&1; then
-    if systemd-bless-boot good 2>/dev/console; then
+if boot_counted_active; then
+    [[ -x "${BLESS_BIN}" ]] \
+        || fail "counted boot without ${BLESS_BIN} (systemd-boot package missing?); slot must not be marked good"
+    if "${BLESS_BIN}" good 2>/dev/console; then
         echo "dxp4800-boot-complete: blessed via systemd-bless-boot" > /dev/console
     else
-        echo "dxp4800-boot-complete: no active boot counting (expected outside A/B boot)" > /dev/console
+        fail "bless failed during a counted boot (see console); slot must not be marked good"
     fi
+else
+    echo "dxp4800-boot-complete: no active boot counting (expected outside A/B boot)" > /dev/console
 fi
 
 echo "DXP4800_BOOT_COMPLETE_OK" > /dev/console
