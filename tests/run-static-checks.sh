@@ -94,6 +94,35 @@ else
     ok "updater refuses invalid slot"
 fi
 
+echo "== updater initrd source probe =="
+TDIR="$(mktemp -d)"
+mkdir -p "${TDIR}/loose/boot" "${TDIR}/bundled/boot/EFI/Linux" "${TDIR}/bare/boot"
+echo kernel > "${TDIR}/loose/boot/vmlinuz-6.12.0-test"
+echo initrd > "${TDIR}/loose/boot/initrd.img-6.12.0-test"
+echo kernel > "${TDIR}/bundled/boot/vmlinuz-6.12.0-test"
+echo fakeuki > "${TDIR}/bundled/boot/EFI/Linux/dxp4800-host-6.12.0-test.efi"
+echo kernel > "${TDIR}/bare/boot/vmlinuz-6.12.0-test"
+tar -cf /tmp/case-loose.tar -C "${TDIR}/loose" boot
+tar -cf /tmp/case-bundled.tar -C "${TDIR}/bundled" boot
+tar -cf /tmp/case-bare.tar -C "${TDIR}/bare" boot
+rm -rf "${TDIR}"
+if ./updater/update.sh --slot a --image /tmp/case-loose.tar --dry-run 2>/dev/null | grep -q "initrd: loose"; then
+    ok "updater dry-run sees the loose initrd"
+else
+    bad "updater dry-run sees the loose initrd"
+fi
+if ./updater/update.sh --slot a --image /tmp/case-bundled.tar --dry-run 2>/dev/null | grep -q "extract .initrd from bundled UKI"; then
+    ok "updater dry-run plans objcopy extraction from the bundled UKI"
+else
+    bad "updater dry-run plans objcopy extraction from the bundled UKI"
+fi
+if ./updater/update.sh --slot a --image /tmp/case-bare.tar --dry-run >/dev/null 2>&1; then
+    bad "updater dry-run accepted a tarball with no initrd source"
+else
+    ok "updater dry-run refuses a tarball with no initrd source"
+fi
+rm -f /tmp/case-loose.tar /tmp/case-bundled.tar /tmp/case-bare.tar
+
 echo "== installer populate handoff =="
 touch /tmp/dxp4800-fake.tar
 IPLAN="$(./installer/install.sh \
@@ -193,6 +222,13 @@ else
 fi
 check_grep tests/qemu-boot-test.sh 'kill -0' "qemu test polls and exits early on marker"
 check_grep tests/qemu-boot-test.sh 'QEMU_ARTIFACT_DIR' "qemu test preserves serial log for CI"
+check_grep updater/update.sh 'only-section=.initrd' "updater extracts .initrd from the bundled UKI"
+check_grep updater/update.sh 'objcopy missing' "updater pre-checks objcopy with a package hint"
+check_grep updater/update.sh 'no loose initrd.*no bundled UKI' "updater fails loudly with no initrd source"
+check_grep updater/update.sh 'initrd: extract .initrd from bundled UKI' "updater dry-run reports the extraction plan"
+check_grep docs/build.md '/boot contract' "build docs state the /boot contract"
+check_grep docs/update-rollback.md 'bundled UKI' "rollback docs mention the initrd fallback"
+check_grep .github/workflows/ci.yml 'slot-apply' "ci applies the updater to the current tarball"
 check_grep .github/workflows/ci.yml 'sha256sum -c' "ci verifies gitleaks checksum"
 
 echo "== release distribution checks =="

@@ -70,6 +70,24 @@ and push an annotated tag `v<version>` — the tag sets the image version,
 overriding `version.conf`'s `IMAGE_VERSION` during the CI build. Full
 procedure in [docs/release.md](release.md).
 
+## /boot contract (build ↔ updater)
+
+The tarball guarantees under `boot/`:
+
+- `vmlinuz-<kver>` (exactly one kernel; the build fails otherwise),
+- the initrd EITHER as a loose `boot/initrd.img-<kver>` OR only inside
+  the bundled UKI `boot/EFI/Linux/dxp4800-host-<kver>.efi` (its `.initrd`
+  section; the bundled `.cmdline` is the raw-image console default,
+  never slot boot parameters).
+
+The updater always builds the slot UKI from a loose kernel+initrd pair
+with the slot command line (`root=LABEL=dxp4800-root
+rootflags=subvol=@slot-<x>,degraded ro`): when no loose initrd ships,
+it extracts `.initrd` from the bundled UKI with
+`objcopy -O binary --only-section=.initrd` (needs `binutils` on the
+deploying host) and fails loudly when neither source exists — including
+in `--dry-run`, which reports the detected source.
+
 ## Image contents (thin host)
 
 Kernel (`linux-image-amd64`), systemd + networkd/resolved, systemd-boot

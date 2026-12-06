@@ -161,6 +161,41 @@ jobs:
             echo "error: modules.dep for ${KVER} has no it87 entry" >&2; exit 1
           fi
           echo "it87.ko present for kernel ${KVER} and indexed in modules.dep"
+      - name: Updater slot-apply test on current tarball
+        # The deploy path the hardware bug came from: apply update.sh to the
+        # just-built tarball (current /boot layout, no loose initrd) and
+        # prove a slot UKI is generated. Runs on a loop-mounted btrfs file
+        # plus a scratch ESP directory; the original artifacts stay untouched
+        # (re-verified by SHA256SUMS at publish time).
+        run: |
+          set -euo pipefail
+          command -v objcopy >/dev/null || { sudo apt-get update && sudo apt-get install -y binutils; }
+          command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing" >&2; exit 1; }
+          tars=(out/dxp4800-host_*.tar)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar in out/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar$' out/SHA256SUMS > /tmp/tar.sums \
+            || { echo "error: no tarball entry in out/SHA256SUMS" >&2; exit 1; }
+          LOOP_IMG=/tmp/slot-apply-test.btrfs
+          truncate -s 2G "${LOOP_IMG}"
+          mkfs.btrfs -f -L dxp4800-root "${LOOP_IMG}" >/dev/null
+          LOOP="$(sudo losetup --show -f "${LOOP_IMG}")"
+          echo "loop device: ${LOOP}"
+          ESPDIR="$(mktemp -d)"
+          cleanup() {
+            sudo umount "${LOOP}" 2>/dev/null || true
+            sudo losetup -d "${LOOP}" 2>/dev/null || true
+            rm -rf "${ESPDIR}" "${LOOP_IMG}" /tmp/tar.sums
+          }
+          trap cleanup EXIT
+          sudo ./updater/update.sh --slot a --image "${TARBALL}" \
+            --sha256 /tmp/tar.sums --root-dev "${LOOP}" --esp "${ESPDIR}" --yes
+          test -s "${ESPDIR}/EFI/Linux/dxp4800-slot-a+3.efi" \
+            || { echo "error: slot UKI not generated" >&2; exit 1; }
+          grep -q "^default dxp4800-slot-a" "${ESPDIR}/loader/loader.conf" \
+            || { echo "error: loader default not pointed at slot a" >&2; exit 1; }
+          echo "slot UKI generated from current tarball:"
+          ls -l "${ESPDIR}/EFI/Linux/"
       - name: QEMU boot test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
