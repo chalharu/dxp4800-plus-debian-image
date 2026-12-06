@@ -62,7 +62,7 @@ while IFS= read -r line; do
     [[ "${line}" =~ ^[^:]+[0-9]+[[:space:]]*: ]] || continue
     start="$(sed -n 's/.*start=[[:space:]]*\([0-9]*\).*/\1/p' <<< "${line}")"
     size="$(sed -n 's/.*size=[[:space:]]*\([0-9]*\).*/\1/p' <<< "${line}")"
-    type="$(sed -n 's/.*type=\([^,]*\).*/\1/p' <<< "${line}" | tr 'a-z' 'A-Z')"
+    type="$(sed -n 's/.*type=\([^,]*\).*/\1/p' <<< "${line}" | tr '[:lower:]' '[:upper:]')"
     uuid="$(sed -n 's/.*uuid=\([^,]*\).*/\1/p' <<< "${line}")"
     if [[ "${type}" == "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" ]]; then
         ESP_START="${start}"; ESP_SIZE="${size}"; ESP_UUID="${uuid}"
