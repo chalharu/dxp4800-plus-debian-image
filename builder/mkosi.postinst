@@ -9,6 +9,12 @@
 #   2. /etc/machine-id is empty so each machine (and each QEMU run) gets a
 #      unique ID on first boot instead of sharing the build-time ID.
 #   3. No default user, password, or authorized_keys material exists.
+#   4. Every mountpoint the image fstab requires exists as a directory. The
+#      booted slot mounts read-only, so systemd cannot create them at
+#      runtime; a tarball missing /persist once broke SSH and firstboot on
+#      hardware while the installer-built slot worked. (updater/update.sh
+#      and installer/install.sh re-ensure the same set from the deployed
+#      fstab as belt-and-braces; this is the image-side root guarantee.)
 set -euo pipefail
 
 : "${BUILDROOT:?BUILDROOT must be set by mkosi}"
@@ -26,11 +32,15 @@ fi
 # 3. Fail the build if unexpected login-capable accounts exist. Only the
 # fixed system accounts (UID < 1000, plus `nobody` at 65534) may be present:
 # any regular user (UID >= 1000) means site/personal configuration leaked
-# into the image.
-if [[ -f "${BUILDROOT}/etc/passwd" ]] && \
-    awk -F: '$3 >= 1000 && $1 != "nobody" { print }' "${BUILDROOT}/etc/passwd" | grep -q .; then
+# into the image. (Capture-then-test: piping awk straight into grep -q
+# races under pipefail when grep quits early — see SC2337.)
+BAD_USERS=""
+if [[ -f "${BUILDROOT}/etc/passwd" ]]; then
+    BAD_USERS="$(awk -F: '$3 >= 1000 && $1 != "nobody" { print }' "${BUILDROOT}/etc/passwd")"
+fi
+if [[ -n "${BAD_USERS}" ]]; then
     echo "postinst: refusing: regular user account(s) baked into the image:" >&2
-    awk -F: '$3 >= 1000 && $1 != "nobody" { print "  " $0 }' "${BUILDROOT}/etc/passwd" >&2
+    while IFS= read -r line; do echo "  ${line}" >&2; done <<< "${BAD_USERS}"
     exit 1
 fi
 if compgen -G "${BUILDROOT}/root/.ssh/authorized_keys*" > /dev/null \
@@ -41,3 +51,13 @@ if compgen -G "${BUILDROOT}/root/.ssh/authorized_keys*" > /dev/null \
 fi
 
 echo "postinst: OK (no host keys, empty machine-id, no credentials)"
+
+# 4. Ship every fstab mountpoint as a directory. Parsed from the image fstab
+# (not hardcoded) so /efi and future entries are covered too; tmpfs targets
+# like /var/tmp already exist in the base tree and mkdir -p is a no-op.
+while read -r fs mp rest || [[ -n "${fs:-}" ]]; do
+    [[ -z "${fs:-}" || "${fs}" == \#* ]] && continue
+    [[ "${mp:-}" == /* ]] || continue
+    mkdir -p "${BUILDROOT}${mp}"
+done < "${BUILDROOT}/etc/fstab"
+echo "postinst: fstab mountpoints ensured"

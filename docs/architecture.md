@@ -6,7 +6,7 @@ never builds packages; the updater never formats anything.
 ```text
 builder/      mkosi config + skeleton + build.sh
    |  produces: out/dxp4800-host_<ver>.raw   (QEMU test, single disk)
-   |            out/dxp4800-host_<ver>.tar   (deploy payload)
+   |            out/dxp4800-host_<ver>.tar.gz   (deploy payload)
    v
 installer/    install.sh --disk1 --disk2 [--image] [--ssh-key]
    |  creates: ESP mdadm RAID1 (metadata 1.0) + btrfs RAID1 layout

@@ -44,7 +44,7 @@ Architecture overview: [docs/architecture.md](docs/architecture.md).
 
 ```sh
 ./tests/run-static-checks.sh            # lint + installer dry-run + SBOM self-test
-./builder/build.sh --format all         # needs mkosi; produces out/*.raw + out/*.tar
+./builder/build.sh --format all         # needs mkosi; produces out/*.raw + out/*.tar.gz
 ./tests/qemu-boot-test.sh --image out/dxp4800-host_*.raw
 ```
 
@@ -81,8 +81,10 @@ updater dry-run, checksum plumbing, SBOM self-test + SPDX release artifact,
 gitleaks `no leaks found` with tightened config.
 **Not yet validated, assumed from documentation or deferred to hardware:**
 
-1. `zfs-dkms` compiles inside the mkosi build (needs headers + gcc overlay;
-   falls back to documenting a manual DKMS step if CI proves otherwise).
+1. `zfs-dkms` compiles inside the mkosi build (done in alpha.6:
+   `mkosi.build` builds the ZFS modules from the `zfs-dkms` BuildPackage
+   sources in the chroot, stages only the `.ko` files, and the
+   deployed-slot QEMU test proves `modprobe zfs` loads them in-guest).
 2. systemd-boot `+<tries>` UKI filename counting + `systemd-bless-boot good`
    rename semantics on this firmware — verify on hardware (the updater at
    least removes stale plain-name and counted UKIs so no old kernel can

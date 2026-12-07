@@ -7,7 +7,7 @@
 # reproducibility, exports SOURCE_DATE_EPOCH, then runs mkosi. Default builds
 # both artifacts:
 #   out/dxp4800-host_<version>.raw  (bootable disk image for QEMU tests)
-#   out/dxp4800-host_<version>.tar  (rootfs payload deployed by the updater)
+#   out/dxp4800-host_<version>.tar.gz (gzip rootfs payload deployed by the updater)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -197,9 +197,9 @@ case "${FORMAT}" in
 esac
 
 # mkosi v27 emits the tar image zstd-compressed (.tar.zst) and maintains an
-# unversioned convenience symlink to it; the updater consumes a plain tarball,
-# so expand .tar.zst to .tar here and drop the now-redundant files. A plain
-# .tar output (other mkosi versions) passes through untouched.
+# unversioned convenience symlink to it; the updater consumes a gzip
+# tarball, so expand .tar.zst to .tar here and drop the now-redundant files.
+# A plain .tar output (other mkosi versions) passes through untouched.
 for z in "${OUTPUT_DIR}"/dxp4800-host_*.tar.zst; do
     [[ -e "${z}" ]] || continue
     if ! command -v zstd >/dev/null 2>&1; then
@@ -208,6 +208,21 @@ for z in "${OUTPUT_DIR}"/dxp4800-host_*.tar.zst; do
     fi
     echo "==> expanding ${z##*/} to plain tar"
     zstd -dc "${z}" > "${z%.zst}" && rm -f "${z}"
+done
+# Distribution format is gzip (.tar.gz): the running host unpacks the
+# tarball with gzip (present on every Debian host; zstd is NOT installed on
+# the host and xz decompresses slowly, so neither is a migration-safe
+# choice). Deterministic (-n: no timestamp/name) at max compression (-9);
+# the plain .tar is removed so the .tar.gz is the single tested,
+# checksummed and published payload (disk images stay uncompressed).
+for t in "${OUTPUT_DIR}"/dxp4800-host_*.tar; do
+    [[ -e "${t}" ]] || continue
+    if ! command -v gzip >/dev/null 2>&1; then
+        echo "error: gzip is required to compress ${t##*/} to a .tar.gz payload" >&2
+        exit 1
+    fi
+    echo "==> compressing ${t##*/} to gzip tarball"
+    gzip -9 -n "${t}"
 done
 # Drop mkosi's unversioned convenience symlink: after consolidating two
 # formats it would dangle at (or ambiguously alias) one format's output.

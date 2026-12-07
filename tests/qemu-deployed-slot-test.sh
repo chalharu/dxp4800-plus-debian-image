@@ -1,0 +1,382 @@
+#!/usr/bin/env bash
+# QEMU end-to-end test for a DEPLOYED slot (alpha.6 acceptance harness).
+#
+# Usage: qemu-deployed-slot-test.sh --tar out/dxp4800-host_<ver>.tar.gz
+#        [--sha256 <file|hex>] [--timeout 600] [--ssh-port 2222]
+#
+# This is the regression test for the alpha.5 hardware findings: it deploys
+# the tarball with updater/update.sh (the real deploy path, not the raw
+# image), builds a bootable disk around it, boots that disk in QEMU, and
+# proves the three acceptance criteria without human hands:
+#   1. /persist is mounted (serial marker + findmnt over SSH);
+#   2. the admin user logs in over SSH with key auth (real sshd, real key);
+#   3. the UKI is blessed (counted file renamed back to the plain name).
+# It also proves journal observability: the bless reason is read back over
+# SSH with journalctl (a red run stays diagnosable after boot).
+#
+# Layout (built on the host, requires root or passwordless sudo for
+# loop devices, btrfs and mounts — same privilege level as a real deploy):
+#   raw disk (GPT): p1 512M ESP (LABEL=ESP_DXP4800, populated by update.sh
+#   via a scratch ESP dir) + p2 btrfs (LABEL=dxp4800-root) holding @slot-a
+#   (deployed by update.sh with --admin-user) and @persist (created here,
+#   mirroring installer/install.sh). The slot fstab LABELs match, so — unlike
+#   the plain bless test — NO fstab patching is needed: this disk looks like
+#   hardware single-disk Degraded.
+#
+# Test-only intrusions (never shipped: they live in this writable copy):
+#   - etc/systemd/network/10-qemu-test.network (DHCP for the virtio NIC, so
+#     the guest gets the slirp address and the host can SSH in).
+# Everything else — sshd config, Match drop-in, key ownership, UKI, loader
+# default — is exactly what update.sh deployed.
+set -euo pipefail
+
+MARKER="DXP4800_BOOT_COMPLETE_OK"
+BLESSED_RE="blessed via (systemd-bless-boot|manual rename fallback)"
+PERSIST_MARKER="persist mounted:"
+POLL_INTERVAL=5
+
+TAR=""; SHA256=""; TIMEOUT=600; SSHPORT=2222
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --tar) TAR="${2:?}"; shift 2 ;;
+        --sha256) SHA256="${2:?}"; shift 2 ;;
+        --timeout) TIMEOUT="${2:?}"; shift 2 ;;
+        --ssh-port) SSHPORT="${2:?}"; shift 2 ;;
+        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+        *) echo "error: unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+[[ -n "${TAR}" && -f "${TAR}" ]] || { echo "error: --tar <slot tarball> is required" >&2; exit 2; }
+command -v qemu-system-x86_64 >/dev/null || { echo "error: qemu-system-x86_64 missing" >&2; exit 1; }
+command -v sfdisk >/dev/null || { echo "error: sfdisk missing" >&2; exit 1; }
+command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing (package btrfs-progs)" >&2; exit 1; }
+command -v ssh >/dev/null || { echo "error: ssh missing (package openssh-client)" >&2; exit 1; }
+command -v ssh-keygen >/dev/null || { echo "error: ssh-keygen missing (package openssh-client)" >&2; exit 1; }
+
+# Same PATH normalization as updater/installer (sbin tools under `su` shells).
+if [[ ":${PATH}:" != *":/usr/sbin:"* ]]; then
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}"
+    export PATH
+fi
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+SUDO=()
+if [[ "$(id -u)" -ne 0 ]]; then
+    command -v sudo >/dev/null || { echo "error: need root for loop devices (or sudo)" >&2; exit 1; }
+    SUDO=(sudo)
+fi
+
+# losetup -P creates partition nodes asynchronously via udev; a use that is
+# too quick fails with "No such device".
+wait_for_part() { # $1 = partition device node
+    local _
+    for _ in $(seq 1 30); do
+        [[ -b "$1" ]] && return 0
+        sleep 1
+    done
+    echo "error: partition device $1 never appeared" >&2
+    return 1
+}
+
+WORK="$(mktemp -d)"
+SERIAL_LOG="${WORK}/serial.log"
+RAW="${WORK}/deployed.raw"
+ESPDIR="${WORK}/esp"
+echo "work dir: ${WORK}"
+
+cleanup() {
+    "${SUDO[@]}" umount "${WORK}/mnt" 2>/dev/null || true
+    "${SUDO[@]}" umount "${WORK}/esp-mnt" 2>/dev/null || true
+    if [[ -n "${LOOP:-}" ]]; then
+        "${SUDO[@]}" losetup -d "${LOOP}" 2>/dev/null || true
+    fi
+    # update.sh runs privileged and leaves root-owned files under WORK;
+    # remove privileged so the temp dir never leaks.
+    "${SUDO[@]}" rm -rf "${WORK}" 2>/dev/null || rm -rf "${WORK}" || true
+}
+trap cleanup EXIT
+
+# --- keypair for the admin login -----------------------------------------
+ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q
+ADMIN_PUB="${WORK}/admin.pub"
+
+# --- 1. partition the disk -------------------------------------------------
+truncate -s 6G "${RAW}"
+sfdisk "${RAW}" >/dev/null <<'EOF'
+label: gpt
+size=512M, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=ESP
+type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=root
+EOF
+LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")"
+echo "loop device: ${LOOP}"
+wait_for_part "${LOOP}p1"
+wait_for_part "${LOOP}p2"
+P1="${LOOP}p1"; P2="${LOOP}p2"
+
+"${SUDO[@]}" mkfs.btrfs -f -L dxp4800-root "${P2}" >/dev/null
+"${SUDO[@]}" mkdir -p "${WORK}/mnt"
+"${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
+# installer parity: the shared persist subvolume must exist before deploy.
+"${SUDO[@]}" btrfs subvolume create "${WORK}/mnt/@persist" >/dev/null
+"${SUDO[@]}" umount "${WORK}/mnt"
+
+# --- 2. deploy the tarball with the real updater ---------------------------
+mkdir -p "${ESPDIR}/EFI"
+SHA_ARGS=()
+if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
+"${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot a --image "${TAR}" \
+    "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" \
+    --ssh-key "${ADMIN_PUB}" --admin-user admin --tries 3 \
+    --cmdline-extra "modprobe.blacklist=sr_mod,cdrom" --yes
+
+# Bootloader binaries: on hardware installer/install.sh lays these from the
+# host systemd-boot-efi package (bootctl cannot drive md); the harness does
+# the same so the disk boots without a full installer run. update.sh only
+# owns EFI/Linux (UKI) + loader/ (default).
+BOOTX64_SRC="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
+[[ -f "${BOOTX64_SRC}" ]] \
+    || { echo "error: ${BOOTX64_SRC} missing (install package 'systemd-boot-efi')" >&2; exit 1; }
+"${SUDO[@]}" mkdir -p "${ESPDIR}/EFI/systemd" "${ESPDIR}/EFI/BOOT"
+"${SUDO[@]}" cp "${BOOTX64_SRC}" "${ESPDIR}/EFI/systemd/systemd-bootx64.efi"
+"${SUDO[@]}" cp "${BOOTX64_SRC}" "${ESPDIR}/EFI/BOOT/BOOTX64.EFI"
+
+# Test-only DHCP (virtio NIC) + mountpoint asserts + device timeout --------
+"${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
+"${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro false
+# Every fstab mountpoint must exist in the deployed slot (item 1): the
+# updater guarantees it, this asserts the guarantee on the booted bytes.
+FSTAB="${WORK}/mnt/@slot-a/etc/fstab"
+# x-systemd.device-timeout is 10s in the shipped fstab (right for hardware,
+# where coldplug is instant). Under QEMU TCG coldplug alone can take longer
+# than that, which would fail mounts that the test is MEANT to verify. The
+# timeout is not under test, so the harness copy allows 90s; the
+# production value stays untouched.
+"${SUDO[@]}" sed -i 's/x-systemd\.device-timeout=10/x-systemd.device-timeout=90/' "${FSTAB}"
+while read -r fs mp rest || [[ -n "${fs:-}" ]]; do
+    [[ -z "${fs:-}" || "${fs}" == \#* ]] && continue
+    [[ "${mp:-}" == /* ]] || continue
+    [[ -d "${WORK}/mnt/@slot-a${mp}" ]] \
+        || { echo "FAIL: deployed slot missing fstab mountpoint ${mp}" >&2; exit 1; }
+    echo "mountpoint present in deployed slot: @slot-a${mp}"
+done < "${FSTAB}"
+printf '%s\n' "[Match]" "Name=en* eth*" "" "[Network]" "DHCP=yes" \
+    | "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/systemd/network/10-qemu-test.network" >/dev/null
+# Test-only udev state probe: dumps what udev knows (database) vs what the
+# filesystems actually carry (live blkid) just before boot-complete runs,
+# so a red run shows whether by-label symlinks never existed (probe/rules)
+# or just arrived too late (coldplug timing).
+"${SUDO[@]}" tee "${WORK}/mnt/@slot-a/usr/local/sbin/test-udev-probe.sh" >/dev/null <<'SCRIPT'
+#!/usr/bin/env bash
+{
+echo "test-udev-probe: --- /dev/disk/by-label:"
+ls -la /dev/disk/by-label/ 2>&1
+echo "test-udev-probe: --- /dev/disk/by-uuid:"
+ls -la /dev/disk/by-uuid/ 2>&1 || true
+echo "test-udev-probe: --- udevadm info vda2:"
+udevadm info --query=all --name=/dev/vda2 2>&1 | head -n 30
+echo "test-udev-probe: --- udevadm info vda1:"
+udevadm info --query=all --name=/dev/vda1 2>&1 | head -n 30
+echo "test-udev-probe: --- live blkid:"
+blkid 2>&1
+} > /dev/console 2>&1 || true
+SCRIPT
+"${SUDO[@]}" chmod +x "${WORK}/mnt/@slot-a/usr/local/sbin/test-udev-probe.sh"
+"${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/systemd/system/test-udev-probe.service" >/dev/null <<'UNIT'
+[Unit]
+Description=Test-only udev state probe for the deployed-slot QEMU test
+DefaultDependencies=no
+After=local-fs.target
+Before=multi-user.target dxp4800-boot-complete.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/test-udev-probe.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+"${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants"
+"${SUDO[@]}" ln -sf ../test-udev-probe.service \
+    "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants/test-udev-probe.service"
+"${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro true
+"${SUDO[@]}" umount "${WORK}/mnt"
+
+# --- 4. populate the ESP ----------------------------------------------------
+"${SUDO[@]}" mkfs.vfat -F 32 -n ESP_DXP4800 "${P1}" >/dev/null
+"${SUDO[@]}" mkdir -p "${WORK}/esp-mnt"
+"${SUDO[@]}" mount "${P1}" "${WORK}/esp-mnt"
+"${SUDO[@]}" cp -r "${ESPDIR}/." "${WORK}/esp-mnt/"  # plain cp: vfat has no ownership to preserve
+"${SUDO[@]}" umount "${WORK}/esp-mnt"
+"${SUDO[@]}" losetup -d "${LOOP}"
+LOOP=""
+echo "ESP after populate:"
+"${SUDO[@]}" mount -o "loop,offset=$((2048*512)),sizelimit=$((512*1024*1024))" "${RAW}" "${WORK}/esp-mnt" 2>/dev/null \
+    && ls "${WORK}/esp-mnt/EFI/Linux/" && "${SUDO[@]}" umount "${WORK}/esp-mnt" || true
+
+# --- 5. boot it --------------------------------------------------------------
+CODE_VARS_PAIRS=(
+    "/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd"
+    "/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd"
+    "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd:/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"
+    "/usr/share/qemu/OVMF.fd:/usr/share/qemu/OVMF_VARS.fd"
+)
+CODE=""; VARS_TEMPLATE=""
+for pair in "${CODE_VARS_PAIRS[@]}"; do
+    code="${pair%%:*}"; vars="${pair##*:}"
+    if [[ -f "${code}" ]]; then CODE="${code}"; VARS_TEMPLATE="${vars}"; break; fi
+done
+[[ -n "${CODE}" ]] || { echo "error: no OVMF_CODE firmware found (install package 'ovmf')" >&2; exit 1; }
+if [[ -f "${VARS_TEMPLATE}" ]]; then
+    cp "${VARS_TEMPLATE}" "${WORK}/OVMF_VARS.fd"
+else
+    echo "warning: no OVMF_VARS template for ${CODE}; using zeroed VARS (fallback)" >&2
+    cp --sparse=always /dev/null "${WORK}/OVMF_VARS.fd"
+    truncate -s "$(stat -c %s "${CODE}")" "${WORK}/OVMF_VARS.fd"
+fi
+
+KVM_ARGS=()
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    KVM_ARGS=(-enable-kvm)
+else
+    echo "warning: /dev/kvm not usable; falling back to TCG (slower)" >&2
+fi
+
+save_artifact() {
+    if [[ -n "${QEMU_ARTIFACT_DIR:-}" && -f "${SERIAL_LOG}" ]]; then
+        mkdir -p "${QEMU_ARTIFACT_DIR}"
+        cp "${SERIAL_LOG}" "${QEMU_ARTIFACT_DIR}/deployed-serial.log"
+    fi
+}
+
+echo "booting deployed slot (deadline ${TIMEOUT}s)"
+# shellcheck disable=SC2086
+qemu-system-x86_64 \
+    -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
+    -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
+    -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd" \
+    -drive "file=${RAW},format=raw,if=virtio" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22" \
+    -device virtio-net-pci,netdev=net0 \
+    -nographic -serial "file:${SERIAL_LOG}" \
+    -no-reboot &
+QEMU_PID=$!
+stop_qemu() {
+    kill "${QEMU_PID}" 2>/dev/null || true
+    wait "${QEMU_PID}" 2>/dev/null || true
+}
+
+START="${SECONDS}"
+while true; do
+    if grep -qF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
+        echo "PASS: boot-complete marker observed after $((SECONDS - START))s"
+        if grep -qE "${BLESSED_RE}" "${SERIAL_LOG}" 2>/dev/null; then
+            echo "PASS: bless line observed (not a silent skip)"
+        else
+            echo "FAIL: bless line missing: counted boot was skipped, not blessed" >&2
+            break
+        fi
+        if grep -qF "${PERSIST_MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
+            echo "PASS: persist-mounted line observed on serial"
+        else
+            echo "FAIL: '${PERSIST_MARKER}' missing on serial (/persist not mounted?)" >&2
+            break
+        fi
+        # SSH acceptance: the admin key login must work against the guest.
+        # Polled until the deadline (sshd/DHCP can lag multi-user.target);
+        # capture-then-grep, never `ssh | grep -q` (grep -q quitting early
+        # can SIGPIPE the producer under pipefail and flake the verdict).
+        while true; do
+            SSH_OUT="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+                -o BatchMode=yes -o StrictHostKeyChecking=no \
+                -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+                "admin@127.0.0.1" "echo SSH_LOGIN_OK" 2>/dev/null || true)"
+            if grep -qx 'SSH_LOGIN_OK' <<< "${SSH_OUT}"; then
+                echo "PASS: admin SSH key login works"
+                break
+            fi
+            if (( SECONDS - START >= TIMEOUT )); then
+                echo "FAIL: admin SSH key login never succeeded" >&2
+                break 2
+            fi
+            sleep "${POLL_INTERVAL}"
+        done
+        # Acceptance probes inside the guest.
+        PERSIST_SRC="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            "admin@127.0.0.1" "findmnt -n -o SOURCE /persist" 2>/dev/null || true)"
+        if [[ -n "${PERSIST_SRC}" ]]; then
+            echo "PASS: /persist mounted in guest (source: ${PERSIST_SRC})"
+        else
+            echo "FAIL: /persist not mounted in guest" >&2
+            break
+        fi
+        # ZFS usability: the slot payload must carry working ZFS kernel
+        # modules for the image kernel (built at image-build time; the host
+        # itself never compiles). modprobe proves the module loads on the
+        # booted kernel; /dev/zfs proves the userspace handshake works.
+        ZFS_PROBE="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            "admin@127.0.0.1" "sudo modprobe zfs && test -c /dev/zfs && echo ZFS_MODULE_OK" 2>/dev/null || true)"
+        if grep -qx 'ZFS_MODULE_OK' <<< "${ZFS_PROBE}"; then
+            echo "PASS: ZFS module loads in guest (/dev/zfs present)"
+        else
+            echo "FAIL: ZFS module does not load in guest (probe: '${ZFS_PROBE}')" >&2
+            break
+        fi
+        BLESS_JOURNAL="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            "admin@127.0.0.1" "sudo journalctl -u dxp4800-boot-complete --no-pager" 2>/dev/null \
+            | grep -iE 'bless|BootCountPath' || true)"
+        if [[ -n "${BLESS_JOURNAL}" ]]; then
+            echo "PASS: bless reason present in guest journal:"
+            echo "${BLESS_JOURNAL}" | head -n 5
+        else
+            echo "FAIL: no bless lines in guest journal (observability broken)" >&2
+            break
+        fi
+        GUEST_UKIS="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            "admin@127.0.0.1" "ls /efi/EFI/Linux/" 2>/dev/null || true)"
+        echo "guest /efi/EFI/Linux: ${GUEST_UKIS}"
+        if grep -qE '\+[0-9]' <<< "${GUEST_UKIS}"; then
+            echo "FAIL: counted UKI still present in guest /efi" >&2
+            break
+        else
+            echo "PASS: no counted UKI left in guest /efi (blessed)"
+        fi
+        save_artifact
+        stop_qemu
+        echo "PASS: deployed slot boots with /persist, SSH and bless"
+        save_artifact
+        stop_qemu
+        trap - EXIT
+        cleanup
+        exit 0
+    fi
+    if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+        echo "qemu exited before completing acceptance" >&2
+        break
+    fi
+    if (( SECONDS - START >= TIMEOUT )); then
+        echo "deadline reached (${TIMEOUT}s) without acceptance" >&2
+        break
+    fi
+    sleep "${POLL_INTERVAL}"
+done
+
+stop_qemu
+save_artifact
+echo "--- serial tail ---"
+tail -n 40 "${SERIAL_LOG}" || true
+echo "-------------------"
+echo "FAIL: deployed-slot acceptance failed (persist/SSH/bless)" >&2
+exit 1

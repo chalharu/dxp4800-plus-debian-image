@@ -3,7 +3,7 @@
 #
 # Usage:
 #   install.sh --disk1 /dev/disk/by-id/<id1> --disk2 /dev/disk/by-id/<id2> \
-#              [--image out/dxp4800-host_<ver>.tar] [--sha256 <file|hex>] \
+#              [--image out/dxp4800-host_<ver>.tar.gz] [--sha256 <file|hex>] \
 #              [--ssh-key key.pub] [--zfs-pools "tank data"] \
 #              [--dry-run] [--yes]
 #
@@ -24,6 +24,14 @@
 # print plus --yes (or an interactive "YES" confirmation). --dry-run prints
 # the plan and exits 0 without touching anything.
 set -euo pipefail
+
+# sbin tools live outside the minimal PATH of a `su` (without `-`) shell.
+# Normalize first so require() below reports genuinely-missing tools
+# instead of PATH gaps (same trap as updater/update.sh).
+if [[ ":${PATH}:" != *":/usr/sbin:"* ]]; then
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}"
+    export PATH
+fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -76,6 +84,34 @@ fi
 if [[ -n "${SSH_KEY}" && ! -f "${SSH_KEY}" ]]; then
     echo "error: ssh key file not found: ${SSH_KEY}" >&2; exit 2
 fi
+
+# All host commands this installer (and the updater it calls) invokes,
+# with the package that provides each on a Debian 13 live host. Checked
+# here — before the dry-run plan AND before the YES gate — so a missing
+# tool aborts up front naming its package instead of failing mid-layout.
+# The dry-run therefore runs the same prerequisite gate as a real install.
+# (ukify/objcopy run inside update.sh but are checked here too so one
+# pass covers the whole install.)
+require() { # <command> <package>
+    command -v "$1" >/dev/null 2>&1 \
+        || { echo "error: $1 missing (install package '$2' on the Live/rescue host)" >&2; exit 1; }
+}
+require sgdisk gdisk
+require wipefs util-linux
+require lsblk util-linux
+require blkid util-linux
+require blockdev util-linux
+require partprobe parted
+require udevadm systemd
+require mdadm mdadm
+require mkfs.vfat dosfstools
+require mkfs.btrfs btrfs-progs
+require btrfs btrfs-progs
+require efibootmgr efibootmgr
+require ukify systemd-ukify
+require objcopy binutils
+require tar tar
+require sha256sum coreutils
 
 SLOT_Q="32G"; PERSIST_Q="32G"; STAGING_Q="32G"; CONTAINERS_Q="64G"
 MD_ESP="/dev/md/dxp4800-esp"
@@ -229,32 +265,9 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     exit 0
 fi
 
-# All host commands this installer (and the updater it calls) invoke,
-# with the package that provides each on a Debian 13 live host. Checked
-# here — after the dry-run exit, before the YES gate — so a missing tool
-# aborts up front naming its package instead of failing mid-layout.
-# (ukify/objcopy run inside update.sh but are checked here too so one
-# pass covers the whole install.)
-require() { # <command> <package>
-    command -v "$1" >/dev/null 2>&1 \
-        || { echo "error: $1 missing (install package '$2' on the Live/rescue host)" >&2; exit 1; }
-}
-require sgdisk gdisk
-require wipefs util-linux
-require lsblk util-linux
-require blkid util-linux
-require blockdev util-linux
-require partprobe parted
-require udevadm systemd
-require mdadm mdadm
-require mkfs.vfat dosfstools
-require mkfs.btrfs btrfs-progs
-require btrfs btrfs-progs
-require efibootmgr efibootmgr
-require ukify systemd-ukify
-require objcopy binutils
-require tar tar
-require sha256sum coreutils
+# (The require() gate near the top of this script already ran before the
+# dry-run exit, so it is NOT repeated here: one gate covers both paths by
+# construction.)
 
 # Re-run safety: any failure below leaves mounts and the freshly created
 # array behind, which would block the next run ("in use" rejections).
@@ -401,6 +414,27 @@ if [[ -n "${IMAGE}" ]]; then
         "${config_args[@]}" \
         --esp "${ESP_MNT}" --root-dev "${P2A}" --yes
     [[ -z "${POOLS_CONF}" ]] || rm -f "${POOLS_CONF}"
+    # Suspenders for update.sh's own fstab-mountpoint guarantee: re-mount
+    # the root and prove @slot-a carries every mountpoint its fstab needs
+    # (/persist, /efi, ...). A missing /persist here would repeat the
+    # hardware incident where the deployed slot booted without it.
+    echo "==> verifying slot-a fstab mountpoints"
+    VERIFY_MNT="$(mktemp -d)"
+    VERIFY_FAIL=0
+    run mount -o degraded "${P2A}" "${VERIFY_MNT}"
+    while read -r fs mp rest || [[ -n "${fs:-}" ]]; do
+        [[ -z "${fs:-}" || "${fs}" == \#* ]] && continue
+        [[ "${mp:-}" == /* ]] || continue
+        if [[ -d "${VERIFY_MNT}/@slot-a${mp}" ]]; then
+            echo "  mountpoint present: @slot-a${mp}"
+        else
+            echo "error: @slot-a missing fstab mountpoint ${mp}" >&2
+            VERIFY_FAIL=1
+        fi
+    done < "${VERIFY_MNT}/@slot-a/etc/fstab"
+    run umount "${VERIFY_MNT}"
+    run rmdir "${VERIFY_MNT}"
+    [[ "${VERIFY_FAIL}" -eq 0 ]] || { echo "error: slot-a fstab mountpoint verification failed" >&2; exit 1; }
 fi
 
 run umount "${ESP_MNT}"

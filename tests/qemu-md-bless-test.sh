@@ -1,0 +1,388 @@
+#!/usr/bin/env bash
+# QEMU boot-counting test with a hardware-like mdadm RAID1 ESP (metadata 1.0).
+#
+# Usage: qemu-md-bless-test.sh --image out/dxp4800-host_<ver>.raw [--timeout 600]
+#
+# The alpha.5 bless failed on real hardware with no diagnosis, while the
+# plain single-disk QEMU bless test passed. The biggest remaining environment
+# delta is the ESP: on hardware it is an mdadm RAID1 mirror (metadata 1.0,
+# readable as plain FAT32 by firmware), and systemd-bless-boot resolves the
+# ESP through its backing block device — the same family as install.sh's
+# bootctl-on-md failure. This test reproduces that layout in QEMU:
+#
+#   disk1 (booted, GPT): p1 = ESP mirror member A, p2 = root (built image)
+#   disk2 (GPT):         p1 = ESP mirror member B
+#
+# On the host (needs root/sudo for loop devices and mounts): both members
+# are formatted vfat and populated IDENTICALLY with the bootloader, the UKI
+# in counted (+3) form and a loader default — exactly what
+# installer/install.sh + updater/update.sh produce, minus the mirror itself.
+# In the guest (test-only intrusions in this writable copy): a oneshot unit
+# creates the metadata-1.0 mirror over /dev/vda1+/dev/vdb1 (--assume-clean,
+# so the identical members stay untouched) and mounts it at /efi before
+# multi-user.target, so dxp4800-boot-complete sees the same md-backed /efi
+# as hardware. The plain single-disk path is covered by qemu-bless-test.sh;
+# this script covers the md path, including boot-complete's manual rename
+# fallback (which exists precisely because systemd-bless-boot cannot
+# resolve an md ESP).
+#
+# Why the guest creates the array (not the host): a mirror created by the
+# host stack (Ubuntu noble mdadm/kernel) is REJECTED by the guest trixie
+# 6.12 kernel ("not a valid v1.0 superblock", Invalid argument) even
+# though mdadm --examine verifies it (magic, version, checksum, events all
+# correct). Same-version create+read works on both sides, so this is a
+# cross-version superblock skew artifact of the CI host, not the product:
+# on hardware the installer (trixie live) and the runtime (trixie image)
+# share one stack. Creating the array in-guest keeps the test on the
+# hardware-identical stack; the skew itself is reported in the PR.
+#
+# Passes iff the boot completes (DXP4800_BOOT_COMPLETE_OK), the bless line
+# appears (either path), and the counted file is renamed back to the plain
+# name — inspected on a plain member mount (a RAID1 rename hits both
+# members identically, so no md assembly is needed for the check).
+set -euo pipefail
+
+MARKER="DXP4800_BOOT_COMPLETE_OK"
+BLESSED_RE="blessed via (systemd-bless-boot|manual rename fallback)"
+POLL_INTERVAL=5
+
+IMAGE=""; TIMEOUT=600
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --image) IMAGE="${2:?}"; shift 2 ;;
+        --timeout) TIMEOUT="${2:?}"; shift 2 ;;
+        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+        *) echo "error: unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+[[ -n "${IMAGE}" && -f "${IMAGE}" ]] || { echo "error: --image <raw disk image> is required" >&2; exit 2; }
+command -v qemu-system-x86_64 >/dev/null || { echo "error: qemu-system-x86_64 missing" >&2; exit 1; }
+command -v sfdisk >/dev/null || { echo "error: sfdisk missing" >&2; exit 1; }
+# NOTE: no host mdadm needed — the mirror is created in-guest (same stack
+# as hardware), and the post-boot check reads a plain member mount.
+
+# Same PATH normalization as updater/installer (sbin tools under `su` shells).
+if [[ ":${PATH}:" != *":/usr/sbin:"* ]]; then
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}"
+    export PATH
+fi
+
+SUDO=()
+if [[ "$(id -u)" -ne 0 ]]; then
+    command -v sudo >/dev/null || { echo "error: need root for loop devices (or sudo)" >&2; exit 1; }
+    SUDO=(sudo)
+fi
+
+WORK="$(mktemp -d)"
+SERIAL_LOG="${WORK}/serial.log"
+COPY="${WORK}/disk1.raw"
+DISK2="${WORK}/disk2.raw"
+echo "work dir: ${WORK}"
+
+# losetup -P creates partition nodes asynchronously via udev; a use that is
+# too quick fails with "No such device".
+wait_for_part() { # $1 = partition device node
+    local _
+    for _ in $(seq 1 30); do
+        [[ -b "$1" ]] && return 0
+        sleep 1
+    done
+    echo "error: partition device $1 never appeared" >&2
+    return 1
+}
+
+LOOP1=""; LOOP2=""
+cleanup() {
+    "${SUDO[@]}" umount "${WORK}/md" 2>/dev/null || true
+    "${SUDO[@]}" umount "${WORK}/root" 2>/dev/null || true
+    "${SUDO[@]}" umount "${WORK}/esp-orig" 2>/dev/null || true
+    if [[ -n "${LOOP1}" ]]; then "${SUDO[@]}" losetup -d "${LOOP1}" 2>/dev/null || true; fi
+    if [[ -n "${LOOP2}" ]]; then "${SUDO[@]}" losetup -d "${LOOP2}" 2>/dev/null || true; fi
+    # The guest-root patch step writes root-owned files under WORK.
+    "${SUDO[@]}" rm -rf "${WORK}" 2>/dev/null || rm -rf "${WORK}" || true
+}
+trap cleanup EXIT
+
+cp --reflink=auto "${IMAGE}" "${COPY}"
+
+# --- partition map of the built image (ESP = member A source) ---------------
+SECTOR_SIZE="$(sfdisk -d "${COPY}" | awk -F'[ :]+' '/sector-size/ {print $NF; exit}')"
+[[ "${SECTOR_SIZE}" =~ ^[0-9]+$ ]] || SECTOR_SIZE=512
+ESP_START=""; ESP_SIZE=""; ROOT_START=""; ROOT_SIZE=0
+while IFS= read -r line; do
+    [[ "${line}" =~ ^[^:]+[0-9]+[[:space:]]*: ]] || continue
+    start="$(sed -n 's/.*start=[[:space:]]*\([0-9]*\).*/\1/p' <<< "${line}")"
+    size="$(sed -n 's/.*size=[[:space:]]*\([0-9]*\).*/\1/p' <<< "${line}")"
+    type="$(sed -n 's/.*type=\([^,]*\).*/\1/p' <<< "${line}" | tr '[:lower:]' '[:upper:]')"
+    if [[ "${type}" == "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" ]]; then
+        ESP_START="${start}"; ESP_SIZE="${size}"
+    elif (( size > ROOT_SIZE )); then
+        ROOT_START="${start}"; ROOT_SIZE="${size}"
+    fi
+done < <(sfdisk -d "${COPY}")
+[[ -n "${ESP_START}" && -n "${ROOT_START}" ]] \
+    || { echo "error: ESP or root partition not found in ${COPY}" >&2; exit 2; }
+ESP_OFF=$((ESP_START * SECTOR_SIZE)); ESP_LIM=$((ESP_SIZE * SECTOR_SIZE))
+ROOT_OFF=$((ROOT_START * SECTOR_SIZE)); ROOT_LIM=$((ROOT_SIZE * SECTOR_SIZE))
+ESP_MIB=$((ESP_LIM / 1024 / 1024))
+echo "ESP: start=${ESP_START} size=${ESP_SIZE} (${ESP_MIB} MiB); root: start=${ROOT_START} size=${ROOT_SIZE}"
+
+# --- stage the original ESP contents ----------------------------------------
+"${SUDO[@]}" mkdir -p "${WORK}/esp-orig"
+"${SUDO[@]}" mount -o "loop,offset=${ESP_OFF},sizelimit=${ESP_LIM},ro" "${COPY}" "${WORK}/esp-orig"
+mapfile -t ORIG_UKIS < <(ls "${WORK}/esp-orig"/EFI/Linux/*.efi 2>/dev/null || true)
+if [[ "${#ORIG_UKIS[@]}" -ne 1 ]]; then
+    echo "error: expected exactly one UKI in built ESP, found ${#ORIG_UKIS[@]}" >&2
+    ls -R "${WORK}/esp-orig/EFI" >&2 || true
+    exit 1
+fi
+UKI_BASE="$(basename "${ORIG_UKIS[0]}")"
+STUB="${UKI_BASE%.efi}"
+COUNTED="${STUB}+3.efi"
+echo "UKI: ${UKI_BASE} -> counted ${COUNTED}"
+STAGE="${WORK}/esp-stage"
+mkdir -p "${STAGE}"
+cp -a "${WORK}/esp-orig/." "${STAGE}/"
+"${SUDO[@]}" umount "${WORK}/esp-orig"
+rm -rf "${STAGE:?}/loader"
+mkdir -p "${STAGE}/loader"
+mv "${STAGE}/EFI/Linux/${UKI_BASE}" "${STAGE}/EFI/Linux/${COUNTED}"
+printf 'timeout 5\nconsole-mode max\ndefault %s\n' "${COUNTED}" > "${STAGE}/loader/loader.conf"
+
+# --- disk2: second ESP member -------------------------------------------------
+truncate -s "$((ESP_MIB + 16))M" "${DISK2}"
+sfdisk "${DISK2}" >/dev/null <<EOF
+label: gpt
+size=${ESP_MIB}M, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=ESP2
+EOF
+
+# --- format + populate BOTH members identically on the host --------------------
+# No mdadm here: the mirror is created in-guest (see header). Both members
+# carry the same FAT content so a later --assume-clean create (which skips
+# the initial sync) leaves coherent data whichever member is read.
+LOOP1="$("${SUDO[@]}" losetup --show -fP "${COPY}")"
+LOOP2="$("${SUDO[@]}" losetup --show -fP "${DISK2}")"
+wait_for_part "${LOOP1}p1"
+wait_for_part "${LOOP2}p1"
+echo "members: ${LOOP1}p1 + ${LOOP2}p1"
+for member in "${LOOP1}p1" "${LOOP2}p1"; do
+    "${SUDO[@]}" mkfs.vfat -F 32 -n ESP_DXP4800 "${member}" >/dev/null
+    "${SUDO[@]}" mkdir -p "${WORK}/md"
+    "${SUDO[@]}" mount "${member}" "${WORK}/md"
+    "${SUDO[@]}" cp -r "${STAGE}/." "${WORK}/md/"  # plain cp: vfat has no ownership to preserve (install.sh does the same)
+    "${SUDO[@]}" umount "${WORK}/md"
+done
+"${SUDO[@]}" losetup -d "${LOOP1}"; "${SUDO[@]}" losetup -d "${LOOP2}"
+LOOP1=""; LOOP2=""
+echo "md ESP members populated with counted UKI ${COUNTED}"
+
+# --- guest root: test-only md assembly unit + fstab patch ---------------------
+"${SUDO[@]}" mkdir -p "${WORK}/root"
+"${SUDO[@]}" mount -o "loop,offset=${ROOT_OFF},sizelimit=${ROOT_LIM}" "${COPY}" "${WORK}/root"
+FSTAB="${WORK}/root/etc/fstab"
+[[ -f "${FSTAB}" ]] || { echo "error: no etc/fstab in guest root" >&2; exit 1; }
+# The hardware /efi line (mdadm mirror by LABEL) cannot assemble this early
+# here either: the guest unit below does what the real boot does (assemble
+# the mirror, then mount), so the fstab entry is replaced by the unit.
+"${SUDO[@]}" sed -i -E 's|^([[:space:]]*[^#[:space:]].*[[:space:]]/efi[[:space:]])|# md-test disabled: \1|' "${FSTAB}"
+# Without a /boot entry, systemd-gpt-auto-generator mounts the first ESP it
+# finds (a mirror member) at /boot — and the kernel then refuses to import
+# the busy member into the array ("not a valid v1.0 superblock"). A noauto
+# entry suppresses the generator without mounting anything.
+printf '/dev/vda1  /boot  vfat  noauto  0  2\n' | "${SUDO[@]}" tee -a "${FSTAB}" >/dev/null
+"${SUDO[@]}" tee "${WORK}/root/usr/local/sbin/test-md-efi.sh" >/dev/null <<'SCRIPT'
+#!/usr/bin/env bash
+# Test-only: create the mdadm RAID1 (metadata 1.0) ESP mirror the way
+# installer/install.sh lays it out, and mount it at /efi, before
+# multi-user.target so dxp4800-boot-complete sees the same md-backed /efi
+# as hardware. The mirror is created here (not on the host) so the
+# superblock writer and reader share one stack — cross-stack superblocks
+# were observed rejected (see test header). --assume-clean skips the
+# initial sync: both members carry identical content, so either member
+# reads back the same files. Every step is echoed to the console so a red
+# run stays diagnosable (service stdout only reaches the volatile journal);
+# command output is captured and re-logged instead of piped (no SIGPIPE).
+say() { echo "test-md-efi: $*" > /dev/console 2>/dev/null || true; echo "test-md-efi: $*"; }
+fail() {
+    say "FAILED: $*"
+    say "--- /proc/mdstat:"; cat /proc/mdstat > /dev/console 2>/dev/null || true
+    say "--- lsblk:"; lsblk > /dev/console 2>/dev/null || true
+    say "--- mdadm examine vda1:"; mdadm --examine /dev/vda1 > /dev/console 2>&1 || true
+    say "--- mdadm examine vdb1:"; mdadm --examine /dev/vdb1 > /dev/console 2>&1 || true
+    exit 1
+}
+say "members vda1/vdb1 block state:"
+lsblk /dev/vda /dev/vdb > /dev/console 2>&1 || fail "vda/vdb not visible"
+# Belt-and-braces: if anything (e.g. gpt-auto) mounted a member, free it —
+# the kernel will not import a busy device into the array.
+umount /boot 2>/dev/null || true
+mddev=""
+# NOTE: no `yes | mdadm` pipe here: under `set -o pipefail`, yes(1) dies of
+# SIGPIPE once mdadm has read its answer, failing the pipeline. A finite
+# printf answers every prompt with no producer left running. The answer
+# must be single-letter `y`: mdadm reads at most 2 chars for the prompt,
+# so `yes` is rejected as a bad option (observed on trixie mdadm).
+# --bitmap=none mirrors installer/install.sh exactly.
+say "creating metadata-1.0 mirror over /dev/vda1 + /dev/vdb1"
+out="$(printf 'y\ny\ny\n' | mdadm --create /dev/md0 --metadata=1.0 \
+    --bitmap=none --assume-clean --level=1 --raid-devices=2 /dev/vda1 /dev/vdb1 2>&1)" \
+    || { say "mdadm output: ${out}"; fail "mdadm --create failed"; }
+say "mdadm output: ${out}"
+mddev=/dev/md0
+say "mounting ${mddev} at /efi"
+out="$(mount "${mddev}" /efi 2>&1)" \
+    || { say "mount output: ${out}"; fail "mount ${mddev} at /efi failed"; }
+say "mounted: $(findmnt -n -o SOURCE,FSTYPE,OPTIONS /efi 2>&1 || echo findmnt-failed)"
+SCRIPT
+"${SUDO[@]}" chmod +x "${WORK}/root/usr/local/sbin/test-md-efi.sh"
+echo "--- injected guest script (first 45 lines) ---"
+cat "${WORK}/root/usr/local/sbin/test-md-efi.sh" | head -n 45 || true
+echo "--- end of injected guest script ---"
+"${SUDO[@]}" tee "${WORK}/root/etc/systemd/system/test-md-efi.service" >/dev/null <<'UNIT'
+[Unit]
+Description=Test-only mdadm ESP assembly for the md-bless QEMU test
+Documentation=file:/etc/dxp4800/README
+# Runs before multi-user.target so dxp4800-boot-complete (After that target)
+# always sees the md-backed /efi, like hardware does.
+DefaultDependencies=no
+After=local-fs.target
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/test-md-efi.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+"${SUDO[@]}" mkdir -p "${WORK}/root/etc/systemd/system/multi-user.target.wants"
+"${SUDO[@]}" ln -sf ../test-md-efi.service \
+    "${WORK}/root/etc/systemd/system/multi-user.target.wants/test-md-efi.service"
+echo "--- guest fstab /efi lines ---"
+grep -E '/efi' "${FSTAB}" || true
+"${SUDO[@]}" umount "${WORK}/root"
+
+# --- boot both disks (writable: post-boot member inspection) -------------------
+CODE_VARS_PAIRS=(
+    "/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd"
+    "/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd"
+    "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd:/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"
+    "/usr/share/qemu/OVMF.fd:/usr/share/qemu/OVMF_VARS.fd"
+)
+CODE=""; VARS_TEMPLATE=""
+for pair in "${CODE_VARS_PAIRS[@]}"; do
+    code="${pair%%:*}"; vars="${pair##*:}"
+    if [[ -f "${code}" ]]; then CODE="${code}"; VARS_TEMPLATE="${vars}"; break; fi
+done
+[[ -n "${CODE}" ]] || { echo "error: no OVMF_CODE firmware found (install package 'ovmf')" >&2; exit 1; }
+if [[ -f "${VARS_TEMPLATE}" ]]; then
+    cp "${VARS_TEMPLATE}" "${WORK}/OVMF_VARS.fd"
+else
+    echo "warning: no OVMF_VARS template for ${CODE}; using zeroed VARS (fallback)" >&2
+    cp --sparse=always /dev/null "${WORK}/OVMF_VARS.fd"
+    truncate -s "$(stat -c %s "${CODE}")" "${WORK}/OVMF_VARS.fd"
+fi
+
+KVM_ARGS=()
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    KVM_ARGS=(-enable-kvm)
+else
+    echo "warning: /dev/kvm not usable; falling back to TCG (slower)" >&2
+fi
+
+save_artifact() {
+    if [[ -n "${QEMU_ARTIFACT_DIR:-}" && -f "${SERIAL_LOG}" ]]; then
+        mkdir -p "${QEMU_ARTIFACT_DIR}"
+        cp "${SERIAL_LOG}" "${QEMU_ARTIFACT_DIR}/md-bless-serial.log"
+    fi
+}
+
+echo "booting md-ESP copy (deadline ${TIMEOUT}s)"
+# shellcheck disable=SC2086
+qemu-system-x86_64 \
+    -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
+    -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
+    -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd" \
+    -drive "file=${COPY},format=raw,if=virtio" \
+    -drive "file=${DISK2},format=raw,if=virtio" \
+    -net none -nographic -serial "file:${SERIAL_LOG}" \
+    -no-reboot &
+QEMU_PID=$!
+stop_qemu() {
+    kill "${QEMU_PID}" 2>/dev/null || true
+    wait "${QEMU_PID}" 2>/dev/null || true
+}
+
+BOOTED=0
+START="${SECONDS}"
+while true; do
+    if grep -qF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
+        BOOTED=1
+        break
+    fi
+    if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+        echo "qemu exited before printing the marker" >&2
+        break
+    fi
+    if (( SECONDS - START >= TIMEOUT )); then
+        echo "deadline reached (${TIMEOUT}s) without marker" >&2
+        break
+    fi
+    sleep "${POLL_INTERVAL}"
+done
+
+stop_qemu
+save_artifact
+
+FAILURES=0
+if [[ "${BOOTED}" -ne 1 ]]; then
+    echo "--- serial tail ---"
+    tail -n 40 "${SERIAL_LOG}" || true
+    echo "-------------------"
+    echo "FAIL: ${MARKER} not found in serial log" >&2
+    FAILURES=1
+else
+    echo "boot-complete marker observed after $((SECONDS - START))s"
+fi
+if grep -qE "${BLESSED_RE}" "${SERIAL_LOG}" 2>/dev/null; then
+    echo "bless line observed on md-backed /efi"
+else
+    echo "FAIL: bless line '${BLESSED_RE}' missing: counted md boot was skipped, not blessed" >&2
+    FAILURES=1
+fi
+
+# --- post-boot: read the rename off a plain member mount -------------------------
+# A RAID1 rename hits both members identically, so mounting member A
+# directly (plain FAT, no md assembly) shows exactly what bless left
+# behind — and keeps this check independent of any superblock politics.
+# (-t vfat: blkid now sees the member as linux_raid_member, so auto
+# detection picks the wrong driver.)
+"${SUDO[@]}" mount -t vfat -o "loop,offset=${ESP_OFF},sizelimit=${ESP_LIM},ro" "${COPY}" "${WORK}/md"
+mapfile -t AFTER < <(ls "${WORK}/md"/EFI/Linux/ || true)
+"${SUDO[@]}" umount "${WORK}/md"
+echo "EFI/Linux on md member after boot: ${AFTER[*]:-<empty>}"
+
+leftover=0
+for f in "${AFTER[@]+"${AFTER[@]}"}"; do
+    if [[ "${f}" == "${COUNTED}" ]]; then
+        echo "FAIL: counted UKI still present on md ESP after boot: ${f}" >&2
+        leftover=1
+    fi
+done
+[[ "${leftover}" -eq 0 ]] || FAILURES=1
+found=0
+for f in "${AFTER[@]+"${AFTER[@]}"}"; do
+    [[ "${f}" == "${UKI_BASE}" ]] && found=1
+done
+if [[ "${found}" -ne 1 ]]; then
+    echo "FAIL: plain UKI ${UKI_BASE} not restored on md ESP (files: ${AFTER[*]:-})" >&2
+    FAILURES=1
+fi
+
+if [[ "${FAILURES}" -ne 0 ]]; then
+    exit 1
+fi
+echo "PASS: md-ESP counted UKI ${COUNTED} renamed back to ${UKI_BASE} by bless"

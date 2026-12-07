@@ -17,7 +17,8 @@ if command -v shellcheck >/dev/null 2>&1; then
     if shellcheck -S warning builder/build.sh builder/mkosi.build \
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
-            tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/run-static-checks.sh \
+            tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
+            tests/qemu-deployed-slot-test.sh tests/run-static-checks.sh \
             tests/provision-admin-test.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
@@ -81,7 +82,7 @@ else
 fi
 
 echo "== updater dry-run =="
-UPLAN="$(./updater/update.sh --slot auto --image out/dxp4800-host_0.1.0.tar --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --dry-run)"
+UPLAN="$(./updater/update.sh --slot auto --image out/dxp4800-host_0.1.0.tar.gz --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --dry-run)"
 for needle in "target slot" "EFI/Linux/dxp4800-slot-" "rootflags=subvol=@slot-" "degraded ro" "loader" "ro=true" "zfs-pools.conf" "verify sha256"; do
     if grep -qF -- "${needle}" <<< "${UPLAN}"; then
         ok "updater plan mentions '${needle}'"
@@ -94,11 +95,35 @@ if ./updater/update.sh --slot c --image x.tar --dry-run >/dev/null 2>&1; then
 else
     ok "updater refuses invalid slot"
 fi
-APLAN="$(./updater/update.sh --slot a --image out/dxp4800-host_0.1.0.tar --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --ssh-key config/host.conf.example --admin-user admin --dry-run)"
+APLAN="$(./updater/update.sh --slot a --image out/dxp4800-host_0.1.0.tar.gz --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --ssh-key config/host.conf.example --admin-user admin --dry-run)"
 if grep -qF "provision admin user admin" <<< "${APLAN}"; then
     ok "updater dry-run plans the admin bootstrap"
 else
     bad "updater dry-run plans the admin bootstrap"
+fi
+if grep -qF "os-release" <<< "${APLAN}"; then
+    ok "updater dry-run plans the slot os-release embedding"
+else
+    bad "updater dry-run plans the slot os-release embedding"
+fi
+
+echo "== sbin-less PATH dry-run (item 4) =="
+# `su` without `-` leaves /usr/sbin out of PATH; blkid/useradd/mdadm then
+# look "missing". Both scripts normalize PATH up front and run the SAME
+# require() gate in dry-run as in a real run, so these must succeed with a
+# minimal PATH wherever the named packages are installed.
+if PATH=/usr/bin:/bin ./installer/install.sh \
+    --disk1 /dev/disk/by-id/nvme-TEST_SSD_A \
+    --disk2 /dev/disk/by-id/nvme-TEST_SSD_B \
+    --dry-run >/dev/null 2>&1; then
+    ok "installer dry-run passes with sbin-less PATH"
+else
+    bad "installer dry-run passes with sbin-less PATH"
+fi
+if PATH=/usr/bin:/bin ./updater/update.sh --slot a --image out/dxp4800-host_0.1.0.tar.gz --dry-run >/dev/null 2>&1; then
+    ok "updater dry-run passes with sbin-less PATH"
+else
+    bad "updater dry-run passes with sbin-less PATH"
 fi
 
 echo "== updater initrd source probe =="
@@ -113,12 +138,14 @@ tar -cf /tmp/case-loose.tar -C "${TDIR}/loose" boot
 tar -cf /tmp/case-bundled.tar -C "${TDIR}/bundled" boot
 tar -cf /tmp/case-bare.tar -C "${TDIR}/bare" boot
 rm -rf "${TDIR}"
-if ./updater/update.sh --slot a --image /tmp/case-loose.tar --dry-run 2>/dev/null | grep -q "initrd: loose"; then
+CASE_OUT="$(./updater/update.sh --slot a --image /tmp/case-loose.tar --dry-run 2>/dev/null || true)"
+if grep -q "initrd: loose" <<< "${CASE_OUT}"; then
     ok "updater dry-run sees the loose initrd"
 else
     bad "updater dry-run sees the loose initrd"
 fi
-if ./updater/update.sh --slot a --image /tmp/case-bundled.tar --dry-run 2>/dev/null | grep -q "extract .initrd from bundled UKI"; then
+CASE_OUT="$(./updater/update.sh --slot a --image /tmp/case-bundled.tar --dry-run 2>/dev/null || true)"
+if grep -q "extract .initrd from bundled UKI" <<< "${CASE_OUT}"; then
     ok "updater dry-run plans objcopy extraction from the bundled UKI"
 else
     bad "updater dry-run plans objcopy extraction from the bundled UKI"
@@ -130,15 +157,50 @@ else
 fi
 rm -f /tmp/case-loose.tar /tmp/case-bundled.tar /tmp/case-bare.tar
 
+echo "== updater tarball format (gzip + plain compat) =="
+FDIR="$(mktemp -d)"
+mkdir -p "${FDIR}/root/boot"
+echo kernel > "${FDIR}/root/boot/vmlinuz-6.12.0-test"
+echo initrd > "${FDIR}/root/boot/initrd.img-6.12.0-test"
+tar -cf /tmp/case-plain.tar -C "${FDIR}/root" boot
+tar -czf /tmp/case-gz.tar.gz -C "${FDIR}/root" boot
+# Same gzip bytes under a .tar name: magic (not the extension) must decide.
+cp /tmp/case-gz.tar.gz /tmp/case-magic.tar
+rm -rf "${FDIR}"
+GZ_OUT="$(./updater/update.sh --slot a --image /tmp/case-gz.tar.gz --dry-run 2>/dev/null || true)"
+if grep -q "gzip-compressed tarball" <<< "${GZ_OUT}"; then
+    ok "updater dry-run detects the gzip tarball format"
+else
+    bad "updater dry-run detects the gzip tarball format"
+fi
+if grep -q "initrd: loose" <<< "${GZ_OUT}"; then
+    ok "updater lists the initrd through the gzip tarball (explicit --gzip)"
+else
+    bad "updater lists the initrd through the gzip tarball (explicit --gzip)"
+fi
+PLAIN_OUT="$(./updater/update.sh --slot a --image /tmp/case-plain.tar --dry-run 2>/dev/null || true)"
+if grep -q "plain tarball" <<< "${PLAIN_OUT}"; then
+    ok "updater dry-run keeps the plain .tar compat path"
+else
+    bad "updater dry-run keeps the plain .tar compat path"
+fi
+MAGIC_OUT="$(./updater/update.sh --slot a --image /tmp/case-magic.tar --dry-run 2>/dev/null || true)"
+if grep -q "gzip-compressed tarball" <<< "${MAGIC_OUT}"; then
+    ok "updater detects gzip by magic, not by extension"
+else
+    bad "updater detects gzip by magic, not by extension"
+fi
+rm -f /tmp/case-plain.tar /tmp/case-gz.tar.gz /tmp/case-magic.tar
+
 echo "== installer populate handoff =="
-touch /tmp/dxp4800-fake.tar
+touch /tmp/dxp4800-fake.tar.gz
 IPLAN="$(./installer/install.sh \
     --disk1 /dev/disk/by-id/nvme-TEST_SSD_A \
     --disk2 /dev/disk/by-id/nvme-TEST_SSD_B \
-    --image /tmp/dxp4800-fake.tar \
+    --image /tmp/dxp4800-fake.tar.gz \
     --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --ssh-key config/host.conf.example \
     --zfs-pools "tank data" --dry-run)"
-rm -f /tmp/dxp4800-fake.tar
+rm -f /tmp/dxp4800-fake.tar.gz
 for needle in "--esp" "--root-dev" "--slot a" "--sha256" "zfs-pools" "stays mounted"; do
     if grep -qF -- "${needle}" <<< "${IPLAN}"; then
         ok "installer handoff mentions '${needle}'"
@@ -189,13 +251,23 @@ check_grep installer/install.sh 'FAILED=0' "installer arms the trap only on fail
 check_grep installer/install.sh 'mkfs\.btrfs -f' "installer re-formats btrfs without prompting"
 check_grep updater/update.sh 'require btrfs btrfs-progs' "updater pre-checks btrfs with package hint"
 check_grep updater/update.sh 'require objcopy binutils' "updater pre-checks objcopy with package hint"
-# Pipefail trap: `producer | grep -q` reads as failure when grep quits
-# early (SIGPIPE 141 on the producer). Live pipes into grep -q are banned
-# in installer/update.sh (capture, then grep the variable/herestring).
-if grep -v '^[[:space:]]*#' installer/install.sh updater/update.sh | grep -E '\| grep -q'; then
-    bad "live pipe into grep -q in installer/update.sh (SIGPIPE under pipefail)"
+# Pipefail trap: `producer | grep -q/-m/-L` reads as failure when grep quits
+# early (SIGPIPE 141 on the producer; linter-service flags it as SC2337).
+# Live pipes into grep -q are banned in every repo shell script and in the
+# workflow run: blocks (capture, then grep the variable/herestring).
+# (Full-line comments are excluded: they document the ban itself.)
+if grep -v '^[[:space:]]*#' installer/install.sh updater/update.sh updater/provision-admin.sh \
+        builder/build.sh builder/mkosi.build builder/mkosi.postinst builder/mkosi.finalize \
+        tests/*.sh builder/mkosi.skeleton/usr/libexec/dxp4800/* \
+    | grep -E '[^|]\| grep -[qmL]'; then
+    bad "live pipe into grep -q/-m/-L (SIGPIPE under pipefail, SC2337)"
 else
-    ok "no live pipe into grep -q in installer/update.sh"
+    ok "no live pipe into grep -q/-m/-L in shell scripts"
+fi
+if grep -E '^\s*[^#]*\| grep -[qmL]' .github/workflows/ci.yml; then
+    bad "live pipe into grep -q/-m/-L in ci.yml run blocks (SC2337)"
+else
+    ok "no live pipe into grep -q/-m/-L in ci.yml"
 fi
 check_grep docs/install.md 'systemd-ukify' "install docs list systemd-ukify"
 check_grep docs/install.md 'binutils' "install docs list binutils"
@@ -257,6 +329,31 @@ check_grep .github/workflows/ci.yml 'qemu-bless-test' "ci runs the boot-counting
 check_grep .github/workflows/ci.yml 'systemd-bless-boot' "ci proves bless files exist in the tarball"
 check_grep builder/build.sh 'Snapshot=' "build.sh uses native mkosi Snapshot="
 check_grep builder/mkosi.conf '^[[:space:]]+login,$' "mkosi ships the login package (console logins)"
+check_grep builder/mkosi.conf '^[[:space:]]+hdparm,$' "mkosi ships hdparm (HPA handling on the host)"
+check_grep builder/mkosi.conf '^[[:space:]]+gdisk,$' "mkosi ships gdisk (sgdisk for the GPT fix-up)"
+check_grep builder/mkosi.conf '^[[:space:]]+parted,$' "mkosi ships parted (partprobe after HPA changes)"
+# Thin-host toolchain ban: the compiler/dkms/headers must live in
+# BuildPackages only (for mkosi.build), never in the runtime Packages
+# section. Section-aware: both names also appear in BuildPackages below.
+PKG_SECT="$(awk '/^Packages=/{f=1} /^BuildPackages=/{f=0} f' builder/mkosi.conf)"
+if grep -qE 'zfs-dkms|linux-headers' <<< "${PKG_SECT}"; then
+    bad "mkosi runtime Packages still carry zfs-dkms or linux-headers (build-time only)"
+else
+    ok "mkosi runtime Packages carry no zfs-dkms or linux-headers"
+fi
+check_grep builder/mkosi.conf 'WithRecommends=no' "mkosi installs no Recommends (cuts the zfs-dkms/gcc Recommends chain)"
+check_grep builder/mkosi.conf 'dkms,$' "mkosi keeps dkms as a build-only input"
+check_grep builder/mkosi.conf 'zfs-dkms$' "mkosi keeps zfs-dkms as a build-only input"
+check_grep builder/mkosi.conf 'linux-headers-amd64,$' "mkosi keeps image headers as a build-only input"
+check_grep builder/mkosi.build 'dkms build -m zfs' "mkosi.build compiles the ZFS modules from the dkms sources"
+check_grep builder/mkosi.build 'dkms_dbversion' "mkosi.build wipes the dkms state (prerm-safe, no dead metadata)"
+check_grep builder/mkosi.build 'vermagic=.*KVER' "mkosi.build proves staged modules target the image kernel"
+check_grep builder/mkosi.finalize 'updates/zfs.ko' "finalize refuses images without a staged zfs.ko"
+check_grep .github/workflows/ci.yml 'no toolchain' "ci proves no toolchain packages in the image manifest"
+check_grep .github/workflows/ci.yml 'no compiler binaries' "ci proves no compiler binaries ship in the tarball"
+check_grep .github/workflows/ci.yml 'updates/zfs.ko' "ci proves the ZFS modules exist in the tarball"
+check_grep tests/qemu-deployed-slot-test.sh 'ZFS_MODULE_OK' "deployed-slot test proves the ZFS module loads in the guest"
+check_grep tests/qemu-deployed-slot-test.sh 'modprobe zfs' "deployed-slot test loads ZFS via modprobe"
 check_grep tests/qemu-boot-test.sh "can't exec /bin/login" "plain QEMU test fails on getty login exec failures"
 check_grep .github/workflows/ci.yml 'usr/bin/login' "ci proves login files exist in the tarball"
 check_grep docs/qemu.md "can't exec /bin/login" "qemu docs cover the getty regression"
@@ -322,6 +419,51 @@ check_grep docs/build.md '/boot contract' "build docs state the /boot contract"
 check_grep docs/update-rollback.md 'bundled UKI' "rollback docs mention the initrd fallback"
 check_grep .github/workflows/ci.yml 'slot-apply' "ci applies the updater to the current tarball"
 check_grep .github/workflows/ci.yml 'sha256sum -c' "ci verifies gitleaks checksum"
+# alpha.6 hardware findings (one assertion per fix, so a silent revert fails
+# the gate with a named reason).
+check_grep updater/update.sh 'usr/sbin' "updater normalizes PATH for sbin tools (su-without-dash shells)"
+check_grep installer/install.sh 'usr/sbin' "installer normalizes PATH for sbin tools"
+check_grep updater/provision-admin.sh 'usr/sbin' "provision-admin normalizes PATH for sbin tools"
+check_grep updater/update.sh 'ensure_slot_mountpoints' "updater ensures fstab mountpoints in the slot"
+check_grep updater/update.sh 'no etc/fstab in deployed slot' "updater refuses slots without fstab"
+check_grep installer/install.sh 'verifying slot-a fstab mountpoints' "installer re-verifies slot-a mountpoints"
+check_grep builder/mkosi.postinst 'fstab mountpoints ensured' "postinst ships fstab mountpoints in the image"
+check_grep builder/mkosi.postinst 'BUILDROOT.\$\{mp\}' "postinst derives mountpoints from the image fstab"
+check_grep updater/update.sh 'os-release' "updater embeds a slot os-release in the UKI"
+check_grep updater/update.sh 'cmdline-extra' "updater accepts extra kernel parameters"
+check_grep .github/workflows/ci.yml 'usr/sbin/sgdisk' "ci proves sgdisk in the tarball"
+check_grep .github/workflows/ci.yml 'usr/sbin/hdparm' "ci proves hdparm in the tarball"
+check_grep .github/workflows/ci.yml 'usr/sbin/partprobe' "ci proves partprobe in the tarball"
+check_grep updater/update.sh 'TAR_DECOMPRESS' "updater handles tarball decompression explicitly (never tar's implicit handling)"
+check_grep updater/update.sh 'require gzip gzip' "updater requires gzip for compressed payloads"
+check_grep updater/update.sh 'plain \.tar' "updater keeps the plain .tar compat path"
+check_grep docs/install.md 'tar\.gz' "install docs name the gzip payload"
+check_grep docs/update-rollback.md 'tar\.gz' "rollback docs name the gzip payload"
+check_grep docs/build.md 'tar\.gz' "build docs describe the gzip payload"
+check_grep updater/update.sh 'PRETTY_NAME=\\"DXP4800 slot-' "updater display name carries slot and version"
+check_grep .github/workflows/ci.yml 'slot-osrel' "ci proves the slot UKI display name from .osrel"
+check_grep updater/provision-admin.sh 'chown -R' "provisioning enforces key-tree ownership (StrictModes)"
+check_grep updater/provision-admin.sh 'bad ownership or modes' "provisioning documents the StrictModes lesson"
+check_grep updater/update.sh 'StrictModes' "updater documents the ownership rule for staged keys"
+check_grep tests/provision-admin-test.sh 'SSH_AUTH_OK' "provision test performs a live ssh login (sshd -T was not enough)"
+check_grep tests/provision-admin-test.sh 'mount --bind' "provision test exposes the key tree at the absolute Match path"
+check_grep tests/provision-admin-test.sh 'refuses a wrong key' "provision test proves a wrong key is refused"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'journal' "boot-complete logs to the journal, not only the console"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'manual_bless' "boot-complete falls back to a manual rename on md ESPs"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'manual rename fallback' "boot-complete names the fallback path in the log"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'single-file fallback' "boot-complete blesses slot-less images via the guarded single-file fallback"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'persist mounted' "boot-complete reports the /persist state (informational, never a gate)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'systemd-bless-boot exit=' "boot-complete logs the bless exit status and stderr"
+check_grep tests/qemu-md-bless-test.sh 'mdadm --create' "md bless test builds a metadata-1.0 ESP mirror"
+check_grep tests/qemu-md-bless-test.sh 'assume-clean' "md bless test creates the mirror in-guest (same stack as hardware)"
+check_grep .github/workflows/ci.yml 'qemu-md-bless-test' "ci runs the md-ESP bless test"
+check_grep tests/qemu-deployed-slot-test.sh 'SSH_LOGIN_OK' "deployed-slot test logs in over SSH"
+check_grep tests/qemu-deployed-slot-test.sh 'journalctl -u dxp4800-boot-complete' "deployed-slot test reads the bless reason from the guest journal"
+check_grep tests/qemu-deployed-slot-test.sh 'findmnt -n -o SOURCE /persist' "deployed-slot test proves /persist mounted in the guest"
+check_grep .github/workflows/ci.yml 'qemu-deployed-slot-test' "ci runs the deployed-slot acceptance test"
+check_grep docs/update-rollback.md 'First boot after deploy' "rollback docs state the automatic first-boot state"
+check_grep docs/update-rollback.md 'manual assist' "rollback docs treat manual assists as bugs"
+check_grep docs/install.md 'First boot' "install docs state the automatic first-boot state"
 
 echo "== release distribution checks =="
 check_grep .github/workflows/ci.yml 'publish-release' "release job exists"
@@ -330,14 +472,15 @@ check_grep .github/workflows/ci.yml 'GITHUB_REF_NAME' "tag name is inspected"
 check_grep .github/workflows/ci.yml 'Derive version from tag' "version is derived from the tag"
 check_grep .github/workflows/ci.yml 'overriding IMAGE_VERSION' "tag overwrites version.conf IMAGE_VERSION for the build"
 check_grep .github/workflows/ci.yml 'vX\.Y\.Z' "tag version format is validated"
-check_grep .github/workflows/ci.yml 'sha256sum dxp4800-host_\*\.raw dxp4800-host_\*\.tar' "checksums cover exactly the release set (raw + tar)"
+check_grep .github/workflows/ci.yml 'sha256sum dxp4800-host_\*\.raw dxp4800-host_\*\.tar\.gz' "checksums cover exactly the release set (raw + tar.gz)"
 if grep -qE 'sha256sum dxp4800-host_\* >' .github/workflows/ci.yml; then
     bad "checksums use a catch-all glob (would capture undistributed byproducts)"
 else
     ok "checksums avoid catch-all globs"
 fi
 check_grep tests/qemu-boot-test.sh '\-snapshot' "qemu test leaves the image file untouched (snapshot mode)"
-check_grep builder/build.sh 'tar\.zst' "build.sh expands mkosi-compressed tar to plain .tar"
+check_grep builder/build.sh 'tar\.zst' "build.sh expands mkosi-compressed tar before packaging"
+check_grep builder/build.sh 'gzip -9 -n' "build.sh ships the tarball gzip-compressed (.tar.gz)"
 check_grep .github/workflows/ci.yml 'sha256sum -c SHA256SUMS' "handoff re-verified before publish"
 check_grep .github/workflows/ci.yml 'gh release create' "release created with gh CLI (no third-party release action)"
 check_grep .github/workflows/ci.yml 'gh release upload' "assets uploaded with gh CLI"

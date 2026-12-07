@@ -6,12 +6,10 @@
 #   2. If /etc/dxp4800/zfs-pools.conf lists POOLS, every pool must be
 #      imported (imported on demand) and healthy.
 #
-# On success: `systemd-bless-boot good` via its ABSOLUTE path
-# (/usr/lib/systemd/systemd-bless-boot, shipped by the systemd-boot
-# package) + DXP4800_BOOT_COMPLETE_OK marker on the console.
-# On failure: marker of failure on the console, exit 1 WITHOUT blessing, so
-# the bootloader's attempt counter keeps counting down and falls back to the
-# previous slot. The boot itself is never blocked by this service.
+# On success: bless the boot and print DXP4800_BOOT_COMPLETE_OK on the
+# console. On failure: fail WITHOUT blessing, so the bootloader's attempt
+# counter keeps counting down and falls back to the previous slot. The boot
+# itself is never blocked by this service.
 #
 # Boot-counting context: a counted boot is detected through the
 # LoaderBootCountPath EFI variable that systemd-boot sets when it boots a
@@ -20,20 +18,149 @@
 # skipping it would let the counter expire into the empty previous slot.
 # Outside counting (QEMU single-disk image, plain UKI names) skipping bless
 # is expected and stays a success.
+#
+# Observability (alpha.5 lesson): on hardware the bless failed every boot
+# with no reason recorded anywhere — diagnosis went only to /dev/console,
+# which is gone after boot, so journalctl showed just start/failure lines.
+# Every decision point here therefore logs to BOTH stdout (captured by the
+# journal for this unit) and /dev/console (captured by the serial log in
+# QEMU): a failed gate can be diagnosed after the fact from either side.
+#
+# md-ESP fallback (alpha.5 lesson): systemd-bless-boot resolves the ESP
+# through its backing block device, which fails when /efi sits on an mdadm
+# RAID1 mirror (metadata 1.0) instead of a plain partition — the same
+# family as install.sh's bootctl-on-md failure. When systemd-bless-boot
+# itself fails on a counted boot, this script falls back to renaming the
+# counted UKI to its plain name directly from /efi (using the
+# LoaderBootCountPath variable, then a slot-scoped scan) and only reports
+# OK after verifying the rename. Fail-closed semantics are unchanged:
+# unverified means exit 1, never a silent skip.
+#
+# Test hooks (used by the QEMU harness unit tests, never set on hardware):
+#   DXP4800_BLESS_BIN   override for /usr/lib/systemd/systemd-bless-boot
+#   DXP4800_EFI_MNT     override for /efi
+#   DXP4800_PERSIST_MNT override for /persist
+#   DXP4800_CMDLINE     override for /proc/cmdline (slot detection)
+#   DXP4800_EFIVAR      override for the LoaderBootCountPath efivar path
 set -u
 
-BLESS_BIN="/usr/lib/systemd/systemd-bless-boot"
+BLESS_BIN="${DXP4800_BLESS_BIN:-/usr/lib/systemd/systemd-bless-boot}"
+EFI_MNT="${DXP4800_EFI_MNT:-/efi}"
+CMDLINE_FILE="${DXP4800_CMDLINE:-/proc/cmdline}"
 # Vendor UUID 4a67b082-0a4c-41cf-b6c7-440b29bb8c4f per systemd-bless-boot(8):
 # present only when the boot loader booted a counted entry.
-BOOT_COUNT_EFIVAR="/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+BOOT_COUNT_EFIVAR="${DXP4800_EFIVAR:-/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f}"
+
+log() {
+    # stdout -> journal (this unit); /dev/console -> serial log in QEMU.
+    echo "dxp4800-boot-complete: $*"
+    echo "dxp4800-boot-complete: $*" > /dev/console 2>/dev/null || true
+}
 
 fail() {
-    echo "DXP4800_BOOT_COMPLETE_FAIL: $*" > /dev/console
+    log "FAIL: $*"
+    echo "DXP4800_BOOT_COMPLETE_FAIL: $*" > /dev/console 2>/dev/null || true
     exit 1
 }
 
 boot_counted_active() {
     [[ -e "${BOOT_COUNT_EFIVAR}" ]]
+}
+
+current_slot() {
+    # Derive a|b from the slot rootflags the updater baked into the UKI
+    # cmdline (rootflags=subvol=@slot-<x>,...); empty when undetectable.
+    local cmdline
+    cmdline="$(tr '\0' ' ' < "${CMDLINE_FILE}" 2>/dev/null || echo "")"
+    if [[ "${cmdline}" =~ subvol=@slot-(a|b) ]]; then
+        echo "${BASH_REMATCH[1]}"
+    else
+        echo ""
+    fi
+}
+
+manual_bless() {
+    # Rename the counted UKI(s) back to the plain name directly on the
+    # mounted ESP. Used only when systemd-bless-boot itself failed (e.g.
+    # /efi on an md mirror it cannot resolve). Returns 0 only after
+    # verifying the rename; anything else is a gate failure.
+    local slot f plain renamed=0
+    slot="$(current_slot)"
+    if [[ ! "${slot}" == "a" && ! "${slot}" == "b" ]]; then
+        # No A/B slot in the cmdline (raw test images): without a slot to
+        # scope by, only a single counted file is safe to touch. Anything
+        # else (zero, or several) is a gate failure, never a guess.
+        log "manual bless: no slot in cmdline; single-file fallback"
+        local count=0 single=""
+        for f in "${EFI_MNT}"/EFI/Linux/*+*.efi; do
+            [[ -e "${f}" ]] || continue
+            count=$((count + 1)); single="${f}"
+        done
+        [[ "${count}" -eq 1 ]] \
+            || { log "manual bless: ${count} counted files without slot scope, refusing"; return 1; }
+        [[ "$(basename "${single}")" == dxp4800-*+*.efi ]] \
+            || { log "manual bless: refusing foreign file $(basename "${single}")"; return 1; }
+        # Strip only the trailing +<tries> (shortest suffix: the kernel
+        # version itself contains '+', e.g. 6.12.113+deb13).
+        local base
+        base="$(basename "${single}")"
+        plain="${EFI_MNT}/EFI/Linux/${base%+*}.efi"
+        log "manual bless: renaming $(basename "${single}") -> $(basename "${plain}")"
+        mv "${single}" "${plain}" || return 1
+        [[ -s "${plain}" && ! -e "${single}" ]] \
+            || { log "manual bless: verification failed"; return 1; }
+        log "manual bless: verified $(basename "${plain}") in place"
+        return 0
+    fi
+    if [[ ! -d "${EFI_MNT}/EFI/Linux" ]]; then
+        log "manual bless: ${EFI_MNT}/EFI/Linux is not a mounted ESP"
+        findmnt "${EFI_MNT}" 2>&1 || true
+        return 1
+    fi
+    log "manual bless: slot=${slot} via ${EFI_MNT} (systemd-bless-boot failed, trying direct rename)"
+    # Candidate 1: the exact file the bootloader counted, decoded from the
+    # LoaderBootCountPath efivar (4-byte attributes + UTF-16LE path).
+    if [[ -f "${BOOT_COUNT_EFIVAR}" ]] && command -v iconv >/dev/null 2>&1; then
+        local raw rel
+        raw="$(tail -c +5 "${BOOT_COUNT_EFIVAR}" 2>/dev/null \
+            | iconv -f UTF-16LE -t UTF-8 2>/dev/null | tr -d '\000' || true)"
+        log "manual bless: BootCountPath raw value: '${raw}'"
+        rel="$(sed -e 's/^\\//' -e 's/\\/\//g' <<< "${raw}")"
+        if [[ "${rel}" == EFI/Linux/dxp4800-slot-"${slot}"+*.efi && -f "${EFI_MNT}/${rel}" ]]; then
+            plain="${EFI_MNT}/EFI/Linux/dxp4800-slot-${slot}.efi"
+            log "manual bless: renaming efivar-indicated ${rel} -> $(basename "${plain}")"
+            mv "${EFI_MNT}/${rel}" "${plain}" || return 1
+            renamed=1
+        fi
+    fi
+    # Candidate 2: slot-scoped scan for any leftover counted file
+    # (dxp4800-slot-<slot>+<tries>[-<done>].efi). Scoped to this slot so a
+    # sibling slot's UKI can never be touched.
+    for f in "${EFI_MNT}"/EFI/Linux/dxp4800-slot-"${slot}"+*.efi; do
+        [[ -e "${f}" ]] || continue
+        plain="${EFI_MNT}/EFI/Linux/dxp4800-slot-${slot}.efi"
+        # Refuse anything that does not look like our own counted name.
+        [[ "$(basename "${f}")" == dxp4800-slot-"${slot}"+*.efi ]] \
+            || { log "manual bless: refusing unexpected file $(basename "${f}")"; return 1; }
+        log "manual bless: renaming $(basename "${f}") -> $(basename "${plain}")"
+        mv "${f}" "${plain}" || return 1
+        renamed=1
+    done
+    [[ "${renamed}" -eq 1 ]] \
+        || { log "manual bless: no counted file for slot ${slot} found on ${EFI_MNT}"; return 1; }
+    # Verify: no counted file of this slot remains, plain name exists.
+    local leftover=0 g
+    for g in "${EFI_MNT}"/EFI/Linux/dxp4800-slot-"${slot}"+*.efi; do
+        [[ -e "${g}" ]] || continue
+        log "manual bless: counted file still present: $(basename "${g}")"
+        leftover=1
+    done
+    [[ "${leftover}" -eq 0 ]] \
+        || { log "manual bless: verification failed (counted files remain)"; return 1; }
+    [[ -s "${EFI_MNT}/EFI/Linux/dxp4800-slot-${slot}.efi" ]] \
+        || { log "manual bless: verification failed (plain UKI missing/empty)"; return 1; }
+    log "manual bless: verified dxp4800-slot-${slot}.efi in place, no counted file remains"
+    return 0
 }
 
 POOLS=""
@@ -46,8 +173,11 @@ if [[ -n "${POOLS:-}" ]]; then
     command -v zpool >/dev/null 2>&1 || fail "zpool(8) missing but POOLS is set"
     # shellcheck disable=SC2086
     for pool in ${POOLS}; do
-        if ! zpool list -H -o name 2>/dev/null | grep -qx "${pool}"; then
-            echo "dxp4800-boot-complete: importing pool ${pool}" > /dev/console
+        # Capture-then-grep (never `zpool list | grep -q`: grep -q quitting
+        # early kills the producer with SIGPIPE under pipefail — see SC2337).
+        POOL_LIST="$(zpool list -H -o name 2>/dev/null || true)"
+        if ! grep -qx "${pool}" <<< "${POOL_LIST}"; then
+            log "importing pool ${pool}"
             zpool import -o cachefile=none "${pool}" \
                 || fail "cannot import ZFS pool '${pool}'"
         fi
@@ -56,20 +186,46 @@ if [[ -n "${POOLS:-}" ]]; then
             || fail "pool '${pool}' health is ${state}"
     done
 else
-    echo "dxp4800-boot-complete: no POOLS configured, skipping ZFS gate" > /dev/console
+    log "no POOLS configured, skipping ZFS gate"
+fi
+
+# Persist state is informational (never a gate: the single-disk QEMU image
+# legitimately has no @persist subvolume). The deployed-slot QEMU test
+# asserts this line reads "mounted" — hardware must never need a manual
+# mkdir here; needing one is a bug.
+PERSIST_MNT="${DXP4800_PERSIST_MNT:-/persist}"
+if findmnt -n "${PERSIST_MNT}" >/dev/null 2>&1; then
+    log "persist mounted: $(findmnt -n -o SOURCE "${PERSIST_MNT}" 2>/dev/null || echo unknown-source)"
+else
+    log "persist NOT mounted (fallback paths apply)"
 fi
 
 if boot_counted_active; then
+    log "counted boot: BootCountPath efivar present"
+    log "efi mount: $(findmnt -n -o SOURCE,FSTYPE,OPTIONS "${EFI_MNT}" 2>/dev/null || echo "${EFI_MNT} not mounted")"
     [[ -x "${BLESS_BIN}" ]] \
         || fail "counted boot without ${BLESS_BIN} (systemd-boot package missing?); slot must not be marked good"
-    if "${BLESS_BIN}" good 2>/dev/console; then
-        echo "dxp4800-boot-complete: blessed via systemd-bless-boot" > /dev/console
+    bless_out=""
+    bless_status=0
+    bless_out="$("${BLESS_BIN}" good 2>&1)" || bless_status=$?
+    log "systemd-bless-boot exit=${bless_status} output=[${bless_out}]"
+    if [[ "${bless_status}" -eq 0 ]]; then
+        log "blessed via systemd-bless-boot"
     else
-        fail "bless failed during a counted boot (see console); slot must not be marked good"
+        log "systemd-bless-boot failed on a counted boot; trying manual rename fallback"
+        manual_bless \
+            || fail "bless failed during a counted boot (systemd-bless-boot and manual rename both failed); slot must not be marked good"
+        log "blessed via manual rename fallback"
     fi
+    # Durability: the bless rename is only a page-cache entry until
+    # flushed — a power cut (or QEMU SIGTERM in tests) right after OK
+    # would lose it and the next boot would count down again. Flush
+    # before reporting success; an unflushable ESP is a gate failure.
+    sync || fail "cannot flush ESP after bless (rename may not persist)"
 else
-    echo "dxp4800-boot-complete: no active boot counting (expected outside A/B boot)" > /dev/console
+    log "no active boot counting (expected outside A/B boot)"
 fi
 
+log "OK"
 echo "DXP4800_BOOT_COMPLETE_OK" > /dev/console
 exit 0

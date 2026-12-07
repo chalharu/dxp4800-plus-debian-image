@@ -41,7 +41,8 @@ stable version identity.
 4. The `ci` workflow runs `lint` → `build-test` (build, manifest
    cross-check, SHA256SUMS, QEMU boot test, SPDX SBOM) → `publish-release`.
    On success the tag page carries the Release with these assets:
-   - `dxp4800-host_<version>.tar` — slot deployment payload (updater input)
+   - `dxp4800-host_<version>.tar.gz` — slot deployment payload
+     (updater input; plain `.tar` stays accepted)
    - `dxp4800-host_<version>.raw.zst` — zstd-compressed disk image
      (QEMU / rescue use; skipped with a loud warning if it exceeds the
      2 GiB per-asset limit, everything else still publishes)
@@ -56,11 +57,11 @@ stable version identity.
 
 ## Deploying from a Release
 
-Fetch `dxp4800-host_<version>.tar` and `SHA256SUMS` from the Release, then:
+Fetch `dxp4800-host_<version>.tar.gz` and `SHA256SUMS` from the Release, then:
 
 ```sh
 sudo ./updater/update.sh --slot auto \
-  --image dxp4800-host_<version>.tar --sha256 SHA256SUMS
+  --image dxp4800-host_<version>.tar.gz --sha256 SHA256SUMS
 sudo reboot
 ```
 

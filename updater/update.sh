@@ -2,20 +2,28 @@
 # DXP4800 Plus updater: deploy a new image tarball into the inactive A/B slot.
 #
 # Usage:
-#   update.sh --slot a|b|auto --image <tarball> [--sha256 <file|hex>]
-#             [--ssh-key key.pub] [--admin-user <name>] [--root-dev /dev/...]
-#             [--esp /efi] [--tries N] [--config update.conf] [--dry-run] [--yes]
+#   update.sh --slot a|b|auto --image <tarball (.tar.gz or .tar)>
+#             [--sha256 <file|hex>] [--ssh-key key.pub] [--admin-user <name>]
+#             [--root-dev /dev/...] [--esp /efi] [--tries N] [--config update.conf]
+#             [--cmdline-extra "<opts>"] [--dry-run] [--yes]
 #
 # Flow:
 #   1. Resolve target slot (auto = the one NOT currently booted).
 #   2. Verify the tarball against --sha256 when given (CI publishes
 #      SHA256SUMS next to every image; deploying unverified bytes as root
-#      is refused by policy, hence the loud warning when omitted).
-#   3. Recreate @slot-<x> (read-write), extract the tarball, install the
-#      admin SSH key, provision the admin user when --admin-user is given
-#      (key-only account + sshd Match mapping + NOPASSWD sudo), and write
-#      the ZFS pool gate config when provided.
-#   4. Build a UKI with ukify from the slot's kernel+initrd. The kernel
+#      is refused by policy, hence the loud warning when omitted). The
+#      payload is a gzip tarball (.tar.gz); plain .tar stays accepted so
+#      older payloads keep deploying (no flag day).
+#   3. Recreate @slot-<x> (read-write), extract the tarball, ensure every
+#      fstab mountpoint exists as a directory (the booted slot is read-only
+#      so systemd cannot create them; a missing /persist used to break SSH
+#      and firstboot on hardware), install the admin SSH key, provision the
+#      admin user when --admin-user is given (key-only account + sshd Match
+#      mapping + NOPASSWD sudo, authorized_keys.d owned by that user for
+#      sshd StrictModes), and write the ZFS pool gate config when provided.
+#   4. Build a UKI with ukify from the slot's kernel+initrd, embedding an
+#      os-release that names the slot and image version (so the
+#      systemd-boot menu / bootctl list tells slot-a from slot-b).
 #      command line pins the slot and mounts it read-only:
 #      root=LABEL=dxp4800-root rootflags=subvol=@slot-<x>,degraded ro
 #      The UKI is installed as /EFI/Linux/dxp4800-slot-<x>+<tries>.efi so
@@ -31,10 +39,20 @@
 # the bootloader's attempt counter falls back to the previous slot.
 set -euo pipefail
 
+# sbin tools (blkid, btrfs, useradd, ...) live outside the minimal PATH of a
+# `su` (without `-`) shell. Normalize first so require() below reports
+# genuinely-missing tools instead of PATH gaps: after this, a command -v
+# miss means "not installed", never "not on PATH".
+if [[ ":${PATH}:" != *":/usr/sbin:"* ]]; then
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}"
+    export PATH
+fi
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 SLOT="auto"; IMAGE=""; IMAGE_SHA256=""; SSH_KEY=""; ADMIN_USER=""
-ROOT_DEV=""; ESP="/efi"; TRIES=3; CONFIG=""; DRY_RUN=0; ASSUME_YES=0
+ROOT_DEV=""; ESP="/efi"; TRIES=3; CONFIG=""; CMDLINE_EXTRA=""
+DRY_RUN=0; ASSUME_YES=0
 
 usage() { sed -n '2,27p' "$0"; }
 
@@ -49,6 +67,7 @@ while [[ $# -gt 0 ]]; do
         --esp) ESP="${2:?}"; shift 2 ;;
         --tries) TRIES="${2:?}"; shift 2 ;;
         --config) CONFIG="${2:?}"; shift 2 ;;
+        --cmdline-extra) CMDLINE_EXTRA="${2:?}"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         --yes) ASSUME_YES=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -67,6 +86,49 @@ fi
     || { echo "error: --slot must be a, b, or auto" >&2; exit 2; }
 [[ "${TRIES}" =~ ^[0-9]+$ && "${TRIES}" -ge 1 ]] \
     || { echo "error: --tries must be a positive integer" >&2; exit 2; }
+
+# All host commands this updater invokes, with the package providing each.
+# Checked here — before the dry-run plan AND before anything is verified or
+# mounted — so a missing tool aborts up front naming its package. The
+# dry-run therefore runs the same prerequisite gate as a real deploy: a
+# plan that prints under --dry-run must also be executable.
+# (useradd for --admin-user is checked inside provision-admin.sh itself.)
+require() { # <command> <package>
+    command -v "$1" >/dev/null 2>&1 \
+        || { echo "error: $1 missing (install package '$2' on the deploying host)" >&2; exit 1; }
+}
+require btrfs btrfs-progs
+require ukify systemd-ukify
+require objcopy binutils
+require tar tar
+require sha256sum coreutils
+require blkid util-linux
+require mount util-linux
+require umount util-linux
+
+# Tarball format is decided explicitly here, never by GNU tar's implicit
+# auto-detect: .tar.gz/.tgz by extension, anything else by a gzip-magic
+# (1f 8b) probe when the file exists (dry-run fixtures may not exist yet;
+# the extension alone then decides the plan). The listing and extraction
+# below pass --gzip explicitly for gzip payloads, plain flags otherwise.
+TAR_IS_GZ=0
+case "${IMAGE}" in
+    *.tar.gz|*.tgz) TAR_IS_GZ=1 ;;
+esac
+if [[ "${TAR_IS_GZ}" -eq 0 && -f "${IMAGE}" ]]; then
+    # NOTE: capture-then-compare, never `head | grep` (SIGPIPE under
+    # pipefail reads as "no match", see SC2337).
+    if [[ "$(head -c 2 "${IMAGE}" | od -An -tx1 | tr -d ' \n')" == "1f8b" ]]; then
+        TAR_IS_GZ=1
+    fi
+fi
+TAR_DECOMPRESS=()
+if [[ "${TAR_IS_GZ}" -eq 1 ]]; then
+    # gzip unpacks on the deploying host (every Debian host has it; zstd
+    # does not exist there, xz is slow to unpack — hence gzip by design).
+    require gzip gzip
+    TAR_DECOMPRESS=(--gzip)
+fi
 
 run() {
     if [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -118,6 +180,24 @@ fi
 TARGET_SUBVOL="@slot-${SLOT}"
 NEW_UKI="dxp4800-slot-${SLOT}+${TRIES}.efi"
 CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=${TARGET_SUBVOL},degraded ro console=ttyS0,115200n8"
+# Site/test hook for extra kernel parameters (appended verbatim). The image
+# default stays untouched; e.g. QEMU harnesses blacklist the virtual
+# CD-ROM here (its empty-media probes stall udev coldplug past the device
+# timeout, which would hide the real device under test).
+if [[ -n "${CMDLINE_EXTRA}" ]]; then
+    CMDLINE="${CMDLINE} ${CMDLINE_EXTRA}"
+fi
+
+# Display version for the UKI-embedded os-release (item 5): the slot and the
+# image version must be recognizable in the systemd-boot menu / bootctl
+# list. The tarball name carries the version (dxp4800-host_<ver>.tar.gz,
+# plain .tar stays accepted); anything else deploys as "unknown" rather
+# than guessing wrong.
+IMAGE_VERSION="unknown"
+TARBALL_BASE="$(basename "${IMAGE}")"
+if [[ "${TARBALL_BASE}" =~ ^dxp4800-host_(.+)\.tar(\.gz)?$ ]]; then
+    IMAGE_VERSION="${BASH_REMATCH[1]}"
+fi
 
 verify_tarball() {
     # $1 = tarball, $2 = --sha256 value (file or hex). Returns 0 iff matching.
@@ -143,6 +223,11 @@ echo "=== DXP4800 Plus updater ==="
 echo "active slot : ${ACTIVE}"
 echo "target slot : ${SLOT} (${TARGET_SUBVOL})"
 echo "image       : ${IMAGE}"
+if [[ "${TAR_IS_GZ}" -eq 1 ]]; then
+    echo "image format: gzip-compressed tarball (.tar.gz; unpacked with explicit --gzip)"
+else
+    echo "image format: plain tarball (.tar; older payloads stay accepted)"
+fi
 echo "root device : ${ROOT_DEV}"
 echo "esp         : ${ESP}"
 echo "new UKI     : /EFI/Linux/${NEW_UKI}"
@@ -161,7 +246,11 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "  [dry-run] WARNING: no --sha256 given; integrity would NOT be verified"
     fi
     echo "  [dry-run] recreate btrfs subvolume ${TARGET_SUBVOL} (rw) on ${ROOT_DEV}"
-    echo "  [dry-run] extract ${IMAGE} into ${TARGET_SUBVOL}"
+    if [[ "${TAR_IS_GZ}" -eq 1 ]]; then
+        echo "  [dry-run] extract ${IMAGE} into ${TARGET_SUBVOL} (gzip --gzip; gzip required)"
+    else
+        echo "  [dry-run] extract ${IMAGE} into ${TARGET_SUBVOL} (plain .tar compat path)"
+    fi
     if [[ -n "${SSH_KEY}" ]]; then
         echo "  [dry-run] install ${SSH_KEY} -> ${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d/admin.pub"
     fi
@@ -176,7 +265,8 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     fi
     # Initrd source probe: mirror the deploy-time decision so a tarball
     # without any initrd source fails here, not halfway through a deploy.
-    if TAR_LIST="$(tar tf "${IMAGE}" 2>/dev/null)"; then
+    # (Explicit --gzip for gzip payloads; never tar's implicit handling.)
+    if TAR_LIST="$(tar "${TAR_DECOMPRESS[@]}" -tf "${IMAGE}" 2>/dev/null)"; then
         if grep -qE '(^|\./)boot/initrd\.img-' <<< "${TAR_LIST}"; then
             echo "  [dry-run] initrd: loose boot/initrd.img-* present in tarball"
         elif grep -qE '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' <<< "${TAR_LIST}"; then
@@ -188,7 +278,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     else
         echo "  [dry-run] initrd: image not listable here; source decided at deploy time"
     fi
-    echo "  [dry-run] ukify build --linux=<slot>/boot/vmlinuz-* --initrd=<slot>/boot/initrd.img-* --cmdline='${CMDLINE}' --output=${ESP}/EFI/Linux/${NEW_UKI}"
+    echo "  [dry-run] ukify build --linux=<slot>/boot/vmlinuz-* --initrd=<slot>/boot/initrd.img-* --cmdline='${CMDLINE}' --os-release=<generated: PRETTY_NAME='DXP4800 slot-${SLOT} (${IMAGE_VERSION})'> --output=${ESP}/EFI/Linux/${NEW_UKI}"
     echo "  [dry-run] remove stale ${ESP}/EFI/Linux/dxp4800-slot-${SLOT}.efi and dxp4800-slot-${SLOT}+*.efi"
     echo "  [dry-run] set loader default to 'dxp4800-slot-${SLOT}*'"
     echo "  [dry-run] btrfs property set ${TARGET_SUBVOL} ro=true"
@@ -196,24 +286,10 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     exit 0
 fi
 
-# All host commands this updater invokes, with the package providing each.
-# Checked here — after the dry-run exit, before anything is verified or
-# mounted — so a missing tool aborts up front naming its package.
 # (objcopy/binutils is for the bundled-UKI initrd fallback; useradd for
-# --admin-user is checked inside provision-admin.sh itself.)
-require() { # <command> <package>
-    command -v "$1" >/dev/null 2>&1 \
-        || { echo "error: $1 missing (install package '$2' on the deploying host)" >&2; exit 1; }
-}
-require btrfs btrfs-progs
-require ukify systemd-ukify
-require objcopy binutils
-require tar tar
-require sha256sum coreutils
-require blkid util-linux
-require mount util-linux
-require umount util-linux
-
+# --admin-user is checked inside provision-admin.sh itself. The require()
+# gate above already ran before the dry-run exit, so it is NOT repeated
+# here: one gate covers both paths by construction.)
 if [[ ! -f "${IMAGE}" ]]; then
     echo "error: image tarball not found: ${IMAGE}" >&2; exit 2
 fi
@@ -243,7 +319,8 @@ if [[ ! -d "${ESP}/EFI" ]]; then
 fi
 
 MNT="$(mktemp -d)"
-trap 'umount "${MNT}" 2>/dev/null || true; rmdir "${MNT}" 2>/dev/null || true' EXIT
+OSREL_TMP=""
+trap 'rm -f "${OSREL_TMP:-}"; umount "${MNT}" 2>/dev/null || true; rmdir "${MNT}" 2>/dev/null || true' EXIT
 mount -o subvol=/,degraded "${ROOT_DEV}" "${MNT}"
 
 if [[ -e "${MNT}/${TARGET_SUBVOL}" ]]; then
@@ -255,10 +332,45 @@ echo "==> creating ${TARGET_SUBVOL}"
 btrfs subvolume create "${MNT}/${TARGET_SUBVOL}"
 
 echo "==> extracting image tarball"
-tar --numeric-owner -xpf "${IMAGE}" -C "${MNT}/${TARGET_SUBVOL}"
+tar "${TAR_DECOMPRESS[@]}" --numeric-owner -xpf "${IMAGE}" -C "${MNT}/${TARGET_SUBVOL}"
+
+# The booted slot mounts read-only, so systemd cannot create mountpoints at
+# runtime: every mountpoint the slot fstab requires must already exist as a
+# directory in the deployed root. The image tarball is supposed to ship them
+# (see mkosi.postinst), but an empty directory dropped from a tarball used
+# to break /persist on hardware while slot-a (installer-built) worked —
+# hence belt-and-braces: read the DEPLOYED fstab (not a hardcoded list, so
+# /efi and future entries are covered too) and create + verify each one.
+ensure_slot_mountpoints() { # $1 = slot root
+    local root="$1" fstab="$1/etc/fstab" fs mp rest missing=0
+    [[ -f "${fstab}" ]] || { echo "error: no etc/fstab in deployed slot ${root}" >&2; return 1; }
+    while read -r fs mp rest || [[ -n "${fs:-}" ]]; do
+        [[ -z "${fs:-}" || "${fs}" == \#* ]] && continue
+        [[ "${mp:-}" == /* ]] || continue
+        if [[ ! -d "${root}${mp}" ]]; then
+            echo "  creating missing fstab mountpoint ${mp}"
+            mkdir -p "${root}${mp}"
+        fi
+    done < "${fstab}"
+    while read -r fs mp rest || [[ -n "${fs:-}" ]]; do
+        [[ -z "${fs:-}" || "${fs}" == \#* ]] && continue
+        [[ "${mp:-}" == /* ]] || continue
+        if [[ ! -d "${root}${mp}" ]]; then
+            echo "error: fstab mountpoint ${mp} still missing in deployed slot" >&2
+            missing=1
+        fi
+    done < "${fstab}"
+    [[ "${missing}" -eq 0 ]]
+}
+echo "==> ensuring fstab mountpoints exist in slot"
+ensure_slot_mountpoints "${MNT}/${TARGET_SUBVOL}"
 
 if [[ -n "${SSH_KEY}" ]]; then
     echo "==> installing admin SSH key into slot"
+    # Ownership/modes are fixed by provision-admin.sh when --admin-user is
+    # given (sshd StrictModes: the logging-in user must own this tree —
+    # root ownership was observed to refuse key auth on hardware). With
+    # --ssh-key alone the staged key stays root-owned and unused.
     mkdir -p "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d"
     cp "${SSH_KEY}" "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d/admin.pub"
     chmod 644 "${MNT}/${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d/admin.pub"
@@ -322,6 +434,17 @@ echo "initrd: ${INITRD##*/}"
 
 UKI_ARGS=(build --linux="${KERNEL}" --initrd="${INITRD}"
     --cmdline="${CMDLINE}" --output="${ESP}/EFI/Linux/${NEW_UKI}")
+# Slot-identifying display name (item 5): without this every entry reads as
+# generic "Debian GNU/Linux" and operators cannot tell slot-a from slot-b
+# in the systemd-boot menu. ukify embeds this file as the UKI .osrel
+# section; bootctl list / the menu then show "DXP4800 slot-<x> (<ver>)".
+# (ukify takes the file with @path syntax: a bare path would be embedded
+# as literal text, see ukify resolve_at_path/Section.create.)
+OSREL_TMP="$(mktemp)"
+printf '%s\n' "NAME=DXP4800" "ID=dxp4800" \
+    "VERSION=${IMAGE_VERSION} slot ${SLOT}" "VERSION_ID=${IMAGE_VERSION}" \
+    "PRETTY_NAME=\"DXP4800 slot-${SLOT} (${IMAGE_VERSION})\"" > "${OSREL_TMP}"
+UKI_ARGS+=(--os-release="@${OSREL_TMP}")
 # Unsigned by default (Secure Boot OFF). Signing keys, when introduced, come
 # from external site configuration only (see --config).
 UKI_ARGS+=("${SIGN_ARGS[@]}")
