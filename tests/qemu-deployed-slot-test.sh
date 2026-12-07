@@ -31,7 +31,12 @@
 set -euo pipefail
 
 MARKER="DXP4800_BOOT_COMPLETE_OK"
-BLESSED_RE="blessed via (systemd-bless-boot|manual rename fallback)"
+# The regular bless path is systemd-bless-boot (called with --path=/efi):
+# the manual rename is a hardware-proven safety net for md ESPs, but on
+# this plain-partition disk the fallback must NOT be the one doing the
+# work — a fallback here means the regular path regressed, so fail.
+BLESSED_RE="blessed via systemd-bless-boot"
+FALLBACK_RE="blessed via manual rename fallback"
 PERSIST_MARKER="persist mounted:"
 POLL_INTERVAL=5
 
@@ -274,10 +279,14 @@ START="${SECONDS}"
 while true; do
     if grep -qF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
         echo "PASS: boot-complete marker observed after $((SECONDS - START))s"
+        if grep -qE "${FALLBACK_RE}" "${SERIAL_LOG}" 2>/dev/null; then
+            echo "FAIL: bless went through the manual fallback on a plain ESP (regular systemd-bless-boot --path path broken?)" >&2
+            break
+        fi
         if grep -qE "${BLESSED_RE}" "${SERIAL_LOG}" 2>/dev/null; then
-            echo "PASS: bless line observed (not a silent skip)"
+            echo "PASS: regular bless path observed (systemd-bless-boot, not the fallback)"
         else
-            echo "FAIL: bless line missing: counted boot was skipped, not blessed" >&2
+            echo "FAIL: regular bless line missing: counted boot was skipped or fell back, not blessed via systemd-bless-boot" >&2
             break
         fi
         if grep -qF "${PERSIST_MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
