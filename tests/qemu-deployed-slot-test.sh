@@ -130,7 +130,8 @@ SHA_ARGS=()
 if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
 "${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot a --image "${TAR}" \
     "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" \
-    --ssh-key "${ADMIN_PUB}" --admin-user admin --tries 3 --yes
+    --ssh-key "${ADMIN_PUB}" --admin-user admin --tries 3 \
+    --cmdline-extra "modprobe.blacklist=sr_mod,cdrom" --yes
 
 # Bootloader binaries: on hardware installer/install.sh lays these from the
 # host systemd-boot-efi package (bootctl cannot drive md); the harness does

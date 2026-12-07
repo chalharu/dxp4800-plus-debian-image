@@ -370,6 +370,7 @@ check_grep installer/install.sh 'verifying slot-a fstab mountpoints' "installer 
 check_grep builder/mkosi.postinst 'fstab mountpoints ensured' "postinst ships fstab mountpoints in the image"
 check_grep builder/mkosi.postinst 'BUILDROOT.\$\{mp\}' "postinst derives mountpoints from the image fstab"
 check_grep updater/update.sh 'os-release' "updater embeds a slot os-release in the UKI"
+check_grep updater/update.sh 'cmdline-extra' "updater accepts extra kernel parameters"
 check_grep updater/update.sh 'PRETTY_NAME=\\"DXP4800 slot-' "updater display name carries slot and version"
 check_grep .github/workflows/ci.yml 'slot-osrel' "ci proves the slot UKI display name from .osrel"
 check_grep updater/provision-admin.sh 'chown -R' "provisioning enforces key-tree ownership (StrictModes)"

@@ -4,7 +4,8 @@
 # Usage:
 #   update.sh --slot a|b|auto --image <tarball> [--sha256 <file|hex>]
 #             [--ssh-key key.pub] [--admin-user <name>] [--root-dev /dev/...]
-#             [--esp /efi] [--tries N] [--config update.conf] [--dry-run] [--yes]
+#             [--esp /efi] [--tries N] [--config update.conf]
+#             [--cmdline-extra "<opts>"] [--dry-run] [--yes]
 #
 # Flow:
 #   1. Resolve target slot (auto = the one NOT currently booted).
@@ -48,7 +49,8 @@ fi
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 SLOT="auto"; IMAGE=""; IMAGE_SHA256=""; SSH_KEY=""; ADMIN_USER=""
-ROOT_DEV=""; ESP="/efi"; TRIES=3; CONFIG=""; DRY_RUN=0; ASSUME_YES=0
+ROOT_DEV=""; ESP="/efi"; TRIES=3; CONFIG=""; CMDLINE_EXTRA=""
+DRY_RUN=0; ASSUME_YES=0
 
 usage() { sed -n '2,27p' "$0"; }
 
@@ -63,6 +65,7 @@ while [[ $# -gt 0 ]]; do
         --esp) ESP="${2:?}"; shift 2 ;;
         --tries) TRIES="${2:?}"; shift 2 ;;
         --config) CONFIG="${2:?}"; shift 2 ;;
+        --cmdline-extra) CMDLINE_EXTRA="${2:?}"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         --yes) ASSUME_YES=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -151,6 +154,13 @@ fi
 TARGET_SUBVOL="@slot-${SLOT}"
 NEW_UKI="dxp4800-slot-${SLOT}+${TRIES}.efi"
 CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=${TARGET_SUBVOL},degraded ro console=ttyS0,115200n8"
+# Site/test hook for extra kernel parameters (appended verbatim). The image
+# default stays untouched; e.g. QEMU harnesses blacklist the virtual
+# CD-ROM here (its empty-media probes stall udev coldplug past the device
+# timeout, which would hide the real device under test).
+if [[ -n "${CMDLINE_EXTRA}" ]]; then
+    CMDLINE="${CMDLINE} ${CMDLINE_EXTRA}"
+fi
 
 # Display version for the UKI-embedded os-release (item 5): the slot and the
 # image version must be recognizable in the systemd-boot menu / bootctl
