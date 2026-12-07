@@ -40,11 +40,12 @@
 set -euo pipefail
 
 # sbin tools (blkid, btrfs, useradd, ...) live outside the minimal PATH of a
-# `su` (without `-`) shell. Normalize first so require() below reports
-# genuinely-missing tools instead of PATH gaps: after this, a command -v
-# miss means "not installed", never "not on PATH".
+# `su` (without `-`) shell. Append the sbin dirs (not prepend) so a caller
+# override earlier in PATH — e.g. a test stub for findmnt/blkid — keeps
+# precedence: after this, a command -v miss genuinely means "not
+# installed", never "not on PATH".
 if [[ ":${PATH}:" != *":/usr/sbin:"* ]]; then
-    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}"
+    PATH="${PATH}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin"
     export PATH
 fi
 
@@ -164,6 +165,23 @@ if [[ -z "${ROOT_DEV}" ]]; then
         ROOT_DEV="/dev/disk/by-label/dxp4800-root"
     fi
 fi
+# A booted btrfs subvolume reports SOURCE with a [/subvol] suffix
+# (/dev/nvme0n1p2[/@slot-b], seen on hardware); strip it so blkid and the
+# later subvol=/ mount see the plain block device. Explicit --root-dev
+# values pass through the same strip, so a copied findmnt value keeps
+# working. The by-label fallback carries no suffix and is unchanged.
+ROOT_DEV="${ROOT_DEV%%\[*}"
+
+# Fail-closed root check shared by the dry-run and real paths (read-only
+# blkid probe, so it is safe to run in a dry-run): the target must be a
+# btrfs filesystem, otherwise neither a plan nor a deploy may proceed.
+check_root_btrfs() {
+    # NOTE: no `blkid | grep -q` pipe here: under `set -o pipefail`,
+    # grep -q quitting early kills the producer with SIGPIPE (exit 141),
+    # which would read as "no match". Compare the captured value instead.
+    [[ "$(blkid -o value -s TYPE "${ROOT_DEV}" 2>/dev/null || true)" == "btrfs" ]] \
+        || { echo "error: ${ROOT_DEV} is not a btrfs filesystem (refusing to deploy)" >&2; return 1; }
+}
 
 # Optional external site configuration (keys for future Secure Boot signing,
 # POOLS for the boot health gate). Lives outside this repo.
@@ -239,7 +257,13 @@ else
 fi
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
+    # The btrfs gate runs in the dry-run too (same function as the real
+    # path): a non-btrfs root is a fail-closed refusal before any plan
+    # prints, so a dry-run on the running slot already catches a wrong
+    # device instead of green-lighting an undeployable plan.
+    check_root_btrfs || exit 1
     echo "--- dry-run plan ---"
+    echo "  [dry-run] root device ${ROOT_DEV} verified as btrfs (read-only blkid probe)"
     if [[ -n "${IMAGE_SHA256}" ]]; then
         echo "  [dry-run] verify sha256 of ${IMAGE} against ${IMAGE_SHA256}"
     else
@@ -308,11 +332,8 @@ if [[ "${ASSUME_YES}" -ne 1 ]]; then
     [[ "${confirm}" == "YES" ]] || { echo "aborted (no changes made)"; exit 1; }
 fi
 
-# NOTE: no `blkid | grep -q` pipe here: under `set -o pipefail`, grep -q
-# quitting early on a match kills the producer with SIGPIPE (exit 141),
-# which would read as "no match". Compare the captured value instead.
-[[ "$(blkid -o value -s TYPE "${ROOT_DEV}" 2>/dev/null || true)" == "btrfs" ]] \
-    || { echo "error: ${ROOT_DEV} is not a btrfs filesystem (refusing to deploy)" >&2; exit 1; }
+# Shared fail-closed gate (also runs in dry-run, see above).
+check_root_btrfs || exit 1
 if [[ ! -d "${ESP}/EFI" ]]; then
     echo "error: ESP mountpoint ${ESP} has no EFI directory (is the ESP mounted?)" >&2
     exit 1

@@ -29,12 +29,15 @@
 # md-ESP fallback (alpha.5 lesson): systemd-bless-boot resolves the ESP
 # through its backing block device, which fails when /efi sits on an mdadm
 # RAID1 mirror (metadata 1.0) instead of a plain partition — the same
-# family as install.sh's bootctl-on-md failure. When systemd-bless-boot
-# itself fails on a counted boot, this script falls back to renaming the
-# counted UKI to its plain name directly from /efi (using the
-# LoaderBootCountPath variable, then a slot-scoped scan) and only reports
-# OK after verifying the rename. Fail-closed semantics are unchanged:
-# unverified means exit 1, never a silent skip.
+# family as install.sh's bootctl-on-md failure. The bless call therefore
+# names the ESP mount explicitly (--path=${EFI_MNT}: without it bless
+# searches the compiled-in $BOOT default (/boot) and fails even on a
+# plain-partition ESP, as seen on the alpha.6 hardware boot). When
+# systemd-bless-boot itself fails on a counted boot, this script falls
+# back to renaming the counted UKI to its plain name directly from /efi
+# (using the LoaderBootCountPath variable, then a slot-scoped scan) and
+# only reports OK after verifying the rename. Fail-closed semantics are
+# unchanged: unverified means exit 1, never a silent skip.
 #
 # Test hooks (used by the QEMU harness unit tests, never set on hardware):
 #   DXP4800_BLESS_BIN   override for /usr/lib/systemd/systemd-bless-boot
@@ -207,7 +210,10 @@ if boot_counted_active; then
         || fail "counted boot without ${BLESS_BIN} (systemd-boot package missing?); slot must not be marked good"
     bless_out=""
     bless_status=0
-    bless_out="$("${BLESS_BIN}" good 2>&1)" || bless_status=$?
+    # Name the ESP mount explicitly: the image mounts it at /efi (not the
+    # $BOOT default /boot), so an option-less call fails even when the ESP
+    # is healthy. ${EFI_MNT} is already the probed/logged mount above.
+    bless_out="$("${BLESS_BIN}" --path="${EFI_MNT}" good 2>&1)" || bless_status=$?
     log "systemd-bless-boot exit=${bless_status} output=[${bless_out}]"
     if [[ "${bless_status}" -eq 0 ]]; then
         log "blessed via systemd-bless-boot"

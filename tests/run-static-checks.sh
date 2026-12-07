@@ -82,20 +82,28 @@ else
 fi
 
 echo "== updater dry-run =="
-UPLAN="$(./updater/update.sh --slot auto --image out/dxp4800-host_0.1.0.tar.gz --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --dry-run)"
-for needle in "target slot" "EFI/Linux/dxp4800-slot-" "rootflags=subvol=@slot-" "degraded ro" "loader" "ro=true" "zfs-pools.conf" "verify sha256"; do
+# The updater validates the root device as btrfs even in dry-run
+# (read-only blkid probe): stub findmnt/blkid so the gate sees a healthy
+# btrfs root on any CI host. Regression cases below override these stubs
+# with subvolume-suffixed / non-btrfs answers.
+UPD_STUBBIN="$(mktemp -d)"
+printf '#!/bin/sh\necho "/dev/fakeroot"\n' > "${UPD_STUBBIN}/findmnt"
+printf '#!/bin/sh\necho "btrfs"\n' > "${UPD_STUBBIN}/blkid"
+chmod +x "${UPD_STUBBIN}/findmnt" "${UPD_STUBBIN}/blkid"
+UPLAN="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot auto --image out/dxp4800-host_0.1.0.tar.gz --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --dry-run)"
+for needle in "target slot" "EFI/Linux/dxp4800-slot-" "rootflags=subvol=@slot-" "degraded ro" "loader" "ro=true" "zfs-pools.conf" "verify sha256" "verified as btrfs"; do
     if grep -qF -- "${needle}" <<< "${UPLAN}"; then
         ok "updater plan mentions '${needle}'"
     else
         bad "updater plan missing '${needle}'"
     fi
 done
-if ./updater/update.sh --slot c --image x.tar --dry-run >/dev/null 2>&1; then
+if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot c --image x.tar --dry-run >/dev/null 2>&1; then
     bad "updater accepted invalid slot"
 else
     ok "updater refuses invalid slot"
 fi
-APLAN="$(./updater/update.sh --slot a --image out/dxp4800-host_0.1.0.tar.gz --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --ssh-key config/host.conf.example --admin-user admin --dry-run)"
+APLAN="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image out/dxp4800-host_0.1.0.tar.gz --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --ssh-key config/host.conf.example --admin-user admin --dry-run)"
 if grep -qF "provision admin user admin" <<< "${APLAN}"; then
     ok "updater dry-run plans the admin bootstrap"
 else
@@ -120,7 +128,7 @@ if PATH=/usr/bin:/bin ./installer/install.sh \
 else
     bad "installer dry-run passes with sbin-less PATH"
 fi
-if PATH=/usr/bin:/bin ./updater/update.sh --slot a --image out/dxp4800-host_0.1.0.tar.gz --dry-run >/dev/null 2>&1; then
+if PATH="${UPD_STUBBIN}:/usr/bin:/bin" ./updater/update.sh --slot a --image out/dxp4800-host_0.1.0.tar.gz --dry-run >/dev/null 2>&1; then
     ok "updater dry-run passes with sbin-less PATH"
 else
     bad "updater dry-run passes with sbin-less PATH"
@@ -138,19 +146,19 @@ tar -cf /tmp/case-loose.tar -C "${TDIR}/loose" boot
 tar -cf /tmp/case-bundled.tar -C "${TDIR}/bundled" boot
 tar -cf /tmp/case-bare.tar -C "${TDIR}/bare" boot
 rm -rf "${TDIR}"
-CASE_OUT="$(./updater/update.sh --slot a --image /tmp/case-loose.tar --dry-run 2>/dev/null || true)"
+CASE_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-loose.tar --dry-run 2>/dev/null || true)"
 if grep -q "initrd: loose" <<< "${CASE_OUT}"; then
     ok "updater dry-run sees the loose initrd"
 else
     bad "updater dry-run sees the loose initrd"
 fi
-CASE_OUT="$(./updater/update.sh --slot a --image /tmp/case-bundled.tar --dry-run 2>/dev/null || true)"
+CASE_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-bundled.tar --dry-run 2>/dev/null || true)"
 if grep -q "extract .initrd from bundled UKI" <<< "${CASE_OUT}"; then
     ok "updater dry-run plans objcopy extraction from the bundled UKI"
 else
     bad "updater dry-run plans objcopy extraction from the bundled UKI"
 fi
-if ./updater/update.sh --slot a --image /tmp/case-bare.tar --dry-run >/dev/null 2>&1; then
+if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-bare.tar --dry-run >/dev/null 2>&1; then
     bad "updater dry-run accepted a tarball with no initrd source"
 else
     ok "updater dry-run refuses a tarball with no initrd source"
@@ -167,7 +175,7 @@ tar -czf /tmp/case-gz.tar.gz -C "${FDIR}/root" boot
 # Same gzip bytes under a .tar name: magic (not the extension) must decide.
 cp /tmp/case-gz.tar.gz /tmp/case-magic.tar
 rm -rf "${FDIR}"
-GZ_OUT="$(./updater/update.sh --slot a --image /tmp/case-gz.tar.gz --dry-run 2>/dev/null || true)"
+GZ_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-gz.tar.gz --dry-run 2>/dev/null || true)"
 if grep -q "gzip-compressed tarball" <<< "${GZ_OUT}"; then
     ok "updater dry-run detects the gzip tarball format"
 else
@@ -178,19 +186,93 @@ if grep -q "initrd: loose" <<< "${GZ_OUT}"; then
 else
     bad "updater lists the initrd through the gzip tarball (explicit --gzip)"
 fi
-PLAIN_OUT="$(./updater/update.sh --slot a --image /tmp/case-plain.tar --dry-run 2>/dev/null || true)"
+PLAIN_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-plain.tar --dry-run 2>/dev/null || true)"
 if grep -q "plain tarball" <<< "${PLAIN_OUT}"; then
     ok "updater dry-run keeps the plain .tar compat path"
 else
     bad "updater dry-run keeps the plain .tar compat path"
 fi
-MAGIC_OUT="$(./updater/update.sh --slot a --image /tmp/case-magic.tar --dry-run 2>/dev/null || true)"
+MAGIC_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-magic.tar --dry-run 2>/dev/null || true)"
 if grep -q "gzip-compressed tarball" <<< "${MAGIC_OUT}"; then
     ok "updater detects gzip by magic, not by extension"
 else
     bad "updater detects gzip by magic, not by extension"
 fi
 rm -f /tmp/case-plain.tar /tmp/case-gz.tar.gz /tmp/case-magic.tar
+
+echo "== updater root-dev btrfs gate (alpha.7 problem 1) =="
+# Hardware: findmnt SOURCE on a booted slot is /dev/nvme0n1p2[/@slot-b];
+# the updater must strip the [subvol] suffix before blkid/mount see it.
+SUB_STUB="$(mktemp -d)"
+printf '#!/bin/sh\necho "/dev/nvme0n1p2[/@slot-b]"\n' > "${SUB_STUB}/findmnt"
+printf '#!/bin/sh\necho "btrfs"\n' > "${SUB_STUB}/blkid"
+chmod +x "${SUB_STUB}/findmnt" "${SUB_STUB}/blkid"
+# NOTE: the loose-initrd fixtures were removed above; re-create the one
+# the strip test needs (loose initrd present so the btrfs gate is what
+# speaks).
+RE_FIX="$(mktemp -d)"; mkdir -p "${RE_FIX}/boot"
+echo kernel > "${RE_FIX}/boot/vmlinuz-6.12.0-test"
+echo initrd > "${RE_FIX}/boot/initrd.img-6.12.0-test"
+tar -cf /tmp/case-loose.tar -C "${RE_FIX}" boot; rm -rf "${RE_FIX}"
+SUB_OUT="$(PATH="${SUB_STUB}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-loose.tar --dry-run 2>&1 || true)"
+if grep -qF "root device : /dev/nvme0n1p2" <<< "${SUB_OUT}"; then
+    ok "updater strips the btrfs subvolume suffix from auto-resolved ROOT_DEV"
+else
+    bad "updater kept the [/subvol] suffix on ROOT_DEV (blkid/mount would fail)"
+fi
+rm -rf "${SUB_STUB}"
+# An explicitly passed subvolume-suffixed --root-dev is stripped too (a
+# copied findmnt value keeps working).
+EXPL_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-loose.tar --root-dev '/dev/nvme0n1p2[/@slot-b]' --dry-run 2>&1 || true)"
+if grep -qF "root device : /dev/nvme0n1p2" <<< "${EXPL_OUT}"; then
+    ok "updater strips the subvolume suffix from an explicit --root-dev"
+else
+    bad "updater did not strip an explicit --root-dev subvolume suffix"
+fi
+# The btrfs gate runs in dry-run: a non-btrfs root refuses before any plan.
+EXT_STUB="$(mktemp -d)"
+printf '#!/bin/sh\necho "/dev/fakeroot"\n' > "${EXT_STUB}/findmnt"
+printf '#!/bin/sh\necho "ext4"\n' > "${EXT_STUB}/blkid"
+chmod +x "${EXT_STUB}/findmnt" "${EXT_STUB}/blkid"
+if PATH="${EXT_STUB}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-loose.tar --dry-run >/dev/null 2>&1; then
+    bad "updater dry-run accepted a non-btrfs root device"
+else
+    # Capture-then-grep (never `2>&1 | grep -q`: pipefail + the failing
+    # updater would mask grep's verdict — see SC2337).
+    EXT_OUT="$(PATH="${EXT_STUB}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-loose.tar --dry-run 2>&1 || true)"
+    if grep -q "not a btrfs filesystem" <<< "${EXT_OUT}"; then
+        ok "updater dry-run refuses a non-btrfs root device (fail closed)"
+    else
+        bad "updater dry-run refused non-btrfs root without the btrfs error"
+    fi
+fi
+rm -rf "${EXT_STUB}"
+rm -f /tmp/case-loose.tar
+
+echo "== boot-complete bless --path (alpha.7 problem 2) =="
+# Stub the bless binary and run boot-complete in counted-boot mode: the
+# recorded argv must name the ESP mount via --path (the image mounts it
+# at /efi, not the $BOOT default /boot).
+BLESS_TDIR="$(mktemp -d)"
+BLESS_ARGS="${BLESS_TDIR}/args"
+printf '#!/bin/sh\necho "$@" > "%s"\necho "stub bless ok"\nexit 0\n' "${BLESS_ARGS}" > "${BLESS_TDIR}/bless-stub"
+chmod +x "${BLESS_TDIR}/bless-stub"
+FAKE_EFI="$(mktemp -d)"
+FAKE_EFIVAR="$(mktemp)"; FAKE_CMDLINE="$(mktemp)"
+printf 'root=LABEL=dxp4800-root rootflags=subvol=@slot-a ro' > "${FAKE_CMDLINE}"
+if DXP4800_BLESS_BIN="${BLESS_TDIR}/bless-stub" DXP4800_EFI_MNT="${FAKE_EFI}" \
+    DXP4800_CMDLINE="${FAKE_CMDLINE}" DXP4800_EFIVAR="${FAKE_EFIVAR}" \
+    DXP4800_PERSIST_MNT=/nonexistent-persist-dir \
+    ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
+    if grep -qF -- "--path=${FAKE_EFI}" "${BLESS_ARGS}" && grep -qF "good" "${BLESS_ARGS}"; then
+        ok "boot-complete calls systemd-bless-boot with --path=<efi-mount>"
+    else
+        bad "boot-complete bless argv misses --path=<efi-mount> (got: $(cat "${BLESS_ARGS}" 2>/dev/null))"
+    fi
+else
+    bad "boot-complete stubbed-bless run failed (expected success)"
+fi
+rm -rf "${BLESS_TDIR}" "${FAKE_EFI}" "${FAKE_EFIVAR}" "${FAKE_CMDLINE}"
 
 echo "== installer populate handoff =="
 touch /tmp/dxp4800-fake.tar.gz
@@ -282,6 +364,8 @@ check_grep updater/update.sh 'sha256sum' "updater verifies tarball checksum"
 check_grep updater/update.sh 'dxp4800-slot-.*\.efi' "updater removes stale plain-name UKI"
 check_grep updater/update.sh 'zfs-pools\.conf' "updater writes POOLS gate config into slot"
 check_grep updater/update.sh 'blkid.*btrfs' "updater validates btrfs root device"
+check_grep updater/update.sh 'ROOT_DEV%%' "updater strips the btrfs subvolume suffix from ROOT_DEV"
+check_grep updater/update.sh 'check_root_btrfs' "updater shares one btrfs gate between dry-run and deploy"
 check_grep updater/update.sh 'rootflags=subvol=.*degraded ro' "updater bakes read-only root cmdline"
 check_grep updater/update.sh '\-\-ssh-key' "updater installs admin SSH key into slot"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'dxp4800-firstboot\.log' "firstboot leaves a trace log on /persist"
@@ -320,6 +404,7 @@ else
 fi
 check_grep builder/mkosi.conf '^[[:space:]]+systemd-boot,$' "mkosi ships the systemd-boot package (bless binary/service/generator)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete '/usr/lib/systemd/systemd-bless-boot' "boot-complete calls bless by absolute path"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete '\-\-path=.*EFI_MNT.*good' "boot-complete names the ESP mount via --path"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'LoaderBootCountPath' "boot-complete detects counted boots via the loader EFI variable"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'counted boot without' "boot-complete gate-fails a counted boot without bless"
 check_grep tests/qemu-bless-test.sh 'blessed via systemd-bless-boot' "bless QEMU test requires the bless line (skip must not pass)"
@@ -459,6 +544,8 @@ check_grep tests/qemu-md-bless-test.sh 'assume-clean' "md bless test creates the
 check_grep .github/workflows/ci.yml 'qemu-md-bless-test' "ci runs the md-ESP bless test"
 check_grep tests/qemu-deployed-slot-test.sh 'SSH_LOGIN_OK' "deployed-slot test logs in over SSH"
 check_grep tests/qemu-deployed-slot-test.sh 'journalctl -u dxp4800-boot-complete' "deployed-slot test reads the bless reason from the guest journal"
+check_grep tests/qemu-deployed-slot-test.sh 'blessed via systemd-bless-boot' "deployed-slot test requires the regular bless path"
+check_grep tests/qemu-deployed-slot-test.sh 'manual rename fallback.*plain ESP|fallback on a plain ESP' "deployed-slot test fails when the fallback does the work"
 check_grep tests/qemu-deployed-slot-test.sh 'findmnt -n -o SOURCE /persist' "deployed-slot test proves /persist mounted in the guest"
 check_grep .github/workflows/ci.yml 'qemu-deployed-slot-test' "ci runs the deployed-slot acceptance test"
 check_grep docs/update-rollback.md 'First boot after deploy' "rollback docs state the automatic first-boot state"

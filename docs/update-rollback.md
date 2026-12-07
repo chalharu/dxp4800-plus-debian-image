@@ -20,6 +20,11 @@ sudo reboot
 64-hex digest) verifies the tarball before anything is extracted as root;
 without it the updater prints a loud warning and proceeds only on explicit
 confirmation. `--dry-run` prints every step without changing anything.
+The root device auto-resolves from the running system (a booted btrfs
+subvolume reports `/dev/xxx[/@slot-y]`; the suffix is stripped, so a
+copied `findmnt` value also works as an explicit `--root-dev`) and is
+verified as btrfs even in a dry-run — a wrong device refuses before any
+plan prints.
 `--config update.conf` (from site configuration) adds UKI signing keys, the
 `POOLS` list, and is written into the slot as
 `/etc/dxp4800/zfs-pools.conf` for the boot health gate. `--ssh-key`
@@ -44,9 +49,11 @@ to the new slot, seals the slot read-only.
 1. Bootloader boots the `+<tries>` UKI, decrementing the counter each attempt.
 2. On a healthy boot, `dxp4800-boot-complete.service` (health gate: base
    system + optional ZFS pool import from `/etc/dxp4800/zfs-pools.conf`)
-   runs `/usr/lib/systemd/systemd-bless-boot good`, clearing the counter
-   (the counted UKI file is renamed back to its plain name). When the ESP
-   sits on the mdadm mirror and systemd-bless-boot cannot resolve it, the
+   runs `/usr/lib/systemd/systemd-bless-boot --path=/efi good`, clearing
+   the counter (the counted UKI file is renamed back to its plain name).
+   `--path` names the image's ESP mount (`/efi`, not the `$BOOT` default
+   `/boot`). When the ESP sits on the mdadm mirror and systemd-bless-boot
+   cannot resolve it, the
    service renames the counted file itself and only reports success after
    verifying the rename — fail-closed either way.
 3. If the slot never reports healthy (failed health gate, crash loop, bad
