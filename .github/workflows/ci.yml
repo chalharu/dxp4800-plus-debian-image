@@ -552,10 +552,13 @@ jobs:
         run: |
           set -euo pipefail
           command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing" >&2; exit 1; }
-          FIX="$(mktemp -d)"; mkdir -p "${FIX}/boot"
+          FIX="$(mktemp -d)"; mkdir -p "${FIX}/boot" "${FIX}/etc"
           echo kernel > "${FIX}/boot/vmlinuz-6.12.0-test"
           echo initrd > "${FIX}/boot/initrd.img-6.12.0-test"
-          tar -cf /tmp/seed-fixture.tar -C "${FIX}" boot
+          # Minimal fstab: the updater guarantees every listed mountpoint
+          # exists in the slot (and refuses a slot without fstab).
+          printf 'LABEL=dxp4800-root  /persist  btrfs  defaults  0  0\n' > "${FIX}/etc/fstab"
+          tar -cf /tmp/seed-fixture.tar -C "${FIX}" boot etc
           rm -rf "${FIX}"
           LOOP_IMG=/tmp/seed-test.btrfs
           truncate -s 1G "${LOOP_IMG}"
