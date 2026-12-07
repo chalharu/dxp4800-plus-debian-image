@@ -217,6 +217,11 @@ if boot_counted_active; then
             || fail "bless failed during a counted boot (systemd-bless-boot and manual rename both failed); slot must not be marked good"
         log "blessed via manual rename fallback"
     fi
+    # Durability: the bless rename is only a page-cache entry until
+    # flushed — a power cut (or QEMU SIGTERM in tests) right after OK
+    # would lose it and the next boot would count down again. Flush
+    # before reporting success; an unflushable ESP is a gate failure.
+    sync || fail "cannot flush ESP after bless (rename may not persist)"
 else
     log "no active boot counting (expected outside A/B boot)"
 fi
