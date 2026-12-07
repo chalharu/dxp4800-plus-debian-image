@@ -385,7 +385,7 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'single-file
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'persist mounted' "boot-complete reports the /persist state (informational, never a gate)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'systemd-bless-boot exit=' "boot-complete logs the bless exit status and stderr"
 check_grep tests/qemu-md-bless-test.sh 'mdadm --create' "md bless test builds a metadata-1.0 ESP mirror"
-check_grep tests/qemu-md-bless-test.sh 'reusing auto-assembled' "md bless test tolerates initrd incremental assembly"
+check_grep tests/qemu-md-bless-test.sh 'assume-clean' "md bless test creates the mirror in-guest (same stack as hardware)"
 check_grep .github/workflows/ci.yml 'qemu-md-bless-test' "ci runs the md-ESP bless test"
 check_grep tests/qemu-deployed-slot-test.sh 'SSH_LOGIN_OK' "deployed-slot test logs in over SSH"
 check_grep tests/qemu-deployed-slot-test.sh 'journalctl -u dxp4800-boot-complete' "deployed-slot test reads the bless reason from the guest journal"

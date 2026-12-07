@@ -13,22 +13,33 @@
 #   disk1 (booted, GPT): p1 = ESP mirror member A, p2 = root (built image)
 #   disk2 (GPT):         p1 = ESP mirror member B
 #
-# On the host (needs root/sudo for loop + mdadm + mounts): the two members
-# are assembled into a metadata-1.0 mirror, formatted vfat, and populated
-# with the bootloader, the UKI in counted (+3) form and a loader default —
-# exactly what installer/install.sh + updater/update.sh produce. In the
-# guest (test-only intrusions in this writable copy): a oneshot unit
-# assembles /dev/vda1+/dev/vdb1 into /dev/md0 and mounts it at /efi before
+# On the host (needs root/sudo for loop devices and mounts): both members
+# are formatted vfat and populated IDENTICALLY with the bootloader, the UKI
+# in counted (+3) form and a loader default — exactly what
+# installer/install.sh + updater/update.sh produce, minus the mirror itself.
+# In the guest (test-only intrusions in this writable copy): a oneshot unit
+# creates the metadata-1.0 mirror over /dev/vda1+/dev/vdb1 (--assume-clean,
+# so the identical members stay untouched) and mounts it at /efi before
 # multi-user.target, so dxp4800-boot-complete sees the same md-backed /efi
 # as hardware. The plain single-disk path is covered by qemu-bless-test.sh;
 # this script covers the md path, including boot-complete's manual rename
 # fallback (which exists precisely because systemd-bless-boot cannot
 # resolve an md ESP).
 #
+# Why the guest creates the array (not the host): a mirror created by the
+# host stack (Ubuntu noble mdadm/kernel) is REJECTED by the guest trixie
+# 6.12 kernel ("not a valid v1.0 superblock", Invalid argument) even
+# though mdadm --examine verifies it (magic, version, checksum, events all
+# correct). Same-version create+read works on both sides, so this is a
+# cross-version superblock skew artifact of the CI host, not the product:
+# on hardware the installer (trixie live) and the runtime (trixie image)
+# share one stack. Creating the array in-guest keeps the test on the
+# hardware-identical stack; the skew itself is reported in the PR.
+#
 # Passes iff the boot completes (DXP4800_BOOT_COMPLETE_OK), the bless line
 # appears (either path), and the counted file is renamed back to the plain
-# name on the ARRAY (inspected by re-assembling the mirror read-only on the
-# host after QEMU exits).
+# name — inspected on a plain member mount (a RAID1 rename hits both
+# members identically, so no md assembly is needed for the check).
 set -euo pipefail
 
 MARKER="DXP4800_BOOT_COMPLETE_OK"
@@ -49,7 +60,8 @@ done
 [[ -n "${IMAGE}" && -f "${IMAGE}" ]] || { echo "error: --image <raw disk image> is required" >&2; exit 2; }
 command -v qemu-system-x86_64 >/dev/null || { echo "error: qemu-system-x86_64 missing" >&2; exit 1; }
 command -v sfdisk >/dev/null || { echo "error: sfdisk missing" >&2; exit 1; }
-command -v mdadm >/dev/null || { echo "error: mdadm missing (package mdadm)" >&2; exit 1; }
+# NOTE: no host mdadm needed — the mirror is created in-guest (same stack
+# as hardware), and the post-boot check reads a plain member mount.
 
 # Same PATH normalization as updater/installer (sbin tools under `su` shells).
 if [[ ":${PATH}:" != *":/usr/sbin:"* ]]; then
@@ -59,7 +71,7 @@ fi
 
 SUDO=()
 if [[ "$(id -u)" -ne 0 ]]; then
-    command -v sudo >/dev/null || { echo "error: need root for loop/mdadm (or sudo)" >&2; exit 1; }
+    command -v sudo >/dev/null || { echo "error: need root for loop devices (or sudo)" >&2; exit 1; }
     SUDO=(sudo)
 fi
 
@@ -70,7 +82,7 @@ DISK2="${WORK}/disk2.raw"
 echo "work dir: ${WORK}"
 
 # losetup -P creates partition nodes asynchronously via udev; a use that is
-# too quick (notably mdadm on ${LOOP}p1) fails with "No such device".
+# too quick fails with "No such device".
 wait_for_part() { # $1 = partition device node
     local _
     for _ in $(seq 1 30); do
@@ -81,12 +93,9 @@ wait_for_part() { # $1 = partition device node
     return 1
 }
 
-LOOP1=""; LOOP2=""; MD=""; ASSEMBLED="no"
+LOOP1=""; LOOP2=""
 cleanup() {
-    if [[ "${ASSEMBLED}" == "yes" ]]; then
-        "${SUDO[@]}" umount "${WORK}/md" 2>/dev/null || true
-        "${SUDO[@]}" mdadm --stop "${MD}" 2>/dev/null || true
-    fi
+    "${SUDO[@]}" umount "${WORK}/md" 2>/dev/null || true
     "${SUDO[@]}" umount "${WORK}/root" 2>/dev/null || true
     "${SUDO[@]}" umount "${WORK}/esp-orig" 2>/dev/null || true
     if [[ -n "${LOOP1}" ]]; then "${SUDO[@]}" losetup -d "${LOOP1}" 2>/dev/null || true; fi
@@ -149,53 +158,25 @@ label: gpt
 size=${ESP_MIB}M, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=ESP2
 EOF
 
-# --- assemble the metadata-1.0 mirror on the host -----------------------------
-"${SUDO[@]}" modprobe raid1 2>/dev/null || true
+# --- format + populate BOTH members identically on the host --------------------
+# No mdadm here: the mirror is created in-guest (see header). Both members
+# carry the same FAT content so a later --assume-clean create (which skips
+# the initial sync) leaves coherent data whichever member is read.
 LOOP1="$("${SUDO[@]}" losetup --show -fP "${COPY}")"
 LOOP2="$("${SUDO[@]}" losetup --show -fP "${DISK2}")"
 wait_for_part "${LOOP1}p1"
 wait_for_part "${LOOP2}p1"
 echo "members: ${LOOP1}p1 + ${LOOP2}p1"
-# NOTE: no `yes | mdadm` pipe here: under `set -o pipefail`, yes(1) dies of
-# SIGPIPE once mdadm has read its answer, failing the pipeline. A finite
-# printf answers every prompt with no producer left running.
-# --bitmap=none mirrors installer/install.sh exactly (a bitmap on a 512M
-# ESP mirror is pointless, and its prompt would hang non-interactive use).
-printf 'yes\nyes\nyes\n' | "${SUDO[@]}" mdadm --create /dev/md0 --metadata=1.0 \
-    --bitmap=none --level=1 --raid-devices=2 "${LOOP1}p1" "${LOOP2}p1" >/dev/null
-MD="/dev/md0"
-# Dump the raw v1.0 superblock region for diagnosis (sector math is part of
-# the validation: superblock must sit at (sectors-16)&~7 with matching
-# recorded offset, sane max_dev, zero pads, correct checksum).
-SB_DUMP_SKIP="$((ESP_SIZE - 16))"
-echo "--- raw superblock bytes (member A, last 8 sectors) ---"
-"${SUDO[@]}" dd if="${LOOP1}p1" bs=512 skip="${SB_DUMP_SKIP}" count=8 2>/dev/null | xxd | head -20 || true
-# Wait for the initial sync to finish: stopping mid-resync leaves a
-# resyncing-state superblock that a different kernel version may refuse to
-# import (observed: written under 6.8, rejected by 6.12). A fully clean
-# array has no such skew.
-"${SUDO[@]}" mdadm --wait "${MD}" || true
-echo "--- member superblocks as mdadm sees them: ---"
-"${SUDO[@]}" mdadm --examine "${LOOP1}p1" "${LOOP2}p1" 2>&1 | grep -E '^(mdadm|/dev| +Magic| +Version| +UUID| +Name| +Creation| +Raid Level| +Raid Devices| +Checksum|Update Time|Events|Array Size|Used Dev Size|Superblock|State|Device Role|Internal Bitmap)' || true
-"${SUDO[@]}" mkfs.vfat -F 32 -n ESP_DXP4800 "${MD}" >/dev/null
-"${SUDO[@]}" mkdir -p "${WORK}/md"
-"${SUDO[@]}" mount "${MD}" "${WORK}/md"
-"${SUDO[@]}" cp -r "${STAGE}/." "${WORK}/md/"  # plain cp: vfat has no ownership to preserve (install.sh does the same)
-"${SUDO[@]}" umount "${WORK}/md"
-ASSEMBLED="yes"
-"${SUDO[@]}" mdadm --stop "${MD}"
-ASSEMBLED="no"
-# Sanity: the mirror must re-assemble on the creating host before the guest
-# ever sees it — a bad superblock fails here in seconds instead of after a
-# 10-minute QEMU timeout.
-"${SUDO[@]}" mdadm --assemble "${MD}" "${LOOP1}p1" "${LOOP2}p1" \
-    || { echo "error: freshly created mirror does not re-assemble on this host" >&2; exit 1; }
-"${SUDO[@]}" mdadm --detail "${MD}" | grep -E 'State :' || true
-"${SUDO[@]}" mdadm --wait "${MD}" || true
-"${SUDO[@]}" mdadm --stop "${MD}"
+for member in "${LOOP1}p1" "${LOOP2}p1"; do
+    "${SUDO[@]}" mkfs.vfat -F 32 -n ESP_DXP4800 "${member}" >/dev/null
+    "${SUDO[@]}" mkdir -p "${WORK}/md"
+    "${SUDO[@]}" mount "${member}" "${WORK}/md"
+    "${SUDO[@]}" cp -r "${STAGE}/." "${WORK}/md/"  # plain cp: vfat has no ownership to preserve (install.sh does the same)
+    "${SUDO[@]}" umount "${WORK}/md"
+done
 "${SUDO[@]}" losetup -d "${LOOP1}"; "${SUDO[@]}" losetup -d "${LOOP2}"
 LOOP1=""; LOOP2=""
-echo "md ESP populated with counted UKI ${COUNTED}"
+echo "md ESP members populated with counted UKI ${COUNTED}"
 
 # --- guest root: test-only md assembly unit + fstab patch ---------------------
 "${SUDO[@]}" mkdir -p "${WORK}/root"
@@ -213,12 +194,16 @@ FSTAB="${WORK}/root/etc/fstab"
 printf '/dev/vda1  /boot  vfat  noauto  0  2\n' | "${SUDO[@]}" tee -a "${FSTAB}" >/dev/null
 "${SUDO[@]}" tee "${WORK}/root/usr/local/sbin/test-md-efi.sh" >/dev/null <<'SCRIPT'
 #!/usr/bin/env bash
-# Test-only: mount the mdadm RAID1 (metadata 1.0) ESP mirror the way
-# installer/install.sh lays it out, at /efi, before multi-user.target so
-# dxp4800-boot-complete sees the same md-backed /efi as hardware. Every
-# step is echoed to the console so a red run shows where assembly broke
-# (service stdout only reaches the volatile journal); command output is
-# captured and re-logged instead of piped (no SIGPIPE flakes).
+# Test-only: create the mdadm RAID1 (metadata 1.0) ESP mirror the way
+# installer/install.sh lays it out, and mount it at /efi, before
+# multi-user.target so dxp4800-boot-complete sees the same md-backed /efi
+# as hardware. The mirror is created here (not on the host) so the
+# superblock writer and reader share one stack — cross-stack superblocks
+# were observed rejected (see test header). --assume-clean skips the
+# initial sync: both members carry identical content, so either member
+# reads back the same files. Every step is echoed to the console so a red
+# run stays diagnosable (service stdout only reaches the volatile journal);
+# command output is captured and re-logged instead of piped (no SIGPIPE).
 say() { echo "test-md-efi: $*" > /dev/console 2>/dev/null || true; echo "test-md-efi: $*"; }
 fail() {
     say "FAILED: $*"
@@ -230,47 +215,20 @@ fail() {
 }
 say "members vda1/vdb1 block state:"
 lsblk /dev/vda /dev/vdb > /dev/console 2>&1 || fail "vda/vdb not visible"
-# Sector geometry the kernel uses to locate the v1.0 superblock
-# ((sectors-16)&~7): if this differs from the host view, the kernel reads
-# the wrong bytes and rejects a perfectly good superblock.
-for d in vda vda1 vdb vdb1; do
-    say "${d}: sectors=$(blockdev --getsz /dev/${d} 2>&1) logical-ss=$(blockdev --getss /dev/${d} 2>&1)"
-done
-# Read exactly what the kernel's super_1_load reads for v1.0
-# (sb_start = (sectors-16)&~7, 4K): if this is not a valid superblock
-# here, the guest sees different geometry than the host that wrote it.
-for d in vda1 vdb1; do
-    sz="$(blockdev --getsz /dev/${d} 2>/dev/null || echo 0)"
-    off="$(( (sz - 16) & ~7 ))"
-    say "${d}: kernel sb_start=${off} (sectors=${sz})"
-    dd if="/dev/${d}" bs=512 skip="${off}" count=8 2>/dev/null | xxd | head -n 3 > /dev/console 2>&1 || true
-done
 # Belt-and-braces: if anything (e.g. gpt-auto) mounted a member, free it —
 # the kernel will not import a busy device into the array.
 umount /boot 2>/dev/null || true
 mddev=""
-# Probe first: superblock-free --build tells device-level problems apart
-# from superblock-validation ones (the observed 6.12 rejection happens at
-# validation). Torn down right after; the real assembly below is what /efi
-# ends up on.
-if out="$(mdadm --build /dev/md9 --level=1 --raid-devices=2 /dev/vda1 /dev/vdb1 2>&1)"; then
-    say "build probe: md9 assembled without superblock: ${out}"
-    say "build probe: $(cat /proc/mdstat | tr '\n' ' ')"
-    mdadm --stop /dev/md9 2>&1 || true
-else
-    say "build probe: even superblock-free assembly failed: ${out}"
-fi
-if grep -qE '^md[0-9]+ : active' /proc/mdstat 2>/dev/null; then
-    mddev="/dev/$(grep -oE '^md[0-9]+' /proc/mdstat | head -n 1)"
-    say "reusing auto-assembled ${mddev} (initrd/udev incremental assembly)"
-fi
-if [[ -z "${mddev}" ]]; then
-    say "assembling /dev/vda1 + /dev/vdb1 into /dev/md0"
-    out="$(mdadm --assemble --verbose /dev/md0 /dev/vda1 /dev/vdb1 2>&1)" \
-        || { say "mdadm output: ${out}"; fail "mdadm --assemble failed"; }
-    say "mdadm output: ${out}"
-    mddev=/dev/md0
-fi
+# NOTE: no `yes | mdadm` pipe here: under `set -o pipefail`, yes(1) dies of
+# SIGPIPE once mdadm has read its answer, failing the pipeline. A finite
+# printf answers every prompt with no producer left running.
+# --bitmap=none mirrors installer/install.sh exactly.
+say "creating metadata-1.0 mirror over /dev/vda1 + /dev/vdb1"
+out="$(printf 'yes\nyes\nyes\n' | mdadm --create /dev/md0 --metadata=1.0 \
+    --bitmap=none --assume-clean --level=1 --raid-devices=2 /dev/vda1 /dev/vdb1 2>&1)" \
+    || { say "mdadm output: ${out}"; fail "mdadm --create failed"; }
+say "mdadm output: ${out}"
+mddev=/dev/md0
 say "mounting ${mddev} at /efi"
 out="$(mount "${mddev}" /efi 2>&1)" \
     || { say "mount output: ${out}"; fail "mount ${mddev} at /efi failed"; }
@@ -305,7 +263,7 @@ echo "--- guest fstab /efi lines ---"
 grep -E '/efi' "${FSTAB}" || true
 "${SUDO[@]}" umount "${WORK}/root"
 
-# --- boot both disks (writable: post-boot array inspection) -------------------
+# --- boot both disks (writable: post-boot member inspection) -------------------
 CODE_VARS_PAIRS=(
     "/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd"
     "/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd"
@@ -394,21 +352,14 @@ else
     FAILURES=1
 fi
 
-# --- post-boot: re-assemble the mirror read-only and check the rename ---------
-LOOP1="$("${SUDO[@]}" losetup --show -fP "${COPY}")"
-LOOP2="$("${SUDO[@]}" losetup --show -fP "${DISK2}")"
-wait_for_part "${LOOP1}p1"
-wait_for_part "${LOOP2}p1"
-"${SUDO[@]}" mdadm --assemble --readonly /dev/md0 "${LOOP1}p1" "${LOOP2}p1"
-MD="/dev/md0"; ASSEMBLED="yes"
-"${SUDO[@]}" mount -o ro /dev/md0 "${WORK}/md"
+# --- post-boot: read the rename off a plain member mount -------------------------
+# A RAID1 rename hits both members identically, so mounting member A
+# directly (plain FAT, no md assembly) shows exactly what bless left
+# behind — and keeps this check independent of any superblock politics.
+"${SUDO[@]}" mount -o "loop,offset=${ESP_OFF},sizelimit=${ESP_LIM},ro" "${COPY}" "${WORK}/md"
 mapfile -t AFTER < <(ls "${WORK}/md"/EFI/Linux/ || true)
 "${SUDO[@]}" umount "${WORK}/md"
-"${SUDO[@]}" mdadm --stop /dev/md0
-ASSEMBLED="no"
-"${SUDO[@]}" losetup -d "${LOOP1}"; "${SUDO[@]}" losetup -d "${LOOP2}"
-LOOP1=""; LOOP2=""; MD=""
-echo "EFI/Linux on md array after boot: ${AFTER[*]:-<empty>}"
+echo "EFI/Linux on md member after boot: ${AFTER[*]:-<empty>}"
 
 leftover=0
 for f in "${AFTER[@]+"${AFTER[@]}"}"; do
