@@ -59,6 +59,20 @@ updater/      update.sh --slot auto --image <tar>
     incident stays diagnosable after the volatile journal is gone.
   - DHCPv4 identity stays stable via `ClientIdentifier=mac` (machine-id is
     transient on a read-only root).
+  - Login management works on a read-only root (alpha.9): upstream
+    `systemd-logind.service` carries `StateDirectory=systemd/linger`,
+    whose `mkdir /var/lib/systemd/linger` fails on the sealed slot; with
+    upstream `Restart=always` the unit then loops forever and every login1
+    D-Bus call waits out the 25s timeout (`systemctl reboot` hung
+    30s-1min on hardware). The image drops only that directory
+    (`etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf`,
+    empty `StateDirectory=` reset; no lingering users exist on this host)
+    and enables logind plus the `dbus.socket` system bus explicitly, so
+    `login1` answers and reboot returns immediately. All other sandboxing
+    stays exactly as shipped.
+  - Site locales are generated at build time (`en_US.UTF-8`, `ja_JP.UTF-8`;
+    see `builder/mkosi.build`), so client-sent `LC_ALL` values resolve
+    instead of warning on every shell.
   - `/var/lib/containers` (Podman graph) and `/staging` are real mounts of
     `@containers` / `@staging`; `/var/tmp` is tmpfs; the journal stays
     volatile without `/var/log/journal`.
@@ -78,6 +92,28 @@ unchanged. Details in [docs/install.md](install.md) ("First login").
 
 - `@persist`: SSH host keys (`/persist/ssh`, generated on first boot),
   mdadm.conf copy, site configuration overlays. Mounted at `/persist`.
+- `@persist/hostid`: the machine's ZFS host identity (alpha.9). ZFS records
+  the accessing hostid in every pool, and a slot switch with a different
+  hostid reads as "pool in use by another system" (import refused without
+  `-f`). Every image build used to mint another random `/etc/hostid`
+  (zfsutils's postinst generates one when missing), so slot switches kept
+  breaking pool imports. The image now ships `/etc/hostid` as a symlink to
+  the shared `/persist/hostid`: firstboot mints it once with `zgenhostid`
+  (never regenerates, never overwrites — even when malformed, which is
+  recorded loudly instead), and the updater seeds a hostid-less `@persist`
+  from the running slot at deploy time. Both slots therefore present one
+  machine to the pool.
+- Pool import has exactly one path: the boot health gate
+  (`dxp4800-boot-complete.service` imports `POOLS` on demand after
+  `multi-user.target`, long after `/persist` is mounted and the hostid is
+  effective). The zfsutils early-import units (`zfs-import-cache.service`,
+  `zfs-import-scan.service`) are masked: they would race the `/persist`
+  mount, and with no `zpool.cache` in the image they never did real work
+  anyway. `zfs-mount.service` stays enabled — it only mounts already
+  imported datasets (`zfs mount -a` is a no-op with no pools). The hostid
+  is therefore always materialized before any import can happen, so the
+  gate is the sole importer and fail-closed import refusals keep meaning
+  "foreign pool", never "wrong slot".
 - `@staging`: download area for the next image tarball.
 - `@containers`: container storage, mounted at `/var/lib/containers` (the
   image only provides the runtime; site configuration may relocate it).

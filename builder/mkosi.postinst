@@ -15,6 +15,13 @@
 #      hardware while the installer-built slot worked. (updater/update.sh
 #      and installer/install.sh re-ensure the same set from the deployed
 #      fstab as belt-and-braces; this is the image-side root guarantee.)
+#   5. /etc/hostid is a symlink to /persist/hostid, never a build-time
+#      value. zfsutils-linux's postinst mints a random /etc/hostid during
+#      the image build, so every release baked a different hostid and the
+#      pool read each slot switch as "in use by another system" (import
+#      refused until -f). The stable identity lives in @persist, generated
+#      once by firstboot and shared by both slots; the symlink dangles
+#      until then, like the /persist/ssh host keys before firstboot runs.
 set -euo pipefail
 
 : "${BUILDROOT:?BUILDROOT must be set by mkosi}"
@@ -61,3 +68,10 @@ while read -r fs mp rest || [[ -n "${fs:-}" ]]; do
     mkdir -p "${BUILDROOT}${mp}"
 done < "${BUILDROOT}/etc/fstab"
 echo "postinst: fstab mountpoints ensured"
+
+# 5. Never ship a build-time hostid: point /etc/hostid at the shared
+# @persist identity instead (firstboot materializes it; updater seeds it).
+# A dangling symlink at rest is intended (same as /etc/resolv.conf).
+rm -f "${BUILDROOT}/etc/hostid"
+ln -s /persist/hostid "${BUILDROOT}/etc/hostid"
+echo "postinst: /etc/hostid -> /persist/hostid (no build-time ZFS identity)"

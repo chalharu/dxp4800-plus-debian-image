@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# mkosi build script: compile out-of-tree kernel modules against the image
-# kernel and stage them for inclusion:
-#   - it87: pinned upstream sensor driver (see it87-driver.conf)
-#   - zfs: OpenZFS modules from the zfs-dkms BuildPackage sources
+# mkosi build script: image customization that must run INSIDE the image:
+#   - out-of-tree kernel modules compiled against the image kernel and
+#     staged for inclusion:
+#     - it87: pinned upstream sensor driver (see it87-driver.conf)
+#     - zfs: OpenZFS modules from the zfs-dkms BuildPackage sources
+#   - site locales generated with the image's own localedef.
 #
 # The host never compiles: only these staged .ko files (plus zfsutils-linux
 # userspace) ship ZFS in the final image — no dkms tooling, no headers, no
@@ -212,3 +214,23 @@ fi
 rm -rf "${BUILDROOT}/lib/modules/${KVER}/updates/dkms"
 rm -rf "${BUILDROOT}/var/lib/dkms/zfs" "${BUILDROOT}/var/lib/dkms/dkms_dbversion"
 echo "mkosi.build(zfs): dkms install-tree and state wiped; staged ${#ZFSKOS[@]} module(s)"
+
+# --- Site locales (same in-chroot pattern as the modules) -------------------
+# An SSH client sending LC_ALL=en_US.UTF-8 meets "cannot change locale" on
+# every shell unless the image generated that locale (alpha.9 field
+# lesson). The locales package is installed, but its stock /etc/locale.gen
+# ships everything commented (and a skeleton file could not survive: the
+# package install overwrites it after the skeleton is laid down) — so the
+# entries are ensured HERE, in build order, and generated with the image's
+# own localedef via mkosi-chroot (never the host's: archive format follows
+# the image glibc). en_US.UTF-8 (client default) and ja_JP.UTF-8 (site).
+LOCALE_GEN="${BUILDROOT}/etc/locale.gen"
+for want in "en_US.UTF-8 UTF-8" "ja_JP.UTF-8 UTF-8"; do
+    grep -qxF "${want}" "${LOCALE_GEN}" 2>/dev/null \
+        || echo "${want}" >> "${LOCALE_GEN}"
+done
+command -v mkosi-chroot >/dev/null \
+    || { echo "mkosi.build(locale): mkosi-chroot missing (must run under mkosi)" >&2; exit 1; }
+mkosi-chroot locale-gen \
+    || { echo "mkosi.build(locale): locale-gen failed inside the image" >&2; exit 1; }
+echo "mkosi.build(locale): en_US.UTF-8 + ja_JP.UTF-8 generated"

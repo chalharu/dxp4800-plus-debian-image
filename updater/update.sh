@@ -17,7 +17,9 @@
 #   3. Recreate @slot-<x> (read-write), extract the tarball, ensure every
 #      fstab mountpoint exists as a directory (the booted slot is read-only
 #      so systemd cannot create them; a missing /persist used to break SSH
-#      and firstboot on hardware), install the admin SSH key, provision the
+#      and firstboot on hardware), seed @persist/hostid from the running
+#      slot when missing (never overwrite), install site .network files
+#      and the slot timezone, install the admin SSH key, provision the
 #      admin user when --admin-user is given (key-only account + sshd Match
 #      mapping + NOPASSWD sudo, authorized_keys.d owned by that user for
 #      sshd StrictModes), and write the ZFS pool gate config when provided.
@@ -185,9 +187,12 @@ check_root_btrfs() {
 
 # Optional external site configuration (keys for future Secure Boot signing,
 # POOLS for the boot health gate, MOUNTPOINT_DIRS for site-owned mountpoint
-# skeleton directories). Lives outside this repo.
+# skeleton directories, NETWORK_DIR for site .network files installed into
+# the slot, TIMEZONE for the slot clock). Lives outside this repo.
 POOLS=""
 MOUNTPOINT_DIRS=""
+NETWORK_DIR=""
+TIMEZONE=""
 SIGN_ARGS=()
 if [[ -n "${CONFIG}" ]]; then
     [[ -f "${CONFIG}" ]] || { echo "error: config file not found: ${CONFIG}" >&2; exit 2; }
@@ -231,6 +236,51 @@ parse_skeleton_dirs() {
     done
 }
 parse_skeleton_dirs || exit 2
+
+# Site network identity (alpha.9): static IP and timezone used to be
+# hand-copied into each new slot after deploy (and forgotten until the NAS
+# went unreachable / showed UTC after a reboot). The deploy — the slot's
+# only writable moment — now stages them like POOLS and the skeleton:
+# NETWORK_DIR (a directory of site .network files, installed into the
+# slot's /etc/systemd/network/) and TIMEZONE (a zoneinfo name, e.g.
+# Asia/Tokyo, linked as the slot's /etc/localtime). A site file sorts
+# before the image default 20-igc.network, so for an interface both match
+# the site file wins (networkd applies the lexically first match).
+# Validation is fail-closed and runs before the dry-run plan prints, so
+# both paths share one gate. Test hook: DXP4800_HOSTID_SRC overrides the
+# running-host hostid source below (default /etc/hostid) so the seeding
+# logic is testable without touching the test host's identity.
+NET_FILES=()
+parse_site_network() {
+    local f base other
+    if [[ -n "${TIMEZONE}" ]]; then
+        [[ "${TIMEZONE}" =~ ^[A-Za-z0-9_+\-]+(/[A-Za-z0-9_+\-]+)*$ ]] \
+            || { echo "error: TIMEZONE '${TIMEZONE}' is not a plain zoneinfo name (no '..', no leading/trailing '/')" >&2; return 1; }
+    fi
+    if [[ -n "${NETWORK_DIR}" ]]; then
+        [[ -d "${NETWORK_DIR}" ]] \
+            || { echo "error: NETWORK_DIR '${NETWORK_DIR}' is not a directory" >&2; return 1; }
+        for f in "${NETWORK_DIR}"/*.network; do
+            [[ -e "${f}" ]] || continue
+            [[ -f "${f}" && ! -L "${f}" ]] \
+                || { echo "error: NETWORK_DIR entry '${f}' is not a regular file" >&2; return 1; }
+            base="$(basename "${f}")"
+            [[ "${base}" =~ ^[A-Za-z0-9_@.\-]+\.network$ ]] \
+                || { echo "error: NETWORK_DIR entry '${base}' is not a plain <name>.network file" >&2; return 1; }
+            NET_FILES+=("${f}")
+        done
+        if (( ${#NET_FILES[@]} == 0 )); then
+            echo "error: NETWORK_DIR '${NETWORK_DIR}' holds no .network files (nothing would be installed; leave NETWORK_DIR unset for no overrides)" >&2
+            return 1
+        fi
+        for other in "${NETWORK_DIR}"/*; do
+            [[ -e "${other}" ]] || continue
+            [[ "${other}" == *.network ]] && continue
+            echo "warning: NETWORK_DIR entry '$(basename "${other}")' is not a .network file; ignoring" >&2
+        done
+    fi
+}
+parse_site_network || exit 2
 
 TARGET_SUBVOL="@slot-${SLOT}"
 NEW_UKI="dxp4800-slot-${SLOT}+${TRIES}.efi"
@@ -329,6 +379,17 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     else
         echo "  [dry-run] no MOUNTPOINT_DIRS declared; no skeleton dirs created"
     fi
+    if [[ -n "${TIMEZONE}" ]]; then
+        echo "  [dry-run] set ${TARGET_SUBVOL}/etc/localtime -> ../usr/share/zoneinfo/${TIMEZONE} (validated against the slot's zoneinfo)"
+    else
+        echo "  [dry-run] no TIMEZONE declared; slot keeps the image default (UTC)"
+    fi
+    if (( ${#NET_FILES[@]} > 0 )); then
+        echo "  [dry-run] install site network files into ${TARGET_SUBVOL}/etc/systemd/network/: $(basename -a "${NET_FILES[@]}" | tr '\n' ' ')"
+    else
+        echo "  [dry-run] no NETWORK_DIR declared; no site network files installed"
+    fi
+    echo "  [dry-run] seed @persist/hostid from the running slot when missing (never overwrite; first boot generates when unseedable)"
     # Initrd source probe: mirror the deploy-time decision so a tarball
     # without any initrd source fails here, not halfway through a deploy.
     # (Explicit --gzip for gzip payloads; never tar's implicit handling.)
@@ -450,6 +511,58 @@ ensure_skeleton_dirs() { # $1 = slot root
 if (( ${#SKELETON_DIRS[@]} > 0 )); then
     echo "==> ensuring skeleton mountpoint dirs exist in slot (${SKELETON_DIRS[*]})"
     ensure_skeleton_dirs "${MNT}/${TARGET_SUBVOL}"
+fi
+
+# hostid seeding (alpha.9): @persist carries the machine's ZFS identity
+# (/persist/hostid, effective as /etc/hostid via symlink, shared by both
+# slots). A fresh @persist has none, and a hostid-less first boot of the
+# new slot would mint a RANDOM id that the existing pool rejects as
+# foreign (the alpha.8 field lesson: every build baked another hostid).
+# So when the RUNNING slot has an effective hostid and @persist lacks one,
+# plant the running value now — the new slot then imports the pool as the
+# same machine. Never overwrites: an existing @persist/hostid is some
+# pool's identity, and clobbering it would orphan that pool.
+seed_slot_hostid() { # $1 = @persist directory inside the mounted root
+    local persist_dir="$1" src="${DXP4800_HOSTID_SRC:-/etc/hostid}" run_id=""
+    run_id="$(tr -d '[:space:]' < "${src}" 2>/dev/null || true)"
+    if [[ ! "${run_id}" =~ ^[0-9a-fA-F]{1,8}$ || "${run_id}" =~ ^0+$ ]]; then
+        echo "  no usable running hostid in ${src}; skipping seed (first boot will generate into @persist)"
+        return 0
+    fi
+    if [[ ! -d "${persist_dir}" ]]; then
+        echo "  @persist absent; skipping hostid seed (first boot will generate)"
+        return 0
+    fi
+    if [[ -f "${persist_dir}/hostid" ]]; then
+        echo "  @persist/hostid already present; keeping (never overwritten)"
+    else
+        printf '%s\n' "${run_id}" > "${persist_dir}/hostid"
+        chmod 644 "${persist_dir}/hostid"
+        echo "  seeded @persist/hostid from the running slot (${run_id})"
+    fi
+}
+echo "==> ensuring @persist carries the machine hostid"
+seed_slot_hostid "${MNT}/@persist"
+
+# Site network identity (alpha.9, validated above): install the declared
+# .network files and link the timezone while the slot is still writable.
+if [[ -n "${TIMEZONE}" ]]; then
+    echo "==> setting slot timezone to ${TIMEZONE}"
+    ZONEINFO="${MNT}/${TARGET_SUBVOL}/usr/share/zoneinfo/${TIMEZONE}"
+    [[ -e "${ZONEINFO}" && ! -d "${ZONEINFO}" ]] \
+        || { echo "error: zoneinfo '${TIMEZONE}' missing in the deployed slot (${ZONEINFO} absent)" >&2; exit 1; }
+    rm -f "${MNT}/${TARGET_SUBVOL}/etc/localtime"
+    ln -s "../usr/share/zoneinfo/${TIMEZONE}" "${MNT}/${TARGET_SUBVOL}/etc/localtime"
+fi
+if (( ${#NET_FILES[@]} > 0 )); then
+    echo "==> installing site network files (${#NET_FILES[@]} file(s))"
+    mkdir -p "${MNT}/${TARGET_SUBVOL}/etc/systemd/network"
+    for f in "${NET_FILES[@]}"; do
+        base="$(basename "${f}")"
+        echo "  installing ${base} (site file wins over the image default for matched interfaces: first lexical match applies)"
+        cp "${f}" "${MNT}/${TARGET_SUBVOL}/etc/systemd/network/${base}"
+        chmod 644 "${MNT}/${TARGET_SUBVOL}/etc/systemd/network/${base}"
+    done
 fi
 
 if [[ -n "${SSH_KEY}" ]]; then

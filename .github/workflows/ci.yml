@@ -267,6 +267,12 @@ jobs:
         # nothing failed until the next deploy ran FROM the new host); zed
         # (zfs-zed) is the host daemon the site zedlets plug into. Both are
         # proven here as files, and in the manifest step above as packages.
+        # systemd-logind (in systemd) must be present and STARTABLE
+        # (alpha.9 problem 2: the ro-root StateDirectory failure hung
+        # `systemctl reboot` on login1 timeouts); the drop-in clearing it
+        # and zgenhostid (firstboot mints /persist/hostid with it, alpha.9
+        # problem 1) are proven as files here too. The masked zfs-import
+        # units (boot-complete is the sole importer) ship as symlinks.
         # The listing is materialized once (no tar|grep pipe: under
         # pipefail, grep -q quitting early reads as failure via SIGPIPE)
         # so a failure can print the closest entries for diagnosis.
@@ -279,18 +285,41 @@ jobs:
           echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
           for f in usr/sbin/hdparm usr/sbin/sgdisk usr/sbin/partprobe \
                    usr/sbin/zpool usr/bin/lsblk usr/sbin/blkid usr/sbin/blockdev \
-                   usr/bin/objcopy usr/sbin/zed; do
+                   usr/bin/objcopy usr/sbin/zed usr/lib/systemd/systemd-logind \
+                   usr/sbin/zgenhostid \
+                   etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf \
+                   etc/systemd/system/zfs-import-cache.service \
+                   etc/systemd/system/zfs-import-scan.service; do
             if grep -qE "(^|\./)${f}$" /tmp/tar-list.txt; then
               echo "host tool present: $(grep -E "(^|\./)${f}$" /tmp/tar-list.txt | head -n 1)"
             else
               echo "error: ${f} missing from ${TARBALL}" >&2
               echo "--- storage-tool entries actually in the tarball: ---" >&2
-              TOOL_RE='hdparm|sgdisk|partprobe|zpool|lsblk|blkid|blockdev|objcopy|/zed$'
+              TOOL_RE='hdparm|sgdisk|partprobe|zpool|lsblk|blkid|blockdev|objcopy|/zed$|systemd-logind|zgenhostid|zfs-import'
               grep -E "${TOOL_RE}" /tmp/tar-list.txt >&2 || echo "(none)" >&2
               exit 1
             fi
           done
           echo "host operational tool set complete in ${TARBALL}"
+      - name: Verify generated locales in tarball
+        # Alpha.9 problem 3: every root shell warned 'cannot change locale
+        # (en_US.UTF8)' because the image carried no generated locales.
+        # mkosi.build generates en_US.UTF-8 + ja_JP.UTF-8 with the image's
+        # own localedef into the locale archive; the guest-side `locale -a`
+        # probe in the deployed-slot test proves they activate.
+        run: |
+          set -euo pipefail
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          tar tzf "${TARBALL}" > /tmp/tar-locale.txt
+          if grep -qE '(^|\./)usr/lib/locale/locale-archive$' /tmp/tar-locale.txt; then
+            echo "locale archive present in ${TARBALL}"
+          else
+            echo "error: usr/lib/locale/locale-archive missing from ${TARBALL} (locales not generated?)" >&2
+            grep -E 'locale' /tmp/tar-locale.txt >&2 || echo "(no locale entries at all)" >&2
+            exit 1
+          fi
       - name: Verify ZFS modules in tarball
         # The host never compiles: ZFS ships as mkosi.build-built .ko files
         # (from the zfs-dkms BuildPackage sources) plus zfsutils-linux
@@ -386,7 +415,13 @@ jobs:
         # every package update.sh requires must be in the built manifest.
         # zfs-zed rides along via --expect (no require line invokes the
         # daemon at deploy time, but the host must carry it for the
-        # site-specific zedlets). tools/check-image-prereqs.py is also run
+        # site-specific zedlets). Login management (alpha.9 problem 2) and
+        # host identity minting (problem 1) ride along the same way:
+        # firstboot generates /persist/hostid with zgenhostid and logind
+        # must start and answer, so locales is expected here while the
+        # zgenhostid binary, the logind drop-in and login1 responsiveness
+        # are proven by the tarball file steps and the QEMU probes below.
+        # tools/check-image-prereqs.py is also run
         # with fixture manifests in the static gate (positive + negative).
         run: |
           set -euo pipefail
@@ -395,7 +430,7 @@ jobs:
           [[ -f "${MANIFEST}" ]] || { echo "error: no per-format package manifest in out/" >&2; exit 1; }
           echo "manifest: ${MANIFEST}"
           python3 tools/check-image-prereqs.py --manifest "${MANIFEST}" \
-            --expect zfs-zed updater/update.sh
+            --expect zfs-zed --expect locales updater/update.sh
       - name: Generate SPDX SBOM
         run: |
           MANIFEST="out/manifest-disk.json"
@@ -447,13 +482,20 @@ jobs:
             sudo umount "${LOOP}" 2>/dev/null || true
             sudo losetup -d "${LOOP}" 2>/dev/null || true
             # ESPDIR holds root-owned slot files (update.sh ran under sudo).
-            sudo rm -rf "${ESPDIR}" "${LOOP_IMG}" /tmp/tar.sums /tmp/site-update.conf
+            sudo rm -rf "${ESPDIR}" "${LOOP_IMG}" /tmp/tar.sums /tmp/site-update.conf /tmp/site-network
           }
           trap cleanup EXIT
           # Alpha.8 skeleton fixture: deploy with a site config declaring
           # the pool mountpoint so the real-run creation path is exercised
           # here too (the QEMU deployed-slot test repeats it on a boot).
-          printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > /tmp/site-update.conf
+          # Alpha.9 adds the site network identity (TIMEZONE + a fixture
+          # .network matching nothing, so no boot behavior changes) and
+          # asserts the staged bytes on the slot.
+          mkdir -p /tmp/site-network
+          printf '%s\n' "[Match]" "Name=nonexistent99" "" "[Network]" "DHCP=yes" \
+            > /tmp/site-network/10-test-site.network
+          printf 'MOUNTPOINT_DIRS="/mnt/tank"\nTIMEZONE="Asia/Tokyo"\nNETWORK_DIR="/tmp/site-network"\n' \
+            > /tmp/site-update.conf
           sudo ./updater/update.sh --slot a --image "${TARBALL}" \
             --sha256 /tmp/tar.sums --root-dev "${LOOP}" --esp "${ESPDIR}" \
             --config /tmp/site-update.conf --yes
@@ -481,6 +523,16 @@ jobs:
           [[ -d /tmp/slotchk/@slot-a/mnt/tank ]] \
             || { echo "error: deployed slot missing skeleton dir /mnt/tank" >&2; exit 1; }
           echo "deployed slot skeleton present: @slot-a/mnt/tank"
+          # Site network identity on the deployed bytes (alpha.9 way): the
+          # fixture .network lands byte-identical and localtime links the
+          # declared zone (the QEMU guest proves activation from these).
+          cmp /tmp/site-network/10-test-site.network \
+              /tmp/slotchk/@slot-a/etc/systemd/network/10-test-site.network \
+            || { echo "error: deployed slot network file differs from the site fixture" >&2; exit 1; }
+          echo "deployed slot site network file present and identical"
+          [[ "$(sudo readlink /tmp/slotchk/@slot-a/etc/localtime)" == "../usr/share/zoneinfo/Asia/Tokyo" ]] \
+            || { echo "error: deployed slot localtime is not the Asia/Tokyo link" >&2; exit 1; }
+          echo "deployed slot localtime links Asia/Tokyo"
           sudo umount /tmp/slotchk
           objcopy -O binary --only-section=.osrel \
             "${ESPDIR}/EFI/Linux/dxp4800-slot-a+3.efi" /tmp/slot-osrel \
@@ -488,6 +540,63 @@ jobs:
           grep -q 'PRETTY_NAME="DXP4800 slot-a (' /tmp/slot-osrel \
             || { echo "error: slot UKI .osrel names no slot/version:" >&2; cat /tmp/slot-osrel >&2; exit 1; }
           echo "slot UKI display name: $(grep PRETTY_NAME /tmp/slot-osrel)"
+      - name: Updater hostid seeding proof (hermetic, no boot)
+        # Alpha.9 problem 1, both directions, without a boot: the updater
+        # must plant the running hostid into a hostid-less @persist (so
+        # the new slot imports the pool as the same machine), must never
+        # overwrite an existing one, and must skip an unusable source.
+        # DXP4800_HOSTID_SRC pins the "running hostid" view, so the proof
+        # is hermetic (the runner's real /etc/hostid never matters).
+        # Firstboot generation and live guest reads are proven by the QEMU
+        # A/B test below; this step is the deploy-time third of the chain.
+        run: |
+          set -euo pipefail
+          command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing" >&2; exit 1; }
+          FIX="$(mktemp -d)"; mkdir -p "${FIX}/boot"
+          echo kernel > "${FIX}/boot/vmlinuz-6.12.0-test"
+          echo initrd > "${FIX}/boot/initrd.img-6.12.0-test"
+          tar -cf /tmp/seed-fixture.tar -C "${FIX}" boot
+          rm -rf "${FIX}"
+          LOOP_IMG=/tmp/seed-test.btrfs
+          truncate -s 1G "${LOOP_IMG}"
+          mkfs.btrfs -f "${LOOP_IMG}" >/dev/null
+          LOOP="$(sudo losetup --show -f "${LOOP_IMG}")"
+          echo "loop device: ${LOOP}"
+          mkdir -p /tmp/seedchk /tmp/seed-esp/EFI
+          ESPDIR=/tmp/seed-esp
+          cleanup() {
+            sudo umount /tmp/seedchk 2>/dev/null || true
+            sudo losetup -d "${LOOP}" 2>/dev/null || true
+            sudo rm -rf /tmp/seedchk "${ESPDIR}" "${LOOP_IMG}" \
+              /tmp/seed-fixture.tar /tmp/seed-site.conf /tmp/seed-src*
+          }
+          trap cleanup EXIT
+          sudo mount "${LOOP}" /tmp/seedchk
+          sudo btrfs subvolume create /tmp/seedchk/@persist >/dev/null
+          printf 'MOUNTPOINT_DIRS=""\n' > /tmp/seed-site.conf
+          echo "b2c3d4e5" > /tmp/seed-src
+          echo "seed: missing @persist/hostid is planted from the running slot"
+          sudo DXP4800_HOSTID_SRC=/tmp/seed-src ./updater/update.sh \
+            --slot a --image /tmp/seed-fixture.tar --root-dev "${LOOP}" \
+            --esp "${ESPDIR}" --config /tmp/seed-site.conf --yes >/dev/null
+          [[ "$(sudo cat /tmp/seedchk/@persist/hostid)" == "b2c3d4e5" ]] \
+            || { echo "error: seed did not plant the running hostid" >&2; exit 1; }
+          echo "seed: armed different source must not overwrite"
+          echo "deadbeef" > /tmp/seed-src2
+          sudo DXP4800_HOSTID_SRC=/tmp/seed-src2 ./updater/update.sh \
+            --slot a --image /tmp/seed-fixture.tar --root-dev "${LOOP}" \
+            --esp "${ESPDIR}" --config /tmp/seed-site.conf --yes >/dev/null
+          [[ "$(sudo cat /tmp/seedchk/@persist/hostid)" == "b2c3d4e5" ]] \
+            || { echo "error: updater overwrote @persist/hostid" >&2; exit 1; }
+          echo "seed: unusable source plants nothing"
+          sudo rm /tmp/seedchk/@persist/hostid
+          echo "not-a-hostid" > /tmp/seed-src3
+          sudo DXP4800_HOSTID_SRC=/tmp/seed-src3 ./updater/update.sh \
+            --slot a --image /tmp/seed-fixture.tar --root-dev "${LOOP}" \
+            --esp "${ESPDIR}" --config /tmp/seed-site.conf --yes >/dev/null
+          [[ ! -e /tmp/seedchk/@persist/hostid ]] \
+            || { echo "error: updater planted an invalid hostid" >&2; exit 1; }
+          echo "hostid seeding proof complete (plant / preserve / skip)"
       - name: QEMU md-ESP boot-counting (bless) test
         # Hardware layout repro: ESP as an mdadm RAID1 (metadata 1.0) mirror
         # instead of a plain partition. systemd-bless-boot resolves the ESP
@@ -524,6 +633,27 @@ jobs:
           ./tests/qemu-deployed-slot-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/deployed-tar.sums --timeout 900
           rm -f /tmp/deployed-tar.sums
+      - name: QEMU host identity (A/B) test
+        # Alpha.9 problem 1 end-to-end: both slots must present the same
+        # @persist/hostid, and the guest must track the live value. Three
+        # boots on one disk: (A) fresh @persist -> firstboot mints,
+        # (B) slot-b with an armed seed -> preserved + identical,
+        # (C) @persist rewritten -> guest follows (negative control).
+        # The seed-plant/preserve/skip logic without a boot is proven by
+        # the hermetic updater step above.
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' out/SHA256SUMS > /tmp/hostid-tar.sums \
+            || { echo "error: no tarball entry in out/SHA256SUMS" >&2; exit 1; }
+          echo "testing A/B host identity from ${TARBALL}"
+          ./tests/qemu-hostid-ab-test.sh --tar "${TARBALL}" \
+            --sha256 /tmp/hostid-tar.sums --timeout 900
+          rm -f /tmp/hostid-tar.sums
       - name: Upload CI debug artifacts
         # Debug only (90-day retention, no stable URL). The supported
         # distribution channel is the GitHub Release published by the
