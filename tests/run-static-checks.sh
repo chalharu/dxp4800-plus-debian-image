@@ -473,6 +473,12 @@ check_grep builder/mkosi.conf '^[[:space:]]+gdisk,$' "mkosi ships gdisk (sgdisk 
 check_grep builder/mkosi.conf '^[[:space:]]+parted,$' "mkosi ships parted (partprobe after HPA changes)"
 check_grep builder/mkosi.conf '^[[:space:]]+binutils,$' "mkosi ships binutils (updater objcopy on the main deploy path)"
 check_grep builder/mkosi.conf '^[[:space:]]+zfs-zed,$' "mkosi ships zfs-zed (host ZED for the site zedlets)"
+check_grep builder/mkosi.conf 'Provides: zfs-modules' "mkosi documents the zfs-modules stub (zfs-dkms must not enter)"
+check_grep builder/zfs-modules-stub/DEBIAN/control 'Provides: zfs-modules' "stub provides the virtual zfs-modules name"
+check_grep builder/build.sh 'dpkg-deb -b' "build.sh assembles the stub with dpkg-deb (host essential)"
+check_grep builder/build.sh 'mkosi.packages' "build.sh stages the stub into mkosi.packages (auto-consumed by mkosi)"
+check_grep .gitignore 'mkosi.packages' "generated stub package is gitignored (never committed)"
+check_grep docs/build.md 'dxp4800-zfs-modules' "build docs explain the stub"
 check_grep builder/mkosi.conf 'objcopy on the main deploy' "mkosi documents binutils as a deploy tool, not a leftover"
 # Thin-host toolchain ban: the compiler/dkms/headers must live in
 # BuildPackages only (for mkosi.build), never in the runtime Packages

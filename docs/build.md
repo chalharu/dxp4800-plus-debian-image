@@ -100,7 +100,11 @@ headers ship in the image; `WithRecommends=no` keeps the toolchain
 Recommends chain out), `binutils` (`objcopy`: the updater extracts
 `.initrd` from the bundled UKI on the main deploy path, and the deploying
 host IS this image once it runs — the alpha.7 gap), `zfs-zed` (the host
-ZED; site-specific zedlets plug into it from the private repo),
+ZED; site-specific zedlets plug into it from the private repo, plus an
+empty local `dxp4800-zfs-modules` stub providing the virtual
+`zfs-modules` name — without it `zfs-zed`'s `zfs-modules | zfs-dkms`
+alternative would pull the whole dkms toolchain into the image, while the
+real modules are built from sources in `mkosi.build`),
 `podman` (+ `passt`), `openssh-server`, `sudo`
 (NOPASSWD for the updater-provisioned admin user only), `efibootmgr`,
 `dosfstools`, `iproute2`, `ca-certificates`, `kmod` (`modprobe` for the

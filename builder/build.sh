@@ -54,7 +54,9 @@ source "${SCRIPT_DIR}/it87-driver.conf"
 : "${IT87_SHA256:?IT87_SHA256 must be set in it87-driver.conf}"
 IT87_STAGING="${SCRIPT_DIR}/.it87-driver.tar.gz"
 cleanup_it87_staging() { rm -f "${IT87_STAGING}"; }
-trap cleanup_it87_staging EXIT
+STUB_PKGDIR="${SCRIPT_DIR}/mkosi.packages"
+cleanup_stub_pkg() { rm -rf "${STUB_PKGDIR}"; }
+trap 'cleanup_it87_staging; cleanup_stub_pkg' EXIT
 echo "==> fetching pinned it87 driver (${IT87_TAG})"
 curl -fsSL -o "${IT87_STAGING}" "${IT87_UPSTREAM_URL}"
 echo "${IT87_SHA256}  ${IT87_STAGING}" | sha256sum -c -
@@ -74,6 +76,28 @@ if [[ "${IT87_STAGED_COMMIT}" != "${IT87_COMMIT}" ]]; then
     exit 1
 fi
 echo "it87 driver: ${IT87_TAG} @ ${IT87_COMMIT} (verified)"
+
+# Local zfs-modules stub (alpha.8): zfs-zed hard-depends on
+# "zfs-modules | zfs-dkms", and zfs-modules is purely virtual in Debian, so
+# installing zfs-zed alone would resolve the alternative to zfs-dkms and
+# drag dkms, dpkg-dev, make, patch (and libc6-dev) into the thin host.
+# The real modules come from the zfs-dkms SOURCES in mkosi.build, so this
+# empty package only provides the virtual name. Assembled here with
+# dpkg-deb (host essential) into mkosi.packages/ (auto-consumed by mkosi)
+# and removed on exit like the it87 staging file, so it can never go stale
+# or be committed.
+STUB_SRC="${SCRIPT_DIR}/zfs-modules-stub"
+[[ -f "${STUB_SRC}/DEBIAN/control" ]] \
+    || { echo "error: zfs-modules stub control missing: ${STUB_SRC}/DEBIAN/control" >&2; exit 1; }
+mkdir -p "${STUB_PKGDIR}"
+rm -f "${STUB_PKGDIR}"/dxp4800-zfs-modules_*.deb
+# Filename derives from the control file (single source of truth).
+STUB_VER="$(awk '$1 == "Version:" {print $2; exit}' "${STUB_SRC}/DEBIAN/control")"
+STUB_ARCH="$(awk '$1 == "Architecture:" {print $2; exit}' "${STUB_SRC}/DEBIAN/control")"
+[[ -n "${STUB_VER}" && -n "${STUB_ARCH}" ]] \
+    || { echo "error: cannot read Version/Architecture from stub control" >&2; exit 1; }
+dpkg-deb -b "${STUB_SRC}" "${STUB_PKGDIR}/dxp4800-zfs-modules_${STUB_VER}_${STUB_ARCH}.deb" >/dev/null
+echo "zfs-modules stub: $(ls "${STUB_PKGDIR}"/dxp4800-zfs-modules_*.deb) (Provides: zfs-modules for zfs-zed)"
 
 if ! [[ "${SNAPSHOT_DATE}" =~ ^[0-9]{8}$ ]]; then
     echo "error: SNAPSHOT_DATE must be YYYYMMDD, got: ${SNAPSHOT_DATE}" >&2
