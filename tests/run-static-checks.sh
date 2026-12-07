@@ -315,7 +315,8 @@ fi
 SEED_FIX="$(mktemp -d)"; mkdir -p "${SEED_FIX}/persist"
 printf 'b2c3d4e5\n' > "${SEED_FIX}/running-hostid"
 sed -n '/^seed_slot_hostid() {/,/^}/p' updater/update.sh > "${SEED_FIX}/func.sh"
-# shellcheck disable=SC1090
+# Generated fixture file, not a static script (SC1091 would not follow it).
+# shellcheck disable=SC1091
 source "${SEED_FIX}/func.sh"
 if DXP4800_HOSTID_SRC="${SEED_FIX}/running-hostid" seed_slot_hostid "${SEED_FIX}/persist" >/dev/null 2>&1 \
     && [[ "$(cat "${SEED_FIX}/persist/hostid")" == "b2c3d4e5" ]]; then
@@ -352,6 +353,9 @@ echo "== firstboot hostid minting (alpha.9 problem 1) =="
 # persist dir (DXP4800_PERSIST_DIR hook): the script must never exit
 # nonzero over an identity failure (login provisioning comes first).
 FB_STUB="$(mktemp -d)"; FB_DIR="$(mktemp -d)"
+# Single quotes are deliberate: this writes a stub script, so the stub's
+# $1/$2/OUT must stay literal until the stub itself runs.
+# shellcheck disable=SC2016
 printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -o) OUT="$2"; shift 2;; *) shift;; esac; done\nprintf "a1b2c3d4\\n" > "$OUT"\n' \
     > "${FB_STUB}/zgenhostid"
 chmod +x "${FB_STUB}/zgenhostid"

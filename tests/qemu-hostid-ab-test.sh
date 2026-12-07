@@ -301,8 +301,10 @@ stop_phase a
 echo "=== phase B: deploy slot-b (seed armed, preservation required) ==="
 B_SRC="$(flip_hostid "${H1}")"
 echo "${B_SRC}" > "${WORK}/seed-b-src"
-[[ "${B_SRC}" != "${H1}" ]] && valid_hostid "${B_SRC}" \
-    || { echo "FAIL: phase B: seed derivation broken (H1='${H1}' B_SRC='${B_SRC}')" >&2; exit 1; }
+if [[ "${B_SRC}" == "${H1}" ]] || ! valid_hostid "${B_SRC}"; then
+    echo "FAIL: phase B: seed derivation broken (H1='${H1}' B_SRC='${B_SRC}')" >&2
+    exit 1
+fi
 deploy_slot b "${WORK}/seed-b-src"
 prep_booted_slot b
 populate_esp
