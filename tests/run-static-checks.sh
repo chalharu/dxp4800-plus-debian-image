@@ -82,7 +82,7 @@ else
 fi
 
 echo "== updater dry-run =="
-UPLAN="$(./updater/update.sh --slot auto --image out/dxp4800-host_0.1.0.tar --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --dry-run)"
+UPLAN="$(./updater/update.sh --slot auto --image out/dxp4800-host_0.1.0.tar.gz --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --dry-run)"
 for needle in "target slot" "EFI/Linux/dxp4800-slot-" "rootflags=subvol=@slot-" "degraded ro" "loader" "ro=true" "zfs-pools.conf" "verify sha256"; do
     if grep -qF -- "${needle}" <<< "${UPLAN}"; then
         ok "updater plan mentions '${needle}'"
@@ -95,7 +95,7 @@ if ./updater/update.sh --slot c --image x.tar --dry-run >/dev/null 2>&1; then
 else
     ok "updater refuses invalid slot"
 fi
-APLAN="$(./updater/update.sh --slot a --image out/dxp4800-host_0.1.0.tar --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --ssh-key config/host.conf.example --admin-user admin --dry-run)"
+APLAN="$(./updater/update.sh --slot a --image out/dxp4800-host_0.1.0.tar.gz --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --ssh-key config/host.conf.example --admin-user admin --dry-run)"
 if grep -qF "provision admin user admin" <<< "${APLAN}"; then
     ok "updater dry-run plans the admin bootstrap"
 else
@@ -120,7 +120,7 @@ if PATH=/usr/bin:/bin ./installer/install.sh \
 else
     bad "installer dry-run passes with sbin-less PATH"
 fi
-if PATH=/usr/bin:/bin ./updater/update.sh --slot a --image out/dxp4800-host_0.1.0.tar --dry-run >/dev/null 2>&1; then
+if PATH=/usr/bin:/bin ./updater/update.sh --slot a --image out/dxp4800-host_0.1.0.tar.gz --dry-run >/dev/null 2>&1; then
     ok "updater dry-run passes with sbin-less PATH"
 else
     bad "updater dry-run passes with sbin-less PATH"
@@ -157,15 +157,50 @@ else
 fi
 rm -f /tmp/case-loose.tar /tmp/case-bundled.tar /tmp/case-bare.tar
 
+echo "== updater tarball format (gzip + plain compat) =="
+FDIR="$(mktemp -d)"
+mkdir -p "${FDIR}/root/boot"
+echo kernel > "${FDIR}/root/boot/vmlinuz-6.12.0-test"
+echo initrd > "${FDIR}/root/boot/initrd.img-6.12.0-test"
+tar -cf /tmp/case-plain.tar -C "${FDIR}/root" boot
+tar -czf /tmp/case-gz.tar.gz -C "${FDIR}/root" boot
+# Same gzip bytes under a .tar name: magic (not the extension) must decide.
+cp /tmp/case-gz.tar.gz /tmp/case-magic.tar
+rm -rf "${FDIR}"
+GZ_OUT="$(./updater/update.sh --slot a --image /tmp/case-gz.tar.gz --dry-run 2>/dev/null || true)"
+if grep -q "gzip-compressed tarball" <<< "${GZ_OUT}"; then
+    ok "updater dry-run detects the gzip tarball format"
+else
+    bad "updater dry-run detects the gzip tarball format"
+fi
+if grep -q "initrd: loose" <<< "${GZ_OUT}"; then
+    ok "updater lists the initrd through the gzip tarball (explicit --gzip)"
+else
+    bad "updater lists the initrd through the gzip tarball (explicit --gzip)"
+fi
+PLAIN_OUT="$(./updater/update.sh --slot a --image /tmp/case-plain.tar --dry-run 2>/dev/null || true)"
+if grep -q "plain tarball" <<< "${PLAIN_OUT}"; then
+    ok "updater dry-run keeps the plain .tar compat path"
+else
+    bad "updater dry-run keeps the plain .tar compat path"
+fi
+MAGIC_OUT="$(./updater/update.sh --slot a --image /tmp/case-magic.tar --dry-run 2>/dev/null || true)"
+if grep -q "gzip-compressed tarball" <<< "${MAGIC_OUT}"; then
+    ok "updater detects gzip by magic, not by extension"
+else
+    bad "updater detects gzip by magic, not by extension"
+fi
+rm -f /tmp/case-plain.tar /tmp/case-gz.tar.gz /tmp/case-magic.tar
+
 echo "== installer populate handoff =="
-touch /tmp/dxp4800-fake.tar
+touch /tmp/dxp4800-fake.tar.gz
 IPLAN="$(./installer/install.sh \
     --disk1 /dev/disk/by-id/nvme-TEST_SSD_A \
     --disk2 /dev/disk/by-id/nvme-TEST_SSD_B \
-    --image /tmp/dxp4800-fake.tar \
+    --image /tmp/dxp4800-fake.tar.gz \
     --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --ssh-key config/host.conf.example \
     --zfs-pools "tank data" --dry-run)"
-rm -f /tmp/dxp4800-fake.tar
+rm -f /tmp/dxp4800-fake.tar.gz
 for needle in "--esp" "--root-dev" "--slot a" "--sha256" "zfs-pools" "stays mounted"; do
     if grep -qF -- "${needle}" <<< "${IPLAN}"; then
         ok "installer handoff mentions '${needle}'"
@@ -294,6 +329,9 @@ check_grep .github/workflows/ci.yml 'qemu-bless-test' "ci runs the boot-counting
 check_grep .github/workflows/ci.yml 'systemd-bless-boot' "ci proves bless files exist in the tarball"
 check_grep builder/build.sh 'Snapshot=' "build.sh uses native mkosi Snapshot="
 check_grep builder/mkosi.conf '^[[:space:]]+login,$' "mkosi ships the login package (console logins)"
+check_grep builder/mkosi.conf '^[[:space:]]+hdparm,$' "mkosi ships hdparm (HPA handling on the host)"
+check_grep builder/mkosi.conf '^[[:space:]]+gdisk,$' "mkosi ships gdisk (sgdisk for the GPT fix-up)"
+check_grep builder/mkosi.conf '^[[:space:]]+parted,$' "mkosi ships parted (partprobe after HPA changes)"
 check_grep tests/qemu-boot-test.sh "can't exec /bin/login" "plain QEMU test fails on getty login exec failures"
 check_grep .github/workflows/ci.yml 'usr/bin/login' "ci proves login files exist in the tarball"
 check_grep docs/qemu.md "can't exec /bin/login" "qemu docs cover the getty regression"
@@ -371,6 +409,15 @@ check_grep builder/mkosi.postinst 'fstab mountpoints ensured' "postinst ships fs
 check_grep builder/mkosi.postinst 'BUILDROOT.\$\{mp\}' "postinst derives mountpoints from the image fstab"
 check_grep updater/update.sh 'os-release' "updater embeds a slot os-release in the UKI"
 check_grep updater/update.sh 'cmdline-extra' "updater accepts extra kernel parameters"
+check_grep .github/workflows/ci.yml 'usr/sbin/sgdisk' "ci proves sgdisk in the tarball"
+check_grep .github/workflows/ci.yml 'usr/sbin/hdparm' "ci proves hdparm in the tarball"
+check_grep .github/workflows/ci.yml 'usr/sbin/partprobe' "ci proves partprobe in the tarball"
+check_grep updater/update.sh 'TAR_DECOMPRESS' "updater handles tarball decompression explicitly (never tar's implicit handling)"
+check_grep updater/update.sh 'require gzip gzip' "updater requires gzip for compressed payloads"
+check_grep updater/update.sh 'plain \.tar' "updater keeps the plain .tar compat path"
+check_grep docs/install.md 'tar\.gz' "install docs name the gzip payload"
+check_grep docs/update-rollback.md 'tar\.gz' "rollback docs name the gzip payload"
+check_grep docs/build.md 'tar\.gz' "build docs describe the gzip payload"
 check_grep updater/update.sh 'PRETTY_NAME=\\"DXP4800 slot-' "updater display name carries slot and version"
 check_grep .github/workflows/ci.yml 'slot-osrel' "ci proves the slot UKI display name from .osrel"
 check_grep updater/provision-admin.sh 'chown -R' "provisioning enforces key-tree ownership (StrictModes)"
@@ -403,14 +450,15 @@ check_grep .github/workflows/ci.yml 'GITHUB_REF_NAME' "tag name is inspected"
 check_grep .github/workflows/ci.yml 'Derive version from tag' "version is derived from the tag"
 check_grep .github/workflows/ci.yml 'overriding IMAGE_VERSION' "tag overwrites version.conf IMAGE_VERSION for the build"
 check_grep .github/workflows/ci.yml 'vX\.Y\.Z' "tag version format is validated"
-check_grep .github/workflows/ci.yml 'sha256sum dxp4800-host_\*\.raw dxp4800-host_\*\.tar' "checksums cover exactly the release set (raw + tar)"
+check_grep .github/workflows/ci.yml 'sha256sum dxp4800-host_\*\.raw dxp4800-host_\*\.tar\.gz' "checksums cover exactly the release set (raw + tar.gz)"
 if grep -qE 'sha256sum dxp4800-host_\* >' .github/workflows/ci.yml; then
     bad "checksums use a catch-all glob (would capture undistributed byproducts)"
 else
     ok "checksums avoid catch-all globs"
 fi
 check_grep tests/qemu-boot-test.sh '\-snapshot' "qemu test leaves the image file untouched (snapshot mode)"
-check_grep builder/build.sh 'tar\.zst' "build.sh expands mkosi-compressed tar to plain .tar"
+check_grep builder/build.sh 'tar\.zst' "build.sh expands mkosi-compressed tar before packaging"
+check_grep builder/build.sh 'gzip -9 -n' "build.sh ships the tarball gzip-compressed (.tar.gz)"
 check_grep .github/workflows/ci.yml 'sha256sum -c SHA256SUMS' "handoff re-verified before publish"
 check_grep .github/workflows/ci.yml 'gh release create' "release created with gh CLI (no third-party release action)"
 check_grep .github/workflows/ci.yml 'gh release upload' "assets uploaded with gh CLI"

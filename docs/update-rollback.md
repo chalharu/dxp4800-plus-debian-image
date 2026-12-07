@@ -10,7 +10,7 @@ slot → reboot → automatic fallback on failure. No `apt upgrade`, no
 On the running host (or from rescue with `--root-dev`):
 
 ```sh
-IMG=/persist/staging/dxp4800-host_0.1.0.tar
+IMG=/persist/staging/dxp4800-host_0.1.0.tar.gz
 sudo ./updater/update.sh --slot auto --image "${IMG}" \
   --sha256 /persist/staging/SHA256SUMS
 sudo reboot

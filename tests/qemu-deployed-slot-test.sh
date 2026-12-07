@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # QEMU end-to-end test for a DEPLOYED slot (alpha.6 acceptance harness).
 #
-# Usage: qemu-deployed-slot-test.sh --tar out/dxp4800-host_<ver>.tar
+# Usage: qemu-deployed-slot-test.sh --tar out/dxp4800-host_<ver>.tar.gz
 #        [--sha256 <file|hex>] [--timeout 600] [--ssh-port 2222]
 #
 # This is the regression test for the alpha.5 hardware findings: it deploys

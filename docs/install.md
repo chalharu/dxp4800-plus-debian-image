@@ -70,7 +70,7 @@ Target: UGREEN DXP4800 Plus with 2x 256 GiB-class NVMe OS SSDs.
    sudo ./installer/install.sh \
      --disk1 /dev/disk/by-id/nvme-<SSD-A> \
      --disk2 /dev/disk/by-id/nvme-<SSD-B> \
-     --image out/dxp4800-host_<ver>.tar \
+     --image out/dxp4800-host_<ver>.tar.gz \
      --sha256 out/SHA256SUMS \
      --ssh-key /path/to/admin.pub \
      --zfs-pools "tank data"

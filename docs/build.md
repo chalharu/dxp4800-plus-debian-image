@@ -11,14 +11,15 @@ module is compiled on the build host against the image kernel headers),
 ./builder/build.sh --format all
 ls out/
 # dxp4800-host_0.1.0.raw   bootable disk image (QEMU; also the rescue image)
-# dxp4800-host_0.1.0.tar   rootfs payload (updater)
+# dxp4800-host_0.1.0.tar.gz   gzip rootfs payload (updater)
 # manifest-disk.json, manifest-tar.json   per-format package manifests
 # SHA256SUMS, sbom-<version>.spdx.json   added by CI after the build
 ```
 
 mkosi v27 emits extras alongside these: a zstd-compressed tar
-(`.tar.zst`, expanded to the plain `.tar` above by `build.sh` because
-the updater consumes plain tarballs) and split UKI artifacts
+(`.tar.zst`, expanded to `.tar` and then gzip-compressed to the `.tar.gz`
+above by `build.sh` because the running host unpacks with gzip — it has
+no zstd, and xz unpacks slowly) and split UKI artifacts
 (`.efi`, `.initrd`, `.vmlinuz`) plus an unversioned convenience
 symlink — build byproducts that are neither checksummed nor
 distributed.

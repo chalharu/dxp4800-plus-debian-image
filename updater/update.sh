@@ -2,16 +2,18 @@
 # DXP4800 Plus updater: deploy a new image tarball into the inactive A/B slot.
 #
 # Usage:
-#   update.sh --slot a|b|auto --image <tarball> [--sha256 <file|hex>]
-#             [--ssh-key key.pub] [--admin-user <name>] [--root-dev /dev/...]
-#             [--esp /efi] [--tries N] [--config update.conf]
+#   update.sh --slot a|b|auto --image <tarball (.tar.gz or .tar)>
+#             [--sha256 <file|hex>] [--ssh-key key.pub] [--admin-user <name>]
+#             [--root-dev /dev/...] [--esp /efi] [--tries N] [--config update.conf]
 #             [--cmdline-extra "<opts>"] [--dry-run] [--yes]
 #
 # Flow:
 #   1. Resolve target slot (auto = the one NOT currently booted).
 #   2. Verify the tarball against --sha256 when given (CI publishes
 #      SHA256SUMS next to every image; deploying unverified bytes as root
-#      is refused by policy, hence the loud warning when omitted).
+#      is refused by policy, hence the loud warning when omitted). The
+#      payload is a gzip tarball (.tar.gz); plain .tar stays accepted so
+#      older payloads keep deploying (no flag day).
 #   3. Recreate @slot-<x> (read-write), extract the tarball, ensure every
 #      fstab mountpoint exists as a directory (the booted slot is read-only
 #      so systemd cannot create them; a missing /persist used to break SSH
@@ -104,6 +106,30 @@ require blkid util-linux
 require mount util-linux
 require umount util-linux
 
+# Tarball format is decided explicitly here, never by GNU tar's implicit
+# auto-detect: .tar.gz/.tgz by extension, anything else by a gzip-magic
+# (1f 8b) probe when the file exists (dry-run fixtures may not exist yet;
+# the extension alone then decides the plan). The listing and extraction
+# below pass --gzip explicitly for gzip payloads, plain flags otherwise.
+TAR_IS_GZ=0
+case "${IMAGE}" in
+    *.tar.gz|*.tgz) TAR_IS_GZ=1 ;;
+esac
+if [[ "${TAR_IS_GZ}" -eq 0 && -f "${IMAGE}" ]]; then
+    # NOTE: capture-then-compare, never `head | grep` (SIGPIPE under
+    # pipefail reads as "no match", see SC2337).
+    if [[ "$(head -c 2 "${IMAGE}" | od -An -tx1 | tr -d ' \n')" == "1f8b" ]]; then
+        TAR_IS_GZ=1
+    fi
+fi
+TAR_DECOMPRESS=()
+if [[ "${TAR_IS_GZ}" -eq 1 ]]; then
+    # gzip unpacks on the deploying host (every Debian host has it; zstd
+    # does not exist there, xz is slow to unpack — hence gzip by design).
+    require gzip gzip
+    TAR_DECOMPRESS=(--gzip)
+fi
+
 run() {
     if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "  [dry-run] $*"
@@ -164,11 +190,12 @@ fi
 
 # Display version for the UKI-embedded os-release (item 5): the slot and the
 # image version must be recognizable in the systemd-boot menu / bootctl
-# list. The tarball name carries the version (dxp4800-host_<ver>.tar);
-# anything else deploys as "unknown" rather than guessing wrong.
+# list. The tarball name carries the version (dxp4800-host_<ver>.tar.gz,
+# plain .tar stays accepted); anything else deploys as "unknown" rather
+# than guessing wrong.
 IMAGE_VERSION="unknown"
 TARBALL_BASE="$(basename "${IMAGE}")"
-if [[ "${TARBALL_BASE}" =~ ^dxp4800-host_(.+)\.tar$ ]]; then
+if [[ "${TARBALL_BASE}" =~ ^dxp4800-host_(.+)\.tar(\.gz)?$ ]]; then
     IMAGE_VERSION="${BASH_REMATCH[1]}"
 fi
 
@@ -196,6 +223,11 @@ echo "=== DXP4800 Plus updater ==="
 echo "active slot : ${ACTIVE}"
 echo "target slot : ${SLOT} (${TARGET_SUBVOL})"
 echo "image       : ${IMAGE}"
+if [[ "${TAR_IS_GZ}" -eq 1 ]]; then
+    echo "image format: gzip-compressed tarball (.tar.gz; unpacked with explicit --gzip)"
+else
+    echo "image format: plain tarball (.tar; older payloads stay accepted)"
+fi
 echo "root device : ${ROOT_DEV}"
 echo "esp         : ${ESP}"
 echo "new UKI     : /EFI/Linux/${NEW_UKI}"
@@ -214,7 +246,11 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "  [dry-run] WARNING: no --sha256 given; integrity would NOT be verified"
     fi
     echo "  [dry-run] recreate btrfs subvolume ${TARGET_SUBVOL} (rw) on ${ROOT_DEV}"
-    echo "  [dry-run] extract ${IMAGE} into ${TARGET_SUBVOL}"
+    if [[ "${TAR_IS_GZ}" -eq 1 ]]; then
+        echo "  [dry-run] extract ${IMAGE} into ${TARGET_SUBVOL} (gzip --gzip; gzip required)"
+    else
+        echo "  [dry-run] extract ${IMAGE} into ${TARGET_SUBVOL} (plain .tar compat path)"
+    fi
     if [[ -n "${SSH_KEY}" ]]; then
         echo "  [dry-run] install ${SSH_KEY} -> ${TARGET_SUBVOL}/etc/dxp4800/authorized_keys.d/admin.pub"
     fi
@@ -229,7 +265,8 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     fi
     # Initrd source probe: mirror the deploy-time decision so a tarball
     # without any initrd source fails here, not halfway through a deploy.
-    if TAR_LIST="$(tar tf "${IMAGE}" 2>/dev/null)"; then
+    # (Explicit --gzip for gzip payloads; never tar's implicit handling.)
+    if TAR_LIST="$(tar "${TAR_DECOMPRESS[@]}" -tf "${IMAGE}" 2>/dev/null)"; then
         if grep -qE '(^|\./)boot/initrd\.img-' <<< "${TAR_LIST}"; then
             echo "  [dry-run] initrd: loose boot/initrd.img-* present in tarball"
         elif grep -qE '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' <<< "${TAR_LIST}"; then
@@ -295,7 +332,7 @@ echo "==> creating ${TARGET_SUBVOL}"
 btrfs subvolume create "${MNT}/${TARGET_SUBVOL}"
 
 echo "==> extracting image tarball"
-tar --numeric-owner -xpf "${IMAGE}" -C "${MNT}/${TARGET_SUBVOL}"
+tar "${TAR_DECOMPRESS[@]}" --numeric-owner -xpf "${IMAGE}" -C "${MNT}/${TARGET_SUBVOL}"
 
 # The booted slot mounts read-only, so systemd cannot create mountpoints at
 # runtime: every mountpoint the slot fstab requires must already exist as a

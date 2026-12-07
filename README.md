@@ -44,7 +44,7 @@ Architecture overview: [docs/architecture.md](docs/architecture.md).
 
 ```sh
 ./tests/run-static-checks.sh            # lint + installer dry-run + SBOM self-test
-./builder/build.sh --format all         # needs mkosi; produces out/*.raw + out/*.tar
+./builder/build.sh --format all         # needs mkosi; produces out/*.raw + out/*.tar.gz
 ./tests/qemu-boot-test.sh --image out/dxp4800-host_*.raw
 ```
 

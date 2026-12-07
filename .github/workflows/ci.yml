@@ -134,7 +134,7 @@ jobs:
         # are build byproducts, not distributed files. A missing artifact
         # fails this step (unmatched globs stay literal with nullglob off).
         run: |
-          (cd out && sha256sum dxp4800-host_*.raw dxp4800-host_*.tar > SHA256SUMS)
+          (cd out && sha256sum dxp4800-host_*.raw dxp4800-host_*.tar.gz > SHA256SUMS)
           cat out/SHA256SUMS
       - name: Verify it87 sensor module in tarball
         # The tarball is the deployment payload: prove the image kernel
@@ -146,10 +146,10 @@ jobs:
           # shellcheck disable=SC1091
           source builder/it87-driver.conf
           : "${IT87_TAG:?IT87_TAG must be set in it87-driver.conf}"
-          tars=(out/dxp4800-host_*.tar)
+          tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
-          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar in out/" >&2; exit 1; }
-          mapfile -t KO_PATHS < <(tar tf "${TARBALL}" \
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          mapfile -t KO_PATHS < <(tar tzf "${TARBALL}" \
             | grep -E '(^|\./)usr/lib/modules/[^/]+/updates/it87\.ko$' || true)
           if [[ "${#KO_PATHS[@]}" -ne 1 ]]; then
             echo "error: expected exactly one updates/it87.ko in ${TARBALL}," \
@@ -167,7 +167,7 @@ jobs:
           # (Capture-then-grep: piping tar straight into grep -q races under
           # pipefail when grep quits early — see SC2337.)
           DEP="${KO_PATHS[0]%updates/it87.ko}modules.dep"
-          DEP_CONTENT="$(tar xOf "${TARBALL}" "${DEP}")"
+          DEP_CONTENT="$(tar xzOf "${TARBALL}" "${DEP}")"
           if ! grep -q "updates/it87.ko" <<< "${DEP_CONTENT}"; then
             echo "error: modules.dep for ${KVER} has no it87 entry" >&2; exit 1
           fi
@@ -182,10 +182,10 @@ jobs:
         # so a failure can print the closest entries for diagnosis.
         run: |
           set -euo pipefail
-          tars=(out/dxp4800-host_*.tar)
+          tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
-          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar in out/" >&2; exit 1; }
-          tar tf "${TARBALL}" > /tmp/tar-list.txt
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          tar tzf "${TARBALL}" > /tmp/tar-list.txt
           echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
           for f in usr/lib/systemd/systemd-bless-boot \
                    usr/lib/systemd/system/systemd-bless-boot.service \
@@ -233,10 +233,10 @@ jobs:
         # so a failure can print the closest entries for diagnosis.
         run: |
           set -euo pipefail
-          tars=(out/dxp4800-host_*.tar)
+          tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
-          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar in out/" >&2; exit 1; }
-          tar tf "${TARBALL}" > /tmp/tar-list.txt
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          tar tzf "${TARBALL}" > /tmp/tar-list.txt
           echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
           for f in usr/bin/login etc/pam.d/login; do
             if grep -qE "(^|\./)${f}$" /tmp/tar-list.txt; then
@@ -249,6 +249,36 @@ jobs:
             fi
           done
           echo "login file set complete in ${TARBALL}"
+      - name: Verify host operational tools in tarball
+        # pool-create.sh's prerequisite gate stops the host without hdparm,
+        # sgdisk or partprobe, and the SLOG/disk-replace procedures need the
+        # util-linux disk tools plus zpool: all of them must ship in the
+        # host image (physical-layer storage work is the host's job, not a
+        # container's). Package sources: hdparm (hdparm), sgdisk (gdisk),
+        # partprobe (parted), zpool (zfsutils-linux), lsblk/blkid/blockdev
+        # (util-linux, via the systemd dependency chain).
+        # The listing is materialized once (no tar|grep pipe: under
+        # pipefail, grep -q quitting early reads as failure via SIGPIPE)
+        # so a failure can print the closest entries for diagnosis.
+        run: |
+          set -euo pipefail
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          tar tzf "${TARBALL}" > /tmp/tar-list.txt
+          echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
+          for f in usr/sbin/hdparm usr/sbin/sgdisk usr/sbin/partprobe \
+                   usr/sbin/zpool usr/bin/lsblk usr/sbin/blkid usr/sbin/blockdev; do
+            if grep -qE "(^|\./)${f}$" /tmp/tar-list.txt; then
+              echo "host tool present: $(grep -E "(^|\./)${f}$" /tmp/tar-list.txt | head -n 1)"
+            else
+              echo "error: ${f} missing from ${TARBALL}" >&2
+              echo "--- storage-tool entries actually in the tarball: ---" >&2
+              grep -E 'hdparm|sgdisk|partprobe|zpool|lsblk|blkid|blockdev' /tmp/tar-list.txt >&2 || echo "(none)" >&2
+              exit 1
+            fi
+          done
+          echo "host operational tool set complete in ${TARBALL}"
       - name: Generate SPDX SBOM
         run: |
           MANIFEST="out/manifest-disk.json"
@@ -276,10 +306,10 @@ jobs:
           set -euo pipefail
           command -v objcopy >/dev/null || { sudo apt-get update && sudo apt-get install -y binutils; }
           command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing" >&2; exit 1; }
-          tars=(out/dxp4800-host_*.tar)
+          tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
-          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar in out/" >&2; exit 1; }
-          grep ' dxp4800-host_.*\.tar$' out/SHA256SUMS > /tmp/tar.sums \
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' out/SHA256SUMS > /tmp/tar.sums \
             || { echo "error: no tarball entry in out/SHA256SUMS" >&2; exit 1; }
           LOOP_IMG=/tmp/slot-apply-test.btrfs
           truncate -s 2G "${LOOP_IMG}"
@@ -352,10 +382,10 @@ jobs:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
-          tars=(out/dxp4800-host_*.tar)
+          tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
-          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar in out/" >&2; exit 1; }
-          grep ' dxp4800-host_.*\.tar$' out/SHA256SUMS > /tmp/deployed-tar.sums \
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' out/SHA256SUMS > /tmp/deployed-tar.sums \
             || { echo "error: no tarball entry in out/SHA256SUMS" >&2; exit 1; }
           echo "testing deployed slot from ${TARBALL}"
           ./tests/qemu-deployed-slot-test.sh --tar "${TARBALL}" \
@@ -370,7 +400,7 @@ jobs:
           name: dxp4800-host-release
           path: |
             out/dxp4800-host_*.raw
-            out/dxp4800-host_*.tar
+            out/dxp4800-host_*.tar.gz
             out/SHA256SUMS
             out/sbom-*.spdx.json
             out/manifest-*.json
@@ -425,7 +455,7 @@ jobs:
       - name: Stage and validate release assets
         run: |
           VERSION="${VERSION:?VERSION not set by tag check}"
-          TARBALL="dxp4800-host_${VERSION}.tar"
+          TARBALL="dxp4800-host_${VERSION}.tar.gz"
           SBOM="sbom-${VERSION}.spdx.json"
           SNAPSHOT_DATE="$(grep -E '^SNAPSHOT_DATE=' builder/version.conf | cut -d= -f2)"
           SNAPSHOT_TIME="$(grep -E '^SNAPSHOT_TIME=' builder/version.conf | cut -d= -f2)"
@@ -465,7 +495,7 @@ jobs:
           FILES=( "${TARBALL}" "${SBOM}" "manifest-${VERSION}.json" )
           if [[ "${SKIP_RAW}" != "true" ]]; then FILES+=( "${RAWZST}" ); fi
           (cd dist && sha256sum "${FILES[@]}" > SHA256SUMS && cat SHA256SUMS)
-          TARBALL_SHA="$(awk '$2 ~ /\.tar$/ {print $1}' dist/SHA256SUMS | head -n 1)"
+          TARBALL_SHA="$(awk '$2 ~ /\.tar\.gz$/ {print $1}' dist/SHA256SUMS | head -n 1)"
           [[ "${TARBALL_SHA}" =~ ^[0-9a-f]{64}$ ]] \
             || { echo "error: no tarball checksum in SHA256SUMS" >&2; exit 1; }
           echo "TARBALL_SHA=${TARBALL_SHA}" >> "${GITHUB_ENV}"
@@ -485,17 +515,18 @@ jobs:
 
           ### Deploy
 
-          Fetch \`dxp4800-host_${VERSION}.tar\` and \`SHA256SUMS\` from this
+          Fetch \`dxp4800-host_${VERSION}.tar.gz\` and \`SHA256SUMS\` from this
           Release, then on the host (or from rescue):
 
           \`\`\`sh
-          sudo ./updater/update.sh --slot auto --image dxp4800-host_${VERSION}.tar --sha256 SHA256SUMS
+          sudo ./updater/update.sh --slot auto --image dxp4800-host_${VERSION}.tar.gz --sha256 SHA256SUMS
           sudo reboot
           \`\`\`
 
           ### Assets
 
-          - \`dxp4800-host_${VERSION}.tar\` — slot deployment payload (the updater input)
+          - \`dxp4800-host_${VERSION}.tar.gz\` — slot deployment payload
+            (the updater input; plain \`.tar\` stays accepted)
           - \`dxp4800-host_${VERSION}.raw.zst\` — zstd-compressed disk image for QEMU / rescue use
             (omitted only if it exceeds the 2 GiB per-asset limit)
           - \`SHA256SUMS\` — checksums of every published asset (verify before deploying)

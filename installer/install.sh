@@ -3,7 +3,7 @@
 #
 # Usage:
 #   install.sh --disk1 /dev/disk/by-id/<id1> --disk2 /dev/disk/by-id/<id2> \
-#              [--image out/dxp4800-host_<ver>.tar] [--sha256 <file|hex>] \
+#              [--image out/dxp4800-host_<ver>.tar.gz] [--sha256 <file|hex>] \
 #              [--ssh-key key.pub] [--zfs-pools "tank data"] \
 #              [--dry-run] [--yes]
 #
