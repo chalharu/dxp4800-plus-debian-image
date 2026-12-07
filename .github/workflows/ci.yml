@@ -303,7 +303,7 @@ jobs:
             exit 1
           fi
           ZFS_TREES="$(grep -oE 'usr/lib/modules/[^/]+' <<< "${ZFSKO_TEXT}" | sort -u)"
-          ZFSKVER="$(cut -d/ -f3 <<< "${ZFS_TREES}" | head -n 1)"
+          ZFSKVER="$(cut -d/ -f4 <<< "${ZFS_TREES}" | head -n 1)"
           if [[ "$(wc -l <<< "${ZFS_TREES}")" -ne 1 ]]; then
             echo "error: ZFS modules span multiple kernel trees in ${TARBALL}" >&2
             exit 1
