@@ -40,9 +40,18 @@ installs the admin public key into the slot; with `--admin-user <name>`
 the updater additionally provisions that key-only login (user +
 `Match User` sshd mapping + NOPASSWD sudo, posture unchanged —
 see [docs/install.md](install.md)).
+`MOUNTPOINT_DIRS` (same site file, space-separated absolute paths, e.g.
+`"/mnt/tank"`) stages skeleton directories for site-owned mountpoints
+inside the slot: the pool root dataset mounts at `/mnt/tank`, which the
+slot fstab does not know and a sealed slot cannot grow at runtime, so the
+deploy — the slot's only writable moment — creates it. Unset or empty
+creates nothing; a relative path, `/` itself, or `..` aborts the deploy
+before anything changes (fail closed, dry-run included).
 
 What it does: verifies the checksum, recreates `@slot-<x>` read-write,
-extracts the tarball, installs key/gate config, picks the newest
+extracts the tarball, ensures every fstab mountpoint plus every declared
+`MOUNTPOINT_DIRS` skeleton directory exists in the slot, installs
+key/gate config, picks the newest
 `vmlinuz` plus its initrd (a loose `initrd.img-*`, or `.initrd`
 extracted from the bundled UKI when the tarball ships none — see the
 `/boot` contract in [docs/build.md](build.md)), removes BOTH the previous blessed

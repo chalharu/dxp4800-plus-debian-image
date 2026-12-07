@@ -442,11 +442,16 @@ jobs:
             sudo umount "${LOOP}" 2>/dev/null || true
             sudo losetup -d "${LOOP}" 2>/dev/null || true
             # ESPDIR holds root-owned slot files (update.sh ran under sudo).
-            sudo rm -rf "${ESPDIR}" "${LOOP_IMG}" /tmp/tar.sums
+            sudo rm -rf "${ESPDIR}" "${LOOP_IMG}" /tmp/tar.sums /tmp/site-update.conf
           }
           trap cleanup EXIT
+          # Alpha.8 skeleton fixture: deploy with a site config declaring
+          # the pool mountpoint so the real-run creation path is exercised
+          # here too (the QEMU deployed-slot test repeats it on a boot).
+          printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > /tmp/site-update.conf
           sudo ./updater/update.sh --slot a --image "${TARBALL}" \
-            --sha256 /tmp/tar.sums --root-dev "${LOOP}" --esp "${ESPDIR}" --yes
+            --sha256 /tmp/tar.sums --root-dev "${LOOP}" --esp "${ESPDIR}" \
+            --config /tmp/site-update.conf --yes
           test -s "${ESPDIR}/EFI/Linux/dxp4800-slot-a+3.efi" \
             || { echo "error: slot UKI not generated" >&2; exit 1; }
           grep -q "^default dxp4800-slot-a" "${ESPDIR}/loader/loader.conf" \
@@ -466,6 +471,11 @@ jobs:
               || { echo "error: deployed slot missing fstab mountpoint ${mp}" >&2; exit 1; }
             echo "deployed slot mountpoint present: @slot-a${mp}"
           done < /tmp/slotchk/@slot-a/etc/fstab
+          # Skeleton proof on the deployed bytes (alpha.8 way 3): the site
+          # pool mountpoint must exist in the slot itself.
+          [[ -d /tmp/slotchk/@slot-a/mnt/tank ]] \
+            || { echo "error: deployed slot missing skeleton dir /mnt/tank" >&2; exit 1; }
+          echo "deployed slot skeleton present: @slot-a/mnt/tank"
           sudo umount /tmp/slotchk
           objcopy -O binary --only-section=.osrel \
             "${ESPDIR}/EFI/Linux/dxp4800-slot-a+3.efi" /tmp/slot-osrel \

@@ -8,6 +8,15 @@
 # QEMU without any pools. Pool NAMES are site-specific: keep them here.
 POOLS=""
 
+# Skeleton directories for site-owned mountpoints (alpha.8, way 3).
+# Space-separated absolute paths, created inside the deployed slot while it
+# is still writable. The site pool root dataset mounts at /mnt/tank, but the
+# slot fstab does not know that path — and a sealed slot is read-only, so
+# the directory must be staged here at deploy time. Empty (default) creates
+# nothing. Entries must be absolute, must not be '/', and must not contain
+# '..' (the updater refuses the whole deploy otherwise).
+MOUNTPOINT_DIRS=""
+
 # Optional UKI signing hook for a future Secure Boot enablement.
 # Secure Boot is OFF by design; these stay unset for unsigned UKIs.
 #SecureBootPrivateKey=/etc/dxp4800/uki-signing/db.key
