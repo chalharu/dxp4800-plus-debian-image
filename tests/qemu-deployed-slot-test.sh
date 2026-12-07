@@ -159,6 +159,44 @@ while read -r fs mp rest || [[ -n "${fs:-}" ]]; do
 done < "${FSTAB}"
 printf '%s\n' "[Match]" "Name=en* eth*" "" "[Network]" "DHCP=yes" \
     | "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/systemd/network/10-qemu-test.network" >/dev/null
+# Test-only udev state probe: dumps what udev knows (database) vs what the
+# filesystems actually carry (live blkid) just before boot-complete runs,
+# so a red run shows whether by-label symlinks never existed (probe/rules)
+# or just arrived too late (coldplug timing).
+"${SUDO[@]}" tee "${WORK}/mnt/@slot-a/usr/local/sbin/test-udev-probe.sh" >/dev/null <<'SCRIPT'
+#!/usr/bin/env bash
+{
+echo "test-udev-probe: --- /dev/disk/by-label:"
+ls -la /dev/disk/by-label/ 2>&1
+echo "test-udev-probe: --- /dev/disk/by-uuid:"
+ls -la /dev/disk/by-uuid/ 2>&1 || true
+echo "test-udev-probe: --- udevadm info vda2:"
+udevadm info --query=all --name=/dev/vda2 2>&1 | head -n 30
+echo "test-udev-probe: --- udevadm info vda1:"
+udevadm info --query=all --name=/dev/vda1 2>&1 | head -n 30
+echo "test-udev-probe: --- live blkid:"
+blkid 2>&1
+} > /dev/console 2>&1 || true
+SCRIPT
+"${SUDO[@]}" chmod +x "${WORK}/mnt/@slot-a/usr/local/sbin/test-udev-probe.sh"
+"${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/systemd/system/test-udev-probe.service" >/dev/null <<'UNIT'
+[Unit]
+Description=Test-only udev state probe for the deployed-slot QEMU test
+DefaultDependencies=no
+After=local-fs.target
+Before=multi-user.target dxp4800-boot-complete.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/test-udev-probe.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+"${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants"
+"${SUDO[@]}" ln -sf ../test-udev-probe.service \
+    "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants/test-udev-probe.service"
 "${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro true
 "${SUDO[@]}" umount "${WORK}/mnt"
 
