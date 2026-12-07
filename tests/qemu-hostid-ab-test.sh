@@ -147,8 +147,10 @@ deploy_slot() { # $1 = a|b, $2 = hostid-src for the updater seeding
     # DXP4800_HOSTID_SRC pins the updater's "running hostid" view so the
     # seeding logic is hermetic: /nonexistent forces the skip path, a file
     # with a known value arms the seed path. The test-host's real
-    # /etc/hostid never leaks into the verdict.
-    DXP4800_HOSTID_SRC="${src}" "${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" \
+    # /etc/hostid never leaks into the verdict. NOTE: the assignment comes
+    # AFTER ${SUDO[@]} — a VAR=val prefix before sudo is stripped by
+    # env_reset and the override would silently die.
+    "${SUDO[@]}" env "DXP4800_HOSTID_SRC=${src}" "${REPO_ROOT}/updater/update.sh" \
         --slot "${slot}" --image "${TAR}" \
         "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" \
         --ssh-key "${ADMIN_PUB}" --admin-user admin --tries 3 \
@@ -280,9 +282,12 @@ prep_booted_slot a
 "${SUDO[@]}" cp "${BOOTX64_SRC}" "${ESPDIR}/EFI/systemd/systemd-bootx64.efi"
 "${SUDO[@]}" cp "${BOOTX64_SRC}" "${ESPDIR}/EFI/BOOT/BOOTX64.EFI"
 populate_esp
-# Pre-boot proof: nothing seeded, nothing baked (the updater skipped, the
-# tarball carries no hostid — postinst replaced it with a symlink).
+# Pre-boot proof (read from the mounted disk, not the unmounted path):
+# nothing seeded, nothing baked (the updater skipped, the tarball carries
+# no hostid — postinst replaced it with a symlink).
+"${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
 PERSIST_PRE="$("${SUDO[@]}" cat "${WORK}/mnt/@persist/hostid" 2>/dev/null || true)"
+"${SUDO[@]}" umount "${WORK}/mnt"
 [[ -z "${PERSIST_PRE}" ]] || { echo "FAIL: phase A: @persist/hostid exists pre-boot ('${PERSIST_PRE}'): seeding was not skipped" >&2; exit 1; }
 echo "PASS: phase A: @persist/hostid absent pre-boot (firstboot must mint it)"
 boot_phase a || { stop_phase a; echo "FAIL: phase A boot/SSH failed" >&2; exit 1; }
