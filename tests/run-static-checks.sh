@@ -675,6 +675,7 @@ check_grep docs/install.md 'First boot' "install docs state the automatic first-
 
 echo "== release distribution checks =="
 check_grep .github/workflows/ci.yml 'publish-release' "release job exists"
+check_grep .github/workflows/ci.yml 'workflow_dispatch' "ci allows manual re-runs (transient infra flakes; publish stays tag-gated)"
 check_grep .github/workflows/ci.yml "tags:.*'v\*'" "tag pushes trigger the pipeline"
 check_grep .github/workflows/ci.yml 'GITHUB_REF_NAME' "tag name is inspected"
 check_grep .github/workflows/ci.yml 'Derive version from tag' "version is derived from the tag"
