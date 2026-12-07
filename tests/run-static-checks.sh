@@ -417,14 +417,30 @@ check_grep builder/mkosi.conf '^[[:space:]]+login,$' "mkosi ships the login pack
 check_grep builder/mkosi.conf '^[[:space:]]+hdparm,$' "mkosi ships hdparm (HPA handling on the host)"
 check_grep builder/mkosi.conf '^[[:space:]]+gdisk,$' "mkosi ships gdisk (sgdisk for the GPT fix-up)"
 check_grep builder/mkosi.conf '^[[:space:]]+parted,$' "mkosi ships parted (partprobe after HPA changes)"
+check_grep builder/mkosi.conf '^[[:space:]]+binutils,$' "mkosi ships binutils (updater objcopy on the main deploy path)"
+check_grep builder/mkosi.conf '^[[:space:]]+zfs-zed,$' "mkosi ships zfs-zed (host ZED for the site zedlets)"
+check_grep builder/mkosi.conf 'objcopy on the main deploy' "mkosi documents binutils as a deploy tool, not a leftover"
 # Thin-host toolchain ban: the compiler/dkms/headers must live in
 # BuildPackages only (for mkosi.build), never in the runtime Packages
-# section. Section-aware: both names also appear in BuildPackages below.
+# section. binutils is NOT banned (updater objcopy); everything else that
+# compiles, builds modules, or packages stays out. Section-aware and
+# comment-proof: the explanatory comments between Packages= and
+# BuildPackages= name some of these tools, so full-line comments are
+# stripped before the package lines are judged.
 PKG_SECT="$(awk '/^Packages=/{f=1} /^BuildPackages=/{f=0} f' builder/mkosi.conf)"
-if grep -qE 'zfs-dkms|linux-headers' <<< "${PKG_SECT}"; then
-    bad "mkosi runtime Packages still carry zfs-dkms or linux-headers (build-time only)"
+PKG_LINES="$(grep -vE '^[[:space:]]*#' <<< "${PKG_SECT}" | grep -vE '^[[:space:]]*$' || true)"
+PKG_BAD=0
+for ban in gcc 'g\+\+' cpp dkms dpkg-dev make patch 'linux-headers' zfs-dkms; do
+    if grep -qE "^[[:space:]]+${ban}(-|,|$)" <<< "${PKG_LINES}"; then
+        bad "mkosi runtime Packages still carry '${ban}' (build-time only)"
+        PKG_BAD=1
+    fi
+done
+[[ "${PKG_BAD}" -eq 0 ]] && ok "mkosi runtime Packages carry no toolchain (gcc/g++/cpp/dkms/dpkg-dev/make/patch/headers/zfs-dkms)"
+if grep -qE '^[[:space:]]+binutils,$' <<< "${PKG_LINES}"; then
+    ok "binutils is in runtime Packages (updater objcopy ships)"
 else
-    ok "mkosi runtime Packages carry no zfs-dkms or linux-headers"
+    bad "binutils is in runtime Packages (updater objcopy ships)"
 fi
 check_grep builder/mkosi.conf 'WithRecommends=no' "mkosi installs no Recommends (cuts the zfs-dkms/gcc Recommends chain)"
 check_grep builder/mkosi.conf 'dkms,$' "mkosi keeps dkms as a build-only input"
@@ -435,10 +451,49 @@ check_grep builder/mkosi.build 'dkms_dbversion' "mkosi.build wipes the dkms stat
 check_grep builder/mkosi.build 'vermagic=.*KVER' "mkosi.build proves staged modules target the image kernel"
 check_grep builder/mkosi.finalize 'updates/zfs.ko' "finalize refuses images without a staged zfs.ko"
 check_grep .github/workflows/ci.yml 'no toolchain' "ci proves no toolchain packages in the image manifest"
+if grep -qF 'cpp|binutils' .github/workflows/ci.yml; then
+    bad "ci toolchain ban still names binutils (the updater's objcopy ships now)"
+else
+    ok "ci toolchain ban no longer names binutils"
+fi
 check_grep .github/workflows/ci.yml 'no compiler binaries' "ci proves no compiler binaries ship in the tarball"
+check_grep .github/workflows/ci.yml 'check-image-prereqs' "ci proves every updater require ships in the image manifest"
+check_grep .github/workflows/ci.yml 'usr/bin/objcopy' "ci proves objcopy ships in the tarball"
+check_grep .github/workflows/ci.yml 'usr/sbin/zed' "ci proves zed ships in the tarball"
 check_grep .github/workflows/ci.yml 'updates/zfs.ko' "ci proves the ZFS modules exist in the tarball"
+echo "== updater prerequisite coverage =="
+# The checker behind the CI manifest step, exercised here with fixture
+# manifests so the negative control runs on every lint: a manifest missing
+# one require package must fail, the full set must pass. The package set is
+# derived from the live require lines (plus the --expect extras CI uses),
+# so a new require without image coverage breaks the gate by construction.
+REQ_PKGS="$(grep -hoE '^[[:space:]]*require [^[:space:]]+ [^[:space:]]+' updater/update.sh \
+    | awk '{print $3}' | sort -u)"
+REQ_JSON="$(printf '%s\n' "${REQ_PKGS}" | python3 -c \
+    'import json,sys; print(json.dumps([{"name": l.strip(), "version": "1"} for l in sys.stdin if l.strip()]))')"
+FULL_JSON="$(python3 -c \
+    'import json,sys; pkgs=json.loads(sys.argv[1]); pkgs.append({"name":"zfs-zed","version":"1"}); print(json.dumps(pkgs))' \
+    "${REQ_JSON}")"
+echo "${FULL_JSON}" > /tmp/prereq-full.json
+if python3 tools/check-image-prereqs.py --manifest /tmp/prereq-full.json \
+        --expect zfs-zed updater/update.sh >/dev/null 2>&1; then
+    ok "prereq checker passes on the full require set"
+else
+    bad "prereq checker passes on the full require set"
+fi
+python3 -c \
+    'import json,sys; pkgs=[p for p in json.load(open(sys.argv[1])) if p["name"] != "binutils"]; print(json.dumps(pkgs))' \
+    /tmp/prereq-full.json > /tmp/prereq-nobinutils.json
+if python3 tools/check-image-prereqs.py --manifest /tmp/prereq-nobinutils.json \
+        --expect zfs-zed updater/update.sh >/dev/null 2>&1; then
+    bad "prereq checker fails when binutils is missing from the manifest (alpha.7 negative control)"
+else
+    ok "prereq checker fails when binutils is missing from the manifest (alpha.7 negative control)"
+fi
+rm -f /tmp/prereq-full.json /tmp/prereq-nobinutils.json
 check_grep tests/qemu-deployed-slot-test.sh 'ZFS_MODULE_OK' "deployed-slot test proves the ZFS module loads in the guest"
 check_grep tests/qemu-deployed-slot-test.sh 'modprobe zfs' "deployed-slot test loads ZFS via modprobe"
+check_grep tests/qemu-deployed-slot-test.sh 'GUEST_TOOLS_OK' "deployed-slot test proves the guest ships its own objcopy and zed"
 check_grep tests/qemu-boot-test.sh "can't exec /bin/login" "plain QEMU test fails on getty login exec failures"
 check_grep .github/workflows/ci.yml 'usr/bin/login' "ci proves login files exist in the tarball"
 check_grep docs/qemu.md "can't exec /bin/login" "qemu docs cover the getty regression"

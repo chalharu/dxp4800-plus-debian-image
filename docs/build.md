@@ -97,7 +97,11 @@ Kernel (`linux-image-amd64`), systemd + networkd/resolved, systemd-boot
 built at image-build time (from `zfs-dkms` sources + headers as
 build-only inputs, like the `it87` module below — no compiler, dkms, or
 headers ship in the image; `WithRecommends=no` keeps the toolchain
-Recommends chain out), `podman` (+ `passt`), `openssh-server`, `sudo`
+Recommends chain out), `binutils` (`objcopy`: the updater extracts
+`.initrd` from the bundled UKI on the main deploy path, and the deploying
+host IS this image once it runs — the alpha.7 gap), `zfs-zed` (the host
+ZED; site-specific zedlets plug into it from the private repo),
+`podman` (+ `passt`), `openssh-server`, `sudo`
 (NOPASSWD for the updater-provisioned admin user only), `efibootmgr`,
 `dosfstools`, `iproute2`, `ca-certificates`, `kmod` (`modprobe` for the
 out-of-tree modules). First-boot units generate host keys and drive

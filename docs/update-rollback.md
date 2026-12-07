@@ -19,7 +19,15 @@ sudo reboot
 `--slot auto` picks the non-booted slot. `--sha256` (checksum file or
 64-hex digest) verifies the tarball before anything is extracted as root;
 without it the updater prints a loud warning and proceeds only on explicit
-confirmation. `--dry-run` prints every step without changing anything.
+confirmation.
+
+One-time staging for the first deploy FROM alpha.7: alpha.7 has no
+`objcopy`, so the updater's prerequisite gate stops before doing anything.
+Stage the image's own snapshot `binutils` (plus its library dependencies)
+under `/persist` and prepend it to `PATH`/`LD_LIBRARY_PATH` for that one
+run — the same-snapshot debs unpacked, never installed. Once alpha.8
+runs, the host carries `objcopy` itself and later deploys need no
+staging. `--dry-run` prints every step without changing anything.
 The root device auto-resolves from the running system (a booted btrfs
 subvolume reports `/dev/xxx[/@slot-y]`; the suffix is stripped, so a
 copied `findmnt` value also works as an explicit `--root-dev`) and is
