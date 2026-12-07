@@ -586,28 +586,30 @@ jobs:
           sudo mount "${LOOP}" /tmp/seedchk
           sudo btrfs subvolume create /tmp/seedchk/@persist >/dev/null
           printf 'MOUNTPOINT_DIRS=""\n' > /tmp/seed-site.conf
-          echo "b2c3d4e5" > /tmp/seed-src
+          # Fixture hostids are 4-byte binary (the zgenhostid canonical
+          # form); assertions compare bytes with cmp, never text.
+          python3 -c "import sys; sys.stdout.buffer.write(bytes.fromhex('b2c3d4e5'))" > /tmp/seed-src
           echo "seed: missing @persist/hostid is planted from the running slot"
           sudo DXP4800_HOSTID_SRC=/tmp/seed-src ./updater/update.sh \
             --slot a --image /tmp/seed-fixture.tar --root-dev "${LOOP}" \
             --esp "${ESPDIR}" --config /tmp/seed-site.conf --yes >/dev/null
-          [[ "$(sudo cat /tmp/seedchk/@persist/hostid)" == "b2c3d4e5" ]] \
-            || { echo "error: seed did not plant the running hostid" >&2; exit 1; }
+          sudo cmp -s /tmp/seedchk/@persist/hostid /tmp/seed-src \
+            || { echo "error: seed did not plant the running hostid bytes" >&2; exit 1; }
           echo "seed: armed different source must not overwrite"
-          echo "deadbeef" > /tmp/seed-src2
+          python3 -c "import sys; sys.stdout.buffer.write(bytes.fromhex('deadbeef'))" > /tmp/seed-src2
           sudo DXP4800_HOSTID_SRC=/tmp/seed-src2 ./updater/update.sh \
             --slot a --image /tmp/seed-fixture.tar --root-dev "${LOOP}" \
             --esp "${ESPDIR}" --config /tmp/seed-site.conf --yes >/dev/null
-          [[ "$(sudo cat /tmp/seedchk/@persist/hostid)" == "b2c3d4e5" ]] \
+          sudo cmp -s /tmp/seedchk/@persist/hostid /tmp/seed-src \
             || { echo "error: updater overwrote @persist/hostid" >&2; exit 1; }
           echo "seed: unusable source plants nothing"
           sudo rm /tmp/seedchk/@persist/hostid
-          echo "not-a-hostid" > /tmp/seed-src3
+          printf 'xx' > /tmp/seed-src3
           sudo DXP4800_HOSTID_SRC=/tmp/seed-src3 ./updater/update.sh \
             --slot a --image /tmp/seed-fixture.tar --root-dev "${LOOP}" \
             --esp "${ESPDIR}" --config /tmp/seed-site.conf --yes >/dev/null
           [[ ! -e /tmp/seedchk/@persist/hostid ]] \
-            || { echo "error: updater planted an invalid hostid" >&2; exit 1; }
+            || { echo "error: updater planted a short hostid" >&2; exit 1; }
           echo "hostid seeding proof complete (plant / preserve / skip)"
       - name: QEMU md-ESP boot-counting (bless) test
         # Hardware layout repro: ESP as an mdadm RAID1 (metadata 1.0) mirror

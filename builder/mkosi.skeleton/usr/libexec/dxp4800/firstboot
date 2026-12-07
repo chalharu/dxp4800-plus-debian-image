@@ -34,6 +34,10 @@ persist_state() {
     findmnt -n -o SOURCE,FSTYPE,OPTIONS "${PERSIST_DIR}" 2>/dev/null || echo "not-mounted"
 }
 
+# /etc/hostid format is 4-byte binary (zgenhostid canonical form): render
+# hex for the log only, never parse or mangle the bytes themselves.
+hostid_hex() { od -A n -t x1 "$1" 2>/dev/null | tr -d ' \n'; }
+
 record() {
     # Console (volatile) + append-only status log on /persist (survives).
     local line="dxp4800-firstboot: $*"
@@ -72,22 +76,24 @@ if mkdir -p "${PERSIST_SSH}" 2>/dev/null && touch "${PERSIST_SSH}/.writable" 2>/
     # slot switch as "in use by another system" (import refused without
     # -f). Generate once with the distro tool (zgenhostid ships in
     # zfsutils-linux) and keep forever: an existing value is some pool's
-    # identity and is never regenerated here. A malformed value is kept
-    # untouched and recorded loudly instead (the operator repairs it).
-    # Guarded so an identity failure can never break the login
-    # provisioning above: worst case the symlink dangles and ZFS falls
-    # back to today's behavior for one boot.
+    # identity and is never regenerated here. A short file (< 4 bytes) is
+    # kept untouched and recorded loudly instead (the operator repairs it).
+    #
+    # Format is 4-byte BINARY (native-endian uint32, the zgenhostid
+    # canonical form — proven by running it: -o writes 4 raw bytes, and
+    # 0xdeadbeef lands little-endian). Never text-mangled here: no tr,
+    # no regex, only a size check; the log shows hex (od) for diagnosis.
     if [[ -f "${HOSTID_FILE}" ]]; then
-        KEPT="$(tr -d '[:space:]' < "${HOSTID_FILE}" 2>/dev/null || true)"
-        if [[ "${KEPT}" =~ ^[0-9a-fA-F]{1,8}$ && ! "${KEPT}" =~ ^0+$ ]]; then
-            record "hostid already present, keeping (${HOSTID_FILE}=${KEPT})"
+        HSIZE="$(stat -c %s "${HOSTID_FILE}" 2>/dev/null || echo 0)"
+        if [[ "${HSIZE}" =~ ^[0-9]+$ && "${HSIZE}" -ge 4 ]]; then
+            record "hostid already present, keeping (${HOSTID_FILE}, ${HSIZE} bytes, hex=$(hostid_hex "${HOSTID_FILE}"))"
         else
-            record "ERROR: ${HOSTID_FILE} is malformed ('${KEPT}'): keeping untouched, operator must repair (never auto-regenerated)"
+            record "ERROR: ${HOSTID_FILE} is too short (${HSIZE} bytes, want >= 4): keeping untouched, operator must repair (never auto-regenerated)"
         fi
     elif command -v zgenhostid >/dev/null 2>&1; then
         if zgenhostid -o "${HOSTID_FILE}" 2>/dev/null; then
             chmod 644 "${HOSTID_FILE}"
-            record "generated ${HOSTID_FILE}=$(tr -d '[:space:]' < "${HOSTID_FILE}" 2>/dev/null || echo unknown)"
+            record "generated ${HOSTID_FILE} ($(stat -c %s "${HOSTID_FILE}" 2>/dev/null || echo ?) bytes, hex=$(hostid_hex "${HOSTID_FILE}"))"
         else
             record "ERROR: zgenhostid failed for ${HOSTID_FILE} (ZFS imports may refuse the pool; check the journal)"
         fi

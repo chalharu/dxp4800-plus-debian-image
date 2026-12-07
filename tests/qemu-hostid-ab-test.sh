@@ -73,9 +73,16 @@ wait_for_part() { # $1 = partition device node
     return 1
 }
 
+# Hostid files are 4-byte BINARY (zgenhostid canonical form): compare hex
+# renderings (od), never raw bytes over text channels. Validity is exactly
+# 8 lowercase hex chars and nonzero (od -t x1 output shape).
+read_hostid_hex() { # $1 = path in the GUEST
+    ssh_guest "od -A n -t x1 $1 2>/dev/null | tr -d ' \n'"
+}
+
 # Deterministically different hostid: flip the first hex nibble; repair
-# the all-zero corner (H1=f0000000) so the result stays valid nonzero.
-flip_hostid() { # $1 = hex hostid
+# the all-zero corner so the result stays valid nonzero.
+flip_hostid() { # $1 = 8-char hex hostid
     local first="${1:0:1}" rest="${1:1}" out
     if [[ "${first}" == "0" ]]; then first="1"; else first="0"; fi
     out="${first}${rest}"
@@ -83,8 +90,8 @@ flip_hostid() { # $1 = hex hostid
     printf '%s' "${out}"
 }
 
-valid_hostid() { # $1 = candidate
-    [[ "$1" =~ ^[0-9a-fA-F]{1,8}$ && ! "$1" =~ ^0+$ ]]
+valid_hostid() { # $1 = candidate hex
+    [[ "$1" =~ ^[0-9a-f]{8}$ && ! "$1" =~ ^0+$ ]]
 }
 
 WORK="$(mktemp -d)"
@@ -291,9 +298,9 @@ PERSIST_PRE="$("${SUDO[@]}" cat "${WORK}/mnt/@persist/hostid" 2>/dev/null || tru
 [[ -z "${PERSIST_PRE}" ]] || { echo "FAIL: phase A: @persist/hostid exists pre-boot ('${PERSIST_PRE}'): seeding was not skipped" >&2; exit 1; }
 echo "PASS: phase A: @persist/hostid absent pre-boot (firstboot must mint it)"
 boot_phase a || { stop_phase a; echo "FAIL: phase A boot/SSH failed" >&2; exit 1; }
-H1="$(ssh_guest "cat /etc/hostid 2>/dev/null | tr -d '[:space:]'")"
-H1P="$(ssh_guest "cat /persist/hostid 2>/dev/null | tr -d '[:space:]'")"
-echo "phase A: guest /etc/hostid='${H1}' /persist/hostid='${H1P}'"
+H1="$(read_hostid_hex /etc/hostid)"
+H1P="$(read_hostid_hex /persist/hostid)"
+echo "phase A: guest /etc/hostid hex='${H1}' /persist/hostid hex='${H1P}'"
 if valid_hostid "${H1}" && [[ "${H1}" == "${H1P}" ]]; then
     echo "PASS: phase A: slot-a presents the minted @persist identity (${H1})"
 else
@@ -305,7 +312,10 @@ stop_phase a
 # --- phase B: deploy slot-b, seed armed but must not overwrite -------------
 echo "=== phase B: deploy slot-b (seed armed, preservation required) ==="
 B_SRC="$(flip_hostid "${H1}")"
-echo "${B_SRC}" > "${WORK}/seed-b-src"
+# The armed seed must be plantable (valid 4-byte binary): preservation is
+# then proven against a seed that WOULD have planted, not a skipped one.
+python3 -c "import sys; sys.stdout.buffer.write(bytes.fromhex('${B_SRC}'))" \
+    > "${WORK}/seed-b-src"
 if [[ "${B_SRC}" == "${H1}" ]] || ! valid_hostid "${B_SRC}"; then
     echo "FAIL: phase B: seed derivation broken (H1='${H1}' B_SRC='${B_SRC}')" >&2
     exit 1
@@ -316,7 +326,7 @@ populate_esp
 # Post-deploy proof on the host side (no boot needed): the armed seed must
 # not have clobbered the phase-A identity.
 "${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
-KEPT="$("${SUDO[@]}" cat "${WORK}/mnt/@persist/hostid" 2>/dev/null | tr -d '[:space:]' || true)"
+KEPT="$("${SUDO[@]}" od -A n -t x1 "${WORK}/mnt/@persist/hostid" 2>/dev/null | tr -d ' \n' || true)"
 "${SUDO[@]}" umount "${WORK}/mnt"
 if [[ "${KEPT}" == "${H1}" ]]; then
     echo "PASS: phase B: updater preserved @persist/hostid (${H1}) despite an armed seed (${B_SRC})"
@@ -325,8 +335,8 @@ else
     exit 1
 fi
 boot_phase b || { stop_phase b; echo "FAIL: phase B boot/SSH failed" >&2; exit 1; }
-H1B="$(ssh_guest "cat /etc/hostid 2>/dev/null | tr -d '[:space:]'")"
-echo "phase B: guest slot-b /etc/hostid='${H1B}'"
+H1B="$(read_hostid_hex /etc/hostid)"
+echo "phase B: guest slot-b /etc/hostid hex='${H1B}'"
 if [[ "${H1B}" == "${H1}" ]]; then
     echo "PASS: phase B: slot-b presents the same machine identity (${H1})"
 else
@@ -336,6 +346,9 @@ fi
 stop_phase b
 
 # --- phase C: negative control — change @persist, guest must follow --------
+# Rewrite @persist/hostid to binary H2 from the host side (python3
+# hex->bytes; the file is binary, never echo text into it), boot slot-b
+# again, and require the guest to present H2.
 echo "=== phase C: negative control (@persist/hostid rewritten) ==="
 H2="$(flip_hostid "${H1}")"
 if [[ "${H2}" == "${H1}" ]] || ! valid_hostid "${H2}"; then
@@ -343,12 +356,13 @@ if [[ "${H2}" == "${H1}" ]] || ! valid_hostid "${H2}"; then
     exit 1
 fi
 "${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
-printf '%s\n' "${H2}" | "${SUDO[@]}" tee "${WORK}/mnt/@persist/hostid" >/dev/null
+python3 -c "import sys; sys.stdout.buffer.write(bytes.fromhex('${H2}'))" \
+    | "${SUDO[@]}" tee "${WORK}/mnt/@persist/hostid" >/dev/null
 "${SUDO[@]}" umount "${WORK}/mnt"
 echo "phase C: @persist/hostid rewritten ${H1} -> ${H2} from the host side"
 boot_phase c || { stop_phase c; echo "FAIL: phase C boot/SSH failed" >&2; exit 1; }
-H2G="$(ssh_guest "cat /etc/hostid 2>/dev/null | tr -d '[:space:]'")"
-echo "phase C: guest slot-b /etc/hostid='${H2G}'"
+H2G="$(read_hostid_hex /etc/hostid)"
+echo "phase C: guest slot-b /etc/hostid hex='${H2G}'"
 if [[ "${H2G}" == "${H2}" ]]; then
     echo "PASS: phase C: guest tracks the live @persist value (${H2}; baked-value regression would show ${H1})"
 else

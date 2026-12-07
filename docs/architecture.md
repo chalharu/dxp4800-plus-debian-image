@@ -99,10 +99,12 @@ unchanged. Details in [docs/install.md](install.md) ("First login").
   (zfsutils's postinst generates one when missing), so slot switches kept
   breaking pool imports. The image now ships `/etc/hostid` as a symlink to
   the shared `/persist/hostid`: firstboot mints it once with `zgenhostid`
-  (never regenerates, never overwrites — even when malformed, which is
+  (never regenerates, never overwrites — even a short file is kept and
   recorded loudly instead), and the updater seeds a hostid-less `@persist`
   from the running slot at deploy time. Both slots therefore present one
-  machine to the pool.
+  machine to the pool. The file is 4-byte BINARY (native-endian uint32,
+  the `zgenhostid` canonical form — proven by running it): copied
+  byte-for-byte everywhere, never text-mangled.
 - Pool import has exactly one path: the boot health gate
   (`dxp4800-boot-complete.service` imports `POOLS` on demand after
   `multi-user.target`, long after `/persist` is mounted and the hostid is

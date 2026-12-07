@@ -305,7 +305,8 @@ rm -f /tmp/site-net.conf /tmp/site-net-bad.conf /tmp/site-net-bad2.conf /tmp/sit
 echo "== updater hostid seeding (alpha.9 problem 1) =="
 # Deploy-time third of the identity chain: dry-run must name it, and the
 # seed function (extracted and run against fixture dirs) must plant /
-# preserve / skip exactly.
+# preserve / skip exactly. Hostid files are 4-byte BINARY: fixtures are
+# minted with python3 bytes and assertions compare bytes with cmp.
 SEED_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
 if grep -qF "seed @persist/hostid from the running slot when missing (never overwrite" <<< "${SEED_OUT}"; then
     ok "updater dry-run names the hostid seeding"
@@ -313,75 +314,72 @@ else
     bad "updater dry-run names the hostid seeding"
 fi
 SEED_FIX="$(mktemp -d)"; mkdir -p "${SEED_FIX}/persist"
-printf 'b2c3d4e5\n' > "${SEED_FIX}/running-hostid"
+python3 -c "import sys; sys.stdout.buffer.write(bytes.fromhex('b2c3d4e5'))" \
+    > "${SEED_FIX}/running-hostid"
 sed -n '/^seed_slot_hostid() {/,/^}/p' updater/update.sh > "${SEED_FIX}/func.sh"
 # Generated fixture file, not a static script (SC1091 would not follow it).
 # shellcheck disable=SC1091
 source "${SEED_FIX}/func.sh"
 if DXP4800_HOSTID_SRC="${SEED_FIX}/running-hostid" seed_slot_hostid "${SEED_FIX}/persist" >/dev/null 2>&1 \
-    && [[ "$(cat "${SEED_FIX}/persist/hostid")" == "b2c3d4e5" ]]; then
-    ok "seeding plants the running hostid into a hostid-less @persist"
+    && cmp -s "${SEED_FIX}/persist/hostid" "${SEED_FIX}/running-hostid"; then
+    ok "seeding plants the running hostid bytes into a hostid-less @persist"
 else
-    bad "seeding plants the running hostid into a hostid-less @persist"
+    bad "seeding plants the running hostid bytes into a hostid-less @persist"
 fi
-echo "deadbeef" > "${SEED_FIX}/armed-hostid"
+python3 -c "import sys; sys.stdout.buffer.write(bytes.fromhex('deadbeef'))" \
+    > "${SEED_FIX}/armed-hostid"
 if DXP4800_HOSTID_SRC="${SEED_FIX}/armed-hostid" seed_slot_hostid "${SEED_FIX}/persist" >/dev/null 2>&1 \
-    && [[ "$(cat "${SEED_FIX}/persist/hostid")" == "b2c3d4e5" ]]; then
+    && cmp -s "${SEED_FIX}/persist/hostid" "${SEED_FIX}/running-hostid"; then
     ok "seeding never overwrites an existing @persist/hostid"
 else
     bad "seeding never overwrites an existing @persist/hostid"
 fi
 rm -f "${SEED_FIX}/persist/hostid"
-echo "not-a-hostid" > "${SEED_FIX}/bad-hostid"
-if DXP4800_HOSTID_SRC="${SEED_FIX}/bad-hostid" seed_slot_hostid "${SEED_FIX}/persist" >/dev/null 2>&1 \
+printf 'xx' > "${SEED_FIX}/short-hostid"
+if DXP4800_HOSTID_SRC="${SEED_FIX}/short-hostid" seed_slot_hostid "${SEED_FIX}/persist" >/dev/null 2>&1 \
     && [[ ! -e "${SEED_FIX}/persist/hostid" ]]; then
-    ok "seeding skips an unusable running hostid (plants nothing)"
+    ok "seeding skips a short running hostid (plants nothing)"
 else
-    bad "seeding skips an unusable running hostid (plants nothing)"
-fi
-printf '00000000\n' > "${SEED_FIX}/zero-hostid"
-if DXP4800_HOSTID_SRC="${SEED_FIX}/zero-hostid" seed_slot_hostid "${SEED_FIX}/persist" >/dev/null 2>&1 \
-    && [[ ! -e "${SEED_FIX}/persist/hostid" ]]; then
-    ok "seeding skips an all-zero hostid (plants nothing)"
-else
-    bad "seeding skips an all-zero hostid (plants nothing)"
+    bad "seeding skips a short running hostid (plants nothing)"
 fi
 rm -rf "${SEED_FIX}"
 
 echo "== firstboot hostid minting (alpha.9 problem 1) =="
-# Generation / keep / malformed-keep via a stub zgenhostid and a scratch
-# persist dir (DXP4800_PERSIST_DIR hook): the script must never exit
-# nonzero over an identity failure (login provisioning comes first).
+# Generation / keep / short-keep via a stub zgenhostid (writes 4 binary
+# bytes, the canonical form) and a scratch persist dir (DXP4800_PERSIST_DIR
+# hook): the script must never exit nonzero over an identity failure
+# (login provisioning comes first).
 FB_STUB="$(mktemp -d)"; FB_DIR="$(mktemp -d)"
 # Single quotes are deliberate: this writes a stub script, so the stub's
 # $1/$2/OUT must stay literal until the stub itself runs.
 # shellcheck disable=SC2016
-printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -o) OUT="$2"; shift 2;; *) shift;; esac; done\nprintf "a1b2c3d4\\n" > "$OUT"\n' \
+printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -o) OUT="$2"; shift 2;; *) shift;; esac; done\nprintf "\\241\\262\\303\\324" > "$OUT"\n' \
     > "${FB_STUB}/zgenhostid"
 chmod +x "${FB_STUB}/zgenhostid"
 if PATH="${FB_STUB}:${PATH}" DXP4800_PERSIST_DIR="${FB_DIR}" \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot >/dev/null 2>&1 \
-    && [[ "$(cat "${FB_DIR}/hostid")" == "a1b2c3d4" ]]; then
-    ok "firstboot mints /persist/hostid when missing"
+    && [[ "$(stat -c %s "${FB_DIR}/hostid")" == "4" ]]; then
+    ok "firstboot mints a 4-byte /persist/hostid when missing"
 else
-    bad "firstboot mints /persist/hostid when missing"
+    bad "firstboot mints a 4-byte /persist/hostid when missing"
 fi
 if PATH="${FB_STUB}:${PATH}" DXP4800_PERSIST_DIR="${FB_DIR}" \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot >/dev/null 2>&1 \
-    && [[ "$(cat "${FB_DIR}/hostid")" == "a1b2c3d4" ]]; then
+    && [[ "$(stat -c %s "${FB_DIR}/hostid")" == "4" ]] \
+    && grep -q "already present, keeping" "${FB_DIR}/dxp4800-firstboot.log"; then
     ok "firstboot keeps an existing hostid (never regenerates)"
 else
     bad "firstboot keeps an existing hostid (never regenerates)"
 fi
-echo "zzz" > "${FB_DIR}/hostid"
+printf 'zz' > "${FB_DIR}/hostid"
 PATH="${FB_STUB}:${PATH}" DXP4800_PERSIST_DIR="${FB_DIR}" \
     ./builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot >/dev/null 2>&1
 FB_RC=$?
-if [[ "${FB_RC}" -eq 0 ]] && [[ "$(cat "${FB_DIR}/hostid")" == "zzz" ]] \
-    && grep -q "malformed" "${FB_DIR}/dxp4800-firstboot.log"; then
-    ok "firstboot keeps a malformed hostid untouched, records it, still exits 0"
+if [[ "${FB_RC}" -eq 0 ]] && [[ "$(cat "${FB_DIR}/hostid")" == "zz" ]] \
+    && grep -q "too short" "${FB_DIR}/dxp4800-firstboot.log"; then
+    ok "firstboot keeps a short hostid untouched, records it, still exits 0"
 else
-    bad "firstboot keeps a malformed hostid untouched, records it, still exits 0 (rc=${FB_RC})"
+    bad "firstboot keeps a short hostid untouched, records it, still exits 0 (rc=${FB_RC})"
 fi
 rm -rf "${FB_STUB}" "${FB_DIR}"
 

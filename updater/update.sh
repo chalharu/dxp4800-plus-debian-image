@@ -522,11 +522,16 @@ fi
 # plant the running value now — the new slot then imports the pool as the
 # same machine. Never overwrites: an existing @persist/hostid is some
 # pool's identity, and clobbering it would orphan that pool.
+#
+# The file is 4-byte BINARY (zgenhostid canonical form, proven by running
+# it) — copied byte-for-byte with cp, never text-mangled. Usability is a
+# size check (>= 4 bytes, the same bar as Debian's postinst), never a
+# content parse.
 seed_slot_hostid() { # $1 = @persist directory inside the mounted root
-    local persist_dir="$1" src="${DXP4800_HOSTID_SRC:-/etc/hostid}" run_id=""
-    run_id="$(tr -d '[:space:]' < "${src}" 2>/dev/null || true)"
-    if [[ ! "${run_id}" =~ ^[0-9a-fA-F]{1,8}$ || "${run_id}" =~ ^0+$ ]]; then
-        echo "  no usable running hostid in ${src}; skipping seed (first boot will generate into @persist)"
+    local persist_dir="$1" src="${DXP4800_HOSTID_SRC:-/etc/hostid}" size="0"
+    size="$(stat -c %s "${src}" 2>/dev/null || echo 0)"
+    if [[ ! "${size}" =~ ^[0-9]+$ || "${size}" -lt 4 ]]; then
+        echo "  no usable running hostid in ${src} (size ${size}); skipping seed (first boot will generate into @persist)"
         return 0
     fi
     if [[ ! -d "${persist_dir}" ]]; then
@@ -536,9 +541,9 @@ seed_slot_hostid() { # $1 = @persist directory inside the mounted root
     if [[ -f "${persist_dir}/hostid" ]]; then
         echo "  @persist/hostid already present; keeping (never overwritten)"
     else
-        printf '%s\n' "${run_id}" > "${persist_dir}/hostid"
+        cp "${src}" "${persist_dir}/hostid"
         chmod 644 "${persist_dir}/hostid"
-        echo "  seeded @persist/hostid from the running slot (${run_id})"
+        echo "  seeded @persist/hostid from the running slot ($(od -A n -t x1 "${persist_dir}/hostid" 2>/dev/null | tr -d ' \n'))"
     fi
 }
 echo "==> ensuring @persist carries the machine hostid"
