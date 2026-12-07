@@ -322,6 +322,9 @@ jobs:
         # mkosi.build). Fails the build if any banned package — or the
         # zfs-dkms re-pull via the zfsutils-linux Recommends
         # (zfs-modules | zfs-dkms) — lands in the payload tree.
+        # One exception: gcc-<ver>-base is a hard dependency of libstdc++6 /
+        # libgcc-s1 (a metadata stub, not a compiler), so it stays; the
+        # tarball binary check below proves no compiler frontend ships.
         run: |
           set -euo pipefail
           MANIFEST="out/manifest-tar.json"
@@ -334,17 +337,31 @@ jobs:
               r'^(gcc|g\+\+|cpp|binutils|dkms|dpkg-dev|make|patch)(-.+)?$'
               r'|^linux-headers|^zfs-dkms$'
           )
+          # Hard runtime stub (libstdc++6/libgcc-s1 depend on it), no
+          # compiler inside — proven by the tarball binary check below.
+          allowed = re.compile(r'^gcc-[0-9]+-base$')
           with open(sys.argv[1], encoding='utf-8') as fh:
               m = json.load(fh)
           items = m.get("packages", m.get("Packages", m)) if isinstance(m, dict) else m
           names = [p.get("name", "?") for p in items if isinstance(p, dict)]
-          hits = sorted({n for n in names if banned.match(n)})
+          hits = sorted({n for n in names if banned.match(n) and not allowed.match(n)})
           print(f"manifest packages: {len(names)}")
           if hits:
               print(f"error: toolchain packages in final image: {', '.join(hits)}", file=sys.stderr)
               sys.exit(1)
           print("no toolchain packages in final image")
           EOF
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          tar tzf "${TARBALL}" > /tmp/tar-tools.txt
+          TOOLBIN="$(grep -E '(^|\./)usr/bin/(gcc|g\+\+|cpp|cc|c\+\+|make|patch)$' /tmp/tar-tools.txt || true)"
+          if [[ -n "${TOOLBIN}" ]]; then
+              echo "error: compiler binaries in tarball:" >&2
+              echo "${TOOLBIN}" >&2
+              exit 1
+          fi
+          echo "no compiler binaries in tarball"
       - name: Generate SPDX SBOM
         run: |
           MANIFEST="out/manifest-disk.json"
