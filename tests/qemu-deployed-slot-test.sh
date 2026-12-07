@@ -144,12 +144,18 @@ BOOTX64_SRC="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 "${SUDO[@]}" cp "${BOOTX64_SRC}" "${ESPDIR}/EFI/systemd/systemd-bootx64.efi"
 "${SUDO[@]}" cp "${BOOTX64_SRC}" "${ESPDIR}/EFI/BOOT/BOOTX64.EFI"
 
-# --- 3. test-only DHCP (virtio NIC) + mountpoint asserts --------------------
+# Test-only DHCP (virtio NIC) + mountpoint asserts + device timeout --------
 "${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
 "${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro false
 # Every fstab mountpoint must exist in the deployed slot (item 1): the
 # updater guarantees it, this asserts the guarantee on the booted bytes.
 FSTAB="${WORK}/mnt/@slot-a/etc/fstab"
+# x-systemd.device-timeout is 10s in the shipped fstab (right for hardware,
+# where coldplug is instant). Under QEMU TCG coldplug alone can take longer
+# than that, which would fail mounts that the test is MEANT to verify. The
+# timeout is not under test, so the harness copy allows 90s; the
+# production value stays untouched.
+"${SUDO[@]}" sed -i 's/x-systemd\.device-timeout=10/x-systemd.device-timeout=90/' "${FSTAB}"
 while read -r fs mp rest || [[ -n "${fs:-}" ]]; do
     [[ -z "${fs:-}" || "${fs}" == \#* ]] && continue
     [[ "${mp:-}" == /* ]] || continue
