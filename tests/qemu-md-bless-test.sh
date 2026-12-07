@@ -221,10 +221,12 @@ umount /boot 2>/dev/null || true
 mddev=""
 # NOTE: no `yes | mdadm` pipe here: under `set -o pipefail`, yes(1) dies of
 # SIGPIPE once mdadm has read its answer, failing the pipeline. A finite
-# printf answers every prompt with no producer left running.
+# printf answers every prompt with no producer left running. The answer
+# must be single-letter `y`: mdadm reads at most 2 chars for the prompt,
+# so `yes` is rejected as a bad option (observed on trixie mdadm).
 # --bitmap=none mirrors installer/install.sh exactly.
 say "creating metadata-1.0 mirror over /dev/vda1 + /dev/vdb1"
-out="$(printf 'yes\nyes\nyes\n' | mdadm --create /dev/md0 --metadata=1.0 \
+out="$(printf 'y\ny\ny\n' | mdadm --create /dev/md0 --metadata=1.0 \
     --bitmap=none --assume-clean --level=1 --raid-devices=2 /dev/vda1 /dev/vdb1 2>&1)" \
     || { say "mdadm output: ${out}"; fail "mdadm --create failed"; }
 say "mdadm output: ${out}"
