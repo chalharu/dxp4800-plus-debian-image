@@ -184,8 +184,10 @@ check_root_btrfs() {
 }
 
 # Optional external site configuration (keys for future Secure Boot signing,
-# POOLS for the boot health gate). Lives outside this repo.
+# POOLS for the boot health gate, MOUNTPOINT_DIRS for site-owned mountpoint
+# skeleton directories). Lives outside this repo.
 POOLS=""
+MOUNTPOINT_DIRS=""
 SIGN_ARGS=()
 if [[ -n "${CONFIG}" ]]; then
     [[ -f "${CONFIG}" ]] || { echo "error: config file not found: ${CONFIG}" >&2; exit 2; }
@@ -194,6 +196,41 @@ if [[ -n "${CONFIG}" ]]; then
     [[ -z "${SecureBootPrivateKey:-}" ]] || SIGN_ARGS+=(--secure-boot-private-key="${SecureBootPrivateKey}")
     [[ -z "${SecureBootCertificate:-}" ]] || SIGN_ARGS+=(--secure-boot-certificate="${SecureBootCertificate}")
 fi
+
+# Skeleton directories for site-owned mountpoints (alpha.8, way 3): the pool
+# root dataset mounts at /mnt/tank, but a sealed slot is read-only, so that
+# directory must already exist in the deployed bytes. The deploy — the
+# slot's only writable moment — creates whatever absolute directories the
+# site declares in MOUNTPOINT_DIRS (space-separated). Unset or empty means
+# no skeleton (the plain image stays untouched). Validation is fail-closed
+# and runs before the dry-run plan prints, so both paths share one gate.
+SKELETON_DIRS=()
+parse_skeleton_dirs() {
+    local d comp
+    SKELETON_DIRS=()
+    # Word-split the space-separated site list on purpose.
+    # shellcheck disable=SC2086
+    for d in ${MOUNTPOINT_DIRS}; do
+        [[ "${d}" == /* ]] \
+            || { echo "error: MOUNTPOINT_DIRS entry '${d}' is not an absolute path" >&2; return 1; }
+        [[ "${d}" != "/" ]] \
+            || { echo "error: MOUNTPOINT_DIRS must not list '/' itself" >&2; return 1; }
+        [[ "${d}" != *"//"* ]] \
+            || { echo "error: MOUNTPOINT_DIRS entry '${d}' has an empty path segment ('//')" >&2; return 1; }
+        while [[ "${d}" == */ ]]; do d="${d%/}"; done
+        local IFS='/'
+        local -a PARTS
+        read -ra PARTS <<< "${d}"
+        for comp in "${PARTS[@]}"; do
+            [[ "${comp}" != ".." ]] \
+                || { echo "error: MOUNTPOINT_DIRS entry '${d}' contains '..' (must stay inside the slot)" >&2; return 1; }
+            [[ "${comp}" != "." ]] \
+                || { echo "error: MOUNTPOINT_DIRS entry '${d}' contains '.' (not a canonical path)" >&2; return 1; }
+        done
+        SKELETON_DIRS+=("${d}")
+    done
+}
+parse_skeleton_dirs || exit 2
 
 TARGET_SUBVOL="@slot-${SLOT}"
 NEW_UKI="dxp4800-slot-${SLOT}+${TRIES}.efi"
@@ -286,6 +323,11 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "  [dry-run] write ${TARGET_SUBVOL}/etc/dxp4800/zfs-pools.conf (POOLS=\"${POOLS}\")"
     else
         echo "  [dry-run] no POOLS configured; slot ships without zfs-pools.conf (ZFS gate skipped)"
+    fi
+    if (( ${#SKELETON_DIRS[@]} > 0 )); then
+        echo "  [dry-run] create skeleton mountpoint dirs in ${TARGET_SUBVOL}: ${SKELETON_DIRS[*]}"
+    else
+        echo "  [dry-run] no MOUNTPOINT_DIRS declared; no skeleton dirs created"
     fi
     # Initrd source probe: mirror the deploy-time decision so a tarball
     # without any initrd source fails here, not halfway through a deploy.
@@ -385,6 +427,30 @@ ensure_slot_mountpoints() { # $1 = slot root
 }
 echo "==> ensuring fstab mountpoints exist in slot"
 ensure_slot_mountpoints "${MNT}/${TARGET_SUBVOL}"
+
+# Site-owned mountpoint skeleton (alpha.8, way 3): the pool root dataset
+# mounts at a site path (e.g. /mnt/tank) that the slot fstab does not know,
+# so ensure_slot_mountpoints above cannot see it. Create each declared
+# directory now — the slot is writable only during this deploy — and verify
+# afterwards, fail-closed like the fstab phase.
+ensure_skeleton_dirs() { # $1 = slot root
+    local root="$1" d missing=0
+    for d in "${SKELETON_DIRS[@]}"; do
+        if [[ ! -d "${root}${d}" ]]; then
+            echo "  creating skeleton mountpoint dir ${d}"
+            mkdir -p "${root}${d}"
+        fi
+        if [[ ! -d "${root}${d}" ]]; then
+            echo "error: skeleton dir ${d} still missing in deployed slot" >&2
+            missing=1
+        fi
+    done
+    [[ "${missing}" -eq 0 ]]
+}
+if (( ${#SKELETON_DIRS[@]} > 0 )); then
+    echo "==> ensuring skeleton mountpoint dirs exist in slot (${SKELETON_DIRS[*]})"
+    ensure_skeleton_dirs "${MNT}/${TARGET_SUBVOL}"
+fi
 
 if [[ -n "${SSH_KEY}" ]]; then
     echo "==> installing admin SSH key into slot"

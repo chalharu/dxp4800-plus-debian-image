@@ -133,9 +133,14 @@ P1="${LOOP}p1"; P2="${LOOP}p2"
 mkdir -p "${ESPDIR}/EFI"
 SHA_ARGS=()
 if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
+# Site skeleton for the pool root mountpoint (alpha.8 way 3): the deployed
+# slot must carry /mnt/tank in its own bytes, because a sealed slot is
+# read-only and the slot fstab does not know the site path.
+printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > "${WORK}/site-update.conf"
 "${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot a --image "${TAR}" \
     "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" \
     --ssh-key "${ADMIN_PUB}" --admin-user admin --tries 3 \
+    --config "${WORK}/site-update.conf" \
     --cmdline-extra "modprobe.blacklist=sr_mod,cdrom" --yes
 
 # Bootloader binaries: on hardware installer/install.sh lays these from the
@@ -168,6 +173,14 @@ while read -r fs mp rest || [[ -n "${fs:-}" ]]; do
         || { echo "FAIL: deployed slot missing fstab mountpoint ${mp}" >&2; exit 1; }
     echo "mountpoint present in deployed slot: @slot-a${mp}"
 done < "${FSTAB}"
+# Skeleton proof on the deployed bytes: the site pool root mountpoint must
+# exist in the slot itself (alpha.8 way 3; a sealed slot cannot grow it).
+if [[ -d "${WORK}/mnt/@slot-a/mnt/tank" ]]; then
+    echo "PASS: skeleton dir present in deployed slot: @slot-a/mnt/tank"
+else
+    echo "FAIL: skeleton dir @slot-a/mnt/tank missing (MOUNTPOINT_DIRS not honored?)" >&2
+    exit 1
+fi
 printf '%s\n' "[Match]" "Name=en* eth*" "" "[Network]" "DHCP=yes" \
     | "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/systemd/network/10-qemu-test.network" >/dev/null
 # Test-only udev state probe: dumps what udev knows (database) vs what the
@@ -337,6 +350,34 @@ while true; do
             echo "PASS: ZFS module loads in guest (/dev/zfs present)"
         else
             echo "FAIL: ZFS module does not load in guest (probe: '${ZFS_PROBE}')" >&2
+            break
+        fi
+        # Image self-hosting: the deployed host must carry its own deploy
+        # and storage-daemon tools. Alpha.7 proved the gap: the deploy FROM
+        # the host succeeded while the image lacked objcopy, breaking only
+        # the NEXT deploy run from the new host. command -v runs on the
+        # guest's own filesystem, so this is the image payload assert the
+        # host-side slot-apply structurally cannot make.
+        GUEST_TOOLS="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            "admin@127.0.0.1" "command -v objcopy && command -v zed && echo GUEST_TOOLS_OK" 2>/dev/null || true)"
+        if grep -qx 'GUEST_TOOLS_OK' <<< "${GUEST_TOOLS}"; then
+            echo "PASS: guest ships its own objcopy and zed (image is self-hosting)"
+        else
+            echo "FAIL: guest lacks objcopy or zed (probe: '${GUEST_TOOLS}')" >&2
+            break
+        fi
+        # Skeleton proof on the booted system: the pool mountpoint skeleton
+        # must survive sealing and boot (it is ordinary slot content).
+        SKEL_PROBE="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            "admin@127.0.0.1" "test -d /mnt/tank && echo SKELETON_OK" 2>/dev/null || true)"
+        if grep -qx 'SKELETON_OK' <<< "${SKEL_PROBE}"; then
+            echo "PASS: /mnt/tank skeleton present in booted slot"
+        else
+            echo "FAIL: /mnt/tank missing in booted slot (probe: '${SKEL_PROBE}')" >&2
             break
         fi
         BLESS_JOURNAL="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \

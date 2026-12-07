@@ -257,6 +257,11 @@ jobs:
         # container's). Package sources: hdparm (hdparm), sgdisk (gdisk),
         # partprobe (parted), zpool (zfsutils-linux), lsblk/blkid/blockdev
         # (util-linux, via the systemd dependency chain).
+        # objcopy (binutils) is the updater's main-path .initrd extraction
+        # (alpha.7: the image lacked it while the deploying host had it, so
+        # nothing failed until the next deploy ran FROM the new host); zed
+        # (zfs-zed) is the host daemon the site zedlets plug into. Both are
+        # proven here as files, and in the manifest step above as packages.
         # The listing is materialized once (no tar|grep pipe: under
         # pipefail, grep -q quitting early reads as failure via SIGPIPE)
         # so a failure can print the closest entries for diagnosis.
@@ -268,13 +273,15 @@ jobs:
           tar tzf "${TARBALL}" > /tmp/tar-list.txt
           echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
           for f in usr/sbin/hdparm usr/sbin/sgdisk usr/sbin/partprobe \
-                   usr/sbin/zpool usr/bin/lsblk usr/sbin/blkid usr/sbin/blockdev; do
+                   usr/sbin/zpool usr/bin/lsblk usr/sbin/blkid usr/sbin/blockdev \
+                   usr/bin/objcopy usr/sbin/zed; do
             if grep -qE "(^|\./)${f}$" /tmp/tar-list.txt; then
               echo "host tool present: $(grep -E "(^|\./)${f}$" /tmp/tar-list.txt | head -n 1)"
             else
               echo "error: ${f} missing from ${TARBALL}" >&2
               echo "--- storage-tool entries actually in the tarball: ---" >&2
-              grep -E 'hdparm|sgdisk|partprobe|zpool|lsblk|blkid|blockdev' /tmp/tar-list.txt >&2 || echo "(none)" >&2
+              TOOL_RE='hdparm|sgdisk|partprobe|zpool|lsblk|blkid|blockdev|objcopy|/zed$'
+              grep -E "${TOOL_RE}" /tmp/tar-list.txt >&2 || echo "(none)" >&2
               exit 1
             fi
           done
@@ -322,6 +329,9 @@ jobs:
         # mkosi.build). Fails the build if any banned package — or the
         # zfs-dkms re-pull via the zfsutils-linux Recommends
         # (zfs-modules | zfs-dkms) — lands in the payload tree.
+        # binutils is NOT banned: the updater extracts .initrd from the
+        # bundled UKI with objcopy on the main deploy path, and the
+        # deploying host IS this image once it runs (alpha.7 field lesson).
         # One exception: gcc-<ver>-base is a hard dependency of libstdc++6 /
         # libgcc-s1 (a metadata stub, not a compiler), so it stays; the
         # tarball binary check below proves no compiler frontend ships.
@@ -334,7 +344,7 @@ jobs:
           python3 - "${MANIFEST}" <<'EOF'
           import json, re, sys
           banned = re.compile(
-              r'^(gcc|g\+\+|cpp|binutils|dkms|dpkg-dev|make|patch)(-.+)?$'
+              r'^(gcc|g\+\+|cpp|dkms|dpkg-dev|make|patch)(-.+)?$'
               r'|^linux-headers|^zfs-dkms$'
           )
           # Hard runtime stub (libstdc++6/libgcc-s1 depend on it), no
@@ -362,6 +372,25 @@ jobs:
               exit 1
           fi
           echo "no compiler binaries in tarball"
+      - name: Verify updater prerequisites in image manifest
+        # The alpha.7 gap: the updater's require gate passed on the DEPLOYING
+        # host (CI runner, rescue stick) while the IMAGE lacked objcopy, so
+        # the next deploy — run from the freshly deployed host — broke. The
+        # QEMU slot-apply test below deploys FROM the host too, so it can
+        # never see the gap either. This step is the deterministic backing:
+        # every package update.sh requires must be in the built manifest.
+        # zfs-zed rides along via --expect (no require line invokes the
+        # daemon at deploy time, but the host must carry it for the
+        # site-specific zedlets). tools/check-image-prereqs.py is also run
+        # with fixture manifests in the static gate (positive + negative).
+        run: |
+          set -euo pipefail
+          MANIFEST="out/manifest-tar.json"
+          if [[ ! -f "${MANIFEST}" ]]; then MANIFEST="out/manifest-disk.json"; fi
+          [[ -f "${MANIFEST}" ]] || { echo "error: no per-format package manifest in out/" >&2; exit 1; }
+          echo "manifest: ${MANIFEST}"
+          python3 tools/check-image-prereqs.py --manifest "${MANIFEST}" \
+            --expect zfs-zed updater/update.sh
       - name: Generate SPDX SBOM
         run: |
           MANIFEST="out/manifest-disk.json"
@@ -385,6 +414,12 @@ jobs:
         # prove a slot UKI is generated. Runs on a loop-mounted btrfs file
         # plus a scratch ESP directory; the original artifacts stay untouched
         # (re-verified by SHA256SUMS at publish time).
+        # NOTE on the alpha.7 objcopy gap: this test deploys FROM the CI
+        # host, so host objcopy legitimately satisfies the updater's require
+        # gate here (same as a rescue stick on hardware). It can therefore
+        # never prove the IMAGE ships objcopy — the manifest step and the
+        # tarball tool step above are that proof. Keep the host fallback
+        # below for what it is (host tooling), not an image assertion.
         run: |
           set -euo pipefail
           command -v objcopy >/dev/null || { sudo apt-get update && sudo apt-get install -y binutils; }
@@ -407,11 +442,16 @@ jobs:
             sudo umount "${LOOP}" 2>/dev/null || true
             sudo losetup -d "${LOOP}" 2>/dev/null || true
             # ESPDIR holds root-owned slot files (update.sh ran under sudo).
-            sudo rm -rf "${ESPDIR}" "${LOOP_IMG}" /tmp/tar.sums
+            sudo rm -rf "${ESPDIR}" "${LOOP_IMG}" /tmp/tar.sums /tmp/site-update.conf
           }
           trap cleanup EXIT
+          # Alpha.8 skeleton fixture: deploy with a site config declaring
+          # the pool mountpoint so the real-run creation path is exercised
+          # here too (the QEMU deployed-slot test repeats it on a boot).
+          printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > /tmp/site-update.conf
           sudo ./updater/update.sh --slot a --image "${TARBALL}" \
-            --sha256 /tmp/tar.sums --root-dev "${LOOP}" --esp "${ESPDIR}" --yes
+            --sha256 /tmp/tar.sums --root-dev "${LOOP}" --esp "${ESPDIR}" \
+            --config /tmp/site-update.conf --yes
           test -s "${ESPDIR}/EFI/Linux/dxp4800-slot-a+3.efi" \
             || { echo "error: slot UKI not generated" >&2; exit 1; }
           grep -q "^default dxp4800-slot-a" "${ESPDIR}/loader/loader.conf" \
@@ -431,6 +471,11 @@ jobs:
               || { echo "error: deployed slot missing fstab mountpoint ${mp}" >&2; exit 1; }
             echo "deployed slot mountpoint present: @slot-a${mp}"
           done < /tmp/slotchk/@slot-a/etc/fstab
+          # Skeleton proof on the deployed bytes (alpha.8 way 3): the site
+          # pool mountpoint must exist in the slot itself.
+          [[ -d /tmp/slotchk/@slot-a/mnt/tank ]] \
+            || { echo "error: deployed slot missing skeleton dir /mnt/tank" >&2; exit 1; }
+          echo "deployed slot skeleton present: @slot-a/mnt/tank"
           sudo umount /tmp/slotchk
           objcopy -O binary --only-section=.osrel \
             "${ESPDIR}/EFI/Linux/dxp4800-slot-a+3.efi" /tmp/slot-osrel \
