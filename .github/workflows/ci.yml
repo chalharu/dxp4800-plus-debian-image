@@ -553,8 +553,17 @@ jobs:
           set -euo pipefail
           command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing" >&2; exit 1; }
           FIX="$(mktemp -d)"; mkdir -p "${FIX}/boot" "${FIX}/etc"
-          echo kernel > "${FIX}/boot/vmlinuz-6.12.0-test"
-          echo initrd > "${FIX}/boot/initrd.img-6.12.0-test"
+          # Real kernel + bundled UKI from the just-built tarball: ukify
+          # scrapes the kernel version off --linux (a fake blob dies with
+          # "unknown file format"), and the updater takes the
+          # objcopy-from-bundled-UKI initrd path (no loose initrd ships).
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          KFILE="$(tar tzf "${TARBALL}" | grep -E '(^|\./)boot/vmlinuz-' | head -n 1)"
+          EFILE="$(tar tzf "${TARBALL}" | grep -E '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' | head -n 1)"
+          [[ -n "${KFILE}" && -n "${EFILE}" ]] \
+            || { echo "error: no kernel + bundled UKI in ${TARBALL}" >&2; exit 1; }
+          tar -xzf "${TARBALL}" -C "${FIX}" "${KFILE}" "${EFILE}"
           # Minimal fstab: the updater guarantees every listed mountpoint
           # exists in the slot (and refuses a slot without fstab).
           printf 'LABEL=dxp4800-root  /persist  btrfs  defaults  0  0\n' > "${FIX}/etc/fstab"
