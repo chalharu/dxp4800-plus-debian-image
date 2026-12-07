@@ -692,9 +692,13 @@ fi
 check_grep builder/mkosi.conf 'WithRecommends=no' "mkosi installs no Recommends (cuts the zfs-dkms/gcc Recommends chain)"
 check_grep builder/mkosi.conf '^[[:space:]]+dbus,$' "mkosi names dbus explicitly (logind needs the system bus)"
 check_grep builder/mkosi.conf '^[[:space:]]+locales,$' "mkosi ships the locales package (site locales are generated)"
-check_grep builder/mkosi.build 'locale-gen' "mkosi.build generates the site locales in-image"
-check_grep builder/mkosi.build 'en_US.UTF-8 UTF-8' "mkosi.build generates en_US.UTF-8"
-check_grep builder/mkosi.build 'ja_JP.UTF-8 UTF-8' "mkosi.build generates ja_JP.UTF-8"
+# The ERE pattern must reach grep literally ($ must not expand, and an
+# unescaped mid-pattern $ never matches a literal dollar in ERE).
+# shellcheck disable=SC2016
+check_grep builder/mkosi.postinst 'chroot "\${BUILDROOT}" /usr/sbin/locale-gen' "postinst generates the site locales with the image localedef (plain chroot, no overlay loss)"
+check_grep builder/mkosi.postinst 'en_US.UTF-8 UTF-8' "postinst generates en_US.UTF-8"
+check_grep builder/mkosi.postinst 'ja_JP.UTF-8 UTF-8' "postinst generates ja_JP.UTF-8"
+check_grep builder/mkosi.postinst 'VOLATILE overlay' "postinst documents why build scripts cannot generate locales"
 check_grep builder/mkosi.conf 'dkms,$' "mkosi keeps dkms as a build-only input"
 check_grep builder/mkosi.conf 'zfs-dkms$' "mkosi keeps zfs-dkms as a build-only input"
 check_grep builder/mkosi.conf 'linux-headers-amd64,$' "mkosi keeps image headers as a build-only input"
