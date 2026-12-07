@@ -8,6 +8,11 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  # Manual re-runs for transient infra flakes (runner startup failures,
+  # snapshot CDN hiccups): the Actions "Run workflow" button. A dispatched
+  # run builds and tests like a PR run; the tag-only publish-release job
+  # stays gated on refs/tags/v*, so a manual run can never publish.
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:

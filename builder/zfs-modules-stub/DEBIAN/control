@@ -1,0 +1,13 @@
+Package: dxp4800-zfs-modules
+Version: 1.0
+Architecture: all
+Maintainer: DXP4800 Plus (local build stub)
+Provides: zfs-modules
+Description: Local stub satisfying zfs-zed's hard dependency.
+ The ZFS kernel modules are NOT installed from a deb: builder/mkosi.build
+ compiles them from the zfs-dkms sources against the image kernel and stages
+ the .ko files under usr/lib/modules/<kver>/updates/ (proven by
+ builder/mkosi.finalize). This empty package only provides the virtual
+ "zfs-modules" name, so zfs-zed's "zfs-modules | zfs-dkms" alternative
+ resolves here. Without it APT would pick zfs-dkms and drag dkms, dpkg-dev,
+ make, patch (and libc6-dev) into the thin host image.

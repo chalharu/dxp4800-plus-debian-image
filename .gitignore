@@ -19,6 +19,7 @@ mkosi.output/
 mkosi.cache/
 mkosi.builddir/
 builder/mkosi.conf.d/99-snapshot.conf
+builder/mkosi.packages/
 .cache/
 __pycache__/
 .venv/
