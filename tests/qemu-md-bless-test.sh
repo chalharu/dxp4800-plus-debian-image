@@ -358,7 +358,9 @@ fi
 # A RAID1 rename hits both members identically, so mounting member A
 # directly (plain FAT, no md assembly) shows exactly what bless left
 # behind — and keeps this check independent of any superblock politics.
-"${SUDO[@]}" mount -o "loop,offset=${ESP_OFF},sizelimit=${ESP_LIM},ro" "${COPY}" "${WORK}/md"
+# (-t vfat: blkid now sees the member as linux_raid_member, so auto
+# detection picks the wrong driver.)
+"${SUDO[@]}" mount -t vfat -o "loop,offset=${ESP_OFF},sizelimit=${ESP_LIM},ro" "${COPY}" "${WORK}/md"
 mapfile -t AFTER < <(ls "${WORK}/md"/EFI/Linux/ || true)
 "${SUDO[@]}" umount "${WORK}/md"
 echo "EFI/Linux on md member after boot: ${AFTER[*]:-<empty>}"
