@@ -279,6 +279,72 @@ jobs:
             fi
           done
           echo "host operational tool set complete in ${TARBALL}"
+      - name: Verify ZFS modules in tarball
+        # The host never compiles: ZFS ships as mkosi.build-built .ko files
+        # (from the zfs-dkms BuildPackage sources) plus zfsutils-linux
+        # userspace. Prove the modules are in the payload, in exactly one
+        # kernel tree, and indexed by depmod (same bar as the it87 check).
+        # The listing is materialized once (no tar|grep pipe: under
+        # pipefail, grep -q quitting early reads as failure via SIGPIPE).
+        run: |
+          set -euo pipefail
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          tar tzf "${TARBALL}" > /tmp/tar-list.txt
+          mapfile -t ZFSKO < <(grep -E '(^|\./)usr/lib/modules/[^/]+/updates/[^/]+\.ko$' /tmp/tar-list.txt || true)
+          echo "updates/ modules in tarball: ${ZFSKO[*]:-<none>}"
+          # Capture-then-grep throughout: piping tar/grep output straight
+          # into grep -q quits early under pipefail (SIGPIPE reads as
+          # failure, see SC2337).
+          ZFSKO_TEXT="$(printf '%s\n' "${ZFSKO[@]}")"
+          if ! grep -qE '(^|\./)usr/lib/modules/[^/]+/updates/zfs\.ko$' <<< "${ZFSKO_TEXT}"; then
+            echo "error: no updates/zfs.ko in ${TARBALL} (mkosi.build did not stage the ZFS modules?)" >&2
+            exit 1
+          fi
+          ZFS_TREES="$(grep -oE 'usr/lib/modules/[^/]+' <<< "${ZFSKO_TEXT}" | sort -u)"
+          ZFSKVER="$(cut -d/ -f3 <<< "${ZFS_TREES}" | head -n 1)"
+          if [[ "$(wc -l <<< "${ZFS_TREES}")" -ne 1 ]]; then
+            echo "error: ZFS modules span multiple kernel trees in ${TARBALL}" >&2
+            exit 1
+          fi
+          echo "ZFS modules target kernel ${ZFSKVER}"
+          DEP="usr/lib/modules/${ZFSKVER}/modules.dep"
+          [[ "${ZFSKO[0]}" == ./* ]] && DEP="./${DEP}"
+          DEP_CONTENT="$(tar xzOf "${TARBALL}" "${DEP}")"
+          if ! grep -q "updates/zfs.ko" <<< "${DEP_CONTENT}"; then
+            echo "error: modules.dep for ${ZFSKVER} has no zfs.ko entry" >&2; exit 1
+          fi
+          echo "zfs.ko present for kernel ${ZFSKVER} and indexed in modules.dep"
+      - name: Verify no toolchain in image manifest
+        # The thin-host guarantee: no compiler, dkms, headers or packaging
+        # tools in the final image (they live in BuildPackages only, for
+        # mkosi.build). Fails the build if any banned package — or the
+        # zfs-dkms re-pull via the zfsutils-linux Recommends
+        # (zfs-modules | zfs-dkms) — lands in the payload tree.
+        run: |
+          set -euo pipefail
+          MANIFEST="out/manifest-tar.json"
+          if [[ ! -f "${MANIFEST}" ]]; then MANIFEST="out/manifest-disk.json"; fi
+          [[ -f "${MANIFEST}" ]] || { echo "error: no per-format package manifest in out/" >&2; exit 1; }
+          echo "manifest: ${MANIFEST}"
+          python3 - "${MANIFEST}" <<'EOF'
+          import json, re, sys
+          banned = re.compile(
+              r'^(gcc|g\+\+|cpp|binutils|dkms|dpkg-dev|make|patch)(-.+)?$'
+              r'|^linux-headers|^zfs-dkms$'
+          )
+          with open(sys.argv[1], encoding='utf-8') as fh:
+              m = json.load(fh)
+          items = m.get("packages", m.get("Packages", m)) if isinstance(m, dict) else m
+          names = [p.get("name", "?") for p in items if isinstance(p, dict)]
+          hits = sorted({n for n in names if banned.match(n)})
+          print(f"manifest packages: {len(names)}")
+          if hits:
+              print(f"error: toolchain packages in final image: {', '.join(hits)}", file=sys.stderr)
+              sys.exit(1)
+          print("no toolchain packages in final image")
+          EOF
       - name: Generate SPDX SBOM
         run: |
           MANIFEST="out/manifest-disk.json"

@@ -72,7 +72,9 @@ and the health gate (minus ZFS) succeeded.
 - Hardware specifics: Intel I226-V vs Aquantia AQC113 behavior, NVMe
   quirks, fan/watchdog BIOS interaction, ZFS pool import against
   real pools.
-- `zfs-dkms` module load: the module is compiled at build time, but a real
+- `zfs-dkms` module load: the modules are compiled at build time and staged
+  as `.ko` files (no dkms/headers/compiler in the image); the deployed-slot
+  test proves `modprobe zfs` loads them in the guest, but a real
   `zpool import` only happens on hardware with pools configured.
 
 ## QEMU limitations specific to the it87 sensor module

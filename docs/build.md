@@ -93,11 +93,14 @@ in `--dry-run`, which reports the detected source.
 
 Kernel (`linux-image-amd64`), systemd + networkd/resolved, systemd-boot
 (incl. `systemd-bless-boot` for A/B boot assessment) + `ukify`, `mdadm`,
-`btrfs-progs`, OpenZFS (`zfsutils-linux`,
-`zfs-dkms` built with `linux-headers-amd64` + build-time gcc/make),
-`podman` (+ `passt`), `openssh-server`, `sudo` (NOPASSWD for the
-updater-provisioned admin user only), `efibootmgr`, `dosfstools`,
-`iproute2`, `ca-certificates`. First-boot units generate host keys and drive
+`btrfs-progs`, OpenZFS userspace (`zfsutils-linux`) with kernel modules
+built at image-build time (from `zfs-dkms` sources + headers as
+build-only inputs, like the `it87` module below — no compiler, dkms, or
+headers ship in the image; `WithRecommends=no` keeps the toolchain
+Recommends chain out), `podman` (+ `passt`), `openssh-server`, `sudo`
+(NOPASSWD for the updater-provisioned admin user only), `efibootmgr`,
+`dosfstools`, `iproute2`, `ca-certificates`, `kmod` (`modprobe` for the
+out-of-tree modules). First-boot units generate host keys and drive
 the boot health gate; zram swap replaces a swap partition.
 
 Out-of-tree sensor module: `it87` (ITE IT8613E Super-I/O — fan speeds,

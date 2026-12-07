@@ -59,3 +59,25 @@ if ! grep -q "updates/it87.ko" "${BUILDROOT}/usr/lib/modules/${kver}/modules.dep
     exit 1
 fi
 echo "finalize: depmod done for ${kver} (it87.ko indexed)"
+
+# Same guarantee for the dkms-built ZFS modules staged by mkosi.build
+# (updates/*.ko, hand-staged, dkms state wiped): the image must never
+# silently ship without loadable ZFS. zfs.ko is mandatory (spl.ko ships
+# alongside when the source builds it); every staged module must resolve
+# in modules.dep after the depmod above.
+if [[ ! -f "${BUILDROOT}/usr/lib/modules/${kver}/updates/zfs.ko" ]]; then
+    echo "finalize: ERROR: updates/zfs.ko missing for ${kver}" \
+        "(mkosi.build did not stage the ZFS modules)" >&2
+    exit 1
+fi
+for zko in "${BUILDROOT}"/usr/lib/modules/"${kver}"/updates/*.ko; do
+    base="$(basename "${zko}")"
+    case "${base}" in
+        it87.ko) continue ;;
+    esac
+    if ! grep -q "updates/${base}" "${BUILDROOT}/usr/lib/modules/${kver}/modules.dep"; then
+        echo "finalize: ERROR: modules.dep has no ${base} entry for ${kver}" >&2
+        exit 1
+    fi
+    echo "finalize: ${base} indexed for ${kver}"
+done

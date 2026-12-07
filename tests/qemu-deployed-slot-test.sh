@@ -316,6 +316,20 @@ while true; do
             echo "FAIL: /persist not mounted in guest" >&2
             break
         fi
+        # ZFS usability: the slot payload must carry working ZFS kernel
+        # modules for the image kernel (built at image-build time; the host
+        # itself never compiles). modprobe proves the module loads on the
+        # booted kernel; /dev/zfs proves the userspace handshake works.
+        ZFS_PROBE="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            "admin@127.0.0.1" "sudo modprobe zfs && test -c /dev/zfs && echo ZFS_MODULE_OK" 2>/dev/null || true)"
+        if grep -qx 'ZFS_MODULE_OK' <<< "${ZFS_PROBE}"; then
+            echo "PASS: ZFS module loads in guest (/dev/zfs present)"
+        else
+            echo "FAIL: ZFS module does not load in guest (probe: '${ZFS_PROBE}')" >&2
+            break
+        fi
         BLESS_JOURNAL="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
             -o BatchMode=yes -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \

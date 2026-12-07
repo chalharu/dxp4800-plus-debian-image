@@ -332,6 +332,27 @@ check_grep builder/mkosi.conf '^[[:space:]]+login,$' "mkosi ships the login pack
 check_grep builder/mkosi.conf '^[[:space:]]+hdparm,$' "mkosi ships hdparm (HPA handling on the host)"
 check_grep builder/mkosi.conf '^[[:space:]]+gdisk,$' "mkosi ships gdisk (sgdisk for the GPT fix-up)"
 check_grep builder/mkosi.conf '^[[:space:]]+parted,$' "mkosi ships parted (partprobe after HPA changes)"
+# Thin-host toolchain ban: the compiler/dkms/headers must live in
+# BuildPackages only (for mkosi.build), never in the runtime Packages
+# section. Section-aware: both names also appear in BuildPackages below.
+PKG_SECT="$(awk '/^Packages=/{f=1} /^BuildPackages=/{f=0} f' builder/mkosi.conf)"
+if grep -qE 'zfs-dkms|linux-headers' <<< "${PKG_SECT}"; then
+    bad "mkosi runtime Packages still carry zfs-dkms or linux-headers (build-time only)"
+else
+    ok "mkosi runtime Packages carry no zfs-dkms or linux-headers"
+fi
+check_grep builder/mkosi.conf 'WithRecommends=no' "mkosi installs no Recommends (cuts the zfs-dkms/gcc Recommends chain)"
+check_grep builder/mkosi.conf 'dkms,$' "mkosi keeps dkms as a build-only input"
+check_grep builder/mkosi.conf 'zfs-dkms$' "mkosi keeps zfs-dkms as a build-only input"
+check_grep builder/mkosi.conf 'linux-headers-amd64,$' "mkosi keeps image headers as a build-only input"
+check_grep builder/mkosi.build 'dkms build -m zfs' "mkosi.build compiles the ZFS modules from the dkms sources"
+check_grep builder/mkosi.build 'dkms_dbversion' "mkosi.build wipes the dkms state (prerm-safe, no dead metadata)"
+check_grep builder/mkosi.build 'vermagic=.*KVER' "mkosi.build proves staged modules target the image kernel"
+check_grep builder/mkosi.finalize 'updates/zfs.ko' "finalize refuses images without a staged zfs.ko"
+check_grep .github/workflows/ci.yml 'no toolchain' "ci proves no toolchain packages in the image manifest"
+check_grep .github/workflows/ci.yml 'updates/zfs.ko' "ci proves the ZFS modules exist in the tarball"
+check_grep tests/qemu-deployed-slot-test.sh 'ZFS_MODULE_OK' "deployed-slot test proves the ZFS module loads in the guest"
+check_grep tests/qemu-deployed-slot-test.sh 'modprobe zfs' "deployed-slot test loads ZFS via modprobe"
 check_grep tests/qemu-boot-test.sh "can't exec /bin/login" "plain QEMU test fails on getty login exec failures"
 check_grep .github/workflows/ci.yml 'usr/bin/login' "ci proves login files exist in the tarball"
 check_grep docs/qemu.md "can't exec /bin/login" "qemu docs cover the getty regression"
