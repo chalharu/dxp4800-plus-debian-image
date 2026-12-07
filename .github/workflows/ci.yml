@@ -628,7 +628,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           VERSION="${VERSION:?VERSION not set by tag check}"
           ASSETS=(
-            "dist/dxp4800-host_${VERSION}.tar"
+            "dist/dxp4800-host_${VERSION}.tar.gz"
             dist/SHA256SUMS
             "dist/sbom-${VERSION}.spdx.json"
             "dist/manifest-${VERSION}.json"

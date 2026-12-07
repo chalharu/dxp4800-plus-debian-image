@@ -491,6 +491,7 @@ check_grep .github/workflows/ci.yml '2147483648' "2 GiB per-asset limit enforced
 check_grep .github/workflows/ci.yml 'sbom-.*\.spdx\.json' "SBOM is a release asset"
 check_grep .github/workflows/ci.yml 'manifest-' "mkosi manifest is a release asset"
 check_grep .github/workflows/ci.yml 'SHA256SUMS' "SHA256SUMS is a release asset"
+check_grep .github/workflows/ci.yml 'dist/dxp4800-host_\$\{VERSION\}\.tar\.gz' "release uploads the gzip tarball (tag-only job never runs in PR CI, so pin the name here)"
 if [[ "$(grep -c 'contents: write' .github/workflows/ci.yml)" -eq 1 ]]; then
     ok "write permission granted exactly once (release job only)"
 else
