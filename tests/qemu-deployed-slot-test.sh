@@ -16,7 +16,7 @@
 #
 # Layout (built on the host, requires root or passwordless sudo for
 # loop devices, btrfs and mounts — same privilege level as a real deploy):
-#   raw disk (GPT): p1 128M ESP (LABEL=ESP_DXP4800, populated by update.sh
+#   raw disk (GPT): p1 512M ESP (LABEL=ESP_DXP4800, populated by update.sh
 #   via a scratch ESP dir) + p2 btrfs (LABEL=dxp4800-root) holding @slot-a
 #   (deployed by update.sh with --admin-user) and @persist (created here,
 #   mirroring installer/install.sh). The slot fstab LABELs match, so — unlike
@@ -105,10 +105,10 @@ ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q
 ADMIN_PUB="${WORK}/admin.pub"
 
 # --- 1. partition the disk -------------------------------------------------
-truncate -s 5G "${RAW}"
+truncate -s 6G "${RAW}"
 sfdisk "${RAW}" >/dev/null <<'EOF'
 label: gpt
-size=128M, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=ESP
+size=512M, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=ESP
 type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=root
 EOF
 LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")"
@@ -170,7 +170,7 @@ printf '%s\n' "[Match]" "Name=en* eth*" "" "[Network]" "DHCP=yes" \
 "${SUDO[@]}" losetup -d "${LOOP}"
 LOOP=""
 echo "ESP after populate:"
-"${SUDO[@]}" mount -o "loop,offset=$((2048*512)),sizelimit=$((128*1024*1024))" "${RAW}" "${WORK}/esp-mnt" 2>/dev/null \
+"${SUDO[@]}" mount -o "loop,offset=$((2048*512)),sizelimit=$((512*1024*1024))" "${RAW}" "${WORK}/esp-mnt" 2>/dev/null \
     && ls "${WORK}/esp-mnt/EFI/Linux/" && "${SUDO[@]}" umount "${WORK}/esp-mnt" || true
 
 # --- 5. boot it --------------------------------------------------------------
