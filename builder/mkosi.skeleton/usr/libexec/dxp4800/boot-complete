@@ -31,6 +31,17 @@
 # rollback proof: first failure counted, second uncounted, no fallback).
 # Only this script blesses, and only after the gate passes.
 #
+# Fallback ordering: slot UKIs carry a per-deploy generation
+# (dxp4800-g<gen>-slot-<x>+<tries>.efi, assigned by updater/update.sh as max
+# ESP generation + 1) so the loader's newest-first automatic selection boots
+# the just-deployed slot. loader.conf carries NO pinned `default` line: a
+# slot glob would re-select even a counter-exhausted (bad) entry and the
+# loader would loop on the broken slot forever instead of falling back.
+# Once the new slot's counter is exhausted it sorts as bad and the previous
+# (good or indeterminate) slot boots. This script's own bless (with --path,
+# plus the verified manual rename fallback) strips only the trailing
+# +<tries>[-<done>] and keeps the generation.
+#
 # Gate events are appended to @persist/dxp4800-boot-gate.jsonl (one JSON
 # record per evaluation, best-effort, rotated) so the notification side
 # can tell rollback stories apart after the fact — including from the
@@ -178,15 +189,19 @@ boot_count_path_rel() {
 }
 
 counted_tries() {
-    # Remaining tries of the booted counted entry (the trailing +N of the
-    # UKI name; kernel versions contain '+' too, so only the last segment
-    # counts); empty when uncounted or unparseable (recorded as null).
-    local rel base num
+    # Tries LEFT of the booted counted entry. The name carries +LEFT[-DONE]
+    # (spec: the first number is tries left, the second counts failed
+    # attempts, e.g. +2-1 means 2 left, not 1). Generation-ordered slot
+    # names (dxp4800-g<gen>-slot-<x>+LEFT[-DONE].efi) carry a single '+' run
+    # for the counter; raw-image names embed the kernel version (which
+    # itself contains '+'), so only the LAST '+' run counts.
+    local rel base after num
     rel="$(boot_count_path_rel)"
     [[ "${rel}" == *.efi ]] || return 0
     base="$(basename "${rel}" .efi)"
     [[ "${base}" == *"+"* ]] || return 0
-    num="${base##*+}"
+    after="${base##*+}"
+    num="${after%%-*}"
     [[ "${num}" =~ ^[0-9]+$ ]] || return 0
     printf '%s' "${num}"
 }
@@ -350,21 +365,25 @@ manual_bless() {
             | iconv -f UTF-16LE -t UTF-8 2>/dev/null | tr -d '\000' || true)"
         log "manual bless: BootCountPath raw value: '${raw}'"
         rel="$(sed -e 's/^\\//' -e 's/\\/\//g' <<< "${raw}")"
-        if [[ "${rel}" == EFI/Linux/dxp4800-slot-"${slot}"+*.efi && -f "${EFI_MNT}/${rel}" ]]; then
-            plain="${EFI_MNT}/EFI/Linux/dxp4800-slot-${slot}.efi"
+        if [[ "${rel}" == EFI/Linux/dxp4800-*-slot-"${slot}"+*.efi && -f "${EFI_MNT}/${rel}" ]]; then
+            plain="${EFI_MNT}/EFI/Linux/$(basename "${rel%+*}.efi")"
             log "manual bless: renaming efivar-indicated ${rel} -> $(basename "${plain}")"
             mv "${EFI_MNT}/${rel}" "${plain}" || return 1
             renamed=1
         fi
     fi
     # Candidate 2: slot-scoped scan for any leftover counted file
-    # (dxp4800-slot-<slot>+<tries>[-<done>].efi). Scoped to this slot so a
-    # sibling slot's UKI can never be touched.
-    for f in "${EFI_MNT}"/EFI/Linux/dxp4800-slot-"${slot}"+*.efi; do
+    # (dxp4800-g<gen>-slot-<slot>+<tries>[-<done>].efi, plus the pre-
+    # generation dxp4800-slot-<slot>+<tries>.efi shape). Scoped to this slot
+    # so a sibling slot's UKI can never be touched. The plain name keeps the
+    # generation (only the trailing +<tries>[-<done>] is stripped).
+    for f in "${EFI_MNT}"/EFI/Linux/dxp4800-*-slot-"${slot}"+*.efi \
+             "${EFI_MNT}"/EFI/Linux/dxp4800-slot-"${slot}"+*.efi; do
         [[ -e "${f}" ]] || continue
-        plain="${EFI_MNT}/EFI/Linux/dxp4800-slot-${slot}.efi"
+        plain="${EFI_MNT}/EFI/Linux/$(basename "${f%+*}.efi")"
         # Refuse anything that does not look like our own counted name.
-        [[ "$(basename "${f}")" == dxp4800-slot-"${slot}"+*.efi ]] \
+        [[ "$(basename "${f}")" == dxp4800-*-slot-"${slot}"+*.efi || \
+           "$(basename "${f}")" == dxp4800-slot-"${slot}"+*.efi ]] \
             || { log "manual bless: refusing unexpected file $(basename "${f}")"; return 1; }
         log "manual bless: renaming $(basename "${f}") -> $(basename "${plain}")"
         mv "${f}" "${plain}" || return 1
@@ -374,16 +393,17 @@ manual_bless() {
         || { log "manual bless: no counted file for slot ${slot} found on ${EFI_MNT}"; return 1; }
     # Verify: no counted file of this slot remains, plain name exists.
     local leftover=0 g
-    for g in "${EFI_MNT}"/EFI/Linux/dxp4800-slot-"${slot}"+*.efi; do
+    for g in "${EFI_MNT}"/EFI/Linux/dxp4800-*-slot-"${slot}"+*.efi \
+             "${EFI_MNT}"/EFI/Linux/dxp4800-slot-"${slot}"+*.efi; do
         [[ -e "${g}" ]] || continue
         log "manual bless: counted file still present: $(basename "${g}")"
         leftover=1
     done
     [[ "${leftover}" -eq 0 ]] \
         || { log "manual bless: verification failed (counted files remain)"; return 1; }
-    [[ -s "${EFI_MNT}/EFI/Linux/dxp4800-slot-${slot}.efi" ]] \
+    [[ -s "${plain}" ]] \
         || { log "manual bless: verification failed (plain UKI missing/empty)"; return 1; }
-    log "manual bless: verified dxp4800-slot-${slot}.efi in place, no counted file remains"
+    log "manual bless: verified $(basename "${plain}") in place, no counted file remains"
     return 0
 }
 

@@ -28,13 +28,20 @@
 #      systemd-boot menu / bootctl list tells slot-a from slot-b).
 #      command line pins the slot and mounts it read-only:
 #      root=LABEL=dxp4800-root rootflags=subvol=@slot-<x>,degraded ro
-#      The UKI is installed as /EFI/Linux/dxp4800-slot-<x>+<tries>.efi so
-#      systemd-boot automatic boot assessment counts attempts; BOTH the old
-#      counted and the old blessed (plain-name) UKIs of the slot are removed
+#      The UKI is installed as /EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi
+#      so systemd-boot automatic boot assessment counts attempts. <gen> is a
+#      per-deploy generation (max generation on the ESP + 1): generation
+#      order makes the just-deployed slot sort newest, so the loader's
+#      automatic selection boots it first and, once its counter is
+#      exhausted, falls back to the previous slot. loader.conf carries NO
+#      `default` line on purpose: pinning a slot glob would re-select even
+#      a counter-exhausted (bad) entry and fallback would never happen.
+#      BOTH the old (gen-less) and the new UKI names of the slot are removed
 #      first so a stale kernel can never shadow the new deployment.
-#   5. Point loader.conf `default` at the new slot glob and seal the slot
-#      read-only (read-only at rest; the booted slot mounts read-only too —
-#      runtime state lives in /persist, /run and tmpfs, see docs).
+#   5. Refresh loader.conf for the new slot (no pinned `default`: the
+#      newest generation-ordered entry auto-boots, see above) and seal the
+#      slot read-only (read-only at rest; the booted slot mounts read-only
+#      too — runtime state lives in /persist, /run and tmpfs, see docs).
 #
 # Rollback: dxp4800-boot-complete.service (inside the image) blesses a healthy
 # boot via `systemd-bless-boot good`. If the new slot never reports healthy,
@@ -283,7 +290,37 @@ parse_site_network() {
 parse_site_network || exit 2
 
 TARGET_SUBVOL="@slot-${SLOT}"
-NEW_UKI="dxp4800-slot-${SLOT}+${TRIES}.efi"
+# Deploy generation: the new slot's UKI embeds a per-deploy generation so
+# the loader's newest-first automatic selection boots the just-deployed
+# slot and falls back to the previous one once the counter is exhausted
+# (a pinned `default` glob would re-select even the exhausted entry).
+# The generation is max(existing ESP generations) + 1; an ESP without any
+# generation-ordered UKI starts at 1. In dry-run the ESP may be absent, so
+# the plan shows a symbolic generation instead of failing the plan.
+ESP_MAX_GEN=0
+if [[ -d "${ESP}/EFI/Linux" ]]; then
+    for uki_path in "${ESP}"/EFI/Linux/*.efi; do
+        [[ -e "${uki_path}" ]] || continue
+        uki_base="$(basename "${uki_path}")"
+        if [[ "${uki_base}" =~ ^dxp4800-g([0-9]+)-slot-[ab] ]]; then
+            if (( BASH_REMATCH[1] > ESP_MAX_GEN )); then
+                ESP_MAX_GEN="${BASH_REMATCH[1]}"
+            fi
+        fi
+    done
+    DEPLOY_GEN="$(( ESP_MAX_GEN + 1 ))"
+elif [[ "${DRY_RUN}" -eq 1 ]]; then
+    # Symbolic: the ESP is not readable here, the real number follows the
+    # same rule at deploy time.
+    DEPLOY_GEN=""
+else
+    DEPLOY_GEN=1
+fi
+if [[ -n "${DEPLOY_GEN}" ]]; then
+    NEW_UKI="dxp4800-g${DEPLOY_GEN}-slot-${SLOT}+${TRIES}.efi"
+else
+    NEW_UKI="dxp4800-g<GEN>-slot-${SLOT}+${TRIES}.efi"
+fi
 # Pre-userspace failure coverage (rollback scenario B): the UKI embeds the
 # initrd, so a broken slot root (or initrd) fails in initrd emergency or a
 # kernel panic — both before boot-complete can run. rd.emergency=reboot
@@ -414,8 +451,9 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "  [dry-run] initrd: image not listable here; source decided at deploy time"
     fi
     echo "  [dry-run] ukify build --linux=<slot>/boot/vmlinuz-* --initrd=<slot>/boot/initrd.img-* --cmdline='${CMDLINE}' --os-release=<generated: PRETTY_NAME='DXP4800 slot-${SLOT} (${IMAGE_VERSION})'> --output=${ESP}/EFI/Linux/${NEW_UKI}"
-    echo "  [dry-run] remove stale ${ESP}/EFI/Linux/dxp4800-slot-${SLOT}.efi and dxp4800-slot-${SLOT}+*.efi"
-    echo "  [dry-run] set loader default to 'dxp4800-slot-${SLOT}*'"
+    echo "  [dry-run] deploy generation ${DEPLOY_GEN:-<GEN>} (max ESP generation + 1; <GEN> when the ESP is not readable here)"
+    echo "  [dry-run] remove stale ${ESP}/EFI/Linux/dxp4800-*-slot-${SLOT}.efi (both gen-less and generation-ordered names)"
+    echo "  [dry-run] loader.conf carries no pinned default (newest generation-ordered entry auto-boots; exhausted entries sort out)"
     echo "  [dry-run] btrfs property set ${TARGET_SUBVOL} ro=true"
     echo "--- end of plan (dry-run: no changes made) ---"
     exit 0
@@ -662,16 +700,21 @@ UKI_ARGS+=(--os-release="@${OSREL_TMP}")
 # from external site configuration only (see --config).
 UKI_ARGS+=("${SIGN_ARGS[@]}")
 
-echo "==> building UKI ${NEW_UKI}"
+echo "==> building UKI ${NEW_UKI} (generation ${DEPLOY_GEN})"
 mkdir -p "${ESP}/EFI/Linux"
 # Remove BOTH the previous blessed (plain-name) and counted UKIs of this
-# slot: a stale plain-name file would match the loader default glob and boot
-# an old kernel with the new rootfs (or bypass boot counting entirely).
+# slot, in BOTH name formats: the current generation-ordered names and the
+# pre-generation names from older releases. A stale plain-name file would
+# match nothing anymore (no default pin) but would still sort as a good
+# entry and could shadow the new deployment; a stale counted file would
+# consume attempts meant for the new deployment.
 rm -f "${ESP}/EFI/Linux/dxp4800-slot-${SLOT}.efi"
 rm -f "${ESP}"/EFI/Linux/dxp4800-slot-"${SLOT}"+*.efi
+rm -f "${ESP}"/EFI/Linux/dxp4800-*-slot-"${SLOT}".efi
+rm -f "${ESP}"/EFI/Linux/dxp4800-*-slot-"${SLOT}"+*.efi
 ukify "${UKI_ARGS[@]}"
 
-echo "==> pointing default boot entry at slot ${SLOT}"
+echo "==> refreshing loader.conf (no pinned default)"
 mkdir -p "${ESP}/loader"
 if [[ -f "${ESP}/loader/loader.conf" ]]; then
     grep -v '^default' "${ESP}/loader/loader.conf" > "${ESP}/loader/loader.conf.new" || true
@@ -679,7 +722,12 @@ if [[ -f "${ESP}/loader/loader.conf" ]]; then
 else
     printf 'timeout 5\nconsole-mode max\n' > "${ESP}/loader/loader.conf"
 fi
-printf 'default dxp4800-slot-%s*\n' "${SLOT}" >> "${ESP}/loader/loader.conf"
+# Deliberately NO `default` line: pinning a slot glob re-selects even a
+# counter-exhausted (bad) entry, so the loader would loop on the broken
+# slot instead of falling back. Generation-ordered UKI names make the
+# just-deployed slot sort newest (automatic selection boots it); once its
+# counter is exhausted it sorts as bad and the previous slot boots.
+printf '# no default: newest generation-ordered entry auto-boots (fallback-safe)\n' >> "${ESP}/loader/loader.conf"
 
 echo "==> sealing slot read-only"
 btrfs property set -ts "${MNT}/${TARGET_SUBVOL}" ro true

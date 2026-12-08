@@ -499,10 +499,15 @@ jobs:
           sudo ./updater/update.sh --slot a --image "${TARBALL}" \
             --sha256 /tmp/tar.sums --root-dev "${LOOP}" --esp "${ESPDIR}" \
             --config /tmp/site-update.conf --yes
-          test -s "${ESPDIR}/EFI/Linux/dxp4800-slot-a+3.efi" \
-            || { echo "error: slot UKI not generated" >&2; exit 1; }
-          grep -q "^default dxp4800-slot-a" "${ESPDIR}/loader/loader.conf" \
-            || { echo "error: loader default not pointed at slot a" >&2; exit 1; }
+          SLOT_UKIS=( "${ESPDIR}"/EFI/Linux/dxp4800-g*-slot-a+*.efi )
+          [[ "${#SLOT_UKIS[@]}" -eq 1 && -s "${SLOT_UKIS[0]}" ]] || {
+            echo "error: exactly one generation-ordered slot-a UKI expected" >&2
+            ls -l "${ESPDIR}/EFI/Linux/" >&2
+            exit 1
+          }
+          if grep -q '^default' "${ESPDIR}/loader/loader.conf"; then
+            echo "error: loader.conf pins a default (fallback would loop on a bad slot)" >&2; exit 1;
+          fi
           echo "slot UKI generated from current tarball:"
           ls -l "${ESPDIR}/EFI/Linux/"
           # Item 1: every fstab mountpoint must exist in the deployed slot
@@ -535,7 +540,7 @@ jobs:
           echo "deployed slot localtime links Asia/Tokyo"
           sudo umount /tmp/slotchk
           objcopy -O binary --only-section=.osrel \
-            "${ESPDIR}/EFI/Linux/dxp4800-slot-a+3.efi" /tmp/slot-osrel \
+            "${SLOT_UKIS[0]}" /tmp/slot-osrel \
             || { echo "error: slot UKI has no .osrel section" >&2; exit 1; }
           grep -q 'PRETTY_NAME="DXP4800 slot-a (' /tmp/slot-osrel \
             || { echo "error: slot UKI .osrel names no slot/version:" >&2; cat /tmp/slot-osrel >&2; exit 1; }

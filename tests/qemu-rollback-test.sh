@@ -315,8 +315,15 @@ scenario_a() {
         # Bless slot-b by hand: it then boots UNCOUNTED, so no reboot is
         # due even though the gate fails (counter-disabling breakage).
         # (ESPDIR files are root-owned: the updater ran under sudo.)
-        "${SUDO[@]}" mv "${ESPDIR}/EFI/Linux/dxp4800-slot-b+${TRIES}.efi" \
-            "${ESPDIR}/EFI/Linux/dxp4800-slot-b.efi"
+        # Generation-ordered names: resolve the one counted slot-b file and
+        # strip only the trailing +<tries> (the generation stays).
+        mapfile -t PREBLESS < <(ls "${ESPDIR}"/EFI/Linux/dxp4800-*-slot-b+*.efi 2>/dev/null || true)
+        if (( ${#PREBLESS[@]} != 1 )); then
+            fail "negate: expected exactly one counted slot-b file, found ${#PREBLESS[@]}"
+            return 0
+        fi
+        "${SUDO[@]}" mv "${PREBLESS[0]}" \
+            "${ESPDIR}/EFI/Linux/$(basename "${PREBLESS[0]%%+*}.efi")"
         echo "negate: slot-b pre-blessed (uncounted boot expected)"
     fi
     populate_esp
@@ -382,6 +389,25 @@ scenario_a() {
     else
         fail "scenario A: guest is not on slot-a (slot='$(ssh_guest_slot)')"
     fi
+    # Counter-chain proof, read from the fallback slot (the ESP stays
+    # mounted at /efi there): the loader must have renamed the bad slot's
+    # file once per attempt, ending at the exhausted +0-<tries> counter,
+    # and the bad slot must never have been blessed back to a plain name.
+    ESP_LIST="$(ssh_guest "ls /efi/EFI/Linux/" || true)"
+    if [[ -z "${ESP_LIST}" ]]; then
+        fail "scenario A: cannot list the ESP from the fallback slot"
+    else
+        if grep -qE "slot-b\\+0-${TRIES}\\.efi" <<< "${ESP_LIST}"; then
+            pass "scenario A: slot-b counter exhausted on the ESP (+0-${TRIES})"
+        else
+            fail "scenario A: no exhausted slot-b counter on the ESP (files: $(tr '\n' ' ' <<< "${ESP_LIST}"))"
+        fi
+        if grep -qE "slot-b\\.efi" <<< "${ESP_LIST}"; then
+            fail "scenario A: bad slot-b was blessed to a plain name"
+        else
+            pass "scenario A: bad slot-b never blessed (no plain name)"
+        fi
+    fi
     if [[ -n "$(ssh_guest "findmnt -n -o SOURCE /persist" 2>/dev/null || true)" ]]; then
         pass "scenario A: /persist mounted in fallback slot"
     else
@@ -438,7 +464,8 @@ scenario_b() {
     # Rebuild slot-b's UKI WITHOUT an initrd: the kernel then mounts the
     # root itself and panics on the (btrfs) root it cannot read — a true
     # pre-userspace failure, no gate, no record, no SSH until fallback.
-    # Same UKI filename, so boot counting is preserved.
+    # Same UKI filename (resolved generation-aware), so boot counting is
+    # preserved.
     "${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
     "${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-b" ro false
     KERNEL="$(echo "${WORK}/mnt/@slot-b"/boot/vmlinuz-*)"
@@ -448,8 +475,12 @@ scenario_b() {
         --os-release="@${WORK}/mnt/@slot-b/etc/os-release" \
         --output="${WORK}/slot-b-panic.efi" \
         || { fail "scenario B: ukify rebuild failed"; return 0; }
-    "${SUDO[@]}" cp "${WORK}/slot-b-panic.efi" \
-        "${ESPDIR}/EFI/Linux/dxp4800-slot-b+${TRIES}.efi"
+    mapfile -t PANIC_TARGET < <(ls "${ESPDIR}"/EFI/Linux/dxp4800-*-slot-b+*.efi 2>/dev/null || true)
+    if (( ${#PANIC_TARGET[@]} != 1 )); then
+        fail "scenario B: expected exactly one counted slot-b file, found ${#PANIC_TARGET[@]}"
+        return 0
+    fi
+    "${SUDO[@]}" cp "${WORK}/slot-b-panic.efi" "${PANIC_TARGET[0]}"
     "${SUDO[@]}" umount "${WORK}/mnt"
     echo "scenario B: slot-b UKI rebuilt without initrd (kernel panic expected)"
     populate_esp

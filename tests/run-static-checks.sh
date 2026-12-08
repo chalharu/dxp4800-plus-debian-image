@@ -93,7 +93,7 @@ printf '#!/bin/sh\necho "/dev/fakeroot"\n' > "${UPD_STUBBIN}/findmnt"
 printf '#!/bin/sh\necho "btrfs"\n' > "${UPD_STUBBIN}/blkid"
 chmod +x "${UPD_STUBBIN}/findmnt" "${UPD_STUBBIN}/blkid"
 UPLAN="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot auto --image out/dxp4800-host_0.1.0.tar.gz --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --dry-run)"
-for needle in "target slot" "EFI/Linux/dxp4800-slot-" "rootflags=subvol=@slot-" "degraded ro" "loader" "ro=true" "zfs-pools.conf" "verify sha256" "verified as btrfs"; do
+for needle in "target slot" "EFI/Linux/dxp4800-g" "rootflags=subvol=@slot-" "degraded ro" "loader" "ro=true" "zfs-pools.conf" "verify sha256" "verified as btrfs"; do
     if grep -qF -- "${needle}" <<< "${UPLAN}"; then
         ok "updater plan mentions '${needle}'"
     else
@@ -627,6 +627,17 @@ check_grep updater/update.sh 'never overwritten' "updater never overwrites @pers
 check_grep updater/update.sh 'DXP4800_HOSTID_SRC' "updater seeding is hermetic-testable (test hook)"
 check_grep updater/update.sh 'etc/localtime' "updater links the slot localtime"
 check_grep updater/update.sh 'etc/systemd/network' "updater installs site network files into the slot"
+check_grep updater/update.sh 'dxp4800-g' "updater names slot UKIs with a deploy generation"
+check_grep updater/update.sh 'max ESP generation' "updater derives the generation from the ESP"
+check_grep updater/update.sh 'no pinned default' "updater leaves loader.conf without a pinned default"
+check_grep updater/update.sh "loader.conf.new" "updater strips stale default pins from loader.conf"
+check_grep updater/update.sh 'would re-select even' "updater never re-pins a default (fallback-safe auto-select)"
+check_grep updater/update.sh 'dxp4800-\*-slot-' "updater removes stale generation-ordered slot UKIs"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'first number is tries left' "gate parses tries-left (not tries-done) from the counter"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'strips only the trailing' "manual bless keeps the generation (strips only the counter)"
+check_grep tests/qemu-rollback-test.sh 'counter exhausted on the ESP' "rollback test proves the counter chain on the ESP"
+check_grep tests/qemu-rollback-test.sh 'never blessed \(no plain name\)' "rollback test proves the bad slot was never blessed"
+check_grep installer/install.sh 'generation-ordered UKI' "installer describes the generation-ordered boot selection"
 # Pipefail trap: `producer | grep -q/-m/-L` reads as failure when grep quits
 # early (SIGPIPE 141 on the producer; linter-service flags it as SC2337).
 # Live pipes into grep -q are banned in every repo shell script and in the

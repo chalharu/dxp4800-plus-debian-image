@@ -75,25 +75,36 @@ to the new slot, seals the slot read-only.
 
 ## Rollback (automatic)
 
-1. Bootloader boots the `+<tries>` UKI, decrementing the counter each attempt.
+1. The updater installs the new slot as
+   `/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi` and refreshes
+   `loader.conf` WITHOUT a pinned `default` line (deliberately: pinning a
+   slot glob would re-select even a counter-exhausted entry and the loader
+   would loop on the broken slot instead of falling back). `<gen>` is a
+   per-deploy generation (max generation on the ESP + 1), so the
+   just-deployed slot sorts newest and the loader's automatic selection
+   boots it first.
 2. On a healthy boot, `dxp4800-boot-complete.service` (health gate: base
    system + optional ZFS pool import from `/etc/dxp4800/zfs-pools.conf`)
    runs `/usr/lib/systemd/systemd-bless-boot --path=/efi good`, clearing
-   the counter (the counted UKI file is renamed back to its plain name).
+   the counter (the counted UKI file is renamed back to its plain,
+   generation-keeping name).
    `--path` names the image's ESP mount (`/efi`, not the `$BOOT` default
    `/boot`). When the ESP sits on the mdadm mirror and systemd-bless-boot
    cannot resolve it, the
-   service renames the counted file itself and only reports success after
+   service renames the counted file itself (generation kept, only the
+   trailing `+<tries>[-<done>]` stripped) and only reports success after
    verifying the rename — fail-closed either way.
    The stock `systemd-bless-boot.service` is masked in this image, so this
    gate is the sole blesser: unmasked, the stock unit would bless every
    counted boot unconditionally (it succeeds on a plain ESP), clearing the
    counter even for a boot whose gate then fails — and a bad slot would
    never roll back.
-3. If the slot never reports healthy (failed health gate, crash loop, bad
-   kernel), the counter hits zero and systemd-boot falls back to the previous
-   slot's uncounted UKI. The old slot is never modified during an update, so
-   fallback is always to a known-good root.
+3. Each failed attempt renames the entry (`+3` -> `+2-1` -> `+1-2` ->
+   `+0-3`); at zero the entry sorts as bad and automatic selection skips
+   it. If the slot never reports healthy, the counter exhausts after
+   `<tries>` attempts and the loader falls back to the previous slot's
+   UKI. The old slot is never modified during an update, so fallback is
+   always to a known-good root.
 
 ## Which mechanism covers which failure phase
 

@@ -26,9 +26,14 @@ updater/      update.sh --slot auto --image <tar>
 ## A/B slots and rollback
 
 - Slot identity is a kernel command line: `rootflags=subvol=@slot-<a|b>,degraded`.
-- The new slot's UKI carries a boot-attempt counter in its filename
-  (`dxp4800-slot-<x>+<tries>.efi`, consumed by systemd-boot automatic boot
-  assessment). The old slot's plain UKI stays as the fallback.
+- The new slot's UKI carries a per-deploy generation plus a boot-attempt
+  counter in its filename
+  (`dxp4800-g<gen>-slot-<x>+<tries>.efi`, consumed by systemd-boot automatic
+  boot assessment; `<gen>` is max ESP generation + 1). Generation order
+  makes the just-deployed slot sort newest, so the loader's automatic
+  selection (no pinned `default` line in `loader.conf`, on purpose) boots
+  it first; the exhausted slot sorts as bad and the previous slot boots.
+  The old slot's plain UKI stays as the fallback.
 - `dxp4800-boot-complete.service` (inside the image) runs after
   `multi-user.target` on every boot. It checks base health plus the optional
   ZFS pool gate (`/etc/dxp4800/zfs-pools.conf`, absent = skipped), then runs
