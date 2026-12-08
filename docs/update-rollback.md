@@ -154,8 +154,9 @@ previous slot is the offered fallback) and reboot.
 `.github/workflows/ci.yml`: lint (shellcheck, yamllint, gitleaks secret
 scan, lockfile freshness) → `build` (snapshot-pinned `build.sh`, manifest
 cross-check, SHA256SUMS, SPDX SBOM, hermetic updater proofs, CI
-debug-artifact upload) → four QEMU guest-proof jobs in parallel (boot and
-bless, deployed slot, host identity, automatic rollback).
+debug-artifact upload) → five QEMU guest-proof jobs in parallel (boot and
+bless, deployed slot, host identity, gate-failure rollback, panic
+rollback).
 On `v*` tag pushes only, `publish-release` downloads these exact artifacts
 (same workflow run), re-verifies `SHA256SUMS`, and publishes the GitHub
 Release with the `gh` CLI (idempotent via `--clobber`); see

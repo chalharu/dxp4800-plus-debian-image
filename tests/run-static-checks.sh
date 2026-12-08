@@ -897,9 +897,9 @@ check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile
 # Split handoff: the raw disk goes only to the boot/bless job, the
 # tarball release set to the other three QEMU jobs; publish pulls both
 # halves with a pattern download. Nobody downloads what it never uses.
-if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 4 \
+if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 5 \
     && "$(grep -c 'name: dxp4800-host-raw' .github/workflows/ci.yml)" -eq 2 ]]; then
-    ok "split handoff: raw -> boot job, release set -> 3 QEMU jobs, both -> publish"
+    ok "split handoff: raw -> boot job, release set -> 4 QEMU jobs, both -> publish"
 else
     bad "artifact handoff must be split (raw -> boot-md, release -> rest)"
 fi
@@ -988,7 +988,9 @@ check_grep .github/workflows/ci.yml 'qemu-rollback-test' "ci gates releases on t
 check_grep .github/workflows/ci.yml 'timeout-minutes: 30' "ci build job has a bounded timeout"
 check_grep .github/workflows/ci.yml 'timeout-minutes: 20' "ci rollback job has a bounded timeout"
 check_grep .github/workflows/ci.yml 'needs: \[build\]' "QEMU jobs run after the build (artifacts first, guests in parallel)"
-check_grep .github/workflows/ci.yml 'needs: \[lint, build, qemu-boot-md, qemu-deployed, qemu-hostid, qemu-rollback\]' "publish waits for build plus every QEMU job"
+check_grep .github/workflows/ci.yml 'qemu-rollback-gate' "ci runs the gate-failure rollback as its own job"
+check_grep .github/workflows/ci.yml 'qemu-rollback-panic' "ci runs the panic rollback as its own job"
+check_grep .github/workflows/ci.yml 'needs: \[lint, build, qemu-boot-md, qemu-deployed, qemu-hostid, qemu-rollback-gate, qemu-rollback-panic\]' "publish waits for build plus every QEMU job"
 check_grep .github/workflows/ci.yml 'actions/cache@v' "ci caches apt debs and the mkosi build cache"
 check_grep .github/workflows/ci.yml 'merge-multiple' "publish pulls both artifact halves with one pattern download"
 check_grep .github/workflows/ci.yml 'qemu-system-x86 ovmf btrfs-progs mdadm' "ci installs the QEMU/ESP/SSH stack in every QEMU job"
