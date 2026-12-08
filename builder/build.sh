@@ -177,6 +177,10 @@ build_one() {
     # history per output directory, and sharing one directory between the
     # disk and tar invocations makes the second build exit silently as
     # "already built". Artifacts are consolidated into OUTPUT_DIR afterwards.
+    # (The SHARED incremental tree cache is separate: same cache key for
+    # both formats — distro~release~arch~image, no format component — so
+    # the tar invocation reuses the disk invocation's cached OS tree and
+    # skips the package installation. Output dirs stay split regardless.)
     local subdir="${OUTPUT_DIR}/.${fmt}"
     mkdir -p "${subdir}"
     echo "==> mkosi build (format=${fmt})"
@@ -190,11 +194,21 @@ build_one() {
         CACHE_ARGS+=(--cache-dir="${MKOSI_CACHE_DIR}")
         echo "mkosi cache dir: ${MKOSI_CACHE_DIR}"
     fi
+    # Incremental reuse is declared in mkosi.conf ([Build] Incremental=yes);
+    # MKOSI_INCREMENTAL=0 forces this one build back to a full install
+    # (debugging escape hatch; the cache dir itself is left alone).
+    INCR_ARGS=()
+    if [[ "${MKOSI_INCREMENTAL:-1}" == "0" ]]; then
+        INCR_ARGS+=(--incremental=no)
+        echo "mkosi incremental: disabled for this build (MKOSI_INCREMENTAL=0)"
+    else
+        echo "mkosi incremental: enabled (tar reuses the disk build's cached tree)"
+    fi
     # MKOSI_DEBUG=1 enables mkosi --debug (verbose step/command logging).
     if [[ "${MKOSI_DEBUG:-0}" == "1" ]]; then
-        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --debug "${CACHE_ARGS[@]}" --format="${fmt}" --output-directory="${subdir}")
+        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --debug "${CACHE_ARGS[@]}" "${INCR_ARGS[@]}" --format="${fmt}" --output-directory="${subdir}")
     else
-        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build "${CACHE_ARGS[@]}" --format="${fmt}" --output-directory="${subdir}")
+        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build "${CACHE_ARGS[@]}" "${INCR_ARGS[@]}" --format="${fmt}" --output-directory="${subdir}")
     fi
     # A build may (re)write its package manifest next to the artifact.
     local m
@@ -217,9 +231,12 @@ build_one() {
 }
 
 # Both artifacts must come from the same package set: same snapshot, same
-# seed, same SOURCE_DATE_EPOCH, back to back. Comparing the two manifests
-# catches accidental input drift between the disk and tar invocations (they
-# are separate mkosi runs because mkosi emits one format per invocation).
+# seed, same SOURCE_DATE_EPOCH, back to back — and since alpha.11 the same
+# incremental tree (the tar invocation reuses the disk invocation's cached
+# OS tree, so same-tree is structural, not just same-inputs). Comparing the
+# two manifests still guards the contract: it catches accidental input
+# drift between the disk and tar invocations (they are separate mkosi runs
+# because mkosi emits one format per invocation).
 compare_manifests() {
     local a="${OUTPUT_DIR}/manifest-disk.json" b="${OUTPUT_DIR}/manifest-tar.json"
     if [[ ! -f "${a}" || ! -f "${b}" ]]; then

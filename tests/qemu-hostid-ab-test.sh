@@ -250,6 +250,16 @@ boot_phase() { # $1 = phase label (a|b|c)
                 SSH_OUT="$(ssh_guest "echo SSH_LOGIN_OK")"
                 if grep -qx 'SSH_LOGIN_OK' <<< "${SSH_OUT}"; then
                     echo "PASS: phase ${phase}: admin SSH key login works"
+                    # Durability: the guest may have just minted state
+                    # (firstboot hostid/keys in phase A). The harness
+                    # SIGTERMs QEMU right after the probes, so flush the
+                    # guest now — otherwise btrfs's 30s commit window
+                    # loses the mint and a later host-side read sees a
+                    # stale disk. Belt and braces beside firstboot's own
+                    # post-mint sync (same durability rationale as the
+                    # post-bless sync).
+                    ssh_guest "sudo sync" >/dev/null 2>&1 || true
+                    sleep 5
                     return 0
                 fi
                 if (( SECONDS - start >= TIMEOUT )); then

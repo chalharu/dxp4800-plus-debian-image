@@ -783,6 +783,8 @@ check_grep .github/workflows/ci.yml 'zfs-import-cache.service' "ci proves the zf
 check_grep .github/workflows/ci.yml 'site-network' "ci slot-apply stages the site network fixture"
 check_grep .github/workflows/ci.yml 'localtime links' "ci slot-apply proves the timezone link on the deployed bytes"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'boot_id' "firstboot trace records the boot id"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'persist synced after provisioning' "firstboot syncs after minting (mint survives unclean shutdown)"
+check_grep tests/qemu-hostid-ab-test.sh 'sudo sync' "hostid harness flushes the guest before SIGTERM (mint reaches stable storage)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'FAILED before completing' "firstboot records failures, not just success"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'ssh-keygen -lf' "firstboot trace fingerprints kept keys"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-firstboot.service 'After=local-fs.target persist.mount' "firstboot orders after persist.mount"
@@ -942,6 +944,9 @@ check_grep .github/workflows/ci.yml 'usr/bin/login' "ci proves login files exist
 check_grep docs/qemu.md "can't exec /bin/login" "qemu docs cover the getty regression"
 check_grep docs/build.md 'etc/pam.d/login' "build docs name the login package contents"
 check_grep builder/mkosi.conf 'UnifiedKernelImages=unsigned' "mkosi builds unsigned UKIs (v27 maps yes->signed!)"
+check_grep builder/mkosi.conf 'Incremental=yes' "mkosi reuses the cached OS tree between the disk and tar invocations (alpha.11 build time)"
+check_grep builder/build.sh 'MKOSI_INCREMENTAL' "build.sh documents the incremental escape hatch (MKOSI_INCREMENTAL=0)"
+check_grep docs/build.md 'Incremental=yes' "build docs explain the shared incremental tree (tar reuses disk)"
 if grep -qE '^UnifiedKernelImages=yes' builder/mkosi.conf; then
     bad "mkosi.conf still uses UnifiedKernelImages=yes (means signed in v27)"
 else
