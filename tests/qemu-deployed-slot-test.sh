@@ -12,7 +12,9 @@
 #   2. the admin user logs in over SSH with key auth (real sshd, real key);
 #   3. the UKI is blessed (counted file renamed back to the plain name).
 # It also proves journal observability: the bless reason is read back over
-# SSH with journalctl (a red run stays diagnosable after boot).
+# SSH with journalctl (a red run stays diagnosable after boot). The site
+# identity (alpha.9 network/timezone, alpha.10 hostname) is staged by the
+# same deploy and asserted on the deployed bytes and in the guest.
 #
 # Layout (built on the host, requires root or passwordless sudo for
 # loop devices, btrfs and mounts — same privilege level as a real deploy):
@@ -109,6 +111,17 @@ trap cleanup EXIT
 ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q
 ADMIN_PUB="${WORK}/admin.pub"
 
+# Image default first (alpha.10): an UNSET hostname must keep the image
+# default, so prove the tarball itself still carries dxp4800 — the deploy
+# below then proves a SET hostname overwrites it.
+HN_TAR="$(tar -tf "${TAR}" 2>/dev/null | grep -E '(^|\./)etc/hostname$' | head -n 1 || true)"
+if [[ -n "${HN_TAR}" && "$(tar -xOf "${TAR}" "${HN_TAR}" 2>/dev/null | tr -d '\n')" == "dxp4800" ]]; then
+    echo "PASS: image default hostname is dxp4800 (unset keeps the default)"
+else
+    echo "FAIL: tarball etc/hostname is not the image default (entry: '${HN_TAR:-<none>}')" >&2
+    exit 1
+fi
+
 # --- 1. partition the disk -------------------------------------------------
 truncate -s 6G "${RAW}"
 sfdisk "${RAW}" >/dev/null <<'EOF'
@@ -138,11 +151,13 @@ if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
 # read-only and the slot fstab does not know the site path. Plus the alpha.9
 # site network identity: a .network fixture matching nothing (it must not
 # disturb the QEMU DHCP the SSH probes ride on; presence + content are the
-# assertions) and TIMEZONE=Asia/Tokyo (localtime symlink assertion).
+# assertions) and TIMEZONE=Asia/Tokyo (localtime symlink assertion). Plus
+# the alpha.10 site hostname: HOSTNAME=qemu-nas102 (/etc/hostname assertion
+# on the deployed bytes and in the guest).
 mkdir -p "${WORK}/site-network"
 printf '%s\n' "[Match]" "Name=nonexistent99" "" "[Network]" "DHCP=yes" \
     > "${WORK}/site-network/10-test-site.network"
-printf 'MOUNTPOINT_DIRS="/mnt/tank"\nTIMEZONE="Asia/Tokyo"\nNETWORK_DIR="%s"\n' \
+printf 'MOUNTPOINT_DIRS="/mnt/tank"\nTIMEZONE="Asia/Tokyo"\nNETWORK_DIR="%s"\nHOSTNAME="qemu-nas102"\n' \
     "${WORK}/site-network" > "${WORK}/site-update.conf"
 "${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot a --image "${TAR}" \
     "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" \
@@ -186,6 +201,22 @@ if [[ -d "${WORK}/mnt/@slot-a/mnt/tank" ]]; then
     echo "PASS: skeleton dir present in deployed slot: @slot-a/mnt/tank"
 else
     echo "FAIL: skeleton dir @slot-a/mnt/tank missing (MOUNTPOINT_DIRS not honored?)" >&2
+    exit 1
+fi
+# Hostname proof on the deployed bytes (alpha.10): the declared site name
+# lands in the slot, and no stale image-default reference survives in
+# /etc/hosts.
+if [[ "$("${SUDO[@]}" cat "${WORK}/mnt/@slot-a/etc/hostname")" == "qemu-nas102" ]]; then
+    echo "PASS: declared hostname staged in deployed slot: @slot-a/etc/hostname"
+else
+    echo "FAIL: @slot-a/etc/hostname is not the declared site hostname" >&2
+    exit 1
+fi
+if [[ ! -f "${WORK}/mnt/@slot-a/etc/hosts" ]] \
+    || ! "${SUDO[@]}" grep -qw "dxp4800" "${WORK}/mnt/@slot-a/etc/hosts"; then
+    echo "PASS: no stale image-default hostname reference in slot /etc/hosts"
+else
+    echo "FAIL: slot /etc/hosts still references the image default hostname" >&2
     exit 1
 fi
 printf '%s\n' "[Match]" "Name=en* eth*" "" "[Network]" "DHCP=yes" \
@@ -453,6 +484,18 @@ while true; do
             echo "PASS: site network file + Asia/Tokyo localtime staged in guest"
         else
             echo "FAIL: site network identity missing in guest (probe: '${NET_PROBE}')" >&2
+            break
+        fi
+        # Site hostname must arrive via the deploy (alpha.10): the guest
+        # answers the declared name from /etc/hostname.
+        HN_PROBE="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            "admin@127.0.0.1" "test \"\$(cat /etc/hostname)\" = 'qemu-nas102' && echo HOSTNAME_OK" 2>/dev/null || true)"
+        if grep -qx 'HOSTNAME_OK' <<< "${HN_PROBE}"; then
+            echo "PASS: declared site hostname live in guest (/etc/hostname)"
+        else
+            echo "FAIL: site hostname missing in guest (probe: '${HN_PROBE}')" >&2
             break
         fi
         BLESS_JOURNAL="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \

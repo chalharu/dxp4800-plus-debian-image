@@ -33,9 +33,16 @@ subvolume reports `/dev/xxx[/@slot-y]`; the suffix is stripped, so a
 copied `findmnt` value also works as an explicit `--root-dev`) and is
 verified as btrfs even in a dry-run — a wrong device refuses before any
 plan prints.
-`--config update.conf` (from site configuration) adds UKI signing keys, the
-`POOLS` list, and is written into the slot as
-`/etc/dxp4800/zfs-pools.conf` for the boot health gate. `--ssh-key`
+`--config update.conf` (from site configuration) feeds the deploy: UKI
+signing keys (build-time only, never written into the slot), the `POOLS`
+list (written into the slot as `/etc/dxp4800/zfs-pools.conf` for the boot
+health gate), `MOUNTPOINT_DIRS` (skeleton directories created in the slot),
+`NETWORK_DIR` (site `.network` files installed into the slot's
+`/etc/systemd/network/`), `TIMEZONE` (zoneinfo name linked as the slot's
+`/etc/localtime`), and `HOSTNAME` (written into the slot's
+`/etc/hostname`; the slot's `/etc/hosts` is aligned only when it
+references the image default name — the stock image carries no such
+reference). `--ssh-key`
 installs the admin public key into the slot; with `--admin-user <name>`
 the updater additionally provisions that key-only login (user +
 `Match User` sshd mapping + NOPASSWD sudo, posture unchanged —
@@ -62,16 +69,24 @@ unreachable / showed UTC after a reboot) is over.
 
 What it does: verifies the checksum, recreates `@slot-<x>` read-write,
 extracts the tarball, ensures every fstab mountpoint plus every declared
-`MOUNTPOINT_DIRS` skeleton directory exists in the slot, installs
+`MOUNTPOINT_DIRS` skeleton directory exists in the slot, stages the site
+identity (network files, timezone link, hostname; `/etc/hosts` is aligned
+only when it references the image default), installs
 key/gate config, picks the newest
 `vmlinuz` plus its initrd (a loose `initrd.img-*`, or `.initrd`
 extracted from the bundled UKI when the tarball ships none — see the
 `/boot` contract in [docs/build.md](build.md)), removes BOTH the previous blessed
-(plain-name) and counted UKIs of that slot (a stale plain-name file would
+(plain-name) and counted UKIs of that slot — both the pre-generation plain
+names and the generation-ordered names — so a stale file can neither match
+the loader glob nor sort as a good entry (a stale plain-name file would
 match the loader default glob and boot an old kernel — or bypass boot
-counting), builds `/EFI/Linux/dxp4800-slot-<x>+<tries>.efi` with ukify
-(`... rootflags=subvol=@slot-<x>,degraded ro`), sets `loader.conf` default
-to the new slot, seals the slot read-only.
+counting), builds `/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi` with ukify
+(`... rootflags=subvol=@slot-<x>,degraded ro`, `<gen>` is the per-deploy
+generation: max generation on the ESP + 1, so the just-deployed slot sorts
+newest), refreshes `loader.conf` WITHOUT a pinned `default` line (pinning a
+slot glob would re-select even a counter-exhausted entry and the loader
+would loop on the broken slot instead of falling back — see Rollback
+below), seals the slot read-only.
 
 ## Rollback (automatic)
 
@@ -111,7 +126,7 @@ to the new slot, seals the slot read-only.
 | Failure phase | What drives the return | Notes |
 | --- | --- | --- |
 | Bootloader cannot load the UKI (corrupt file) | systemd-boot itself (tries the next entry) | No counter is consumed for an unloadable entry; the fallback is immediate. |
-| Kernel panic before userspace (e.g. unmountable root) | `panic=60` kernel cmdline (deployed slots) → reboot → attempt consumed → fallback after tries | Panic-timeout reboot, not orderly shutdown. An oops is deliberately NOT escalated (`oops=panic` would reboot-loop a blessed slot with no counter to stop it). |
+| Kernel panic before userspace (e.g. broken init handoff — no working init; the scenario-B harness rebuilds the slot UKI with rdinit pointing nowhere) | `panic=60` kernel cmdline (deployed slots) → reboot 60s after the panic → attempt consumed → fallback after tries | Panic-timeout reboot, not orderly shutdown. An oops is deliberately NOT escalated (`oops=panic` would reboot-loop a blessed slot with no counter to stop it). An unmountable root instead lands in initrd emergency, which `rd.emergency=reboot` turns into a reboot (otherwise it prompts forever on serial). |
 | initrd emergency (root cannot mount) | `rd.emergency=reboot` kernel cmdline → reboot instead of the emergency prompt | Without it the boot would hang at the emergency shell with nobody to answer. |
 | Hang with no panic and no emergency (wedged driver, deadlock) | NOT covered | Needs a hardware watchdog (`RuntimeWatchdogSec=` + TCO driver); explicitly out of scope until a driver + QEMU proof exists. |
 | Gate failure on a counted boot (pool import, health, bless) | `dxp4800-boot-complete` fails → `OnFailure=` → `dxp4800-autoreboot` sleeps the grace (cancellable with `systemctl stop`) → `FailureAction=reboot-force` (PID1, no logind/D-Bus) → attempt consumed → fallback after tries | Grace default 60s (`REBOOT_GRACE` in `/etc/dxp4800/boot-gate.conf`); `AUTO_REBOOT=0` disables. |

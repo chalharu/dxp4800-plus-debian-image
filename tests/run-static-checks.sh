@@ -303,6 +303,48 @@ fi
 rm -rf /tmp/site-net /tmp/site-net-empty
 rm -f /tmp/site-net.conf /tmp/site-net-bad.conf /tmp/site-net-bad2.conf /tmp/site-net-bad3.conf /tmp/site-net-bad4.conf
 
+echo "== updater hostname (alpha.10) =="
+# host.conf HOSTNAME is staged as the slot's /etc/hostname at deploy time;
+# dry-run fixtures prove the plan lines and the fail-closed rejections.
+printf 'HOSTNAME="nas102"\n' > /tmp/site-hn.conf
+HN_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --config /tmp/site-hn.conf --dry-run 2>/dev/null || true)"
+if grep -qF "set @slot-a/etc/hostname to 'nas102'" <<< "${HN_OUT}"; then
+    ok "updater dry-run lists the hostname write"
+else
+    bad "updater dry-run lists the hostname write"
+fi
+HN_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
+if grep -qF "no HOSTNAME declared; slot keeps the image default (dxp4800)" <<< "${HN_OUT}"; then
+    ok "updater dry-run keeps the image hostname without a declaration"
+else
+    bad "updater dry-run keeps the image hostname without a declaration"
+fi
+printf 'HOSTNAME="NAS102"\n' > /tmp/site-hn-bad.conf
+if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --config /tmp/site-hn-bad.conf --dry-run >/dev/null 2>&1; then
+    bad "updater refuses an uppercase HOSTNAME (must fail closed)"
+else
+    ok "updater refuses an uppercase HOSTNAME (must fail closed)"
+fi
+printf 'HOSTNAME="-nas102"\n' > /tmp/site-hn-bad2.conf
+if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --config /tmp/site-hn-bad2.conf --dry-run >/dev/null 2>&1; then
+    bad "updater refuses a leading-hyphen HOSTNAME (must fail closed)"
+else
+    ok "updater refuses a leading-hyphen HOSTNAME (must fail closed)"
+fi
+printf 'HOSTNAME="nas102-"\n' > /tmp/site-hn-bad3.conf
+if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --config /tmp/site-hn-bad3.conf --dry-run >/dev/null 2>&1; then
+    bad "updater refuses a trailing-hyphen HOSTNAME (must fail closed)"
+else
+    ok "updater refuses a trailing-hyphen HOSTNAME (must fail closed)"
+fi
+printf 'HOSTNAME="%s"\n' "$(python3 -c 'print("n"*64)')" > /tmp/site-hn-bad4.conf
+if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --config /tmp/site-hn-bad4.conf --dry-run >/dev/null 2>&1; then
+    bad "updater refuses an overlong HOSTNAME (must fail closed)"
+else
+    ok "updater refuses an overlong HOSTNAME (must fail closed)"
+fi
+rm -f /tmp/site-hn.conf /tmp/site-hn-bad.conf /tmp/site-hn-bad2.conf /tmp/site-hn-bad3.conf /tmp/site-hn-bad4.conf
+
 echo "== updater hostid seeding (alpha.9 problem 1) =="
 # Deploy-time third of the identity chain: dry-run must name it, and the
 # seed function (extracted and run against fixture dirs) must plant /
@@ -627,6 +669,25 @@ check_grep updater/update.sh 'never overwritten' "updater never overwrites @pers
 check_grep updater/update.sh 'DXP4800_HOSTID_SRC' "updater seeding is hermetic-testable (test hook)"
 check_grep updater/update.sh 'etc/localtime' "updater links the slot localtime"
 check_grep updater/update.sh 'etc/systemd/network' "updater installs site network files into the slot"
+check_grep updater/update.sh 'HOSTNAME=""' "updater declares the hostname key (empty default)"
+check_grep updater/update.sh 'is not a valid hostname' "updater refuses a malformed HOSTNAME"
+check_grep updater/update.sh 'etc/hostname' "updater writes the slot hostname"
+check_grep updater/update.sh 'aligning image-default reference' "updater aligns /etc/hosts only when it references the image default"
+check_grep config/update.conf.example 'HOSTNAME=""' "config example documents the hostname key"
+check_grep config/host.conf.example 'written into the deployed slot' "host.conf.example says the updater applies HOSTNAME"
+# Code-verified (PR body records the result): nothing that ships image
+# bytes references the default name in /etc/hosts, so the updater's hosts
+# alignment is a no-op guard unless a Debian base adds a 127.0.1.1 line.
+if [[ -f builder/mkosi.skeleton/etc/hosts ]] && grep -qw "dxp4800" builder/mkosi.skeleton/etc/hosts; then
+    bad "skeleton /etc/hosts references the image default name (updater must align it)"
+else
+    ok "image ships no /etc/hosts reference to the image default name"
+fi
+if grep -rq "etc/hosts" builder/ installer/ 2>/dev/null; then
+    bad "builder/installer code touches /etc/hosts (updater must align it)"
+else
+    ok "no builder/installer code touches /etc/hosts"
+fi
 check_grep updater/update.sh 'dxp4800-g' "updater names slot UKIs with a deploy generation"
 check_grep updater/update.sh 'max ESP generation' "updater derives the generation from the ESP"
 check_grep updater/update.sh 'no pinned default' "updater leaves loader.conf without a pinned default"
@@ -704,6 +765,10 @@ check_grep builder/mkosi.skeleton/etc/systemd/system/systemd-logind.service.d/dx
 check_grep tests/qemu-deployed-slot-test.sh 'LOGIN1_OK' "deployed-slot test proves login1 answers in the guest"
 check_grep tests/qemu-deployed-slot-test.sh 'LOCALE_OK' "deployed-slot test proves the site locales in the guest"
 check_grep tests/qemu-deployed-slot-test.sh 'NETIDENT_OK' "deployed-slot test proves the staged site network identity"
+check_grep tests/qemu-deployed-slot-test.sh 'HOSTNAME="qemu-nas102"' "deployed-slot test deploys with a declared site hostname"
+check_grep tests/qemu-deployed-slot-test.sh 'declared hostname staged in deployed slot' "deployed-slot test asserts the hostname on the deployed bytes"
+check_grep tests/qemu-deployed-slot-test.sh 'image default hostname is dxp4800' "deployed-slot test proves the image default survives when unset"
+check_grep tests/qemu-deployed-slot-test.sh 'HOSTNAME_OK' "deployed-slot test proves the site hostname in the guest"
 check_grep tests/qemu-deployed-slot-test.sh 'no systemd-logind start failure' "deployed-slot test fails on logind start failures"
 check_grep tests/qemu-hostid-ab-test.sh 'phase C: guest tracks the live' "A/B hostid test has the negative control (guest follows @persist)"
 check_grep tests/qemu-hostid-ab-test.sh 'never overwrite' "A/B hostid test proves the updater preserves @persist/hostid"
@@ -862,6 +927,10 @@ check_grep tests/qemu-deployed-slot-test.sh 'SKELETON_OK' "deployed-slot test pr
 check_grep .github/workflows/ci.yml 'site-update.conf' "ci slot-apply deploys with a skeleton site config"
 check_grep .github/workflows/ci.yml 'skeleton present' "ci slot-apply proves the skeleton on the deployed bytes"
 check_grep docs/update-rollback.md 'MOUNTPOINT_DIRS' "rollback docs explain the skeleton key"
+check_grep docs/update-rollback.md 'HOSTNAME' "rollback docs explain the hostname key"
+check_grep docs/update-rollback.md 'dxp4800-g<gen>-slot' "rollback docs name the generation-ordered UKI"
+check_grep docs/update-rollback.md 'WITHOUT a pinned' "rollback docs say loader.conf carries no pinned default"
+check_grep docs/update-rollback.md 'broken init handoff' "rollback docs describe scenario B as the init-handoff panic (code-correct)"
 check_grep tests/qemu-boot-test.sh "can't exec /bin/login" "plain QEMU test fails on getty login exec failures"
 check_grep .github/workflows/ci.yml 'usr/bin/login' "ci proves login files exist in the tarball"
 check_grep docs/qemu.md "can't exec /bin/login" "qemu docs cover the getty regression"

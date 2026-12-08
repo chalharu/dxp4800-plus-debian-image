@@ -38,6 +38,15 @@ NETWORK_DIR=""
 # time). Empty (default) keeps the image default (UTC).
 TIMEZONE=""
 
+# HOSTNAME: site hostname written into the slot's /etc/hostname at deploy
+# time (alpha.10). Lowercase letters, digits and hyphens, 1-63 characters,
+# never starting or ending with a hyphen; anything else fails closed.
+# Empty (default) keeps the image default (dxp4800). When the slot's
+# /etc/hosts carries a reference to the image default name (the stock
+# image ships none, so this is normally a no-op guard), it is rewritten
+# to match.
+HOSTNAME=""
+
 # Optional UKI signing hook for a future Secure Boot enablement.
 # Secure Boot is OFF by design; these stay unset for unsigned UKIs.
 #SecureBootPrivateKey=/etc/dxp4800/uki-signing/db.key
