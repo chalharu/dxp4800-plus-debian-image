@@ -990,6 +990,7 @@ check_grep .github/workflows/ci.yml 'timeout-minutes: 20' "ci rollback job has a
 check_grep .github/workflows/ci.yml 'needs: \[build\]' "QEMU jobs run after the build (artifacts first, guests in parallel)"
 check_grep .github/workflows/ci.yml 'needs: \[lint, build, qemu-boot-md, qemu-deployed, qemu-hostid, qemu-rollback\]' "publish waits for build plus every QEMU job"
 check_grep .github/workflows/ci.yml 'actions/cache@v' "ci caches apt debs and the mkosi build cache"
+check_grep .github/workflows/ci.yml 'qemu-system-x86 ovmf btrfs-progs mdadm' "ci installs the QEMU/ESP/SSH stack in every QEMU job"
 check_grep .github/workflows/ci.yml 'rev-parse HEAD:builder' "ci keys the mkosi cache on the builder tree"
 check_grep .github/workflows/ci.yml '!startsWith' "ci skips cache restores on tag builds (release safety)"
 check_grep .github/workflows/ci.yml 'lookup-only' "ci models the tag rule in the cache input (audit-visible)"

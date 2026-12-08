@@ -707,7 +707,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify
+            dosfstools openssh-client systemd-ukify systemd-boot-efi
       - name: QEMU boot test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
@@ -793,7 +793,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify
+            dosfstools openssh-client systemd-ukify systemd-boot-efi
       - name: QEMU deployed-slot acceptance test
         # End-to-end proof of the alpha.6 acceptance criteria on a slot
         # deployed by update.sh: /persist mounted, admin SSH key login works,
@@ -857,7 +857,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify
+            dosfstools openssh-client systemd-ukify systemd-boot-efi
       - name: QEMU host identity (A/B) test
         # Alpha.9 problem 1 end-to-end: both slots must present the same
         # @persist/hostid, and the guest must track the live value. Three
@@ -923,7 +923,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify
+            dosfstools openssh-client systemd-ukify systemd-boot-efi
       - name: QEMU automatic rollback test
         # Rollback V2 acceptance: a counted gate failure must reboot the
         # guest until the loader falls back (scenario A: nonexistent pool,
