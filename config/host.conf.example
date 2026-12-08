@@ -8,7 +8,8 @@
 # Generic defaults compiled into the image are: hostname "dxp4800",
 # ZFS ARC max 2 GiB, zram 4 GiB (zstd).
 
-# Hostname applied by site configuration after install (image default: dxp4800).
+# Hostname written into the deployed slot's /etc/hostname by the updater
+# at deploy time (image default: dxp4800).
 HOSTNAME="nas-example"
 
 # ZFS ARC ceiling in bytes (image default compiled in: 2147483648 = 2 GiB).
