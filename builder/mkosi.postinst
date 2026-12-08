@@ -15,6 +15,15 @@
 #      hardware while the installer-built slot worked. (updater/update.sh
 #      and installer/install.sh re-ensure the same set from the deployed
 #      fstab as belt-and-braces; this is the image-side root guarantee.)
+#   5. /etc/hostid is a symlink to /persist/hostid, never a build-time
+#      value. zfsutils-linux's postinst mints a random /etc/hostid during
+#      the image build, so every release baked a different hostid and the
+#      pool read each slot switch as "in use by another system" (import
+#      refused until -f). The stable identity lives in @persist, generated
+#      once by firstboot and shared by both slots; the symlink dangles
+#      until then, like the /persist/ssh host keys before firstboot runs.
+#   6. The site locales (en_US.UTF-8, ja_JP.UTF-8) are generated with the
+#      image's own localedef, so client-sent LC_ALL values resolve.
 set -euo pipefail
 
 : "${BUILDROOT:?BUILDROOT must be set by mkosi}"
@@ -61,3 +70,35 @@ while read -r fs mp rest || [[ -n "${fs:-}" ]]; do
     mkdir -p "${BUILDROOT}${mp}"
 done < "${BUILDROOT}/etc/fstab"
 echo "postinst: fstab mountpoints ensured"
+
+# 5. Never ship a build-time hostid: point /etc/hostid at the shared
+# @persist identity instead (firstboot materializes it; updater seeds it).
+# A dangling symlink at rest is intended (same as /etc/resolv.conf).
+rm -f "${BUILDROOT}/etc/hostid"
+ln -s /persist/hostid "${BUILDROOT}/etc/hostid"
+echo "postinst: /etc/hostid -> /persist/hostid (no build-time ZFS identity)"
+
+# 6. Generate the site locales (alpha.9). An SSH client sending
+# LC_ALL=en_US.UTF-8 meets "cannot change locale" on every shell unless
+# the image generated that locale. The locales package ships a stock
+# /etc/locale.gen with everything commented (and a skeleton file could
+# not survive: the package install lays down after the skeleton) — so the
+# entries are ensured here and generated with the IMAGE's own localedef
+# (never the host's: data format follows the image glibc).
+#
+# Placement matters: mkosi.build runs inside a VOLATILE overlay (upper
+# discarded afterwards; only DESTDIR persists), so a locale-gen there
+# prints success and leaves nothing behind — exactly the alpha.9 red run.
+# postinst runs on the plain tree, so plain `chroot` (coreutils, always
+# on the build host) reaches the image binaries with no new dependency.
+# en_US.UTF-8 (client default) and ja_JP.UTF-8 (site).
+LOCALE_GEN="${BUILDROOT}/etc/locale.gen"
+for want in "en_US.UTF-8 UTF-8" "ja_JP.UTF-8 UTF-8"; do
+    grep -qxF "${want}" "${LOCALE_GEN}" 2>/dev/null \
+        || echo "${want}" >> "${LOCALE_GEN}"
+done
+[[ -x "${BUILDROOT}/usr/sbin/locale-gen" ]] \
+    || { echo "postinst: ERROR: ${BUILDROOT}/usr/sbin/locale-gen missing (package locales?)" >&2; exit 1; }
+chroot "${BUILDROOT}" /usr/sbin/locale-gen \
+    || { echo "postinst: ERROR: locale-gen failed inside the image" >&2; exit 1; }
+echo "postinst: en_US.UTF-8 + ja_JP.UTF-8 generated"

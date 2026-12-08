@@ -17,6 +17,27 @@ POOLS=""
 # '..' (the updater refuses the whole deploy otherwise).
 MOUNTPOINT_DIRS=""
 
+# Site network identity (alpha.9). The slot's only writable moment is the
+# deploy, so the static IP and timezone are staged here instead of being
+# hand-copied into each new slot afterwards (hand-copies were forgotten
+# until the NAS went unreachable / showed UTC after a reboot).
+#
+# NETWORK_DIR: directory of site .network files, installed into the slot's
+# /etc/systemd/network/ (regular files named <name>.network only; a set
+# dir with no .network files fails closed). A site file sorts before the
+# image default 20-igc.network, so for an interface both match the site
+# file wins (networkd applies the lexically first match): e.g. a site
+# 10-lan.network matching enp6s0 overrides image DHCP on that port, while
+# unmatched ports still use 20-igc.network. Empty (default) installs
+# nothing.
+NETWORK_DIR=""
+
+# TIMEZONE: zoneinfo name for the slot clock (e.g. Asia/Tokyo), linked as
+# the slot's /etc/localtime (relative symlink, Debian convention). Must
+# exist in the deployed slot's /usr/share/zoneinfo (validated at deploy
+# time). Empty (default) keeps the image default (UTC).
+TIMEZONE=""
+
 # Optional UKI signing hook for a future Secure Boot enablement.
 # Secure Boot is OFF by design; these stay unset for unsigned UKIs.
 #SecureBootPrivateKey=/etc/dxp4800/uki-signing/db.key

@@ -135,8 +135,15 @@ SHA_ARGS=()
 if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
 # Site skeleton for the pool root mountpoint (alpha.8 way 3): the deployed
 # slot must carry /mnt/tank in its own bytes, because a sealed slot is
-# read-only and the slot fstab does not know the site path.
-printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > "${WORK}/site-update.conf"
+# read-only and the slot fstab does not know the site path. Plus the alpha.9
+# site network identity: a .network fixture matching nothing (it must not
+# disturb the QEMU DHCP the SSH probes ride on; presence + content are the
+# assertions) and TIMEZONE=Asia/Tokyo (localtime symlink assertion).
+mkdir -p "${WORK}/site-network"
+printf '%s\n' "[Match]" "Name=nonexistent99" "" "[Network]" "DHCP=yes" \
+    > "${WORK}/site-network/10-test-site.network"
+printf 'MOUNTPOINT_DIRS="/mnt/tank"\nTIMEZONE="Asia/Tokyo"\nNETWORK_DIR="%s"\n' \
+    "${WORK}/site-network" > "${WORK}/site-update.conf"
 "${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot a --image "${TAR}" \
     "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" \
     --ssh-key "${ADMIN_PUB}" --admin-user admin --tries 3 \
@@ -308,6 +315,17 @@ while true; do
             echo "FAIL: '${PERSIST_MARKER}' missing on serial (/persist not mounted?)" >&2
             break
         fi
+        # logind must START (alpha.9 problem 2): the pre-fix image fails
+        # this unit on every boot (StateDirectory on the read-only root),
+        # which is exactly the outage behind the hardware reboot hang.
+        # Capture-then-grep (never `grep -q` on the live-serial pipe).
+        LOGIND_FAILED="$(grep -c -E 'Failed to start systemd-logind\.service' "${SERIAL_LOG}" 2>/dev/null || true)"
+        if [[ "${LOGIND_FAILED}" == "0" ]]; then
+            echo "PASS: no systemd-logind start failure on serial"
+        else
+            echo "FAIL: systemd-logind failed to start ${LOGIND_FAILED}x on serial" >&2
+            break
+        fi
         # SSH acceptance: the admin key login must work against the guest.
         # Polled until the deadline (sshd/DHCP can lag multi-user.target);
         # capture-then-grep, never `ssh | grep -q` (grep -q quitting early
@@ -380,6 +398,61 @@ while true; do
             echo "PASS: /mnt/tank skeleton present in booted slot"
         else
             echo "FAIL: /mnt/tank missing in booted slot (probe: '${SKEL_PROBE}')" >&2
+            break
+        fi
+        # Diagnostics bundle (alpha.9): login1/logind state is printed
+        # ALWAYS (not only on failure) so a red run stays diagnosable from
+        # the CI log alone — the alpha.5 lesson applied to the logind
+        # outage (hardware reboot hang + repeated QEMU start failures).
+        echo "--- guest logind/dbus diagnostics (informational) ---"
+        ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            "admin@127.0.0.1" "systemctl show systemd-logind.service -p ActiveState,SubState --value 2>&1; echo '--'; journalctl -u systemd-logind.service --no-pager -o short-monotonic 2>/dev/null | tail -n 25; echo '--'; busctl --system list 2>/dev/null | grep -i login1 || echo '(no login1 name on the system bus)'; echo '--'; ls -ld /var/lib/systemd/linger 2>&1; od -c /etc/machine-id 2>&1 | head -2" \
+            2>/dev/null || true
+        echo "--- end diagnostics ---"
+        # Login management must ANSWER (alpha.9 problem 2): on hardware,
+        # `systemctl reboot` hung 30s-1min on two login1 D-Bus timeouts
+        # because logind could never start (StateDirectory on the
+        # read-only root). loginctl responding proves the endpoint that
+        # timed out is live; ActiveState=active proves the unit (no
+        # Restart=always loop). Response presence is asserted, never
+        # latency (timing asserts would flake).
+        LOGIN1_PROBE="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            "admin@127.0.0.1" "systemctl show systemd-logind.service -p ActiveState --value && loginctl --no-pager list-sessions >/dev/null && echo LOGIN1_OK" 2>/dev/null || true)"
+        if grep -qx 'LOGIN1_OK' <<< "${LOGIN1_PROBE}"; then
+            echo "PASS: login1 answers in guest (logind active, loginctl responds)"
+        else
+            echo "FAIL: login1 does not answer in guest (probe: '${LOGIN1_PROBE}')" >&2
+            break
+        fi
+        # Locales must be GENERATED (alpha.9 problem 3): every root shell
+        # on hardware warned 'cannot change locale (en_US.UTF8)' because
+        # the image carried no generated locales for the LC_ALL the
+        # clients send.
+        LOCALE_PROBE="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            "admin@127.0.0.1" "test \"\$(locale -a 2>/dev/null | grep -i -c -x -e 'en_US.utf8' -e 'ja_JP.utf8')\" -eq 2 && echo LOCALE_OK" 2>/dev/null || true)"
+        if grep -qx 'LOCALE_OK' <<< "${LOCALE_PROBE}"; then
+            echo "PASS: en_US.utf8 + ja_JP.utf8 generated in guest"
+        else
+            echo "FAIL: site locales missing in guest (probe: '${LOCALE_PROBE}')" >&2
+            break
+        fi
+        # Site network identity must arrive via the deploy (alpha.9
+        # problem 7): the fixture .network file lands byte-identical in
+        # the slot, and /etc/localtime links the declared zone.
+        NET_PROBE="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            "admin@127.0.0.1" "grep -qx 'Name=nonexistent99' /etc/systemd/network/10-test-site.network && test \"\$(readlink /etc/localtime)\" = '../usr/share/zoneinfo/Asia/Tokyo' && echo NETIDENT_OK" 2>/dev/null || true)"
+        if grep -qx 'NETIDENT_OK' <<< "${NET_PROBE}"; then
+            echo "PASS: site network file + Asia/Tokyo localtime staged in guest"
+        else
+            echo "FAIL: site network identity missing in guest (probe: '${NET_PROBE}')" >&2
             break
         fi
         BLESS_JOURNAL="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \

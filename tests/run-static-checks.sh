@@ -18,7 +18,8 @@ if command -v shellcheck >/dev/null 2>&1; then
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
-            tests/qemu-deployed-slot-test.sh tests/run-static-checks.sh \
+            tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
+            tests/run-static-checks.sh \
             tests/provision-admin-test.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
@@ -247,6 +248,141 @@ else
 fi
 rm -f /tmp/site-skel.conf /tmp/site-skel2.conf /tmp/site-skel-rel.conf /tmp/site-skel-dotdot.conf /tmp/site-skel-root.conf
 
+echo "== updater site network + timezone (alpha.9 problem 7) =="
+# The deploy stages the site static IP and clock while the slot is still
+# writable; dry-run fixtures prove the plan lines and the rejections.
+mkdir -p /tmp/site-net
+printf '%s\n' "[Match]" "Name=nonexistent99" "" "[Network]" "DHCP=yes" \
+    > /tmp/site-net/10-test-site.network
+printf 'MOUNTPOINT_DIRS="/mnt/tank"\nTIMEZONE="Asia/Tokyo"\nNETWORK_DIR="/tmp/site-net"\n' \
+    > /tmp/site-net.conf
+NET_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --config /tmp/site-net.conf --dry-run 2>/dev/null || true)"
+if grep -qF "install site network files into @slot-a/etc/systemd/network/: 10-test-site.network" <<< "${NET_OUT}"; then
+    ok "updater dry-run lists the site network file"
+else
+    bad "updater dry-run lists the site network file"
+fi
+if grep -qF "set @slot-a/etc/localtime -> ../usr/share/zoneinfo/Asia/Tokyo" <<< "${NET_OUT}"; then
+    ok "updater dry-run lists the timezone link"
+else
+    bad "updater dry-run lists the timezone link"
+fi
+NET_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
+if grep -qF "no TIMEZONE declared; slot keeps the image default (UTC)" <<< "${NET_OUT}" \
+    && grep -qF "no NETWORK_DIR declared; no site network files installed" <<< "${NET_OUT}"; then
+    ok "updater dry-run reports no network identity without declarations"
+else
+    bad "updater dry-run reports no network identity without declarations"
+fi
+printf 'TIMEZONE="../../etc"\n' > /tmp/site-net-bad.conf
+if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --config /tmp/site-net-bad.conf --dry-run >/dev/null 2>&1; then
+    bad "updater refuses a path-traversal TIMEZONE (must fail closed)"
+else
+    ok "updater refuses a path-traversal TIMEZONE (must fail closed)"
+fi
+printf 'TIMEZONE="Asia/Tokyo/"\n' > /tmp/site-net-bad2.conf
+if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --config /tmp/site-net-bad2.conf --dry-run >/dev/null 2>&1; then
+    bad "updater refuses a trailing-slash TIMEZONE (must fail closed)"
+else
+    ok "updater refuses a trailing-slash TIMEZONE (must fail closed)"
+fi
+printf 'NETWORK_DIR="/nonexistent-net-dir"\n' > /tmp/site-net-bad3.conf
+if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --config /tmp/site-net-bad3.conf --dry-run >/dev/null 2>&1; then
+    bad "updater refuses a missing NETWORK_DIR (must fail closed)"
+else
+    ok "updater refuses a missing NETWORK_DIR (must fail closed)"
+fi
+mkdir -p /tmp/site-net-empty
+printf 'NETWORK_DIR="/tmp/site-net-empty"\n' > /tmp/site-net-bad4.conf
+if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --config /tmp/site-net-bad4.conf --dry-run >/dev/null 2>&1; then
+    bad "updater refuses an empty NETWORK_DIR (must fail closed)"
+else
+    ok "updater refuses an empty NETWORK_DIR (must fail closed)"
+fi
+rm -rf /tmp/site-net /tmp/site-net-empty
+rm -f /tmp/site-net.conf /tmp/site-net-bad.conf /tmp/site-net-bad2.conf /tmp/site-net-bad3.conf /tmp/site-net-bad4.conf
+
+echo "== updater hostid seeding (alpha.9 problem 1) =="
+# Deploy-time third of the identity chain: dry-run must name it, and the
+# seed function (extracted and run against fixture dirs) must plant /
+# preserve / skip exactly. Hostid files are 4-byte BINARY: fixtures are
+# minted with python3 bytes and assertions compare bytes with cmp.
+SEED_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
+if grep -qF "seed @persist/hostid from the running slot when missing (never overwrite" <<< "${SEED_OUT}"; then
+    ok "updater dry-run names the hostid seeding"
+else
+    bad "updater dry-run names the hostid seeding"
+fi
+SEED_FIX="$(mktemp -d)"; mkdir -p "${SEED_FIX}/persist"
+python3 -c "import sys; sys.stdout.buffer.write(bytes.fromhex('b2c3d4e5'))" \
+    > "${SEED_FIX}/running-hostid"
+sed -n '/^seed_slot_hostid() {/,/^}/p' updater/update.sh > "${SEED_FIX}/func.sh"
+# Generated fixture file, not a static script (SC1091 would not follow it).
+# shellcheck disable=SC1091
+source "${SEED_FIX}/func.sh"
+if DXP4800_HOSTID_SRC="${SEED_FIX}/running-hostid" seed_slot_hostid "${SEED_FIX}/persist" >/dev/null 2>&1 \
+    && cmp -s "${SEED_FIX}/persist/hostid" "${SEED_FIX}/running-hostid"; then
+    ok "seeding plants the running hostid bytes into a hostid-less @persist"
+else
+    bad "seeding plants the running hostid bytes into a hostid-less @persist"
+fi
+python3 -c "import sys; sys.stdout.buffer.write(bytes.fromhex('deadbeef'))" \
+    > "${SEED_FIX}/armed-hostid"
+if DXP4800_HOSTID_SRC="${SEED_FIX}/armed-hostid" seed_slot_hostid "${SEED_FIX}/persist" >/dev/null 2>&1 \
+    && cmp -s "${SEED_FIX}/persist/hostid" "${SEED_FIX}/running-hostid"; then
+    ok "seeding never overwrites an existing @persist/hostid"
+else
+    bad "seeding never overwrites an existing @persist/hostid"
+fi
+rm -f "${SEED_FIX}/persist/hostid"
+printf 'xx' > "${SEED_FIX}/short-hostid"
+if DXP4800_HOSTID_SRC="${SEED_FIX}/short-hostid" seed_slot_hostid "${SEED_FIX}/persist" >/dev/null 2>&1 \
+    && [[ ! -e "${SEED_FIX}/persist/hostid" ]]; then
+    ok "seeding skips a short running hostid (plants nothing)"
+else
+    bad "seeding skips a short running hostid (plants nothing)"
+fi
+rm -rf "${SEED_FIX}"
+
+echo "== firstboot hostid minting (alpha.9 problem 1) =="
+# Generation / keep / short-keep via a stub zgenhostid (writes 4 binary
+# bytes, the canonical form) and a scratch persist dir (DXP4800_PERSIST_DIR
+# hook): the script must never exit nonzero over an identity failure
+# (login provisioning comes first).
+FB_STUB="$(mktemp -d)"; FB_DIR="$(mktemp -d)"
+# Single quotes are deliberate: this writes a stub script, so the stub's
+# $1/$2/OUT must stay literal until the stub itself runs.
+# shellcheck disable=SC2016
+printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -o) OUT="$2"; shift 2;; *) shift;; esac; done\nprintf "\\241\\262\\303\\324" > "$OUT"\n' \
+    > "${FB_STUB}/zgenhostid"
+chmod +x "${FB_STUB}/zgenhostid"
+if PATH="${FB_STUB}:${PATH}" DXP4800_PERSIST_DIR="${FB_DIR}" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot >/dev/null 2>&1 \
+    && [[ "$(stat -c %s "${FB_DIR}/hostid")" == "4" ]]; then
+    ok "firstboot mints a 4-byte /persist/hostid when missing"
+else
+    bad "firstboot mints a 4-byte /persist/hostid when missing"
+fi
+if PATH="${FB_STUB}:${PATH}" DXP4800_PERSIST_DIR="${FB_DIR}" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot >/dev/null 2>&1 \
+    && [[ "$(stat -c %s "${FB_DIR}/hostid")" == "4" ]] \
+    && grep -q "already present, keeping" "${FB_DIR}/dxp4800-firstboot.log"; then
+    ok "firstboot keeps an existing hostid (never regenerates)"
+else
+    bad "firstboot keeps an existing hostid (never regenerates)"
+fi
+printf 'zz' > "${FB_DIR}/hostid"
+PATH="${FB_STUB}:${PATH}" DXP4800_PERSIST_DIR="${FB_DIR}" \
+    ./builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot >/dev/null 2>&1
+FB_RC=$?
+if [[ "${FB_RC}" -eq 0 ]] && [[ "$(cat "${FB_DIR}/hostid")" == "zz" ]] \
+    && grep -q "too short" "${FB_DIR}/dxp4800-firstboot.log"; then
+    ok "firstboot keeps a short hostid untouched, records it, still exits 0"
+else
+    bad "firstboot keeps a short hostid untouched, records it, still exits 0 (rc=${FB_RC})"
+fi
+rm -rf "${FB_STUB}" "${FB_DIR}"
+
 echo "== updater root-dev btrfs gate (alpha.7 problem 1) =="
 # Hardware: findmnt SOURCE on a booted slot is /dev/nvme0n1p2[/@slot-b];
 # the updater must strip the [subvol] suffix before blkid/mount see it.
@@ -387,6 +523,19 @@ check_grep updater/update.sh "must not list '/' itself" "updater rejects '/' as 
 check_grep updater/update.sh 'create skeleton mountpoint dirs' "updater dry-run lists skeleton dirs"
 check_grep updater/update.sh 'ensure_skeleton_dirs' "updater creates skeleton dirs in the real run"
 check_grep config/update.conf.example 'MOUNTPOINT_DIRS=""' "config example documents the skeleton key"
+check_grep config/update.conf.example 'NETWORK_DIR=""' "config example documents the site network dir key"
+check_grep config/update.conf.example 'TIMEZONE=""' "config example documents the timezone key"
+check_grep config/update.conf.example 'lexically first match' "config example explains the site-file precedence over 20-igc"
+check_grep updater/update.sh 'NETWORK_DIR=""' "updater declares the network dir key (empty default)"
+check_grep updater/update.sh 'TIMEZONE=""' "updater declares the timezone key (empty default)"
+check_grep updater/update.sh 'parse_site_network' "updater validates the site network identity fail-closed"
+check_grep updater/update.sh 'is not a plain zoneinfo name' "updater refuses a non-plain TIMEZONE"
+check_grep updater/update.sh 'holds no .network files' "updater refuses an empty NETWORK_DIR"
+check_grep updater/update.sh 'seed_slot_hostid' "updater seeds @persist/hostid from the running slot"
+check_grep updater/update.sh 'never overwritten' "updater never overwrites @persist/hostid"
+check_grep updater/update.sh 'DXP4800_HOSTID_SRC' "updater seeding is hermetic-testable (test hook)"
+check_grep updater/update.sh 'etc/localtime' "updater links the slot localtime"
+check_grep updater/update.sh 'etc/systemd/network' "updater installs site network files into the slot"
 # Pipefail trap: `producer | grep -q/-m/-L` reads as failure when grep quits
 # early (SIGPIPE 141 on the producer; linter-service flags it as SC2337).
 # Live pipes into grep -q are banned in every repo shell script and in the
@@ -422,7 +571,43 @@ check_grep updater/update.sh 'ROOT_DEV%%' "updater strips the btrfs subvolume su
 check_grep updater/update.sh 'check_root_btrfs' "updater shares one btrfs gate between dry-run and deploy"
 check_grep updater/update.sh 'rootflags=subvol=.*degraded ro' "updater bakes read-only root cmdline"
 check_grep updater/update.sh '\-\-ssh-key' "updater installs admin SSH key into slot"
-check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'dxp4800-firstboot\.log' "firstboot leaves a trace log on /persist"
+# Skeleton enables and masks: explicit symlinks keep the wiring
+# deterministic regardless of distro preset behavior.
+if [[ -L builder/mkosi.skeleton/etc/systemd/system/sockets.target.wants/dbus.socket ]]; then
+    ok "skeleton enables dbus.socket explicitly"
+else
+    bad "skeleton enables dbus.socket explicitly"
+fi
+if [[ -L builder/mkosi.skeleton/etc/systemd/system/multi-user.target.wants/systemd-logind.service ]]; then
+    ok "skeleton enables systemd-logind explicitly"
+else
+    bad "skeleton enables systemd-logind explicitly"
+fi
+for masked in zfs-import-cache.service zfs-import-scan.service; do
+    if [[ -L "builder/mkosi.skeleton/etc/systemd/system/${masked}" ]] \
+        && [[ "$(readlink "builder/mkosi.skeleton/etc/systemd/system/${masked}")" == "/dev/null" ]]; then
+        ok "skeleton masks ${masked} (boot-complete is the sole importer)"
+    else
+        bad "skeleton masks ${masked} (boot-complete is the sole importer)"
+    fi
+done
+check_grep builder/mkosi.skeleton/etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf 'StateDirectory=' "logind drop-in clears the ro-root StateDirectory"
+check_grep builder/mkosi.skeleton/etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf 'Restart=always' "logind drop-in documents the restart loop behind the reboot hang"
+check_grep tests/qemu-deployed-slot-test.sh 'LOGIN1_OK' "deployed-slot test proves login1 answers in the guest"
+check_grep tests/qemu-deployed-slot-test.sh 'LOCALE_OK' "deployed-slot test proves the site locales in the guest"
+check_grep tests/qemu-deployed-slot-test.sh 'NETIDENT_OK' "deployed-slot test proves the staged site network identity"
+check_grep tests/qemu-deployed-slot-test.sh 'no systemd-logind start failure' "deployed-slot test fails on logind start failures"
+check_grep tests/qemu-hostid-ab-test.sh 'phase C: guest tracks the live' "A/B hostid test has the negative control (guest follows @persist)"
+check_grep tests/qemu-hostid-ab-test.sh 'never overwrite' "A/B hostid test proves the updater preserves @persist/hostid"
+check_grep .github/workflows/ci.yml 'qemu-hostid-ab-test' "ci runs the A/B host identity test"
+check_grep .github/workflows/ci.yml 'hostid seeding proof' "ci proves the updater seeding plant/preserve/skip"
+check_grep .github/workflows/ci.yml 'locale-archive' "ci proves the locale archive ships in the tarball"
+check_grep .github/workflows/ci.yml 'usr/lib/systemd/systemd-logind' "ci proves the logind binary ships in the tarball"
+check_grep .github/workflows/ci.yml 'usr/sbin/zgenhostid' "ci proves zgenhostid ships in the tarball"
+check_grep .github/workflows/ci.yml 'dxp4800-ro-root.conf' "ci proves the logind drop-in ships in the tarball"
+check_grep .github/workflows/ci.yml 'zfs-import-cache.service' "ci proves the zfs-import mask ships in the tarball"
+check_grep .github/workflows/ci.yml 'site-network' "ci slot-apply stages the site network fixture"
+check_grep .github/workflows/ci.yml 'localtime links' "ci slot-apply proves the timezone link on the deployed bytes"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'boot_id' "firstboot trace records the boot id"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'FAILED before completing' "firstboot records failures, not just success"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'ssh-keygen -lf' "firstboot trace fingerprints kept keys"
@@ -503,6 +688,15 @@ else
     bad "binutils is in runtime Packages (updater objcopy ships)"
 fi
 check_grep builder/mkosi.conf 'WithRecommends=no' "mkosi installs no Recommends (cuts the zfs-dkms/gcc Recommends chain)"
+check_grep builder/mkosi.conf '^[[:space:]]+dbus,$' "mkosi names dbus explicitly (logind needs the system bus)"
+check_grep builder/mkosi.conf '^[[:space:]]+locales,$' "mkosi ships the locales package (site locales are generated)"
+# The ERE pattern must reach grep literally ($ must not expand, and an
+# unescaped mid-pattern $ never matches a literal dollar in ERE).
+# shellcheck disable=SC2016
+check_grep builder/mkosi.postinst 'chroot "\${BUILDROOT}" /usr/sbin/locale-gen' "postinst generates the site locales with the image localedef (plain chroot, no overlay loss)"
+check_grep builder/mkosi.postinst 'en_US.UTF-8 UTF-8' "postinst generates en_US.UTF-8"
+check_grep builder/mkosi.postinst 'ja_JP.UTF-8 UTF-8' "postinst generates ja_JP.UTF-8"
+check_grep builder/mkosi.postinst 'VOLATILE overlay' "postinst documents why build scripts cannot generate locales"
 check_grep builder/mkosi.conf 'dkms,$' "mkosi keeps dkms as a build-only input"
 check_grep builder/mkosi.conf 'zfs-dkms$' "mkosi keeps zfs-dkms as a build-only input"
 check_grep builder/mkosi.conf 'linux-headers-amd64,$' "mkosi keeps image headers as a build-only input"
@@ -532,14 +726,14 @@ REQ_PKGS="$(grep -hoE '^[[:space:]]*require [^[:space:]]+ [^[:space:]]+' updater
 REQ_JSON="$(printf '%s\n' "${REQ_PKGS}" | python3 -c \
     'import json,sys; print(json.dumps([{"name": l.strip(), "version": "1"} for l in sys.stdin if l.strip()]))')"
 FULL_JSON="$(python3 -c \
-    'import json,sys; pkgs=json.loads(sys.argv[1]); pkgs.append({"name":"zfs-zed","version":"1"}); print(json.dumps(pkgs))' \
+    'import json,sys; pkgs=json.loads(sys.argv[1]); pkgs.append({"name":"zfs-zed","version":"1"}); pkgs.append({"name":"locales","version":"1"}); print(json.dumps(pkgs))' \
     "${REQ_JSON}")"
 echo "${FULL_JSON}" > /tmp/prereq-full.json
 if python3 tools/check-image-prereqs.py --manifest /tmp/prereq-full.json \
-        --expect zfs-zed updater/update.sh >/dev/null 2>&1; then
-    ok "prereq checker passes on the full require set"
+        --expect zfs-zed --expect locales updater/update.sh >/dev/null 2>&1; then
+    ok "prereq checker passes on the full require set (+ zfs-zed, locales)"
 else
-    bad "prereq checker passes on the full require set"
+    bad "prereq checker passes on the full require set (+ zfs-zed, locales)"
 fi
 python3 -c \
     'import json,sys; pkgs=[p for p in json.load(open(sys.argv[1])) if p["name"] != "binutils"]; print(json.dumps(pkgs))' \

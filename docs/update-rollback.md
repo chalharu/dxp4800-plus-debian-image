@@ -47,6 +47,18 @@ slot fstab does not know and a sealed slot cannot grow at runtime, so the
 deploy — the slot's only writable moment — creates it. Unset or empty
 creates nothing; a relative path, `/` itself, or `..` aborts the deploy
 before anything changes (fail closed, dry-run included).
+`NETWORK_DIR` (same site file, a directory of `<name>.network` files)
+installs the site network configuration into the slot's
+`/etc/systemd/network/`, and `TIMEZONE` (a zoneinfo name, e.g.
+`Asia/Tokyo`) links the slot's `/etc/localtime` — same writable moment,
+same fail-closed validation (a set-but-empty `NETWORK_DIR`, a non-plain
+`TIMEZONE`, or zoneinfo missing from the deployed slot aborts the deploy).
+A site `.network` file sorts before the image default `20-igc.network`,
+so for an interface both match the site file wins (networkd applies the
+lexically first match); unmatched interfaces still use the image default.
+The static IP and clock therefore survive every slot switch with no
+hand-copy afterwards — the hand-copy era (forgotten until the NAS went
+unreachable / showed UTC after a reboot) is over.
 
 What it does: verifies the checksum, recreates `@slot-<x>` read-write,
 extracts the tarball, ensures every fstab mountpoint plus every declared
@@ -90,6 +102,9 @@ no manual assistance:
   owned by that user; sshd StrictModes refuses anything else).
 - The UKI is blessed (see above) and the systemd-boot menu entry names
   the slot and image version (`DXP4800 slot-<x> (<version>)`).
+- The pool imports without manual `-f` (the slot presents the shared
+  `@persist/hostid`: firstboot mints it when missing, the updater seeds it
+  from the running slot when possible — same machine on both slots).
 
 If any of the above needed a manual assist on hardware, that is a **bug**,
 not a procedure: record `journalctl -u dxp4800-boot-complete`,

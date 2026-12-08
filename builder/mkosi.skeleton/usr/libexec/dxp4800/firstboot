@@ -19,14 +19,24 @@
 # /persist is unusable), and the unit orders explicitly after persist.mount.
 # A future empty-/persist incident can then be told apart (log present vs
 # absent, mount state recorded) instead of vanishing with the journal.
+#
+# Test hook (same family as boot-complete's DXP4800_* overrides): the static
+# gate runs this script against a scratch dir, never the live /persist.
+#   DXP4800_PERSIST_DIR override for /persist
 set -euo pipefail
 
-PERSIST_SSH="/persist/ssh"
-STATUS_LOG="/persist/dxp4800-firstboot.log"
+PERSIST_DIR="${DXP4800_PERSIST_DIR:-/persist}"
+PERSIST_SSH="${PERSIST_DIR}/ssh"
+STATUS_LOG="${PERSIST_DIR}/dxp4800-firstboot.log"
+HOSTID_FILE="${PERSIST_DIR}/hostid"
 
 persist_state() {
-    findmnt -n -o SOURCE,FSTYPE,OPTIONS /persist 2>/dev/null || echo "not-mounted"
+    findmnt -n -o SOURCE,FSTYPE,OPTIONS "${PERSIST_DIR}" 2>/dev/null || echo "not-mounted"
 }
+
+# /etc/hostid format is 4-byte binary (zgenhostid canonical form): render
+# hex for the log only, never parse or mangle the bytes themselves.
+hostid_hex() { od -A n -t x1 "$1" 2>/dev/null | tr -d ' \n'; }
 
 record() {
     # Console (volatile) + append-only status log on /persist (survives).
@@ -59,6 +69,37 @@ if mkdir -p "${PERSIST_SSH}" 2>/dev/null && touch "${PERSIST_SSH}/.writable" 2>/
     chmod 600 "${PERSIST_SSH}"/ssh_host_*_key
     chmod 644 "${PERSIST_SSH}"/ssh_host_*_key.pub
     record "done: keys ensured in ${PERSIST_SSH}"
+    # Machine identity for ZFS (alpha.9): /etc/hostid is a symlink to
+    # /persist/hostid (see mkosi.postinst), shared by both slots.
+    # zfsutils's postinst minted a random /etc/hostid at IMAGE BUILD time,
+    # so every release carried a different hostid and the pool read each
+    # slot switch as "in use by another system" (import refused without
+    # -f). Generate once with the distro tool (zgenhostid ships in
+    # zfsutils-linux) and keep forever: an existing value is some pool's
+    # identity and is never regenerated here. A short file (< 4 bytes) is
+    # kept untouched and recorded loudly instead (the operator repairs it).
+    #
+    # Format is 4-byte BINARY (native-endian uint32, the zgenhostid
+    # canonical form — proven by running it: -o writes 4 raw bytes, and
+    # 0xdeadbeef lands little-endian). Never text-mangled here: no tr,
+    # no regex, only a size check; the log shows hex (od) for diagnosis.
+    if [[ -f "${HOSTID_FILE}" ]]; then
+        HSIZE="$(stat -c %s "${HOSTID_FILE}" 2>/dev/null || echo 0)"
+        if [[ "${HSIZE}" =~ ^[0-9]+$ && "${HSIZE}" -ge 4 ]]; then
+            record "hostid already present, keeping (${HOSTID_FILE}, ${HSIZE} bytes, hex=$(hostid_hex "${HOSTID_FILE}"))"
+        else
+            record "ERROR: ${HOSTID_FILE} is too short (${HSIZE} bytes, want >= 4): keeping untouched, operator must repair (never auto-regenerated)"
+        fi
+    elif command -v zgenhostid >/dev/null 2>&1; then
+        if zgenhostid -o "${HOSTID_FILE}" 2>/dev/null; then
+            chmod 644 "${HOSTID_FILE}"
+            record "generated ${HOSTID_FILE} ($(stat -c %s "${HOSTID_FILE}" 2>/dev/null || echo ?) bytes, hex=$(hostid_hex "${HOSTID_FILE}"))"
+        else
+            record "ERROR: zgenhostid failed for ${HOSTID_FILE} (ZFS imports may refuse the pool; check the journal)"
+        fi
+    else
+        record "ERROR: zgenhostid missing (package zfsutils-linux?): cannot mint ${HOSTID_FILE}"
+    fi
 else
     record "/persist unavailable, generating image-local host keys"
     ssh-keygen -A
