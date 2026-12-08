@@ -80,7 +80,7 @@ jobs:
   build-test:
     name: build, boot-test and CI debug artifacts
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 60
     needs: [lint]
     permissions:
       contents: read
@@ -668,6 +668,26 @@ jobs:
           ./tests/qemu-hostid-ab-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/hostid-tar.sums --timeout 900
           rm -f /tmp/hostid-tar.sums
+      - name: QEMU automatic rollback test
+        # Rollback V2 acceptance: a counted gate failure must reboot the
+        # guest until the loader falls back (scenario A: nonexistent pool,
+        # same import branch as the hostid field failure), and a kernel
+        # panic before userspace must do the same (scenario B: initrd-less
+        # UKI rebuild). The harness boots once per scenario and only
+        # observes — every reboot in between is guest-driven.
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' out/SHA256SUMS > /tmp/rollback-tar.sums \
+            || { echo "error: no tarball entry in out/SHA256SUMS" >&2; exit 1; }
+          echo "testing automatic rollback from ${TARBALL}"
+          ./tests/qemu-rollback-test.sh --tar "${TARBALL}" \
+            --sha256 /tmp/rollback-tar.sums --timeout 1500
+          rm -f /tmp/rollback-tar.sums
       - name: Upload CI debug artifacts
         # Debug only (90-day retention, no stable URL). The supported
         # distribution channel is the GitHub Release published by the

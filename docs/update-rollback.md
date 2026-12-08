@@ -90,6 +90,22 @@ to the new slot, seals the slot read-only.
    slot's uncounted UKI. The old slot is never modified during an update, so
    fallback is always to a known-good root.
 
+## Which mechanism covers which failure phase
+
+| Failure phase | What drives the return | Notes |
+| --- | --- | --- |
+| Bootloader cannot load the UKI (corrupt file) | systemd-boot itself (tries the next entry) | No counter is consumed for an unloadable entry; the fallback is immediate. |
+| Kernel panic before userspace (e.g. unmountable root) | `panic=60` kernel cmdline (deployed slots) → reboot → attempt consumed → fallback after tries | Panic-timeout reboot, not orderly shutdown. An oops is deliberately NOT escalated (`oops=panic` would reboot-loop a blessed slot with no counter to stop it). |
+| initrd emergency (root cannot mount) | `rd.emergency=reboot` kernel cmdline → reboot instead of the emergency prompt | Without it the boot would hang at the emergency shell with nobody to answer. |
+| Hang with no panic and no emergency (wedged driver, deadlock) | NOT covered | Needs a hardware watchdog (`RuntimeWatchdogSec=` + TCO driver); explicitly out of scope until a driver + QEMU proof exists. |
+| Gate failure on a counted boot (pool import, health, bless) | `dxp4800-boot-complete` fails → `OnFailure=` → `dxp4800-autoreboot` sleeps the grace (cancellable with `systemctl stop`) → `FailureAction=reboot-force` (PID1, no logind/D-Bus) → attempt consumed → fallback after tries | Grace default 60s (`REBOOT_GRACE` in `/etc/dxp4800/boot-gate.conf`); `AUTO_REBOOT=0` disables. |
+| Gate failure on an uncounted (blessed) boot | Nobody reboots: the machine stays up with a loud gate failure | A blessed-boot failure is storage trouble, not a bad update; reboot-looping it would be wrong. |
+
+Every gate evaluation appends one JSON record to
+`@persist/dxp4800-boot-gate.jsonl` (see [docs/boot-gate-events.md](boot-gate-events.md)).
+Pre-userspace failures write no record; their evidence is the ESP counter
+state (a still-counted UKI with remaining tries).
+
 ## First boot after deploy (automatic — no hands on the machine)
 
 The first reboot into a freshly deployed slot must reach this state with

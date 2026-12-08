@@ -1,0 +1,17 @@
+[Unit]
+Description=DXP4800 counted-boot auto-reboot on gate failure
+Documentation=file:/etc/dxp4800/README
+# Activated only via OnFailure= from dxp4800-boot-complete.service: the gate
+# judges (exit 1 on any failure), this unit acts. It re-checks counted-ness
+# itself and honors the AUTO_REBOOT kill switch, so uncounted failures and
+# disabled configs log and exit 0 here. On a due reboot it sleeps the
+# configured grace (cancellable with `systemctl stop` — the TERM trap exits
+# 0) and then exits nonzero, so FailureAction=reboot-force lets PID1 reboot
+# without touching logind/D-Bus. No [Install] section: this unit must never
+# be enabled or started directly, only via the gate's OnFailure=.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/autoreboot
+FailureAction=reboot-force
+RemainAfterExit=yes

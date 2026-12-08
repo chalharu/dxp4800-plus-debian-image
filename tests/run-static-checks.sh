@@ -19,10 +19,11 @@ if command -v shellcheck >/dev/null 2>&1; then
             installer/install.sh updater/update.sh updater/provision-admin.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
-            tests/run-static-checks.sh \
+            tests/qemu-rollback-test.sh tests/run-static-checks.sh \
             tests/provision-admin-test.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
+            builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/zram-setup; then
         ok "shellcheck clean"
     else
@@ -457,6 +458,96 @@ else
 fi
 rm -rf "${BLESS_TDIR}" "${FAKE_EFI}" "${FAKE_EFIVAR}" "${FAKE_CMDLINE}"
 
+echo "== boot gate failure record + auto-reboot decision =="
+# Fail the gate with stubbed zpool/udevadm/findmnt (short budget) and prove
+# the failure record plus the exit code. /etc/dxp4800 is shadowed via sudo
+# (same privilege the provision-admin test needs); skipped without sudo.
+if [[ "$(id -u)" -ne 0 ]] && ! command -v sudo >/dev/null 2>&1; then
+    echo "skip - no sudo (gate record test needs an /etc/dxp4800 shadow)"
+else
+    SUDO_G=()
+    if [[ "$(id -u)" -ne 0 ]]; then SUDO_G=(sudo); fi
+    GATE_TDIR="$(mktemp -d)"; GATE_PERSIST="$(mktemp -d)"
+    gate_shadow_cleanup() { "${SUDO_G[@]}" rm -rf /etc/dxp4800/zfs-pools.conf /etc/dxp4800/boot-gate.conf; }
+    trap gate_shadow_cleanup EXIT
+    mkdir -p "${GATE_TDIR}/bin"
+    printf '#!/bin/sh\nexit 0\n' > "${GATE_TDIR}/bin/findmnt"
+    printf '#!/bin/sh\nexit 0\n' > "${GATE_TDIR}/bin/udevadm"
+    # Single quotes are deliberate: this writes stub scripts, so the
+    # stubs' $1 stays literal until the stubs themselves run.
+    # shellcheck disable=SC2016
+    printf '#!/bin/sh\nif [ "$1" = \"import\" ]; then echo \"cannot import tank: no such pool\" >&2; exit 1; fi\nexit 1\n' \
+        > "${GATE_TDIR}/bin/zpool"
+    printf '#!/bin/sh\nexit 0\n' > "${GATE_TDIR}/bin/bless-stub"
+    chmod +x "${GATE_TDIR}/bin/"*
+    printf 'POOLS="tank"\n' > "${GATE_TDIR}/zfs-pools.conf"
+    printf 'AUTO_REBOOT=1\nREBOOT_GRACE=30\nEVENT_LOG=1\nIMPORT_BUDGET_SECS=6\n' \
+        > "${GATE_TDIR}/boot-gate.conf"
+    printf 'root=LABEL=dxp4800-root rootflags=subvol=@slot-b ro' > "${GATE_TDIR}/cmdline"
+    touch "${GATE_TDIR}/efivar"
+    "${SUDO_G[@]}" mkdir -p /etc/dxp4800
+    "${SUDO_G[@]}" cp "${GATE_TDIR}/zfs-pools.conf" /etc/dxp4800/zfs-pools.conf
+    "${SUDO_G[@]}" cp "${GATE_TDIR}/boot-gate.conf" /etc/dxp4800/boot-gate.conf
+    if PATH="${GATE_TDIR}/bin:${PATH}" \
+        DXP4800_BLESS_BIN="${GATE_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${GATE_TDIR}" \
+        DXP4800_CMDLINE="${GATE_TDIR}/cmdline" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        DXP4800_PERSIST_MNT="${GATE_PERSIST}" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
+        bad "gate run with an unimportable pool succeeded (expected fail, exit 1)"
+    else
+        ok "gate run with an unimportable pool fails (exit 1)"
+    fi
+    if [[ -f "${GATE_PERSIST}/dxp4800-boot-gate.jsonl" ]] \
+        && python3 -c "import json; r=json.load(open('${GATE_PERSIST}/dxp4800-boot-gate.jsonl')); assert r['result']=='fail' and r['slot']=='b' and r['counted'] and r['auto_reboot_scheduled'] and r['pools']['tank']['result']=='import_failed', r" 2>/dev/null; then
+        ok "gate failure record carries slot/count/schedule/pool result"
+    else
+        bad "gate failure record missing or wrong (want fail/b/counted/scheduled/import_failed)"
+    fi
+    # Malformed boot-gate.conf falls back to defaults loudly, never breaking
+    # the gate: the skip branch (no POOLS survives) still passes.
+    printf 'AUTO_REBOOT=maybe\nREBOOT_GRACE=-5\nEVENT_LOG=2\nIMPORT_BUDGET_SECS=1\n' \
+        | "${SUDO_G[@]}" tee /etc/dxp4800/boot-gate.conf >/dev/null
+    "${SUDO_G[@]}" rm -f /etc/dxp4800/zfs-pools.conf
+    GATE_BAD_OUT="$(PATH="${GATE_TDIR}/bin:${PATH}" \
+        DXP4800_BLESS_BIN="${GATE_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${GATE_TDIR}" \
+        DXP4800_CMDLINE="${GATE_TDIR}/cmdline" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        DXP4800_PERSIST_MNT="${GATE_PERSIST}" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
+    if grep -q "bad AUTO_REBOOT" <<< "${GATE_BAD_OUT}" \
+        && grep -q "bad REBOOT_GRACE" <<< "${GATE_BAD_OUT}" \
+        && grep -q "bad EVENT_LOG" <<< "${GATE_BAD_OUT}" \
+        && grep -q "bad IMPORT_BUDGET_SECS" <<< "${GATE_BAD_OUT}"; then
+        ok "malformed boot-gate.conf falls back to defaults loudly"
+    else
+        bad "malformed boot-gate.conf is not rejected loudly"
+    fi
+    # autoreboot decisions: uncounted and disabled stay (exit 0), counted
+    # with grace exits 1 fast (the reboot itself is PID1's job, not tested).
+    if DXP4800_EFIVAR=/nonexistent-efivar \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot >/dev/null 2>&1; then
+        ok "autoreboot stays on an uncounted boot (exit 0)"
+    else
+        bad "autoreboot stays on an uncounted boot (exit 0)"
+    fi
+    printf 'AUTO_REBOOT=0\nREBOOT_GRACE=1\n' > "${GATE_TDIR}/off-gate.conf"
+    if DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/off-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot >/dev/null 2>&1; then
+        ok "autoreboot stays with AUTO_REBOOT=0 (exit 0)"
+    else
+        bad "autoreboot stays with AUTO_REBOOT=0 (exit 0)"
+    fi
+    printf 'AUTO_REBOOT=1\nREBOOT_GRACE=1\n' > "${GATE_TDIR}/on-gate.conf"
+    if DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/on-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot >/dev/null 2>&1; then
+        bad "autoreboot with grace exits 1 (expected: PID1 would reboot)"
+    else
+        ok "autoreboot with grace exits 1 (PID1 reboots via FailureAction)"
+    fi
+    "${SUDO_G[@]}" rm -rf /etc/dxp4800/zfs-pools.conf /etc/dxp4800/boot-gate.conf
+    trap - EXIT
+    rm -rf "${GATE_TDIR}" "${GATE_PERSIST}"
+fi
+
 echo "== installer populate handoff =="
 touch /tmp/dxp4800-fake.tar.gz
 IPLAN="$(./installer/install.sh \
@@ -854,6 +945,29 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'manual rena
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'single-file fallback' "boot-complete blesses slot-less images via the guarded single-file fallback"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'persist mounted' "boot-complete reports the /persist state (informational, never a gate)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'systemd-bless-boot exit=' "boot-complete logs the bless exit status and stderr"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'OnFailure=dxp4800-autoreboot' "boot-complete arms the auto-reboot unit on failure (PID1-driven, no logind)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'udevadm settle' "boot-complete settles udev before declaring a pool unimportable"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'previously in use' "boot-complete fails fast on foreign-hostid refusals (no pointless retry)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'record_gate_event' "boot-complete records every evaluation to @persist JSONL"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'IMPORT_BUDGET_SECS' "boot-complete centralizes the import wait budget (U-10 owns the value)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'FailureAction=reboot-force' "autoreboot lets PID1 reboot (logind-free by construction)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'systemctl stop dxp4800-autoreboot' "autoreboot documents the standard cancel path"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-autoreboot.service 'FailureAction=reboot-force' "autoreboot unit reboots via PID1"
+if grep -q '^\[Install\]' builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-autoreboot.service; then
+    bad "autoreboot unit must have no [Install] section (OnFailure activation only)"
+else
+    ok "autoreboot unit has no [Install] section (OnFailure activation only)"
+fi
+check_grep updater/update.sh 'rd.emergency=reboot panic=60' "updater bakes the pre-userspace reboot path into slot cmdlines"
+check_grep docs/boot-gate-events.md 'auto_reboot_scheduled' "event record documents the scheduled-reboot flag"
+check_grep docs/boot-gate-events.md 'tries_remaining' "event record documents remaining tries"
+check_grep docs/update-rollback.md 'Which mechanism covers which failure phase' "rollback docs carry the failure-phase coverage table"
+check_grep tests/qemu-rollback-test.sh 'dxp4800-no-such-pool' "rollback test injects failure with a nonexistent pool (deterministic)"
+check_grep tests/qemu-rollback-test.sh 'EVENTLOG_OK' "rollback test proves the event log from the fallback slot"
+check_grep tests/qemu-rollback-test.sh 'NEGATIVE-OK' "rollback test supports negative controls with inverted verdict"
+check_grep tests/qemu-rollback-test.sh 'Kernel panic' "rollback test covers the pre-gate panic path"
+check_grep .github/workflows/ci.yml 'qemu-rollback-test' "ci gates releases on the automatic rollback test"
+check_grep .github/workflows/ci.yml 'timeout-minutes: 60' "ci build job fits the rollback cycles"
 check_grep tests/qemu-md-bless-test.sh 'mdadm --create' "md bless test builds a metadata-1.0 ESP mirror"
 check_grep tests/qemu-md-bless-test.sh 'assume-clean' "md bless test creates the mirror in-guest (same stack as hardware)"
 check_grep .github/workflows/ci.yml 'qemu-md-bless-test' "ci runs the md-ESP bless test"

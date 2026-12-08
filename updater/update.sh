@@ -284,7 +284,15 @@ parse_site_network || exit 2
 
 TARGET_SUBVOL="@slot-${SLOT}"
 NEW_UKI="dxp4800-slot-${SLOT}+${TRIES}.efi"
-CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=${TARGET_SUBVOL},degraded ro console=ttyS0,115200n8"
+# Pre-userspace failure coverage (rollback scenario B): the UKI embeds the
+# initrd, so a broken slot root (or initrd) fails in initrd emergency or a
+# kernel panic — both before boot-complete can run. rd.emergency=reboot
+# turns an initrd emergency shell into a reboot (otherwise it prompts
+# forever on serial), and panic=60 reboots 60s after a panic; either way
+# systemd-boot's attempt counter advances and the loader falls back.
+# (An oops is deliberately NOT escalated: oops=panic would reboot-loop a
+# blessed slot on a flaky driver with no counter to stop it.)
+CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=${TARGET_SUBVOL},degraded ro console=ttyS0,115200n8 rd.emergency=reboot panic=60"
 # Site/test hook for extra kernel parameters (appended verbatim). The image
 # default stays untouched; e.g. QEMU harnesses blacklist the virtual
 # CD-ROM here (its empty-media probes stall udev coldplug past the device
