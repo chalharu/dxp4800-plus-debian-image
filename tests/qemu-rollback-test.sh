@@ -2,7 +2,7 @@
 # QEMU automatic rollback test (rollback V2 acceptance).
 #
 # Usage: qemu-rollback-test.sh --tar out/dxp4800-host_<ver>.tar.gz
-#        [--sha256 <file|hex>] [--timeout 1500] [--ssh-port 2224]
+#        [--sha256 <file|hex>] [--timeout 900] [--ssh-port 2224]
 #        [--scenario a|b|both] [--tries 3] [--grace 10]
 #        [--negate none|autoreboot-off|no-record|preblessed] [--expect-fail]
 #
@@ -33,7 +33,7 @@
 # serial log, SSH probes); no divergent QEMU boot method is introduced.
 set -euo pipefail
 
-TAR=""; SHA256=""; TIMEOUT=1500; SSHPORT=2224
+TAR=""; SHA256=""; TIMEOUT=900; SSHPORT=2224
 SCENARIO="both"; TRIES=3; GRACE=10
 NEGATE="none"; EXPECT_FAIL=0; STUCK_AFTER=240
 POLL_INTERVAL=5

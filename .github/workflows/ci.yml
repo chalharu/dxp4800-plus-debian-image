@@ -206,6 +206,11 @@ jobs:
           done
           echo "bless file set complete in ${TARBALL}"
       - name: QEMU boot test
+        # Deadlines are ~2-3x the observed TCG means (2026-12-08 runs:
+        # boot 85s, bless 100s, md 100s, deployed ~200s incl. setup,
+        # hostid ~320s incl. setup, rollback ~110s/cycle): long enough to
+        # absorb TCG jitter, short enough that a stuck harness fails in
+        # minutes instead of sitting on a 25-minute deadline (seen twice).
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
         run: |
@@ -214,7 +219,7 @@ jobs:
           RAW="${raws[0]}"
           [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in out/" >&2; exit 1; }
           echo "testing ${RAW}"
-          ./tests/qemu-boot-test.sh --image "${RAW}" --timeout 600
+          ./tests/qemu-boot-test.sh --image "${RAW}" --timeout 300
       - name: QEMU boot-counting (bless) test
         # Counted-UKI boot must end blessed (UKI renamed to the plain name),
         # never silently skipped: the regression that let the attempt counter
@@ -228,7 +233,7 @@ jobs:
           RAW="${raws[0]}"
           [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in out/" >&2; exit 1; }
           echo "testing boot counting on ${RAW}"
-          ./tests/qemu-bless-test.sh --image "${RAW}" --timeout 600
+          ./tests/qemu-bless-test.sh --image "${RAW}" --timeout 300
       - name: Verify console login files in tarball
         # getty@tty1 execs /usr/bin/login with /etc/pam.d/login (both in
         # the login package): without them the console respawns forever while
@@ -631,7 +636,7 @@ jobs:
           RAW="${raws[0]}"
           [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in out/" >&2; exit 1; }
           echo "testing boot counting on md-backed ESP from ${RAW}"
-          ./tests/qemu-md-bless-test.sh --image "${RAW}" --timeout 600
+          ./tests/qemu-md-bless-test.sh --image "${RAW}" --timeout 300
       - name: QEMU deployed-slot acceptance test
         # End-to-end proof of the alpha.6 acceptance criteria on a slot
         # deployed by update.sh (item 1 path difference): /persist mounted,
@@ -650,7 +655,7 @@ jobs:
             || { echo "error: no tarball entry in out/SHA256SUMS" >&2; exit 1; }
           echo "testing deployed slot from ${TARBALL}"
           ./tests/qemu-deployed-slot-test.sh --tar "${TARBALL}" \
-            --sha256 /tmp/deployed-tar.sums --timeout 900
+            --sha256 /tmp/deployed-tar.sums --timeout 420
           rm -f /tmp/deployed-tar.sums
       - name: QEMU host identity (A/B) test
         # Alpha.9 problem 1 end-to-end: both slots must present the same
@@ -671,7 +676,7 @@ jobs:
             || { echo "error: no tarball entry in out/SHA256SUMS" >&2; exit 1; }
           echo "testing A/B host identity from ${TARBALL}"
           ./tests/qemu-hostid-ab-test.sh --tar "${TARBALL}" \
-            --sha256 /tmp/hostid-tar.sums --timeout 900
+            --sha256 /tmp/hostid-tar.sums --timeout 600
           rm -f /tmp/hostid-tar.sums
       - name: QEMU automatic rollback test
         # Rollback V2 acceptance: a counted gate failure must reboot the
@@ -691,7 +696,7 @@ jobs:
             || { echo "error: no tarball entry in out/SHA256SUMS" >&2; exit 1; }
           echo "testing automatic rollback from ${TARBALL}"
           ./tests/qemu-rollback-test.sh --tar "${TARBALL}" \
-            --sha256 /tmp/rollback-tar.sums --timeout 1500
+            --sha256 /tmp/rollback-tar.sums --timeout 600
           rm -f /tmp/rollback-tar.sums
       - name: Upload CI debug artifacts
         # Debug only (90-day retention, no stable URL). The supported
