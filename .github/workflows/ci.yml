@@ -131,7 +131,7 @@ jobs:
         # conditions): on a tag push it evaluates to true, i.e. caching
         # disabled. On branches/PRs it is false and the cache works normally.
         if: "!startsWith(github.ref, 'refs/tags/')"
-        uses: actions/cache@v4.3.0
+        uses: actions/cache@v5.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
@@ -150,7 +150,7 @@ jobs:
         # on tags at runtime (`if:`), and the `lookup-only` expression proves
         # it to the cache-poisoning audit.
         if: "!startsWith(github.ref, 'refs/tags/')"
-        uses: actions/cache@v4.3.0
+        uses: actions/cache@v5.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           # Exact key only (no restore-keys): a builder/ change must rebuild
@@ -704,7 +704,7 @@ jobs:
         run: mkdir -p "${HOME}/.cache/apt-archives"
       - name: Restore apt package cache
         if: "!startsWith(github.ref, 'refs/tags/')"
-        uses: actions/cache@v4.3.0
+        uses: actions/cache@v5.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
@@ -803,7 +803,7 @@ jobs:
         # Static key (bump v1 when a package list changes): hashing this
         # file would bust the cache on every CI comment/timeout tweak.
         if: "!startsWith(github.ref, 'refs/tags/')"
-        uses: actions/cache@v4.3.0
+        uses: actions/cache@v5.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
@@ -875,7 +875,7 @@ jobs:
         # Static key (bump v1 when a package list changes): hashing this
         # file would bust the cache on every CI comment/timeout tweak.
         if: "!startsWith(github.ref, 'refs/tags/')"
-        uses: actions/cache@v4.3.0
+        uses: actions/cache@v5.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
@@ -952,7 +952,7 @@ jobs:
         # Static key (bump v1 when a package list changes): hashing this
         # file would bust the cache on every CI comment/timeout tweak.
         if: "!startsWith(github.ref, 'refs/tags/')"
-        uses: actions/cache@v4.3.0
+        uses: actions/cache@v5.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
@@ -1013,7 +1013,7 @@ jobs:
         run: mkdir -p "${HOME}/.cache/apt-archives"
       - name: Restore apt package cache
         if: "!startsWith(github.ref, 'refs/tags/')"
-        uses: actions/cache@v4.3.0
+        uses: actions/cache@v5.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
@@ -1070,7 +1070,7 @@ jobs:
         run: mkdir -p "${HOME}/.cache/apt-archives"
       - name: Restore apt package cache
         if: "!startsWith(github.ref, 'refs/tags/')"
-        uses: actions/cache@v4.3.0
+        uses: actions/cache@v5.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
