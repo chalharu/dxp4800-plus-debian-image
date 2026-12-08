@@ -323,7 +323,8 @@ jobs:
           for f in usr/sbin/hdparm usr/sbin/sgdisk usr/sbin/partprobe \
                    usr/sbin/zpool usr/bin/lsblk usr/sbin/blkid usr/sbin/blockdev \
                    usr/bin/objcopy usr/sbin/zed usr/lib/systemd/systemd-logind \
-                   usr/sbin/zgenhostid \
+                   usr/sbin/zgenhostid usr/bin/openssl usr/bin/python3 \
+                   usr/bin/tar \
                    etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf \
                    etc/systemd/system/zfs-import-cache.service \
                    etc/systemd/system/zfs-import-scan.service; do
@@ -458,6 +459,9 @@ jobs:
         # must start and answer, so locales is expected here while the
         # zgenhostid binary, the logind drop-in and login1 responsiveness
         # are proven by the tarball file steps and the QEMU probes below.
+        # Alpha.11: openssl rides along too (private GitHub-App helper signs
+        # JWT with the openssl CLI; the helper lives in the site repo, the
+        # crypto CLI is the host's job).
         # tools/check-image-prereqs.py is also run
         # with fixture manifests in the static gate (positive + negative).
         run: |
@@ -467,7 +471,7 @@ jobs:
           [[ -f "${MANIFEST}" ]] || { echo "error: no per-format package manifest in out/" >&2; exit 1; }
           echo "manifest: ${MANIFEST}"
           python3 tools/check-image-prereqs.py --manifest "${MANIFEST}" \
-            --expect zfs-zed --expect locales updater/update.sh
+            --expect zfs-zed --expect locales --expect openssl updater/update.sh
       - name: Generate SPDX SBOM
         run: |
           MANIFEST="out/manifest-disk.json"
@@ -1047,6 +1051,63 @@ jobs:
           name: qemu-serial-rollback-panic
           path: qemu-artifacts/
           retention-days: 14
+  qemu-rollback-samever:
+    name: QEMU same-version redeploy (scenario C)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-host-release
+          path: artifacts
+      - name: Prepare apt cache directory
+        run: mkdir -p "${HOME}/.cache/apt-archives"
+      - name: Restore apt package cache
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v4.3.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-v1
+          restore-keys: |
+            apt-debs-${{ runner.os }}-
+      - name: Install QEMU test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: QEMU same-version redeploy
+        # Alpha.11 acceptance, scenario C: a same-version redeploy against a
+        # blessed slot must still try the new slot first (version-sort via
+        # <ver>.g<gen>) and fall back unmanned on failure (hardware T1).
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          tars=(artifacts/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in artifacts/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/rollback-tar.sums \
+            || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
+          echo "testing same-version redeploy from ${TARBALL}"
+          ./tests/qemu-rollback-test.sh --tar "${TARBALL}" \
+            --sha256 /tmp/rollback-tar.sums --timeout 600 --scenario c
+          rm -f /tmp/rollback-tar.sums
+      - name: Upload QEMU serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: qemu-serial-rollback-samever
+          path: qemu-artifacts/
+          retention-days: 14
   # Tag-only publisher: downloads the EXACT artifacts the build job
   # built and the QEMU jobs tested in this workflow run, re-verifies them,
   # then publishes a GitHub Release with the runner's gh CLI (no third-party
@@ -1058,7 +1119,15 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    needs: [lint, build, qemu-boot-md, qemu-deployed, qemu-hostid, qemu-rollback-gate, qemu-rollback-panic]
+    needs:
+      - lint
+      - build
+      - qemu-boot-md
+      - qemu-deployed
+      - qemu-hostid
+      - qemu-rollback-gate
+      - qemu-rollback-panic
+      - qemu-rollback-samever
     permissions:
       contents: write
     steps:

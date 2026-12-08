@@ -2,6 +2,7 @@
 # mkosi build script: compile out-of-tree kernel modules against the image
 # kernel and stage them for inclusion:
 #   - it87: pinned upstream sensor driver (see it87-driver.conf)
+#   - led-ugreen: pinned upstream LEDs driver (see ugreen-leds-driver.conf)
 #   - zfs: OpenZFS modules from the zfs-dkms BuildPackage sources
 #
 # The host never compiles: only these staged .ko files (plus zfsutils-linux
@@ -9,8 +10,10 @@
 # compiler (see builder/mkosi.conf WithRecommends=no).
 #
 # Inputs (staged by builder/build.sh before mkosi runs):
-#   $SRCDIR/it87-driver.conf .... pin record (URL/TAG/COMMIT/SHA256)
-#   $SRCDIR/.it87-driver.tar.gz . downloaded upstream tarball (verified)
+#   $SRCDIR/it87-driver.conf ........ pin record (URL/TAG/COMMIT/SHA256)
+#   $SRCDIR/.it87-driver.tar.gz ..... downloaded upstream tarball (verified)
+#   $SRCDIR/ugreen-leds-driver.conf . pin record (URL/TAG/COMMIT/SHA256)
+#   $SRCDIR/.ugreen-leds-driver.tar.gz downloaded upstream tarball (verified)
 #
 # Split execution: verification and file staging run on the build host
 # (full toolchain: python3, tar, sha256sum), while compilation runs INSIDE
@@ -125,6 +128,63 @@ mkdir -p "${DESTDIR}/usr/lib/modules/${KVER}/updates"
 cp "${WORK}/it87.ko" "${DESTDIR}/usr/lib/modules/${KVER}/updates/it87.ko"
 rm -rf "${WORK}"
 echo "mkosi.build(it87): staged updates/it87.ko for ${KVER}"
+
+# --- ugreen LEDs controller module (alpha.11, same out-of-tree pattern) ---
+# miskcoo/ugreen_leds_controller kmod/led-ugreen.c: exposes the DXP4800 Plus
+# power + bay LEDs (I2C 0x3a). Policy lives in the private overlay; the image
+# only ships the device. On hardware without the controller (QEMU) the probe
+# fails and the boot continues; the site LED service is a no-op there.
+# shellcheck disable=SC1091
+source "${SRCDIR}/ugreen-leds-driver.conf"
+: "${UGREEN_LEDS_TAG:?UGREEN_LEDS_TAG must be set in ugreen-leds-driver.conf}"
+: "${UGREEN_LEDS_COMMIT:?UGREEN_LEDS_COMMIT must be set in ugreen-leds-driver.conf}"
+: "${UGREEN_LEDS_SHA256:?UGREEN_LEDS_SHA256 must be set in ugreen-leds-driver.conf}"
+UGREEN_TARBALL="${SRCDIR}/.ugreen-leds-driver.tar.gz"
+if [[ ! -f "${UGREEN_TARBALL}" ]]; then
+    echo "mkosi.build(ugreen-leds): missing ${UGREEN_TARBALL}: build via builder/build.sh" >&2
+    exit 1
+fi
+echo "mkosi.build(ugreen-leds): verifying ${UGREEN_TARBALL}"
+echo "${UGREEN_LEDS_SHA256}  ${UGREEN_TARBALL}" | sha256sum -c -
+UGREEN_TARBALL_COMMIT="$(python3 - "${UGREEN_TARBALL}" <<'EOF'
+import sys
+import tarfile
+with tarfile.open(sys.argv[1]) as t:
+    print(t.getmembers()[0].pax_headers.get("comment", ""))
+EOF
+)"
+if [[ "${UGREEN_TARBALL_COMMIT}" != "${UGREEN_LEDS_COMMIT}" ]]; then
+    echo "mkosi.build(ugreen-leds): commit mismatch:" \
+        "tarball pax comment '${UGREEN_TARBALL_COMMIT}' != pinned ${UGREEN_LEDS_COMMIT}" >&2
+    exit 1
+fi
+UGREEN_WORK="${DESTDIR}/.ugreen-leds-src"
+UGREEN_CHROOT_WORK="${CHROOT_DESTDIR}/.ugreen-leds-src"
+rm -rf "${UGREEN_WORK}"
+mkdir -p "${UGREEN_WORK}"
+tar -xzf "${UGREEN_TARBALL}" -C "${UGREEN_WORK}" \
+    --wildcards --strip-components=2 \
+    '*/kmod/led-ugreen.c' '*/kmod/led-ugreen.h' '*/kmod/Makefile'
+[[ -f "${UGREEN_WORK}/led-ugreen.c" && -f "${UGREEN_WORK}/led-ugreen.h" && -f "${UGREEN_WORK}/Makefile" ]] || {
+    echo "mkosi.build(ugreen-leds): led-ugreen.c/led-ugreen.h/Makefile not found in ${UGREEN_TARBALL}" >&2
+    exit 1
+}
+mkosi-chroot make -j"$(nproc)" -C "/lib/modules/${KVER}/build" \
+    "M=${UGREEN_CHROOT_WORK}" modules
+if [[ ! -s "${UGREEN_WORK}/led-ugreen.ko" ]]; then
+    echo "mkosi.build(ugreen-leds): led-ugreen.ko missing after build" >&2
+    exit 1
+fi
+UGREEN_VERMAGIC="$(grep -a -o 'vermagic=[^ ]*' "${UGREEN_WORK}/led-ugreen.ko" | head -n 1)"
+if [[ "${UGREEN_VERMAGIC}" != "vermagic=${KVER}"* ]]; then
+    echo "mkosi.build(ugreen-leds): vermagic mismatch: '${UGREEN_VERMAGIC}'" \
+        "(expected vermagic=${KVER}...)" >&2
+    exit 1
+fi
+echo "mkosi.build(ugreen-leds): built ${UGREEN_VERMAGIC}"
+cp "${UGREEN_WORK}/led-ugreen.ko" "${DESTDIR}/usr/lib/modules/${KVER}/updates/led-ugreen.ko"
+rm -rf "${UGREEN_WORK}"
+echo "mkosi.build(ugreen-leds): staged updates/led-ugreen.ko for ${KVER}"
 
 # --- ZFS kernel modules (same out-of-tree pattern as it87) -----------------
 # zfs-dkms + linux-headers-amd64 are BuildPackages: present in the build

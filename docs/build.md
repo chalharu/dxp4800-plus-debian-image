@@ -58,12 +58,19 @@ items" in README).
 
 `build.sh --format all` runs mkosi twice (mkosi emits one format per
 invocation) from identical inputs — same snapshot mirror, seed, and
-`SOURCE_DATE_EPOCH`, back to back. After both builds it cross-checks the
-per-format package manifests (`manifest-disk.json` vs `manifest-tar.json`)
-and fails the build if the package sets differ, so a boot-tested disk image
-and a deployed tarball can never silently diverge. If a manifest is missing
-(e.g. older mkosi naming), the check warns and the same-tree argument rests
-on identical inputs alone — recorded in the build log either way.
+`SOURCE_DATE_EPOCH`, back to back — and since alpha.11 from the same
+incremental tree (`[Build] Incremental=yes` in `builder/mkosi.conf`: the
+cache key carries no format component, so the tar invocation reuses the
+disk invocation's cached OS tree and skips the package installation;
+only `mkosi.build`, finalize and the format stage re-run). After both
+builds it cross-checks the per-format package manifests
+(`manifest-disk.json` vs `manifest-tar.json`) and fails the build if the
+package sets differ, so a boot-tested disk image and a deployed tarball
+can never silently diverge. If a manifest is missing (e.g. older mkosi
+naming), the check warns and the same-tree argument rests on identical
+inputs alone — recorded in the build log either way. Full local rebuild:
+`mkosi -f clean` (or `MKOSI_INCREMENTAL=0` for one build without wiping
+the cache).
 
 To cut a new host release: update `SNAPSHOT_DATE` in `version.conf` if you
 want newer packages, verify locally (`build.sh`, QEMU test), then commit

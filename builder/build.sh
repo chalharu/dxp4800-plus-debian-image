@@ -54,9 +54,22 @@ source "${SCRIPT_DIR}/it87-driver.conf"
 : "${IT87_SHA256:?IT87_SHA256 must be set in it87-driver.conf}"
 IT87_STAGING="${SCRIPT_DIR}/.it87-driver.tar.gz"
 cleanup_it87_staging() { rm -f "${IT87_STAGING}"; }
+# Pinned out-of-tree ugreen LEDs controller module (alpha.11, bay + power
+# LEDs): same fetch-verify-stage shape as it87 above; mkosi.build compiles
+# kmod/led-ugreen.c and re-verifies hash + commit inside the image build.
+# Staged and removed on exit like the it87 file (never stale, never
+# committed).
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/ugreen-leds-driver.conf"
+: "${UGREEN_LEDS_UPSTREAM_URL:?UGREEN_LEDS_UPSTREAM_URL must be set in ugreen-leds-driver.conf}"
+: "${UGREEN_LEDS_TAG:?UGREEN_LEDS_TAG must be set in ugreen-leds-driver.conf}"
+: "${UGREEN_LEDS_COMMIT:?UGREEN_LEDS_COMMIT must be set in ugreen-leds-driver.conf}"
+: "${UGREEN_LEDS_SHA256:?UGREEN_LEDS_SHA256 must be set in ugreen-leds-driver.conf}"
+UGREEN_LEDS_STAGING="${SCRIPT_DIR}/.ugreen-leds-driver.tar.gz"
+cleanup_ugreen_leds_staging() { rm -f "${UGREEN_LEDS_STAGING}"; }
 STUB_PKGDIR="${SCRIPT_DIR}/mkosi.packages"
 cleanup_stub_pkg() { rm -rf "${STUB_PKGDIR}"; }
-trap 'cleanup_it87_staging; cleanup_stub_pkg' EXIT
+trap 'cleanup_it87_staging; cleanup_ugreen_leds_staging; cleanup_stub_pkg' EXIT
 echo "==> fetching pinned it87 driver (${IT87_TAG})"
 curl -fsSL -o "${IT87_STAGING}" "${IT87_UPSTREAM_URL}"
 echo "${IT87_SHA256}  ${IT87_STAGING}" | sha256sum -c -
@@ -76,6 +89,23 @@ if [[ "${IT87_STAGED_COMMIT}" != "${IT87_COMMIT}" ]]; then
     exit 1
 fi
 echo "it87 driver: ${IT87_TAG} @ ${IT87_COMMIT} (verified)"
+echo "==> fetching pinned ugreen LEDs driver (${UGREEN_LEDS_TAG})"
+curl -fsSL -o "${UGREEN_LEDS_STAGING}" "${UGREEN_LEDS_UPSTREAM_URL}"
+echo "${UGREEN_LEDS_SHA256}  ${UGREEN_LEDS_STAGING}" | sha256sum -c -
+# Same pax-comment commit proof as it87 (mkosi.build repeats it inside).
+UGREEN_LEDS_STAGED_COMMIT="$(python3 - "${UGREEN_LEDS_STAGING}" <<'EOF'
+import sys
+import tarfile
+with tarfile.open(sys.argv[1]) as t:
+    print(t.getmembers()[0].pax_headers.get("comment", ""))
+EOF
+)"
+if [[ "${UGREEN_LEDS_STAGED_COMMIT}" != "${UGREEN_LEDS_COMMIT}" ]]; then
+    echo "error: ugreen LEDs tarball commit '${UGREEN_LEDS_STAGED_COMMIT}'" \
+        "!= pinned ${UGREEN_LEDS_COMMIT}" >&2
+    exit 1
+fi
+echo "ugreen LEDs driver: ${UGREEN_LEDS_TAG} @ ${UGREEN_LEDS_COMMIT} (verified)"
 
 # Local zfs-modules stub (alpha.8): zfs-zed hard-depends on
 # "zfs-modules | zfs-dkms", and zfs-modules is purely virtual in Debian, so
@@ -147,6 +177,10 @@ build_one() {
     # history per output directory, and sharing one directory between the
     # disk and tar invocations makes the second build exit silently as
     # "already built". Artifacts are consolidated into OUTPUT_DIR afterwards.
+    # (The SHARED incremental tree cache is separate: same cache key for
+    # both formats — distro~release~arch~image, no format component — so
+    # the tar invocation reuses the disk invocation's cached OS tree and
+    # skips the package installation. Output dirs stay split regardless.)
     local subdir="${OUTPUT_DIR}/.${fmt}"
     mkdir -p "${subdir}"
     echo "==> mkosi build (format=${fmt})"
@@ -160,11 +194,21 @@ build_one() {
         CACHE_ARGS+=(--cache-dir="${MKOSI_CACHE_DIR}")
         echo "mkosi cache dir: ${MKOSI_CACHE_DIR}"
     fi
+    # Incremental reuse is declared in mkosi.conf ([Build] Incremental=yes);
+    # MKOSI_INCREMENTAL=0 forces this one build back to a full install
+    # (debugging escape hatch; the cache dir itself is left alone).
+    INCR_ARGS=()
+    if [[ "${MKOSI_INCREMENTAL:-1}" == "0" ]]; then
+        INCR_ARGS+=(--incremental=no)
+        echo "mkosi incremental: disabled for this build (MKOSI_INCREMENTAL=0)"
+    else
+        echo "mkosi incremental: enabled (tar reuses the disk build's cached tree)"
+    fi
     # MKOSI_DEBUG=1 enables mkosi --debug (verbose step/command logging).
     if [[ "${MKOSI_DEBUG:-0}" == "1" ]]; then
-        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --debug "${CACHE_ARGS[@]}" --format="${fmt}" --output-directory="${subdir}")
+        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --debug "${CACHE_ARGS[@]}" "${INCR_ARGS[@]}" --format="${fmt}" --output-directory="${subdir}")
     else
-        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build "${CACHE_ARGS[@]}" --format="${fmt}" --output-directory="${subdir}")
+        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build "${CACHE_ARGS[@]}" "${INCR_ARGS[@]}" --format="${fmt}" --output-directory="${subdir}")
     fi
     # A build may (re)write its package manifest next to the artifact.
     local m
@@ -187,9 +231,12 @@ build_one() {
 }
 
 # Both artifacts must come from the same package set: same snapshot, same
-# seed, same SOURCE_DATE_EPOCH, back to back. Comparing the two manifests
-# catches accidental input drift between the disk and tar invocations (they
-# are separate mkosi runs because mkosi emits one format per invocation).
+# seed, same SOURCE_DATE_EPOCH, back to back — and since alpha.11 the same
+# incremental tree (the tar invocation reuses the disk invocation's cached
+# OS tree, so same-tree is structural, not just same-inputs). Comparing the
+# two manifests still guards the contract: it catches accidental input
+# drift between the disk and tar invocations (they are separate mkosi runs
+# because mkosi emits one format per invocation).
 compare_manifests() {
     local a="${OUTPUT_DIR}/manifest-disk.json" b="${OUTPUT_DIR}/manifest-tar.json"
     if [[ ! -f "${a}" || ! -f "${b}" ]]; then

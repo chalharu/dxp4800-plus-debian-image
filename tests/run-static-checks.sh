@@ -24,7 +24,8 @@ if command -v shellcheck >/dev/null 2>&1; then
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
             builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot \
-            builder/mkosi.skeleton/usr/libexec/dxp4800/zram-setup; then
+            builder/mkosi.skeleton/usr/libexec/dxp4800/zram-setup \
+            builder/mkosi.skeleton/usr/local/bin/dxp4800-boot-entries; then
         ok "shellcheck clean"
     else
         bad "shellcheck reported issues"
@@ -782,6 +783,8 @@ check_grep .github/workflows/ci.yml 'zfs-import-cache.service' "ci proves the zf
 check_grep .github/workflows/ci.yml 'site-network' "ci slot-apply stages the site network fixture"
 check_grep .github/workflows/ci.yml 'localtime links' "ci slot-apply proves the timezone link on the deployed bytes"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'boot_id' "firstboot trace records the boot id"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'persist synced after provisioning' "firstboot syncs after minting (mint survives unclean shutdown)"
+check_grep tests/qemu-hostid-ab-test.sh 'sudo sync' "hostid harness flushes the guest before SIGTERM (mint reaches stable storage)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'FAILED before completing' "firstboot records failures, not just success"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'ssh-keygen -lf' "firstboot trace fingerprints kept keys"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-firstboot.service 'After=local-fs.target persist.mount' "firstboot orders after persist.mount"
@@ -826,6 +829,11 @@ check_grep .github/workflows/ci.yml 'qemu-bless-test' "ci runs the boot-counting
 check_grep .github/workflows/ci.yml 'systemd-bless-boot' "ci proves bless files exist in the tarball"
 check_grep builder/build.sh 'Snapshot=' "build.sh uses native mkosi Snapshot="
 check_grep builder/mkosi.conf '^[[:space:]]+login,$' "mkosi ships the login package (console logins)"
+check_grep builder/mkosi.conf '^[[:space:]]+openssl,$' "mkosi ships openssl (GitHub-App helper JWT signing)"
+check_grep .github/workflows/ci.yml 'usr/bin/openssl' "ci proves openssl ships in the tarball"
+check_grep .github/workflows/ci.yml 'usr/bin/python3' "ci proves python3 ships in the tarball (helper stdlib)"
+check_grep .github/workflows/ci.yml 'usr/bin/tar' "ci proves tar ships in the tarball (helper snapshot unpack)"
+check_grep .github/workflows/ci.yml 'expect openssl' "ci expects openssl in the image manifest (helper dep)"
 check_grep builder/mkosi.conf '^[[:space:]]+hdparm,$' "mkosi ships hdparm (HPA handling on the host)"
 check_grep builder/mkosi.conf '^[[:space:]]+gdisk,$' "mkosi ships gdisk (sgdisk for the GPT fix-up)"
 check_grep builder/mkosi.conf '^[[:space:]]+parted,$' "mkosi ships parted (partprobe after HPA changes)"
@@ -899,14 +907,14 @@ REQ_PKGS="$(grep -hoE '^[[:space:]]*require [^[:space:]]+ [^[:space:]]+' updater
 REQ_JSON="$(printf '%s\n' "${REQ_PKGS}" | python3 -c \
     'import json,sys; print(json.dumps([{"name": l.strip(), "version": "1"} for l in sys.stdin if l.strip()]))')"
 FULL_JSON="$(python3 -c \
-    'import json,sys; pkgs=json.loads(sys.argv[1]); pkgs.append({"name":"zfs-zed","version":"1"}); pkgs.append({"name":"locales","version":"1"}); print(json.dumps(pkgs))' \
+    'import json,sys; pkgs=json.loads(sys.argv[1]); pkgs.append({"name":"zfs-zed","version":"1"}); pkgs.append({"name":"locales","version":"1"}); pkgs.append({"name":"openssl","version":"1"}); print(json.dumps(pkgs))' \
     "${REQ_JSON}")"
 echo "${FULL_JSON}" > /tmp/prereq-full.json
 if python3 tools/check-image-prereqs.py --manifest /tmp/prereq-full.json \
-        --expect zfs-zed --expect locales updater/update.sh >/dev/null 2>&1; then
-    ok "prereq checker passes on the full require set (+ zfs-zed, locales)"
+        --expect zfs-zed --expect locales --expect openssl updater/update.sh >/dev/null 2>&1; then
+    ok "prereq checker passes on the full require set (+ zfs-zed, locales, openssl)"
 else
-    bad "prereq checker passes on the full require set (+ zfs-zed, locales)"
+    bad "prereq checker passes on the full require set (+ zfs-zed, locales, openssl)"
 fi
 python3 -c \
     'import json,sys; pkgs=[p for p in json.load(open(sys.argv[1])) if p["name"] != "binutils"]; print(json.dumps(pkgs))' \
@@ -936,6 +944,9 @@ check_grep .github/workflows/ci.yml 'usr/bin/login' "ci proves login files exist
 check_grep docs/qemu.md "can't exec /bin/login" "qemu docs cover the getty regression"
 check_grep docs/build.md 'etc/pam.d/login' "build docs name the login package contents"
 check_grep builder/mkosi.conf 'UnifiedKernelImages=unsigned' "mkosi builds unsigned UKIs (v27 maps yes->signed!)"
+check_grep builder/mkosi.conf 'Incremental=yes' "mkosi reuses the cached OS tree between the disk and tar invocations (alpha.11 build time)"
+check_grep builder/build.sh 'MKOSI_INCREMENTAL' "build.sh documents the incremental escape hatch (MKOSI_INCREMENTAL=0)"
+check_grep docs/build.md 'Incremental=yes' "build docs explain the shared incremental tree (tar reuses disk)"
 if grep -qE '^UnifiedKernelImages=yes' builder/mkosi.conf; then
     bad "mkosi.conf still uses UnifiedKernelImages=yes (means signed in v27)"
 else
@@ -964,11 +975,11 @@ check_grep .github/workflows/actions.lock 'actions/upload-artifact@v[0-9]+\.[0-9
 check_grep .github/workflows/actions.lock 'actions/download-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers download-artifact"
 check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile records full commit SHAs"
 # Split handoff: the raw disk goes only to the boot/bless job, the
-# tarball release set to the other three QEMU jobs; publish pulls both
+# tarball release set to the other QEMU jobs; publish pulls both
 # halves with a pattern download. Nobody downloads what it never uses.
-if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 5 \
+if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 6 \
     && "$(grep -c 'name: dxp4800-host-raw' .github/workflows/ci.yml)" -eq 2 ]]; then
-    ok "split handoff: raw -> boot job, release set -> 4 QEMU jobs, both -> publish"
+    ok "split handoff: raw -> boot job, release set -> 5 QEMU jobs, both -> publish"
 else
     bad "artifact handoff must be split (raw -> boot-md, release -> rest)"
 fi
@@ -1019,6 +1030,15 @@ check_grep docs/install.md 'tar\.gz' "install docs name the gzip payload"
 check_grep docs/update-rollback.md 'tar\.gz' "rollback docs name the gzip payload"
 check_grep docs/build.md 'tar\.gz' "build docs describe the gzip payload"
 check_grep updater/update.sh 'PRETTY_NAME=\\"DXP4800 slot-' "updater display name carries slot and version"
+check_grep updater/update.sh 'UKI_VERSION=.*\.g\$\{DEPLOY_GEN\}' "updater versions the UKI as <image-ver>.g<gen> (same-version redeploys sort strictly newer)"
+check_grep updater/update.sh 'VERSION_ID=\$\{UKI_VERSION\}' "updater embeds the generation-suffixed VERSION_ID (the sort-effective field)"
+check_grep updater/update.sh 'NEW_UKI_ONESHOT=' "updater derives the counter-less one-shot ID (hardware: +tries form is invalid)"
+check_grep updater/update.sh 'bootctl set-oneshot' "updater steers the first reboot via LoaderEntryOneShot (fail-soft)"
+check_grep updater/update.sh 'LoaderEntryOneShot to' "updater dry-run plans the one-shot steering"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'one-shot re-armed to' "autoreboot re-arms the one-shot to itself while tries remain"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'counter exhausted' "autoreboot skips the re-arm when the counter is exhausted (fallback due)"
+check_grep docs/update-rollback.md 'LoaderEntryOneShot' "rollback docs cover the one-shot steering + re-arm"
+check_grep docs/update-rollback.md '\.g<gen>' "rollback docs name the generation-suffixed UKI version"
 check_grep .github/workflows/ci.yml 'slot-osrel' "ci proves the slot UKI display name from .osrel"
 check_grep updater/provision-admin.sh 'chown -R' "provisioning enforces key-tree ownership (StrictModes)"
 check_grep updater/provision-admin.sh 'bad ownership or modes' "provisioning documents the StrictModes lesson"
@@ -1040,6 +1060,23 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'IMPORT_BUDG
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'FailureAction=reboot-force' "autoreboot lets PID1 reboot (logind-free by construction)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'systemctl stop dxp4800-autoreboot' "autoreboot documents the standard cancel path"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-autoreboot.service 'FailureAction=reboot-force' "autoreboot unit reboots via PID1"
+# alpha.11 ordering-cycle fix (hardware 2026-12-09): boot-complete must NOT
+# carry After=multi-user.target — with the site overlay's
+# After=dxp4800-boot-complete.service that closes a cycle and systemd deletes
+# one job every boot. WantedBy stays (still pulled in late).
+if grep -qE '^After=.*multi-user\.target' builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service; then
+    bad "boot-complete must not order After=multi-user.target (ordering cycle with site units)"
+else
+    ok "boot-complete carries no After=multi-user.target (no ordering cycle)"
+fi
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'WantedBy=multi-user\.target' "boot-complete is still pulled in by multi-user.target"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'NO After=multi-user\.target' "boot-complete unit documents the no-After contract"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'After=dxp4800-boot-complete\.service' "boot-complete unit documents the site After= contract"
+check_grep docs/update-rollback.md 'Unit ordering contract' "rollback docs carry the unit ordering contract"
+check_grep docs/architecture.md 'NO .After=. ordering' "architecture docs carry the no-After ordering fix"
+check_grep tests/qemu-deployed-slot-test.sh 'Found ordering cycle' "deployed-slot test fails on ordering cycles"
+check_grep tests/qemu-deployed-slot-test.sh 'TEST_SITE_ORDER_OK' "deployed-slot test proves the dummy site unit ran"
+check_grep tests/qemu-deployed-slot-test.sh 'boot-complete \+ site unit both active' "deployed-slot test proves gate + site unit active in order"
 if grep -q '^\[Install\]' builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-autoreboot.service; then
     bad "autoreboot unit must have no [Install] section (OnFailure activation only)"
 else
@@ -1051,6 +1088,9 @@ check_grep docs/boot-gate-events.md 'tries_remaining' "event record documents re
 check_grep docs/update-rollback.md 'Which mechanism covers which failure phase' "rollback docs carry the failure-phase coverage table"
 check_grep tests/qemu-rollback-test.sh 'dxp4800-no-such-pool' "rollback test injects failure with a nonexistent pool (deterministic)"
 check_grep tests/qemu-rollback-test.sh 'EVENTLOG_OK' "rollback test proves the event log from the fallback slot"
+check_grep tests/qemu-rollback-test.sh 'scenario C' "rollback test covers the same-version redeploy (blessed vs counted tie)"
+check_grep tests/qemu-rollback-test.sh 'strictly newer' "rollback test proves the generation-suffixed UKI version orders newer"
+check_grep tests/qemu-rollback-test.sh 'counter exhausted on the ESP' "rollback test proves the counter chain on the ESP (incl. same-version)"
 check_grep tests/qemu-rollback-test.sh 'NEGATIVE-OK' "rollback test supports negative controls with inverted verdict"
 check_grep tests/qemu-rollback-test.sh 'Kernel panic' "rollback test covers the pre-gate panic path"
 check_grep tests/qemu-rollback-test.sh 'rdinit=/does-not-exist' "rollback test forces the panic with rdinit (production UKI shape)"
@@ -1061,7 +1101,8 @@ check_grep .github/workflows/ci.yml 'timeout-minutes: 20' "ci rollback job has a
 check_grep .github/workflows/ci.yml 'needs: \[build\]' "QEMU jobs run after the build (artifacts first, guests in parallel)"
 check_grep .github/workflows/ci.yml 'qemu-rollback-gate' "ci runs the gate-failure rollback as its own job"
 check_grep .github/workflows/ci.yml 'qemu-rollback-panic' "ci runs the panic rollback as its own job"
-check_grep .github/workflows/ci.yml 'needs: \[lint, build, qemu-boot-md, qemu-deployed, qemu-hostid, qemu-rollback-gate, qemu-rollback-panic\]' "publish waits for build plus every QEMU job"
+check_grep .github/workflows/ci.yml 'qemu-rollback-samever' "ci runs the same-version redeploy as its own job (publish needs it too)"
+check_grep .github/workflows/ci.yml '  - qemu-rollback-samever' "publish waits for the same-version job"
 check_grep .github/workflows/ci.yml 'actions/cache@v' "ci caches apt debs and the mkosi build cache"
 check_grep .github/workflows/ci.yml 'merge-multiple' "publish pulls both artifact halves with one pattern download"
 check_grep .github/workflows/ci.yml 'qemu-system-x86 ovmf btrfs-progs mdadm' "ci installs the QEMU/ESP/SSH stack in every QEMU job"
@@ -1070,6 +1111,7 @@ check_grep .github/workflows/ci.yml '!startsWith' "ci skips cache restores on ta
 check_grep .github/workflows/ci.yml 'lookup-only' "ci models the tag rule in the cache input (audit-visible)"
 check_grep .github/workflows/ci.yml 'qemu-serial-boot-md' "each QEMU job uploads its own serial log on failure"
 check_grep .github/workflows/ci.yml 'qemu-serial-rollback' "rollback job uploads its own serial log on failure"
+check_grep .github/workflows/ci.yml 'qemu-serial-rollback-samever' "same-version job uploads its own serial log on failure"
 check_grep tests/qemu-md-bless-test.sh 'mdadm --create' "md bless test builds a metadata-1.0 ESP mirror"
 check_grep tests/qemu-md-bless-test.sh 'assume-clean' "md bless test creates the mirror in-guest (same stack as hardware)"
 check_grep .github/workflows/ci.yml 'qemu-md-bless-test' "ci runs the md-ESP bless test"
@@ -1184,11 +1226,45 @@ if [[ -f builder/mkosi.skeleton/etc/modules-load.d/it87.conf ]] \
 else
     bad "it87 autoload entry exists in skeleton (modules-load.d)"
 fi
-if [[ "$(ls builder/mkosi.skeleton/etc/modules-load.d/)" == "it87.conf" ]]; then
-    ok "modules-load.d ships only it87 (no smuggled modules)"
+if [[ -f builder/mkosi.skeleton/etc/modules-load.d/it87.conf ]] \
+    && grep -qx 'it87_wdt' builder/mkosi.skeleton/etc/modules-load.d/it87.conf; then
+    ok "it87_wdt autoload entry exists in skeleton (alpha.11 watchdog)"
 else
-    bad "modules-load.d ships only it87 (no smuggled modules)"
+    bad "it87_wdt autoload entry exists in skeleton (alpha.11 watchdog)"
 fi
+if [[ -f builder/mkosi.skeleton/etc/modules-load.d/it87.conf ]] \
+    && grep -qx 'led-ugreen' builder/mkosi.skeleton/etc/modules-load.d/it87.conf; then
+    ok "led-ugreen autoload entry exists in skeleton (alpha.11 LEDs base)"
+else
+    bad "led-ugreen autoload entry exists in skeleton (alpha.11 LEDs base)"
+fi
+if [[ "$(ls builder/mkosi.skeleton/etc/modules-load.d/)" == "it87.conf" ]]; then
+    ok "modules-load.d ships only it87.conf (sensor + watchdog, no smuggled modules)"
+else
+    bad "modules-load.d ships only it87.conf (sensor + watchdog, no smuggled modules)"
+fi
+# Alpha.11 hardware watchdog: systemd [Manager] drop-in feeds /dev/watchdog1.
+check_grep builder/mkosi.skeleton/etc/systemd/system.conf.d/10-watchdog.conf 'WatchdogDevice=/dev/watchdog1' "watchdog drop-in names /dev/watchdog1 (BIOS-watched, not iTCO watchdog0)"
+check_grep builder/mkosi.skeleton/etc/systemd/system.conf.d/10-watchdog.conf 'RuntimeWatchdogSec=30' "watchdog drop-in pings every 30s"
+check_grep builder/mkosi.skeleton/etc/systemd/system.conf.d/10-watchdog.conf 'RebootWatchdogSec=120' "watchdog drop-in forces reboot after 120s unwatched"
+check_grep docs/install.md 'Hardware watchdog: ENABLED' "install docs tell the operator to enable the BIOS watchdog (alpha.11)"
+check_grep docs/install.md 'watchdog1/state.*reads .active.' "install docs give the hardware arming check (wdctl + watchdog1 state)"
+check_grep docs/update-rollback.md 'Hardware watchdog' "rollback failure table covers true hangs via the hardware watchdog"
+# Alpha.11 LEDs base: out-of-tree led-ugreen module, same pin/build shape as
+# it87 (URL/TAG/COMMIT/SHA256 pin, host fetch + in-build re-verify, vermagic
+# proof, updates/ staging, finalize depmod gate). Autoloaded at boot; absent
+# hardware (QEMU) is a probe-fail-continue, proven by the deployed-slot boot.
+check_grep builder/ugreen-leds-driver.conf '^UGREEN_LEDS_UPSTREAM_URL=https://github\.com/miskcoo/ugreen_leds_controller/archive/refs/tags/v[0-9]+\.[0-9]+(\.[0-9]+)?\.tar\.gz$' "leds pin: URL is the pinned tag tarball"
+check_grep builder/ugreen-leds-driver.conf '^UGREEN_LEDS_TAG=v[0-9]+\.[0-9]+' "leds pin: TAG is vX.Y"
+check_grep builder/ugreen-leds-driver.conf '^UGREEN_LEDS_COMMIT=[0-9a-f]{40}$' "leds pin: COMMIT is 40-hex"
+check_grep builder/ugreen-leds-driver.conf '^UGREEN_LEDS_SHA256=[0-9a-f]{64}$' "leds pin: SHA256 is 64-hex"
+check_grep builder/build.sh 'ugreen-leds-driver\.conf' "build.sh reads the leds pin file"
+check_grep builder/build.sh 'UGREEN_LEDS_STAGED_COMMIT.*UGREEN_LEDS_COMMIT' "build.sh verifies the leds tarball commit"
+check_grep builder/mkosi.build 'ugreen-leds-driver\.conf' "mkosi.build re-verifies the leds pin"
+check_grep builder/mkosi.build 'led-ugreen\.ko' "mkosi.build stages led-ugreen.ko to updates/"
+check_grep builder/mkosi.build 'vermagic=.*KVER' "mkosi.build proves staged modules target the image kernel"
+check_grep builder/mkosi.finalize 'updates/led-ugreen\.ko' "finalize refuses images without led-ugreen.ko"
+check_grep NOTICE 'led-ugreen' "NOTICE discloses the leds module"
 check_grep builder/build.sh 'it87-driver\.conf' "build.sh reads the it87 pin file"
 check_grep builder/build.sh 'sha256sum -c' "build.sh verifies the it87 tarball hash"
 check_grep builder/build.sh 'IT87_STAGED_COMMIT.*IT87_COMMIT' "build.sh verifies the tarball commit"
@@ -1207,6 +1283,44 @@ else
     ok "image definition is control-free (no daemon/fancontrol/pwmconfig)"
 fi
 check_grep NOTICE 'it87' "NOTICE discloses the it87 module"
+
+echo "== boot entries tool (alpha.11 item 7) =="
+# Read-only ESP + efivar inventory (bootctl list fails on the md mirror).
+# Fixture: stub ESP tree + stub efivars, assert states/counters/current/one-shot.
+if [[ -x builder/mkosi.skeleton/usr/local/bin/dxp4800-boot-entries ]]; then
+    ok "boot-entries tool ships executable in skeleton (/usr/local/bin)"
+else
+    bad "boot-entries tool ships executable in skeleton (/usr/local/bin)"
+fi
+check_grep builder/mkosi.skeleton/usr/local/bin/dxp4800-boot-entries 'BootCountPath' "boot-entries tool decodes the counted-boot efivar"
+check_grep builder/mkosi.skeleton/usr/local/bin/dxp4800-boot-entries 'LoaderEntryOneShot' "boot-entries tool reports the one-shot"
+check_grep builder/mkosi.skeleton/usr/local/bin/dxp4800-boot-entries 'read-only' "boot-entries tool is documented read-only"
+check_grep tests/qemu-deployed-slot-test.sh 'dxp4800-boot-entries' "deployed-slot test runs the boot-entries inventory in the guest"
+check_grep docs/update-rollback.md 'dxp4800-boot-entries' "rollback docs point at the boot-entries inventory (bootctl list fails on md)"
+BE_FIX="$(mktemp -d)"
+mkdir -p "${BE_FIX}/esp/EFI/Linux" "${BE_FIX}/efivars"
+touch "${BE_FIX}/esp/EFI/Linux/dxp4800-g2-slot-b.efi"
+touch "${BE_FIX}/esp/EFI/Linux/dxp4800-g3-slot-a+3.efi"
+touch "${BE_FIX}/esp/EFI/Linux/dxp4800-g3-slot-b+0-3.efi"
+# Stub efivar: 4-byte attributes + UTF-16LE path (same shape boot-complete parses).
+python3 -c "
+import sys
+payload = '\\\\EFI\\\\Linux\\\\dxp4800-g3-slot-a+3.efi'
+open(sys.argv[1], 'wb').write(b'\x07\x00\x00\x00' + payload.encode('utf-16-le'))
+open(sys.argv[2], 'wb').write(b'\x07\x00\x00\x00' + 'dxp4800-g3-slot-b.efi'.encode('utf-16-le'))
+" "${BE_FIX}/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f" \
+  "${BE_FIX}/efivars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+BE_OUT="$(builder/mkosi.skeleton/usr/local/bin/dxp4800-boot-entries --esp "${BE_FIX}/esp" --efivar-dir "${BE_FIX}/efivars" 2>/dev/null || true)"
+if grep -q 'dxp4800-g2-slot-b.efi.*state=good' <<< "${BE_OUT}" \
+    && grep -q 'dxp4800-g3-slot-a+3.efi.*state=counted.*tries-left=3' <<< "${BE_OUT}" \
+    && grep -q 'dxp4800-g3-slot-b+0-3.efi.*state=bad' <<< "${BE_OUT}" \
+    && grep -q 'BootCountPath: EFI/Linux/dxp4800-g3-slot-a+3.efi' <<< "${BE_OUT}" \
+    && grep -q 'LoaderEntryOneShot: dxp4800-g3-slot-b.efi' <<< "${BE_OUT}"; then
+    ok "boot-entries fixture reports states/counters/current/one-shot"
+else
+    bad "boot-entries fixture reports states/counters/current/one-shot"
+fi
+rm -rf "${BE_FIX}"
 
 echo "== sbom generator self-test =="
 cat > /tmp/manifest-test.json <<'JSON'

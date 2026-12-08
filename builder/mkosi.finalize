@@ -48,6 +48,11 @@ if [[ ! -f "${BUILDROOT}/usr/lib/modules/${kver}/updates/it87.ko" ]]; then
         "(mkosi.build did not stage the sensor module)" >&2
     exit 1
 fi
+if [[ ! -f "${BUILDROOT}/usr/lib/modules/${kver}/updates/led-ugreen.ko" ]]; then
+    echo "finalize: ERROR: updates/led-ugreen.ko missing for ${kver}" \
+        "(mkosi.build did not stage the LEDs module)" >&2
+    exit 1
+fi
 if ! command -v depmod >/dev/null 2>&1; then
     echo "finalize: ERROR: depmod not found on the build host" \
         "(install package 'kmod')" >&2
@@ -58,7 +63,11 @@ if ! grep -q "updates/it87.ko" "${BUILDROOT}/usr/lib/modules/${kver}/modules.dep
     echo "finalize: ERROR: modules.dep has no it87 entry for ${kver}" >&2
     exit 1
 fi
-echo "finalize: depmod done for ${kver} (it87.ko indexed)"
+if ! grep -q "updates/led-ugreen.ko" "${BUILDROOT}/usr/lib/modules/${kver}/modules.dep"; then
+    echo "finalize: ERROR: modules.dep has no led-ugreen entry for ${kver}" >&2
+    exit 1
+fi
+echo "finalize: depmod done for ${kver} (it87.ko + led-ugreen.ko indexed)"
 
 # Same guarantee for the dkms-built ZFS modules staged by mkosi.build
 # (updates/*.ko, hand-staged, dkms state wiped): the image must never
@@ -73,7 +82,7 @@ fi
 for zko in "${BUILDROOT}"/usr/lib/modules/"${kver}"/updates/*.ko; do
     base="$(basename "${zko}")"
     case "${base}" in
-        it87.ko) continue ;;
+        it87.ko|led-ugreen.ko) continue ;;
     esac
     if ! grep -q "updates/${base}" "${BUILDROOT}/usr/lib/modules/${kver}/modules.dep"; then
         echo "finalize: ERROR: modules.dep has no ${base} entry for ${kver}" >&2

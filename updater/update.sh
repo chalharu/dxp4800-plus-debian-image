@@ -32,12 +32,22 @@
 #      root=LABEL=dxp4800-root rootflags=subvol=@slot-<x>,degraded ro
 #      The UKI is installed as /EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi
 #      so systemd-boot automatic boot assessment counts attempts. <gen> is a
-#      per-deploy generation (max generation on the ESP + 1): generation
-#      order makes the just-deployed slot sort newest, so the loader's
-#      automatic selection boots it first and, once its counter is
-#      exhausted, falls back to the previous slot. loader.conf carries NO
-#      `default` line on purpose: pinning a slot glob would re-select even
-#      a counter-exhausted (bad) entry and fallback would never happen.
+#      per-deploy generation (max generation on the ESP + 1). The generation
+#      is ALSO embedded into the UKI version as <image-ver>.g<gen> (alpha.11:
+#      filename generation alone does NOT sort — systemd-boot sorts Type #2
+#      by .osrel VERSION_ID per the Boot Loader Spec Sorting rules, then by
+#      filename version-sort; same upstream versions tie without the suffix,
+#      and hardware 2026-12-09 showed the bless side winning the tie).
+#      With the suffix every deploy is strictly newer than every previous
+#      one, so automatic selection boots the just-deployed slot first and,
+#      once its counter is exhausted (bad sorts after all non-bad), falls
+#      back to the previous slot. loader.conf carries NO `default` line on
+#      purpose: pinning a slot glob would re-select even a counter-exhausted
+#      (bad) entry and fallback would never happen. As belt-and-braces the
+#      deploy also sets LoaderEntryOneShot to the new entry (counter-less ID,
+#      fail-soft when efivars/bootctl are unavailable): the first reboot is
+#      then steered even if sorting ever ties again. The failure path
+#      (autoreboot) re-arms the one-shot to itself while tries remain.
 #      BOTH the old (gen-less) and the new UKI names of the slot are removed
 #      first so a stale kernel can never shadow the new deployment.
 #   5. Refresh loader.conf for the new slot (no pinned `default`: the
@@ -304,13 +314,25 @@ if [[ -n "${HOSTNAME}" ]]; then
 fi
 
 TARGET_SUBVOL="@slot-${SLOT}"
-# Deploy generation: the new slot's UKI embeds a per-deploy generation so
-# the loader's newest-first automatic selection boots the just-deployed
-# slot and falls back to the previous one once the counter is exhausted
-# (a pinned `default` glob would re-select even the exhausted entry).
-# The generation is max(existing ESP generations) + 1; an ESP without any
-# generation-ordered UKI starts at 1. In dry-run the ESP may be absent, so
-# the plan shows a symbolic generation instead of failing the plan.
+# Deploy generation (alpha.11): the new slot's UKI embeds a per-deploy
+# generation in TWO places so the loader's newest-first automatic selection
+# boots the just-deployed slot and falls back once the counter is exhausted
+# (a pinned `default` glob would re-select even the exhausted entry):
+#   (a) filename dxp4800-g<gen>-slot-<x>+<tries>.efi (max ESP generation + 1;
+#       ESP without any generation-ordered UKI starts at 1), and
+#   (b) the UKI .osrel VERSION_ID <image-ver>.g<gen> — the sort-effective
+#       field. systemd-boot sorts Type #2 by .osrel VERSION_ID (Boot Loader
+#       Spec Sorting: bad sorts after all non-bad; then sort-key/machine-id/
+#       version, else filename version-sort; Type #2 has no sort-key or
+#       machine-id, so VERSION_ID then filename decide). Filename generation
+#       alone does NOT break a same-version tie — hardware 2026-12-09
+#       (alpha.9 redeployed onto slot-a, bless side slot-b won). The .g<gen>
+#       suffix is strictly monotonic per deploy (UAPI Version Format: '+' is
+#       a separator and SHOULD NOT be used; '.' separates components, so
+#       <ver>.g5 > <ver>.g4 > <ver> numerically), making every deploy newer
+#       than every previous one even for identical upstream versions.
+# In dry-run the ESP may be absent, so the plan shows symbolic placeholders
+# instead of failing the plan.
 ESP_MAX_GEN=0
 if [[ -d "${ESP}/EFI/Linux" ]]; then
     for uki_path in "${ESP}"/EFI/Linux/*.efi; do
@@ -332,8 +354,10 @@ else
 fi
 if [[ -n "${DEPLOY_GEN}" ]]; then
     NEW_UKI="dxp4800-g${DEPLOY_GEN}-slot-${SLOT}+${TRIES}.efi"
+    NEW_UKI_ONESHOT="dxp4800-g${DEPLOY_GEN}-slot-${SLOT}.efi"
 else
     NEW_UKI="dxp4800-g<GEN>-slot-${SLOT}+${TRIES}.efi"
+    NEW_UKI_ONESHOT="dxp4800-g<GEN>-slot-${SLOT}.efi"
 fi
 # Pre-userspace failure coverage (rollback scenario B): the UKI embeds the
 # initrd, so a broken slot root (or initrd) fails in initrd emergency or a
@@ -352,15 +376,24 @@ if [[ -n "${CMDLINE_EXTRA}" ]]; then
     CMDLINE="${CMDLINE} ${CMDLINE_EXTRA}"
 fi
 
-# Display version for the UKI-embedded os-release (item 5): the slot and the
-# image version must be recognizable in the systemd-boot menu / bootctl
-# list. The tarball name carries the version (dxp4800-host_<ver>.tar.gz,
-# plain .tar stays accepted); anything else deploys as "unknown" rather
-# than guessing wrong.
+# Display version for the UKI-embedded os-release: the slot and the image
+# version must be recognizable in the systemd-boot menu / bootctl list. The
+# tarball name carries the version (dxp4800-host_<ver>.tar.gz, plain .tar
+# stays accepted); anything else deploys as "unknown" rather than guessing
+# wrong. Alpha.11: the sort-effective VERSION_ID carries the deploy
+# generation as <image-ver>.g<gen> (see generation block above), so the
+# loader's version-sort orders every deploy strictly newer than every
+# previous one — including same-version redeploys. PRETTY_NAME keeps the
+# same string for the menu.
 IMAGE_VERSION="unknown"
 TARBALL_BASE="$(basename "${IMAGE}")"
 if [[ "${TARBALL_BASE}" =~ ^dxp4800-host_(.+)\.tar(\.gz)?$ ]]; then
     IMAGE_VERSION="${BASH_REMATCH[1]}"
+fi
+if [[ -n "${DEPLOY_GEN}" ]]; then
+    UKI_VERSION="${IMAGE_VERSION}.g${DEPLOY_GEN}"
+else
+    UKI_VERSION="${IMAGE_VERSION}.g<GEN>"
 fi
 
 verify_tarball() {
@@ -469,10 +502,11 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     else
         echo "  [dry-run] initrd: image not listable here; source decided at deploy time"
     fi
-    echo "  [dry-run] ukify build --linux=<slot>/boot/vmlinuz-* --initrd=<slot>/boot/initrd.img-* --cmdline='${CMDLINE}' --os-release=<generated: PRETTY_NAME='DXP4800 slot-${SLOT} (${IMAGE_VERSION})'> --output=${ESP}/EFI/Linux/${NEW_UKI}"
-    echo "  [dry-run] deploy generation ${DEPLOY_GEN:-<GEN>} (max ESP generation + 1; <GEN> when the ESP is not readable here)"
+    echo "  [dry-run] ukify build --linux=<slot>/boot/vmlinuz-* --initrd=<slot>/boot/initrd.img-* --cmdline='${CMDLINE}' --os-release=<generated: PRETTY_NAME='DXP4800 slot-${SLOT} (${UKI_VERSION})', VERSION_ID='${UKI_VERSION}'> --output=${ESP}/EFI/Linux/${NEW_UKI}"
+    echo "  [dry-run] deploy generation ${DEPLOY_GEN:-<GEN>} (max ESP generation + 1; <GEN> when the ESP is not readable here; VERSION_ID carries <image-ver>.g<gen> so the loader version-sort orders every deploy strictly newer)"
     echo "  [dry-run] remove stale ${ESP}/EFI/Linux/dxp4800-*-slot-${SLOT}.efi (both gen-less and generation-ordered names)"
     echo "  [dry-run] loader.conf carries no pinned default (newest generation-ordered entry auto-boots; exhausted entries sort out)"
+    echo "  [dry-run] set LoaderEntryOneShot to ${NEW_UKI_ONESHOT} for the first reboot (fail-soft when efivars/bootctl unavailable; failure path re-arms while tries remain)"
     echo "  [dry-run] btrfs property set ${TARGET_SUBVOL} ro=true"
     echo "--- end of plan (dry-run: no changes made) ---"
     exit 0
@@ -721,22 +755,27 @@ echo "initrd: ${INITRD##*/}"
 
 UKI_ARGS=(build --linux="${KERNEL}" --initrd="${INITRD}"
     --cmdline="${CMDLINE}" --output="${ESP}/EFI/Linux/${NEW_UKI}")
-# Slot-identifying display name (item 5): without this every entry reads as
+# Slot-identifying display name: without this every entry reads as
 # generic "Debian GNU/Linux" and operators cannot tell slot-a from slot-b
 # in the systemd-boot menu. ukify embeds this file as the UKI .osrel
 # section; bootctl list / the menu then show "DXP4800 slot-<x> (<ver>)".
+# Alpha.11: VERSION_ID carries <image-ver>.g<gen> (see generation block):
+# the loader's version-sort then orders every deploy strictly newer than
+# every previous one, including same-version redeploys (filename generation
+# alone does not sort — proven against the Boot Loader Spec Sorting rules;
+# hardware 2026-12-09 showed the tie going to the blessed side).
 # (ukify takes the file with @path syntax: a bare path would be embedded
 # as literal text, see ukify resolve_at_path/Section.create.)
 OSREL_TMP="$(mktemp)"
 printf '%s\n' "NAME=DXP4800" "ID=dxp4800" \
-    "VERSION=${IMAGE_VERSION} slot ${SLOT}" "VERSION_ID=${IMAGE_VERSION}" \
-    "PRETTY_NAME=\"DXP4800 slot-${SLOT} (${IMAGE_VERSION})\"" > "${OSREL_TMP}"
+    "VERSION=${UKI_VERSION} slot ${SLOT}" "VERSION_ID=${UKI_VERSION}" \
+    "PRETTY_NAME=\"DXP4800 slot-${SLOT} (${UKI_VERSION})\"" > "${OSREL_TMP}"
 UKI_ARGS+=(--os-release="@${OSREL_TMP}")
 # Unsigned by default (Secure Boot OFF). Signing keys, when introduced, come
 # from external site configuration only (see --config).
 UKI_ARGS+=("${SIGN_ARGS[@]}")
 
-echo "==> building UKI ${NEW_UKI} (generation ${DEPLOY_GEN})"
+echo "==> building UKI ${NEW_UKI} (generation ${DEPLOY_GEN}, version ${UKI_VERSION})"
 mkdir -p "${ESP}/EFI/Linux"
 # Remove BOTH the previous blessed (plain-name) and counted UKIs of this
 # slot, in BOTH name formats: the current generation-ordered names and the
@@ -749,6 +788,24 @@ rm -f "${ESP}"/EFI/Linux/dxp4800-slot-"${SLOT}"+*.efi
 rm -f "${ESP}"/EFI/Linux/dxp4800-*-slot-"${SLOT}".efi
 rm -f "${ESP}"/EFI/Linux/dxp4800-*-slot-"${SLOT}"+*.efi
 ukify "${UKI_ARGS[@]}"
+
+# First-boot steering (alpha.11, belt-and-braces beside the version-sort):
+# set LoaderEntryOneShot to the new entry so the next reboot tries it even
+# if sorting ever ties again. The ID is the counter-less filename
+# (dxp4800-g<gen>-slot-<x>.efi — hardware 2026-12-09: the +<tries> form is
+# rejected as invalid, the counter-less form boots). Fail-soft: without
+# bootctl or writable efivars (rescue/live, CI fixtures) the version-sort
+# alone still selects the new slot; a failed one-shot must never fail the
+# deploy. Dry-run prints the plan instead (see above).
+if command -v bootctl >/dev/null 2>&1; then
+    if bootctl set-oneshot "${NEW_UKI_ONESHOT}" >/dev/null 2>&1; then
+        echo "==> LoaderEntryOneShot set to ${NEW_UKI_ONESHOT} (first reboot steered)"
+    else
+        echo "warning: bootctl set-oneshot ${NEW_UKI_ONESHOT} failed (efivars unavailable?); version-sort still selects the new slot" >&2
+    fi
+else
+    echo "warning: bootctl not found; skipping LoaderEntryOneShot (version-sort still selects the new slot)" >&2
+fi
 
 echo "==> refreshing loader.conf (no pinned default)"
 mkdir -p "${ESP}/loader"

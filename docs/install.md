@@ -18,8 +18,13 @@ Target: UGREEN DXP4800 Plus with 2x 256 GiB-class NVMe OS SSDs.
 
 - [ ] Internal 128 GiB SSD (factory UGOS drive): DISABLED in BIOS (kept
       intact as a fallback; the installer refuses 128 GiB-class disks anyway).
-- [ ] Hardware watchdog: DISABLED (the OS never pets it; enabled watchdog =
-      surprise resets). OS-side watchdog is not configured either.
+- [ ] Hardware watchdog: ENABLED (alpha.11: the OS now pets it — systemd
+      feeds `/dev/watchdog1` via `it87_wdt` every 30s and forces a reboot
+      after 120s unwatched; a disabled watchdog leaves true hangs
+      uncovered. Verify after first boot: `sudo wdctl` shows the timeout
+      armed and `/sys/class/watchdog/watchdog1/state` reads `active`).
+      Pre-alpha.11 guidance was DISABLED (the OS never petted it); that
+      guidance is superseded from alpha.11 on.
 - [ ] Fan control: BIOS SmartFan (e.g. Full/Auto as preferred). The OS does
       not do fan control. (The OS only *reads* sensors, including the
       bundled `it87` module — see docs/architecture.md.)

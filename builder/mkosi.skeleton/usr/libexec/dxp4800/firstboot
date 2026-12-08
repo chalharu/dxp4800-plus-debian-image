@@ -100,6 +100,14 @@ if mkdir -p "${PERSIST_SSH}" 2>/dev/null && touch "${PERSIST_SSH}/.writable" 2>/
     else
         record "ERROR: zgenhostid missing (package zfsutils-linux?): cannot mint ${HOSTID_FILE}"
     fi
+    # Durability: the mint above must survive an unclean shutdown right after
+    # first boot (SIGTERM/power loss before btrfs's 30s commit would otherwise
+    # lose hostid/keys that the running system already presents — the updater
+    # would then seed a DIFFERENT hostid and the pool reads as foreign).
+    # Same rationale as boot-complete's post-bless sync; best-effort here.
+    sync 2>/dev/null \
+        && record "persist synced after provisioning (mint is durable)" \
+        || record "warning: sync after provisioning failed (mint may be lost on unclean shutdown)"
 else
     record "/persist unavailable, generating image-local host keys"
     ssh-keygen -A

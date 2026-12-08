@@ -3,7 +3,7 @@
 #
 # Usage: qemu-rollback-test.sh --tar out/dxp4800-host_<ver>.tar.gz
 #        [--sha256 <file|hex>] [--timeout 900] [--ssh-port 2224]
-#        [--scenario a|b|both] [--tries 3] [--grace 10]
+#        [--scenario a|b|c|both] [--tries 3] [--grace 10]
 #        [--negate none|autoreboot-off|no-record|preblessed] [--expect-fail]
 #
 # Scenario A (gate failure): slot-b is deployed with POOLS set to a pool
@@ -34,6 +34,14 @@
 # --expect-fail inverts the exit status so a correct negative stays green
 # in the log: exit 0 iff the rollback did NOT complete.
 #
+# Scenario C (same-version redeploy, alpha.11): slot-a is deployed healthy
+# and blessed (simulating the previously blessed slot), then slot-b is
+# deployed from the SAME tarball with a failing gate. The new slot must
+# still be tried first (version-sort via <ver>.g<gen> + one-shot steering)
+# and, after <tries> failures, fall back unmanned to blessed slot-a.
+# Without the fix the blessed side wins the same-version tie and the new
+# slot is never tried (hardware T1 2026-12-09).
+#
 # Layout mirrors tests/qemu-deployed-slot-test.sh (persistent disk, OVMF,
 # serial log, SSH probes); no divergent QEMU boot method is introduced.
 set -euo pipefail
@@ -60,8 +68,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "${TAR}" && -f "${TAR}" ]] || { echo "error: --tar <slot tarball> is required" >&2; exit 2; }
-[[ "${SCENARIO}" == a || "${SCENARIO}" == b || "${SCENARIO}" == both ]] \
-    || { echo "error: --scenario must be a, b, or both" >&2; exit 2; }
+[[ "${SCENARIO}" == a || "${SCENARIO}" == b || "${SCENARIO}" == c || "${SCENARIO}" == both ]] \
+    || { echo "error: --scenario must be a, b, c, or both" >&2; exit 2; }
 [[ "${NEGATE}" == none || "${NEGATE}" == autoreboot-off || "${NEGATE}" == no-record || "${NEGATE}" == preblessed ]] \
     || { echo "error: --negate must be none, autoreboot-off, no-record, or preblessed" >&2; exit 2; }
 if [[ "${NEGATE}" != "none" && "${SCENARIO}" != "a" ]]; then
@@ -606,11 +614,133 @@ print("EVENTLOG_OK" if (not bs and len(a) >= 1) else "EVENTLOG_BAD: b=%d a_pass=
     stop_qemu
 }
 
+# --- scenario C: same-version redeploy against a blessed slot --------------
+scenario_c() {
+    echo "=== scenario C: same-version redeploy must try the new slot first, then fall back ==="
+    setup_disk
+    # Slot-a healthy (no POOLS): will be blessed to simulate the previously
+    # blessed slot from hardware T1.
+    printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > "${WORK}/site-a.conf"
+    deploy_slot a "${WORK}/site-a.conf" ""
+    # Slot-b SAME tarball (same upstream version) with a failing gate.
+    printf 'MOUNTPOINT_DIRS="/mnt/tank"\nPOOLS="dxp4800-no-such-pool"\n' > "${WORK}/site-b.conf"
+    deploy_slot b "${WORK}/site-b.conf" ""
+    GATECONF="$(printf 'AUTO_REBOOT=1\nREBOOT_GRACE=%s\nEVENT_LOG=1\nIMPORT_BUDGET_SECS=15\n' "${GRACE}")"
+    intrude_slot a "${GATECONF}"
+    intrude_slot b "${GATECONF}"
+    # Bless slot-a by hand (rename counted -> plain, generation kept): the
+    # previously blessed side of the T1 tie. Slot-b stays counted with a
+    # higher generation and a strictly newer UKI version (<ver>.g<gen>).
+    mapfile -t BLESS_A < <(ls "${ESPDIR}"/EFI/Linux/dxp4800-*-slot-a+*.efi 2>/dev/null || true)
+    if (( ${#BLESS_A[@]} != 1 )); then
+        fail "scenario C: expected exactly one counted slot-a file, found ${#BLESS_A[@]}"
+        return 0
+    fi
+    "${SUDO[@]}" mv "${BLESS_A[0]}" \
+        "${ESPDIR}/EFI/Linux/$(basename "${BLESS_A[0]%%+*}.efi")"
+    echo "scenario C: slot-a blessed (plain name), slot-b counted same-version redeploy"
+    # Version-sort proof on the ESP before boot: slot-b's UKI version must
+    # be strictly newer than slot-a's (the .g<gen> suffix breaks the tie).
+    # Extract .osrel VERSION_ID from both UKIs via objcopy (ukify-version
+    # independent, same technique as scenario B).
+    "${SUDO[@]}" objcopy --dump-section ".osrel=${WORK}/slot-a.osrel" \
+        "${ESPDIR}/EFI/Linux/$(basename "${BLESS_A[0]%%+*}.efi")" \
+        "${WORK}/slot-a-objcopy.tmp" \
+        || { fail "scenario C: cannot read slot-a .osrel"; return 0; }
+    rm -f "${WORK}/slot-a-objcopy.tmp"
+    mapfile -t COUNT_B < <(ls "${ESPDIR}"/EFI/Linux/dxp4800-*-slot-b+*.efi 2>/dev/null || true)
+    if (( ${#COUNT_B[@]} != 1 )); then
+        fail "scenario C: expected exactly one counted slot-b file, found ${#COUNT_B[@]}"
+        return 0
+    fi
+    "${SUDO[@]}" objcopy --dump-section ".osrel=${WORK}/slot-b.osrel" \
+        "${COUNT_B[0]}" "${WORK}/slot-b-objcopy.tmp" \
+        || { fail "scenario C: cannot read slot-b .osrel"; return 0; }
+    rm -f "${WORK}/slot-b-objcopy.tmp"
+    "${SUDO[@]}" chmod 644 "${WORK}/slot-a.osrel" "${WORK}/slot-b.osrel"
+    tr -d '\0' < "${WORK}/slot-a.osrel" > "${WORK}/slot-a.osrel.clean"
+    tr -d '\0' < "${WORK}/slot-b.osrel" > "${WORK}/slot-b.osrel.clean"
+    VER_A="$(grep -E '^VERSION_ID=' "${WORK}/slot-a.osrel.clean" | cut -d= -f2)"
+    VER_B="$(grep -E '^VERSION_ID=' "${WORK}/slot-b.osrel.clean" | cut -d= -f2)"
+    if [[ -z "${VER_A}" || -z "${VER_B}" ]]; then
+        fail "scenario C: empty VERSION_ID (a='${VER_A}' b='${VER_B}')"
+        return 0
+    fi
+    # Capture-then-grep (never `python3 ... | grep -q`: the pipe quits grep
+    # early and the producer dies with SIGPIPE under pipefail — see SC2337).
+    VER_CMP="$(python3 -c "
+import sys
+def parse(v):
+    import re
+    return [int(x) if x.isdigit() else x for x in re.split(r'([0-9]+)', v) if x not in ('', '.', '-', '+')]
+a, b = sys.argv[1], sys.argv[2]
+# suffix rule: longer-with-common-prefix is newer (covers .g<gen>)
+print('NEWER' if parse(b) > parse(a) else 'NOT-NEWER')
+" "${VER_A}" "${VER_B}")"
+    if [[ "${VER_B}" != "${VER_A}" ]] && grep -q NEWER <<< "${VER_CMP}"; then
+        pass "scenario C: slot-b UKI version strictly newer (${VER_B} > ${VER_A})"
+    else
+        fail "scenario C: slot-b UKI version not newer (a='${VER_A}' b='${VER_B}')"
+        return 0
+    fi
+    populate_esp
+    boot_once c
+    local start="${SECONDS}" last_progress="${SECONDS}" fails=0 slot=""
+    while true; do
+        fails="$(serial_count "DXP4800_BOOT_COMPLETE_FAIL")"
+        if (( fails > TRIES )); then
+            fail "scenario C: ${fails} gate failures exceed tries=${TRIES} (no convergence)"
+            break
+        fi
+        if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+            fail "scenario C: qemu died mid-scenario"
+            break
+        fi
+        if slot="$(ssh_guest_slot)" && [[ -n "${slot}" ]]; then
+            last_progress="${SECONDS}"
+            if [[ "${slot}" == "@slot-a" ]]; then
+                pass "scenario C: fallback slot-a booted (findmnt ${slot})"
+                break
+            fi
+        fi
+        if (( SECONDS - last_progress >= STUCK_AFTER )); then
+            fail "scenario C: stuck (no slot-a boot within ${STUCK_AFTER}s; fails=${fails})"
+            break
+        fi
+        if (( SECONDS - start >= TIMEOUT )); then
+            fail "scenario C: deadline reached (${TIMEOUT}s) without fallback"
+            break
+        fi
+        sleep "${POLL_INTERVAL}"
+    done
+    fails="$(serial_count "DXP4800_BOOT_COMPLETE_FAIL")"
+    if (( fails == TRIES )); then
+        pass "scenario C: exactly tries=${TRIES} gate failures on serial (new slot was tried first)"
+    else
+        fail "scenario C: expected ${TRIES} gate failures, saw ${fails} (new slot never tried?)"
+    fi
+    if [[ "$(ssh_guest_slot)" == "@slot-a" ]]; then
+        pass "scenario C: guest runs blessed slot-a after fallback"
+    else
+        fail "scenario C: guest is not on slot-a (slot='$(ssh_guest_slot)')"
+    fi
+    ESP_LIST="$(ssh_guest "ls /efi/EFI/Linux/" || true)"
+    if grep -qE "slot-b\\+0-${TRIES}\\.efi" <<< "${ESP_LIST}"; then
+        pass "scenario C: slot-b counter exhausted on the ESP (+0-${TRIES})"
+    else
+        fail "scenario C: no exhausted slot-b counter on the ESP (files: $(tr '\n' ' ' <<< "${ESP_LIST}"))"
+    fi
+    stop_qemu
+}
+
 if [[ "${SCENARIO}" == "a" || "${SCENARIO}" == "both" ]]; then
     scenario_a
 fi
 if [[ "${SCENARIO}" == "b" || "${SCENARIO}" == "both" ]]; then
     scenario_b
+fi
+if [[ "${SCENARIO}" == "c" || "${SCENARIO}" == "both" ]]; then
+    scenario_c
 fi
 
 trap - EXIT

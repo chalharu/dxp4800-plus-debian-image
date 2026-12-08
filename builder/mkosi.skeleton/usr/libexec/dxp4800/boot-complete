@@ -2,7 +2,13 @@
 # Boot health gate for A/B slots.
 #
 # Success criteria for blessing a freshly booted slot:
-#   1. Base system is up (this service runs After=multi-user.target).
+#   1. Base system is up (this service is pulled in late via
+#      WantedBy=multi-user.target, with NO After= on multi-user.target:
+#      the site overlay's gate-watch.service uses
+#      After=dxp4800-boot-complete.service, so an After here would close a
+#      multi-user -> gate-watch -> boot-complete -> multi-user ordering
+#      cycle that deletes one job every boot — seen on hardware 2026-12-09,
+#      fixed in alpha.11. Real prerequisites are handled below/inside.)
 #   2. If /etc/dxp4800/zfs-pools.conf lists POOLS, every pool must be
 #      imported (imported on demand) and healthy.
 #

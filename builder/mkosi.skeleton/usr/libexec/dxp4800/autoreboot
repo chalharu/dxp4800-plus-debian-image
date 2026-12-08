@@ -64,6 +64,43 @@ if [[ "${AUTO_REBOOT}" != "1" ]]; then
     exit 0
 fi
 
+# Alpha.11 one-shot re-arm: the deploy sets LoaderEntryOneShot once, but a
+# one-shot steers only the NEXT boot — a counted failure that reboots
+# without re-arming would fall back to version-sort for the following try.
+# While tries remain, re-arm the one-shot to THIS entry before rebooting so
+# the full trial run stays on the new slot; at zero tries left there is
+# nothing to re-arm (fallback is due). Fail-soft: a failed re-arm only logs
+# (version-sort still orders the version-suffixed entry newest).
+rearm_oneshot() {
+    local raw="" rel="" base="" stem="" oneshot="" tries=""
+    [[ -f "${BOOT_COUNT_EFIVAR}" ]] || return 0
+    command -v bootctl >/dev/null 2>&1 || { log "no bootctl; skipping one-shot re-arm"; return 0; }
+    command -v iconv >/dev/null 2>&1 || { log "no iconv; skipping one-shot re-arm"; return 0; }
+    raw="$(tail -c +5 "${BOOT_COUNT_EFIVAR}" 2>/dev/null \
+        | iconv -f UTF-16LE -t UTF-8 2>/dev/null | tr -d '\000' || true)"
+    [[ -n "${raw}" ]] || { log "BootCountPath undecodable; skipping one-shot re-arm"; return 0; }
+    rel="$(sed -e 's/^\\//' -e 's/\\/\//g' <<< "${raw}")"
+    base="$(basename "${rel}" 2>/dev/null || true)"
+    [[ "${base}" == dxp4800-*-slot-[ab]+*.efi || "${base}" == dxp4800-slot-[ab]+*.efi ]] \
+        || { log "BootCountPath is not our slot entry ('${base}'); skipping one-shot re-arm"; return 0; }
+    # Tries left is the first counter (+LEFT[-DONE]); re-arm only while >0.
+    stem="${base%.efi}"
+    tries="${stem##*+}"
+    tries="${tries%%-*}"
+    [[ "${tries}" =~ ^[0-9]+$ ]] || { log "tries unparseable ('${base}'); skipping one-shot re-arm"; return 0; }
+    if (( tries <= 0 )); then
+        log "counter exhausted (+0); no one-shot re-arm (fallback is due)"
+        return 0
+    fi
+    oneshot="${stem%+*}.efi"
+    if bootctl set-oneshot "${oneshot}" >/dev/null 2>&1; then
+        log "one-shot re-armed to ${oneshot} (${tries} tries left)"
+    else
+        log "one-shot re-arm to ${oneshot} failed (continuing; version-sort still applies)"
+    fi
+}
+rearm_oneshot
+
 log "counted-boot gate failure: automatic reboot in ${REBOOT_GRACE}s (cancel: systemctl stop dxp4800-autoreboot)"
 elapsed=0
 while (( elapsed < REBOOT_GRACE )); do
