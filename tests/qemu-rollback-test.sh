@@ -367,6 +367,15 @@ scenario_a() {
             fail "scenario A: '${needle}' missing (saw $(serial_count "${needle}"), want >= ${TRIES})"
         fi
     done
+    # Regression guard: the stock systemd-bless-boot.service is masked in the
+    # image, so it must never bless anything. If it ran here it would have
+    # cleared the counter on the first failure and no rollback could follow
+    # (the exact failure that motivated the mask).
+    if grep -q -F "Finished systemd-bless-boot.service" "${SERIAL_LOG}" 2>/dev/null; then
+        fail "scenario A: stock systemd-bless-boot.service ran (must stay masked; the gate is the sole blesser)"
+    else
+        pass "scenario A: stock bless stayed masked (no stock bless in serial)"
+    fi
     # Fallback-slot health over SSH.
     if [[ "$(ssh_guest_slot)" == "@slot-a" ]]; then
         pass "scenario A: guest runs slot-a after fallback"

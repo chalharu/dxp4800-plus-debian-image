@@ -85,6 +85,11 @@ to the new slot, seals the slot read-only.
    cannot resolve it, the
    service renames the counted file itself and only reports success after
    verifying the rename — fail-closed either way.
+   The stock `systemd-bless-boot.service` is masked in this image, so this
+   gate is the sole blesser: unmasked, the stock unit would bless every
+   counted boot unconditionally (it succeeds on a plain ESP), clearing the
+   counter even for a boot whose gate then fails — and a bad slot would
+   never roll back.
 3. If the slot never reports healthy (failed health gate, crash loop, bad
    kernel), the counter hits zero and systemd-boot falls back to the previous
    slot's uncounted UKI. The old slot is never modified during an update, so

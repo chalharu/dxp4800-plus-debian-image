@@ -682,6 +682,12 @@ for masked in zfs-import-cache.service zfs-import-scan.service; do
         bad "skeleton masks ${masked} (boot-complete is the sole importer)"
     fi
 done
+if [[ -L builder/mkosi.skeleton/etc/systemd/system/systemd-bless-boot.service ]] \
+    && [[ "$(readlink builder/mkosi.skeleton/etc/systemd/system/systemd-bless-boot.service)" == "/dev/null" ]]; then
+    ok "skeleton masks systemd-bless-boot (boot-complete is the sole blesser)"
+else
+    bad "skeleton masks systemd-bless-boot (boot-complete is the sole blesser)"
+fi
 check_grep builder/mkosi.skeleton/etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf 'StateDirectory=' "logind drop-in clears the ro-root StateDirectory"
 check_grep builder/mkosi.skeleton/etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf 'Restart=always' "logind drop-in documents the restart loop behind the reboot hang"
 check_grep tests/qemu-deployed-slot-test.sh 'LOGIN1_OK' "deployed-slot test proves login1 answers in the guest"

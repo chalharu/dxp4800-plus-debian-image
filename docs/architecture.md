@@ -32,8 +32,11 @@ updater/      update.sh --slot auto --image <tar>
 - `dxp4800-boot-complete.service` (inside the image) runs after
   `multi-user.target` on every boot. It checks base health plus the optional
   ZFS pool gate (`/etc/dxp4800/zfs-pools.conf`, absent = skipped), then runs
-  `/usr/lib/systemd/systemd-bless-boot good` (absolute path; shipped by the
-  `systemd-boot` package). A counted boot is detected via the
+  `/usr/lib/systemd/systemd-bless-boot --path=/efi good` (absolute path;
+  shipped by the `systemd-boot` package). The stock
+  `systemd-bless-boot.service` is masked, so this gate is the sole blesser —
+  otherwise the stock unit would bless counted boots unconditionally and a
+  failed slot would never roll back. A counted boot is detected via the
   `LoaderBootCountPath` EFI variable: there, a missing/failing bless is a
   gate failure (no OK marker, exit 1), never a silent skip. Outside counting
   (plain UKI names, e.g. QEMU) the skip is expected. A failed slot is never

@@ -22,6 +22,15 @@
 # stays up with a loud log. The autoreboot unit re-checks counted-ness
 # itself, so this script only reports honestly (exit 1 on any failure).
 #
+# Sole blesser: the stock systemd-bless-boot.service is MASKED in this image
+# (skeleton /etc/systemd/system/systemd-bless-boot.service -> /dev/null), so
+# it can never mark a boot good on its own. Without the mask it blesses every
+# counted boot unconditionally — including a boot whose gate then fails — and
+# the counter is cleared before the failure is even judged, so a bad slot
+# stays booted uncounted and no rollback ever happens (seen in the QEMU
+# rollback proof: first failure counted, second uncounted, no fallback).
+# Only this script blesses, and only after the gate passes.
+#
 # Gate events are appended to @persist/dxp4800-boot-gate.jsonl (one JSON
 # record per evaluation, best-effort, rotated) so the notification side
 # can tell rollback stories apart after the fact — including from the
@@ -47,10 +56,11 @@
 # through its backing block device, which fails when /efi sits on an mdadm
 # RAID1 mirror (metadata 1.0) instead of a plain partition — the same
 # family as install.sh's bootctl-on-md failure. The bless call therefore
-# names the ESP mount explicitly (--path=${EFI_MNT}: without it bless
-# searches the compiled-in $BOOT default (/boot) and fails even on a
-# plain-partition ESP, as seen on the alpha.6 hardware boot). When
-# systemd-bless-boot itself fails on a counted boot, this script falls
+# names the ESP mount explicitly (--path=${EFI_MNT}: without it bless fails
+# on the md-backed hardware ESP; on a plain ESP the option-less call would
+# succeed — which is precisely why the stock service must stay masked: it
+# would bless unconditionally there). When systemd-bless-boot itself fails
+# on a counted boot, this script falls
 # back to renaming the counted UKI to its plain name directly from /efi
 # (using the LoaderBootCountPath variable, then a slot-scoped scan) and
 # only reports OK after verifying the rename. Fail-closed semantics are
