@@ -150,11 +150,21 @@ build_one() {
     local subdir="${OUTPUT_DIR}/.${fmt}"
     mkdir -p "${subdir}"
     echo "==> mkosi build (format=${fmt})"
+    # Optional persistent cache (CI sets MKOSI_CACHE_DIR to a workspace
+    # path restored from actions/cache): reused package downloads and base
+    # tree across runs with identical builder/ inputs. Unset locally keeps
+    # mkosi's default (~/.cache/mkosi).
+    CACHE_ARGS=()
+    if [[ -n "${MKOSI_CACHE_DIR:-}" ]]; then
+        mkdir -p "${MKOSI_CACHE_DIR}"
+        CACHE_ARGS+=(--cache-dir="${MKOSI_CACHE_DIR}")
+        echo "mkosi cache dir: ${MKOSI_CACHE_DIR}"
+    fi
     # MKOSI_DEBUG=1 enables mkosi --debug (verbose step/command logging).
     if [[ "${MKOSI_DEBUG:-0}" == "1" ]]; then
-        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --debug --format="${fmt}" --output-directory="${subdir}")
+        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --debug "${CACHE_ARGS[@]}" --format="${fmt}" --output-directory="${subdir}")
     else
-        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build --format="${fmt}" --output-directory="${subdir}")
+        (cd "${SCRIPT_DIR}" && "${MKOSI_BIN}" build "${CACHE_ARGS[@]}" --format="${fmt}" --output-directory="${subdir}")
     fi
     # A build may (re)write its package manifest next to the artifact.
     local m

@@ -70,17 +70,18 @@ jobs:
             --config "${GITHUB_WORKSPACE}/.gitleaks.toml" --verbose
       - name: Static checks
         run: ./tests/run-static-checks.sh
-  # Build and boot-test run in ONE job on ONE runner: the stages are
-  # strictly sequential anyway, so splitting them only adds multi-gigabyte
-  # artifact upload/download round-trips and queue waits with zero
-  # parallelism benefit. Everything shares the workspace filesystem.
-  # The tag-only publish-release job below then downloads this job's exact
-  # artifacts (same workflow run) and publishes them as a GitHub Release,
-  # so what is tested is byte-for-byte what is distributed.
-  build-test:
-    name: build, boot-test and CI debug artifacts
+  # Build once, test in parallel: the build job produces the release
+  # artifacts (raw + tarball + SBOM + manifests) and runs every check that
+  # needs no guest (tarball content, manifest, hermetic updater proofs).
+  # The four QEMU jobs then download those exact artifacts and run their
+  # guest proofs concurrently — same coverage as the old serial job at a
+  # fraction of the wall time. What is tested is byte-for-byte what is
+  # distributed: the tag-only publish-release job downloads this workflow
+  # run's artifacts and publishes them as a GitHub Release.
+  build:
+    name: build and verify artifacts
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     needs: [lint]
     permissions:
       contents: read
@@ -110,29 +111,57 @@ jobs:
           test -n "${BIN}" || { echo "error: mkosi not on PATH after install" >&2; exit 1; }
           echo "MKOSI_BIN=${BIN}" >> "${GITHUB_ENV}"
           mkosi --version
+      # actions/cache is pinned by .github/workflows/actions.lock (the lint
+      # job verifies the lockfile). The key hashes this workflow file, so any
+      # dependency-list change rebuilds the cache from scratch; restore-keys
+      # let feature branches reuse the main branch's warm cache.
+      - name: Prepare apt cache directory
+        run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
+      - name: Restore apt package cache
+        uses: actions/cache@v4.3.0
+        with:
+          path: /var/cache/apt/archives
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            apt-debs-${{ runner.os }}-
+      - name: Restore mkosi build cache
+        uses: actions/cache@v4.3.0
+        with:
+          # Exact key only (no restore-keys): a builder/ change must rebuild
+          # from scratch, never reuse a stale image cache. Docs/tests-only
+          # changes keep hitting the warm cache.
+          path: mkosi-cache
+          key: mkosi-${{ env.MKOSI_SHA }}-${{ runner.os }}-${{ hashFiles('builder/**') }}
       - name: Install build and test dependencies
         run: |
-          # mkosi verifies APT against the host keyring for non-Ubuntu targets,
-          # and assembles UKIs / the ESP with host tools (ukify, bootctl and
-          # the bootloader EFI binaries, mtools for the vfat ESP), separate
-          # from the image contents. QEMU + OVMF for the boot test.
-          # gcc/make compile the out-of-tree it87 sensor module on the host
-          # against the image kernel headers (see builder/mkosi.build);
-          # kmod provides the host depmod that indexes it (mkosi.finalize).
-          # mdadm assembles the RAID1 ESP mirror in the md-bless QEMU test;
-          # openssh-client drives the SSH login in the deployed-slot test.
+          # The apt package cache below is restored from actions/cache, but
+          # the lists are always refreshed: install from cache when warm,
+          # download when cold. mkosi verifies APT against the host keyring
+          # for non-Ubuntu targets, and assembles UKIs / the ESP with host
+          # tools (ukify, bootctl and the bootloader EFI binaries, mtools
+          # for the vfat ESP), separate from the image contents. QEMU + OVMF
+          # for the boot test. gcc/make compile the out-of-tree it87 sensor
+          # module on the host against the image kernel headers (see
+          # builder/mkosi.build); kmod provides the host depmod that indexes
+          # it (mkosi.finalize). mdadm assembles the RAID1 ESP mirror in the
+          # md-bless QEMU test; openssh-client drives the SSH login in the
+          # deployed-slot test.
           sudo apt-get update
           sudo apt-get install -y debian-archive-keyring systemd-ukify \
             systemd-boot systemd-boot-efi mtools qemu-system-x86 ovmf zstd \
             gcc make kmod mdadm openssh-client
       - name: Build disk + tar artifacts
+        env:
+          MKOSI_CACHE_DIR: ${{ github.workspace }}/mkosi-cache
         run: |
-          sudo --preserve-env=HOME,MKOSI_DEBUG \
+          sudo --preserve-env=HOME,MKOSI_DEBUG,MKOSI_CACHE_DIR \
             env "MKOSI_BIN=${MKOSI_BIN}" \
             ./builder/build.sh --format all --output-dir "${GITHUB_WORKSPACE}/out"
           ls -l out/
-          # build.sh runs mkosi under sudo; hand the artifacts back to the runner
-          sudo chown -R "$(id -u):$(id -g)" out/
+          # build.sh runs mkosi under sudo; hand the artifacts (and the
+          # mkosi cache, which actions/cache saves as the runner user) back.
+          sudo chown -R "$(id -u):$(id -g)" out/ mkosi-cache/ 2>/dev/null || \
+            sudo chown -R "$(id -u):$(id -g)" out/
       - name: Checksums
         # Hash exactly the release/handoff set: mkosi also emits split UKI
         # artifacts (.efi/.initrd/.vmlinuz) and a convenience symlink that
@@ -194,7 +223,8 @@ jobs:
           echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
           for f in usr/lib/systemd/systemd-bless-boot \
                    usr/lib/systemd/system/systemd-bless-boot.service \
-                   usr/lib/systemd/system-generators/systemd-bless-boot-generator; do
+                   usr/lib/systemd/system-generators/systemd-bless-boot-generator \
+                   etc/systemd/system/systemd-bless-boot.service; do
             if grep -qE "(^|\./)${f}$" /tmp/tar-list.txt; then
               echo "bless file present: $(grep -E "(^|\./)${f}$" /tmp/tar-list.txt | head -n 1)"
             else
@@ -205,35 +235,6 @@ jobs:
             fi
           done
           echo "bless file set complete in ${TARBALL}"
-      - name: QEMU boot test
-        # Deadlines are ~2-3x the observed TCG means (2026-12-08 runs:
-        # boot 85s, bless 100s, md 100s, deployed ~200s incl. setup,
-        # hostid ~320s incl. setup, rollback ~110s/cycle): long enough to
-        # absorb TCG jitter, short enough that a stuck harness fails in
-        # minutes instead of sitting on a 25-minute deadline (seen twice).
-        env:
-          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
-        run: |
-          mkdir -p "${QEMU_ARTIFACT_DIR}"
-          raws=(out/dxp4800-host_*.raw)
-          RAW="${raws[0]}"
-          [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in out/" >&2; exit 1; }
-          echo "testing ${RAW}"
-          ./tests/qemu-boot-test.sh --image "${RAW}" --timeout 300
-      - name: QEMU boot-counting (bless) test
-        # Counted-UKI boot must end blessed (UKI renamed to the plain name),
-        # never silently skipped: the regression that let the attempt counter
-        # expire on hardware. Runs on a writable copy; the original stays
-        # untouched (re-verified by SHA256SUMS at publish time).
-        env:
-          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
-        run: |
-          mkdir -p "${QEMU_ARTIFACT_DIR}"
-          raws=(out/dxp4800-host_*.raw)
-          RAW="${raws[0]}"
-          [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in out/" >&2; exit 1; }
-          echo "testing boot counting on ${RAW}"
-          ./tests/qemu-bless-test.sh --image "${RAW}" --timeout 300
       - name: Verify console login files in tarball
         # getty@tty1 execs /usr/bin/login with /etc/pam.d/login (both in
         # the login package): without them the console respawns forever while
@@ -621,42 +622,192 @@ jobs:
           [[ ! -e /tmp/seedchk/@persist/hostid ]] \
             || { echo "error: updater planted a short hostid" >&2; exit 1; }
           echo "hostid seeding proof complete (plant / preserve / skip)"
+      - name: Upload CI debug artifacts
+        # Debug only (90-day retention, no stable URL). The supported
+        # distribution channel is the GitHub Release published by the
+        # tag-only publish-release job from these exact artifacts. Guest
+        # serial logs are uploaded per QEMU job on failure (distinct names).
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dxp4800-host-release
+          path: |
+            out/dxp4800-host_*.raw
+            out/dxp4800-host_*.tar.gz
+            out/SHA256SUMS
+            out/sbom-*.spdx.json
+            out/manifest-*.json
+          retention-days: 90
+  # Guest proofs, one job per artifact family. Each downloads the build
+  # job's exact artifacts (same workflow run) and runs its harness against
+  # them — no rebuild, no drift. Deadlines are ~2-3x the observed TCG means
+  # (see the comment at the boot test for the basis): a stuck harness fails
+  # in minutes instead of sitting on a 25-minute deadline (seen twice).
+  qemu-boot-md:
+    name: QEMU boot and md-ESP bless tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-host-release
+          path: artifacts
+      - name: Prepare apt cache directory
+        run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
+      - name: Restore apt package cache
+        uses: actions/cache@v4.3.0
+        with:
+          path: /var/cache/apt/archives
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            apt-debs-${{ runner.os }}-
+      - name: Install QEMU test dependencies
+        # Same cache discipline as the build job: warm cache unpacks,
+        # cold cache downloads. The union below covers every QEMU harness
+        # (boot/bless/md/deployed/hostid/rollback): qemu+ovmf to boot,
+        # btrfs-progs+mdadm+dosfstools for disk setup, openssh-client for
+        # guest SSH, ukify for the rollback scenario-B UKI rebuild.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf btrfs-progs mdadm \
+            dosfstools openssh-client systemd-ukify
+      - name: QEMU boot test
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          raws=(artifacts/dxp4800-host_*.raw)
+          RAW="${raws[0]}"
+          [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in artifacts/" >&2; exit 1; }
+          echo "testing ${RAW}"
+          ./tests/qemu-boot-test.sh --image "${RAW}" --timeout 300
+      - name: QEMU boot-counting (bless) test
+        # Raw image, plain ESP: counted-UKI boot must end blessed (UKI
+        # renamed to the plain name), never silently skipped — the
+        # regression that let the attempt counter expire on hardware. The
+        # deployed-slot job proves the same mechanism on an updater-built
+        # slot; this one proves it on the raw artifact. Runs on a writable
+        # copy; the download stays untouched.
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          raws=(artifacts/dxp4800-host_*.raw)
+          RAW="${raws[0]}"
+          [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in artifacts/" >&2; exit 1; }
+          echo "testing boot counting on ${RAW}"
+          ./tests/qemu-bless-test.sh --image "${RAW}" --timeout 300
       - name: QEMU md-ESP boot-counting (bless) test
         # Hardware layout repro: ESP as an mdadm RAID1 (metadata 1.0) mirror
         # instead of a plain partition. systemd-bless-boot resolves the ESP
         # through its backing device and fails on md; boot-complete must then
-        # bless via its verified manual rename fallback (item 3). Runs on
-        # writable copies; the originals stay untouched (re-verified by
-        # SHA256SUMS at publish time).
+        # bless via its verified manual rename fallback. Runs on writable
+        # copies; the download stays untouched.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
-          raws=(out/dxp4800-host_*.raw)
+          raws=(artifacts/dxp4800-host_*.raw)
           RAW="${raws[0]}"
-          [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in out/" >&2; exit 1; }
+          [[ -f "${RAW}" ]] || { echo "error: no dxp4800-host_*.raw in artifacts/" >&2; exit 1; }
           echo "testing boot counting on md-backed ESP from ${RAW}"
           ./tests/qemu-md-bless-test.sh --image "${RAW}" --timeout 300
+      - name: Upload QEMU serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: qemu-serial-boot-md
+          path: qemu-artifacts/
+          retention-days: 14
+  qemu-deployed:
+    name: QEMU deployed-slot acceptance test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-host-release
+          path: artifacts
+      - name: Prepare apt cache directory
+        run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
+      - name: Restore apt package cache
+        uses: actions/cache@v4.3.0
+        with:
+          path: /var/cache/apt/archives
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            apt-debs-${{ runner.os }}-
+      - name: Install QEMU test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf btrfs-progs mdadm \
+            dosfstools openssh-client systemd-ukify
       - name: QEMU deployed-slot acceptance test
         # End-to-end proof of the alpha.6 acceptance criteria on a slot
-        # deployed by update.sh (item 1 path difference): /persist mounted,
-        # admin SSH key login works, UKI blessed — plus the bless reason
-        # read back from the guest journal (item 3 observability). Boots a
-        # purpose-built disk; the published artifacts stay untouched
-        # (re-verified by SHA256SUMS at publish time).
+        # deployed by update.sh: /persist mounted, admin SSH key login works,
+        # UKI blessed — plus the bless reason read back from the guest
+        # journal (observability). Boots a purpose-built disk; the download
+        # stays untouched (re-verified by SHA256SUMS at publish time).
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
-          tars=(out/dxp4800-host_*.tar.gz)
+          tars=(artifacts/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
-          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          grep ' dxp4800-host_.*\.tar\.gz$' out/SHA256SUMS > /tmp/deployed-tar.sums \
-            || { echo "error: no tarball entry in out/SHA256SUMS" >&2; exit 1; }
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in artifacts/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/deployed-tar.sums \
+            || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing deployed slot from ${TARBALL}"
           ./tests/qemu-deployed-slot-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/deployed-tar.sums --timeout 420
           rm -f /tmp/deployed-tar.sums
+      - name: Upload QEMU serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: qemu-serial-deployed
+          path: qemu-artifacts/
+          retention-days: 14
+  qemu-hostid:
+    name: QEMU host identity (A/B) test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-host-release
+          path: artifacts
+      - name: Prepare apt cache directory
+        run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
+      - name: Restore apt package cache
+        uses: actions/cache@v4.3.0
+        with:
+          path: /var/cache/apt/archives
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            apt-debs-${{ runner.os }}-
+      - name: Install QEMU test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf btrfs-progs mdadm \
+            dosfstools openssh-client systemd-ukify
       - name: QEMU host identity (A/B) test
         # Alpha.9 problem 1 end-to-end: both slots must present the same
         # @persist/hostid, and the guest must track the live value. Three
@@ -664,20 +815,56 @@ jobs:
         # (B) slot-b with an armed seed -> preserved + identical,
         # (C) @persist rewritten -> guest follows (negative control).
         # The seed-plant/preserve/skip logic without a boot is proven by
-        # the hermetic updater step above.
+        # the hermetic updater step in the build job.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
-          tars=(out/dxp4800-host_*.tar.gz)
+          tars=(artifacts/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
-          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          grep ' dxp4800-host_.*\.tar\.gz$' out/SHA256SUMS > /tmp/hostid-tar.sums \
-            || { echo "error: no tarball entry in out/SHA256SUMS" >&2; exit 1; }
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in artifacts/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/hostid-tar.sums \
+            || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing A/B host identity from ${TARBALL}"
           ./tests/qemu-hostid-ab-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/hostid-tar.sums --timeout 600
           rm -f /tmp/hostid-tar.sums
+      - name: Upload QEMU serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: qemu-serial-hostid
+          path: qemu-artifacts/
+          retention-days: 14
+  qemu-rollback:
+    name: QEMU automatic rollback test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-host-release
+          path: artifacts
+      - name: Prepare apt cache directory
+        run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
+      - name: Restore apt package cache
+        uses: actions/cache@v4.3.0
+        with:
+          path: /var/cache/apt/archives
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            apt-debs-${{ runner.os }}-
+      - name: Install QEMU test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf btrfs-progs mdadm \
+            dosfstools openssh-client systemd-ukify
       - name: QEMU automatic rollback test
         # Rollback V2 acceptance: a counted gate failure must reboot the
         # guest until the loader falls back (scenario A: nonexistent pool,
@@ -689,39 +876,25 @@ jobs:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
         run: |
           mkdir -p "${QEMU_ARTIFACT_DIR}"
-          tars=(out/dxp4800-host_*.tar.gz)
+          tars=(artifacts/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
-          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          grep ' dxp4800-host_.*\.tar\.gz$' out/SHA256SUMS > /tmp/rollback-tar.sums \
-            || { echo "error: no tarball entry in out/SHA256SUMS" >&2; exit 1; }
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in artifacts/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/rollback-tar.sums \
+            || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing automatic rollback from ${TARBALL}"
           ./tests/qemu-rollback-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/rollback-tar.sums --timeout 600
           rm -f /tmp/rollback-tar.sums
-      - name: Upload CI debug artifacts
-        # Debug only (90-day retention, no stable URL). The supported
-        # distribution channel is the GitHub Release published by the
-        # tag-only publish-release job from these exact artifacts.
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: dxp4800-host-release
-          path: |
-            out/dxp4800-host_*.raw
-            out/dxp4800-host_*.tar.gz
-            out/SHA256SUMS
-            out/sbom-*.spdx.json
-            out/manifest-*.json
-          retention-days: 90
       - name: Upload QEMU serial log on failure
         if: failure()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: qemu-serial-log
+          name: qemu-serial-rollback
           path: qemu-artifacts/
           retention-days: 14
-  # Tag-only publisher: downloads the EXACT artifacts the build-test job
-  # built and QEMU-tested in this workflow run, re-verifies them, then
-  # publishes a GitHub Release with the runner's gh CLI (no third-party
+  # Tag-only publisher: downloads the EXACT artifacts the build job
+  # built and the QEMU jobs tested in this workflow run, re-verifies them,
+  # then publishes a GitHub Release with the runner's gh CLI (no third-party
   # release actions). Re-running the workflow on the same tag is safe:
   # an existing Release gets its notes refreshed and its assets clobbered.
   # This is the ONLY job with write access; everything else stays read-only.
@@ -730,7 +903,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    needs: [lint, build-test]
+    needs: [lint, build, qemu-boot-md, qemu-deployed, qemu-hostid, qemu-rollback]
     permissions:
       contents: write
     steps:

@@ -145,18 +145,17 @@ it. Every item is covered by an automated QEMU regression test (see
 below); a passing CI with a failing machine means the harness is missing
 a delta — extend the harness, not the runbook.
 
-Manual rollback: at the systemd-boot menu pick the previous slot's UKI, or
-set `default` in `/EFI/Linux/../loader/loader.conf` back and reboot.
+Manual rollback: at the systemd-boot menu pick the previous slot's UKI
+(the loader sorts the counter-exhausted entry out of the way, so the
+previous slot is the offered fallback) and reboot.
 
 ## Hosting updates end-to-end (CI)
 
 `.github/workflows/ci.yml`: lint (shellcheck, yamllint, gitleaks secret
-scan, lockfile freshness) → `build-test` (snapshot-pinned `build.sh`,
-manifest cross-check, SHA256SUMS, QEMU boot test with serial marker
-`DXP4800_BOOT_COMPLETE_OK`, SPDX SBOM, CI debug-artifact upload). Build and
-test share one runner filesystem on purpose: the stages are strictly
-sequential, so separate jobs would only add multi-gigabyte
-upload/download round-trips and queue waits with zero parallelism benefit.
+scan, lockfile freshness) → `build` (snapshot-pinned `build.sh`, manifest
+cross-check, SHA256SUMS, SPDX SBOM, hermetic updater proofs, CI
+debug-artifact upload) → four QEMU guest-proof jobs in parallel (boot and
+bless, deployed slot, host identity, automatic rollback).
 On `v*` tag pushes only, `publish-release` downloads these exact artifacts
 (same workflow run), re-verifies `SHA256SUMS`, and publishes the GitHub
 Release with the `gh` CLI (idempotent via `--clobber`); see

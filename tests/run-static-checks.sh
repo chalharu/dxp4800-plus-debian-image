@@ -894,13 +894,14 @@ check_grep .github/workflows/actions.lock 'actions/checkout@v[0-9]+\.[0-9]+\.[0-
 check_grep .github/workflows/actions.lock 'actions/upload-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers upload-artifact"
 check_grep .github/workflows/actions.lock 'actions/download-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers download-artifact"
 check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile records full commit SHAs"
-# The only artifact handoff is tag-scoped: build-test uploads once for CI
-# debugging, and only the tag-only publish-release job downloads it (same
-# workflow run, re-verified via SHA256SUMS before publishing).
-if [[ "$(grep -c 'download-artifact' .github/workflows/ci.yml)" -eq 1 ]]; then
-    ok "single tag-only artifact handoff (build-test -> publish-release)"
+# Build once, test in parallel: the build job uploads dxp4800-host-release
+# a single time, and each QEMU job plus the tag-only publish-release job
+# downloads that exact name (same workflow run, re-verified via SHA256SUMS
+# before publishing).
+if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 6 ]]; then
+    ok "build uploads once; 4 QEMU jobs + publish download the one artifact"
 else
-    bad "artifact handoff must appear exactly once (publish-release only)"
+    bad "artifact handoff must be build -> 4 QEMU jobs + publish (same name)"
 fi
 check_grep tests/qemu-boot-test.sh 'kill -0' "qemu test polls and exits early on marker"
 check_grep tests/qemu-boot-test.sh 'QEMU_ARTIFACT_DIR' "qemu test preserves serial log for CI"
@@ -984,7 +985,13 @@ check_grep tests/qemu-rollback-test.sh 'EVENTLOG_OK' "rollback test proves the e
 check_grep tests/qemu-rollback-test.sh 'NEGATIVE-OK' "rollback test supports negative controls with inverted verdict"
 check_grep tests/qemu-rollback-test.sh 'Kernel panic' "rollback test covers the pre-gate panic path"
 check_grep .github/workflows/ci.yml 'qemu-rollback-test' "ci gates releases on the automatic rollback test"
-check_grep .github/workflows/ci.yml 'timeout-minutes: 60' "ci build job fits the rollback cycles"
+check_grep .github/workflows/ci.yml 'timeout-minutes: 30' "ci build job has a bounded timeout"
+check_grep .github/workflows/ci.yml 'timeout-minutes: 20' "ci rollback job has a bounded timeout"
+check_grep .github/workflows/ci.yml 'needs: \[build\]' "QEMU jobs run after the build (artifacts first, guests in parallel)"
+check_grep .github/workflows/ci.yml 'needs: \[lint, build, qemu-boot-md, qemu-deployed, qemu-hostid, qemu-rollback\]' "publish waits for build plus every QEMU job"
+check_grep .github/workflows/ci.yml 'actions/cache@v' "ci caches apt debs and the mkosi build cache"
+check_grep .github/workflows/ci.yml 'qemu-serial-boot-md' "each QEMU job uploads its own serial log on failure"
+check_grep .github/workflows/ci.yml 'qemu-serial-rollback' "rollback job uploads its own serial log on failure"
 check_grep tests/qemu-md-bless-test.sh 'mdadm --create' "md bless test builds a metadata-1.0 ESP mirror"
 check_grep tests/qemu-md-bless-test.sh 'assume-clean' "md bless test creates the mirror in-guest (same stack as hardware)"
 check_grep .github/workflows/ci.yml 'qemu-md-bless-test' "ci runs the md-ESP bless test"
