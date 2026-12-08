@@ -445,5 +445,5 @@ FAILED=0
 
 echo ""
 echo "Installer finished. Boot entry selection is handled by"
-echo "updater/update.sh (A/B default + boot counting). Plan output above is"
+echo "updater/update.sh (generation-ordered UKI + boot counting). Plan output above is"
 echo "also produced with --dry-run for CI verification."

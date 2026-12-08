@@ -19,10 +19,11 @@ if command -v shellcheck >/dev/null 2>&1; then
             installer/install.sh updater/update.sh updater/provision-admin.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
-            tests/run-static-checks.sh \
+            tests/qemu-rollback-test.sh tests/run-static-checks.sh \
             tests/provision-admin-test.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
+            builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/zram-setup; then
         ok "shellcheck clean"
     else
@@ -92,7 +93,7 @@ printf '#!/bin/sh\necho "/dev/fakeroot"\n' > "${UPD_STUBBIN}/findmnt"
 printf '#!/bin/sh\necho "btrfs"\n' > "${UPD_STUBBIN}/blkid"
 chmod +x "${UPD_STUBBIN}/findmnt" "${UPD_STUBBIN}/blkid"
 UPLAN="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot auto --image out/dxp4800-host_0.1.0.tar.gz --sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 --dry-run)"
-for needle in "target slot" "EFI/Linux/dxp4800-slot-" "rootflags=subvol=@slot-" "degraded ro" "loader" "ro=true" "zfs-pools.conf" "verify sha256" "verified as btrfs"; do
+for needle in "target slot" "EFI/Linux/dxp4800-g" "rootflags=subvol=@slot-" "degraded ro" "loader" "ro=true" "zfs-pools.conf" "verify sha256" "verified as btrfs"; do
     if grep -qF -- "${needle}" <<< "${UPLAN}"; then
         ok "updater plan mentions '${needle}'"
     else
@@ -457,6 +458,96 @@ else
 fi
 rm -rf "${BLESS_TDIR}" "${FAKE_EFI}" "${FAKE_EFIVAR}" "${FAKE_CMDLINE}"
 
+echo "== boot gate failure record + auto-reboot decision =="
+# Fail the gate with stubbed zpool/udevadm/findmnt (short budget) and prove
+# the failure record plus the exit code. /etc/dxp4800 is shadowed via sudo
+# (same privilege the provision-admin test needs); skipped without sudo.
+if [[ "$(id -u)" -ne 0 ]] && ! command -v sudo >/dev/null 2>&1; then
+    echo "skip - no sudo (gate record test needs an /etc/dxp4800 shadow)"
+else
+    SUDO_G=()
+    if [[ "$(id -u)" -ne 0 ]]; then SUDO_G=(sudo); fi
+    GATE_TDIR="$(mktemp -d)"; GATE_PERSIST="$(mktemp -d)"
+    gate_shadow_cleanup() { "${SUDO_G[@]}" rm -rf /etc/dxp4800/zfs-pools.conf /etc/dxp4800/boot-gate.conf; }
+    trap gate_shadow_cleanup EXIT
+    mkdir -p "${GATE_TDIR}/bin"
+    printf '#!/bin/sh\nexit 0\n' > "${GATE_TDIR}/bin/findmnt"
+    printf '#!/bin/sh\nexit 0\n' > "${GATE_TDIR}/bin/udevadm"
+    # Single quotes are deliberate: this writes stub scripts, so the
+    # stubs' $1 stays literal until the stubs themselves run.
+    # shellcheck disable=SC2016
+    printf '#!/bin/sh\nif [ "$1" = \"import\" ]; then echo \"cannot import tank: no such pool\" >&2; exit 1; fi\nexit 1\n' \
+        > "${GATE_TDIR}/bin/zpool"
+    printf '#!/bin/sh\nexit 0\n' > "${GATE_TDIR}/bin/bless-stub"
+    chmod +x "${GATE_TDIR}/bin/"*
+    printf 'POOLS="tank"\n' > "${GATE_TDIR}/zfs-pools.conf"
+    printf 'AUTO_REBOOT=1\nREBOOT_GRACE=30\nEVENT_LOG=1\nIMPORT_BUDGET_SECS=6\n' \
+        > "${GATE_TDIR}/boot-gate.conf"
+    printf 'root=LABEL=dxp4800-root rootflags=subvol=@slot-b ro' > "${GATE_TDIR}/cmdline"
+    touch "${GATE_TDIR}/efivar"
+    "${SUDO_G[@]}" mkdir -p /etc/dxp4800
+    "${SUDO_G[@]}" cp "${GATE_TDIR}/zfs-pools.conf" /etc/dxp4800/zfs-pools.conf
+    "${SUDO_G[@]}" cp "${GATE_TDIR}/boot-gate.conf" /etc/dxp4800/boot-gate.conf
+    if PATH="${GATE_TDIR}/bin:${PATH}" \
+        DXP4800_BLESS_BIN="${GATE_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${GATE_TDIR}" \
+        DXP4800_CMDLINE="${GATE_TDIR}/cmdline" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        DXP4800_PERSIST_MNT="${GATE_PERSIST}" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
+        bad "gate run with an unimportable pool succeeded (expected fail, exit 1)"
+    else
+        ok "gate run with an unimportable pool fails (exit 1)"
+    fi
+    if [[ -f "${GATE_PERSIST}/dxp4800-boot-gate.jsonl" ]] \
+        && python3 -c "import json; r=json.load(open('${GATE_PERSIST}/dxp4800-boot-gate.jsonl')); assert r['result']=='fail' and r['slot']=='b' and r['counted'] and r['auto_reboot_scheduled'] and r['pools']['tank']['result']=='import_failed', r" 2>/dev/null; then
+        ok "gate failure record carries slot/count/schedule/pool result"
+    else
+        bad "gate failure record missing or wrong (want fail/b/counted/scheduled/import_failed)"
+    fi
+    # Malformed boot-gate.conf falls back to defaults loudly, never breaking
+    # the gate: the skip branch (no POOLS survives) still passes.
+    printf 'AUTO_REBOOT=maybe\nREBOOT_GRACE=-5\nEVENT_LOG=2\nIMPORT_BUDGET_SECS=1\n' \
+        | "${SUDO_G[@]}" tee /etc/dxp4800/boot-gate.conf >/dev/null
+    "${SUDO_G[@]}" rm -f /etc/dxp4800/zfs-pools.conf
+    GATE_BAD_OUT="$(PATH="${GATE_TDIR}/bin:${PATH}" \
+        DXP4800_BLESS_BIN="${GATE_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${GATE_TDIR}" \
+        DXP4800_CMDLINE="${GATE_TDIR}/cmdline" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        DXP4800_PERSIST_MNT="${GATE_PERSIST}" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
+    if grep -q "bad AUTO_REBOOT" <<< "${GATE_BAD_OUT}" \
+        && grep -q "bad REBOOT_GRACE" <<< "${GATE_BAD_OUT}" \
+        && grep -q "bad EVENT_LOG" <<< "${GATE_BAD_OUT}" \
+        && grep -q "bad IMPORT_BUDGET_SECS" <<< "${GATE_BAD_OUT}"; then
+        ok "malformed boot-gate.conf falls back to defaults loudly"
+    else
+        bad "malformed boot-gate.conf is not rejected loudly"
+    fi
+    # autoreboot decisions: uncounted and disabled stay (exit 0), counted
+    # with grace exits 1 fast (the reboot itself is PID1's job, not tested).
+    if DXP4800_EFIVAR=/nonexistent-efivar \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot >/dev/null 2>&1; then
+        ok "autoreboot stays on an uncounted boot (exit 0)"
+    else
+        bad "autoreboot stays on an uncounted boot (exit 0)"
+    fi
+    printf 'AUTO_REBOOT=0\nREBOOT_GRACE=1\n' > "${GATE_TDIR}/off-gate.conf"
+    if DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/off-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot >/dev/null 2>&1; then
+        ok "autoreboot stays with AUTO_REBOOT=0 (exit 0)"
+    else
+        bad "autoreboot stays with AUTO_REBOOT=0 (exit 0)"
+    fi
+    printf 'AUTO_REBOOT=1\nREBOOT_GRACE=1\n' > "${GATE_TDIR}/on-gate.conf"
+    if DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/on-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot >/dev/null 2>&1; then
+        bad "autoreboot with grace exits 1 (expected: PID1 would reboot)"
+    else
+        ok "autoreboot with grace exits 1 (PID1 reboots via FailureAction)"
+    fi
+    "${SUDO_G[@]}" rm -rf /etc/dxp4800/zfs-pools.conf /etc/dxp4800/boot-gate.conf
+    trap - EXIT
+    rm -rf "${GATE_TDIR}" "${GATE_PERSIST}"
+fi
+
 echo "== installer populate handoff =="
 touch /tmp/dxp4800-fake.tar.gz
 IPLAN="$(./installer/install.sh \
@@ -536,6 +627,17 @@ check_grep updater/update.sh 'never overwritten' "updater never overwrites @pers
 check_grep updater/update.sh 'DXP4800_HOSTID_SRC' "updater seeding is hermetic-testable (test hook)"
 check_grep updater/update.sh 'etc/localtime' "updater links the slot localtime"
 check_grep updater/update.sh 'etc/systemd/network' "updater installs site network files into the slot"
+check_grep updater/update.sh 'dxp4800-g' "updater names slot UKIs with a deploy generation"
+check_grep updater/update.sh 'max ESP generation' "updater derives the generation from the ESP"
+check_grep updater/update.sh 'no pinned default' "updater leaves loader.conf without a pinned default"
+check_grep updater/update.sh "loader.conf.new" "updater strips stale default pins from loader.conf"
+check_grep updater/update.sh 'would re-select even' "updater never re-pins a default (fallback-safe auto-select)"
+check_grep updater/update.sh 'dxp4800-\*-slot-' "updater removes stale generation-ordered slot UKIs"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'first number is tries left' "gate parses tries-left (not tries-done) from the counter"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'strips only the trailing' "manual bless keeps the generation (strips only the counter)"
+check_grep tests/qemu-rollback-test.sh 'counter exhausted on the ESP' "rollback test proves the counter chain on the ESP"
+check_grep tests/qemu-rollback-test.sh 'never blessed \(no plain name\)' "rollback test proves the bad slot was never blessed"
+check_grep installer/install.sh 'generation-ordered UKI' "installer describes the generation-ordered boot selection"
 # Pipefail trap: `producer | grep -q/-m/-L` reads as failure when grep quits
 # early (SIGPIPE 141 on the producer; linter-service flags it as SC2337).
 # Live pipes into grep -q are banned in every repo shell script and in the
@@ -591,6 +693,12 @@ for masked in zfs-import-cache.service zfs-import-scan.service; do
         bad "skeleton masks ${masked} (boot-complete is the sole importer)"
     fi
 done
+if [[ -L builder/mkosi.skeleton/etc/systemd/system/systemd-bless-boot.service ]] \
+    && [[ "$(readlink builder/mkosi.skeleton/etc/systemd/system/systemd-bless-boot.service)" == "/dev/null" ]]; then
+    ok "skeleton masks systemd-bless-boot (boot-complete is the sole blesser)"
+else
+    bad "skeleton masks systemd-bless-boot (boot-complete is the sole blesser)"
+fi
 check_grep builder/mkosi.skeleton/etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf 'StateDirectory=' "logind drop-in clears the ro-root StateDirectory"
 check_grep builder/mkosi.skeleton/etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf 'Restart=always' "logind drop-in documents the restart loop behind the reboot hang"
 check_grep tests/qemu-deployed-slot-test.sh 'LOGIN1_OK' "deployed-slot test proves login1 answers in the guest"
@@ -786,13 +894,14 @@ check_grep .github/workflows/actions.lock 'actions/checkout@v[0-9]+\.[0-9]+\.[0-
 check_grep .github/workflows/actions.lock 'actions/upload-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers upload-artifact"
 check_grep .github/workflows/actions.lock 'actions/download-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers download-artifact"
 check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile records full commit SHAs"
-# The only artifact handoff is tag-scoped: build-test uploads once for CI
-# debugging, and only the tag-only publish-release job downloads it (same
-# workflow run, re-verified via SHA256SUMS before publishing).
-if [[ "$(grep -c 'download-artifact' .github/workflows/ci.yml)" -eq 1 ]]; then
-    ok "single tag-only artifact handoff (build-test -> publish-release)"
+# Split handoff: the raw disk goes only to the boot/bless job, the
+# tarball release set to the other three QEMU jobs; publish pulls both
+# halves with a pattern download. Nobody downloads what it never uses.
+if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 5 \
+    && "$(grep -c 'name: dxp4800-host-raw' .github/workflows/ci.yml)" -eq 2 ]]; then
+    ok "split handoff: raw -> boot job, release set -> 4 QEMU jobs, both -> publish"
 else
-    bad "artifact handoff must appear exactly once (publish-release only)"
+    bad "artifact handoff must be split (raw -> boot-md, release -> rest)"
 fi
 check_grep tests/qemu-boot-test.sh 'kill -0' "qemu test polls and exits early on marker"
 check_grep tests/qemu-boot-test.sh 'QEMU_ARTIFACT_DIR' "qemu test preserves serial log for CI"
@@ -854,6 +963,44 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'manual rena
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'single-file fallback' "boot-complete blesses slot-less images via the guarded single-file fallback"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'persist mounted' "boot-complete reports the /persist state (informational, never a gate)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'systemd-bless-boot exit=' "boot-complete logs the bless exit status and stderr"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'OnFailure=dxp4800-autoreboot' "boot-complete arms the auto-reboot unit on failure (PID1-driven, no logind)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'udevadm settle' "boot-complete settles udev before declaring a pool unimportable"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'previously in use' "boot-complete fails fast on foreign-hostid refusals (no pointless retry)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'record_gate_event' "boot-complete records every evaluation to @persist JSONL"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'IMPORT_BUDGET_SECS' "boot-complete centralizes the import wait budget (U-10 owns the value)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'FailureAction=reboot-force' "autoreboot lets PID1 reboot (logind-free by construction)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'systemctl stop dxp4800-autoreboot' "autoreboot documents the standard cancel path"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-autoreboot.service 'FailureAction=reboot-force' "autoreboot unit reboots via PID1"
+if grep -q '^\[Install\]' builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-autoreboot.service; then
+    bad "autoreboot unit must have no [Install] section (OnFailure activation only)"
+else
+    ok "autoreboot unit has no [Install] section (OnFailure activation only)"
+fi
+check_grep updater/update.sh 'rd.emergency=reboot panic=60' "updater bakes the pre-userspace reboot path into slot cmdlines"
+check_grep docs/boot-gate-events.md 'auto_reboot_scheduled' "event record documents the scheduled-reboot flag"
+check_grep docs/boot-gate-events.md 'tries_remaining' "event record documents remaining tries"
+check_grep docs/update-rollback.md 'Which mechanism covers which failure phase' "rollback docs carry the failure-phase coverage table"
+check_grep tests/qemu-rollback-test.sh 'dxp4800-no-such-pool' "rollback test injects failure with a nonexistent pool (deterministic)"
+check_grep tests/qemu-rollback-test.sh 'EVENTLOG_OK' "rollback test proves the event log from the fallback slot"
+check_grep tests/qemu-rollback-test.sh 'NEGATIVE-OK' "rollback test supports negative controls with inverted verdict"
+check_grep tests/qemu-rollback-test.sh 'Kernel panic' "rollback test covers the pre-gate panic path"
+check_grep tests/qemu-rollback-test.sh 'rdinit=/does-not-exist' "rollback test forces the panic with rdinit (production UKI shape)"
+check_grep tests/qemu-rollback-test.sh 'objcopy --dump-section' "rollback test reuses the deployed os-release via objcopy (ukify-version independent)"
+check_grep .github/workflows/ci.yml 'qemu-rollback-test' "ci gates releases on the automatic rollback test"
+check_grep .github/workflows/ci.yml 'timeout-minutes: 30' "ci build job has a bounded timeout"
+check_grep .github/workflows/ci.yml 'timeout-minutes: 20' "ci rollback job has a bounded timeout"
+check_grep .github/workflows/ci.yml 'needs: \[build\]' "QEMU jobs run after the build (artifacts first, guests in parallel)"
+check_grep .github/workflows/ci.yml 'qemu-rollback-gate' "ci runs the gate-failure rollback as its own job"
+check_grep .github/workflows/ci.yml 'qemu-rollback-panic' "ci runs the panic rollback as its own job"
+check_grep .github/workflows/ci.yml 'needs: \[lint, build, qemu-boot-md, qemu-deployed, qemu-hostid, qemu-rollback-gate, qemu-rollback-panic\]' "publish waits for build plus every QEMU job"
+check_grep .github/workflows/ci.yml 'actions/cache@v' "ci caches apt debs and the mkosi build cache"
+check_grep .github/workflows/ci.yml 'merge-multiple' "publish pulls both artifact halves with one pattern download"
+check_grep .github/workflows/ci.yml 'qemu-system-x86 ovmf btrfs-progs mdadm' "ci installs the QEMU/ESP/SSH stack in every QEMU job"
+check_grep .github/workflows/ci.yml 'rev-parse HEAD:builder' "ci keys the mkosi cache on the builder tree"
+check_grep .github/workflows/ci.yml '!startsWith' "ci skips cache restores on tag builds (release safety)"
+check_grep .github/workflows/ci.yml 'lookup-only' "ci models the tag rule in the cache input (audit-visible)"
+check_grep .github/workflows/ci.yml 'qemu-serial-boot-md' "each QEMU job uploads its own serial log on failure"
+check_grep .github/workflows/ci.yml 'qemu-serial-rollback' "rollback job uploads its own serial log on failure"
 check_grep tests/qemu-md-bless-test.sh 'mdadm --create' "md bless test builds a metadata-1.0 ESP mirror"
 check_grep tests/qemu-md-bless-test.sh 'assume-clean' "md bless test creates the mirror in-guest (same stack as hardware)"
 check_grep .github/workflows/ci.yml 'qemu-md-bless-test' "ci runs the md-ESP bless test"

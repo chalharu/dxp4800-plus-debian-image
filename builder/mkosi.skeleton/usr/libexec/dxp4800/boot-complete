@@ -11,6 +11,43 @@
 # counter keeps counting down and falls back to the previous slot. The boot
 # itself is never blocked by this service.
 #
+# Automatic rollback on counted boots: a gate failure exits 1, and the unit
+# carries OnFailure=dxp4800-autoreboot.service — PID1 itself then drives a
+# reboot after a cancellable grace (see autoreboot), WITHOUT going through
+# logind/D-Bus (immune to the login1 outage behind the `systemctl reboot`
+# hang). Each reboot consumes one boot attempt, so after at most <tries>
+# failures the loader falls back to the previous slot and the loop closes
+# with nobody touching the machine. Uncounted (blessed) boots NEVER reboot:
+# there a gate failure is storage trouble, not a bad update, so the machine
+# stays up with a loud log. The autoreboot unit re-checks counted-ness
+# itself, so this script only reports honestly (exit 1 on any failure).
+#
+# Sole blesser: the stock systemd-bless-boot.service is MASKED in this image
+# (skeleton /etc/systemd/system/systemd-bless-boot.service -> /dev/null), so
+# it can never mark a boot good on its own. Without the mask it blesses every
+# counted boot unconditionally — including a boot whose gate then fails — and
+# the counter is cleared before the failure is even judged, so a bad slot
+# stays booted uncounted and no rollback ever happens (seen in the QEMU
+# rollback proof: first failure counted, second uncounted, no fallback).
+# Only this script blesses, and only after the gate passes.
+#
+# Fallback ordering: slot UKIs carry a per-deploy generation
+# (dxp4800-g<gen>-slot-<x>+<tries>.efi, assigned by updater/update.sh as max
+# ESP generation + 1) so the loader's newest-first automatic selection boots
+# the just-deployed slot. loader.conf carries NO pinned `default` line: a
+# slot glob would re-select even a counter-exhausted (bad) entry and the
+# loader would loop on the broken slot forever instead of falling back.
+# Once the new slot's counter is exhausted it sorts as bad and the previous
+# (good or indeterminate) slot boots. This script's own bless (with --path,
+# plus the verified manual rename fallback) strips only the trailing
+# +<tries>[-<done>] and keeps the generation.
+#
+# Gate events are appended to @persist/dxp4800-boot-gate.jsonl (one JSON
+# record per evaluation, best-effort, rotated) so the notification side
+# can tell rollback stories apart after the fact — including from the
+# fallback slot, since @persist is shared. See docs/boot-gate-events.md
+# for the record contract.
+#
 # Boot-counting context: a counted boot is detected through the
 # LoaderBootCountPath EFI variable that systemd-boot sets when it boots a
 # counter-suffixed UKI (dxp4800-slot-<x>+<tries>.efi). In a counted boot a
@@ -30,10 +67,11 @@
 # through its backing block device, which fails when /efi sits on an mdadm
 # RAID1 mirror (metadata 1.0) instead of a plain partition — the same
 # family as install.sh's bootctl-on-md failure. The bless call therefore
-# names the ESP mount explicitly (--path=${EFI_MNT}: without it bless
-# searches the compiled-in $BOOT default (/boot) and fails even on a
-# plain-partition ESP, as seen on the alpha.6 hardware boot). When
-# systemd-bless-boot itself fails on a counted boot, this script falls
+# names the ESP mount explicitly (--path=${EFI_MNT}: without it bless fails
+# on the md-backed hardware ESP; on a plain ESP the option-less call would
+# succeed — which is precisely why the stock service must stay masked: it
+# would bless unconditionally there). When systemd-bless-boot itself fails
+# on a counted boot, this script falls
 # back to renaming the counted UKI to its plain name directly from /efi
 # (using the LoaderBootCountPath variable, then a slot-scoped scan) and
 # only reports OK after verifying the rename. Fail-closed semantics are
@@ -50,6 +88,10 @@ set -u
 BLESS_BIN="${DXP4800_BLESS_BIN:-/usr/lib/systemd/systemd-bless-boot}"
 EFI_MNT="${DXP4800_EFI_MNT:-/efi}"
 CMDLINE_FILE="${DXP4800_CMDLINE:-/proc/cmdline}"
+# Assigned here (not next to its first informational use below): fail() and
+# the event recorder can run before the POOLS block, and set -u aborts on
+# first use of an unassigned variable.
+PERSIST_MNT="${DXP4800_PERSIST_MNT:-/persist}"
 # Vendor UUID 4a67b082-0a4c-41cf-b6c7-440b29bb8c4f per systemd-bless-boot(8):
 # present only when the boot loader booted a counted entry.
 BOOT_COUNT_EFIVAR="${DXP4800_EFIVAR:-/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f}"
@@ -61,10 +103,59 @@ log() {
 }
 
 fail() {
-    log "FAIL: $*"
+    GATE_REASON="$1"
+    log "FAIL: $1"
     echo "DXP4800_BOOT_COMPLETE_FAIL: $*" > /dev/console 2>/dev/null || true
+    record_gate_event fail
     exit 1
 }
+
+# Gate behavior config (/etc/dxp4800/boot-gate.conf, optional override;
+# baked defaults otherwise — slots are read-only, so production runs the
+# defaults and the QEMU harness writes short values into test slots).
+#   AUTO_REBOOT   1: a counted-boot failure schedules a PID1 reboot after
+#                 the grace (0 disables; uncounted boots never reboot).
+#   REBOOT_GRACE  seconds before the reboot (0..3600); cancellable with
+#                 `systemctl stop dxp4800-autoreboot` during the wait.
+#   EVENT_LOG     1: append the evaluation record to the @persist JSONL.
+#   IMPORT_BUDGET seconds of settle+retry before an unimportable pool
+#                 fails the gate (5..3600; U-10 owns the production value).
+# Malformed values log loudly and fall back to the defaults (a broken
+# config must never break the gate itself). Test hook (same DXP4800_*
+# family): DXP4800_BOOT_GATE_CONF overrides the path so the static gate
+# proves parsing/validation against fixtures.
+BOOT_GATE_CONF="${DXP4800_BOOT_GATE_CONF:-/etc/dxp4800/boot-gate.conf}"
+AUTO_REBOOT=1; REBOOT_GRACE=60; EVENT_LOG=1; IMPORT_BUDGET_SECS=60
+if [[ -f "${BOOT_GATE_CONF}" ]]; then
+    # Test-overridable path, never a static file.
+    # shellcheck disable=SC1090
+    source "${BOOT_GATE_CONF}"
+    if [[ ! "${AUTO_REBOOT:-x}" == "0" && ! "${AUTO_REBOOT:-x}" == "1" ]]; then
+        log "bad AUTO_REBOOT in boot-gate.conf ('${AUTO_REBOOT:-}'): using 1"
+        AUTO_REBOOT=1
+    fi
+    if [[ ! "${REBOOT_GRACE:-x}" =~ ^[0-9]+$ || "${REBOOT_GRACE}" -gt 3600 ]]; then
+        log "bad REBOOT_GRACE in boot-gate.conf ('${REBOOT_GRACE:-}'): using 60"
+        REBOOT_GRACE=60
+    fi
+    if [[ ! "${EVENT_LOG:-x}" == "0" && ! "${EVENT_LOG:-x}" == "1" ]]; then
+        log "bad EVENT_LOG in boot-gate.conf ('${EVENT_LOG:-}'): using 1"
+        EVENT_LOG=1
+    fi
+    if [[ ! "${IMPORT_BUDGET_SECS:-x}" =~ ^[0-9]+$ || "${IMPORT_BUDGET_SECS}" -lt 5 || "${IMPORT_BUDGET_SECS}" -gt 3600 ]]; then
+        log "bad IMPORT_BUDGET_SECS in boot-gate.conf ('${IMPORT_BUDGET_SECS:-}'): using 60"
+        IMPORT_BUDGET_SECS=60
+    fi
+fi
+IMPORT_BUDGET="${IMPORT_BUDGET_SECS}"
+
+# Import patience: slow devices must not read as a dead pool (the
+# pool-create.sh udev-settle lesson applied to the gate). Both knobs live
+# HERE and only here — U-10 (the slow-import time budget) will tune them.
+ZFS_IMPORT_SETTLE_SECS=30
+ZFS_IMPORT_RETRY_SECS=5
+# (BUDGET default 60 lives in the boot-gate.conf block above as
+# IMPORT_BUDGET_SECS; the QEMU harness shortens it per test slot.)
 
 boot_counted_active() {
     [[ -e "${BOOT_COUNT_EFIVAR}" ]]
@@ -80,6 +171,151 @@ current_slot() {
     else
         echo ""
     fi
+}
+
+boot_count_path_rel() {
+    # The counted UKI path (EFI/Linux/...) decoded from the
+    # LoaderBootCountPath efivar (4-byte attributes + UTF-16LE path);
+    # empty when undecodable. Shared by the tries accounting below (the
+    # manual-bless path keeps its own copy with its logging).
+    local raw rel
+    [[ -f "${BOOT_COUNT_EFIVAR}" ]] || return 0
+    command -v iconv >/dev/null 2>&1 || return 0
+    raw="$(tail -c +5 "${BOOT_COUNT_EFIVAR}" 2>/dev/null \
+        | iconv -f UTF-16LE -t UTF-8 2>/dev/null | tr -d '\000' || true)"
+    [[ -n "${raw}" ]] || return 0
+    rel="$(sed -e 's/^\\//' -e 's/\\/\//g' <<< "${raw}")"
+    printf '%s' "${rel}"
+}
+
+counted_tries() {
+    # Tries LEFT of the booted counted entry. The name carries +LEFT[-DONE]
+    # (spec: the first number is tries left, the second counts failed
+    # attempts, e.g. +2-1 means 2 left, not 1). Generation-ordered slot
+    # names (dxp4800-g<gen>-slot-<x>+LEFT[-DONE].efi) carry a single '+' run
+    # for the counter; raw-image names embed the kernel version (which
+    # itself contains '+'), so only the LAST '+' run counts.
+    local rel base after num
+    rel="$(boot_count_path_rel)"
+    [[ "${rel}" == *.efi ]] || return 0
+    base="$(basename "${rel}" .efi)"
+    [[ "${base}" == *"+"* ]] || return 0
+    after="${base##*+}"
+    num="${after%%-*}"
+    [[ "${num}" =~ ^[0-9]+$ ]] || return 0
+    printf '%s' "${num}"
+}
+
+record_pool_result() { # $1 = pool, $2 = result, $3 = health
+    POOL_RESULTS="${POOL_RESULTS}${1}|${2}|${3}
+"
+}
+
+import_pool() {
+    # Import one pool with settle + retry budget. 0 with IMPORT_HEALTH set
+    # when the pool is present and healthy; 1 otherwise (result recorded
+    # for the event log either way). A deterministic refusal ("previously
+    # in use": foreign hostid) fails fast — retrying it is pointless —
+    # while "no such pool" retries until the budget (devices may still be
+    # appearing).
+    local pool="$1" start now result health import_out import_rc POOL_LIST
+    health="UNKNOWN"
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm settle --timeout="${ZFS_IMPORT_SETTLE_SECS}" 2>/dev/null \
+            || log "udevadm settle timed out after ${ZFS_IMPORT_SETTLE_SECS}s (continuing)"
+    fi
+    start="${SECONDS}"
+    while true; do
+        # Capture-then-grep (never `zpool list | grep -q`: grep -q quitting
+        # early kills the producer with SIGPIPE under pipefail — see SC2337).
+        POOL_LIST="$(zpool list -H -o name 2>/dev/null || true)"
+        if grep -qx "${pool}" <<< "${POOL_LIST}"; then
+            result="already_imported"
+        else
+            log "importing pool ${pool}"
+            import_out=""; import_rc=0
+            import_out="$(zpool import -o cachefile=none "${pool}" 2>&1)" || import_rc=$?
+            if (( import_rc == 0 )); then
+                result="imported"
+            elif grep -q "previously in use" <<< "${import_out}"; then
+                log "pool ${pool} refused: previously in use elsewhere (no retry)"
+                record_pool_result "${pool}" "import_failed" "UNKNOWN"
+                IMPORT_FAIL="cannot import ZFS pool '${pool}' (previously in use elsewhere)"
+                return 1
+            else
+                now="${SECONDS}"
+                if (( now - start >= IMPORT_BUDGET )); then
+                    log "pool ${pool} still not importable after ${IMPORT_BUDGET}s"
+                    record_pool_result "${pool}" "import_failed" "UNKNOWN"
+                    IMPORT_FAIL="cannot import ZFS pool '${pool}'"
+                    return 1
+                fi
+                log "pool ${pool} not importable yet; retrying in ${ZFS_IMPORT_RETRY_SECS}s"
+                sleep "${ZFS_IMPORT_RETRY_SECS}"
+                continue
+            fi
+        fi
+        health="$(zpool list -H -o health "${pool}" 2>/dev/null || echo UNKNOWN)"
+        record_pool_result "${pool}" "${result}" "${health}"
+        if [[ "${health}" == "ONLINE" || "${health}" == "DEGRADED" ]]; then
+            return 0
+        fi
+        IMPORT_FAIL="pool '${pool}' health is ${health}"
+        return 1
+    done
+}
+
+record_gate_event() { # $1 = pass|fail. Best-effort: never affects the verdict.
+    local result="$1" scheduled=0
+    [[ "${EVENT_LOG:-1}" == "1" ]] || return 0
+    findmnt -n "${PERSIST_MNT}" >/dev/null 2>&1 || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    if [[ "${result}" == "fail" && "${GATE_COUNTED}" -eq 1 && "${AUTO_REBOOT:-1}" == "1" ]]; then
+        scheduled=1
+    fi
+    # The GATE_* values below travel to python3 via environment (shellcheck
+    # sees no direct use — that is the channel, not dead code).
+    GATE_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+    GATE_TS="${GATE_TS}" GATE_SLOT="${GATE_SLOT}" GATE_COUNTED="${GATE_COUNTED}" \
+    GATE_TRIES="${GATE_TRIES}" GATE_RESULT="${result}" GATE_REASON="${GATE_REASON}" \
+    GATE_POOLS="${POOL_RESULTS}" GATE_SCHEDULED="${scheduled}" GATE_GRACE="${GATE_GRACE}" \
+        python3 - "${PERSIST_MNT}/dxp4800-boot-gate.jsonl" <<'PYEOF' 2>/dev/null || return 0
+import json, os, sys
+path = sys.argv[1]
+pools = {}
+for line in os.environ.get("GATE_POOLS", "").splitlines():
+    parts = line.split("|")
+    if len(parts) == 3 and parts[0]:
+        pools[parts[0]] = {"result": parts[1], "health": parts[2]}
+tries = os.environ.get("GATE_TRIES", "")
+rec = {
+    "schema": 1,
+    "ts": os.environ.get("GATE_TS", "unknown"),
+    "slot": os.environ.get("GATE_SLOT", "") or None,
+    "counted": os.environ.get("GATE_COUNTED", "0") == "1",
+    "tries_remaining": int(tries) if tries.isdigit() else None,
+    "result": os.environ.get("GATE_RESULT", "unknown"),
+    "reason": os.environ.get("GATE_REASON", "") or None,
+    "pools": pools,
+    "auto_reboot_scheduled": os.environ.get("GATE_SCHEDULED", "0") == "1",
+    "grace_secs": int(os.environ.get("GATE_GRACE", "60")),
+}
+try:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        lines = []
+    lines.append(json.dumps(rec, sort_keys=True))
+    lines = lines[-200:]
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+except OSError:
+    pass
+PYEOF
+    return 0
 }
 
 manual_bless() {
@@ -129,21 +365,25 @@ manual_bless() {
             | iconv -f UTF-16LE -t UTF-8 2>/dev/null | tr -d '\000' || true)"
         log "manual bless: BootCountPath raw value: '${raw}'"
         rel="$(sed -e 's/^\\//' -e 's/\\/\//g' <<< "${raw}")"
-        if [[ "${rel}" == EFI/Linux/dxp4800-slot-"${slot}"+*.efi && -f "${EFI_MNT}/${rel}" ]]; then
-            plain="${EFI_MNT}/EFI/Linux/dxp4800-slot-${slot}.efi"
+        if [[ "${rel}" == EFI/Linux/dxp4800-*-slot-"${slot}"+*.efi && -f "${EFI_MNT}/${rel}" ]]; then
+            plain="${EFI_MNT}/EFI/Linux/$(basename "${rel%+*}.efi")"
             log "manual bless: renaming efivar-indicated ${rel} -> $(basename "${plain}")"
             mv "${EFI_MNT}/${rel}" "${plain}" || return 1
             renamed=1
         fi
     fi
     # Candidate 2: slot-scoped scan for any leftover counted file
-    # (dxp4800-slot-<slot>+<tries>[-<done>].efi). Scoped to this slot so a
-    # sibling slot's UKI can never be touched.
-    for f in "${EFI_MNT}"/EFI/Linux/dxp4800-slot-"${slot}"+*.efi; do
+    # (dxp4800-g<gen>-slot-<slot>+<tries>[-<done>].efi, plus the pre-
+    # generation dxp4800-slot-<slot>+<tries>.efi shape). Scoped to this slot
+    # so a sibling slot's UKI can never be touched. The plain name keeps the
+    # generation (only the trailing +<tries>[-<done>] is stripped).
+    for f in "${EFI_MNT}"/EFI/Linux/dxp4800-*-slot-"${slot}"+*.efi \
+             "${EFI_MNT}"/EFI/Linux/dxp4800-slot-"${slot}"+*.efi; do
         [[ -e "${f}" ]] || continue
-        plain="${EFI_MNT}/EFI/Linux/dxp4800-slot-${slot}.efi"
+        plain="${EFI_MNT}/EFI/Linux/$(basename "${f%+*}.efi")"
         # Refuse anything that does not look like our own counted name.
-        [[ "$(basename "${f}")" == dxp4800-slot-"${slot}"+*.efi ]] \
+        [[ "$(basename "${f}")" == dxp4800-*-slot-"${slot}"+*.efi || \
+           "$(basename "${f}")" == dxp4800-slot-"${slot}"+*.efi ]] \
             || { log "manual bless: refusing unexpected file $(basename "${f}")"; return 1; }
         log "manual bless: renaming $(basename "${f}") -> $(basename "${plain}")"
         mv "${f}" "${plain}" || return 1
@@ -153,18 +393,32 @@ manual_bless() {
         || { log "manual bless: no counted file for slot ${slot} found on ${EFI_MNT}"; return 1; }
     # Verify: no counted file of this slot remains, plain name exists.
     local leftover=0 g
-    for g in "${EFI_MNT}"/EFI/Linux/dxp4800-slot-"${slot}"+*.efi; do
+    for g in "${EFI_MNT}"/EFI/Linux/dxp4800-*-slot-"${slot}"+*.efi \
+             "${EFI_MNT}"/EFI/Linux/dxp4800-slot-"${slot}"+*.efi; do
         [[ -e "${g}" ]] || continue
         log "manual bless: counted file still present: $(basename "${g}")"
         leftover=1
     done
     [[ "${leftover}" -eq 0 ]] \
         || { log "manual bless: verification failed (counted files remain)"; return 1; }
-    [[ -s "${EFI_MNT}/EFI/Linux/dxp4800-slot-${slot}.efi" ]] \
+    [[ -s "${plain}" ]] \
         || { log "manual bless: verification failed (plain UKI missing/empty)"; return 1; }
-    log "manual bless: verified dxp4800-slot-${slot}.efi in place, no counted file remains"
+    log "manual bless: verified $(basename "${plain}") in place, no counted file remains"
     return 0
 }
+
+# Per-evaluation state for the event record. Initialized HERE — after every
+# function definition above (bash runs top-down; calling current_slot or
+# counted_tries any earlier would be "command not found") — but before any
+# fail() can run below. POOL_RESULTS accumulates "pool|result|health" lines.
+GATE_SLOT=""; GATE_COUNTED=0; GATE_TRIES=""; POOL_RESULTS=""; GATE_REASON=""
+GATE_SLOT="$(current_slot)"
+if boot_counted_active; then
+    GATE_COUNTED=1
+    GATE_TRIES="$(counted_tries)"
+fi
+GATE_GRACE="${REBOOT_GRACE}"
+IMPORT_FAIL=""
 
 POOLS=""
 if [[ -f /etc/dxp4800/zfs-pools.conf ]]; then
@@ -176,17 +430,11 @@ if [[ -n "${POOLS:-}" ]]; then
     command -v zpool >/dev/null 2>&1 || fail "zpool(8) missing but POOLS is set"
     # shellcheck disable=SC2086
     for pool in ${POOLS}; do
-        # Capture-then-grep (never `zpool list | grep -q`: grep -q quitting
-        # early kills the producer with SIGPIPE under pipefail — see SC2337).
-        POOL_LIST="$(zpool list -H -o name 2>/dev/null || true)"
-        if ! grep -qx "${pool}" <<< "${POOL_LIST}"; then
-            log "importing pool ${pool}"
-            zpool import -o cachefile=none "${pool}" \
-                || fail "cannot import ZFS pool '${pool}'"
+        if ! import_pool "${pool}"; then
+            # Literal single quotes: the established message format.
+            # shellcheck disable=SC2016
+            fail "${IMPORT_FAIL:-cannot import ZFS pool '${pool}'}"
         fi
-        state="$(zpool list -H -o health "${pool}" 2>/dev/null || echo UNKNOWN)"
-        [[ "${state}" == "ONLINE" || "${state}" == "DEGRADED" ]] \
-            || fail "pool '${pool}' health is ${state}"
     done
 else
     log "no POOLS configured, skipping ZFS gate"
@@ -196,7 +444,6 @@ fi
 # legitimately has no @persist subvolume). The deployed-slot QEMU test
 # asserts this line reads "mounted" — hardware must never need a manual
 # mkdir here; needing one is a bug.
-PERSIST_MNT="${DXP4800_PERSIST_MNT:-/persist}"
 if findmnt -n "${PERSIST_MNT}" >/dev/null 2>&1; then
     log "persist mounted: $(findmnt -n -o SOURCE "${PERSIST_MNT}" 2>/dev/null || echo unknown-source)"
 else
@@ -232,6 +479,7 @@ else
     log "no active boot counting (expected outside A/B boot)"
 fi
 
+record_gate_event pass
 log "OK"
 echo "DXP4800_BOOT_COMPLETE_OK" > /dev/console
 exit 0

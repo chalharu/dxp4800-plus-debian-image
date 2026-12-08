@@ -4,7 +4,10 @@ Documentation=file:/etc/dxp4800/README
 # Runs late in every boot, after the base system is up. It never blocks the
 # boot: on failure it exits non-zero *without* blessing, so a bad slot exhausts
 # its boot-attempt counter and the bootloader falls back to the previous slot.
+# On a counted-boot failure the OnFailure= unit below drives a reboot after
+# a cancellable grace, so the counter advances without human hands.
 After=multi-user.target
+OnFailure=dxp4800-autoreboot.service
 
 [Service]
 Type=oneshot

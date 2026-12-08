@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Counted-boot auto-reboot on gate failure (rollback driver).
+#
+# Activated ONLY via OnFailure= from dxp4800-boot-complete.service: the gate
+# judges, this unit acts. It re-checks counted-ness itself (belt-and-braces:
+# an uncounted gate failure — storage trouble, not a bad update — must
+# never reboot) and the AUTO_REBOOT kill switch, then sleeps the configured
+# grace and exits nonzero so THIS unit's FailureAction=reboot-force lets
+# PID1 reboot the machine.
+#
+# Why not `systemctl reboot`: that path goes through logind over D-Bus,
+# which hangs 25s x2 when logind is down (the outage behind the hardware
+# reboot hang). FailureAction is PID1-native: no D-Bus, no logind, no
+# userspace intermediary. reboot-force (not the orderly reboot, which can
+# hang unmounting sick storage, and not reboot-immediate, which skips the
+# sync) is the middle ground; ZFS pools stay crash-safe regardless since
+# the hostid is shared.
+#
+# Cancellation (standard mechanism): `systemctl stop dxp4800-autoreboot`
+# during the grace — the TERM trap exits 0 and no reboot happens.
+#
+# Test hooks (same DXP4800_* family as boot-complete, never set on hardware):
+#   DXP4800_EFIVAR      override for the LoaderBootCountPath efivar path
+set -u
+
+BOOT_COUNT_EFIVAR="${DXP4800_EFIVAR:-/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f}"
+
+log() {
+    echo "dxp4800-autoreboot: $*"
+    echo "dxp4800-autoreboot: $*" > /dev/console 2>/dev/null || true
+}
+
+trap 'log "cancelled (systemctl stop during the grace); no reboot"; exit 0' TERM
+
+boot_counted_active() {
+    [[ -e "${BOOT_COUNT_EFIVAR}" ]]
+}
+
+# Gate behavior config (same file and validation as boot-complete; the
+# harness writes short values into test slots, production runs defaults).
+# Test hook: DXP4800_BOOT_GATE_CONF overrides the path for fixture tests.
+BOOT_GATE_CONF="${DXP4800_BOOT_GATE_CONF:-/etc/dxp4800/boot-gate.conf}"
+AUTO_REBOOT=1; REBOOT_GRACE=60
+if [[ -f "${BOOT_GATE_CONF}" ]]; then
+    # Test-overridable path, never a static file.
+    # shellcheck disable=SC1090
+    source "${BOOT_GATE_CONF}"
+    if [[ ! "${AUTO_REBOOT:-x}" == "0" && ! "${AUTO_REBOOT:-x}" == "1" ]]; then
+        log "bad AUTO_REBOOT in boot-gate.conf ('${AUTO_REBOOT:-}'): using 1"
+        AUTO_REBOOT=1
+    fi
+    if [[ ! "${REBOOT_GRACE:-x}" =~ ^[0-9]+$ || "${REBOOT_GRACE}" -gt 3600 ]]; then
+        log "bad REBOOT_GRACE in boot-gate.conf ('${REBOOT_GRACE:-}'): using 60"
+        REBOOT_GRACE=60
+    fi
+fi
+
+if ! boot_counted_active; then
+    log "uncounted boot: gate failed but this is not a counted update — staying up, no reboot"
+    exit 0
+fi
+if [[ "${AUTO_REBOOT}" != "1" ]]; then
+    log "counted boot with AUTO_REBOOT=0: staying up by configuration, no reboot"
+    exit 0
+fi
+
+log "counted-boot gate failure: automatic reboot in ${REBOOT_GRACE}s (cancel: systemctl stop dxp4800-autoreboot)"
+elapsed=0
+while (( elapsed < REBOOT_GRACE )); do
+    chunk=15
+    (( REBOOT_GRACE - elapsed < chunk )) && chunk=$(( REBOOT_GRACE - elapsed ))
+    sleep "${chunk}"
+    elapsed=$(( elapsed + chunk ))
+    if (( elapsed < REBOOT_GRACE )); then
+        log "automatic reboot in $(( REBOOT_GRACE - elapsed ))s (cancel: systemctl stop dxp4800-autoreboot)"
+    fi
+done
+log "rebooting now (gate failure on a counted boot)"
+sync || log "sync before reboot failed (continuing)"
+exit 1

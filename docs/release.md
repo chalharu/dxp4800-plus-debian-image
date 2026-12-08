@@ -38,8 +38,10 @@ stable version identity.
    git push origin v0.1.0
    ```
 
-4. The `ci` workflow runs `lint` → `build-test` (build, manifest
-   cross-check, SHA256SUMS, QEMU boot test, SPDX SBOM) → `publish-release`.
+4. The `ci` workflow runs `lint` → `build` (build, manifest
+   cross-check, SHA256SUMS, SPDX SBOM) → four QEMU guest-proof jobs in
+   parallel (boot+bless, deployed slot, host identity, rollback) →
+   `publish-release`.
    On success the tag page carries the Release with these assets:
    - `dxp4800-host_<version>.tar.gz` — slot deployment payload
      (updater input; plain `.tar` stays accepted)
@@ -51,9 +53,10 @@ stable version identity.
    - `manifest-<version>.json` — mkosi package manifest the SBOM came from
     (mkosi's split UKI artifacts — `.efi`, `.initrd`, `.vmlinuz` — are
     build byproducts and are not published)
-5. The published files are byte-for-byte the files the `build-test` job in
-   the same workflow run built and boot-tested: the publisher re-verifies
-   `SHA256SUMS` after the artifact handoff and aborts on any mismatch.
+5. The published files are byte-for-byte the files the `build` job in
+   the same workflow run built and the QEMU jobs guest-tested: the
+   publisher re-verifies `SHA256SUMS` after the artifact handoff and
+   aborts on any mismatch.
 
 ## Deploying from a Release
 

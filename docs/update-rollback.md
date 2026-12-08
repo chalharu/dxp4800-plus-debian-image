@@ -75,20 +75,52 @@ to the new slot, seals the slot read-only.
 
 ## Rollback (automatic)
 
-1. Bootloader boots the `+<tries>` UKI, decrementing the counter each attempt.
+1. The updater installs the new slot as
+   `/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi` and refreshes
+   `loader.conf` WITHOUT a pinned `default` line (deliberately: pinning a
+   slot glob would re-select even a counter-exhausted entry and the loader
+   would loop on the broken slot instead of falling back). `<gen>` is a
+   per-deploy generation (max generation on the ESP + 1), so the
+   just-deployed slot sorts newest and the loader's automatic selection
+   boots it first.
 2. On a healthy boot, `dxp4800-boot-complete.service` (health gate: base
    system + optional ZFS pool import from `/etc/dxp4800/zfs-pools.conf`)
    runs `/usr/lib/systemd/systemd-bless-boot --path=/efi good`, clearing
-   the counter (the counted UKI file is renamed back to its plain name).
+   the counter (the counted UKI file is renamed back to its plain,
+   generation-keeping name).
    `--path` names the image's ESP mount (`/efi`, not the `$BOOT` default
    `/boot`). When the ESP sits on the mdadm mirror and systemd-bless-boot
    cannot resolve it, the
-   service renames the counted file itself and only reports success after
+   service renames the counted file itself (generation kept, only the
+   trailing `+<tries>[-<done>]` stripped) and only reports success after
    verifying the rename — fail-closed either way.
-3. If the slot never reports healthy (failed health gate, crash loop, bad
-   kernel), the counter hits zero and systemd-boot falls back to the previous
-   slot's uncounted UKI. The old slot is never modified during an update, so
-   fallback is always to a known-good root.
+   The stock `systemd-bless-boot.service` is masked in this image, so this
+   gate is the sole blesser: unmasked, the stock unit would bless every
+   counted boot unconditionally (it succeeds on a plain ESP), clearing the
+   counter even for a boot whose gate then fails — and a bad slot would
+   never roll back.
+3. Each failed attempt renames the entry (`+3` -> `+2-1` -> `+1-2` ->
+   `+0-3`); at zero the entry sorts as bad and automatic selection skips
+   it. If the slot never reports healthy, the counter exhausts after
+   `<tries>` attempts and the loader falls back to the previous slot's
+   UKI. The old slot is never modified during an update, so fallback is
+   always to a known-good root.
+
+## Which mechanism covers which failure phase
+
+| Failure phase | What drives the return | Notes |
+| --- | --- | --- |
+| Bootloader cannot load the UKI (corrupt file) | systemd-boot itself (tries the next entry) | No counter is consumed for an unloadable entry; the fallback is immediate. |
+| Kernel panic before userspace (e.g. unmountable root) | `panic=60` kernel cmdline (deployed slots) → reboot → attempt consumed → fallback after tries | Panic-timeout reboot, not orderly shutdown. An oops is deliberately NOT escalated (`oops=panic` would reboot-loop a blessed slot with no counter to stop it). |
+| initrd emergency (root cannot mount) | `rd.emergency=reboot` kernel cmdline → reboot instead of the emergency prompt | Without it the boot would hang at the emergency shell with nobody to answer. |
+| Hang with no panic and no emergency (wedged driver, deadlock) | NOT covered | Needs a hardware watchdog (`RuntimeWatchdogSec=` + TCO driver); explicitly out of scope until a driver + QEMU proof exists. |
+| Gate failure on a counted boot (pool import, health, bless) | `dxp4800-boot-complete` fails → `OnFailure=` → `dxp4800-autoreboot` sleeps the grace (cancellable with `systemctl stop`) → `FailureAction=reboot-force` (PID1, no logind/D-Bus) → attempt consumed → fallback after tries | Grace default 60s (`REBOOT_GRACE` in `/etc/dxp4800/boot-gate.conf`); `AUTO_REBOOT=0` disables. |
+| Gate failure on an uncounted (blessed) boot | Nobody reboots: the machine stays up with a loud gate failure | A blessed-boot failure is storage trouble, not a bad update; reboot-looping it would be wrong. |
+
+Every gate evaluation appends one JSON record to
+`@persist/dxp4800-boot-gate.jsonl` (see [docs/boot-gate-events.md](boot-gate-events.md)).
+Pre-userspace failures write no record; their evidence is the ESP counter
+state (a still-counted UKI with remaining tries).
 
 ## First boot after deploy (automatic — no hands on the machine)
 
@@ -113,18 +145,18 @@ it. Every item is covered by an automated QEMU regression test (see
 below); a passing CI with a failing machine means the harness is missing
 a delta — extend the harness, not the runbook.
 
-Manual rollback: at the systemd-boot menu pick the previous slot's UKI, or
-set `default` in `/EFI/Linux/../loader/loader.conf` back and reboot.
+Manual rollback: at the systemd-boot menu pick the previous slot's UKI
+(the loader sorts the counter-exhausted entry out of the way, so the
+previous slot is the offered fallback) and reboot.
 
 ## Hosting updates end-to-end (CI)
 
 `.github/workflows/ci.yml`: lint (shellcheck, yamllint, gitleaks secret
-scan, lockfile freshness) → `build-test` (snapshot-pinned `build.sh`,
-manifest cross-check, SHA256SUMS, QEMU boot test with serial marker
-`DXP4800_BOOT_COMPLETE_OK`, SPDX SBOM, CI debug-artifact upload). Build and
-test share one runner filesystem on purpose: the stages are strictly
-sequential, so separate jobs would only add multi-gigabyte
-upload/download round-trips and queue waits with zero parallelism benefit.
+scan, lockfile freshness) → `build` (snapshot-pinned `build.sh`, manifest
+cross-check, SHA256SUMS, SPDX SBOM, hermetic updater proofs, CI
+debug-artifact upload) → five QEMU guest-proof jobs in parallel (boot and
+bless, deployed slot, host identity, gate-failure rollback, panic
+rollback).
 On `v*` tag pushes only, `publish-release` downloads these exact artifacts
 (same workflow run), re-verifies `SHA256SUMS`, and publishes the GitHub
 Release with the `gh` CLI (idempotent via `--clobber`); see
