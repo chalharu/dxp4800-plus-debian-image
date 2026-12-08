@@ -112,11 +112,16 @@ jobs:
           echo "MKOSI_BIN=${BIN}" >> "${GITHUB_ENV}"
           mkosi --version
       # actions/cache is pinned by .github/workflows/actions.lock (the lint
-      # job verifies the lockfile). The key hashes this workflow file, so any
-      # dependency-list change rebuilds the cache from scratch; restore-keys
-      # let feature branches reuse the main branch's warm cache.
+      # job verifies the lockfile). The apt key is a static generation
+      # (bump v1 when a package list below changes): hashing this workflow
+      # file would bust the cache on every CI comment/timeout tweak, while a
+      # stale deb can never break an install (missing packages simply
+      # download). restore-keys let feature branches reuse the main
+      # branch's warm cache. The runner-owned dir (not /var/cache) keeps
+      # the tar-as-runner save readable without fighting system perms —
+      # a bare /var/cache save fails on the root-owned partial/ subdir.
       - name: Prepare apt cache directory
-        run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
+        run: mkdir -p "${HOME}/.cache/apt-archives"
       - name: Restore apt package cache
         # Release safety (zizmor cache-poisoning): tag builds publish from
         # these artifacts, so they never touch a cache another ref could have
@@ -129,8 +134,8 @@ jobs:
         uses: actions/cache@v4.3.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
-          path: /var/cache/apt/archives
-          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-v1
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Hash builder inputs for mkosi cache key
@@ -159,20 +164,23 @@ jobs:
         run: |
           # The apt package cache below is restored from actions/cache, but
           # the lists are always refreshed: install from cache when warm,
-          # download when cold. mkosi verifies APT against the host keyring
-          # for non-Ubuntu targets, and assembles UKIs / the ESP with host
-          # tools (ukify, bootctl and the bootloader EFI binaries, mtools
-          # for the vfat ESP), separate from the image contents. QEMU + OVMF
-          # for the boot test. gcc/make compile the out-of-tree it87 sensor
-          # module on the host against the image kernel headers (see
-          # builder/mkosi.build); kmod provides the host depmod that indexes
-          # it (mkosi.finalize). mdadm assembles the RAID1 ESP mirror in the
-          # md-bless QEMU test; openssh-client drives the SSH login in the
-          # deployed-slot test.
+          # download when cold. .debs land in the runner-owned cache dir;
+          # re-chown afterwards so the tar-as-runner save can read them.
+          # mkosi verifies APT against the host keyring for non-Ubuntu
+          # targets, and assembles UKIs / the ESP with host tools (ukify,
+          # bootctl and the bootloader EFI binaries, mtools for the vfat
+          # ESP), separate from the image contents. QEMU + OVMF for the boot
+          # test. gcc/make compile the out-of-tree it87 sensor module on the
+          # host against the image kernel headers (see builder/mkosi.build);
+          # kmod provides the host depmod that indexes it (mkosi.finalize).
+          # mdadm assembles the RAID1 ESP mirror in the md-bless QEMU test;
+          # openssh-client drives the SSH login in the deployed-slot test.
           sudo apt-get update
-          sudo apt-get install -y debian-archive-keyring systemd-ukify \
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y debian-archive-keyring systemd-ukify \
             systemd-boot systemd-boot-efi mtools qemu-system-x86 ovmf zstd \
             gcc make kmod mdadm openssh-client
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: Build disk + tar artifacts
         env:
           MKOSI_CACHE_DIR: ${{ github.workspace }}/mkosi-cache
@@ -645,7 +653,16 @@ jobs:
           [[ ! -e /tmp/seedchk/@persist/hostid ]] \
             || { echo "error: updater planted a short hostid" >&2; exit 1; }
           echo "hostid seeding proof complete (plant / preserve / skip)"
-      - name: Upload CI debug artifacts
+      - name: Upload raw disk artifact
+        # Split uploads: the raw image is only needed by the boot/bless
+        # QEMU job; every other consumer takes the tarball set. Downloading
+        # one multi-GB bundle everywhere would waste minutes per job.
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dxp4800-host-raw
+          path: out/dxp4800-host_*.raw
+          retention-days: 90
+      - name: Upload tarball release set
         # Debug only (90-day retention, no stable URL). The supported
         # distribution channel is the GitHub Release published by the
         # tag-only publish-release job from these exact artifacts. Guest
@@ -654,7 +671,6 @@ jobs:
         with:
           name: dxp4800-host-release
           path: |
-            out/dxp4800-host_*.raw
             out/dxp4800-host_*.tar.gz
             out/SHA256SUMS
             out/sbom-*.spdx.json
@@ -678,24 +694,17 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: dxp4800-host-release
+          name: dxp4800-host-raw
           path: artifacts
       - name: Prepare apt cache directory
-        run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
+        run: mkdir -p "${HOME}/.cache/apt-archives"
       - name: Restore apt package cache
-        # Release safety (zizmor cache-poisoning): tag builds publish from
-        # these artifacts, so they never touch a cache another ref could have
-        # written. The step-level `if:` skips the step entirely on tags at
-        # runtime; the `lookup-only` expression is the audit's model of the
-        # same rule (it only understands the action input, not step
-        # conditions): on a tag push it evaluates to true, i.e. caching
-        # disabled. On branches/PRs it is false and the cache works normally.
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
-          path: /var/cache/apt/archives
-          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-v1
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
@@ -704,10 +713,14 @@ jobs:
         # (boot/bless/md/deployed/hostid/rollback): qemu+ovmf to boot,
         # btrfs-progs+mdadm+dosfstools for disk setup, openssh-client for
         # guest SSH, ukify for the rollback scenario-B UKI rebuild.
+        # .debs land in the runner-owned cache dir (cached across runs);
+        # re-chown afterwards so the tar-as-runner save can read them.
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf btrfs-progs mdadm \
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
             dosfstools openssh-client systemd-ukify systemd-boot-efi
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: QEMU boot test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
@@ -772,7 +785,9 @@ jobs:
           name: dxp4800-host-release
           path: artifacts
       - name: Prepare apt cache directory
-        run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
+        # Runner-owned dir (not /var/cache): a /var/cache save fails on the
+        # root-owned partial/ subdir the install creates.
+        run: mkdir -p "${HOME}/.cache/apt-archives"
       - name: Restore apt package cache
         # Release safety (zizmor cache-poisoning): tag builds publish from
         # these artifacts, so they never touch a cache another ref could have
@@ -781,19 +796,25 @@ jobs:
         # same rule (it only understands the action input, not step
         # conditions): on a tag push it evaluates to true, i.e. caching
         # disabled. On branches/PRs it is false and the cache works normally.
+        # Static key (bump v1 when a package list changes): hashing this
+        # file would bust the cache on every CI comment/timeout tweak.
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
-          path: /var/cache/apt/archives
-          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-v1
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
+        # .debs land in the runner-owned cache dir (cached across runs);
+        # re-chown afterwards so the tar-as-runner save can read them.
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf btrfs-progs mdadm \
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
             dosfstools openssh-client systemd-ukify systemd-boot-efi
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: QEMU deployed-slot acceptance test
         # End-to-end proof of the alpha.6 acceptance criteria on a slot
         # deployed by update.sh: /persist mounted, admin SSH key login works,
@@ -836,7 +857,9 @@ jobs:
           name: dxp4800-host-release
           path: artifacts
       - name: Prepare apt cache directory
-        run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
+        # Runner-owned dir (not /var/cache): a /var/cache save fails on the
+        # root-owned partial/ subdir the install creates.
+        run: mkdir -p "${HOME}/.cache/apt-archives"
       - name: Restore apt package cache
         # Release safety (zizmor cache-poisoning): tag builds publish from
         # these artifacts, so they never touch a cache another ref could have
@@ -845,19 +868,25 @@ jobs:
         # same rule (it only understands the action input, not step
         # conditions): on a tag push it evaluates to true, i.e. caching
         # disabled. On branches/PRs it is false and the cache works normally.
+        # Static key (bump v1 when a package list changes): hashing this
+        # file would bust the cache on every CI comment/timeout tweak.
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
-          path: /var/cache/apt/archives
-          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-v1
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
+        # .debs land in the runner-owned cache dir (cached across runs);
+        # re-chown afterwards so the tar-as-runner save can read them.
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf btrfs-progs mdadm \
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
             dosfstools openssh-client systemd-ukify systemd-boot-efi
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: QEMU host identity (A/B) test
         # Alpha.9 problem 1 end-to-end: both slots must present the same
         # @persist/hostid, and the guest must track the live value. Three
@@ -902,7 +931,9 @@ jobs:
           name: dxp4800-host-release
           path: artifacts
       - name: Prepare apt cache directory
-        run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
+        # Runner-owned dir (not /var/cache): a /var/cache save fails on the
+        # root-owned partial/ subdir the install creates.
+        run: mkdir -p "${HOME}/.cache/apt-archives"
       - name: Restore apt package cache
         # Release safety (zizmor cache-poisoning): tag builds publish from
         # these artifacts, so they never touch a cache another ref could have
@@ -911,19 +942,25 @@ jobs:
         # same rule (it only understands the action input, not step
         # conditions): on a tag push it evaluates to true, i.e. caching
         # disabled. On branches/PRs it is false and the cache works normally.
+        # Static key (bump v1 when a package list changes): hashing this
+        # file would bust the cache on every CI comment/timeout tweak.
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
-          path: /var/cache/apt/archives
-          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-v1
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
+        # .debs land in the runner-owned cache dir (cached across runs);
+        # re-chown afterwards so the tar-as-runner save can read them.
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf btrfs-progs mdadm \
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
             dosfstools openssh-client systemd-ukify systemd-boot-efi
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: QEMU automatic rollback test
         # Rollback V2 acceptance: a counted gate failure must reboot the
         # guest until the loader falls back (scenario A: nonexistent pool,
@@ -971,8 +1008,11 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: dxp4800-host-release
+          # Both halves of the split handoff: the raw disk plus the tarball
+          # release set. Merged flat into dist/ (both artifacts are flat).
+          pattern: dxp4800-host-*
           path: dist
+          merge-multiple: true
       - name: Derive version from tag
         run: |
           set -euo pipefail

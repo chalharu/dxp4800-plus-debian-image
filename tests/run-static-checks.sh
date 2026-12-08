@@ -894,14 +894,14 @@ check_grep .github/workflows/actions.lock 'actions/checkout@v[0-9]+\.[0-9]+\.[0-
 check_grep .github/workflows/actions.lock 'actions/upload-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers upload-artifact"
 check_grep .github/workflows/actions.lock 'actions/download-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers download-artifact"
 check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile records full commit SHAs"
-# Build once, test in parallel: the build job uploads dxp4800-host-release
-# a single time, and each QEMU job plus the tag-only publish-release job
-# downloads that exact name (same workflow run, re-verified via SHA256SUMS
-# before publishing).
-if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 6 ]]; then
-    ok "build uploads once; 4 QEMU jobs + publish download the one artifact"
+# Split handoff: the raw disk goes only to the boot/bless job, the
+# tarball release set to the other three QEMU jobs; publish pulls both
+# halves with a pattern download. Nobody downloads what it never uses.
+if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 4 \
+    && "$(grep -c 'name: dxp4800-host-raw' .github/workflows/ci.yml)" -eq 2 ]]; then
+    ok "split handoff: raw -> boot job, release set -> 3 QEMU jobs, both -> publish"
 else
-    bad "artifact handoff must be build -> 4 QEMU jobs + publish (same name)"
+    bad "artifact handoff must be split (raw -> boot-md, release -> rest)"
 fi
 check_grep tests/qemu-boot-test.sh 'kill -0' "qemu test polls and exits early on marker"
 check_grep tests/qemu-boot-test.sh 'QEMU_ARTIFACT_DIR' "qemu test preserves serial log for CI"
@@ -990,6 +990,7 @@ check_grep .github/workflows/ci.yml 'timeout-minutes: 20' "ci rollback job has a
 check_grep .github/workflows/ci.yml 'needs: \[build\]' "QEMU jobs run after the build (artifacts first, guests in parallel)"
 check_grep .github/workflows/ci.yml 'needs: \[lint, build, qemu-boot-md, qemu-deployed, qemu-hostid, qemu-rollback\]' "publish waits for build plus every QEMU job"
 check_grep .github/workflows/ci.yml 'actions/cache@v' "ci caches apt debs and the mkosi build cache"
+check_grep .github/workflows/ci.yml 'merge-multiple' "publish pulls both artifact halves with one pattern download"
 check_grep .github/workflows/ci.yml 'qemu-system-x86 ovmf btrfs-progs mdadm' "ci installs the QEMU/ESP/SSH stack in every QEMU job"
 check_grep .github/workflows/ci.yml 'rev-parse HEAD:builder' "ci keys the mkosi cache on the builder tree"
 check_grep .github/workflows/ci.yml '!startsWith' "ci skips cache restores on tag builds (release safety)"

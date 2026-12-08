@@ -196,7 +196,10 @@ EOF
     "${SUDO[@]}" btrfs subvolume create "${WORK}/mnt/@persist" >/dev/null
     "${SUDO[@]}" umount "${WORK}/mnt"
     ESPDIR="${WORK}/esp"
-    rm -rf "${ESPDIR}"
+    # Root-owned from the previous scenario (updater + ESP populate run
+    # under sudo), so this removal needs sudo too — a bare rm dies here
+    # with "Permission denied" and scenario B never runs (set -e).
+    "${SUDO[@]}" rm -rf "${ESPDIR}"
     mkdir -p "${ESPDIR}/EFI"
 }
 
