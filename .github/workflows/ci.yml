@@ -118,20 +118,34 @@ jobs:
       - name: Prepare apt cache directory
         run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
       - name: Restore apt package cache
+        # Release safety (zizmor cache-poisoning): tag builds publish from
+        # these artifacts, so they never read a cache another ref could have
+        # written — tags build cold and re-verify everything anyway.
+        if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
           path: /var/cache/apt/archives
           key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
             apt-debs-${{ runner.os }}-
+      - name: Hash builder inputs for mkosi cache key
+        # hashFiles() cannot express "the whole builder tree" (a trailing
+        # /** is rejected), so use the git tree object instead: any builder/
+        # change — skeleton, scripts, config — changes the key and rebuilds
+        # from scratch. Shallow checkout still carries the HEAD tree.
+        id: builder-hash
+        run: echo "hash=$(git rev-parse HEAD:builder)" >> "${GITHUB_OUTPUT}"
       - name: Restore mkosi build cache
+        if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
           # Exact key only (no restore-keys): a builder/ change must rebuild
           # from scratch, never reuse a stale image cache. Docs/tests-only
-          # changes keep hitting the warm cache.
+          # changes keep hitting the warm cache. No restores on tag builds
+          # (same guard as the apt cache): a published release must never
+          # read a potentially poisoned cache.
           path: mkosi-cache
-          key: mkosi-${{ env.MKOSI_SHA }}-${{ runner.os }}-${{ hashFiles('builder/**') }}
+          key: mkosi-${{ env.MKOSI_SHA }}-${{ runner.os }}-${{ steps.builder-hash.outputs.hash }}
       - name: Install build and test dependencies
         run: |
           # The apt package cache below is restored from actions/cache, but
@@ -660,6 +674,10 @@ jobs:
       - name: Prepare apt cache directory
         run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
       - name: Restore apt package cache
+        # Release safety (zizmor cache-poisoning): tag builds publish from
+        # these artifacts, so they never read a cache another ref could have
+        # written — tags build cold and re-verify everything anyway.
+        if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
           path: /var/cache/apt/archives
@@ -742,6 +760,10 @@ jobs:
       - name: Prepare apt cache directory
         run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
       - name: Restore apt package cache
+        # Release safety (zizmor cache-poisoning): tag builds publish from
+        # these artifacts, so they never read a cache another ref could have
+        # written — tags build cold and re-verify everything anyway.
+        if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
           path: /var/cache/apt/archives
@@ -797,6 +819,10 @@ jobs:
       - name: Prepare apt cache directory
         run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
       - name: Restore apt package cache
+        # Release safety (zizmor cache-poisoning): tag builds publish from
+        # these artifacts, so they never read a cache another ref could have
+        # written — tags build cold and re-verify everything anyway.
+        if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
           path: /var/cache/apt/archives
@@ -854,6 +880,10 @@ jobs:
       - name: Prepare apt cache directory
         run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
       - name: Restore apt package cache
+        # Release safety (zizmor cache-poisoning): tag builds publish from
+        # these artifacts, so they never read a cache another ref could have
+        # written — tags build cold and re-verify everything anyway.
+        if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
           path: /var/cache/apt/archives
