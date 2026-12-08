@@ -73,6 +73,7 @@ command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing (package b
 command -v ssh >/dev/null || { echo "error: ssh missing (package openssh-client)" >&2; exit 1; }
 command -v ssh-keygen >/dev/null || { echo "error: ssh-keygen missing (package openssh-client)" >&2; exit 1; }
 command -v ukify >/dev/null || { echo "error: ukify missing (package systemd-ukify)" >&2; exit 1; }
+command -v objcopy >/dev/null || { echo "error: objcopy missing (package binutils)" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "error: python3 missing" >&2; exit 1; }
 
 if [[ ":${PATH}:" != *":/usr/sbin:"* ]]; then
@@ -475,11 +476,17 @@ scenario_b() {
     # loudly before userspace ("No working init found") — a true
     # pre-userspace failure, no gate, no record, no SSH until fallback.
     # Same UKI filename (resolved generation-aware), so boot counting is
-    # preserved. The .osrel comes from the deployed UKI itself (ukify
-    # inspect): the loader sorts Type #2 entries by the embedded version,
-    # so rebuilding with the slot's stock Debian os-release (VERSION_ID=13
-    # vs the image's 0.1.0-...) would re-sort the fallback order and the
-    # broken entry would never even be attempted.
+    # preserved. The .osrel comes from the deployed UKI itself (PE section
+    # dump via objcopy): the loader sorts Type #2 entries by the embedded
+    # version, so rebuilding with the slot's stock Debian os-release
+    # (VERSION_ID=13 vs the image's 0.1.0-...) would re-sort the fallback
+    # order and the broken entry would never even be attempted.
+    # objcopy (binutils) is used instead of `ukify inspect` on purpose:
+    # the inspect CLI argument order differs between ukify 255 (CI
+    # runners) and 259 (sandbox) — verb-first
+    # `ukify inspect --section=... FILE` fails with "unrecognized
+    # arguments" on one or the other — while a PE section dump works
+    # identically on every version.
     "${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
     "${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-b" ro false
     KERNEL="$(echo "${WORK}/mnt/@slot-b"/boot/vmlinuz-*)"
@@ -491,9 +498,15 @@ scenario_b() {
         fail "scenario B: expected exactly one counted slot-b file, found ${#PANIC_TARGET[@]}"
         return 0
     fi
-    "${SUDO[@]}" ukify inspect --section=.osrel:text@"${WORK}/slot-b.osrel" \
-        "${PANIC_TARGET[0]}" >/dev/null \
+    "${SUDO[@]}" objcopy --dump-section ".osrel=${WORK}/slot-b.osrel" \
+        "${PANIC_TARGET[0]}" "${WORK}/slot-b-objcopy.tmp" \
         || { fail "scenario B: cannot read .osrel from the deployed UKI"; return 0; }
+    rm -f "${WORK}/slot-b-objcopy.tmp"
+    "${SUDO[@]}" chmod 644 "${WORK}/slot-b.osrel"
+    # PE sections are NUL-padded to alignment: strip padding so ukify
+    # embeds exactly the deployed os-release text on rebuild.
+    tr -d '\0' < "${WORK}/slot-b.osrel" > "${WORK}/slot-b.osrel.clean"
+    mv "${WORK}/slot-b.osrel.clean" "${WORK}/slot-b.osrel"
     [[ -s "${WORK}/slot-b.osrel" ]] \
         || { fail "scenario B: extracted os-release is empty"; return 0; }
     CMDLINE_B="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=ttyS0,115200n8 rd.emergency=reboot panic=5 rdinit=/does-not-exist"

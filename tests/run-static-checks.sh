@@ -985,7 +985,7 @@ check_grep tests/qemu-rollback-test.sh 'EVENTLOG_OK' "rollback test proves the e
 check_grep tests/qemu-rollback-test.sh 'NEGATIVE-OK' "rollback test supports negative controls with inverted verdict"
 check_grep tests/qemu-rollback-test.sh 'Kernel panic' "rollback test covers the pre-gate panic path"
 check_grep tests/qemu-rollback-test.sh 'rdinit=/does-not-exist' "rollback test forces the panic with rdinit (production UKI shape)"
-check_grep tests/qemu-rollback-test.sh 'ukify inspect' "rollback test reuses the deployed os-release (loader sorts by version)"
+check_grep tests/qemu-rollback-test.sh 'objcopy --dump-section' "rollback test reuses the deployed os-release via objcopy (ukify-version independent)"
 check_grep .github/workflows/ci.yml 'qemu-rollback-test' "ci gates releases on the automatic rollback test"
 check_grep .github/workflows/ci.yml 'timeout-minutes: 30' "ci build job has a bounded timeout"
 check_grep .github/workflows/ci.yml 'timeout-minutes: 20' "ci rollback job has a bounded timeout"
