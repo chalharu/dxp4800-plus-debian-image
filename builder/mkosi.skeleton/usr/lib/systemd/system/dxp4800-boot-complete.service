@@ -6,7 +6,16 @@ Documentation=file:/etc/dxp4800/README
 # its boot-attempt counter and the bootloader falls back to the previous slot.
 # On a counted-boot failure the OnFailure= unit below drives a reboot after
 # a cancellable grace, so the counter advances without human hands.
-After=multi-user.target
+# Ordering: NO After=multi-user.target (alpha.11). The site overlay adds
+# gate-watch.service with After=dxp4800-boot-complete.service +
+# WantedBy=multi-user.target; combined with After+WantedBy on this unit that
+# formed multi-user -> gate-watch -> boot-complete -> multi-user and every
+# boot deleted one of the two jobs to break the cycle (seen on hardware
+# 2026-12-09). This unit therefore carries NO ordering against
+# multi-user.target: it is still WantedBy=multi-user.target (pulled in late),
+# and its real prerequisites (local-fs, @persist mount, device settle) are
+# handled inside the script. Site contract: site units MAY safely use
+# After=dxp4800-boot-complete.service with WantedBy=multi-user.target.
 OnFailure=dxp4800-autoreboot.service
 
 [Service]

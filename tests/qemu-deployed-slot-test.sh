@@ -259,6 +259,28 @@ UNIT
 "${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants"
 "${SUDO[@]}" ln -sf ../test-udev-probe.service \
     "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants/test-udev-probe.service"
+# alpha.11 ordering-cycle regression: a dummy site unit shaped exactly like
+# the private overlay's gate-watch (After=boot-complete + WantedBy=multi-user)
+# rides this boot. With the old After=multi-user.target on boot-complete this
+# closed a cycle and systemd deleted one job; now both must survive in order.
+"${SUDO[@]}" tee "${WORK}/mnt/@slot-a/usr/local/sbin/test-site-order.sh" >/dev/null <<'SCRIPT'
+#!/usr/bin/env bash
+echo "TEST_SITE_ORDER_OK" > /dev/console 2>&1 || true
+SCRIPT
+"${SUDO[@]}" chmod +x "${WORK}/mnt/@slot-a/usr/local/sbin/test-site-order.sh"
+"${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/systemd/system/test-site-order.service" >/dev/null <<'UNIT'
+[Unit]
+Description=Test-only site ordering probe (gate-watch shape)
+After=dxp4800-boot-complete.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/test-site-order.sh
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+UNIT
+"${SUDO[@]}" ln -sf ../test-site-order.service \
+    "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants/test-site-order.service"
 "${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro true
 "${SUDO[@]}" umount "${WORK}/mnt"
 
@@ -355,6 +377,20 @@ while true; do
             echo "PASS: no systemd-logind start failure on serial"
         else
             echo "FAIL: systemd-logind failed to start ${LOGIND_FAILED}x on serial" >&2
+            break
+        fi
+        # alpha.11 ordering-cycle regression: no unit may be deleted to
+        # break a cycle (hardware 2026-12-09 deleted one job every boot).
+        if grep -qF "Found ordering cycle" "${SERIAL_LOG}" 2>/dev/null; then
+            echo "FAIL: ordering cycle on serial (boot-complete vs site unit)" >&2
+            break
+        else
+            echo "PASS: no ordering cycle on serial"
+        fi
+        if grep -qF "TEST_SITE_ORDER_OK" "${SERIAL_LOG}" 2>/dev/null; then
+            echo "PASS: dummy site unit ran (gate-watch shape survived)"
+        else
+            echo "FAIL: dummy site unit never ran (job deleted by a cycle?)" >&2
             break
         fi
         # SSH acceptance: the admin key login must work against the guest.
@@ -510,6 +546,20 @@ while true; do
             echo "FAIL: no bless lines in guest journal (observability broken)" >&2
             break
         fi
+        # alpha.11 ordering: both the gate and the dummy site unit must be
+        # active, and the site unit must have run after the gate.
+        ORDER_PROBE="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            "admin@127.0.0.1" "systemctl is-active dxp4800-boot-complete.service && systemctl is-active test-site-order.service && systemctl show -p After test-site-order.service" 2>/dev/null || true)"
+        if grep -qx 'active' <<< "$(head -n 1 <<< "${ORDER_PROBE}")" \
+            && grep -qx 'active' <<< "$(sed -n '2p' <<< "${ORDER_PROBE}")" \
+            && grep -q 'dxp4800-boot-complete.service' <<< "${ORDER_PROBE}"; then
+            echo "PASS: boot-complete + site unit both active in order"
+        else
+            echo "FAIL: ordering probe failed (probe: '${ORDER_PROBE}')" >&2
+            break
+        fi
         GUEST_UKIS="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
             -o BatchMode=yes -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
@@ -520,6 +570,19 @@ while true; do
             break
         else
             echo "PASS: no counted UKI left in guest /efi (blessed)"
+        fi
+        # alpha.11 item 7: the read-only inventory runs in the guest (ESP +
+        # efivars) and reports the blessed entry as good.
+        ENTRIES_PROBE="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            "admin@127.0.0.1" "sudo /usr/local/bin/dxp4800-boot-entries 2>/dev/null" 2>/dev/null || true)"
+        if grep -q 'state=good' <<< "${ENTRIES_PROBE}" \
+            && grep -q 'BootCountPath: <absent>' <<< "${ENTRIES_PROBE}"; then
+            echo "PASS: boot-entries inventory runs in guest (read-only)"
+        else
+            echo "FAIL: boot-entries inventory failed in guest (probe: '${ENTRIES_PROBE}')" >&2
+            break
         fi
         save_artifact
         stop_qemu

@@ -82,8 +82,11 @@ the loader glob nor sort as a good entry (a stale plain-name file would
 match the loader default glob and boot an old kernel — or bypass boot
 counting), builds `/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi` with ukify
 (`... rootflags=subvol=@slot-<x>,degraded ro`, `<gen>` is the per-deploy
-generation: max generation on the ESP + 1, so the just-deployed slot sorts
-newest), refreshes `loader.conf` WITHOUT a pinned `default` line (pinning a
+generation: max generation on the ESP + 1; the UKI version is
+`<image-ver>.g<gen>` so the loader version-sort orders every deploy strictly
+newer, including same-version redeploys — see Rollback below), sets
+`LoaderEntryOneShot` to the new entry for the first reboot (counter-less ID,
+fail-soft), refreshes `loader.conf` WITHOUT a pinned `default` line (pinning a
 slot glob would re-select even a counter-exhausted entry and the loader
 would loop on the broken slot instead of falling back — see Rollback
 below), seals the slot read-only.
@@ -91,16 +94,27 @@ below), seals the slot read-only.
 ## Rollback (automatic)
 
 1. The updater installs the new slot as
-   `/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi` and refreshes
+   `/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi` (UKI version
+   `<image-ver>.g<gen>`) and refreshes
    `loader.conf` WITHOUT a pinned `default` line (deliberately: pinning a
    slot glob would re-select even a counter-exhausted entry and the loader
    would loop on the broken slot instead of falling back). `<gen>` is a
-   per-deploy generation (max generation on the ESP + 1), so the
-   just-deployed slot sorts newest and the loader's automatic selection
-   boots it first.
+   per-deploy generation (max generation on the ESP + 1), embedded both in
+   the filename AND in the UKI version: the filename alone does not sort
+   (systemd-boot sorts Type #2 by `.osrel` `VERSION_ID`, then by filename
+   version-sort — same upstream versions tie without the suffix, and the
+   2026-12-09 hardware redeploy alpha.9→slot-a lost the tie to the blessed
+   slot-b). With the suffix the just-deployed slot sorts strictly newest
+   and the loader's automatic selection boots it first; the deploy
+   additionally sets `LoaderEntryOneShot` to the new entry (counter-less
+   ID, fail-soft) so the first reboot is steered even if sorting ever ties
+   again, and the failure path re-arms the one-shot to itself while tries
+   remain (a one-shot steers only one boot).
 2. On a healthy boot, `dxp4800-boot-complete.service` (health gate: base
-   system + optional ZFS pool import from `/etc/dxp4800/zfs-pools.conf`)
-   runs `/usr/lib/systemd/systemd-bless-boot --path=/efi good`, clearing
+   system + optional ZFS pool import from `/etc/dxp4800/zfs-pools.conf`,
+   pulled in by `multi-user.target` with no `After=` on it — alpha.11
+   cycle fix, see below) runs
+   `/usr/lib/systemd/systemd-bless-boot --path=/efi good`, clearing
    the counter (the counted UKI file is renamed back to its plain,
    generation-keeping name).
    `--path` names the image's ESP mount (`/efi`, not the `$BOOT` default
@@ -121,6 +135,20 @@ below), seals the slot read-only.
    UKI. The old slot is never modified during an update, so fallback is
    always to a known-good root.
 
+### Unit ordering contract (alpha.11)
+
+`dxp4800-boot-complete.service` carries `WantedBy=multi-user.target` and
+NO `After=multi-user.target`. Site units (e.g. the private overlay's
+`gate-watch.service`) MAY safely use
+`After=dxp4800-boot-complete.service` with
+`WantedBy=multi-user.target`. The reverse direction (an `After=` on this
+unit toward `multi-user.target`) is forbidden: together with the site
+`After=` it closes a `multi-user -> site -> boot-complete -> multi-user`
+ordering cycle, and systemd then deletes one of the two jobs every boot
+to break it (hardware 2026-12-09: alpha.10 lost `boot-complete`,
+alpha.9 lost `gate-watch`). The static gate fails a unit file that
+reintroduces the `After=`.
+
 ## Which mechanism covers which failure phase
 
 | Failure phase | What drives the return | Notes |
@@ -128,7 +156,7 @@ below), seals the slot read-only.
 | Bootloader cannot load the UKI (corrupt file) | systemd-boot itself (tries the next entry) | No counter is consumed for an unloadable entry; the fallback is immediate. |
 | Kernel panic before userspace (e.g. broken init handoff — no working init; the scenario-B harness rebuilds the slot UKI with rdinit pointing nowhere) | `panic=60` kernel cmdline (deployed slots) → reboot 60s after the panic → attempt consumed → fallback after tries | Panic-timeout reboot, not orderly shutdown. An oops is deliberately NOT escalated (`oops=panic` would reboot-loop a blessed slot with no counter to stop it). An unmountable root instead lands in initrd emergency, which `rd.emergency=reboot` turns into a reboot (otherwise it prompts forever on serial). |
 | initrd emergency (root cannot mount) | `rd.emergency=reboot` kernel cmdline → reboot instead of the emergency prompt | Without it the boot would hang at the emergency shell with nobody to answer. |
-| Hang with no panic and no emergency (wedged driver, deadlock) | NOT covered | Needs a hardware watchdog (`RuntimeWatchdogSec=` + TCO driver); explicitly out of scope until a driver + QEMU proof exists. |
+| Hang with no panic and no emergency (wedged driver, deadlock) | Hardware watchdog (`it87_wdt` → `/dev/watchdog1`, systemd `RuntimeWatchdogSec=30` / `RebootWatchdogSec=120`, alpha.11; BIOS watchdog must be ENABLED, see docs/install.md) → hardware reset | Separate system from the gate-failure reboot path (that path never runs when PID1 is wedged). QEMU cannot emulate IT87 WDT, so CI only proves the boot completes with the device absent (systemd warns and continues); real arming is a hardware acceptance item (`wdctl`, `watchdog1/state = active`). |
 | Gate failure on a counted boot (pool import, health, bless) | `dxp4800-boot-complete` fails → `OnFailure=` → `dxp4800-autoreboot` sleeps the grace (cancellable with `systemctl stop`) → `FailureAction=reboot-force` (PID1, no logind/D-Bus) → attempt consumed → fallback after tries | Grace default 60s (`REBOOT_GRACE` in `/etc/dxp4800/boot-gate.conf`); `AUTO_REBOOT=0` disables. |
 | Gate failure on an uncounted (blessed) boot | Nobody reboots: the machine stays up with a loud gate failure | A blessed-boot failure is storage trouble, not a bad update; reboot-looping it would be wrong. |
 
@@ -162,7 +190,11 @@ a delta — extend the harness, not the runbook.
 
 Manual rollback: at the systemd-boot menu pick the previous slot's UKI
 (the loader sorts the counter-exhausted entry out of the way, so the
-previous slot is the offered fallback) and reboot.
+previous slot is the offered fallback) and reboot. On the machine,
+`sudo dxp4800-boot-entries` shows entries with remaining tries, the
+current entry and `LoaderEntryOneShot` without changing anything
+(`bootctl list` cannot drive the md mirror, so this read-only tool is the
+supported inventory).
 
 ## Hosting updates end-to-end (CI)
 

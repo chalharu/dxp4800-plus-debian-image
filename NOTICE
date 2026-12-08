@@ -17,8 +17,9 @@ It does NOT apply to:
   under their respective licenses (GPL, LGPL, Apache-2.0, BSD, etc.). See
   the SPDX SBOM published with each CI build for the package inventory,
   and the per-package copyright files under /usr/share/doc/<package>/
-  in the image. (The SBOM covers dpkg packages only; the it87 module
-  below is not a package — its provenance is builder/it87-driver.conf.)
+  in the image. (The SBOM covers dpkg packages only; the it87 and
+  led-ugreen modules below are not packages — their provenance is
+  builder/it87-driver.conf and builder/ugreen-leds-driver.conf.)
 - The out-of-tree `it87` sensor module compiled into the image at build
   time (v2.1.0, from
   https://github.com/IT-Kuny/UGREEN-DXP-FAN-NAS-Driver, pinned by
@@ -26,6 +27,12 @@ It does NOT apply to:
   source (`it87.c`) carries SPDX `GPL-2.0-or-later` (a mainline it87
   snapshot plus UGREEN patches); the upstream project's own LICENSE
   is GPL-3.0. Either way it is not MIT: see the upstream repository.
+- The out-of-tree `led-ugreen` LEDs module compiled into the image at
+  build time (v0.3, from
+  https://github.com/miskcoo/ugreen_leds_controller, pinned by
+  URL/tag/commit/SHA256 in `builder/ugreen-leds-driver.conf`). Upstream
+  is MIT-licensed, but it is still third-party code, not this
+  repository's MIT work: see the upstream repository.
 - Firmware, microcode, or vendor binaries, if any are pulled in as package
   dependencies at build time.
 

@@ -54,9 +54,22 @@ source "${SCRIPT_DIR}/it87-driver.conf"
 : "${IT87_SHA256:?IT87_SHA256 must be set in it87-driver.conf}"
 IT87_STAGING="${SCRIPT_DIR}/.it87-driver.tar.gz"
 cleanup_it87_staging() { rm -f "${IT87_STAGING}"; }
+# Pinned out-of-tree ugreen LEDs controller module (alpha.11, bay + power
+# LEDs): same fetch-verify-stage shape as it87 above; mkosi.build compiles
+# kmod/led-ugreen.c and re-verifies hash + commit inside the image build.
+# Staged and removed on exit like the it87 file (never stale, never
+# committed).
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/ugreen-leds-driver.conf"
+: "${UGREEN_LEDS_UPSTREAM_URL:?UGREEN_LEDS_UPSTREAM_URL must be set in ugreen-leds-driver.conf}"
+: "${UGREEN_LEDS_TAG:?UGREEN_LEDS_TAG must be set in ugreen-leds-driver.conf}"
+: "${UGREEN_LEDS_COMMIT:?UGREEN_LEDS_COMMIT must be set in ugreen-leds-driver.conf}"
+: "${UGREEN_LEDS_SHA256:?UGREEN_LEDS_SHA256 must be set in ugreen-leds-driver.conf}"
+UGREEN_LEDS_STAGING="${SCRIPT_DIR}/.ugreen-leds-driver.tar.gz"
+cleanup_ugreen_leds_staging() { rm -f "${UGREEN_LEDS_STAGING}"; }
 STUB_PKGDIR="${SCRIPT_DIR}/mkosi.packages"
 cleanup_stub_pkg() { rm -rf "${STUB_PKGDIR}"; }
-trap 'cleanup_it87_staging; cleanup_stub_pkg' EXIT
+trap 'cleanup_it87_staging; cleanup_ugreen_leds_staging; cleanup_stub_pkg' EXIT
 echo "==> fetching pinned it87 driver (${IT87_TAG})"
 curl -fsSL -o "${IT87_STAGING}" "${IT87_UPSTREAM_URL}"
 echo "${IT87_SHA256}  ${IT87_STAGING}" | sha256sum -c -
@@ -76,6 +89,23 @@ if [[ "${IT87_STAGED_COMMIT}" != "${IT87_COMMIT}" ]]; then
     exit 1
 fi
 echo "it87 driver: ${IT87_TAG} @ ${IT87_COMMIT} (verified)"
+echo "==> fetching pinned ugreen LEDs driver (${UGREEN_LEDS_TAG})"
+curl -fsSL -o "${UGREEN_LEDS_STAGING}" "${UGREEN_LEDS_UPSTREAM_URL}"
+echo "${UGREEN_LEDS_SHA256}  ${UGREEN_LEDS_STAGING}" | sha256sum -c -
+# Same pax-comment commit proof as it87 (mkosi.build repeats it inside).
+UGREEN_LEDS_STAGED_COMMIT="$(python3 - "${UGREEN_LEDS_STAGING}" <<'EOF'
+import sys
+import tarfile
+with tarfile.open(sys.argv[1]) as t:
+    print(t.getmembers()[0].pax_headers.get("comment", ""))
+EOF
+)"
+if [[ "${UGREEN_LEDS_STAGED_COMMIT}" != "${UGREEN_LEDS_COMMIT}" ]]; then
+    echo "error: ugreen LEDs tarball commit '${UGREEN_LEDS_STAGED_COMMIT}'" \
+        "!= pinned ${UGREEN_LEDS_COMMIT}" >&2
+    exit 1
+fi
+echo "ugreen LEDs driver: ${UGREEN_LEDS_TAG} @ ${UGREEN_LEDS_COMMIT} (verified)"
 
 # Local zfs-modules stub (alpha.8): zfs-zed hard-depends on
 # "zfs-modules | zfs-dkms", and zfs-modules is purely virtual in Debian, so

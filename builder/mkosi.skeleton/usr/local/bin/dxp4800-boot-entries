@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# dxp4800-boot-entries: read-only boot-entry inventory for the md-ESP host.
+#
+# `bootctl list` fails on this machine (ESP on an mdadm RAID1 mirror:
+# "File system /dev/md127 is not located on a partitioned block device",
+# seen on hardware 2026-12-09), so diagnosis fell back to combining ESP ls +
+# efivars by hand. This tool does that combination: it scans the mounted ESP
+# ($ESP/EFI/Linux/*.efi), interprets the boot-counting suffix (+LEFT[-DONE],
+# UAPI Boot Loader Spec: LEFT>0 counted/indeterminate, LEFT=0 bad, no suffix
+# good/blessed), and prints the current entry plus LoaderEntryOneShot from
+# the EFI variables — all read-only, never changes state.
+#
+# Usage: dxp4800-boot-entries [--esp /efi] [--efivar-dir <dir>] [--no-pager]
+# Test hooks: --esp overrides /efi, --efivar-dir overrides
+# /sys/firmware/efi/efivars (fixtures drop stub efivar files there).
+set -u
+
+ESP="/efi"
+EFIVAR_DIR="/sys/firmware/efi/efivars"
+# Vendor UUID for the systemd-boot counting variable (see bless-boot(8)).
+BOOT_COUNT_GUID="4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+# Boot Loader Interface GUID for LoaderEntry* variables.
+LOADER_GUID="4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --esp) ESP="${2:?}"; shift 2 ;;
+        --efivar-dir) EFIVAR_DIR="${2:?}"; shift 2 ;;
+        --no-pager) shift ;;
+        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        *) echo "error: unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+decode_efivar() { # $1 = efivar file; prints UTF-16LE payload as UTF-8, or empty
+    local f="$1"
+    [[ -f "${f}" ]] || return 0
+    command -v iconv >/dev/null 2>&1 || return 0
+    tail -c +5 "${f}" 2>/dev/null \
+        | iconv -f UTF-16LE -t UTF-8 2>/dev/null | tr -d '\000' || true
+}
+
+normalize_rel() { # $1 = raw efivar string; prints EFI/Linux-relative path
+    local raw="$1" rel
+    [[ -n "${raw}" ]] || return 0
+    rel="$(sed -e 's/^\\//' -e 's/\\/\//g' <<< "${raw}")"
+    printf '%s' "${rel}"
+}
+
+entry_state() { # $1 = basename.efi; prints "<state> <tries-left>"
+    local base="$1" stem="" after="" num=""
+    if [[ "${base}" != *"+"* ]]; then
+        printf 'good -'
+        return 0
+    fi
+    stem="${base%.efi}"
+    after="${stem##*+}"
+    num="${after%%-*}"
+    if [[ ! "${num}" =~ ^[0-9]+$ ]]; then
+        printf 'unknown -'
+        return 0
+    fi
+    if [[ "${num}" == "0" ]]; then
+        printf 'bad 0'
+    else
+        printf 'counted %s' "${num}"
+    fi
+}
+
+[[ -d "${ESP}/EFI/Linux" ]] \
+    || { echo "error: no ${ESP}/EFI/Linux (is the ESP mounted?)" >&2; exit 1; }
+
+echo "ESP: ${ESP} (read-only scan, nothing is renamed or written)"
+echo "entries (EFI/Linux/*.efi):"
+found=0
+for f in "${ESP}"/EFI/Linux/*.efi; do
+    [[ -e "${f}" ]] || continue
+    found=1
+    base="$(basename "${f}")"
+    # Capture-then-test (never `stat | grep -q`: SIGPIPE under pipefail).
+    size="$(stat -c %s "${f}" 2>/dev/null || echo ?)"
+    read -r state tries <<< "$(entry_state "${base}")"
+    printf '  %-48s state=%-7s tries-left=%-4s size=%s\n' \
+        "${base}" "${state}" "${tries}" "${size}"
+done
+if [[ "${found}" -eq 0 ]]; then
+    echo "  (none)"
+fi
+
+echo "efivars (decoded, read-only):"
+count_raw="$(decode_efivar "${EFIVAR_DIR}/LoaderBootCountPath-${BOOT_COUNT_GUID}")"
+if [[ -n "${count_raw}" ]]; then
+    echo "  BootCountPath: $(normalize_rel "${count_raw}") (counted boot in progress)"
+else
+    echo "  BootCountPath: <absent> (not a counted boot)"
+fi
+for var in LoaderEntryOneShot LoaderEntrySelected LoaderEntryBooted LoaderEntryDefault; do
+    raw="$(decode_efivar "${EFIVAR_DIR}/${var}-${LOADER_GUID}")"
+    if [[ -n "${raw}" ]]; then
+        echo "  ${var}: $(normalize_rel "${raw}")"
+    else
+        echo "  ${var}: <absent>"
+    fi
+done

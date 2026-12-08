@@ -34,8 +34,12 @@ updater/      update.sh --slot auto --image <tar>
   selection (no pinned `default` line in `loader.conf`, on purpose) boots
   it first; the exhausted slot sorts as bad and the previous slot boots.
   The old slot's plain UKI stays as the fallback.
-- `dxp4800-boot-complete.service` (inside the image) runs after
-  `multi-user.target` on every boot. It checks base health plus the optional
+- `dxp4800-boot-complete.service` (inside the image) is pulled in by
+  `multi-user.target` (`WantedBy=`) on every boot, with NO `After=` ordering
+  against `multi-user.target` (alpha.11: the site overlay's gate-watch uses
+  `After=dxp4800-boot-complete.service`, so an `After=` here closed a
+  `multi-user -> gate-watch -> boot-complete -> multi-user` cycle that
+  deleted one job every boot on hardware 2026-12-09). It checks base health plus the optional
   ZFS pool gate (`/etc/dxp4800/zfs-pools.conf`, absent = skipped), then runs
   `/usr/lib/systemd/systemd-bless-boot --path=/efi good` (absolute path;
   shipped by the `systemd-boot` package). The stock
@@ -163,3 +167,10 @@ What the OS can see, and who owns control:
   no daemon, no fancontrol, no PWM-writing unit exists in the image
   (enforced by static checks). Sensor labels and thresholds belong to
   site configuration, not to this image.
+- Bundled `led-ugreen` module (alpha.11, miskcoo/ugreen_leds_controller
+  v0.3, I2C 0x3a): exposes the DXP4800 Plus power + bay LEDs as LED-class
+  devices. Same pin/build shape as `it87` (`builder/ugreen-leds-driver.conf`,
+  `builder/mkosi.build`, autoloaded via `etc/modules-load.d/it87.conf`
+  alongside the sensor). The image only ships the device — blink/color
+  policy (pool health → bay LEDs) lives in the private site overlay and
+  is a no-op where the device is absent (QEMU). See [docs/build.md](build.md).
