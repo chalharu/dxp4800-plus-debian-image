@@ -475,25 +475,34 @@ scenario_b() {
     # loudly before userspace ("No working init found") — a true
     # pre-userspace failure, no gate, no record, no SSH until fallback.
     # Same UKI filename (resolved generation-aware), so boot counting is
-    # preserved.
+    # preserved. The .osrel comes from the deployed UKI itself (ukify
+    # inspect): the loader sorts Type #2 entries by the embedded version,
+    # so rebuilding with the slot's stock Debian os-release (VERSION_ID=13
+    # vs the image's 0.1.0-...) would re-sort the fallback order and the
+    # broken entry would never even be attempted.
     "${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
     "${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-b" ro false
     KERNEL="$(echo "${WORK}/mnt/@slot-b"/boot/vmlinuz-*)"
     [[ -f "${KERNEL}" ]] || { fail "scenario B: no kernel in slot-b"; return 0; }
     INITRD="$(echo "${WORK}/mnt/@slot-b"/boot/initrd.img-*)"
     [[ -f "${INITRD}" ]] || { fail "scenario B: no initrd in slot-b"; return 0; }
-    CMDLINE_B="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=ttyS0,115200n8 rd.emergency=reboot panic=5 rdinit=/does-not-exist"
-    "${SUDO[@]}" ukify build --linux="${KERNEL}" --initrd="${INITRD}" --cmdline="${CMDLINE_B}" \
-        --os-release="@${WORK}/mnt/@slot-b/etc/os-release" \
-        --output="${WORK}/slot-b-panic.efi" \
-        || { fail "scenario B: ukify rebuild failed"; return 0; }
-    [[ -s "${WORK}/slot-b-panic.efi" ]] \
-        || { fail "scenario B: rebuilt UKI is empty"; return 0; }
     mapfile -t PANIC_TARGET < <(ls "${ESPDIR}"/EFI/Linux/dxp4800-*-slot-b+*.efi 2>/dev/null || true)
     if (( ${#PANIC_TARGET[@]} != 1 )); then
         fail "scenario B: expected exactly one counted slot-b file, found ${#PANIC_TARGET[@]}"
         return 0
     fi
+    "${SUDO[@]}" ukify inspect --section=.osrel:text@"${WORK}/slot-b.osrel" \
+        "${PANIC_TARGET[0]}" >/dev/null \
+        || { fail "scenario B: cannot read .osrel from the deployed UKI"; return 0; }
+    [[ -s "${WORK}/slot-b.osrel" ]] \
+        || { fail "scenario B: extracted os-release is empty"; return 0; }
+    CMDLINE_B="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=ttyS0,115200n8 rd.emergency=reboot panic=5 rdinit=/does-not-exist"
+    "${SUDO[@]}" ukify build --linux="${KERNEL}" --initrd="${INITRD}" --cmdline="${CMDLINE_B}" \
+        --os-release="@${WORK}/slot-b.osrel" \
+        --output="${WORK}/slot-b-panic.efi" \
+        || { fail "scenario B: ukify rebuild failed"; return 0; }
+    [[ -s "${WORK}/slot-b-panic.efi" ]] \
+        || { fail "scenario B: rebuilt UKI is empty"; return 0; }
     "${SUDO[@]}" cp "${WORK}/slot-b-panic.efi" "${PANIC_TARGET[0]}"
     "${SUDO[@]}" umount "${WORK}/mnt"
     echo "scenario B: slot-b UKI rebuilt with rdinit pointed nowhere (kernel panic expected)"
