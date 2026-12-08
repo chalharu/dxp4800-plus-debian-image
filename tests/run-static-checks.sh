@@ -1068,7 +1068,7 @@ check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.s
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'NO After=multi-user\.target' "boot-complete unit documents the no-After contract"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'After=dxp4800-boot-complete\.service' "boot-complete unit documents the site After= contract"
 check_grep docs/update-rollback.md 'Unit ordering contract' "rollback docs carry the unit ordering contract"
-check_grep docs/architecture.md 'NO `After=` ordering' "architecture docs carry the no-After ordering fix"
+check_grep docs/architecture.md 'NO .After.= ordering' "architecture docs carry the no-After ordering fix"
 check_grep tests/qemu-deployed-slot-test.sh 'Found ordering cycle' "deployed-slot test fails on ordering cycles"
 check_grep tests/qemu-deployed-slot-test.sh 'TEST_SITE_ORDER_OK' "deployed-slot test proves the dummy site unit ran"
 check_grep tests/qemu-deployed-slot-test.sh 'boot-complete \+ site unit both active' "deployed-slot test proves gate + site unit active in order"
@@ -1243,7 +1243,7 @@ check_grep builder/mkosi.skeleton/etc/systemd/system.conf.d/10-watchdog.conf 'Wa
 check_grep builder/mkosi.skeleton/etc/systemd/system.conf.d/10-watchdog.conf 'RuntimeWatchdogSec=30' "watchdog drop-in pings every 30s"
 check_grep builder/mkosi.skeleton/etc/systemd/system.conf.d/10-watchdog.conf 'RebootWatchdogSec=120' "watchdog drop-in forces reboot after 120s unwatched"
 check_grep docs/install.md 'Hardware watchdog: ENABLED' "install docs tell the operator to enable the BIOS watchdog (alpha.11)"
-check_grep docs/install.md 'watchdog1/state.*reads `active`' "install docs give the hardware arming check (wdctl + watchdog1 state)"
+check_grep docs/install.md 'watchdog1/state.*reads .active.' "install docs give the hardware arming check (wdctl + watchdog1 state)"
 check_grep docs/update-rollback.md 'Hardware watchdog' "rollback failure table covers true hangs via the hardware watchdog"
 # Alpha.11 LEDs base: out-of-tree led-ugreen module, same pin/build shape as
 # it87 (URL/TAG/COMMIT/SHA256 pin, host fetch + in-build re-verify, vermagic

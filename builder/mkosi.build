@@ -164,9 +164,9 @@ rm -rf "${UGREEN_WORK}"
 mkdir -p "${UGREEN_WORK}"
 tar -xzf "${UGREEN_TARBALL}" -C "${UGREEN_WORK}" \
     --wildcards --strip-components=2 \
-    '*/kmod/led-ugreen.c' '*/kmod/Makefile'
-[[ -f "${UGREEN_WORK}/led-ugreen.c" && -f "${UGREEN_WORK}/Makefile" ]] || {
-    echo "mkosi.build(ugreen-leds): led-ugreen.c/Makefile not found in ${UGREEN_TARBALL}" >&2
+    '*/kmod/led-ugreen.c' '*/kmod/led-ugreen.h' '*/kmod/Makefile'
+[[ -f "${UGREEN_WORK}/led-ugreen.c" && -f "${UGREEN_WORK}/led-ugreen.h" && -f "${UGREEN_WORK}/Makefile" ]] || {
+    echo "mkosi.build(ugreen-leds): led-ugreen.c/led-ugreen.h/Makefile not found in ${UGREEN_TARBALL}" >&2
     exit 1
 }
 mkosi-chroot make -j"$(nproc)" -C "/lib/modules/${KVER}/build" \

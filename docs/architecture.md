@@ -38,8 +38,8 @@ updater/      update.sh --slot auto --image <tar>
   `multi-user.target` (`WantedBy=`) on every boot, with NO `After=` ordering
   against `multi-user.target` (alpha.11: the site overlay's gate-watch uses
   `After=dxp4800-boot-complete.service`, so an `After=` here closed a
-  `multi-user -> gate-watch -> boot-complete -> multi-user` cycle that
-  deleted one job every boot on hardware 2026-12-09). It checks base health plus the optional
+  cycle through multi-user.target that deleted one job every boot on
+  hardware 2026-12-09). It checks base health plus the optional
   ZFS pool gate (`/etc/dxp4800/zfs-pools.conf`, absent = skipped), then runs
   `/usr/lib/systemd/systemd-bless-boot --path=/efi good` (absolute path;
   shipped by the `systemd-boot` package). The stock
