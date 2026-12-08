@@ -29,10 +29,27 @@ One JSON object per line, keys sorted:
 | `auto_reboot_scheduled` | bool | True when this failure arms the PID1 reboot (counted boot and AUTO_REBOOT=1). "Scheduled", not "done": an operator `systemctl stop` during the grace cancels the reboot after the record is written. |
 | `grace_secs` | int | The REBOOT_GRACE value in effect for this evaluation. |
 
-Example (failing counted boot, pool missing):
+Example (failing counted boot, pool missing; one line on the wire,
+wrapped here for readability):
 
 ```json
-{"auto_reboot_scheduled": true, "counted": true, "grace_secs": 10, "pools": {"dxp4800-no-such-pool": {"health": "UNKNOWN", "result": "import_failed"}}, "reason": "cannot import ZFS pool 'dxp4800-no-such-pool'", "result": "fail", "schema": 1, "slot": "b", "tries_remaining": 3, "ts": "2026-12-08T00:00:00Z"}
+{
+  "auto_reboot_scheduled": true,
+  "counted": true,
+  "grace_secs": 10,
+  "pools": {
+    "dxp4800-no-such-pool": {
+      "health": "UNKNOWN",
+      "result": "import_failed"
+    }
+  },
+  "reason": "cannot import ZFS pool 'dxp4800-no-such-pool'",
+  "result": "fail",
+  "schema": 1,
+  "slot": "b",
+  "tries_remaining": 3,
+  "ts": "2026-12-08T00:00:00Z"
+}
 ```
 
 ## What is NOT recorded
