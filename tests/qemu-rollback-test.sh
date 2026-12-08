@@ -12,9 +12,14 @@
 # itself after the grace, and after <tries> failures the loader falls back
 # to slot-a. The harness boots ONCE per scenario and only observes: every
 # reboot in between is guest-driven, which is exactly the proof.
-# Scenario B (pre-gate failure): slot-b's UKI is rebuilt without an initrd
-# so the kernel panics on the unmountable root; panic= reboots; after
-# <tries> panics the loader falls back to slot-a.
+# Scenario B (pre-gate failure): slot-b's UKI is rebuilt with the
+# updater-identical shape (real kernel + real slot initrd) but
+# rdinit=/does-not-exist, so the kernel panics loudly before userspace
+# ("No working init found"); panic= reboots; after <tries> panics the
+# loader falls back to slot-a. (An initrd-less rebuild was tried first,
+# but the loader skipped that file without attempting it — no boot, no
+# serial output — so the harness now keeps the production UKI shape and
+# breaks only the handoff to init.)
 #
 # Asserts per scenario: exact failure-cycle counts on serial, fallback to
 # the previous slot proven over SSH (Slot + findmnt + journal OK), the
@@ -464,8 +469,10 @@ scenario_b() {
     GATECONF="$(printf 'AUTO_REBOOT=1\nREBOOT_GRACE=%s\nEVENT_LOG=1\nIMPORT_BUDGET_SECS=15\n' "${GRACE}")"
     intrude_slot a "${GATECONF}"
     intrude_slot b "${GATECONF}"
-    # Rebuild slot-b's UKI WITHOUT an initrd: the kernel then mounts the
-    # root itself and panics on the (btrfs) root it cannot read — a true
+    # Rebuild slot-b's UKI in the updater-identical shape (real kernel +
+    # real slot initrd, which the updater materialized into the slot at
+    # deploy time) but with rdinit pointing nowhere: the kernel panics
+    # loudly before userspace ("No working init found") — a true
     # pre-userspace failure, no gate, no record, no SSH until fallback.
     # Same UKI filename (resolved generation-aware), so boot counting is
     # preserved.
@@ -473,11 +480,15 @@ scenario_b() {
     "${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-b" ro false
     KERNEL="$(echo "${WORK}/mnt/@slot-b"/boot/vmlinuz-*)"
     [[ -f "${KERNEL}" ]] || { fail "scenario B: no kernel in slot-b"; return 0; }
-    CMDLINE_B="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=ttyS0,115200n8 rd.emergency=reboot panic=5"
-    "${SUDO[@]}" ukify build --linux="${KERNEL}" --cmdline="${CMDLINE_B}" \
+    INITRD="$(echo "${WORK}/mnt/@slot-b"/boot/initrd.img-*)"
+    [[ -f "${INITRD}" ]] || { fail "scenario B: no initrd in slot-b"; return 0; }
+    CMDLINE_B="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=ttyS0,115200n8 rd.emergency=reboot panic=5 rdinit=/does-not-exist"
+    "${SUDO[@]}" ukify build --linux="${KERNEL}" --initrd="${INITRD}" --cmdline="${CMDLINE_B}" \
         --os-release="@${WORK}/mnt/@slot-b/etc/os-release" \
         --output="${WORK}/slot-b-panic.efi" \
         || { fail "scenario B: ukify rebuild failed"; return 0; }
+    [[ -s "${WORK}/slot-b-panic.efi" ]] \
+        || { fail "scenario B: rebuilt UKI is empty"; return 0; }
     mapfile -t PANIC_TARGET < <(ls "${ESPDIR}"/EFI/Linux/dxp4800-*-slot-b+*.efi 2>/dev/null || true)
     if (( ${#PANIC_TARGET[@]} != 1 )); then
         fail "scenario B: expected exactly one counted slot-b file, found ${#PANIC_TARGET[@]}"
@@ -485,7 +496,7 @@ scenario_b() {
     fi
     "${SUDO[@]}" cp "${WORK}/slot-b-panic.efi" "${PANIC_TARGET[0]}"
     "${SUDO[@]}" umount "${WORK}/mnt"
-    echo "scenario B: slot-b UKI rebuilt without initrd (kernel panic expected)"
+    echo "scenario B: slot-b UKI rebuilt with rdinit pointed nowhere (kernel panic expected)"
     populate_esp
     boot_once b
     local start="${SECONDS}" last_progress="${SECONDS}" panics=0 fails=0 slot=""
@@ -530,6 +541,20 @@ scenario_b() {
         pass "scenario B: guest runs slot-a after fallback"
     else
         fail "scenario B: guest is not on slot-a (slot='$(ssh_guest_slot)')"
+    fi
+    # Counter-chain proof, read from the fallback slot: the loader must
+    # have attempted the broken entry once per try (ending at the exhausted
+    # +0-<tries> counter). A skip-without-attempt (unloadable entry) shows
+    # the counter unmoved and fails here instead of passing silently.
+    ESP_LIST="$(ssh_guest "ls /efi/EFI/Linux/" || true)"
+    if [[ -z "${ESP_LIST}" ]]; then
+        fail "scenario B: cannot list the ESP from the fallback slot"
+    else
+        if grep -qE "slot-b\\+0-${TRIES}\\.efi" <<< "${ESP_LIST}"; then
+            pass "scenario B: slot-b counter exhausted on the ESP (+0-${TRIES})"
+        else
+            fail "scenario B: no exhausted slot-b counter on the ESP (files: $(tr '\n' ' ' <<< "${ESP_LIST}"))"
+        fi
     fi
     BLESS_JOURNAL="$(ssh_guest "sudo journalctl -u dxp4800-boot-complete --no-pager" 2>/dev/null | grep -iE 'blessed via|OK$' || true)"
     if grep -q "blessed via" <<< "${BLESS_JOURNAL}"; then

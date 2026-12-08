@@ -984,6 +984,7 @@ check_grep tests/qemu-rollback-test.sh 'dxp4800-no-such-pool' "rollback test inj
 check_grep tests/qemu-rollback-test.sh 'EVENTLOG_OK' "rollback test proves the event log from the fallback slot"
 check_grep tests/qemu-rollback-test.sh 'NEGATIVE-OK' "rollback test supports negative controls with inverted verdict"
 check_grep tests/qemu-rollback-test.sh 'Kernel panic' "rollback test covers the pre-gate panic path"
+check_grep tests/qemu-rollback-test.sh 'rdinit=/does-not-exist' "rollback test forces the panic with rdinit (production UKI shape)"
 check_grep .github/workflows/ci.yml 'qemu-rollback-test' "ci gates releases on the automatic rollback test"
 check_grep .github/workflows/ci.yml 'timeout-minutes: 30' "ci build job has a bounded timeout"
 check_grep .github/workflows/ci.yml 'timeout-minutes: 20' "ci rollback job has a bounded timeout"
