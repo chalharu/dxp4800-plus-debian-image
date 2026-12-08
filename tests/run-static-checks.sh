@@ -992,6 +992,7 @@ check_grep .github/workflows/ci.yml 'needs: \[lint, build, qemu-boot-md, qemu-de
 check_grep .github/workflows/ci.yml 'actions/cache@v' "ci caches apt debs and the mkosi build cache"
 check_grep .github/workflows/ci.yml 'rev-parse HEAD:builder' "ci keys the mkosi cache on the builder tree"
 check_grep .github/workflows/ci.yml '!startsWith' "ci skips cache restores on tag builds (release safety)"
+check_grep .github/workflows/ci.yml 'lookup-only' "ci models the tag rule in the cache input (audit-visible)"
 check_grep .github/workflows/ci.yml 'qemu-serial-boot-md' "each QEMU job uploads its own serial log on failure"
 check_grep .github/workflows/ci.yml 'qemu-serial-rollback' "rollback job uploads its own serial log on failure"
 check_grep tests/qemu-md-bless-test.sh 'mdadm --create' "md bless test builds a metadata-1.0 ESP mirror"

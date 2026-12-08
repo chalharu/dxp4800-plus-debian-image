@@ -119,11 +119,16 @@ jobs:
         run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
       - name: Restore apt package cache
         # Release safety (zizmor cache-poisoning): tag builds publish from
-        # these artifacts, so they never read a cache another ref could have
-        # written — tags build cold and re-verify everything anyway.
+        # these artifacts, so they never touch a cache another ref could have
+        # written. The step-level `if:` skips the step entirely on tags at
+        # runtime; the `lookup-only` expression is the audit's model of the
+        # same rule (it only understands the action input, not step
+        # conditions): on a tag push it evaluates to true, i.e. caching
+        # disabled. On branches/PRs it is false and the cache works normally.
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: /var/cache/apt/archives
           key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
@@ -136,9 +141,13 @@ jobs:
         id: builder-hash
         run: echo "hash=$(git rev-parse HEAD:builder)" >> "${GITHUB_OUTPUT}"
       - name: Restore mkosi build cache
+        # Same release-safety rule as the apt cache above: skipped entirely
+        # on tags at runtime (`if:`), and the `lookup-only` expression proves
+        # it to the cache-poisoning audit.
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           # Exact key only (no restore-keys): a builder/ change must rebuild
           # from scratch, never reuse a stale image cache. Docs/tests-only
           # changes keep hitting the warm cache. No restores on tag builds
@@ -675,11 +684,16 @@ jobs:
         run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
       - name: Restore apt package cache
         # Release safety (zizmor cache-poisoning): tag builds publish from
-        # these artifacts, so they never read a cache another ref could have
-        # written — tags build cold and re-verify everything anyway.
+        # these artifacts, so they never touch a cache another ref could have
+        # written. The step-level `if:` skips the step entirely on tags at
+        # runtime; the `lookup-only` expression is the audit's model of the
+        # same rule (it only understands the action input, not step
+        # conditions): on a tag push it evaluates to true, i.e. caching
+        # disabled. On branches/PRs it is false and the cache works normally.
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: /var/cache/apt/archives
           key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
@@ -761,11 +775,16 @@ jobs:
         run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
       - name: Restore apt package cache
         # Release safety (zizmor cache-poisoning): tag builds publish from
-        # these artifacts, so they never read a cache another ref could have
-        # written — tags build cold and re-verify everything anyway.
+        # these artifacts, so they never touch a cache another ref could have
+        # written. The step-level `if:` skips the step entirely on tags at
+        # runtime; the `lookup-only` expression is the audit's model of the
+        # same rule (it only understands the action input, not step
+        # conditions): on a tag push it evaluates to true, i.e. caching
+        # disabled. On branches/PRs it is false and the cache works normally.
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: /var/cache/apt/archives
           key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
@@ -820,11 +839,16 @@ jobs:
         run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
       - name: Restore apt package cache
         # Release safety (zizmor cache-poisoning): tag builds publish from
-        # these artifacts, so they never read a cache another ref could have
-        # written — tags build cold and re-verify everything anyway.
+        # these artifacts, so they never touch a cache another ref could have
+        # written. The step-level `if:` skips the step entirely on tags at
+        # runtime; the `lookup-only` expression is the audit's model of the
+        # same rule (it only understands the action input, not step
+        # conditions): on a tag push it evaluates to true, i.e. caching
+        # disabled. On branches/PRs it is false and the cache works normally.
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: /var/cache/apt/archives
           key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
@@ -881,11 +905,16 @@ jobs:
         run: sudo chown -R "$(id -u):$(id -g)" /var/cache/apt/archives
       - name: Restore apt package cache
         # Release safety (zizmor cache-poisoning): tag builds publish from
-        # these artifacts, so they never read a cache another ref could have
-        # written — tags build cold and re-verify everything anyway.
+        # these artifacts, so they never touch a cache another ref could have
+        # written. The step-level `if:` skips the step entirely on tags at
+        # runtime; the `lookup-only` expression is the audit's model of the
+        # same rule (it only understands the action input, not step
+        # conditions): on a tag push it evaluates to true, i.e. caching
+        # disabled. On branches/PRs it is false and the cache works normally.
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4.3.0
         with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: /var/cache/apt/archives
           key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
