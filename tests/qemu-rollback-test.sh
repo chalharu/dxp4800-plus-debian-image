@@ -250,6 +250,10 @@ boot_once() { # $1 = serial label; starts qemu, returns when caller breaks
     CUR_SERIAL="${label}"
     SERIAL_LOG="${WORK}/serial-${label}.log"
     echo "booting ${label} (deadline ${TIMEOUT}s)"
+    # NOTE: no -no-reboot here (unlike the single-boot tests): the guest
+    # must reboot ITSELF repeatedly inside this one QEMU instance — the
+    # harness only observes. -no-reboot would kill QEMU on the first
+    # guest-driven reboot and prove nothing.
     # shellcheck disable=SC2086
     qemu-system-x86_64 \
         -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
@@ -258,8 +262,7 @@ boot_once() { # $1 = serial label; starts qemu, returns when caller breaks
         -drive "file=${RAW},format=raw,if=virtio" \
         -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22" \
         -device virtio-net-pci,netdev=net0 \
-        -nographic -serial "file:${SERIAL_LOG}" \
-        -no-reboot &
+        -nographic -serial "file:${SERIAL_LOG}" &
     QEMU_PID=$!
 }
 
@@ -325,6 +328,10 @@ scenario_a() {
         # converges on the fallback (infinite reboot until the deadline).
         if (( fails > TRIES )); then
             fail "scenario A: ${fails} gate failures exceed tries=${TRIES} (no convergence)"
+            break
+        fi
+        if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+            fail "scenario A: qemu died mid-scenario"
             break
         fi
         # Fallback signal: SSH answers AND the booted slot is slot-a.
@@ -444,6 +451,10 @@ scenario_b() {
         fails="$(serial_count "DXP4800_BOOT_COMPLETE_FAIL")"
         if (( fails > 0 )); then
             fail "scenario B: gate evaluated on the broken slot (must never run pre-gate)"
+            break
+        fi
+        if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+            fail "scenario B: qemu died mid-scenario"
             break
         fi
         if slot="$(ssh_guest_slot)" && [[ -n "${slot}" ]]; then
