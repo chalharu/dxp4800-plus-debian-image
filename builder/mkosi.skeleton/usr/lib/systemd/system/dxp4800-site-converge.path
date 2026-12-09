@@ -1,0 +1,11 @@
+[Unit]
+Description=DXP4800 site declaration watch (pull-GitOps drive)
+Documentation=file:/etc/dxp4800/README
+
+[Path]
+# The declaration is the ONLY trigger: no time-based reconverge. An
+# unchanged fetch writes no new SHA, so this stays silent (idempotent).
+PathModified=/persist/user-persist/site.yaml
+
+[Install]
+WantedBy=multi-user.target

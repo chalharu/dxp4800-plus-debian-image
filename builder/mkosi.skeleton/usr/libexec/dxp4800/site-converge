@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Site converger entry (GitOps): the ONLY accepted input is the config path.
+set -euo pipefail
+exec /usr/bin/python3 /usr/libexec/dxp4800/site/site_converge.py \
+    --config /persist/user-persist/site.yaml

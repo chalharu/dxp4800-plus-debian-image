@@ -1,0 +1,9 @@
+# Image-shipped fetch defaults (first boot, before the operator ports values).
+#
+# Empty repo = "not configured yet": site-fetch exits 0 doing nothing, and
+# the converge path unit stays silent until /persist/user-persist/site.yaml
+# exists. The converger regenerates the timer schedule from the declaration;
+# this default only covers the bootstrap window.
+repo:
+ref: main
+on_calendar: hourly

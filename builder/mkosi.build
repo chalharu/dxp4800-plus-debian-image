@@ -32,6 +32,30 @@
 # ship without the sensor module.
 set -euo pipefail
 
+# Site updater payload (alpha.13 GitOps): the converger, fetcher, schema
+# and generator plus the slot deployer run FROM the image (self-update
+# without a build host). Staged on the build host into $DESTDIR (which
+# mkosi copies into the image); nothing here needs the chroot.
+echo "mkosi.build(site): staging updater payload"
+# shellcheck disable=SC1091
+source "${SRCDIR}/version.conf"
+: "${IMAGE_VERSION:?IMAGE_VERSION must be set in version.conf}"
+SITE_LIB="${DESTDIR}/usr/libexec/dxp4800/site"
+mkdir -p "${SITE_LIB}" "${DESTDIR}/etc/dxp4800"
+for py in site_schema site_generate site_converge site_fetch; do
+    SRC="${SRCDIR}/../updater/${py}.py"
+    [[ -f "${SRC}" ]] || { echo "mkosi.build(site): missing ${SRC}" >&2; exit 1; }
+    cp "${SRC}" "${SITE_LIB}/${py}.py"
+done
+python3 -m py_compile "${SITE_LIB}"/site_*.py \
+    || { echo "mkosi.build(site): updater payload does not compile" >&2; exit 1; }
+cp "${SRCDIR}/../updater/update.sh" "${SITE_LIB}/update-slot"
+cp "${SRCDIR}/../updater/provision-admin.sh" "${SITE_LIB}/provision-admin"
+chmod +x "${SITE_LIB}/update-slot" "${SITE_LIB}/provision-admin"
+RELEASE_TAG="${DXP4800_RELEASE_TAG:-${IMAGE_VERSION}}"
+printf 'IMAGE_VERSION=%s\n' "${RELEASE_TAG}" > "${DESTDIR}/etc/dxp4800-version"
+echo "mkosi.build(site): payload staged (release ${RELEASE_TAG})"
+
 : "${SRCDIR:?mkosi.build must run under mkosi (SRCDIR unset)}"
 : "${BUILDROOT:?mkosi.build must run under mkosi (BUILDROOT unset)}"
 : "${DESTDIR:?mkosi.build must run under mkosi (DESTDIR unset)}"
