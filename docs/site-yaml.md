@@ -23,7 +23,7 @@ toward it; nothing else feeds site values.
 ## Migration table (old key -> YAML path)
 
 | Old file | Old key | YAML path | Notes |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | host.conf | HOSTNAME | system.hostname | same validation (lower alnum-hyphen, 1–63) |
 | host.conf | TZ | system.timezone | Area/Location |
 | host.conf | ADMIN_USER | system.admin.user | |
@@ -63,7 +63,7 @@ toward it; nothing else feeds site values.
 generated Quadlet; every other key becomes an `Environment=` line:
 
 | config key | renders as | example |
-|---|---|---|
+| --- | --- | --- |
 | `publish` (space-separated) | `PublishPort=` lines | `445:445 139:139` |
 | `volume` (space-separated) | `Volume=` lines | `/mnt/tank/share:/mnt/share:z` |
 | `requires_mounts_for` | `RequiresMountsFor=` | `/mnt/tank/share` |
@@ -88,7 +88,7 @@ image unloading is capacity GC only (`prune` threshold).
 
 ## @persist layout (two regions + runtime state)
 
-```
+```text
 @persist (/persist)
 ├── user-persist/               # operator + GitOps managed; ONLY backup target
 │   ├── site.yaml               # the declaration (this schema)
@@ -100,7 +100,7 @@ image unloading is capacity GC only (`prune` threshold).
 │       ├── age-key.txt         # sops age identity, 0600 (operator-placed)
 │       └── *.sops.yaml        # encrypted secrets (git-tracked in private repo)
 ├── system-persist/             # GENERATED from YAML (derivative; re-creatable)
-│   ├── <gen>/                  # network/, hostname, userdb/, gate/, quadlets/, timers/
+│   ├── <gen>/                  # network/, hostname, userdb/, gate/, ...
 │   ├── current -> <gen>        # atomically switched on successful generate
 │   └── last-good -> <gen>      # previous good generation (fallback)
 ├── dxp4800-converge/           # receipts, rejected-base.json, declaration-sha
