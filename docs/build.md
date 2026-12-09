@@ -18,7 +18,8 @@ ls out/
 # dxp4800-tool-smart_0.1.0.tar.gz (+ -iscsi, -borg):
 # podman-loadable tool images
 # manifest-disk.json, manifest-tar.json   per-format package manifests
-# SHA256SUMS, SHA256SUMS.tools, sbom-<version>.spdx.json   added by CI after the build
+# SHA256SUMS, SHA256SUMS.tools, sbom-<version>.spdx.json
+# (added by CI after the build)
 ```
 
 mkosi v27 emits extras alongside these: a zstd-compressed tar
