@@ -312,10 +312,12 @@ populate_esp() {
 
 sync_espdir_from_esp() {
     # Refresh the staging dir from the live ESP: blesses land on P1, not in
-    # ESPDIR. Without this the next populate_esp would resurrect the
-    # pre-bless counted files from the stale staging dir (a ghost counted
-    # slot that trips the bless audit, not a mechanism bug).
+    # ESPDIR. REPLACE (not merge): without the delete, the next
+    # populate_esp would resurrect the pre-bless counted files from the
+    # stale staging dir (a ghost counted slot that trips the bless audit,
+    # not a mechanism bug).
     "${SUDO[@]}" mount "${P1}" "${WORK}/esp-mnt"
+    "${SUDO[@]}" rm -f "${ESPDIR}/EFI/Linux/"*.efi
     "${SUDO[@]}" cp -f "${WORK}/esp-mnt/EFI/Linux/"*.efi "${ESPDIR}/EFI/Linux/" 2>/dev/null || true
     "${SUDO[@]}" umount "${WORK}/esp-mnt"
 }
