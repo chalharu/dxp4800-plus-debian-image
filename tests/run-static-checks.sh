@@ -718,7 +718,7 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'strips only
 check_grep tests/qemu-rollback-test.sh 'counter exhausted on the ESP' "rollback test proves the counter chain on the ESP"
 check_grep tests/qemu-rollback-test.sh 'never blessed \(no plain name\)' "rollback test proves the bad slot was never blessed"
 check_grep tests/qemu-mechanism-deploy-test.sh 'REAL deploy mechanism' "mechanism test drives site-deploy.sh (not a copy)"
-check_grep tests/qemu-mechanism-deploy-test.sh 'newest healthy slot' "mechanism test proves fallback through deployed slots"
+check_grep tests/qemu-mechanism-deploy-test.sh 'rolls back to slot-a' "mechanism test proves rollback through deployed slots"
 check_grep .github/workflows/ci.yml 'qemu-mechanism-deploy-test' "ci runs the deploy-mechanism QEMU test"
 check_grep .github/workflows/ci.yml 'needs: \[build, tool-images\]' "mechanism test job gates on build + tool images"
 check_grep installer/install.sh 'generation-ordered UKI' "installer describes the generation-ordered boot selection"

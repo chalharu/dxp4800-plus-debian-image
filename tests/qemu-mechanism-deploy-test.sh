@@ -13,10 +13,11 @@
 #   phase 2: mechanism deploys slot-b from the SAME tarball (same-version
 #     path) -> boot -> slot-b active and blessed (slot switching works
 #     through the mechanism).
-#   phase 3: mechanism deploys slot-b with a failing gate
-#     (POOLS=dxp4800-no-such-pool, scenario-A shape) -> boot ->
-#     guest-driven reboots, tries=N failures, fallback to slot-a
-#     (rollback through mechanism-deployed slots).
+#   phase 3: mechanism redeploys slot-a healthy and slot-b with a failing
+#     gate (POOLS=dxp4800-no-such-pool, scenario-A shape: only counted
+#     entries on the ESP) -> boot -> guest-driven reboots, tries=N
+#     failures, fallback to slot-a (rollback through
+#     mechanism-deployed slots).
 # Mechanism-specific proofs throughout: overlay hook markers land in each
 # slot, the real loader (stub podman) receipts three loaded images, and
 # every deploy completes with the seal verified (ro=true afterwards).
@@ -487,12 +488,12 @@ wait_marker_boot healthy-b "@slot-b" || { stop_qemu; echo "FAIL: phase 2 (mechan
 stop_qemu
 sync_espdir_from_esp
 
-# --- phase 3: mechanism deploys slot-b with a failing gate -> fallback -----
-# The ESP holds slot-a plain (g1) and slot-b plain (g2) now; the failing
-# deploy adds slot-b counted (g3). After the counted tries exhaust, the
-# loader boots the newest HEALTHY entry (slot-b plain g2) — newest-wins
-# is the fallback-safe design (no loader default is pinned). The bad
-# generation must never be blessed.
+# --- phase 3: failing redeploy of slot-b -> counted tries -> fallback ----
+# Scenario-A shape: BOTH slots freshly deployed (slot-a healthy, slot-b
+# with a failing gate), so the ESP holds only counted entries and the
+# loader must try the newest counted one first. After its tries exhaust
+# unmanned, the fallback boots slot-a (healthy) and blesses it.
+mech_deploy a "${WORK}/site-healthy.conf" phase3a
 mech_deploy b "${WORK}/site-failing.conf" phase3b
 TRIES=3
 BAD_COUNTED="$(grep -oE 'dxp4800-g[0-9]+-slot-b\+[0-9]+\.efi' "${WORK}/deploy-phase3b.log" | head -n 1 || true)"
@@ -500,9 +501,10 @@ BAD_COUNTED="$(grep -oE 'dxp4800-g[0-9]+-slot-b\+[0-9]+\.efi' "${WORK}/deploy-ph
 BAD_PLAIN="${BAD_COUNTED%+*.efi}.efi"
 BAD_SPENT="${BAD_COUNTED%+*.efi}+0-${TRIES}.efi"
 echo "phase 3: bad generation ${BAD_COUNTED} (plain would be ${BAD_PLAIN##*/}, spent ${BAD_SPENT##*/})"
+assert_slot_sealed_and_marked a
 assert_slot_sealed_and_marked b
 assert_loader_receipts
-intrude_slot a "${GATECONF}"
+intrude_slot a ""
 intrude_slot b "${GATECONF}"
 populate_esp
 fresh_vars
@@ -520,13 +522,13 @@ while true; do
     fi
     if slot="$(ssh_guest "findmnt -n -o SOURCE /" | grep -o '@slot-[ab]' || true)" && [[ -n "${slot}" ]]; then
         last_progress="${SECONDS}"
-        if [[ "${slot}" == "@slot-b" ]]; then
-            echo "PASS: phase 3: fallback to newest healthy slot booted (findmnt ${slot})"
+        if [[ "${slot}" == "@slot-a" ]]; then
+            echo "PASS: phase 3: fallback slot-a booted (findmnt ${slot})"
             break
         fi
     fi
     if (( SECONDS - last_progress >= 240 )); then
-        echo "FAIL: phase 3: stuck (no healthy-slot boot within 240s of last progress; fails=${fails})" >&2
+        echo "FAIL: phase 3: stuck (no slot-a boot within 240s of last progress; fails=${fails})" >&2
         break
     fi
     if (( SECONDS - start >= TIMEOUT )); then
@@ -543,10 +545,10 @@ else
     echo "FAIL: phase 3: expected ${TRIES} gate failures, saw ${fails}" >&2
     PHASE3_OK=0
 fi
-if [[ "$(ssh_guest "findmnt -n -o SOURCE /" | grep -o '@slot-[ab]' || true)" == "@slot-b" ]]; then
-    echo "PASS: phase 3: guest runs the newest healthy slot after fallback"
+if [[ "$(ssh_guest "findmnt -n -o SOURCE /" | grep -o '@slot-[ab]' || true)" == "@slot-a" ]]; then
+    echo "PASS: phase 3: guest runs slot-a after fallback"
 else
-    echo "FAIL: phase 3: guest is not on the newest healthy slot" >&2
+    echo "FAIL: phase 3: guest is not on slot-a" >&2
     PHASE3_OK=0
 fi
 ESP_LIST="$(ssh_guest "ls /efi/EFI/Linux/" || true)"
@@ -578,10 +580,10 @@ else
 fi
 stop_qemu
 if [[ "${PHASE3_OK}" -ne 1 ]]; then
-    echo "FAIL: phase 3 (fallback through mechanism-deployed slots) failed" >&2
+    echo "FAIL: phase 3 (rollback through mechanism-deployed slots) failed" >&2
     exit 1
 fi
 
 trap - EXIT
 cleanup
-echo "PASS: mechanism deploy boots slot-a, switches to slot-b, and falls back to the newest healthy slot"
+echo "PASS: mechanism deploy boots slot-a, switches to slot-b, and rolls back to slot-a"
