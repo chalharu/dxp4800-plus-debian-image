@@ -21,6 +21,7 @@ FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91
 RUN apt-get update && apt-get install -y --no-install-recommends \
         targetcli-fb=1:2.1.53-1.3 \
         python3-rtslib-fb=2.1.76-3 \
+        libc-bin=2.41-12+deb13u6 libc6=2.41-12+deb13u6 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -m -u 1731 -d /home/iscsi -s /usr/sbin/nologin iscsi
 # numeric uid: resolvable by the host, same identity as iscsi

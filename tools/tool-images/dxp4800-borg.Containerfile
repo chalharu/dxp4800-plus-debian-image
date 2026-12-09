@@ -21,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         borgbackup=1.4.0-5 \
         openssh-client=1:10.0p1-7+deb13u4 \
         ca-certificates=20250419+deb13u1 \
+        libc-bin=2.41-12+deb13u6 libc6=2.41-12+deb13u6 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -m -u 1730 -d /home/borg -s /bin/sh borg \
     && mkdir -p /home/borg/.config/borg /home/borg/.cache/borg \
