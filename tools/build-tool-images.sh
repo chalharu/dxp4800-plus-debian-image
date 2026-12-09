@@ -122,7 +122,8 @@ healthcheck_kept() {
             if grep -q '"Test":\["targetcli","/iscsi","ls"\]' <<< "${inspect}"; then
                 echo "healthcheck probe kept: ${img}"
             else
-                echo "error: HEALTHCHECK probe missing from image config for ${img} (inspect it with: podman image inspect ${img})" >&2
+                echo "error: HEALTHCHECK probe missing from image config for ${img}" >&2
+                grep -i -A8 'healthcheck' <<< "${inspect}" || echo "(no healthcheck block in inspect output)"
                 return 1
             fi
             ;;
