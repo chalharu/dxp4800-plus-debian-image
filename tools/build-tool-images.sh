@@ -71,8 +71,8 @@ if [[ -z "${VERSION}" ]]; then
     : "${IMAGE_VERSION:?IMAGE_VERSION missing in builder/version.conf}"
     VERSION="${IMAGE_VERSION}"
 fi
-[[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] \
-    || { echo "error: --version is not semver: ${VERSION}" >&2; exit 2; }
+[[ "${VERSION}" =~ ^[0-9]+(\.[0-9]+)+(-[A-Za-z0-9.]+)?$ ]] \
+    || { echo "error: --version is not numeric dotted with optional suffix: ${VERSION}" >&2; exit 2; }
 
 if [[ -z "${BUILDER}" ]]; then
     if command -v podman >/dev/null 2>&1; then
