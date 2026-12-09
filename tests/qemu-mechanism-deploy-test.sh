@@ -187,7 +187,9 @@ case "$1" in
     image)
         case "$2" in
             exists) test -f "${store}/$(printf '%s' "$3" | tr '/:' '__')" ;;
-            inspect) imgflat="$(printf '%s' "$4" | tr -c 'a-z0-9' '-')"; printf 'sha256:mech-%s\n' "${imgflat}" ;;
+            # $2 is "inspect" with loader flags before the image ($3 is
+            # --format; the image name is the LAST arg) — resolve it.
+            inspect) img=""; for a in "$@"; do img="$a"; done; imgflat="$(printf '%s' "${img}" | tr -c 'a-z0-9' '-')"; printf 'sha256:mech-%s\n' "${imgflat}" ;;
         esac
         ;;
 esac
@@ -255,9 +257,11 @@ assert_slot_sealed_and_marked() { # $1 = slot letter: ro=true + hook markers
 }
 
 assert_loader_receipts() {
+    # Receipts are root-owned (the loader runs under sudo via the
+    # mechanism), so read them the same privileged way as the slot bytes.
     local rc=0
     for tool_job in smart iscsi borg; do
-        if grep -q '^status=loaded$' "${WORK}/mech-receipts/${tool_job}.receipt" 2>/dev/null; then
+        if "${SUDO[@]}" grep -q '^status=loaded$' "${WORK}/mech-receipts/${tool_job}.receipt" 2>/dev/null; then
             echo "PASS: tool receipt loaded: ${tool_job}"
         else
             echo "FAIL: tool receipt not loaded: ${tool_job}" >&2

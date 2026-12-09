@@ -1646,7 +1646,9 @@ case "$1" in
     image)
         case "$2" in
             exists) test -f "${store}/$(printf '%s' "$3" | tr '/:' '__')" ;;
-            inspect) imgflat="$(printf '%s' "$4" | tr -c 'a-z0-9' '-')"; printf 'sha256:fixture-%s\n' "${imgflat}" ;;
+            # $2 is "inspect" with loader flags before the image ($3 is
+            # --format; the image name is the LAST arg) -- resolve it.
+            inspect) img=""; for a in "$@"; do img="$a"; done; imgflat="$(printf '%s' "${img}" | tr -c 'a-z0-9' '-')"; printf 'sha256:fixture-%s\n' "${imgflat}" ;;
         esac
         ;;
 esac
@@ -1666,7 +1668,7 @@ if [[ "${LOADER_RC}" -eq 0 ]] \
     && grep -q '^status=loaded$' "${LOADER_FIX}/rcpt-a/iscsi.receipt" \
     && grep -q '^status=loaded$' "${LOADER_FIX}/rcpt-a/borg.receipt" \
     && grep -q '^image=localhost/dxp4800-smart:1$' "${LOADER_FIX}/rcpt-a/smart.receipt" \
-    && grep -q '^digest=sha256:' "${LOADER_FIX}/rcpt-a/smart.receipt" \
+    && grep -q '^digest=sha256:fixture-localhost-dxp4800-smart-1$' "${LOADER_FIX}/rcpt-a/smart.receipt" \
     && grep -q '^tarball=.*dxp4800-tool-smart_.*\.tar\.gz$' "${LOADER_FIX}/rcpt-a/smart.receipt" \
     && grep -q '^timestamp=' "${LOADER_FIX}/rcpt-a/smart.receipt"; then
     ok "loader loads all three (exit 0, loaded receipts with image/digest/tarball/timestamp)"
