@@ -118,8 +118,9 @@ healthcheck_kept() {
             echo "healthcheck: ${img} -> NONE by design (oneshot)"
             ;;
         iscsi)
-            # the genuine probe must survive the build (fail closed)
-            if grep -q '"Test":\["targetcli","/iscsi","ls"\]' <<< "${inspect}"; then
+            # the genuine probe must survive the build (fail closed).
+            # (inspect JSON is pretty-printed: strip whitespace first.)
+            if tr -d ' \n' <<< "${inspect}" | grep -q '"Test":\["CMD","targetcli","/iscsi","ls"\]'; then
                 echo "healthcheck probe kept: ${img}"
             else
                 echo "error: HEALTHCHECK probe missing from image config for ${img}" >&2
