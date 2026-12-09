@@ -1628,12 +1628,16 @@ else
     ok "fetcher is git-free (tarball + stdlib + openssl)"
 fi
 # Podman audit (netavark-free thin host): every run uses a declared mode.
+# Literal flags are enumerated; variable forms must default to none.
 BAD_NET="$(grep -rnE -- '--network(=| )[a-z]+' site-services updater builder/mkosi.skeleton/usr/libexec builder/mkosi.skeleton/usr/lib/systemd 2>/dev/null | grep -vE -- '--network(=| )(none|host|pasta)' || true)"
 if [[ -n "${BAD_NET}" ]]; then
     bad "undeclared podman network mode (none|host|pasta only): ${BAD_NET}"
 else
     ok "all podman runs use declared network modes (none|host|pasta)"
 fi
+check_grep site-services/smart/smart-collect 'NETWORK="${NETWORK:-none}"' "smart oneshot defaults to the declared none network"
+check_grep site-services/borg/borg-backup 'NETWORK:-none' "borg oneshot defaults to the declared none network"
+check_grep updater/site_schema.py 'KNOWN_NETWORKS = ("none", "host", "pasta")' "network modes are schema-enumerated (no implicit default)"
 PRIV_LEFT="$(grep -rn -- '--privileged' site-services updater builder/mkosi.skeleton/usr/libexec 2>/dev/null | grep -v 'no --privileged' || true)"
 if [[ -n "${PRIV_LEFT}" ]]; then
     bad "--privileged present outside a 'no --privileged' note: ${PRIV_LEFT}"
