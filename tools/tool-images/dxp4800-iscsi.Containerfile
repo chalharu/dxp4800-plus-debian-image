@@ -8,8 +8,21 @@
 # (rebuilt when this file changes; apt versions pinned per hadolint DL3008
 # and refreshed with the monthly host update — security updates are wanted,
 # so never let these pins age more than one cycle; see docs/build.md).
+#
+# Least privilege (alpha.12 remand — no waivers, no exemptions):
+# the setup runs as a non-root uid with only the capabilities LIO needs
+# (DAC_OVERRIDE + SYS_ADMIN for configfs, granted at runtime — the kernel
+# LIO API is root-gated, so a bare non-root user could never configure
+# it). Dropping --privileged still confines namespaces, devices, mounts
+# and re-enables seccomp/labeling. HEALTHCHECK is genuine: this image
+# stays UP holding the Quadlet unit (sleep infinity after setup), so the
+# probe exercises the LIO management plane on every interval.
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN apt-get update && apt-get install -y --no-install-recommends \
         targetcli-fb=1:2.1.53-1.3 \
         python3-rtslib-fb=2.1.76-3 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 1731 -d /nonexistent -s /usr/sbin/nologin iscsi
+USER iscsi
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD-SHELL targetcli /iscsi ls >/dev/null 2>&1 || exit 1

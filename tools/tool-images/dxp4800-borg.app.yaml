@@ -4,21 +4,28 @@
 # identity, smoke proof, privileges, and scan waivers. CI renders the
 # trivy ignore input from `scan_waivers` below
 # (tools/tool-images/render-trivyignore.sh); review the waiver diff
-# HERE, not in a scanner file. There is no .trivyignore in this repo
-# on purpose: a repo-wide scanner exemption would narrow the security
-# gate outside review (operator decision 2026-12-09).
+# HERE, not in a scanner file. There is no hand-maintained exemption
+# file in this repo on purpose: a repo-wide scanner exemption would
+# narrow the security gate outside review (operator decision 2026-12-09).
+#
+# Hardened, waiver-free (alpha.12 remand): borg only reads the backup
+# sources and writes the remote repo over ssh, so the image runs as a
+# non-root user with its own HOME for cache/config. Secrets and sources
+# must be readable by uid 1730 (site procedure chowns them at
+# provisioning — docs/setup.md); anything else fails LOUD at backup
+# time instead of silently skipping. HEALTHCHECK NONE is explicit:
+# run-to-completion oneshot, no listener to probe (liveness is the
+# timer/service state on the consuming site).
 app: borg
 image: localhost/dxp4800-borg:1
 containerfile: dxp4800-borg.Containerfile
 base_pin: base.pin
+user: borg
 smoke:
   run: --version
   expect: borg
+healthcheck: none
 privileges:
-  - grant: secret mounts (repo key), network egress to the backup target
-    reason: borg needs the repokey and the append-only remote to back up
-scan_waivers:
-  - rule: DS-0002
-    reason: oneshot backup client, no daemon; root owns the secret mounts
-  - rule: DS-0026
-    reason: oneshot backup client, no listener; HEALTHCHECK has nothing to probe
+  - grant: secret mounts + backup sources (read) + network egress
+    reason: borg needs the repokey, the ssh key and the source trees (uid 1730), plus the append-only remote
+scan_waivers: []

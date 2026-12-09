@@ -103,6 +103,16 @@ verified tarballs into the Release and folds their checksums into the
 same `SHA256SUMS` as the host payload — the site deploy verifies the
 tool tarballs against those entries.
 
+Hardened, waiver-free (alpha.12 remand): the images run as non-root
+users (`smartmon`, `iscsi`, `borg`) with least-privilege runtimes (caps
+instead of `--privileged`) and carry a HEALTHCHECK each (genuine probes
+where long-lived, explicit `NONE` for the run-to-completion oneshots).
+No scanner exemptions exist anywhere: the trivy posture scan passes
+clean by construction, and the same CI job additionally scans the
+published tarballs for fixable HIGH/CRITICAL CVEs
+(`trivy image --input`, fail closed — bump `base.pin` or the apt pins
+and rebuild on red).
+
 Host-side builds are not a fallback: plain `podman build` needs netavark
 and netavark needs host nftables, which the thin image deliberately lacks
 (every `RUN` step died on the 2026-12-09 hardware attempt). Build here,

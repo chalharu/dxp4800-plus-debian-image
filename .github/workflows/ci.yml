@@ -749,6 +749,36 @@ jobs:
             --output-dir "${GITHUB_WORKSPACE}/out" --roundtrip
           sudo chown -R "$(id -u):$(id -g)" out/
           ls -l out/
+      - name: Install trivy (image vulnerability scan, checksum-verified)
+        run: |
+          cd /tmp
+          curl -sSL -o "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSL -o "trivy_${TRIVY_VERSION}_checksums.txt" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
+          grep "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            "trivy_${TRIVY_VERSION}_checksums.txt" | sha256sum -c -
+          printf '%s  %s\n' "${TRIVY_SHA256}" "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/trivy-bin
+          tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C /tmp/trivy-bin trivy
+          echo "/tmp/trivy-bin" >> "${GITHUB_PATH}"
+      - name: Vulnerability scan of the published tool tarballs (fail closed)
+        # Head-on image security (alpha.12 remand): Dockerfile lint alone
+        # never finds CVEs, so the PUBLISHED bytes are scanned directly
+        # (--input reads the podman-save tarball, no daemon needed).
+        # Fixable HIGH/CRITICAL CVEs block the release: bump base.pin or
+        # the apt pins and rebuild. Not-yet-fixed upstream CVEs do not
+        # block (nothing actionable); the monthly base.pin refresh tracks
+        # them (see tools/tool-images/README.md).
+        run: |
+          set -euo pipefail
+          for tool_job in smart iscsi borg; do
+            echo "==> trivy image scan: dxp4800-tool-${tool_job}_${VERSION}.tar.gz"
+            trivy image --skip-version-check --disable-telemetry \
+              --quiet --format table --exit-code 1 \
+              --severity HIGH,CRITICAL --ignore-unfixed \
+              --input "out/dxp4800-tool-${tool_job}_${VERSION}.tar.gz"
+          done
       - name: Upload tool image release set
         # Debug only (90-day retention, no stable URL). The supported
         # distribution channel is the GitHub Release published by the
@@ -1211,7 +1241,7 @@ jobs:
         run: mkdir -p "${HOME}/.cache/apt-archives"
       - name: Restore apt package cache
         if: "!startsWith(github.ref, 'refs/tags/')"
-        uses: actions/cache@v4.3.0
+        uses: actions/cache@v6.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives

@@ -6,10 +6,27 @@
 # private site repo loads it during deploy.sh — never built on the host
 # (host builds need netavark/nftables the thin image must not carry).
 # (apt pins refreshed with the monthly host update; see docs/build.md).
+#
+# Least privilege (alpha.12 remand — no waivers, no exemptions):
+# borg only reads the backup sources and writes the remote repo over ssh,
+# so the image runs as a non-root user with its own HOME for borg's
+# cache/config dirs. Secrets (repokey, ssh key, known_hosts) arrive as
+# group/other-readable mounts owned by this uid — the site procedure
+# (docs/setup.md) chowns them to 1729 at provisioning; anything else
+# fails LOUD at backup time instead of silently skipping. HEALTHCHECK
+# NONE is explicit: this is a run-to-completion oneshot with no listener
+# to probe; liveness is the timer/service state on the consuming site.
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN apt-get update && apt-get install -y --no-install-recommends \
         borgbackup=1.4.0-5 \
         openssh-client=1:10.0p1-7+deb13u4 \
         ca-certificates=20250419+deb13u1 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -m -u 1730 -d /home/borg -s /bin/sh borg \
+    && mkdir -p /home/borg/.config/borg /home/borg/.cache/borg \
+    && chown -R borg:borg /home/borg
+ENV BORG_CONFIG_DIR=/home/borg/.config/borg \
+    BORG_CACHE_DIR=/home/borg/.cache/borg
+USER borg
+HEALTHCHECK NONE
 ENTRYPOINT ["borg"]

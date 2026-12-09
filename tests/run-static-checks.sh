@@ -1386,18 +1386,22 @@ check_grep .github/workflows/ci.yml 'dxp4800-tool-smart_\$\{VERSION\}\.tar\.gz' 
 check_grep .github/workflows/ci.yml 'dxp4800-tool-iscsi_\$\{VERSION\}\.tar\.gz' "publish stages the iscsi tool tarball"
 check_grep .github/workflows/ci.yml 'dxp4800-tool-borg_\$\{VERSION\}\.tar\.gz' "publish stages the borg tool tarball"
 check_grep .github/workflows/ci.yml '  - tool-images' "publish waits for the tool-images job"
+check_grep .github/workflows/ci.yml 'trivy image' "ci scans the published tool tarballs for CVEs (fail closed)"
+check_grep .github/workflows/ci.yml 'ignore-unfixed' "vuln gate blocks fixable HIGH/CRITICAL (unfixed tracked via base.pin)"
 check_grep tools/build-tool-images.sh 'netavark' "build script documents the no-host-build rule (netavark/nftables)"
 
 echo "== tool app declarations (canonical waivers, no .trivyignore) =="
 # Alpha.12 item 2: each tool image is an app with a declaration
-# (tools/tool-images/<job>.app.yaml): identity, smoke proof, privileges
-# with reasons, scan waivers with reasons. CI renders the trivy ignore
-# input from the declarations ONLY; a repo-wide .trivyignore (or
-# trivy.yaml/yml) is forbidden — it would narrow the security gate
-# outside review (operator decision 2026-12-09). This block proves:
-# declarations complete + consistent with the build script and base pin,
-# the renderer deterministic and exact, the declaration scan green, and
-# the scanner armed (the negative control MUST fail).
+# (tools/tool-images/<job>.app.yaml): identity, runtime user, smoke proof,
+# healthcheck, privileges with reasons, scan waivers. Hardened and
+# waiver-free (alpha.12 remand): images run non-root with least privilege
+# and carry no scanner exemptions — a repo-wide .trivyignore (or
+# trivy.yaml/yml) is forbidden, it would narrow the security gate outside
+# review (operator decision 2026-12-09), and with zero waivers none is
+# needed. This block proves: declarations complete + consistent with the
+# build script, base pin and Containerfiles (USER + HEALTHCHECK), the
+# renderer deterministic and empty, the full scan green with no waivers,
+# and the scanner armed (the negative control MUST fail).
 for tool_job in smart iscsi borg; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     if [[ -f "${decl}" ]] \
@@ -1407,17 +1411,30 @@ for tool_job in smart iscsi borg; do
         && grep -qE "^base_pin: base.pin$" "${decl}" \
         && grep -qE "^smoke:$" "${decl}" && grep -qE "^  run: .+$" "${decl}" \
         && grep -qE "^  expect: .+$" "${decl}" \
+        && grep -qE "^user: .+$" "${decl}" \
+        && grep -qE "^healthcheck: .+$" "${decl}" \
         && grep -qE "^privileges:$" "${decl}" && grep -qE "^[[:space:]]*- grant: .+$" "${decl}" \
-        && grep -qE "^scan_waivers:$" "${decl}" && grep -qE "^[[:space:]]*- rule: [A-Z]+-[0-9]+$" "${decl}"; then
+        && grep -qE "^scan_waivers: \[\]$" "${decl}"; then
         ok "app declaration complete: ${tool_job}"
     else
         bad "app declaration incomplete or malformed: ${tool_job}"
     fi
-    # Every waiver carries a reason on its own line (reviewable intent).
-    if awk 'BEGIN{w=0; pending=0; seen=0} /^scan_waivers:/{w=1; next} w && /- rule:/{if (pending) exit 1; pending=1; seen=1; next} w && /reason: .+/{pending=0; next} END{exit (seen && !pending) ? 0 : 1}' "${decl}"; then
-        ok "app waivers all reasoned: ${tool_job}"
+    # The declared runtime user is a non-root USER in the Containerfile
+    # (DS-0002 passes genuinely, not via exemption).
+    decl_user="$(grep -E '^user: ' "${decl}" | head -n 1 | sed 's/^user: //')"
+    if [[ -n "${decl_user}" && "${decl_user}" != root && "${decl_user}" != 0 ]] \
+        && grep -qE "^USER ${decl_user}$" "tools/tool-images/dxp4800-${tool_job}.Containerfile"; then
+        ok "image runs as non-root user: ${tool_job} (${decl_user})"
     else
-        bad "app waiver without a reason: ${tool_job}"
+        bad "image lacks a non-root USER matching the declaration: ${tool_job}"
+    fi
+    # Every image carries a HEALTHCHECK instruction (DS-0026 passes with
+    # no exemption): genuine probes where long-lived, explicit NONE for
+    # run-to-completion oneshots (no listener to probe).
+    if grep -qE '^HEALTHCHECK' "tools/tool-images/dxp4800-${tool_job}.Containerfile"; then
+        ok "image carries a HEALTHCHECK: ${tool_job}"
+    else
+        bad "image lacks a HEALTHCHECK: ${tool_job}"
     fi
     # The declared smoke expectation is what the build script probes.
     smoke_expect="$(grep -E '^  expect: ' "${decl}" | head -n 1 | sed 's/^  expect: //')"
@@ -1434,6 +1451,12 @@ if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 3 
 else
     bad "Containerfile/declaration count broke the bijection"
 fi
+# HEALTHCHECK shape matches the declaration: genuine probe where
+# long-lived (iscsi exercises the LIO plane), explicit NONE for the
+# run-to-completion oneshots (no listener to probe).
+check_grep tools/tool-images/dxp4800-iscsi.Containerfile 'targetcli /iscsi ls' "iscsi HEALTHCHECK probes the LIO plane"
+check_grep tools/tool-images/dxp4800-smart.Containerfile 'HEALTHCHECK NONE' "smart HEALTHCHECK explicitly opts out (oneshot)"
+check_grep tools/tool-images/dxp4800-borg.Containerfile 'HEALTHCHECK NONE' "borg HEALTHCHECK explicitly opts out (oneshot)"
 # No repo-wide scanner exemption may exist: waivers live in declarations.
 if [[ -f .trivyignore ]] || [[ -f trivy.yaml ]] || [[ -f trivy.yml ]] \
     || compgen -G '.trivyignore.*' > /dev/null; then
@@ -1441,53 +1464,30 @@ if [[ -f .trivyignore ]] || [[ -f trivy.yaml ]] || [[ -f trivy.yml ]] \
 else
     ok "no repo-wide trivy exemption (declarations are canonical)"
 fi
-# The renderer is the ONLY waiver-to-scanner path: deterministic and exact.
+# Zero waivers, proven: the renderer must emit NO rule lines (the images
+# pass clean by construction, not by exemption), deterministically.
 ./tools/tool-images/render-trivyignore.sh > /tmp/dxp4800-render-a.ignore
 ./tools/tool-images/render-trivyignore.sh > /tmp/dxp4800-render-b.ignore
-if cmp -s /tmp/dxp4800-render-a.ignore /tmp/dxp4800-render-b.ignore \
-    && grep -q '^DS-0002 ' /tmp/dxp4800-render-a.ignore \
-    && grep -q '^DS-0026 ' /tmp/dxp4800-render-a.ignore; then
-    ok "waiver renderer deterministic (DS-0002/DS-0026 from declarations)"
+if cmp -s /tmp/dxp4800-render-a.ignore /tmp/dxp4800-render-b.ignore; then
+    ok "waiver renderer deterministic"
 else
-    bad "waiver renderer nondeterministic or incomplete"
+    bad "waiver renderer nondeterministic"
 fi
-RENDER_EXTRA=0
-while IFS= read -r line; do
-    [[ "${line}" =~ ^#.*$ || -z "${line}" ]] && continue
-    rule_id="${line%% *}"
-    found=0
-    for tool_job in smart iscsi borg; do
-        if grep -qE "^[[:space:]]*- rule: ${rule_id}$" "tools/tool-images/dxp4800-${tool_job}.app.yaml"; then
-            found=1; break
-        fi
-    done
-    [[ "${found}" -eq 1 ]] || { RENDER_EXTRA=1; echo "rendered non-declared waiver: ${line}"; }
-done < /tmp/dxp4800-render-a.ignore
-if [[ "${RENDER_EXTRA}" -eq 0 ]]; then
-    ok "rendered ignore carries only declared waivers (nothing extra)"
+if grep -qE '^[A-Z]+-[0-9]+ ' /tmp/dxp4800-render-a.ignore; then
+    bad "rendered ignore carries waivers (images must pass clean, not exempted)"
 else
-    bad "rendered ignore carries non-declared waivers"
+    ok "zero waivers rendered (images pass clean by construction)"
 fi
-for tool_job in smart iscsi borg; do
-    while IFS= read -r rule_id; do
-        rule_id="$(printf '%s' "${rule_id}" | sed 's/.*- rule: //')"
-        if grep -qE "^${rule_id} " /tmp/dxp4800-render-a.ignore; then
-            ok "declared waiver reaches the scanner input: ${tool_job}/${rule_id}"
-        else
-            bad "declared waiver missing from scanner input: ${tool_job}/${rule_id}"
-        fi
-    done < <(grep -E '^[[:space:]]*- rule: ' "tools/tool-images/dxp4800-${tool_job}.app.yaml")
-done
-# Trivy from the declarations: the app scan must pass with ONLY the
-# rendered ignore; the negative fixture MUST fail (scanner armed — an
-# always-green scanner would prove nothing).
+# Trivy on the tool images with NO waivers: the full scan must pass; the
+# negative fixture MUST fail (scanner armed — an always-green scanner
+# would prove nothing).
 if command -v trivy >/dev/null 2>&1; then
     if trivy config --skip-check-update --skip-version-check --disable-telemetry \
             --quiet --format table --exit-code 1 \
             --ignorefile /tmp/dxp4800-render-a.ignore tools/tool-images/ >/tmp/dxp4800-trivy-apps.txt 2>&1; then
-        ok "trivy green on tool images with declaration-rendered ignore only"
+        ok "trivy green on tool images with zero waivers"
     else
-        bad "trivy flags tool images beyond the declared waivers (see /tmp/dxp4800-trivy-apps.txt)"
+        bad "trivy flags tool images (see /tmp/dxp4800-trivy-apps.txt)"
     fi
     if trivy config --skip-check-update --skip-version-check --disable-telemetry \
             --quiet --format table --exit-code 1 \

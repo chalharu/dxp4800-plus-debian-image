@@ -3,12 +3,24 @@
 # Canonical source: this file (public repo tools/tool-images/). Built in CI
 # (tools/build-tool-images.sh, same workflow that builds the host image)
 # and published as a release asset (dxp4800-tool-smart_<ver>.tar.gz); the
-# private site repo loads it during deploy.sh — never built on the host
+# site repo loads it during deploy.sh — never built on the host
 # (host builds need netavark/nftables the thin image must not carry).
 # Runs privileged with /dev passed through (see the site smart-collect.sh).
 # (apt pins refreshed with the monthly host update; see docs/build.md).
+#
+# Least privilege (alpha.12 remand — no waivers, no exemptions):
+# smartctl only READS (scan, health, attributes, serials), so the image
+# runs as a non-root user in the disk group (raw block nodes are
+# root:disk on the host, same gid here) and the runtime grants only the
+# ioctls it needs (SYS_RAWIO for SG_IO, SYS_ADMIN for NVMe admin
+# commands) instead of --privileged. HEALTHCHECK NONE is explicit:
+# this is a run-to-completion oneshot with no listener to probe;
+# liveness is the timer/service state on the consuming site.
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN apt-get update && apt-get install -y --no-install-recommends \
         smartmontools=7.4-3 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 1729 -g disk -d /nonexistent -s /usr/sbin/nologin smartmon
+USER smartmon
+HEALTHCHECK NONE
 ENTRYPOINT ["smartctl"]

@@ -61,7 +61,7 @@ slot. The mechanism knows no app internals. A hook MUST:
 
 ## Pin format
 
-```
+```text
 IMAGE_VERSION=0.1.0-alpha.12
 RELEASE_TAG=v0.1.0-alpha.12
 TARBALL_SHA256=<64-hex, the Release SHA256SUMS entry for the host tarball>

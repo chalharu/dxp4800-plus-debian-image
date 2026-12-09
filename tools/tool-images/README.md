@@ -21,17 +21,32 @@ proof, privileges, and scan waivers:
 
 ## Waiver review rule
 
-**There is no `.trivyignore` in this repo, on purpose.** A repo-wide
-scanner exemption would narrow the security gate outside review
-(operator decision 2026-12-09). Waivers live ONLY in the app
-declarations; `render-trivyignore.sh` renders them to a TEMP file that
-CI passes to trivy with `--ignorefile`. Review waiver diffs HERE.
+**There is no hand-maintained `.trivyignore` in this repo, and the
+current declarations waive nothing (`scan_waivers: []` on all three
+apps).** The images pass clean by construction — non-root users,
+least-privilege runtimes, HEALTHCHECK on every image (genuine probes
+where long-lived, explicit `NONE` for run-to-completion oneshots with
+no listener to probe) — instead of by exemption. A repo-wide scanner
+exemption would narrow the security gate outside review (operator
+decision 2026-12-09). If a waiver ever becomes necessary, it lives ONLY
+in the app declaration (rule + reason, reviewed as a diff);
+`render-trivyignore.sh` renders the scanner input from the declarations
+(repo-owned gate in `tests/run-static-checks.sh` + the `lint` CI job,
+which also proves the scanner is armed via
+`tests/fixtures/trivy-negative/`). Review waiver diffs HERE, never in a
+scanner-side file. The shared linter-service trivy keeps scanning these
+Containerfiles with no exemptions on our side — its findings are
+addressed in the declarations or the images, never silenced.
 
-The shared linter-service skips these Containerfiles for its generic
-trivy (see `.github/linter-service.yaml`): they are covered by the
-stricter declaration gate instead (`tests/run-static-checks.sh` +
-the `lint` CI job, which also proves the scanner is armed via
-`tests/fixtures/trivy-negative/`).
+## Vulnerability scanning (the images themselves)
+
+Dockerfile lint never finds CVEs, so the PUBLISHED bytes are scanned
+directly: the `tool-images` CI job runs `trivy image --input` on the
+three release tarballs and fails closed on fixable HIGH/CRITICAL CVEs.
+A red scan means: bump `base.pin` (Debian base digest) or the apt pins
+in the Containerfiles and rebuild — the monthly refresh (see
+`docs/build.md`) tracks upstream fixes. Not-yet-fixed upstream CVEs do
+not block (nothing actionable to do).
 
 ## Notes
 
