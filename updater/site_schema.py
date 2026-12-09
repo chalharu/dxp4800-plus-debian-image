@@ -54,14 +54,10 @@ def _validate_network(interfaces: object, errors: list[str]) -> None:
         allowed = {"dhcp", "address", "gateway", "dns"}
         for key in cfg:
             if key not in allowed:
-                errors.append(
-                    f"system.network.interfaces.{name}: unknown key {key!r}"
-                )
+                errors.append(f"system.network.interfaces.{name}: unknown key {key!r}")
         dhcp = cfg.get("dhcp", False)
         if not isinstance(dhcp, bool):
-            errors.append(
-                f"system.network.interfaces.{name}.dhcp: must be a boolean"
-            )
+            errors.append(f"system.network.interfaces.{name}.dhcp: must be a boolean")
         address = cfg.get("address")
         if dhcp and address:
             errors.append(
@@ -76,8 +72,7 @@ def _validate_network(interfaces: object, errors: list[str]) -> None:
                 ipaddress.ip_interface(address)
             except ValueError:
                 errors.append(
-                    f"system.network.interfaces.{name}.address: "
-                    f"bad CIDR {address!r}"
+                    f"system.network.interfaces.{name}.address: bad CIDR {address!r}"
                 )
         gateway = cfg.get("gateway")
         if gateway is not None:
@@ -85,8 +80,7 @@ def _validate_network(interfaces: object, errors: list[str]) -> None:
                 ipaddress.ip_address(gateway)
             except ValueError:
                 errors.append(
-                    f"system.network.interfaces.{name}.gateway: "
-                    f"bad IP {gateway!r}"
+                    f"system.network.interfaces.{name}.gateway: bad IP {gateway!r}"
                 )
         dns = cfg.get("dns", [])
         if address is not None and (not isinstance(dns, list) or not dns):
@@ -100,13 +94,10 @@ def _validate_network(interfaces: object, errors: list[str]) -> None:
                     ipaddress.ip_address(server)
                 except ValueError:
                     errors.append(
-                        f"system.network.interfaces.{name}.dns: "
-                        f"bad IP {server!r}"
+                        f"system.network.interfaces.{name}.dns: bad IP {server!r}"
                     )
         else:
-            errors.append(
-                f"system.network.interfaces.{name}.dns: must be a list"
-            )
+            errors.append(f"system.network.interfaces.{name}.dns: must be a list")
 
 
 def _validate_apps(apps: object, errors: list[str]) -> None:
@@ -141,17 +132,13 @@ def _validate_apps(apps: object, errors: list[str]) -> None:
             seen.add(name)
         image = app.get("image")
         if not isinstance(image, str) or not _DIGEST_RE.match(image):
-            errors.append(
-                f"{where}.image: must be ghcr.io/<org>/<app>@sha256:<64hex>"
-            )
+            errors.append(f"{where}.image: must be ghcr.io/<org>/<app>@sha256:<64hex>")
         elif ZERO_DIGEST in image:
             errors.append(f"{where}.image: placeholder digest is not deployable")
         if not isinstance(app.get("enabled"), bool):
             errors.append(f"{where}.enabled: must be a boolean")
         if app.get("network") not in KNOWN_NETWORKS:
-            errors.append(
-                f"{where}.network: must be one of {list(KNOWN_NETWORKS)}"
-            )
+            errors.append(f"{where}.network: must be one of {list(KNOWN_NETWORKS)}")
         for key in ("devices", "capabilities"):
             values = app.get(key, [])
             if not isinstance(values, list) or not all(
@@ -165,8 +152,7 @@ def _validate_apps(apps: object, errors: list[str]) -> None:
                     errors.append(f"{where}.capabilities: bad name {cap!r}")
         config = app.get("config", {})
         if not isinstance(config, dict) or not all(
-            isinstance(k, str) and isinstance(v, str)
-            for k, v in config.items()
+            isinstance(k, str) and isinstance(v, str) for k, v in config.items()
         ):
             errors.append(f"{where}.config: must be a map of string to string")
         secrets_ref = app.get("secrets_ref")
@@ -174,9 +160,7 @@ def _validate_apps(apps: object, errors: list[str]) -> None:
             if not isinstance(secrets_ref, str) or not secrets_ref.endswith(
                 ".sops.yaml"
             ):
-                errors.append(
-                    f"{where}.secrets_ref: must be a *.sops.yaml reference"
-                )
+                errors.append(f"{where}.secrets_ref: must be a *.sops.yaml reference")
             else:
                 _rel_path(secrets_ref, f"{where}.secrets_ref", errors)
 
@@ -210,8 +194,7 @@ def validate(data: object) -> list[str]:
 
     if data["schema_version"] != SCHEMA_VERSION:
         errors.append(
-            f"schema_version: must be {SCHEMA_VERSION}, "
-            f"got {data['schema_version']!r}"
+            f"schema_version: must be {SCHEMA_VERSION}, got {data['schema_version']!r}"
         )
     if not isinstance(data["pause"], bool):
         errors.append("pause: must be a boolean")
@@ -232,7 +215,9 @@ def validate(data: object) -> list[str]:
                 errors.append(f"system: unknown key {key!r}")
         hostname = system.get("hostname")
         if not isinstance(hostname, str) or not _HOSTNAME_RE.match(hostname):
-            errors.append("system.hostname: must match ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+            errors.append(
+                "system.hostname: must match ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+            )
         timezone = system.get("timezone")
         if not isinstance(timezone, str) or not _TZ_RE.match(timezone):
             errors.append("system.timezone: must look like Area/Location")
@@ -265,21 +250,25 @@ def validate(data: object) -> list[str]:
         errors.append("storage: must be a map")
     else:
         for key in storage:
-            if key not in {"pools", "mountpoints", "datasets_ref", "snapshot_policy_ref"}:
+            if key not in {
+                "pools",
+                "mountpoints",
+                "datasets_ref",
+                "snapshot_policy_ref",
+            }:
                 errors.append(f"storage: unknown key {key!r}")
         pools = storage.get("pools")
-        if (
-            not isinstance(pools, list)
-            or not all(isinstance(p, str) and _POOL_RE.match(p) for p in pools)
+        if not isinstance(pools, list) or not all(
+            isinstance(p, str) and _POOL_RE.match(p) for p in pools
         ):
-            errors.append("storage.pools: need a list of pool names (may be empty: gates nothing)")
+            errors.append(
+                "storage.pools: need a list of pool names (may be empty: gates nothing)"
+            )
         mountpoints = storage.get("mountpoints")
         if (
             not isinstance(mountpoints, list)
             or not mountpoints
-            or not all(
-                isinstance(m, str) and m.startswith("/") for m in mountpoints
-            )
+            or not all(isinstance(m, str) and m.startswith("/") for m in mountpoints)
         ):
             errors.append("storage.mountpoints: need absolute paths")
         for key in ("datasets_ref", "snapshot_policy_ref"):
@@ -299,17 +288,21 @@ def validate(data: object) -> list[str]:
             errors.append("base_image.release: must look like v0.1.0-alpha.13")
 
     if data["reboot_policy"] not in ("manual", "maintenance-window", "immediate"):
-        errors.append(
-            "reboot_policy: must be manual, maintenance-window or immediate"
-        )
+        errors.append("reboot_policy: must be manual, maintenance-window or immediate")
 
     fetch = data["fetch"]
     if not isinstance(fetch, dict):
         errors.append("fetch: must be a map")
     else:
         for key in fetch:
-            if key not in {"repo", "ref", "on_calendar", "app_id", "client_id",
-                           "installation_id"}:
+            if key not in {
+                "repo",
+                "ref",
+                "on_calendar",
+                "app_id",
+                "client_id",
+                "installation_id",
+            }:
                 errors.append(f"fetch: unknown key {key!r}")
         repo = fetch.get("repo")
         if not isinstance(repo, str) or not _REPO_RE.match(repo):
@@ -322,9 +315,7 @@ def validate(data: object) -> list[str]:
             errors.append("fetch.on_calendar: must be a non-empty schedule")
         for key in ("app_id", "installation_id"):
             value = fetch.get(key)
-            if value is not None and (
-                not isinstance(value, int) or value <= 0
-            ):
+            if value is not None and (not isinstance(value, int) or value <= 0):
                 errors.append(f"fetch.{key}: must be a positive integer")
         client_id = fetch.get("client_id")
         if client_id is not None and (
@@ -354,9 +345,10 @@ def validate(data: object) -> list[str]:
                     "warn_uncorrectable",
                 }:
                     errors.append(f"maintenance.smart: unknown key {key!r}")
-            if not isinstance(smart.get("on_calendar"), str) or not smart[
-                "on_calendar"
-            ].strip():
+            if (
+                not isinstance(smart.get("on_calendar"), str)
+                or not smart["on_calendar"].strip()
+            ):
                 errors.append("maintenance.smart.on_calendar: non-empty schedule")
             if not isinstance(smart.get("on_boot"), bool):
                 errors.append("maintenance.smart.on_boot: must be a boolean")
@@ -375,9 +367,10 @@ def validate(data: object) -> list[str]:
             for key in scrub:
                 if key != "on_calendar":
                     errors.append(f"maintenance.scrub: unknown key {key!r}")
-            if not isinstance(scrub.get("on_calendar"), str) or not scrub[
-                "on_calendar"
-            ].strip():
+            if (
+                not isinstance(scrub.get("on_calendar"), str)
+                or not scrub["on_calendar"].strip()
+            ):
                 errors.append("maintenance.scrub.on_calendar: non-empty schedule")
         backup = maintenance.get("backup")
         if not isinstance(backup, dict):
@@ -386,12 +379,11 @@ def validate(data: object) -> list[str]:
             for key in backup:
                 if key != "on_calendar":
                     errors.append(f"maintenance.backup: unknown key {key!r}")
-            if not isinstance(backup.get("on_calendar"), str) or not backup[
-                "on_calendar"
-            ].strip():
-                errors.append(
-                    "maintenance.backup.on_calendar: non-empty schedule"
-                )
+            if (
+                not isinstance(backup.get("on_calendar"), str)
+                or not backup["on_calendar"].strip()
+            ):
+                errors.append("maintenance.backup.on_calendar: non-empty schedule")
         tempmon = maintenance.get("tempmon")
         if not isinstance(tempmon, dict):
             errors.append("maintenance.tempmon: must be a map")
@@ -399,9 +391,10 @@ def validate(data: object) -> list[str]:
             for key in tempmon:
                 if key not in {"interval", "drive_warn_c", "cpu_warn_c"}:
                     errors.append(f"maintenance.tempmon: unknown key {key!r}")
-            if not isinstance(tempmon.get("interval"), str) or not tempmon[
-                "interval"
-            ].strip():
+            if (
+                not isinstance(tempmon.get("interval"), str)
+                or not tempmon["interval"].strip()
+            ):
                 errors.append("maintenance.tempmon.interval: non-empty duration")
             for key in ("drive_warn_c", "cpu_warn_c"):
                 value = tempmon.get(key)
@@ -419,9 +412,7 @@ def validate(data: object) -> list[str]:
             if key != "secrets_ref":
                 errors.append(f"notify: unknown key {key!r}")
         secrets_ref = notify.get("secrets_ref")
-        if not isinstance(secrets_ref, str) or not secrets_ref.endswith(
-            ".sops.yaml"
-        ):
+        if not isinstance(secrets_ref, str) or not secrets_ref.endswith(".sops.yaml"):
             errors.append("notify.secrets_ref: must be a *.sops.yaml reference")
         else:
             _rel_path(secrets_ref, "notify.secrets_ref", errors)
@@ -435,8 +426,6 @@ def validate(data: object) -> list[str]:
                 errors.append(f"prune: unknown key {key!r}")
         threshold = prune.get("disk_pressure_threshold_percent")
         if not isinstance(threshold, int) or not 1 <= threshold <= 99:
-            errors.append(
-                "prune.disk_pressure_threshold_percent: integer 1..99"
-            )
+            errors.append("prune.disk_pressure_threshold_percent: integer 1..99")
 
     return errors

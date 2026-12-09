@@ -3,6 +3,7 @@
 
 API is stubbed with a localhost HTTP server (DXP4800_GITHUB_API).
 """
+
 import base64
 import hashlib
 import io
@@ -58,27 +59,30 @@ class StubAPI:
                 length = int(self.headers.get("Content-Length", 0))
                 self.rfile.read(length)
                 outer.hits.append(f"POST {self.path}")
-                assert self.headers.get("Authorization", "").startswith(
-                    "Bearer "), "JWT missing"
-                self._send(json.dumps({"token": "test-token"}).encode(),
-                           "application/json")
+                assert self.headers.get("Authorization", "").startswith("Bearer "), (
+                    "JWT missing"
+                )
+                self._send(
+                    json.dumps({"token": "test-token"}).encode(), "application/json"
+                )
 
             def do_GET(self):  # noqa: ANN201
                 outer.hits.append(f"GET {self.path}")
                 if self.path.startswith("/repos/") and "/commits/" in self.path:
-                    self._send(json.dumps(
-                        {"sha": outer.sha}).encode(), "application/json")
+                    self._send(
+                        json.dumps({"sha": outer.sha}).encode(), "application/json"
+                    )
                 elif "/tarball/" in self.path:
-                    assert self.headers.get("Authorization", "") == \
-                        "Bearer test-token", "installation token missing"
+                    assert (
+                        self.headers.get("Authorization", "") == "Bearer test-token"
+                    ), "installation token missing"
                     self._send(outer.tarball, "application/octet-stream")
                 else:
                     self.send_response(404)
                     self.end_headers()
 
         self.server = HTTPServer(("127.0.0.1", 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever,
-                                       daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
     @property
@@ -93,7 +97,9 @@ class StubAPI:
 def gen_rsa_key(path: str):
     subprocess.run(
         ["openssl", "genrsa", "-out", path, "2048"],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     os.chmod(path, 0o600)
 
@@ -116,8 +122,16 @@ class FetchCase(unittest.TestCase):
         path = os.path.join(self.tmp, "site.yaml")
         with open(path, "w") as fh:
             yaml.safe_dump(
-                {"fetch": {"repo": repo, "ref": ref,
-                           "installation_id": 1, "app_id": 2}}, fh)
+                {
+                    "fetch": {
+                        "repo": repo,
+                        "ref": ref,
+                        "installation_id": 1,
+                        "app_id": 2,
+                    }
+                },
+                fh,
+            )
         return path
 
     def test_allowlist(self):
@@ -125,7 +139,8 @@ class FetchCase(unittest.TestCase):
         self.assertEqual(site_fetch.allowed_member("x/admin.pub"), "admin.pub")
         self.assertEqual(
             site_fetch.allowed_member("x/secrets/notify.sops.yaml"),
-            "secrets/notify.sops.yaml")
+            "secrets/notify.sops.yaml",
+        )
         self.assertIsNone(site_fetch.allowed_member("x/deploy.sh"))
         self.assertIsNone(site_fetch.allowed_member("x/services/a.sh"))
         self.assertIsNone(site_fetch.allowed_member("x/secrets/plain.env"))
@@ -152,8 +167,7 @@ class FetchCase(unittest.TestCase):
         staging = os.path.join(self.tmp, "staging")
         os.makedirs(staging)
         placed = site_fetch.extract_allowlisted(tarball, staging)
-        self.assertEqual(sorted(placed),
-                         ["secrets/notify.sops.yaml", "site.yaml"])
+        self.assertEqual(sorted(placed), ["secrets/notify.sops.yaml", "site.yaml"])
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "escape")))
 
     def test_mint_jwt_shape(self):
@@ -174,9 +188,16 @@ class FetchCase(unittest.TestCase):
         defaults = os.path.join(self.tmp, "defaults")
         with open(defaults, "w") as fh:
             fh.write("repo: \nref: main\non_calendar: hourly\n")
-        rc = site_fetch.main(["--site-yaml", os.path.join(self.tmp, "nope.yaml"),
-                              "--user-persist", self.user,
-                              "--defaults", defaults])
+        rc = site_fetch.main(
+            [
+                "--site-yaml",
+                os.path.join(self.tmp, "nope.yaml"),
+                "--user-persist",
+                self.user,
+                "--defaults",
+                defaults,
+            ]
+        )
         self.assertEqual(rc, 0)
 
     def test_end_to_end_and_idempotent(self):
@@ -197,9 +218,15 @@ class FetchCase(unittest.TestCase):
             site_fetch.API = api.base
             try:
                 rc = site_fetch.main(
-                    ["--site-yaml", self.write_site_yaml(),
-                     "--user-persist", self.user,
-                     "--defaults", os.path.join(self.tmp, "nope")])
+                    [
+                        "--site-yaml",
+                        self.write_site_yaml(),
+                        "--user-persist",
+                        self.user,
+                        "--defaults",
+                        os.path.join(self.tmp, "nope"),
+                    ]
+                )
             finally:
                 site_fetch.API = old_api
             self.assertEqual(rc, 0)
@@ -208,22 +235,28 @@ class FetchCase(unittest.TestCase):
             with open(os.path.join(self.user, ".site-sha")) as fh:
                 self.assertEqual(fh.read().strip(), sha)
             # code and plaintext never land
-            self.assertFalse(os.path.exists(
-                os.path.join(self.user, "deploy.sh")))
-            self.assertFalse(os.path.exists(
-                os.path.join(self.user, "secrets", "plain.env")))
-            mode = stat.S_IMODE(os.stat(
-                os.path.join(self.user, "secrets",
-                             "notify.sops.yaml")).st_mode)
+            self.assertFalse(os.path.exists(os.path.join(self.user, "deploy.sh")))
+            self.assertFalse(
+                os.path.exists(os.path.join(self.user, "secrets", "plain.env"))
+            )
+            mode = stat.S_IMODE(
+                os.stat(os.path.join(self.user, "secrets", "notify.sops.yaml")).st_mode
+            )
             self.assertEqual(mode, 0o600)
             # second run: unchanged, no more hits
             hits_before = len(api.hits)
             site_fetch.API = api.base
             try:
                 rc = site_fetch.main(
-                    ["--site-yaml", self.write_site_yaml(),
-                     "--user-persist", self.user,
-                     "--defaults", os.path.join(self.tmp, "nope")])
+                    [
+                        "--site-yaml",
+                        self.write_site_yaml(),
+                        "--user-persist",
+                        self.user,
+                        "--defaults",
+                        os.path.join(self.tmp, "nope"),
+                    ]
+                )
             finally:
                 site_fetch.API = old_api
             self.assertEqual(rc, 0)

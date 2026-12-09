@@ -8,12 +8,10 @@
 # Provenance: absorbs host.conf, update.conf, maintenance.conf,
 # tool-apps.conf and image.pin (see docs/site-yaml.md migration table).
 schema_version: 1
-
 # Local stop switch. true = converge validates the file but changes nothing
 # (receipt records "paused"). A host-local pause also exists:
 # /run/dxp4800-converge.pause (see docs/site-yaml.md).
 pause: false
-
 system:
   hostname: nas102
   timezone: Asia/Tokyo
@@ -33,24 +31,20 @@ system:
   # Bytes for ARC, MiB for zRAM.
   zfs_arc_max: 8589934592
   zram_size_mb: 8192
-
 storage:
   pools: [tank]
   mountpoints: [/mnt/tank]
   # Optional declarative ZFS data files (kept as data, referenced here).
   datasets_ref: datasets.yaml
   snapshot_policy_ref: snapshot-policy.yaml
-
 base_image:
   # Desired release tag. Digest/SHA verification reuses the Release-asset
   # mechanism (host tarball + SHA256SUMS); no digest field lives here.
   release: v0.1.0-alpha.13
-
 # Base-image reboot policy: manual | maintenance-window | immediate.
 # manual/maintenance-window record a pending-reboot receipt and notify;
 # immediate reboots after a successful slot deploy.
 reboot_policy: manual
-
 fetch:
   # Pull-GitOps source of the site repo snapshot (GitHub App, tarball
   # snapshot, stdlib + openssl, no git on the host).
@@ -64,7 +58,6 @@ fetch:
   client_id: Iv1.0123456789abcdef
   app_id: 123456
   installation_id: 12345678
-
 apps:
   # Site values per app. *.app.yaml (Public, canonical) stays the source of
   # the app's nature (smoke proof, privileges, scan waivers); here the site
@@ -115,7 +108,6 @@ apps:
       smb_tm_path: /mnt/timemachine
       smb_tm_user: tm-user
       smb_tm_max_size: 1024G
-
 maintenance:
   # Absorbs maintenance.conf (all items).
   smart:
@@ -133,11 +125,9 @@ maintenance:
     drive_warn_c: 50
     cpu_warn_c: 85
   fan_min_rpm: 0
-
 notify:
   # Encrypted secrets only by reference (never plaintext credentials here).
   secrets_ref: secrets/notify.sops.yaml
-
 prune:
   # Image GC: above this /var/lib/containers usage, drop old unused images.
   disk_pressure_threshold_percent: 85

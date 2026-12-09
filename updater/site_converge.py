@@ -24,6 +24,7 @@ Phases (instruction §3): validate -> base image -> apps -> runtime config
 application never reports success, and an empty result never overwrites a
 good generation (last-known-good stays).
 """
+
 from __future__ import annotations
 
 import argparse
@@ -42,17 +43,11 @@ import site_generate  # noqa: E402
 import site_schema  # noqa: E402
 
 USER_PERSIST = os.environ.get("DXP4800_USER_PERSIST", "/persist/user-persist")
-SYSTEM_PERSIST = os.environ.get(
-    "DXP4800_SYSTEM_PERSIST", "/persist/system-persist"
-)
+SYSTEM_PERSIST = os.environ.get("DXP4800_SYSTEM_PERSIST", "/persist/system-persist")
 STATE_DIR = os.environ.get("DXP4800_STATE_DIR", "/persist/dxp4800-converge")
 RUN_DIR = os.environ.get("DXP4800_RUN_DIR", "/run")
-VERSION_FILE = os.environ.get(
-    "DXP4800_IMAGE_VERSION_FILE", "/etc/dxp4800-version"
-)
-UPDATE_SH = os.environ.get(
-    "DXP4800_UPDATE_SH", "/usr/libexec/dxp4800/site/update-slot"
-)
+VERSION_FILE = os.environ.get("DXP4800_IMAGE_VERSION_FILE", "/etc/dxp4800-version")
+UPDATE_SH = os.environ.get("DXP4800_UPDATE_SH", "/usr/libexec/dxp4800/site/update-slot")
 PODMAN = os.environ.get("DXP4800_PODMAN_BIN", "podman")
 SYSTEMCTL = os.environ.get("DXP4800_SYSTEMCTL_BIN", "systemctl")
 RELEASE_BASE = os.environ.get(
@@ -166,10 +161,7 @@ def snapshot_generation(gen_dir: str) -> dict[str, bytes]:
 
 
 def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
-    stamp = (
-        datetime.datetime.now(datetime.timezone.utc)
-        .strftime("%Y%m%dT%H%M%SZ")
-    )
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     gen_name = f"gen-{stamp}-{meta['yaml_sha'][:12]}"
     staging = os.path.join(SYSTEM_PERSIST, f".staging-{os.getpid()}")
     if os.path.exists(staging):
@@ -190,8 +182,9 @@ def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
                     except OSError:
                         pass
         meta_blob = json.dumps(meta, indent=2, sort_keys=True) + "\n"
-        with open(os.path.join(staging, "generation.json"), "w",
-                  encoding="utf-8") as fh:
+        with open(
+            os.path.join(staging, "generation.json"), "w", encoding="utf-8"
+        ) as fh:
             fh.write(meta_blob)
         final = os.path.join(SYSTEM_PERSIST, gen_name)
         if os.path.exists(final):
@@ -214,8 +207,9 @@ def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
 
 
 def run_cmd(argv: list[str], what: str) -> subprocess.CompletedProcess:
-    proc = subprocess.run(argv, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True)
+    proc = subprocess.run(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
     if proc.returncode != 0:
         raise RuntimeError(
             f"{what} failed (exit {proc.returncode}): "
@@ -305,10 +299,7 @@ def main(argv: list[str] | None = None) -> int:
         "refused": [],
         "notes": [],
     }
-    stamp = (
-        datetime.datetime.now(datetime.timezone.utc)
-        .strftime("%Y%m%dT%H%M%SZ")
-    )
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
     if not os.path.isfile(args.config):
         err(f"config not found: {args.config} (nothing changed)")
@@ -328,8 +319,7 @@ def main(argv: list[str] | None = None) -> int:
         for item in errors:
             err(f"schema: {item}")
         err("schema validation failed (fail-closed: nothing changed)")
-        write_receipt(f"converge-{stamp}-invalid.json",
-                      {**receipt, "refused": errors})
+        write_receipt(f"converge-{stamp}-invalid.json", {**receipt, "refused": errors})
         return 2
 
     yaml_sha = hashlib.sha256(raw).hexdigest()
@@ -337,8 +327,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if data.get("pause") or os.path.exists(os.path.join(RUN_DIR, PAUSE_FILE)):
         log("paused (config flag or host-local pause file); changing nothing")
-        write_receipt(f"converge-{stamp}-paused.json",
-                      {**receipt, "notes": ["paused"]})
+        write_receipt(f"converge-{stamp}-paused.json", {**receipt, "notes": ["paused"]})
         return 0
 
     # Reconcile an in-flight base update: did the gate bless it, or roll back?
@@ -347,32 +336,35 @@ def main(argv: list[str] | None = None) -> int:
     receipt["running_release"] = running
     if isinstance(pending, dict) and pending.get("release"):
         if norm_release(running) == norm_release(pending["release"]):
-            receipt["notes"].append(
-                f"base {running} arrived (pending cleared)"
-            )
+            receipt["notes"].append(f"base {running} arrived (pending cleared)")
             try:
                 os.remove(os.path.join(STATE_DIR, PENDING_BASE_FILE))
             except OSError:
                 pass
         else:
-            rejected = {"release": pending["release"],
-                        "declaration_sha": pending.get("declaration_sha"),
-                        "observed_running": running}
+            rejected = {
+                "release": pending["release"],
+                "declaration_sha": pending.get("declaration_sha"),
+                "observed_running": running,
+            }
             write_state(REJECTED_BASE_FILE, rejected)
             try:
                 os.remove(os.path.join(STATE_DIR, PENDING_BASE_FILE))
             except OSError:
                 pass
-            note = (f"base {pending['release']} did not bless "
-                    f"(running {running}); recorded as rejected, "
-                    "will not retry until the declaration changes")
+            note = (
+                f"base {pending['release']} did not bless "
+                f"(running {running}); recorded as rejected, "
+                "will not retry until the declaration changes"
+            )
             log(note)
             receipt["notes"].append(note)
             receipt["refused"].append(f"base {pending['release']}: gate fallback")
 
     last_decl_state = read_state(DECLARATION_FILE)
-    last_decl_sha = last_decl_state.get("sha") if isinstance(
-        last_decl_state, dict) else None
+    last_decl_sha = (
+        last_decl_state.get("sha") if isinstance(last_decl_state, dict) else None
+    )
     rejected = read_state(REJECTED_BASE_FILE)
     want_release = data["base_image"]["release"]
 
@@ -380,11 +372,15 @@ def main(argv: list[str] | None = None) -> int:
     base_action = "none"
     tarball_path = tarball_hex = None
     if norm_release(running) != norm_release(want_release):
-        if (isinstance(rejected, dict)
-                and norm_release(rejected.get("release")) == norm_release(want_release)
-                and rejected.get("declaration_sha") == yaml_sha):
-            note = (f"base {want_release} was rejected by the gate and the "
-                    "declaration is unchanged; not retrying")
+        if (
+            isinstance(rejected, dict)
+            and norm_release(rejected.get("release")) == norm_release(want_release)
+            and rejected.get("declaration_sha") == yaml_sha
+        ):
+            note = (
+                f"base {want_release} was rejected by the gate and the "
+                "declaration is unchanged; not retrying"
+            )
             log(note)
             receipt["refused"].append(f"base {want_release}: rejected, unchanged")
         else:
@@ -393,11 +389,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # --- apps set (pulls happen after the generation swap) ---
     apps_prev_state = read_state(APPS_FILE)
-    apps_prev = apps_prev_state.get("enabled", []) if isinstance(
-        apps_prev_state, dict) else []
+    apps_prev = (
+        apps_prev_state.get("enabled", []) if isinstance(apps_prev_state, dict) else []
+    )
     want_enabled = sorted(a["name"] for a in data["apps"] if a.get("enabled"))
-    want_images = {a["name"]: a["image"] for a in data["apps"]
-                   if a.get("enabled")}
+    want_images = {a["name"]: a["image"] for a in data["apps"] if a.get("enabled")}
 
     # --- generate phase (pure; old generation untouched until swap) ---
     try:
@@ -414,17 +410,15 @@ def main(argv: list[str] | None = None) -> int:
     old_snap = snapshot_generation(cur) if cur else {}
     new_snap = {p: c for p, (c, _m) in files.items()}
     changed = sorted(
-        {p for p in set(old_snap) | set(new_snap)
-         if old_snap.get(p) != new_snap.get(p)}
+        {p for p in set(old_snap) | set(new_snap) if old_snap.get(p) != new_snap.get(p)}
     )
     receipt["changed"] = changed
 
     stopped = sorted(set(apps_prev) - set(want_enabled))
     receipt["apps_stop"] = stopped
-    receipt["apps_start"] = sorted(
-        set(want_enabled) - set(apps_prev)
-    ) + sorted(
-        n for n in want_enabled
+    receipt["apps_start"] = sorted(set(want_enabled) - set(apps_prev)) + sorted(
+        n
+        for n in want_enabled
         if any(p.startswith("quadlets/") and n in p for p in changed)
     )
 
@@ -433,8 +427,7 @@ def main(argv: list[str] | None = None) -> int:
         for path in changed:
             log(f"  change: {path}")
         if base_action == "deploy":
-            log(f"dry-run: would deploy base {want_release} "
-                f"(running {running})")
+            log(f"dry-run: would deploy base {want_release} (running {running})")
         for name in want_enabled:
             log(f"dry-run: would pull {name} {want_images[name]}")
         for name in stopped:
@@ -442,17 +435,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # Fast path: declaration already converged and generation matches.
-    if (last_decl_sha == yaml_sha and not changed
-            and base_action == "none" and not stopped
-            and not receipt["apps_start"]):
+    if (
+        last_decl_sha == yaml_sha
+        and not changed
+        and base_action == "none"
+        and not stopped
+        and not receipt["apps_start"]
+    ):
         log("no-change converge (declaration already applied)")
         write_receipt(f"converge-{stamp}-nochange.json", receipt)
         return 0
 
     # --- swap generation, restart only affected services ---
     try:
-        meta = {"yaml_sha": yaml_sha, "source": args.config,
-                "fingerprint": fingerprint}
+        meta = {"yaml_sha": yaml_sha, "source": args.config, "fingerprint": fingerprint}
         write_generation(files, meta)
     except OSError as exc:
         err(f"generation swap failed: {exc} (old generation kept)")
@@ -461,27 +457,32 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        unit_changes = any(
-            p.startswith(("quadlets/", "timers/")) for p in changed
-        )
+        unit_changes = any(p.startswith(("quadlets/", "timers/")) for p in changed)
         if unit_changes:
             run_cmd([SYSTEMCTL, "daemon-reload"], "daemon-reload")
         for name in stopped:
-            run_cmd([SYSTEMCTL, "stop", f"dxp4800-app-{name}.service"],
-                    f"stop disabled {name}")
+            run_cmd(
+                [SYSTEMCTL, "stop", f"dxp4800-app-{name}.service"],
+                f"stop disabled {name}",
+            )
             try:
-                run_cmd([SYSTEMCTL, "disable", f"dxp4800-app-{name}.service"],
-                        f"disable {name}")
+                run_cmd(
+                    [SYSTEMCTL, "disable", f"dxp4800-app-{name}.service"],
+                    f"disable {name}",
+                )
             except RuntimeError:
                 pass
         for name in receipt["apps_start"]:
-            run_cmd([SYSTEMCTL, "enable", f"dxp4800-app-{name}.service"],
-                    f"enable {name}")
-            run_cmd([SYSTEMCTL, "restart", f"dxp4800-app-{name}.service"],
-                    f"start {name}")
+            run_cmd(
+                [SYSTEMCTL, "enable", f"dxp4800-app-{name}.service"], f"enable {name}"
+            )
+            run_cmd(
+                [SYSTEMCTL, "restart", f"dxp4800-app-{name}.service"], f"start {name}"
+            )
         if any(p.startswith("network/") for p in changed):
-            run_cmd([SYSTEMCTL, "restart", "systemd-networkd.service"],
-                    "restart networkd")
+            run_cmd(
+                [SYSTEMCTL, "restart", "systemd-networkd.service"], "restart networkd"
+            )
     except RuntimeError as exc:
         err(f"{exc} (generation swapped; service state needs attention)")
         receipt["refused"].append(f"service: {exc}")
@@ -508,8 +509,7 @@ def main(argv: list[str] | None = None) -> int:
         workdir = tempfile.mkdtemp(prefix="site-converge-base-", dir=STATE_DIR)
         try:
             try:
-                tarball_path, tarball_hex = fetch_base_release(
-                    want_release, workdir)
+                tarball_path, tarball_hex = fetch_base_release(want_release, workdir)
             except Exception as exc:  # noqa: BLE001 - loud
                 err(f"base fetch failed: {exc} (nothing deployed)")
                 receipt["refused"].append(f"base {want_release}: fetch failed")
@@ -521,23 +521,35 @@ def main(argv: list[str] | None = None) -> int:
                 write_receipt(f"converge-{stamp}-failed.json", receipt)
                 return 1
             try:
-                run_cmd([UPDATE_SH, "--slot", "auto", "--image", tarball_path,
-                         "--sha256", tarball_hex, "--yes"], "slot deploy")
+                run_cmd(
+                    [
+                        UPDATE_SH,
+                        "--slot",
+                        "auto",
+                        "--image",
+                        tarball_path,
+                        "--sha256",
+                        tarball_hex,
+                        "--yes",
+                    ],
+                    "slot deploy",
+                )
             except RuntimeError as exc:
                 err(f"{exc} (slot deploy failed)")
                 receipt["refused"].append(f"base {want_release}: slot failed")
                 write_receipt(f"converge-{stamp}-failed.json", receipt)
                 return 1
-            write_state(PENDING_BASE_FILE,
-                        {"release": want_release, "declaration_sha": yaml_sha})
+            write_state(
+                PENDING_BASE_FILE,
+                {"release": want_release, "declaration_sha": yaml_sha},
+            )
             policy = data["reboot_policy"]
             if policy == "immediate" and not NO_REBOOT:
                 log(f"rebooting into {want_release} (policy immediate)")
                 subprocess.run([SYSTEMCTL, "reboot"], check=False)
             else:
                 reboot_pending = True
-                note = (f"base {want_release} staged; reboot pending "
-                        f"(policy {policy})")
+                note = f"base {want_release} staged; reboot pending (policy {policy})"
                 log(note)
                 receipt["notes"].append(note)
         finally:

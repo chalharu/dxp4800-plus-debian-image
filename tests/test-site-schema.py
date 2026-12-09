@@ -4,6 +4,7 @@
 Run: python3 tests/test-site-schema.py
 Exit nonzero on any failure (suitable for run-static-checks.sh).
 """
+
 import copy
 import os
 import sys
@@ -82,9 +83,7 @@ def valid_doc():
 class TestSiteSchema(unittest.TestCase):
     def assert_invalid(self, doc, needle):
         errors = site_schema.validate(doc)
-        self.assertTrue(
-            errors, f"expected failure containing {needle!r}, got clean"
-        )
+        self.assertTrue(errors, f"expected failure containing {needle!r}, got clean")
         self.assertTrue(
             any(needle in e for e in errors),
             f"expected {needle!r} in {errors}",
@@ -178,9 +177,7 @@ class TestSiteSchema(unittest.TestCase):
 
     def test_placeholder_digest_rejected(self):
         doc = valid_doc()
-        doc["apps"][0]["image"] = (
-            "ghcr.io/example/dxp4800-smart@sha256:" + "0" * 64
-        )
+        doc["apps"][0]["image"] = "ghcr.io/example/dxp4800-smart@sha256:" + "0" * 64
         self.assert_invalid(doc, "placeholder digest")
 
     def test_unknown_app_rejected(self):

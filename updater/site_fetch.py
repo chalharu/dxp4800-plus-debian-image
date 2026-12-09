@@ -26,12 +26,11 @@ logs; errors are redacted.
 Idempotent: the fetched commit SHA is recorded in .site-sha; an unchanged
 SHA exits 0 without touching anything (so the path unit stays silent).
 """
+
 from __future__ import annotations
 
 import argparse
 import base64
-import hashlib
-import io
 import json
 import os
 import subprocess
@@ -135,8 +134,9 @@ def mint_jwt(key_path: str, iss: str) -> str:
     return f"{header}.{payload}.{b64url(proc.stdout)}"
 
 
-def api_json(method: str, url: str, token: str | None = None,
-             payload: dict | None = None) -> dict:
+def api_json(
+    method: str, url: str, token: str | None = None, payload: dict | None = None
+) -> dict:
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "dxp4800-site-fetch/1.0",
@@ -182,9 +182,7 @@ def download_tarball(repo: str, sha: str, token: str, dest: str) -> None:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=300) as resp, open(
-            dest, "wb"
-        ) as fh:
+        with urllib.request.urlopen(req, timeout=300) as resp, open(dest, "wb") as fh:
             while True:
                 chunk = resp.read(65536)
                 if not chunk:
@@ -203,7 +201,7 @@ def allowed_member(name: str) -> str | None:
     if rel in ALLOW_TOP:
         return rel
     if rel.startswith("secrets/") and rel.endswith(ALLOW_SECRETS_SUFFIX):
-        rest = rel[len("secrets/"):]
+        rest = rel[len("secrets/") :]
         if "/" not in rest and rest:
             return rel
     return None
@@ -219,9 +217,7 @@ def extract_allowlisted(tarball: str, staging: str) -> list[str]:
             if dest_rel is None:
                 continue
             dest = os.path.join(staging, dest_rel)
-            if not os.path.abspath(dest).startswith(
-                os.path.abspath(staging) + os.sep
-            ):
+            if not os.path.abspath(dest).startswith(os.path.abspath(staging) + os.sep):
                 continue
             os.makedirs(os.path.dirname(dest) or staging, exist_ok=True)
             with tar.extractfile(member) as src, open(dest, "wb") as fh:
@@ -237,11 +233,9 @@ def extract_allowlisted(tarball: str, staging: str) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pull the site snapshot.")
-    parser.add_argument("--site-yaml",
-                        default="/persist/user-persist/site.yaml")
+    parser.add_argument("--site-yaml", default="/persist/user-persist/site.yaml")
     parser.add_argument("--user-persist", default="/persist/user-persist")
-    parser.add_argument("--defaults",
-                        default="/etc/dxp4800/site-fetch.defaults")
+    parser.add_argument("--defaults", default="/etc/dxp4800/site-fetch.defaults")
     args = parser.parse_args(argv)
 
     try:
@@ -310,8 +304,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         for rel in placed:
             dest = os.path.join(args.user_persist, rel)
-            os.makedirs(os.path.dirname(dest) or args.user_persist,
-                        exist_ok=True)
+            os.makedirs(os.path.dirname(dest) or args.user_persist, exist_ok=True)
             mode = 0o600 if rel.startswith("secrets/") else 0o644
             os.replace(os.path.join(staging, rel), dest)
             os.chmod(dest, mode)

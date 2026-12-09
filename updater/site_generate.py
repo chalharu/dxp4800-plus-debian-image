@@ -271,7 +271,10 @@ _SMB_TEMPLATE_CANDIDATES = (
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "smb.conf.tmpl"),
     os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
-        "..", "site-services", "samba", "smb.conf.tmpl",
+        "..",
+        "site-services",
+        "samba",
+        "smb.conf.tmpl",
     ),
 )
 
@@ -300,8 +303,7 @@ def render_smb_conf(config: dict) -> bytes:
 
     leftovers = sorted(set(_re.findall(r"@SMB_[A-Z_]+@", rendered)))
     if leftovers:
-        raise RuntimeError(
-            f"samba smb.conf has unfilled placeholders: {leftovers}")
+        raise RuntimeError(f"samba smb.conf has unfilled placeholders: {leftovers}")
     return rendered.encode()
 
 
@@ -337,8 +339,7 @@ def render_app_quadlet(app: dict) -> str:
     if name in _APP_ENV_FILE and app.get("secrets_ref"):
         env_file = f"EnvironmentFile={_APP_ENV_FILE[name]}\n"
     requires = config.pop("requires_mounts_for", "")
-    requires_mounts_for = (
-        f"RequiresMountsFor={requires}\n" if requires else "")
+    requires_mounts_for = f"RequiresMountsFor={requires}\n" if requires else ""
     if name == "iscsi":
         # The setup script is public code shipped in the image
         # (/usr/libexec/dxp4800/iscsi-apply); mount it as the container
@@ -356,13 +357,10 @@ def render_app_quadlet(app: dict) -> str:
             config["volume"] = (existing + " " + mount).strip()
     container_name = config.pop("container_name", name)
     user = config.pop("user", "")
-    publish = "".join(
-        f"PublishPort={p}\n" for p in config.pop("publish", "").split())
-    volumes = "".join(
-        f"Volume={v}\n" for v in config.pop("volume", "").split())
+    publish = "".join(f"PublishPort={p}\n" for p in config.pop("publish", "").split())
+    volumes = "".join(f"Volume={v}\n" for v in config.pop("volume", "").split())
     exec_line = config.pop("exec", _APP_EXEC.get(name, ""))
-    env_lines = "".join(
-        f"Environment={k}={v}\n" for k, v in sorted(config.items()))
+    env_lines = "".join(f"Environment={k}={v}\n" for k, v in sorted(config.items()))
     return _APP_CONTAINER_TEMPLATE.format(
         name=name,
         requires_mounts_for=requires_mounts_for,
@@ -420,8 +418,7 @@ def gen_apps(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
                 smart = data["maintenance"]["smart"]
                 lines.append(f"WARN_PENDING={smart['warn_pending']}")
                 lines.append(f"WARN_REALLOCATED={smart['warn_reallocated']}")
-                lines.append(
-                    f"WARN_UNCORRECTABLE={smart['warn_uncorrectable']}")
+                lines.append(f"WARN_UNCORRECTABLE={smart['warn_uncorrectable']}")
                 lines.append("STATE_DIR=/persist/dxp4800-smart")
             elif name == "borg":
                 lines.append("STATE_DIR=/persist/dxp4800-borg")
@@ -453,9 +450,7 @@ def gen_notify(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
     }
     missing = [k for k in required if k not in keys]
     if missing:
-        raise RuntimeError(
-            "notify secrets incomplete, missing: " + ", ".join(missing)
-        )
+        raise RuntimeError("notify secrets incomplete, missing: " + ", ".join(missing))
     return {"secrets/notify.env": (dotenv.encode(), 0o600)}
 
 
@@ -492,7 +487,9 @@ def gen_maint(data: dict) -> dict[str, tuple[bytes, int]]:
         f"SMART_WARN_REALLOCATED={smart['warn_reallocated']}",
         f"SMART_WARN_UNCORRECTABLE={smart['warn_uncorrectable']}",
     ]
-    return {"services/site-maintenance.env": (("\n".join(lines) + "\n").encode(), 0o644)}
+    return {
+        "services/site-maintenance.env": (("\n".join(lines) + "\n").encode(), 0o644)
+    }
 
 
 def render_all(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
