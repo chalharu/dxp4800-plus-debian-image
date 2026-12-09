@@ -10,11 +10,13 @@ module is compiled on the build host against the image kernel headers),
 ```sh
 ./builder/build.sh --format all
 ./tools/build-tool-images.sh --dry-run   # plan first
-sudo ./tools/build-tool-images.sh        # rootful podman; stays loaded + saved to out/
+sudo ./tools/build-tool-images.sh
+# rootful podman; images stay loaded, tarballs saved to out/
 ls out/
 # dxp4800-host_0.1.0.raw   bootable disk image (QEMU; also the rescue image)
 # dxp4800-host_0.1.0.tar.gz   gzip rootfs payload (updater)
-# dxp4800-tool-smart_0.1.0.tar.gz (+ -iscsi, -borg)   podman-loadable tool images
+# dxp4800-tool-smart_0.1.0.tar.gz (+ -iscsi, -borg):
+# podman-loadable tool images
 # manifest-disk.json, manifest-tar.json   per-format package manifests
 # SHA256SUMS, SHA256SUMS.tools, sbom-<version>.spdx.json   added by CI after the build
 ```

@@ -45,13 +45,13 @@ stable version identity.
    On success the tag page carries the Release with these assets:
    - `dxp4800-host_<version>.tar.gz` — slot deployment payload
      (updater input; plain `.tar` stays accepted)
-    - `dxp4800-tool-smart_<version>.tar.gz`,
-      `dxp4800-tool-iscsi_<version>.tar.gz`,
-      `dxp4800-tool-borg_<version>.tar.gz` — `podman load`-ready tool
-      images (smartmontools / LIO targetcli / borg); the site deploy
-      loads them from this Release and verifies them against SHA256SUMS
-      (the iscsi image has no live consumer yet — acceptance is the CI
-      load+smoke only, no hardware proof is claimed)
+   - `dxp4800-tool-smart_<version>.tar.gz`,
+     `dxp4800-tool-iscsi_<version>.tar.gz`,
+     `dxp4800-tool-borg_<version>.tar.gz` — `podman load`-ready tool
+     images (smartmontools / LIO targetcli / borg); the site deploy
+     loads them from this Release and verifies them against SHA256SUMS
+     (the iscsi image has no live consumer yet — acceptance is the CI
+     load+smoke only, no hardware proof is claimed)
    - `dxp4800-host_<version>.raw.zst` — zstd-compressed disk image
      (QEMU / rescue use; skipped with a loud warning if it exceeds the
      2 GiB per-asset limit, everything else still publishes)
