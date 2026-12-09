@@ -61,9 +61,10 @@ jobs:
           VERSION="$(grep -E '^version: ' "tools/tool-images/dxp4800-${APP}.app.yaml" | awk '{print $2}')"
           IMAGE="$(grep -E '^image: ' "tools/tool-images/dxp4800-${APP}.app.yaml" | awk '{print $2}')"
           [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-p[0-9]+$ ]] \
-            || { echo "error: bad app version in dxp4800-${APP}.app.yaml: '${VERSION}' (expected <upstream>-p<N>)" >&2; exit 1; }
-          [[ "${IMAGE}" == "ghcr.io/chalharu/dxp4800-${APP}:${VERSION}" ]] \
-            || { echo "error: image ref must be ghcr.io/chalharu/dxp4800-${APP}:${VERSION}, got '${IMAGE}'" >&2; exit 1; }
+            || { echo "error: bad version '${VERSION}' (want <upstream>-p<N>)" >&2; exit 1; }
+          WANT="ghcr.io/chalharu/dxp4800-${APP}:${VERSION}"
+          [[ "${IMAGE}" == "${WANT}" ]] \
+            || { echo "error: image ref must be ${WANT}, got '${IMAGE}'" >&2; exit 1; }
           echo "app version: ${VERSION}"
           echo "APP_VERSION=${VERSION}" >> "${GITHUB_ENV}"
           echo "APP_IMAGE=${IMAGE}" >> "${GITHUB_ENV}"
@@ -117,9 +118,11 @@ jobs:
           echo "${OUT}"
           # Rebuild is cheap and identical (deterministic pins); the push
           # above tags and pushes the proven bytes. Record the digest.
-          DIGEST="$(sudo podman image inspect "${APP_IMAGE}" --format '{{index .RepoDigests 0}}' 2>/dev/null | cut -d@ -f2 || true)"
+          DIGEST="$(sudo podman image inspect "${APP_IMAGE}" \
+            --format '{{index .RepoDigests 0}}' 2>/dev/null | cut -d@ -f2 || true)"
           if [[ -z "${DIGEST}" ]]; then
-            DIGEST="$(grep -oE 'digest: sha256:[0-9a-f]{64}' <<< "${OUT}" | head -n 1 | awk '{print $2}' || true)"
+            DIGEST="$(grep -oE 'digest: sha256:[0-9a-f]{64}' <<< "${OUT}" \
+              | head -n 1 | awk '{print $2}' || true)"
           fi
           [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] \
             || { echo "error: could not determine pushed digest for ${APP_IMAGE}" >&2; exit 1; }
@@ -136,11 +139,13 @@ jobs:
         run: |
           set -euo pipefail
           APP="${{ matrix.app }}"
-          VIS="$(gh api "/users/chalharu/packages/container/dxp4800-${APP}" --jq .visibility 2>/dev/null || echo unknown)"
+          PKG="/users/chalharu/packages/container/dxp4800-${APP}"
+          VIS="$(gh api "${PKG}" --jq .visibility 2>/dev/null || echo unknown)"
           if [[ "${VIS}" != "public" ]]; then
-            echo "package visibility is '${VIS}': setting public (hosts pull without auth)"
-            gh api -X PATCH "/user/packages/container/dxp4800-${APP}" -f visibility=public \
-              || { echo "error: could not set package visibility to public for dxp4800-${APP} (one-time manual step in the GHCR package settings, then re-run)" >&2; exit 1; }
+            echo "visibility '${VIS}': setting public (hosts pull without auth)"
+            gh api -X PATCH "/user/packages/container/dxp4800-${APP}" \
+              -f visibility=public \
+              || { echo "error: cannot publish dxp4800-${APP} as public" >&2; exit 1; }
           else
             echo "package dxp4800-${APP} is already public"
           fi
