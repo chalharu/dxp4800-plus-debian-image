@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Fixture tests for updater/site_converge.py + site_generate.py.
+
+Hermetic: temp dirs, stub podman/systemctl/update-sh/sops, file:// release
+base, no root, no network. Exit nonzero on failure.
+"""
+import copy
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "updater"))
+import site_schema  # noqa: E402  (imported for parity with converge)
+
+CONVERGE = os.path.join(
+    os.path.dirname(__file__), "..", "updater", "site_converge.py"
+)
+DIGEST_A = "a" * 64
+DIGEST_B = "b" * 64
+
+
+def base_doc():
+    return {
+        "schema_version": 1,
+        "pause": False,
+        "system": {
+            "hostname": "nas102",
+            "timezone": "Asia/Tokyo",
+            "admin": {"user": "siteadmin", "ssh_key_ref": "admin.pub"},
+            "network": {
+                "interfaces": {
+                    "enp6s0": {
+                        "address": "203.0.113.12/24",
+                        "gateway": "203.0.113.1",
+                        "dns": ["203.0.113.1"],
+                    }
+                }
+            },
+            "zfs_arc_max": 8589934592,
+            "zram_size_mb": 8192,
+        },
+        "storage": {"pools": ["tank"], "mountpoints": ["/mnt/tank"]},
+        "base_image": {"release": "v0.1.0-alpha.13"},
+        "reboot_policy": "manual",
+        "fetch": {
+            "repo": "example/dxp4800-plus-homelab",
+            "ref": "main",
+            "on_calendar": "hourly",
+            "installation_id": 42,
+        },
+        "apps": [
+            {
+                "name": "smart",
+                "image": f"ghcr.io/example/dxp4800-smart@sha256:{DIGEST_A}",
+                "enabled": True,
+                "network": "none",
+                "devices": ["/dev/disk/by-id/ata-X"],
+                "capabilities": ["SYS_RAWIO"],
+            },
+            {
+                "name": "borg",
+                "image": f"ghcr.io/example/dxp4800-borg@sha256:{DIGEST_B}",
+                "enabled": False,
+                "network": "none",
+                "devices": [],
+                "capabilities": [],
+            },
+        ],
+        "maintenance": {
+            "smart": {
+                "on_calendar": "daily",
+                "on_boot": True,
+                "warn_pending": 16,
+                "warn_reallocated": 8,
+                "warn_uncorrectable": 1,
+            },
+            "scrub": {"on_calendar": "Sun *-*-1..7 02:00:00"},
+            "tempmon": {"interval": "5min", "drive_warn_c": 50,
+                        "cpu_warn_c": 85},
+            "fan_min_rpm": 0,
+        },
+        "notify": {"secrets_ref": "secrets/notify.sops.yaml"},
+        "prune": {"disk_pressure_threshold_percent": 85},
+    }
+
+
+ENV_DOTENV = """\
+REPORT_EMAIL_FROM=a@example.invalid
+REPORT_EMAIL_TO=b@example.invalid
+GMAIL_CLIENT_ID=cid
+GMAIL_CLIENT_SECRET=sec
+GMAIL_REFRESH_TOKEN=tok
+LINE_CHANNEL_TOKEN=line
+LINE_NOTIFY_ID=nid
+"""
+
+
+class ConvergeCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="converge-test-")
+        self.user = os.path.join(self.tmp, "user-persist")
+        self.system = os.path.join(self.tmp, "system-persist")
+        self.state = os.path.join(self.tmp, "state")
+        self.run = os.path.join(self.tmp, "run")
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.user)
+        os.makedirs(self.system)
+        os.makedirs(self.state)
+        os.makedirs(self.run)
+        os.makedirs(self.bin)
+        os.makedirs(os.path.join(self.user, "secrets"))
+        with open(os.path.join(self.user, "admin.pub"), "w") as fh:
+            fh.write("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 test@example.invalid\n")
+        with open(os.path.join(self.user, "secrets", "notify.sops.yaml"),
+                  "w") as fh:
+            fh.write("ENC[DUMMY]\n")
+        self.version_file = os.path.join(self.tmp, "dxp4800-version")
+        with open(self.version_file, "w") as fh:
+            fh.write("IMAGE_VERSION=v0.1.0-alpha.13\n")
+        self.calls = os.path.join(self.tmp, "calls.log")
+        self._stub("podman", "exit 0\n")
+        self._stub("systemctl", "exit 0\n")
+        self._stub("update-slot", "exit 0\n")
+        self._stubsops()
+        self.env = dict(os.environ)
+        self.env.update(
+            {
+                "DXP4800_USER_PERSIST": self.user,
+                "DXP4800_SYSTEM_PERSIST": self.system,
+                "DXP4800_STATE_DIR": self.state,
+                "DXP4800_RUN_DIR": self.run,
+                "DXP4800_IMAGE_VERSION_FILE": self.version_file,
+                "DXP4800_UPDATE_SH": os.path.join(self.bin, "update-slot"),
+                "DXP4800_PODMAN_BIN": os.path.join(self.bin, "podman"),
+                "DXP4800_SYSTEMCTL_BIN": os.path.join(self.bin, "systemctl"),
+                "DXP4800_NO_REBOOT": "1",
+                "SOPS_BIN": os.path.join(self.bin, "sops"),
+                "DXP4800_NOTIFY_SEND": "",
+            }
+        )
+
+    def _stub(self, name, body):
+        path = os.path.join(self.bin, name)
+        with open(path, "w") as fh:
+            fh.write("#!/usr/bin/env bash\n")
+            fh.write(f'echo "{name} $@" >> "{self.calls}"\n')
+            fh.write(body)
+        os.chmod(path, 0o755)
+
+    def _stubsops(self):
+        path = os.path.join(self.bin, "sops")
+        with open(path, "w") as fh:
+            fh.write("#!/usr/bin/env bash\n")
+            fh.write(f'echo "sops $@" >> "{self.calls}"\n')
+            fh.write("cat <<'DOTENV_EOF'\n")
+            fh.write(ENV_DOTENV)
+            fh.write("DOTENV_EOF\n")
+        os.chmod(path, 0o755)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_config(self, doc):
+        import yaml
+
+        path = os.path.join(self.tmp, "site.yaml")
+        with open(path, "w") as fh:
+            yaml.safe_dump(doc, fh)
+        return path
+
+    def run_converge(self, config, *extra):
+        proc = subprocess.run(
+            [sys.executable, CONVERGE, "--config", config, *extra],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self.env,
+        )
+        return proc
+
+    def test_happy_path(self):
+        proc = self.run_converge(self.write_config(base_doc()))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        current = os.path.join(self.system, "current")
+        self.assertTrue(os.path.islink(current))
+        gen = os.readlink(current)
+        with open(os.path.join(self.system, gen, "hostname")) as fh:
+            self.assertEqual(fh.read(), "nas102\n")
+        with open(os.path.join(self.system, gen,
+                               "network", "10-site-enp6s0.network")) as fh:
+            body = fh.read()
+            self.assertIn("Address=203.0.113.12/24", body)
+        with open(os.path.join(self.system, gen, "userdb",
+                               "siteadmin.user")) as fh:
+            record = json.load(fh)
+            self.assertEqual(record["uid"], 1600)
+            self.assertIn("sudo", record["memberOfGroups"])
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.system, gen, "gate", "zfs-pools.conf")))
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.system, gen, "quadlets",
+                         "dxp4800-app-smart.container")))
+        self.assertFalse(os.path.isfile(
+            os.path.join(self.system, gen, "quadlets",
+                         "dxp4800-app-borg.container")))
+        mode = stat.S_IMODE(os.stat(
+            os.path.join(self.system, gen, "secrets", "notify.env")).st_mode)
+        self.assertEqual(mode, 0o600)
+        with open(os.path.join(self.state, "declaration.sha")) as fh:
+            self.assertEqual(len(json.load(fh)["sha"]), 64)
+        calls = open(self.calls).read()
+        self.assertIn("podman pull", calls)
+        self.assertIn("daemon-reload", calls)
+
+    def test_invalid_config_exit2_no_generation(self):
+        doc = base_doc()
+        doc["system"]["hostname"] = "BAD_NAME"
+        proc = self.run_converge(self.write_config(doc))
+        self.assertEqual(proc.returncode, 2)
+        self.assertFalse(os.path.islink(os.path.join(self.system, "current")))
+
+    def test_unknown_key_exit2(self):
+        doc = base_doc()
+        doc["nope"] = 1
+        proc = self.run_converge(self.write_config(doc))
+        self.assertEqual(proc.returncode, 2)
+
+    def test_pause_flag_changes_nothing(self):
+        doc = base_doc()
+        doc["pause"] = True
+        proc = self.run_converge(self.write_config(doc))
+        self.assertEqual(proc.returncode, 0)
+        self.assertFalse(os.path.islink(os.path.join(self.system, "current")))
+
+    def test_pause_file_changes_nothing(self):
+        open(os.path.join(self.run, "dxp4800-converge.pause"), "w").close()
+        proc = self.run_converge(self.write_config(base_doc()))
+        self.assertEqual(proc.returncode, 0)
+        self.assertFalse(os.path.islink(os.path.join(self.system, "current")))
+
+    def test_dry_run_changes_nothing(self):
+        proc = self.run_converge(self.write_config(base_doc()), "--dry-run")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("dry-run", proc.stdout)
+        self.assertFalse(os.path.islink(os.path.join(self.system, "current")))
+        self.assertFalse(os.path.isfile(
+            os.path.join(self.state, "declaration.sha")))
+
+    def test_nochange_rerun(self):
+        config = self.write_config(base_doc())
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        proc = self.run_converge(config)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("no-change", proc.stdout)
+
+    def test_generation_failure_keeps_old(self):
+        config = self.write_config(base_doc())
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        before = os.readlink(os.path.join(self.system, "current"))
+        os.remove(os.path.join(self.bin, "sops"))
+        del self.env["SOPS_BIN"]
+        self.env["PATH"] = self.bin  # no sops anywhere on PATH
+        proc = self.run_converge(config)
+        self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+        self.assertEqual(os.readlink(os.path.join(self.system, "current")),
+                         before)
+
+    def test_missing_key_file_fails_loud(self):
+        os.remove(os.path.join(self.user, "admin.pub"))
+        proc = self.run_converge(self.write_config(base_doc()))
+        self.assertEqual(proc.returncode, 1)
+
+    def test_rejected_base_not_retried(self):
+        with open(self.version_file, "w") as fh:
+            fh.write("IMAGE_VERSION=v0.1.0-alpha.12\n")
+        config = self.write_config(base_doc())
+        with open(config, "rb") as fh:
+            sha = hashlib.sha256(fh.read()).hexdigest()
+        with open(os.path.join(self.state, "rejected-base.json"), "w") as fh:
+            json.dump({"release": "v0.1.0-alpha.13",
+                       "declaration_sha": sha}, fh)
+        proc = self.run_converge(config)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("update-slot", open(self.calls).read())
+
+    def test_pending_base_fallback_recorded(self):
+        with open(self.version_file, "w") as fh:
+            fh.write("IMAGE_VERSION=v0.1.0-alpha.12\n")
+        with open(os.path.join(self.state, "pending-base.json"), "w") as fh:
+            json.dump({"release": "v0.1.0-alpha.12",
+                       "declaration_sha": "x" * 64}, fh)
+        doc = base_doc()
+        doc["base_image"]["release"] = "v0.1.0-alpha.12"
+        self.env["DXP4800_RELEASE_BASE_URL"] = "file:///nonexistent"
+        proc = self.run_converge(self.write_config(doc))
+        # pending v0.1.0-alpha.12 vs running v0.1.0-alpha.12 -> cleared, then
+        # base action none (running == want). Must not be stuck rejected.
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(os.path.isfile(
+            os.path.join(self.state, "pending-base.json")))
+
+    def test_base_deploy_reboot_pending(self):
+        with open(self.version_file, "w") as fh:
+            fh.write("IMAGE_VERSION=v0.1.0-alpha.12\n")
+        release_dir = os.path.join(self.tmp, "rel", "v0.1.0-alpha.13")
+        os.makedirs(release_dir)
+        tarball = os.path.join(release_dir, "dxp4800-host_0.1.0-alpha.13.tar.gz")
+        import tarfile
+
+        with tarfile.open(tarball, "w:gz") as tar:
+            pass
+        with open(tarball, "rb") as fh:
+            hexsum = hashlib.sha256(fh.read()).hexdigest()
+        with open(os.path.join(release_dir, "SHA256SUMS"), "w") as fh:
+            fh.write(f"{hexsum}  dxp4800-host_0.1.0-alpha.13.tar.gz\n")
+        self.env["DXP4800_RELEASE_BASE_URL"] = "file://" + os.path.join(
+            self.tmp, "rel")
+        proc = self.run_converge(self.write_config(base_doc()))
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("update-slot --slot auto --image", open(self.calls).read())
+        pending = json.load(open(os.path.join(self.state, "pending-base.json")))
+        self.assertEqual(pending["release"], "v0.1.0-alpha.13")
+
+    def test_network_change_restarts_networkd(self):
+        config = self.write_config(base_doc())
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        open(self.calls, "w").close()
+        doc = base_doc()
+        doc["system"]["network"]["interfaces"]["enp6s0"]["address"] = \
+            "203.0.113.99/24"
+        proc = self.run_converge(self.write_config(doc))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("restart systemd-networkd.service", open(self.calls).read())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
