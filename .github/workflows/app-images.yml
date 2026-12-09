@@ -47,8 +47,9 @@ jobs:
       # workflow_dispatch "all" builds every app; a named app builds one.
       - name: Select app for dispatch builds
         if: github.event_name == 'workflow_dispatch'
+        env:
+          WANT: ${{ inputs.app }}
         run: |
-          WANT="${{ inputs.app }}"
           if [[ "${WANT}" != "all" && "${WANT}" != "${{ matrix.app }}" ]]; then
             echo "dispatch selected '${WANT}': skipping ${{ matrix.app }}"
             echo "SKIP_APP=1" >> "${GITHUB_ENV}"
@@ -109,9 +110,10 @@ jobs:
         if: env.SKIP_APP != '1' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
-          echo "${GH_TOKEN}" | sudo podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "${GH_TOKEN}" | sudo podman login ghcr.io -u "${GH_ACTOR}" --password-stdin
           OUT="$(sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only "${{ matrix.app }}" \
             --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --push 2>&1)"
