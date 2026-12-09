@@ -110,21 +110,21 @@ smoke_probe() {
 # build. Fail closed here. (HEALTHCHECK NONE leaves no metadata by design;
 # the oneshot opt-out lives in the Containerfile, where trivy reads it.)
 healthcheck_kept() {
-    local job="$1" img="$2" test_json=""
-    test_json="$("${BUILDER}" image inspect --format '{{json .Healthcheck}}' "${img}" 2>/dev/null || echo "")"
-    printf 'healthcheck: %s -> %s\n' "${img}" "${test_json}"
+    local job="$1" img="$2" inspect=""
+    inspect="$("${BUILDER}" image inspect "${img}" 2>/dev/null || echo "")"
     case "${job}" in
-        smart|borg) : ;; # explicit NONE: nothing to preserve
+        smart|borg)
+            # explicit NONE: nothing to preserve
+            echo "healthcheck: ${img} -> NONE by design (oneshot)"
+            ;;
         iscsi)
-            case "${test_json}" in
-                *targetcli*)
-                    echo "healthcheck probe kept: ${img}"
-                    ;;
-                *)
-                    echo "error: HEALTHCHECK metadata missing for ${img} (inspect above)" >&2
-                    return 1
-                    ;;
-            esac
+            # the genuine probe must survive the build (fail closed)
+            if grep -q '"Test":\["targetcli","/iscsi","ls"\]' <<< "${inspect}"; then
+                echo "healthcheck probe kept: ${img}"
+            else
+                echo "error: HEALTHCHECK probe missing from image config for ${img} (inspect it with: podman image inspect ${img})" >&2
+                return 1
+            fi
             ;;
     esac
 }
