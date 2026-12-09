@@ -24,6 +24,13 @@ env:
   MKOSI_VERSION: "27.1"
   MKOSI_SHA: "ecf7f5702bb2052b7a69cab3fe7d37bc3b9ad77b"
   GITLEAKS_VERSION: "8.30.1"
+  # trivy runs the app-declaration scan (tools/tool-images/*.app.yaml are
+  # canonical; the ignore is rendered, never committed). Same version the
+  # shared linter-service runs, so both verdicts agree. Tarball checksum
+  # verified 2026-12-09 against the release checksums.txt (same pattern
+  # as gitleaks above).
+  TRIVY_VERSION: "0.69.3"
+  TRIVY_SHA256: "1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75"
 jobs:
   lint:
     name: lint and static checks
@@ -68,7 +75,25 @@ jobs:
           tar -xzf "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" gitleaks
           /tmp/gitleaks detect --source "${GITHUB_WORKSPACE}" \
             --config "${GITHUB_WORKSPACE}/.gitleaks.toml" --verbose
+      - name: Install trivy (declaration scan, checksum-verified)
+        run: |
+          cd /tmp
+          curl -sSL -o "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSL -o "trivy_${TRIVY_VERSION}_checksums.txt" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
+          grep "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            "trivy_${TRIVY_VERSION}_checksums.txt" | sha256sum -c -
+          printf '%s  %s\n' "${TRIVY_SHA256}" "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/trivy-bin
+          tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C /tmp/trivy-bin trivy
+          echo "/tmp/trivy-bin" >> "${GITHUB_PATH}"
       - name: Static checks
+        env:
+          # The app-declaration gate renders the trivy ignore from the
+          # declarations and requires trivy present: a missing scanner
+          # must fail CI, never silently skip the declaration scan.
+          DXP4800_REQUIRE_TRIVY: "1"
         run: ./tests/run-static-checks.sh
   # Build once, test in parallel: the build job produces the release
   # artifacts (raw + tarball + SBOM + manifests) and runs every check that
@@ -680,6 +705,91 @@ jobs:
             out/sbom-*.spdx.json
             out/manifest-*.json
           retention-days: 90
+  # Tool images (smart/iscsi/borg), built once here and published with the
+  # host image in the same Release. Host-side builds are NOT a fallback:
+  # plain `podman build` needs netavark, and netavark needs the host
+  # nftables the thin image deliberately lacks (the 2026-12-09 hardware
+  # failure: every RUN step died on the machine). The bar is not
+  # "built" but "the published tarball loads and runs": the script below
+  # --roundtrips (save, drop, podman load, re-smoke the reloaded image),
+  # so what is published is byte-for-byte what was proven.
+  tool-images:
+    name: build and smoke tool images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [lint]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # Asset names embed the version: the tag on tag builds (same rule as
+      # the host image version), version.conf IMAGE_VERSION otherwise.
+      - name: Derive tool version
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(grep -E '^IMAGE_VERSION=' builder/version.conf | cut -d= -f2)"
+          fi
+          [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] \
+            || { echo "error: tool version is not a valid version (expected X.Y.Z[-suffix]): ${VERSION}" >&2; exit 1; }
+          echo "tool version: ${VERSION}"
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+      - name: Build, smoke and save tool images (load-back proof)
+        run: |
+          set -euo pipefail
+          command -v podman >/dev/null \
+            || { sudo apt-get update; sudo apt-get install -y podman; }
+          # Rootful build: the runner user's rootless storage is not relied
+          # on; artifacts are handed back like the mkosi build above.
+          sudo ./tools/build-tool-images.sh --version "${VERSION}" \
+            --output-dir "${GITHUB_WORKSPACE}/out" --roundtrip
+          sudo chown -R "$(id -u):$(id -g)" out/
+          ls -l out/
+      - name: Install trivy (image vulnerability scan, checksum-verified)
+        run: |
+          cd /tmp
+          curl -sSL -o "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSL -o "trivy_${TRIVY_VERSION}_checksums.txt" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
+          grep "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            "trivy_${TRIVY_VERSION}_checksums.txt" | sha256sum -c -
+          printf '%s  %s\n' "${TRIVY_SHA256}" "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/trivy-bin
+          tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C /tmp/trivy-bin trivy
+          echo "/tmp/trivy-bin" >> "${GITHUB_PATH}"
+      - name: Vulnerability scan of the published tool tarballs (fail closed)
+        # Head-on image security (alpha.12 remand): Dockerfile lint alone
+        # never finds CVEs, so the PUBLISHED bytes are scanned directly
+        # (--input reads the podman-save tarball, no daemon needed).
+        # Fixable HIGH/CRITICAL CVEs block the release: bump base.pin or
+        # the apt pins and rebuild. Not-yet-fixed upstream CVEs do not
+        # block (nothing actionable); the monthly base.pin refresh tracks
+        # them (see tools/tool-images/README.md).
+        run: |
+          set -euo pipefail
+          for tool_job in smart iscsi borg; do
+            echo "==> trivy image scan: dxp4800-tool-${tool_job}_${VERSION}.tar.gz"
+            trivy image --skip-version-check --disable-telemetry \
+              --quiet --format table --exit-code 1 \
+              --severity HIGH,CRITICAL --ignore-unfixed \
+              --input "out/dxp4800-tool-${tool_job}_${VERSION}.tar.gz"
+          done
+      - name: Upload tool image release set
+        # Debug only (90-day retention, no stable URL). The supported
+        # distribution channel is the GitHub Release published by the
+        # tag-only publish-release job from these exact tarballs.
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dxp4800-tool-release
+          path: |
+            out/dxp4800-tool-*.tar.gz
+            out/SHA256SUMS.tools
+          retention-days: 90
   # Guest proofs, one job per artifact family. Each downloads the build
   # job's exact artifacts (same workflow run) and runs its harness against
   # them — no rebuild, no drift. Deadlines are ~2-3x the observed TCG means
@@ -1108,6 +1218,69 @@ jobs:
           name: qemu-serial-rollback-samever
           path: qemu-artifacts/
           retention-days: 14
+  qemu-mechanism:
+    name: QEMU deploy-mechanism acceptance test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: [build, tool-images]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-host-release
+          path: artifacts
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-tool-release
+          path: tool-artifacts
+      - name: Prepare apt cache directory
+        run: mkdir -p "${HOME}/.cache/apt-archives"
+      - name: Restore apt package cache
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-v1
+          restore-keys: |
+            apt-debs-${{ runner.os }}-
+      - name: Install QEMU test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: QEMU deploy-mechanism acceptance test
+        # Alpha.12 item 5 acceptance: the REAL public deploy mechanism
+        # (deploy/site-deploy.sh) deploys the image with dummy site
+        # values — slot-a boot, same-version slot-b switch, then a
+        # failing-gate slot-b that must fall back to slot-a. Tool
+        # tarballs ride a stub podman (the loader is real).
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          tars=(artifacts/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in artifacts/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/mech-tar.sums \
+            || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
+          echo "testing deploy mechanism from ${TARBALL}"
+          ./tests/qemu-mechanism-deploy-test.sh --tar "${TARBALL}" \
+            --sha256 /tmp/mech-tar.sums --tool-dir tool-artifacts --timeout 1200
+          rm -f /tmp/mech-tar.sums
+      - name: Upload QEMU serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: qemu-serial-mechanism
+          path: qemu-artifacts/
+          retention-days: 14
   # Tag-only publisher: downloads the EXACT artifacts the build job
   # built and the QEMU jobs tested in this workflow run, re-verifies them,
   # then publishes a GitHub Release with the runner's gh CLI (no third-party
@@ -1122,9 +1295,11 @@ jobs:
     needs:
       - lint
       - build
+      - tool-images
       - qemu-boot-md
       - qemu-deployed
       - qemu-hostid
+      - qemu-mechanism
       - qemu-rollback-gate
       - qemu-rollback-panic
       - qemu-rollback-samever
@@ -1141,6 +1316,13 @@ jobs:
           pattern: dxp4800-host-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          # Tool image handoff (third artifact): the CI-built, load-proven
+          # tool tarballs. Kept separate (not merged) so the handoff
+          # checksums stay attributable to their own producer.
+          name: dxp4800-tool-release
+          path: dist-tools
       - name: Derive version from tag
         run: |
           set -euo pipefail
@@ -1157,8 +1339,9 @@ jobs:
           fi
       - name: Re-verify checksums after artifact handoff
         run: |
-          ls -l dist/
+          ls -l dist/ dist-tools/
           (cd dist && sha256sum -c SHA256SUMS)
+          (cd dist-tools && sha256sum -c SHA256SUMS.tools)
       - name: Stage and validate release assets
         run: |
           VERSION="${VERSION:?VERSION not set by tag check}"
@@ -1180,6 +1363,18 @@ jobs:
           else
             echo "error: no mkosi manifest (manifest-*.json) handed off" >&2; exit 1
           fi
+          # Tool image tarballs (same version line as the host payload):
+          # move the verified handoff into dist/ so the combined SHA256SUMS
+          # below covers exactly the published files — the site deploy
+          # verifies the tool tarballs against these very entries.
+          for tool in smart iscsi borg; do
+            TOOL_TAR="dxp4800-tool-${tool}_${VERSION}.tar.gz"
+            [[ -s "dist-tools/${TOOL_TAR}" ]] \
+              || { echo "error: missing handoff tool asset: dist-tools/${TOOL_TAR}" >&2; exit 1; }
+            mv "dist-tools/${TOOL_TAR}" "dist/${TOOL_TAR}"
+          done
+          rm -f dist-tools/SHA256SUMS.tools
+          rmdir dist-tools 2>/dev/null || true
           python3 -c "import json; json.load(open('dist/manifest-${VERSION}.json')); \
             json.load(open('dist/${SBOM}')); print('manifest + SBOM are valid JSON')"
           # The tarball (not the raw image) is the deployment payload; ship
@@ -1199,7 +1394,10 @@ jobs:
           echo "SKIP_RAW=${SKIP_RAW}" >> "${GITHUB_ENV}"
           # Publish a SHA256SUMS covering exactly the published files (the
           # handoff itself was already verified against the build-time file).
-          FILES=( "${TARBALL}" "${SBOM}" "manifest-${VERSION}.json" )
+          FILES=( "${TARBALL}" "${SBOM}" "manifest-${VERSION}.json"
+                  "dxp4800-tool-smart_${VERSION}.tar.gz"
+                  "dxp4800-tool-iscsi_${VERSION}.tar.gz"
+                  "dxp4800-tool-borg_${VERSION}.tar.gz" )
           if [[ "${SKIP_RAW}" != "true" ]]; then FILES+=( "${RAWZST}" ); fi
           (cd dist && sha256sum "${FILES[@]}" > SHA256SUMS && cat SHA256SUMS)
           TARBALL_SHA="$(awk '$2 ~ /\.tar\.gz$/ {print $1}' dist/SHA256SUMS | head -n 1)"
@@ -1234,6 +1432,11 @@ jobs:
 
           - \`dxp4800-host_${VERSION}.tar.gz\` — slot deployment payload
             (the updater input; plain \`.tar\` stays accepted)
+          - \`dxp4800-tool-smart_${VERSION}.tar.gz\`,
+            \`dxp4800-tool-iscsi_${VERSION}.tar.gz\`,
+            \`dxp4800-tool-borg_${VERSION}.tar.gz\` — \`podman load\`-ready tool images
+            (smartmontools / LIO targetcli / borg); the site deploy loads them
+            from this Release and verifies them against SHA256SUMS
           - \`dxp4800-host_${VERSION}.raw.zst\` — zstd-compressed disk image for QEMU / rescue use
             (omitted only if it exceeds the 2 GiB per-asset limit)
           - \`SHA256SUMS\` — checksums of every published asset (verify before deploying)
@@ -1256,6 +1459,9 @@ jobs:
             dist/SHA256SUMS
             "dist/sbom-${VERSION}.spdx.json"
             "dist/manifest-${VERSION}.json"
+            "dist/dxp4800-tool-smart_${VERSION}.tar.gz"
+            "dist/dxp4800-tool-iscsi_${VERSION}.tar.gz"
+            "dist/dxp4800-tool-borg_${VERSION}.tar.gz"
           )
           if [[ "${SKIP_RAW}" != "true" ]]; then
             ASSETS+=( "dist/dxp4800-host_${VERSION}.raw.zst" )

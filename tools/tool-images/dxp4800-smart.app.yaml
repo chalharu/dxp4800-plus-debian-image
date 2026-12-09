@@ -1,0 +1,31 @@
+# App declaration for the dxp4800-smart tool image (alpha.12).
+#
+# This file is the canonical source for everything about this app:
+# identity, smoke proof, privileges, and scan waivers. CI renders the
+# trivy ignore input from `scan_waivers` below
+# (tools/tool-images/render-trivyignore.sh); review the waiver diff
+# HERE, not in a scanner file. There is no hand-maintained exemption
+# file in this repo on purpose: a repo-wide scanner exemption would
+# narrow the security gate outside review (operator decision 2026-12-09).
+#
+# Hardened, waiver-free (alpha.12 remand): smartctl only reads, so the
+# image runs as non-root (disk group for the raw nodes) and the runtime
+# grants only the ioctls it needs instead of --privileged. HEALTHCHECK
+# NONE is explicit: run-to-completion oneshot, no listener to probe
+# (liveness is the timer/service state on the consuming site).
+app: smart
+image: localhost/dxp4800-smart:1
+containerfile: dxp4800-smart.Containerfile
+base_pin: base.pin
+# numeric uid (smartmon): resolvable by the host (hadolint DL3066)
+user: 1729
+smoke:
+  run: --version
+  expect: smartctl
+healthcheck: none
+privileges:
+  - grant: host /dev passthrough (read)
+    reason: smartctl reads SMART data from raw block devices
+  - grant: capabilities SYS_RAWIO + SYS_ADMIN at runtime (no --privileged)
+    reason: SG_IO ioctl and NVMe admin commands; namespaces, mounts and devices stay confined
+scan_waivers: []

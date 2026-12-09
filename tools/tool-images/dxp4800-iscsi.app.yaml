@@ -1,0 +1,39 @@
+# App declaration for the dxp4800-iscsi tool image (alpha.12).
+#
+# This file is the canonical source for everything about this app:
+# identity, smoke proof, privileges, and scan waivers. CI renders the
+# trivy ignore input from `scan_waivers` below
+# (tools/tool-images/render-trivyignore.sh); review the waiver diff
+# HERE, not in a scanner file. There is no hand-maintained exemption
+# file in this repo on purpose: a repo-wide scanner exemption would
+# narrow the security gate outside review (operator decision 2026-12-09).
+#
+# Acceptance: no live consumer yet, so CI load+smoke is the acceptance
+# (no hardware proof is claimed for this app).
+#
+# Hardened, waiver-free (alpha.12 remand): the setup runs as a non-root
+# uid with only the capabilities LIO needs (DAC_OVERRIDE + SYS_ADMIN
+# for configfs, granted at runtime — the kernel LIO API is root-gated).
+# Dropping --privileged confines namespaces, devices and mounts and
+# re-enables seccomp/labeling. HEALTHCHECK is genuine: this image stays
+# UP holding the Quadlet unit, so the probe exercises the LIO
+# management plane every interval.
+app: iscsi
+image: localhost/dxp4800-iscsi:1
+containerfile: dxp4800-iscsi.Containerfile
+base_pin: base.pin
+# numeric uid (iscsi): resolvable by the host (hadolint DL3066)
+user: 1731
+smoke:
+  run: targetcli --version
+  expect: targetcli
+smoke_caps: DAC_OVERRIDE, SYS_ADMIN
+# (the probe runs with the two production caps: targetcli takes its
+# lockfile under /var/run, which needs DAC_OVERRIDE for a non-root uid)
+healthcheck: '["targetcli", "/iscsi", "ls"] (exec form, LIO plane probe)'
+privileges:
+  - grant: host configfs + /dev/zvol passthrough (read-write)
+    reason: targetcli drives the kernel LIO target via configfs
+  - grant: capabilities DAC_OVERRIDE + SYS_ADMIN at runtime (no --privileged)
+    reason: configfs is root-gated; namespaces, mounts and devices stay confined
+scan_waivers: []
