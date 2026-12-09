@@ -82,12 +82,17 @@ JOBS="smart iscsi borg"
 # smoke_probe <job> <image>: harmless in-image probe; fails loudly otherwise.
 # Runs as the image USER (non-root by construction) — a probe that only
 # passes as root would fail here, which is exactly what this proves.
+# The iscsi probe runs with the two production caps (the Quadlet grants
+# the same): targetcli takes its lockfile under /var/run, which needs
+# DAC_OVERRIDE for a non-root uid.
 smoke_probe() {
     local job="$1" img="$2" out="" rc=0
+    local -a cap_args=()
+    [[ "${job}" == "iscsi" ]] && cap_args=(--cap-add DAC_OVERRIDE --cap-add SYS_ADMIN)
     case "${job}" in
         smart) out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" || rc=$? ;;
         borg)  out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" || rc=$? ;;
-        iscsi) out="$("${BUILDER}" run --rm "${img}" targetcli --version 2>&1)" || rc=$? ;;
+        iscsi) out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" targetcli --version 2>&1)" || rc=$? ;;
     esac
     printf '%s\n' "${out}"
     if [[ "${rc}" -ne 0 ]]; then
@@ -119,8 +124,10 @@ healthcheck_kept() {
             ;;
         iscsi)
             # the genuine probe must survive the build (fail closed).
-            # (inspect JSON is pretty-printed: strip whitespace first.)
-            if tr -d ' \n' <<< "${inspect}" | grep -q '"Test":\["CMD","targetcli","/iscsi","ls"\]'; then
+            # (inspect JSON is pretty-printed: strip whitespace first.
+            # capture-then-grep, never `producer | grep -q` — SC2337.)
+            flat_inspect="$(tr -d ' \n' <<< "${inspect}")"
+            if grep -q '"Test":\["CMD","targetcli","/iscsi","ls"\]' <<< "${flat_inspect}"; then
                 echo "healthcheck probe kept: ${img}"
             else
                 echo "error: HEALTHCHECK probe missing from image config for ${img}" >&2
@@ -141,7 +148,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         case "${job}" in
             smart) echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect smartctl)" ;;
             borg)  echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect borg)" ;;
-            iscsi) echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 targetcli --version (expect targetcli)" ;;
+            iscsi) echo "  [dry-run] ${BUILDER} run --rm --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN localhost/dxp4800-${job}:1 targetcli --version (expect targetcli; production caps for the lockfile)" ;;
         esac
     done
     if [[ "${ROUNDTRIP}" -eq 1 ]]; then

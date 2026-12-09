@@ -27,6 +27,9 @@ user: 1731
 smoke:
   run: targetcli --version
   expect: targetcli
+smoke_caps: DAC_OVERRIDE, SYS_ADMIN
+# (the probe runs with the two production caps: targetcli takes its
+# lockfile under /var/run, which needs DAC_OVERRIDE for a non-root uid)
 healthcheck: '["targetcli", "/iscsi", "ls"] (exec form, LIO plane probe)'
 privileges:
   - grant: host configfs + /dev/zvol passthrough (read-write)
