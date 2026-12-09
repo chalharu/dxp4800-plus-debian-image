@@ -211,9 +211,9 @@ class ConvergeCase(unittest.TestCase):
         with open(os.path.join(self.system, gen, "services",
                                "dxp4800-smart-collect.env")) as fh:
             env_body = fh.read()
-            self.assertIn(f"IMAGE=ghcr.io/example/dxp4800-smart@sha256:{DIGEST_A}",
+            self.assertIn(f"IMAGE='ghcr.io/example/dxp4800-smart@sha256:{DIGEST_A}'",
                           env_body)
-            self.assertIn("NETWORK=none", env_body)
+            self.assertIn("NETWORK='none'", env_body)
         self.assertTrue(os.path.isfile(
             os.path.join(self.system, gen, "services",
                          "dxp4800-smart-collect.boot-want")))

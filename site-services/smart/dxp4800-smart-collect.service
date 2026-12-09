@@ -1,0 +1,15 @@
+[Unit]
+Description=SMART collection (GitOps oneshot, host-enumerated devices)
+Documentation=file:/etc/dxp4800/README
+# Schedule AND boot-want come from the declaration (generated timer +
+# boot-want marker linked by dxp4800-site-generator). Parameters arrive via
+# the generated env file; image defaults apply generation-less.
+After=local-fs.target persist.mount
+Wants=local-fs.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/run/dxp4800/services/dxp4800-smart-collect.env
+ExecStart=/usr/libexec/dxp4800/smart-collect
+# Loud failure, never an empty cache overwrite: the script exits nonzero
+# and leaves the old cache (the timer unit then reports failed).

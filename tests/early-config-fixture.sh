@@ -29,7 +29,7 @@ fail() { echo "EARLY-CONFIG-FIXTURE FAIL: $*" >&2; exit 1; }
 
 seed_generation() { # $1 = gen name
     local gen="${SYS_PERSIST}/$1"
-    mkdir -p "${gen}"/{network,userdb,keys,gate,defaults,modprobe,timers,services,quadlets}
+    mkdir -p "${gen}"/{network,userdb,keys,gate,defaults,modprobe,timers,services,secrets,quadlets}
     printf '[Match]\nName=enp6s0\n' > "${gen}/network/10-site-enp6s0.network"
     printf 'nas102\n' > "${gen}/hostname"
     printf '{"userName":"siteadmin"}\n' > "${gen}/userdb/siteadmin.user"
@@ -40,6 +40,9 @@ seed_generation() { # $1 = gen name
     printf 'options zfs zfs_arc_max=1\n' > "${gen}/modprobe/99-site-zfs.conf"
     printf '[Timer]\n' > "${gen}/timers/dxp4800-smart-collect.timer"
     : > "${gen}/services/dxp4800-smart-collect.boot-want"
+    printf 'IMAGE=x\n' > "${gen}/services/dxp4800-smart-collect.env"
+    printf 'K=V\n' > "${gen}/secrets/notify.env"
+    chmod 600 "${gen}/secrets/notify.env"
     printf '[Container]\n' > "${gen}/quadlets/dxp4800-app-iscsi.container"
     ln -sfn "$1" "${SYS_PERSIST}/current"
 }
@@ -55,6 +58,8 @@ grep -q "hostname nas102" "${TMP}/calls" || fail "happy: hostname not set"
 grep -q 'POOLS="tank"' "${RUN}/dxp4800/zfs-pools.conf" || fail "happy: gate"
 grep -q "ZRAM_SIZE_MB=8192" "${RUN}/dxp4800/dxp4800-zram" || fail "happy: zram"
 [[ -f "${RUN}/modprobe.d/99-site-zfs.conf" ]] || fail "happy: modprobe"
+grep -q "IMAGE=x" "${RUN}/dxp4800/services/dxp4800-smart-collect.env" || fail "happy: service env"
+[[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify.env")" == "600" ]] || fail "happy: secret env mode"
 grep -q '"degraded": false' "${GATE_LOG}" || fail "happy: gate log flag"
 grep -q '"generation": "gen-aaa"' "${GATE_LOG}" || fail "happy: gate log gen"
 
