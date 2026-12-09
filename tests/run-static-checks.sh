@@ -48,6 +48,20 @@ if [[ "${SYNTAX_OK}" -eq 1 ]]; then
 else
     bad "bash syntax errors"
 fi
+# CI runs every tests/*.sh directly (exit 126 on a missing +x, as the
+# mechanism job proved): harnesses and fixtures must be executable,
+# sourced-only libraries must not be.
+NONEXEC="$(find tests tools -maxdepth 2 -name '*.sh' -not -perm -u+x -print || true)"
+if [[ -z "${NONEXEC}" ]]; then
+    ok "every tests/tools script is executable"
+else
+    bad "non-executable script (CI would die with 126): ${NONEXEC}"
+fi
+if [[ -x deploy/pin.sh || -x deploy/seal-window.sh ]]; then
+    bad "sourced-only libraries must not be executable (pin.sh/seal-window.sh)"
+else
+    ok "sourced-only libraries stay non-executable (pin.sh/seal-window.sh)"
+fi
 
 echo "== yamllint =="
 if command -v yamllint >/dev/null 2>&1; then
