@@ -1370,7 +1370,7 @@ else
     bad "iscsi image lost targetcli-fb/rtslib-fb"
 fi
 TPLAN="$(./tools/build-tool-images.sh --dry-run)"
-for needle in "podman build" "smart" "iscsi" "borg" "dxp4800-tool-" "SHA256SUMS.tools"; do
+for needle in "podman build" "--format docker" "HEALTHCHECK metadata" "smart" "iscsi" "borg" "dxp4800-tool-" "SHA256SUMS.tools"; do
     if grep -qF -- "${needle}" <<< "${TPLAN}"; then
         ok "tool-image plan mentions '${needle}'"
     else

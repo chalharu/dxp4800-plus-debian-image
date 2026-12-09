@@ -22,7 +22,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         targetcli-fb=1:2.1.53-1.3 \
         python3-rtslib-fb=2.1.76-3 \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -r -u 1731 -d /nonexistent -s /usr/sbin/nologin iscsi
+    && useradd -r -m -u 1731 -d /home/iscsi -s /usr/sbin/nologin iscsi
 # numeric uid: resolvable by the host, same identity as iscsi
+# (home dir owned by the user: targetcli reads its prefs/history there)
 USER 1731
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 CMD ["targetcli", "/iscsi", "ls"]

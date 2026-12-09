@@ -12,7 +12,11 @@
 # targetcli --version — never a daemon, never a network peer), then saved
 # with `podman save` + deterministic gzip to
 #   <output-dir>/dxp4800-tool-<job>_<version>.tar.gz
-# plus a SHA256SUMS.tools covering exactly those three tarballs.
+# plus a SHA256SUMS.tools covering exactly those three tarballs. Images
+# build in docker format (podman drops HEALTHCHECK silently for OCI,
+# which would void the genuine iscsi probe); healthcheck_kept proves the
+# metadata survived, and the smoke runs as the image USER (a probe that
+# only passes as root fails here by design).
 #
 # The acceptance bar is "built" PLUS "the artifact loads and runs": with
 # --roundtrip (CI sets it) the script removes the built images, reloads
@@ -76,14 +80,20 @@ esac
 JOBS="smart iscsi borg"
 
 # smoke_probe <job> <image>: harmless in-image probe; fails loudly otherwise.
+# Runs as the image USER (non-root by construction) — a probe that only
+# passes as root would fail here, which is exactly what this proves.
 smoke_probe() {
-    local job="$1" img="$2" out=""
+    local job="$1" img="$2" out="" rc=0
     case "${job}" in
-        smart) out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" ;;
-        borg)  out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" ;;
-        iscsi) out="$("${BUILDER}" run --rm "${img}" targetcli --version 2>&1)" ;;
+        smart) out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" || rc=$? ;;
+        borg)  out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" || rc=$? ;;
+        iscsi) out="$("${BUILDER}" run --rm "${img}" targetcli --version 2>&1)" || rc=$? ;;
     esac
     printf '%s\n' "${out}"
+    if [[ "${rc}" -ne 0 ]]; then
+        echo "error: smoke probe container exited ${rc} for ${img} (output above)" >&2
+        return 1
+    fi
     case "${job}:${out}" in
         smart:*smartctl*) : ;;
         borg:*borg*) : ;;
@@ -93,10 +103,26 @@ smoke_probe() {
     echo "smoke OK: ${img}"
 }
 
+# healthcheck_kept <job> <image>: the HEALTHCHECK metadata must survive
+# the build — podman drops HEALTHCHECK silently for OCI-format images
+# ("will be ignored, must use docker format"), which would void the
+# genuine iscsi probe without failing the build. Fail closed here.
+healthcheck_kept() {
+    local job="$1" img="$2" test_json=""
+    test_json="$("${BUILDER}" image inspect --format '{{json .Healthcheck}}' "${img}" 2>/dev/null || echo "")"
+    printf 'healthcheck: %s -> %s\n' "${img}" "${test_json}"
+    case "${job}:${test_json}" in
+        smart:*NONE*|borg:*NONE*) : ;;
+        iscsi:*targetcli*) : ;;
+        *) echo "error: HEALTHCHECK metadata missing for ${img} (inspect above)" >&2; return 1 ;;
+    esac
+}
+
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "--- dry-run plan (no builds, no images touched) ---"
     for job in ${JOBS}; do
-        echo "  [dry-run] ${BUILDER} build -t localhost/dxp4800-${job}:1 -f ${IMG_DIR}/dxp4800-${job}.Containerfile ${IMG_DIR}"
+        echo "  [dry-run] ${BUILDER} build --format docker -t localhost/dxp4800-${job}:1 -f ${IMG_DIR}/dxp4800-${job}.Containerfile ${IMG_DIR}"
+        echo "  [dry-run] assert HEALTHCHECK metadata survived the build (docker format keeps it; OCI drops it)"
     done
     for job in ${JOBS}; do
         case "${job}" in
@@ -136,7 +162,11 @@ mkdir -p "${OUTPUT_DIR}"
 for job in ${JOBS}; do
     img="localhost/dxp4800-${job}:1"
     echo "==> building ${img}"
-    "${BUILDER}" build -t "${img}" -f "${IMG_DIR}/dxp4800-${job}.Containerfile" "${IMG_DIR}"
+    # docker format: OCI silently drops HEALTHCHECK ("will be ignored"),
+    # which would void the genuine iscsi probe — healthcheck_kept below
+    # proves the metadata survived.
+    "${BUILDER}" build --format docker -t "${img}" -f "${IMG_DIR}/dxp4800-${job}.Containerfile" "${IMG_DIR}"
+    healthcheck_kept "${job}" "${img}"
     smoke_probe "${job}" "${img}"
     tarball="${OUTPUT_DIR}/dxp4800-tool-${job}_${VERSION}.tar.gz"
     echo "==> saving ${tarball}"
