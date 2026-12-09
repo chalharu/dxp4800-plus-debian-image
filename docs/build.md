@@ -9,11 +9,14 @@ module is compiled on the build host against the image kernel headers),
 
 ```sh
 ./builder/build.sh --format all
+./tools/build-tool-images.sh --dry-run   # plan first
+sudo ./tools/build-tool-images.sh        # rootful podman; stays loaded + saved to out/
 ls out/
 # dxp4800-host_0.1.0.raw   bootable disk image (QEMU; also the rescue image)
 # dxp4800-host_0.1.0.tar.gz   gzip rootfs payload (updater)
+# dxp4800-tool-smart_0.1.0.tar.gz (+ -iscsi, -borg)   podman-loadable tool images
 # manifest-disk.json, manifest-tar.json   per-format package manifests
-# SHA256SUMS, sbom-<version>.spdx.json   added by CI after the build
+# SHA256SUMS, SHA256SUMS.tools, sbom-<version>.spdx.json   added by CI after the build
 ```
 
 mkosi v27 emits extras alongside these: a zstd-compressed tar
@@ -77,6 +80,30 @@ want newer packages, verify locally (`build.sh`, QEMU test), then commit
 and push an annotated tag `v<version>` — the tag sets the image version,
 overriding `version.conf`'s `IMAGE_VERSION` during the CI build. Full
 procedure in [docs/release.md](release.md).
+
+## Tool images (CI-built release assets)
+
+`tools/tool-images/` carries the three tool Containerfiles (smartmontools,
+LIO targetcli, borg) plus the shared base pin (`base.pin`, the single
+digest anchor every `FROM` line must equal). `tools/build-tool-images.sh`
+builds them with podman, smoke-tests each image with a harmless in-image
+probe (`smartctl --version`, `borg --version`, `targetcli --version` —
+never a daemon, never a network peer), and saves deterministic
+(`gzip -9 -n`) `podman load`-ready tarballs
+`dxp4800-tool-<job>_<version>.tar.gz` with a `SHA256SUMS.tools` covering
+exactly the three.
+
+The bar is "the published tarball loads and runs": CI passes `--roundtrip`
+(save, drop the images, `podman load`, re-smoke the reloaded images), so
+the published bytes are what was proven. The publish job moves the
+verified tarballs into the Release and folds their checksums into the
+same `SHA256SUMS` as the host payload — the site deploy verifies the
+tool tarballs against those entries.
+
+Host-side builds are not a fallback: plain `podman build` needs netavark
+and netavark needs host nftables, which the thin image deliberately lacks
+(every `RUN` step died on the 2026-12-09 hardware attempt). Build here,
+ship the tarballs, load them on the site.
 
 ## /boot contract (build ↔ updater)
 

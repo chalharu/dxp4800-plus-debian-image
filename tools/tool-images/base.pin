@@ -1,0 +1,7 @@
+# Shared base-image pin for all in-repo tool Containerfiles.
+#
+# Canonical source: this file (public repo tools/tool-images/). The private
+# site repo carries no copy — it consumes CI-built release assets.
+# debian trixie-slim manifest digest, verified on Docker Hub 2026-12-04
+# (tag last updated 2026-11-24). Bump together with the FROM lines.
+DEBIAN_IMAGE=docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0

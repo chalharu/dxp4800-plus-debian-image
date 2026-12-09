@@ -17,6 +17,7 @@ if command -v shellcheck >/dev/null 2>&1; then
     if shellcheck -S warning builder/build.sh builder/mkosi.build \
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
+            tools/build-tool-images.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
             tests/qemu-rollback-test.sh tests/run-static-checks.sh \
@@ -1321,6 +1322,64 @@ else
     bad "boot-entries fixture reports states/counters/current/one-shot"
 fi
 rm -rf "${BE_FIX}"
+
+echo "== tool images (CI-built, load-proven release assets) =="
+# Alpha.12: smart/iscsi/borg Containerfiles live here (public canonical
+# source); CI builds, smoke-tests, load-proves (--roundtrip) and publishes
+# them as release tarballs. Host-side builds are gone by design (netavark
+# needs host nftables the thin image must not carry — 2026-12-09). The
+# static gate proves the pin shape, the dry-run plan and the CI wiring;
+# the real build+smoke runs in the tool-images CI job.
+for tool_job in smart iscsi borg; do
+    cf="tools/tool-images/dxp4800-${tool_job}.Containerfile"
+    if [[ -f "${cf}" ]] \
+        && grep -qE "^FROM [^ ]+@sha256:[0-9a-f]{64}$" "${cf}"; then
+        ok "tool image pinned at base: ${cf}"
+    else
+        bad "tool image without digest-pinned base: ${tool_job}"
+    fi
+done
+# shellcheck disable=SC1091
+source tools/tool-images/base.pin
+PIN_FROM="$(grep -E '^FROM ' tools/tool-images/dxp4800-smart.Containerfile | head -n 1 | cut -d' ' -f2)"
+PIN_ISCSI="$(grep -E '^FROM ' tools/tool-images/dxp4800-iscsi.Containerfile | head -n 1 | cut -d' ' -f2)"
+PIN_BORG="$(grep -E '^FROM ' tools/tool-images/dxp4800-borg.Containerfile | head -n 1 | cut -d' ' -f2)"
+if [[ -n "${DEBIAN_IMAGE:-}" && "${PIN_FROM}" == "${DEBIAN_IMAGE}" \
+    && "${PIN_ISCSI}" == "${DEBIAN_IMAGE}" && "${PIN_BORG}" == "${DEBIAN_IMAGE}" ]]; then
+    ok "all tool Containerfiles carry exactly the base.pin digest"
+else
+    bad "tool FROM lines diverge from base.pin (single digest anchor broken)"
+fi
+if grep -qE '^ENTRYPOINT \["smartctl"\]' tools/tool-images/dxp4800-smart.Containerfile \
+    && grep -qE '^ENTRYPOINT \["borg"\]' tools/tool-images/dxp4800-borg.Containerfile; then
+    ok "smart/borg keep their entrypoints (smoke contract)"
+else
+    bad "smart/borg entrypoints changed (smoke contract broken)"
+fi
+if grep -q 'targetcli-fb' tools/tool-images/dxp4800-iscsi.Containerfile \
+    && grep -q 'python3-rtslib-fb' tools/tool-images/dxp4800-iscsi.Containerfile; then
+    ok "iscsi image still carries targetcli-fb + rtslib-fb"
+else
+    bad "iscsi image lost targetcli-fb/rtslib-fb"
+fi
+TPLAN="$(./tools/build-tool-images.sh --dry-run)"
+for needle in "podman build" "smart" "iscsi" "borg" "dxp4800-tool-" "SHA256SUMS.tools"; do
+    if grep -qF -- "${needle}" <<< "${TPLAN}"; then
+        ok "tool-image plan mentions '${needle}'"
+    else
+        bad "tool-image plan missing '${needle}'"
+    fi
+done
+check_grep .github/workflows/ci.yml 'tool-images:' "ci runs the tool-images job"
+check_grep .github/workflows/ci.yml '\-\-roundtrip' "ci load-proves the tool tarballs (save/drop/load/re-smoke)"
+check_grep tools/build-tool-images.sh 'targetcli --version' "iscsi image has a harmless smoke probe"
+check_grep .github/workflows/ci.yml 'dxp4800-tool-release' "ci hands the tool tarballs to publish as their own artifact"
+check_grep .github/workflows/ci.yml 'sha256sum -c SHA256SUMS.tools' "publish re-verifies the tool handoff checksums"
+check_grep .github/workflows/ci.yml 'dxp4800-tool-smart_\$\{VERSION\}\.tar\.gz' "publish stages the smart tool tarball"
+check_grep .github/workflows/ci.yml 'dxp4800-tool-iscsi_\$\{VERSION\}\.tar\.gz' "publish stages the iscsi tool tarball"
+check_grep .github/workflows/ci.yml 'dxp4800-tool-borg_\$\{VERSION\}\.tar\.gz' "publish stages the borg tool tarball"
+check_grep .github/workflows/ci.yml '  - tool-images' "publish waits for the tool-images job"
+check_grep tools/build-tool-images.sh 'netavark' "build script documents the no-host-build rule (netavark/nftables)"
 
 echo "== sbom generator self-test =="
 cat > /tmp/manifest-test.json <<'JSON'
