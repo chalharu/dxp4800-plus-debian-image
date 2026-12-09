@@ -363,7 +363,7 @@ class ConvergeCase(unittest.TestCase):
                 "requires_mounts_for": "/mnt/tank/k8s",
                 "volume": "/dev/zvol:/dev/zvol /sys/kernel/config:/sys/kernel/config",
                 "user": "iscsi",
-                "exec": "/usr/local/bin/iscsi-apply",
+                "exec": "/apply.sh",
             },
         })
         doc["apps"][2]["secrets_ref"] = "secrets/iscsi.sops.yaml"
@@ -383,11 +383,53 @@ class ConvergeCase(unittest.TestCase):
             self.assertIn("Volume=/usr/libexec/dxp4800/iscsi-apply:/apply.sh:ro",
                           body)
             self.assertIn("User=iscsi", body)
-            self.assertIn("Exec=/usr/local/bin/iscsi-apply", body)
+            self.assertIn("Exec=/apply.sh", body)
             self.assertIn(
                 "EnvironmentFile=/run/dxp4800/secrets/iscsi.env", body)
         self.assertTrue(os.path.isfile(
             os.path.join(self.system, gen, "secrets", "iscsi.env")))
+
+    def test_samba_renders_smb_conf(self):
+        doc = base_doc()
+        doc["apps"].append({
+            "name": "samba",
+            "image": f"ghcr.io/example/dxp4800-samba@sha256:{DIGEST_B}",
+            "enabled": True,
+            "network": "host",
+            "devices": [],
+            "capabilities": [],
+            "config": {
+                "requires_mounts_for": "/mnt/tank/share /mnt/tank/timemachine",
+                "volume": "/mnt/tank/share:/mnt/share:z /mnt/tank/timemachine:/mnt/timemachine:z",
+                "publish": "445:445 139:139",
+                "container_name": "samba",
+                "smb_workgroup": "WORKGROUP",
+                "smb_server_string": "nas-test",
+                "smb_share_path": "/mnt/share",
+                "smb_share_users": "@share-users",
+                "smb_tm_path": "/mnt/timemachine",
+                "smb_tm_user": "tm-user",
+                "smb_tm_max_size": "1024G",
+            },
+        })
+        proc = self.run_converge(self.write_config(doc))
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        gen = os.readlink(os.path.join(self.system, "current"))
+        with open(os.path.join(self.system, gen, "samba", "smb.conf")) as fh:
+            body = fh.read()
+            self.assertIn("workgroup = WORKGROUP", body)
+            self.assertIn("server string = nas-test", body)
+            self.assertNotIn("@SMB_", body)
+        with open(os.path.join(self.system, gen, "quadlets",
+                               "dxp4800-app-samba.container")) as fh:
+            quad = fh.read()
+            self.assertIn("PublishPort=445:445", quad)
+            self.assertIn("/run/dxp4800/samba/smb.conf:/etc/samba/smb.conf:ro",
+                          quad)
+        # incomplete samba config fails loud, old generation kept
+        doc["apps"][2]["config"].pop("smb_tm_user")
+        proc = self.run_converge(self.write_config(doc))
+        self.assertEqual(proc.returncode, 1)
 
     def test_network_change_restarts_networkd(self):
         config = self.write_config(base_doc())

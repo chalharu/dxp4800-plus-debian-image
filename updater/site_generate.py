@@ -255,6 +255,45 @@ _APP_ENV_FILE = {
     "versitygw": "/run/dxp4800/secrets/versitygw.env",
 }
 
+# smb.conf template variables (PUBLIC values only; accounts come from the
+# samba.env secrets file via the ServerContainers entrypoint).
+_SMB_TEMPLATE_VARS = (
+    "SMB_WORKGROUP",
+    "SMB_SERVER_STRING",
+    "SMB_SHARE_PATH",
+    "SMB_SHARE_USERS",
+    "SMB_TM_PATH",
+    "SMB_TM_USER",
+    "SMB_TM_MAX_SIZE",
+)
+
+_SMB_TEMPLATE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "..", "site-services", "samba", "smb.conf.tmpl",
+)
+
+
+def render_smb_conf(config: dict) -> bytes:
+    with open(_SMB_TEMPLATE_PATH, encoding="utf-8") as fh:
+        template = fh.read()
+    values = {}
+    for var in _SMB_TEMPLATE_VARS:
+        key = var.lower()  # e.g. smb_workgroup
+        value = config.get(key, "")
+        if not value:
+            raise RuntimeError(f"samba enabled but apps[] config {key!r} is empty")
+        values[var] = value
+    rendered = template
+    for var, value in values.items():
+        rendered = rendered.replace(f"@{var}@", value)
+    import re as _re
+
+    leftovers = sorted(set(_re.findall(r"@SMB_[A-Z_]+@", rendered)))
+    if leftovers:
+        raise RuntimeError(
+            f"samba smb.conf has unfilled placeholders: {leftovers}")
+    return rendered.encode()
+
 
 # Config keys with structural rendering (documented in docs/site-yaml.md);
 # every other config key becomes an Environment= line in [Container].
@@ -296,6 +335,12 @@ def render_app_quadlet(app: dict) -> str:
         # entrypoint so behavior versions with the OS release, not the
         # tool image (same split as before: image carries the toolchain).
         mount = "/usr/libexec/dxp4800/iscsi-apply:/apply.sh:ro"
+        existing = config.get("volume", "")
+        if mount not in existing:
+            config["volume"] = (existing + " " + mount).strip()
+    if name == "samba":
+        # Rendered smb.conf (public values from config) into the container.
+        mount = "/run/dxp4800/samba/smb.conf:/etc/samba/smb.conf:ro"
         existing = config.get("volume", "")
         if mount not in existing:
             config["volume"] = (existing + " " + mount).strip()
@@ -345,6 +390,8 @@ def gen_apps(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
                 render_app_quadlet(app).encode(),
                 0o644,
             )
+            if name == "samba":
+                out["samba/smb.conf"] = (render_smb_conf(app.get("config", {})), 0o644)
         elif name in ONESHOT_APPS:
             # Static oneshot service in the image, parameterized here.
             # Devices stay patterns (NVMe namespace nodes, e.g. n1, included

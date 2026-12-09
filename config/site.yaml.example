@@ -92,6 +92,29 @@ apps:
     devices: []
     capabilities: []
     secrets_ref: secrets/borg.sops.yaml
+  # Long-running example (disabled): samba needs site config values for the
+  # smb.conf render (smb_* keys, all required when enabled) plus the usual
+  # quadlet structural keys (publish/volume/requires_mounts_for/...).
+  # Any other config key becomes an Environment= line in the quadlet.
+  - name: samba
+    image: ghcr.io/example/dxp4800-samba@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    enabled: false
+    network: host
+    devices: []
+    capabilities: []
+    secrets_ref: secrets/samba.sops.yaml
+    config:
+      requires_mounts_for: /mnt/tank/share /mnt/tank/timemachine
+      volume: /mnt/tank/share:/mnt/share:z /mnt/tank/timemachine:/mnt/timemachine:z
+      publish: 445:445 139:139
+      container_name: samba
+      smb_workgroup: WORKGROUP
+      smb_server_string: nas102
+      smb_share_path: /mnt/share
+      smb_share_users: "@share-users"
+      smb_tm_path: /mnt/timemachine
+      smb_tm_user: tm-user
+      smb_tm_max_size: 1024G
 
 maintenance:
   # Absorbs maintenance.conf (all items).

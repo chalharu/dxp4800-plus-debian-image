@@ -1,0 +1,40 @@
+# smb.conf template (samba app). Rendered by site-converge from the site
+# YAML apps[] config (PUBLIC values only — accounts/passwords NEVER live
+# here; ServerContainers provisions users from ACCOUNT_<user> entries in
+# the decrypted samba.env). Placeholders look like @SMB_WORKGROUP@ and
+# are replaced verbatim; any placeholder left unfilled fails the converge
+# (fail-closed: no half-rendered smb.conf is ever published).
+#
+# Previous versions: shadow_copy2 over the visible ZFS snapdir; snapshot
+# names (auto-*) must match the snapshot naming (auto-<freq>-<timestamp>).
+[global]
+   workgroup = @SMB_WORKGROUP@
+   server string = @SMB_SERVER_STRING@
+   security = user
+   map to guest = never
+   # Mac interoperability for the Time Machine share.
+   vfs objects = fruit streams_xattr
+   fruit:metadata = stream
+   fruit:veto_appledouble = no
+
+[share]
+   comment = General file share
+   path = @SMB_SHARE_PATH@
+   read only = no
+   valid users = @SMB_SHARE_USERS@
+   vfs objects = shadow_copy2 fruit streams_xattr
+   shadow:snapdir = .zfs/snapshot
+   shadow:sort = desc
+   shadow:format = auto-%Y%m%dT%H%M%SZ
+
+[TimeMachine]
+   comment = Time Machine target
+   path = @SMB_TM_PATH@
+   read only = no
+   valid users = @SMB_TM_USER@
+   fruit:time machine = yes
+   fruit:time machine max size = @SMB_TM_MAX_SIZE@
+   vfs objects = shadow_copy2 fruit streams_xattr
+   shadow:snapdir = .zfs/snapshot
+   shadow:sort = desc
+   shadow:format = auto-%Y%m%dT%H%M%SZ

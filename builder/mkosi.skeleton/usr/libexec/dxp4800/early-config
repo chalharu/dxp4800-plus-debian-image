@@ -13,6 +13,7 @@
 #   gen/modprobe/*.conf        -> /run/modprobe.d/ (modprobe native path)
 #   gen/services/*.env         -> /run/dxp4800/services/ (service params)
 #   gen/secrets/*.env (0600)   -> /run/dxp4800/secrets/ (service secrets)
+#   gen/samba/smb.conf         -> /run/dxp4800/samba/ (container mount)
 #   gen/timers/*, gen/quadlets/*, gen/services/*.boot-want -> linked by the
 #     dxp4800-site-generator (runs before units load), not here.
 #
@@ -70,7 +71,8 @@ fi
 #     (runtime reads /run only; never system-persist directly)
 mkdir -p "${RUN}/systemd/network" "${RUN}/userdb.d" \
     "${RUN}/dxp4800/keys" "${RUN}/dxp4800/services" \
-    "${RUN}/dxp4800/secrets" "${RUN}/modprobe.d" 2>/dev/null || true
+    "${RUN}/dxp4800/secrets" "${RUN}/dxp4800/samba" \
+    "${RUN}/modprobe.d" 2>/dev/null || true
 
 if compgen -G "${GEN_DIR}/network/*.network" > /dev/null; then
     cp -f "${GEN_DIR}"/network/*.network "${RUN}/systemd/network/" 2>/dev/null || true
@@ -103,6 +105,11 @@ fi
 
 if compgen -G "${GEN_DIR}/modprobe/*.conf" > /dev/null; then
     cp -f "${GEN_DIR}"/modprobe/*.conf "${RUN}/modprobe.d/" 2>/dev/null || true
+fi
+
+if compgen -G "${GEN_DIR}/samba/*" > /dev/null; then
+    cp -f "${GEN_DIR}"/samba/* "${RUN}/dxp4800/samba/" 2>/dev/null || true
+    chmod 644 "${RUN}"/dxp4800/samba/* 2>/dev/null || true
 fi
 
 if compgen -G "${GEN_DIR}/services/*.env" > /dev/null; then

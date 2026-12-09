@@ -57,6 +57,35 @@ toward it; nothing else feeds site values.
 | host/modprobe/99-site-zfs.conf | options zfs zfs_arc_max | system.zfs_arc_max | generated drop-in; file deleted |
 | host/zram example | ZRAM_SIZE_MB | system.zram_size_mb | |
 
+## App config contract (Quadlet rendering)
+
+`apps[].config` is a flat string map. Structural keys render into the
+generated Quadlet; every other key becomes an `Environment=` line:
+
+| config key | renders as | example |
+|---|---|---|
+| `publish` (space-separated) | `PublishPort=` lines | `445:445 139:139` |
+| `volume` (space-separated) | `Volume=` lines | `/mnt/tank/share:/mnt/share:z` |
+| `requires_mounts_for` | `RequiresMountsFor=` | `/mnt/tank/share` |
+| `container_name` | `ContainerName=` (default: app name) | `samba` |
+| `user` | `User=` (omitted when empty) | `iscsi` |
+| `exec` | `Exec=` (default per app) | `/posix ...` |
+| other | `Environment=KEY=value` | site flags |
+
+App-specific required keys (fail-closed when the app is enabled):
+
+- samba: `smb_workgroup smb_server_string smb_share_path smb_share_users
+  smb_tm_path smb_tm_user smb_tm_max_size` (render `samba/smb.conf` from
+  `site-services/samba/smb.conf.tmpl`; leftover `@SMB_*@` aborts).
+- iscsi/samba auto-mounts are appended when absent: iscsi
+  `/usr/libexec/dxp4800/iscsi-apply:/apply.sh:ro`, samba
+  `/run/dxp4800/samba/smb.conf:/etc/samba/smb.conf:ro`.
+
+`*.app.yaml` (Public, canonical) stays the source of the app's nature
+(smoke proof, privileges, scan waivers); site YAML holds use/version/
+enablement. Disabled apps converge to **stop** (units stopped+disabled);
+image unloading is capacity GC only (`prune` threshold).
+
 ## @persist layout (two regions + runtime state)
 
 ```
