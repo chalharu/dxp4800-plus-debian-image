@@ -25,4 +25,4 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd -r -u 1731 -d /nonexistent -s /usr/sbin/nologin iscsi
 # numeric uid: resolvable by the host, same identity as iscsi
 USER 1731
-HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 CMD-SHELL targetcli /iscsi ls >/dev/null 2>&1 || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 CMD ["targetcli", "/iscsi", "ls"]
