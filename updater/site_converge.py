@@ -51,7 +51,7 @@ VERSION_FILE = os.environ.get(
     "DXP4800_IMAGE_VERSION_FILE", "/etc/dxp4800-version"
 )
 UPDATE_SH = os.environ.get(
-    "DXP4800_UPDATE_SH", "/usr/libexec/dxp4800/update-slot"
+    "DXP4800_UPDATE_SH", "/usr/libexec/dxp4800/site/update-slot"
 )
 PODMAN = os.environ.get("DXP4800_PODMAN_BIN", "podman")
 SYSTEMCTL = os.environ.get("DXP4800_SYSTEMCTL_BIN", "systemctl")
@@ -504,7 +504,8 @@ def main(argv: list[str] | None = None) -> int:
     # --- dispatch base deploy (slot expand + one-shot; reboot per policy) ---
     reboot_pending = False
     if base_action == "deploy":
-        workdir = tempfile.mkdtemp(prefix="site-converge-base-")
+        os.makedirs(STATE_DIR, exist_ok=True)
+        workdir = tempfile.mkdtemp(prefix="site-converge-base-", dir=STATE_DIR)
         try:
             try:
                 tarball_path, tarball_hex = fetch_base_release(

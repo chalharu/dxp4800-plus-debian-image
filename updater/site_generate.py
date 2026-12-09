@@ -267,15 +267,25 @@ _SMB_TEMPLATE_VARS = (
     "SMB_TM_MAX_SIZE",
 )
 
-_SMB_TEMPLATE_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "..", "site-services", "samba", "smb.conf.tmpl",
+_SMB_TEMPLATE_CANDIDATES = (
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "smb.conf.tmpl"),
+    os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "..", "site-services", "samba", "smb.conf.tmpl",
+    ),
 )
 
 
+def _smb_template() -> str:
+    for candidate in _SMB_TEMPLATE_CANDIDATES:
+        if os.path.isfile(candidate):
+            with open(candidate, encoding="utf-8") as fh:
+                return fh.read()
+    raise RuntimeError("smb.conf.tmpl not found (image staging or repo tree)")
+
+
 def render_smb_conf(config: dict) -> bytes:
-    with open(_SMB_TEMPLATE_PATH, encoding="utf-8") as fh:
-        template = fh.read()
+    template = _smb_template()
     values = {}
     for var in _SMB_TEMPLATE_VARS:
         key = var.lower()  # e.g. smb_workgroup

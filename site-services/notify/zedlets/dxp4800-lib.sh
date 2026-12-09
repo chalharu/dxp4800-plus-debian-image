@@ -4,7 +4,7 @@
 #
 # The zed environment is locked down (restricted PATH, no python3
 # guarantee): only POSIX shell + coreutils here. Sending itself goes
-# through /usr/local/bin/notify-send.py (single sender, outbox-backed).
+# through /usr/libexec/dxp4800/notify-send (single sender, outbox-backed).
 #
 # At-least-once contract (same exit-code split as gate-watch.py; see
 # notify-send.py docstring): sender exit 0/1 means the notice reached the

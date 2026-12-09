@@ -12,11 +12,11 @@
 #
 # Collection (zpool, cache files, gate JSONL) runs on the host; delivery
 # runs through the single stdlib-only sender services/notify/notify-send.py
-# (installed at /usr/local/bin/notify-send.py; host python3 ships in the
+# (ships in the image at /usr/libexec/dxp4800/notify-send; host python3 ships in the
 # image via systemd-ukify). Cache freshness is explicit: a missing or
 # outdated cache is reported as MISSING / STALE and raises a warning —
 # never a silent blank. The gate-event digest comes from
-# /usr/local/bin/gate-watch.py --summary (same reader the boot-time
+# /usr/libexec/dxp4800/gate-watch --summary (same reader the boot-time
 # watcher uses).
 set -euo pipefail
 
@@ -28,7 +28,7 @@ SENDER="${DXP4800_SENDER:-/usr/libexec/dxp4800/notify-send}"
 GATE_WATCH="${DXP4800_GATE_WATCH:-/usr/libexec/dxp4800/gate-watch}"
 # Test hook (same DXP4800_* family): DXP4800_CACHE_DIR overrides the cache
 # dir so the static gate proves the collector->report round trip against a
-# golden cache without touching the host's /var/cache.
+# golden cache without touching the host's live caches.
 CACHE_DIR="${DXP4800_CACHE_DIR:-/persist/dxp4800-smart}"
 BORG_CACHE_DIR="${DXP4800_BORG_CACHE_DIR:-/persist/dxp4800-borg}"
 SMART_CACHE="${CACHE_DIR}/smart-summary.txt"

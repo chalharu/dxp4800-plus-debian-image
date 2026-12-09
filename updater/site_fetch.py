@@ -294,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
         log(f"{repo}@{ref} unchanged ({sha[:12]}); nothing to do")
         return 0
 
-    tmpdir = tempfile.mkdtemp(prefix="site-fetch-")
+    tmpdir = tempfile.mkdtemp(prefix="site-fetch-", dir=args.user_persist)
     try:
         tarball = os.path.join(tmpdir, "snapshot.tar.gz")
         try:

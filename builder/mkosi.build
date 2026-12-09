@@ -62,6 +62,9 @@ SITE_BIN="${DESTDIR}/usr/libexec/dxp4800"
 SITE_UNITS="${DESTDIR}/usr/lib/systemd/system"
 SITE_ZED="${DESTDIR}/etc/zfs/zed.d"
 mkdir -p "${SITE_BIN}" "${SITE_UNITS}" "${SITE_ZED}"
+# The smb.conf template travels with the generator (same directory as the
+# updater payload, with a repo-tree fallback for tests).
+cp "${SITE_SVC_SRC}/samba/smb.conf.tmpl" "${SITE_LIB}/smb.conf.tmpl"
 for script in \
     smart/smart-collect borg/borg-backup iscsi/iscsi-apply \
     scrub/scrub-run snapshot/snapshot maint/tempmon led/led-policy \

@@ -14,7 +14,7 @@
 # Server side (QNAP TS-431P, OUT OF SCOPE here): borg serve in append-only
 # mode. Client side here: create + prune every run, check monthly.
 # Retention starting point: 7 daily / 4 weekly / 12 monthly (tune in-situ;
-# document changes here and in services/borg/README.md).
+# document changes here).
 #
 # Archive naming: every archive is `dxp4800-<UTC timestamp>` and prune
 # selects EXACTLY that family with `--prefix dxp4800-`, so foreign archives
@@ -26,13 +26,13 @@
 # not viable). Append-only note: check takes an exclusive lock, which an
 # append-only server may refuse; on lock refusal we log a warning (not a
 # backup failure) and the operator runs the check during the server-side
-# maintenance window (see services/borg/README.md).
+# maintenance window (see the private site monthly-update doc).
 #
 # borg compact is deliberately NOT in this client path: against an
 # append-only repository the server rejects the segment deletes, so a
 # client-side compact is a guaranteed no-op-or-error. Compaction happens
 # server-side during maintenance (append-only lifted, compact, re-enabled —
-# see services/borg/README.md).
+# see the private site monthly-update doc).
 #
 # Secrets: SSH key lives in user-persist (secrets/borg-ssh.key,
 # borg-uid-owned 0600, provisioned by hand — NEVER in git). BORG_REPO and
@@ -88,7 +88,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     fi
     echo "[dry-run] write timestamped result to ${CACHE_FILE} for the monthly report freshness check"
     echo "[dry-run] repo usage vs 80% tripwire -> services/notify/ cache file"
-    echo "[dry-run] (no borg compact here by design: append-only server rejects it; see services/borg/README.md)"
+    echo "[dry-run] (no borg compact here by design: append-only server rejects it)"
     exit 0
 fi
 
@@ -105,13 +105,20 @@ if [[ "${DAY_OF_MONTH}" == 01 ]]; then
     echo "monthly borg check --repository-only"
     if ! borg_run check --repository-only; then
         echo "warning: borg check failed (append-only lock refusal is expected on some servers;" >&2
-        echo "  run the check during the server-side maintenance window — see services/borg/README.md)" >&2
+        echo "  run the check during the server-side maintenance window)" >&2
     fi
 fi
 
+# Atomic cache: a failed run must never truncate the last good result
+# (the monthly report reads this file for freshness + tripwire).
+TMP="$(mktemp "${STATE_DIR}/borg-last.XXXXXX")"
+trap 'rm -f "${TMP}"' EXIT
 {
     echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "archive=${ARCHIVE}"
     echo "result=create+prune OK"
     borg_run info 2>/dev/null | tail -n 20 || true
-} > "${CACHE_FILE}"
+} > "${TMP}"
+mv "${TMP}" "${CACHE_FILE}"
+trap - EXIT
+echo "borg backup done: ${ARCHIVE} (cache ${CACHE_FILE})"
