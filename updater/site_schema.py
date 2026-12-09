@@ -18,7 +18,7 @@ SCHEMA_VERSION = 1
 
 _HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 _USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
-_IFNAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,15}$")
+_IFNAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,15}\*?$")
 _POOL_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _RELEASE_RE = re.compile(r"^v\d+\.\d+\.\d+(-[A-Za-z0-9.]+)?$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
@@ -89,11 +89,12 @@ def _validate_network(interfaces: object, errors: list[str]) -> None:
                     f"bad IP {gateway!r}"
                 )
         dns = cfg.get("dns", [])
-        if not isinstance(dns, list) or not dns:
+        if address is not None and (not isinstance(dns, list) or not dns):
+            # Static addresses need explicit DNS; DHCP learns it.
             errors.append(
                 f"system.network.interfaces.{name}.dns: need a non-empty list"
             )
-        else:
+        elif isinstance(dns, list):
             for server in dns:
                 try:
                     ipaddress.ip_address(server)
@@ -102,6 +103,10 @@ def _validate_network(interfaces: object, errors: list[str]) -> None:
                         f"system.network.interfaces.{name}.dns: "
                         f"bad IP {server!r}"
                     )
+        else:
+            errors.append(
+                f"system.network.interfaces.{name}.dns: must be a list"
+            )
 
 
 def _validate_apps(apps: object, errors: list[str]) -> None:
@@ -265,10 +270,9 @@ def validate(data: object) -> list[str]:
         pools = storage.get("pools")
         if (
             not isinstance(pools, list)
-            or not pools
             or not all(isinstance(p, str) and _POOL_RE.match(p) for p in pools)
         ):
-            errors.append("storage.pools: need a non-empty list of pool names")
+            errors.append("storage.pools: need a list of pool names (may be empty: gates nothing)")
         mountpoints = storage.get("mountpoints")
         if (
             not isinstance(mountpoints, list)

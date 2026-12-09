@@ -124,6 +124,21 @@ class TestSiteSchema(unittest.TestCase):
         doc["system"]["timezone"] = "not-a-zone"
         self.assert_invalid(doc, "system.timezone")
 
+    def test_bad_ifname_rejected(self):
+        doc = valid_doc()
+        doc["system"]["network"]["interfaces"]["bad name!"] = {"dhcp": True}
+        self.assert_invalid(doc, "bad interface name")
+
+    def test_glob_ifname_accepted(self):
+        doc = valid_doc()
+        doc["system"]["network"]["interfaces"] = {"en*": {"dhcp": True}}
+        self.assertEqual(site_schema.validate(doc), [])
+
+    def test_empty_pools_accepted(self):
+        doc = valid_doc()
+        doc["storage"]["pools"] = []
+        self.assertEqual(site_schema.validate(doc), [])
+
     def test_absolute_ssh_key_ref_rejected(self):
         doc = valid_doc()
         doc["system"]["admin"]["ssh_key_ref"] = "/etc/passwd"

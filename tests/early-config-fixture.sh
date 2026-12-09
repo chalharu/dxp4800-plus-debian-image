@@ -53,7 +53,7 @@ seed_generation gen-aaa
 grep -q "applied generation gen-aaa" "${TMP}/out1" || fail "happy: no applied note"
 [[ "$(cat "${RUN}/systemd/network/10-site-enp6s0.network")" == "[Match]"* ]] || fail "happy: network"
 grep -q "hostname nas102" "${TMP}/calls" || fail "happy: hostname not set"
-[[ -f "${RUN}/userdb.d/siteadmin.user" ]] || fail "happy: userdb"
+[[ -f "${RUN}/userdb/siteadmin.user" ]] || fail "happy: userdb"
 [[ "$(stat -c %a "${RUN}/dxp4800/keys/siteadmin")" == "600" ]] || fail "happy: keys mode"
 grep -q 'POOLS="tank"' "${RUN}/dxp4800/zfs-pools.conf" || fail "happy: gate"
 grep -q "ZRAM_SIZE_MB=8192" "${RUN}/dxp4800/dxp4800-zram" || fail "happy: zram"

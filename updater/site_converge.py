@@ -97,26 +97,44 @@ def write_state(name: str, obj) -> None:
     os.replace(tmp, os.path.join(STATE_DIR, name))
 
 
+def norm_release(value: str | None) -> str | None:
+    """Release identity for comparison: one optional leading v is noise."""
+    if value is None:
+        return None
+    value = value.strip()
+    if value.startswith("v"):
+        value = value[1:]
+    return value or None
+
+
 def running_release() -> str | None:
+    # Fixture hook first (tests pin the running release; production leaves
+    # it unset and the slot os-release decides).
+    override = os.environ.get("DXP4800_RUNNING_RELEASE")
+    if override:
+        return norm_release(override)
+    # Slot os-release first: update.sh bakes VERSION_ID=<tarball-ver>.g<gen>
+    # (tarball-ver has no v prefix, e.g. 0.1.0-alpha.13). /etc/dxp4800-version
+    # is the image-build fallback (IMAGE_VERSION from version.conf).
+    try:
+        with open("/etc/os-release", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VERSION_ID="):
+                    ver = line.split("=", 1)[1].strip().strip("'\n\"")
+                    return norm_release(ver.split(".g")[0])
+    except OSError:
+        pass
     if os.path.isfile(VERSION_FILE):
         try:
             with open(VERSION_FILE, encoding="utf-8") as fh:
                 for line in fh:
                     line = line.strip()
                     if line.startswith("IMAGE_VERSION="):
-                        return line.split("=", 1)[1].strip().strip("'\"")
+                        return norm_release(line.split("=", 1)[1].strip().strip("'\""))
                     if line.startswith("v"):
-                        return line
+                        return norm_release(line)
         except OSError:
             pass
-    try:
-        with open("/etc/os-release", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("VERSION_ID="):
-                    ver = line.split("=", 1)[1].strip().strip("'\n\"")
-                    return ver.split(".g")[0]
-    except OSError:
-        pass
     return None
 
 
@@ -328,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     running = running_release()
     receipt["running_release"] = running
     if isinstance(pending, dict) and pending.get("release"):
-        if running == pending["release"]:
+        if norm_release(running) == norm_release(pending["release"]):
             receipt["notes"].append(
                 f"base {running} arrived (pending cleared)"
             )
@@ -358,12 +376,12 @@ def main(argv: list[str] | None = None) -> int:
     rejected = read_state(REJECTED_BASE_FILE)
     want_release = data["base_image"]["release"]
 
-    # --- base image phase (before generation swap: fetch/pull first) ---
+    # --- base decision (dispatch happens after the generation swap) ---
     base_action = "none"
     tarball_path = tarball_hex = None
-    if running != want_release:
+    if norm_release(running) != norm_release(want_release):
         if (isinstance(rejected, dict)
-                and rejected.get("release") == want_release
+                and norm_release(rejected.get("release")) == norm_release(want_release)
                 and rejected.get("declaration_sha") == yaml_sha):
             note = (f"base {want_release} was rejected by the gate and the "
                     "declaration is unchanged; not retrying")
@@ -373,27 +391,13 @@ def main(argv: list[str] | None = None) -> int:
             base_action = "deploy"
     receipt["base_action"] = base_action
 
-    # --- apps pull phase (fail loud before touching generations) ---
+    # --- apps set (pulls happen after the generation swap) ---
     apps_prev_state = read_state(APPS_FILE)
     apps_prev = apps_prev_state.get("enabled", []) if isinstance(
         apps_prev_state, dict) else []
     want_enabled = sorted(a["name"] for a in data["apps"] if a.get("enabled"))
     want_images = {a["name"]: a["image"] for a in data["apps"]
                    if a.get("enabled")}
-    pulled: list[str] = []
-    if base_action == "none" or True:
-        for name in want_enabled:
-            if args.dry_run:
-                continue
-            try:
-                run_cmd([PODMAN, "pull", want_images[name]], f"pull {name}")
-                pulled.append(name)
-            except Exception as exc:  # noqa: BLE001 - loud, no partial success
-                err(str(exc))
-                receipt["refused"].append(f"app {name}: pull failed")
-                write_receipt(f"converge-{stamp}-failed.json", receipt)
-                return 1
-    receipt["apps_pulled"] = pulled
 
     # --- generate phase (pure; old generation untouched until swap) ---
     try:
@@ -445,6 +449,58 @@ def main(argv: list[str] | None = None) -> int:
         write_receipt(f"converge-{stamp}-nochange.json", receipt)
         return 0
 
+    # --- swap generation, restart only affected services ---
+    try:
+        meta = {"yaml_sha": yaml_sha, "source": args.config,
+                "fingerprint": fingerprint}
+        write_generation(files, meta)
+    except OSError as exc:
+        err(f"generation swap failed: {exc} (old generation kept)")
+        receipt["refused"].append("generation swap failed")
+        write_receipt(f"converge-{stamp}-failed.json", receipt)
+        return 1
+
+    try:
+        unit_changes = any(
+            p.startswith(("quadlets/", "timers/")) for p in changed
+        )
+        if unit_changes:
+            run_cmd([SYSTEMCTL, "daemon-reload"], "daemon-reload")
+        for name in stopped:
+            run_cmd([SYSTEMCTL, "stop", f"dxp4800-app-{name}.service"],
+                    f"stop disabled {name}")
+            try:
+                run_cmd([SYSTEMCTL, "disable", f"dxp4800-app-{name}.service"],
+                        f"disable {name}")
+            except RuntimeError:
+                pass
+        for name in receipt["apps_start"]:
+            run_cmd([SYSTEMCTL, "enable", f"dxp4800-app-{name}.service"],
+                    f"enable {name}")
+            run_cmd([SYSTEMCTL, "restart", f"dxp4800-app-{name}.service"],
+                    f"start {name}")
+        if any(p.startswith("network/") for p in changed):
+            run_cmd([SYSTEMCTL, "restart", "systemd-networkd.service"],
+                    "restart networkd")
+    except RuntimeError as exc:
+        err(f"{exc} (generation swapped; service state needs attention)")
+        receipt["refused"].append(f"service: {exc}")
+        write_receipt(f"converge-{stamp}-failed.json", receipt)
+        return 1
+
+    # --- apps pull phase (loud; generation already swapped) ---
+    pulled: list[str] = []
+    for name in want_enabled:
+        try:
+            run_cmd([PODMAN, "pull", want_images[name]], f"pull {name}")
+            pulled.append(name)
+        except Exception as exc:  # noqa: BLE001 - loud, no partial success
+            err(str(exc))
+            receipt["refused"].append(f"app {name}: pull failed")
+            write_receipt(f"converge-{stamp}-failed.json", receipt)
+            return 1
+    receipt["apps_pulled"] = pulled
+
     # --- dispatch base deploy (slot expand + one-shot; reboot per policy) ---
     reboot_pending = False
     if base_action == "deploy":
@@ -486,45 +542,6 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
     receipt["reboot_pending"] = reboot_pending
-
-    # --- swap generation, restart only affected services ---
-    meta = {"yaml_sha": yaml_sha, "source": args.config,
-            "fingerprint": fingerprint}
-    try:
-        write_generation(files, meta)
-    except OSError as exc:
-        err(f"generation swap failed: {exc} (old generation kept)")
-        receipt["refused"].append("generation swap failed")
-        write_receipt(f"converge-{stamp}-failed.json", receipt)
-        return 1
-
-    try:
-        unit_changes = any(
-            p.startswith(("quadlets/", "timers/")) for p in changed
-        )
-        if unit_changes:
-            run_cmd([SYSTEMCTL, "daemon-reload"], "daemon-reload")
-        for name in stopped:
-            run_cmd([SYSTEMCTL, "stop", f"dxp4800-app-{name}.service"],
-                    f"stop disabled {name}")
-            try:
-                run_cmd([SYSTEMCTL, "disable", f"dxp4800-app-{name}.service"],
-                        f"disable {name}")
-            except RuntimeError:
-                pass
-        for name in receipt["apps_start"]:
-            run_cmd([SYSTEMCTL, "enable", f"dxp4800-app-{name}.service"],
-                    f"enable {name}")
-            run_cmd([SYSTEMCTL, "restart", f"dxp4800-app-{name}.service"],
-                    f"start {name}")
-        if any(p.startswith("network/") for p in changed):
-            run_cmd([SYSTEMCTL, "restart", "systemd-networkd.service"],
-                    "restart networkd")
-    except RuntimeError as exc:
-        err(f"{exc} (generation swapped; service state needs attention)")
-        receipt["refused"].append(f"service: {exc}")
-        write_receipt(f"converge-{stamp}-failed.json", receipt)
-        return 1
 
     # --- prune images only under disk pressure (capacity, not enablement) ---
     try:

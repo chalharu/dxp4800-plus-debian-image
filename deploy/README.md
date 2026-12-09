@@ -1,82 +1,56 @@
-# Deploy mechanism (public, site-independent)
+# Deploy (alpha.13 GitOps model)
 
-`deploy/site-deploy.sh` is the deploy mechanism: it deploys a pinned
-Release to the inactive slot. It carries NO site values and hardcodes NO
-site tree layout — every site input arrives as an explicit argument.
-The thin site wrapper (private repo: resolves `host.conf`,
-`host/update.conf`, the overlay hook list and the tool-apps declaration,
-bootstraps the pinned public tree, then execs this script) is the only
-site-side glue. The split is "mechanism is Public, values are Private"
-(operator decision 2026-12-09): CI/QEMU prove the REAL deploy path with
-dummy site values instead of testing a copy of it.
+The slot-deploy **mechanism** is `updater/update.sh` (plus
+`updater/provision-admin.sh` for the alpha.12-path bootstrap only).
+There is no wrapper, no seal window, no overlay hooks, no tool-tarball
+loading in this tree — all abolished in alpha.13:
 
-## Files
+- Site values live in **one YAML** (`site.yaml`, private repo root,
+  converged from `/persist/user-persist/site.yaml`). The old per-file
+  declarations (`host.conf`, `update.conf`, `maintenance.conf`,
+  `tool-apps.conf`, `image.pin`, `host/network/*.network`) are absorbed
+  by the schema (`updater/site_schema.py`, `config/site.yaml.example`,
+  `docs/site-yaml.md` migration table).
+- The slot carries **no site config**. Settings live in
+  `@persist/user-persist` (declaration) and `@persist/system-persist`
+  (converged generation); early boot consumes the generation from `/run`.
+- Tool images come from **GHCR** (digest-pinned in site.yaml, pulled by
+  the converger). OS Releases carry OS assets only.
+- The steady state needs no deploys: the fetch job pulls the site
+  snapshot, the path unit converges on declaration changes.
 
-- `site-deploy.sh` — the mechanism (slot expansion via the updater, UKI
-  placement, one-shot steering, seal-window ownership, overlay hooks,
-  tool-image fetch/verify/load, reboot).
-- `pin.sh` — the pin FORMAT and its validation (`pin_validate <file>`);
-  the site keeps the pin FILE (its value), this library owns the shape.
-- `seal-window.sh` — the single seal-window ownership
-  (`seal_window_take` / `seal_window_close` + EXIT-trap abort); sourced
-  by the mechanism AND by fixtures (the real code, never a copy).
-- `load-tool-images.sh` — the tool-image loader (podman load + observed
-  receipts, enabled/disabled per the site apps declaration).
+## The one bootstrap (alpha.13 only)
 
-## Inputs (all explicit; no site defaults)
+alpha.13 itself is deployed ONCE via the alpha.12 path, because the new
+updater only exists inside the alpha.13 image. Use the alpha.12 checkout
+of both repos (tagged `v0.1.0-alpha.12`):
 
-- `--pin <image.pin>` — `IMAGE_VERSION` / `RELEASE_TAG` / `TARBALL_SHA256`
-  (validated by `pin.sh`; see below).
-- `--public-tree <dir>` — the pinned public tree (contains
-  `updater/update.sh`); the site wrapper bootstraps it from the tag's
-  source archive before execing the mechanism.
-- `--config <site-update.conf>` — pre-generated updater config (POOLS,
-  MOUNTPOINT_DIRS, TIMEZONE, NETWORK_DIR, HOSTNAME); generated
-  site-side, consumed as-is.
-- `--ssh-key <admin.pub>`, `--admin-user <name>` (optional).
-- `--slot auto|a|b`, `--workdir <dir>`.
-- `--root-dev <dev>` — overrides the target-disk detection for BOTH the
-  updater and the overlay mount (tests: the disk under test is not the
-  booted disk). `--esp <dir>`, `--tries N`, `--cmdline-extra "<opts>"`
-  pass through to the updater.
-- `--overlay-hook <script>` (repeatable) — see the hook contract below.
-- `--tool-loader <script>` (default: the sibling `load-tool-images.sh`),
-  `--tool-apps-conf <file>` (optional), `--tool-receipt-dir <dir>`.
-- `--repo-url <git-url>` (provenance + `--base-url` derivation),
-  `--base-url <url>` (Release asset base; tests serve `file://` URLs).
-- `--refresh-pin` (pin maintenance; needs no tree), `--dry-run`,
-  `--yes`, `--reboot`.
+1. On the host, port values into `/persist/user-persist/site.yaml`
+   (+ `admin.pub`; secrets already in place). Real values never transit
+   chat or PRs; shape reference is `config/site.yaml.example`.
+2. Fetch the alpha.13 host tarball + `SHA256SUMS` from the Release,
+   verify the tarball against it, and run the alpha.12 tree's updater
+   directly (no `site-deploy.sh`: the alpha.13 Release carries no tool
+   tarballs and the alpha.12 mechanism fail-closes on their absence;
+   the shared `@containers` store already holds the tool images):
 
-## Overlay hook contract
+   ```sh
+   sudo ./updater/update.sh --slot auto \
+     --image dxp4800-host_0.1.0-alpha.13.tar.gz --sha256 SHA256SUMS \
+     --ssh-key host/ssh/admin.pub --admin-user "$ADMIN_USER" \
+     --config host/update.conf --yes
+   sudo reboot
+   ```
 
-Each `--overlay-hook` runs INSIDE the deploy-owned seal window as
-`<hook> --slot-root <dir>`, in argument order, against the writable
-slot. The mechanism knows no app internals. A hook MUST:
+3. After booting alpha.13, run the new updater once by hand and confirm
+   a no-change converge:
 
-- take the no-dance path on a writable slot (install, NO self-reseal —
-  a mid-window reseal would close the window on the later hooks; this
-  is the 2026-12-09 hardware EROFS shape, now refused loudly instead
-  of dying mid-write);
-- self-seal when run standalone on a sealed slot (unchanged behavior).
+   ```sh
+   /usr/libexec/dxp4800/site-converge   # --config defaults to user-persist
+   ```
 
-## Pin format
+4. Prove the loop with a small YAML edit (e.g. a threshold): the path
+   unit converges automatically with no reboot.
 
-```text
-IMAGE_VERSION=0.1.0-alpha.12
-RELEASE_TAG=v0.1.0-alpha.12
-TARBALL_SHA256=<64-hex, the Release SHA256SUMS entry for the host tarball>
-```
-
-`RELEASE_TAG` must equal `v<IMAGE_VERSION>`; the SHA must equal BOTH
-the SHA256SUMS entry AND the pin (double match, fail closed). The tool
-tarballs need no pin entry: they are verified against the same
-SHA256SUMS at deploy time. `--refresh-pin` fills the SHA from the
-published SHA256SUMS (never invented); commit the result before merging.
-
-## Trust model
-
-TLS (curl/python3) + the double pin (SHA256SUMS legitimacy + pin match)
-authenticate the payloads; the tool tarballs ride the same SHA256SUMS.
-Tool LOAD is fail-open (guarded call, loud WARNING + UNLOADED receipt):
-tools are unrelated to boot success. Overlay hooks run as the deploy
-user (root); the window trap re-seals on any failure path.
+Every later release flows through the pull-GitOps loop (fetch job +
+`dxp4800-site-converge.path`); this directory stays as the record.

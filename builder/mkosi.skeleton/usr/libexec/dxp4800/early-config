@@ -6,7 +6,7 @@
 #   <system-persist>/current -> gen-NNN/  (or last-good when current dangles)
 #   gen/network/*.network      -> /run/systemd/network/
 #   gen/hostname               -> transient hostname
-#   gen/userdb/*.user          -> /run/userdb.d/ (nss-systemd merges /run)
+#   gen/userdb/*.user          -> /run/userdb/ (nss-systemd merges /run)
 #   gen/keys/<user> (0600)     -> /run/dxp4800/keys/ (sshd AuthorizedKeysFile)
 #   gen/gate/zfs-pools.conf    -> /run/dxp4800/zfs-pools.conf (boot gate)
 #   gen/defaults/dxp4800-zram  -> /run/dxp4800/dxp4800-zram (zram EnvironmentFile)
@@ -44,6 +44,9 @@ record_event() { # $1 = true|false (degraded), $2 = detail
         printf '%s\n' "${rec}" >> "${GATE_LOG}" 2>/dev/null || true
     fi
     echo "dxp4800-early-config: ${detail}"
+    # Console echo: the QEMU acceptance test asserts the applied/degraded
+    # line on serial (journal-only would be invisible without login).
+    echo "dxp4800-early-config: ${detail}" > /dev/console 2>/dev/null || true
 }
 
 GEN_DIR=""
@@ -69,10 +72,10 @@ fi
 
 #   gen/services/*.env + gen/secrets/*.env -> /run/dxp4800/{services,secrets}/
 #     (runtime reads /run only; never system-persist directly)
-mkdir -p "${RUN}/systemd/network" "${RUN}/userdb.d" \
+mkdir -p "${RUN}/systemd/network" "${RUN}/userdb" \
     "${RUN}/dxp4800/keys" "${RUN}/dxp4800/services" \
-    "${RUN}/dxp4800/secrets" "${RUN}/dxp4800/samba" \
-    "${RUN}/modprobe.d" 2>/dev/null || true
+    "${RUN}/dxp4800/samba" \
+    "${RUN}/dxp4800/secrets" "${RUN}/modprobe.d" 2>/dev/null || true
 
 if compgen -G "${GEN_DIR}/network/*.network" > /dev/null; then
     cp -f "${GEN_DIR}"/network/*.network "${RUN}/systemd/network/" 2>/dev/null || true
@@ -86,8 +89,9 @@ if [[ -f "${GEN_DIR}/hostname" ]]; then
 fi
 
 if compgen -G "${GEN_DIR}/userdb/*.user" > /dev/null; then
-    cp -f "${GEN_DIR}"/userdb/*.user "${RUN}/userdb.d/" 2>/dev/null || true
-    chmod 644 "${RUN}"/userdb.d/*.user 2>/dev/null || true
+    # nss-systemd merges /run/userdb (runtime counterpart of /etc/userdb).
+    cp -f "${GEN_DIR}"/userdb/*.user "${RUN}/userdb/" 2>/dev/null || true
+    chmod 644 "${RUN}"/userdb/*.user 2>/dev/null || true
 fi
 
 if compgen -G "${GEN_DIR}/keys/*" > /dev/null; then

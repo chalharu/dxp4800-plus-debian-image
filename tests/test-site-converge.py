@@ -136,6 +136,7 @@ class ConvergeCase(unittest.TestCase):
                 "DXP4800_SYSTEM_PERSIST": self.system,
                 "DXP4800_STATE_DIR": self.state,
                 "DXP4800_RUN_DIR": self.run,
+                "DXP4800_RUNNING_RELEASE": "v0.1.0-alpha.13",
                 "DXP4800_IMAGE_VERSION_FILE": self.version_file,
                 "DXP4800_UPDATE_SH": os.path.join(self.bin, "update-slot"),
                 "DXP4800_PODMAN_BIN": os.path.join(self.bin, "podman"),
@@ -300,8 +301,7 @@ class ConvergeCase(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
 
     def test_rejected_base_not_retried(self):
-        with open(self.version_file, "w") as fh:
-            fh.write("IMAGE_VERSION=v0.1.0-alpha.12\n")
+        self.env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"
         config = self.write_config(base_doc())
         with open(config, "rb") as fh:
             sha = hashlib.sha256(fh.read()).hexdigest()
@@ -313,8 +313,7 @@ class ConvergeCase(unittest.TestCase):
         self.assertNotIn("update-slot", open(self.calls).read())
 
     def test_pending_base_fallback_recorded(self):
-        with open(self.version_file, "w") as fh:
-            fh.write("IMAGE_VERSION=v0.1.0-alpha.12\n")
+        self.env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"
         with open(os.path.join(self.state, "pending-base.json"), "w") as fh:
             json.dump({"release": "v0.1.0-alpha.12",
                        "declaration_sha": "x" * 64}, fh)
@@ -329,8 +328,7 @@ class ConvergeCase(unittest.TestCase):
             os.path.join(self.state, "pending-base.json")))
 
     def test_base_deploy_reboot_pending(self):
-        with open(self.version_file, "w") as fh:
-            fh.write("IMAGE_VERSION=v0.1.0-alpha.12\n")
+        self.env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"
         release_dir = os.path.join(self.tmp, "rel", "v0.1.0-alpha.13")
         os.makedirs(release_dir)
         tarball = os.path.join(release_dir, "dxp4800-host_0.1.0-alpha.13.tar.gz")

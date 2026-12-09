@@ -15,10 +15,9 @@ sudo ./tools/build-tool-images.sh
 ls out/
 # dxp4800-host_0.1.0.raw   bootable disk image (QEMU; also the rescue image)
 # dxp4800-host_0.1.0.tar.gz   gzip rootfs payload (updater)
-# dxp4800-tool-smart_0.1.0.tar.gz (+ -iscsi, -borg):
-# podman-loadable tool images
+# (tool images ship via GHCR, not as tarballs — see tools/tool-images/)
 # manifest-disk.json, manifest-tar.json   per-format package manifests
-# SHA256SUMS, SHA256SUMS.tools, sbom-<version>.spdx.json
+# SHA256SUMS, sbom-<version>.spdx.json
 # (added by CI after the build)
 ```
 

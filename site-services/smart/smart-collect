@@ -30,7 +30,7 @@ DRY_RUN=0
 [[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
 
 ENV_FILE="${DXP4800_RUN_ENV:-/run/dxp4800/services/dxp4800-smart-collect.env}"
-# shellcheck disable=SC1091
+# shellcheck disable=SC1090
 [[ -f "${ENV_FILE}" ]] && source "${ENV_FILE}"
 
 IMAGE="${IMAGE:-}"

@@ -51,14 +51,14 @@ DRY_RUN=0
 STATE_DIR="${STATE_DIR:-/persist/dxp4800-borg}"
 CACHE_FILE="${STATE_DIR}/borg-last.txt"
 GENERATED_ENV="${DXP4800_RUN_ENV:-/run/dxp4800/services/dxp4800-borg-backup.env}"
-# shellcheck disable=SC1091
+# shellcheck disable=SC1090
 [[ -f "${GENERATED_ENV}" ]] && source "${GENERATED_ENV}"
 : "${IMAGE:?IMAGE unset (converge the site declaration first)}"
 SECRET_ENV="${SECRET_ENV:-/run/dxp4800/secrets/borg.env}"
 SECRET_KEY="${SECRET_KEY:-/persist/user-persist/secrets/borg-ssh.key}"
 KNOWN_HOSTS="${KNOWN_HOSTS:-/persist/user-persist/secrets/ssh_known_hosts}"
-SECRET_KEY_CONSUMED_ABOVE=1
-KNOWN_HOSTS_CONSUMED_ABOVE=1
+# (SECRET_KEY / KNOWN_HOSTS defaults moved next to SECRET_ENV above;
+# the old slot-secret paths no longer exist.)
 BORG_IMAGE="${IMAGE}"
 ARCHIVE="dxp4800-$(date -u +%Y%m%dT%H%M%SZ)"
 DAY_OF_MONTH="$(date -u +%d)"

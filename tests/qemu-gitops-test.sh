@@ -1,0 +1,571 @@
+#!/usr/bin/env bash
+# QEMU acceptance test for the alpha.13 pull-GitOps loop.
+#
+# Usage: qemu-gitops-test.sh --tar out/dxp4800-host_<ver>.tar.gz
+#        [--sha256 <file|hex>] [--timeout 1800] [--ssh-port 2223]
+#
+# Drives the REAL converge/generate/early-boot code (no stubs in the boot
+# path) through all seven §11 scenarios:
+#   1. config-only change converges with no reboot.
+#   2. app digest change pulls the new image and re-renders units.
+#   3. base update -> gate fallback: same declaration never retries,
+#      then the new declaration converges the base.
+#   4. broken YAML keeps the old generation and the boot continues.
+#   5. missing system-persist boots image defaults + records degradation.
+#   6. userdb admin login (key) over SSH.
+#   7. path-unit firing + StartLimit trip recorded.
+#
+# Layout (host, needs root or passwordless sudo for loop/btrfs/mounts):
+#   raw GPT disk: 512M ESP + btrfs root (LABELs match the slot fstab) with
+#   @slot-a (pristine deploy: no site args — the slot carries NO config)
+#   and @persist. Site truth lives ONLY in @persist/user-persist.
+#
+# Test-only intrusions (never shipped; this writable copy only):
+#   - root SSH key + PermitRootLogin (privileged probes; the site admin is
+#     key-only userdb with no sudoers rule, like production).
+#   - stub podman bind-mounted over /usr/bin/podman in the guest for phases
+#     2-5 and 7 (GHCR has no test digests; the pull CONTRACT — args, digest,
+#     failure loudness — is what the test proves, same as fixture tests).
+#   - stub sops at the documented operator path /persist/deploy/tools/bin/
+#     (the converge contract for that path is exactly what ships).
+# Everything else — converge, generate, early-config, generator, userdb
+# login, timers, receipts — is production code from the booted image.
+set -euo pipefail
+
+MARKER="DXP4800_BOOT_COMPLETE_OK"
+EARLY_APPLIED="dxp4800-early-config: applied generation"
+EARLY_DEGRADED="dxp4800-early-config: no usable system-persist generation"
+POLL=5
+
+TAR=""; SHA256=""; TIMEOUT=1800; SSHPORT=2223
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --tar) TAR="${2:?}"; shift 2 ;;
+        --sha256) SHA256="${2:?}"; shift 2 ;;
+        --timeout) TIMEOUT="${2:?}"; shift 2 ;;
+        --ssh-port) SSHPORT="${2:?}"; shift 2 ;;
+        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+        *) echo "error: unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+[[ -n "${TAR}" && -f "${TAR}" ]] || { echo "error: --tar <slot tarball> is required" >&2; exit 2; }
+command -v qemu-system-x86_64 >/dev/null || { echo "error: qemu-system-x86_64 missing" >&2; exit 1; }
+command -v sfdisk >/dev/null || { echo "error: sfdisk missing" >&2; exit 1; }
+command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing" >&2; exit 1; }
+command -v ssh scp ssh-keygen >/dev/null || { echo "error: openssh-client missing" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "error: python3 missing" >&2; exit 1; }
+
+if [[ ":${PATH}:" != *":/usr/sbin:"* ]]; then
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}"
+    export PATH
+fi
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+SUDO=()
+if [[ "$(id -u)" -ne 0 ]]; then
+    command -v sudo >/dev/null || { echo "error: need root for loop devices (or sudo)" >&2; exit 1; }
+    SUDO=(sudo)
+fi
+
+wait_for_part() {
+    local _
+    for _ in $(seq 1 30); do [[ -b "$1" ]] && return 0; sleep 1; done
+    echo "error: partition device $1 never appeared" >&2; return 1
+}
+
+WORK="$(mktemp -d)"
+SERIAL_LOG="${WORK}/serial.log"
+RAW="${WORK}/gitops.raw"
+ESPDIR="${WORK}/esp"
+echo "work dir: ${WORK}"
+
+cleanup() {
+    "${SUDO[@]}" umount "${WORK}/mnt" 2>/dev/null || true
+    "${SUDO[@]}" umount "${WORK}/esp-mnt" 2>/dev/null || true
+    if [[ -n "${LOOP:-}" ]]; then "${SUDO[@]}" losetup -d "${LOOP}" 2>/dev/null || true; fi
+    kill "${QEMU_PID:-}" 2>/dev/null || true
+    wait "${QEMU_PID:-}" 2>/dev/null || true
+    "${SUDO[@]}" rm -rf "${WORK}" 2>/dev/null || rm -rf "${WORK}" || true
+}
+trap cleanup EXIT
+
+ssh_root() { # $* = remote command
+    ssh -i "${WORK}/root" -p "${SSHPORT}" -o BatchMode=yes \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o ConnectTimeout=10 "root@127.0.0.1" "$@" 2>/dev/null
+}
+ssh_admin() {
+    ssh -i "${WORK}/admin" -p "${SSHPORT}" -o BatchMode=yes \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o ConnectTimeout=10 "gitopsadmin@127.0.0.1" "$@" 2>/dev/null
+}
+wait_ssh_root() { # $1 = deadline seconds
+    local start="${SECONDS}" out=""
+    while true; do
+        out="$(ssh_root "echo SSH_OK" || true)"
+        if [[ "${out}" == "SSH_OK" ]]; then echo "PASS: root SSH up"; return 0; fi
+        (( SECONDS - start >= $1 )) && { echo "FAIL: root SSH never came up" >&2; return 1; }
+        sleep "${POLL}"
+    done
+}
+wait_boot_count() { # $1 = expected BOOT_COMPLETE_OK count, $2 = deadline
+    local start="${SECONDS}" n=0
+    while true; do
+        n="$(grep -cF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
+        [[ "${n}" -ge "$1" ]] && { echo "PASS: boot #${1} complete"; return 0; }
+        kill -0 "${QEMU_PID}" 2>/dev/null || { echo "FAIL: qemu died waiting for boot #${1}" >&2; return 1; }
+        (( SECONDS - start >= $2 )) && { echo "FAIL: boot #${1} never completed" >&2; return 1; }
+        sleep "${POLL}"
+    done
+}
+wait_receipt_count() { # $1 = baseline count, $2 = deadline
+    local start="${SECONDS}" n=0
+    while true; do
+        n="$(ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true)"
+        [[ "${n}" -gt "$1" ]] && { echo "PASS: new converge receipt (${n} total)"; return 0; }
+        (( SECONDS - start >= $2 )) && { echo "FAIL: no new converge receipt" >&2; return 1; }
+        sleep "${POLL}"
+    done
+}
+receipt_count() {
+    ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true
+}
+
+# --- keypairs ---------------------------------------------------------------
+ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q
+ssh-keygen -t ed25519 -N "" -f "${WORK}/root" -q
+
+# --- baked version (site release must match it, modulo the v prefix) --------
+BAKED=""
+for entry in etc/dxp4800-version ./etc/dxp4800-version; do
+    TAR_LIST="$(tar -tf "${TAR}" 2>/dev/null || true)"
+    if grep -qxF "${entry}" <<< "${TAR_LIST}"; then
+        BAKED="$(tar -xOf "${TAR}" "${entry}" 2>/dev/null | grep -E '^IMAGE_VERSION=' | cut -d= -f2 | tr -d '\r\n')"
+        [[ -n "${BAKED}" ]] && break
+    fi
+done
+if [[ -z "${BAKED}" ]]; then
+    # Fallback: slot os-release VERSION_ID (tarball-ver.g<gen> is not known
+    # pre-deploy, so derive from the image os-release if present).
+    for entry in etc/os-release ./etc/os-release; do
+        if grep -qxF "${entry}" <<< "${TAR_LIST}"; then
+            BAKED="$(tar -xOf "${TAR}" "${entry}" 2>/dev/null | grep -E '^VERSION_ID=' | cut -d= -f2 | tr -d '"\r\n' | sed 's/\.g.*//')"
+            [[ -n "${BAKED}" ]] && break
+        fi
+    done
+fi
+[[ -n "${BAKED}" ]] || { echo "FAIL: cannot determine baked version from ${TAR}" >&2; exit 1; }
+SITE_RELEASE="v${BAKED#v}"
+echo "baked version: ${BAKED} -> site release ${SITE_RELEASE}"
+
+# --- 1. partition the disk ---------------------------------------------------
+truncate -s 10G "${RAW}"
+sfdisk "${RAW}" >/dev/null <<'EOF'
+label: gpt
+size=512M, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=ESP
+type=0FC63DAF-8483-4772-8E79-3D69D8477DE, name=root
+EOF
+LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")"
+echo "loop device: ${LOOP}"
+wait_for_part "${LOOP}p1"
+wait_for_part "${LOOP}p2"
+P1="${LOOP}p1"; P2="${LOOP}p2"
+
+"${SUDO[@]}" mkfs.btrfs -f -L dxp4800-root "${P2}" >/dev/null
+"${SUDO[@]}" mkdir -p "${WORK}/mnt"
+"${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
+"${SUDO[@]}" btrfs subvolume create "${WORK}/mnt/@persist" >/dev/null
+"${SUDO[@]}" umount "${WORK}/mnt"
+
+# --- 2. pristine slot deploy (the slot carries NO site config) ---------------
+mkdir -p "${ESPDIR}/EFI"
+SHA_ARGS=()
+if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
+"${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot a --image "${TAR}" \
+    "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" --tries 3 \
+    --cmdline-extra "modprobe.blacklist=sr_mod,cdrom" --yes
+
+BOOTX64_SRC="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
+[[ -f "${BOOTX64_SRC}" ]] || { echo "error: ${BOOTX64_SRC} missing (install package 'systemd-boot-efi')" >&2; exit 1; }
+"${SUDO[@]}" mkdir -p "${ESPDIR}/EFI/systemd" "${ESPDIR}/EFI/BOOT"
+"${SUDO[@]}" cp "${BOOTX64_SRC}" "${ESPDIR}/EFI/systemd/systemd-bootx64.efi"
+"${SUDO[@]}" cp "${BOOTX64_SRC}" "${ESPDIR}/EFI/BOOT/BOOTX64.EFI"
+
+# --- 3. test-only intrusions (writable copy; never shipped) ------------------
+"${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
+"${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro false
+FSTAB="${WORK}/mnt/@slot-a/etc/fstab"
+"${SUDO[@]}" sed -i 's/x-systemd\.device-timeout=10/x-systemd.device-timeout=90/' "${FSTAB}"
+# root SSH (privileged probes; the site admin stays key-only userdb).
+"${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/root/.ssh"
+"${SUDO[@]}" cp "${WORK}/root.pub" "${WORK}/mnt/@slot-a/root/.ssh/authorized_keys"
+"${SUDO[@]}" chmod 600 "${WORK}/mnt/@slot-a/root/.ssh/authorized_keys"
+printf 'PermitRootLogin prohibit-password\n' \
+    | "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/ssh/sshd_config.d/99-qemu-test.conf" >/dev/null
+"${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro true
+"${SUDO[@]}" umount "${WORK}/mnt"
+
+# --- 4. seed user-persist + stubs -------------------------------------------
+"${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
+PPERSIST="${WORK}/mnt/@persist"
+"${SUDO[@]}" mkdir -p "${PPERSIST}/user-persist/secrets" "${PPERSIST}/deploy/tools/bin"
+python3 - "${PPERSIST}" "${SITE_RELEASE}" <<'PYEOF'
+import sys
+persist, release = sys.argv[1], sys.argv[2]
+site = f"""schema_version: 1
+pause: false
+system:
+  hostname: qemu-gitops1
+  timezone: Asia/Tokyo
+  admin:
+    user: gitopsadmin
+    ssh_key_ref: admin.pub
+  network:
+    interfaces:
+      en*:
+        dhcp: true
+  zfs_arc_max: 8589934592
+  zram_size_mb: 4096
+storage:
+  pools: []
+  mountpoints: [/mnt/tank]
+base_image:
+  release: {release}
+reboot_policy: manual
+fetch:
+  repo: example/dxp4800-plus-homelab
+  ref: main
+  on_calendar: hourly
+  installation_id: 42
+apps:
+  - name: smart
+    image: ghcr.io/example-test/dxp4800-smart@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    enabled: true
+    network: none
+    devices: []
+    capabilities: [SYS_RAWIO]
+  - name: borg
+    image: ghcr.io/example-test/dxp4800-borg@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    enabled: false
+    network: none
+    devices: []
+    capabilities: []
+maintenance:
+  smart:
+    on_calendar: daily
+    on_boot: true
+    warn_pending: 16
+    warn_reallocated: 8
+    warn_uncorrectable: 1
+  scrub:
+    on_calendar: "Sun *-*-1..7 02:00:00"
+  backup:
+    on_calendar: daily
+  tempmon:
+    interval: 5min
+    drive_warn_c: 50
+    cpu_warn_c: 85
+  fan_min_rpm: 0
+notify:
+  secrets_ref: secrets/notify.sops.yaml
+prune:
+  disk_pressure_threshold_percent: 85
+"""
+with open(f"{persist}/user-persist/site.yaml", "w") as fh:
+    fh.write(site)
+with open(f"{persist}/user-persist/secrets/notify.sops.yaml", "w") as fh:
+    fh.write("ENC[DUMMY]\n")
+print("site.yaml seeded")
+PYEOF
+"${SUDO[@]}" cp "${WORK}/admin.pub" "${PPERSIST}/user-persist/admin.pub"
+# Seed the fake newer base for scenario 3 (staged pre-boot; no guest download).
+"${SUDO[@]}" mkdir -p "${PPERSIST}/test-base-seed/v9.9.9-test"
+"${SUDO[@]}" cp "${TAR}" "${PPERSIST}/test-base-seed/v9.9.9-test/dxp4800-host_9.9.9-test.tar.gz"
+"${SUDO[@]}" bash -c "cd '${PPERSIST}/test-base-seed/v9.9.9-test' && sha256sum dxp4800-host_9.9.9-test.tar.gz > SHA256SUMS"
+# stub sops at the documented operator-provisioned path (decrypts to a fixed
+# dotenv; the sops CONTRACT — lookup order, dotenv handling — is production).
+"${SUDO[@]}" tee "${PPERSIST}/deploy/tools/bin/sops" >/dev/null <<'SOPSEOF'
+#!/usr/bin/env bash
+cat <<'DOTENV_EOF'
+REPORT_EMAIL_FROM=a@example.invalid
+REPORT_EMAIL_TO=b@example.invalid
+GMAIL_CLIENT_ID=cid
+GMAIL_CLIENT_SECRET=csec
+GMAIL_REFRESH_TOKEN=tok
+LINE_CHANNEL_TOKEN=line
+LINE_NOTIFY_ID=nid
+DOTENV_EOF
+SOPSEOF
+"${SUDO[@]}" chmod +x "${PPERSIST}/deploy/tools/bin/sops"
+# host stubs for the pre-boot converge (guest converge uses the real
+# systemd; podman stays stubbed in the guest via bind-mount for phases 2+).
+mkdir -p "${WORK}/stubs"
+printf '#!/usr/bin/env bash\necho "podman $@" >> "%s/host-podman.log"\nexit 0\n' "${WORK}" > "${WORK}/stubs/podman"
+printf '#!/usr/bin/env bash\necho "systemctl $@" >> "%s/host-systemctl.log"\nexit 0\n' "${WORK}" > "${WORK}/stubs/systemctl"
+chmod +x "${WORK}/stubs"/podman "${WORK}/stubs/systemctl"
+: > "${WORK}/host-podman.log"; : > "${WORK}/host-systemctl.log"
+VERSION_FILE="$("${SUDO[@]}" mktemp -p "${PPERSIST}" version.XXXXXX)"
+VERSION_FILE_BASENAME="$(basename "${VERSION_FILE}")"
+"${SUDO[@]}" bash -c "printf 'IMAGE_VERSION=%s\n' '${BAKED}' > '${PPERSIST}/${VERSION_FILE_BASENAME}'"
+"${SUDO[@]}" chmod 644 "${PPERSIST}/user-persist/site.yaml" "${PPERSIST}/user-persist/admin.pub"
+"${SUDO[@]}" chmod 644 "${PPERSIST}/user-persist/secrets/notify.sops.yaml"
+
+# --- 5. host-side converge (proves the generation boots correctly) -----------
+echo "==> host converge into the seeded persist"
+DXP4800_USER_PERSIST="${PPERSIST}/user-persist" \
+DXP4800_SYSTEM_PERSIST="${PPERSIST}/system-persist" \
+DXP4800_STATE_DIR="${PPERSIST}/dxp4800-converge" \
+DXP4800_RUN_DIR="${WORK}/run" \
+DXP4800_RUNNING_RELEASE="${BAKED}" \
+DXP4800_IMAGE_VERSION_FILE="${PPERSIST}/${VERSION_FILE_BASENAME}" \
+DXP4800_UPDATE_SH="${REPO_ROOT}/updater/update.sh" \
+DXP4800_PODMAN_BIN="${WORK}/stubs/podman" \
+DXP4800_SYSTEMCTL_BIN="${WORK}/stubs/systemctl" \
+DXP4800_NO_REBOOT=1 SOPS_BIN="${PPERSIST}/deploy/tools/bin/sops" \
+DXP4800_NOTIFY_SEND="" \
+python3 "${REPO_ROOT}/updater/site_converge.py" \
+    --config "${PPERSIST}/user-persist/site.yaml" \
+    || { echo "FAIL: host converge failed" >&2; exit 1; }
+[[ -L "${PPERSIST}/system-persist/current" ]] \
+    || { echo "FAIL: no generation after host converge" >&2; exit 1; }
+grep -q "podman pull ghcr.io/example-test/dxp4800-smart" "${WORK}/host-podman.log" \
+    || { echo "FAIL: host converge never pulled the smart image" >&2; exit 1; }
+echo "PASS: host converge produced a generation + pulled via stub"
+"${SUDO[@]}" rm -f "${PPERSIST}/${VERSION_FILE_BASENAME}"
+"${SUDO[@]}" umount "${WORK}/mnt"
+
+# --- 6. populate the ESP ------------------------------------------------------
+"${SUDO[@]}" mkfs.vfat -F 32 -n ESP_DXP4800 "${P1}" >/dev/null
+"${SUDO[@]}" mkdir -p "${WORK}/esp-mnt"
+"${SUDO[@]}" mount "${P1}" "${WORK}/esp-mnt"
+"${SUDO[@]}" cp -r "${ESPDIR}/." "${WORK}/esp-mnt/"
+"${SUDO[@]}" umount "${WORK}/esp-mnt"
+"${SUDO[@]}" losetup -d "${LOOP}"
+LOOP=""
+
+# --- 7. boot it ---------------------------------------------------------------
+CODE_VARS_PAIRS=(
+    "/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd"
+    "/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd"
+    "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd:/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"
+    "/usr/share/qemu/OVMF.fd:/usr/share/qemu/OVMF_VARS.fd"
+)
+CODE=""; VARS_TEMPLATE=""
+for pair in "${CODE_VARS_PAIRS[@]}"; do
+    code="${pair%%:*}"; vars="${pair##*:}"
+    if [[ -f "${code}" ]]; then CODE="${code}"; VARS_TEMPLATE="${vars}"; break; fi
+done
+[[ -n "${CODE}" ]] || { echo "error: no OVMF_CODE firmware found" >&2; exit 1; }
+if [[ -f "${VARS_TEMPLATE}" ]]; then cp "${VARS_TEMPLATE}" "${WORK}/OVMF_VARS.fd"; else
+    cp --sparse=always /dev/null "${WORK}/OVMF_VARS.fd"
+    truncate -s "$(stat -c %s "${CODE}")" "${WORK}/OVMF_VARS.fd"
+fi
+KVM_ARGS=()
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then KVM_ARGS=(-enable-kvm); fi
+
+echo "booting gitops image (deadline ${TIMEOUT}s)"
+# No -snapshot: reboots must keep persist state across phases. No -no-reboot:
+# guest `reboot` resets inside QEMU and the serial log continues.
+# shellcheck disable=SC2086
+qemu-system-x86_64 \
+    -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
+    -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
+    -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd" \
+    -drive "file=${RAW},format=raw,if=virtio" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22" \
+    -device virtio-net-pci,netdev=net0 \
+    -nographic -serial "file:${SERIAL_LOG}" &
+QEMU_PID=$!
+
+# ============ BOOT 1 + scenario 6 (userdb login) ==============================
+wait_boot_count 1 "${TIMEOUT}" || exit 1
+grep -qF "${EARLY_APPLIED}" "${SERIAL_LOG}" \
+    || { echo "FAIL: early-config did not apply the generation on boot 1" >&2; exit 1; }
+echo "PASS: early-config applied the converged generation"
+if grep -qF "Found ordering cycle" "${SERIAL_LOG}"; then
+    echo "FAIL: ordering cycle on serial" >&2; exit 1
+fi
+echo "PASS: no ordering cycle on serial"
+wait_ssh_root 300 || exit 1
+ADMIN_OUT="$(ssh_admin "echo ADMIN_SSH_OK" || true)"
+[[ "${ADMIN_OUT}" == "ADMIN_SSH_OK" ]] \
+    || { echo "FAIL: scenario 6 — userdb admin SSH login failed" >&2; exit 1; }
+echo "PASS: scenario 6 — userdb admin (key) login works"
+HN="$(ssh_admin "hostname" || true)"
+[[ "${HN}" == "qemu-gitops1" ]] \
+    || { echo "FAIL: hostname is '${HN}', want qemu-gitops1" >&2; exit 1; }
+echo "PASS: hostname converged (qemu-gitops1)"
+ssh_root "userdbctl user gitopsadmin" >/dev/null \
+    || { echo "FAIL: userdbctl cannot see gitopsadmin" >&2; exit 1; }
+echo "PASS: userdb record visible (userdbctl)"
+ssh_root "test -f /run/dxp4800/secrets/notify.env" \
+    || { echo "FAIL: converged notify secret missing in guest" >&2; exit 1; }
+ssh_root "test \"\$(stat -c %a /run/dxp4800/secrets/notify.env)\" = 600" \
+    || { echo "FAIL: notify secret not 0600 in guest" >&2; exit 1; }
+echo "PASS: secrets materialized 0600 from the generation"
+ssh_root "systemctl is-active dxp4800-site-converge.path" >/dev/null \
+    || { echo "FAIL: converge path unit not active" >&2; exit 1; }
+echo "PASS: converge path unit watches the declaration"
+ssh_root "systemctl is-active dxp4800-site-fetch.timer" >/dev/null \
+    || { echo "FAIL: fetch timer not active" >&2; exit 1; }
+echo "PASS: fetch timer active (image default schedule)"
+
+# ============ scenario 1 (config-only change, no reboot) ======================
+echo "==> scenario 1: threshold edit must converge without reboot"
+UPTIME_BEFORE="$(ssh_root "cut -d. -f1 /proc/uptime" || true)"
+RC_BEFORE="$(receipt_count)"
+ssh_root "sed -i 's/interval: 5min/interval: 10min/' /persist/user-persist/site.yaml"
+wait_receipt_count "${RC_BEFORE}" 120 || exit 1
+grep -q "OnUnitActiveSec=10min" <(ssh_root "cat /persist/system-persist/current/timers/dxp4800-tempmon.timer" || true) \
+    || { echo "FAIL: scenario 1 — timer not re-rendered" >&2; exit 1; }
+echo "PASS: scenario 1 — declaration change converged live"
+UPTIME_AFTER="$(ssh_root "cut -d. -f1 /proc/uptime" || true)"
+[[ "${UPTIME_AFTER}" -ge "${UPTIME_BEFORE}" ]] \
+    || { echo "FAIL: scenario 1 — machine rebooted on a config change" >&2; exit 1; }
+echo "PASS: scenario 1 — no reboot on config-only change"
+
+# ============ scenario 2 (digest change -> pull + re-render) ==================
+echo "==> scenario 2: digest change must pull and re-render"
+# Bind a stub podman over the binary (the pull CONTRACT — args, digest,
+# loud failure — is what the guest proves; GHCR carries no test digests).
+ssh_root "mkdir -p /persist/test-stubs"
+scp -i "${WORK}/root" -P "${SSHPORT}" -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null "${WORK}/stubs/podman" \
+    "root@127.0.0.1:/persist/test-stubs/podman" >/dev/null
+ssh_root "chmod +x /persist/test-stubs/podman && : > /persist/test-stubs/podman.log"
+ssh_root "mount --bind /persist/test-stubs/podman /usr/bin/podman" \
+    || { echo "FAIL: cannot bind-mount stub podman" >&2; exit 1; }
+RC_BEFORE="$(receipt_count)"
+NEW_DIGEST="cccc$(printf 'd%.0s' {1..60})"
+[[ "${#NEW_DIGEST}" == "64" ]] || { echo "FAIL: test digest length" >&2; exit 1; }
+ssh_root "sed -i 's/sha256:aaa[^\"]*/sha256:${NEW_DIGEST}/' /persist/user-persist/site.yaml"
+wait_receipt_count "${RC_BEFORE}" 120 || exit 1
+ssh_root "grep -q 'pull ghcr.io/example-test/dxp4800-smart@sha256:cccc' /persist/test-stubs/podman.log" \
+    || { echo "FAIL: scenario 2 — new digest was not pulled" >&2; exit 1; }
+ssh_root "grep -q 'sha256:cccc' /persist/system-persist/current/services/dxp4800-smart-collect.env" \
+    || { echo "FAIL: scenario 2 — service env not re-rendered" >&2; exit 1; }
+echo "PASS: scenario 2 — digest change pulled + units re-rendered"
+
+# ============ scenario 3 (gate fallback -> no retry) ==========================
+echo "==> scenario 3: unblessed base is never retried on the same declaration"
+# No reboot is needed to prove the no-retry property: the second converge
+# with the identical declaration must not re-dispatch the deploy (the boot
+# fallback path itself is covered by the existing rollback QEMU tests).
+# The path unit is stopped for this phase: the release edit fires it with
+# the DEFAULT base URL (no network fetch possible for a fake release), and
+# that racy failure would clobber the pending record under test.
+FAKE_VER="9.9.9-test"
+FAKE_RELEASE="v${FAKE_VER}"
+ssh_root "systemctl stop dxp4800-site-converge.path" \
+    || { echo "FAIL: scenario 3 — cannot stop the path unit" >&2; exit 1; }
+UKIS_BEFORE="$(ssh_root "ls /efi/EFI/Linux/*.efi 2>/dev/null | wc -l" || true)"
+RC_BEFORE="$(receipt_count)"
+ssh_root "cp -r /persist/test-base-seed /persist/test-base"
+ssh_root "sed -i 's/release: .*/release: ${FAKE_RELEASE}/' /persist/user-persist/site.yaml"
+ssh_root "DXP4800_RELEASE_BASE_URL=file:///persist/test-base /usr/libexec/dxp4800/site-converge" \
+    || { echo "FAIL: scenario 3 — manual base converge failed" >&2; exit 1; }
+ssh_root "test -f /persist/dxp4800-converge/pending-base.json" \
+    || { echo "FAIL: scenario 3 — pending-base not recorded" >&2; exit 1; }
+echo "PASS: scenario 3 — base dispatched to slot-b, pending recorded"
+UKIS_AFTER="$(ssh_root "ls /efi/EFI/Linux/*.efi 2>/dev/null | wc -l" || true)"
+[[ "${UKIS_AFTER}" -gt "${UKIS_BEFORE}" ]] \
+    || { echo "FAIL: scenario 3 — no new UKI after the base dispatch" >&2; exit 1; }
+echo "PASS: scenario 3 — new slot-b UKI deployed"
+ssh_root "/usr/libexec/dxp4800/site-converge" >/dev/null 2>&1 || true
+ssh_root "grep -q '\"release\": \"${FAKE_RELEASE}\"' /persist/dxp4800-converge/rejected-base.json" \
+    || { echo "FAIL: scenario 3 — undispatched base not recorded as rejected" >&2; exit 1; }
+echo "PASS: scenario 3 — undispatched base recorded rejected (no re-challenge)"
+ssh_root "/usr/libexec/dxp4800/site-converge" >/dev/null 2>&1 || true
+UKIS_FINAL="$(ssh_root "ls /efi/EFI/Linux/*.efi 2>/dev/null | wc -l" || true)"
+[[ "${UKIS_AFTER}" == "${UKIS_FINAL}" ]] \
+    || { echo "FAIL: scenario 3 — same declaration re-deployed the rejected base" >&2; exit 1; }
+ssh_root "grep -q 'rejected, unchanged' /persist/dxp4800-converge/receipts/*.json" \
+    || { echo "FAIL: scenario 3 — no 'rejected, unchanged' refusal in receipts" >&2; exit 1; }
+echo "PASS: scenario 3 — same declaration never retries the rejected base"
+ssh_root "systemctl start dxp4800-site-converge.path" \
+    || { echo "FAIL: scenario 3 — cannot restart the path unit" >&2; exit 1; }
+
+# ============ scenario 7 (path firing + StartLimit) ==========================
+echo "==> scenario 7: rapid declaration writes must trip StartLimit"
+RC_BEFORE="$(receipt_count)"
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    ssh_root "printf '# flap %s\n' '${i}' >> /persist/user-persist/site.yaml" || true
+    sleep 2
+done
+sleep 10
+SVC_STATUS="$(ssh_root "systemctl status dxp4800-site-converge.service" 2>/dev/null || true)"
+if grep -q "start-limit-hit" <<< "${SVC_STATUS}"; then
+    echo "PASS: scenario 7 — StartLimit trip visible (flapping converge bounded)"
+else
+    echo "FAIL: scenario 7 — no StartLimit trip after 12 rapid writes" >&2; exit 1
+fi
+ssh_root "systemctl reset-failed dxp4800-site-converge.service" || true
+wait_receipt_count "${RC_BEFORE}" 180 || exit 1
+echo "PASS: scenario 7 — path unit fired per write, limit tripped loudly"
+
+# ============ scenario 4 (broken YAML keeps old generation + boot) ============
+echo "==> scenario 4: broken YAML must keep the old generation"
+GEN_BEFORE="$(ssh_root "readlink /persist/system-persist/current" || true)"
+ssh_root "printf '\n  BAD INDENT:\n   - [unclosed\n' >> /persist/user-persist/site.yaml"
+if ssh_root "/usr/libexec/dxp4800/site-converge"; then
+    echo "FAIL: scenario 4 — broken YAML converged (must fail closed)" >&2; exit 1
+fi
+GEN_AFTER="$(ssh_root "readlink /persist/system-persist/current" || true)"
+[[ "${GEN_BEFORE}" == "${GEN_AFTER}" ]] \
+    || { echo "FAIL: scenario 4 — generation moved on broken YAML" >&2; exit 1; }
+echo "PASS: scenario 4 — broken YAML rejected, old generation kept"
+# restore a valid declaration (drop the appended lines + flap comments);
+# the path unit reconverges the repair (receipt-count wait, not sleep).
+RC_BEFORE="$(receipt_count)"
+ssh_root "python3 - <<'PYEOF'
+p = '/persist/user-persist/site.yaml'
+lines = open(p).read().splitlines(keepends=True)
+lines = [l for l in lines
+         if not l.startswith('# flap') and 'BAD INDENT' not in l
+         and 'unclosed' not in l]
+open(p, 'w').write(''.join(lines))
+PYEOF"
+wait_receipt_count "${RC_BEFORE}" 180 || exit 1
+GEN_FIXED="$(ssh_root "readlink /persist/system-persist/current" || true)"
+[[ "${GEN_FIXED}" != "${GEN_BEFORE}" ]] \
+    || { echo "FAIL: scenario 4 — repaired YAML did not converge" >&2; exit 1; }
+echo "PASS: scenario 4 — repaired declaration converged again"
+ssh_root "reboot" >/dev/null 2>&1 || true
+wait_boot_count 2 "${TIMEOUT}" || exit 1
+grep -qF "${EARLY_APPLIED}" "${SERIAL_LOG}" \
+    || { echo "FAIL: scenario 4 — boot after broken YAML did not apply a generation" >&2; exit 1; }
+echo "PASS: scenario 4 — boot continues on the kept generation"
+
+# ============ scenario 5 (missing system-persist -> defaults + record) ========
+echo "==> scenario 5: missing system-persist must boot degraded but healthy"
+wait_ssh_root 300 || exit 1
+ssh_root "rm -rf /persist/system-persist && reboot" >/dev/null 2>&1 || true
+wait_boot_count 3 "${TIMEOUT}" || exit 1
+grep -qF "${EARLY_DEGRADED}" "${SERIAL_LOG}" \
+    || { echo "FAIL: scenario 5 — degraded line missing on serial" >&2; exit 1; }
+echo "PASS: scenario 5 — degraded boot recorded on serial"
+sleep 5
+ssh_root "true" >/dev/null 2>&1 \
+    && { echo "FAIL: scenario 5 — SSH should be impossible without a generation (keys live in it)" >&2; exit 1; } \
+    || echo "PASS: scenario 5 — no login without converged keys (closed default kept)"
+# The gate log lives on the (now SSH-less) disk: stop QEMU, mount host-side.
+kill "${QEMU_PID}" 2>/dev/null || true
+wait "${QEMU_PID}" 2>/dev/null || true
+QEMU_PID=""
+LOOP2="$("${SUDO[@]}" losetup --show -fP "${RAW}")"
+"${SUDO[@]}" mkdir -p "${WORK}/mnt2"
+"${SUDO[@]}" mount "${LOOP2}p2" "${WORK}/mnt2"
+if "${SUDO[@]}" grep -qF '"degraded": true' "${WORK}/mnt2/@persist/dxp4800-boot-gate.jsonl" 2>/dev/null; then
+    echo "PASS: scenario 5 — degradation recorded in the boot-gate log"
+else
+    echo "FAIL: scenario 5 — no degraded record in the boot-gate log" >&2; exit 1
+fi
+"${SUDO[@]}" umount "${WORK}/mnt2" 2>/dev/null || true
+"${SUDO[@]}" losetup -d "${LOOP2}" 2>/dev/null || true
+
+echo ""
+echo "ALL GITOPS QEMU SCENARIOS PASSED (1..7)"

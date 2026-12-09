@@ -65,7 +65,7 @@ mkdir -p "${SITE_BIN}" "${SITE_UNITS}" "${SITE_ZED}"
 for script in \
     smart/smart-collect borg/borg-backup iscsi/iscsi-apply \
     scrub/scrub-run snapshot/snapshot maint/tempmon led/led-policy \
-    notify/notify-send notify/gate-watch notify/gmail-auth \
+    notify/notify-send notify/gate-watch notify/gmail-auth.py \
     notify/send-monthly-report notify/zed-spool-replay \
     zfs/pool-create zfs/datasets-apply zfs/slog-add; do
     SRC="${SITE_SVC_SRC}/${script}"
