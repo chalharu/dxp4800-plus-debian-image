@@ -1,0 +1,24 @@
+# App declaration for the dxp4800-borg tool image (alpha.12).
+#
+# This file is the canonical source for everything about this app:
+# identity, smoke proof, privileges, and scan waivers. CI renders the
+# trivy ignore input from `scan_waivers` below
+# (tools/tool-images/render-trivyignore.sh); review the waiver diff
+# HERE, not in a scanner file. There is no .trivyignore in this repo
+# on purpose: a repo-wide scanner exemption would narrow the security
+# gate outside review (operator decision 2026-12-09).
+app: borg
+image: localhost/dxp4800-borg:1
+containerfile: dxp4800-borg.Containerfile
+base_pin: base.pin
+smoke:
+  run: --version
+  expect: borg
+privileges:
+  - grant: secret mounts (repo key), network egress to the backup target
+    reason: borg needs the repokey and the append-only remote to back up
+scan_waivers:
+  - rule: DS-0002
+    reason: oneshot backup client, no daemon; root owns the secret mounts
+  - rule: DS-0026
+    reason: oneshot backup client, no listener; HEALTHCHECK has nothing to probe

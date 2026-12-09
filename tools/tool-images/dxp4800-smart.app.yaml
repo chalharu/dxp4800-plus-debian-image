@@ -1,0 +1,24 @@
+# App declaration for the dxp4800-smart tool image (alpha.12).
+#
+# This file is the canonical source for everything about this app:
+# identity, smoke proof, privileges, and scan waivers. CI renders the
+# trivy ignore input from `scan_waivers` below
+# (tools/tool-images/render-trivyignore.sh); review the waiver diff
+# HERE, not in a scanner file. There is no .trivyignore in this repo
+# on purpose: a repo-wide scanner exemption would narrow the security
+# gate outside review (operator decision 2026-12-09).
+app: smart
+image: localhost/dxp4800-smart:1
+containerfile: dxp4800-smart.Containerfile
+base_pin: base.pin
+smoke:
+  run: --version
+  expect: smartctl
+privileges:
+  - grant: host /dev passthrough
+    reason: smartctl reads SMART data from raw block devices
+scan_waivers:
+  - rule: DS-0002
+    reason: oneshot collector, no daemon; root is needed for /dev access
+  - rule: DS-0026
+    reason: oneshot collector, no listener; HEALTHCHECK has nothing to probe

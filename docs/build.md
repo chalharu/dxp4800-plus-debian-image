@@ -108,6 +108,16 @@ and netavark needs host nftables, which the thin image deliberately lacks
 (every `RUN` step died on the 2026-12-09 hardware attempt). Build here,
 ship the tarballs, load them on the site.
 
+Each tool image is an app with a declaration
+(`tools/tool-images/dxp4800-<job>.app.yaml`): identity, smoke proof,
+privileges and scan waivers with reasons. Waivers live ONLY there —
+this repo carries no `.trivyignore` on purpose (a repo-wide scanner
+exemption would narrow the gate outside review); CI renders the trivy
+ignore input from the declarations
+(`tools/tool-images/render-trivyignore.sh`) and the static gate proves
+the scanner is armed (`tests/fixtures/trivy-negative/`). Details in
+[tools/tool-images/README.md](../tools/tool-images/README.md).
+
 ## /boot contract (build ↔ updater)
 
 The tarball guarantees under `boot/`:

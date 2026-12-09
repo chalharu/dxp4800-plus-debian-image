@@ -1,0 +1,14 @@
+# Per-repo config for the shared linter-service (see the trivy row in
+# that repo's README for the target/config-file contract).
+linters:
+  trivy:
+    # The tool Containerfiles are NOT scanned by the generic trivy:
+    # they are covered by the stricter app-declaration gate instead —
+    # per-app waivers with reasons in tools/tool-images/*.app.yaml,
+    # rendered to a temp ignore by render-trivyignore.sh and enforced
+    # by tests/run-static-checks.sh (which also proves the scanner is
+    # armed via tests/fixtures/trivy-negative/). Review waiver diffs
+    # in the declarations, never in a scanner-side file: this repo
+    # carries no .trivyignore on purpose (operator decision 2026-12-09).
+    exclude_paths:
+      - "tools/tool-images/*.Containerfile"
