@@ -8,8 +8,10 @@
 # path) through all seven §11 scenarios:
 #   1. config-only change converges with no reboot.
 #   2. app digest change pulls the new image and re-renders units.
-#   3. base update -> gate fallback: same declaration never retries,
-#      then the new declaration converges the base.
+#   3. base dispatch -> pending; same declaration never retries
+#      (undispatched base recorded rejected; ESP UKI count proves
+#      no re-deploy; the boot-fallback path itself is covered by the
+#      existing rollback QEMU tests).
 #   4. broken YAML keeps the old generation and the boot continues.
 #   5. missing system-persist boots image defaults + records degradation.
 #   6. userdb admin login (key) over SSH.
@@ -414,6 +416,19 @@ ssh_root "systemctl is-active dxp4800-site-fetch.timer" >/dev/null \
     || { echo "FAIL: fetch timer not active" >&2; exit 1; }
 echo "PASS: fetch timer active (image default schedule)"
 
+# Bind a stub podman over the binary for all in-guest converges (the pull
+# CONTRACT — args, digest, loud failure — is what the guest proves; GHCR
+# carries no test digests). Real podman would fail the fake test digests
+# before any assertion could run.
+ssh_root "mkdir -p /persist/test-stubs"
+scp -i "${WORK}/root" -P "${SSHPORT}" -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null "${WORK}/stubs/podman" \
+    "root@127.0.0.1:/persist/test-stubs/podman" >/dev/null
+ssh_root "chmod +x /persist/test-stubs/podman && : > /persist/test-stubs/podman.log"
+ssh_root "mount --bind /persist/test-stubs/podman /usr/bin/podman" \
+    || { echo "FAIL: cannot bind-mount stub podman" >&2; exit 1; }
+echo "PASS: stub podman bound (guest pulls go through the contract stub)"
+
 # ============ scenario 1 (config-only change, no reboot) ======================
 echo "==> scenario 1: threshold edit must converge without reboot"
 UPTIME_BEFORE="$(ssh_root "cut -d. -f1 /proc/uptime" || true)"
@@ -430,15 +445,6 @@ echo "PASS: scenario 1 — no reboot on config-only change"
 
 # ============ scenario 2 (digest change -> pull + re-render) ==================
 echo "==> scenario 2: digest change must pull and re-render"
-# Bind a stub podman over the binary (the pull CONTRACT — args, digest,
-# loud failure — is what the guest proves; GHCR carries no test digests).
-ssh_root "mkdir -p /persist/test-stubs"
-scp -i "${WORK}/root" -P "${SSHPORT}" -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null "${WORK}/stubs/podman" \
-    "root@127.0.0.1:/persist/test-stubs/podman" >/dev/null
-ssh_root "chmod +x /persist/test-stubs/podman && : > /persist/test-stubs/podman.log"
-ssh_root "mount --bind /persist/test-stubs/podman /usr/bin/podman" \
-    || { echo "FAIL: cannot bind-mount stub podman" >&2; exit 1; }
 RC_BEFORE="$(receipt_count)"
 NEW_DIGEST="cccc$(printf 'd%.0s' {1..60})"
 [[ "${#NEW_DIGEST}" == "64" ]] || { echo "FAIL: test digest length" >&2; exit 1; }
