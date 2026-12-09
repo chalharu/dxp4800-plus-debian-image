@@ -341,6 +341,18 @@ else
     cp --sparse=always /dev/null "${WORK}/OVMF_VARS.fd"
     truncate -s "$(stat -c %s "${CODE}")" "${WORK}/OVMF_VARS.fd"
 fi
+VARS_TEMPLATE_SAVED="${VARS_TEMPLATE}"
+
+fresh_vars() { # reset firmware state so each boot phase starts identical:
+    # VARS (one-shot consumed flags, boot-count leftovers, selected entry)
+    # must not leak across phases and mask counting or steering.
+    if [[ -f "${VARS_TEMPLATE_SAVED}" ]]; then
+        cp "${VARS_TEMPLATE_SAVED}" "${WORK}/OVMF_VARS.fd"
+    else
+        cp --sparse=always /dev/null "${WORK}/OVMF_VARS.fd"
+        truncate -s "$(stat -c %s "${CODE}")" "${WORK}/OVMF_VARS.fd"
+    fi
+}
 
 KVM_ARGS=()
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
@@ -457,6 +469,7 @@ assert_loader_receipts
 GATECONF="$(printf 'AUTO_REBOOT=1\nREBOOT_GRACE=10\nEVENT_LOG=1\nIMPORT_BUDGET_SECS=15\n')"
 intrude_slot a ""
 populate_esp
+fresh_vars
 boot_once healthy-a
 wait_marker_boot healthy-a "@slot-a" || { stop_qemu; echo "FAIL: phase 1 (mechanism deploy slot-a) failed" >&2; exit 1; }
 stop_qemu
@@ -468,6 +481,7 @@ assert_slot_sealed_and_marked b
 assert_loader_receipts
 intrude_slot b ""
 populate_esp
+fresh_vars
 boot_once healthy-b
 wait_marker_boot healthy-b "@slot-b" || { stop_qemu; echo "FAIL: phase 2 (mechanism slot switch to b) failed" >&2; exit 1; }
 stop_qemu
@@ -491,6 +505,7 @@ assert_loader_receipts
 intrude_slot a "${GATECONF}"
 intrude_slot b "${GATECONF}"
 populate_esp
+fresh_vars
 boot_once rollback
 start="${SECONDS}"; last_progress="${SECONDS}"; fails=0; slot=""
 while true; do
