@@ -1,0 +1,10 @@
+[Unit]
+Description=ZFS scrub of site pools (skip when busy)
+Documentation=file:/etc/dxp4800/README
+# Schedule comes from the declaration (generated dxp4800-scrub.timer).
+# POOLS comes from /run/dxp4800/zfs-pools.conf (early boot from generation).
+After=zfs-import-cache.service zfs-mount.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/scrub-run

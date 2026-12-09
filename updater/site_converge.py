@@ -164,6 +164,13 @@ def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
             with open(dest, "wb") as fh:
                 fh.write(content)
             os.chmod(dest, mode)
+            # Container-read secrets: image-uid ownership (best effort).
+            for app_name, uid in site_generate.APP_SECRET_UID.items():
+                if rel == f"secrets/{app_name}.env":
+                    try:
+                        os.chown(dest, uid, uid)
+                    except OSError:
+                        pass
         meta_blob = json.dumps(meta, indent=2, sort_keys=True) + "\n"
         with open(os.path.join(staging, "generation.json"), "w",
                   encoding="utf-8") as fh:

@@ -1,0 +1,13 @@
+[Unit]
+Description=BorgBackup push to QNAP (append-only)
+Documentation=file:/etc/dxp4800/README
+# Schedule comes from the declaration (generated dxp4800-borg-backup.timer).
+# Parameters + image digest arrive via the generated env file; secrets via
+# the generated secrets/borg.env (image-uid owned for the container mount).
+After=zfs-import-cache.service zfs-mount.service network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/tank/backup-src /mnt/tank/containers-data
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/borg-backup

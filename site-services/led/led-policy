@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# Bay LED policy (alpha.11, private overlay): the physical face of pool
+# health for the headless box in the store room. The image ships only the
+# led-ugreen device (power + disk1..4 over I2C 0x3a); THIS script owns the
+# blink/color policy. Network LED (netdev) is never touched.
+#
+# Policy (operator-fixed 2026-12-09; color = severity, blink = needs action):
+#   power LED                       : steady white while running (stops the
+#                                     non-UGOS rolling blink when applied).
+#   healthy member                  : white steady.
+#   ONLINE member + SMART attention  : yellow steady (pending/reallocated/
+#     uncorrectable >= site declaration thresholds; the same single
+#     definition the monthly report uses; missing/stale cache = no warning —
+#     staleness follows LED_SMART_STALE_HOURS, initial 45 days, same budget
+#     as the report).
+#   resilvering target              : BLINKS in its severity color (white
+#     blink when healthy, yellow blink when SMART-attention); other members
+#     show their normal state.
+#   expected-but-missing member     : red BLINK (someone must physically look).
+#   empty bay (no device, not expected): off.
+#   anything else abnormal          : red steady (failed in place, faulted
+#     vdev, pool not imported at all -> all bays red steady).
+#   scrub                           : no special display (members stay steady).
+#   DEGRADED pool                   : healthy members stay steady white; only
+#     the abnormal bays go red (per-bay, never per-pool).
+#
+# Triggers: boot (After=dxp4800-boot-complete, so the gate judges first) +
+# zed statechange/resilver events (called from the shared zedlet lib,
+# fail-soft) + 5-minute reconcile timer. I2C is written ONLY on change
+# (last map in the state file); without the LED device this is a quiet
+# no-op that never blocks boot or the gate.
+#
+# Bay mapping: position of the leaf vdev in `zpool status` order = bay
+# number (the pool is created bay1 -> bay4 in order; documented in
+# docs/disk-replace.md). A device that vanished keeps its bay via the
+# state file's device->bay memory.
+#
+# Test hooks: ZPOOL (default zpool), SMART_CACHE, LED_SYSFS (default
+# /sys/class/leds), STATE_FILE, MAINT_CONF, POOLS (overrides zfs-pools.conf),
+# BY_ID_ROOT (default /dev/disk/by-id; fixtures point it at a stub tree —
+# the readlink resolution itself always runs, never bypassed).
+set -euo pipefail
+
+ZPOOL="${ZPOOL:-zpool}"
+SMART_CACHE="${SMART_CACHE:-/persist/dxp4800-smart/smart-summary.txt}"
+LED_SYSFS="${LED_SYSFS:-/sys/class/leds}"
+STATE_FILE="${STATE_FILE:-/persist/dxp4800-led/state}"
+MAINT_ENV="${MAINT_ENV:-/run/dxp4800/services/site-maintenance.env}"
+BY_ID_ROOT="${BY_ID_ROOT:-/dev/disk/by-id}"
+LED_SMART_STALE_HOURS="${LED_SMART_STALE_HOURS:-1080}"
+
+WHITE="255 255 255"; YELLOW="255 255 0"; RED="255 0 0"
+BLINK_ON="blink 500 500"; STEADY="none"
+
+# Effective warning thresholds come from the generated site-maintenance.env
+# (converged from site.yaml); env pre-overrides win because the source only
+# fills unset keys via :=.
+if [[ -f "${MAINT_ENV}" ]]; then
+    # shellcheck disable=SC1090
+    source "${MAINT_ENV}"
+fi
+: "${SMART_WARN_PENDING:=1}"; : "${SMART_WARN_REALLOCATED:=1}"; : "${SMART_WARN_UNCORRECTABLE:=1}"
+
+POOLS="${POOLS:-}"
+if [[ -z "${POOLS}" && -f /run/dxp4800/zfs-pools.conf ]]; then
+    # shellcheck disable=SC1091
+    source /run/dxp4800/zfs-pools.conf
+fi
+: "${POOLS:=tank}"
+# shellcheck disable=SC2086
+set -- ${POOLS}
+POOL="${1:-tank}"
+
+led_write() { # <led> <color|"off"> <blink|steady|off>
+    local led="$1" color="$2" mode="$3" base="${LED_SYSFS}/$1"
+    base="${LED_SYSFS}/${led}"
+    [[ -d "${base}" ]] || return 0  # no device (QEMU): quiet no-op
+    if [[ "${mode}" == "off" ]]; then
+        echo 0 > "${base}/brightness" 2>/dev/null || true
+        return 0
+    fi
+    echo "${color}" > "${base}/color" 2>/dev/null || true
+    if [[ "${mode}" == "blink" ]]; then
+        echo "${BLINK_ON}" > "${base}/blink_type" 2>/dev/null || true
+    else
+        echo "${STEADY}" > "${base}/blink_type" 2>/dev/null || true
+    fi
+    echo 255 > "${base}/brightness" 2>/dev/null || true
+}
+
+resolve_leaf_dev() { # <zpool leaf name> -> whole-disk kernel basename or ""
+    # Real-machine leaves are /dev/disk/by-id entry names (e.g.
+    # ata-WDC_WD40EFZZ-68CPAN0_WD-WX42D763HJJ9-part1, NVMe eui names alike),
+    # while the SMART cache is keyed by kernel names (device /dev/sda: ...).
+    # So resolve the by-id symlink to the real device and strip any
+    # partition suffix. Rationale (over serial matching): the leaf IS the
+    # by-id entry name, so readlink is exact for ATA and NVMe uniformly;
+    # serial matching would need vendor-specific parsing of the embedded
+    # model/serial (fragile) and NVMe names embed no serial the same way.
+    # Unresolvable -> "" (caller treats as no warning, same as a cache miss).
+    local leaf="$1" base link target
+    base="$(basename "${leaf}")"
+    # Whole-disk kernel names pass through (bare or /dev/ form).
+    case "${base}" in
+        sd[a-z]|hd[a-z]|vd[a-z]|nvme[0-9]n[0-9]|mmcblk[0-9])
+            printf '%s' "${base}"; return 0 ;;
+    esac
+    # Partition-of-disk kernel names: strip to the whole disk.
+    case "${base}" in
+        sd[a-z][0-9]*|hd[a-z][0-9]*|vd[a-z][0-9]*)
+            printf '%s' "${base%%[0-9]*}" | sed -E 's/[0-9]+$//'; return 0 ;;
+        nvme[0-9]n[0-9]p[0-9]*|mmcblk[0-9]p[0-9]*)
+            printf '%s' "${base}" | sed -E 's/p[0-9]+$//'; return 0 ;;
+    esac
+    # by-id entry (partition or whole disk): follow the symlink.
+    if [[ -L "${BY_ID_ROOT}/${base}" ]]; then
+        link="$(readlink "${BY_ID_ROOT}/${base}" 2>/dev/null || true)"
+        target="$(basename "${link}")"
+        case "${target}" in
+            sd[a-z]|hd[a-z]|vd[a-z]|nvme[0-9]n[0-9]|mmcblk[0-9])
+                printf '%s' "${target}"; return 0 ;;
+            sd[a-z][0-9]*|hd[a-z][0-9]*|vd[a-z][0-9]*)
+                printf '%s' "${target}" | sed -E 's/[0-9]+$//'; return 0 ;;
+            nvme[0-9]n[0-9]p[0-9]*|mmcblk[0-9]p[0-9]*)
+                printf '%s' "${target}" | sed -E 's/p[0-9]+$//'; return 0 ;;
+            *) printf '%s' "${target}"; return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+smart_attention() { # <zpool leaf name> -> 0/1 (missing/stale cache = 0)
+    local leaf="$1" dev line p r u ts now ts_epoch age_h
+    dev="$(resolve_leaf_dev "${leaf}" || true)"
+    [[ -n "${dev}" ]] || return 1
+    [[ -f "${SMART_CACHE}" ]] || return 1
+    # Staleness guard (LED_SMART_STALE_HOURS, initial 45d = report budget):
+    # an old cache must not paint (or clear) a warning.
+    ts="$(awk -F= '/^timestamp=/ {print $2; exit}' "${SMART_CACHE}" 2>/dev/null || true)"
+    ts_epoch="$(date -u -d "${ts}" +%s 2>/dev/null || echo "")"
+    [[ "${ts_epoch}" =~ ^[0-9]+$ ]] || return 1
+    now="$(date -u +%s)"
+    age_h=$(( (now - ts_epoch) / 3600 ))
+    (( age_h <= LED_SMART_STALE_HOURS )) || return 1
+    line="$(grep -E "^device .*/${dev}: " "${SMART_CACHE}" | head -n 1 || true)"
+    [[ -n "${line}" ]] || line="$(grep -E "^device [^ ]*${dev}:" "${SMART_CACHE}" | head -n 1 || true)"
+    [[ -n "${line}" ]] || return 1
+    p="$(grep -oE 'pending [0-9]+' <<< "${line}" | awk '{print $2}' || true)"
+    r="$(grep -oE 'reallocated [0-9]+' <<< "${line}" | awk '{print $2}' || true)"
+    u="$(grep -oE 'uncorrectable [0-9]+' <<< "${line}" | awk '{print $2}' || true)"
+    { [[ "${p:-0}" =~ ^[0-9]+$ && "${p}" -ge "${SMART_WARN_PENDING}" ]]; } \
+    || { [[ "${r:-0}" =~ ^[0-9]+$ && "${r}" -ge "${SMART_WARN_REALLOCATED}" ]]; } \
+    || { [[ "${u:-0}" =~ ^[0-9]+$ && "${u}" -ge "${SMART_WARN_UNCORRECTABLE}" ]]; }
+}
+
+mkdir -p "$(dirname "${STATE_FILE}")"
+
+# --- pool state ---
+status="$("${ZPOOL}" status "${POOL}" 2>/dev/null || true)"
+if [[ -z "${status}" ]]; then
+    # Pool not imported (or zpool missing): all bays red steady.
+    new_map="pool=missing power=white-steady bay1=red-steady bay2=red-steady bay3=red-steady bay4=red-steady"
+else
+    # Leaf vdevs: lines under the mirror/raidz header with a state word.
+    # Resilvering leaves carry "(resilvering)". Missing leaves show UNAVAIL
+    # with "was /dev/...".
+    mapfile -t leaves < <(awk '
+        /^[[:space:]]+(mirror|raidz[123]?)-/ { in_conf=1; next }
+        in_conf && /^[[:space:]]+[^[:space:]]+[[:space:]]+(ONLINE|DEGRADED|FAULTED|UNAVAIL|OFFLINE|SUSPENDED|REMOVED)/ { print }
+/^[[:space:]]*errors:/ { in_conf=0 }
+    ' <<< "${status}" || true)
+    # Fallback: any leaf-shaped line when the header parse finds nothing
+    # (stub fixtures use a compact shape).
+    if (( ${#leaves[@]} == 0 )); then
+        mapfile -t leaves < <(grep -E '^[[:space:]]*[^[:space:]]+[[:space:]]+(ONLINE|DEGRADED|FAULTED|UNAVAIL|OFFLINE|SUSPENDED)' <<< "${status}" | grep -vE 'pool:|state:|config:|NAME|mirror|raidz' || true)
+    fi
+    new_map="pool=present power=white-steady"
+    bay=0
+    for leaf in "${leaves[@]}"; do
+        bay=$(( bay + 1 ))
+        (( bay > 4 )) && break
+        name="$(awk '{print $1}' <<< "${leaf}")"
+        state="$(awk '{print $2}' <<< "${leaf}")"
+        if grep -q '(resilvering)' <<< "${leaf}"; then
+            devbase="$(basename "${name}")"
+            if smart_attention "${devbase}"; then
+                new_map="${new_map} bay${bay}=yellow-blink"
+            else
+                new_map="${new_map} bay${bay}=white-blink"
+            fi
+        elif [[ "${state}" == "ONLINE" ]]; then
+            devbase="$(basename "${name}")"
+            if smart_attention "${devbase}"; then
+                new_map="${new_map} bay${bay}=yellow-steady"
+            else
+                new_map="${new_map} bay${bay}=white-steady"
+            fi
+        elif [[ "${state}" == "UNAVAIL" || "${state}" == "REMOVED" ]] \
+            && grep -qE 'was |/dev/' <<< "${leaf}"; then
+            new_map="${new_map} bay${bay}=red-blink"
+        else
+            new_map="${new_map} bay${bay}=red-steady"
+        fi
+    done
+    # Bays without an expected member: off.
+    while (( bay < 4 )); do
+        bay=$(( bay + 1 ))
+        new_map="${new_map} bay${bay}=off"
+    done
+fi
+
+# --- change-only write ---
+old_map=""
+[[ -f "${STATE_FILE}" ]] && old_map="$(cat "${STATE_FILE}" 2>/dev/null || true)"
+if [[ "${new_map}" == "${old_map}" ]]; then
+    echo "led: no change (${new_map})"
+    exit 0
+fi
+
+if [[ ! -d "${LED_SYSFS}/power" && ! -d "${LED_SYSFS}/disk1" ]]; then
+    echo "led: no LED device under ${LED_SYSFS} (QEMU?) — recording map only"
+    printf '%s\n' "${new_map}" > "${STATE_FILE}"
+    exit 0
+fi
+
+led_write power "${WHITE}" steady
+for b in 1 2 3 4; do
+    entry="$(grep -oE "bay${b}=[a-z-]+" <<< "${new_map}" | cut -d= -f2)"
+    case "${entry}" in
+        white-steady) led_write "disk${b}" "${WHITE}" steady ;;
+        yellow-steady) led_write "disk${b}" "${YELLOW}" steady ;;
+        white-blink) led_write "disk${b}" "${WHITE}" blink ;;
+        yellow-blink) led_write "disk${b}" "${YELLOW}" blink ;;
+        red-blink) led_write "disk${b}" "${RED}" blink ;;
+        red-steady) led_write "disk${b}" "${RED}" steady ;;
+        off) led_write "disk${b}" "" off ;;
+    esac
+done
+printf '%s\n' "${new_map}" > "${STATE_FILE}"
+echo "led: applied (${new_map})"

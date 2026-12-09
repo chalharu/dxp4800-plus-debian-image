@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# BorgBackup client: push snapshots to the old QNAP NAS (borg serve,
+# append-only) over SSH. Usage: borg-backup.sh [--dry-run]
+#
+# Runs daily from services/borg/borg-backup.timer; the script itself decides
+# the monthly cadence (borg check runs only on the 1st of the month).
+#
+# The borg BINARY comes from the GHCR tool image pinned in site.yaml
+# (pulled by the converger; apps[].image digest) — the host image
+# deliberately ships no borg. A missing image is a hard error, never a
+# silent fallback. Host paths are bind-mounted into the container at
+# IDENTICAL paths so logs stay readable.
+#
+# Server side (QNAP TS-431P, OUT OF SCOPE here): borg serve in append-only
+# mode. Client side here: create + prune every run, check monthly.
+# Retention starting point: 7 daily / 4 weekly / 12 monthly (tune in-situ;
+# document changes here and in services/borg/README.md).
+#
+# Archive naming: every archive is `dxp4800-<UTC timestamp>` and prune
+# selects EXACTLY that family with `--prefix dxp4800-`, so foreign archives
+# (other clients, manual tests) are never touched by our prune.
+#
+# borg check (monthly, --repository-only): verifies repository metadata and
+# the manifest WITHOUT reading every archive payload — that exclusion IS
+# the load sampling (a full `--verify` pass over multi-TB on a TS-431P is
+# not viable). Append-only note: check takes an exclusive lock, which an
+# append-only server may refuse; on lock refusal we log a warning (not a
+# backup failure) and the operator runs the check during the server-side
+# maintenance window (see services/borg/README.md).
+#
+# borg compact is deliberately NOT in this client path: against an
+# append-only repository the server rejects the segment deletes, so a
+# client-side compact is a guaranteed no-op-or-error. Compaction happens
+# server-side during maintenance (append-only lifted, compact, re-enabled —
+# see services/borg/README.md).
+#
+# Secrets: SSH key lives in user-persist (secrets/borg-ssh.key,
+# borg-uid-owned 0600, provisioned by hand — NEVER in git). BORG_REPO and
+# the repository passphrase come from the converged secrets/borg.env (0600,
+# sops-decrypted on the machine): even the sops-encrypted repo must not
+# hold anything that decrypts backups (see secrets/inventory.md). The borg
+# REPOKEY itself is offline + @persist only, never in git in any form
+# (see .gitignore: *repokey*).
+#
+# (No python3 on the host image: plain shell/text parsing only.)
+set -euo pipefail
+
+DRY_RUN=0
+[[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
+
+STATE_DIR="${STATE_DIR:-/persist/dxp4800-borg}"
+CACHE_FILE="${STATE_DIR}/borg-last.txt"
+GENERATED_ENV="${DXP4800_RUN_ENV:-/run/dxp4800/services/dxp4800-borg-backup.env}"
+# shellcheck disable=SC1091
+[[ -f "${GENERATED_ENV}" ]] && source "${GENERATED_ENV}"
+: "${IMAGE:?IMAGE unset (converge the site declaration first)}"
+SECRET_ENV="${SECRET_ENV:-/run/dxp4800/secrets/borg.env}"
+SECRET_KEY="${SECRET_KEY:-/persist/user-persist/secrets/borg-ssh.key}"
+KNOWN_HOSTS="${KNOWN_HOSTS:-/persist/user-persist/secrets/ssh_known_hosts}"
+SECRET_KEY_CONSUMED_ABOVE=1
+KNOWN_HOSTS_CONSUMED_ABOVE=1
+BORG_IMAGE="${IMAGE}"
+ARCHIVE="dxp4800-$(date -u +%Y%m%dT%H%M%SZ)"
+DAY_OF_MONTH="$(date -u +%d)"
+
+borg_run() {
+    # All borg invocations go through the tool image with identical paths.
+    # Declared mode only (default none): ssh travels over ... --network host
+    # is NOT assumed; site declares the mode in apps[].network.
+    podman run --rm --network="${NETWORK:-none}" \
+        --env-file "${SECRET_ENV}" \
+        -e "BORG_RSH=ssh -i /secrets/borg-ssh.key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/secrets/ssh_known_hosts -o BatchMode=yes" \
+        -v "${SECRET_ENV}:/secrets/borg.env:ro" \
+        -v "${SECRET_KEY}:/secrets/borg-ssh.key:ro" \
+        -v "${KNOWN_HOSTS}:/secrets/ssh_known_hosts:ro" \
+        -v /mnt/tank/backup-src:/mnt/tank/backup-src:ro \
+        -v /mnt/tank/containers-data:/mnt/tank/containers-data:ro \
+        "${BORG_IMAGE}" "$@"
+}
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] podman run --rm ${BORG_IMAGE} create --stats --compression zstd ::${ARCHIVE} /mnt/tank/backup-src /mnt/tank/containers-data"
+    echo "[dry-run] podman run --rm ${BORG_IMAGE} prune --list --prefix dxp4800- --keep-daily=7 --keep-weekly=4 --keep-monthly=12"
+    if [[ "${DAY_OF_MONTH}" == 01 ]]; then
+        echo "[dry-run] podman run --rm ${BORG_IMAGE} check --repository-only (monthly run: today is the 1st)"
+    else
+        echo "[dry-run] borg check --repository-only skipped (monthly run: only on the 1st; today is day ${DAY_OF_MONTH})"
+    fi
+    echo "[dry-run] write timestamped result to ${CACHE_FILE} for the monthly report freshness check"
+    echo "[dry-run] repo usage vs 80% tripwire -> services/notify/ cache file"
+    echo "[dry-run] (no borg compact here by design: append-only server rejects it; see services/borg/README.md)"
+    exit 0
+fi
+
+[[ -f "${SECRET_ENV}" ]] || { echo "error: secret env missing: ${SECRET_ENV} (decrypt secrets/borg.sops.yaml on the machine)" >&2; exit 2; }
+podman image exists "${BORG_IMAGE}" \
+    || { echo "error: tool image missing: ${BORG_IMAGE} (converge pulls it; see receipts)" >&2; exit 2; }
+
+borg_run create --stats --compression zstd "::${ARCHIVE}" \
+    /mnt/tank/backup-src /mnt/tank/containers-data
+borg_run prune --list --prefix dxp4800- --keep-daily=7 --keep-weekly=4 --keep-monthly=12
+
+# Monthly integrity check (repository metadata only — see header).
+if [[ "${DAY_OF_MONTH}" == 01 ]]; then
+    echo "monthly borg check --repository-only"
+    if ! borg_run check --repository-only; then
+        echo "warning: borg check failed (append-only lock refusal is expected on some servers;" >&2
+        echo "  run the check during the server-side maintenance window — see services/borg/README.md)" >&2
+    fi
+fi
+
+{
+    echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "archive=${ARCHIVE}"
+    echo "result=create+prune OK"
+    borg_run info 2>/dev/null | tail -n 20 || true
+} > "${CACHE_FILE}"

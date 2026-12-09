@@ -359,6 +359,12 @@ class ConvergeCase(unittest.TestCase):
             "network": "host",
             "devices": [],
             "capabilities": ["DAC_OVERRIDE", "SYS_ADMIN"],
+            "config": {
+                "requires_mounts_for": "/mnt/tank/k8s",
+                "volume": "/dev/zvol:/dev/zvol /sys/kernel/config:/sys/kernel/config",
+                "user": "iscsi",
+                "exec": "/usr/local/bin/iscsi-apply",
+            },
         })
         doc["apps"][2]["secrets_ref"] = "secrets/iscsi.sops.yaml"
         with open(os.path.join(self.user, "secrets",
@@ -372,6 +378,14 @@ class ConvergeCase(unittest.TestCase):
             body = fh.read()
             self.assertIn("Network=host", body)
             self.assertIn("AddCapability=DAC_OVERRIDE", body)
+            self.assertIn("RequiresMountsFor=/mnt/tank/k8s", body)
+            self.assertIn("Volume=/dev/zvol:/dev/zvol", body)
+            self.assertIn("Volume=/usr/libexec/dxp4800/iscsi-apply:/apply.sh:ro",
+                          body)
+            self.assertIn("User=iscsi", body)
+            self.assertIn("Exec=/usr/local/bin/iscsi-apply", body)
+            self.assertIn(
+                "EnvironmentFile=/run/dxp4800/secrets/iscsi.env", body)
         self.assertTrue(os.path.isfile(
             os.path.join(self.system, gen, "secrets", "iscsi.env")))
 

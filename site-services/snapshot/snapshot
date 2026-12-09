@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Native ZFS snapshot + prune for one frequency across all covered datasets.
+#
+# Usage: snapshot.sh <freq> [<dataset>] [--dry-run]
+#   freq in {hourly,daily,weekly,monthly}.
+#   Without <dataset>: snapshot every `snapshot: true` filesystem dataset in
+#   zfs/datasets.yaml. With <dataset>: snapshot only it, and refuse when it
+#   is not flagged snapshot:true (or not a filesystem).
+#
+# Keep counts come from zfs/snapshot-policy.yaml (`keep:` — the single
+# source of truth; nothing is hardcoded here). Naming:
+# <dataset>@auto-<freq>-<UTC-timestamp>; the auto- prefix marks
+# scheduler-owned snapshots so pruning never touches manual ones.
+# (No python3 on the host image: plain shell/awk parsing only.)
+set -euo pipefail
+
+USER_PERSIST="${DXP4800_USER_PERSIST:-/persist/user-persist}"
+POLICY_FILE="${SNAPSHOT_POLICY_FILE:-${USER_PERSIST}/snapshot-policy.yaml}"
+DATASETS_FILE="${DATASETS_FILE:-${USER_PERSIST}/datasets.yaml}"
+
+FREQ="${1:?usage: snapshot.sh <hourly|daily|weekly|monthly> [<dataset>] [--dry-run]}"
+ONLY_DATASET=""; DRY_RUN=0
+for arg in "${@:2}"; do
+    case "${arg}" in
+        --dry-run) DRY_RUN=1 ;;
+        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+        *) [[ -z "${ONLY_DATASET}" ]] || { echo "error: only one dataset allowed" >&2; exit 2; }
+           ONLY_DATASET="${arg}" ;;
+    esac
+done
+
+case "${FREQ}" in
+    hourly|daily|weekly|monthly) ;;
+    *) echo "error: freq must be hourly|daily|weekly|monthly" >&2; exit 2 ;;
+esac
+
+[[ -f "${POLICY_FILE}" ]] || { echo "error: policy file not found: ${POLICY_FILE}" >&2; exit 2; }
+[[ -f "${DATASETS_FILE}" ]] || { echo "error: datasets file not found: ${DATASETS_FILE}" >&2; exit 2; }
+
+KEEP="$(awk -v freq="${FREQ}" '
+    $1 == freq ":" { gsub(/[^0-9]/, "", $2); print $2; exit }
+' "${POLICY_FILE}")"
+[[ "${KEEP}" =~ ^[0-9]+$ ]] || { echo "error: no keep count for '${FREQ}' in ${POLICY_FILE}" >&2; exit 2; }
+
+# Collect "name|type|snapshot" triples from datasets.yaml.
+mapfile -t ENTRIES < <(awk '
+    /^[[:space:]]*-[[:space:]]+name:/ { if (name != "") print name "|" type "|" snap; name=$3; type="filesystem"; snap=""; next }
+    /^[[:space:]]+type:/ { type=$2; next }
+    /^[[:space:]]+snapshot:/ { snap=$2; next }
+    END { if (name != "") print name "|" type "|" snap }
+' "${DATASETS_FILE}")
+
+TARGETS=()
+for e in "${ENTRIES[@]:-}"; do
+    name="${e%%|*}"; rest="${e#*|}"; type="${rest%%|*}"; snap="${rest##*|}"
+    [[ "${type}" == filesystem && "${snap}" == true ]] || continue
+    if [[ -n "${ONLY_DATASET}" ]]; then
+        [[ "${name}" == "${ONLY_DATASET}" ]] || continue
+    fi
+    TARGETS+=("${name}")
+done
+
+if [[ -n "${ONLY_DATASET}" && "${#TARGETS[@]}" -eq 0 ]]; then
+    echo "error: dataset '${ONLY_DATASET}' is not a snapshot:true filesystem in ${DATASETS_FILE}; refusing" >&2
+    exit 2
+fi
+[[ "${#TARGETS[@]}" -gt 0 ]] || { echo "error: no snapshot:true filesystem datasets in ${DATASETS_FILE}" >&2; exit 2; }
+
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+
+echo "snapshot run: freq=${FREQ} keep=${KEEP} (from ${POLICY_FILE})"
+for ds in "${TARGETS[@]}"; do
+    SNAP="${ds}@auto-${FREQ}-${STAMP}"
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+        echo "  [dry-run] zfs snapshot ${SNAP}"
+        echo "  [dry-run] prune ${ds}@auto-${FREQ}-* keeping newest ${KEEP}"
+        continue
+    fi
+    zfs snapshot "${SNAP}"
+    # Prune oldest beyond KEEP (scheduler-owned auto-* only; manual snapshots untouched).
+    mapfile -t OLD < <(zfs list -H -t snapshot -o name -s creation "${ds}" \
+        | grep "@auto-${FREQ}-" || true)
+    if [[ "${#OLD[@]}" -gt "${KEEP}" ]]; then
+        for s in "${OLD[@]:0:$(( ${#OLD[@]} - KEEP ))}"; do
+            zfs destroy "${s}"
+        done
+    fi
+done
+echo "snapshot run done: ${#TARGETS[@]} dataset(s), freq=${FREQ}, keep=${KEEP}"

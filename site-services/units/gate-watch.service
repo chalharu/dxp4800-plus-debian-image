@@ -1,0 +1,15 @@
+[Unit]
+Description=DXP4800 gate-event watcher (rollback notifier)
+Documentation=file:/etc/dxp4800/README
+# Runs after the boot gate on every boot: exactly one notice per determined
+# rollback. Bare failures hold the cursor silently for the fallback boot.
+After=dxp4800-boot-complete.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/gate-watch
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

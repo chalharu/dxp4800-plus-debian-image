@@ -56,6 +56,42 @@ RELEASE_TAG="${DXP4800_RELEASE_TAG:-${IMAGE_VERSION}}"
 printf 'IMAGE_VERSION=%s\n' "${RELEASE_TAG}" > "${DESTDIR}/etc/dxp4800-version"
 echo "mkosi.build(site): payload staged (release ${RELEASE_TAG})"
 
+echo "mkosi.build(site-services): staging public service implementations"
+SITE_SVC_SRC="${SRCDIR}/../site-services"
+SITE_BIN="${DESTDIR}/usr/libexec/dxp4800"
+SITE_UNITS="${DESTDIR}/usr/lib/systemd/system"
+SITE_ZED="${DESTDIR}/etc/zfs/zed.d"
+mkdir -p "${SITE_BIN}" "${SITE_UNITS}" "${SITE_ZED}"
+for script in \
+    smart/smart-collect borg/borg-backup iscsi/iscsi-apply \
+    scrub/scrub-run snapshot/snapshot maint/tempmon led/led-policy \
+    notify/notify-send notify/gate-watch notify/gmail-auth \
+    notify/send-monthly-report notify/zed-spool-replay \
+    zfs/pool-create zfs/datasets-apply zfs/slog-add; do
+    SRC="${SITE_SVC_SRC}/${script}"
+    [[ -f "${SRC}" ]] || { echo "mkosi.build(site-services): missing ${SRC}" >&2; exit 1; }
+    name="$(basename "${script}")"
+    # Extensionless repo names stay extensionless in the image; gmail-auth
+    # keeps .py (operator-run tool, not a unit ExecStart).
+    cp "${SRC}" "${SITE_BIN}/${name}"
+    chmod +x "${SITE_BIN}/${name}"
+    bash -n "${SITE_BIN}/${name}" 2>/dev/null \
+        || python3 -m py_compile "${SITE_BIN}/${name}" \
+        || { echo "mkosi.build(site-services): neither bash nor python: ${name}" >&2; exit 1; }
+done
+for unit in "${SITE_SVC_SRC}"/units/*.service "${SITE_SVC_SRC}"/units/*.timer; do
+    [[ -f "${unit}" ]] || { echo "mkosi.build(site-services): missing ${unit}" >&2; exit 1; }
+    cp "${unit}" "${SITE_UNITS}/"
+done
+for zedlet in "${SITE_SVC_SRC}"/notify/zedlets/*.sh; do
+    [[ -f "${zedlet}" ]] || { echo "mkosi.build(site-services): missing ${zedlet}" >&2; exit 1; }
+    cp "${zedlet}" "${SITE_ZED}/"
+    chmod +x "${SITE_ZED}/$(basename "${zedlet}")"
+    bash -n "${SITE_ZED}/$(basename "${zedlet}")" \
+        || { echo "mkosi.build(site-services): bash syntax: ${zedlet}" >&2; exit 1; }
+done
+echo "mkosi.build(site-services): staged"
+
 : "${SRCDIR:?mkosi.build must run under mkosi (SRCDIR unset)}"
 : "${BUILDROOT:?mkosi.build must run under mkosi (BUILDROOT unset)}"
 : "${DESTDIR:?mkosi.build must run under mkosi (DESTDIR unset)}"

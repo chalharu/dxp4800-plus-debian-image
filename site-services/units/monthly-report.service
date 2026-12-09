@@ -1,0 +1,12 @@
+[Unit]
+Description=Monthly status and heartbeat report
+Documentation=file:/etc/dxp4800/README
+# Collection runs on the host; delivery through the stdlib-only sender.
+# The dash prefix keeps the report running on malformed spool entries.
+After=zfs-import-cache.service zfs-mount.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStartPre=-/usr/libexec/dxp4800/zed-spool-replay
+ExecStart=/usr/libexec/dxp4800/send-monthly-report

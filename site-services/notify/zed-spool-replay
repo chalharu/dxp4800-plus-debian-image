@@ -1,0 +1,57 @@
+#!/bin/sh
+# Replay spooled zedlet notices into the outbox (POSIX shell only).
+#
+# Each *.spool file holds one pre-enqueue death (see dxp4800-lib.sh):
+#   line 1: tag (always "zedlet")
+#   line 2: subject (single line)
+#   lines 3+: body
+# Replay uses `notify-send.py queue` (enqueue-only: needs no secrets, so it
+# works while credentials are still broken — spool -> outbox now, deliver
+# later via flush) and deletes the spool file ONLY when queue confirms
+# (exit 0). A failed queue keeps the spool for the next boot/timer run.
+# The final flush is NOT done here: callers (notify-flush.service boot,
+# monthly-report.service) flush after this replays.
+#
+# Usage: zed-spool-replay.sh [--dry-run]
+# Test hooks: DXP4800_NOTIFY_SEND, DXP4800_SPOOL_DIR, NOTIFY_OUTBOX_DIR.
+
+DRY_RUN=0
+if [ "${1:-}" = "--dry-run" ]; then DRY_RUN=1; fi
+
+SENDER="${DXP4800_NOTIFY_SEND:-/usr/libexec/dxp4800/notify-send}"
+SPOOL_DIR="${DXP4800_SPOOL_DIR:-/persist/dxp4800-notify/zed-spool}"
+
+if [ ! -d "${SPOOL_DIR}" ]; then
+    [ "${DRY_RUN}" -eq 1 ] && echo "[dry-run] spool dir absent: ${SPOOL_DIR} (nothing to replay)"
+    exit 0
+fi
+
+# Capture-then-loop (never `ls | while` under pipefail-style fragility):
+# a missing dir or glob miss is "nothing to replay", not an error.
+count=0; replayed=0
+for spool in "${SPOOL_DIR}"/*.spool; do
+    [ -e "${spool}" ] || continue
+    count=$((count + 1))
+    tag="$(sed -n '1p' "${spool}" 2>/dev/null || echo zedlet)"
+    subject="$(sed -n '2p' "${spool}" 2>/dev/null || echo "")"
+    if [ -z "${subject}" ]; then
+        echo "zed-spool-replay: skipping malformed spool ${spool} (no subject)" >&2
+        continue
+    fi
+    body_file="${spool}.body"
+    tail -n +3 "${spool}" > "${body_file}" 2>/dev/null || continue
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        echo "[dry-run] would queue subject=${subject} from ${spool}; spool kept"
+        rm -f "${body_file}" 2>/dev/null
+        continue
+    fi
+    if "${SENDER}" queue --subject "${subject}" --body-file "${body_file}" --tag "${tag:-zedlet}" >/dev/null 2>&1; then
+        rm -f "${spool}" "${body_file}" 2>/dev/null
+        replayed=$((replayed + 1))
+    else
+        echo "zed-spool-replay: queue failed for ${spool} (kept for next run)" >&2
+        rm -f "${body_file}" 2>/dev/null
+    fi
+done
+
+echo "zed-spool-replay: ${replayed}/${count} spooled notice(s) queued"

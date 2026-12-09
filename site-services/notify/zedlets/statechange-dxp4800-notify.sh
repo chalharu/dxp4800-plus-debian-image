@@ -1,0 +1,25 @@
+#!/bin/sh
+# Pool/vdev state change: DEGRADED, FAULTED, REMOVED, UNAVAIL (and back).
+# Catches "pool shows an abnormal state" and vdev faults (instruction 2).
+# Minimal body only: pool, new state, time. No serials, no zpool output.
+ZEDLET_DIR="${ZED_ZEDLET_DIR:-/etc/zfs/zed.d}"
+# shellcheck disable=SC1091
+. "${ZEDLET_DIR}/dxp4800-lib.sh"
+
+[ -n "${ZEVENT_POOL:-}" ] || exit 9
+# Check first, mark only AFTER the notice is confirmed enqueued (a
+# pre-enqueue death keeps the spool and must not consume the throttle,
+# or the retry would be suppressed as a "duplicate").
+dxp4800_throttle_check "${ZEVENT_POOL}" "statechange" || exit 3
+
+STATE="${ZEVENT_VDEV_STATE_STR:-${ZEVENT_POOL_STATE_STR:-unknown}}"
+TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+if dxp4800_notify "ZFS statechange: ${ZEVENT_POOL} -> ${STATE}" \
+    "pool: ${ZEVENT_POOL}
+event: statechange
+state: ${STATE}
+time: ${TS}"; then
+    dxp4800_throttle_mark "${ZEVENT_POOL}" "statechange"
+else
+    exit 2
+fi

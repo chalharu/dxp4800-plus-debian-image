@@ -111,7 +111,10 @@ if compgen -G "${GEN_DIR}/services/*.env" > /dev/null; then
 fi
 
 if compgen -G "${GEN_DIR}/secrets/*.env" > /dev/null; then
-    cp -f "${GEN_DIR}"/secrets/*.env "${RUN}/dxp4800/secrets/" 2>/dev/null || true
+    # -p: preserve the converger-set ownership (e.g. borg.env is image-uid
+    # owned so the container user can read the bind mount).
+    cp -fp "${GEN_DIR}"/secrets/*.env "${RUN}/dxp4800/secrets/" 2>/dev/null || \
+        cp -f "${GEN_DIR}"/secrets/*.env "${RUN}/dxp4800/secrets/" 2>/dev/null || true
     chmod 600 "${RUN}"/dxp4800/secrets/*.env 2>/dev/null || true
 fi
 

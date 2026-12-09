@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Temperature / fan watch: reads /sys/class/hwmon (coretemp +
+# it87) plus drive temperatures from the SMART cache, compares against the
+# site declaration thresholds (site-maintenance.env), and notifies via notify-send on state
+# CHANGES only (warn-in / recover). A still-bad condition re-notifies at
+# most every 24h (state file carries the last send time).
+#
+# Design notes (operator decisions 2026-12-09):
+# - The CPU-fan input is not yet identified, so ALL fan inputs are watched
+#   generically; any input below FAN_MIN_RPM warns, and a powered 0 rpm is
+#   always a failure (fan dead or unplugged), never masked.
+# - Drive temperatures come from the SMART cache (not live smartctl): the
+#   freshness follows the collection interval (daily) — documented割り切り.
+#   A missing/stale cache only warns about the cache itself (via the monthly
+#   report), never as a temperature event here.
+# - The timer schedule is GENERATED from site.yaml by the converger; this
+#   script only reads the declared thresholds (env overrides for fixtures).
+#
+# Test hooks: HWMON_ROOT (default /sys/class/hwmon), SMART_CACHE (default
+# /persist/dxp4800-smart/smart-summary.txt), STATE_FILE (default
+# /persist/dxp4800-tempmon/state), NOTIFY_SEND (default
+# /usr/libexec/dxp4800/notify-send), and TEMP_DRIVE_WARN_C / TEMP_CPU_WARN_C /
+# FAN_MIN_RPM to override the generated env without a file.
+set -euo pipefail
+
+HWMON_ROOT="${HWMON_ROOT:-/sys/class/hwmon}"
+SMART_CACHE="${SMART_CACHE:-/persist/dxp4800-smart/smart-summary.txt}"
+STATE_FILE="${STATE_FILE:-/persist/dxp4800-tempmon/state}"
+NOTIFY_SEND="${NOTIFY_SEND:-/usr/libexec/dxp4800/notify-send}"
+MAINT_ENV="${MAINT_ENV:-/run/dxp4800/services/site-maintenance.env}"
+
+TEMP_DRIVE_WARN_C="${TEMP_DRIVE_WARN_C:-}"
+TEMP_CPU_WARN_C="${TEMP_CPU_WARN_C:-}"
+FAN_MIN_RPM="${FAN_MIN_RPM:-}"
+if [[ -f "${MAINT_ENV}" ]]; then
+    # shellcheck disable=SC1090
+    source "${MAINT_ENV}"
+fi
+: "${TEMP_DRIVE_WARN_C:=50}"
+: "${TEMP_CPU_WARN_C:=85}"
+: "${FAN_MIN_RPM:=500}"
+
+warns=()
+
+# --- CPU / SIO temperatures from hwmon (temp*_input, millidegrees) ---
+if [[ -d "${HWMON_ROOT}" ]]; then
+    while IFS= read -r input; do
+        label_file="$(dirname "${input}")/temp$(basename "${input}" | sed 's/temp\([0-9]*\)_input/\1/')_label"
+        label="$(cat "${label_file}" 2>/dev/null || basename "$(dirname "${input}")")"
+        raw="$(cat "${input}" 2>/dev/null || echo "")"
+        [[ "${raw}" =~ ^-?[0-9]+$ ]] || continue
+        c=$(( raw / 1000 ))
+        if (( c >= TEMP_CPU_WARN_C )); then
+            warns+=("cpu/sio temp high: ${label}=${c}C (>= ${TEMP_CPU_WARN_C}C)")
+        fi
+    done < <(find "${HWMON_ROOT}" -maxdepth 2 -name 'temp*_input' 2>/dev/null | sort || true)
+fi
+
+# --- fan speeds from hwmon (fan*_input, rpm; all inputs generically) ---
+if [[ -d "${HWMON_ROOT}" ]]; then
+    while IFS= read -r finput; do
+        fraw="$(cat "${finput}" 2>/dev/null || echo "")"
+        [[ "${fraw}" =~ ^[0-9]+$ ]] || continue
+        fname="$(basename "${finput}" _input)"
+        if (( fraw == 0 )); then
+            warns+=("fan ${fname} at 0 rpm (dead or unplugged — always warned)")
+        elif (( fraw < FAN_MIN_RPM )); then
+            warns+=("fan ${fname} slow: ${fraw} rpm (< ${FAN_MIN_RPM} rpm)")
+        fi
+    done < <(find "${HWMON_ROOT}" -maxdepth 2 -name 'fan*_input' 2>/dev/null | sort || true)
+fi
+
+# --- drive temperatures from the SMART cache (freshness is the collector's) ---
+if [[ -f "${SMART_CACHE}" ]]; then
+    while IFS= read -r line; do
+        [[ "${line}" == device\ * ]] || continue
+        dev="$(awk '{print $2}' <<< "${line}" | tr -d ':')"
+        t="$(grep -oE 'temp [0-9]+C' <<< "${line}" | grep -oE '[0-9]+' || true)"
+        [[ "${t}" =~ ^[0-9]+$ ]] || continue
+        if (( t >= TEMP_DRIVE_WARN_C )); then
+            warns+=("drive temp high: ${dev}=${t}C (>= ${TEMP_DRIVE_WARN_C}C)")
+        fi
+    done < "${SMART_CACHE}"
+fi
+
+# --- change-only delivery (state file: WARN <epoch> <sorted warns> | OK) ---
+mkdir -p "$(dirname "${STATE_FILE}")"
+prev="OK"
+prev_epoch=0
+if [[ -f "${STATE_FILE}" ]]; then
+    prev="$(head -n 1 "${STATE_FILE}" 2>/dev/null || echo OK)"
+fi
+if [[ "${prev}" == WARN* ]]; then
+    prev_epoch="$(awk '{print $2}' <<< "${prev}" 2>/dev/null || echo 0)"
+    [[ "${prev_epoch}" =~ ^[0-9]+$ ]] || prev_epoch=0
+fi
+now="$(date +%s)"
+new_state="OK"
+if (( ${#warns[@]} > 0 )); then
+    new_state="WARN ${now}"
+fi
+
+should_send=0
+if [[ "${new_state}" == OK && "${prev}" != "OK" ]]; then
+    # Recovery: tell the operator the condition cleared.
+    should_send=1
+    body="temperature/fan recovered at $(date -u +%Y-%m-%dT%H:%M:%SZ): ${prev#WARN }"
+    subject="DXP4800 temp/fan recovered"
+elif (( ${#warns[@]} > 0 )); then
+    cur_joined="$(printf '%s\n' "${warns[@]}" | sort | tr '\n' ';')"
+    prev_joined=""
+    if [[ "${prev}" == WARN* ]]; then
+        prev_joined="$(tail -n +2 "${STATE_FILE}" 2>/dev/null | tr '\n' ';')"
+    fi
+    if [[ "${cur_joined}" != "${prev_joined}" ]]; then
+        should_send=1  # new or changed condition
+    elif (( now - prev_epoch >= 86400 )); then
+        should_send=1  # still bad after 24h: remind at most daily
+    fi
+    if (( should_send == 1 )); then
+        body="temperature/fan warning at $(date -u +%Y-%m-%dT%H:%M:%SZ): $(printf '%s; ' "${warns[@]}")"
+        subject="DXP4800 temp/fan warning"
+    fi
+fi
+
+if (( should_send == 1 )); then
+    if [[ -x "${NOTIFY_SEND}" ]]; then
+        "${NOTIFY_SEND}" send --subject "${subject}" --body "${body}" --tag tempmon 2>/dev/null || true
+    fi
+    echo "tempmon: notified (${subject})"
+else
+    echo "tempmon: no change (${#warns[@]} active condition(s))"
+fi
+
+{
+    echo "${new_state}"
+    if (( ${#warns[@]} > 0 )); then
+        printf '%s\n' "${warns[@]}" | sort
+    fi
+} > "${STATE_FILE}.tmp"
+mv "${STATE_FILE}.tmp" "${STATE_FILE}"

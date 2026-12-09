@@ -1,0 +1,11 @@
+[Unit]
+Description=DXP4800 temperature and fan watch
+Documentation=file:/etc/dxp4800/README
+# Schedule + thresholds come from the declaration (generated
+# dxp4800-tempmon.timer + site-maintenance.env). Notifies on change only.
+After=zfs-import-cache.service zfs-mount.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/tempmon
