@@ -165,11 +165,14 @@ SITE_RELEASE="v${BAKED#v}"
 echo "baked version: ${BAKED} -> site release ${SITE_RELEASE}"
 
 # --- 1. partition the disk ---------------------------------------------------
-truncate -s 10G "${RAW}"
+# 6 GiB like the proven deployed-slot harness (slot-a + slot-b + persist +
+# staged test base fit; the `linux` alias keeps old and new sfdisk happy —
+# raw GUID strings regress on newer sfdisk for non-first partitions).
+truncate -s 6G "${RAW}"
 sfdisk "${RAW}" >/dev/null <<'EOF'
 label: gpt
 size=512M, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=ESP
-type=0FC63DAF-8483-4772-8E79-3D69D8477DE, name=root
+type=linux, name=root
 EOF
 LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")"
 echo "loop device: ${LOOP}"
