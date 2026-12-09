@@ -1,0 +1,17 @@
+# Negative control for the app-declaration trivy gate.
+#
+# This manifest is INTENTIONALLY bad: the static gate scans this
+# directory with `trivy config --exit-code 1` and REQUIRES a failure,
+# proving the scanner is armed (i.e. the green app-declaration scan
+# is earned by the declared waivers, not by a dead scanner). Do NOT
+# "fix" this file; do NOT declare waivers for it.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: trivy-negative
+spec:
+  containers:
+    - name: bad
+      image: ubuntu:22.04
+      securityContext:
+        privileged: true
