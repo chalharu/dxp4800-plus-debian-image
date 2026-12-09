@@ -1460,7 +1460,7 @@ fi
 # HEALTHCHECK shape matches the declaration: genuine probe where
 # long-lived (iscsi exercises the LIO plane), explicit NONE for the
 # run-to-completion oneshots (no listener to probe).
-check_grep tools/tool-images/dxp4800-iscsi.Containerfile 'targetcli /iscsi ls' "iscsi HEALTHCHECK probes the LIO plane"
+check_grep tools/tool-images/dxp4800-iscsi.Containerfile 'targetcli", "/iscsi", "ls"' "iscsi HEALTHCHECK probes the LIO plane"
 check_grep tools/tool-images/dxp4800-smart.Containerfile 'HEALTHCHECK NONE' "smart HEALTHCHECK explicitly opts out (oneshot)"
 check_grep tools/tool-images/dxp4800-borg.Containerfile 'HEALTHCHECK NONE' "borg HEALTHCHECK explicitly opts out (oneshot)"
 # No repo-wide scanner exemption may exist: waivers live in declarations.
