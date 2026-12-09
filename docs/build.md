@@ -2,7 +2,7 @@
 
 Prerequisites: Linux x86-64, `mkosi` at the pinned git commit (see
 `MKOSI_SHA` in `.github/workflows/ci.yml`; mkosi publishes no PyPI
-releases — install via `pipx install git+https://github.com/systemd/mkosi.git@<sha>`),
+releases — install it from the pinned git tag),
 root or user-namespace support, `zstd`, `gcc` + `make` (the it87 sensor
 module is compiled on the build host against the image kernel headers),
 ~10 GiB free space.

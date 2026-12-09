@@ -44,8 +44,9 @@ addressed in the declarations or the images, never silenced.
 
 Dockerfile lint never finds CVEs, so the PUBLISHED bytes are scanned
 directly: the `app-images` workflow runs `trivy image --input` on the
-three saved tarballs and fails closed on fixable HIGH/CRITICAL CVEs
-before pushing to GHCR. A red scan means: bump `base.pin` (Debian base digest) or the apt pins
+saved tarballs and fails closed on fixable HIGH/CRITICAL CVEs before
+pushing to GHCR. A red scan means: bump `base.pin` (Debian base
+digest) or the apt pins
 in the Containerfiles and rebuild — the monthly refresh (see
 `docs/build.md`) tracks upstream fixes. Not-yet-fixed upstream CVEs do
 not block (nothing actionable to do).

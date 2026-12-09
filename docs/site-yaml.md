@@ -22,40 +22,38 @@ toward it; nothing else feeds site values.
 
 ## Migration table (old key -> YAML path)
 
-| Old file | Old key | YAML path | Notes |
-| --- | --- | --- | --- |
-| host.conf | HOSTNAME | system.hostname | same validation (lower alnum-hyphen, 1–63) |
-| host.conf | TZ | system.timezone | Area/Location |
-| host.conf | ADMIN_USER | system.admin.user | |
-| host/ssh/admin.pub | (file) | system.admin.ssh_key_ref | key file stays a data file under user-persist |
-| host.conf | ZFS_ARC_MAX | system.zfs_arc_max | bytes; renders modprobe drop-in |
-| host.conf | ZRAM_SIZE_MB | system.zram_size_mb | MiB |
-| host.conf | GITHUB_REPO | fetch.repo | |
-| host.conf | GITHUB_REF | fetch.ref | |
-| host.conf | GITHUB_CLIENT_ID | fetch.client_id | preferred iss |
-| host.conf | GITHUB_APP_ID | fetch.app_id | fallback iss |
-| host.conf | GITHUB_APP_INSTALLATION_ID | fetch.installation_id | numeric, unchanged |
-| update.conf | POOLS | storage.pools | gate config now generated from YAML |
-| update.conf | MOUNTPOINT_DIRS | storage.mountpoints | |
-| image.pin | IMAGE_VERSION / RELEASE_TAG | base_image.release | digest/SHA stays Release-asset verification, no YAML field |
-| image.pin | TARBALL_SHA256 | (mechanism) | fetched SHA256SUMS at deploy time, as before |
-| maintenance.conf | SMART_ON_BOOT | maintenance.smart.on_boot | |
-| maintenance.conf | SMART_ONCALENDAR | maintenance.smart.on_calendar | |
-| maintenance.conf | SMART_WARN_PENDING | maintenance.smart.warn_pending | |
-| maintenance.conf | SMART_WARN_REALLOCATED | maintenance.smart.warn_reallocated | |
-| maintenance.conf | SMART_WARN_UNCORRECTABLE | maintenance.smart.warn_uncorrectable | |
-| maintenance.conf | SCRUB_ONCALENDAR | maintenance.scrub.on_calendar | |
-| (borg timer, was fixed daily) | — | maintenance.backup.on_calendar | new declaration (was hardcoded) |
-| maintenance.conf | TEMP_ONCALENDAR | maintenance.tempmon.interval | renamed: it is a poll interval, not a calendar |
-| maintenance.conf | TEMP_DRIVE_WARN_C | maintenance.tempmon.drive_warn_c | |
-| maintenance.conf | TEMP_CPU_WARN_C | maintenance.tempmon.cpu_warn_c | |
-| maintenance.conf | FAN_MIN_RPM | maintenance.fan_min_rpm | |
-| tool-apps.conf | TOOL_SMART_ENABLED | apps[name=smart].enabled | |
-| tool-apps.conf | TOOL_ISCSI_ENABLED | apps[name=iscsi].enabled | |
-| tool-apps.conf | TOOL_BORG_ENABLED | apps[name=borg].enabled | |
-| host/network/*.network | Match/Address/Gateway/DNS | system.network.interfaces | generated .network; image default stays fallback |
-| host/modprobe/99-site-zfs.conf | options zfs zfs_arc_max | system.zfs_arc_max | generated drop-in; file deleted |
-| host/zram example | ZRAM_SIZE_MB | system.zram_size_mb | |
+| Old file | Old key | YAML path |
+| --- | --- | --- |
+| host.conf | HOSTNAME | system.hostname |
+| host.conf | TZ | system.timezone |
+| host.conf | ADMIN_USER | system.admin.user |
+| host/ssh/admin.pub | (file) | system.admin.ssh_key_ref |
+| host.conf | ZFS_ARC_MAX | system.zfs_arc_max |
+| host.conf | ZRAM_SIZE_MB | system.zram_size_mb |
+| host.conf | GITHUB_REPO | fetch.repo |
+| host.conf | GITHUB_REF | fetch.ref |
+| host.conf | GITHUB_CLIENT_ID | fetch.client_id |
+| host.conf | GITHUB_APP_ID | fetch.app_id |
+| host.conf | GITHUB_APP_INSTALLATION_ID | fetch.installation_id |
+| update.conf | POOLS | storage.pools |
+| update.conf | MOUNTPOINT_DIRS | storage.mountpoints |
+| image.pin | IMAGE_VERSION / RELEASE_TAG | base_image.release |
+| image.pin | TARBALL_SHA256 | (mechanism, unchanged) |
+| maintenance.conf | SMART_* | maintenance.smart.* |
+| maintenance.conf | SCRUB_ONCALENDAR | maintenance.scrub.on_calendar |
+| (borg timer, fixed daily) | — | maintenance.backup.on_calendar |
+| maintenance.conf | TEMP_* | maintenance.tempmon.* |
+| maintenance.conf | FAN_MIN_RPM | maintenance.fan_min_rpm |
+| tool-apps.conf | TOOL_*_ENABLED | apps[name=...].enabled |
+| host/network/*.network | Match/.../DNS | system.network.interfaces |
+| host/modprobe/*.conf | zfs_arc_max | system.zfs_arc_max |
+| host/zram example | ZRAM_SIZE_MB | system.zram_size_mb |
+
+Notes: hostname validation (lower alnum-hyphen, 1–63) and the
+threshold renames (TEMP_ONCALENDAR is now a poll interval) are
+unchanged in meaning; the key file stays a data file under
+user-persist; `TARBALL_SHA256` stays Release-asset verification
+(no YAML field).
 
 ## App config contract (Quadlet rendering)
 
@@ -65,7 +63,7 @@ generated Quadlet; every other key becomes an `Environment=` line:
 | config key | renders as | example |
 | --- | --- | --- |
 | `publish` (space-separated) | `PublishPort=` lines | `445:445 139:139` |
-| `volume` (space-separated) | `Volume=` lines | `/mnt/tank/share:/mnt/share:z` |
+| `volume` (space-separated) | `Volume=` lines | (see example) |
 | `requires_mounts_for` | `RequiresMountsFor=` | `/mnt/tank/share` |
 | `container_name` | `ContainerName=` (default: app name) | `samba` |
 | `user` | `User=` (omitted when empty) | `iscsi` |
@@ -90,24 +88,21 @@ image unloading is capacity GC only (`prune` threshold).
 
 ```text
 @persist (/persist)
-├── user-persist/               # operator + GitOps managed; ONLY backup target
-│   ├── site.yaml               # the declaration (this schema)
-│   ├── admin.pub               # admin public key (data file)
-│   ├── datasets.yaml           # optional (storage.datasets_ref)
-│   ├── snapshot-policy.yaml    # optional (storage.snapshot_policy_ref)
-│   └── secrets/
-│       ├── github-app.key      # GitHub App private key, 0600 (operator-placed)
-│       ├── age-key.txt         # sops age identity, 0600 (operator-placed)
-│       └── *.sops.yaml        # encrypted secrets (git-tracked in private repo)
-├── system-persist/             # GENERATED from YAML (derivative; re-creatable)
-│   ├── <gen>/                  # network/, hostname, userdb/, gate/, ...
-│   ├── current -> <gen>        # atomically switched on successful generate
-│   └── last-good -> <gen>      # previous good generation (fallback)
-├── dxp4800-converge/           # receipts, rejected-base.json, declaration-sha
-├── dxp4800-smart/              # SMART cache/state (moved off the ro root; §9)
-├── dxp4800-notify/             # outbox, gate cursor, zed spool (unchanged paths)
-├── dxp4800-boot-gate.jsonl    # boot gate log (unchanged)
-└── deploy/tools/bin/sops      # operator-provisioned sops binary (unchanged contract)
+├── user-persist/     # managed; ONLY backup target
+│   ├── site.yaml     # the declaration
+│   ├── admin.pub     # admin key (data)
+│   ├── datasets.yaml # optional ref
+│   ├── snapshot-policy.yaml  # optional ref
+│   └── secrets/      # age-key, app key, *.sops.yaml
+├── system-persist/   # GENERATED (re-creatable)
+│   ├── <gen>/        # network, userdb, gate, ...
+│   ├── current -> <gen>   # atomic switch
+│   └── last-good -> <gen> # fallback
+├── dxp4800-converge/ # receipts, rejected-base
+├── dxp4800-smart/    # cache (off the ro root)
+├── dxp4800-notify/   # outbox, cursor, spool
+├── dxp4800-boot-gate.jsonl
+└── deploy/tools/bin/sops  # operator binary
 ```
 
 system-persist is a pure derivative: if lost, the converger regenerates it
