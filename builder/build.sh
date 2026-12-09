@@ -69,7 +69,14 @@ UGREEN_LEDS_STAGING="${SCRIPT_DIR}/.ugreen-leds-driver.tar.gz"
 cleanup_ugreen_leds_staging() { rm -f "${UGREEN_LEDS_STAGING}"; }
 STUB_PKGDIR="${SCRIPT_DIR}/mkosi.packages"
 cleanup_stub_pkg() { rm -rf "${STUB_PKGDIR}"; }
-trap 'cleanup_it87_staging; cleanup_ugreen_leds_staging; cleanup_stub_pkg' EXIT
+# Site updater payload (alpha.13): mkosi.build runs in a sandbox where only
+# builder/ is visible (via $SRCDIR) — it cannot reach ../updater or
+# ../site-services. Stage the repo files next to this script first (same
+# fetch-verify-stage shape as the driver tarballs above): the exact set
+# mkosi.build copies into the image, verified here, removed on exit.
+SITE_PAYLOAD="${SCRIPT_DIR}/.site-payload"
+cleanup_site_payload() { rm -rf "${SITE_PAYLOAD}"; }
+trap 'cleanup_it87_staging; cleanup_ugreen_leds_staging; cleanup_stub_pkg; cleanup_site_payload' EXIT
 echo "==> fetching pinned it87 driver (${IT87_TAG})"
 curl -fsSL -o "${IT87_STAGING}" "${IT87_UPSTREAM_URL}"
 echo "${IT87_SHA256}  ${IT87_STAGING}" | sha256sum -c -
@@ -128,6 +135,21 @@ STUB_ARCH="$(awk '$1 == "Architecture:" {print $2; exit}' "${STUB_SRC}/DEBIAN/co
     || { echo "error: cannot read Version/Architecture from stub control" >&2; exit 1; }
 dpkg-deb -b "${STUB_SRC}" "${STUB_PKGDIR}/dxp4800-zfs-modules_${STUB_VER}_${STUB_ARCH}.deb" >/dev/null
 echo "zfs-modules stub: $(ls "${STUB_PKGDIR}"/dxp4800-zfs-modules_*.deb) (Provides: zfs-modules for zfs-zed)"
+
+echo "==> staging site updater payload (updater + site-services)"
+rm -rf "${SITE_PAYLOAD}"
+mkdir -p "${SITE_PAYLOAD}/updater" "${SITE_PAYLOAD}/site-services"
+cp "${SCRIPT_DIR}/../updater/site_schema.py" \
+   "${SCRIPT_DIR}/../updater/site_generate.py" \
+   "${SCRIPT_DIR}/../updater/site_converge.py" \
+   "${SCRIPT_DIR}/../updater/site_fetch.py" \
+   "${SCRIPT_DIR}/../updater/update.sh" \
+   "${SCRIPT_DIR}/../updater/provision-admin.sh" \
+   "${SITE_PAYLOAD}/updater/"
+cp -r "${SCRIPT_DIR}/../site-services/." "${SITE_PAYLOAD}/site-services/"
+python3 -m py_compile "${SITE_PAYLOAD}"/updater/site_*.py \
+    || { echo "error: staged updater payload does not compile" >&2; exit 1; }
+echo "site payload staged: $(find "${SITE_PAYLOAD}" -type f | wc -l) files"
 
 if ! [[ "${SNAPSHOT_DATE}" =~ ^[0-9]{8}$ ]]; then
     echo "error: SNAPSHOT_DATE must be YYYYMMDD, got: ${SNAPSHOT_DATE}" >&2

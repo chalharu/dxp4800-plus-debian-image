@@ -34,37 +34,42 @@ set -euo pipefail
 
 # Site updater payload (alpha.13 GitOps): the converger, fetcher, schema
 # and generator plus the slot deployer run FROM the image (self-update
-# without a build host). Staged on the build host into $DESTDIR (which
-# mkosi copies into the image); nothing here needs the chroot.
+# without a build host). Staged on the build host by builder/build.sh into
+# ${SRCDIR}/.site-payload (only builder/ is visible in the mkosi sandbox;
+# ../updater and ../site-services do not resolve there) and copied from
+# there into the image; nothing here needs the chroot.
 echo "mkosi.build(site): staging updater payload"
-# shellcheck disable=SC1091
-source "${SRCDIR}/version.conf"
-: "${IMAGE_VERSION:?IMAGE_VERSION must be set in version.conf}"
+SITE_STAGED="${SRCDIR}/.site-payload"
+[[ -d "${SITE_STAGED}/updater" && -d "${SITE_STAGED}/site-services" ]] \
+    || { echo "mkosi.build(site): missing ${SITE_STAGED} (build via builder/build.sh)" >&2; exit 1; }
 SITE_LIB="${DESTDIR}/usr/libexec/dxp4800/site"
 mkdir -p "${SITE_LIB}" "${DESTDIR}/etc/dxp4800"
 for py in site_schema site_generate site_converge site_fetch; do
-    SRC="${SRCDIR}/../updater/${py}.py"
+    SRC="${SITE_STAGED}/updater/${py}.py"
     [[ -f "${SRC}" ]] || { echo "mkosi.build(site): missing ${SRC}" >&2; exit 1; }
     cp "${SRC}" "${SITE_LIB}/${py}.py"
 done
 python3 -m py_compile "${SITE_LIB}"/site_*.py \
     || { echo "mkosi.build(site): updater payload does not compile" >&2; exit 1; }
-cp "${SRCDIR}/../updater/update.sh" "${SITE_LIB}/update-slot"
-cp "${SRCDIR}/../updater/provision-admin.sh" "${SITE_LIB}/provision-admin"
+cp "${SITE_STAGED}/updater/update.sh" "${SITE_LIB}/update-slot"
+cp "${SITE_STAGED}/updater/provision-admin.sh" "${SITE_LIB}/provision-admin"
 chmod +x "${SITE_LIB}/update-slot" "${SITE_LIB}/provision-admin"
+# shellcheck disable=SC1091
+source "${SRCDIR}/version.conf"
+: "${IMAGE_VERSION:?IMAGE_VERSION must be set in version.conf}"
 RELEASE_TAG="${DXP4800_RELEASE_TAG:-${IMAGE_VERSION}}"
 printf 'IMAGE_VERSION=%s\n' "${RELEASE_TAG}" > "${DESTDIR}/etc/dxp4800-version"
 echo "mkosi.build(site): payload staged (release ${RELEASE_TAG})"
 
 echo "mkosi.build(site-services): staging public service implementations"
-SITE_SVC_SRC="${SRCDIR}/../site-services"
+SITE_SVC_SRC="${SRCDIR}/.site-payload/site-services"
 SITE_BIN="${DESTDIR}/usr/libexec/dxp4800"
 SITE_UNITS="${DESTDIR}/usr/lib/systemd/system"
 SITE_ZED="${DESTDIR}/etc/zfs/zed.d"
 mkdir -p "${SITE_BIN}" "${SITE_UNITS}" "${SITE_ZED}"
 # The smb.conf template travels with the generator (same directory as the
 # updater payload, with a repo-tree fallback for tests).
-cp "${SITE_SVC_SRC}/samba/smb.conf.tmpl" "${SITE_LIB}/smb.conf.tmpl"
+cp "${SITE_STAGED}/site-services/samba/smb.conf.tmpl" "${SITE_LIB}/smb.conf.tmpl"
 for script in \
     smart/smart-collect borg/borg-backup iscsi/iscsi-apply \
     scrub/scrub-run snapshot/snapshot maint/tempmon led/led-policy \
