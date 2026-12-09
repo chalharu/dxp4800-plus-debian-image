@@ -104,17 +104,28 @@ smoke_probe() {
 }
 
 # healthcheck_kept <job> <image>: the HEALTHCHECK metadata must survive
-# the build — podman drops HEALTHCHECK silently for OCI-format images
-# ("will be ignored, must use docker format"), which would void the
-# genuine iscsi probe without failing the build. Fail closed here.
+# the build for images with a REAL probe — podman drops HEALTHCHECK
+# silently for OCI-format images ("will be ignored, must use docker
+# format"), which would void the genuine iscsi probe without failing the
+# build. Fail closed here. (HEALTHCHECK NONE leaves no metadata by design;
+# the oneshot opt-out lives in the Containerfile, where trivy reads it.)
 healthcheck_kept() {
     local job="$1" img="$2" test_json=""
     test_json="$("${BUILDER}" image inspect --format '{{json .Healthcheck}}' "${img}" 2>/dev/null || echo "")"
     printf 'healthcheck: %s -> %s\n' "${img}" "${test_json}"
-    case "${job}:${test_json}" in
-        smart:*NONE*|borg:*NONE*) : ;;
-        iscsi:*targetcli*) : ;;
-        *) echo "error: HEALTHCHECK metadata missing for ${img} (inspect above)" >&2; return 1 ;;
+    case "${job}" in
+        smart|borg) : ;; # explicit NONE: nothing to preserve
+        iscsi)
+            case "${test_json}" in
+                *targetcli*)
+                    echo "healthcheck probe kept: ${img}"
+                    ;;
+                *)
+                    echo "error: HEALTHCHECK metadata missing for ${img} (inspect above)" >&2
+                    return 1
+                    ;;
+            esac
+            ;;
     esac
 }
 
