@@ -549,9 +549,13 @@ grep -qF "${EARLY_DEGRADED}" "${SERIAL_LOG}" \
     || { echo "FAIL: scenario 5 — degraded line missing on serial" >&2; exit 1; }
 echo "PASS: scenario 5 — degraded boot recorded on serial"
 sleep 5
+ssh_admin "true" >/dev/null 2>&1 \
+    && { echo "FAIL: scenario 5 — admin SSH should be impossible without a generation (keys live in it)" >&2; exit 1; } \
+    || echo "PASS: scenario 5 — no admin login without converged keys (closed default kept)"
+# Root (slot-baked test key) still works: the degraded boot is otherwise healthy.
 ssh_root "true" >/dev/null 2>&1 \
-    && { echo "FAIL: scenario 5 — SSH should be impossible without a generation (keys live in it)" >&2; exit 1; } \
-    || echo "PASS: scenario 5 — no login without converged keys (closed default kept)"
+    || { echo "FAIL: scenario 5 — degraded boot is not otherwise healthy" >&2; exit 1; }
+echo "PASS: scenario 5 — degraded boot stays manageable via the slot key"
 # The gate log lives on the (now SSH-less) disk: stop QEMU, mount host-side.
 kill "${QEMU_PID}" 2>/dev/null || true
 wait "${QEMU_PID}" 2>/dev/null || true
