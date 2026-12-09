@@ -21,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         smartmontools=7.4-3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 1729 -g disk -d /nonexistent -s /usr/sbin/nologin smartmon
-USER smartmon
+# numeric uid: resolvable by the host, same identity as smartmon
+USER 1729
 HEALTHCHECK NONE
 ENTRYPOINT ["smartctl"]

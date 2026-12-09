@@ -20,7 +20,8 @@ app: borg
 image: localhost/dxp4800-borg:1
 containerfile: dxp4800-borg.Containerfile
 base_pin: base.pin
-user: borg
+# numeric uid (borg): resolvable by the host (hadolint DL3066)
+user: 1730
 smoke:
   run: --version
   expect: borg

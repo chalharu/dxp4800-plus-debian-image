@@ -140,7 +140,7 @@ grep -E " [ *]?dxp4800-host_.*\.tar\.gz$" "${SHA256}" > "${RELDIR}/SHA256SUMS" \
 HOST_SHA="$(grep -E " [ *]?dxp4800-host_.*\.tar\.gz$" "${RELDIR}/SHA256SUMS" | awk '{print $1}')"
 PIN_FILE="${WORK}/image.pin"
 printf 'IMAGE_VERSION=%s\nRELEASE_TAG=v%s\nTARBALL_SHA256=%s\n' "${VERSION}" "${VERSION}" "${HOST_SHA}" > "${PIN_FILE}"
-echo "file:// release ready: $(ls "${RELDIR}" | tr '\n' ' ')"
+echo "file:// release ready: $(find "${RELDIR}" -maxdepth 1 -type f -printf '%f ')"
 
 # --- dummy site values ------------------------------------------------------
 ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q

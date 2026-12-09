@@ -15,6 +15,7 @@
 # maintainer fills the SHA from the published Release before merging.
 # Sourced twice is fine (idempotent). Fails closed on any shape drift.
 # shellcheck disable=SC2034 # exported for the deploy mechanism
+# shellcheck disable=SC2317 # library, sourced not executed: re-source returns here
 if [[ "${DXP4800_PIN_SH_LOADED:-0}" -eq 1 ]]; then
     return 0 2>/dev/null || exit 0
 fi

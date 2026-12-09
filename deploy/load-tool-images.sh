@@ -65,7 +65,7 @@ JOBS="smart iscsi borg"
 app_enabled() { # $1 = job; 0 = enabled, 1 = disabled
     local job="$1"
     local var val
-    var="TOOL_$(printf '%s' "${job}" | tr 'a-z' 'A-Z')_ENABLED"
+    var="TOOL_$(printf '%s' "${job}" | tr '[:lower:]' '[:upper:]')_ENABLED"
     val=""
     if [[ -z "${APPS_CONF}" || ! -f "${APPS_CONF}" ]]; then
         return 0
@@ -114,7 +114,7 @@ if [[ -n "${APPS_CONF}" && -f "${APPS_CONF}" ]]; then
     # shellcheck disable=SC1090
     source "${APPS_CONF}"
     for job in ${JOBS}; do
-        var="TOOL_$(printf '%s' "${job}" | tr 'a-z' 'A-Z')_ENABLED"
+        var="TOOL_$(printf '%s' "${job}" | tr '[:lower:]' '[:upper:]')_ENABLED"
         eval "val=\${${var}:-1}"
         case "${val}" in
             0|1) : ;;

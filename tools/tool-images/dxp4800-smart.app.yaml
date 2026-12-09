@@ -17,7 +17,8 @@ app: smart
 image: localhost/dxp4800-smart:1
 containerfile: dxp4800-smart.Containerfile
 base_pin: base.pin
-user: smartmon
+# numeric uid (smartmon): resolvable by the host (hadolint DL3066)
+user: 1729
 smoke:
   run: --version
   expect: smartctl

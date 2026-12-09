@@ -27,6 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown -R borg:borg /home/borg
 ENV BORG_CONFIG_DIR=/home/borg/.config/borg \
     BORG_CACHE_DIR=/home/borg/.cache/borg
-USER borg
+# numeric uid: resolvable by the host, same identity as borg
+USER 1730
 HEALTHCHECK NONE
 ENTRYPOINT ["borg"]

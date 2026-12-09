@@ -21,6 +21,7 @@
 #
 # Non-subvolume dirs (fixtures) skip the dance: there is no seal to own.
 # Every unreadable / unexpected ro state fails closed (never blind).
+# shellcheck disable=SC2317 # library, sourced not executed: re-source returns here
 if [[ "${DXP4800_SEAL_WINDOW_SH_LOADED:-0}" -eq 1 ]]; then
     return 0 2>/dev/null || exit 0
 fi

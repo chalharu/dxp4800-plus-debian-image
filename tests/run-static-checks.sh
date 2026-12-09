@@ -1424,9 +1424,15 @@ for tool_job in smart iscsi borg; do
     decl_user="$(grep -E '^user: ' "${decl}" | head -n 1 | sed 's/^user: //')"
     if [[ -n "${decl_user}" && "${decl_user}" != root && "${decl_user}" != 0 ]] \
         && grep -qE "^USER ${decl_user}$" "tools/tool-images/dxp4800-${tool_job}.Containerfile"; then
-        ok "image runs as non-root user: ${tool_job} (${decl_user})"
+        ok "image runs as non-root user: ${tool_job} (uid ${decl_user})"
     else
         bad "image lacks a non-root USER matching the declaration: ${tool_job}"
+    fi
+    # The image creates exactly that uid (no dangling USER).
+    if grep -qE "useradd [^\\]* -u ${decl_user}( |$)" "tools/tool-images/dxp4800-${tool_job}.Containerfile"; then
+        ok "image creates uid ${decl_user}: ${tool_job}"
+    else
+        bad "image does not create uid ${decl_user}: ${tool_job}"
     fi
     # Every image carries a HEALTHCHECK instruction (DS-0026 passes with
     # no exemption): genuine probes where long-lived, explicit NONE for
@@ -1558,7 +1564,9 @@ fi
 check_grep deploy/site-deploy.sh 'seal_window_take' "mechanism takes the seal window (single window ownership)"
 check_grep deploy/site-deploy.sh 'seal_window_assert_open' "mechanism refuses a mid-window reseal before each hook"
 check_grep deploy/site-deploy.sh 'seal_window_close' "mechanism reseals verified after the hooks"
+# shellcheck disable=SC2016 # ERE pattern, $ must not expand
 check_grep deploy/site-deploy.sh 'source "\${SCRIPT_DIR}/pin\.sh"' "mechanism validates the pin via pin.sh"
+# shellcheck disable=SC2016 # ERE pattern, $ must not expand
 check_grep deploy/site-deploy.sh 'source "\${SCRIPT_DIR}/seal-window\.sh"' "mechanism owns the window via seal-window.sh"
 check_grep deploy/site-deploy.sh '[-]-overlay-hook' "mechanism takes site overlay hooks as inputs"
 check_grep deploy/load-tool-images.sh 'status=disabled' "loader receipts DISABLED distinctly from UNLOADED"
