@@ -66,6 +66,7 @@ def valid_doc():
                 "warn_uncorrectable": 1,
             },
             "scrub": {"on_calendar": "Sun *-*-1..7 02:00:00"},
+            "backup": {"on_calendar": "daily"},
             "tempmon": {
                 "interval": "5min",
                 "drive_warn_c": 50,

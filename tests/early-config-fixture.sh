@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Fixture test: early-config + site-generator against fake roots.
+#
+# Covers: happy-path population, degraded boot (no generation), last-good
+# fallback, generator links (timers, boot-want, quadlets). No root, no VM.
+# Exit nonzero on the first failure.
+set -euo pipefail
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+EARLY="${REPO_ROOT}/builder/mkosi.skeleton/usr/libexec/dxp4800/early-config"
+GENERATOR="${REPO_ROOT}/builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "${TMP}"' EXIT
+
+SYS_PERSIST="${TMP}/system-persist"
+PERSIST="${TMP}/persist"
+RUN="${TMP}/run"
+GATE_LOG="${PERSIST}/dxp4800-boot-gate.jsonl"
+mkdir -p "${PERSIST}" "${RUN}"
+
+export DXP4800_SYS_PERSIST="${SYS_PERSIST}" DXP4800_PERSIST="${PERSIST}"
+export DXP4800_RUN_ROOT="${RUN}" DXP4800_GATE_LOG="${GATE_LOG}"
+export DXP4800_HOSTNAME_BIN="${TMP}/fake-hostname"
+printf '#!/usr/bin/env bash\necho "hostname $*" >> "%s/calls"\n' "${TMP}" > "${DXP4800_HOSTNAME_BIN}"
+chmod +x "${DXP4800_HOSTNAME_BIN}"
+
+fail() { echo "EARLY-CONFIG-FIXTURE FAIL: $*" >&2; exit 1; }
+
+seed_generation() { # $1 = gen name
+    local gen="${SYS_PERSIST}/$1"
+    mkdir -p "${gen}"/{network,userdb,keys,gate,defaults,modprobe,timers,services,quadlets}
+    printf '[Match]\nName=enp6s0\n' > "${gen}/network/10-site-enp6s0.network"
+    printf 'nas102\n' > "${gen}/hostname"
+    printf '{"userName":"siteadmin"}\n' > "${gen}/userdb/siteadmin.user"
+    printf 'ssh-ed25519 AAAA test\n' > "${gen}/keys/siteadmin"
+    chmod 600 "${gen}/keys/siteadmin"
+    printf 'POOLS="tank"\n' > "${gen}/gate/zfs-pools.conf"
+    printf 'ZRAM_SIZE_MB=8192\n' > "${gen}/defaults/dxp4800-zram"
+    printf 'options zfs zfs_arc_max=1\n' > "${gen}/modprobe/99-site-zfs.conf"
+    printf '[Timer]\n' > "${gen}/timers/dxp4800-smart-collect.timer"
+    : > "${gen}/services/dxp4800-smart-collect.boot-want"
+    printf '[Container]\n' > "${gen}/quadlets/dxp4800-app-iscsi.container"
+    ln -sfn "$1" "${SYS_PERSIST}/current"
+}
+
+# 1. happy path
+seed_generation gen-aaa
+"${EARLY}" > "${TMP}/out1" 2>&1
+grep -q "applied generation gen-aaa" "${TMP}/out1" || fail "happy: no applied note"
+[[ "$(cat "${RUN}/systemd/network/10-site-enp6s0.network")" == "[Match]"* ]] || fail "happy: network"
+grep -q "hostname nas102" "${TMP}/calls" || fail "happy: hostname not set"
+[[ -f "${RUN}/userdb.d/siteadmin.user" ]] || fail "happy: userdb"
+[[ "$(stat -c %a "${RUN}/dxp4800/keys/siteadmin")" == "600" ]] || fail "happy: keys mode"
+grep -q 'POOLS="tank"' "${RUN}/dxp4800/zfs-pools.conf" || fail "happy: gate"
+grep -q "ZRAM_SIZE_MB=8192" "${RUN}/dxp4800/dxp4800-zram" || fail "happy: zram"
+[[ -f "${RUN}/modprobe.d/99-site-zfs.conf" ]] || fail "happy: modprobe"
+grep -q '"degraded": false' "${GATE_LOG}" || fail "happy: gate log flag"
+grep -q '"generation": "gen-aaa"' "${GATE_LOG}" || fail "happy: gate log gen"
+
+# 2. generator links
+NORMAL="${TMP}/normal"
+export DXP4800_USR_LIB="${TMP}/usr-lib"
+mkdir -p "${DXP4800_USR_LIB}/systemd/system"
+touch "${DXP4800_USR_LIB}/systemd/system/dxp4800-smart-collect.service"
+"${GENERATOR}" "${NORMAL}" || fail "generator exit"
+[[ -L "${NORMAL}/timers.target.wants/dxp4800-smart-collect.timer" ]] || fail "gen: timer want"
+[[ -L "${NORMAL}/multi-user.target.wants/dxp4800-smart-collect.service" ]] || fail "gen: boot-want"
+[[ -L "${NORMAL}/default.target.wants/dxp4800-app-iscsi.container" ]] || fail "gen: quadlet want"
+
+# 3. last-good fallback when current dangles
+rm -f "${SYS_PERSIST}/current"
+mkdir -p "${SYS_PERSIST}/gen-bbb"
+cp -r "${SYS_PERSIST}/gen-aaa/"* "${SYS_PERSIST}/gen-bbb/"
+ln -sfn gen-bbb "${SYS_PERSIST}/last-good"
+printf 'nas103\n' > "${SYS_PERSIST}/gen-bbb/hostname"
+rm -rf "${RUN}"
+mkdir -p "${RUN}" "${PERSIST}"
+: > "${TMP}/calls"
+"${EARLY}" > "${TMP}/out3" 2>&1
+grep -q "applied generation gen-bbb" "${TMP}/out3" || fail "last-good: not applied"
+grep -q "hostname nas103" "${TMP}/calls" || fail "last-good: hostname"
+
+# 4. degraded: no generation at all
+rm -f "${SYS_PERSIST}/current" "${SYS_PERSIST}/last-good"
+rm -rf "${SYS_PERSIST}/gen-aaa" "${SYS_PERSIST}/gen-bbb"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+: > "${TMP}/calls"
+"${EARLY}" > "${TMP}/out4" 2>&1
+[[ ! -s "${TMP}/calls" ]] || fail "degraded: hostname must not run"
+grep -q '"degraded": true' "${GATE_LOG}" || fail "degraded: gate log flag"
+[[ ! -e "${RUN}/systemd/network/10-site-enp6s0.network" ]] || fail "degraded: no network copy"
+
+# 5. generator with no generation links nothing and exits 0
+rm -rf "${NORMAL}"
+"${GENERATOR}" "${NORMAL}" || fail "generator-empty exit"
+[[ ! -e "${NORMAL}/timers.target.wants/dxp4800-smart-collect.timer" ]] || fail "gen-empty: no links"
+
+echo "early-config fixture: ALL OK"

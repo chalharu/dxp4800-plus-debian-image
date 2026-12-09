@@ -81,6 +81,7 @@ def base_doc():
                 "warn_uncorrectable": 1,
             },
             "scrub": {"on_calendar": "Sun *-*-1..7 02:00:00"},
+            "backup": {"on_calendar": "daily"},
             "tempmon": {"interval": "5min", "drive_warn_c": 50,
                         "cpu_warn_c": 85},
             "fan_min_rpm": 0,
@@ -203,9 +204,31 @@ class ConvergeCase(unittest.TestCase):
             self.assertIn("sudo", record["memberOfGroups"])
         self.assertTrue(os.path.isfile(
             os.path.join(self.system, gen, "gate", "zfs-pools.conf")))
-        self.assertTrue(os.path.isfile(
+        # smart is oneshot: parameterized .env + boot-want, never a quadlet
+        self.assertFalse(os.path.isfile(
             os.path.join(self.system, gen, "quadlets",
                          "dxp4800-app-smart.container")))
+        with open(os.path.join(self.system, gen, "services",
+                               "dxp4800-smart-collect.env")) as fh:
+            env_body = fh.read()
+            self.assertIn(f"IMAGE=ghcr.io/example/dxp4800-smart@sha256:{DIGEST_A}",
+                          env_body)
+            self.assertIn("NETWORK=none", env_body)
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.system, gen, "services",
+                         "dxp4800-smart-collect.boot-want")))
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.system, gen, "keys", "siteadmin")))
+        # borg disabled: no env, no timer
+        self.assertFalse(os.path.isfile(
+            os.path.join(self.system, gen, "services",
+                         "dxp4800-borg-backup.env")))
+        self.assertFalse(os.path.isfile(
+            os.path.join(self.system, gen, "timers",
+                         "dxp4800-borg-backup.timer")))
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.system, gen, "timers",
+                         "dxp4800-smart-collect.timer")))
         self.assertFalse(os.path.isfile(
             os.path.join(self.system, gen, "quadlets",
                          "dxp4800-app-borg.container")))
@@ -326,6 +349,31 @@ class ConvergeCase(unittest.TestCase):
         self.assertIn("update-slot --slot auto --image", open(self.calls).read())
         pending = json.load(open(os.path.join(self.state, "pending-base.json")))
         self.assertEqual(pending["release"], "v0.1.0-alpha.13")
+
+    def test_long_running_app_renders_quadlet(self):
+        doc = base_doc()
+        doc["apps"].append({
+            "name": "iscsi",
+            "image": f"ghcr.io/example/dxp4800-iscsi@sha256:{DIGEST_B}",
+            "enabled": True,
+            "network": "host",
+            "devices": [],
+            "capabilities": ["DAC_OVERRIDE", "SYS_ADMIN"],
+        })
+        doc["apps"][2]["secrets_ref"] = "secrets/iscsi.sops.yaml"
+        with open(os.path.join(self.user, "secrets",
+                               "iscsi.sops.yaml"), "w") as fh:
+            fh.write("ENC[DUMMY]\n")
+        proc = self.run_converge(self.write_config(doc))
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        gen = os.readlink(os.path.join(self.system, "current"))
+        with open(os.path.join(self.system, gen, "quadlets",
+                               "dxp4800-app-iscsi.container")) as fh:
+            body = fh.read()
+            self.assertIn("Network=host", body)
+            self.assertIn("AddCapability=DAC_OVERRIDE", body)
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.system, gen, "secrets", "iscsi.env")))
 
     def test_network_change_restarts_networkd(self):
         config = self.write_config(base_doc())

@@ -335,7 +335,7 @@ def validate(data: object) -> list[str]:
         errors.append("maintenance: must be a map")
     else:
         for key in maintenance:
-            if key not in {"smart", "scrub", "tempmon", "fan_min_rpm"}:
+            if key not in {"smart", "scrub", "tempmon", "backup", "fan_min_rpm"}:
                 errors.append(f"maintenance: unknown key {key!r}")
         smart = maintenance.get("smart")
         if not isinstance(smart, dict):
@@ -375,6 +375,19 @@ def validate(data: object) -> list[str]:
                 "on_calendar"
             ].strip():
                 errors.append("maintenance.scrub.on_calendar: non-empty schedule")
+        backup = maintenance.get("backup")
+        if not isinstance(backup, dict):
+            errors.append("maintenance.backup: must be a map")
+        else:
+            for key in backup:
+                if key != "on_calendar":
+                    errors.append(f"maintenance.backup: unknown key {key!r}")
+            if not isinstance(backup.get("on_calendar"), str) or not backup[
+                "on_calendar"
+            ].strip():
+                errors.append(
+                    "maintenance.backup.on_calendar: non-empty schedule"
+                )
         tempmon = maintenance.get("tempmon")
         if not isinstance(tempmon, dict):
             errors.append("maintenance.tempmon: must be a map")

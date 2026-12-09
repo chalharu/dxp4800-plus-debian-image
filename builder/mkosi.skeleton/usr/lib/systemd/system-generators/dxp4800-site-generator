@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# systemd generator: link the converged units into /run (early, pre-load).
+#
+# The converger swaps system-persist/<gen> atomically; this generator (run
+# on every boot before units are loaded) links that generation's timers,
+# oneshot services and app quadlets into the generator output dir, plus the
+# target.wants enablement the declaration implies:
+#   timers/*.timer            -> timers.target.wants/
+#   services/*.service        -> (smart on_boot only) multi-user.target.wants/
+#   quadlets/*.container      -> default.target.wants/
+# on_boot for smart is expressed by a marker file services/<name>.boot-want
+# written by the converger (no YAML parsing here).
+#
+# No generation -> no links (image-default units stay). Never fails.
+set -u
+
+NORMAL_DIR="${1:-/run/systemd/system}"
+SYS_PERSIST="${DXP4800_SYS_PERSIST:-/persist/system-persist}"
+USR_LIB="${DXP4800_USR_LIB:-/usr/lib}"
+
+GEN_DIR=""
+for link in current last-good; do
+    if [[ -L "${SYS_PERSIST}/${link}" ]]; then
+        target="$(readlink "${SYS_PERSIST}/${link}" 2>/dev/null || true)"
+        case "${target}" in
+            /*) candidate="${target}" ;;
+            *) candidate="${SYS_PERSIST}/${target}" ;;
+        esac
+        [[ -d "${candidate}" ]] && { GEN_DIR="${candidate}"; break; }
+    fi
+done
+[[ -n "${GEN_DIR}" ]] || exit 0
+
+mkdir -p "${NORMAL_DIR}/timers.target.wants" \
+    "${NORMAL_DIR}/multi-user.target.wants" \
+    "${NORMAL_DIR}/default.target.wants" 2>/dev/null || true
+
+if compgen -G "${GEN_DIR}/timers/*.timer" > /dev/null; then
+    for timer in "${GEN_DIR}"/timers/*.timer; do
+        base="$(basename "${timer}")"
+        ln -sf "${timer}" "${NORMAL_DIR}/${base}" 2>/dev/null || true
+        ln -sf "${NORMAL_DIR}/${base}" \
+            "${NORMAL_DIR}/timers.target.wants/${base}" 2>/dev/null || true
+    done
+fi
+
+if compgen -G "${GEN_DIR}/services/*.service" > /dev/null; then
+    for svc in "${GEN_DIR}"/services/*.service; do
+        base="$(basename "${svc}")"
+        ln -sf "${svc}" "${NORMAL_DIR}/${base}" 2>/dev/null || true
+        if [[ -f "${GEN_DIR}/services/${base%.service}.boot-want" ]]; then
+            ln -sf "${NORMAL_DIR}/${base}" \
+                "${NORMAL_DIR}/multi-user.target.wants/${base}" 2>/dev/null || true
+        fi
+    done
+fi
+
+# boot-want markers for STATIC oneshot services (units ship in /usr/lib;
+# only the enablement is declaration-driven): link the static unit.
+if compgen -G "${GEN_DIR}/services/*.boot-want" > /dev/null; then
+    for marker in "${GEN_DIR}"/services/*.boot-want; do
+        unit="$(basename "${marker}" .boot-want).service"
+        if [[ -f "${USR_LIB}/systemd/system/${unit}" ]]; then
+            ln -sf "${USR_LIB}/systemd/system/${unit}" \
+                "${NORMAL_DIR}/multi-user.target.wants/${unit}" 2>/dev/null || true
+        fi
+    done
+fi
+
+if compgen -G "${GEN_DIR}/quadlets/*.container" > /dev/null; then
+    for quad in "${GEN_DIR}"/quadlets/*.container; do
+        base="$(basename "${quad}")"
+        ln -sf "${quad}" "${NORMAL_DIR}/${base}" 2>/dev/null || true
+        ln -sf "${NORMAL_DIR}/${base}" \
+            "${NORMAL_DIR}/default.target.wants/${base}" 2>/dev/null || true
+    done
+fi
+
+exit 0

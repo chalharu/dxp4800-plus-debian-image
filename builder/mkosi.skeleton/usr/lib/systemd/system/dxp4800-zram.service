@@ -10,6 +10,10 @@ ExecStart=/usr/libexec/dxp4800/zram-setup
 ExecStop=/sbin/swapoff /dev/zram0
 RemainAfterExit=yes
 EnvironmentFile=-/etc/default/dxp4800-zram
+# Converged value wins (later files override earlier ones): the declaration
+# system.zram_size_mb lands here via dxp4800-early-config; the /etc file is
+# the image fallback for generation-less boots.
+EnvironmentFile=-/run/dxp4800/dxp4800-zram
 
 [Install]
 WantedBy=swap.target

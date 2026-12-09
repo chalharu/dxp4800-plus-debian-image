@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# dxp4800 early boot: populate /run from the converged system-persist
+# generation. Pure consumer: no YAML parsing, no conversion, no network.
+#
+# Layout contract (written by the converger, read here):
+#   <system-persist>/current -> gen-NNN/  (or last-good when current dangles)
+#   gen/network/*.network      -> /run/systemd/network/
+#   gen/hostname               -> transient hostname
+#   gen/userdb/*.user          -> /run/userdb.d/ (nss-systemd merges /run)
+#   gen/keys/<user> (0600)     -> /run/dxp4800/keys/ (sshd AuthorizedKeysFile)
+#   gen/gate/zfs-pools.conf    -> /run/dxp4800/zfs-pools.conf (boot gate)
+#   gen/defaults/dxp4800-zram  -> /run/dxp4800/dxp4800-zram (zram EnvironmentFile)
+#   gen/modprobe/*.conf        -> /run/modprobe.d/ (modprobe native path)
+#   gen/timers/*, gen/services/*, gen/quadlets/* -> linked by the
+#     dxp4800-site-generator (runs before units load), not here.
+#
+# Degraded boot: no usable generation -> image defaults stay in effect,
+# the fact is recorded in the boot-gate log (result pass + degraded flag,
+# so the gate consumer treats the boot as healthy but the monthly report
+# can count degradations), and the boot continues. This unit never fails
+# the boot (exit 0 always).
+#
+# Test hooks (env): DXP4800_SYS_PERSIST, DXP4800_PERSIST, DXP4800_RUN_ROOT,
+# DXP4800_GATE_LOG, DXP4800_HOSTNAME_BIN.
+set -u
+# NOTE: no -e: every step records and continues (degraded, never dead).
+
+SYS_PERSIST="${DXP4800_SYS_PERSIST:-/persist/system-persist}"
+PERSIST="${DXP4800_PERSIST:-/persist}"
+RUN="${DXP4800_RUN_ROOT:-/run}"
+GATE_LOG="${DXP4800_GATE_LOG:-/persist/dxp4800-boot-gate.jsonl}"
+HOSTNAME_BIN="${DXP4800_HOSTNAME_BIN:-hostname}"
+
+TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+
+record_event() { # $1 = true|false (degraded), $2 = detail
+    local degraded="$1" detail="$2" gen="${GEN_NAME:-null}"
+    [[ "${degraded}" == "true" ]] && gen="null" || gen="\"${GEN_NAME:-unknown}\""
+    local rec="{\"schema\": 1, \"ts\": \"${TS}\", \"result\": \"pass\", \"reason\": \"early-config: ${detail}\", \"source\": \"early-config\", \"degraded\": ${degraded}, \"generation\": ${gen}, \"pools\": {}}"
+    if [[ -d "${PERSIST}" ]]; then
+        printf '%s\n' "${rec}" >> "${GATE_LOG}" 2>/dev/null || true
+    fi
+    echo "dxp4800-early-config: ${detail}"
+}
+
+GEN_DIR=""
+for link in current last-good; do
+    if [[ -L "${SYS_PERSIST}/${link}" ]]; then
+        target="$(readlink "${SYS_PERSIST}/${link}" 2>/dev/null || true)"
+        case "${target}" in
+            /*) candidate="${target}" ;;
+            *) candidate="${SYS_PERSIST}/${target}" ;;
+        esac
+        if [[ -d "${candidate}" ]]; then
+            GEN_DIR="${candidate}"
+            GEN_NAME="$(basename "${candidate}")"
+            break
+        fi
+    fi
+done
+
+if [[ -z "${GEN_DIR}" ]]; then
+    record_event true "no usable system-persist generation; image defaults active"
+    exit 0
+fi
+
+mkdir -p "${RUN}/systemd/network" "${RUN}/userdb.d" \
+    "${RUN}/dxp4800/keys" "${RUN}/modprobe.d" 2>/dev/null || true
+
+if compgen -G "${GEN_DIR}/network/*.network" > /dev/null; then
+    cp -f "${GEN_DIR}"/network/*.network "${RUN}/systemd/network/" 2>/dev/null || true
+fi
+
+if [[ -f "${GEN_DIR}/hostname" ]]; then
+    want="$(tr -d ' \t\r\n' < "${GEN_DIR}/hostname" 2>/dev/null || true)"
+    if [[ "${want}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+        "${HOSTNAME_BIN}" "${want}" 2>/dev/null || true
+    fi
+fi
+
+if compgen -G "${GEN_DIR}/userdb/*.user" > /dev/null; then
+    cp -f "${GEN_DIR}"/userdb/*.user "${RUN}/userdb.d/" 2>/dev/null || true
+    chmod 644 "${RUN}"/userdb.d/*.user 2>/dev/null || true
+fi
+
+if compgen -G "${GEN_DIR}/keys/*" > /dev/null; then
+    cp -f "${GEN_DIR}"/keys/* "${RUN}/dxp4800/keys/" 2>/dev/null || true
+    chmod 600 "${RUN}"/dxp4800/keys/* 2>/dev/null || true
+fi
+
+if [[ -f "${GEN_DIR}/gate/zfs-pools.conf" ]]; then
+    cp -f "${GEN_DIR}/gate/zfs-pools.conf" "${RUN}/dxp4800/zfs-pools.conf" 2>/dev/null || true
+fi
+
+if [[ -f "${GEN_DIR}/defaults/dxp4800-zram" ]]; then
+    cp -f "${GEN_DIR}/defaults/dxp4800-zram" "${RUN}/dxp4800/dxp4800-zram" 2>/dev/null || true
+fi
+
+if compgen -G "${GEN_DIR}/modprobe/*.conf" > /dev/null; then
+    cp -f "${GEN_DIR}"/modprobe/*.conf "${RUN}/modprobe.d/" 2>/dev/null || true
+fi
+
+record_event false "applied generation ${GEN_NAME}"
+exit 0

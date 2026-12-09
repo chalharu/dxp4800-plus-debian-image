@@ -45,6 +45,7 @@ toward it; nothing else feeds site values.
 | maintenance.conf | SMART_WARN_REALLOCATED | maintenance.smart.warn_reallocated | |
 | maintenance.conf | SMART_WARN_UNCORRECTABLE | maintenance.smart.warn_uncorrectable | |
 | maintenance.conf | SCRUB_ONCALENDAR | maintenance.scrub.on_calendar | |
+| (borg timer, was fixed daily) | — | maintenance.backup.on_calendar | new declaration (was hardcoded) |
 | maintenance.conf | TEMP_ONCALENDAR | maintenance.tempmon.interval | renamed: it is a poll interval, not a calendar |
 | maintenance.conf | TEMP_DRIVE_WARN_C | maintenance.tempmon.drive_warn_c | |
 | maintenance.conf | TEMP_CPU_WARN_C | maintenance.tempmon.cpu_warn_c | |
