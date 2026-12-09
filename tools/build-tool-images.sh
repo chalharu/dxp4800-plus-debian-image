@@ -4,6 +4,7 @@
 # Usage:
 #   tools/build-tool-images.sh [--version X.Y.Z[-suffix]] [--output-dir DIR]
 #                              [--builder podman|docker] [--roundtrip] [--dry-run]
+#                              [--only smart|iscsi|borg] [--push]
 #
 # The three Containerfiles live next to this script (tools/tool-images/);
 # their shared base pin (base.pin) is the digest anchor. Tags stay the
@@ -17,6 +18,13 @@
 # which would void the genuine iscsi probe); healthcheck_kept proves the
 # metadata survived, and the smoke runs as the image USER (a probe that
 # only passes as root fails here by design).
+#
+# GHCR publish (alpha.13): --only <job> restricts the build to one app and
+# --push additionally tags the proven image with the app's canonical GHCR
+# ref (the `image:` line of its *.app.yaml, e.g.
+# ghcr.io/chalharu/dxp4800-smart:7.4-p0) and pushes it. The app-images
+# workflow calls one --only+--push build per app; versions live in the
+# app declarations, never in this script.
 #
 # The acceptance bar is "built" PLUS "the artifact loads and runs": with
 # --roundtrip (CI sets it) the script removes the built images, reloads
@@ -40,6 +48,8 @@ OUTPUT_DIR="${REPO_ROOT}/out"
 BUILDER=""
 ROUNDTRIP=0
 DRY_RUN=0
+ONLY=""
+PUSH=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -48,7 +58,9 @@ while [[ $# -gt 0 ]]; do
         --builder) BUILDER="${2:?}"; shift 2 ;;
         --roundtrip) ROUNDTRIP=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
-        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+        --only) ONLY="${2:?}"; shift 2 ;;
+        --push) PUSH=1; shift ;;
+        -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
         *) echo "error: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -78,6 +90,17 @@ case "${BUILDER}" in
 esac
 
 JOBS="smart iscsi borg"
+if [[ -n "${ONLY}" ]]; then
+    case "${ONLY}" in
+        smart|iscsi|borg) JOBS="${ONLY}" ;;
+        *) echo "error: --only must be smart, iscsi or borg" >&2; exit 2 ;;
+    esac
+fi
+
+# ghcr_ref <job>: the canonical GHCR ref from the app declaration.
+ghcr_ref() {
+    grep -E '^image: ' "${IMG_DIR}/dxp4800-$1.app.yaml" | awk '{print $2}'
+}
 
 # smoke_probe <job> <image>: harmless in-image probe; fails loudly otherwise.
 # Runs as the image USER (non-root by construction) — a probe that only
@@ -151,10 +174,16 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
             iscsi) echo "  [dry-run] ${BUILDER} run --rm --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN localhost/dxp4800-${job}:1 targetcli --version (expect targetcli; production caps for the lockfile)" ;;
         esac
     done
+    if [[ "${PUSH}" -eq 1 ]]; then
+        for job in ${JOBS}; do
+            echo "  [dry-run] tag localhost/dxp4800-${job}:1 as $(grep -E '^image: ' "${IMG_DIR}/dxp4800-${job}.app.yaml" | awk '{print $2}') + push"
+        done
+    fi
+    N_TARBALLS="$(echo "${JOBS}" | wc -w)"
     if [[ "${ROUNDTRIP}" -eq 1 ]]; then
-        echo "  [dry-run] save 3 tarballs, remove images, podman load + re-smoke the reloaded images"
+        echo "  [dry-run] save ${N_TARBALLS} tarball(s), remove images, podman load + re-smoke the reloaded images"
     else
-        echo "  [dry-run] save 3 tarballs (images stay loaded; pass --roundtrip for the load-back proof)"
+        echo "  [dry-run] save ${N_TARBALLS} tarball(s) (images stay loaded; pass --roundtrip for the load-back proof)"
     fi
     for job in ${JOBS}; do
         echo "  [dry-run] save ${OUTPUT_DIR}/dxp4800-tool-${job}_${VERSION}.tar.gz + SHA256SUMS.tools"
@@ -188,6 +217,14 @@ for job in ${JOBS}; do
     "${BUILDER}" build --format docker -t "${img}" -f "${IMG_DIR}/dxp4800-${job}.Containerfile" "${IMG_DIR}"
     healthcheck_kept "${job}" "${img}"
     smoke_probe "${job}" "${img}"
+    if [[ "${PUSH}" -eq 1 ]]; then
+        ref="$(ghcr_ref "${job}")"
+        [[ "${ref}" =~ ^ghcr\.io/[^/]+/[^:]+:[A-Za-z0-9._-]+$ ]] \
+            || { echo "error: bad GHCR ref in dxp4800-${job}.app.yaml: '${ref}'" >&2; exit 1; }
+        echo "==> tagging + pushing ${ref}"
+        "${BUILDER}" tag "${img}" "${ref}"
+        "${BUILDER}" push "${ref}"
+    fi
     tarball="${OUTPUT_DIR}/dxp4800-tool-${job}_${VERSION}.tar.gz"
     echo "==> saving ${tarball}"
     # Deterministic gzip (-n: no timestamp/name) so rebuilds hash stable.
@@ -209,6 +246,9 @@ if [[ "${ROUNDTRIP}" -eq 1 ]]; then
     done
 fi
 
-(cd "${OUTPUT_DIR}" && sha256sum dxp4800-tool-smart_*.tar.gz dxp4800-tool-iscsi_*.tar.gz dxp4800-tool-borg_*.tar.gz > SHA256SUMS.tools)
+SUM_FILES=()
+# shellcheck disable=SC2086
+for job in ${JOBS}; do SUM_FILES+=("dxp4800-tool-${job}_${VERSION}.tar.gz"); done
+(cd "${OUTPUT_DIR}" && sha256sum "${SUM_FILES[@]}" > SHA256SUMS.tools)
 cat "${OUTPUT_DIR}/SHA256SUMS.tools"
 echo "tool images ready in ${OUTPUT_DIR}"

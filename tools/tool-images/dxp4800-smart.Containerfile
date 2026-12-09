@@ -1,11 +1,11 @@
 # SMART collector (smartmontools on Debian trixie-slim).
 #
 # Canonical source: this file (public repo tools/tool-images/). Built in CI
-# (tools/build-tool-images.sh, same workflow that builds the host image)
-# and published as a release asset (dxp4800-tool-smart_<ver>.tar.gz); the
-# site repo loads it during deploy.sh — never built on the host
+# (tools/build-tool-images.sh, independent app-images workflow) and pushed
+# to GHCR (ghcr.io/chalharu/dxp4800-smart:<app-version>); the site converger
+# pulls the digest-pinned image — never built on the host
 # (host builds need netavark/nftables the thin image must not carry).
-# Runs privileged with /dev passed through (see the site smart-collect.sh).
+# Runs with per-disk --device passthrough (see site-services/smart/smart-collect).
 # (apt pins refreshed with the monthly host update; see docs/build.md).
 #
 # Least privilege (alpha.12 remand — no waivers, no exemptions):

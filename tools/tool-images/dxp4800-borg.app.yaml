@@ -1,5 +1,11 @@
-# App declaration for the dxp4800-borg tool image (alpha.12).
+# App declaration for the dxp4800-borg tool image (alpha.13: GHCR).
 #
+
+# Distribution (alpha.13): GHCR, tagged with the APP's own version
+# (<upstream>-p<patch>), NOT the OS release. The OS Release no longer
+# carries tool tarballs; the site pins the digest in site.yaml and the
+# converger pulls it (no auth needed: the package is public; integrity
+# comes from the digest pin, never the transport).
 # This file is the canonical source for everything about this app:
 # identity, smoke proof, privileges, and scan waivers. CI renders the
 # trivy ignore input from `scan_waivers` below
@@ -17,7 +23,8 @@
 # run-to-completion oneshot, no listener to probe (liveness is the
 # timer/service state on the consuming site).
 app: borg
-image: localhost/dxp4800-borg:1
+version: 1.4.0-p0
+image: ghcr.io/chalharu/dxp4800-borg:1.4.0-p0
 containerfile: dxp4800-borg.Containerfile
 base_pin: base.pin
 # numeric uid (borg): resolvable by the host (hadolint DL3066)

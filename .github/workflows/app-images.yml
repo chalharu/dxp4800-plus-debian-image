@@ -1,0 +1,153 @@
+name: app-images
+on:
+  push:
+    branches: [main]
+    paths:
+      - tools/tool-images/**
+      - tools/build-tool-images.sh
+      - .github/workflows/app-images.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/tool-images/**
+      - tools/build-tool-images.sh
+      - .github/workflows/app-images.yml
+  # Out-of-band app publish without an OS release (e.g. CVE rebuild):
+  # publishes only the selected app at its declared version.
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "App to publish (smart, iscsi, borg, or all)"
+        required: false
+        default: all
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  TRIVY_VERSION: "0.69.3"
+  TRIVY_SHA256: "1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75"
+jobs:
+  publish:
+    name: build, scan and push app images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        app: [smart, iscsi, borg]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # workflow_dispatch "all" builds every app; a named app builds one.
+      - name: Select app for dispatch builds
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          WANT="${{ inputs.app }}"
+          if [[ "${WANT}" != "all" && "${WANT}" != "${{ matrix.app }}" ]]; then
+            echo "dispatch selected '${WANT}': skipping ${{ matrix.app }}"
+            echo "SKIP_APP=1" >> "${GITHUB_ENV}"
+          fi
+      - name: Read app version and ref from the declaration
+        if: env.SKIP_APP != '1'
+        run: |
+          set -euo pipefail
+          APP="${{ matrix.app }}"
+          VERSION="$(grep -E '^version: ' "tools/tool-images/dxp4800-${APP}.app.yaml" | awk '{print $2}')"
+          IMAGE="$(grep -E '^image: ' "tools/tool-images/dxp4800-${APP}.app.yaml" | awk '{print $2}')"
+          [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-p[0-9]+$ ]] \
+            || { echo "error: bad app version in dxp4800-${APP}.app.yaml: '${VERSION}' (expected <upstream>-p<N>)" >&2; exit 1; }
+          [[ "${IMAGE}" == "ghcr.io/chalharu/dxp4800-${APP}:${VERSION}" ]] \
+            || { echo "error: image ref must be ghcr.io/chalharu/dxp4800-${APP}:${VERSION}, got '${IMAGE}'" >&2; exit 1; }
+          echo "app version: ${VERSION}"
+          echo "APP_VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "APP_IMAGE=${IMAGE}" >> "${GITHUB_ENV}"
+      - name: Build, smoke and save (load-back proof)
+        if: env.SKIP_APP != '1'
+        run: |
+          set -euo pipefail
+          command -v podman >/dev/null \
+            || { sudo apt-get update; sudo apt-get install -y podman; }
+          sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+            --only "${{ matrix.app }}" \
+            --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
+          sudo chown -R "$(id -u):$(id -g)" "out-${{ matrix.app }}/"
+          ls -l "out-${{ matrix.app }}/"
+      - name: Install trivy (image vulnerability scan, checksum-verified)
+        if: env.SKIP_APP != '1'
+        run: |
+          cd /tmp
+          curl -sSL -o "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSL -o "trivy_${TRIVY_VERSION}_checksums.txt" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
+          grep "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            "trivy_${TRIVY_VERSION}_checksums.txt" | sha256sum -c -
+          printf '%s  %s\n' "${TRIVY_SHA256}" "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/trivy-bin
+          tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C /tmp/trivy-bin trivy
+          echo "/tmp/trivy-bin" >> "${GITHUB_PATH}"
+      - name: Vulnerability scan of the published bytes (fail closed)
+        if: env.SKIP_APP != '1'
+        run: |
+          set -euo pipefail
+          APP="${{ matrix.app }}"
+          echo "==> trivy image scan: dxp4800-tool-${APP}_${APP_VERSION}.tar.gz"
+          trivy image --skip-version-check --disable-telemetry \
+            --quiet --format table --exit-code 1 \
+            --severity HIGH,CRITICAL --ignore-unfixed \
+            --input "out-${APP}/dxp4800-tool-${APP}_${APP_VERSION}.tar.gz"
+      # PR runs prove build+smoke+scan only: pushing a candidate tag from a
+      # PR would publish unreviewed bytes under a floating name.
+      - name: Push to GHCR (main and dispatch only)
+        if: env.SKIP_APP != '1' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "${GH_TOKEN}" | sudo podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          OUT="$(sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+            --only "${{ matrix.app }}" \
+            --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --push 2>&1)"
+          echo "${OUT}"
+          # Rebuild is cheap and identical (deterministic pins); the push
+          # above tags and pushes the proven bytes. Record the digest.
+          DIGEST="$(sudo podman image inspect "${APP_IMAGE}" --format '{{index .RepoDigests 0}}' 2>/dev/null | cut -d@ -f2 || true)"
+          if [[ -z "${DIGEST}" ]]; then
+            DIGEST="$(grep -oE 'digest: sha256:[0-9a-f]{64}' <<< "${OUT}" | head -n 1 | awk '{print $2}' || true)"
+          fi
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || { echo "error: could not determine pushed digest for ${APP_IMAGE}" >&2; exit 1; }
+          echo "${APP_IMAGE}@${DIGEST}" | tee "ghcr-digest-${{ matrix.app }}.txt"
+          {
+            echo "## ${{ matrix.app }} ${APP_VERSION}"
+            echo ""
+            echo "\`${APP_IMAGE}@${DIGEST}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Ensure GHCR package is public (main and dispatch only)
+        if: env.SKIP_APP != '1' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APP="${{ matrix.app }}"
+          VIS="$(gh api "/users/chalharu/packages/container/dxp4800-${APP}" --jq .visibility 2>/dev/null || echo unknown)"
+          if [[ "${VIS}" != "public" ]]; then
+            echo "package visibility is '${VIS}': setting public (hosts pull without auth)"
+            gh api -X PATCH "/user/packages/container/dxp4800-${APP}" -f visibility=public \
+              || { echo "error: could not set package visibility to public for dxp4800-${APP} (one-time manual step in the GHCR package settings, then re-run)" >&2; exit 1; }
+          else
+            echo "package dxp4800-${APP} is already public"
+          fi
+      - name: Upload digest record
+        if: env.SKIP_APP != '1' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ghcr-digest-${{ matrix.app }}
+          path: ghcr-digest-${{ matrix.app }}.txt
+          retention-days: 90

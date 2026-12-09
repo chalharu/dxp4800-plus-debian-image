@@ -1,5 +1,11 @@
-# App declaration for the dxp4800-smart tool image (alpha.12).
+# App declaration for the dxp4800-smart tool image (alpha.13: GHCR).
 #
+
+# Distribution (alpha.13): GHCR, tagged with the APP's own version
+# (<upstream>-p<patch>), NOT the OS release. The OS Release no longer
+# carries tool tarballs; the site pins the digest in site.yaml and the
+# converger pulls it (no auth needed: the package is public; integrity
+# comes from the digest pin, never the transport).
 # This file is the canonical source for everything about this app:
 # identity, smoke proof, privileges, and scan waivers. CI renders the
 # trivy ignore input from `scan_waivers` below
@@ -14,7 +20,8 @@
 # NONE is explicit: run-to-completion oneshot, no listener to probe
 # (liveness is the timer/service state on the consuming site).
 app: smart
-image: localhost/dxp4800-smart:1
+version: 7.4-p0
+image: ghcr.io/chalharu/dxp4800-smart:7.4-p0
 containerfile: dxp4800-smart.Containerfile
 base_pin: base.pin
 # numeric uid (smartmon): resolvable by the host (hadolint DL3066)
@@ -24,8 +31,8 @@ smoke:
   expect: smartctl
 healthcheck: none
 privileges:
-  - grant: host /dev passthrough (read)
-    reason: smartctl reads SMART data from raw block devices
+  - grant: per-disk --device passthrough (read)
+    reason: smartctl reads SMART data from enumerated host disks (host-side glob, NVMe n1); no /dev passthrough
   - grant: capabilities SYS_RAWIO + SYS_ADMIN at runtime (no --privileged)
     reason: SG_IO ioctl and NVMe admin commands; namespaces, mounts and devices stay confined
 scan_waivers: []

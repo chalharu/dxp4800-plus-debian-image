@@ -1,9 +1,9 @@
 # iSCSI LIO target tooling (targetcli-fb + rtslib-fb on Debian trixie-slim).
 #
 # Canonical source: this file (public repo tools/tool-images/). Built in CI
-# (tools/build-tool-images.sh, same workflow that builds the host image)
-# and published as a release asset (dxp4800-tool-iscsi_<ver>.tar.gz); the
-# private site repo loads it during deploy.sh — never built on the host
+# (tools/build-tool-images.sh, independent app-images workflow) and pushed
+# to GHCR (ghcr.io/chalharu/dxp4800-iscsi:<app-version>); the site converger
+# pulls the digest-pinned image — never built on the host
 # (host builds need netavark/nftables the thin image must not carry).
 # (rebuilt when this file changes; apt versions pinned per hadolint DL3008
 # and refreshed with the monthly host update — security updates are wanted,
