@@ -656,7 +656,8 @@ echo "PASS: scenario 7 — limiter reset, path unit fires again"
 # ============ scenario 4 (broken YAML keeps old generation + boot) ============
 echo "==> scenario 4: broken YAML must keep the old generation"
 GEN_BEFORE="$(ssh_root "readlink /persist/system-persist/current" || true)"
-ssh_root "printf '\n  BAD INDENT:\n   - [unclosed\n' >> /persist/user-persist/site.yaml"
+ssh_root "printf '\n  BAD INDENT:\n   - [unclosed\n' | sudo tee -a /persist/user-persist/site.yaml >/dev/null" \
+    || { echo "FAIL: scenario 4 — cannot stage broken YAML" >&2; exit 1; }
 if ssh_root "/usr/libexec/dxp4800/site-converge"; then
     echo "FAIL: scenario 4 — broken YAML converged (must fail closed)" >&2; exit 1
 fi
@@ -674,7 +675,8 @@ lines = [l for l in lines
          if not l.startswith('# flap') and 'BAD INDENT' not in l
          and 'unclosed' not in l]
 open(p, 'w').write(''.join(lines))
-PYEOF"
+PYEOF" \
+    || { echo "FAIL: scenario 4 — cannot repair the declaration" >&2; exit 1; }
 wait_receipt_count "${RC_BEFORE}" 180 || exit 1
 GEN_FIXED="$(ssh_root "readlink /persist/system-persist/current" || true)"
 [[ "${GEN_FIXED}" != "${GEN_BEFORE}" ]] \
