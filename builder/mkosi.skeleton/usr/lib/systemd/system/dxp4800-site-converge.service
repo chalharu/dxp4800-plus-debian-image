@@ -5,10 +5,13 @@ Documentation=file:/etc/dxp4800/README
 # and runnable by hand with the same entry:
 #   /usr/libexec/dxp4800/site-converge [--dry-run via python directly]
 # Start frequency is bounded here, not in custom code: hitting the burst
-# limit means "converge is flapping" and is itself reported (the converger
-# writes a receipt every run; the monthly report counts failures).
+# limit means "converge is flapping". Refused runs never execute the
+# converger (no per-run receipt), so they are reported through
+# OnFailure=dxp4800-converge-onfailure.service (unit-failed receipt +
+# notify) instead of silence.
 StartLimitIntervalSec=300
 StartLimitBurst=5
+OnFailure=dxp4800-converge-onfailure.service
 After=local-fs.target persist.mount network-online.target
 Wants=network-online.target
 

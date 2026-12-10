@@ -44,6 +44,11 @@ import urllib.request
 import yaml
 
 API = os.environ.get("DXP4800_GITHUB_API", "https://api.github.com")
+if os.environ.get("DXP4800_ALLOW_ENV") != "1" and "DXP4800_GITHUB_API" in os.environ:
+    # PM-8: the API endpoint override is a test hook. On a real host it is
+    # ignored unless the operator opts in, so environment can never
+    # redirect the token destination.
+    API = "https://api.github.com"
 
 # Data-only channel: nothing executable or outside these names ever lands
 # in user-persist from the network.
@@ -342,12 +347,147 @@ def _fetch_notify(subject: str, body: str) -> None:
         pass
 
 
+def _file_sha256(path: str) -> str | None:
+    import hashlib as _hashlib
+
+    try:
+        digest = _hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _read_manifest(manifest_file: str) -> dict:
+    try:
+        with open(manifest_file, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _snapshot_incomplete(user_persist: str, manifest_file: str) -> bool:
+    """True when installed files are missing or hashed differently (PM-5)."""
+    manifest = _read_manifest(manifest_file)
+    files = manifest.get("files", {})
+    if not isinstance(files, dict) or not files:
+        # No manifest (pre-manifest install): verify at least site.yaml.
+        return not os.path.isfile(os.path.join(user_persist, "site.yaml"))
+    for rel, want in files.items():
+        if not isinstance(rel, str) or "/" in rel and rel.startswith("/"):
+            return True
+        if _file_sha256(os.path.join(user_persist, rel)) != want:
+            return True
+    return False
+
+
+def _write_manifest(manifest_file: str, placed: list[str], user_persist: str) -> None:
+    files = {}
+    for rel in placed:
+        digest = _file_sha256(os.path.join(user_persist, rel))
+        if digest is not None:
+            files[rel] = digest
+    tmp = manifest_file + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"files": files}, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, manifest_file)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+
+
+def _prune_snapshot_gone(
+    user_persist: str, manifest_file: str, placed: set[str]
+) -> None:
+    """Remove previously installed snapshot files the repo deleted (PM-5).
+
+    A deleted admin key or secret must not linger: the old file would keep
+    authorizing (or decrypting) after the operator removed it upstream.
+    Only files the manifest recorded are candidates — never operator
+    key material (github-app.key is outside the allowlist and untracked).
+    """
+    manifest = _read_manifest(manifest_file)
+    files = manifest.get("files", {})
+    if not isinstance(files, dict):
+        return
+    for rel in sorted(files):
+        if rel in placed:
+            continue
+        if allowed_member("x/" + rel) is None:
+            continue
+        if rel == "site.yaml":
+            # The snapshot without site.yaml is rejected before install;
+            # reaching here means this run carries it, so never delete it.
+            continue
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(user_persist, rel))
+            log(f"removed repo-deleted file: {rel}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pull the site snapshot.")
     parser.add_argument("--site-yaml", default="/persist/user-persist/site.yaml")
     parser.add_argument("--user-persist", default="/persist/user-persist")
     parser.add_argument("--defaults", default="/etc/dxp4800/site-fetch.defaults")
+    parser.add_argument(
+        "--state-dir",
+        default=os.environ.get("DXP4800_STATE_DIR", "/persist/dxp4800-converge"),
+        help="converge state dir (lock shared with the converger)",
+    )
     args = parser.parse_args(argv)
+
+    # PB-4: the install runs under the converge lock. A converge that reads
+    # the declaration mid-install could otherwise mix a half-old/half-new
+    # snapshot (new secrets + old site.yaml or vice versa).
+    lockfh = _acquire_converge_lock(args.state_dir)
+    if lockfh is None:
+        err("converge lock busy (converge in progress); fetch deferred to next tick")
+        return 1
+    try:
+        return _fetch(args)
+    finally:
+        try:
+            lockfh.close()
+        except OSError:
+            pass
+
+
+def _acquire_converge_lock(state_dir: str):
+    import fcntl
+    import time
+
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+    except OSError:
+        return None
+    try:
+        fh = open(os.path.join(state_dir, "converge.lock"), "w", encoding="utf-8")
+    except OSError:
+        return None
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            try:
+                fh.close()
+            except OSError:
+                pass
+            return None
+        time.sleep(1)
+
+
+def _fetch(args) -> int:
 
     try:
         params = load_fetch_params(args.site_yaml, args.defaults)
@@ -390,14 +530,21 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     sha_file = os.path.join(args.user_persist, ".site-sha")
+    manifest_file = os.path.join(args.user_persist, ".site-files")
     try:
         with open(sha_file, encoding="utf-8") as fh:
             recorded = fh.read().strip()
     except OSError:
         recorded = ""
-    if recorded == sha:
+    if recorded == sha and not _snapshot_incomplete(args.user_persist, manifest_file):
         log(f"{repo}@{ref} unchanged ({sha[:12]}); nothing to do")
         return 0
+    if recorded == sha:
+        # PM-5: the SHA matches but local files are missing or their
+        # hashes drifted (hand edit, disk fault, partial install): the
+        # "unchanged" fast path would leave the damage unrepaired
+        # forever. Re-download and reinstall below.
+        log(f"{repo}@{ref} SHA matches but local files need repair; re-fetching")
 
     tmpdir = tempfile.mkdtemp(prefix="site-fetch-", dir=args.user_persist)
     try:
@@ -417,15 +564,29 @@ def main(argv: list[str] | None = None) -> int:
         # live one. A broken commit must never destroy the last-known-good
         # site.yaml; keep the old file and report loudly instead.
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        staged_yaml = os.path.join(staging, "site.yaml")
+        staged_data = None
         try:
             import site_schema as _schema
 
-            staged_yaml = os.path.join(staging, "site.yaml")
             try:
                 staged_data = _schema.load_yaml_no_dup(staged_yaml)
             except ValueError as exc:
                 err(
                     f"fetched site.yaml duplicate key: {exc} (keeping live declaration)"
+                )
+                _fetch_notify(
+                    "dxp4800 fetch rejected invalid declaration",
+                    f"{repo}@{ref} -> {sha[:12]} duplicate key",
+                )
+                return 1
+            except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
+                # PB-4: a syntax-broken YAML raises here (not ValueError).
+                # Old kept + notify, like every other rejection.
+                err(f"fetched site.yaml unreadable: {exc} (keeping live declaration)")
+                _fetch_notify(
+                    "dxp4800 fetch rejected unreadable declaration",
+                    f"{repo}@{ref} -> {sha[:12]} does not parse",
                 )
                 return 1
             schema_errors = _schema.validate(staged_data)
@@ -442,24 +603,35 @@ def main(argv: list[str] | None = None) -> int:
             # Image without the schema module next to the fetcher: fall back
             # to a parse check so a truncated YAML can never replace the live one.
             try:
-                with open(os.path.join(staging, "site.yaml"), encoding="utf-8") as fh:
+                with open(staged_yaml, encoding="utf-8") as fh:
                     parsed = yaml.safe_load(fh)
                 if not isinstance(parsed, dict):
                     err("fetched site.yaml is not a map (keeping live declaration)")
                     return 1
             except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
                 err(f"fetched site.yaml unreadable: {exc} (keeping live declaration)")
+                _fetch_notify(
+                    "dxp4800 fetch rejected unreadable declaration",
+                    f"{repo}@{ref} -> {sha[:12]} does not parse",
+                )
                 return 1
-        # Atomic multi-file install (PB-4): fsync staging, then rename every
-        # file; only after ALL renames succeed does the SHA advance, so the
-        # path unit never fires on a half-old/half-new (site.yaml + stale
-        # secrets) combination. Files absent from the snapshot are left
-        # alone; key material outside the allowlist is never touched.
+        # Atomic multi-file install (PB-4): fsync staging, rename every file
+        # with site.yaml LAST (the path unit fires on it, so everything else
+        # is already in place when converge reads the new declaration), and
+        # only after ALL renames succeed does the SHA advance. Files the
+        # snapshot no longer carries are removed via the manifest (PM-5: a
+        # deleted admin key or secret must not linger on the host); key
+        # material outside the allowlist is never touched.
         _fsync_tree(staging)
-        for rel in placed:
+        ordered = [rel for rel in placed if rel != "site.yaml"] + (
+            ["site.yaml"] if "site.yaml" in placed else []
+        )
+        for rel in ordered:
             dest = os.path.join(args.user_persist, rel)
             os.makedirs(os.path.dirname(dest) or args.user_persist, exist_ok=True)
             os.replace(os.path.join(staging, rel), dest)
+        _prune_snapshot_gone(args.user_persist, manifest_file, set(placed))
+        _write_manifest(manifest_file, placed, args.user_persist)
         try:
             dirfd = os.open(args.user_persist, os.O_DIRECTORY)
         except OSError:

@@ -51,9 +51,14 @@ def _require_safe_env(key: str, value: str, field: str) -> None:
 
 
 def sops_binary() -> str | None:
-    override = os.environ.get("SOPS_BIN")
-    if override:
-        return override
+    # PM-8: the SOPS_BIN override is a test hook. On a real host it is
+    # ignored unless the operator explicitly opts in with
+    # DXP4800_ALLOW_ENV=1, so environment can never redirect the secret
+    # decryptor.
+    if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+        override = os.environ.get("SOPS_BIN")
+        if override:
+            return override
     for directory in os.environ.get("PATH", "").split(":"):
         candidate = os.path.join(directory, "sops")
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):

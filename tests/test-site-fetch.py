@@ -198,6 +198,8 @@ class FetchCase(unittest.TestCase):
                 self.user,
                 "--defaults",
                 defaults,
+                "--state-dir",
+                os.path.join(self.tmp, "state"),
             ],
         )
         self.assertEqual(rc, 0)
@@ -275,6 +277,8 @@ class FetchCase(unittest.TestCase):
                         self.user,
                         "--defaults",
                         os.path.join(self.tmp, "nope"),
+                        "--state-dir",
+                        os.path.join(self.tmp, "state"),
                     ],
                 )
             finally:
@@ -305,6 +309,8 @@ class FetchCase(unittest.TestCase):
                         self.user,
                         "--defaults",
                         os.path.join(self.tmp, "nope"),
+                        "--state-dir",
+                        os.path.join(self.tmp, "state"),
                     ],
                 )
             finally:
@@ -313,6 +319,223 @@ class FetchCase(unittest.TestCase):
             self.assertTrue(any("commits" in h for h in api.hits[hits_before:]))
         finally:
             api.close()
+
+
+    def test_sha_match_repairs_missing_files(self):
+        # PM-5: SHA matches but a tracked file vanished locally -> re-fetch.
+        import yaml as _yaml
+
+        staged = {
+            "schema_version": 1,
+            "pause": False,
+            "system": {
+                "hostname": "sitehost01",
+                "timezone": "Asia/Tokyo",
+                "admin": {"user": "siteadmin", "ssh_key_ref": "admin.pub"},
+                "network": {
+                    "interfaces": {
+                        "lan0": {
+                            "address": "203.0.113.12/24",
+                            "gateway": "203.0.113.1",
+                            "dns": ["203.0.113.1"],
+                        }
+                    }
+                },
+                "zfs_arc_max": 2147483648,
+                "zram_size_mb": 4096,
+            },
+            "storage": {"pools": ["tank"], "mountpoints": ["/mnt/tank"]},
+            "base_image": {"release": "v0.1.0-alpha.13"},
+            "reboot_policy": "manual",
+            "fetch": {
+                "repo": "o/r",
+                "ref": "main",
+                "on_calendar": "hourly",
+                "installation_id": 1,
+                "app_id": 2,
+            },
+            "apps": [],
+            "maintenance": {
+                "smart": {
+                    "on_calendar": "daily",
+                    "on_boot": True,
+                    "warn_pending": 1,
+                    "warn_reallocated": 1,
+                    "warn_uncorrectable": 1,
+                },
+                "scrub": {"on_calendar": "Sun *-*-1..7 02:00:00"},
+                "backup": {"on_calendar": "daily"},
+                "tempmon": {
+                    "interval": "5min",
+                    "drive_warn_c": 50,
+                    "cpu_warn_c": 85,
+                },
+                "fan_min_rpm": 500,
+            },
+            "notify": {"secrets_ref": "secrets/notify.sops.yaml"},
+            "prune": {"disk_pressure_threshold_percent": 85},
+        }
+        members = {
+            "site.yaml": _yaml.safe_dump(staged),
+            "admin.pub": "ssh-ed25519 AAA test\n",
+            "secrets/notify.sops.yaml": "ENC[x]\n",
+        }
+        tarball = make_tarball(members)
+        sha = hashlib.sha1(tarball).hexdigest()
+        api = StubAPI(tarball, sha)
+        old_api = site_fetch.API
+        site_fetch.API = api.base
+        try:
+            argv = [
+                "--site-yaml",
+                self.write_site_yaml(),
+                "--user-persist",
+                self.user,
+                "--defaults",
+                os.path.join(self.tmp, "nope"),
+                "--state-dir",
+                os.path.join(self.tmp, "state"),
+            ]
+            self.assertEqual(site_fetch.main(argv), 0)
+            # Damage the install, keep the SHA: the next run must repair.
+            os.remove(os.path.join(self.user, "admin.pub"))
+            hits_before = len(api.hits)
+            self.assertEqual(site_fetch.main(argv), 0)
+            self.assertTrue(len(api.hits) > hits_before)
+            self.assertTrue(os.path.isfile(os.path.join(self.user, "admin.pub")))
+        finally:
+            site_fetch.API = old_api
+            api.close()
+
+    def test_repo_deleted_file_pruned(self):
+        # PM-5: a file the repo deleted must not linger on the host.
+        import yaml as _yaml
+
+        staged = {
+            "schema_version": 1,
+            "pause": False,
+            "system": {
+                "hostname": "sitehost01",
+                "timezone": "Asia/Tokyo",
+                "admin": {"user": "siteadmin", "ssh_key_ref": "admin.pub"},
+                "network": {
+                    "interfaces": {
+                        "lan0": {
+                            "address": "203.0.113.12/24",
+                            "gateway": "203.0.113.1",
+                            "dns": ["203.0.113.1"],
+                        }
+                    }
+                },
+                "zfs_arc_max": 2147483648,
+                "zram_size_mb": 4096,
+            },
+            "storage": {"pools": ["tank"], "mountpoints": ["/mnt/tank"]},
+            "base_image": {"release": "v0.1.0-alpha.13"},
+            "reboot_policy": "manual",
+            "fetch": {
+                "repo": "o/r",
+                "ref": "main",
+                "on_calendar": "hourly",
+                "installation_id": 1,
+                "app_id": 2,
+            },
+            "apps": [],
+            "maintenance": {
+                "smart": {
+                    "on_calendar": "daily",
+                    "on_boot": True,
+                    "warn_pending": 1,
+                    "warn_reallocated": 1,
+                    "warn_uncorrectable": 1,
+                },
+                "scrub": {"on_calendar": "Sun *-*-1..7 02:00:00"},
+                "backup": {"on_calendar": "daily"},
+                "tempmon": {
+                    "interval": "5min",
+                    "drive_warn_c": 50,
+                    "cpu_warn_c": 85,
+                },
+                "fan_min_rpm": 500,
+            },
+            "notify": {"secrets_ref": "secrets/notify.sops.yaml"},
+            "prune": {"disk_pressure_threshold_percent": 85},
+        }
+        members_v1 = {
+            "site.yaml": _yaml.safe_dump(staged),
+            "admin.pub": "ssh-ed25519 AAA test\n",
+            "secrets/notify.sops.yaml": "ENC[x]\n",
+            "secrets/old.sops.yaml": "ENC[old]\n",
+        }
+        tarball_v1 = make_tarball(members_v1)
+        api = StubAPI(tarball_v1, hashlib.sha1(tarball_v1).hexdigest())
+        old_api = site_fetch.API
+        site_fetch.API = api.base
+        try:
+            argv = [
+                "--site-yaml",
+                self.write_site_yaml(),
+                "--user-persist",
+                self.user,
+                "--defaults",
+                os.path.join(self.tmp, "nope"),
+                "--state-dir",
+                os.path.join(self.tmp, "state"),
+            ]
+            self.assertEqual(site_fetch.main(argv), 0)
+            self.assertTrue(
+                os.path.isfile(os.path.join(self.user, "secrets", "old.sops.yaml"))
+            )
+        finally:
+            site_fetch.API = old_api
+            api.close()
+        # Second snapshot drops old.sops.yaml under a new SHA.
+        members_v2 = {
+            "site.yaml": _yaml.safe_dump(staged),
+            "admin.pub": "ssh-ed25519 AAA test\n",
+            "secrets/notify.sops.yaml": "ENC[x]\n",
+        }
+        tarball2 = make_tarball(members_v2)
+        api2 = StubAPI(tarball2, hashlib.sha1(tarball2).hexdigest())
+        site_fetch.API = api2.base
+        try:
+            self.assertEqual(site_fetch.main(argv), 0)
+            self.assertFalse(
+                os.path.exists(os.path.join(self.user, "secrets", "old.sops.yaml"))
+            )
+            self.assertTrue(os.path.isfile(os.path.join(self.user, "admin.pub")))
+        finally:
+            site_fetch.API = old_api
+            api2.close()
+
+    def test_unparseable_snapshot_rejected(self):
+        # PB-4: a syntax-broken site.yaml never replaces the live one.
+        members = {"site.yaml": "schema_version: [unclosed\n  bad: : :\n"}
+        tarball = make_tarball(members)
+        api = StubAPI(tarball, hashlib.sha1(tarball).hexdigest())
+        with open(os.path.join(self.user, "site.yaml"), "w") as fh:
+            fh.write("schema_version: 1\n")
+        old_api = site_fetch.API
+        site_fetch.API = api.base
+        try:
+            rc = site_fetch.main(
+                [
+                    "--site-yaml",
+                    self.write_site_yaml(),
+                    "--user-persist",
+                    self.user,
+                    "--defaults",
+                    os.path.join(self.tmp, "nope"),
+                    "--state-dir",
+                    os.path.join(self.tmp, "state"),
+                ],
+            )
+        finally:
+            site_fetch.API = old_api
+            api.close()
+        self.assertEqual(rc, 1)
+        with open(os.path.join(self.user, "site.yaml")) as fh:
+            self.assertEqual(fh.read(), "schema_version: 1\n")
 
 
 if __name__ == "__main__":

@@ -227,6 +227,51 @@ check_outbox() {
     fi
 }
 
+check_converge() {
+    # PM-7: converge receipts are readable from the monthly report. Count
+    # failed/invalid/nochange runs in the window and surface the latest
+    # receipt's verdict (a host that never converges is not healthy).
+    local dir="${DXP4800_CONVERGE_DIR:-/persist/dxp4800-converge/receipts}"
+    local window_days=30 now f mtime age_days
+    if [[ ! -d "${dir}" ]]; then
+        echo "converge: NO RECEIPTS (${dir} absent — converge never ran?)"
+        warn_flags+=("converge receipts MISSING (converge never ran?)")
+        return 0
+    fi
+    now="$(now_epoch)"
+    local failed=0 invalid=0 nochange=0 ok=0 last=""
+    for f in "${dir}"/converge-*.json; do
+        [[ -e "${f}" ]] || break
+        mtime="$(stat -c %Y "${f}" 2>/dev/null || echo "")"
+        [[ -n "${mtime}" ]] || continue
+        age_days=$(( (now - mtime) / 86400 ))
+        if [[ "${age_days}" -gt "${window_days}" ]]; then
+            continue
+        fi
+        last="${f}"
+        case "${f}" in
+            *-failed.json) failed=$((failed + 1)) ;;
+            *-invalid.json) invalid=$((invalid + 1)) ;;
+            *-nochange.json) nochange=$((nochange + 1)) ;;
+            *-paused.json) nochange=$((nochange + 1)) ;;
+            *-unit-failed.json) failed=$((failed + 1)) ;;
+            *) ok=$((ok + 1)) ;;
+        esac
+    done
+    if [[ -z "${last}" ]]; then
+        echo "converge: no receipts in the last ${window_days} days"
+        warn_flags+=("converge receipts STALE (none in ${window_days}d)")
+        return 0
+    fi
+    echo "converge (30d): ok=${ok} failed=${failed} invalid=${invalid} quiet=${nochange}; last: $(basename "${last}")"
+    if [[ "${failed}" -gt 0 ]]; then
+        warn_flags+=("converge FAILED ${failed} time(s) in 30d (see receipts)")
+    fi
+    if [[ "${invalid}" -gt 0 ]]; then
+        warn_flags+=("converge rejected ${invalid} declaration(s) in 30d")
+    fi
+}
+
 {
     echo "DXP4800 monthly status ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
     echo "--- pools ---"
@@ -241,6 +286,8 @@ check_outbox() {
     check_gate
     echo "--- notify outbox ---"
     check_outbox
+    echo "--- converge receipts ---"
+    check_converge
     echo "--- warnings: ${#warn_flags[@]} ---"
     printf '%s\n' "${warn_flags[@]}"
 } > "${REPORT}" 2>&1 || true

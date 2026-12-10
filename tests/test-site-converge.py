@@ -559,5 +559,125 @@ class ConvergeCase(unittest.TestCase):
             self.assertIn("restart systemd-networkd.service", fh.read())
 
 
+    def test_pending_waiting_suppresses_redispatch(self):
+        # PB-3: same declaration converges again while the staged base
+        # still waits for its reboot: no second fetch, no slot rewrite.
+        self.env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as fh:
+            this_boot = fh.read().strip()
+        doc = base_doc()
+        doc["base_image"]["release"] = "v0.1.0-alpha.99"
+        config = self.write_config(doc)
+        with open(config, "rb") as fh:
+            sha = hashlib.sha256(fh.read()).hexdigest()
+        with open(os.path.join(self.state, "pending-base.json"), "w") as fh:
+            json.dump(
+                {
+                    "release": "v0.1.0-alpha.99",
+                    "declaration_sha": sha,
+                    "boot_id": this_boot,
+                    "timezone": "Asia/Tokyo",
+                    "mountpoints": ["/mnt/tank"],
+                },
+                fh,
+            )
+        open(self.calls, "w").close()
+        proc = self.run_converge(config)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("already staged", proc.stdout)
+        with open(self.calls, encoding="utf-8") as fh:
+            self.assertNotIn("update-slot", fh.read())
+        self.assertTrue(os.path.isfile(os.path.join(self.state, "pending-base.json")))
+
+    def test_pending_waiting_small_edit_no_slot_rewrite(self):
+        # PB-3: a hostname-only edit while pending waits: the slot bakes
+        # only timezone+mountpoints, so the staged slot stays correct.
+        self.env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as fh:
+            this_boot = fh.read().strip()
+        doc = base_doc()
+        doc["base_image"]["release"] = "v0.1.0-alpha.99"
+        doc["system"]["hostname"] = "renamed-host"
+        config = self.write_config(doc)
+        with open(os.path.join(self.state, "pending-base.json"), "w") as fh:
+            json.dump(
+                {
+                    "release": "v0.1.0-alpha.99",
+                    "declaration_sha": "old" * 21 + "x",
+                    "boot_id": this_boot,
+                    "timezone": "Asia/Tokyo",
+                    "mountpoints": ["/mnt/tank"],
+                },
+                fh,
+            )
+        open(self.calls, "w").close()
+        proc = self.run_converge(config)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        with open(self.calls, encoding="utf-8") as fh:
+            self.assertNotIn("update-slot", fh.read())
+
+    def test_missing_boot_id_never_rejects(self):
+        # A pending record without a boot_id proves nothing about reboots:
+        # keep waiting, never reject (pre-manifest records lack the key).
+        self.env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"
+        with open(os.path.join(self.state, "pending-base.json"), "w") as fh:
+            json.dump(
+                {
+                    "release": "v0.1.0-alpha.13",
+                    "declaration_sha": "x" * 64,
+                },
+                fh,
+            )
+        doc = base_doc()
+        self.env["DXP4800_RELEASE_BASE_URL"] = "file:///nonexistent"
+        proc = self.run_converge(self.write_config(doc))
+        self.assertIn("awaiting reboot", proc.stdout + proc.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(self.state, "pending-base.json")))
+        self.assertFalse(os.path.isfile(os.path.join(self.state, "rejected-base.json")))
+
+    def test_missing_config_leaves_receipt(self):
+        # PM-7: a missing declaration still records a receipt + notify.
+        proc = self.run_converge(os.path.join(self.tmp, "absent.yaml"))
+        self.assertEqual(proc.returncode, 2)
+        receipts = os.listdir(os.path.join(self.state, "receipts"))
+        self.assertTrue(any("invalid" in name for name in receipts))
+
+    def test_state_loss_discovers_live_units(self):
+        # PM-6: with no apps.json, a disabled long-running app that is
+        # still running must be stopped, not forgotten.
+        doc = base_doc()
+        doc["apps"].append(
+            {
+                "name": "iscsi",
+                "image": f"ghcr.io/example/dxp4800-iscsi@sha256:{DIGEST_B}",
+                "enabled": False,
+            },
+        )
+        config = self.write_config(doc)
+        # The stock stub exits 0 immediately; teach this instance to also
+        # answer the state-loss discovery probe (list-units).
+        with open(os.path.join(self.bin, "systemctl"), "w") as fh:
+            fh.write("#!/usr/bin/env bash\n")
+            fh.write(f'echo "systemctl $@" >> "{self.calls}"\n')
+            fh.write(
+                'if [[ " $* " == *" list-units "* ]]; then '
+                'echo "dxp4800-app-iscsi.service loaded active running iscsi app"; '
+                "exit 0; fi\n"
+            )
+            fh.write("exit 0\n")
+        os.chmod(os.path.join(self.bin, "systemctl"), 0o755)
+        proc = self.run_converge(config)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        with open(self.calls, encoding="utf-8") as fh:
+            calls = fh.read()
+        self.assertIn("stop dxp4800-app-iscsi.service", calls)
+
+    def test_unpinned_base_warns(self):
+        # PM-3: no base_image.sha256 pin -> loud note, still converges.
+        proc = self.run_converge(self.write_config(base_doc()))
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("not pinned", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

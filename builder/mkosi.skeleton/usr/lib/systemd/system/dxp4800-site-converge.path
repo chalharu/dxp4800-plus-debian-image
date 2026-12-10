@@ -6,6 +6,10 @@ After=persist.mount
 # admin key is data, and rotating it must re-render userdb/keys. Watching
 # the key file closes that revocation gap (PM-17); secrets rotation still
 # rides on the declaration (touch site.yaml) and is documented as such.
+# A StartLimit trip on this path (flapping declaration writes) fires
+# OnFailure= like the service: refused watches leave no per-run receipt,
+# so the onfailure unit records and notifies instead of silence.
+OnFailure=dxp4800-converge-onfailure.service
 
 [Path]
 # The declaration is the ONLY trigger: no time-based reconverge. An

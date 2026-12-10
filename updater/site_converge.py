@@ -45,37 +45,51 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import site_generate
 import site_schema
 
-USER_PERSIST = os.environ.get("DXP4800_USER_PERSIST", "/persist/user-persist")
-SYSTEM_PERSIST = os.environ.get("DXP4800_SYSTEM_PERSIST", "/persist/system-persist")
-STATE_DIR = os.environ.get("DXP4800_STATE_DIR", "/persist/dxp4800-converge")
-RUN_DIR = os.environ.get("DXP4800_RUN_DIR", "/run")
-# Production hardening (PM-8): code-path overrides (which binary/slot tool
-# to run, where the release comes from) are test-only. On a real host they
-# are ignored unless the operator explicitly opts in with
-# DXP4800_ALLOW_ENV=1, so environment can never redirect execution.
+USER_PERSIST = "/persist/user-persist"
+SYSTEM_PERSIST = "/persist/system-persist"
+STATE_DIR = "/persist/dxp4800-converge"
+RUN_DIR = "/run"
+# Production hardening (PM-8): every environment hook is test-only. On a
+# real host they are ignored unless the operator explicitly opts in with
+# DXP4800_ALLOW_ENV=1, so environment can never redirect execution,
+# fake the running release, swap the slot tool, move the release source,
+# substitute the secret decryptor, point the sender at an arbitrary
+# binary, or suppress the policy reboot.
 if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+    USER_PERSIST = os.environ.get("DXP4800_USER_PERSIST", USER_PERSIST)
+    SYSTEM_PERSIST = os.environ.get("DXP4800_SYSTEM_PERSIST", SYSTEM_PERSIST)
+    STATE_DIR = os.environ.get("DXP4800_STATE_DIR", STATE_DIR)
+    RUN_DIR = os.environ.get("DXP4800_RUN_DIR", RUN_DIR)
     VERSION_FILE = os.environ.get("DXP4800_IMAGE_VERSION_FILE", "/etc/dxp4800-version")
     UPDATE_SH = os.environ.get(
         "DXP4800_UPDATE_SH", "/usr/libexec/dxp4800/site/update-slot"
     )
     PODMAN = os.environ.get("DXP4800_PODMAN_BIN", "podman")
     SYSTEMCTL = os.environ.get("DXP4800_SYSTEMCTL_BIN", "systemctl")
+    TIMEDATECTL = os.environ.get("DXP4800_TIMEDATECTL_BIN", "timedatectl")
     RELEASE_BASE = os.environ.get(
         "DXP4800_RELEASE_BASE_URL",
         "https://github.com/chalharu/dxp4800-plus-debian-image/releases/download",
     )
+    RUNNING_OVERRIDE = os.environ.get("DXP4800_RUNNING_RELEASE")
+    NOTIFY_OVERRIDE = os.environ.get("DXP4800_NOTIFY_SEND")
+    NO_REBOOT = os.environ.get("DXP4800_NO_REBOOT") == "1"
 else:
     VERSION_FILE = "/etc/dxp4800-version"
     UPDATE_SH = "/usr/libexec/dxp4800/site/update-slot"
     PODMAN = "podman"
     SYSTEMCTL = "systemctl"
+    TIMEDATECTL = "timedatectl"
     RELEASE_BASE = (
         "https://github.com/chalharu/dxp4800-plus-debian-image/releases/download"
     )
-NO_REBOOT = os.environ.get("DXP4800_NO_REBOOT") == "1"
-_NOTIFY_ENV = os.environ.get("DXP4800_NOTIFY_SEND", "")
-if _NOTIFY_ENV:
-    NOTIFY_SEND = _NOTIFY_ENV
+    RUNNING_OVERRIDE = None
+    NOTIFY_OVERRIDE = None
+    NO_REBOOT = False
+# The sops binary lookup is gated inside site_generate.sops_binary()
+# (SOPS_BIN is honored only with DXP4800_ALLOW_ENV=1).
+if NOTIFY_OVERRIDE is not None:
+    NOTIFY_SEND = NOTIFY_OVERRIDE
 elif os.path.isfile("/usr/libexec/dxp4800/notify-send") and os.access(
     "/usr/libexec/dxp4800/notify-send", os.X_OK
 ):
@@ -191,11 +205,11 @@ def norm_release(value: str | None) -> str | None:
 
 
 def running_release() -> str | None:
-    # Fixture hook first (tests pin the running release; production leaves
-    # it unset and the slot marker decides).
-    override = os.environ.get("DXP4800_RUNNING_RELEASE")
-    if override:
-        return norm_release(override)
+    # Fixture hook first (tests pin the running release with
+    # DXP4800_ALLOW_ENV=1 + DXP4800_RUNNING_RELEASE; production leaves
+    # both unset and the slot marker decides — PM-8).
+    if RUNNING_OVERRIDE:
+        return norm_release(RUNNING_OVERRIDE)
     # /etc/dxp4800-version is the DEPLOYED-slot marker: update.sh stamps the
     # tarball version into the target slot on every deploy (and the image
     # build bakes the same file for installer-created slots), so this file
@@ -280,9 +294,29 @@ def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
         ) as fh:
             fh.write(meta_blob)
         final = os.path.join(SYSTEM_PERSIST, gen_name)
-        if os.path.exists(final):
-            shutil.rmtree(final)
-        os.rename(staging, final)
+        if os.path.isdir(final):
+            # PM-2: same-generation re-render must never delete the live
+            # directory out from under the `current` symlink. An identical
+            # fingerprint means identical content: reuse it. Otherwise swap
+            # aside first so `current` never dangles mid-replace.
+            try:
+                with open(os.path.join(final, "generation.json"), encoding="utf-8") as fh:
+                    old_meta = json.load(fh)
+                same = old_meta.get("fingerprint") == meta.get("fingerprint")
+            except (OSError, ValueError):
+                same = False
+            if same:
+                return final
+            backup = os.path.join(SYSTEM_PERSIST, f".old-{os.getpid()}")
+            if os.path.exists(backup):
+                shutil.rmtree(backup)
+            os.rename(final, backup)
+            try:
+                os.rename(staging, final)
+            finally:
+                shutil.rmtree(backup, ignore_errors=True)
+        else:
+            os.rename(staging, final)
     finally:
         if os.path.exists(staging):
             shutil.rmtree(staging)
@@ -297,10 +331,14 @@ def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
     os.replace(tmp_link, current)
     mark_last_good = bool(meta.get("mark_last_good", True))
     if mark_last_good:
+        # PM-2: atomic swap (a remove+symlink pair leaves readers with
+        # no last-good between the two calls).
         last_good = os.path.join(SYSTEM_PERSIST, "last-good")
-        if os.path.islink(last_good) or os.path.exists(last_good):
-            os.remove(last_good)
-        os.symlink(gen_name, last_good)
+        tmp_good = os.path.join(SYSTEM_PERSIST, f".last-good-{os.getpid()}")
+        if os.path.islink(tmp_good) or os.path.exists(tmp_good):
+            os.remove(tmp_good)
+        os.symlink(gen_name, tmp_good)
+        os.replace(tmp_good, last_good)
     prune_generations(keep=5)
     return final
 
@@ -477,8 +515,20 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _converge(args, receipt: dict, stamp: str) -> int:
+    # PM-7: a missing or unreadable declaration still leaves a receipt and
+    # a notify — silent absence would look like a healthy idle host.
     if not os.path.isfile(args.config):
         err(f"config not found: {args.config} (nothing changed)")
+        if args.dry_run:
+            return 2
+        receipt["notify"] = notify_summary(
+            "dxp4800 converge failed (config missing)",
+            json.dumps({"error": "config not found", "config": args.config}),
+        )
+        write_receipt(
+            f"converge-{stamp}-invalid.json",
+            {**receipt, "refused": ["config not found"]},
+        )
         return 2
     try:
         with open(args.config, "rb") as fh:
@@ -526,6 +576,17 @@ def _converge(args, receipt: dict, stamp: str) -> int:
 
     yaml_sha = hashlib.sha256(raw).hexdigest()
     receipt["declaration_sha"] = yaml_sha
+    # PM-3: the independent tarball pin is optional in the schema, but an
+    # unset pin means Release-asset checksums are the only integrity anchor.
+    # Say so loudly (receipt + notify) so an operator never assumes a pin
+    # that is not there.
+    if not data.get("base_image", {}).get("sha256"):
+        note = (
+            "base_image.sha256 is not pinned: trusting Release SHA256SUMS only "
+            "(operator writes the pin back post-release)"
+        )
+        log(note)
+        receipt["notes"].append(note)
 
     if data.get("pause") or os.path.exists(os.path.join(RUN_DIR, PAUSE_FILE)):
         log("paused (config flag or host-local pause file); changing nothing")
@@ -538,7 +599,9 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     # PB-3: a pending entry whose boot_id still matches this boot means "not
     # rebooted yet" (manual/maintenance-window policy) — never mark it
     # rejected. Only a *different* boot_id with the old release still running
-    # proves the gate rolled back.
+    # proves the gate rolled back. A missing boot_id on either side proves
+    # nothing (unreadable boot_id file): keep waiting, never reject on
+    # missing data.
     pending = read_state(PENDING_BASE_FILE)
     running = running_release()
     receipt["running_release"] = running
@@ -548,7 +611,15 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     if isinstance(pending, dict) and pending.get("release"):
         if norm_release(running) == norm_release(pending["release"]):
             pending_action = "cleared"
-        elif pending.get("boot_id") and pending.get("boot_id") == this_boot:
+        elif (
+            pending.get("boot_id")
+            and this_boot
+            and pending.get("boot_id") != this_boot
+        ):
+            pending_action = "rejected"
+        else:
+            if not this_boot or not pending.get("boot_id"):
+                log("boot_id unavailable; cannot prove a rollback (keeping pending)")
             note = (
                 f"base {pending['release']} staged, awaiting reboot "
                 f"(running {running}; policy {data.get('reboot_policy')})"
@@ -556,8 +627,6 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             log(note)
             receipt["notes"].append(note)
             pending_action = "waiting"
-        else:
-            pending_action = "rejected"
     if pending_action == "cleared":
         receipt["notes"].append(f"base {running} arrived (pending cleared)")
         if not args.dry_run:
@@ -609,9 +678,33 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         pending_action = None
 
     # --- base decision (dispatched FIRST per design §4: base -> apps -> runtime) ---
+    # PB-3: while a dispatch for this release is still waiting for its
+    # reboot, a small unrelated YAML edit (hostname, schedule, comment)
+    # must not re-fetch the tarball and rewrite the slot. The slot bakes
+    # only timezone + mountpoints, so those two decide: unchanged means
+    # the staged slot is already correct (suppress); changed means the
+    # slot needs the new values (re-dispatch). A declaration the operator
+    # walked away from is handled above (superseded).
     base_action = "none"
     tarball_path = tarball_hex = None
-    if norm_release(running) != norm_release(want_release):
+    pending_slot_keys = (
+        data["system"]["timezone"],
+        sorted(data["storage"]["mountpoints"]),
+    )
+    if (
+        pending_action == "waiting"
+        and norm_release(want_release) == norm_release(pending.get("release", ""))
+        and pending.get("timezone") == pending_slot_keys[0]
+        and sorted(pending.get("mountpoints", [])) == pending_slot_keys[1]
+        and norm_release(running) != norm_release(want_release)
+    ):
+        note = (
+            f"base {want_release} already staged (slot values unchanged; "
+            "awaiting reboot; not re-fetching)"
+        )
+        log(note)
+        receipt["notes"].append(note)
+    elif norm_release(running) != norm_release(want_release):
         if (
             isinstance(rejected, dict)
             and norm_release(rejected.get("release")) == norm_release(want_release)
@@ -642,8 +735,29 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         apps_prev = apps_prev_state.get("enabled", [])
         apps_prev_images = apps_prev_state.get("images", {})
     else:
+        # PM-6: state loss (wiped state dir) must still stop a disabled or
+        # removed long-running app. With no record of what was enabled,
+        # discover the live units instead of assuming "nothing was on".
         apps_prev = []
         apps_prev_images = {}
+        try:
+            probe = subprocess.run(
+                [SYSTEMCTL, "list-units", "dxp4800-app-*.service", "--all",
+                 "--no-legend", "--plain"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            for line in (probe.stdout or "").splitlines():
+                unit = line.split()[0] if line.split() else ""
+                if unit.startswith("dxp4800-app-") and unit.endswith(".service"):
+                    apps_prev.append(unit[len("dxp4800-app-") : -len(".service")])
+            if apps_prev:
+                receipt["notes"].append(
+                    f"state lost: discovered live app units {sorted(apps_prev)}"
+                )
+        except OSError:
+            pass
     want_enabled = sorted(a["name"] for a in data["apps"] if a.get("enabled"))
     want_images = {a["name"]: a["image"] for a in data["apps"] if a.get("enabled")}
     long_running = set(site_generate.LONG_RUNNING_APPS)
@@ -808,6 +922,10 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     "release": want_release,
                     "declaration_sha": yaml_sha,
                     "boot_id": this_boot,
+                    # Slot-baked values at dispatch (PB-3): a later small
+                    # edit that leaves these unchanged never re-dispatches.
+                    "timezone": data["system"]["timezone"],
+                    "mountpoints": sorted(data["storage"]["mountpoints"]),
                 },
             )
             policy = data["reboot_policy"]
@@ -838,9 +956,26 @@ def _converge(args, receipt: dict, stamp: str) -> int:
 
     # --- phase 3: runtime config (swap generation, restart affected only) ---
     try:
+        # PM-2: the generation name stays a content hash (yaml_sha +
+        # fingerprint), NOT the repo Git SHA. Reason: hand-placed and
+        # bootstrap declarations have no Git SHA at all, and equality must
+        # hold for identical content regardless of provenance. The fetch
+        # commit SHA is recorded alongside for audit when it exists.
+        source_sha = None
+        sha_sidecar = os.path.join(USER_PERSIST, ".site-sha")
+        try:
+            with open(sha_sidecar, encoding="utf-8") as fh:
+                candidate = fh.read().strip()
+            if len(candidate) == 40 and all(
+                c in "0123456789abcdef" for c in candidate.lower()
+            ):
+                source_sha = candidate.lower()
+        except OSError:
+            source_sha = None
         meta = {
             "yaml_sha": yaml_sha,
             "source": args.config,
+            "source_sha": source_sha,
             "fingerprint": fingerprint,
             # PM-2: last-good follows only when no base reboot is pending
             # (a broken new base must not become the fallback).
@@ -924,6 +1059,21 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 [SYSTEMCTL, "restart", "systemd-networkd.service"],
                 "restart networkd",
             )
+        # PM-4: timezone is live-applied (best effort, never fatal). The
+        # slot deploy bakes it for the next boot; this covers the running
+        # system so a timezone-only converge takes effect immediately
+        # (a bootstrap slot that booted UTC stops staying UTC).
+        if "timezone" in changed:
+            try:
+                run_cmd(
+                    [TIMEDATECTL, "set-timezone", data["system"]["timezone"]],
+                    "live timezone",
+                )
+                receipt["notes"].append(
+                    f"live timezone applied: {data['system']['timezone']}"
+                )
+            except RuntimeError as exc:
+                receipt["notes"].append(f"live timezone skipped: {exc}")
         # Changed timers take effect without a reboot: the wants symlinks
         # only fire at timers.target, so start explicitly those that are not
         # already active (best effort; a reboot replays the same state via
@@ -970,9 +1120,16 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             "dxp4800 converge failed (services)",
         )
 
-    # --- prune images only under disk pressure, oldest dangling first ---
+    # --- prune images only under disk pressure, oldest unused first ---
+    # PM-6: prune failures are LOUD (receipt refused + notify + nonzero
+    # exit), never a quiet note on a success receipt. A host that cannot
+    # free a pressured store must page the operator, not look healthy.
     try:
         usage = shutil.disk_usage("/var/lib/containers")
+    except OSError as exc:
+        receipt["notes"].append(f"prune skipped (store unreadable: {exc})")
+        usage = None
+    if usage is not None:
         pct = round(100 * usage.used / usage.total)
         threshold = data["prune"]["disk_pressure_threshold_percent"]
         if pct >= threshold:
@@ -991,14 +1148,22 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     ],
                     "list dangling",
                 )
-                _ = listed
-            except RuntimeError:
-                pass
-            run_cmd([PODMAN, "image", "prune", "-f"], "image prune")
-    except RuntimeError as exc:
-        receipt["notes"].append(f"prune skipped: {exc}")
-    except FileNotFoundError:
-        receipt["notes"].append("prune skipped (no container store yet)")
+                receipt["notes"].append(
+                    "dangling images (oldest first): "
+                    + "; ".join(sorted(listed.stdout.splitlines()))
+                )
+            except RuntimeError as exc:
+                return _fail(
+                    f"prune: cannot list dangling images ({exc})",
+                    "dxp4800 converge failed (image prune)",
+                )
+            try:
+                run_cmd([PODMAN, "image", "prune", "-f"], "image prune")
+            except RuntimeError as exc:
+                return _fail(
+                    f"prune: image prune failed ({exc})",
+                    "dxp4800 converge failed (image prune)",
+                )
 
     write_state(DECLARATION_FILE, {"sha": yaml_sha})
     write_state(APPS_FILE, {"enabled": want_enabled, "images": want_images})

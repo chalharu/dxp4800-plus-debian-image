@@ -189,6 +189,18 @@ def _validate_apps(apps: object, errors: list[str]) -> None:
                 ".sops.yaml",
             ):
                 errors.append(f"{where}.secrets_ref: must be a *.sops.yaml reference")
+            elif not secrets_ref.startswith("secrets/"):
+                # PM-5: the fetcher allowlist carries only secrets/ directly;
+                # any other ref would never arrive on the host, so refuse it
+                # at validation time instead of converging toward a file
+                # pull-GitOps can never deliver.
+                errors.append(
+                    f"{where}.secrets_ref: must live directly under secrets/"
+                )
+            elif "/" in secrets_ref[len("secrets/") :]:
+                errors.append(
+                    f"{where}.secrets_ref: no subdirectories (fetch allowlist)"
+                )
             else:
                 _rel_path(secrets_ref, f"{where}.secrets_ref", errors)
             if name == "smart":
@@ -367,7 +379,7 @@ def validate(data: object) -> list[str]:
         _check_schedule(on_calendar, "fetch.on_calendar", errors)
         for key in ("app_id", "installation_id"):
             value = fetch.get(key)
-            if value is not None and (not isinstance(value, int) or value <= 0):
+            if value is not None and (type(value) is not int or value <= 0):
                 errors.append(f"fetch.{key}: must be a positive integer")
         client_id = fetch.get("client_id")
         if client_id is not None and (
@@ -442,7 +454,7 @@ def validate(data: object) -> list[str]:
             )
             for key in ("drive_warn_c", "cpu_warn_c"):
                 value = tempmon.get(key)
-                if not isinstance(value, (int, float)):
+                if type(value) not in (int, float):
                     errors.append(f"maintenance.tempmon.{key}: must be a number")
         fan = maintenance.get("fan_min_rpm")
         if type(fan) is not int or fan < 0:
@@ -458,6 +470,11 @@ def validate(data: object) -> list[str]:
         secrets_ref = notify.get("secrets_ref")
         if not isinstance(secrets_ref, str) or not secrets_ref.endswith(".sops.yaml"):
             errors.append("notify.secrets_ref: must be a *.sops.yaml reference")
+        elif not secrets_ref.startswith("secrets/"):
+            # PM-5: fetch allowlist carries only secrets/ directly.
+            errors.append("notify.secrets_ref: must live directly under secrets/")
+        elif "/" in secrets_ref[len("secrets/") :]:
+            errors.append("notify.secrets_ref: no subdirectories (fetch allowlist)")
         else:
             _rel_path(secrets_ref, "notify.secrets_ref", errors)
 

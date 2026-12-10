@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Converge start-failure notifier (PB-6 OnFailure target).
+#
+# When dxp4800-site-converge.service or .path enters the failed state
+# (notably a StartLimit trip: refused starts that never ran the converger
+# and therefore left no per-run receipt), this unit records what happened
+# and notifies. Without it, refused runs would be silent — the journal
+# would show the trip, but no receipt and no mail would exist.
+#
+# Best effort, always exits 0 (an OnFailure handler must not fail loudly;
+# the receipt + journal carry the record).
+STAMP="$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || echo unknown)"
+STATE_DIR="/persist/dxp4800-converge"
+RECEIPTS="${STATE_DIR}/receipts"
+mkdir -p "${RECEIPTS}" 2>/dev/null || exit 0
+DETAIL="$(mktemp 2>/dev/null || echo /tmp/converge-onfailure.detail)"
+{
+    echo "unit dxp4800-site-converge.service:"
+    systemctl show dxp4800-site-converge.service \
+        -p Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts 2>&1 || true
+    echo "unit dxp4800-site-converge.path:"
+    systemctl show dxp4800-site-converge.path \
+        -p Id,LoadState,ActiveState,SubState,Result 2>&1 || true
+} > "${DETAIL}" 2>&1 || true
+NOTIFY="notify skipped (no sender configured)"
+if [[ -x /usr/libexec/dxp4800/notify-send ]]; then
+    if /usr/libexec/dxp4800/notify-send send \
+        --subject "dxp4800 converge start failed/refused" \
+        --body-file "${DETAIL}" --tag converge-onfailure >/dev/null 2>&1; then
+        NOTIFY="notify sent"
+    else
+        NOTIFY="notify FAILED (recorded, converge unaffected)"
+    fi
+fi
+BODY="$(cat "${DETAIL}" 2>/dev/null || echo unavailable)"
+# Minimal JSON escaping for the captured status text.
+ESCAPED="$(printf '%s' "${BODY}" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))' 2>/dev/null || echo '""')"
+printf '{"kind": "unit-failure", "stamp": "%s", "notify": "%s", "detail": %s}\n' \
+    "${STAMP}" "${NOTIFY}" "${ESCAPED}" \
+    > "${RECEIPTS}/converge-${STAMP}-$$-unit-failed.json.tmp" 2>/dev/null || exit 0
+mv "${RECEIPTS}/converge-${STAMP}-$$-unit-failed.json.tmp" \
+    "${RECEIPTS}/converge-${STAMP}-$$-unit-failed.json" 2>/dev/null || true
+rm -f "${DETAIL}" 2>/dev/null || true
+exit 0

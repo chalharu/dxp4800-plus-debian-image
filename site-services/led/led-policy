@@ -142,7 +142,7 @@ smart_attention() { # <zpool leaf name> -> 0/1 (missing/stale cache = 0)
     now="$(date -u +%s)"
     age_h=$(( (now - ts_epoch) / 3600 ))
     (( age_h <= LED_SMART_STALE_HOURS )) || return 1
-    line="$(grep -E "^device .*/${dev}: " "${SMART_CACHE}" | head -n 1 || true)"
+    line="$(grep -E "^device (.*/)?${dev}: " "${SMART_CACHE}" | head -n 1 || true)"
     [[ -n "${line}" ]] || line="$(grep -E "^device [^ ]*${dev}:" "${SMART_CACHE}" | head -n 1 || true)"
     [[ -n "${line}" ]] || return 1
     p="$(grep -oE 'pending [0-9]+' <<< "${line}" | awk '{print $2}' || true)"

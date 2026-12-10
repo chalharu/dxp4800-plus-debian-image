@@ -8,7 +8,10 @@ story via notify-send.py (never imports it — subprocess only):
 - fail(s) followed by a pass  ->  one "rollback / recovered" mail, then
   advance past everything examined. The pass may land runs after the
   fails; unmailed fails hold the cursor (pending) until the pass arrives.
-- only passes                    ->  advance silently, no mail. A plain
+- a pass with degraded=true   ->  one "degraded boot" mail (early-config
+  applied image defaults: no usable generation), then advance. A degraded
+  boot is news, not health.
+- only healthy passes          ->  advance silently, no mail. A plain
   healthy boot is not news.
 - only fails (no pass yet)       ->  hold the cursor, no mail. An ongoing
   failure is covered by the monthly report's gate summary, not by a mail
@@ -117,7 +120,8 @@ def is_gate_verdict(record):
 def decide(records):
     """Return (story|None, advance_to_end:bool).
 
-    story is a dict for mail_text when a fail run is followed by a pass.
+    story is a dict for mail_text when a fail run is followed by a pass,
+    or when a boot ran degraded (image defaults: no usable generation).
     advance_to_end tells the caller whether the cursor may move past all
     examined records (True) or must hold for pending fails (False).
     """
@@ -146,16 +150,41 @@ def decide(records):
         return story, True
     if fails:
         return None, False
+    # PB-6: a degraded boot (early-config applied image defaults: no usable
+    # system-persist generation) is news, not health. Mail it once like a
+    # rollback story — docs/site-yaml.md promises gate log + notify.
+    degraded = [
+        r
+        for r in records
+        if r.get("result") == "pass" and r.get("degraded") is True
+    ]
+    if degraded:
+        last = degraded[-1]
+        story = {
+            "kind": "degraded boot (image defaults, no usable generation)",
+            "pool": "-",
+            "first_ts": last.get("ts", "?"),
+            "pass_ts": last.get("ts", "?"),
+            "fail_count": 0,
+            "from_slot": last.get("slot"),
+            "to_slot": last.get("slot"),
+            "auto_reboot": "not scheduled",
+        }
+        return story, True
     return None, True
 
 
 def cmd_summary(args):
     recs = parse_records(load_lines(args.log))
-    passes = sum(1 for r in recs if r.get("result") == "pass")
-    fails = [r for r in recs if r.get("result") == "fail"]
+    # Only boot-complete records are gate verdicts: early-config writes a
+    # pass record on every boot (image defaults or applied), which must not
+    # inflate the gate pass tally the monthly report prints.
+    verdicts = [r for r in recs if is_gate_verdict(r)]
+    passes = sum(1 for r in verdicts if r.get("result") == "pass")
+    fails = [r for r in verdicts if r.get("result") == "fail"]
     rollbacks = 0
     last = None
-    for rec in recs:
+    for rec in verdicts:
         if rec.get("result") == "fail":
             last = rec
         elif rec.get("result") == "pass" and last is not None:
@@ -163,12 +192,12 @@ def cmd_summary(args):
             last = None
     print(f"boot/gate events: {passes} pass, {len(fails)} fail")
     print(f"rollbacks (fail run followed by a pass): {rollbacks}")
-    if recs:
+    if verdicts:
         print(
             "last gate event: {} slot={} result={}".format(
-                recs[-1].get("ts", "?"),
-                recs[-1].get("slot", "?"),
-                recs[-1].get("result", "?"),
+                verdicts[-1].get("ts", "?"),
+                verdicts[-1].get("slot", "?"),
+                verdicts[-1].get("result", "?"),
             )
         )
     else:
@@ -176,6 +205,9 @@ def cmd_summary(args):
     fail_pools = sorted({p for r in fails for p in r.get("pools", {})})
     if fail_pools:
         print("pools seen failing: {}".format(",".join(fail_pools)))
+    degraded_boots = sum(1 for r in recs if r.get("degraded") is True)
+    if degraded_boots:
+        print(f"degraded boots (image defaults): {degraded_boots}")
     return 0
 
 

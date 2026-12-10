@@ -1,0 +1,10 @@
+[Unit]
+Description=DXP4800 converge start-failure notifier (PB-6 OnFailure target)
+Documentation=file:/etc/dxp4800/README
+# Triggered by OnFailure= on dxp4800-site-converge.service/.path (notably a
+# StartLimit trip: refused starts that never ran the converger). Records a
+# unit-failed receipt and notifies; always exits 0 (best effort).
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/converge-onfailure
