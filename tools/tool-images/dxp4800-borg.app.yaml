@@ -28,6 +28,24 @@ containerfile: dxp4800-borg.Containerfile
 base_pin: base.pin
 # numeric uid (borg): resolvable by the host (hadolint DL3066)
 user: 1730
+# Contract (alpha.13): borg is a job (timer + oneshot). Network egress is
+# fixed (host: the remote repo is reached over ssh); sources are the only
+# site-overridable surface (validated absolute paths under /mnt/).
+model: job
+capabilities_max: []
+network:
+  allow: [host]
+  default: host
+devices:
+  patterns: []
+volumes:
+  - "{{source}}:{{source}}:ro"
+params:
+  - name: source_dirs
+    type: string-list
+    default: [/mnt/tank/backup-src, /mnt/tank/containers-data]
+    item_pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "backup source trees (mounted at identical paths)"
 smoke:
   run: --version
   expect: borg

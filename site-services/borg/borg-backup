@@ -65,21 +65,30 @@ DAY_OF_MONTH="$(date -u +%d)"
 
 borg_run() {
     # All borg invocations go through the tool image with identical paths.
-    # Declared mode only (default none): ssh travels over ... --network host
-    # is NOT assumed; site declares the mode in apps[].network.
-    podman run --rm --network="${NETWORK:-none}" \
+    # Network mode is declaration-fixed (host: ssh egress); sources come
+    # from the generated SOURCE_DIRS (contract params, validated under
+    # /mnt/), mounted at identical paths so logs stay readable.
+    local -a src_args=() src_vols=()
+    # shellcheck disable=SC2086
+    for src in ${SOURCE_DIRS:-/mnt/tank/backup-src /mnt/tank/containers-data}; do
+        src_args+=("${src}")
+        src_vols+=(-v "${src}:${src}:ro")
+    done
+    podman run --rm --network="${NETWORK:-host}" \
         --env-file "${SECRET_ENV}" \
         -e "BORG_RSH=ssh -i /secrets/borg-ssh.key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/secrets/ssh_known_hosts -o BatchMode=yes" \
         -v "${SECRET_ENV}:/secrets/borg.env:ro" \
         -v "${SECRET_KEY}:/secrets/borg-ssh.key:ro" \
         -v "${KNOWN_HOSTS}:/secrets/ssh_known_hosts:ro" \
-        -v /mnt/tank/backup-src:/mnt/tank/backup-src:ro \
-        -v /mnt/tank/containers-data:/mnt/tank/containers-data:ro \
+        "${src_vols[@]}" \
         "${BORG_IMAGE}" "$@"
 }
+# Sources for dry-run/create display (same default as the generator).
+# shellcheck disable=SC2086
+SOURCES_DISPLAY="${SOURCE_DIRS:-/mnt/tank/backup-src /mnt/tank/containers-data}"
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
-    echo "[dry-run] podman run --rm ${BORG_IMAGE} create --stats --compression zstd ::${ARCHIVE} /mnt/tank/backup-src /mnt/tank/containers-data"
+    echo "[dry-run] podman run --rm --network=${NETWORK:-host} ${BORG_IMAGE} create --stats --compression zstd ::${ARCHIVE} ${SOURCES_DISPLAY}"
     echo "[dry-run] podman run --rm ${BORG_IMAGE} prune --list --prefix dxp4800- --keep-daily=7 --keep-weekly=4 --keep-monthly=12"
     if [[ "${DAY_OF_MONTH}" == 01 ]]; then
         echo "[dry-run] podman run --rm ${BORG_IMAGE} check --repository-only (monthly run: today is the 1st)"
@@ -96,8 +105,9 @@ fi
 podman image exists "${BORG_IMAGE}" \
     || { echo "error: tool image missing: ${BORG_IMAGE} (converge pulls it; see receipts)" >&2; exit 2; }
 
+# shellcheck disable=SC2086
 borg_run create --stats --compression zstd "::${ARCHIVE}" \
-    /mnt/tank/backup-src /mnt/tank/containers-data
+    ${SOURCES_DISPLAY}
 borg_run prune --list --prefix dxp4800- --keep-daily=7 --keep-weekly=4 --keep-monthly=12
 
 # Monthly integrity check (repository metadata only — see header).

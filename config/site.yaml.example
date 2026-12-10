@@ -59,60 +59,47 @@ fetch:
   app_id: 123456
   installation_id: 12345678
 apps:
-  # Site values per app. *.app.yaml (Public, canonical) stays the source of
-  # the app's nature (smoke proof, privileges, scan waivers); here the site
-  # declares use/version/enablement. Digests are pinned (integrity); the
-  # operator writes them back after the GHCR publish (CI never writes).
-  # PLACEHOLDER digests below (all-zero) are rejected by validation — they
-  # only document the shape.
+  # Contract (alpha.13, docs/app-image-contract.md): the site holds ONLY
+  # name/image/enabled/params(+secrets_ref). Network, devices,
+  # capabilities, user, volumes, ports and exec are declaration-fixed in
+  # tools/tool-images/dxp4800-<name>.app.yaml — never overridden here.
+  # Digests are pinned (integrity); the operator writes them back after
+  # the GHCR publish (CI never writes). PLACEHOLDER digests below
+  # (all-zero) are rejected by validation — they only document the shape.
   - name: smart
     image: ghcr.io/example/dxp4800-smart@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: true
-    network: none
-    # Whole-disk by-id globs (partitions matched by the glob are skipped at
-    # collection time; NVMe matches resolve to the n1 namespace node).
-    # See docs/site-yaml.md "devices" guidance.
-    devices: ["/dev/disk/by-id/ata-*", "/dev/disk/by-id/nvme-*"]
-    capabilities: [SYS_RAWIO, SYS_ADMIN]
+    # No params: devices/network/caps are declaration-fixed; thresholds
+    # live under maintenance.smart.
   - name: iscsi
     image: ghcr.io/example/dxp4800-iscsi@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: true
-    network: host
-    devices: []
-    capabilities: [DAC_OVERRIDE, SYS_ADMIN]
+    # No params: zvol path, user, exec, network are declaration-fixed;
+    # IQN/ACL/CHAP arrive via the sops secrets file.
     secrets_ref: secrets/iscsi.sops.yaml
   - name: borg
     image: ghcr.io/example/dxp4800-borg@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: true
-    # Borg writes the remote repo over SSH: egress is required, so host
-    # (never none).
-    network: host
-    devices: []
-    capabilities: []
+    params:
+      source_dirs: [/mnt/tank/backup-src, /mnt/tank/containers-data]
     secrets_ref: secrets/borg.sops.yaml
-  # Long-running example (disabled): samba needs site config values for the
-  # smb.conf render (smb_* keys, all required when enabled) plus the usual
-  # quadlet structural keys (publish/volume/requires_mounts_for/...).
-  # Any other config key becomes an Environment= line in the quadlet.
+  # Long-running example (disabled): samba params are validated against
+  # tools/tool-images/dxp4800-samba.app.yaml; guest paths, ports, user
+  # and the smb.conf template are fixed there.
   - name: samba
     image: ghcr.io/example/dxp4800-samba@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: false
-    network: host
-    devices: []
-    capabilities: []
+    params:
+      workgroup: WORKGROUP
+      server_string: sitehost01
+      share_host_path: /mnt/tank/share
+      share_guest_path: /mnt/share
+      share_users: "@share-users"
+      tm_host_path: /mnt/tank/timemachine
+      tm_guest_path: /mnt/timemachine
+      tm_user: tm-user
+      tm_max_size: 1024G
     secrets_ref: secrets/samba.sops.yaml
-    config:
-      requires_mounts_for: /mnt/tank/share /mnt/tank/timemachine
-      volume: /mnt/tank/share:/mnt/share:z /mnt/tank/timemachine:/mnt/timemachine:z
-      publish: 445:445 139:139
-      container_name: samba
-      smb_workgroup: WORKGROUP
-      smb_server_string: sitehost01
-      smb_share_path: /mnt/share
-      smb_share_users: "@share-users"
-      smb_tm_path: /mnt/timemachine
-      smb_tm_user: tm-user
-      smb_tm_max_size: 1024G
 maintenance:
   # Absorbs maintenance.conf (all items).
   smart:

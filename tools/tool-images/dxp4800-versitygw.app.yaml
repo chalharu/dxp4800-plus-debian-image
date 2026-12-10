@@ -1,0 +1,29 @@
+# App declaration stub for versitygw (alpha.13 contract).
+#
+# Versity Gateway has no image and no site consumer yet. This stub exists
+# so the validator treats it exactly like every other app: unknown params,
+# out-of-range values and plaintext secrets fail closed even though the
+# app is never enabled. When a real gateway image lands, expand this file
+# (model, user, network, volumes, params, smoke) — never site YAML.
+app: versitygw
+version: 0.0.0-p0
+image: ghcr.io/example/dxp4800-versitygw:0.0.0-p0
+containerfile: null
+base_pin: null
+model: service
+user: 1732
+capabilities_max: []
+network:
+  allow: [host]
+  default: host
+devices:
+  patterns: []
+volumes: []
+ports: []
+params: []
+smoke:
+  run: null
+  expect: null
+healthcheck: none
+privileges: []
+scan_waivers: []

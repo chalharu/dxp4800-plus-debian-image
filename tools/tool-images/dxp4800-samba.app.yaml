@@ -1,0 +1,90 @@
+# App declaration for the samba example (alpha.13 contract).
+#
+# Samba has NO CI-built image: it runs the upstream ServerContainers image
+# referenced by the site digest pin. This file still declares the full
+# contract (model, privileges, params) so the site validator and the
+# generator treat samba exactly like the built apps. The image is the only
+# part that versions outside this repo.
+#
+# ServerContainers provisions share users from ACCOUNT_<user> entries in
+# the decrypted samba.env (never from the YAML).
+app: samba
+version: 0.0.0-p0
+image: ghcr.io/example/dxp4800-samba:0.0.0-p0
+containerfile: null
+base_pin: null
+# Service: long-running SMB daemon holding dxp4800-app-samba.service.
+model: service
+# Samba binds 445/139: runs as root in the container (user 0) with the
+# bind capability only. No other privilege is granted.
+user: 0
+capabilities_max: [NET_BIND_SERVICE]
+network:
+  allow: [host]
+  default: host
+devices:
+  patterns: []
+volumes:
+  - "{{share_host_path}}:{{share_guest_path}}:z"
+  - "{{tm_host_path}}:{{tm_guest_path}}:z"
+  - /run/dxp4800/samba/smb.conf:/etc/samba/smb.conf:ro
+ports:
+  - "445:445"
+  - "139:139"
+exec: /usr/bin/samba.sh
+params:
+  - name: workgroup
+    type: string
+    default: WORKGROUP
+    pattern: "^[A-Z0-9_.-]{1,15}$"
+    description: "SMB workgroup"
+  - name: server_string
+    type: string
+    default: sitehost01
+    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    description: "server string (usually the site hostname)"
+  - name: share_host_path
+    type: string
+    default: /mnt/tank/share
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host path of the general share"
+  - name: share_guest_path
+    type: string
+    default: /mnt/share
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "guest path of the general share (fixed layout)"
+  - name: share_users
+    type: string
+    default: "@share-users"
+    pattern: "^@[A-Za-z0-9_.-]+$"
+    description: "SMB valid users for the general share"
+  - name: tm_host_path
+    type: string
+    default: /mnt/tank/timemachine
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host path of the Time Machine share"
+  - name: tm_guest_path
+    type: string
+    default: /mnt/timemachine
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "guest path of the Time Machine share (fixed layout)"
+  - name: tm_user
+    type: string
+    default: tm-user
+    pattern: "^[a-z_][a-z0-9_-]{0,31}$"
+    description: "SMB valid user for Time Machine"
+  - name: tm_max_size
+    type: string
+    default: 1024G
+    pattern: "^[0-9]+[GMKT]$"
+    description: "fruit:time machine max size"
+smoke:
+  run: null
+  expect: null
+healthcheck: none
+privileges:
+  - grant: host network + published SMB ports (fixed)
+    reason: SMB must serve the LAN on 445/139; no other network mode exists
+  - grant: capability NET_BIND_SERVICE at runtime (no --privileged)
+    reason: bind 445/139 as the service user; namespaces, mounts and devices stay confined
+scan_waivers: []

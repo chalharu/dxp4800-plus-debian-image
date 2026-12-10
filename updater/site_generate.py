@@ -335,18 +335,25 @@ def _smb_template() -> str:
     raise RuntimeError("smb.conf.tmpl not found (image staging or repo tree)")
 
 
-def render_smb_conf(config: dict) -> bytes:
+def render_smb_conf(params: dict) -> bytes:
+    # Samba params use host/guest split names (contract §4); the template
+    # wants the GUEST paths (container-local) plus the plain SMB strings.
     template = _smb_template()
-    values = {}
-    for var in _SMB_TEMPLATE_VARS:
-        key = var.lower()  # e.g. smb_workgroup
-        value = config.get(key, "")
+    mapping = {
+        "SMB_WORKGROUP": params.get("workgroup", ""),
+        "SMB_SERVER_STRING": params.get("server_string", ""),
+        "SMB_SHARE_PATH": params.get("share_guest_path", ""),
+        "SMB_SHARE_USERS": params.get("share_users", ""),
+        "SMB_TM_PATH": params.get("tm_guest_path", ""),
+        "SMB_TM_USER": params.get("tm_user", ""),
+        "SMB_TM_MAX_SIZE": params.get("tm_max_size", ""),
+    }
+    for var, value in mapping.items():
         if not value:
-            raise RuntimeError(f"samba enabled but apps[] config {key!r} is empty")
-        values[var] = value
+            raise RuntimeError(f"samba enabled but param {var!r} is empty")
     rendered = template
-    for var, value in values.items():
-        rendered = rendered.replace(f"@{var}@", value)
+    for var, value in mapping.items():
+        rendered = rendered.replace(f"@{var}@", str(value))
     import re as _re
 
     leftovers = sorted(set(_re.findall(r"@SMB_[A-Z_]+@", rendered)))
@@ -355,82 +362,131 @@ def render_smb_conf(config: dict) -> bytes:
     return rendered.encode()
 
 
-# Config keys with structural rendering (documented in docs/site-yaml.md);
-# every other config key becomes an Environment= line in [Container].
-# Values are space-separated lists except exec/container_name/user.
-_CONFIG_STRUCTURAL = {
-    "requires_mounts_for",
-    "container_name",
-    "user",
-    "publish",
-    "volume",
-    "exec",
-}
+# Contract-driven rendering (alpha.13, docs/app-image-contract.md): the site
+# holds only name/image/enabled/params(+secrets_ref). Everything fixed
+# (model, user, network, devices, capabilities, volumes, ports, exec)
+# comes from tools/tool-images/dxp4800-<name>.app.yaml via app_contract.
+# Old config structural keys (volume/exec/user/publish/...) are rejected
+# by the schema with a migration hint and never reach this renderer.
+
+
+def _merged_params(app: dict) -> dict:
+    import app_contract
+
+    merged = app_contract.site_defaults(app["name"])
+    site_params = app.get("params", {}) or {}
+    if not isinstance(site_params, dict):
+        raise RuntimeError(f"apps[{app['name']}].params: must be a map")
+    merged.update(site_params)
+    return merged
 
 
 def render_app_quadlet(app: dict) -> str:
+    import app_contract
+
     name = app["name"]
-    config = dict(app.get("config", {}))
-    for key, value in list(config.items()):
-        _require_safe_env(key, value, f"apps[{name}].config")
-    network = app.get("network", "none")
+    decl = app_contract.load_declaration(name)
+    if decl.get("model") != "service":
+        raise RuntimeError(f"apps[{name}]: model {decl.get('model')!r} has no Quadlet")
+    merged = _merged_params(app)
+    # Re-validate here (defense in depth: the generator never trusts an
+    # unvalidated doc; direct render calls in tests hit this too).
+    for key, value in merged.items():
+        entry = app_contract.declared_param(decl, key)
+        if entry is None:
+            raise RuntimeError(f"apps[{name}].params: unknown param {key!r}")
+        problem = app_contract.validate_param_value(name, entry, value)
+        if problem:
+            raise RuntimeError(f"apps[{name}].{problem}")
+        if isinstance(value, str):
+            _require_safe_env(key, value, f"apps[{name}].params")
+    network = (decl.get("network") or {}).get("default", "none")
     if network == "none":
         network_line = "Network=none\n"
     elif network == "host":
         network_line = "Network=host\n"
     elif network == "pasta":
         network_line = "Network=pasta\n"
-    else:  # pragma: no cover - validator rejects
-        raise RuntimeError(f"unknown app network mode: {network!r}")
+    else:  # pragma: no cover - declaration bug
+        raise RuntimeError(f"apps[{name}]: unknown declaration network {network!r}")
     device_lines = ""
-    for d in app.get("devices", []):
+    for d in (decl.get("devices") or {}).get("patterns", []) or []:
         if _UNSAFE_QUADLET_RE.search(d) or not (
             re.match(r"^/dev/[A-Za-z0-9_.\-/]+$", d) or "*" in d
         ):
-            raise RuntimeError(f"apps[{name}].devices: unsafe entry {d!r}")
+            raise RuntimeError(f"apps[{name}]: unsafe declaration device {d!r}")
+        if d.strip() == "*" or ".." in d:
+            raise RuntimeError(f"apps[{name}]: glob bypass {d!r}")
         device_lines += f"AddDevice={d}\n"
-    caps = app.get("capabilities", [])
+    caps = decl.get("capabilities_max", []) or []
     if "ALL" in caps:
-        raise RuntimeError(f"apps[{name}].capabilities: ALL is forbidden")
+        raise RuntimeError(f"apps[{name}]: declaration capabilities ALL is forbidden")
     cap_lines = "".join(f"AddCapability={c}\n" for c in caps)
     env_file = ""
     if name in _APP_ENV_FILE and app.get("secrets_ref"):
         env_file = f"EnvironmentFile={_APP_ENV_FILE[name]}\n"
-    requires = config.pop("requires_mounts_for", "")
-    requires_mounts_for = f"RequiresMountsFor={requires}\n" if requires else ""
-    if name == "iscsi":
-        # The setup script is public code shipped in the image
-        # (/usr/libexec/dxp4800/iscsi-apply); mount it as the container
-        # entrypoint so behavior versions with the OS release, not the
-        # tool image (same split as before: image carries the toolchain).
-        mount = "/usr/libexec/dxp4800/iscsi-apply:/apply.sh:ro"
-        existing = config.get("volume", "")
-        if mount not in existing:
-            config["volume"] = (existing + " " + mount).strip()
+    # Volumes: declaration templates with {{param}} holes filled from the
+    # validated params. No raw Volume= string ever comes from the site.
+    volume_lines = ""
+    for tmpl in decl.get("volumes", []) or []:
+        rendered = tmpl
+        for hole in sorted(set(re.findall(r"\{\{([a-z_][a-z0-9_]*)\}\}", tmpl))):
+            if hole not in merged:
+                raise RuntimeError(
+                    f"apps[{name}]: volume template needs param {hole!r}"
+                )
+            replacement = merged[hole]
+            if isinstance(replacement, list):
+                raise RuntimeError(
+                    f"apps[{name}]: list param {hole!r} cannot fill a volume template"
+                )
+            rendered = rendered.replace("{{" + hole + "}}", str(replacement))
+        if "{{" in rendered or "}}" in rendered:
+            raise RuntimeError(f"apps[{name}]: unfilled volume template {tmpl!r}")
+        if _UNSAFE_QUADLET_RE.search(rendered):
+            raise RuntimeError(f"apps[{name}]: unsafe volume {rendered!r}")
+        volume_lines += f"Volume={rendered}\n"
+    # RequiresMountsFor: host paths among the merged string params (the
+    # guest paths are container-local). samba declares both; the host ones
+    # start with /mnt/tank. iscsi needs none (kernel + fixed mounts).
+    requires_mounts_for = ""
     if name == "samba":
-        # Rendered smb.conf (public values from config) into the container.
-        mount = "/run/dxp4800/samba/smb.conf:/etc/samba/smb.conf:ro"
-        existing = config.get("volume", "")
-        if mount not in existing:
-            config["volume"] = (existing + " " + mount).strip()
-    container_name = config.pop("container_name", name)
-    user = config.pop("user", "")
-    publish = "".join(f"PublishPort={p}\n" for p in config.pop("publish", "").split())
-    volumes = "".join(f"Volume={v}\n" for v in config.pop("volume", "").split())
-    exec_line = config.pop("exec", _APP_EXEC.get(name, ""))
-    env_lines = "".join(f"Environment={k}={v}\n" for k, v in sorted(config.items()))
+        hosts = [
+            str(merged.get("share_host_path", "")),
+            str(merged.get("tm_host_path", "")),
+        ]
+        hosts = [h for h in hosts if h]
+        if hosts:
+            requires_mounts_for = f"RequiresMountsFor={' '.join(hosts)}\n"
+    user = decl.get("user", "")
+    publish = "".join(f"PublishPort={p}\n" for p in decl.get("ports", []) or [])
+    exec_line = decl.get("exec", "") or _APP_EXEC.get(name, "")
+    env_lines = ""
+    for key in sorted(merged):
+        value = merged[key]
+        if isinstance(value, list):
+            if not all(isinstance(v, str) for v in value):
+                raise RuntimeError(f"apps[{name}].params: bad list {key!r}")
+            env_lines += f"Environment={key}={' '.join(value)}\n"
+        elif isinstance(value, bool):
+            env_lines += f"Environment={key}={'true' if value else 'false'}\n"
+        elif isinstance(value, int):
+            env_lines += f"Environment={key}={value}\n"
+        else:
+            env_lines += f"Environment={key}={value}\n"
+    container_name = name
     return _APP_CONTAINER_TEMPLATE.format(
         name=name,
         requires_mounts_for=requires_mounts_for,
         image=app["image"],
         container_name=f"ContainerName={container_name}\n",
-        user=f"User={user}\n" if user else "",
+        user=f"User={user}\n" if str(user) != "" else "",
         network_line=network_line,
         device_lines=device_lines,
         cap_lines=cap_lines,
         env_file=env_file,
         env_lines=env_lines,
-        volume_lines=volumes,
+        volume_lines=volume_lines,
         publish_lines=publish,
         exec_line=f"Exec={exec_line}\n" if exec_line else "",
     )
@@ -441,38 +497,55 @@ def sh_quote(value: str) -> str:
 
 
 def gen_apps(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
+    import app_contract
+
     out: dict[str, tuple[bytes, int]] = {}
     for app in data["apps"]:
         if not app.get("enabled"):
             continue
         name = app["name"]
+        decl = app_contract.load_declaration(name)
         secrets_ref = app.get("secrets_ref")
         if secrets_ref:
             sops_path = os.path.join(user_persist, secrets_ref)
             dotenv = sops_decrypt_to_dotenv(sops_path)
             out[f"secrets/{name}.env"] = (dotenv.encode(), 0o600)
-        if name in LONG_RUNNING_APPS:
+        if decl.get("model") == "service" and name in LONG_RUNNING_APPS:
             out[f"quadlets/dxp4800-app-{name}.container"] = (
                 render_app_quadlet(app).encode(),
                 0o644,
             )
             if name == "samba":
-                out["samba/smb.conf"] = (render_smb_conf(app.get("config", {})), 0o644)
-        elif name in ONESHOT_APPS:
+                out["samba/smb.conf"] = (render_smb_conf(_merged_params(app)), 0o644)
+        elif decl.get("model") == "job" and name in ONESHOT_APPS:
             # Static oneshot service in the image, parameterized here.
-            # Devices stay patterns (NVMe namespace nodes, e.g. n1, included
-            # verbatim): enumeration happens at run time on the host, where
-            # zero devices is a LOUD failure (never an empty overwrite).
+            # Devices/caps/network are declaration-fixed (contract §2);
+            # enumeration happens at run time on the host, where zero
+            # devices is a LOUD failure (never an empty overwrite).
+            networks = (decl.get("network") or {}).get("default", "none")
+            dev_globs = " ".join((decl.get("devices") or {}).get("patterns", []) or [])
+            caps = " ".join(decl.get("capabilities_max", []) or [])
             lines = [
                 "# Generated by site-converge from site.yaml (system-persist).",
                 f"IMAGE={sh_quote(app['image'])}",
-                f"NETWORK={sh_quote(app.get('network', 'none'))}",
-                f"DEV_GLOBS={sh_quote(' '.join(app.get('devices', [])))}",
-                f"CAPS={sh_quote(' '.join(app.get('capabilities', [])))}",
+                f"NETWORK={sh_quote(networks)}",
+                f"DEV_GLOBS={sh_quote(dev_globs)}",
+                f"CAPS={sh_quote(caps)}",
             ]
-            for key in sorted(app.get("config", {})):
-                _require_safe_env(key, app["config"][key], f"apps[{name}].config")
-                lines.append(f"{key}={sh_quote(app['config'][key])}")
+            merged = _merged_params(app)
+            for key in sorted(merged):
+                value = merged[key]
+                if isinstance(value, list):
+                    flat = " ".join(value)
+                    _require_safe_env(key, flat, f"apps[{name}].params")
+                    lines.append(f"{key.upper()}={sh_quote(flat)}")
+                elif isinstance(value, bool):
+                    lines.append(f"{key.upper()}={'true' if value else 'false'}")
+                elif isinstance(value, int):
+                    lines.append(f"{key.upper()}={value}")
+                else:
+                    _require_safe_env(key, value, f"apps[{name}].params")
+                    lines.append(f"{key.upper()}={sh_quote(value)}")
             if name == "smart":
                 smart = data["maintenance"]["smart"]
                 lines.append(f"WARN_PENDING={smart['warn_pending']}")

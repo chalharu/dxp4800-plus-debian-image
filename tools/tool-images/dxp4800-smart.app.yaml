@@ -25,6 +25,18 @@ containerfile: dxp4800-smart.Containerfile
 base_pin: base.pin
 # numeric uid (smartmon): resolvable by the host (hadolint DL3066)
 user: 1729
+# Contract (alpha.13, docs/app-image-contract.md): fixed privilege and
+# changeable-item boundary. The site does NOT choose network, devices,
+# capabilities or user — they are fixed here.
+model: job
+capabilities_max: [SYS_RAWIO, SYS_ADMIN]
+network:
+  allow: [none]
+  default: none
+devices:
+  patterns: ["/dev/disk/by-id/ata-*", "/dev/disk/by-id/nvme-*"]
+volumes: []
+params: []
 smoke:
   run: --version
   expect: smartctl

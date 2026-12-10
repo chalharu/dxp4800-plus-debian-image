@@ -56,17 +56,11 @@ def base_doc():
                 "name": "smart",
                 "image": f"ghcr.io/example/dxp4800-smart@sha256:{DIGEST_A}",
                 "enabled": True,
-                "network": "none",
-                "devices": ["/dev/disk/by-id/ata-X"],
-                "capabilities": ["SYS_RAWIO"],
             },
             {
                 "name": "borg",
                 "image": f"ghcr.io/example/dxp4800-borg@sha256:{DIGEST_B}",
                 "enabled": False,
-                "network": "none",
-                "devices": [],
-                "capabilities": [],
             },
         ],
         "maintenance": {
@@ -491,18 +485,9 @@ class ConvergeCase(unittest.TestCase):
                 "name": "iscsi",
                 "image": f"ghcr.io/example/dxp4800-iscsi@sha256:{DIGEST_B}",
                 "enabled": True,
-                "network": "host",
-                "devices": [],
-                "capabilities": ["DAC_OVERRIDE", "SYS_ADMIN"],
-                "config": {
-                    "requires_mounts_for": "/mnt/tank/k8s",
-                    "volume": "/dev/zvol:/dev/zvol /sys/kernel/config:/sys/kernel/config",
-                    "user": "iscsi",
-                    "exec": "/apply.sh",
-                },
+                "secrets_ref": "secrets/iscsi.sops.yaml",
             },
         )
-        doc["apps"][2]["secrets_ref"] = "secrets/iscsi.sops.yaml"
         with open(os.path.join(self.user, "secrets", "iscsi.sops.yaml"), "w") as fh:
             fh.write("ENC[DUMMY]\n")
         proc = self.run_converge(self.write_config(doc))
@@ -514,10 +499,9 @@ class ConvergeCase(unittest.TestCase):
             body = fh.read()
             self.assertIn("Network=host", body)
             self.assertIn("AddCapability=DAC_OVERRIDE", body)
-            self.assertIn("RequiresMountsFor=/mnt/tank/k8s", body)
             self.assertIn("Volume=/dev/zvol:/dev/zvol", body)
             self.assertIn("Volume=/usr/libexec/dxp4800/iscsi-apply:/apply.sh:ro", body)
-            self.assertIn("User=iscsi", body)
+            self.assertIn("User=1731", body)
             self.assertIn("Exec=/apply.sh", body)
             self.assertIn("EnvironmentFile=/run/dxp4800/secrets/iscsi.env", body)
         self.assertTrue(
@@ -531,21 +515,16 @@ class ConvergeCase(unittest.TestCase):
                 "name": "samba",
                 "image": f"ghcr.io/example/dxp4800-samba@sha256:{DIGEST_B}",
                 "enabled": True,
-                "network": "host",
-                "devices": [],
-                "capabilities": [],
-                "config": {
-                    "requires_mounts_for": "/mnt/tank/share /mnt/tank/timemachine",
-                    "volume": "/mnt/tank/share:/mnt/share:z /mnt/tank/timemachine:/mnt/timemachine:z",
-                    "publish": "445:445 139:139",
-                    "container_name": "samba",
-                    "smb_workgroup": "WORKGROUP",
-                    "smb_server_string": "nas-test",
-                    "smb_share_path": "/mnt/share",
-                    "smb_share_users": "@share-users",
-                    "smb_tm_path": "/mnt/timemachine",
-                    "smb_tm_user": "tm-user",
-                    "smb_tm_max_size": "1024G",
+                "params": {
+                    "workgroup": "WORKGROUP",
+                    "server_string": "nas-test",
+                    "share_host_path": "/mnt/tank/share",
+                    "share_guest_path": "/mnt/share",
+                    "share_users": "@share-users",
+                    "tm_host_path": "/mnt/tank/timemachine",
+                    "tm_guest_path": "/mnt/timemachine",
+                    "tm_user": "tm-user",
+                    "tm_max_size": "1024G",
                 },
             },
         )
@@ -563,10 +542,10 @@ class ConvergeCase(unittest.TestCase):
             quad = fh.read()
             self.assertIn("PublishPort=445:445", quad)
             self.assertIn("/run/dxp4800/samba/smb.conf:/etc/samba/smb.conf:ro", quad)
-        # incomplete samba config fails loud, old generation kept
-        doc["apps"][2]["config"].pop("smb_tm_user")
+        # out-of-range samba param fails loud, old generation kept
+        doc["apps"][2]["params"]["tm_user"] = "BAD USER!"
         proc = self.run_converge(self.write_config(doc))
-        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.returncode, 2)
 
     def test_network_change_restarts_networkd(self):
         config = self.write_config(base_doc())

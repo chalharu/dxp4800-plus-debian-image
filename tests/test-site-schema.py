@@ -53,9 +53,6 @@ def valid_doc():
                 "name": "smart",
                 "image": DIGEST,
                 "enabled": True,
-                "network": "none",
-                "devices": ["/dev/disk/by-id/ata-*"],
-                "capabilities": ["SYS_RAWIO", "SYS_ADMIN"],
             },
         ],
         "maintenance": {
@@ -190,10 +187,25 @@ class TestSiteSchema(unittest.TestCase):
         doc["apps"].append(copy.deepcopy(doc["apps"][0]))
         self.assert_invalid(doc, "duplicate app")
 
-    def test_bad_network_mode_rejected(self):
+    def test_removed_network_key_rejected(self):
         doc = valid_doc()
-        doc["apps"][0]["network"] = "default"
-        self.assert_invalid(doc, "apps[0].network")
+        doc["apps"][0]["network"] = "none"
+        self.assert_invalid(doc, "declaration-fixed")
+
+    def test_removed_devices_key_rejected(self):
+        doc = valid_doc()
+        doc["apps"][0]["devices"] = ["/dev/disk/by-id/ata-*"]
+        self.assert_invalid(doc, "declaration-fixed")
+
+    def test_removed_capabilities_key_rejected(self):
+        doc = valid_doc()
+        doc["apps"][0]["capabilities"] = ["SYS_RAWIO"]
+        self.assert_invalid(doc, "declaration-fixed")
+
+    def test_removed_config_key_rejected(self):
+        doc = valid_doc()
+        doc["apps"][0]["config"] = {"volume": "/:/host:ro"}
+        self.assert_invalid(doc, "declaration-fixed")
 
     def test_plaintext_secrets_ref_rejected(self):
         doc = valid_doc()

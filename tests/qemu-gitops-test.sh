@@ -326,15 +326,9 @@ apps:
   - name: smart
     image: ghcr.io/example-test/dxp4800-smart@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     enabled: true
-    network: none
-    devices: []
-    capabilities: [SYS_RAWIO]
   - name: borg
     image: ghcr.io/example-test/dxp4800-borg@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
     enabled: false
-    network: none
-    devices: []
-    capabilities: []
 maintenance:
   smart:
     on_calendar: daily

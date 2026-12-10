@@ -30,6 +30,22 @@ containerfile: dxp4800-iscsi.Containerfile
 base_pin: base.pin
 # numeric uid (iscsi): resolvable by the host (hadolint DL3066)
 user: 1731
+# Contract (alpha.13, docs/app-image-contract.md): LIO data plane is the
+# host kernel; the container only holds the Quadlet unit (Exec /apply.sh).
+model: service
+capabilities_max: [DAC_OVERRIDE, SYS_ADMIN]
+network:
+  allow: [host]
+  default: host
+devices:
+  patterns: []
+volumes:
+  - /usr/libexec/dxp4800/iscsi-apply:/apply.sh:ro
+  - /dev/zvol:/dev/zvol
+  - /sys/kernel/config:/sys/kernel/config
+ports: []
+params: []
+exec: /apply.sh
 smoke:
   run: targetcli --version
   expect: targetcli

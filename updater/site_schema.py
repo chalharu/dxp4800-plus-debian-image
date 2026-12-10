@@ -133,6 +133,12 @@ def _validate_network(interfaces: object, errors: list[str]) -> None:
 
 
 def _validate_apps(apps: object, errors: list[str]) -> None:
+    # Contract (alpha.13, docs/app-image-contract.md): the site holds only
+    # name/image/enabled/params(+secrets_ref). Network, devices,
+    # capabilities and the old config structural keys are declaration-fixed
+    # and rejected here with a migration hint.
+    import app_contract
+
     if not isinstance(apps, list):
         errors.append("apps: must be a list")
         return
@@ -146,15 +152,18 @@ def _validate_apps(apps: object, errors: list[str]) -> None:
             "name",
             "image",
             "enabled",
-            "network",
-            "devices",
-            "capabilities",
-            "config",
+            "params",
             "secrets_ref",
         }
         for key in app:
             if key not in allowed:
-                errors.append(f"{where}: unknown key {key!r}")
+                if key in ("network", "devices", "capabilities", "config"):
+                    errors.append(
+                        f"{where}.{key}: removed (declaration-fixed; "
+                        "see docs/app-image-contract.md §4)"
+                    )
+                else:
+                    errors.append(f"{where}: unknown key {key!r}")
         name = app.get("name")
         if name not in KNOWN_APPS:
             errors.append(f"{where}.name: must be one of {list(KNOWN_APPS)}")
@@ -169,55 +178,11 @@ def _validate_apps(apps: object, errors: list[str]) -> None:
             errors.append(f"{where}.image: placeholder digest is not deployable")
         if not _is_bool(app.get("enabled")):
             errors.append(f"{where}.enabled: must be a boolean")
-        if app.get("network") not in KNOWN_NETWORKS:
-            errors.append(f"{where}.network: must be one of {list(KNOWN_NETWORKS)}")
-        devices = app.get("devices", [])
-        if not isinstance(devices, list) or not all(
-            isinstance(v, str) and v for v in devices
-        ):
-            errors.append(f"{where}.devices: must be a list of strings")
-        else:
-            for dev in devices:
-                if "\n" in dev or "\r" in dev or " " in dev.strip() and "," in dev:
-                    errors.append(f"{where}.devices: bad entry {dev!r}")
-                elif not _DEVICE_RE.match(dev) and "*" not in dev:
-                    # Glob patterns (e.g. /dev/disk/by-id/ata-*) keep the
-                    # /dev/ prefix + safe charset; anything else is rejected
-                    # so a device string can never smuggle shell/quadlet
-                    # directives.
-                    errors.append(f"{where}.devices: must start with /dev/: {dev!r}")
-                elif any(c in dev for c in ("\n", "\r", ";", "$", "`", "|", "&")):
-                    errors.append(f"{where}.devices: unsafe characters: {dev!r}")
-        capabilities = app.get("capabilities", [])
-        if not isinstance(capabilities, list) or not all(
-            isinstance(v, str) and v for v in capabilities
-        ):
-            errors.append(f"{where}.capabilities: must be a list of strings")
-        elif isinstance(capabilities, list):
-            for cap in capabilities:
-                if isinstance(cap, str) and not _CAP_RE.match(cap):
-                    errors.append(f"{where}.capabilities: bad name {cap!r}")
-            if "ALL" in capabilities:
-                errors.append(
-                    f"{where}.capabilities: ALL is forbidden (least privilege)"
-                )
-        config = app.get("config", {})
-        if not isinstance(config, dict) or not all(
-            isinstance(k, str) and isinstance(v, str) for k, v in config.items()
-        ):
-            errors.append(f"{where}.config: must be a map of string to string")
-        else:
-            for key, value in config.items():
-                if not _CONFIG_KEY_RE.match(key):
-                    errors.append(
-                        f"{where}.config: bad key {key!r} (lowercase snake_case)"
-                    )
-                if "\n" in value or "\r" in value:
-                    errors.append(f"{where}.config.{key}: must not contain newlines")
-                if key in ("exec", "volume", "publish", "requires_mounts_for") and any(
-                    c in value for c in (";", "$", "`", "|", "&", "\n")
-                ):
-                    errors.append(f"{where}.config.{key}: unsafe characters")
+        # Params: only declared names, within bounds, no plaintext secrets.
+        if isinstance(name, str) and name in KNOWN_APPS:
+            params = app.get("params", {}) or {}
+            for problem in app_contract.validate_site_params(name, params):
+                errors.append(f"{where}.{problem}")
         secrets_ref = app.get("secrets_ref")
         if secrets_ref is not None:
             if not isinstance(secrets_ref, str) or not secrets_ref.endswith(
@@ -226,6 +191,11 @@ def _validate_apps(apps: object, errors: list[str]) -> None:
                 errors.append(f"{where}.secrets_ref: must be a *.sops.yaml reference")
             else:
                 _rel_path(secrets_ref, f"{where}.secrets_ref", errors)
+            if name == "smart":
+                errors.append(
+                    f"{where}.secrets_ref: smart takes no secrets "
+                    "(thresholds live under maintenance.smart)"
+                )
 
 
 def validate(data: object) -> list[str]:
