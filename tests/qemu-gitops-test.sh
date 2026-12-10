@@ -225,6 +225,12 @@ FSTAB="${WORK}/mnt/@slot-a/etc/fstab"
 printf 'gitopsadmin ALL=(ALL) NOPASSWD: ALL\n' \
     | "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/sudoers.d/99-qemu-test" >/dev/null
 "${SUDO[@]}" chmod 440 "${WORK}/mnt/@slot-a/etc/sudoers.d/99-qemu-test"
+# Locked-password shadow entry for the userdb admin (test-only): some PAM
+# stacks treat a missing shadow record as unknown. `!` keeps password auth
+# impossible (key-only login, unchanged); it only lets account management
+# see the user. If sudo works without this, it is redundant but harmless.
+printf 'gitopsadmin:!:20000:0:99999:7:::\n' \
+    | "${SUDO[@]}" tee -a "${WORK}/mnt/@slot-a/etc/shadow" >/dev/null
 # Test-only introspection probe (writable copy; never shipped): dumps the
 # GitOps-relevant guest state to the serial console on every boot so a red
 # run stays diagnosable without SSH (network/userdb/sshd triage).
@@ -457,13 +463,14 @@ echo "PASS: no ordering cycle on serial"
 wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
 # Sudo must work for the userdb admin (all privileged steps below ride it).
 # Diagnose loudly here: a later silent failure would be undebuggable.
+# (Remote stderr is merged into stdout: the helper drops local stderr.)
 ssh_admin "id" || true
 if ssh_root "true" >/dev/null 2>&1; then
     echo "PASS: sudo works for the userdb admin"
 else
     echo "FAIL: sudo broken for the userdb admin (see below)" >&2
-    ssh_admin "sudo -n true" || true
-    ssh_admin "sudo -n -l" || true
+    ssh_admin "sudo -n true 2>&1" && echo SUDO_WORKS || echo SUDO_BROKEN
+    ssh_admin "sudo -n -l 2>&1" || true
     exit 1
 fi
 ADMIN_OUT="$(ssh_admin "echo ADMIN_SSH_OK" || true)"
