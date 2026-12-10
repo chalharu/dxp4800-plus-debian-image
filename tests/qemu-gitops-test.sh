@@ -41,6 +41,7 @@ EARLY_DEGRADED="dxp4800-early-config: no usable system-persist generation"
 POLL=5
 
 TAR=""; SHA256=""; TIMEOUT=1800; SSHPORT=2223
+SSHPORT2=2224  # guest debug sshd (test-gitops-debug.sh backgrounds sshd -d)
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -111,14 +112,21 @@ ssh_admin() {
         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
         -o ConnectTimeout=10 "gitopsadmin@127.0.0.1" "$@" 2>/dev/null
 }
-wait_ssh_root() { # $1 = deadline seconds
+wait_ssh_admin() { # $1 = deadline seconds (plain login, no sudo)
     local start="${SECONDS}" out=""
     while true; do
-        out="$(ssh_root "echo SSH_OK" || true)"
-        if [[ "${out}" == "SSH_OK" ]]; then echo "PASS: admin SSH up (sudo probe)"; return 0; fi
+        out="$(ssh_admin "echo SSH_OK" || true)"
+        if [[ "${out}" == "SSH_OK" ]]; then echo "PASS: admin SSH up"; return 0; fi
         (( SECONDS - start >= $1 )) && { echo "FAIL: admin SSH never came up" >&2; return 1; }
         sleep "${POLL}"
     done
+}
+# One verbose pass against the guest debug sshd (port 2222, single-shot):
+# the client side lands in the job log, the server side on serial.
+debug_ssh_once() {
+    ssh -i "${WORK}/admin" -p "${SSHPORT2}" -o BatchMode=yes \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o ConnectTimeout=10 -vv "gitopsadmin@127.0.0.1" "echo DEBUG_SSH_OK" 2>&1 | tail -n 30 || true
 }
 wait_boot_count() { # $1 = expected BOOT_COMPLETE_OK count, $2 = deadline
     local start="${SECONDS}" n=0
@@ -145,6 +153,7 @@ receipt_count() {
 
 # --- keypairs (admin only; root stays locked, like production) -----------
 ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q
+ssh-keygen -lf "${WORK}/admin.pub" || true
 
 # --- baked version (site release must match it, modulo the v prefix) --------
 BAKED=""
@@ -230,13 +239,19 @@ userdbctl user gitopsadmin 2>&1 || echo "(userdbctl failed: $?)"
 getent passwd gitopsadmin 2>&1 || echo "(getent failed: $?)"
 echo "TEST-GITOPS-DEBUG: --- keys:"
 ls -la /run/dxp4800/keys/ 2>&1 || true
+ssh-keygen -l -f /run/dxp4800/keys/gitopsadmin 2>&1 || true
 echo "TEST-GITOPS-DEBUG: --- sshd auth config:"
 sshd -T 2>/dev/null | grep -iE 'authorizedkeysfile|permitrootlogin|pubkeyauth' || true
+echo "TEST-GITOPS-DEBUG: --- homes:"
+ls -lad /persist/homes/gitopsadmin 2>&1 || true
 echo "TEST-GITOPS-DEBUG: --- units:"
 systemctl is-active sshd.service systemd-networkd.service dxp4800-early-config.service 2>&1 || true
 echo "TEST-GITOPS-DEBUG: --- generation:"
 readlink /persist/system-persist/current 2>&1 || echo "(no current generation)"
 } > /dev/console 2>&1 || true
+# Single-connection debug sshd for one verbose host pass (backgrounded;
+# exits after the connection; console carries the server-side verdict).
+/usr/sbin/sshd -d -p 2222 -E /dev/console >/dev/null 2>&1 &
 SCRIPT
 "${SUDO[@]}" chmod +x "${WORK}/mnt/@slot-a/usr/local/sbin/test-gitops-debug.sh"
 "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/systemd/system/test-gitops-debug.service" >/dev/null <<'UNIT'
@@ -423,7 +438,7 @@ qemu-system-x86_64 \
     -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
     -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd" \
     -drive "file=${RAW},format=raw,if=virtio" \
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22,hostfwd=tcp:127.0.0.1:${SSHPORT2}-:2222" \
     -device virtio-net-pci,netdev=net0 \
     -nographic -serial "file:${SERIAL_LOG}" &
 QEMU_PID=$!
@@ -437,7 +452,7 @@ if grep -qF "Found ordering cycle" "${SERIAL_LOG}"; then
     echo "FAIL: ordering cycle on serial" >&2; exit 1
 fi
 echo "PASS: no ordering cycle on serial"
-wait_ssh_root 300 || exit 1
+wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
 ADMIN_OUT="$(ssh_admin "echo ADMIN_SSH_OK" || true)"
 [[ "${ADMIN_OUT}" == "ADMIN_SSH_OK" ]] \
     || { echo "FAIL: scenario 6 — userdb admin SSH login failed" >&2; exit 1; }
@@ -594,7 +609,7 @@ echo "PASS: scenario 4 — boot continues on the kept generation"
 
 # ============ scenario 5 (missing system-persist -> defaults + record) ========
 echo "==> scenario 5: missing system-persist must boot degraded but healthy"
-wait_ssh_root 300 || exit 1
+wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
 ssh_root "rm -rf /persist/system-persist" >/dev/null 2>&1 || true
 ssh_root "reboot" >/dev/null 2>&1 || true
 wait_boot_count 3 "${TIMEOUT}" || exit 1
