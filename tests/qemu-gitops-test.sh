@@ -461,9 +461,9 @@ HN="$(ssh_admin "hostname" || true)"
 [[ "${HN}" == "qemu-gitops1" ]] \
     || { echo "FAIL: hostname is '${HN}', want qemu-gitops1" >&2; exit 1; }
 echo "PASS: hostname converged (qemu-gitops1)"
-ssh_root "userdbctl user gitopsadmin" >/dev/null \
-    || { echo "FAIL: userdbctl cannot see gitopsadmin" >&2; exit 1; }
-echo "PASS: userdb record visible (userdbctl)"
+ssh_root "getent passwd gitopsadmin" >/dev/null \
+    || { echo "FAIL: userdb record invisible to nss (getent)" >&2; exit 1; }
+echo "PASS: userdb record visible via nss (getent passwd)"
 ssh_root "test -f /run/dxp4800/secrets/notify.env" \
     || { echo "FAIL: converged notify secret missing in guest" >&2; exit 1; }
 ssh_root "test \"\$(stat -c %a /run/dxp4800/secrets/notify.env)\" = 600" \
