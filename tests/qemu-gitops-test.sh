@@ -94,7 +94,13 @@ cleanup() {
     wait "${QEMU_PID:-}" 2>/dev/null || true
     "${SUDO[@]}" rm -rf "${WORK}" 2>/dev/null || rm -rf "${WORK}" || true
 }
-trap cleanup EXIT
+save_artifact() {
+    if [[ -n "${QEMU_ARTIFACT_DIR:-}" && -f "${SERIAL_LOG}" ]]; then
+        mkdir -p "${QEMU_ARTIFACT_DIR}"
+        cp "${SERIAL_LOG}" "${QEMU_ARTIFACT_DIR}/gitops-serial.log"
+    fi
+}
+trap 'save_artifact; cleanup' EXIT
 
 ssh_root() { # $* = remote command as root via the test-only sudo rule
     # (root itself stays locked with no key, like production)
@@ -209,6 +215,44 @@ FSTAB="${WORK}/mnt/@slot-a/etc/fstab"
 printf 'gitopsadmin ALL=(ALL) NOPASSWD: ALL\n' \
     | "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/sudoers.d/99-qemu-test" >/dev/null
 "${SUDO[@]}" chmod 440 "${WORK}/mnt/@slot-a/etc/sudoers.d/99-qemu-test"
+# Test-only introspection probe (writable copy; never shipped): dumps the
+# GitOps-relevant guest state to the serial console on every boot so a red
+# run stays diagnosable without SSH (network/userdb/sshd triage).
+"${SUDO[@]}" tee "${WORK}/mnt/@slot-a/usr/local/sbin/test-gitops-debug.sh" >/dev/null <<'SCRIPT'
+#!/usr/bin/env bash
+{
+echo "TEST-GITOPS-DEBUG: --- ip addr:"
+ip -brief addr 2>&1 || true
+echo "TEST-GITOPS-DEBUG: --- networkctl:"
+networkctl status --no-pager --no-legend 2>&1 | head -n 20 || true
+echo "TEST-GITOPS-DEBUG: --- userdb:"
+userdbctl user gitopsadmin 2>&1 || echo "(userdbctl failed: $?)"
+getent passwd gitopsadmin 2>&1 || echo "(getent failed: $?)"
+echo "TEST-GITOPS-DEBUG: --- keys:"
+ls -la /run/dxp4800/keys/ 2>&1 || true
+echo "TEST-GITOPS-DEBUG: --- sshd auth config:"
+sshd -T 2>/dev/null | grep -iE 'authorizedkeysfile|permitrootlogin|pubkeyauth' || true
+echo "TEST-GITOPS-DEBUG: --- units:"
+systemctl is-active sshd.service systemd-networkd.service dxp4800-early-config.service 2>&1 || true
+echo "TEST-GITOPS-DEBUG: --- generation:"
+readlink /persist/system-persist/current 2>&1 || echo "(no current generation)"
+} > /dev/console 2>&1 || true
+SCRIPT
+"${SUDO[@]}" chmod +x "${WORK}/mnt/@slot-a/usr/local/sbin/test-gitops-debug.sh"
+"${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/systemd/system/test-gitops-debug.service" >/dev/null <<'UNIT'
+[Unit]
+Description=Test-only GitOps state probe (serial triage, never shipped)
+After=multi-user.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/test-gitops-debug.sh
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+UNIT
+"${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants"
+"${SUDO[@]}" ln -sf ../test-gitops-debug.service \
+    "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants/test-gitops-debug.service"
 "${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro true
 "${SUDO[@]}" umount "${WORK}/mnt"
 
