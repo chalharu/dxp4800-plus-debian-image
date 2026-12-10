@@ -115,8 +115,13 @@ and record the degradation in the gate log + notify.
 The site admin is a systemd-userdb identity, never an `/etc/passwd` entry
 (slots stay read-only; the admin home lives on persist). Each generation
 carries `userdb/<user>.user` plus the companion `userdb/<user>.group`
-(primary gid == uid, so `getgrgid`/group membership resolves too); early
-boot copies both into `/run/userdb/`. Name lookups are served from those
+(primary gid == uid, so `getgrgid`/group membership resolves too).
+Upstream DropIn design resolves by NAME via the `<name>` spelling but by
+ID (`getpwuid`/`getgrgid`: `id`, `sudo`, `ls -l`) only via a numeric
+`<uid>.user`/`<gid>.group` spelling — it opens that filename and never
+scans file contents. The converger therefore ships both spellings with
+identical content; the numeric aliases carry no separate identity (early
+boot skips numeric stems when provisioning homes). Name lookups are served from those
 drop-ins directly, but uid/gid lookups (`getpwuid`/`getgrgid`: `id`,
 `sudo`, `ls -l`) require the userdbd daemon, socket-activated via
 `systemd-userdbd.socket` (enabled in the image skeleton under

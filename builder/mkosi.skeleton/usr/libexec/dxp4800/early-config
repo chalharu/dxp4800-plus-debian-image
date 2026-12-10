@@ -104,6 +104,12 @@ if compgen -G "${GEN_DIR}/userdb/*.user" > /dev/null; then
     mkdir -p "${PERSIST}/homes" 2>/dev/null || true
     for user_file in "${GEN_DIR}"/userdb/*.user; do
         user_name="$(basename "${user_file}" .user)"
+        # Numeric stems are UID aliases for DropIn by-ID lookup
+        # (getpwuid opens <uid>.user, never scans contents); they carry
+        # no separate identity, so they must not sprout stray home dirs.
+        if [[ "${user_name}" =~ ^[0-9]+$ ]]; then
+            continue
+        fi
         user_uid="$(sed -n 's/.*"uid":[[:space:]]*\([0-9][0-9]*\).*/\1/p' "${user_file}" 2>/dev/null | head -n 1 || true)"
         if [[ "${user_uid}" =~ ^[0-9]+$ ]]; then
             mkdir -p "${PERSIST}/homes/${user_name}" 2>/dev/null || true

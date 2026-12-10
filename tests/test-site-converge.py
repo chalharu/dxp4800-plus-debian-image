@@ -202,6 +202,13 @@ class ConvergeCase(unittest.TestCase):
             group = json.load(fh)
             self.assertEqual(group["gid"], 1600)
             self.assertIn("siteadmin", group["members"])
+        # Numeric aliases: DropIn by-ID lookup opens <uid>.user/<gid>.group
+        # (never scans contents), so both spellings must ship identically.
+        for alias in ("userdb/1600.user", "userdb/1600.group"):
+            alias_path = os.path.join(self.system, gen, alias)
+            self.assertTrue(os.path.isfile(alias_path), alias)
+        with open(os.path.join(self.system, gen, "userdb", "1600.user")) as fh:
+            self.assertEqual(json.load(fh)["userName"], "siteadmin")
         self.assertTrue(
             os.path.isfile(os.path.join(self.system, gen, "gate", "zfs-pools.conf")),
         )

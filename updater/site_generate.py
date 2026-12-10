@@ -117,9 +117,18 @@ def gen_userdb(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
         "members": [user],
     }
     group_blob = json.dumps(group_record, indent=2, sort_keys=True) + "\n"
+    # Filename convention (upstream DropIn design, verified against
+    # systemd-userdbd source): by-NAME lookups open <name>.user/.group,
+    # but by-ID lookups (getpwuid/getgrgid: id, sudo, ls -l) open
+    # <uid>.user/<gid>.group — they never scan file contents. Both
+    # spellings must exist with identical content, or UID/GID resolution
+    # fails with "you do not exist in the passwd database" while the
+    # same user still resolves (and logs in) by name.
     return {
         f"userdb/{user}.user": (blob.encode(), 0o644),
+        f"userdb/{SITE_ADMIN_UID}.user": (blob.encode(), 0o644),
         f"userdb/{user}.group": (group_blob.encode(), 0o644),
+        f"userdb/{SITE_ADMIN_UID}.group": (group_blob.encode(), 0o644),
     }
 
 
