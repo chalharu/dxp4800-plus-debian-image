@@ -221,12 +221,14 @@ FSTAB="${WORK}/mnt/@slot-a/etc/fstab"
 "${SUDO[@]}" sed -i 's/x-systemd\.device-timeout=10/x-systemd.device-timeout=90/' "${FSTAB}"
 # test-only NOPASSWD for the site admin (privileged probes ride `sudo`;
 # root itself stays locked with no key, like production).
+"${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/etc/sudoers.d"
 printf 'gitopsadmin ALL=(ALL) NOPASSWD: ALL\n' \
     | "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/sudoers.d/99-qemu-test" >/dev/null
 "${SUDO[@]}" chmod 440 "${WORK}/mnt/@slot-a/etc/sudoers.d/99-qemu-test"
 # Test-only introspection probe (writable copy; never shipped): dumps the
 # GitOps-relevant guest state to the serial console on every boot so a red
 # run stays diagnosable without SSH (network/userdb/sshd triage).
+"${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/usr/local/sbin"
 "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/usr/local/sbin/test-gitops-debug.sh" >/dev/null <<'SCRIPT'
 #!/usr/bin/env bash
 {
