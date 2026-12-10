@@ -469,7 +469,7 @@ wait_boot_count 1 "${TIMEOUT}" || exit 1
 grep -qF "${EARLY_APPLIED}" "${SERIAL_LOG}" \
     || { echo "FAIL: early-config did not apply the generation on boot 1" >&2; exit 1; }
 echo "PASS: early-config applied the converged generation"
-if grep -qF "Found ordering cycle" "${SERIAL_LOG}"; then
+if grep -qF "rdering cycle" "${SERIAL_LOG}"; then
     echo "FAIL: ordering cycle on serial" >&2; exit 1
 fi
 echo "PASS: no ordering cycle on serial"

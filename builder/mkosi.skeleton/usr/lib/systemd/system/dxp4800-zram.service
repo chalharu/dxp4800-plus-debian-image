@@ -2,7 +2,19 @@
 Description=DXP4800 zram swap device
 Documentation=file:/etc/default/dxp4800-zram
 DefaultDependencies=no
-Before=swap.target
+# NOTE: no Before=swap.target here, deliberately. Ordering this unit before
+# the swap milestone closed a boot-transaction cycle and every boot deleted
+# one job to break it (serial evidence: "Ordering cycle found, skipping …"):
+#   early-config -> zram -> swap.target -> tmp.mount -> local-fs.target
+#   -> early-config
+# (tmp.mount carries After=swap.target + Before=local-fs.target upstream;
+# early-config carries After=local-fs.target + Before=zram here.) The victim
+# varied per boot (local-fs.target, tmp.mount+swap.target, and fatally
+# dxp4800-early-config.service itself, which then never applied the
+# generation). zram swap is best-effort under the nofail philosophy: this
+# unit is still pulled by swap.target (WantedBy below) and still runs before
+# the memory-hungry late boot via early-config's Before=zram edge, it just
+# no longer gates the swap milestone itself.
 
 [Service]
 Type=oneshot

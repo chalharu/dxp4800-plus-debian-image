@@ -381,7 +381,9 @@ while true; do
         fi
         # alpha.11 ordering-cycle regression: no unit may be deleted to
         # break a cycle (hardware 2026-12-09 deleted one job every boot).
-        if grep -qF "Found ordering cycle" "${SERIAL_LOG}" 2>/dev/null; then
+        # Match "rdering cycle" (not "Found ordering cycle"): systemd 257
+        # prints "Ordering cycle found, skipping …" on console.
+        if grep -qF "rdering cycle" "${SERIAL_LOG}" 2>/dev/null; then
             echo "FAIL: ordering cycle on serial (boot-complete vs site unit)" >&2
             break
         else
