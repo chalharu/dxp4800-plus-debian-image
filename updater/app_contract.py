@@ -15,10 +15,10 @@ import os
 import re
 
 _CONTRACT_DIR_CANDIDATES = (
+    "/usr/libexec/dxp4800/site/app-declarations",
     os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "..", "tools", "tool-images"
     ),
-    "/usr/libexec/dxp4800/app-declarations",
 )
 
 _SECRET_PATTERNS = (

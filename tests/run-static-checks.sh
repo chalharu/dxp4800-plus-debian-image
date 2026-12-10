@@ -1740,6 +1740,29 @@ check_grep updater/site_generate.py 'ALL is forbidden' "capabilities ALL is forb
 check_grep updater/site_fetch.py 'site.yaml is 0600' "fetcher places site.yaml 0600 (not world-readable)"
 check_grep builder/mkosi.build 'NOT staged' "provision-admin stays out of the image (baked uid sudoers replaces it)"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.path 'admin.pub' "path unit watches the admin key (rotation converges without YAML edit)"
+# Updater payload completeness: every updater-internal module imported by
+# the staged site_*.py files must be staged into the image, or the guest
+# converger dies with ModuleNotFoundError (seen in QEMU: app_contract
+# validated fine on the host but crashed every guest converge). The
+# declarations ride along in app-declarations/ (same versioning).
+check_grep builder/mkosi.build 'app_contract' "image stages the contract loader (guest validation needs it)"
+check_grep builder/mkosi.build 'app-declarations' "image stages the app declarations (guest generation needs them)"
+if grep -rhoE '^\s*import (site_[a-z_]+|app_contract)' updater/site_*.py 2>/dev/null | awk '{print $2}' | sort -u > /tmp/dxp4800-updater-imports.txt; then
+    MISSING_MOD=""
+    while read -r mod; do
+        if ! grep -q "${mod}" builder/mkosi.build; then
+            MISSING_MOD="${MISSING_MOD} ${mod}"
+        fi
+    done < /tmp/dxp4800-updater-imports.txt
+    rm -f /tmp/dxp4800-updater-imports.txt
+    if [[ -n "${MISSING_MOD}" ]]; then
+        bad "updater-internal import not staged into the image (guest ModuleNotFoundError):${MISSING_MOD}"
+    else
+        ok "every updater-internal import is staged into the image"
+    fi
+else
+    bad "cannot enumerate updater-internal imports"
+fi
 if grep -nE 'import git|from git|subprocess.*git |os\.system.*git|\bgit clone|\bgit fetch' updater/site_fetch.py; then
     bad "fetcher shells out to git (tarball snapshot only, no git on the host)"
 else

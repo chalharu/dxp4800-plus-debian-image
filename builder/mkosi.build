@@ -44,7 +44,7 @@ SITE_STAGED="${SRCDIR}/.site-payload"
     || { echo "mkosi.build(site): missing ${SITE_STAGED} (build via builder/build.sh)" >&2; exit 1; }
 SITE_LIB="${DESTDIR}/usr/libexec/dxp4800/site"
 mkdir -p "${SITE_LIB}" "${DESTDIR}/etc/dxp4800"
-for py in site_schema site_generate site_converge site_fetch; do
+for py in site_schema site_generate site_converge site_fetch app_contract; do
     SRC="${SITE_STAGED}/updater/${py}.py"
     [[ -f "${SRC}" ]] || { echo "mkosi.build(site): missing ${SRC}" >&2; exit 1; }
     cp "${SRC}" "${SITE_LIB}/${py}.py"
@@ -70,8 +70,14 @@ SITE_BIN="${DESTDIR}/usr/libexec/dxp4800"
 SITE_UNITS="${DESTDIR}/usr/lib/systemd/system"
 SITE_ZED="${DESTDIR}/etc/zfs/zed.d"
 mkdir -p "${SITE_BIN}" "${SITE_UNITS}" "${SITE_ZED}"
-# The smb.conf template travels with the generator (same directory as the
-# updater payload, with a repo-tree fallback for tests).
+# The app-image contract declarations travel with the updater payload
+# (same versioning: the generator validates site params against these on
+# the host). Declared-only apps (samba, versitygw) ride along identically.
+mkdir -p "${SITE_LIB}/app-declarations"
+for decl in "${SITE_STAGED}"/tools/tool-images/dxp4800-*.app.yaml; do
+    [[ -f "${decl}" ]] || { echo "mkosi.build(site): missing ${decl}" >&2; exit 1; }
+    cp "${decl}" "${SITE_LIB}/app-declarations/"
+done
 cp "${SITE_STAGED}/site-services/samba/smb.conf.tmpl" "${SITE_LIB}/smb.conf.tmpl"
 for script in \
     smart/smart-collect borg/borg-backup iscsi/iscsi-apply \
