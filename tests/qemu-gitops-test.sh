@@ -245,6 +245,16 @@ networkctl status --no-pager --no-legend 2>&1 | head -n 20 || true
 echo "TEST-GITOPS-DEBUG: --- userdb:"
 userdbctl user gitopsadmin 2>&1 || echo "(userdbctl failed: $?)"
 getent passwd gitopsadmin 2>&1 || echo "(getent failed: $?)"
+echo "TEST-GITOPS-DEBUG: --- userdb by uid (mirrors sudo/id getpwuid path):"
+getent passwd 1600 2>&1 || echo "(getent uid failed: $?)"
+id gitopsadmin 2>&1 || echo "(id by name failed: $?)"
+echo "TEST-GITOPS-DEBUG: --- userdb record on disk:"
+cat /run/userdb/*.user 2>&1 || echo "(no /run/userdb records: $?)"
+echo "TEST-GITOPS-DEBUG: --- userdb sockets/state:"
+ls -la /run/userdb/ 2>&1 || true
+ls -la /run/systemd/userdb/ 2>&1 || echo "(no /run/systemd/userdb: $?)"
+systemctl is-active systemd-userdbd.socket systemd-userdbd.service 2>&1 || true
+grep -E '^passwd:' /etc/nsswitch.conf 2>&1 || true
 echo "TEST-GITOPS-DEBUG: --- keys:"
 ls -la /run/dxp4800/keys/ 2>&1 || true
 ssh-keygen -l -f /run/dxp4800/keys/gitopsadmin 2>&1 || true
