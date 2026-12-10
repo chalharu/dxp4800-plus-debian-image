@@ -55,7 +55,9 @@ RUN_DIR = os.environ.get("DXP4800_RUN_DIR", "/run")
 # DXP4800_ALLOW_ENV=1, so environment can never redirect execution.
 if os.environ.get("DXP4800_ALLOW_ENV") == "1":
     VERSION_FILE = os.environ.get("DXP4800_IMAGE_VERSION_FILE", "/etc/dxp4800-version")
-    UPDATE_SH = os.environ.get("DXP4800_UPDATE_SH", "/usr/libexec/dxp4800/site/update-slot")
+    UPDATE_SH = os.environ.get(
+        "DXP4800_UPDATE_SH", "/usr/libexec/dxp4800/site/update-slot"
+    )
     PODMAN = os.environ.get("DXP4800_PODMAN_BIN", "podman")
     SYSTEMCTL = os.environ.get("DXP4800_SYSTEMCTL_BIN", "systemctl")
     RELEASE_BASE = os.environ.get(
@@ -149,7 +151,9 @@ def acquire_lock():
 
     os.makedirs(STATE_DIR, exist_ok=True)
     lock_path = os.path.join(STATE_DIR, "converge.lock")
-    fh = open(lock_path, "w", encoding="utf-8")
+    # The fd must stay open past return (the lock lives as long as the
+    # process holds it); closed by the caller in main's finally.
+    fh = open(lock_path, "w", encoding="utf-8")  # noqa: SIM115
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
@@ -321,9 +325,7 @@ def run_cmd(
     if env:
         merged = dict(os.environ)
         merged.update(env)
-    proc = subprocess.run(
-        argv, capture_output=True, text=True, check=False, env=merged
-    )
+    proc = subprocess.run(argv, capture_output=True, text=True, check=False, env=merged)
     if proc.returncode != 0:
         raise RuntimeError(
             f"{what} failed (exit {proc.returncode}): "
@@ -375,7 +377,9 @@ def fetch_base_release(
     if actual.lower() != expected.lower():
         raise RuntimeError(f"base tarball checksum mismatch for {tarball}")
     if pin_sha256 and actual.lower() != pin_sha256.lower():
-        raise RuntimeError(f"base tarball does not match base_image.sha256 pin for {tarball}")
+        raise RuntimeError(
+            f"base tarball does not match base_image.sha256 pin for {tarball}"
+        )
     return tarball_path, actual
 
 
@@ -474,7 +478,9 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 "dxp4800 converge failed (duplicate key)",
                 json.dumps({"error": str(exc), "config": args.config}),
             )
-            write_receipt(f"converge-{stamp}-invalid.json", {**receipt, "refused": [str(exc)]})
+            write_receipt(
+                f"converge-{stamp}-invalid.json", {**receipt, "refused": [str(exc)]}
+            )
             return 2
     except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
         err(f"config unreadable: {exc} (nothing changed)")
@@ -484,7 +490,9 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             "dxp4800 converge failed (unreadable)",
             json.dumps({"error": str(exc), "config": args.config}),
         )
-        write_receipt(f"converge-{stamp}-invalid.json", {**receipt, "refused": [str(exc)]})
+        write_receipt(
+            f"converge-{stamp}-invalid.json", {**receipt, "refused": [str(exc)]}
+        )
         return 2
 
     errors = site_schema.validate(data)
@@ -656,7 +664,9 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     )
     receipt["changed"] = changed
 
-    apps_start_long = sorted((set(want_enabled) - set(apps_prev)) & long_running) + sorted(
+    apps_start_long = sorted(
+        (set(want_enabled) - set(apps_prev)) & long_running
+    ) + sorted(
         n
         for n in want_enabled
         if n in long_running
@@ -860,9 +870,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         # Without this, enable/restart of a first-converged quadlet fails
         # (unit unknown until the next reboot).
         gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator"
-        if any(
-            p.startswith(("quadlets/", "timers/", "services/")) for p in changed
-        ):
+        if any(p.startswith(("quadlets/", "timers/", "services/")) for p in changed):
             if os.path.isfile(gen_script) and os.access(gen_script, os.X_OK):
                 try:
                     run_cmd([gen_script, "/run/systemd/system"], "runtime unit sync")
@@ -947,8 +955,14 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             receipt["notes"].append(note)
             try:
                 listed = run_cmd(
-                    [PODMAN, "images", "--filter", "dangling=true", "--format",
-                     "{{.ID}} {{.CreatedAt}}"],
+                    [
+                        PODMAN,
+                        "images",
+                        "--filter",
+                        "dangling=true",
+                        "--format",
+                        "{{.ID}} {{.CreatedAt}}",
+                    ],
                     "list dangling",
                 )
                 _ = listed

@@ -293,7 +293,11 @@ def extract_allowlisted(tarball: str, staging: str) -> list[str]:
                     fh.write(chunk)
             # Least-privilege staging modes (PM-9): site.yaml is 0600, only
             # root reads the declaration.
-            mode = 0o600 if dest_rel == "site.yaml" or dest_rel.startswith("secrets/") else 0o644
+            mode = (
+                0o600
+                if dest_rel == "site.yaml" or dest_rel.startswith("secrets/")
+                else 0o644
+            )
             os.chmod(dest, mode)
             placed.append(dest_rel)
     return placed
@@ -420,7 +424,9 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 staged_data = _schema.load_yaml_no_dup(staged_yaml)
             except ValueError as exc:
-                err(f"fetched site.yaml duplicate key: {exc} (keeping live declaration)")
+                err(
+                    f"fetched site.yaml duplicate key: {exc} (keeping live declaration)"
+                )
                 return 1
             schema_errors = _schema.validate(staged_data)
             if schema_errors:

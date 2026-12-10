@@ -198,7 +198,9 @@ def _validate_apps(apps: object, errors: list[str]) -> None:
                 if isinstance(cap, str) and not _CAP_RE.match(cap):
                     errors.append(f"{where}.capabilities: bad name {cap!r}")
             if "ALL" in capabilities:
-                errors.append(f"{where}.capabilities: ALL is forbidden (least privilege)")
+                errors.append(
+                    f"{where}.capabilities: ALL is forbidden (least privilege)"
+                )
         config = app.get("config", {})
         if not isinstance(config, dict) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in config.items()
@@ -207,12 +209,15 @@ def _validate_apps(apps: object, errors: list[str]) -> None:
         else:
             for key, value in config.items():
                 if not _CONFIG_KEY_RE.match(key):
-                    errors.append(f"{where}.config: bad key {key!r} (lowercase snake_case)")
+                    errors.append(
+                        f"{where}.config: bad key {key!r} (lowercase snake_case)"
+                    )
                 if "\n" in value or "\r" in value:
                     errors.append(f"{where}.config.{key}: must not contain newlines")
-                if key in ("exec", "volume", "publish", "requires_mounts_for"):
-                    if any(c in value for c in (";", "$", "`", "|", "&", "\n")):
-                        errors.append(f"{where}.config.{key}: unsafe characters")
+                if key in ("exec", "volume", "publish", "requires_mounts_for") and any(
+                    c in value for c in (";", "$", "`", "|", "&", "\n")
+                ):
+                    errors.append(f"{where}.config.{key}: unsafe characters")
         secrets_ref = app.get("secrets_ref")
         if secrets_ref is not None:
             if not isinstance(secrets_ref, str) or not secrets_ref.endswith(
@@ -293,7 +298,9 @@ def validate(data: object) -> list[str]:
             # The fetcher allowlist carries exactly one admin key name; any
             # other ref would never arrive, so refuse it here.
             if admin.get("ssh_key_ref") != "admin.pub":
-                errors.append('system.admin.ssh_key_ref: must be "admin.pub" (fetch allowlist)')
+                errors.append(
+                    'system.admin.ssh_key_ref: must be "admin.pub" (fetch allowlist)'
+                )
         network = system.get("network")
         if not isinstance(network, dict):
             errors.append("system.network: must be a map")
@@ -341,7 +348,9 @@ def validate(data: object) -> list[str]:
                 # arbitrary ref would never arrive on the host, so refuse it
                 # at validation time instead of converging toward a file that
                 # pull-GitOps can never deliver.
-                want = "datasets.yaml" if key == "datasets_ref" else "snapshot-policy.yaml"
+                want = (
+                    "datasets.yaml" if key == "datasets_ref" else "snapshot-policy.yaml"
+                )
                 if ref != want:
                     errors.append(f"storage.{key}: must be {want!r} (fetch allowlist)")
 
@@ -356,9 +365,10 @@ def validate(data: object) -> list[str]:
         if not isinstance(release, str) or not _RELEASE_RE.match(release):
             errors.append("base_image.release: must look like v0.1.0-alpha.13")
         pin = base_image.get("sha256")
-        if pin is not None:
-            if not isinstance(pin, str) or not re.match(r"^[0-9a-f]{64}$", pin):
-                errors.append("base_image.sha256: must be 64 lowercase hex")
+        if pin is not None and (
+            not isinstance(pin, str) or not re.match(r"^[0-9a-f]{64}$", pin)
+        ):
+            errors.append("base_image.sha256: must be 64 lowercase hex")
 
     if data["reboot_policy"] not in ("manual", "maintenance-window", "immediate"):
         errors.append("reboot_policy: must be manual, maintenance-window or immediate")

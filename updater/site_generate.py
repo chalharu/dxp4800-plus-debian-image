@@ -513,7 +513,9 @@ def gen_notify(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
     empty = [
         line.split("=", 1)[0]
         for line in dotenv.splitlines()
-        if "=" in line and not line.startswith("#") and not line.split("=", 1)[1].strip()
+        if "=" in line
+        and not line.startswith("#")
+        and not line.split("=", 1)[1].strip()
     ]
     if empty:
         raise RuntimeError("notify secrets has empty values: " + ", ".join(empty))

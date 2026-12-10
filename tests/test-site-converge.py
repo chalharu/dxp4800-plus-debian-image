@@ -372,9 +372,7 @@ class ConvergeCase(unittest.TestCase):
         # cover the PB-3 property (pending kept, nothing rejected).
         self.assertIn("awaiting reboot", proc.stdout + proc.stderr)
         self.assertTrue(os.path.isfile(os.path.join(self.state, "pending-base.json")))
-        self.assertFalse(
-            os.path.isfile(os.path.join(self.state, "rejected-base.json"))
-        )
+        self.assertFalse(os.path.isfile(os.path.join(self.state, "rejected-base.json")))
 
     def test_pending_other_boot_is_rejected(self):
         # Same situation one boot later (different boot_id, old release still
@@ -391,12 +389,14 @@ class ConvergeCase(unittest.TestCase):
             )
         doc = base_doc()
         self.env["DXP4800_RELEASE_BASE_URL"] = "file:///nonexistent"
-        proc = self.run_converge(self.write_config(doc))
+        self.run_converge(self.write_config(doc))
         # Pending is gone, the gate fallback is recorded; the run then tries
         # the (unrejected-sha) deploy and fails the fetch against the
         # nonexistent seed URL — the PB-3 assertions are the state files.
         self.assertFalse(os.path.isfile(os.path.join(self.state, "pending-base.json")))
-        with open(os.path.join(self.state, "rejected-base.json"), encoding="utf-8") as fh:
+        with open(
+            os.path.join(self.state, "rejected-base.json"), encoding="utf-8"
+        ) as fh:
             rejected = json.load(fh)
         self.assertEqual(rejected["release"], "v0.1.0-alpha.13")
 

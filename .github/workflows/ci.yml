@@ -879,7 +879,7 @@ jobs:
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y qemu-system-x86 ovmf fdisk btrfs-progs \
-            dosfstools openssh-client systemd-boot-efi
+            dosfstools openssh-client systemd-ukify systemd-boot-efi
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: QEMU deployed-slot acceptance test
         # End-to-end proof of the alpha.6 acceptance criteria on a slot
@@ -955,7 +955,7 @@ jobs:
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y qemu-system-x86 ovmf fdisk btrfs-progs \
-            dosfstools openssh-client systemd-boot-efi
+            dosfstools openssh-client systemd-ukify systemd-boot-efi
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: QEMU host identity (A/B) test
         # Alpha.9 problem 1 end-to-end: both slots must present the same
@@ -1218,15 +1218,15 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
-        # Minimal set for the GitOps loop harness: boot + partition +
-        # btrfs/vfat setup + SSH/SCP probes + bootloader binaries, plus
-        # python3-yaml for the host-side converge/generate runs. No mdadm
-        # (plain-partition disk) and no UKI rebuild (no systemd-ukify).
+        # GitOps loop harness: boot + partition + btrfs/vfat setup + SSH/SCP
+        # probes, update.sh slot deploy (systemd-ukify + bootloader
+        # binaries), plus python3-yaml for the host-side converge runs.
+        # No mdadm (plain-partition disk).
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y qemu-system-x86 ovmf fdisk btrfs-progs \
-            dosfstools openssh-client systemd-boot-efi python3-yaml
+            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: QEMU GitOps loop acceptance test
         # Alpha.13 acceptance: the REAL converge/generate/early-boot code
