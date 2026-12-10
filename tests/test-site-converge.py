@@ -116,6 +116,7 @@ class ConvergeCase(unittest.TestCase):
         self.calls = os.path.join(self.tmp, "calls.log")
         self._stub("podman", "exit 0\n")
         self._stub("systemctl", "exit 0\n")
+        self._stub("timedatectl", "exit 0\n")
         self._stub("update-slot", "exit 0\n")
         self._stubsops()
         self.env = dict(os.environ)
@@ -130,6 +131,7 @@ class ConvergeCase(unittest.TestCase):
                 "DXP4800_UPDATE_SH": os.path.join(self.bin, "update-slot"),
                 "DXP4800_PODMAN_BIN": os.path.join(self.bin, "podman"),
                 "DXP4800_SYSTEMCTL_BIN": os.path.join(self.bin, "systemctl"),
+                "DXP4800_TIMEDATECTL_BIN": os.path.join(self.bin, "timedatectl"),
                 "DXP4800_NO_REBOOT": "1",
                 "DXP4800_ALLOW_ENV": "1",
                 "SOPS_BIN": os.path.join(self.bin, "sops"),
