@@ -586,7 +586,11 @@ echo "==> scenario 2b: long-running app converges on real systemd"
 # notifies readiness + sleeps as the container process).
 ssh_root "printf 'ENC[DUMMY]\n' | sudo tee /persist/user-persist/secrets/iscsi.sops.yaml >/dev/null"
 ssh_root "chmod 600 /persist/user-persist/secrets/iscsi.sops.yaml"
+# Remove apps.json BEFORE the declaration edit so the triggered converge
+# deterministically reads missing state (no rm/startup race): this is the
+# first-converge shape (PM-6 discovery finds nothing running yet).
 RC_BEFORE="$(receipt_count)"
+ssh_root "rm -f /persist/dxp4800-converge/apps.json"
 ssh_root "python3 - <<'PYEOF'
 import yaml
 p = '/persist/user-persist/site.yaml'
@@ -600,8 +604,6 @@ doc['apps'].append({
 open(p, 'w').write(yaml.safe_dump(doc, sort_keys=False))
 PYEOF" \
     || { echo "FAIL: scenario 2b — cannot enable iscsi" >&2; exit 1; }
-ssh_root "rm -f /persist/dxp4800-converge/apps.json"
-RC_BEFORE="$(receipt_count)"
 wait_receipt_count "${RC_BEFORE}" 180 || exit 1
 ssh_root "grep -q 'Network=host' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
     || { echo "FAIL: scenario 2b — iscsi quadlet not rendered (declaration-fixed Network)" >&2; exit 1; }
@@ -614,11 +616,11 @@ ssh_root "grep -q 'AddCapability=DAC_OVERRIDE' /persist/system-persist/current/q
 [[ "$(ssh_root "systemctl is-enabled dxp4800-app-iscsi.service" || true)" == *"enabled"* ]] \
     || { echo "FAIL: scenario 2b — iscsi not enabled (--runtime) on real systemd" >&2;
          echo "--- last receipts:" >&2;
-         ssh_root "for f in \$(ls -t /persist/dxp4800-converge/receipts/*.json | head -n 3); do echo \"== \$f\"; cat \"\$f\"; done" >&2 || true;
+         ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); [print('==', f) or print(open(f).read()) for f in fs[-3:]]\"" >&2 || true;
          echo "--- is-enabled raw:" >&2;
          ssh_root "systemctl is-enabled dxp4800-app-iscsi.service; echo rc=\$?" >&2 || true;
-         echo "--- unit status:" >&2;
-         ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true;
+         echo "--- unit show:" >&2;
+         ssh_root "systemctl show dxp4800-app-iscsi.service -p ActiveState,SubState,Result,ExecMainStatus,UnitFileState,FragmentPath" >&2 || true;
          echo "--- podman stub tail:" >&2;
          ssh_root "tail -n 8 /persist/test-stubs/podman.log" >&2 || true;
          exit 1; }
@@ -628,7 +630,9 @@ ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
 echo "PASS: scenario 2b — iscsi enabled + active via real systemd (apps.json absent)"
 # PM-6: state loss must still stop a disabled long-running app. Disable
 # iscsi, wipe apps.json again: discovery finds the LIVE unit and stops it.
+# (rm before the edit, as above: no rm/startup race.)
 RC_BEFORE="$(receipt_count)"
+ssh_root "rm -f /persist/dxp4800-converge/apps.json"
 ssh_root "python3 - <<'PYEOF'
 import yaml
 p = '/persist/user-persist/site.yaml'
@@ -639,7 +643,6 @@ for a in doc['apps']:
 open(p, 'w').write(yaml.safe_dump(doc, sort_keys=False))
 PYEOF" \
     || { echo "FAIL: scenario 2b — cannot disable iscsi" >&2; exit 1; }
-ssh_root "rm -f /persist/dxp4800-converge/apps.json"
 wait_receipt_count "${RC_BEFORE}" 180 || exit 1
 if ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" 2>/dev/null; then
     echo "FAIL: scenario 2b (PM-6) — disabled iscsi still active after state loss" >&2; exit 1
