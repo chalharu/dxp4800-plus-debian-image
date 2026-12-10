@@ -421,11 +421,12 @@ echo "PASS: fetch timer active (image default schedule)"
 # CONTRACT — args, digest, loud failure — is what the guest proves; GHCR
 # carries no test digests). Real podman would fail the fake test digests
 # before any assertion could run.
-ssh_root "mkdir -p /persist/test-stubs && chmod 777 /persist/test-stubs"
+ssh_root "install -d -m 777 /persist/test-stubs"
 scp -i "${WORK}/admin" -P "${SSHPORT}" -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null "${WORK}/stubs/podman" \
     "gitopsadmin@127.0.0.1:/persist/test-stubs/podman" >/dev/null
-ssh_root "chmod +x /persist/test-stubs/podman && touch /persist/test-stubs/podman.log"
+ssh_root "chmod 755 /persist/test-stubs/podman"
+ssh_root "touch /persist/test-stubs/podman.log"
 ssh_root "mount --bind /persist/test-stubs/podman /usr/bin/podman" \
     || { echo "FAIL: cannot bind-mount stub podman" >&2; exit 1; }
 echo "PASS: stub podman bound (guest pulls go through the contract stub)"
@@ -500,7 +501,7 @@ ssh_root "systemctl start dxp4800-site-converge.path" \
 echo "==> scenario 7: rapid declaration writes must trip StartLimit"
 RC_BEFORE="$(receipt_count)"
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    ssh_root "printf '# flap %s\n' '${i}' | tee -a /persist/user-persist/site.yaml >/dev/null" || true
+    ssh_root "printf '# flap %s\n' '${i}' | sudo tee -a /persist/user-persist/site.yaml >/dev/null" || true
     sleep 2
 done
 sleep 10
@@ -550,7 +551,8 @@ echo "PASS: scenario 4 — boot continues on the kept generation"
 # ============ scenario 5 (missing system-persist -> defaults + record) ========
 echo "==> scenario 5: missing system-persist must boot degraded but healthy"
 wait_ssh_root 300 || exit 1
-ssh_root "rm -rf /persist/system-persist && reboot" >/dev/null 2>&1 || true
+ssh_root "rm -rf /persist/system-persist" >/dev/null 2>&1 || true
+ssh_root "reboot" >/dev/null 2>&1 || true
 wait_boot_count 3 "${TIMEOUT}" || exit 1
 grep -qF "${EARLY_DEGRADED}" "${SERIAL_LOG}" \
     || { echo "FAIL: scenario 5 — degraded line missing on serial" >&2; exit 1; }
