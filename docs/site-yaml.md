@@ -126,7 +126,13 @@ drop-ins directly, but uid/gid lookups (`getpwuid`/`getgrgid`: `id`,
 `sudo`, `ls -l`) require the userdbd daemon, socket-activated via
 `systemd-userdbd.socket` (enabled in the image skeleton under
 `sockets.target.wants`). SSH keys stay out of userdb: sshd reads
-user-owned `/run/dxp4800/keys/%u` after setuid.
+user-owned `/run/dxp4800/keys/%u` after setuid. Sudo follows the same
+read-only-slot logic: no boot-time step could write `/etc/sudoers.d`, so
+the image bakes `/etc/sudoers.d/50-site-admin` granting `#1600`
+(`SITE_ADMIN_UID`) `NOPASSWD: ALL` — uid-based, hence valid for any
+configured admin name and resolvable without NSS. (Alpha.12 wrote a
+name-based line there per deploy via `provision-admin.sh`; the baked
+uid-based rule replaces it for GitOps slots.)
 
 ## Secrets rule
 

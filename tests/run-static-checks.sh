@@ -1155,6 +1155,11 @@ check_grep docs/architecture.md 'NO .After=. ordering' "architecture docs carry 
 check_grep tests/qemu-deployed-slot-test.sh 'rdering cycle' "deployed-slot test fails on ordering cycles"
 check_grep tests/qemu-deployed-slot-test.sh 'TEST_SITE_ORDER_OK' "deployed-slot test proves the dummy site unit ran"
 check_grep tests/qemu-deployed-slot-test.sh 'boot-complete \+ site unit both active' "deployed-slot test proves gate + site unit active in order"
+# Site admin sudo (GitOps slots are read-only; the rule is baked into the
+# image, uid-based so any configured admin name works without NSS).
+check_grep builder/mkosi.skeleton/etc/sudoers.d/50-site-admin '#1600 ALL=\(ALL\) NOPASSWD: ALL' "image bakes uid-based sudoers for the site admin"
+check_grep builder/mkosi.postinst 'chmod 440 "\${SUDOERS_ADMIN}"' "postinst seals the site-admin sudoers 0440"
+check_grep builder/mkosi.postinst 'visudo -c -f /etc/sudoers.d/50-site-admin' "postinst syntax-checks the site-admin sudoers"
 if grep -q '^\[Install\]' builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-autoreboot.service; then
     bad "autoreboot unit must have no [Install] section (OnFailure activation only)"
 else

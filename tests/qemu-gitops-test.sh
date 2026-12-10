@@ -219,12 +219,10 @@ BOOTX64_SRC="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 "${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro false
 FSTAB="${WORK}/mnt/@slot-a/etc/fstab"
 "${SUDO[@]}" sed -i 's/x-systemd\.device-timeout=10/x-systemd.device-timeout=90/' "${FSTAB}"
-# test-only NOPASSWD for the site admin (privileged probes ride `sudo`;
-# root itself stays locked with no key, like production).
-"${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/etc/sudoers.d"
-printf 'gitopsadmin ALL=(ALL) NOPASSWD: ALL\n' \
-    | "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/sudoers.d/99-qemu-test" >/dev/null
-"${SUDO[@]}" chmod 440 "${WORK}/mnt/@slot-a/etc/sudoers.d/99-qemu-test"
+# No test-only sudoers here by design: privileged probes ride the PRODUCT
+# rule (image-baked /etc/sudoers.d/50-site-admin for UID 1600), so a sudo
+# regression fails loudly instead of being masked. Root itself stays
+# locked with no key, like production.
 # Locked-password shadow entry for the userdb admin (test-only): some PAM
 # stacks treat a missing shadow record as unknown. `!` keeps password auth
 # impossible (key-only login, unchanged); it only lets account management
