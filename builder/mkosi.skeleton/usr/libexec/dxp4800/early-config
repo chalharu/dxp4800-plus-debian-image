@@ -178,22 +178,37 @@ if compgen -G "${GEN_DIR}/secrets/*.env" > /dev/null; then
 fi
 
 record_event false "applied generation ${GEN_NAME}"
-# PB-1 replay: the boot-time generator ran before /persist was mounted, so
-# re-run the same linking now that the generation is visible, then reload
-# PID 1 so the generated timers/units exist for the rest of the boot.
-# Best-effort (never fails the boot); failures are recorded, not fatal.
+# PB-1 replay: the boot-time generator may have run before /persist was
+# mounted (late/encrypted persist on hardware), so re-run the same linking
+# now that the generation is visible. The replay is change-gated: an
+# unconditional daemon-reload here races the timers.target transaction and
+# was observed killing one timer start job (smart-collect entered failed
+# state while its siblings started). When the boot generator already linked
+# this generation there is nothing to do and PID 1 is left untouched;
+# only genuinely new links reload, and only still-inactive timers are
+# started (timers.target pulls the rest; a late persist that missed the
+# target is covered by the explicit starts).
 if [[ -x /usr/lib/systemd/system-generators/dxp4800-site-generator ]]; then
+    links_snapshot() {
+        ls -la /run/systemd/system/timers.target.wants \
+            /run/systemd/system/multi-user.target.wants \
+            /run/systemd/system/default.target.wants \
+            /run/containers/systemd 2>/dev/null | md5sum || true
+    }
+    BEFORE_REPLAY="$(links_snapshot)"
     /usr/lib/systemd/system-generators/dxp4800-site-generator \
         /run/systemd/system 2>/dev/null || true
+    AFTER_REPLAY="$(links_snapshot)"
     if command -v systemctl >/dev/null 2>&1; then
-        systemctl daemon-reload 2>/dev/null || true
-        # Timers are pulled by timers.target later; make them known now so
-        # the QEMU reboot assertion (systemctl status on generated timers)
-        # and real boots both see them immediately after early-config.
+        if [[ "${BEFORE_REPLAY}" != "${AFTER_REPLAY}" ]]; then
+            systemctl daemon-reload 2>/dev/null || true
+        fi
         for timer in "${GEN_DIR}"/timers/*.timer; do
             [[ -e "${timer}" ]] || continue
             unit="$(basename "${timer}")"
-            systemctl start "${unit}" 2>/dev/null || true
+            if ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
+                systemctl start "${unit}" 2>/dev/null || true
+            fi
         done
     fi
 fi

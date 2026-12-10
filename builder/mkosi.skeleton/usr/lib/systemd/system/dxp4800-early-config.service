@@ -6,7 +6,10 @@ Documentation=file:/etc/dxp4800/README
 # /persist mount there is no generation, and the boot must continue on
 # image defaults (degraded, recorded in the boot-gate log).
 After=local-fs.target persist.mount
-Before=systemd-networkd.service sshd.service dxp4800-zram.service dxp4800-boot-complete.service
+# The replay inside this script links generated timers before PID 1 loads
+# them; order before their consumers so a change-gated reload (only when
+# the boot generator missed the generation) lands ahead of first use.
+Before=systemd-networkd.service sshd.service dxp4800-zram.service dxp4800-boot-complete.service timers.target
 DefaultDependencies=no
 
 [Service]

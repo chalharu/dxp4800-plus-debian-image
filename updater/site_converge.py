@@ -906,13 +906,20 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 "restart networkd",
             )
         # Changed timers take effect without a reboot: the wants symlinks
-        # only fire at timers.target, so start them explicitly (best effort;
-        # a reboot replays the same state via the generator).
+        # only fire at timers.target, so start explicitly those that are not
+        # already active (best effort; a reboot replays the same state via
+        # the generator).
         for path in changed:
             if path.startswith("timers/") and path.endswith(".timer"):
                 unit = os.path.basename(path)
-                with contextlib.suppress(RuntimeError):
-                    run_cmd([SYSTEMCTL, "start", unit], f"start {unit}")
+                with contextlib.suppress(RuntimeError, OSError):
+                    probe = subprocess.run(
+                        [SYSTEMCTL, "is-active", "--quiet", unit],
+                        capture_output=True,
+                        check=False,
+                    )
+                    if probe.returncode != 0:
+                        run_cmd([SYSTEMCTL, "start", unit], f"start {unit}")
         # PM-17 live key refresh: sshd reads /run/dxp4800/keys (populated by
         # early boot); a key rotation converges the generation but the
         # running sshd would keep the old /run copy until reboot. Refresh

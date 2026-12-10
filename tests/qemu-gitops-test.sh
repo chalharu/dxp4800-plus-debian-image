@@ -549,8 +549,16 @@ echo "PASS: scenario 1 — no reboot on config-only change"
 # (converge syncs /run + reloads; the boot generator alone would have seen
 # no generation before /persist was mounted).
 ssh_root "systemctl list-timers --no-pager --all" > /tmp/scen1-timers.log 2>/dev/null || true
-ssh_root "systemctl status dxp4800-smart-collect.timer --no-pager" >/dev/null 2>&1 \
-    || { echo "FAIL: scenario 1 (PB-1) — generated smart timer not live after converge" >&2; exit 1; }
+if ! ssh_root "systemctl status dxp4800-smart-collect.timer --no-pager" >/tmp/scen1-smart-status.log 2>&1; then
+    echo "FAIL: scenario 1 (PB-1) — generated smart timer not live after converge" >&2
+    echo "--- smart timer file:" >&2
+    ssh_root "cat /persist/system-persist/current/timers/dxp4800-smart-collect.timer" >&2 || true
+    echo "--- smart timer status:" >&2
+    cat /tmp/scen1-smart-status.log >&2 || true
+    echo "--- smart service status:" >&2
+    ssh_root "systemctl status dxp4800-smart-collect.service --no-pager" >&2 || true
+    exit 1
+fi
 echo "PASS: scenario 1 — generated timers live without reboot (PB-1)"
 
 # ============ scenario 2 (digest change -> pull + re-render) ==================
