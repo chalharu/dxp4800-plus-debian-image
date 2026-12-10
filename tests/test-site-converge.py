@@ -198,6 +198,10 @@ class ConvergeCase(unittest.TestCase):
             record = json.load(fh)
             self.assertEqual(record["uid"], 1600)
             self.assertIn("sudo", record["memberOfGroups"])
+        with open(os.path.join(self.system, gen, "userdb", "siteadmin.group")) as fh:
+            group = json.load(fh)
+            self.assertEqual(group["gid"], 1600)
+            self.assertIn("siteadmin", group["members"])
         self.assertTrue(
             os.path.isfile(os.path.join(self.system, gen, "gate", "zfs-pools.conf")),
         )

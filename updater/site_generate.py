@@ -107,7 +107,20 @@ def gen_userdb(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
     blob = json.dumps(record, indent=2, sort_keys=True) + "\n"
     digest = hashlib.sha256(blob.encode()).hexdigest()[:16]
     _ = digest  # name is stable by user; content hash recorded in generation.json
-    return {f"userdb/{user}.user": (blob.encode(), 0o644)}
+    # Companion group record: the admin's primary gid (== uid) must resolve
+    # via getgrgid/initgroups too (id, sudo group checks, ls -l). Without a
+    # group record, only the name lookup succeeds and groups stay numeric.
+    group_record = {
+        "groupName": user,
+        "gid": SITE_ADMIN_UID,
+        "description": "Site admin primary group (GitOps userdb)",
+        "members": [user],
+    }
+    group_blob = json.dumps(group_record, indent=2, sort_keys=True) + "\n"
+    return {
+        f"userdb/{user}.user": (blob.encode(), 0o644),
+        f"userdb/{user}.group": (group_blob.encode(), 0o644),
+    }
 
 
 def gen_gate(data: dict) -> dict[str, tuple[bytes, int]]:

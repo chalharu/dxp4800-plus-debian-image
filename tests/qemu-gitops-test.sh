@@ -254,6 +254,9 @@ echo "TEST-GITOPS-DEBUG: --- userdb sockets/state:"
 ls -la /run/userdb/ 2>&1 || true
 ls -la /run/systemd/userdb/ 2>&1 || echo "(no /run/systemd/userdb: $?)"
 systemctl is-active systemd-userdbd.socket systemd-userdbd.service 2>&1 || true
+systemctl is-enabled systemd-userdbd.socket 2>&1 || true
+ls -la /usr/lib/systemd/systemd-userdbd /usr/bin/userdbctl 2>&1 || true
+systemctl status systemd-userdbd.socket --no-pager --no-legend 2>&1 | head -n 8 || true
 grep -E '^passwd:' /etc/nsswitch.conf 2>&1 || true
 echo "TEST-GITOPS-DEBUG: --- keys:"
 ls -la /run/dxp4800/keys/ 2>&1 || true

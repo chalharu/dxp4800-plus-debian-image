@@ -90,8 +90,15 @@ fi
 
 if compgen -G "${GEN_DIR}/userdb/*.user" > /dev/null; then
     # nss-systemd merges /run/userdb (runtime counterpart of /etc/userdb).
+    # Name lookups are served from these drop-ins directly, but uid/gid
+    # lookups (getpwuid/getgrgid: id, sudo, ls -l) require the userdbd
+    # daemon, socket-activated via systemd-userdbd.socket (enabled in the
+    # image skeleton under sockets.target.wants).
     cp -f "${GEN_DIR}"/userdb/*.user "${RUN}/userdb/" 2>/dev/null || true
-    chmod 644 "${RUN}"/userdb/*.user 2>/dev/null || true
+    if compgen -G "${GEN_DIR}/userdb/*.group" > /dev/null; then
+        cp -f "${GEN_DIR}"/userdb/*.group "${RUN}/userdb/" 2>/dev/null || true
+    fi
+    chmod 644 "${RUN}"/userdb/*.user "${RUN}"/userdb/*.group 2>/dev/null || true
     # Admin home directories live on persist (the slot is read-only).
     # Owner uid comes from the user record itself (single source).
     mkdir -p "${PERSIST}/homes" 2>/dev/null || true

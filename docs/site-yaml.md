@@ -110,6 +110,19 @@ from user-persist. Generation failures keep the old generation
 (last-known-good); boots without a usable generation run on image defaults
 and record the degradation in the gate log + notify.
 
+## Identity rule (userdb, no /etc/passwd writes)
+
+The site admin is a systemd-userdb identity, never an `/etc/passwd` entry
+(slots stay read-only; the admin home lives on persist). Each generation
+carries `userdb/<user>.user` plus the companion `userdb/<user>.group`
+(primary gid == uid, so `getgrgid`/group membership resolves too); early
+boot copies both into `/run/userdb/`. Name lookups are served from those
+drop-ins directly, but uid/gid lookups (`getpwuid`/`getgrgid`: `id`,
+`sudo`, `ls -l`) require the userdbd daemon, socket-activated via
+`systemd-userdbd.socket` (enabled in the image skeleton under
+`sockets.target.wants`). SSH keys stay out of userdb: sshd reads
+user-owned `/run/dxp4800/keys/%u` after setuid.
+
 ## Secrets rule
 
 Plaintext credentials never appear in YAML. `*_ref` fields point at files
