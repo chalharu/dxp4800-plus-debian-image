@@ -692,7 +692,20 @@ echo "PASS: scenario 4 — boot continues on the kept generation"
 echo "==> scenario 5: missing system-persist must boot degraded but healthy"
 wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
 ssh_root "rm -rf /persist/system-persist" >/dev/null 2>&1 || true
+ssh_root "test ! -e /persist/system-persist" \
+    || { echo "FAIL: scenario 5 — system-persist not removed" >&2; exit 1; }
+echo "PASS: scenario 5 — system-persist removed"
+REBOOTS_BEFORE="$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)"
 ssh_root "reboot" >/dev/null 2>&1 || true
+# Verify the reboot actually initiated: a fire-and-forget reboot that never
+# lands otherwise degrades into a blind 30-minute boot wait.
+REBOOT_BY=$((SECONDS + 120))
+while [[ "$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)" -le "${REBOOTS_BEFORE}" ]]; do
+    if (( SECONDS >= REBOOT_BY )); then
+        echo "FAIL: scenario 5 — reboot never initiated" >&2; exit 1
+    fi
+    sleep 5
+done
 wait_boot_count 3 "${TIMEOUT}" || exit 1
 grep -qF "${EARLY_DEGRADED}" "${SERIAL_LOG}" \
     || { echo "FAIL: scenario 5 — degraded line missing on serial" >&2; exit 1; }
