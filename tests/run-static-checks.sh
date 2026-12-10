@@ -1723,14 +1723,17 @@ if [[ -n "${REAL_IN_EXAMPLE}" ]]; then
 else
     ok "public example carries no real site values (dummy shape)"
 fi
-# Every generated timer must trigger a shipped unit (static service or
-# quadlet target): compare generation timer names against static units.
+# Every generated timer must trigger a unit that is actually INSTALLED in
+# the image (site-services/units/ staged by mkosi.build, or the skeleton
+# for image services like site-fetch). A repo-tree-only .service (the old
+# smart-collect location) passes a naive find but leaves the guest timer
+# refusing to start ("unit to trigger not loaded").
 GEN_TIMERS="$(grep -rhoE 'timers/dx[a-z0-9-]+\.timer' updater/site_generate.py | sed 's#timers/##; s#\.timer##' | sort -u)"
 TIMER_OK=1
 for t in ${GEN_TIMERS}; do
-    FOUND_UNIT="$(find site-services builder/mkosi.skeleton -name "${t}.service" -print -quit 2>/dev/null || true)"
+    FOUND_UNIT="$(find site-services/units builder/mkosi.skeleton -name "${t}.service" -print -quit 2>/dev/null || true)"
     if [[ -z "${FOUND_UNIT}" ]]; then
-        echo "generated timer without a static service: ${t}"
+        echo "generated timer without an IMAGE-INSTALLED service: ${t}"
         TIMER_OK=0
     fi
 done
