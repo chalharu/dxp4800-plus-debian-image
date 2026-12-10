@@ -480,7 +480,9 @@ echo "PASS: fetch timer active (image default schedule)"
 
 # Sudo probe (must succeed: every privileged step below rides `sudo`;
 # a failure here names the cause instead of failing later obscurely).
-ssh_admin "id; sudo -n true; rc=$?; echo SUDO_RC=$rc; sudo -n -l" || true
+ssh_admin "id" || true
+if ssh_admin "sudo -n true"; then echo "SUDO_OK"; else echo "SUDO_FAIL"; fi
+ssh_admin "sudo -n -l" || true
 
 # Bind a stub podman over the binary for all in-guest converges (the pull
 # CONTRACT — args, digest, loud failure — is what the guest proves; GHCR
