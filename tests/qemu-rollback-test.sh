@@ -188,7 +188,10 @@ else
     # prove the same functional fallback (the tries/counter asserts still
     # catch real defects). Must stay below TIMEOUT.
     STUCK_AFTER=$((STUCK_AFTER * 3))
-    echo "note: no KVM, STUCK_AFTER scaled to ${STUCK_AFTER}s" >&2
+    # The outer deadline must cover the scaled guard: TCG needs more than
+    # the CI-passed 600s for three failed tries plus the fallback boot.
+    TIMEOUT=$((TIMEOUT * 2))
+    echo "note: no KVM, STUCK_AFTER scaled to ${STUCK_AFTER}s, TIMEOUT to ${TIMEOUT}s" >&2
 fi
 
 # --- disk + deploy -----------------------------------------------------------

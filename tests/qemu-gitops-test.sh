@@ -597,11 +597,21 @@ ssh_root "systemctl start dxp4800-site-converge.path" \
 # ============ scenario 7 (path firing + StartLimit) ==========================
 echo "==> scenario 7: rapid declaration writes must trip StartLimit"
 RC_BEFORE="$(receipt_count)"
-for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+# Flap until the limiter trips (bounded): each converge takes seconds
+# (pulls, daemon-reload), so triggers coalesce and a fixed write count
+# cannot guarantee Burst+1 starts. Sustained flapping must still trip
+# StartLimitIntervalSec=300/Burst=5 — that boundedness is the property.
+FLAP_END=$((SECONDS + 150))
+i=0
+while true; do
+    i=$((i + 1))
     ssh_root "printf '# flap %s\n' '${i}' | sudo tee -a /persist/user-persist/site.yaml >/dev/null" || true
+    SVC_PROBE="$(ssh_root "systemctl status dxp4800-site-converge.service" 2>/dev/null || true)"
+    if grep -q "start-limit-hit" <<< "${SVC_PROBE}"; then break; fi
+    if (( SECONDS >= FLAP_END )); then break; fi
     sleep 2
 done
-sleep 10
+sleep 5
 SVC_STATUS="$(ssh_root "systemctl status dxp4800-site-converge.service" 2>/dev/null || true)"
 if grep -q "start-limit-hit" <<< "${SVC_STATUS}"; then
     echo "PASS: scenario 7 — StartLimit trip visible (flapping converge bounded)"
