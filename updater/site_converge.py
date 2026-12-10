@@ -33,12 +33,13 @@ import datetime
 import hashlib
 import json
 import os
-import yaml
 import shutil
 import subprocess
 import sys
 import tempfile
 import urllib.request
+
+import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import site_generate

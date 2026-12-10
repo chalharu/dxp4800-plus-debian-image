@@ -34,13 +34,14 @@ import base64
 import contextlib
 import json
 import os
-import yaml
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import urllib.request
+
+import yaml
 
 API = os.environ.get("DXP4800_GITHUB_API", "https://api.github.com")
 
