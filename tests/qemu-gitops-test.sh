@@ -528,12 +528,18 @@ echo "PASS: stub podman bound (guest pulls go through the contract stub)"
 
 # ============ scenario 1 (config-only change, no reboot) ======================
 echo "==> scenario 1: threshold edit must converge without reboot"
+diag_last_receipt() { # ground truth for converge outcome (all scenarios use this)
+    ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); print('LAST-RECEIPT', fs[-1]); print(' refused:', d.get('refused')); print(' notes:', d.get('notes')); print(' base_action:', d.get('base_action'), 'changed:', d.get('changed'))\"" || true
+}
 UPTIME_BEFORE="$(ssh_root "cut -d. -f1 /proc/uptime" || true)"
 RC_BEFORE="$(receipt_count)"
 ssh_root "sed -i 's/interval: 5min/interval: 10min/' /persist/user-persist/site.yaml"
 wait_receipt_count "${RC_BEFORE}" 120 || exit 1
+diag_last_receipt
 grep -q "OnUnitActiveSec=10min" <(ssh_root "cat /persist/system-persist/current/timers/dxp4800-tempmon.timer" || true) \
-    || { echo "FAIL: scenario 1 — timer not re-rendered" >&2; exit 1; }
+    || { echo "FAIL: scenario 1 — timer not re-rendered" >&2;
+         ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 40" >&2 || true;
+         exit 1; }
 echo "PASS: scenario 1 — declaration change converged live"
 UPTIME_AFTER="$(ssh_root "cut -d. -f1 /proc/uptime" || true)"
 [[ "${UPTIME_AFTER}" -ge "${UPTIME_BEFORE}" ]] \
