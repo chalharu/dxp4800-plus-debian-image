@@ -1688,6 +1688,7 @@ echo "== GitOps loop (converge, generate, early boot, fetch) =="
 # public code, and every generated timer has a unit to trigger.
 check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops QEMU test covers all seven scenarios"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the gitops QEMU test"
+check_grep .github/workflows/ci.yml 'Probe acceleration' "ci records the KVM/TCG measurement (timeout rationale)"
 if grep -q 'qemu-mechanism' .github/workflows/ci.yml \
     || compgen -G 'tests/qemu-mechanism*' > /dev/null \
     || compgen -G 'deploy/*.sh' > /dev/null; then

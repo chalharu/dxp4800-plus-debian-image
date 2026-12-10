@@ -1194,11 +1194,23 @@ jobs:
   qemu-gitops:
     name: QEMU GitOps loop acceptance test
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    # Empirical ceiling (see PR body): the loop takes ~5-9 min on TCG
+    # (measured, incl. the PB-1/PB-2/PB-6 scenario additions). 30 min is
+    # ~3-6x headroom; a hung TCG fails 10 min earlier than the old 40.
+    # Tightening further risks timeout-rerun cycles (scenario C hit the
+    # 20-min ceiling once under TCG) which cost more than the timeout.
+    timeout-minutes: 30
     needs: [build]
     permissions:
       contents: read
     steps:
+      - name: Probe acceleration (KVM/TCG measurement for the record)
+        # Runs BEFORE the QEMU install below (no qemu binary needed):
+        # records whether /dev/kvm exists so the PR body can cite why the
+        # loop runs on TCG. The harness itself uses -enable-kvm whenever
+        # the device is readable (see qemu-*-test.sh KVM_ARGS).
+        run: |
+          ls -la /dev/kvm 2>&1 || echo "NO-KVM: TCG fallback (see PR body)"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
