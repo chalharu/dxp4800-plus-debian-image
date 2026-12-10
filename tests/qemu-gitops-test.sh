@@ -638,7 +638,13 @@ fi
 ssh_root "systemctl reset-failed dxp4800-site-converge.service" || true
 RC_RECOVER="$(receipt_count)"
 ssh_root "printf '# flap recovery probe\n' | sudo tee -a /persist/user-persist/site.yaml >/dev/null" || true
-wait_receipt_count "${RC_RECOVER}" 180 || exit 1
+wait_receipt_count "${RC_RECOVER}" 180 || {
+    echo "--- converge service+path status after recovery wait:" >&2
+    ssh_root "systemctl status dxp4800-site-converge.service dxp4800-site-converge.path --no-pager" >&2 || true
+    echo "--- converge journal tail:" >&2
+    ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 30" >&2 || true
+    exit 1
+}
 echo "PASS: scenario 7 — limiter reset, path unit fires again"
 
 # ============ scenario 4 (broken YAML keeps old generation + boot) ============
