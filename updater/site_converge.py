@@ -181,6 +181,15 @@ def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
                 if rel == f"secrets/{app_name}.env":
                     with contextlib.suppress(OSError):
                         os.chown(dest, uid, uid)
+            # sshd reads keys/<user> AFTER setuid to the user: the file
+            # must be user-owned (a root-owned 0600 fails closed here).
+            if rel.startswith("keys/"):
+                with contextlib.suppress(OSError):
+                    os.chown(
+                        dest,
+                        site_generate.SITE_ADMIN_UID,
+                        site_generate.SITE_ADMIN_UID,
+                    )
         meta_blob = json.dumps(meta, indent=2, sort_keys=True) + "\n"
         with open(
             os.path.join(staging, "generation.json"),

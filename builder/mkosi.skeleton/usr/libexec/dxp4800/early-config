@@ -107,7 +107,10 @@ if compgen -G "${GEN_DIR}/userdb/*.user" > /dev/null; then
 fi
 
 if compgen -G "${GEN_DIR}/keys/*" > /dev/null; then
-    cp -f "${GEN_DIR}"/keys/* "${RUN}/dxp4800/keys/" 2>/dev/null || true
+    # -p: preserve the converger-set ownership (sshd reads the key file
+    # AFTER setuid to the user, so it must stay user-owned).
+    cp -fp "${GEN_DIR}"/keys/* "${RUN}/dxp4800/keys/" 2>/dev/null \
+        || cp -f "${GEN_DIR}"/keys/* "${RUN}/dxp4800/keys/" 2>/dev/null || true
     chmod 600 "${RUN}"/dxp4800/keys/* 2>/dev/null || true
 fi
 

@@ -234,6 +234,15 @@ class ConvergeCase(unittest.TestCase):
         self.assertTrue(
             os.path.isfile(os.path.join(self.system, gen, "keys", "siteadmin")),
         )
+        # sshd reads the staged key AFTER setuid: user-owned 0600 (the
+        # converger chowns when root; fixtures run unprivileged, so only
+        # the mode is asserted here — the QEMU login proves ownership).
+        self.assertEqual(
+            stat.S_IMODE(
+                os.stat(os.path.join(self.system, gen, "keys", "siteadmin")).st_mode,
+            ),
+            0o600,
+        )
         # borg disabled: no env, no timer
         self.assertFalse(
             os.path.isfile(
