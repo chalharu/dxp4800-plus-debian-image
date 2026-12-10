@@ -421,6 +421,19 @@ class ConvergeCase(unittest.TestCase):
         self.assertFalse(os.path.isfile(os.path.join(self.state, "pending-base.json")))
         self.assertIn("superseded", proc.stdout)
 
+    def test_lock_timeout_is_loud_not_fake_success(self):
+        # A second trigger that cannot get the lock must fail LOUD (rc 1),
+        # never report success (rc 0) without converging.
+        import fcntl
+
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "converge.lock"), "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            self.env["DXP4800_LOCK_WAIT"] = "2"
+            proc = self.run_converge(self.write_config(base_doc()))
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("timed out", proc.stderr + proc.stdout)
+
     def test_rejected_base_not_retried(self):
         self.env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"
         config = self.write_config(base_doc())

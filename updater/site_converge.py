@@ -146,20 +146,39 @@ def current_boot_id() -> str:
 
 
 def acquire_lock():
-    """Serialize convergers (PM-8): path unit + fetch timer + hand runs."""
+    """Serialize convergers (PM-8): path unit + fetch timer + hand runs.
+
+    Blocking with a loud timeout (never a fake success): a second trigger
+    that arrived while its predecessor still converges must wait and then
+    converge the LATEST declaration — not skip with exit 0 (which would
+    report "converged" without looking at the file) and not fail either
+    (which would pollute receipts with false failures under overlap).
+    """
     import fcntl
+    import time
 
     os.makedirs(STATE_DIR, exist_ok=True)
     lock_path = os.path.join(STATE_DIR, "converge.lock")
-    # The fd must stay open past return (the lock lives as long as the
-    # process holds it); closed by the caller in main's finally.
     fh = open(lock_path, "w", encoding="utf-8")  # noqa: SIM115
     try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        fh.close()
-        return None
-    return fh
+        wait_secs = int(os.environ.get("DXP4800_LOCK_WAIT", "180"))
+    except ValueError:
+        wait_secs = 180
+    deadline = time.monotonic() + max(wait_secs, 1)
+    first = True
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            pass
+        if first:
+            log("another converge is running; waiting for the lock")
+            first = False
+        if time.monotonic() >= deadline:
+            fh.close()
+            return None
+        time.sleep(1)
 
 
 def norm_release(value: str | None) -> str | None:
@@ -446,8 +465,8 @@ def main(argv: list[str] | None = None) -> int:
 
     lockfh = acquire_lock()
     if lockfh is None:
-        err("another converge is running (lock held); exiting")
-        return 0
+        err("another converge is running and the lock wait timed out (nothing changed)")
+        return 1
     try:
         return _converge(args, receipt, stamp)
     finally:
