@@ -250,11 +250,11 @@ check_converge() {
         fi
         last="${f}"
         case "${f}" in
+            *-unit-failed.json) failed=$((failed + 1)) ;;
             *-failed.json) failed=$((failed + 1)) ;;
             *-invalid.json) invalid=$((invalid + 1)) ;;
             *-nochange.json) nochange=$((nochange + 1)) ;;
             *-paused.json) nochange=$((nochange + 1)) ;;
-            *-unit-failed.json) failed=$((failed + 1)) ;;
             *) ok=$((ok + 1)) ;;
         esac
     done
