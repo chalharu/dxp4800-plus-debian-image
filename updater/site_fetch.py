@@ -34,6 +34,7 @@ import base64
 import contextlib
 import json
 import os
+import yaml
 import subprocess
 import sys
 import tarfile
@@ -81,10 +82,10 @@ def load_simple_kv(path: str) -> dict:
 
 def load_fetch_params(site_yaml: str | None, defaults: str) -> dict:
     if site_yaml and os.path.isfile(site_yaml):
-        import yaml
-
         with open(site_yaml, encoding="utf-8") as fh:
             data = yaml.safe_load(fh) or {}
+        if not isinstance(data, dict):
+            raise ValueError(f"site YAML top level must be a map: {site_yaml}")
         fetch = data.get("fetch") or {}
         return {
             "repo": str(fetch.get("repo", "")),
@@ -243,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         params = load_fetch_params(args.site_yaml, args.defaults)
-    except Exception as exc:
+    except (yaml.YAMLError, UnicodeDecodeError, OSError, ValueError) as exc:
         err(f"cannot read fetch params: {exc}")
         return 1
     repo = str(params.get("repo") or "")

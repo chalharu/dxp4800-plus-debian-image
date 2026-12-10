@@ -164,7 +164,7 @@ def cmd_exchange(args):
     try:
         with urllib.request.urlopen(req, timeout=NET_TIMEOUT) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:
+    except urllib.error.URLError as exc:
         status = getattr(exc, "code", None)
         hint = f" (HTTP {status})" if status else ""
         die(f"token exchange failed{hint} ({type(exc).__name__})", code=1)

@@ -253,7 +253,10 @@ class ConvergeCase(unittest.TestCase):
         self.assertFalse(
             os.path.isfile(
                 os.path.join(
-                    self.system, gen, "quadlets", "dxp4800-app-borg.container"
+                    self.system,
+                    gen,
+                    "quadlets",
+                    "dxp4800-app-borg.container",
                 ),
             ),
         )

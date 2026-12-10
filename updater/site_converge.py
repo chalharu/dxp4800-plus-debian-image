@@ -33,6 +33,7 @@ import datetime
 import hashlib
 import json
 import os
+import yaml
 import shutil
 import subprocess
 import sys
@@ -268,7 +269,7 @@ def notify_summary(subject: str, body: str) -> str:
         if proc.returncode != 0:
             return "notify FAILED (recorded, converge unaffected)"
         return "notify sent"
-    except Exception as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
         return f"notify FAILED ({exc}; recorded, converge unaffected)"
 
 
@@ -303,12 +304,10 @@ def main(argv: list[str] | None = None) -> int:
         err(f"config not found: {args.config} (nothing changed)")
         return 2
     try:
-        import yaml
-
         with open(args.config, "rb") as fh:
             raw = fh.read()
         data = yaml.safe_load(raw)
-    except Exception as exc:
+    except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
         err(f"config unreadable: {exc} (nothing changed)")
         return 2
 
@@ -494,7 +493,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             run_cmd([PODMAN, "pull", want_images[name]], f"pull {name}")
             pulled.append(name)
-        except Exception as exc:
+        except (RuntimeError, OSError) as exc:
             err(str(exc))
             receipt["refused"].append(f"app {name}: pull failed")
             write_receipt(f"converge-{stamp}-failed.json", receipt)
@@ -509,7 +508,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             try:
                 tarball_path, tarball_hex = fetch_base_release(want_release, workdir)
-            except Exception as exc:
+            except (RuntimeError, urllib.error.URLError, OSError) as exc:
                 err(f"base fetch failed: {exc} (nothing deployed)")
                 receipt["refused"].append(f"base {want_release}: fetch failed")
                 write_receipt(f"converge-{stamp}-failed.json", receipt)
