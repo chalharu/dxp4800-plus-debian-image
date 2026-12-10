@@ -602,6 +602,7 @@ RC_BEFORE="$(receipt_count)"
 # cannot guarantee Burst+1 starts. Sustained flapping must still trip
 # StartLimitIntervalSec=300/Burst=5 — that boundedness is the property.
 FLAP_END=$((SECONDS + 150))
+RESTARTS_BEFORE="$(ssh_root "systemctl show dxp4800-site-converge.service -p NRestarts --value" || true)"
 i=0
 while true; do
     i=$((i + 1))
@@ -613,10 +614,15 @@ while true; do
 done
 sleep 5
 SVC_STATUS="$(ssh_root "systemctl status dxp4800-site-converge.service" 2>/dev/null || true)"
+RESTARTS_AFTER="$(ssh_root "systemctl show dxp4800-site-converge.service -p NRestarts --value" || true)"
+echo "scenario 7 flap stats: writes=${i} restarts=${RESTARTS_BEFORE}->${RESTARTS_AFTER} receipts=$(receipt_count)"
 if grep -q "start-limit-hit" <<< "${SVC_STATUS}"; then
     echo "PASS: scenario 7 — StartLimit trip visible (flapping converge bounded)"
 else
-    echo "FAIL: scenario 7 — no StartLimit trip after 12 rapid writes" >&2; exit 1
+    echo "FAIL: scenario 7 — no StartLimit trip after ${i} rapid writes" >&2
+    echo "--- converge service status on failure:" >&2
+    echo "${SVC_STATUS}" >&2
+    exit 1
 fi
 ssh_root "systemctl reset-failed dxp4800-site-converge.service" || true
 wait_receipt_count "${RC_BEFORE}" 180 || exit 1
