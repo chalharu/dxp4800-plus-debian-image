@@ -1031,12 +1031,15 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         # Without this, enable/restart of a first-converged quadlet fails
         # (unit unknown until the next reboot).
         gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator"
-        if any(p.startswith(("quadlets/", "timers/", "services/")) for p in changed):
-            if os.path.isfile(gen_script) and os.access(gen_script, os.X_OK):
-                try:
-                    run_cmd([gen_script, "/run/systemd/system"], "runtime unit sync")
-                except RuntimeError as exc:
-                    receipt["notes"].append(f"runtime unit sync skipped: {exc}")
+        if (
+            any(p.startswith(("quadlets/", "timers/", "services/")) for p in changed)
+            and os.path.isfile(gen_script)
+            and os.access(gen_script, os.X_OK)
+        ):
+            try:
+                run_cmd([gen_script, "/run/systemd/system"], "runtime unit sync")
+            except RuntimeError as exc:
+                receipt["notes"].append(f"runtime unit sync skipped: {exc}")
         # PB-2: generated units are enabled BY the generator (its
         # default.target.wants symlink IS the enablement; `systemctl
         # enable` refuses generated units with "transient or generated").
