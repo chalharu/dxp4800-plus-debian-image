@@ -388,6 +388,11 @@ SOPSEOF
 # systemd; podman stays stubbed in the guest via bind-mount for phases 2+).
 mkdir -p "${WORK}/stubs"
 printf '#!/usr/bin/env bash\necho "podman $@" >> "%s/host-podman.log"\nexit 0\n' "${WORK}" > "${WORK}/stubs/podman"
+# Guest twin with the in-guest log path baked in: the host stub above
+# carries ${WORK} (meaningless inside the guest), so scp'ing it would
+# silently log nowhere while still exiting 0 (scenario 2's digest grep
+# would fail on an always-empty podman.log).
+printf '#!/usr/bin/env bash\necho "podman $@" >> /persist/test-stubs/podman.log\nexit 0\n' > "${WORK}/stubs/podman-guest"
 printf '#!/usr/bin/env bash\necho "systemctl $@" >> "%s/host-systemctl.log"\nexit 0\n' "${WORK}" > "${WORK}/stubs/systemctl"
 chmod +x "${WORK}/stubs"/podman "${WORK}/stubs/systemctl"
 : > "${WORK}/host-podman.log"; : > "${WORK}/host-systemctl.log"
@@ -515,7 +520,7 @@ echo "PASS: fetch timer active (image default schedule)"
 # before any assertion could run.
 ssh_root "install -d -m 777 /persist/test-stubs"
 scp -i "${WORK}/admin" -P "${SSHPORT}" -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null "${WORK}/stubs/podman" \
+    -o UserKnownHostsFile=/dev/null "${WORK}/stubs/podman-guest" \
     "gitopsadmin@127.0.0.1:/persist/test-stubs/podman" >/dev/null
 ssh_root "chmod 755 /persist/test-stubs/podman"
 ssh_root "touch /persist/test-stubs/podman.log"

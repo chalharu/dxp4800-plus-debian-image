@@ -184,6 +184,11 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     KVM_ARGS=(-enable-kvm)
 else
     echo "warning: /dev/kvm not usable; falling back to TCG (slower)" >&2
+    # TCG boots several times slower; scale the stuck guard so slow runners
+    # prove the same functional fallback (the tries/counter asserts still
+    # catch real defects). Must stay below TIMEOUT.
+    STUCK_AFTER=$((STUCK_AFTER * 3))
+    echo "note: no KVM, STUCK_AFTER scaled to ${STUCK_AFTER}s" >&2
 fi
 
 # --- disk + deploy -----------------------------------------------------------

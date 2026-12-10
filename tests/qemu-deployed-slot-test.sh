@@ -389,6 +389,14 @@ while true; do
         else
             echo "PASS: no ordering cycle on serial"
         fi
+        # The dummy unit runs After=boot-complete, so on slow runners (TCG
+        # without KVM) it may not have printed yet when boot-complete is
+        # first observed: poll boundedly instead of single-shot.
+        DUMMY_START="${SECONDS}"
+        while ! grep -qF "TEST_SITE_ORDER_OK" "${SERIAL_LOG}" 2>/dev/null; do
+            (( SECONDS - DUMMY_START >= 180 )) && break
+            sleep 5
+        done
         if grep -qF "TEST_SITE_ORDER_OK" "${SERIAL_LOG}" 2>/dev/null; then
             echo "PASS: dummy site unit ran (gate-watch shape survived)"
         else
