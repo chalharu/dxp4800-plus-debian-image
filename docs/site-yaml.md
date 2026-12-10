@@ -120,12 +120,13 @@ Upstream DropIn design resolves by NAME via the `<name>` spelling but by
 ID (`getpwuid`/`getgrgid`: `id`, `sudo`, `ls -l`) only via a numeric
 `<uid>.user`/`<gid>.group` spelling — it opens that filename and never
 scans file contents. The converger therefore ships both spellings with
-identical content; the numeric aliases carry no separate identity (early
-boot skips numeric stems when provisioning homes). Name lookups are served from those
-drop-ins directly, but uid/gid lookups (`getpwuid`/`getgrgid`: `id`,
-`sudo`, `ls -l`) require the userdbd daemon, socket-activated via
-`systemd-userdbd.socket` (enabled in the image skeleton under
-`sockets.target.wants`). SSH keys stay out of userdb: sshd reads
+identical content; the numeric aliases carry no separate identity
+(early boot skips numeric stems when provisioning homes). Name lookups
+are served from those drop-ins directly, but uid/gid lookups
+(`getpwuid`/`getgrgid`: `id`, `sudo`, `ls -l`) require the userdbd
+daemon, socket-activated via `systemd-userdbd.socket` (enabled in the
+image skeleton under `sockets.target.wants`). SSH keys stay out of
+userdb: sshd reads
 user-owned `/run/dxp4800/keys/%u` after setuid. Sudo follows the same
 read-only-slot logic: no boot-time step could write `/etc/sudoers.d`, so
 the image bakes `/etc/sudoers.d/50-site-admin` granting `#1600`
