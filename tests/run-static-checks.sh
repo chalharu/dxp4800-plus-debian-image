@@ -1747,6 +1747,12 @@ check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.p
 # declarations ride along in app-declarations/ (same versioning).
 check_grep builder/mkosi.build 'app_contract' "image stages the contract loader (guest validation needs it)"
 check_grep builder/mkosi.build 'app-declarations' "image stages the app declarations (guest generation needs them)"
+# Payload-list parity: builder/build.sh assembles .site-payload from an
+# explicit file list while builder/mkosi.build consumes it — a new updater
+# module or declaration added to one list but not the other breaks the
+# image build (or the guest) despite every unit test passing. Pin both.
+check_grep builder/build.sh 'app_contract.py' "build payload carries the contract loader"
+check_grep builder/build.sh 'dxp4800-\*.app.yaml' "build payload carries the app declarations"
 if grep -rhoE '^\s*import (site_[a-z_]+|app_contract)' updater/site_*.py 2>/dev/null | awk '{print $2}' | sort -u > /tmp/dxp4800-updater-imports.txt; then
     MISSING_MOD=""
     while read -r mod; do

@@ -138,14 +138,18 @@ echo "zfs-modules stub: $(ls "${STUB_PKGDIR}"/dxp4800-zfs-modules_*.deb) (Provid
 
 echo "==> staging site updater payload (updater + site-services)"
 rm -rf "${SITE_PAYLOAD}"
-mkdir -p "${SITE_PAYLOAD}/updater" "${SITE_PAYLOAD}/site-services"
+mkdir -p "${SITE_PAYLOAD}/updater" "${SITE_PAYLOAD}/site-services" \
+    "${SITE_PAYLOAD}/tools/tool-images"
 cp -a "${SCRIPT_DIR}/../updater/site_schema.py" \
    "${SCRIPT_DIR}/../updater/site_generate.py" \
    "${SCRIPT_DIR}/../updater/site_converge.py" \
    "${SCRIPT_DIR}/../updater/site_fetch.py" \
+   "${SCRIPT_DIR}/../updater/app_contract.py" \
    "${SCRIPT_DIR}/../updater/update.sh" \
    "${SCRIPT_DIR}/../updater/provision-admin.sh" \
    "${SITE_PAYLOAD}/updater/"
+cp -a "${SCRIPT_DIR}/../tools/tool-images"/dxp4800-*.app.yaml \
+   "${SITE_PAYLOAD}/tools/tool-images/"
 # cp -a (not cp -r): defined metadata behavior across implementations.
 cp -a "${SCRIPT_DIR}/../site-services/." "${SITE_PAYLOAD}/site-services/"
 python3 -m py_compile "${SITE_PAYLOAD}"/updater/site_*.py \
