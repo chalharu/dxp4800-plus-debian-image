@@ -478,6 +478,10 @@ ssh_root "systemctl is-active dxp4800-site-fetch.timer" >/dev/null \
     || { echo "FAIL: fetch timer not active" >&2; exit 1; }
 echo "PASS: fetch timer active (image default schedule)"
 
+# Sudo probe (must succeed: every privileged step below rides `sudo`;
+# a failure here names the cause instead of failing later obscurely).
+ssh_admin "id; sudo -n true; echo SUDO_RC=$?; sudo -n -l" || true
+
 # Bind a stub podman over the binary for all in-guest converges (the pull
 # CONTRACT — args, digest, loud failure — is what the guest proves; GHCR
 # carries no test digests). Real podman would fail the fake test digests
