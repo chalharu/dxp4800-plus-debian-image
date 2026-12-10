@@ -133,6 +133,19 @@ jobs:
           mkdir -p /tmp/trivy-bin
           tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C /tmp/trivy-bin trivy
           echo "/tmp/trivy-bin" >> "${GITHUB_PATH}"
+      # PM-13: the waiver mechanism lives in the declarations and IS used
+      # here — the renderer output feeds the scan, so a future waiver takes
+      # effect through review of the declaration diff, never a side file.
+      # (Today every declaration waives nothing: the ignorefile is empty
+      # and the scan runs clean by construction.)
+      - name: Render waiver ignorefile from declarations (PM-13)
+        if: env.SKIP_APP != '1'
+        run: |
+          set -euo pipefail
+          ./tools/tool-images/render-trivyignore.sh > /tmp/dxp4800-trivy.ignore
+          echo "--- rendered ignorefile (from declarations) ---"
+          cat /tmp/dxp4800-trivy.ignore
+          echo "--- end ---"
       - name: Vulnerability scan of the published bytes (fail closed)
         # Single-build invariant: this scans the tarball the push step loads
         # and pushes unmodified — the verdict covers the published bytes.
@@ -144,6 +157,7 @@ jobs:
           trivy image --skip-version-check --disable-telemetry \
             --quiet --format table --exit-code 1 \
             --severity HIGH,CRITICAL --ignore-unfixed \
+            --ignorefile /tmp/dxp4800-trivy.ignore \
             --input "out-${APP}/dxp4800-tool-${APP}_${APP_VERSION}.tar.gz"
       # PR runs prove build+smoke+scan only: pushing a candidate tag from a
       # PR would publish unreviewed bytes under a floating name.

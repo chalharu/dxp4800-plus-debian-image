@@ -103,6 +103,11 @@ if [[ -n "${ADMIN_USER}" ]]; then
         || { echo "error: --admin-user requires --ssh-key (the key mapped to that user)" >&2; exit 2; }
     [[ "${ADMIN_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] \
         || { echo "error: --admin-user must match ^[a-z_][a-z0-9_-]{0,31}$" >&2; exit 2; }
+    # GitOps images stage update.sh WITHOUT provision-admin.sh (the baked
+    # uid-based sudoers replaces per-deploy provisioning): fail closed here
+    # with the reason instead of dying mid-deploy on a missing helper.
+    [[ -x "${SCRIPT_DIR}/provision-admin.sh" ]] \
+        || { echo "error: --admin-user needs provision-admin.sh next to update.sh (absent in GitOps images by design; admin identity comes from the site declaration)" >&2; exit 2; }
 fi
 [[ "${SLOT}" == a || "${SLOT}" == b || "${SLOT}" == auto ]] \
     || { echo "error: --slot must be a, b, or auto" >&2; exit 2; }

@@ -11,7 +11,8 @@ toward it; nothing else feeds site values.
 - Drive: systemd `dxp4800-site-converge.path` (PathModified on
   `/persist/user-persist/site.yaml`). No time-based reconverge.
   Start frequency is bounded by StartLimitIntervalSec/Burst; hitting the
-  limit is itself reported as "converge flapping".
+  limit refuses starts, and each refusal is recorded + notified through
+  `OnFailure=dxp4800-converge-onfailure.service` (unit-failed receipt).
 - Pause: `pause: true` in YAML, or host-local
   `/run/dxp4800-converge.pause`. Both record a `paused` receipt and change
   nothing.
@@ -38,7 +39,7 @@ toward it; nothing else feeds site values.
 | update.conf | POOLS | storage.pools |
 | update.conf | MOUNTPOINT_DIRS | storage.mountpoints |
 | image.pin | IMAGE_VERSION / RELEASE_TAG | base_image.release |
-| image.pin | TARBALL_SHA256 | (mechanism, unchanged) |
+| image.pin | TARBALL_SHA256 | base_image.sha256 (optional independent pin; Release SHA256SUMS always applies) |
 | maintenance.conf | SMART_* | maintenance.smart.* |
 | maintenance.conf | SCRUB_ONCALENDAR | maintenance.scrub.on_calendar |
 | (borg timer, fixed daily) | — | maintenance.backup.on_calendar |
@@ -217,6 +218,9 @@ names because the fetch allowlist carries exactly those files:
   by `site-services/zfs/datasets-apply` on the host.
 - `storage.snapshot_policy_ref` must be `snapshot-policy.yaml` when
   set, consumed by `site-services/snapshot/snapshot`.
+- An empty `storage.pools: []` disables the pool gate (the gate passes
+  with no pools): correct for the single-disk QEMU image, never for
+  hardware — production always names its pools.
 - A referenced file missing on the host fails the converge closed
   (the old generation is kept).
 - `system.admin.ssh_key_ref` must be `admin.pub`: the admin key stays
@@ -278,9 +282,23 @@ touching `site.yaml` (the declaration is the only other trigger).
 - `--dry-run` changes nothing: no receipts, no state, no reboot. It
   prints the diff (generated files, base deploy, pulls, stops/starts).
 - Converge serializes on `converge.lock` in the state dir; a second
-  trigger (path unit, fetch timer, hand run) exits while it is held.
+  trigger (path unit, fetch timer, hand run) waits up to 180s, then
+  fails loud (never a fake success). The fetcher shares the same lock
+  for its install, so converge never reads a half-installed snapshot.
 - Receipts are unique per run (pid-suffixed): same-second runs never
-  overwrite each other.
+  overwrite each other. Every run leaves one under
+  `/persist/dxp4800-converge/receipts/` — including invalid declarations,
+  missing/unreadable configs, lock timeouts and prunes that failed.
+  The monthly report counts them (ok/failed/invalid/quiet).
+- Notify intent (PB-6): every converge that CHANGES something notifies
+  (success receipt included — the operator sees what moved); no-change,
+  paused and dry-run converges stay silent (nothing to say). A refused
+  start (notably a StartLimit trip, which never runs the converger)
+  notifies through `OnFailure=dxp4800-converge-onfailure.service`
+  (unit-failed receipt + notify), so refused runs are recorded too.
+  A degraded boot (no usable generation: image defaults) is mailed by
+  gate-watch as a "degraded boot" story; the monthly report's gate
+  summary also counts degraded boots.
 - `site.yaml` is placed `0600` by the fetcher; rendered secrets are
   `0600`, other data `0644`.
 

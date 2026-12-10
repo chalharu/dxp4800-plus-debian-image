@@ -38,9 +38,12 @@ storage:
   datasets_ref: datasets.yaml
   snapshot_policy_ref: snapshot-policy.yaml
 base_image:
-  # Desired release tag. Digest/SHA verification reuses the Release-asset
-  # mechanism (host tarball + SHA256SUMS); no digest field lives here.
+  # Desired release tag. The tarball digest has TWO independent checks:
+  # the Release SHA256SUMS entry (transport checksum, always) plus the
+  # optional base_image.sha256 pin below (operator-written post-release;
+  # converge warns while it is unset). Either mismatch aborts the deploy.
   release: v0.1.0-alpha.13
+  # sha256: <64 lowercase hex>  # operator writes back post-release
 # Base-image reboot policy: manual | maintenance-window | immediate.
 # manual/maintenance-window record a pending-reboot receipt and notify;
 # immediate reboots after a successful slot deploy.

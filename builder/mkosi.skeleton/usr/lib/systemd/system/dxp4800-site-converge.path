@@ -14,9 +14,10 @@ OnFailure=dxp4800-converge-onfailure.service
 [Path]
 # The declaration is the ONLY trigger: no time-based reconverge. An
 # unchanged fetch writes no new SHA, so this stays silent (idempotent).
-# After=persist.mount is expressed on the service; the path unit itself
-# only watches the file (path units take no After). The service orders
-# after the mount so converge never runs on a half-mounted persist.
+# Ordering: the service orders after persist.mount (its own After=, so
+# converge never runs on a half-mounted persist); this path unit also
+# carries After=persist.mount so the watch itself is set up only once
+# the declaration is visible.
 PathModified=/persist/user-persist/site.yaml
 PathModified=/persist/user-persist/admin.pub
 

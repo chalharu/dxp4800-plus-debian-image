@@ -1704,8 +1704,9 @@ fi
 # yaml.safe_load and the duplicate-rejecting SafeLoader subclass in
 # site_schema.load_yaml_no_dup (Loader=_DupLoader). Anything else
 # (yaml.load with the default Loader, unsafe_load, full_load, CSafeLoader
-# games) is a deserialization-risk change and fails closed here.
-if grep -rn --include='*.py' -E 'yaml\.unsafe_load|yaml\.full_load|CSafeLoader|CLoader' updater/ site-services/ tools/ 2>/dev/null; then
+# games, or `from yaml import load`) is a deserialization-risk change and
+# fails closed here.
+if grep -rn --include='*.py' -E 'yaml\.unsafe_load|yaml\.full_load|CSafeLoader|CLoader|from yaml import (load|full_load|unsafe_load)' updater/ site-services/ tools/ 2>/dev/null; then
     bad "unsafe YAML loader in tree (safe_load / _DupLoader only)"
 else
     ok "no unsafe YAML loaders (safe_load / _DupLoader only)"
@@ -1714,6 +1715,14 @@ if grep -rn --include='*.py' -E 'yaml\.load\(' updater/ site-services/ tools/ 2>
     bad "yaml.load without the audited _DupLoader (use safe_load or load_yaml_no_dup)"
 else
     ok "yaml.load appears only with the audited _DupLoader"
+fi
+# Skeleton Python (early boot) must not parse YAML at all: the boot path
+# is a pure generation consumer (PM-14 minor: `from yaml import ...` in
+# skeleton Python would dodge the updater/ gate above by directory).
+if grep -rn --include='*.py' -E 'import yaml|from yaml' builder/mkosi.skeleton/ 2>/dev/null; then
+    bad "skeleton Python imports yaml (early boot must not parse YAML)"
+else
+    ok "skeleton Python is yaml-free (pure generation consumer)"
 fi
 # Alpha.13 review gates (additional instruction doc 2, blockers/majors):
 # each invariant below is a "real-hardware breaks" class the QEMU/stub
@@ -1764,8 +1773,13 @@ else
 fi
 # No site values in public code: no key material anywhere; no LAN literals
 # or operator identifiers in the shipped example (PM-15: the example is
-# dummy-shaped — sitehost01/lan0/TEST-NET-3 — while tests/fixtures may use
-# nas102-style names as local dummies).
+# dummy-shaped — sitehost01/lan0/TEST-NET-3. Hermetic test harnesses
+# (tests/test-site-*.py, tests/early-config-fixture.sh, QEMU seeds) use
+# nas102-style names as LOCAL dummies only: they run in temp dirs or a
+# throwaway VM, never ship in the image, and the example — the only file
+# an operator copies as a starting declaration — is what this gate scans).
+# tests/fixtures/trivy-negative/ is the scanner's negative control, also
+# never shipped.
 SECRET_LEFT="$(grep -rnE -- '-----BEGIN .*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|xox[bap]-[0-9A-Za-z-]+' updater site-services builder config docs deploy 2>/dev/null | grep -v '\.example' | grep -v 'example\.invalid' | grep -v 'detector-pattern' || true)"
 if [[ -n "${SECRET_LEFT}" ]]; then
     bad "possible secret material in public paths: ${SECRET_LEFT}"
