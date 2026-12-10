@@ -598,17 +598,21 @@ ssh_root "systemctl start dxp4800-site-converge.path" \
 echo "==> scenario 7: rapid declaration writes must trip StartLimit"
 # Flap on a clean declaration: scenario 3 left a fake release whose every
 # converge fails the base fetch, which would conflate failure handling
-# with rate limiting. Restore the running release first (reset clears the
-# limiter window; the restore converge proves the success path), then flap
-# comments (each a successful converge). The observable trip signal for a
-# oneshot+path unit is the refused start ("repeated too quickly" in the
-# status journal tail): refused restarts keep the last run's Result, so
-# "start-limit-hit" never appears in status for this shape.
-ssh_root "systemctl reset-failed dxp4800-site-converge.service" || true
+# with rate limiting. Restore the running release first (reset clears both
+# limiters — a tripped PATH stops watching until reset+restart — and the
+# restore converge proves the success path), then flap comments (each a
+# successful converge). The observable trip signal for a oneshot+path unit
+# is the refused start ("repeated too quickly" in the status journal
+# tail): refused restarts keep the last run's Result, so "start-limit-hit"
+# never appears in the *service* status for this shape (the PATH shows
+# unit-start-limit-hit when it trips).
+ssh_root "systemctl reset-failed dxp4800-site-converge.service dxp4800-site-converge.path" || true
 RC_RESTORE="$(receipt_count)"
 ssh_root "sed -i 's/release: .*/release: ${SITE_RELEASE}/' /persist/user-persist/site.yaml"
 wait_receipt_count "${RC_RESTORE}" 120 || exit 1
 echo "PASS: scenario 7 — release restored, success path converges"
+ssh_root "grep -E '^  release:' /persist/user-persist/site.yaml" || true
+ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); print('LAST-RECEIPT base_action:', d.get('base_action'), 'refused:', d.get('refused'))\"" || true
 RC_BEFORE="$(receipt_count)"
 # Flap until the limiter refuses (bounded): each converge takes seconds,
 # so triggers coalesce and a fixed write count cannot guarantee Burst+1
@@ -635,7 +639,9 @@ else
     echo "${SVC_STATUS}" >&2
     exit 1
 fi
-ssh_root "systemctl reset-failed dxp4800-site-converge.service" || true
+ssh_root "systemctl reset-failed dxp4800-site-converge.service dxp4800-site-converge.path" || true
+ssh_root "systemctl restart dxp4800-site-converge.path" \
+    || { echo "FAIL: scenario 7 — path unit would not resume watching" >&2; exit 1; }
 RC_RECOVER="$(receipt_count)"
 ssh_root "printf '# flap recovery probe\n' | sudo tee -a /persist/user-persist/site.yaml >/dev/null" || true
 wait_receipt_count "${RC_RECOVER}" 180 || {
