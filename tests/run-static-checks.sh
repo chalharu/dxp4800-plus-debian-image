@@ -1658,7 +1658,7 @@ check_grep updater/site_fetch.py 'fetch.conf' "fetch source is bootstrap data ou
 check_grep updater/site_generate.py '_require_safe_' "generation re-validates timer/env/device values (injection defense in depth)"
 check_grep updater/site_schema.py 'load_yaml_no_dup' "duplicate YAML keys are rejected (silent-override guard)"
 check_grep updater/site_schema.py 'ALL.*forbidden' "capabilities ALL is forbidden (least privilege)"
-check_grep updater/site_fetch.py 'site.yaml.*0600\|0600.*site.yaml' "fetcher places site.yaml 0600 (not world-readable)"
+check_grep updater/site_fetch.py 'site.yaml is 0600' "fetcher places site.yaml 0600 (not world-readable)"
 check_grep builder/mkosi.build 'NOT staged' "provision-admin stays out of the image (baked uid sudoers replaces it)"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.path 'admin.pub' "path unit watches the admin key (rotation converges without YAML edit)"
 if grep -nE 'import git|from git|subprocess.*git |os\.system.*git|\bgit clone|\bgit fetch' updater/site_fetch.py; then

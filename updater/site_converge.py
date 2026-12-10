@@ -839,19 +839,23 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         )
 
     # Declared mountpoints exist (PM-4: storage.mountpoints is consumed).
+    # The enforcer is the base deploy (update.sh bakes the skeleton into the
+    # slot, which is writable then); the running slot root is read-only, so
+    # a missing mountpoint here is a loud note, not a failure — failing
+    # closed would brick every converge on a healthy ro-root host.
     for point in data["storage"]["mountpoints"]:
+        if os.path.isdir(point):
+            continue
         try:
             os.makedirs(point, exist_ok=True)
+            receipt["notes"].append(f"mountpoint created live: {point}")
         except OSError as exc:
-            if os.geteuid() != 0:
-                # Fixture runs as non-root (cannot create /mnt/*): record
-                # and continue; production runs as root and fails closed.
-                receipt["notes"].append(f"mountpoint {point}: skipped in test ({exc})")
-                continue
-            return _fail(
-                f"mountpoint {point}: cannot create ({exc})",
-                "dxp4800 converge failed (mountpoints)",
+            note = (
+                f"mountpoint {point}: not present and root is read-only "
+                f"({exc}); baked at next base deploy (update.sh skeleton)"
             )
+            log(note)
+            receipt["notes"].append(note)
     # Declared data refs must exist when referenced (PM-4).
     for ref_key in ("datasets_ref", "snapshot_policy_ref"):
         ref = data["storage"].get(ref_key)
