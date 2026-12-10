@@ -800,12 +800,13 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     receipt["changed"] = changed
 
     apps_start_long = sorted(
-        (set(want_enabled) - set(apps_prev)) & long_running
-    ) + sorted(
-        n
-        for n in want_enabled
-        if n in long_running
-        and any(p.startswith("quadlets/") and n in p for p in changed)
+        set((set(want_enabled) - set(apps_prev)) & long_running)
+        | {
+            n
+            for n in want_enabled
+            if n in long_running
+            and any(p.startswith("quadlets/") and n in p for p in changed)
+        }
     )
     receipt["apps_start"] = apps_start_long
     # Pull set (PM: don't hit GHCR every run): pull when the digest is new
@@ -1036,26 +1037,34 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     run_cmd([gen_script, "/run/systemd/system"], "runtime unit sync")
                 except RuntimeError as exc:
                     receipt["notes"].append(f"runtime unit sync skipped: {exc}")
-            run_cmd([SYSTEMCTL, "daemon-reload"], "daemon-reload")
+        # PB-2: generated units are enabled BY the generator (its
+        # default.target.wants symlink IS the enablement; `systemctl
+        # enable` refuses generated units with "transient or generated").
+        # So: stop removed/disabled apps while their units are still
+        # loaded, THEN reload (which activates the generator outputs,
+        # including the podman translation), then restart starters.
+        # `enable/disable --runtime` must never touch generated units.
         for name in stopped:
-            run_cmd(
-                [SYSTEMCTL, "stop", f"dxp4800-app-{name}.service"],
-                f"stop disabled {name}",
-            )
-            with contextlib.suppress(RuntimeError):
-                # --runtime: enablement lives in /run (the slot root is
-                # read-only); the boot-time generator recreates it every boot.
+            try:
                 run_cmd(
-                    [SYSTEMCTL, "disable", "--runtime", f"dxp4800-app-{name}.service"],
-                    f"disable {name}",
+                    [SYSTEMCTL, "stop", f"dxp4800-app-{name}.service"],
+                    f"stop disabled {name}",
                 )
+            except RuntimeError as exc:
+                probe = subprocess.run(
+                    [SYSTEMCTL, "is-active", "--quiet", f"dxp4800-app-{name}.service"],
+                    capture_output=True,
+                    check=False,
+                )
+                if probe.returncode != 0:
+                    receipt["notes"].append(f"already stopped: {name}")
+                else:
+                    raise RuntimeError(f"stop disabled {name} failed ({exc})")
+        if any(p.startswith(("quadlets/", "timers/", "services/")) for p in changed):
+            run_cmd([SYSTEMCTL, "daemon-reload"], "daemon-reload")
         # Pull-before-restart (PM): the new image must be local before the
         # unit restarts onto it.
         for name in receipt["apps_start"]:
-            run_cmd(
-                [SYSTEMCTL, "enable", "--runtime", f"dxp4800-app-{name}.service"],
-                f"enable {name}",
-            )
             run_cmd(
                 [SYSTEMCTL, "restart", f"dxp4800-app-{name}.service"],
                 f"start {name}",

@@ -613,8 +613,12 @@ ssh_root "grep -q 'EnvironmentFile=/run/dxp4800/secrets/iscsi.env' /persist/syst
     || { echo "FAIL: scenario 2b — iscsi quadlet lacks the secrets env file" >&2; exit 1; }
 ssh_root "grep -q 'AddCapability=DAC_OVERRIDE' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
     || { echo "FAIL: scenario 2b — iscsi quadlet lacks the declaration capability ceiling" >&2; exit 1; }
-[[ "$(ssh_root "systemctl is-enabled dxp4800-app-iscsi.service" || true)" == *"enabled"* ]] \
-    || { echo "FAIL: scenario 2b — iscsi not enabled (--runtime) on real systemd" >&2;
+# `systemctl is-enabled` reports `generated` for these units: enablement
+# comes from the site generator's default.target.wants symlink (never
+# `systemctl enable`, which refuses generated units). `generated` IS the
+# enabled state to assert.
+[[ "$(ssh_root "systemctl is-enabled dxp4800-app-iscsi.service" || true)" == *"generated"* ]] \
+    || { echo "FAIL: scenario 2b — iscsi not enabled (generator wants) on real systemd" >&2;
          echo "--- last receipts:" >&2;
          ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); [print('==', f) or print(open(f).read()) for f in fs[-3:]]\"" >&2 || true;
          echo "--- is-enabled raw:" >&2;

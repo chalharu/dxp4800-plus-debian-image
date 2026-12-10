@@ -1729,7 +1729,7 @@ fi
 # each invariant below is a "real-hardware breaks" class the QEMU/stub
 # fixtures used to wave through.
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator 'CONTAINERS_DIR' "generator targets podman quadlet dirs (never /run/systemd/system for .container)"
-check_grep updater/site_converge.py 'enable.*--runtime' "quadlet enablement is runtime-only (slot root is read-only)"
+check_grep updater/site_converge.py 'transient or generated' "converge never enables generated units (generator owns the wants symlinks)"
 check_grep updater/site_converge.py 'boot_id' "pending/rejected reconciles on boot_id (no premature rejected before reboot)"
 check_grep updater/site_converge.py 'converge.lock' "converge serializes on a state lock (no concurrent runs)"
 check_grep updater/site_fetch.py 'schema_errors' "fetcher validates the snapshot before install (last-known-good kept)"

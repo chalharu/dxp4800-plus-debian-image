@@ -307,10 +307,13 @@ touching `site.yaml` (the declaration is the only other trigger).
 Quadlet `.container` files live in `/run/containers/systemd` (never
 `/run/systemd/system`, where systemd would load the `.container` as
 a native unit); the podman generator turns them into
-`dxp4800-app-<name>.service` units, enabled with `--runtime` because
-the slot root is read-only. The systemd generator runs before
-`/persist` is mounted and so sees no generation on a real boot;
-`early-config` replays the same linking after `persist.mount` and
-runs `daemon-reload`. The converger replays the same step live after
-swapping a generation, so a first-converged quadlet works without a
-reboot.
+`dxp4800-app-<name>.service` units. Enablement is generator-owned
+(the `default.target.wants` symlink the site generator links — never
+`systemctl enable`, which refuses generated units with "transient or
+generated"; `is-enabled` therefore reports `generated`). The systemd
+generator runs before `/persist` is mounted and so sees no generation
+on a real boot; `early-config` replays the same linking after
+`persist.mount` and runs `daemon-reload`. The converger replays the
+same step live after swapping a generation (stop removed apps while
+loaded, reload, restart starters), so a first-converged quadlet works
+without a reboot.
