@@ -2,7 +2,7 @@
 # BorgBackup client: push snapshots to the old QNAP NAS (borg serve,
 # append-only) over SSH. Usage: borg-backup.sh [--dry-run]
 #
-# Runs daily from services/borg/borg-backup.timer; the script itself decides
+# Runs daily from the generated dxp4800-borg-backup.timer; the script itself decides
 # the monthly cadence (borg check runs only on the 1st of the month).
 #
 # The borg BINARY comes from the GHCR tool image pinned in site.yaml
@@ -42,7 +42,7 @@
 # REPOKEY itself is offline + @persist only, never in git in any form
 # (see .gitignore: *repokey*).
 #
-# (No python3 on the host image: plain shell/text parsing only.)
+# (Plain shell/text parsing only here: no YAML library needed.)
 set -euo pipefail
 
 DRY_RUN=0

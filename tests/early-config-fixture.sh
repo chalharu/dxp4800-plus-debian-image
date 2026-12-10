@@ -71,12 +71,15 @@ grep -q '"generation": "gen-aaa"' "${GATE_LOG}" || fail "happy: gate log gen"
 # 2. generator links
 NORMAL="${TMP}/normal"
 export DXP4800_USR_LIB="${TMP}/usr-lib"
+export DXP4800_CONTAINERS_DIR="${TMP}/containers"
 mkdir -p "${DXP4800_USR_LIB}/systemd/system"
 touch "${DXP4800_USR_LIB}/systemd/system/dxp4800-smart-collect.service"
 "${GENERATOR}" "${NORMAL}" || fail "generator exit"
 [[ -L "${NORMAL}/timers.target.wants/dxp4800-smart-collect.timer" ]] || fail "gen: timer want"
 [[ -L "${NORMAL}/multi-user.target.wants/dxp4800-smart-collect.service" ]] || fail "gen: boot-want"
-[[ -L "${NORMAL}/default.target.wants/dxp4800-app-iscsi.container" ]] || fail "gen: quadlet want"
+[[ -L "${NORMAL}/default.target.wants/dxp4800-app-iscsi.service" ]] || fail "gen: quadlet want"
+[[ "$(readlink "${NORMAL}/default.target.wants/dxp4800-app-iscsi.service")" == "/run/systemd/system/dxp4800-app-iscsi.service" ]] || fail "gen: quadlet want target"
+[[ -L "${TMP}/containers/dxp4800-app-iscsi.container" ]] || fail "gen: quadlet source"
 
 # 3. last-good fallback when current dangles
 rm -f "${SYS_PERSIST}/current"

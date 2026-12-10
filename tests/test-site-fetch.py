@@ -203,8 +203,56 @@ class FetchCase(unittest.TestCase):
         self.assertEqual(rc, 0)
 
     def test_end_to_end_and_idempotent(self):
+        import yaml as _yaml
+
+        staged = {
+            "schema_version": 1,
+            "pause": False,
+            "system": {
+                "hostname": "sitehost01",
+                "timezone": "Asia/Tokyo",
+                "admin": {"user": "siteadmin", "ssh_key_ref": "admin.pub"},
+                "network": {
+                    "interfaces": {
+                        "lan0": {
+                            "address": "203.0.113.12/24",
+                            "gateway": "203.0.113.1",
+                            "dns": ["203.0.113.1"],
+                        }
+                    }
+                },
+                "zfs_arc_max": 2147483648,
+                "zram_size_mb": 4096,
+            },
+            "storage": {"pools": ["tank"], "mountpoints": ["/mnt/tank"]},
+            "base_image": {"release": "v0.1.0-alpha.13"},
+            "reboot_policy": "manual",
+            "fetch": {
+                "repo": "o/r",
+                "ref": "main",
+                "on_calendar": "hourly",
+                "installation_id": 1,
+                "app_id": 2,
+            },
+            "apps": [],
+            "maintenance": {
+                "smart": {
+                    "on_calendar": "daily",
+                    "on_boot": True,
+                    "warn_pending": 1,
+                    "warn_reallocated": 1,
+                    "warn_uncorrectable": 1,
+                },
+                "scrub": {"on_calendar": "Sun *-*-1..7 02:00:00"},
+                "backup": {"on_calendar": "daily"},
+                "tempmon": {"interval": "5min", "drive_warn_c": 50, "cpu_warn_c": 85},
+                "fan_min_rpm": 500,
+            },
+            "notify": {"secrets_ref": "secrets/notify.sops.yaml"},
+            "prune": {"disk_pressure_threshold_percent": 85},
+        }
         members = {
-            "site.yaml": "schema_version: 1\n",
+            "site.yaml": _yaml.safe_dump(staged),
             "admin.pub": "ssh-ed25519 AAA test\n",
             "deploy.sh": "evil-sh\n",
             "notify-send.py": "evil-py\n",

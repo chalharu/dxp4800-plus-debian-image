@@ -26,6 +26,10 @@ _REF_RE = re.compile(r"^[A-Za-z0-9_./\-]+$")
 _DIGEST_RE = re.compile(r"^ghcr\.io/[a-z0-9_.\-]+/[a-z0-9_.\-]+@sha256:[0-9a-f]{64}$")
 _CAP_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _TZ_RE = re.compile(r"^[A-Za-z0-9_+\-]+/[A-Za-z0-9_+\-]+(/[A-Za-z0-9_+\-]+)?$")
+_SCHEDULE_SAFE_RE = re.compile(r"^[A-Za-z0-9 _\-:/.,*~]+$")
+_CONFIG_KEY_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+_DEVICE_RE = re.compile(r"^/dev/[A-Za-z0-9_.\-/]+$")
+_DURATION_RE = re.compile(r"^[0-9]+(s|min|h|d|w)?$")
 
 KNOWN_APPS = ("smart", "iscsi", "borg", "samba", "versitygw")
 KNOWN_NETWORKS = ("none", "host", "pasta")
@@ -38,6 +42,34 @@ def _rel_path(value: object, field: str, errors: list[str]) -> None:
         return
     if value.startswith(("/", "~")) or ".." in value.split("/"):
         errors.append(f"{field}: must be relative without '..': {value!r}")
+
+
+def _is_bool(value: object) -> bool:
+    # bool is a subclass of int: isinstance(True, int) is True, so gate on
+    # exact type. A 0/1 YAML int must never pass as a boolean.
+    return type(value) is bool
+
+
+def _check_schedule(value: object, field: str, errors: list[str]) -> None:
+    if not isinstance(value, str) or not value.strip():
+        errors.append(f"{field}: non-empty schedule")
+        return
+    if "\n" in value or "\r" in value:
+        errors.append(f"{field}: must not contain newlines")
+        return
+    if not _SCHEDULE_SAFE_RE.match(value):
+        errors.append(f"{field}: unsafe characters for systemd timer: {value!r}")
+
+
+def _check_duration(value: object, field: str, errors: list[str]) -> None:
+    if not isinstance(value, str) or not value.strip():
+        errors.append(f"{field}: non-empty duration")
+        return
+    if "\n" in value or "\r" in value:
+        errors.append(f"{field}: must not contain newlines")
+        return
+    if not _DURATION_RE.match(value.strip()):
+        errors.append(f"{field}: must look like 5min/10s/1h: {value!r}")
 
 
 def _validate_network(interfaces: object, errors: list[str]) -> None:
@@ -56,7 +88,7 @@ def _validate_network(interfaces: object, errors: list[str]) -> None:
             if key not in allowed:
                 errors.append(f"system.network.interfaces.{name}: unknown key {key!r}")
         dhcp = cfg.get("dhcp", False)
-        if not isinstance(dhcp, bool):
+        if not _is_bool(dhcp):
             errors.append(f"system.network.interfaces.{name}.dhcp: must be a boolean")
         address = cfg.get("address")
         if dhcp and address:
@@ -135,26 +167,52 @@ def _validate_apps(apps: object, errors: list[str]) -> None:
             errors.append(f"{where}.image: must be ghcr.io/<org>/<app>@sha256:<64hex>")
         elif ZERO_DIGEST in image:
             errors.append(f"{where}.image: placeholder digest is not deployable")
-        if not isinstance(app.get("enabled"), bool):
+        if not _is_bool(app.get("enabled")):
             errors.append(f"{where}.enabled: must be a boolean")
         if app.get("network") not in KNOWN_NETWORKS:
             errors.append(f"{where}.network: must be one of {list(KNOWN_NETWORKS)}")
-        for key in ("devices", "capabilities"):
-            values = app.get(key, [])
-            if not isinstance(values, list) or not all(
-                isinstance(v, str) and v for v in values
-            ):
-                errors.append(f"{where}.{key}: must be a list of strings")
+        devices = app.get("devices", [])
+        if not isinstance(devices, list) or not all(
+            isinstance(v, str) and v for v in devices
+        ):
+            errors.append(f"{where}.devices: must be a list of strings")
+        else:
+            for dev in devices:
+                if "\n" in dev or "\r" in dev or " " in dev.strip() and "," in dev:
+                    errors.append(f"{where}.devices: bad entry {dev!r}")
+                elif not _DEVICE_RE.match(dev) and "*" not in dev:
+                    # Glob patterns (e.g. /dev/disk/by-id/ata-*) keep the
+                    # /dev/ prefix + safe charset; anything else is rejected
+                    # so a device string can never smuggle shell/quadlet
+                    # directives.
+                    errors.append(f"{where}.devices: must start with /dev/: {dev!r}")
+                elif any(c in dev for c in ("\n", "\r", ";", "$", "`", "|", "&")):
+                    errors.append(f"{where}.devices: unsafe characters: {dev!r}")
         capabilities = app.get("capabilities", [])
-        if isinstance(capabilities, list):
+        if not isinstance(capabilities, list) or not all(
+            isinstance(v, str) and v for v in capabilities
+        ):
+            errors.append(f"{where}.capabilities: must be a list of strings")
+        elif isinstance(capabilities, list):
             for cap in capabilities:
                 if isinstance(cap, str) and not _CAP_RE.match(cap):
                     errors.append(f"{where}.capabilities: bad name {cap!r}")
+            if "ALL" in capabilities:
+                errors.append(f"{where}.capabilities: ALL is forbidden (least privilege)")
         config = app.get("config", {})
         if not isinstance(config, dict) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in config.items()
         ):
             errors.append(f"{where}.config: must be a map of string to string")
+        else:
+            for key, value in config.items():
+                if not _CONFIG_KEY_RE.match(key):
+                    errors.append(f"{where}.config: bad key {key!r} (lowercase snake_case)")
+                if "\n" in value or "\r" in value:
+                    errors.append(f"{where}.config.{key}: must not contain newlines")
+                if key in ("exec", "volume", "publish", "requires_mounts_for"):
+                    if any(c in value for c in (";", "$", "`", "|", "&", "\n")):
+                        errors.append(f"{where}.config.{key}: unsafe characters")
         secrets_ref = app.get("secrets_ref")
         if secrets_ref is not None:
             if not isinstance(secrets_ref, str) or not secrets_ref.endswith(
@@ -196,7 +254,7 @@ def validate(data: object) -> list[str]:
         errors.append(
             f"schema_version: must be {SCHEMA_VERSION}, got {data['schema_version']!r}",
         )
-    if not isinstance(data["pause"], bool):
+    if not _is_bool(data["pause"]):
         errors.append("pause: must be a boolean")
 
     system = data["system"]
@@ -232,6 +290,10 @@ def validate(data: object) -> list[str]:
             if not isinstance(user, str) or not _USER_RE.match(user):
                 errors.append("system.admin.user: bad unix name")
             _rel_path(admin.get("ssh_key_ref"), "system.admin.ssh_key_ref", errors)
+            # The fetcher allowlist carries exactly one admin key name; any
+            # other ref would never arrive, so refuse it here.
+            if admin.get("ssh_key_ref") != "admin.pub":
+                errors.append('system.admin.ssh_key_ref: must be "admin.pub" (fetch allowlist)')
         network = system.get("network")
         if not isinstance(network, dict):
             errors.append("system.network: must be a map")
@@ -242,7 +304,7 @@ def validate(data: object) -> list[str]:
             _validate_network(network.get("interfaces"), errors)
         for key in ("zfs_arc_max", "zram_size_mb"):
             value = system.get(key)
-            if not isinstance(value, int) or value <= 0:
+            if type(value) is not int or value <= 0:
                 errors.append(f"system.{key}: must be a positive integer")
 
     storage = data["storage"]
@@ -275,17 +337,28 @@ def validate(data: object) -> list[str]:
             ref = storage.get(key)
             if ref is not None:
                 _rel_path(ref, f"storage.{key}", errors)
+                # PM-5: the fetcher only carries these fixed data names; an
+                # arbitrary ref would never arrive on the host, so refuse it
+                # at validation time instead of converging toward a file that
+                # pull-GitOps can never deliver.
+                want = "datasets.yaml" if key == "datasets_ref" else "snapshot-policy.yaml"
+                if ref != want:
+                    errors.append(f"storage.{key}: must be {want!r} (fetch allowlist)")
 
     base_image = data["base_image"]
     if not isinstance(base_image, dict):
         errors.append("base_image: must be a map")
     else:
         for key in base_image:
-            if key != "release":
+            if key not in {"release", "sha256"}:
                 errors.append(f"base_image: unknown key {key!r}")
         release = base_image.get("release")
         if not isinstance(release, str) or not _RELEASE_RE.match(release):
             errors.append("base_image.release: must look like v0.1.0-alpha.13")
+        pin = base_image.get("sha256")
+        if pin is not None:
+            if not isinstance(pin, str) or not re.match(r"^[0-9a-f]{64}$", pin):
+                errors.append("base_image.sha256: must be 64 lowercase hex")
 
     if data["reboot_policy"] not in ("manual", "maintenance-window", "immediate"):
         errors.append("reboot_policy: must be manual, maintenance-window or immediate")
@@ -311,8 +384,7 @@ def validate(data: object) -> list[str]:
         if not isinstance(ref, str) or not _REF_RE.match(ref) or not ref:
             errors.append("fetch.ref: must be a non-empty branch or tag")
         on_calendar = fetch.get("on_calendar")
-        if not isinstance(on_calendar, str) or not on_calendar.strip():
-            errors.append("fetch.on_calendar: must be a non-empty schedule")
+        _check_schedule(on_calendar, "fetch.on_calendar", errors)
         for key in ("app_id", "installation_id"):
             value = fetch.get(key)
             if value is not None and (not isinstance(value, int) or value <= 0):
@@ -345,12 +417,10 @@ def validate(data: object) -> list[str]:
                     "warn_uncorrectable",
                 }:
                     errors.append(f"maintenance.smart: unknown key {key!r}")
-            if (
-                not isinstance(smart.get("on_calendar"), str)
-                or not smart["on_calendar"].strip()
-            ):
-                errors.append("maintenance.smart.on_calendar: non-empty schedule")
-            if not isinstance(smart.get("on_boot"), bool):
+            _check_schedule(
+                smart.get("on_calendar"), "maintenance.smart.on_calendar", errors
+            )
+            if not _is_bool(smart.get("on_boot")):
                 errors.append("maintenance.smart.on_boot: must be a boolean")
             for key in (
                 "warn_pending",
@@ -358,7 +428,7 @@ def validate(data: object) -> list[str]:
                 "warn_uncorrectable",
             ):
                 value = smart.get(key)
-                if not isinstance(value, int) or value < 0:
+                if type(value) is not int or value < 0:
                     errors.append(f"maintenance.smart.{key}: non-negative integer")
         scrub = maintenance.get("scrub")
         if not isinstance(scrub, dict):
@@ -367,11 +437,9 @@ def validate(data: object) -> list[str]:
             for key in scrub:
                 if key != "on_calendar":
                     errors.append(f"maintenance.scrub: unknown key {key!r}")
-            if (
-                not isinstance(scrub.get("on_calendar"), str)
-                or not scrub["on_calendar"].strip()
-            ):
-                errors.append("maintenance.scrub.on_calendar: non-empty schedule")
+            _check_schedule(
+                scrub.get("on_calendar"), "maintenance.scrub.on_calendar", errors
+            )
         backup = maintenance.get("backup")
         if not isinstance(backup, dict):
             errors.append("maintenance.backup: must be a map")
@@ -379,11 +447,9 @@ def validate(data: object) -> list[str]:
             for key in backup:
                 if key != "on_calendar":
                     errors.append(f"maintenance.backup: unknown key {key!r}")
-            if (
-                not isinstance(backup.get("on_calendar"), str)
-                or not backup["on_calendar"].strip()
-            ):
-                errors.append("maintenance.backup.on_calendar: non-empty schedule")
+            _check_schedule(
+                backup.get("on_calendar"), "maintenance.backup.on_calendar", errors
+            )
         tempmon = maintenance.get("tempmon")
         if not isinstance(tempmon, dict):
             errors.append("maintenance.tempmon: must be a map")
@@ -391,17 +457,15 @@ def validate(data: object) -> list[str]:
             for key in tempmon:
                 if key not in {"interval", "drive_warn_c", "cpu_warn_c"}:
                     errors.append(f"maintenance.tempmon: unknown key {key!r}")
-            if (
-                not isinstance(tempmon.get("interval"), str)
-                or not tempmon["interval"].strip()
-            ):
-                errors.append("maintenance.tempmon.interval: non-empty duration")
+            _check_duration(
+                tempmon.get("interval"), "maintenance.tempmon.interval", errors
+            )
             for key in ("drive_warn_c", "cpu_warn_c"):
                 value = tempmon.get(key)
                 if not isinstance(value, (int, float)):
                     errors.append(f"maintenance.tempmon.{key}: must be a number")
         fan = maintenance.get("fan_min_rpm")
-        if not isinstance(fan, int) or fan < 0:
+        if type(fan) is not int or fan < 0:
             errors.append("maintenance.fan_min_rpm: non-negative integer")
 
     notify = data["notify"]
@@ -425,7 +489,35 @@ def validate(data: object) -> list[str]:
             if key != "disk_pressure_threshold_percent":
                 errors.append(f"prune: unknown key {key!r}")
         threshold = prune.get("disk_pressure_threshold_percent")
-        if not isinstance(threshold, int) or not 1 <= threshold <= 99:
+        if type(threshold) is not int or not 1 <= threshold <= 99:
             errors.append("prune.disk_pressure_threshold_percent: integer 1..99")
 
     return errors
+
+
+def load_yaml_no_dup(path: str):
+    """Load YAML with duplicate-key rejection (fail-closed on dup keys).
+
+    PyYAML silently keeps the last duplicate; a duplicated map key is
+    almost always an operator typo that would silently change meaning,
+    so refuse it here.
+    """
+    import yaml
+
+    class _DupLoader(yaml.SafeLoader):
+        pass
+
+    def _construct_mapping(loader, node, deep=False):
+        keys: set = set()
+        for key_node, _value_node in node.value:
+            key = loader.construct_object(key_node, deep=True)
+            if key in keys:
+                raise ValueError(f"duplicate key: {key!r}")
+            keys.add(key)
+        return loader.construct_mapping(node, deep)
+
+    _DupLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping
+    )
+    with open(path, encoding="utf-8") as fh:
+        return yaml.load(fh, Loader=_DupLoader)

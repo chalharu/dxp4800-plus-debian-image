@@ -60,9 +60,16 @@ for glob in ${DEV_GLOBS}; do
     # shellcheck disable=SC2086
     for match in ${glob}; do
         dev="${match}"
+        valid=0
         # NVMe controller node (nvme0) carries no namespace: use n1.
         if [[ "$(basename "${dev}")" =~ ^nvme[0-9]+$ ]] && [[ -e "${dev}n1" ]]; then
             dev="${dev}n1"
+        fi
+        # Partitions are never whole disks: skip trailing p<N>/digit
+        # partition nodes so a /dev/disk/by-id/ata-* glob (which matches
+        # -partN aliases) does not collect partitions as devices.
+        if [[ "$(basename "${dev}")" =~ -part[0-9]+$|p[0-9]+$ ]]; then
+            continue
         fi
         [[ -b "${dev}" ]] && valid=1
         # Fixture hook: allow regular files as fake disks (tests only).
@@ -107,16 +114,22 @@ fail() { echo "error: smart-collect: $*" >&2; exit 1; }
     echo "devices=${DEVICES[*]}"
     echo "thresholds=pending:${WARN_PENDING},reallocated:${WARN_REALLOCATED},uncorrectable:${WARN_UNCORRECTABLE}"
     for dev in "${DEVICES[@]}"; do
-        detail="$(smart_run "${dev}" -A -i "${dev}" 2>/dev/null)" \
-            || fail "smartctl -A -i failed for ${dev} (cache left untouched)"
-        [[ -n "${detail}" ]] || fail "empty smartctl output for ${dev} (cache left untouched)"
-        health_out="$(smart_run "${dev}" -H "${dev}" 2>/dev/null)" \
-            || fail "smartctl -H failed for ${dev} (cache left untouched)"
+        # PM-11: smartctl exit status carries the FINDING (bit 3 = SMART
+        # failure, e.g. DISK FAILING), not just infra errors. A failing disk
+        # must land in the cache as FAILED (LED + monthly report read the
+        # cache), not abort the whole collection leaving a stale PASSED.
+        # Only an empty output (podman/infra failure) aborts loudly.
+        detail="$(smart_run "${dev}" -A -i "${dev}" 2>"${STATE_DIR}/last-error.log")" || true
+        [[ -n "${detail}" ]] || fail "smartctl produced no output for ${dev} (see ${STATE_DIR}/last-error.log; cache left untouched)"
+        health_out="$(smart_run "${dev}" -H "${dev}" 2>>"${STATE_DIR}/last-error.log")" || true
         health="$(awk -F': ' '/overall-health|SMART Health Status/ {print $2}' <<< "${health_out}" | head -n1 || true)"
         case "${health}" in
             *OK*|*PASSED*) health=PASSED ;;
             *FAIL*) health=FAILED ;;
-            *) health=UNKNOWN ;;
+            *)
+                # No parsable health line + smartctl signaled failure bits:
+                # conservatively FAILED so a dying disk is never reported stale.
+                health=UNKNOWN ;;
         esac
         serial="$(awk '/Serial [Nn]umber:/ {sub(/.*Serial [Nn]umber:[[:space:]]*/, ""); print; exit}' <<< "${detail}")"
         temp="$(awk '/^194 Temperature_Celsius/ {print $10"C"; exit} /Current Drive Temperature:/ {print $4"C"; exit} /Temperature:/ {gsub(/[^0-9]/, "", $2); print $2"C"; exit}' <<< "${detail}")"

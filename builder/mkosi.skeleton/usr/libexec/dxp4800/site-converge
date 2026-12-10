@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Site converger entry (GitOps): the ONLY accepted input is the config path.
+# Extra args (e.g. --dry-run for hand runs) pass through to the converger;
+# the systemd unit calls this with no args.
 set -euo pipefail
 exec /usr/bin/python3 /usr/libexec/dxp4800/site/site_converge.py \
-    --config /persist/user-persist/site.yaml
+    --config /persist/user-persist/site.yaml "$@"

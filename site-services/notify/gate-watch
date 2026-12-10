@@ -106,6 +106,14 @@ def mail_text(story):
     return "\n".join(lines) + "\n"
 
 
+def is_gate_verdict(record):
+    # Only boot-complete records are gate verdicts. early-config writes a
+    # pass record on EVERY boot (degraded or applied) so the boot continues
+    # on image defaults with a visible trail — those must never satisfy
+    # the fail->pass recovery matcher below.
+    return record.get("source", "boot-complete") == "boot-complete"
+
+
 def decide(records):
     """Return (story|None, advance_to_end:bool).
 
@@ -113,8 +121,9 @@ def decide(records):
     advance_to_end tells the caller whether the cursor may move past all
     examined records (True) or must hold for pending fails (False).
     """
-    fails = [r for r in records if r.get("result") == "fail"]
-    passes = [r for r in records if r.get("result") == "pass"]
+    verdicts = [r for r in records if is_gate_verdict(r)]
+    fails = [r for r in verdicts if r.get("result") == "fail"]
+    passes = [r for r in verdicts if r.get("result") == "pass"]
     if passes and fails:
         first_fail = fails[0]
         last_pass = passes[-1]

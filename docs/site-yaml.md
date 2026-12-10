@@ -52,8 +52,9 @@ toward it; nothing else feeds site values.
 Notes: hostname validation (lower alnum-hyphen, 1–63) and the
 threshold renames (TEMP_ONCALENDAR is now a poll interval) are
 unchanged in meaning; the key file stays a data file under
-user-persist; `TARBALL_SHA256` stays Release-asset verification
-(no YAML field).
+user-persist; `TARBALL_SHA256` stays Release-asset transport
+verification, and `base_image.sha256` is an optional independent pin
+checked in addition (see "Base image pin").
 
 ## App config contract (Quadlet rendering)
 
@@ -131,9 +132,11 @@ user-owned `/run/dxp4800/keys/%u` after setuid. Sudo follows the same
 read-only-slot logic: no boot-time step could write `/etc/sudoers.d`, so
 the image bakes `/etc/sudoers.d/50-site-admin` granting `#1600`
 (`SITE_ADMIN_UID`) `NOPASSWD: ALL` — uid-based, hence valid for any
-configured admin name and resolvable without NSS. (Alpha.12 wrote a
+configured admin name and resolvable without NSS. Alpha.12 wrote a
 name-based line there per deploy via `provision-admin.sh`; the baked
-uid-based rule replaces it for GitOps slots.)
+uid-based rule replaces it for GitOps slots, and `provision-admin.sh`
+itself stays repo-only for the one-time bootstrap (never staged in
+the image).
 
 ## Secrets rule
 
@@ -168,3 +171,119 @@ Deletions in alpha.13 (no return path by design): private `deploy.sh`
 wrapper, slot-writing apply groups, the seal window, `place-notify-env`,
 tool-tarball bundling in the OS Release. The alpha.12 checkout remains the
 documented recovery deploy path for this one bootstrap.
+
+## Fetch source (bootstrap wins)
+
+The fetch job is driven by bootstrap data, never by the declaration
+it is about to replace: a broken `site.yaml` must never strand the
+fetcher. `<user-persist>/fetch.conf` (operator-placed, outside the
+snapshot) wins when present; otherwise the `fetch` section of the live
+`site.yaml` applies; otherwise the image defaults apply and an empty
+repo means "not configured yet" (first boot idles safely). Only data
+files cross the channel (`site.yaml`, `admin.pub`, `datasets.yaml`,
+`snapshot-policy.yaml`, `secrets/*.sops.yaml`); a fetched declaration
+is validated before it replaces the live one, and the install is
+atomic. Staged `site.yaml` lands `0600`.
+
+## Base image pin
+
+`base_image.release` selects the Release tag. `base_image.sha256` is
+an optional independent pin: when set, the downloaded host tarball
+must match it in addition to the Release `SHA256SUMS` entry (either
+mismatch aborts the deploy).
+
+## Reboot policy
+
+`manual` stages the slot and records a pending-reboot receipt plus a
+notify; `immediate` reboots after a successful slot deploy.
+`maintenance-window` currently behaves as `manual`: no window reboot
+mechanism ships, so the pending reboot is recorded (receipt + notify)
+and the operator reboots inside the window by hand.
+
+## Storage and key refs
+
+`storage.mountpoints` are created by the converger (`mkdir -p`) and
+guaranteed in fresh slots by the updater. The data refs are fixed
+names because the fetch allowlist carries exactly those files:
+
+- `storage.datasets_ref` must be `datasets.yaml` when set, consumed
+  by `site-services/zfs/datasets-apply` on the host.
+- `storage.snapshot_policy_ref` must be `snapshot-policy.yaml` when
+  set, consumed by `site-services/snapshot/snapshot`.
+- A referenced file missing on the host fails the converge closed
+  (the old generation is kept).
+- `system.admin.ssh_key_ref` must be `admin.pub`: the admin key stays
+  a data file under user-persist, never inline in YAML.
+
+## Timezone
+
+`system.timezone` is baked into the next base slot (`update.sh`
+`TIMEZONE` links the slot's `/etc/localtime`) and applied live
+best-effort via `timedatectl`. Until declared, the image default
+(UTC) stays in effect.
+
+## Declared-item consumption matrix
+
+What consumes each declared item (converge renders the generation,
+early boot populates `/run` from it, services read `/run` only):
+
+| Declared item | Consumed by |
+| --- | --- |
+| `system.hostname` | transient hostname at early boot |
+| `system.timezone` | slot `/etc/localtime` + live `timedatectl` |
+| `system.admin` | userdb drop-ins, `/run/dxp4800/keys` for sshd |
+| `system.network` | `/run/systemd/network` via early boot |
+| `system.zfs_arc_max` | modprobe default |
+| `system.zram_size_mb` | zram default |
+| `storage.pools` | boot-gate `zfs-pools.conf` |
+| `storage.mountpoints` | converger `mkdir -p` + slot skeleton |
+| `storage.*_ref` | host appliers, fail-closed when missing |
+| `base_image` | slot deploy on release change |
+| `reboot_policy` | pending-reboot receipt + notify |
+| `fetch` | fetch timer schedule + snapshot source |
+| `apps` | quadlets, env files, image pulls |
+| `maintenance` | timers + `site-maintenance.env` readers |
+| `notify` | `notify.env` via notify-send (mail + LINE) |
+| `prune` | image GC under disk pressure |
+
+## Devices guidance
+
+Declare whole-disk `/dev/disk/by-id/` globs
+(e.g. `/dev/disk/by-id/ata-*`, `/dev/disk/by-id/nvme-*`). At
+collection time the SMART collector resolves a bare NVMe controller
+node (`nvme0`) to its first namespace (`nvme0n1`) and skips partition
+aliases (`-partN`, `pN`), so an `ata-*` glob matching `-partN`
+aliases never collects partitions. Zero matched devices is a loud
+failure (the old cache is kept, never overwritten empty).
+
+## Key rotation
+
+The path unit watches `admin.pub` as well as `site.yaml`, so replacing
+the key file re-renders userdb/keys with no YAML edit; converge then
+refreshes the live `/run/dxp4800/keys` copy, so the rotation takes
+effect without a reboot. App and notify secret rotation rides on
+touching `site.yaml` (the declaration is the only other trigger).
+
+## Run semantics
+
+- `--dry-run` changes nothing: no receipts, no state, no reboot. It
+  prints the diff (generated files, base deploy, pulls, stops/starts).
+- Converge serializes on `converge.lock` in the state dir; a second
+  trigger (path unit, fetch timer, hand run) exits while it is held.
+- Receipts are unique per run (pid-suffixed): same-second runs never
+  overwrite each other.
+- `site.yaml` is placed `0600` by the fetcher; rendered secrets are
+  `0600`, other data `0644`.
+
+## Quadlet placement and boot replay
+
+Quadlet `.container` files live in `/run/containers/systemd` (never
+`/run/systemd/system`, where systemd would load the `.container` as
+a native unit); the podman generator turns them into
+`dxp4800-app-<name>.service` units, enabled with `--runtime` because
+the slot root is read-only. The systemd generator runs before
+`/persist` is mounted and so sees no generation on a real boot;
+`early-config` replays the same linking after `persist.mount` and
+runs `daemon-reload`. The converger replays the same step live after
+swapping a generation, so a first-converged quadlet works without a
+reboot.

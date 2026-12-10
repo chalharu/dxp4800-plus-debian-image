@@ -11,10 +11,20 @@
 # on_boot for smart is expressed by a marker file services/<name>.boot-want
 # written by the converger (no YAML parsing here).
 #
+# Quadlet placement (PB-2): podman quadlet only reads .container files from
+# /etc/containers/systemd, /run/containers/systemd and
+# /usr/share/containers/systemd — NEVER from /run/systemd/system (systemd
+# would try to load the .container as a native unit there). So quadlets go
+# to ${CONTAINERS_DIR} and the podman generator turns them into
+# dxp4800-app-<name>.service units; the default.target.wants symlink names
+# the GENERATED service, whose target appears once the quadlet generator
+# has run (all generator outputs merge before units load).
+#
 # No generation -> no links (image-default units stay). Never fails.
 set -u
 
 NORMAL_DIR="${1:-/run/systemd/system}"
+CONTAINERS_DIR="${DXP4800_CONTAINERS_DIR:-/run/containers/systemd}"
 SYS_PERSIST="${DXP4800_SYS_PERSIST:-/persist/system-persist}"
 USR_LIB="${DXP4800_USR_LIB:-/usr/lib}"
 
@@ -33,7 +43,7 @@ done
 
 mkdir -p "${NORMAL_DIR}/timers.target.wants" \
     "${NORMAL_DIR}/multi-user.target.wants" \
-    "${NORMAL_DIR}/default.target.wants" 2>/dev/null || true
+    "${NORMAL_DIR}/default.target.wants" "${CONTAINERS_DIR}" 2>/dev/null || true
 
 if compgen -G "${GEN_DIR}/timers/*.timer" > /dev/null; then
     for timer in "${GEN_DIR}"/timers/*.timer; do
@@ -70,9 +80,10 @@ fi
 if compgen -G "${GEN_DIR}/quadlets/*.container" > /dev/null; then
     for quad in "${GEN_DIR}"/quadlets/*.container; do
         base="$(basename "${quad}")"
-        ln -sf "${quad}" "${NORMAL_DIR}/${base}" 2>/dev/null || true
-        ln -sf "${NORMAL_DIR}/${base}" \
-            "${NORMAL_DIR}/default.target.wants/${base}" 2>/dev/null || true
+        svc="${base%.container}.service"
+        ln -sf "${quad}" "${CONTAINERS_DIR}/${base}" 2>/dev/null || true
+        ln -sf "/run/systemd/system/${svc}" \
+            "${NORMAL_DIR}/default.target.wants/${svc}" 2>/dev/null || true
     done
 fi
 

@@ -50,6 +50,11 @@ API = os.environ.get("DXP4800_GITHUB_API", "https://api.github.com")
 ALLOW_TOP = {"site.yaml", "admin.pub", "datasets.yaml", "snapshot-policy.yaml"}
 ALLOW_SECRETS_SUFFIX = ".sops.yaml"
 
+# Fetch tunables (PM): bounded snapshot size, atomic install.
+MAX_TARBALL_BYTES = 256 * 1024 * 1024
+MAX_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_MEMBERS = 32
+
 
 def log(msg: str) -> None:
     print(f"site-fetch: {msg}", flush=True)
@@ -82,29 +87,63 @@ def load_simple_kv(path: str) -> dict:
 
 
 def load_fetch_params(site_yaml: str | None, defaults: str) -> dict:
+    # PM-5: the fetch source is bootstrap data, not the declaration itself.
+    # Priority: <user-persist>/fetch.conf (operator-placed, outside the
+    # snapshot) wins when present; the declaration's fetch section is the
+    # fallback for first-boot compat; the image defaults cover the rest.
+    # Reading the declaration to find the declaration is self-referential:
+    # a broken site.yaml must never strand the fetcher, so the bootstrap
+    # file is authoritative once it exists.
+    bootstrap = None
+    if site_yaml:
+        bootstrap = os.path.join(os.path.dirname(site_yaml), "fetch.conf")
+    if bootstrap and os.path.isfile(bootstrap):
+        kv = load_simple_kv(bootstrap)
+        return {
+            "repo": kv.get("repo", ""),
+            "ref": kv.get("ref", "main"),
+            "app_id": _as_int_or_none(kv.get("app_id")),
+            "client_id": kv.get("client_id"),
+            "installation_id": _as_int_or_none(kv.get("installation_id")),
+            "source": "fetch.conf",
+        }
     if site_yaml and os.path.isfile(site_yaml):
-        with open(site_yaml, encoding="utf-8") as fh:
-            data = yaml.safe_load(fh) or {}
+        try:
+            with open(site_yaml, encoding="utf-8") as fh:
+                data = yaml.safe_load(fh) or {}
+        except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
+            raise ValueError(f"site YAML unreadable: {exc}")
         if not isinstance(data, dict):
             raise ValueError(f"site YAML top level must be a map: {site_yaml}")
         fetch = data.get("fetch") or {}
         return {
             "repo": str(fetch.get("repo", "")),
-            "ref": str(fetch.get("ref", "")),
+            "ref": str(fetch.get("ref", "")) or "main",
             "app_id": fetch.get("app_id"),
             "client_id": fetch.get("client_id"),
             "installation_id": fetch.get("installation_id"),
+            "source": "site.yaml",
         }
     if os.path.isfile(defaults):
         kv = load_simple_kv(defaults)
         return {
             "repo": kv.get("repo", ""),
             "ref": kv.get("ref", "main"),
-            "app_id": kv.get("app_id"),
+            "app_id": _as_int_or_none(kv.get("app_id")),
             "client_id": kv.get("client_id"),
-            "installation_id": kv.get("installation_id"),
+            "installation_id": _as_int_or_none(kv.get("installation_id")),
+            "source": "defaults",
         }
     return {}
+
+
+def _as_int_or_none(value):
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
 
 
 def check_key(key_path: str) -> None:
@@ -187,13 +226,26 @@ def download_tarball(repo: str, sha: str, token: str, dest: str) -> None:
         },
     )
     try:
+        total = 0
         with urllib.request.urlopen(req, timeout=300) as resp, open(dest, "wb") as fh:
             while True:
                 chunk = resp.read(65536)
                 if not chunk:
                     break
+                total += len(chunk)
+                if total > MAX_TARBALL_BYTES:
+                    raise RuntimeError(
+                        f"snapshot exceeds {MAX_TARBALL_BYTES} bytes (refusing)"
+                    )
                 fh.write(chunk)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
     except Exception as exc:
+        if isinstance(exc, RuntimeError):
+            raise
         raise RuntimeError("snapshot download failed") from exc
 
 
@@ -214,13 +266,20 @@ def allowed_member(name: str) -> str | None:
 
 def extract_allowlisted(tarball: str, staging: str) -> list[str]:
     placed: list[str] = []
+    total = 0
     with tarfile.open(tarball, "r:*") as tar:
-        for member in tar.getmembers():
-            if not member.isfile():
-                continue
+        members = [m for m in tar.getmembers() if m.isfile()]
+        if len(members) > MAX_MEMBERS * 4:
+            raise RuntimeError("snapshot has too many files (refusing)")
+        for member in members:
             dest_rel = allowed_member(member.name)
             if dest_rel is None:
                 continue
+            if member.size > MAX_MEMBER_BYTES:
+                raise RuntimeError(f"snapshot member too large: {dest_rel}")
+            total += member.size
+            if total > MAX_TARBALL_BYTES:
+                raise RuntimeError("snapshot unpacked size exceeds limit (refusing)")
             dest = os.path.join(staging, dest_rel)
             if not os.path.abspath(dest).startswith(os.path.abspath(staging) + os.sep):
                 continue
@@ -232,8 +291,51 @@ def extract_allowlisted(tarball: str, staging: str) -> list[str]:
                     if not chunk:
                         break
                     fh.write(chunk)
+            # Least-privilege staging modes (PM-9): site.yaml is 0600, only
+            # root reads the declaration.
+            mode = 0o600 if dest_rel == "site.yaml" or dest_rel.startswith("secrets/") else 0o644
+            os.chmod(dest, mode)
             placed.append(dest_rel)
     return placed
+
+
+def _fsync_tree(root: str) -> None:
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            try:
+                with open(path, "rb") as fh:
+                    os.fsync(fh.fileno())
+            except OSError:
+                pass
+        try:
+            dirfd = os.open(dirpath, os.O_DIRECTORY)
+        except OSError:
+            continue
+        try:
+            os.fsync(dirfd)
+        except OSError:
+            pass
+        finally:
+            os.close(dirfd)
+
+
+def _fetch_notify(subject: str, body: str) -> None:
+    # Best-effort fetch failure notice (PB-6): uses the shipped notify-send
+    # when present; never fails the fetch (converge stays the decider).
+    sender = "/usr/libexec/dxp4800/notify-send"
+    if not (os.path.isfile(sender) and os.access(sender, os.X_OK)):
+        return
+    try:
+        subprocess.run(
+            [sender, "send", "--subject", subject],
+            input=body.encode(),
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -307,24 +409,79 @@ def main(argv: list[str] | None = None) -> int:
         if "site.yaml" not in placed:
             err("snapshot has no site.yaml at top level (nothing changed)")
             return 1
+        # PB-4: validate the fetched declaration BEFORE it replaces the
+        # live one. A broken commit must never destroy the last-known-good
+        # site.yaml; keep the old file and report loudly instead.
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        try:
+            import site_schema as _schema
+
+            staged_yaml = os.path.join(staging, "site.yaml")
+            try:
+                staged_data = _schema.load_yaml_no_dup(staged_yaml)
+            except ValueError as exc:
+                err(f"fetched site.yaml duplicate key: {exc} (keeping live declaration)")
+                return 1
+            schema_errors = _schema.validate(staged_data)
+            if schema_errors:
+                for item in schema_errors:
+                    err(f"fetched site.yaml schema: {item}")
+                err("fetched declaration invalid (keeping live declaration)")
+                _fetch_notify(
+                    "dxp4800 fetch rejected invalid declaration",
+                    f"{repo}@{ref} -> {sha[:12]} failed schema validation",
+                )
+                return 1
+        except ImportError:
+            # Image without the schema module next to the fetcher: fall back
+            # to a parse check so a truncated YAML can never replace the live one.
+            try:
+                with open(os.path.join(staging, "site.yaml"), encoding="utf-8") as fh:
+                    parsed = yaml.safe_load(fh)
+                if not isinstance(parsed, dict):
+                    err("fetched site.yaml is not a map (keeping live declaration)")
+                    return 1
+            except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
+                err(f"fetched site.yaml unreadable: {exc} (keeping live declaration)")
+                return 1
+        # Atomic multi-file install (PB-4): fsync staging, then rename every
+        # file; only after ALL renames succeed does the SHA advance, so the
+        # path unit never fires on a half-old/half-new (site.yaml + stale
+        # secrets) combination. Files absent from the snapshot are left
+        # alone; key material outside the allowlist is never touched.
+        _fsync_tree(staging)
         for rel in placed:
             dest = os.path.join(args.user_persist, rel)
             os.makedirs(os.path.dirname(dest) or args.user_persist, exist_ok=True)
-            mode = 0o600 if rel.startswith("secrets/") else 0o644
             os.replace(os.path.join(staging, rel), dest)
-            os.chmod(dest, mode)
-        with open(sha_file, "w", encoding="utf-8") as fh:
+        try:
+            dirfd = os.open(args.user_persist, os.O_DIRECTORY)
+        except OSError:
+            dirfd = -1
+        if dirfd >= 0:
+            try:
+                os.fsync(dirfd)
+            except OSError:
+                pass
+            finally:
+                os.close(dirfd)
+        tmp_sha = os.path.join(args.user_persist, ".site-sha.tmp")
+        with open(tmp_sha, "w", encoding="utf-8") as fh:
             fh.write(sha + "\n")
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_sha, sha_file)
         log(f"{repo}@{ref} -> {sha[:12]} ({len(placed)} data files)")
         return 0
     finally:
         token = ""
-        for root, _dirs, files in os.walk(tmpdir):
-            for name in files:
-                with contextlib.suppress(OSError):
-                    os.remove(os.path.join(root, name))
+        import shutil as _shutil
+
         with contextlib.suppress(OSError):
-            os.rmdir(tmpdir)
+            _shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 if __name__ == "__main__":

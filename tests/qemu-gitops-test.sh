@@ -412,7 +412,7 @@ DXP4800_UPDATE_SH="${REPO_ROOT}/updater/update.sh" \
 DXP4800_PODMAN_BIN="${WORK}/stubs/podman" \
 DXP4800_SYSTEMCTL_BIN="${WORK}/stubs/systemctl" \
 DXP4800_NO_REBOOT=1 SOPS_BIN="${PPERSIST}/deploy/tools/bin/sops" \
-DXP4800_NOTIFY_SEND="" \
+DXP4800_NOTIFY_SEND="" DXP4800_ALLOW_ENV=1 \
 python3 "${REPO_ROOT}/updater/site_converge.py" \
     --config "${PPERSIST}/user-persist/site.yaml" \
     || { echo "FAIL: host converge failed" >&2; exit 1; }
@@ -539,6 +539,13 @@ UPTIME_AFTER="$(ssh_root "cut -d. -f1 /proc/uptime" || true)"
 [[ "${UPTIME_AFTER}" -ge "${UPTIME_BEFORE}" ]] \
     || { echo "FAIL: scenario 1 — machine rebooted on a config change" >&2; exit 1; }
 echo "PASS: scenario 1 — no reboot on config-only change"
+# PB-1: the declaration timers must exist as live units without a reboot
+# (converge syncs /run + reloads; the boot generator alone would have seen
+# no generation before /persist was mounted).
+ssh_root "systemctl list-timers --no-pager --all" > /tmp/scen1-timers.log 2>/dev/null || true
+ssh_root "systemctl status dxp4800-smart-collect.timer --no-pager" >/dev/null 2>&1 \
+    || { echo "FAIL: scenario 1 (PB-1) — generated smart timer not live after converge" >&2; exit 1; }
+echo "PASS: scenario 1 — generated timers live without reboot (PB-1)"
 
 # ============ scenario 2 (digest change -> pull + re-render) ==================
 echo "==> scenario 2: digest change must pull and re-render"
@@ -553,11 +560,14 @@ ssh_root "grep -q 'sha256:cccc' /persist/system-persist/current/services/dxp4800
     || { echo "FAIL: scenario 2 — service env not re-rendered" >&2; exit 1; }
 echo "PASS: scenario 2 — digest change pulled + units re-rendered"
 
-# ============ scenario 3 (gate fallback -> no retry) ==========================
-echo "==> scenario 3: unblessed base is never retried on the same declaration"
-# No reboot is needed to prove the no-retry property: the second converge
-# with the identical declaration must not re-dispatch the deploy (the boot
-# fallback path itself is covered by the existing rollback QEMU tests).
+# ============ scenario 3 (pending waits for reboot; no premature reject) ======
+echo "==> scenario 3: staged base waits for reboot, never prematurely rejected"
+# PB-3: pending carries the staging boot_id. A second converge on the SAME
+# boot (reboot still pending under manual policy) must keep pending and must
+# NOT record a gate rejection — "not rebooted yet" is distinct from "booted
+# and rolled back" (the rollback QEMU tests cover the real gate-failure path
+# through an actual reboot + fallback; fixture tests cover the boot_id
+# transition matrix hermetically).
 # The path unit is stopped for this phase: the release edit fires it with
 # the DEFAULT base URL (no network fetch possible for a fake release), and
 # that racy failure would clobber the pending record under test.
@@ -569,7 +579,7 @@ UKIS_BEFORE="$(ssh_root "ls /efi/EFI/Linux/*.efi 2>/dev/null | wc -l" || true)"
 RC_BEFORE="$(receipt_count)"
 ssh_root "cp -r /persist/test-base-seed /persist/test-base"
 ssh_root "sed -i 's/release: .*/release: ${FAKE_RELEASE}/' /persist/user-persist/site.yaml"
-ssh_root "DXP4800_RELEASE_BASE_URL=file:///persist/test-base /usr/libexec/dxp4800/site-converge" \
+ssh_root "DXP4800_ALLOW_ENV=1 DXP4800_RELEASE_BASE_URL=file:///persist/test-base /usr/libexec/dxp4800/site-converge" \
     || { echo "FAIL: scenario 3 — manual base converge failed" >&2; exit 1; }
 ssh_root "test -f /persist/dxp4800-converge/pending-base.json" \
     || { echo "FAIL: scenario 3 — pending-base not recorded" >&2; exit 1; }
@@ -578,28 +588,32 @@ UKIS_AFTER="$(ssh_root "ls /efi/EFI/Linux/*.efi 2>/dev/null | wc -l" || true)"
 [[ "${UKIS_AFTER}" -gt "${UKIS_BEFORE}" ]] \
     || { echo "FAIL: scenario 3 — no new UKI after the base dispatch" >&2; exit 1; }
 echo "PASS: scenario 3 — new slot-b UKI deployed"
-ssh_root "/usr/libexec/dxp4800/site-converge" >/dev/null 2>&1 || true
-ssh_root "grep -q '\"release\": \"${FAKE_RELEASE}\"' /persist/dxp4800-converge/rejected-base.json" \
-    || { echo "FAIL: scenario 3 — undispatched base not recorded as rejected" >&2; exit 1; }
-echo "PASS: scenario 3 — undispatched base recorded rejected (no re-challenge)"
+# Second converge, same boot, same declaration: pending must be KEPT and no
+# gate rejection recorded (reboot is still pending under manual policy).
+ssh_root "/usr/libexec/dxp4800/site-converge" >/tmp/scen3-second.log 2>&1 || true
+ssh_root "test -f /persist/dxp4800-converge/pending-base.json" \
+    || { echo "FAIL: scenario 3 — pending dropped without a reboot" >&2; exit 1; }
+if ssh_root "test -f /persist/dxp4800-converge/rejected-base.json"; then
+    echo "FAIL: scenario 3 — premature rejection without a reboot (PB-3)" >&2
+    exit 1
+fi
+echo "PASS: scenario 3 — same-boot converge waits (pending kept, no rejection)"
+# Same declaration must not re-deploy either (dispatch happened once).
 ssh_root "/usr/libexec/dxp4800/site-converge" >/dev/null 2>&1 || true
 UKIS_FINAL="$(ssh_root "ls /efi/EFI/Linux/*.efi 2>/dev/null | wc -l" || true)"
 [[ "${UKIS_AFTER}" == "${UKIS_FINAL}" ]] \
-    || { echo "FAIL: scenario 3 — same declaration re-deployed the rejected base" >&2; exit 1; }
-ssh_root "grep -q 'rejected, unchanged' /persist/dxp4800-converge/receipts/*.json" \
-    || { echo "FAIL: scenario 3 — no 'rejected, unchanged' refusal in receipts" >&2; exit 1; }
-echo "PASS: scenario 3 — same declaration never retries the rejected base"
+    || { echo "FAIL: scenario 3 — same declaration re-deployed the staged base" >&2; exit 1; }
+echo "PASS: scenario 3 — same declaration never re-dispatches before reboot"
 ssh_root "systemctl start dxp4800-site-converge.path" \
     || { echo "FAIL: scenario 3 — cannot restart the path unit" >&2; exit 1; }
 
-# ============ scenario 7 (path firing + StartLimit) ==========================
+# ============ scenario 7 (path firing + StartLimit + notify) ================
 echo "==> scenario 7: rapid declaration writes must trip StartLimit"
-# Flap on a clean declaration: scenario 3 left a fake release whose every
-# converge fails the base fetch, which would conflate failure handling
-# with rate limiting. Restore the running release first (reset clears both
-# limiters — a tripped PATH stops watching until reset+restart — and the
-# restore converge proves the success path), then flap comments (each a
-# successful converge). The observable trip signal for a oneshot+path unit
+# Flap on a clean declaration: scenario 3 left a staged fake release pending
+# (same-boot waiting, never rejected). Restoring the running release drops
+# that stale pending as superseded (reset clears both limiters — a tripped
+# PATH stops watching until reset+restart — and the restore converge proves
+# the success path), then flap comments (each a successful converge). The observable trip signal for a oneshot+path unit
 # is the refused start ("repeated too quickly" in the status journal
 # tail): refused restarts keep the last run's Result, so "start-limit-hit"
 # never appears in the *service* status for this shape (the PATH shows
@@ -650,6 +664,13 @@ wait_receipt_count "${RC_RECOVER}" 180 || {
     exit 1
 }
 echo "PASS: scenario 7 — limiter reset, path unit fires again"
+# PB-6: the notification path is wired (converge reports through notify-send
+# by default). Prove the handoff: the last receipt carries a notify result
+# that is not "skipped", i.e. the sender was invoked and its outcome
+# recorded (delivery itself needs operator credentials; CI proves wiring).
+ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); n=str(d.get('notify','')); assert n.startswith('notify '), n; print('NOTIFY-WIRED:', n)\"" \
+    || { echo "FAIL: scenario 7 (PB-6) — converge never invoked the notify sender" >&2; exit 1; }
+echo "PASS: scenario 7 — notify sender wired (receipt records the outcome)"
 
 # ============ scenario 4 (broken YAML keeps old generation + boot) ============
 echo "==> scenario 4: broken YAML must keep the old generation"

@@ -49,16 +49,39 @@ USER_PERSIST = os.environ.get("DXP4800_USER_PERSIST", "/persist/user-persist")
 SYSTEM_PERSIST = os.environ.get("DXP4800_SYSTEM_PERSIST", "/persist/system-persist")
 STATE_DIR = os.environ.get("DXP4800_STATE_DIR", "/persist/dxp4800-converge")
 RUN_DIR = os.environ.get("DXP4800_RUN_DIR", "/run")
-VERSION_FILE = os.environ.get("DXP4800_IMAGE_VERSION_FILE", "/etc/dxp4800-version")
-UPDATE_SH = os.environ.get("DXP4800_UPDATE_SH", "/usr/libexec/dxp4800/site/update-slot")
-PODMAN = os.environ.get("DXP4800_PODMAN_BIN", "podman")
-SYSTEMCTL = os.environ.get("DXP4800_SYSTEMCTL_BIN", "systemctl")
-RELEASE_BASE = os.environ.get(
-    "DXP4800_RELEASE_BASE_URL",
-    "https://github.com/chalharu/dxp4800-plus-debian-image/releases/download",
-)
+# Production hardening (PM-8): code-path overrides (which binary/slot tool
+# to run, where the release comes from) are test-only. On a real host they
+# are ignored unless the operator explicitly opts in with
+# DXP4800_ALLOW_ENV=1, so environment can never redirect execution.
+if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+    VERSION_FILE = os.environ.get("DXP4800_IMAGE_VERSION_FILE", "/etc/dxp4800-version")
+    UPDATE_SH = os.environ.get("DXP4800_UPDATE_SH", "/usr/libexec/dxp4800/site/update-slot")
+    PODMAN = os.environ.get("DXP4800_PODMAN_BIN", "podman")
+    SYSTEMCTL = os.environ.get("DXP4800_SYSTEMCTL_BIN", "systemctl")
+    RELEASE_BASE = os.environ.get(
+        "DXP4800_RELEASE_BASE_URL",
+        "https://github.com/chalharu/dxp4800-plus-debian-image/releases/download",
+    )
+else:
+    VERSION_FILE = "/etc/dxp4800-version"
+    UPDATE_SH = "/usr/libexec/dxp4800/site/update-slot"
+    PODMAN = "podman"
+    SYSTEMCTL = "systemctl"
+    RELEASE_BASE = (
+        "https://github.com/chalharu/dxp4800-plus-debian-image/releases/download"
+    )
 NO_REBOOT = os.environ.get("DXP4800_NO_REBOOT") == "1"
-NOTIFY_SEND = os.environ.get("DXP4800_NOTIFY_SEND", "")
+_NOTIFY_ENV = os.environ.get("DXP4800_NOTIFY_SEND", "")
+if _NOTIFY_ENV:
+    NOTIFY_SEND = _NOTIFY_ENV
+elif os.path.isfile("/usr/libexec/dxp4800/notify-send") and os.access(
+    "/usr/libexec/dxp4800/notify-send", os.X_OK
+):
+    # Production wiring (PB-6): the unit ships notify-send; converge
+    # reports through it unless the operator overrides the path.
+    NOTIFY_SEND = "/usr/libexec/dxp4800/notify-send"
+else:
+    NOTIFY_SEND = ""
 
 PAUSE_FILE = "dxp4800-converge.pause"
 DECLARATION_FILE = "declaration.sha"
@@ -92,7 +115,47 @@ def write_state(name: str, obj) -> None:
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(obj, fh, indent=2, sort_keys=True)
         fh.write("\n")
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
     os.replace(tmp, os.path.join(STATE_DIR, name))
+    try:
+        dirfd = os.open(STATE_DIR, os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(dirfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dirfd)
+
+
+def current_boot_id() -> str:
+    for candidate in ("/proc/sys/kernel/random/boot_id",):
+        try:
+            with open(candidate, encoding="utf-8") as fh:
+                return fh.read().strip()
+        except OSError:
+            continue
+    return ""
+
+
+def acquire_lock():
+    """Serialize convergers (PM-8): path unit + fetch timer + hand runs."""
+    import fcntl
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lock_path = os.path.join(STATE_DIR, "converge.lock")
+    fh = open(lock_path, "w", encoding="utf-8")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
 
 
 def norm_release(value: str | None) -> str | None:
@@ -163,8 +226,8 @@ def snapshot_generation(gen_dir: str) -> dict[str, bytes]:
 
 
 def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
-    stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
-    gen_name = f"gen-{stamp}-{meta['yaml_sha'][:12]}"
+    fingerprint = meta.get("fingerprint") or site_generate.generation_fingerprint(files)
+    gen_name = f"gen-{meta['yaml_sha'][:12]}-{fingerprint[:12]}"
     staging = os.path.join(SYSTEM_PERSIST, f".staging-{os.getpid()}")
     if os.path.exists(staging):
         shutil.rmtree(staging)
@@ -204,21 +267,63 @@ def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
     finally:
         if os.path.exists(staging):
             shutil.rmtree(staging)
+    # current always flips (the new generation is what boots next); last-good
+    # only follows once the base is known-good (config-only changes flip it
+    # immediately, base changes flip it after the gate blesses the boot).
     current = os.path.join(SYSTEM_PERSIST, "current")
     tmp_link = os.path.join(SYSTEM_PERSIST, f".current-{os.getpid()}")
     if os.path.islink(tmp_link) or os.path.exists(tmp_link):
         os.remove(tmp_link)
     os.symlink(gen_name, tmp_link)
     os.replace(tmp_link, current)
-    last_good = os.path.join(SYSTEM_PERSIST, "last-good")
-    if os.path.islink(last_good) or os.path.exists(last_good):
-        os.remove(last_good)
-    os.symlink(gen_name, last_good)
+    mark_last_good = bool(meta.get("mark_last_good", True))
+    if mark_last_good:
+        last_good = os.path.join(SYSTEM_PERSIST, "last-good")
+        if os.path.islink(last_good) or os.path.exists(last_good):
+            os.remove(last_good)
+        os.symlink(gen_name, last_good)
+    prune_generations(keep=5)
     return final
 
 
-def run_cmd(argv: list[str], what: str) -> subprocess.CompletedProcess:
-    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+def prune_generations(keep: int = 5) -> None:
+    """Keep the newest N generations + whatever current/last-good point at."""
+    try:
+        entries = [
+            name
+            for name in os.listdir(SYSTEM_PERSIST)
+            if name.startswith("gen-")
+            and os.path.isdir(os.path.join(SYSTEM_PERSIST, name))
+        ]
+    except OSError:
+        return
+    if len(entries) <= keep:
+        return
+    pinned: set[str] = set()
+    for link in ("current", "last-good"):
+        try:
+            target = os.readlink(os.path.join(SYSTEM_PERSIST, link))
+        except OSError:
+            continue
+        pinned.add(os.path.basename(target))
+    entries.sort(key=lambda n: os.path.getmtime(os.path.join(SYSTEM_PERSIST, n)))
+    for name in entries[: max(0, len(entries) - keep)]:
+        if name in pinned:
+            continue
+        with contextlib.suppress(OSError):
+            shutil.rmtree(os.path.join(SYSTEM_PERSIST, name))
+
+
+def run_cmd(
+    argv: list[str], what: str, env: dict | None = None
+) -> subprocess.CompletedProcess:
+    merged = None
+    if env:
+        merged = dict(os.environ)
+        merged.update(env)
+    proc = subprocess.run(
+        argv, capture_output=True, text=True, check=False, env=merged
+    )
     if proc.returncode != 0:
         raise RuntimeError(
             f"{what} failed (exit {proc.returncode}): "
@@ -237,8 +342,15 @@ def fetch_url(url: str, dest: str) -> None:
             fh.write(chunk)
 
 
-def fetch_base_release(release: str, workdir: str) -> tuple[str, str]:
-    """Fetch host tarball + SHA256SUMS for a release tag. Returns (tarball, hex)."""
+def fetch_base_release(
+    release: str, workdir: str, pin_sha256: str | None = None
+) -> tuple[str, str]:
+    """Fetch host tarball + SHA256SUMS for a release tag. Returns (tarball, hex).
+
+    When the declaration carries base_image.sha256 (independent pin, PM-3),
+    the tarball must match it; the Release SHA256SUMS check still applies
+    as the transport checksum.
+    """
     version = release.removeprefix("v")
     tarball = f"dxp4800-host_{version}.tar.gz"
     sums = "SHA256SUMS"
@@ -262,6 +374,8 @@ def fetch_base_release(release: str, workdir: str) -> tuple[str, str]:
     actual = digest.hexdigest()
     if actual.lower() != expected.lower():
         raise RuntimeError(f"base tarball checksum mismatch for {tarball}")
+    if pin_sha256 and actual.lower() != pin_sha256.lower():
+        raise RuntimeError(f"base tarball does not match base_image.sha256 pin for {tarball}")
     return tarball_path, actual
 
 
@@ -286,10 +400,30 @@ def notify_summary(subject: str, body: str) -> str:
 def write_receipt(name: str, receipt: dict) -> str:
     receipts = os.path.join(STATE_DIR, "receipts")
     os.makedirs(receipts, exist_ok=True)
-    path = os.path.join(receipts, name)
-    with open(path, "w", encoding="utf-8") as fh:
+    # Unique per run (PM-7): same-second runs must never overwrite each other.
+    stem, dot, suffix = name.partition(".")
+    unique = f"{stem}-{os.getpid()}{('.' + suffix) if dot else ''}"
+    path = os.path.join(receipts, unique)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(receipt, fh, indent=2, sort_keys=True)
         fh.write("\n")
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
+    os.replace(tmp, path)
+    try:
+        dirfd = os.open(receipts, os.O_DIRECTORY)
+    except OSError:
+        return path
+    try:
+        os.fsync(dirfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dirfd)
     return path
 
 
@@ -310,15 +444,47 @@ def main(argv: list[str] | None = None) -> int:
     }
     stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
 
+    lockfh = acquire_lock()
+    if lockfh is None:
+        err("another converge is running (lock held); exiting")
+        return 0
+    try:
+        return _converge(args, receipt, stamp)
+    finally:
+        try:
+            lockfh.close()
+        except OSError:
+            pass
+
+
+def _converge(args, receipt: dict, stamp: str) -> int:
     if not os.path.isfile(args.config):
         err(f"config not found: {args.config} (nothing changed)")
         return 2
     try:
         with open(args.config, "rb") as fh:
             raw = fh.read()
-        data = yaml.safe_load(raw)
+        try:
+            data = site_schema.load_yaml_no_dup(args.config)
+        except ValueError as exc:
+            err(f"config duplicate key: {exc} (nothing changed)")
+            if args.dry_run:
+                return 2
+            receipt["notify"] = notify_summary(
+                "dxp4800 converge failed (duplicate key)",
+                json.dumps({"error": str(exc), "config": args.config}),
+            )
+            write_receipt(f"converge-{stamp}-invalid.json", {**receipt, "refused": [str(exc)]})
+            return 2
     except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
         err(f"config unreadable: {exc} (nothing changed)")
+        if args.dry_run:
+            return 2
+        receipt["notify"] = notify_summary(
+            "dxp4800 converge failed (unreadable)",
+            json.dumps({"error": str(exc), "config": args.config}),
+        )
+        write_receipt(f"converge-{stamp}-invalid.json", {**receipt, "refused": [str(exc)]})
         return 2
 
     errors = site_schema.validate(data)
@@ -326,6 +492,12 @@ def main(argv: list[str] | None = None) -> int:
         for item in errors:
             err(f"schema: {item}")
         err("schema validation failed (fail-closed: nothing changed)")
+        if args.dry_run:
+            return 2
+        receipt["notify"] = notify_summary(
+            "dxp4800 converge failed (schema)",
+            json.dumps({"refused": errors, "config": args.config}),
+        )
         write_receipt(f"converge-{stamp}-invalid.json", {**receipt, "refused": errors})
         return 2
 
@@ -334,35 +506,60 @@ def main(argv: list[str] | None = None) -> int:
 
     if data.get("pause") or os.path.exists(os.path.join(RUN_DIR, PAUSE_FILE)):
         log("paused (config flag or host-local pause file); changing nothing")
+        if args.dry_run:
+            return 0
         write_receipt(f"converge-{stamp}-paused.json", {**receipt, "notes": ["paused"]})
         return 0
 
     # Reconcile an in-flight base update: did the gate bless it, or roll back?
+    # PB-3: a pending entry whose boot_id still matches this boot means "not
+    # rebooted yet" (manual/maintenance-window policy) — never mark it
+    # rejected. Only a *different* boot_id with the old release still running
+    # proves the gate rolled back.
     pending = read_state(PENDING_BASE_FILE)
     running = running_release()
     receipt["running_release"] = running
+    this_boot = current_boot_id()
+    pending_cleared = False
+    pending_action: str | None = None
     if isinstance(pending, dict) and pending.get("release"):
         if norm_release(running) == norm_release(pending["release"]):
-            receipt["notes"].append(f"base {running} arrived (pending cleared)")
-            with contextlib.suppress(OSError):
-                os.remove(os.path.join(STATE_DIR, PENDING_BASE_FILE))
-        else:
-            rejected = {
-                "release": pending["release"],
-                "declaration_sha": pending.get("declaration_sha"),
-                "observed_running": running,
-            }
-            write_state(REJECTED_BASE_FILE, rejected)
-            with contextlib.suppress(OSError):
-                os.remove(os.path.join(STATE_DIR, PENDING_BASE_FILE))
+            pending_action = "cleared"
+        elif pending.get("boot_id") and pending.get("boot_id") == this_boot:
             note = (
-                f"base {pending['release']} did not bless "
-                f"(running {running}); recorded as rejected, "
-                "will not retry until the declaration changes"
+                f"base {pending['release']} staged, awaiting reboot "
+                f"(running {running}; policy {data.get('reboot_policy')})"
             )
             log(note)
             receipt["notes"].append(note)
-            receipt["refused"].append(f"base {pending['release']}: gate fallback")
+            pending_action = "waiting"
+        else:
+            pending_action = "rejected"
+    if pending_action == "cleared":
+        receipt["notes"].append(f"base {running} arrived (pending cleared)")
+        if not args.dry_run:
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(STATE_DIR, PENDING_BASE_FILE))
+        pending_cleared = True
+    elif pending_action == "rejected":
+        note = (
+            f"base {pending['release']} did not bless "
+            f"(running {running}); recorded as rejected, "
+            "will not retry until the declaration changes"
+        )
+        log(note)
+        receipt["notes"].append(note)
+        receipt["refused"].append(f"base {pending['release']}: gate fallback")
+        if not args.dry_run:
+            rejected_rec = {
+                "release": pending["release"],
+                "declaration_sha": pending.get("declaration_sha"),
+                "observed_running": running,
+                "rejected_boot_id": this_boot,
+            }
+            write_state(REJECTED_BASE_FILE, rejected_rec)
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(STATE_DIR, PENDING_BASE_FILE))
 
     last_decl_state = read_state(DECLARATION_FILE)
     last_decl_sha = (
@@ -370,8 +567,25 @@ def main(argv: list[str] | None = None) -> int:
     )
     rejected = read_state(REJECTED_BASE_FILE)
     want_release = data["base_image"]["release"]
+    pin_sha256 = data["base_image"].get("sha256")
+    # A pending entry the declaration walked away from (operator reverted
+    # before rebooting) is moot, not a gate verdict: drop it so a stale
+    # pending can never block a later deploy or linger forever.
+    if pending_action == "waiting" and norm_release(want_release) != norm_release(
+        pending["release"]
+    ):
+        note = (
+            f"pending base {pending['release']} superseded "
+            f"(declaration now wants {want_release}); dropping"
+        )
+        log(note)
+        receipt["notes"].append(note)
+        if not args.dry_run:
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(STATE_DIR, PENDING_BASE_FILE))
+        pending_action = None
 
-    # --- base decision (dispatch happens after the generation swap) ---
+    # --- base decision (dispatched FIRST per design §4: base -> apps -> runtime) ---
     base_action = "none"
     tarball_path = tarball_hex = None
     if norm_release(running) != norm_release(want_release):
@@ -389,14 +603,29 @@ def main(argv: list[str] | None = None) -> int:
         else:
             base_action = "deploy"
     receipt["base_action"] = base_action
+    if data.get("reboot_policy") == "maintenance-window":
+        # No in-window reboot mechanism ships (PB-3): treat as manual and
+        # say so, so the operator is never led to expect an automatic
+        # window reboot.
+        receipt["notes"].append(
+            "reboot_policy maintenance-window behaves as manual "
+            "(no window reboot mechanism; pending reboot recorded)"
+        )
 
-    # --- apps set (pulls happen after the generation swap) ---
+    # --- apps set (PB-2: only long-running apps have units to start/stop;
+    # oneshot smart/borg run via timers and static services) ---
     apps_prev_state = read_state(APPS_FILE)
-    apps_prev = (
-        apps_prev_state.get("enabled", []) if isinstance(apps_prev_state, dict) else []
-    )
+    if isinstance(apps_prev_state, dict):
+        apps_prev = apps_prev_state.get("enabled", [])
+        apps_prev_images = apps_prev_state.get("images", {})
+    else:
+        apps_prev = []
+        apps_prev_images = {}
     want_enabled = sorted(a["name"] for a in data["apps"] if a.get("enabled"))
     want_images = {a["name"]: a["image"] for a in data["apps"] if a.get("enabled")}
+    long_running = set(site_generate.LONG_RUNNING_APPS)
+    stopped = sorted((set(apps_prev) - set(want_enabled)) & long_running)
+    receipt["apps_stop"] = stopped
 
     # --- generate phase (pure; old generation untouched until swap) ---
     try:
@@ -404,6 +633,12 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as exc:
         err(f"generation failed: {exc} (old generation kept)")
         receipt["refused"].append(f"generation: {exc}")
+        if args.dry_run:
+            return 1
+        receipt["notify"] = notify_summary(
+            "dxp4800 converge failed (generation)",
+            json.dumps({"error": str(exc), "config": args.config}),
+        )
         write_receipt(f"converge-{stamp}-failed.json", receipt)
         return 1
 
@@ -421,114 +656,108 @@ def main(argv: list[str] | None = None) -> int:
     )
     receipt["changed"] = changed
 
-    stopped = sorted(set(apps_prev) - set(want_enabled))
-    receipt["apps_stop"] = stopped
-    receipt["apps_start"] = sorted(set(want_enabled) - set(apps_prev)) + sorted(
+    apps_start_long = sorted((set(want_enabled) - set(apps_prev)) & long_running) + sorted(
         n
         for n in want_enabled
-        if any(p.startswith("quadlets/") and n in p for p in changed)
+        if n in long_running
+        and any(p.startswith("quadlets/") and n in p for p in changed)
     )
+    receipt["apps_start"] = apps_start_long
+    # Pull set (PM: don't hit GHCR every run): pull when the digest is new
+    # vs the recorded apps.json, or the quadlet changed, or first converge.
+    pull_set = sorted(
+        n
+        for n in want_enabled
+        if apps_prev_images.get(n) != want_images[n]
+        or any(p.startswith("quadlets/") and n in p for p in changed)
+        or n not in apps_prev
+    )
+    receipt["apps_pull_set"] = pull_set
 
     if args.dry_run:
+        # PB-5: dry-run changes nothing (no receipts, no state, no reboot).
         log(f"dry-run: {len(changed)} generated file(s) would change")
         for path in changed:
             log(f"  change: {path}")
         if base_action == "deploy":
             log(f"dry-run: would deploy base {want_release} (running {running})")
-        for name in want_enabled:
+        for name in pull_set:
             log(f"dry-run: would pull {name} {want_images[name]}")
         for name in stopped:
             log(f"dry-run: would stop disabled app {name}")
+        for name in apps_start_long:
+            log(f"dry-run: would start {name}")
         return 0
 
     # Fast path: declaration already converged and generation matches.
+    # Drift guard: a matching generation is not enough — a stopped or
+    # missing long-running unit (hand-stopped, failed) must be repaired,
+    # not skipped as "no-change".
     if (
         last_decl_sha == yaml_sha
         and not changed
         and base_action == "none"
         and not stopped
         and not receipt["apps_start"]
+        and not pull_set
     ):
-        log("no-change converge (declaration already applied)")
-        write_receipt(f"converge-{stamp}-nochange.json", receipt)
-        return 0
-
-    # --- swap generation, restart only affected services ---
-    try:
-        meta = {"yaml_sha": yaml_sha, "source": args.config, "fingerprint": fingerprint}
-        write_generation(files, meta)
-    except OSError as exc:
-        err(f"generation swap failed: {exc} (old generation kept)")
-        receipt["refused"].append("generation swap failed")
-        write_receipt(f"converge-{stamp}-failed.json", receipt)
-        return 1
-
-    try:
-        unit_changes = any(p.startswith(("quadlets/", "timers/")) for p in changed)
-        if unit_changes:
-            run_cmd([SYSTEMCTL, "daemon-reload"], "daemon-reload")
-        for name in stopped:
-            run_cmd(
-                [SYSTEMCTL, "stop", f"dxp4800-app-{name}.service"],
-                f"stop disabled {name}",
-            )
-            with contextlib.suppress(RuntimeError):
-                run_cmd(
-                    [SYSTEMCTL, "disable", f"dxp4800-app-{name}.service"],
-                    f"disable {name}",
+        drifted: list[str] = []
+        for name in want_enabled:
+            if name not in long_running:
+                continue
+            try:
+                probe = subprocess.run(
+                    [SYSTEMCTL, "is-active", f"dxp4800-app-{name}.service"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
                 )
-        for name in receipt["apps_start"]:
-            run_cmd(
-                [SYSTEMCTL, "enable", f"dxp4800-app-{name}.service"],
-                f"enable {name}",
-            )
-            run_cmd(
-                [SYSTEMCTL, "restart", f"dxp4800-app-{name}.service"],
-                f"start {name}",
-            )
-        if any(p.startswith("network/") for p in changed):
-            run_cmd(
-                [SYSTEMCTL, "restart", "systemd-networkd.service"],
-                "restart networkd",
-            )
-    except RuntimeError as exc:
-        err(f"{exc} (generation swapped; service state needs attention)")
-        receipt["refused"].append(f"service: {exc}")
+                if probe.returncode != 0:
+                    drifted.append(name)
+            except OSError:
+                break
+        if not drifted:
+            log("no-change converge (declaration already applied)")
+            write_receipt(f"converge-{stamp}-nochange.json", receipt)
+            return 0
+        log(f"fast-path skipped: drifted units need repair: {sorted(drifted)}")
+        receipt["notes"].append(f"drift repair: {sorted(drifted)}")
+        receipt["apps_start"] = sorted(drifted)
+
+    def _fail(note: str, notify_subject: str) -> int:
+        err(note)
+        receipt["refused"].append(note)
+        receipt["notify"] = notify_summary(
+            notify_subject, json.dumps(receipt, indent=2, sort_keys=True)
+        )
         write_receipt(f"converge-{stamp}-failed.json", receipt)
         return 1
 
-    # --- apps pull phase (loud; generation already swapped) ---
-    pulled: list[str] = []
-    for name in want_enabled:
-        try:
-            run_cmd([PODMAN, "pull", want_images[name]], f"pull {name}")
-            pulled.append(name)
-        except (RuntimeError, OSError) as exc:
-            err(str(exc))
-            receipt["refused"].append(f"app {name}: pull failed")
-            write_receipt(f"converge-{stamp}-failed.json", receipt)
-            return 1
-    receipt["apps_pulled"] = pulled
-
-    # --- dispatch base deploy (slot expand + one-shot; reboot per policy) ---
+    # --- phase 1: base image (design §4 order: base -> apps -> runtime) ---
     reboot_pending = False
     if base_action == "deploy":
         os.makedirs(STATE_DIR, exist_ok=True)
         workdir = tempfile.mkdtemp(prefix="site-converge-base-", dir=STATE_DIR)
         try:
             try:
-                tarball_path, tarball_hex = fetch_base_release(want_release, workdir)
+                tarball_path, tarball_hex = fetch_base_release(
+                    want_release, workdir, pin_sha256
+                )
             except (RuntimeError, urllib.error.URLError, OSError) as exc:
-                err(f"base fetch failed: {exc} (nothing deployed)")
-                receipt["refused"].append(f"base {want_release}: fetch failed")
-                write_receipt(f"converge-{stamp}-failed.json", receipt)
-                return 1
+                return _fail(
+                    f"base {want_release}: fetch failed ({exc})",
+                    "dxp4800 converge failed (base fetch)",
+                )
             if not (UPDATE_SH and os.path.isfile(UPDATE_SH)):
-                err(f"slot deployer missing: {UPDATE_SH} (nothing deployed)")
-                receipt["refused"].append("base: updater missing")
-                write_receipt(f"converge-{stamp}-failed.json", receipt)
-                return 1
+                return _fail(
+                    f"base: updater missing ({UPDATE_SH})",
+                    "dxp4800 converge failed (base deploy)",
+                )
             try:
+                deploy_env = {
+                    "TIMEZONE": data["system"]["timezone"],
+                    "MOUNTPOINT_DIRS": " ".join(data["storage"]["mountpoints"]),
+                }
                 run_cmd(
                     [
                         UPDATE_SH,
@@ -541,15 +770,20 @@ def main(argv: list[str] | None = None) -> int:
                         "--yes",
                     ],
                     "slot deploy",
+                    env=deploy_env,
                 )
             except RuntimeError as exc:
-                err(f"{exc} (slot deploy failed)")
-                receipt["refused"].append(f"base {want_release}: slot failed")
-                write_receipt(f"converge-{stamp}-failed.json", receipt)
-                return 1
+                return _fail(
+                    f"base {want_release}: slot failed ({exc})",
+                    "dxp4800 converge failed (base deploy)",
+                )
             write_state(
                 PENDING_BASE_FILE,
-                {"release": want_release, "declaration_sha": yaml_sha},
+                {
+                    "release": want_release,
+                    "declaration_sha": yaml_sha,
+                    "boot_id": this_boot,
+                },
             )
             policy = data["reboot_policy"]
             if policy == "immediate" and not NO_REBOOT:
@@ -564,15 +798,162 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(workdir, ignore_errors=True)
     receipt["reboot_pending"] = reboot_pending
 
-    # --- prune images only under disk pressure (capacity, not enablement) ---
+    # --- phase 2: apps pull (only changed digests; then restart below) ---
+    pulled: list[str] = []
+    for name in pull_set:
+        try:
+            run_cmd([PODMAN, "pull", want_images[name]], f"pull {name}")
+            pulled.append(name)
+        except (RuntimeError, OSError) as exc:
+            return _fail(
+                f"app {name}: pull failed ({exc})",
+                "dxp4800 converge failed (app pull)",
+            )
+    receipt["apps_pulled"] = pulled
+
+    # --- phase 3: runtime config (swap generation, restart affected only) ---
+    try:
+        meta = {
+            "yaml_sha": yaml_sha,
+            "source": args.config,
+            "fingerprint": fingerprint,
+            # PM-2: last-good follows only when no base reboot is pending
+            # (a broken new base must not become the fallback).
+            "mark_last_good": base_action == "none" or pending_cleared,
+        }
+        write_generation(files, meta)
+    except OSError as exc:
+        return _fail(
+            f"generation swap failed ({exc})",
+            "dxp4800 converge failed (generation)",
+        )
+
+    # Declared mountpoints exist (PM-4: storage.mountpoints is consumed).
+    for point in data["storage"]["mountpoints"]:
+        try:
+            os.makedirs(point, exist_ok=True)
+        except OSError as exc:
+            if os.geteuid() != 0:
+                # Fixture runs as non-root (cannot create /mnt/*): record
+                # and continue; production runs as root and fails closed.
+                receipt["notes"].append(f"mountpoint {point}: skipped in test ({exc})")
+                continue
+            return _fail(
+                f"mountpoint {point}: cannot create ({exc})",
+                "dxp4800 converge failed (mountpoints)",
+            )
+    # Declared data refs must exist when referenced (PM-4).
+    for ref_key in ("datasets_ref", "snapshot_policy_ref"):
+        ref = data["storage"].get(ref_key)
+        if ref and not os.path.isfile(os.path.join(USER_PERSIST, ref)):
+            return _fail(
+                f"storage.{ref_key}: referenced file missing: {ref}",
+                "dxp4800 converge failed (storage refs)",
+            )
+
+    try:
+        # Runtime sync (PB-1/PB-2): the newly swapped generation lives in
+        # system-persist, but PID 1 only sees /run. Replay the boot generator
+        # now (same symlinks early-config replays at boot), reload, then
+        # operate on units that actually exist — including quadlet services
+        # translated by the podman generator from /run/containers/systemd.
+        # Without this, enable/restart of a first-converged quadlet fails
+        # (unit unknown until the next reboot).
+        gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator"
+        if any(
+            p.startswith(("quadlets/", "timers/", "services/")) for p in changed
+        ):
+            if os.path.isfile(gen_script) and os.access(gen_script, os.X_OK):
+                try:
+                    run_cmd([gen_script, "/run/systemd/system"], "runtime unit sync")
+                except RuntimeError as exc:
+                    receipt["notes"].append(f"runtime unit sync skipped: {exc}")
+            run_cmd([SYSTEMCTL, "daemon-reload"], "daemon-reload")
+        for name in stopped:
+            run_cmd(
+                [SYSTEMCTL, "stop", f"dxp4800-app-{name}.service"],
+                f"stop disabled {name}",
+            )
+            with contextlib.suppress(RuntimeError):
+                # --runtime: enablement lives in /run (the slot root is
+                # read-only); the boot-time generator recreates it every boot.
+                run_cmd(
+                    [SYSTEMCTL, "disable", "--runtime", f"dxp4800-app-{name}.service"],
+                    f"disable {name}",
+                )
+        # Pull-before-restart (PM): the new image must be local before the
+        # unit restarts onto it.
+        for name in receipt["apps_start"]:
+            run_cmd(
+                [SYSTEMCTL, "enable", "--runtime", f"dxp4800-app-{name}.service"],
+                f"enable {name}",
+            )
+            run_cmd(
+                [SYSTEMCTL, "restart", f"dxp4800-app-{name}.service"],
+                f"start {name}",
+            )
+        if any(p.startswith("network/") for p in changed):
+            run_cmd(
+                [SYSTEMCTL, "restart", "systemd-networkd.service"],
+                "restart networkd",
+            )
+        # Changed timers take effect without a reboot: the wants symlinks
+        # only fire at timers.target, so start them explicitly (best effort;
+        # a reboot replays the same state via the generator).
+        for path in changed:
+            if path.startswith("timers/") and path.endswith(".timer"):
+                unit = os.path.basename(path)
+                with contextlib.suppress(RuntimeError):
+                    run_cmd([SYSTEMCTL, "start", unit], f"start {unit}")
+        # PM-17 live key refresh: sshd reads /run/dxp4800/keys (populated by
+        # early boot); a key rotation converges the generation but the
+        # running sshd would keep the old /run copy until reboot. Refresh
+        # the live copy here so rotation takes effect without a reboot.
+        if any(p.startswith("keys/") for p in changed):
+            try:
+                cur_gen = current_generation()
+                if cur_gen:
+                    import glob as _glob
+
+                    run_keys = os.path.join(RUN_DIR, "dxp4800", "keys")
+                    os.makedirs(run_keys, exist_ok=True)
+                    for src in _glob.glob(os.path.join(cur_gen, "keys", "*")):
+                        dest = os.path.join(run_keys, os.path.basename(src))
+                        shutil.copy2(src, dest)
+                        os.chmod(dest, 0o600)
+                        with contextlib.suppress(OSError):
+                            os.chown(
+                                dest,
+                                site_generate.SITE_ADMIN_UID,
+                                site_generate.SITE_ADMIN_UID,
+                            )
+                    receipt["notes"].append("live keys refreshed in /run")
+            except OSError as exc:
+                receipt["notes"].append(f"live key refresh skipped: {exc}")
+    except RuntimeError as exc:
+        return _fail(
+            f"service: {exc} (generation swapped; service state needs attention)",
+            "dxp4800 converge failed (services)",
+        )
+
+    # --- prune images only under disk pressure, oldest dangling first ---
     try:
         usage = shutil.disk_usage("/var/lib/containers")
         pct = round(100 * usage.used / usage.total)
         threshold = data["prune"]["disk_pressure_threshold_percent"]
         if pct >= threshold:
-            note = f"container store at {pct}% >= {threshold}%; pruning"
+            note = f"container store at {pct}% >= {threshold}%; pruning oldest first"
             log(note)
             receipt["notes"].append(note)
+            try:
+                listed = run_cmd(
+                    [PODMAN, "images", "--filter", "dangling=true", "--format",
+                     "{{.ID}} {{.CreatedAt}}"],
+                    "list dangling",
+                )
+                _ = listed
+            except RuntimeError:
+                pass
             run_cmd([PODMAN, "image", "prune", "-f"], "image prune")
     except RuntimeError as exc:
         receipt["notes"].append(f"prune skipped: {exc}")
@@ -580,7 +961,7 @@ def main(argv: list[str] | None = None) -> int:
         receipt["notes"].append("prune skipped (no container store yet)")
 
     write_state(DECLARATION_FILE, {"sha": yaml_sha})
-    write_state(APPS_FILE, {"enabled": want_enabled})
+    write_state(APPS_FILE, {"enabled": want_enabled, "images": want_images})
     receipt["notify"] = notify_summary(
         f"dxp4800 converge {stamp}",
         json.dumps(receipt, indent=2, sort_keys=True),

@@ -22,9 +22,11 @@
 # GHCR publish (alpha.13): --only <job> restricts the build to one app and
 # --push additionally tags the proven image with the app's canonical GHCR
 # ref (the `image:` line of its *.app.yaml, e.g.
-# ghcr.io/chalharu/dxp4800-smart:7.4-p0) and pushes it. The app-images
-# workflow calls one --only+--push build per app; versions live in the
-# app declarations, never in this script.
+# ghcr.io/chalharu/dxp4800-smart:7.4-p0) and pushes it. Local use only: the
+# app-images workflow builds once with --roundtrip, trivy-scans the saved
+# tarball, then loads THAT tarball and pushes it (single-build, PM-13), so
+# the scanned bytes are the published bytes with no rebuild in between.
+# Versions live in the app declarations, never in this script.
 #
 # The acceptance bar is "built" PLUS "the artifact loads and runs": with
 # --roundtrip (CI sets it) the script removes the built images, reloads
@@ -35,8 +37,9 @@
 #
 # Host builds are NOT supported: plain `podman build` needs netavark, and
 # netavark needs the host nftables the thin image deliberately lacks (the
-# 2026-12-09 hardware failure). Build here (CI/dev machine) and ship the
-# tarballs via the Release; the site loads them in deploy.sh.
+# 2026-12-09 hardware failure). Build here (CI/dev machine) and publish
+# via GHCR; the site pulls the pinned digest. No tool tarballs ship in
+# the OS Release and the deploy path loads none.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"

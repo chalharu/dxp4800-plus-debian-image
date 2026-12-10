@@ -6,14 +6,15 @@
 # Runs monthly from monthly-report.timer (1st 06:00, AFTER the SMART
 # collector at 00:30). The mail itself IS the dead-man's heartbeat
 # (no mail = investigate). Recipients, tokens and credentials come from
-# /etc/dxp4800-secrets/notify.env (mode 0600, sops-decrypted on the
-# machine); this script contains no addresses, IDs or secrets — only
-# DUMMY examples in comments. Usage: send-monthly-report.sh [--dry-run]
+# /run/dxp4800/secrets/notify.env (mode 0600, converged on the machine
+# from the sops-encrypted notify secrets); this script contains no
+# addresses, IDs or secrets — only DUMMY examples in comments. Usage:
+# send-monthly-report.sh [--dry-run]
 #
 # Collection (zpool, cache files, gate JSONL) runs on the host; delivery
-# runs through the single stdlib-only sender services/notify/notify-send.py
-# (ships in the image at /usr/libexec/dxp4800/notify-send; host python3 ships in the
-# image via systemd-ukify). Cache freshness is explicit: a missing or
+# runs through the single stdlib-only sender notify-send
+# (ships in the image at /usr/libexec/dxp4800/notify-send). Cache
+# freshness is explicit: a missing or
 # outdated cache is reported as MISSING / STALE and raises a warning —
 # never a silent blank. The gate-event digest comes from
 # /usr/libexec/dxp4800/gate-watch --summary (same reader the boot-time

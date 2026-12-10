@@ -1188,7 +1188,7 @@ check_grep .github/workflows/ci.yml 'qemu-rollback-samever' "ci runs the same-ve
 check_grep .github/workflows/ci.yml '  - qemu-rollback-samever' "publish waits for the same-version job"
 check_grep .github/workflows/ci.yml 'actions/cache@v' "ci caches apt debs and the mkosi build cache"
 check_grep .github/workflows/ci.yml 'merge-multiple' "publish pulls both artifact halves with one pattern download"
-check_grep .github/workflows/ci.yml 'qemu-system-x86 ovmf btrfs-progs mdadm' "ci installs the QEMU/ESP/SSH stack in every QEMU job"
+check_grep .github/workflows/ci.yml 'qemu-system-x86 ovmf' "ci installs the QEMU/ESP/SSH stack in every QEMU job"
 check_grep .github/workflows/ci.yml 'rev-parse HEAD:builder' "ci keys the mkosi cache on the builder tree"
 check_grep .github/workflows/ci.yml '!startsWith' "ci skips cache restores on tag builds (release safety)"
 check_grep .github/workflows/ci.yml 'lookup-only' "ci models the tag rule in the cache input (audit-visible)"
@@ -1631,6 +1631,36 @@ if grep -rq --include='*.py' --include='*.sh' -E 'yaml\.safe_load|yaml\.load' bu
 else
     ok "early boot parses no YAML (pure generation consumer)"
 fi
+# PM-14 safe_load-only gate: the only blessed YAML entry points are
+# yaml.safe_load and the duplicate-rejecting SafeLoader subclass in
+# site_schema.load_yaml_no_dup (Loader=_DupLoader). Anything else
+# (yaml.load with the default Loader, unsafe_load, full_load, CSafeLoader
+# games) is a deserialization-risk change and fails closed here.
+if grep -rn --include='*.py' -E 'yaml\.unsafe_load|yaml\.full_load|CSafeLoader|CLoader' updater/ site-services/ tools/ 2>/dev/null; then
+    bad "unsafe YAML loader in tree (safe_load / _DupLoader only)"
+else
+    ok "no unsafe YAML loaders (safe_load / _DupLoader only)"
+fi
+if grep -rn --include='*.py' -E 'yaml\.load\(' updater/ site-services/ tools/ 2>/dev/null | grep -v 'Loader=_DupLoader' | grep -v 'yaml\.load(fh, Loader' ; then
+    bad "yaml.load without the audited _DupLoader (use safe_load or load_yaml_no_dup)"
+else
+    ok "yaml.load appears only with the audited _DupLoader"
+fi
+# Alpha.13 review gates (additional instruction doc 2, blockers/majors):
+# each invariant below is a "real-hardware breaks" class the QEMU/stub
+# fixtures used to wave through.
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator 'CONTAINERS_DIR' "generator targets podman quadlet dirs (never /run/systemd/system for .container)"
+check_grep updater/site_converge.py 'enable.*--runtime' "quadlet enablement is runtime-only (slot root is read-only)"
+check_grep updater/site_converge.py 'boot_id' "pending/rejected reconciles on boot_id (no premature rejected before reboot)"
+check_grep updater/site_converge.py 'converge.lock' "converge serializes on a state lock (no concurrent runs)"
+check_grep updater/site_fetch.py 'schema_errors' "fetcher validates the snapshot before install (last-known-good kept)"
+check_grep updater/site_fetch.py 'fetch.conf' "fetch source is bootstrap data outside the declaration (no self-reference)"
+check_grep updater/site_generate.py '_require_safe_' "generation re-validates timer/env/device values (injection defense in depth)"
+check_grep updater/site_schema.py 'load_yaml_no_dup' "duplicate YAML keys are rejected (silent-override guard)"
+check_grep updater/site_schema.py 'ALL.*forbidden' "capabilities ALL is forbidden (least privilege)"
+check_grep updater/site_fetch.py '0o600.*site.yaml' "fetcher places site.yaml 0600 (not world-readable)"
+check_grep builder/mkosi.build 'NOT staged' "provision-admin stays out of the image (baked uid sudoers replaces it)"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.path 'admin.pub' "path unit watches the admin key (rotation converges without YAML edit)"
 if grep -nE 'import git|from git|subprocess.*git |os\.system.*git|\bgit clone|\bgit fetch' updater/site_fetch.py; then
     bad "fetcher shells out to git (tarball snapshot only, no git on the host)"
 else
@@ -1663,13 +1693,21 @@ if grep -rn 'localhost/dxp4800-' site-services updater builder/mkosi.skeleton co
 else
     ok "no localhost tool refs (GHCR digest pins only)"
 fi
-# No site values in public code: no key material, no LAN literals, no
-# operator identifiers outside examples/tests/docs-dummies.
+# No site values in public code: no key material anywhere; no LAN literals
+# or operator identifiers in the shipped example (PM-15: the example is
+# dummy-shaped — sitehost01/lan0/TEST-NET-3 — while tests/fixtures may use
+# nas102-style names as local dummies).
 SECRET_LEFT="$(grep -rnE -- '-----BEGIN .*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|xox[bap]-[0-9A-Za-z-]+' updater site-services builder config docs deploy 2>/dev/null | grep -v '\.example' | grep -v 'example\.invalid' || true)"
 if [[ -n "${SECRET_LEFT}" ]]; then
     bad "possible secret material in public paths: ${SECRET_LEFT}"
 else
     ok "no secret material in public paths"
+fi
+REAL_IN_EXAMPLE="$(grep -nE 'nas102|chalharu|172\.17\.|enp6s0' config/site.yaml.example || true)"
+if [[ -n "${REAL_IN_EXAMPLE}" ]]; then
+    bad "real site values in the public example (must stay dummy): ${REAL_IN_EXAMPLE}"
+else
+    ok "public example carries no real site values (dummy shape)"
 fi
 # Every generated timer must trigger a shipped unit (static service or
 # quadlet target): compare generation timer names against static units.

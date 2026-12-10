@@ -137,6 +137,7 @@ class ConvergeCase(unittest.TestCase):
                 "DXP4800_PODMAN_BIN": os.path.join(self.bin, "podman"),
                 "DXP4800_SYSTEMCTL_BIN": os.path.join(self.bin, "systemctl"),
                 "DXP4800_NO_REBOOT": "1",
+                "DXP4800_ALLOW_ENV": "1",
                 "SOPS_BIN": os.path.join(self.bin, "sops"),
                 "DXP4800_NOTIFY_SEND": "",
             },
@@ -346,6 +347,79 @@ class ConvergeCase(unittest.TestCase):
         os.remove(os.path.join(self.user, "admin.pub"))
         proc = self.run_converge(self.write_config(base_doc()))
         self.assertEqual(proc.returncode, 1)
+
+    def test_pending_same_boot_is_waiting_not_rejected(self):
+        # PB-3: staging then converging again WITHOUT a reboot must not mark
+        # the pending base rejected. Same boot_id == "not rebooted yet".
+        self.env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as fh:
+            this_boot = fh.read().strip()
+        with open(os.path.join(self.state, "pending-base.json"), "w") as fh:
+            json.dump(
+                {
+                    "release": "v0.1.0-alpha.13",
+                    "declaration_sha": "x" * 64,
+                    "boot_id": this_boot,
+                },
+                fh,
+            )
+        doc = base_doc()
+        self.env["DXP4800_RELEASE_BASE_URL"] = "file:///nonexistent"
+        proc = self.run_converge(self.write_config(doc))
+        # The waiting note is recorded and the pending entry is kept; the
+        # run then proceeds to deploy the wanted base and fails the fetch
+        # against the nonexistent seed URL (rc 1) — the assertions below
+        # cover the PB-3 property (pending kept, nothing rejected).
+        self.assertIn("awaiting reboot", proc.stdout + proc.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(self.state, "pending-base.json")))
+        self.assertFalse(
+            os.path.isfile(os.path.join(self.state, "rejected-base.json"))
+        )
+
+    def test_pending_other_boot_is_rejected(self):
+        # Same situation one boot later (different boot_id, old release still
+        # running) == the gate rolled back: recorded as rejected.
+        self.env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"
+        with open(os.path.join(self.state, "pending-base.json"), "w") as fh:
+            json.dump(
+                {
+                    "release": "v0.1.0-alpha.13",
+                    "declaration_sha": "x" * 64,
+                    "boot_id": "00000000-0000-0000-0000-000000000000",
+                },
+                fh,
+            )
+        doc = base_doc()
+        self.env["DXP4800_RELEASE_BASE_URL"] = "file:///nonexistent"
+        proc = self.run_converge(self.write_config(doc))
+        # Pending is gone, the gate fallback is recorded; the run then tries
+        # the (unrejected-sha) deploy and fails the fetch against the
+        # nonexistent seed URL — the PB-3 assertions are the state files.
+        self.assertFalse(os.path.isfile(os.path.join(self.state, "pending-base.json")))
+        with open(os.path.join(self.state, "rejected-base.json"), encoding="utf-8") as fh:
+            rejected = json.load(fh)
+        self.assertEqual(rejected["release"], "v0.1.0-alpha.13")
+
+    def test_pending_superseded_when_declaration_walks_away(self):
+        # Operator reverted the declaration before rebooting: the pending
+        # entry is moot and must be dropped, not carried forever.
+        self.env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.13"
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as fh:
+            this_boot = fh.read().strip()
+        with open(os.path.join(self.state, "pending-base.json"), "w") as fh:
+            json.dump(
+                {
+                    "release": "v0.1.0-alpha.99",
+                    "declaration_sha": "x" * 64,
+                    "boot_id": this_boot,
+                },
+                fh,
+            )
+        doc = base_doc()  # wants v0.1.0-alpha.13 == running
+        proc = self.run_converge(self.write_config(doc))
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertFalse(os.path.isfile(os.path.join(self.state, "pending-base.json")))
+        self.assertIn("superseded", proc.stdout)
 
     def test_rejected_base_not_retried(self):
         self.env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"

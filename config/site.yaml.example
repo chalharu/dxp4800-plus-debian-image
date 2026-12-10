@@ -13,7 +13,7 @@ schema_version: 1
 # /run/dxp4800-converge.pause (see docs/site-yaml.md).
 pause: false
 system:
-  hostname: nas102
+  hostname: sitehost01
   timezone: Asia/Tokyo
   admin:
     user: siteadmin
@@ -23,7 +23,7 @@ system:
   network:
     interfaces:
       # TEST-NET-3 documentation range (RFC 5737) — replace with site values.
-      enp6s0:
+      lan0:
         address: 203.0.113.12/24
         gateway: 203.0.113.1
         dns: [203.0.113.1]
@@ -69,7 +69,10 @@ apps:
     image: ghcr.io/example/dxp4800-smart@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: true
     network: none
-    devices: ["/dev/disk/by-id/ata-*"]
+    # Whole-disk by-id globs (partitions matched by the glob are skipped at
+    # collection time; NVMe matches resolve to the n1 namespace node).
+    # See docs/site-yaml.md "devices" guidance.
+    devices: ["/dev/disk/by-id/ata-*", "/dev/disk/by-id/nvme-*"]
     capabilities: [SYS_RAWIO, SYS_ADMIN]
   - name: iscsi
     image: ghcr.io/example/dxp4800-iscsi@sha256:0000000000000000000000000000000000000000000000000000000000000000
@@ -81,7 +84,9 @@ apps:
   - name: borg
     image: ghcr.io/example/dxp4800-borg@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: true
-    network: none
+    # Borg writes the remote repo over SSH: egress is required, so host
+    # (never none).
+    network: host
     devices: []
     capabilities: []
     secrets_ref: secrets/borg.sops.yaml
@@ -102,7 +107,7 @@ apps:
       publish: 445:445 139:139
       container_name: samba
       smb_workgroup: WORKGROUP
-      smb_server_string: nas102
+      smb_server_string: sitehost01
       smb_share_path: /mnt/share
       smb_share_users: "@share-users"
       smb_tm_path: /mnt/timemachine
@@ -113,8 +118,10 @@ maintenance:
   smart:
     on_calendar: daily
     on_boot: true
-    warn_pending: 16
-    warn_reallocated: 8
+    # Alert when ANY of these is >= 1 (a single pending/reallocated sector
+    # is already a dying disk).
+    warn_pending: 1
+    warn_reallocated: 1
     warn_uncorrectable: 1
   scrub:
     on_calendar: "Sun *-*-1..7 02:00:00"
@@ -124,7 +131,8 @@ maintenance:
     interval: 5min
     drive_warn_c: 50
     cpu_warn_c: 85
-  fan_min_rpm: 0
+  # 0 would disable the floor check; the site floor is 500 RPM.
+  fan_min_rpm: 500
 notify:
   # Encrypted secrets only by reference (never plaintext credentials here).
   secrets_ref: secrets/notify.sops.yaml

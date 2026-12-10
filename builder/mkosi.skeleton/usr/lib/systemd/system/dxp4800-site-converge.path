@@ -1,11 +1,20 @@
 [Unit]
 Description=DXP4800 site declaration watch (pull-GitOps drive)
 Documentation=file:/etc/dxp4800/README
+After=persist.mount
+# Key rotation without a YAML edit would otherwise never converge: the
+# admin key is data, and rotating it must re-render userdb/keys. Watching
+# the key file closes that revocation gap (PM-17); secrets rotation still
+# rides on the declaration (touch site.yaml) and is documented as such.
 
 [Path]
 # The declaration is the ONLY trigger: no time-based reconverge. An
 # unchanged fetch writes no new SHA, so this stays silent (idempotent).
+# After=persist.mount is expressed on the service; the path unit itself
+# only watches the file (path units take no After). The service orders
+# after the mount so converge never runs on a half-mounted persist.
 PathModified=/persist/user-persist/site.yaml
+PathModified=/persist/user-persist/admin.pub
 
 [Install]
 WantedBy=multi-user.target

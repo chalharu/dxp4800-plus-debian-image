@@ -17,6 +17,13 @@
 #   gen/timers/*, gen/quadlets/*, gen/services/*.boot-want -> linked by the
 #     dxp4800-site-generator (runs before units load), not here.
 #
+# PB-1 boot race: the systemd generator above runs BEFORE /persist is
+# mounted, so on a real boot it sees no generation and links nothing. This
+# script runs AFTER persist.mount, so it replays the same linking here and
+# reloads PID 1: without this, declaration timers would silently never fire
+# after a reboot (YAML-unchanged steady state). The replay is idempotent
+# (same symlinks the generator would have made).
+#
 # Degraded boot: no usable generation -> image defaults stay in effect,
 # the fact is recorded in the boot-gate log (result pass + degraded flag,
 # so the gate consumer treats the boot as healthy but the monthly report
@@ -35,9 +42,20 @@ GATE_LOG="${DXP4800_GATE_LOG:-/persist/dxp4800-boot-gate.jsonl}"
 HOSTNAME_BIN="${DXP4800_HOSTNAME_BIN:-hostname}"
 
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+COPY_FAILS=0
+
+cp_track() { # cp with failure accounting (no silent drops): usage cp_track <src...> <dest>
+    if ! cp "$@" 2>/dev/null; then
+        COPY_FAILS=$((COPY_FAILS + 1))
+    fi
+}
 
 record_event() { # $1 = true|false (degraded), $2 = detail
     local degraded="$1" detail="$2" gen="${GEN_NAME:-null}"
+    if [[ "${COPY_FAILS}" -gt 0 ]]; then
+        detail="${detail} (${COPY_FAILS} copier failure(s)) -- degraded"
+        degraded=true
+    fi
     [[ "${degraded}" == "true" ]] && gen="null" || gen="\"${GEN_NAME:-unknown}\""
     local rec="{\"schema\": 1, \"ts\": \"${TS}\", \"result\": \"pass\", \"reason\": \"early-config: ${detail}\", \"source\": \"early-config\", \"degraded\": ${degraded}, \"generation\": ${gen}, \"pools\": {}}"
     if [[ -d "${PERSIST}" ]]; then
@@ -78,7 +96,7 @@ mkdir -p "${RUN}/systemd/network" "${RUN}/userdb" \
     "${RUN}/dxp4800/secrets" "${RUN}/modprobe.d" 2>/dev/null || true
 
 if compgen -G "${GEN_DIR}/network/*.network" > /dev/null; then
-    cp -f "${GEN_DIR}"/network/*.network "${RUN}/systemd/network/" 2>/dev/null || true
+    cp_track -f "${GEN_DIR}"/network/*.network "${RUN}/systemd/network/"
 fi
 
 if [[ -f "${GEN_DIR}/hostname" ]]; then
@@ -94,9 +112,9 @@ if compgen -G "${GEN_DIR}/userdb/*.user" > /dev/null; then
     # lookups (getpwuid/getgrgid: id, sudo, ls -l) require the userdbd
     # daemon, socket-activated via systemd-userdbd.socket (enabled in the
     # image skeleton under sockets.target.wants).
-    cp -f "${GEN_DIR}"/userdb/*.user "${RUN}/userdb/" 2>/dev/null || true
+    cp_track -f "${GEN_DIR}"/userdb/*.user "${RUN}/userdb/"
     if compgen -G "${GEN_DIR}/userdb/*.group" > /dev/null; then
-        cp -f "${GEN_DIR}"/userdb/*.group "${RUN}/userdb/" 2>/dev/null || true
+        cp_track -f "${GEN_DIR}"/userdb/*.group "${RUN}/userdb/"
     fi
     chmod 644 "${RUN}"/userdb/*.user "${RUN}"/userdb/*.group 2>/dev/null || true
     # Admin home directories live on persist (the slot is read-only).
@@ -122,40 +140,61 @@ fi
 if compgen -G "${GEN_DIR}/keys/*" > /dev/null; then
     # -p: preserve the converger-set ownership (sshd reads the key file
     # AFTER setuid to the user, so it must stay user-owned).
-    cp -fp "${GEN_DIR}"/keys/* "${RUN}/dxp4800/keys/" 2>/dev/null \
-        || cp -f "${GEN_DIR}"/keys/* "${RUN}/dxp4800/keys/" 2>/dev/null || true
+    if ! cp -fp "${GEN_DIR}"/keys/* "${RUN}/dxp4800/keys/" 2>/dev/null; then
+        cp_track -f "${GEN_DIR}"/keys/* "${RUN}/dxp4800/keys/"
+    fi
     chmod 600 "${RUN}"/dxp4800/keys/* 2>/dev/null || true
 fi
 
 if [[ -f "${GEN_DIR}/gate/zfs-pools.conf" ]]; then
-    cp -f "${GEN_DIR}/gate/zfs-pools.conf" "${RUN}/dxp4800/zfs-pools.conf" 2>/dev/null || true
+    cp_track -f "${GEN_DIR}/gate/zfs-pools.conf" "${RUN}/dxp4800/zfs-pools.conf"
 fi
 
 if [[ -f "${GEN_DIR}/defaults/dxp4800-zram" ]]; then
-    cp -f "${GEN_DIR}/defaults/dxp4800-zram" "${RUN}/dxp4800/dxp4800-zram" 2>/dev/null || true
+    cp_track -f "${GEN_DIR}/defaults/dxp4800-zram" "${RUN}/dxp4800/dxp4800-zram"
 fi
 
 if compgen -G "${GEN_DIR}/modprobe/*.conf" > /dev/null; then
-    cp -f "${GEN_DIR}"/modprobe/*.conf "${RUN}/modprobe.d/" 2>/dev/null || true
+    cp_track -f "${GEN_DIR}"/modprobe/*.conf "${RUN}/modprobe.d/"
 fi
 
 if compgen -G "${GEN_DIR}/samba/*" > /dev/null; then
-    cp -f "${GEN_DIR}"/samba/* "${RUN}/dxp4800/samba/" 2>/dev/null || true
+    cp_track -f "${GEN_DIR}"/samba/* "${RUN}/dxp4800/samba/"
     chmod 644 "${RUN}"/dxp4800/samba/* 2>/dev/null || true
 fi
 
 if compgen -G "${GEN_DIR}/services/*.env" > /dev/null; then
-    cp -f "${GEN_DIR}"/services/*.env "${RUN}/dxp4800/services/" 2>/dev/null || true
+    cp_track -f "${GEN_DIR}"/services/*.env "${RUN}/dxp4800/services/"
     chmod 644 "${RUN}"/dxp4800/services/*.env 2>/dev/null || true
 fi
 
 if compgen -G "${GEN_DIR}/secrets/*.env" > /dev/null; then
     # -p: preserve the converger-set ownership (e.g. borg.env is image-uid
     # owned so the container user can read the bind mount).
-    cp -fp "${GEN_DIR}"/secrets/*.env "${RUN}/dxp4800/secrets/" 2>/dev/null || \
-        cp -f "${GEN_DIR}"/secrets/*.env "${RUN}/dxp4800/secrets/" 2>/dev/null || true
+    if ! cp -fp "${GEN_DIR}"/secrets/*.env "${RUN}/dxp4800/secrets/" 2>/dev/null; then
+        cp_track -f "${GEN_DIR}"/secrets/*.env "${RUN}/dxp4800/secrets/"
+    fi
     chmod 600 "${RUN}"/dxp4800/secrets/*.env 2>/dev/null || true
 fi
 
 record_event false "applied generation ${GEN_NAME}"
+# PB-1 replay: the boot-time generator ran before /persist was mounted, so
+# re-run the same linking now that the generation is visible, then reload
+# PID 1 so the generated timers/units exist for the rest of the boot.
+# Best-effort (never fails the boot); failures are recorded, not fatal.
+if [[ -x /usr/lib/systemd/system-generators/dxp4800-site-generator ]]; then
+    /usr/lib/systemd/system-generators/dxp4800-site-generator \
+        /run/systemd/system 2>/dev/null || true
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload 2>/dev/null || true
+        # Timers are pulled by timers.target later; make them known now so
+        # the QEMU reboot assertion (systemctl status on generated timers)
+        # and real boots both see them immediately after early-config.
+        for timer in "${GEN_DIR}"/timers/*.timer; do
+            [[ -e "${timer}" ]] || continue
+            unit="$(basename "${timer}")"
+            systemctl start "${unit}" 2>/dev/null || true
+        done
+    fi
+fi
 exit 0

@@ -6,8 +6,25 @@ on:
     # The Release is the supported distribution channel; CI artifacts are
     # debug-only (90-day retention, no stable URL).
     tags: ['v*']
+    # Docs-only changes skip the whole pipeline (no code, image or test
+    # input changed). Merge-gate note: branch protection "required checks"
+    # stay absent on such runs — either exempt docs-only PRs from the
+    # requirement or merge them with an explicit bypass. Tag releases are
+    # always cut from code-change commits, so the filter never skips a
+    # publish.
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'LICENSE'
+      - 'NOTICE'
   pull_request:
     branches: [main]
+    # Same docs-only skip as push above (same merge-gate caveat).
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'LICENSE'
+      - 'NOTICE'
   # Manual re-runs for transient infra flakes (runner startup failures,
   # snapshot CDN hiccups): the Actions "Run workflow" button. A dispatched
   # run builds and tests like a PR run; the tag-only publish-release job
@@ -103,11 +120,14 @@ jobs:
   # fraction of the wall time. What is tested is byte-for-byte what is
   # distributed: the tag-only publish-release job downloads this workflow
   # run's artifacts and publishes them as a GitHub Release.
+  # CI-shortening: build starts in parallel with lint (no needs: [lint]) —
+  # the ~1m40 lint gate is off the critical path. Both stay required
+  # branch-protection checks, and publish-release still needs lint, so a
+  # release can never ship unlinted code.
   build:
     name: build and verify artifacts
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    needs: [lint]
     permissions:
       contents: read
     steps:
@@ -178,13 +198,17 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
-          # Exact key only (no restore-keys): a builder/ change must rebuild
-          # from scratch, never reuse a stale image cache. Docs/tests-only
-          # changes keep hitting the warm cache. No restores on tag builds
-          # (same guard as the apt cache): a published release must never
-          # read a potentially poisoned cache.
+          # Exact key, prefix fallback (restore-keys): an unchanged
+          # builder/ tree hits the exact warm cache; a builder/ change falls
+          # back to the newest cache for the same mkosi version + runner and
+          # rebuilds incrementally instead of from scratch. The fallback
+          # never crosses mkosi versions or runners. No restores on tag
+          # builds (same guard as the apt cache): a published release must
+          # never read a potentially poisoned cache.
           path: mkosi-cache
           key: mkosi-${{ env.MKOSI_SHA }}-${{ runner.os }}-${{ steps.builder-hash.outputs.hash }}
+          restore-keys: |
+            mkosi-${{ env.MKOSI_SHA }}-${{ runner.os }}-
       - name: Install build and test dependencies
         run: |
           # The apt package cache below is restored from actions/cache, but
@@ -745,18 +769,17 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
-        # Same cache discipline as the build job: warm cache unpacks,
-        # cold cache downloads. The union below covers every QEMU harness
-        # (boot/bless/md/deployed/hostid/rollback): qemu+ovmf to boot,
-        # btrfs-progs+mdadm+dosfstools for disk setup, openssh-client for
-        # guest SSH, ukify for the rollback scenario-B UKI rebuild.
-        # .debs land in the runner-owned cache dir (cached across runs);
-        # re-chown afterwards so the tar-as-runner save can read them.
+        # Minimal set for boot + bless + md-bless (fixed-cost trim): qemu and
+        # ovmf to boot; fdisk (sfdisk) to locate the ESP; dosfstools
+        # (mkfs.vfat) for the md member partitions; btrfs-progs for the root
+        # mounts. The RAID1 mirror is created IN-GUEST (same stack as the
+        # image), so no host mdadm; these harnesses use no SSH and rebuild
+        # no UKI (no openssh-client/systemd-ukify), and the raw boots its own
+        # ESP (no systemd-boot-efi). Same cache discipline as the build job.
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
-            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs dosfstools
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: QEMU boot test
         env:
@@ -844,13 +867,19 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
-        # .debs land in the runner-owned cache dir (cached across runs);
-        # re-chown afterwards so the tar-as-runner save can read them.
+        # Minimal set for the deployed-slot harness: qemu+ovmf to boot,
+        # fdisk (sfdisk) to partition, btrfs-progs + dosfstools (mkfs.vfat)
+        # for disk setup, openssh-client for the admin-login proofs, and
+        # systemd-boot-efi for the bootloader binaries the harness copies
+        # onto the ESP. No mdadm here (plain-partition ESP) and no UKI
+        # rebuild (no systemd-ukify). .debs land in the runner-owned cache
+        # dir (cached across runs); re-chown afterwards so the tar-as-runner
+        # save can read them.
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
-            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-boot-efi
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: QEMU deployed-slot acceptance test
         # End-to-end proof of the alpha.6 acceptance criteria on a slot
@@ -916,13 +945,17 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
-        # .debs land in the runner-owned cache dir (cached across runs);
-        # re-chown afterwards so the tar-as-runner save can read them.
+        # Minimal set for the hostid A/B harness: same shape as the
+        # deployed-slot job (boot, partition, btrfs+vfat setup, SSH probes,
+        # bootloader binaries) — no mdadm (plain-partition ESP) and no UKI
+        # rebuild (no systemd-ukify). .debs land in the runner-owned cache
+        # dir (cached across runs); re-chown afterwards so the tar-as-runner
+        # save can read them.
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
-            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-boot-efi
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: QEMU host identity (A/B) test
         # Alpha.9 problem 1 end-to-end: both slots must present the same
@@ -993,13 +1026,20 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
-        # .debs land in the runner-owned cache dir (cached across runs);
-        # re-chown afterwards so the tar-as-runner save can read them.
+        # Minimal set for the rollback harness (all three scenarios share
+        # qemu-rollback-test.sh): boot + partition + btrfs/vfat setup + SSH
+        # probes + bootloader binaries, plus systemd-ukify (scenario-B
+        # initrd-less UKI rebuild), binutils (objcopy section reads) and
+        # python3 (guest-state parsing) — all hard-required by the harness.
+        # No mdadm (plain-partition ESPs). .debs land in the runner-owned
+        # cache dir (cached across runs); re-chown afterwards so the
+        # tar-as-runner save can read them.
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
-            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi \
+            binutils python3
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: QEMU rollback on gate failure
         # Rollback V2 acceptance, scenario A: a counted gate failure
@@ -1054,11 +1094,16 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
+        # Same minimal rollback-harness set as scenario A (boot, partition,
+        # btrfs/vfat, SSH, bootloader binaries, ukify UKI rebuild, objcopy,
+        # python3) — no mdadm. See the scenario-A install step for the
+        # rationale.
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
-            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi \
+            binutils python3
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: QEMU rollback on kernel panic
         # Rollback V2 acceptance, scenario B: a kernel panic before
@@ -1111,11 +1156,16 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
+        # Same minimal rollback-harness set as scenario A (boot, partition,
+        # btrfs/vfat, SSH, bootloader binaries, ukify UKI rebuild, objcopy,
+        # python3) — no mdadm. See the scenario-A install step for the
+        # rationale.
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
-            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi \
+            binutils python3
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: QEMU same-version redeploy
         # Alpha.11 acceptance, scenario C: a same-version redeploy against a
@@ -1168,11 +1218,15 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
+        # Minimal set for the GitOps loop harness: boot + partition +
+        # btrfs/vfat setup + SSH/SCP probes + bootloader binaries, plus
+        # python3-yaml for the host-side converge/generate runs. No mdadm
+        # (plain-partition disk) and no UKI rebuild (no systemd-ukify).
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
-            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-boot-efi python3-yaml
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: QEMU GitOps loop acceptance test
         # Alpha.13 acceptance: the REAL converge/generate/early-boot code

@@ -95,6 +95,8 @@ jobs:
           tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C /tmp/trivy-bin trivy
           echo "/tmp/trivy-bin" >> "${GITHUB_PATH}"
       - name: Vulnerability scan of the published bytes (fail closed)
+        # Single-build invariant: this scans the tarball the push step loads
+        # and pushes unmodified — the verdict covers the published bytes.
         if: env.SKIP_APP != '1'
         run: |
           set -euo pipefail
@@ -106,6 +108,11 @@ jobs:
             --input "out-${APP}/dxp4800-tool-${APP}_${APP_VERSION}.tar.gz"
       # PR runs prove build+smoke+scan only: pushing a candidate tag from a
       # PR would publish unreviewed bytes under a floating name.
+      # Single-build publish (PM-13): the tarball trivy just scanned above
+      # is the exact bytes pushed — no rebuild in between. The build step
+      # saved `podman save` output of localhost/dxp4800-<app>:1, so
+      # `podman load` restores that tag; tag it at the canonical GHCR ref
+      # and push. The digest is resolved from the pushed ref and recorded.
       - name: Push to GHCR (main and dispatch only)
         if: env.SKIP_APP != '1' && github.event_name != 'pull_request'
         env:
@@ -113,13 +120,15 @@ jobs:
           GH_ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
+          APP="${{ matrix.app }}"
+          TARBALL="${GITHUB_WORKSPACE}/out-${APP}/dxp4800-tool-${APP}_${APP_VERSION}.tar.gz"
+          [[ -s "${TARBALL}" ]] \
+            || { echo "error: scanned tarball missing: ${TARBALL}" >&2; exit 1; }
           echo "${GH_TOKEN}" | sudo podman login ghcr.io -u "${GH_ACTOR}" --password-stdin
-          OUT="$(sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
-            --only "${{ matrix.app }}" \
-            --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --push 2>&1)"
+          gzip -dc "${TARBALL}" | sudo podman load
+          sudo podman tag "localhost/dxp4800-${APP}:1" "${APP_IMAGE}"
+          OUT="$(sudo podman push "${APP_IMAGE}" 2>&1)"
           echo "${OUT}"
-          # Rebuild is cheap and identical (deterministic pins); the push
-          # above tags and pushes the proven bytes. Record the digest.
           DIGEST="$(sudo podman image inspect "${APP_IMAGE}" \
             --format '{{index .RepoDigests 0}}' 2>/dev/null | cut -d@ -f2 || true)"
           if [[ -z "${DIGEST}" ]]; then

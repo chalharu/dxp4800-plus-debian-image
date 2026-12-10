@@ -52,8 +52,11 @@ done
 python3 -m py_compile "${SITE_LIB}"/site_*.py \
     || { echo "mkosi.build(site): updater payload does not compile" >&2; exit 1; }
 cp "${SITE_STAGED}/updater/update.sh" "${SITE_LIB}/update-slot"
-cp "${SITE_STAGED}/updater/provision-admin.sh" "${SITE_LIB}/provision-admin"
-chmod +x "${SITE_LIB}/update-slot" "${SITE_LIB}/provision-admin"
+chmod +x "${SITE_LIB}/update-slot"
+# provision-admin.sh is NOT staged: alpha.12 wrote a name-based sudoers line
+# per deploy; GitOps slots carry the baked uid-based rule
+# (/etc/sudoers.d/50-site-admin) instead (PM-16). The repo-tree script stays
+# for the one-time alpha.13 bootstrap from the alpha.12 checkout.
 # shellcheck disable=SC1091
 source "${SRCDIR}/version.conf"
 : "${IMAGE_VERSION:?IMAGE_VERSION must be set in version.conf}"

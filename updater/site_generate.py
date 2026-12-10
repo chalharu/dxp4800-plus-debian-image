@@ -25,6 +25,29 @@ SITE_ADMIN_UID = 1600
 SOPS_FALLBACK = "/persist/deploy/tools/bin/sops"
 
 _IF_ESCAPE = re.compile(r"[^A-Za-z0-9_.\-]")
+_UNSAFE_QUADLET_RE = re.compile(r"[\n\r]")
+_UNSAFE_ENV_RE = re.compile(r"[\n\r]")
+_SAFE_TIMER_RE = re.compile(r"^[A-Za-z0-9 _\-:/.,*~]+$")
+_SAFE_DURATION_RE = re.compile(r"^[0-9]+(s|min|h|d|w)?$")
+
+
+def _require_safe_timer(value: str, field: str) -> str:
+    if _UNSAFE_QUADLET_RE.search(value) or not _SAFE_TIMER_RE.match(value):
+        raise RuntimeError(f"{field}: unsafe systemd schedule {value!r}")
+    return value
+
+
+def _require_safe_duration(value: str, field: str) -> str:
+    if _UNSAFE_QUADLET_RE.search(value) or not _SAFE_DURATION_RE.match(value.strip()):
+        raise RuntimeError(f"{field}: unsafe duration {value!r}")
+    return value
+
+
+def _require_safe_env(key: str, value: str, field: str) -> None:
+    if not re.match(r"^[a-z_][a-z0-9_]*$", key, re.IGNORECASE):
+        raise RuntimeError(f"{field}: bad env key {key!r}")
+    if _UNSAFE_ENV_RE.search(value):
+        raise RuntimeError(f"{field}: env value has newline {key!r}")
 
 
 def sops_binary() -> str | None:
@@ -181,7 +204,7 @@ STATIC_SERVICE = {
 
 def gen_timers(data: dict) -> dict[str, tuple[bytes, int]]:
     out: dict[str, tuple[bytes, int]] = {}
-    fetch_cal = data["fetch"]["on_calendar"]
+    fetch_cal = _require_safe_timer(data["fetch"]["on_calendar"], "fetch.on_calendar")
     out["timers/dxp4800-site-fetch.timer"] = (
         (
             "[Unit]\nDescription=Pull site snapshot per site.yaml fetch schedule\n"
@@ -195,6 +218,7 @@ def gen_timers(data: dict) -> dict[str, tuple[bytes, int]]:
     enabled = {a["name"] for a in data["apps"] if a.get("enabled")}
     if "smart" in enabled:
         smart = data["maintenance"]["smart"]
+        _require_safe_timer(smart["on_calendar"], "maintenance.smart.on_calendar")
         out["timers/dxp4800-smart-collect.timer"] = (
             (
                 "[Unit]\nDescription=SMART collection per site.yaml maintenance\n"
@@ -211,6 +235,7 @@ def gen_timers(data: dict) -> dict[str, tuple[bytes, int]]:
             out["services/dxp4800-smart-collect.boot-want"] = (b"", 0o644)
     if "borg" in enabled:
         backup_cal = data["maintenance"]["backup"]["on_calendar"]
+        _require_safe_timer(backup_cal, "maintenance.backup.on_calendar")
         out["timers/dxp4800-borg-backup.timer"] = (
             (
                 "[Unit]\nDescription=Borg backup per site.yaml maintenance\n"
@@ -222,6 +247,7 @@ def gen_timers(data: dict) -> dict[str, tuple[bytes, int]]:
             0o644,
         )
     scrub_cal = data["maintenance"]["scrub"]["on_calendar"]
+    _require_safe_timer(scrub_cal, "maintenance.scrub.on_calendar")
     out["timers/dxp4800-scrub.timer"] = (
         (
             "[Unit]\nDescription=Pool scrub per site.yaml maintenance\n"
@@ -233,6 +259,7 @@ def gen_timers(data: dict) -> dict[str, tuple[bytes, int]]:
         0o644,
     )
     interval = data["maintenance"]["tempmon"]["interval"]
+    _require_safe_duration(interval, "maintenance.tempmon.interval")
     out["timers/dxp4800-tempmon.timer"] = (
         (
             "[Unit]\nDescription=Temperature monitor per site.yaml maintenance\n"
@@ -344,6 +371,8 @@ _CONFIG_STRUCTURAL = {
 def render_app_quadlet(app: dict) -> str:
     name = app["name"]
     config = dict(app.get("config", {}))
+    for key, value in list(config.items()):
+        _require_safe_env(key, value, f"apps[{name}].config")
     network = app.get("network", "none")
     if network == "none":
         network_line = "Network=none\n"
@@ -353,8 +382,16 @@ def render_app_quadlet(app: dict) -> str:
         network_line = "Network=pasta\n"
     else:  # pragma: no cover - validator rejects
         raise RuntimeError(f"unknown app network mode: {network!r}")
-    device_lines = "".join(f"AddDevice={d}\n" for d in app.get("devices", []))
+    device_lines = ""
+    for d in app.get("devices", []):
+        if _UNSAFE_QUADLET_RE.search(d) or not (
+            re.match(r"^/dev/[A-Za-z0-9_.\-/]+$", d) or "*" in d
+        ):
+            raise RuntimeError(f"apps[{name}].devices: unsafe entry {d!r}")
+        device_lines += f"AddDevice={d}\n"
     caps = app.get("capabilities", [])
+    if "ALL" in caps:
+        raise RuntimeError(f"apps[{name}].capabilities: ALL is forbidden")
     cap_lines = "".join(f"AddCapability={c}\n" for c in caps)
     env_file = ""
     if name in _APP_ENV_FILE and app.get("secrets_ref"):
@@ -434,6 +471,7 @@ def gen_apps(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
                 f"CAPS={sh_quote(' '.join(app.get('capabilities', [])))}",
             ]
             for key in sorted(app.get("config", {})):
+                _require_safe_env(key, app["config"][key], f"apps[{name}].config")
                 lines.append(f"{key}={sh_quote(app['config'][key])}")
             if name == "smart":
                 smart = data["maintenance"]["smart"]
@@ -472,7 +510,33 @@ def gen_notify(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
     missing = [k for k in required if k not in keys]
     if missing:
         raise RuntimeError("notify secrets incomplete, missing: " + ", ".join(missing))
+    empty = [
+        line.split("=", 1)[0]
+        for line in dotenv.splitlines()
+        if "=" in line and not line.startswith("#") and not line.split("=", 1)[1].strip()
+    ]
+    if empty:
+        raise RuntimeError("notify secrets has empty values: " + ", ".join(empty))
     return {"secrets/notify.env": (dotenv.encode(), 0o600)}
+
+
+def gen_timezone(data: dict) -> dict[str, tuple[bytes, int]]:
+    """Timezone is consumed two ways: early boot applies it best-effort via
+    timedatectl (recorded, never fatal), and the next base slot deploy bakes
+    it via update.sh TIMEZONE (converger passes it from the declaration).
+    """
+    tz = data["system"]["timezone"]
+    return {"timezone": ((tz + "\n").encode(), 0o644)}
+
+
+def gen_mountpoints(data: dict) -> dict[str, tuple[bytes, int]]:
+    """Mountpoint directories are declared, not assumed: the converger
+    creates them on the host (mkdir -p) and the updater guarantees them in
+    fresh slots. The marker records the declared set for auditing."""
+    points = data["storage"]["mountpoints"]
+    return {
+        "mountpoints": (("\n".join(sorted(points)) + "\n").encode(), 0o644),
+    }
 
 
 def gen_keys(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
@@ -481,6 +545,8 @@ def gen_keys(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
     sshd reads /run/dxp4800/keys/%u (populated by early boot from here);
     the userdb record carries the same key for userdbctl visibility.
     Single source: system.admin.ssh_key_ref under user-persist.
+    Only the first key line is staged (a multi-line file would otherwise
+    smuggle extra keys; the userdb record carries the same single line).
     """
     admin = data["system"]["admin"]
     user = admin["user"]
@@ -489,9 +555,16 @@ def gen_keys(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
         raise RuntimeError(f"admin ssh key not found: {admin['ssh_key_ref']}")
     with open(key_path, "rb") as fh:
         blob = fh.read()
-    if not blob.strip():
-        raise RuntimeError(f"admin ssh key is empty: {admin['ssh_key_ref']}")
-    return {f"keys/{user}": (blob, 0o600)}
+    first = ""
+    for line in blob.decode().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        first = line
+        break
+    if not first or not first.startswith(("ssh-", "ecdsa-", "sk-")):
+        raise RuntimeError(f"admin ssh key has no key line: {admin['ssh_key_ref']}")
+    return {f"keys/{user}": ((first + "\n").encode(), 0o600)}
 
 
 def gen_maint(data: dict) -> dict[str, tuple[bytes, int]]:
@@ -519,6 +592,8 @@ def render_all(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
     for part in (
         gen_network(data),
         gen_hostname(data),
+        gen_timezone(data),
+        gen_mountpoints(data),
         gen_userdb(data, user_persist),
         gen_keys(data, user_persist),
         gen_gate(data),
