@@ -320,7 +320,6 @@ class FetchCase(unittest.TestCase):
         finally:
             api.close()
 
-
     def test_sha_match_repairs_missing_files(self):
         # PM-5: SHA matches but a tracked file vanished locally -> re-fetch.
         import yaml as _yaml

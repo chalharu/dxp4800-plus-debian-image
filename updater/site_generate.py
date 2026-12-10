@@ -381,7 +381,7 @@ def _merged_params(app: dict) -> dict:
     merged = app_contract.site_defaults(app["name"])
     site_params = app.get("params", {}) or {}
     if not isinstance(site_params, dict):
-        raise RuntimeError(f"apps[{app['name']}].params: must be a map")
+        raise TypeError(f"apps[{app['name']}].params: must be a map")
     merged.update(site_params)
     return merged
 
@@ -442,7 +442,7 @@ def render_app_quadlet(app: dict) -> str:
                 )
             replacement = merged[hole]
             if isinstance(replacement, list):
-                raise RuntimeError(
+                raise TypeError(
                     f"apps[{name}]: list param {hole!r} cannot fill a volume template"
                 )
             rendered = rendered.replace("{{" + hole + "}}", str(replacement))

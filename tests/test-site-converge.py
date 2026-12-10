@@ -560,7 +560,6 @@ class ConvergeCase(unittest.TestCase):
         with open(self.calls, encoding="utf-8") as fh:
             self.assertIn("restart systemd-networkd.service", fh.read())
 
-
     def test_pending_waiting_suppresses_redispatch(self):
         # PB-3: same declaration converges again while the staged base
         # still waits for its reboot: no second fetch, no slot rewrite.

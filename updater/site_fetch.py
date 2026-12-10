@@ -468,7 +468,9 @@ def _acquire_converge_lock(state_dir: str):
     except OSError:
         return None
     try:
-        fh = open(os.path.join(state_dir, "converge.lock"), "w", encoding="utf-8")
+        # Held open past return (the lock lives as long as the process holds
+        # the fd); closed by the caller in main's finally.
+        fh = open(os.path.join(state_dir, "converge.lock"), "w", encoding="utf-8")  # noqa: SIM115
     except OSError:
         return None
     deadline = time.monotonic() + 30

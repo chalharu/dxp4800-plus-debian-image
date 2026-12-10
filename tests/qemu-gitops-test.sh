@@ -388,7 +388,12 @@ printf '#!/usr/bin/env bash\necho "podman $@" >> "%s/host-podman.log"\nexit 0\n'
 # systemd marks them active) and sleeps as the main process — the only
 # stubbed layer is the container runtime (example-test images are not
 # pullable); enable/restart runs on the guest's real systemd (PB-2).
-printf '#!/usr/bin/env bash\necho "podman $@" >> /persist/test-stubs/podman.log\nif [[ "${1:-}" == "run" ]]; then systemd-notify --ready 2>/dev/null || true; exec sleep infinity; fi\nexit 0\n' > "${WORK}/stubs/podman-guest"
+cat > "${WORK}/stubs/podman-guest" <<'GUEST_EOF'
+#!/usr/bin/env bash
+echo "podman $@" >> /persist/test-stubs/podman.log
+if [[ "${1:-}" == "run" ]]; then systemd-notify --ready 2>/dev/null || true; exec sleep infinity; fi
+exit 0
+GUEST_EOF
 printf '#!/usr/bin/env bash\necho "systemctl $@" >> "%s/host-systemctl.log"\nexit 0\n' "${WORK}" > "${WORK}/stubs/systemctl"
 chmod +x "${WORK}/stubs"/podman "${WORK}/stubs/systemctl"
 : > "${WORK}/host-podman.log"; : > "${WORK}/host-systemctl.log"

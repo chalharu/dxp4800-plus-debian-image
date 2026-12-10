@@ -300,7 +300,9 @@ def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
             # fingerprint means identical content: reuse it. Otherwise swap
             # aside first so `current` never dangles mid-replace.
             try:
-                with open(os.path.join(final, "generation.json"), encoding="utf-8") as fh:
+                with open(
+                    os.path.join(final, "generation.json"), encoding="utf-8"
+                ) as fh:
                     old_meta = json.load(fh)
                 same = old_meta.get("fingerprint") == meta.get("fingerprint")
             except (OSError, ValueError):
@@ -612,9 +614,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         if norm_release(running) == norm_release(pending["release"]):
             pending_action = "cleared"
         elif (
-            pending.get("boot_id")
-            and this_boot
-            and pending.get("boot_id") != this_boot
+            pending.get("boot_id") and this_boot and pending.get("boot_id") != this_boot
         ):
             pending_action = "rejected"
         else:
@@ -742,8 +742,14 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         apps_prev_images = {}
         try:
             probe = subprocess.run(
-                [SYSTEMCTL, "list-units", "dxp4800-app-*.service", "--all",
-                 "--no-legend", "--plain"],
+                [
+                    SYSTEMCTL,
+                    "list-units",
+                    "dxp4800-app-*.service",
+                    "--all",
+                    "--no-legend",
+                    "--plain",
+                ],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -767,7 +773,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     # --- generate phase (pure; old generation untouched until swap) ---
     try:
         files = site_generate.render_all(data, USER_PERSIST)
-    except RuntimeError as exc:
+    except (RuntimeError, TypeError) as exc:
         err(f"generation failed: {exc} (old generation kept)")
         receipt["refused"].append(f"generation: {exc}")
         if args.dry_run:

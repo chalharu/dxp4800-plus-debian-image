@@ -194,9 +194,7 @@ def _validate_apps(apps: object, errors: list[str]) -> None:
                 # any other ref would never arrive on the host, so refuse it
                 # at validation time instead of converging toward a file
                 # pull-GitOps can never deliver.
-                errors.append(
-                    f"{where}.secrets_ref: must live directly under secrets/"
-                )
+                errors.append(f"{where}.secrets_ref: must live directly under secrets/")
             elif "/" in secrets_ref[len("secrets/") :]:
                 errors.append(
                     f"{where}.secrets_ref: no subdirectories (fetch allowlist)"

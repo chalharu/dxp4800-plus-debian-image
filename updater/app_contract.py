@@ -59,7 +59,7 @@ def load_declaration(app: str):
     with open(path, encoding="utf-8") as fh:
         decl = yaml.safe_load(fh)
     if not isinstance(decl, dict):
-        raise RuntimeError(f"app {app!r}: declaration is not a map")
+        raise TypeError(f"app {app!r}: declaration is not a map")
     for key in ("app", "model", "user", "network", "params"):
         if key not in decl:
             raise RuntimeError(f"app {app!r}: declaration missing {key!r}")
@@ -153,7 +153,7 @@ def validate_site_params(app_name: str, params: object) -> list[str]:
     """Validate a site apps[] params map against the declaration."""
     try:
         decl = load_declaration(app_name)
-    except RuntimeError as exc:
+    except (RuntimeError, TypeError) as exc:
         return [str(exc)]
     errors: list[str] = []
     if params is None:
