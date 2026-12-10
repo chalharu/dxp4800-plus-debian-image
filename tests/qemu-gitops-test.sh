@@ -455,6 +455,17 @@ if grep -qF "Found ordering cycle" "${SERIAL_LOG}"; then
 fi
 echo "PASS: no ordering cycle on serial"
 wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
+# Sudo must work for the userdb admin (all privileged steps below ride it).
+# Diagnose loudly here: a later silent failure would be undebuggable.
+ssh_admin "id" || true
+if ssh_root "true" >/dev/null 2>&1; then
+    echo "PASS: sudo works for the userdb admin"
+else
+    echo "FAIL: sudo broken for the userdb admin (see below)" >&2
+    ssh_admin "sudo -n true" || true
+    ssh_admin "sudo -n -l" || true
+    exit 1
+fi
 ADMIN_OUT="$(ssh_admin "echo ADMIN_SSH_OK" || true)"
 [[ "${ADMIN_OUT}" == "ADMIN_SSH_OK" ]] \
     || { echo "FAIL: scenario 6 — userdb admin SSH login failed" >&2; exit 1; }
@@ -477,12 +488,6 @@ echo "PASS: converge path unit watches the declaration"
 ssh_root "systemctl is-active dxp4800-site-fetch.timer" >/dev/null \
     || { echo "FAIL: fetch timer not active" >&2; exit 1; }
 echo "PASS: fetch timer active (image default schedule)"
-
-# Sudo probe (must succeed: every privileged step below rides `sudo`;
-# a failure here names the cause instead of failing later obscurely).
-ssh_admin "id" || true
-if ssh_admin "sudo -n true"; then echo "SUDO_OK"; else echo "SUDO_FAIL"; fi
-ssh_admin "sudo -n -l" || true
 
 # Bind a stub podman over the binary for all in-guest converges (the pull
 # CONTRACT — args, digest, loud failure — is what the guest proves; GHCR
