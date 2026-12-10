@@ -607,7 +607,16 @@ ssh_root "grep -q 'EnvironmentFile=/run/dxp4800/secrets/iscsi.env' /persist/syst
 ssh_root "grep -q 'AddCapability=DAC_OVERRIDE' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
     || { echo "FAIL: scenario 2b — iscsi quadlet lacks the declaration capability ceiling" >&2; exit 1; }
 [[ "$(ssh_root "systemctl is-enabled dxp4800-app-iscsi.service" || true)" == *"enabled"* ]] \
-    || { echo "FAIL: scenario 2b — iscsi not enabled (--runtime) on real systemd" >&2; exit 1; }
+    || { echo "FAIL: scenario 2b — iscsi not enabled (--runtime) on real systemd" >&2;
+         echo "--- last receipts:" >&2;
+         ssh_root "for f in \$(ls -t /persist/dxp4800-converge/receipts/*.json | head -n 3); do echo \"== \$f\"; cat \"\$f\"; done" >&2 || true;
+         echo "--- is-enabled raw:" >&2;
+         ssh_root "systemctl is-enabled dxp4800-app-iscsi.service; echo rc=\$?" >&2 || true;
+         echo "--- unit status:" >&2;
+         ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true;
+         echo "--- podman stub tail:" >&2;
+         ssh_root "tail -n 8 /persist/test-stubs/podman.log" >&2 || true;
+         exit 1; }
 ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
     || { echo "FAIL: scenario 2b — iscsi not active after first converge" >&2;
          ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true; exit 1; }
