@@ -418,6 +418,20 @@ if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --co
 else
     ok "updater refuses an overlong HOSTNAME (must fail closed)"
 fi
+# Running-release marker (GitOps): update.sh stamps the deployed tarball
+# version into the slot's /etc/dxp4800-version; the converger reads that
+# file first and never Debian's /etc/os-release VERSION_ID (distro "13"
+# would re-dispatch the base deploy on every converge).
+if grep -q 'etc/dxp4800-version' updater/update.sh; then
+    ok "updater stamps the slot release marker for running-release detection"
+else
+    bad "updater stamps the slot release marker for running-release detection"
+fi
+if grep -q 'etc/os-release' updater/site_converge.py; then
+    bad "converger reads distro os-release (must read only the slot marker /etc/dxp4800-version)"
+else
+    ok "converger never reads distro os-release (slot marker only)"
+fi
 rm -f /tmp/site-hn.conf /tmp/site-hn-bad.conf /tmp/site-hn-bad2.conf /tmp/site-hn-bad3.conf /tmp/site-hn-bad4.conf
 
 echo "== updater hostid seeding (alpha.9 problem 1) =="

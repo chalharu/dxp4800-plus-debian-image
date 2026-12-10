@@ -173,21 +173,17 @@ def norm_release(value: str | None) -> str | None:
 
 def running_release() -> str | None:
     # Fixture hook first (tests pin the running release; production leaves
-    # it unset and the slot os-release decides).
+    # it unset and the slot marker decides).
     override = os.environ.get("DXP4800_RUNNING_RELEASE")
     if override:
         return norm_release(override)
-    # Slot os-release first: update.sh bakes VERSION_ID=<tarball-ver>.g<gen>
-    # (tarball-ver has no v prefix, e.g. 0.1.0-alpha.13). /etc/dxp4800-version
-    # is the image-build fallback (IMAGE_VERSION from version.conf).
-    try:
-        with open("/etc/os-release", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("VERSION_ID="):
-                    ver = line.split("=", 1)[1].strip().strip("'\n\"")
-                    return norm_release(ver.split(".g")[0])
-    except OSError:
-        pass
+    # /etc/dxp4800-version is the DEPLOYED-slot marker: update.sh stamps the
+    # tarball version into the target slot on every deploy (and the image
+    # build bakes the same file for installer-created slots), so this file
+    # names the release this slot actually runs. The distro os-release
+    # VERSION_ID (e.g. "13") is deliberately NOT consulted: it names the
+    # distro, not the DXP release, and mistaking it for the running release
+    # would re-dispatch the base deploy on every single converge.
     if os.path.isfile(VERSION_FILE):
         try:
             with open(VERSION_FILE, encoding="utf-8") as fh:
