@@ -28,6 +28,7 @@ good generation (last-known-good stays).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
@@ -39,8 +40,8 @@ import tempfile
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import site_generate  # noqa: E402
-import site_schema  # noqa: E402
+import site_generate
+import site_schema
 
 USER_PERSIST = os.environ.get("DXP4800_USER_PERSIST", "/persist/user-persist")
 SYSTEM_PERSIST = os.environ.get("DXP4800_SYSTEM_PERSIST", "/persist/system-persist")
@@ -97,8 +98,7 @@ def norm_release(value: str | None) -> str | None:
     if value is None:
         return None
     value = value.strip()
-    if value.startswith("v"):
-        value = value[1:]
+    value = value.removeprefix("v")
     return value or None
 
 
@@ -122,8 +122,8 @@ def running_release() -> str | None:
     if os.path.isfile(VERSION_FILE):
         try:
             with open(VERSION_FILE, encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
+                for raw_line in fh:
+                    line = raw_line.strip()
                     if line.startswith("IMAGE_VERSION="):
                         return norm_release(line.split("=", 1)[1].strip().strip("'\""))
                     if line.startswith("v"):
@@ -150,7 +150,7 @@ def snapshot_generation(gen_dir: str) -> dict[str, bytes]:
         for name in files:
             full = os.path.join(root, name)
             rel = os.path.relpath(full, gen_dir)
-            if rel in ("generation.json",):
+            if rel == "generation.json":
                 continue
             try:
                 with open(full, "rb") as fh:
@@ -161,7 +161,7 @@ def snapshot_generation(gen_dir: str) -> dict[str, bytes]:
 
 
 def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
     gen_name = f"gen-{stamp}-{meta['yaml_sha'][:12]}"
     staging = os.path.join(SYSTEM_PERSIST, f".staging-{os.getpid()}")
     if os.path.exists(staging):
@@ -177,13 +177,13 @@ def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
             # Container-read secrets: image-uid ownership (best effort).
             for app_name, uid in site_generate.APP_SECRET_UID.items():
                 if rel == f"secrets/{app_name}.env":
-                    try:
+                    with contextlib.suppress(OSError):
                         os.chown(dest, uid, uid)
-                    except OSError:
-                        pass
         meta_blob = json.dumps(meta, indent=2, sort_keys=True) + "\n"
         with open(
-            os.path.join(staging, "generation.json"), "w", encoding="utf-8"
+            os.path.join(staging, "generation.json"),
+            "w",
+            encoding="utf-8",
         ) as fh:
             fh.write(meta_blob)
         final = os.path.join(SYSTEM_PERSIST, gen_name)
@@ -207,13 +207,11 @@ def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
 
 
 def run_cmd(argv: list[str], what: str) -> subprocess.CompletedProcess:
-    proc = subprocess.run(
-        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-    )
+    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
             f"{what} failed (exit {proc.returncode}): "
-            f"{(proc.stderr or proc.stdout).strip()[:500]}"
+            f"{(proc.stderr or proc.stdout).strip()[:500]}",
         )
     return proc
 
@@ -230,7 +228,7 @@ def fetch_url(url: str, dest: str) -> None:
 
 def fetch_base_release(release: str, workdir: str) -> tuple[str, str]:
     """Fetch host tarball + SHA256SUMS for a release tag. Returns (tarball, hex)."""
-    version = release[1:] if release.startswith("v") else release
+    version = release.removeprefix("v")
     tarball = f"dxp4800-host_{version}.tar.gz"
     sums = "SHA256SUMS"
     tarball_path = os.path.join(workdir, tarball)
@@ -263,14 +261,14 @@ def notify_summary(subject: str, body: str) -> str:
         proc = subprocess.run(
             [NOTIFY_SEND, "send", "--subject", subject],
             input=body.encode(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             timeout=120,
+            check=False,
         )
         if proc.returncode != 0:
             return "notify FAILED (recorded, converge unaffected)"
         return "notify sent"
-    except Exception as exc:  # noqa: BLE001 - best effort only
+    except Exception as exc:
         return f"notify FAILED ({exc}; recorded, converge unaffected)"
 
 
@@ -286,7 +284,7 @@ def write_receipt(name: str, receipt: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Converge the host toward the site YAML declaration."
+        description="Converge the host toward the site YAML declaration.",
     )
     parser.add_argument("--config", required=True, help="path to site.yaml")
     parser.add_argument("--dry-run", action="store_true")
@@ -299,18 +297,18 @@ def main(argv: list[str] | None = None) -> int:
         "refused": [],
         "notes": [],
     }
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
 
     if not os.path.isfile(args.config):
         err(f"config not found: {args.config} (nothing changed)")
         return 2
     try:
-        import yaml  # noqa: PLC0415 - host ships python3-yaml
+        import yaml
 
         with open(args.config, "rb") as fh:
             raw = fh.read()
         data = yaml.safe_load(raw)
-    except Exception as exc:  # noqa: BLE001 - config error surface
+    except Exception as exc:
         err(f"config unreadable: {exc} (nothing changed)")
         return 2
 
@@ -337,10 +335,8 @@ def main(argv: list[str] | None = None) -> int:
     if isinstance(pending, dict) and pending.get("release"):
         if norm_release(running) == norm_release(pending["release"]):
             receipt["notes"].append(f"base {running} arrived (pending cleared)")
-            try:
+            with contextlib.suppress(OSError):
                 os.remove(os.path.join(STATE_DIR, PENDING_BASE_FILE))
-            except OSError:
-                pass
         else:
             rejected = {
                 "release": pending["release"],
@@ -348,10 +344,8 @@ def main(argv: list[str] | None = None) -> int:
                 "observed_running": running,
             }
             write_state(REJECTED_BASE_FILE, rejected)
-            try:
+            with contextlib.suppress(OSError):
                 os.remove(os.path.join(STATE_DIR, PENDING_BASE_FILE))
-            except OSError:
-                pass
             note = (
                 f"base {pending['release']} did not bless "
                 f"(running {running}); recorded as rejected, "
@@ -410,7 +404,11 @@ def main(argv: list[str] | None = None) -> int:
     old_snap = snapshot_generation(cur) if cur else {}
     new_snap = {p: c for p, (c, _m) in files.items()}
     changed = sorted(
-        {p for p in set(old_snap) | set(new_snap) if old_snap.get(p) != new_snap.get(p)}
+        {
+            p
+            for p in set(old_snap) | set(new_snap)
+            if old_snap.get(p) != new_snap.get(p)
+        },
     )
     receipt["changed"] = changed
 
@@ -465,23 +463,24 @@ def main(argv: list[str] | None = None) -> int:
                 [SYSTEMCTL, "stop", f"dxp4800-app-{name}.service"],
                 f"stop disabled {name}",
             )
-            try:
+            with contextlib.suppress(RuntimeError):
                 run_cmd(
                     [SYSTEMCTL, "disable", f"dxp4800-app-{name}.service"],
                     f"disable {name}",
                 )
-            except RuntimeError:
-                pass
         for name in receipt["apps_start"]:
             run_cmd(
-                [SYSTEMCTL, "enable", f"dxp4800-app-{name}.service"], f"enable {name}"
+                [SYSTEMCTL, "enable", f"dxp4800-app-{name}.service"],
+                f"enable {name}",
             )
             run_cmd(
-                [SYSTEMCTL, "restart", f"dxp4800-app-{name}.service"], f"start {name}"
+                [SYSTEMCTL, "restart", f"dxp4800-app-{name}.service"],
+                f"start {name}",
             )
         if any(p.startswith("network/") for p in changed):
             run_cmd(
-                [SYSTEMCTL, "restart", "systemd-networkd.service"], "restart networkd"
+                [SYSTEMCTL, "restart", "systemd-networkd.service"],
+                "restart networkd",
             )
     except RuntimeError as exc:
         err(f"{exc} (generation swapped; service state needs attention)")
@@ -495,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             run_cmd([PODMAN, "pull", want_images[name]], f"pull {name}")
             pulled.append(name)
-        except Exception as exc:  # noqa: BLE001 - loud, no partial success
+        except Exception as exc:
             err(str(exc))
             receipt["refused"].append(f"app {name}: pull failed")
             write_receipt(f"converge-{stamp}-failed.json", receipt)
@@ -510,7 +509,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             try:
                 tarball_path, tarball_hex = fetch_base_release(want_release, workdir)
-            except Exception as exc:  # noqa: BLE001 - loud
+            except Exception as exc:
                 err(f"base fetch failed: {exc} (nothing deployed)")
                 receipt["refused"].append(f"base {want_release}: fetch failed")
                 write_receipt(f"converge-{stamp}-failed.json", receipt)

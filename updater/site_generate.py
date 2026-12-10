@@ -46,12 +46,11 @@ def sops_decrypt_to_dotenv(sops_path: str) -> str:
     if binary is None:
         raise RuntimeError(
             "sops binary not found (PATH or "
-            f"{SOPS_FALLBACK}); cannot render {sops_path}"
+            f"{SOPS_FALLBACK}); cannot render {sops_path}",
         )
     proc = subprocess.run(
         [binary, "--output-type", "dotenv", "-d", sops_path],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         check=False,
         text=True,
     )
@@ -488,7 +487,7 @@ def gen_maint(data: dict) -> dict[str, tuple[bytes, int]]:
         f"SMART_WARN_UNCORRECTABLE={smart['warn_uncorrectable']}",
     ]
     return {
-        "services/site-maintenance.env": (("\n".join(lines) + "\n").encode(), 0o644)
+        "services/site-maintenance.env": (("\n".join(lines) + "\n").encode(), 0o644),
     }
 
 

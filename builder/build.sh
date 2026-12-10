@@ -139,14 +139,15 @@ echo "zfs-modules stub: $(ls "${STUB_PKGDIR}"/dxp4800-zfs-modules_*.deb) (Provid
 echo "==> staging site updater payload (updater + site-services)"
 rm -rf "${SITE_PAYLOAD}"
 mkdir -p "${SITE_PAYLOAD}/updater" "${SITE_PAYLOAD}/site-services"
-cp "${SCRIPT_DIR}/../updater/site_schema.py" \
+cp -a "${SCRIPT_DIR}/../updater/site_schema.py" \
    "${SCRIPT_DIR}/../updater/site_generate.py" \
    "${SCRIPT_DIR}/../updater/site_converge.py" \
    "${SCRIPT_DIR}/../updater/site_fetch.py" \
    "${SCRIPT_DIR}/../updater/update.sh" \
    "${SCRIPT_DIR}/../updater/provision-admin.sh" \
    "${SITE_PAYLOAD}/updater/"
-cp -r "${SCRIPT_DIR}/../site-services/." "${SITE_PAYLOAD}/site-services/"
+# cp -a (not cp -r): defined metadata behavior across implementations.
+cp -a "${SCRIPT_DIR}/../site-services/." "${SITE_PAYLOAD}/site-services/"
 python3 -m py_compile "${SITE_PAYLOAD}"/updater/site_*.py \
     || { echo "error: staged updater payload does not compile" >&2; exit 1; }
 echo "site payload staged: $(find "${SITE_PAYLOAD}" -type f | wc -l) files"

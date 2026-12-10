@@ -30,6 +30,7 @@ Usage:
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -73,10 +74,8 @@ def save_state(path, payload):
             fh.write("\n")
     except OSError as exc:
         die(f"cannot write state file {path}: {exc}")
-    try:
+    with contextlib.suppress(OSError):
         os.chmod(path, 0o600)
-    except OSError:
-        pass
 
 
 def load_state(path):
@@ -121,7 +120,7 @@ def cmd_auth_url(args):
             "state": state,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
-        }
+        },
     )
     print(f"{AUTH_URL}?{params}")
     print(
@@ -151,9 +150,11 @@ def cmd_exchange(args):
             "client_secret": client_secret,
             "code": args.code,
             "grant_type": "authorization_code",
-            "redirect_uri": args.redirect_uri or saved.get("redirect_uri") or REDIRECT_DEFAULT,
+            "redirect_uri": args.redirect_uri
+            or saved.get("redirect_uri")
+            or REDIRECT_DEFAULT,
             "code_verifier": saved["verifier"],
-        }
+        },
     ).encode("ascii")
     req = urllib.request.Request(
         token_url(args),
@@ -163,7 +164,7 @@ def cmd_exchange(args):
     try:
         with urllib.request.urlopen(req, timeout=NET_TIMEOUT) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:  # noqa: BLE001 - HTTP status only, never secret values
+    except Exception as exc:
         status = getattr(exc, "code", None)
         hint = f" (HTTP {status})" if status else ""
         die(f"token exchange failed{hint} ({type(exc).__name__})", code=1)
@@ -177,10 +178,9 @@ def cmd_exchange(args):
     # The refresh token goes to STDOUT ONLY: the operator pastes it into
     # sops right away. It is never written to a file and never logged.
     print(data["refresh_token"])
-    try:
-        os.unlink(args.state_file)  # single use: the verifier cannot be replayed
-    except OSError:
-        pass
+    with contextlib.suppress(OSError):
+        # single use: the verifier cannot be replayed
+        os.unlink(args.state_file)
     return 0
 
 
@@ -191,12 +191,19 @@ def main(argv=None):
     p_auth.add_argument("--client-id", default=None)
     p_auth.add_argument("--redirect-uri", default=REDIRECT_DEFAULT)
     p_auth.add_argument("--state-file", default=STATE_FILE_DEFAULT)
-    p_ex = sub.add_parser("exchange", help="trade a code for the refresh token (step 2)")
+    p_ex = sub.add_parser(
+        "exchange",
+        help="trade a code for the refresh token (step 2)",
+    )
     p_ex.add_argument("code")
     p_ex.add_argument("--client-id", default=None)
     p_ex.add_argument("--client-secret", default=None)
     p_ex.add_argument("--redirect-uri", default=None)
-    p_ex.add_argument("--state", default=None, help="verify the state returned with the code")
+    p_ex.add_argument(
+        "--state",
+        default=None,
+        help="verify the state returned with the code",
+    )
     p_ex.add_argument("--state-file", default=STATE_FILE_DEFAULT)
     p_ex.add_argument("--token-url", default=None)
     args = parser.parse_args(argv)

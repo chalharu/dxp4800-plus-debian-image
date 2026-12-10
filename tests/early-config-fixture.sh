@@ -76,7 +76,8 @@ touch "${DXP4800_USR_LIB}/systemd/system/dxp4800-smart-collect.service"
 # 3. last-good fallback when current dangles
 rm -f "${SYS_PERSIST}/current"
 mkdir -p "${SYS_PERSIST}/gen-bbb"
-cp -r "${SYS_PERSIST}/gen-aaa/"* "${SYS_PERSIST}/gen-bbb/"
+# cp -a (not cp -r): defined metadata behavior across implementations.
+cp -a "${SYS_PERSIST}/gen-aaa/." "${SYS_PERSIST}/gen-bbb/"
 ln -sfn gen-bbb "${SYS_PERSIST}/last-good"
 printf 'nas103\n' > "${SYS_PERSIST}/gen-bbb/hostname"
 rm -rf "${RUN}"

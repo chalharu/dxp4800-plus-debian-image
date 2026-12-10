@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import json
 import os
 import subprocess
@@ -64,8 +65,8 @@ def load_simple_kv(path: str) -> dict:
     """Parse KEY=VALUE-ish defaults (also tolerates 'key: value' lines)."""
     out: dict = {}
     with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
+        for raw_line in fh:
+            line = raw_line.strip()
             if not line or line.startswith("#"):
                 continue
             if "=" in line and ":" not in line.split("=", 1)[0]:
@@ -80,7 +81,7 @@ def load_simple_kv(path: str) -> dict:
 
 def load_fetch_params(site_yaml: str | None, defaults: str) -> dict:
     if site_yaml and os.path.isfile(site_yaml):
-        import yaml  # noqa: PLC0415
+        import yaml
 
         with open(site_yaml, encoding="utf-8") as fh:
             data = yaml.safe_load(fh) or {}
@@ -119,14 +120,13 @@ def mint_jwt(key_path: str, iss: str) -> str:
     now = int(time.time())
     header = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
     payload = b64url(
-        json.dumps({"iat": now - 60, "exp": now + 600, "iss": iss}).encode()
+        json.dumps({"iat": now - 60, "exp": now + 600, "iss": iss}).encode(),
     )
     signing_input = f"{header}.{payload}".encode()
     proc = subprocess.run(
         ["openssl", "dgst", "-sha256", "-sign", key_path],
         input=signing_input,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         check=False,
     )
     if proc.returncode != 0:
@@ -135,7 +135,10 @@ def mint_jwt(key_path: str, iss: str) -> str:
 
 
 def api_json(
-    method: str, url: str, token: str | None = None, payload: dict | None = None
+    method: str,
+    url: str,
+    token: str | None = None,
+    payload: dict | None = None,
 ) -> dict:
     headers = {
         "Accept": "application/vnd.github+json",
@@ -148,7 +151,7 @@ def api_json(
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             return json.load(resp)
-    except Exception as exc:  # noqa: BLE001 - redacted surface
+    except Exception as exc:
         raise RuntimeError(f"API request failed: {method} {url}") from exc
 
 
@@ -188,7 +191,7 @@ def download_tarball(repo: str, sha: str, token: str, dest: str) -> None:
                 if not chunk:
                     break
                 fh.write(chunk)
-    except Exception as exc:  # noqa: BLE001 - redacted surface
+    except Exception as exc:
         raise RuntimeError("snapshot download failed") from exc
 
 
@@ -240,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         params = load_fetch_params(args.site_yaml, args.defaults)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         err(f"cannot read fetch params: {exc}")
         return 1
     repo = str(params.get("repo") or "")
@@ -257,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     client_id = str(params.get("client_id") or "")
     app_id = params.get("app_id")
-    iss = client_id if client_id else (str(app_id) if app_id else "")
+    iss = client_id or str(app_id or "")
     if not iss:
         err("fetch needs client_id or app_id (nothing changed)")
         return 1
@@ -316,14 +319,10 @@ def main(argv: list[str] | None = None) -> int:
         token = ""
         for root, _dirs, files in os.walk(tmpdir):
             for name in files:
-                try:
+                with contextlib.suppress(OSError):
                     os.remove(os.path.join(root, name))
-                except OSError:
-                    pass
-        try:
+        with contextlib.suppress(OSError):
             os.rmdir(tmpdir)
-        except OSError:
-            pass
 
 
 if __name__ == "__main__":

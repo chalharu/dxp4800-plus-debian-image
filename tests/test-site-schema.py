@@ -11,7 +11,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "updater"))
-import site_schema  # noqa: E402
+import site_schema
 
 DIGEST = (
     "ghcr.io/example/dxp4800-smart@sha256:"
@@ -33,8 +33,8 @@ def valid_doc():
                         "address": "203.0.113.12/24",
                         "gateway": "203.0.113.1",
                         "dns": ["203.0.113.1"],
-                    }
-                }
+                    },
+                },
             },
             "zfs_arc_max": 8589934592,
             "zram_size_mb": 8192,
@@ -56,7 +56,7 @@ def valid_doc():
                 "network": "none",
                 "devices": ["/dev/disk/by-id/ata-*"],
                 "capabilities": ["SYS_RAWIO", "SYS_ADMIN"],
-            }
+            },
         ],
         "maintenance": {
             "smart": {

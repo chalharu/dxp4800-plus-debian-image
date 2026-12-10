@@ -36,7 +36,7 @@ def _rel_path(value: object, field: str, errors: list[str]) -> None:
     if not isinstance(value, str) or not value:
         errors.append(f"{field}: must be a non-empty relative path")
         return
-    if value.startswith("/") or ".." in value.split("/") or value.startswith("~"):
+    if value.startswith(("/", "~")) or ".." in value.split("/"):
         errors.append(f"{field}: must be relative without '..': {value!r}")
 
 
@@ -61,18 +61,18 @@ def _validate_network(interfaces: object, errors: list[str]) -> None:
         address = cfg.get("address")
         if dhcp and address:
             errors.append(
-                f"system.network.interfaces.{name}: dhcp and address conflict"
+                f"system.network.interfaces.{name}: dhcp and address conflict",
             )
         if not dhcp and address is None:
             errors.append(
-                f"system.network.interfaces.{name}: need dhcp: true or address"
+                f"system.network.interfaces.{name}: need dhcp: true or address",
             )
         if address is not None:
             try:
                 ipaddress.ip_interface(address)
             except ValueError:
                 errors.append(
-                    f"system.network.interfaces.{name}.address: bad CIDR {address!r}"
+                    f"system.network.interfaces.{name}.address: bad CIDR {address!r}",
                 )
         gateway = cfg.get("gateway")
         if gateway is not None:
@@ -80,13 +80,13 @@ def _validate_network(interfaces: object, errors: list[str]) -> None:
                 ipaddress.ip_address(gateway)
             except ValueError:
                 errors.append(
-                    f"system.network.interfaces.{name}.gateway: bad IP {gateway!r}"
+                    f"system.network.interfaces.{name}.gateway: bad IP {gateway!r}",
                 )
         dns = cfg.get("dns", [])
         if address is not None and (not isinstance(dns, list) or not dns):
             # Static addresses need explicit DNS; DHCP learns it.
             errors.append(
-                f"system.network.interfaces.{name}.dns: need a non-empty list"
+                f"system.network.interfaces.{name}.dns: need a non-empty list",
             )
         elif isinstance(dns, list):
             for server in dns:
@@ -94,7 +94,7 @@ def _validate_network(interfaces: object, errors: list[str]) -> None:
                     ipaddress.ip_address(server)
                 except ValueError:
                     errors.append(
-                        f"system.network.interfaces.{name}.dns: bad IP {server!r}"
+                        f"system.network.interfaces.{name}.dns: bad IP {server!r}",
                     )
         else:
             errors.append(f"system.network.interfaces.{name}.dns: must be a list")
@@ -158,7 +158,7 @@ def _validate_apps(apps: object, errors: list[str]) -> None:
         secrets_ref = app.get("secrets_ref")
         if secrets_ref is not None:
             if not isinstance(secrets_ref, str) or not secrets_ref.endswith(
-                ".sops.yaml"
+                ".sops.yaml",
             ):
                 errors.append(f"{where}.secrets_ref: must be a *.sops.yaml reference")
             else:
@@ -194,7 +194,7 @@ def validate(data: object) -> list[str]:
 
     if data["schema_version"] != SCHEMA_VERSION:
         errors.append(
-            f"schema_version: must be {SCHEMA_VERSION}, got {data['schema_version']!r}"
+            f"schema_version: must be {SCHEMA_VERSION}, got {data['schema_version']!r}",
         )
     if not isinstance(data["pause"], bool):
         errors.append("pause: must be a boolean")
@@ -216,7 +216,7 @@ def validate(data: object) -> list[str]:
         hostname = system.get("hostname")
         if not isinstance(hostname, str) or not _HOSTNAME_RE.match(hostname):
             errors.append(
-                "system.hostname: must match ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+                "system.hostname: must match ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
             )
         timezone = system.get("timezone")
         if not isinstance(timezone, str) or not _TZ_RE.match(timezone):
@@ -262,7 +262,7 @@ def validate(data: object) -> list[str]:
             isinstance(p, str) and _POOL_RE.match(p) for p in pools
         ):
             errors.append(
-                "storage.pools: need a list of pool names (may be empty: gates nothing)"
+                "storage.pools: need a list of pool names (may be empty: gates nothing)",
             )
         mountpoints = storage.get("mountpoints")
         if (

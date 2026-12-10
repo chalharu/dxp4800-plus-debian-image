@@ -20,7 +20,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "updater"))
-import site_fetch  # noqa: E402
+import site_fetch
 
 
 def make_tarball(members: dict) -> bytes:
@@ -45,7 +45,7 @@ class StubAPI:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *args):  # noqa: ANN002, ANN202
+            def log_message(self, *args):
                 pass
 
             def _send(self, payload: bytes, ctype: str):
@@ -55,7 +55,7 @@ class StubAPI:
                 self.end_headers()
                 self.wfile.write(payload)
 
-            def do_POST(self):  # noqa: ANN201
+            def do_POST(self):
                 length = int(self.headers.get("Content-Length", 0))
                 self.rfile.read(length)
                 outer.hits.append(f"POST {self.path}")
@@ -63,14 +63,16 @@ class StubAPI:
                     "JWT missing"
                 )
                 self._send(
-                    json.dumps({"token": "test-token"}).encode(), "application/json"
+                    json.dumps({"token": "test-token"}).encode(),
+                    "application/json",
                 )
 
-            def do_GET(self):  # noqa: ANN201
+            def do_GET(self):
                 outer.hits.append(f"GET {self.path}")
                 if self.path.startswith("/repos/") and "/commits/" in self.path:
                     self._send(
-                        json.dumps({"sha": outer.sha}).encode(), "application/json"
+                        json.dumps({"sha": outer.sha}).encode(),
+                        "application/json",
                     )
                 elif "/tarball/" in self.path:
                     assert (
@@ -128,7 +130,7 @@ class FetchCase(unittest.TestCase):
                         "ref": ref,
                         "installation_id": 1,
                         "app_id": 2,
-                    }
+                    },
                 },
                 fh,
             )
@@ -196,7 +198,7 @@ class FetchCase(unittest.TestCase):
                 self.user,
                 "--defaults",
                 defaults,
-            ]
+            ],
         )
         self.assertEqual(rc, 0)
 
@@ -225,7 +227,7 @@ class FetchCase(unittest.TestCase):
                         self.user,
                         "--defaults",
                         os.path.join(self.tmp, "nope"),
-                    ]
+                    ],
                 )
             finally:
                 site_fetch.API = old_api
@@ -237,10 +239,10 @@ class FetchCase(unittest.TestCase):
             # code and plaintext never land
             self.assertFalse(os.path.exists(os.path.join(self.user, "deploy.sh")))
             self.assertFalse(
-                os.path.exists(os.path.join(self.user, "secrets", "plain.env"))
+                os.path.exists(os.path.join(self.user, "secrets", "plain.env")),
             )
             mode = stat.S_IMODE(
-                os.stat(os.path.join(self.user, "secrets", "notify.sops.yaml")).st_mode
+                os.stat(os.path.join(self.user, "secrets", "notify.sops.yaml")).st_mode,
             )
             self.assertEqual(mode, 0o600)
             # second run: unchanged, no more hits
@@ -255,7 +257,7 @@ class FetchCase(unittest.TestCase):
                         self.user,
                         "--defaults",
                         os.path.join(self.tmp, "nope"),
-                    ]
+                    ],
                 )
             finally:
                 site_fetch.API = old_api

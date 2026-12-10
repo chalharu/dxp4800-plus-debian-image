@@ -99,7 +99,11 @@ PY_OK=1
 for py in updater/site_schema.py updater/site_generate.py updater/site_converge.py updater/site_fetch.py; do
     python3 -m py_compile "${py}" || { PY_OK=0; echo "compile error: ${py}"; }
 done
-[[ "${PY_OK}" -eq 1 ]] && ok "updater python compiles" || bad "updater python does not compile"
+if [[ "${PY_OK}" -eq 1 ]]; then
+    ok "updater python compiles"
+else
+    bad "updater python does not compile"
+fi
 if python3 tests/test-site-schema.py >/tmp/site-schema-test.log 2>&1; then
     ok "site schema unit tests pass ($(grep -c 'ok$' /tmp/site-schema-test.log 2>/dev/null || echo ? ) cases)"
 else
