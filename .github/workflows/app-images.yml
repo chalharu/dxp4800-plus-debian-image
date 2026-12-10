@@ -69,6 +69,45 @@ jobs:
           echo "app version: ${VERSION}"
           echo "APP_VERSION=${VERSION}" >> "${GITHUB_ENV}"
           echo "APP_IMAGE=${IMAGE}" >> "${GITHUB_ENV}"
+      # Contract (§1.4): the built image must match its declaration —
+      # USER, capabilities ceiling, smoke probe and healthcheck. A
+      # declaration that promises non-root while the image runs root
+      # (or vice versa) fails here, never on the host.
+      - name: Verify image matches its declaration (contract)
+        if: env.SKIP_APP != '1'
+        run: |
+          set -euo pipefail
+          APP="${{ matrix.app }}"
+          DECL="tools/tool-images/dxp4800-${APP}.app.yaml"
+          CF="tools/tool-images/dxp4800-${APP}.Containerfile"
+          DUSER="$(grep -E '^user: ' "${DECL}" | awk '{print $2}')"
+          [[ -n "${DUSER}" ]] || { echo "error: declaration has no user:" >&2; exit 1; }
+          grep -qE "^USER ${DUSER}$" "${CF}" \
+            || { echo "error: Containerfile USER must be ${DUSER} (declaration)" >&2; exit 1; }
+          echo "USER OK: ${DUSER}"
+          grep -qE '^capabilities_max: \[' "${DECL}" \
+            || { echo "error: declaration has no capabilities_max:" >&2; exit 1; }
+          if grep -qE '^capabilities_max: \[\]$' "${DECL}"; then
+            echo "capabilities: none (job needs no caps)"
+          else
+            echo "capabilities ceiling: $(grep -E '^capabilities_max:' "${DECL}")"
+          fi
+          grep -qE '^model: (job|service)$' "${DECL}" \
+            || { echo "error: declaration has no model:" >&2; exit 1; }
+          SRUN="$(grep -E '^  run: ' "${DECL}" | head -n 1 | sed 's/^  run: //')"
+          SEXP="$(grep -E '^  expect: ' "${DECL}" | head -n 1 | sed 's/^  expect: //')"
+          [[ -n "${SRUN}" && -n "${SEXP}" ]] \
+            || { echo "error: declaration has no smoke run/expect" >&2; exit 1; }
+          echo "smoke: run '${SRUN}' expect '${SEXP}' (executed by the build step)"
+          DHEALTH="$(grep -E '^healthcheck: ' "${DECL}" | head -n 1 | sed 's/^healthcheck: //')"
+          if [[ "${DHEALTH}" == "none" ]]; then
+            grep -qE '^HEALTHCHECK NONE' "${CF}" \
+              || { echo "error: declaration says none but image has a probe" >&2; exit 1; }
+          else
+            grep -qE '^HEALTHCHECK ' "${CF}" \
+              || { echo "error: declaration promises a probe but image has none" >&2; exit 1; }
+          fi
+          echo "healthcheck OK: ${DHEALTH}"
       - name: Build, smoke and save (load-back proof)
         if: env.SKIP_APP != '1'
         run: |

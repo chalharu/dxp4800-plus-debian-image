@@ -56,34 +56,41 @@ user-persist; `TARBALL_SHA256` stays Release-asset transport
 verification, and `base_image.sha256` is an optional independent pin
 checked in addition (see "Base image pin").
 
-## App config contract (Quadlet rendering)
+## App contract (Quadlet / oneshot rendering)
 
-`apps[].config` is a flat string map. Structural keys render into the
-generated Quadlet; every other key becomes an `Environment=` line:
+Canonical: `docs/app-image-contract.md` + `tools/tool-images/dxp4800-<name>.app.yaml`.
+The site holds ONLY `name`/`image`/`enabled`/`params` (+`secrets_ref` where
+the declaration needs secrets). Network, devices, capabilities, user,
+volumes, ports and exec are declaration-fixed — the schema rejects any
+site-side `network`/`devices`/`capabilities`/`config` key with a
+migration hint, plus unknown params, out-of-range values and anything
+that looks like a plaintext secret (fail-closed: nothing changes).
 
-| config key | renders as | example |
+| app | model | site params (only these) |
 | --- | --- | --- |
-| `publish` (space-separated) | `PublishPort=` lines | `445:445 139:139` |
-| `volume` (space-separated) | `Volume=` lines | (see example) |
-| `requires_mounts_for` | `RequiresMountsFor=` | `/mnt/tank/share` |
-| `container_name` | `ContainerName=` (default: app name) | `samba` |
-| `user` | `User=` (omitted when empty) | `iscsi` |
-| `exec` | `Exec=` (default per app) | `/posix ...` |
-| other | `Environment=KEY=value` | site flags |
+| smart | job | none (devices/network/caps fixed; thresholds under `maintenance.smart`) |
+| iscsi | service | none (zvol path, user, exec, network fixed; IQN/ACL/CHAP via `secrets_ref`) |
+| borg | job | `source_dirs` (string-list under `/mnt/`) |
+| samba | service (example) | `workgroup`, `server_string`, `share_host_path`, `share_guest_path`, `share_users`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size` |
 
-App-specific required keys (fail-closed when the app is enabled):
+Real host paths enter as param VALUES (e.g. `share_host_path:
+/mnt/tank/share`), never as raw `Volume=` strings — the generator
+renders `Volume=` from the declaration template + the validated path.
+Guest paths, ports (`445:445 139:139`), user and the smb.conf template
+are fixed in the declaration.
 
-- samba: `smb_workgroup smb_server_string smb_share_path smb_share_users
-  smb_tm_path smb_tm_user smb_tm_max_size` (render `samba/smb.conf` from
-  `site-services/samba/smb.conf.tmpl`; leftover `@SMB_*@` aborts).
-- iscsi/samba auto-mounts are appended when absent: iscsi
-  `/usr/libexec/dxp4800/iscsi-apply:/apply.sh:ro`, samba
-  `/run/dxp4800/samba/smb.conf:/etc/samba/smb.conf:ro`.
+App-specific rendering (fail-closed when the app is enabled):
 
-`*.app.yaml` (Public, canonical) stays the source of the app's nature
-(smoke proof, privileges, scan waivers); site YAML holds use/version/
-enablement. Disabled apps converge to **stop** (units stopped+disabled);
-image unloading is capacity GC only (`prune` threshold).
+- samba renders `samba/smb.conf` from `site-services/samba/smb.conf.tmpl`
+  with the validated params; any leftover `@SMB_*@` aborts.
+- iscsi mounts the in-image `/usr/libexec/dxp4800/iscsi-apply` as
+  `/apply.sh` (entrypoint versions with the OS release, not the tool
+  image); LIO secrets come from the decrypted `iscsi.env`.
+
+`*.app.yaml` stays the source of the app's nature (smoke proof,
+privileges, scan waivers); site YAML holds use/version/enablement.
+Disabled apps converge to **stop** (units stopped+disabled); image
+unloading is capacity GC only (`prune` threshold).
 
 ## @persist layout (two regions + runtime state)
 
@@ -241,20 +248,22 @@ early boot populates `/run` from it, services read `/run` only):
 | `base_image` | slot deploy on release change |
 | `reboot_policy` | pending-reboot receipt + notify |
 | `fetch` | fetch timer schedule + snapshot source |
-| `apps` | quadlets, env files, image pulls |
+| `apps` | quadlets (service, from declaration + validated params), env files (job), image pulls |
 | `maintenance` | timers + `site-maintenance.env` readers |
 | `notify` | `notify.env` via notify-send (mail + LINE) |
 | `prune` | image GC under disk pressure |
 
-## Devices guidance
+## Devices
 
-Declare whole-disk `/dev/disk/by-id/` globs
-(e.g. `/dev/disk/by-id/ata-*`, `/dev/disk/by-id/nvme-*`). At
-collection time the SMART collector resolves a bare NVMe controller
-node (`nvme0`) to its first namespace (`nvme0n1`) and skips partition
-aliases (`-partN`, `pN`), so an `ata-*` glob matching `-partN`
-aliases never collects partitions. Zero matched devices is a loud
-failure (the old cache is kept, never overwritten empty).
+Device access is declaration-fixed (contract §2): smart declares the
+whole-disk `/dev/disk/by-id/` globs (`ata-*`, `nvme-*`), and the host
+collector enumerates them at run time with explicit `--device`
+(no `/dev` bulk mount, no site-side device list). At collection time the
+SMART collector resolves a bare NVMe controller node (`nvme0`) to its
+first namespace (`nvme0n1`) and skips partition aliases (`-partN`,
+`pN`), so an `ata-*` glob matching `-partN` aliases never collects
+partitions. Zero matched devices is a loud failure (the old cache is
+kept, never overwritten empty).
 
 ## Key rotation
 

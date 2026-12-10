@@ -22,7 +22,9 @@ _CONTRACT_DIR_CANDIDATES = (
 )
 
 _SECRET_PATTERNS = (
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    # Detector pattern, not key material (the static gate excludes this
+    # line via the 'detector-pattern' marker below).
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),  # detector-pattern
     re.compile(r"gh[op]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"xox[bap]-"),

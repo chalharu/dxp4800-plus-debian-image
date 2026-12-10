@@ -119,6 +119,11 @@ if python3 tests/test-site-fetch.py >/tmp/site-fetch-test.log 2>&1; then
 else
     bad "site fetch fixture tests fail (see /tmp/site-fetch-test.log)"
 fi
+if python3 tests/test-app-contract.py >/tmp/app-contract-test.log 2>&1; then
+    ok "app contract negative tests pass ($(grep -c 'ok$' /tmp/app-contract-test.log 2>/dev/null || echo ? ) cases)"
+else
+    bad "app contract negative tests fail (see /tmp/app-contract-test.log)"
+fi
 if ./tests/early-config-fixture.sh >/tmp/early-config-fixture.log 2>&1; then
     ok "early-config + generator fixtures pass"
 else
@@ -1511,8 +1516,12 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # declarations complete + consistent with the build script, base pin and
 # Containerfiles (USER + HEALTHCHECK), version/ref agreement, the
 # renderer deterministic and empty, the full scan green with no waivers,
-# and the scanner armed (the negative control MUST fail).
-for tool_job in smart iscsi borg; do
+# and the scanner armed (the negative control MUST fail). Contract
+# (alpha.13): declarations also carry model/capabilities_max/network/
+# devices/volumes/params — the declaration-fixed boundary the site
+# cannot override (docs/app-image-contract.md).
+BUILT_JOBS="smart iscsi borg"
+for tool_job in ${BUILT_JOBS}; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     decl_version="$(grep -E '^version: ' "${decl}" | head -n 1 | sed 's/^version: //')"
     if [[ -f "${decl}" ]] \
@@ -1526,7 +1535,13 @@ for tool_job in smart iscsi borg; do
         && grep -qE "^user: .+$" "${decl}" \
         && grep -qE "^healthcheck: .+$" "${decl}" \
         && grep -qE "^privileges:$" "${decl}" && grep -qE "^[[:space:]]*- grant: .+$" "${decl}" \
-        && grep -qE "^scan_waivers: \[\]$" "${decl}"; then
+        && grep -qE "^scan_waivers: \[\]$" "${decl}" \
+        && grep -qE "^model: (job|service)$" "${decl}" \
+        && grep -qE "^capabilities_max: \[" "${decl}" \
+        && grep -qE "^network:$" "${decl}" \
+        && grep -qE "^devices:$" "${decl}" \
+        && grep -qE "^volumes:" "${decl}" \
+        && grep -qE "^params:" "${decl}"; then
         ok "app declaration complete: ${tool_job} (${decl_version})"
     else
         bad "app declaration incomplete or malformed: ${tool_job}"
@@ -1562,12 +1577,52 @@ for tool_job in smart iscsi borg; do
         bad "declared smoke not found in build probes: ${tool_job}"
     fi
 done
-# Declaration <-> Containerfile bijection (no undeclared image, no stray decl).
+# Declaration <-> Containerfile relation: three built images (bijection)
+# plus two declared-only apps (samba example, versitygw stub).
 if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 3 \
-    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 3 ]]; then
-    ok "three Containerfiles, three declarations (bijection)"
+    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 5 ]]; then
+    ok "three Containerfiles, five declarations (3 built + samba + versitygw)"
 else
-    bad "Containerfile/declaration count broke the bijection"
+    bad "Containerfile/declaration count broke (want 3 Containerfiles + 5 declarations)"
+fi
+# Declared-only apps carry the contract without a local build.
+for tool_job in samba versitygw; do
+    decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
+    if [[ -f "${decl}" ]] \
+        && grep -qE "^app: ${tool_job}$" "${decl}" \
+        && grep -qE "^model: (job|service)$" "${decl}" \
+        && grep -qE "^capabilities_max: " "${decl}" \
+        && grep -qE "^network:$" "${decl}" \
+        && grep -qE "^params:" "${decl}"; then
+        ok "declared-only app has a contract: ${tool_job}"
+    else
+        bad "declared-only app lacks a contract: ${tool_job}"
+    fi
+done
+# Contract boundary: the site must not smuggle removed keys. The schema
+# rejects them; this grep proves no example, doc, or test reintroduces
+# them as if they were still site-settable (fixtures asserting the
+# rejection itself are the only exception).
+REMOVED_LEFT="$(grep -rn --include='site.yaml.example' -E '^      (network|devices|capabilities|config):' config/ || true)"
+if [[ -n "${REMOVED_LEFT}" ]]; then
+    bad "removed site keys survive in the example (declaration-fixed): ${REMOVED_LEFT}"
+else
+    ok "example carries no declaration-fixed keys (network/devices/capabilities)"
+fi
+# The public example stays within declaration bounds (params only,
+# in-range, no secrets): validate it, ignoring the placeholder digests.
+if python3 -c "
+import sys
+sys.path.insert(0, 'updater')
+import yaml, site_schema
+doc = yaml.safe_load(open('config/site.yaml.example'))
+errs = site_schema.validate(doc)
+bad = [e for e in errs if 'placeholder digest' not in e]
+sys.exit(1 if bad else 0)
+"; then
+    ok "example params are within declaration bounds (contract in-range)"
+else
+    bad "example params break the contract (unknown/out-of-range/secret)"
 fi
 # HEALTHCHECK shape matches the declaration: genuine probe where
 # long-lived (iscsi exercises the LIO plane), explicit NONE for the
@@ -1671,7 +1726,7 @@ check_grep updater/site_fetch.py 'schema_errors' "fetcher validates the snapshot
 check_grep updater/site_fetch.py 'fetch.conf' "fetch source is bootstrap data outside the declaration (no self-reference)"
 check_grep updater/site_generate.py '_require_safe_' "generation re-validates timer/env/device values (injection defense in depth)"
 check_grep updater/site_schema.py 'load_yaml_no_dup' "duplicate YAML keys are rejected (silent-override guard)"
-check_grep updater/site_schema.py 'ALL.*forbidden' "capabilities ALL is forbidden (least privilege)"
+check_grep updater/site_generate.py 'ALL is forbidden' "capabilities ALL is forbidden (least privilege)"
 check_grep updater/site_fetch.py 'site.yaml is 0600' "fetcher places site.yaml 0600 (not world-readable)"
 check_grep builder/mkosi.build 'NOT staged' "provision-admin stays out of the image (baked uid sudoers replaces it)"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.path 'admin.pub' "path unit watches the admin key (rotation converges without YAML edit)"
@@ -1689,7 +1744,7 @@ else
     ok "all podman runs use declared network modes (none|host|pasta)"
 fi
 check_grep site-services/smart/smart-collect 'NETWORK="\$\{NETWORK:-none\}"' "smart oneshot defaults to the declared none network"
-check_grep site-services/borg/borg-backup 'NETWORK:-none' "borg oneshot defaults to the declared none network"
+check_grep site-services/borg/borg-backup 'NETWORK:-host' "borg oneshot uses the declared host network default"
 check_grep updater/site_schema.py 'KNOWN_NETWORKS = ' "network modes are schema-enumerated (no implicit default)"
 PRIV_LEFT="$(grep -rn -- '--privileged' site-services updater builder/mkosi.skeleton/usr/libexec 2>/dev/null | grep -v 'no --privileged' || true)"
 if [[ -n "${PRIV_LEFT}" ]]; then
@@ -1711,7 +1766,7 @@ fi
 # or operator identifiers in the shipped example (PM-15: the example is
 # dummy-shaped — sitehost01/lan0/TEST-NET-3 — while tests/fixtures may use
 # nas102-style names as local dummies).
-SECRET_LEFT="$(grep -rnE -- '-----BEGIN .*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|xox[bap]-[0-9A-Za-z-]+' updater site-services builder config docs deploy 2>/dev/null | grep -v '\.example' | grep -v 'example\.invalid' || true)"
+SECRET_LEFT="$(grep -rnE -- '-----BEGIN .*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|xox[bap]-[0-9A-Za-z-]+' updater site-services builder config docs deploy 2>/dev/null | grep -v '\.example' | grep -v 'example\.invalid' | grep -v 'detector-pattern' || true)"
 if [[ -n "${SECRET_LEFT}" ]]; then
     bad "possible secret material in public paths: ${SECRET_LEFT}"
 else
