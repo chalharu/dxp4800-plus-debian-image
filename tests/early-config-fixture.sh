@@ -32,7 +32,7 @@ seed_generation() { # $1 = gen name
     mkdir -p "${gen}"/{network,userdb,keys,gate,defaults,modprobe,timers,services,secrets,quadlets}
     printf '[Match]\nName=enp6s0\n' > "${gen}/network/10-site-enp6s0.network"
     printf 'nas102\n' > "${gen}/hostname"
-    printf '{"userName":"siteadmin"}\n' > "${gen}/userdb/siteadmin.user"
+    printf '{"userName":"siteadmin","uid":1600}\n' > "${gen}/userdb/siteadmin.user"
     printf 'ssh-ed25519 AAAA test\n' > "${gen}/keys/siteadmin"
     chmod 600 "${gen}/keys/siteadmin"
     printf 'POOLS="tank"\n' > "${gen}/gate/zfs-pools.conf"
@@ -54,6 +54,7 @@ grep -q "applied generation gen-aaa" "${TMP}/out1" || fail "happy: no applied no
 [[ "$(cat "${RUN}/systemd/network/10-site-enp6s0.network")" == "[Match]"* ]] || fail "happy: network"
 grep -q "hostname nas102" "${TMP}/calls" || fail "happy: hostname not set"
 [[ -f "${RUN}/userdb/siteadmin.user" ]] || fail "happy: userdb"
+[[ -d "${PERSIST}/homes/siteadmin" ]] || fail "happy: admin home"
 [[ "$(stat -c %a "${RUN}/dxp4800/keys/siteadmin")" == "600" ]] || fail "happy: keys mode"
 grep -q 'POOLS="tank"' "${RUN}/dxp4800/zfs-pools.conf" || fail "happy: gate"
 grep -q "ZRAM_SIZE_MB=8192" "${RUN}/dxp4800/dxp4800-zram" || fail "happy: zram"

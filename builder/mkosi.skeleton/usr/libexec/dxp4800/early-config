@@ -92,6 +92,18 @@ if compgen -G "${GEN_DIR}/userdb/*.user" > /dev/null; then
     # nss-systemd merges /run/userdb (runtime counterpart of /etc/userdb).
     cp -f "${GEN_DIR}"/userdb/*.user "${RUN}/userdb/" 2>/dev/null || true
     chmod 644 "${RUN}"/userdb/*.user 2>/dev/null || true
+    # Admin home directories live on persist (the slot is read-only).
+    # Owner uid comes from the user record itself (single source).
+    mkdir -p "${PERSIST}/homes" 2>/dev/null || true
+    for user_file in "${GEN_DIR}"/userdb/*.user; do
+        user_name="$(basename "${user_file}" .user)"
+        user_uid="$(sed -n 's/.*"uid":[[:space:]]*\([0-9][0-9]*\).*/\1/p' "${user_file}" 2>/dev/null | head -n 1 || true)"
+        if [[ "${user_uid}" =~ ^[0-9]+$ ]]; then
+            mkdir -p "${PERSIST}/homes/${user_name}" 2>/dev/null || true
+            chown "${user_uid}:${user_uid}" "${PERSIST}/homes/${user_name}" 2>/dev/null || true
+            chmod 755 "${PERSIST}/homes/${user_name}" 2>/dev/null || true
+        fi
+    done
 fi
 
 if compgen -G "${GEN_DIR}/keys/*" > /dev/null; then

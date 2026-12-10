@@ -23,11 +23,12 @@
 #   and @persist. Site truth lives ONLY in @persist/user-persist.
 #
 # Test-only intrusions (never shipped; this writable copy only):
-#   - root SSH key + PermitRootLogin (privileged probes; the site admin is
-#     key-only userdb with no sudoers rule, like production).
-#   - stub podman bind-mounted over /usr/bin/podman in the guest for phases
-#     2-5 and 7 (GHCR has no test digests; the pull CONTRACT — args, digest,
-#     failure loudness — is what the test proves, same as fixture tests).
+#   - NOPASSWD sudo for the site admin (privileged probes ride `sudo`;
+#     root itself stays locked with no key, like production).
+#   - stub podman bind-mounted over /usr/bin/podman in the guest for all
+#     in-guest converges (GHCR has no test digests; the pull CONTRACT —
+#     args, digest, failure loudness — is what the test proves, same as
+#     fixture tests).
 #   - stub sops at the documented operator path /persist/deploy/tools/bin/
 #     (the converge contract for that path is exactly what ships).
 # Everything else — converge, generate, early-config, generator, userdb
@@ -95,10 +96,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ssh_root() { # $* = remote command
-    ssh -i "${WORK}/root" -p "${SSHPORT}" -o BatchMode=yes \
-        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -o ConnectTimeout=10 "root@127.0.0.1" "$@" 2>/dev/null
+ssh_root() { # $* = remote command as root via the test-only sudo rule
+    # (root itself stays locked with no key, like production)
+    ssh_admin "sudo $*"
 }
 ssh_admin() {
     ssh -i "${WORK}/admin" -p "${SSHPORT}" -o BatchMode=yes \
@@ -109,8 +109,8 @@ wait_ssh_root() { # $1 = deadline seconds
     local start="${SECONDS}" out=""
     while true; do
         out="$(ssh_root "echo SSH_OK" || true)"
-        if [[ "${out}" == "SSH_OK" ]]; then echo "PASS: root SSH up"; return 0; fi
-        (( SECONDS - start >= $1 )) && { echo "FAIL: root SSH never came up" >&2; return 1; }
+        if [[ "${out}" == "SSH_OK" ]]; then echo "PASS: admin SSH up (sudo probe)"; return 0; fi
+        (( SECONDS - start >= $1 )) && { echo "FAIL: admin SSH never came up" >&2; return 1; }
         sleep "${POLL}"
     done
 }
@@ -137,9 +137,8 @@ receipt_count() {
     ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true
 }
 
-# --- keypairs ---------------------------------------------------------------
+# --- keypairs (admin only; root stays locked, like production) -----------
 ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q
-ssh-keygen -t ed25519 -N "" -f "${WORK}/root" -q
 
 # --- baked version (site release must match it, modulo the v prefix) --------
 BAKED=""
@@ -205,12 +204,11 @@ BOOTX64_SRC="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 "${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro false
 FSTAB="${WORK}/mnt/@slot-a/etc/fstab"
 "${SUDO[@]}" sed -i 's/x-systemd\.device-timeout=10/x-systemd.device-timeout=90/' "${FSTAB}"
-# root SSH (privileged probes; the site admin stays key-only userdb).
-"${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/root/.ssh"
-"${SUDO[@]}" cp "${WORK}/root.pub" "${WORK}/mnt/@slot-a/root/.ssh/authorized_keys"
-"${SUDO[@]}" chmod 600 "${WORK}/mnt/@slot-a/root/.ssh/authorized_keys"
-printf 'PermitRootLogin prohibit-password\n' \
-    | "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/ssh/sshd_config.d/99-qemu-test.conf" >/dev/null
+# test-only NOPASSWD for the site admin (privileged probes ride `sudo`;
+# root itself stays locked with no key, like production).
+printf 'gitopsadmin ALL=(ALL) NOPASSWD: ALL\n' \
+    | "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/sudoers.d/99-qemu-test" >/dev/null
+"${SUDO[@]}" chmod 440 "${WORK}/mnt/@slot-a/etc/sudoers.d/99-qemu-test"
 "${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro true
 "${SUDO[@]}" umount "${WORK}/mnt"
 
@@ -423,11 +421,11 @@ echo "PASS: fetch timer active (image default schedule)"
 # CONTRACT — args, digest, loud failure — is what the guest proves; GHCR
 # carries no test digests). Real podman would fail the fake test digests
 # before any assertion could run.
-ssh_root "mkdir -p /persist/test-stubs"
-scp -i "${WORK}/root" -P "${SSHPORT}" -o StrictHostKeyChecking=no \
+ssh_root "mkdir -p /persist/test-stubs && chmod 777 /persist/test-stubs"
+scp -i "${WORK}/admin" -P "${SSHPORT}" -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null "${WORK}/stubs/podman" \
-    "root@127.0.0.1:/persist/test-stubs/podman" >/dev/null
-ssh_root "chmod +x /persist/test-stubs/podman && : > /persist/test-stubs/podman.log"
+    "gitopsadmin@127.0.0.1:/persist/test-stubs/podman" >/dev/null
+ssh_root "chmod +x /persist/test-stubs/podman && touch /persist/test-stubs/podman.log"
 ssh_root "mount --bind /persist/test-stubs/podman /usr/bin/podman" \
     || { echo "FAIL: cannot bind-mount stub podman" >&2; exit 1; }
 echo "PASS: stub podman bound (guest pulls go through the contract stub)"
@@ -502,7 +500,7 @@ ssh_root "systemctl start dxp4800-site-converge.path" \
 echo "==> scenario 7: rapid declaration writes must trip StartLimit"
 RC_BEFORE="$(receipt_count)"
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    ssh_root "printf '# flap %s\n' '${i}' >> /persist/user-persist/site.yaml" || true
+    ssh_root "printf '# flap %s\n' '${i}' | tee -a /persist/user-persist/site.yaml >/dev/null" || true
     sleep 2
 done
 sleep 10
@@ -561,10 +559,9 @@ sleep 5
 ssh_admin "true" >/dev/null 2>&1 \
     && { echo "FAIL: scenario 5 — admin SSH should be impossible without a generation (keys live in it)" >&2; exit 1; } \
     || echo "PASS: scenario 5 — no admin login without converged keys (closed default kept)"
-# Root (slot-baked test key) still works: the degraded boot is otherwise healthy.
-ssh_root "true" >/dev/null 2>&1 \
-    || { echo "FAIL: scenario 5 — degraded boot is not otherwise healthy" >&2; exit 1; }
-echo "PASS: scenario 5 — degraded boot stays manageable via the slot key"
+# Root stays locked with no key (like production), so manageability past
+# this point is not asserted over SSH: the serial marker above plus the
+# gate-log record below are the degraded-boot proofs.
 # The gate log lives on the (now SSH-less) disk: stop QEMU, mount host-side.
 kill "${QEMU_PID}" 2>/dev/null || true
 wait "${QEMU_PID}" 2>/dev/null || true
