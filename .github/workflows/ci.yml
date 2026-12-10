@@ -1189,7 +1189,8 @@ jobs:
           grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/gitops-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
           echo "testing GitOps loop from ${TARBALL}"
-          sudo ./tests/qemu-gitops-test.sh --tar "${TARBALL}" \
+          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+            ./tests/qemu-gitops-test.sh --tar "${TARBALL}" \
             --sha256 /tmp/gitops-tar.sums --timeout 1500
           rm -f /tmp/gitops-tar.sums
       - name: Upload QEMU serial log on failure
