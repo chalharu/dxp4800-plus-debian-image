@@ -1414,7 +1414,7 @@ FAKE9B_VER="9.9.8-9b"
 FAKE9B_RELEASE="v${FAKE9B_VER}"
 ssh_root "systemctl stop dxp4800-site-converge.path" \
     || { echo "FAIL: scenario 9b — cannot stop the path unit for dispatch" >&2; exit 1; }
-ssh_root "mkdir -p /persist/test-base9b/v${FAKE9B_VER} && cp /persist/test-base-seed/v9.9.9-test/dxp4800-host_9.9.9-test.tar.gz /persist/test-base9b/v${FAKE9B_VER}/dxp4800-host_${FAKE9B_VER}.tar.gz && cd /persist/test-base9b/v${FAKE9B_VER} && sha256sum dxp4800-host_${FAKE9B_VER}.tar.gz > SHA256SUMS" \
+ssh_root "sh -c 'mkdir -p /persist/test-base9b/v${FAKE9B_VER} && cp /persist/test-base-seed/v9.9.9-test/dxp4800-host_9.9.9-test.tar.gz /persist/test-base9b/v${FAKE9B_VER}/dxp4800-host_${FAKE9B_VER}.tar.gz && cd /persist/test-base9b/v${FAKE9B_VER} && sha256sum dxp4800-host_${FAKE9B_VER}.tar.gz > SHA256SUMS'" \
     || { echo "FAIL: scenario 9b — cannot seed the fake trial base in-guest" >&2; exit 1; }
 ssh_root "sed -i 's/release: .*/release: ${FAKE9B_RELEASE}/' /persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 9b — cannot declare the fake trial release" >&2; exit 1; }
