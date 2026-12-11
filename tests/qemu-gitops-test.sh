@@ -95,7 +95,10 @@ echo "work dir: ${WORK}"
 cleanup() {
     "${SUDO[@]}" umount "${WORK}/mnt" 2>/dev/null || true
     "${SUDO[@]}" umount "${WORK}/mnt9" 2>/dev/null || true
+    "${SUDO[@]}" umount "${WORK}/mnt9b" 2>/dev/null || true
     "${SUDO[@]}" umount "${WORK}/esp-mnt" 2>/dev/null || true
+    # 9b's ESP_SCAN is dynamic; unmount any leftover under WORK by mountpoint.
+    "${SUDO[@]}" umount "${ESP_SCAN:-}" 2>/dev/null || true
     if [[ -n "${LOOP:-}" ]]; then "${SUDO[@]}" losetup -d "${LOOP}" 2>/dev/null || true; fi
     kill "${QEMU_PID:-}" 2>/dev/null || true
     wait "${QEMU_PID:-}" 2>/dev/null || true
@@ -105,7 +108,7 @@ save_artifact() {
     if [[ -n "${QEMU_ARTIFACT_DIR:-}" ]]; then
         mkdir -p "${QEMU_ARTIFACT_DIR}"
         # Serial 1 covers boots 1-4; a second QEMU instance (post-repair)
-        # writes serial 2. Ship both when present.
+        # writes serial 2, and the 9b repair boots serial 3. Ship all.
         for f in "${WORK}"/serial*.log; do
             [[ -f "${f}" ]] && cp "${f}" "${QEMU_ARTIFACT_DIR}/"
         done
@@ -1487,7 +1490,15 @@ import json, sys
 lines = [l for l in open(sys.argv[1], encoding="utf-8").read().splitlines() if l.strip()]
 before = int(open(sys.argv[2], encoding="utf-8").read().strip() or 0)
 new = lines[before:]
-fails = [(r.get("slot"), r.get("counted"), r.get("result")) for r in (json.loads(l) for l in new) if isinstance(json.loads(l), dict)]
+recs = []
+for _ln in new:
+    try:
+        _r = json.loads(_ln)
+    except ValueError:
+        continue
+    if isinstance(_r, dict):
+        recs.append(_r)
+fails = [(r.get("slot"), r.get("counted"), r.get("result")) for r in recs]
 print("FROZEN-GATE-NEW total:", len(new), "fails:", fails)
 blist = [f for f in fails if f == ("b", True, "fail")]
 assert len(blist) >= 1, ("no counted slot-b fail beyond baseline", fails)
