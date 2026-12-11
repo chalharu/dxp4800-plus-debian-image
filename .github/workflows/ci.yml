@@ -51,7 +51,7 @@ env:
 jobs:
   lint:
     name: lint and static checks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -126,7 +126,7 @@ jobs:
   # release can never ship unlinted code.
   build:
     name: build and verify artifacts
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
       contents: read
@@ -744,7 +744,7 @@ jobs:
   # in minutes instead of sitting on a 25-minute deadline (seen twice).
   qemu-boot-md:
     name: QEMU boot and md-ESP bless tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     needs: [build]
     permissions:
@@ -854,7 +854,7 @@ jobs:
           retention-days: 14
   qemu-deployed:
     name: QEMU deployed-slot acceptance test
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     needs: [build]
     permissions:
@@ -955,7 +955,7 @@ jobs:
           retention-days: 14
   qemu-hostid:
     name: QEMU host identity (A/B) test
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     needs: [build]
     permissions:
@@ -1059,7 +1059,7 @@ jobs:
   # never waits behind a gate-failure regression and vice versa.
   qemu-rollback-gate:
     name: QEMU rollback on gate failure (scenario A)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     needs: [build]
     permissions:
@@ -1161,7 +1161,7 @@ jobs:
           retention-days: 14
   qemu-rollback-panic:
     name: QEMU rollback on kernel panic (scenario B)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 12
     needs: [build]
     permissions:
@@ -1246,7 +1246,7 @@ jobs:
           retention-days: 14
   qemu-rollback-samever:
     name: QEMU same-version redeploy (scenario C)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     needs: [build]
     permissions:
@@ -1331,7 +1331,7 @@ jobs:
           retention-days: 14
   qemu-gitops:
     name: QEMU GitOps loop acceptance test
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Empirical ceiling (see PR body): the loop took ~4-6 min on TCG
     # (measured, incl. the PB-1/PB-2/PB-6 scenario additions) and is
     # expected much faster on KVM (this workflow now asserts /dev/kvm
@@ -1439,7 +1439,7 @@ jobs:
   publish-release:
     name: publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     needs:
       - lint
