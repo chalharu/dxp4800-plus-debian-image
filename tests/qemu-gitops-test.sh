@@ -914,6 +914,11 @@ if grep -q "NRestarts=0" <<< "${SHOW}" \
     && grep -q "Result=success" <<< "${SHOW}" \
     && grep -q "ActiveState=inactive" <<< "${SHOW}"; then
     echo "FAIL: scenario 4 (PB-1) — iscsi was never started this boot (wants replay queued nothing)" >&2
+    echo "--- replay diagnostics:" >&2
+    grep -a 'dxp4800-early-config: \(replayed\|wants\|queued\|started\|FAILED\)' "${SERIAL_LOG}" 2>/dev/null | tail -12 >&2 || true
+    ssh_root "ls /persist/system-persist/current/quadlets/ 2>&1" >&2 || true
+    ssh_root "ls /run/systemd/system/default.target.wants/ /run/containers/systemd/ 2>&1" >&2 || true
+    ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager 2>&1 | head -20" >&2 || true
     exit 1
 fi
 echo "PASS: scenario 4 (PB-1) — replay queued the resident start at boot (attempt recorded)"

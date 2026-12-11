@@ -199,6 +199,19 @@ if [[ -x /usr/lib/systemd/system-generators/dxp4800-site-generator ]]; then
     /usr/lib/systemd/system-generators/dxp4800-site-generator \
         /run/systemd/system 2>/dev/null || true
     AFTER_REPLAY="$(links_snapshot)"
+    # Replay observability (serial-assertable): one line saying whether the
+    # boot generator had already linked this generation. Plain echo stays
+    # in the journal; the QEMU harness greps the serial, so mirror it to
+    # the console like record_event does.
+    say() {
+        echo "dxp4800-early-config: $1"
+        echo "dxp4800-early-config: $1" > /dev/console 2>/dev/null || true
+    }
+    if [[ "${BEFORE_REPLAY}" != "${AFTER_REPLAY}" ]]; then
+        say "replayed wants links (boot generator missed them)"
+    else
+        say "wants links already present (no replay needed)"
+    fi
     if command -v systemctl >/dev/null 2>&1; then
         if [[ "${BEFORE_REPLAY}" != "${AFTER_REPLAY}" ]]; then
             systemctl daemon-reload 2>/dev/null || true
@@ -207,7 +220,9 @@ if [[ -x /usr/lib/systemd/system-generators/dxp4800-site-generator ]]; then
             [[ -e "${timer}" ]] || continue
             unit="$(basename "${timer}")"
             if ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
-                systemctl start "${unit}" 2>/dev/null || true
+                if systemctl start "${unit}" 2>/dev/null; then
+                    say "started ${unit}"
+                fi
             fi
         done
         # PB-1 wants guarantee: timers alone are not enough. Boot-want
@@ -227,14 +242,22 @@ if [[ -x /usr/lib/systemd/system-generators/dxp4800-site-generator ]]; then
             [[ -e "${marker}" ]] || continue
             unit="$(basename "${marker}" .boot-want).service"
             if ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
-                systemctl start --no-block "${unit}" 2>/dev/null || true
+                if systemctl start --no-block "${unit}" 2>/dev/null; then
+                    say "queued ${unit}"
+                else
+                    say "FAILED to queue ${unit}"
+                fi
             fi
         done
         for quad in "${GEN_DIR}"/quadlets/*.container; do
             [[ -e "${quad}" ]] || continue
             unit="$(basename "${quad}" .container).service"
             if ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
-                systemctl start --no-block "${unit}" 2>/dev/null || true
+                if systemctl start --no-block "${unit}" 2>/dev/null; then
+                    say "queued ${unit}"
+                else
+                    say "FAILED to queue ${unit}"
+                fi
             fi
         done
     fi
