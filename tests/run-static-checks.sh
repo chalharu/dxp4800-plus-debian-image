@@ -834,6 +834,7 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'generation.j
 check_grep updater/site_converge.py 'fresh-install idle' "converge idles quietly with no declaration and no generation (fresh-install)"
 check_grep updater/site_converge.py 'declaration changed during converge' "converge re-checks the declaration SHA at the end (no missed change)"
 check_grep updater/site_generate.py 'SOPS_AGE_KEY", None' "sops decryptor never inherits a parent SOPS_AGE_KEY"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'env -u SOPS_AGE_KEY' "degraded decrypt strips the parent SOPS_AGE_KEY (fixed file only)"
 check_grep updater/site_generate.py 'bundled' "sops lookup prefers the bundled binary (supply chain)"
 check_grep updater/site_converge.py 'timer started:' "converge starts timers loudly (no silent half-dark site)"
 check_grep updater/site_converge.py 'timer drift repair' "no-change converge repairs inactive timers (no quiet drift)"
