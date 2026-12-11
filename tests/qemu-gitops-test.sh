@@ -1106,8 +1106,24 @@ wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
 echo "PASS: scenario 8 — network reachable after boot-time converge (SSH up)"
 # The converge that healed must be a MUTATING run (proves it converged,
 # not fast-pathed): the last receipt carries a non-empty change set.
-ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); assert d.get('changed'), d.get('changed'); print('HEALED-BY-CONVERGE changed:', len(d['changed'])))\"" \
-    || { echo "FAIL: scenario 8 — no mutating converge receipt for the heal" >&2; exit 1; }
+# On failure, dump the receipt set (names + changed/refused/notify) plus
+# the converge service state and journal, so the run is diagnosable
+# from the job log, not just the serial.
+ssh_root "python3 - <<'PYEOF'
+import json,glob
+fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json'))
+for f in fs[-4:]:
+    d=json.load(open(f))
+    print('RECEIPT', f.split('/')[-1], 'changed:', d.get('changed'), 'refused:', d.get('refused'), 'notify:', d.get('notify'), 'kind:', d.get('kind', 'converge'))
+d=json.load(open(fs[-1]))
+assert d.get('changed'), d.get('changed')
+print('HEALED-BY-CONVERGE changed:', len(d['changed']))
+PYEOF" \
+    || { echo "FAIL: scenario 8 — no mutating converge receipt for the heal (guest triage:)" >&2;
+         ssh_root "systemctl status dxp4800-site-converge.service --no-pager -n 5" >&2 || true;
+         ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 30" >&2 || true;
+         ssh_root "ls -la /persist/system-persist/ 2>&1 | head" >&2 || true;
+         exit 1; }
 echo "PASS: scenario 8 — mutating boot-time converge receipt recorded"
 # PB-6 degraded-notify arrival in-band: gate-watch mails the degraded
 # story when the sender confirms enqueue — the boot healed itself, but
