@@ -895,13 +895,36 @@ ssh_root "systemctl is-active dxp4800-smart-collect.timer >/dev/null" \
 # Harness repair (documented, not a converge): the podman stub is a
 # runtime bind-mount (line ~529) that does NOT survive the reboot — at
 # boot-2 /usr/bin/podman is the real binary, which cannot pull the
-# fixture digest. Re-establish the bind-mount, then restart WITHOUT any
-# converge: if the replayed generation (quadlet + env + secrets + wants)
-# survived the reboot intact, the unit goes active as-is.
+# fixture digest. Worse, the replay-queued start then fails fast in a
+# Restart=always loop and can trip the SERVICE start limiter, refusing
+# later starts. Re-establish the bind-mount, clear that harness-induced
+# failure state, then restart WITHOUT any converge: if the replayed
+# generation (quadlet + env + secrets + wants) survived the reboot
+# intact, the unit goes active as-is.
 ssh_root "mount --bind /persist/test-stubs/podman /usr/bin/podman" \
     || { echo "FAIL: scenario 4 — cannot re-bind stub podman post-reboot" >&2; exit 1; }
-ssh_root "systemctl restart dxp4800-app-iscsi.service" \
-    || { echo "FAIL: scenario 4 — replayed iscsi unit will not start post-reboot" >&2; exit 1; }
+# Queuing proof: the replay-queued boot-time start must have been
+# ATTEMPTED (with the real podman it fails on the fixture digest — that
+# failure state is the evidence). A unit that never ran shows
+# NRestarts=0 + Result=success + inactive/dead; anything else means
+# early-config queued it this boot.
+SHOW="$(ssh_root "systemctl show dxp4800-app-iscsi.service -p NRestarts,Result,ActiveState,SubState" || true)"
+echo "iscsi post-boot state: ${SHOW}"
+if grep -q "NRestarts=0" <<< "${SHOW}" \
+    && grep -q "Result=success" <<< "${SHOW}" \
+    && grep -q "ActiveState=inactive" <<< "${SHOW}"; then
+    echo "FAIL: scenario 4 (PB-1) — iscsi was never started this boot (wants replay queued nothing)" >&2
+    exit 1
+fi
+echo "PASS: scenario 4 (PB-1) — replay queued the resident start at boot (attempt recorded)"
+# Clear the harness-induced failure state (real-podman boot attempts),
+# then prove the replayed generation works as-is.
+ssh_root "systemctl reset-failed dxp4800-app-iscsi.service" >/dev/null 2>&1 || true
+ssh_root "systemctl restart dxp4800-app-iscsi.service" > /tmp/scen4-iscsi-restart.log 2>&1 \
+    || { echo "FAIL: scenario 4 — replayed iscsi unit will not start post-reboot" >&2;
+         cat /tmp/scen4-iscsi-restart.log >&2 || true;
+         ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true;
+         exit 1; }
 ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
     || { echo "FAIL: scenario 4 (PB-1) — resident iscsi not active after reboot" >&2; exit 1; }
 [[ "$(ssh_root "systemctl is-enabled dxp4800-app-iscsi.service" || true)" == *"generated"* ]] \
