@@ -1380,19 +1380,34 @@ echo "==> scenario 9b: counted degraded boot must autoreboot, consume tries, fal
 ssh_root "ls /persist/dxp4800-notify/outbox/ 2>/dev/null | sort" > /tmp/scen9b-outbox-before.log 2>/dev/null || true
 ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen9b-receipts-before.log 2>/dev/null || true
 ssh_root "wc -l < /persist/dxp4800-boot-gate.jsonl 2>/dev/null || echo 0" > /tmp/scen9b-gatelines-before.log 2>/dev/null || true
-# A counted entry with a short trial budget (tries=2 keeps the
-# guest-driven loop bounded: 2 counted fails + 1 uncounted fallback).
-# Copy the blessed plain slot-a UKI to a counted +2 sibling (same bytes,
-# new trial) and steer the one-shot at it best-effort.
-PLAIN_A="$(ssh_root "ls /efi/EFI/Linux/*slot-a.efi 2>/dev/null | grep -v '+' | head -n 1" || true)"
-[[ -n "${PLAIN_A}" ]] \
-    || { echo "FAIL: scenario 9b — no plain slot-a UKI to clone counted from" >&2; exit 1; }
-COUNTED_A="${PLAIN_A%.efi}+2.efi"
-ssh_root "cp '${PLAIN_A}' '${COUNTED_A}'" \
-    || { echo "FAIL: scenario 9b — cannot clone the counted trial UKI" >&2; exit 1; }
-ssh_root "bootctl set-oneshot $(basename "${COUNTED_A}") >/dev/null 2>&1" || true
-echo "PASS: scenario 9b — counted trial UKI staged (+2, one-shot steered best-effort)"
+# Production-faithful counted trial (M-2): dispatch a fake newer base
+# to slot-b via the REAL converge->update-slot path (file:// seed, same
+# pattern as scenario 3), so the loader version-sorts the trial newest
+# and boots it COUNTED (embedded VERSION_ID <fake>.g<gen> sorts above the
+# running release). A cp-cloned UKI was tried first and REJECTED: the
+# +<tries> form is an invalid LoaderEntryOneShot ID (update.sh documents
+# this — the counter-less form boots, which would land uncounted), and a
+# clone shares the plain entry's embedded version so version-sort ties.
+# The path unit is stopped for the dispatch (its default-URL fetch would
+# race the file:// manual run), then left stopped through the reboot.
+FAKE9B_VER="9.9.8-9b"
+FAKE9B_RELEASE="v${FAKE9B_VER}"
+ssh_root "systemctl stop dxp4800-site-converge.path" \
+    || { echo "FAIL: scenario 9b — cannot stop the path unit for dispatch" >&2; exit 1; }
+ssh_root "mkdir -p /persist/test-base9b/v${FAKE9B_VER} && cp /persist/test-base-seed/v9.9.9-test/dxp4800-host_9.9.9-test.tar.gz /persist/test-base9b/v${FAKE9B_VER}/dxp4800-host_${FAKE9B_VER}.tar.gz && cd /persist/test-base9b/v${FAKE9B_VER} && sha256sum dxp4800-host_${FAKE9B_VER}.tar.gz > SHA256SUMS" \
+    || { echo "FAIL: scenario 9b — cannot seed the fake trial base in-guest" >&2; exit 1; }
+ssh_root "sed -i 's/release: .*/release: ${FAKE9B_RELEASE}/' /persist/user-persist/site.yaml" \
+    || { echo "FAIL: scenario 9b — cannot declare the fake trial release" >&2; exit 1; }
+ssh_root "DXP4800_ALLOW_ENV=1 DXP4800_RELEASE_BASE_URL=file:///persist/test-base9b /usr/libexec/dxp4800/site-converge" \
+    || { echo "FAIL: scenario 9b — trial base dispatch failed" >&2; exit 1; }
+ssh_root "test -f /persist/dxp4800-converge/pending-base.json" \
+    || { echo "FAIL: scenario 9b — trial pending-base not recorded" >&2; exit 1; }
+ssh_root "ls /efi/EFI/Linux/*slot-b+*.efi >/dev/null 2>&1" \
+    || { echo "FAIL: scenario 9b — no counted slot-b trial UKI after dispatch" >&2; exit 1; }
+echo "PASS: scenario 9b — counted trial dispatched to slot-b (production deploy path)"
 # Break the declaration + wipe the generation (guarded; see 9a M-4 note).
+# The path unit stays stopped (a live path run with the default URL would
+# only add a failed receipt; the reboot re-arms the watch anyway).
 ssh_root "cp /persist/user-persist/site.yaml /persist/user-persist/site.yaml.good9b" \
     || { echo "FAIL: scenario 9b — cannot stage the good9b backup in-guest" >&2; exit 1; }
 ssh_root "printf '\n  BAD INDENT:\n   - [unclosed\n' | sudo tee -a /persist/user-persist/site.yaml >/dev/null" \
@@ -1405,17 +1420,16 @@ AUTOREBOOT_BEFORE="$(grep -cF "counted-boot gate failure: automatic reboot" "${S
 # bare present/absent grep would pass vacuously — count it like the rest.
 UNCOUNTED_BEFORE="$(grep -cF "uncounted boot: gate failed" "${SERIAL_LOG}" 2>/dev/null || true)"
 ssh_root "reboot" >/dev/null 2>&1 || true
-# Guest-driven loop: 2 counted FAILs (each schedules + runs autoreboot)
-# then 1 uncounted fallback FAIL (stays up, no reboot). No harness reboot
-# in between — every reboot here is PID1-driven, which is the proof.
-# Bounded at 15min (a missed one-shot steering to the plain entry would
-# otherwise idle until the full TIMEOUT).
+# Guest-driven loop: each counted FAIL schedules + runs autoreboot
+# (tries=3 default: 3 counted boots), then the fallback boots uncounted
+# and FAILs once (stays up, no reboot). No harness reboot in between —
+# every reboot here is PID1-driven, which is the proof. Bounded at 15min.
 FAIL9B_BY=$((SECONDS + 900))
 while true; do
     FAILS_NOW="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
     AUTO_NOW="$(grep -cF "counted-boot gate failure: automatic reboot" "${SERIAL_LOG}" 2>/dev/null || true)"
     UNCOUNTED_NOW="$(grep -cF "uncounted boot: gate failed" "${SERIAL_LOG}" 2>/dev/null || true)"
-    if [[ "${FAILS_NOW}" -ge $((FAIL9B_BEFORE + 3)) && "${AUTO_NOW}" -ge $((AUTOREBOOT_BEFORE + 2)) && "${UNCOUNTED_NOW}" -gt "${UNCOUNTED_BEFORE}" ]]; then
+    if [[ "${FAILS_NOW}" -ge $((FAIL9B_BEFORE + 2)) && "${AUTO_NOW}" -gt "${AUTOREBOOT_BEFORE}" && "${UNCOUNTED_NOW}" -gt "${UNCOUNTED_BEFORE}" ]]; then
         break
     fi
     if (( SECONDS >= FAIL9B_BY )); then
@@ -1447,6 +1461,23 @@ wait_for_part "${LOOP}p2" \
 "${SUDO[@]}" mkdir -p "${WORK}/mnt9b"
 "${SUDO[@]}" mount "${LOOP}p2" "${WORK}/mnt9b" \
     || { echo "FAIL: scenario 9b — cannot mount the stopped disk" >&2; exit 1; }
+echo "SCEN9B-STOPPED-DISK-TRIAGE gate slot order (frozen, guest dead):" || true
+if ! "${SUDO[@]}" python3 - "${WORK}/mnt9b/@persist/dxp4800-boot-gate.jsonl" /tmp/scen9b-gatelines-before.log 2>&1 <<'PYEOF9G'; then
+import json, sys
+lines = [l for l in open(sys.argv[1], encoding="utf-8").read().splitlines() if l.strip()]
+before = int(open(sys.argv[2], encoding="utf-8").read().strip() or 0)
+new = lines[before:]
+fails = [(r.get("slot"), r.get("counted"), r.get("result")) for r in (json.loads(l) for l in new) if isinstance(json.loads(l), dict)]
+print("FROZEN-GATE-NEW total:", len(new), "fails:", fails)
+blist = [f for f in fails if f == ("b", True, "fail")]
+assert len(blist) >= 1, ("no counted slot-b fail beyond baseline", fails)
+assert fails[-1] == ("a", False, "fail"), ("fallback is not the last fail (want slot-a uncounted)", fails)
+print("FROZEN-GATE-ORDER-OK: slot-b counted fails then slot-a uncounted fallback")
+PYEOF9G
+    echo "FAIL: scenario 9b — frozen gate log lacks the slot-b counted -> slot-a fallback order" >&2
+    exit 1
+fi
+echo "PASS: scenario 9b — frozen gate log proves counted slot-b fails then uncounted slot-a fallback"
 echo "SCEN9B-STOPPED-DISK-TRIAGE (baseline-diff) receipts:" || true
 "${SUDO[@]}" ls -la "${WORK}/mnt9b/@persist/dxp4800-converge/receipts/" 2>&1 | tail -n 8 || true
 cat /tmp/scen9b-receipts-before.log 2>/dev/null | tail -n 3 || true
@@ -1490,13 +1521,16 @@ echo "PASS: scenario 9b — new degraded + converge-failed mails arrived beyond 
     || { echo "FAIL: scenario 9b — cannot restore the declaration on disk" >&2; exit 1; }
 "${SUDO[@]}" rm -f "${WORK}/mnt9b/@persist/user-persist/site.yaml.good9" "${WORK}/mnt9b/@persist/user-persist/site.yaml.good9b" || true
 "${SUDO[@]}" rm -f "${WORK}/mnt9b/@persist/EFI_LINUX_COUNTED_STALE" 2>/dev/null || true
-# Drop the counted trial UKI so the repair boot returns to the blessed
-# plain entry deterministically (scaffolding this scenario created).
+# Drop the counted slot-b trial UKI + seed so the repair boot returns to
+# the blessed plain slot-a entry deterministically (scaffolding this
+# scenario created; the fake pending drops as superseded on the repair
+# converge since the restored declaration wants SITE_RELEASE again).
+"${SUDO[@]}" rm -rf "${WORK}/mnt9b/@persist/test-base9b" 2>/dev/null || true
 "${SUDO[@]}" sh -c 'rm -f /tmp/mnt9b-efi-scan; mkdir -p /tmp/mnt9b-efi-scan' 2>/dev/null || true
 ESP_SCAN="$("${SUDO[@]}" mktemp -d)"
 "${SUDO[@]}" mount "${LOOP}p1" "${ESP_SCAN}" \
     || { echo "FAIL: scenario 9b — cannot mount ESP for counted cleanup" >&2; exit 1; }
-"${SUDO[@]}" rm -f "${ESP_SCAN}"/EFI/Linux/*slot-a+*.efi 2>/dev/null || true
+"${SUDO[@]}" rm -f "${ESP_SCAN}"/EFI/Linux/*slot-b*.efi 2>/dev/null || true
 "${SUDO[@]}" umount "${ESP_SCAN}" 2>/dev/null || { echo "FAIL: scenario 9b — cannot unmount ESP" >&2; exit 1; }
 "${SUDO[@]}" rmdir "${ESP_SCAN}" 2>/dev/null || true
 "${SUDO[@]}" umount "${WORK}/mnt9b" 2>/dev/null \

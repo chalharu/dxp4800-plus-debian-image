@@ -728,6 +728,49 @@ if grep -q "^dxp4800-boot-complete: OK" <<< "${DEG_OUT}"; then
 else
     bad "fresh-install boot must not fail the gate (got: $(head -n 3 <<< "${DEG_OUT}"))"
 fi
+# Case 4: @persist-exists refinement (production mount failure vs test
+# dir-persist). Stub findmnt (FSTYPE=btrfs for /, unmounted for /persist)
+# and btrfs (lists @persist): a COUNTED boot must refuse to bless blind,
+# an uncounted boot stays up loud. A stubbed `btrfs list` WITHOUT @persist
+# (raw-image shape) must bless either way. No sudo, no mounts: the
+# DXP4800_PERSIST_MNT override is deliberately ABSENT here (production
+# /persist path) and findmnt/btrfs come from the stub bin.
+PERSIST_FIX="${DEG_TDIR}/persist-fix"
+mkdir -p "${PERSIST_FIX}/bin"
+printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = "FSTYPE" ] && has_fmt=1; [ "$a" = "/" ] && has_root=1; done\nif [ "$has_fmt" = 1 ] && [ "$has_root" = 1 ]; then echo btrfs; else exit 1; fi\n' > "${PERSIST_FIX}/bin/findmnt"
+printf '#!/bin/sh\necho "ID 256 gen 1 top level 5 path @persist"\n' > "${PERSIST_FIX}/bin/btrfs"
+chmod +x "${PERSIST_FIX}/bin/"*
+printf 'root=LABEL=dxp4800-root rootflags=subvol=@slot-a ro' > "${DEG_TDIR}/cmdline"
+touch "${DEG_TDIR}/efivar"
+DEG_OUT="$(PATH="${PERSIST_FIX}/bin:${PATH}" \
+    DXP4800_BLESS_BIN="${PERSIST_FIX}/bin/bless-stub" DXP4800_EFI_MNT="${PERSIST_FIX}" \
+    DXP4800_CMDLINE="${DEG_TDIR}/cmdline" DXP4800_EFIVAR="${DEG_TDIR}/efivar" \
+    ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
+if grep -q "refusing to bless blind on a counted boot" <<< "${DEG_OUT}"; then
+    ok "counted boot with unmounted @persist refuses to bless blind"
+else
+    bad "counted boot with unmounted @persist must refuse to bless (got: $(head -n 3 <<< "${DEG_OUT}"))"
+fi
+DEG_OUT="$(PATH="${PERSIST_FIX}/bin:${PATH}" \
+    DXP4800_BLESS_BIN="${PERSIST_FIX}/bin/bless-stub" DXP4800_EFI_MNT="${PERSIST_FIX}" \
+    DXP4800_CMDLINE="${DEG_TDIR}/cmdline" DXP4800_EFIVAR=/nonexistent-efivar \
+    ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
+if grep -q "^dxp4800-boot-complete: OK" <<< "${DEG_OUT}"; then
+    ok "uncounted boot with unmounted @persist stays up loud (no trial consumed)"
+else
+    bad "uncounted boot with unmounted @persist must stay up (got: $(head -n 3 <<< "${DEG_OUT}"))"
+fi
+printf '#!/bin/sh\nexit 0\n' > "${PERSIST_FIX}/bin/btrfs"
+chmod +x "${PERSIST_FIX}/bin/btrfs"
+DEG_OUT="$(PATH="${PERSIST_FIX}/bin:${PATH}" \
+    DXP4800_BLESS_BIN="${PERSIST_FIX}/bin/bless-stub" DXP4800_EFI_MNT="${PERSIST_FIX}" \
+    DXP4800_CMDLINE="${DEG_TDIR}/cmdline" DXP4800_EFIVAR="${DEG_TDIR}/efivar" \
+    ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
+if grep -q "dir-persist image; continuing" <<< "${DEG_OUT}"; then
+    ok "raw image without @persist keeps dir-persist as the intended layout"
+else
+    bad "raw image without @persist must continue (got: $(head -n 3 <<< "${DEG_OUT}"))"
+fi
 rm -rf "${DEG_TDIR}"
 
 echo "== installer populate handoff =="

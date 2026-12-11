@@ -462,7 +462,7 @@ if [[ "${PERSIST_MNT}" == "/persist" ]] && ! findmnt -n "${PERSIST_MNT}" >/dev/n
     _SUBVOLS="$(btrfs subvolume list / 2>/dev/null || true)"
     if [[ "$(findmnt -n -o FSTYPE / 2>/dev/null || echo unknown)" == "btrfs" ]] \
         && command -v btrfs >/dev/null 2>&1 \
-        && grep -qE '(^|/)@persist$' <<< "${_SUBVOLS}"; then
+        && grep -qE '(^|[ /])@persist$' <<< "${_SUBVOLS}"; then
         if boot_counted_active; then
             fail "persist ${PERSIST_MNT} is not mounted but @persist exists (mount failed; refusing to bless blind on a counted boot)"
         else
