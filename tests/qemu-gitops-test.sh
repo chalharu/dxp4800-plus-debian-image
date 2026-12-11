@@ -1219,7 +1219,22 @@ wait_for_part "${LOOP}p2" \
 # broken declaration tail. Diagnosable from the job log, not just serial.
 echo "SCEN9-STOPPED-DISK-TRIAGE receipts:" || true
 "${SUDO[@]}" ls -la "${WORK}/mnt9/@persist/dxp4800-converge/receipts/" 2>&1 | tail -n 8 || true
-"${SUDO[@]}" python3 -c "import json,glob; fs=sorted(glob.glob('${WORK}/mnt9/@persist/dxp4800-converge/receipts/*.json')); print('STOPPED-RECEIPTS total:', len(fs)); [print('STOPPED-RECEIPT', f.split('/')[-1], 'changed:', __import__('json').load(open(f)).get('changed'), 'refused:', __import__('json').load(open(f)).get('refused'), 'notify:', __import__('json').load(open(f)).get('notify')) for f in fs[-4:]]" 2>&1 || true
+"${SUDO[@]}" python3 - "${WORK}/mnt9/@persist/dxp4800-converge/receipts" 2>&1 <<'PYEOF' || true
+import glob, json, os, sys
+rece_dir = sys.argv[1]
+fs = sorted(glob.glob(os.path.join(rece_dir, "*.json")))
+print("STOPPED-RECEIPTS total:", len(fs))
+for f in fs[-4:]:
+    try:
+        with open(f, encoding="utf-8") as fh:
+            d = json.load(fh)
+    except (OSError, ValueError) as exc:
+        print("STOPPED-RECEIPT", os.path.basename(f), "UNREADABLE:", exc)
+        continue
+    print("STOPPED-RECEIPT", os.path.basename(f),
+          "changed:", d.get("changed"), "refused:", d.get("refused"),
+          "notify:", d.get("notify"), "kind:", d.get("kind", "converge"))
+PYEOF
 echo "SCEN9-STOPPED-DISK-TRIAGE outbox:" || true
 "${SUDO[@]}" ls "${WORK}/mnt9/@persist/dxp4800-notify/outbox/" 2>&1 | tail -n 10 || true
 "${SUDO[@]}" grep -rh '\"subject\":' "${WORK}/mnt9/@persist/dxp4800-notify/outbox/" 2>/dev/null | tail -n 10 || true
