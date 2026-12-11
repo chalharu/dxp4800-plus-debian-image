@@ -1438,10 +1438,11 @@ jobs:
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU GitOps loop acceptance test
-        # Alpha.13 acceptance: the REAL converge/generate/early-boot code
-        # (no stubs in the boot path) through all seven scenarios —
+        # Alpha.14 acceptance: the REAL converge/generate/early-boot code
+        # (no stubs in the boot path) through scenarios 1..9 —
         # config-only converge, digest change, no-retry, broken YAML,
-        # missing system-persist, userdb login, path firing + StartLimit.
+        # userdb login, path firing + StartLimit, boot-time self-heal
+        # from a missing generation, degraded-boot gate fail + repair.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
         run: |

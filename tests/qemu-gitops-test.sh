@@ -5,7 +5,7 @@
 #        [--sha256 <file|hex>] [--timeout 1800] [--ssh-port 2223]
 #
 # Drives the REAL converge/generate/early-boot code (no stubs in the boot
-# path) through all seven §11 scenarios:
+# path) through scenarios 1..9:
 #   1. config-only change converges with no reboot.
 #   2. app digest change pulls the new image and re-renders units.
 #   3. base dispatch -> pending; same declaration never retries
@@ -13,9 +13,12 @@
 #      no re-deploy; the boot-fallback path itself is covered by the
 #      existing rollback QEMU tests).
 #   4. broken YAML keeps the old generation and the boot continues.
-#   5. missing system-persist boots image defaults + records degradation.
 #   6. userdb admin login (key) over SSH.
 #   7. path-unit firing + StartLimit trip recorded.
+#   8. no generation + placed declaration heals at boot (boot-time
+#      converge creates the generation, network, timers, timezone).
+#   9. unconvergeable declaration + no generation fails the gate
+#      (no bless), then heals after repair.
 #
 # Layout (host, needs root or passwordless sudo for loop/btrfs/mounts):
 #   raw GPT disk: 512M ESP + btrfs root (LABELs match the slot fstab) with
@@ -36,6 +39,7 @@
 set -euo pipefail
 
 MARKER="DXP4800_BOOT_COMPLETE_OK"
+FAIL_MARKER="DXP4800_BOOT_COMPLETE_FAIL"
 EARLY_APPLIED="dxp4800-early-config: applied generation"
 EARLY_DEGRADED="dxp4800-early-config: no usable system-persist generation"
 GATE_MAILED_DEGRADED="dxp4800-gate-watch: mailed degraded boot"
@@ -288,6 +292,28 @@ UNIT
 "${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants"
 "${SUDO[@]}" ln -sf ../test-gitops-debug.service \
     "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants/test-gitops-debug.service"
+# Test-only stub binds (alpha.14: boot-time converge needs the contract
+# stubs from the first boot — a post-boot bind-mount cannot cover a
+# converge that runs before anyone can log in). The unit bind-mounts the
+# podman + sops contract stubs (fixture digests are not pullable; the
+# decrypt/contract behavior is production code) over the image binaries
+# before early-config and converge run. Writable copy only; never shipped.
+"${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/systemd/system/test-stub-bind.service" >/dev/null <<'UNIT'
+[Unit]
+Description=Test-only stub binds for boot-time converge (never shipped)
+DefaultDependencies=no
+After=persist.mount
+Before=dxp4800-early-config.service dxp4800-site-converge.service
+[Service]
+Type=oneshot
+ExecStart=/bin/mount --bind /persist/test-stubs/podman /usr/bin/podman
+ExecStart=/bin/mount --bind /persist/test-stubs/sops /usr/bin/sops
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+UNIT
+"${SUDO[@]}" ln -sf ../test-stub-bind.service \
+    "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants/test-stub-bind.service"
 "${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro true
 "${SUDO[@]}" umount "${WORK}/mnt"
 
@@ -395,9 +421,39 @@ echo "podman $@" >> /persist/test-stubs/podman.log
 if [[ "${1:-}" == "run" ]]; then systemd-notify --ready 2>/dev/null || true; exec sleep infinity; fi
 exit 0
 GUEST_EOF
+# Guest sops twin: same fixed dotenv as the operator-path stub above.
+# The image now ships /usr/bin/sops (alpha.14 §2), so the guest decrypt
+# contract is proven with this stub bound over the image binary from the
+# first boot (test-stub-bind.service); the shipped bytes' executability
+# is proven separately by the CI tarball --version step.
+cat > "${WORK}/stubs/sops-guest" <<'DOTENV_EOF'
+#!/usr/bin/env bash
+echo "sops $@" >> /persist/test-stubs/sops.log
+cat <<'INNER_EOF'
+REPORT_EMAIL_FROM=a@example.invalid
+REPORT_EMAIL_TO=b@example.invalid
+GMAIL_CLIENT_ID=cid
+GMAIL_CLIENT_SECRET=csec
+GMAIL_REFRESH_TOKEN=tok
+LINE_CHANNEL_TOKEN=line
+LINE_NOTIFY_ID=nid
+INNER_EOF
+DOTENV_EOF
 printf '#!/usr/bin/env bash\necho "systemctl $@" >> "%s/host-systemctl.log"\nexit 0\n' "${WORK}" > "${WORK}/stubs/systemctl"
-chmod +x "${WORK}/stubs"/podman "${WORK}/stubs/systemctl"
+chmod +x "${WORK}/stubs"/podman "${WORK}/stubs/systemctl" "${WORK}/stubs/podman-guest" "${WORK}/stubs/sops-guest"
 : > "${WORK}/host-podman.log"; : > "${WORK}/host-systemctl.log"
+# Guest contract stubs onto persist (pre-boot seeding so the boot-time
+# bind unit finds them on the very first boot): podman (pull contract —
+# fixture digests are not pullable) and sops (decrypt contract — the
+# shipped /usr/bin/sops is shadowed while CI proves the shipped bytes
+# execute). Logs are guest-admin-writable (the stubs append as root after
+# the bind; pre-boot seeding runs as the harness user via sudo).
+"${SUDO[@]}" mkdir -p "${PPERSIST}/test-stubs"
+"${SUDO[@]}" cp "${WORK}/stubs/podman-guest" "${PPERSIST}/test-stubs/podman"
+"${SUDO[@]}" cp "${WORK}/stubs/sops-guest" "${PPERSIST}/test-stubs/sops"
+"${SUDO[@]}" chmod 755 "${PPERSIST}/test-stubs/podman" "${PPERSIST}/test-stubs/sops"
+"${SUDO[@]}" touch "${PPERSIST}/test-stubs/podman.log" "${PPERSIST}/test-stubs/sops.log"
+"${SUDO[@]}" chmod 666 "${PPERSIST}/test-stubs/podman.log" "${PPERSIST}/test-stubs/sops.log"
 VERSION_FILE="$("${SUDO[@]}" mktemp -p "${PPERSIST}" version.XXXXXX)"
 VERSION_FILE_BASENAME="$(basename "${VERSION_FILE}")"
 "${SUDO[@]}" bash -c "printf 'IMAGE_VERSION=%s\n' '${BAKED}' > '${PPERSIST}/${VERSION_FILE_BASENAME}'"
@@ -515,20 +571,39 @@ echo "PASS: converge path unit watches the declaration"
 ssh_root "systemctl is-active dxp4800-site-fetch.timer" >/dev/null \
     || { echo "FAIL: fetch timer not active" >&2; exit 1; }
 echo "PASS: fetch timer active (image default schedule)"
+# Timezone from the generation (alpha.14 §2): early boot aims the /run
+# indirection at the declared zoneinfo, so timedatectl reports the
+# declared zone even on a read-only slot — and maintenance timers
+# interpret their schedules in it. Serial-only proof would be invisible
+# here; SSH is up, so prove it on the live host.
+TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
+[[ "${TZ_NOW}" == "Asia/Tokyo" ]] \
+    || { echo "FAIL: timedatectl reports '${TZ_NOW}', want Asia/Tokyo" >&2; exit 1; }
+echo "PASS: timedatectl reports the declared zone (Asia/Tokyo)"
+# Boot-want execution (not just the link): the declaration-enabled
+# oneshot must have RUN this boot. The journal is the execution proof
+# (a wants symlink alone also passes when nothing ever started).
+ssh_root "journalctl -b --no-pager -u dxp4800-smart-collect.service" > /tmp/boot1-smart.log 2>/dev/null || true
+grep -q "Starting " /tmp/boot1-smart.log \
+    || { echo "FAIL: boot-1 smart-collect never started (boot-want did not fire)" >&2; exit 1; }
+echo "PASS: smart boot-want fired on boot 1 (journal execution proof)"
 
-# Bind a stub podman over the binary for all in-guest converges (the pull
-# CONTRACT — args, digest, loud failure — is what the guest proves; GHCR
-# carries no test digests). Real podman would fail the fake test digests
-# before any assertion could run.
-ssh_root "install -d -m 777 /persist/test-stubs"
-scp -i "${WORK}/admin" -P "${SSHPORT}" -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null "${WORK}/stubs/podman-guest" \
-    "gitopsadmin@127.0.0.1:/persist/test-stubs/podman" >/dev/null
-ssh_root "chmod 755 /persist/test-stubs/podman"
-ssh_root "touch /persist/test-stubs/podman.log"
-ssh_root "mount --bind /persist/test-stubs/podman /usr/bin/podman" \
-    || { echo "FAIL: cannot bind-mount stub podman" >&2; exit 1; }
-echo "PASS: stub podman bound (guest pulls go through the contract stub)"
+# The contract stubs were bound at boot (test-stub-bind.service, Before
+# early-config/converge): podman for the pull CONTRACT (fixture digests
+# are not pullable) and sops for the decrypt contract (the shipped
+# /usr/bin/sops is shadowed while the shipped bytes' executability is
+# proven by CI). Real binaries would fail the fixture values before any
+# assertion could run. The stub files were seeded on persist pre-boot;
+# prove the binds hold (re-bind deterministically if a boot raced the
+# seeding — the asserts below never depend on bind persistence).
+for stub in podman sops; do
+    if ! ssh_root "mountpoint -q /usr/bin/${stub}" 2>/dev/null; then
+        echo "WARN: stub ${stub} not bound at boot; binding now" >&2
+        ssh_root "mount --bind /persist/test-stubs/${stub} /usr/bin/${stub}" \
+            || { echo "FAIL: cannot bind-mount stub ${stub}" >&2; exit 1; }
+    fi
+done
+echo "PASS: contract stubs bound (guest pulls/decrypts go through the stubs)"
 
 # ============ scenario 1 (config-only change, no reboot) ======================
 echo "==> scenario 1: threshold edit must converge without reboot"
@@ -880,56 +955,42 @@ grep -qF "${EARLY_APPLIED}" "${SERIAL_LOG}" \
     || { echo "FAIL: scenario 4 — boot after broken YAML did not apply a generation" >&2; exit 1; }
 echo "PASS: scenario 4 — boot continues on the kept generation"
 
-# ============ scenario 5 (missing system-persist -> defaults + record) ========
-echo "==> scenario 5: missing system-persist must boot degraded but healthy"
+# ============ post-boot-2 PB-1 asserts (reworked alpha.14) ==================
+echo "==> post-boot-2: replayed generation live, no mutating converge"
 wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
+# The stub binds survive the reboot (bind-mounts do not — but the bind
+# UNIT re-establishes them Before early-config/converge on every boot,
+# so the replay-queued starts land on the stubs from the first boot).
+# Prove the binds hold instead of repairing them by hand.
+for stub in podman sops; do
+    ssh_root "mountpoint -q /usr/bin/${stub}" \
+        || { echo "FAIL: post-boot-2 — stub ${stub} not bound (bind unit did not run)" >&2; exit 1; }
+done
+echo "PASS: post-boot-2 — contract stubs bound at boot (bind unit ran)"
 # PB-1 (reboot persistence): the boot-2 timers are live from the
 # early-config replay — no post-boot converge ran them. Any receipts that
 # appeared across the reboot must be quiet ones (no-change), never a
-# mutating converge.
+# mutating converge. The quiet kind suffix stays LAST (kind-last naming),
+# so endswith keeps matching.
 ssh_root "systemctl is-active dxp4800-smart-collect.timer >/dev/null" \
-    || { echo "FAIL: scenario 4 (PB-1) — smart timer not live after reboot, convergeなし" >&2; exit 1; }
+    || { echo "FAIL: scenario 4 (PB-1) — smart timer not live after reboot" >&2; exit 1; }
 # PB-1 resident app: the replayed quadlet wants must revive iscsi
 # (enabled pre-reboot) with no post-boot converge (the receipt-quiet
-# check below proves no converge ran).
-# Harness repair FIRST (documented, not a converge): the podman stub is
-# a runtime bind-mount (line ~529) that does NOT survive the reboot — at
-# boot-2 /usr/bin/podman is the real binary, which cannot pull the
-# fixture digest and fails fast in a Restart=always loop (tripping the
-# service limiter). Re-establish the bind-mount and clear that
-# harness-induced failure state. The replay-queued start (serial:
-# "queued dxp4800-app-iscsi.service") then lands on the stub and goes
-# active BY ITSELF — poll for it (bounded), no manual start on the
-# happy path. A single manual start is the fallback only if the queued
-# job was already consumed by the limiter before the re-bind (logged
-# which path won — both need zero converge).
-ssh_root "mount --bind /persist/test-stubs/podman /usr/bin/podman" \
-    || { echo "FAIL: scenario 4 — cannot re-bind stub podman post-reboot" >&2; exit 1; }
-ssh_root "systemctl reset-failed dxp4800-app-iscsi.service" >/dev/null 2>&1 || true
-AUTO_STARTED=""
+# check below proves no converge ran). The queued start lands on the
+# boot-bound stub BY ITSELF — poll for it (bounded). A manual start here
+# would mask a queued-start regression (alpha.14 §4), so its absence is
+# the assert: failure is loud, never repaired by hand.
 POLL_BY=$((SECONDS + 180))
 while ! ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" 2>/dev/null; do
     if (( SECONDS >= POLL_BY )); then break; fi
     sleep 5
 done
-if ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" 2>/dev/null; then
-    AUTO_STARTED="queued job revived it (no post-boot start issued)"
-else
-    ssh_root "systemctl start dxp4800-app-iscsi.service" > /tmp/scen4-iscsi-start.log 2>&1 \
-        || { echo "FAIL: scenario 4 — replayed iscsi unit will not start post-reboot" >&2;
-             cat /tmp/scen4-iscsi-start.log >&2 || true;
-             ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true;
-             exit 1; }
-    START_BY=$((SECONDS + 120))
-    while ! ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" 2>/dev/null; do
-        if (( SECONDS >= START_BY )); then
-            echo "FAIL: scenario 4 (PB-1) — resident iscsi not active after reboot" >&2; exit 1
-        fi
-        sleep 5
-    done
-    AUTO_STARTED="fallback manual start (queued job was limiter-consumed pre-rebind)"
-fi
-echo "PASS: scenario 4 (PB-1) — resident app live after reboot (${AUTO_STARTED})"
+ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" \
+    || { echo "FAIL: scenario 4 (PB-1) — replayed iscsi not active after reboot (queued start regressed?)" >&2;
+         ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true;
+         ssh_root "journalctl -u dxp4800-early-config.service --no-pager -n 20" >&2 || true;
+         exit 1; }
+echo "PASS: scenario 4 (PB-1) — resident app live after reboot (queued start, zero hand runs)"
 [[ "$(ssh_root "systemctl is-enabled dxp4800-app-iscsi.service" || true)" == *"generated"* ]] \
     || { echo "FAIL: scenario 4 (PB-1) — resident iscsi not generator-enabled after reboot" >&2; exit 1; }
 # FragmentPath proves the loaded timer comes from the /run replay (the boot
@@ -956,9 +1017,11 @@ print('post-boot receipts all quiet:', new)
 PYEOF" \
     || { echo "FAIL: scenario 4 (PB-1) — mutating converge ran across the reboot" >&2; exit 1; }
 echo "PASS: scenario 4 (PB-1) — timers live after reboot with no mutating converge"
-# PB-1 broadened (post-reboot): every declaration timer live from /run,
-# the boot-want link replayed, the disabled timer still down. Proves the
-# early-config replay revived the WHOLE generation, not just smart.
+# PB-1 broadened (post-reboot): every declaration timer live from /run.
+# Boot-want EXECUTION proof (alpha.14 §4): the journal must show the
+# oneshot ran THIS boot — a wants symlink alone also passes when nothing
+# ever started. The disabled timer stays down. Together with FragmentPath
+# this proves the early-config replay revived the WHOLE generation.
 for unit in dxp4800-site-fetch.timer dxp4800-smart-collect.timer dxp4800-scrub.timer dxp4800-tempmon.timer; do
     ssh_root "systemctl is-active ${unit} >/dev/null" \
         || { echo "FAIL: scenario 4 (PB-1) — ${unit} not live after reboot" >&2; exit 1; }
@@ -966,102 +1029,155 @@ for unit in dxp4800-site-fetch.timer dxp4800-smart-collect.timer dxp4800-scrub.t
     grep -q /run/ /tmp/scen4-one-frag.log \
         || { echo "FAIL: scenario 4 (PB-1) — ${unit} not served from /run after reboot" >&2; exit 1; }
 done
-ssh_root "test -L /run/systemd/system/multi-user.target.wants/dxp4800-smart-collect.service" \
-    || { echo "FAIL: scenario 4 (PB-1) — smart boot-want link missing after reboot" >&2; exit 1; }
+ssh_root "journalctl -b --no-pager -u dxp4800-smart-collect.service" > /tmp/scen4-smart.log 2>/dev/null || true
+grep -q "Starting " /tmp/scen4-smart.log \
+    || { echo "FAIL: scenario 4 (PB-1) — smart-collect never started after reboot (link without execution)" >&2; exit 1; }
 if ssh_root "systemctl is-active dxp4800-borg-backup.timer >/dev/null" 2>/dev/null; then
     echo "FAIL: scenario 4 (PB-1) — disabled borg timer live after reboot" >&2; exit 1
 fi
-echo "PASS: scenario 4 — full generation live after reboot (timers + boot-want, borg still down)"
+TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
+[[ "${TZ_NOW}" == "Asia/Tokyo" ]] \
+    || { echo "FAIL: scenario 4 — timedatectl reports '${TZ_NOW}' after reboot, want Asia/Tokyo" >&2; exit 1; }
+echo "PASS: scenario 4 — full generation live after reboot (timers + boot-want executed, borg down, TZ JST)"
+# ============ scenario 8 (boot-time converge heals a missing generation) ==
+echo "==> scenario 8: no generation + placed declaration must heal at boot"
 ssh_root "rm -rf /persist/system-persist" >/dev/null 2>&1 || true
 ssh_root "test ! -e /persist/system-persist" \
-    || { echo "FAIL: scenario 5 — system-persist not removed" >&2; exit 1; }
-echo "PASS: scenario 5 — system-persist removed"
+    || { echo "FAIL: scenario 8 — system-persist not removed" >&2; exit 1; }
+echo "PASS: scenario 8 — system-persist removed (starting condition)"
+RC_BEFORE="$(receipt_count)"
+DEGRADED_BEFORE="$(grep -cF "${EARLY_DEGRADED}" "${SERIAL_LOG}" 2>/dev/null || true)"
 REBOOTS_BEFORE="$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)"
 ssh_root "reboot" >/dev/null 2>&1 || true
-# Verify the reboot actually initiated: a fire-and-forget reboot that never
-# lands otherwise degrades into a blind 30-minute boot wait.
 REBOOT_BY=$((SECONDS + 120))
 while [[ "$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)" -le "${REBOOTS_BEFORE}" ]]; do
     if (( SECONDS >= REBOOT_BY )); then
-        echo "FAIL: scenario 5 — reboot never initiated" >&2; exit 1
+        echo "FAIL: scenario 8 — reboot never initiated" >&2; exit 1
     fi
     sleep 5
 done
 wait_boot_count 3 "${TIMEOUT}" || exit 1
-grep -qF "${EARLY_DEGRADED}" "${SERIAL_LOG}" \
-    || { echo "FAIL: scenario 5 — degraded line missing on serial" >&2; exit 1; }
-echo "PASS: scenario 5 — degraded boot recorded on serial"
-# PB-6 degraded notify: the story itself must ARRIVE, not just be wired.
-# gate-watch prints the mailed line to the console when the sender confirms
-# enqueue (exit 0/1: outbox owns redelivery) — wait for it bounded, then
-# prove the outbox record + cursor host-side after the stop.
+[[ "$(grep -cF "${EARLY_DEGRADED}" "${SERIAL_LOG}" 2>/dev/null || true)" -gt "${DEGRADED_BEFORE}" ]] \
+    || { echo "FAIL: scenario 8 — boot 3 did not start degraded (no generation to heal from)" >&2; exit 1; }
+echo "PASS: scenario 8 — boot 3 started with no generation (early-config degraded)"
+# The generation must exist again — created by the BOOT-TIME converge
+# (WantedBy multi-user), not by hand. SSH itself is the network proof:
+# the pre-boot network was image defaults (unreachable); reachability now
+# means the generated network config materialized and networkd restarted.
+wait_receipt_count "${RC_BEFORE}" 300 || exit 1
+ssh_root "test -L /persist/system-persist/current" \
+    || { echo "FAIL: scenario 8 — boot-time converge created no generation" >&2; exit 1; }
+echo "PASS: scenario 8 — generation re-created by boot-time converge"
+wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
+echo "PASS: scenario 8 — network reachable after boot-time converge (SSH up)"
+# The converge that healed must be a MUTATING run (proves it converged,
+# not fast-pathed): the last receipt carries a non-empty change set.
+ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); assert d.get('changed'), d.get('changed'); print('HEALED-BY-CONVERGE changed:', len(d['changed'])))\"" \
+    || { echo "FAIL: scenario 8 — no mutating converge receipt for the heal" >&2; exit 1; }
+echo "PASS: scenario 8 — mutating boot-time converge receipt recorded"
+# PB-6 degraded-notify arrival in-band: gate-watch mails the degraded
+# story when the sender confirms enqueue — the boot healed itself, but
+# the degraded start is still news. Bounded serial wait (never an
+# SSH operation: the serial is observation, not operation).
 GATE_BY=$((SECONDS + 300))
 while ! grep -qF "${GATE_MAILED_DEGRADED}" "${SERIAL_LOG}" 2>/dev/null; do
     if (( SECONDS >= GATE_BY )); then
-        echo "FAIL: scenario 5 (PB-6) — gate-watch never mailed the degraded story" >&2
+        echo "FAIL: scenario 8 (PB-6) — gate-watch never mailed the degraded story" >&2
         exit 1
     fi
     sleep 5
 done
-echo "PASS: scenario 5 (PB-6) — degraded story mailed (gate-watch arrival on serial)"
-# Settle for the host-side read: the outbox enqueue and the cursor save
-# fsync (durable at mailed time), but give QEMU's block layer a moment to
-# propagate the flush before the SIGTERM kill below.
-sleep 20
+echo "PASS: scenario 8 (PB-6) — degraded story mailed (gate-watch arrival on serial)"
+for unit in dxp4800-site-fetch.timer dxp4800-smart-collect.timer dxp4800-scrub.timer dxp4800-tempmon.timer; do
+    ssh_root "systemctl is-active ${unit} >/dev/null" \
+        || { echo "FAIL: scenario 8 — ${unit} not live after boot-time heal" >&2; exit 1; }
+done
+echo "PASS: scenario 8 — declaration timers live after boot-time heal (no second reboot)"
+TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
+[[ "${TZ_NOW}" == "Asia/Tokyo" ]] \
+    || { echo "FAIL: scenario 8 — timedatectl reports '${TZ_NOW}' after heal, want Asia/Tokyo" >&2; exit 1; }
+echo "PASS: scenario 8 — timedatectl reports Asia/Tokyo after boot-time heal"
+ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" \
+    || { echo "FAIL: scenario 8 — resident iscsi not revived by the heal" >&2; exit 1; }
+echo "PASS: scenario 8 — first boot from a placed declaration converges generations, network, timers, TZ (no serial operation)"
+
+# ============ scenario 9 (degraded boot fails the gate, then heals) ========
+echo "==> scenario 9: unconvergeable declaration + no generation must fail the gate"
+# Back up the good declaration, then break it (kept file, broken content)
+# and wipe the generation: converge cannot run, early-config degrades,
+# and the gate must FAIL instead of blessing an unmanageable boot.
+ssh_root "cp /persist/user-persist/site.yaml /persist/user-persist/site.yaml.good9"
+ssh_root "printf '\n  BAD INDENT:\n   - [unclosed\n' | sudo tee -a /persist/user-persist/site.yaml >/dev/null"
+ssh_root "rm -rf /persist/system-persist"
+FAIL_BEFORE="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
+REBOOTS_BEFORE="$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)"
+ssh_root "reboot" >/dev/null 2>&1 || true
+REBOOT_BY=$((SECONDS + 120))
+while [[ "$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)" -le "${REBOOTS_BEFORE}" ]]; do
+    if (( SECONDS >= REBOOT_BY )); then
+        echo "FAIL: scenario 9 — reboot never initiated" >&2; exit 1
+    fi
+    sleep 5
+done
+# Boot 4 must FAIL the gate (no OK marker): wait for the FAIL line on
+# serial (boot-complete prints it to the console on every failure).
+FAIL_BY=$((SECONDS + TIMEOUT))
+while [[ "$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)" -le "${FAIL_BEFORE}" ]]; do
+    if (( SECONDS >= FAIL_BY )); then
+        echo "FAIL: scenario 9 — gate never failed the degraded boot" >&2; exit 1
+    fi
+    sleep "${POLL}"
+done
+echo "PASS: scenario 9 — degraded boot failed the gate (no bless, fail-closed)"
+# Uncounted boot: no rollback reboot follows (autoreboot re-checks
+# counted-ness itself), the machine stays up loud — but SSH is impossible
+# without a generation (keys live in it), and root stays locked like
+# production. The serial FAIL line plus the gate log below are the proofs.
 ssh_admin "true" >/dev/null 2>&1 \
-    && { echo "FAIL: scenario 5 — admin SSH should be impossible without a generation (keys live in it)" >&2; exit 1; } \
-    || echo "PASS: scenario 5 — no admin login without converged keys (closed default kept)"
-# Root stays locked with no key (like production), so manageability past
-# this point is not asserted over SSH: the serial marker above plus the
-# gate-log record below are the degraded-boot proofs.
-# The gate log lives on the (now SSH-less) disk: stop QEMU, mount host-side.
-# wait_for_part first: losetup -P returns before udev creates the partition
-# nodes, and an early mount dies under set -e with NO diagnostic (silent
-# exit 1 — the tag-run flake shape). Guard + diagnose every step below so a
-# recurrence is catchable from the job log, not just the serial.
-kill "${QEMU_PID}" 2>/dev/null || true
-wait "${QEMU_PID}" 2>/dev/null || true
-QEMU_PID=""
-LOOP2="$("${SUDO[@]}" losetup --show -fP "${RAW}")"
-wait_for_part "${LOOP2}p2" \
-    || { echo "FAIL: scenario 5 — stopped-disk partition never appeared" >&2; exit 1; }
-"${SUDO[@]}" mkdir -p "${WORK}/mnt2"
-"${SUDO[@]}" mount "${LOOP2}p2" "${WORK}/mnt2" \
-    || { echo "FAIL: scenario 5 — cannot mount the stopped disk" >&2; exit 1; }
-if "${SUDO[@]}" grep -qF '"degraded": true' "${WORK}/mnt2/@persist/dxp4800-boot-gate.jsonl" 2>/dev/null; then
-    echo "PASS: scenario 5 — degradation recorded in the boot-gate log"
-else
-    echo "FAIL: scenario 5 — no degraded record in the boot-gate log (disk contents:)" >&2
-    "${SUDO[@]}" ls -la "${WORK}/mnt2/@persist/" 2>&1 | head -20 >&2 || true
-    "${SUDO[@]}" tail -n 5 "${WORK}/mnt2/@persist/dxp4800-boot-gate.jsonl" 2>&1 | cut -c1-300 >&2 || true
-    exit 1
-fi
-# PB-6 arrival proofs (host-side, the disk is stopped): the degraded mail
-# sits in the notify outbox (at-least-once enqueue precedes the flush, so
-# the record exists even though the flush to the fake address failed),
-# and the gate cursor moved past the story (no re-mail on next boot).
-# Capture-then-grep (never `grep ... | grep -q`: SC2337, see above).
-"${SUDO[@]}" grep -rlF "degraded boot (image defaults" "${WORK}/mnt2/@persist/dxp4800-notify/outbox/" > /tmp/scen5-outbox.log 2>/dev/null || true
-if grep -q . /tmp/scen5-outbox.log 2>/dev/null; then
-    echo "PASS: scenario 5 (PB-6) — degraded mail queued in the notify outbox"
-else
-    echo "FAIL: scenario 5 (PB-6) — no degraded mail in the notify outbox" >&2
-    echo "--- notify tree on the stopped disk:" >&2
-    "${SUDO[@]}" ls -laR "${WORK}/mnt2/@persist/dxp4800-notify/" 2>&1 | head -30 >&2 || true
-    echo "--- sender lines on serial:" >&2
-    grep -a 'dxp4800-gate-watch' "${SERIAL_LOG}" 2>/dev/null | tail -12 >&2 || true
-    exit 1
-fi
-if "${SUDO[@]}" python3 -c "import json; d=json.load(open('${WORK}/mnt2/@persist/dxp4800-notify/gate-cursor.json')); assert d.get('index', 0) > 0, d" 2>/dev/null; then
-    echo "PASS: scenario 5 (PB-6) — gate cursor advanced past the degraded story"
-else
-    echo "FAIL: scenario 5 (PB-6) — gate cursor did not advance (disk contents:)" >&2
-    "${SUDO[@]}" cat "${WORK}/mnt2/@persist/dxp4800-notify/gate-cursor.json" 2>&1 | head -5 >&2 || true
-    "${SUDO[@]}" ls -la "${WORK}/mnt2/@persist/dxp4800-notify/" 2>&1 | head -12 >&2 || true
-    exit 1
-fi
-"${SUDO[@]}" umount "${WORK}/mnt2" 2>/dev/null || true
-"${SUDO[@]}" losetup -d "${LOOP2}" 2>/dev/null || true
+    && { echo "FAIL: scenario 9 — admin SSH should be impossible with no generation" >&2; exit 1; } \
+    || echo "PASS: scenario 9 — no admin login from the degraded boot (closed default kept)"
+# Repair in place (path-unit converge heals without a reboot), then reboot
+# into boot 5 and prove health plus the persisted fail record.
+# NOTE: the path unit fires on the restore; wait for the heal receipt.
+RC_BEFORE="$(receipt_count)"
+ssh_root "cp /persist/user-persist/site.yaml.good9 /persist/user-persist/site.yaml"
+wait_receipt_count "${RC_BEFORE}" 300 || exit 1
+ssh_root "test -L /persist/system-persist/current" \
+    || { echo "FAIL: scenario 9 — repair converge created no generation" >&2; exit 1; }
+echo "PASS: scenario 9 — repaired declaration converged (path drive, no reboot)"
+REBOOTS_BEFORE="$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)"
+ssh_root "reboot" >/dev/null 2>&1 || true
+REBOOT_BY=$((SECONDS + 120))
+while [[ "$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)" -le "${REBOOTS_BEFORE}" ]]; do
+    if (( SECONDS >= REBOOT_BY )); then
+        echo "FAIL: scenario 9 — repair reboot never initiated" >&2; exit 1
+    fi
+    sleep 5
+done
+wait_boot_count 4 "${TIMEOUT}" || exit 1
+wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
+echo "PASS: scenario 9 — repaired boot healthy again (SSH up)"
+# Persisted proofs over SSH (no disk surgery): the gate log still carries
+# the boot-4 fail record (fail-closed verdict survived), the degraded mail
+# reached the outbox (PB-6 arrival), the boot-time converge failure left
+# its loud notify (receipt + outbox), and the cursor advanced (no re-mail).
+ssh_root "grep -qF 'no usable system-persist generation' /persist/dxp4800-boot-gate.jsonl" \
+    || { echo "FAIL: scenario 9 — gate fail record missing from the log" >&2; exit 1; }
+echo "PASS: scenario 9 — gate fail verdict persisted in the boot-gate log"
+# Capture-then-grep (never `ssh ... | grep -q`: grep -q quitting early
+# kills the producer with SIGPIPE under pipefail — SC2337).
+ssh_root "grep -rlF 'degraded boot (image defaults' /persist/dxp4800-notify/outbox/ 2>/dev/null || true" > /tmp/scen9-outbox.log 2>/dev/null || true
+grep -q . /tmp/scen9-outbox.log \
+    || { echo "FAIL: scenario 9 (PB-6) — degraded mail never reached the outbox" >&2;
+         ssh_root "ls -laR /persist/dxp4800-notify/ 2>&1 | head -30" >&2 || true; exit 1; }
+echo "PASS: scenario 9 (PB-6) — degraded mail queued in the notify outbox"
+ssh_root "grep -rlF 'dxp4800 converge failed' /persist/dxp4800-notify/outbox/ 2>/dev/null || true" > /tmp/scen9-converge.log 2>/dev/null || true
+grep -q . /tmp/scen9-converge.log \
+    || { echo "FAIL: scenario 9 — boot-time converge failure left no notify (not loud)" >&2; exit 1; }
+echo "PASS: scenario 9 — boot-time converge failure recorded + notified (receipt + outbox)"
+ssh_root "python3 -c \"import json; d=json.load(open('/persist/dxp4800-notify/gate-cursor.json')); assert d.get('index', 0) > 0, d\"" \
+    || { echo "FAIL: scenario 9 (PB-6) — gate cursor did not advance" >&2; exit 1; }
+echo "PASS: scenario 9 (PB-6) — gate cursor advanced past the degraded story"
 
 echo ""
-echo "ALL GITOPS QEMU SCENARIOS PASSED (1..7)"
+echo "ALL GITOPS QEMU SCENARIOS PASSED (1..9)"

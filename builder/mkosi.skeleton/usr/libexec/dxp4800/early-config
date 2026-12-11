@@ -32,7 +32,9 @@
 # the fact is recorded in the boot-gate log (result pass + degraded flag,
 # so the gate consumer treats the boot as healthy but the monthly report
 # can count degradations), and the boot continues. This unit never fails
-# the boot (exit 0 always).
+# the boot (exit 0 always) — the FAIL verdict for a degraded boot with a
+# declaration present comes from dxp4800-boot-complete (alpha.14 §1),
+# which refuses to bless an unmanageable slot.
 #
 # Test hooks (env): DXP4800_SYS_PERSIST, DXP4800_PERSIST, DXP4800_RUN_ROOT,
 # DXP4800_GATE_LOG, DXP4800_HOSTNAME_BIN.

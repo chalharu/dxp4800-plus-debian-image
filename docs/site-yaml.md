@@ -127,10 +127,13 @@ unloading is capacity GC only (`prune` threshold).
     # the image ships /usr/bin/sops since alpha.14, looked up first)
 ```
 
-system-persist is a pure derivative: if lost, the converger regenerates it
-from user-persist. Generation failures keep the old generation
-(last-known-good); boots without a usable generation run on image defaults
-and record the degradation in the gate log + notify.
+system-persist is a pure derivative: if lost, the boot-time converge
+regenerates it from user-persist (scenario 8). Generation failures keep
+the old generation (last-known-good); a boot with a declaration but no
+usable generation runs on image defaults, records the degradation in
+the gate log + notify, and FAILS the gate instead of blessing
+(scenario 9); fresh-install boots with no declaration yet are not
+failures.
 
 ## Identity rule (userdb, no /etc/passwd writes)
 

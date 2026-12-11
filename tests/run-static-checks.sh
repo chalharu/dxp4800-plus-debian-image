@@ -840,7 +840,7 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'strips only
 check_grep tests/qemu-rollback-test.sh 'counter exhausted on the ESP' "rollback test proves the counter chain on the ESP"
 check_grep tests/qemu-rollback-test.sh 'never blessed \(no plain name\)' "rollback test proves the bad slot was never blessed"
 check_grep tests/qemu-gitops-test.sh 'REAL converge/generate/early-boot code' "gitops test drives production code paths (no stubs in the boot path)"
-check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops test proves all seven scenarios"
+check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops test proves all nine scenarios"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop test"
 check_grep .github/workflows/ci.yml 'needs: \[build\]' "gitops test job gates on the OS build"
 check_grep installer/install.sh 'generation-ordered UKI' "installer describes the generation-ordered boot selection"
@@ -1823,7 +1823,7 @@ echo "== GitOps loop (converge, generate, early boot, fetch) =="
 # network modes only (no netavark, no /dev passthrough, no --privileged),
 # no localhost tool refs survive outside tests, no site values leak into
 # public code, and every generated timer has a unit to trigger.
-check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops QEMU test covers all seven scenarios"
+check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops QEMU test covers all nine scenarios"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the gitops QEMU test"
 check_grep .github/workflows/ci.yml 'Probe acceleration' "ci records the KVM/TCG measurement (timeout rationale)"
 if grep -q 'qemu-mechanism' .github/workflows/ci.yml \
