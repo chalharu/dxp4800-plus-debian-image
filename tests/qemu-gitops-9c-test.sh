@@ -751,9 +751,12 @@ echo "PASS: scenario 9c — ${TRIES:-3} slot-specific panics consumed tries, fal
 # rejected (gate fallback, no retry) — not left pending forever.
 wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
 echo "PASS: scenario 9c — fallback slot healthy with no repair surgery (SSH up, unattended)"
-ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
-    || { echo "FAIL: scenario 9c — resident iscsi not active on the fallback (shared generation not consumed?)" >&2; exit 1; }
-echo "PASS: scenario 9c — resident app live on the fallback (shared generation consumed)"
+# Generation-consumption proof for this standalone setup (seed enables
+# smart with on_boot; iscsi is a main-loop scenario, not staged here):
+# the declaration smart timer must be live from the replayed generation.
+ssh_root "systemctl is-active dxp4800-smart-collect.timer >/dev/null" \
+    || { echo "FAIL: scenario 9c — smart timer not live on the fallback (shared generation not consumed?)" >&2; exit 1; }
+echo "PASS: scenario 9c — declaration timer live on the fallback (shared generation consumed)"
 # Teardown (test hygiene, NOT recovery — recovery already proven above
 # by SSH-up with zero surgery): restore SITE_RELEASE, clean the panic
 # trial UKI + seed, converge healthy.

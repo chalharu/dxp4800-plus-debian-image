@@ -705,7 +705,8 @@ TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
          echo "--- M-3 triage:" >&2;
          ssh_root "readlink /etc/localtime && cmp -s /etc/localtime /usr/share/zoneinfo/UTC && echo BYTES-UTC || echo BYTES-NOT-UTC" >&2 || true;
          ssh_root "findmnt -n -o OPTIONS /; btrfs property get -ts / ro 2>&1 || echo NO-BTRFS-GET" >&2 || true;
-         ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); print('LAST-RECEIPT', fs[-1]); print(' changed:', d.get('changed')); print(' notes:', d.get('notes'))\"" >&2 || true;
+         ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); conv=[f for f in fs if 'unit-failed' not in f]; d=json.load(open(conv[-1])); print('LAST-CONVERGE-RECEIPT', conv[-1]); print(' changed:', d.get('changed')); print(' refused:', d.get('refused')); print(' notes:', d.get('notes')); print(' notify:', d.get('notify'))\"" >&2 || true;
+         ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 40" >&2 || true;
          exit 1; }
 ssh_root "cmp -s /etc/localtime /usr/share/zoneinfo/UTC" \
     || { echo "FAIL: scenario 1 (M-3) — /etc/localtime bytes not UTC after TZ-only edit" >&2; exit 1; }
