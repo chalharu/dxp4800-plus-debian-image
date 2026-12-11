@@ -86,7 +86,8 @@ wait_for_part() {
     echo "error: partition device $1 never appeared" >&2; return 1
 }
 
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d)" || { echo "FAIL: cannot create work dir (mktemp)" >&2; exit 1; }
+[[ -n "${WORK}" && -d "${WORK}" ]] || { echo "FAIL: work dir missing after mktemp" >&2; exit 1; }
 SERIAL_LOG="${WORK}/serial.log"
 RAW="${WORK}/gitops.raw"
 ESPDIR="${WORK}/esp"
@@ -201,24 +202,25 @@ label: gpt
 size=512M, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=ESP
 type=linux, name=root
 EOF
-LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")"
+LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")" || { echo "FAIL: losetup failed for ${RAW}" >&2; exit 1; }
+[[ -n "${LOOP}" ]] || { echo "FAIL: losetup returned empty device for ${RAW}" >&2; exit 1; }
 echo "loop device: ${LOOP}"
 wait_for_part "${LOOP}p1"
 wait_for_part "${LOOP}p2"
 P1="${LOOP}p1"; P2="${LOOP}p2"
 
 "${SUDO[@]}" mkfs.btrfs -f -L dxp4800-root "${P2}" >/dev/null
-"${SUDO[@]}" mkdir -p "${WORK}/mnt"
+"${SUDO[@]}" mkdir -p "${WORK}/mnt" || { echo "FAIL: cannot mkdir ${WORK}/mnt" >&2; exit 1; }
 "${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
 "${SUDO[@]}" btrfs subvolume create "${WORK}/mnt/@persist" >/dev/null
 "${SUDO[@]}" umount "${WORK}/mnt"
 
 # --- 2. pristine slot deploy (the slot carries NO site config) ---------------
-# TIMEZONE rides along (alpha.14 §2): the harness declaration uses
-# Asia/Tokyo, so the slot bakes the matching direct link — exactly what
-# a GitOps base deploy does with the declaration timezone. Without it
-# the ro slot could never show the declared zone (nothing boot-time can
-# rewrite /etc/localtime).
+# TIMEZONE rides along (alpha.14 §2 revised): the harness declaration
+# uses Asia/Tokyo, so the slot seeds the matching bytes (regular file —
+# exactly what a GitOps base deploy does). The canonical zone comes from
+# the generation via bind-mount every boot/run, so even a seed mismatch
+# would heal live; the seed is only the initial value for diskless boots.
 printf 'TIMEZONE="Asia/Tokyo"\n' > "${WORK}/site-tz.conf"
 mkdir -p "${ESPDIR}/EFI"
 SHA_ARGS=()
@@ -420,7 +422,7 @@ SOPSEOF
 "${SUDO[@]}" chmod +x "${PPERSIST}/deploy/tools/bin/sops"
 # host stubs for the pre-boot converge (guest converge uses the real
 # systemd; podman stays stubbed in the guest via bind-mount for phases 2+).
-mkdir -p "${WORK}/stubs"
+mkdir -p "${WORK}/stubs" || { echo "FAIL: cannot mkdir ${WORK}/stubs" >&2; exit 1; }
 printf '#!/usr/bin/env bash\necho "podman $@" >> "%s/host-podman.log"\nexit 0\n' "${WORK}" > "${WORK}/stubs/podman"
 # Guest twin with the in-guest log path baked in: the host stub above
 # carries ${WORK} (meaningless inside the guest), so scp'ing it would
@@ -432,7 +434,23 @@ printf '#!/usr/bin/env bash\necho "podman $@" >> "%s/host-podman.log"\nexit 0\n'
 # pullable); enable/restart runs on the guest's real systemd (PB-2).
 cat > "${WORK}/stubs/podman-guest" <<'GUEST_EOF'
 #!/usr/bin/env bash
+# Conditional pull contract (M-1 order proof): a `pull` succeeds ONLY
+# after the declared network materialized (phase-0 ran before the pull).
+# Old order (pull before network) would fail here — the network files
+# and address are absent. The check is the generated network dir plus a
+# non-loopback address; failures are loud (nonzero exit fails converge).
 echo "podman $@" >> /persist/test-stubs/podman.log
+if [[ "${1:-}" == "pull" ]]; then
+    if ! compgen -G "/run/systemd/network/10-site-*.network" > /dev/null; then
+        echo "stub-pull refused: no generated network yet (phase-0 order violated)" >> /persist/test-stubs/podman.log
+        exit 1
+    fi
+    _IP_OUT="$(ip -4 addr show scope global 2>/dev/null || true)"
+    if ! grep -q 'inet ' <<< "${_IP_OUT}"; then
+        echo "stub-pull refused: no global address yet (network not up)" >> /persist/test-stubs/podman.log
+        exit 1
+    fi
+fi
 if [[ "${1:-}" == "run" ]]; then systemd-notify --ready 2>/dev/null || true; exec sleep infinity; fi
 exit 0
 GUEST_EOF
@@ -469,7 +487,8 @@ chmod +x "${WORK}/stubs"/podman "${WORK}/stubs/systemctl" "${WORK}/stubs/podman-
 "${SUDO[@]}" chmod 755 "${PPERSIST}/test-stubs/podman" "${PPERSIST}/test-stubs/sops"
 "${SUDO[@]}" touch "${PPERSIST}/test-stubs/podman.log" "${PPERSIST}/test-stubs/sops.log"
 "${SUDO[@]}" chmod 666 "${PPERSIST}/test-stubs/podman.log" "${PPERSIST}/test-stubs/sops.log"
-VERSION_FILE="$("${SUDO[@]}" mktemp -p "${PPERSIST}" version.XXXXXX)"
+VERSION_FILE="$("${SUDO[@]}" mktemp -p "${PPERSIST}" version.XXXXXX)" || { echo "FAIL: cannot mktemp version file in ${PPERSIST}" >&2; exit 1; }
+[[ -n "${VERSION_FILE}" ]] || { echo "FAIL: version mktemp returned empty" >&2; exit 1; }
 VERSION_FILE_BASENAME="$(basename "${VERSION_FILE}")"
 "${SUDO[@]}" bash -c "printf 'IMAGE_VERSION=%s\n' '${BAKED}' > '${PPERSIST}/${VERSION_FILE_BASENAME}'"
 "${SUDO[@]}" chmod 644 "${PPERSIST}/user-persist/site.yaml" "${PPERSIST}/user-persist/admin.pub"
@@ -501,7 +520,7 @@ echo "PASS: host converge produced a generation + pulled via stub"
 
 # --- 6. populate the ESP ------------------------------------------------------
 "${SUDO[@]}" mkfs.vfat -F 32 -n ESP_DXP4800 "${P1}" >/dev/null
-"${SUDO[@]}" mkdir -p "${WORK}/esp-mnt"
+"${SUDO[@]}" mkdir -p "${WORK}/esp-mnt" || { echo "FAIL: cannot mkdir ${WORK}/esp-mnt" >&2; exit 1; }
 "${SUDO[@]}" mount "${P1}" "${WORK}/esp-mnt"
 "${SUDO[@]}" cp -r "${ESPDIR}/." "${WORK}/esp-mnt/"
 "${SUDO[@]}" umount "${WORK}/esp-mnt"
@@ -670,6 +689,28 @@ echo "PASS: scenario 1 — disabled borg timer stays down"
 [[ "$(ssh_root "systemctl is-enabled dxp4800-smart-collect.service" || true)" == *"enabled"* ]] \
     || { echo "FAIL: scenario 1 (PB-1) — smart boot-want service not declaration-enabled" >&2; exit 1; }
 echo "PASS: scenario 1 — smart boot-want service enabled (generator wants)"
+# M-3 revised (2026-12-12): declaration-only TZ edit takes effect with no
+# base redeploy (generation-canonical bind-mount, even on ro slots).
+# Round-trip Asia/Tokyo -> UTC -> Asia/Tokyo, proving timedatectl follows
+# the generation without a reboot or redeploy.
+RC_BEFORE="$(receipt_count)"
+ssh_root "sed -i 's/timezone: Asia\/Tokyo/timezone: UTC/' /persist/user-persist/site.yaml" \
+    || { echo "FAIL: scenario 1 (M-3) — cannot stage UTC timezone" >&2; exit 1; }
+wait_receipt_count "${RC_BEFORE}" 120 || exit 1
+TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
+[[ "${TZ_NOW}" == "UTC" ]] \
+    || { echo "FAIL: scenario 1 (M-3) — timedatectl reports '${TZ_NOW}' after TZ-only edit, want UTC (no redeploy)" >&2; exit 1; }
+ssh_root "cmp -s /etc/localtime /usr/share/zoneinfo/UTC" \
+    || { echo "FAIL: scenario 1 (M-3) — /etc/localtime bytes not UTC after TZ-only edit" >&2; exit 1; }
+echo "PASS: scenario 1 (M-3) — TZ-only edit to UTC effective with no base redeploy (bind-mounted)"
+RC_BEFORE="$(receipt_count)"
+ssh_root "sed -i 's/timezone: UTC/timezone: Asia\/Tokyo/' /persist/user-persist/site.yaml" \
+    || { echo "FAIL: scenario 1 (M-3) — cannot restore Asia/Tokyo timezone" >&2; exit 1; }
+wait_receipt_count "${RC_BEFORE}" 120 || exit 1
+TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
+[[ "${TZ_NOW}" == "Asia/Tokyo" ]] \
+    || { echo "FAIL: scenario 1 (M-3) — timedatectl reports '${TZ_NOW}' after restore, want Asia/Tokyo" >&2; exit 1; }
+echo "PASS: scenario 1 (M-3) — TZ restored to Asia/Tokyo with no base redeploy"
 
 # ============ scenario 2 (digest change -> pull + re-render) ==================
 echo "==> scenario 2: digest change must pull and re-render"
@@ -968,7 +1009,8 @@ echo "PASS: scenario 4 — resident app enabled pre-reboot"
 # PB-1 (reboot persistence): capture the receipt set before the reboot.
 # After the boot, the declaration timers must already be live from the
 # early-config replay — with no mutating converge in between.
-ssh_root "ls /persist/dxp4800-converge/receipts/*.json | sort" > /tmp/scen4-receipts-before.log 2>/dev/null || true
+ssh_root "ls /persist/dxp4800-converge/receipts/*.json | sort" > /tmp/scen4-receipts-before.log 2>/dev/null || { echo "FAIL: scenario 4 — cannot capture receipts baseline" >&2; exit 1; }
+[[ -s /tmp/scen4-receipts-before.log ]] || { echo "FAIL: scenario 4 — receipts baseline empty (capture failed)" >&2; exit 1; }
 # The scenario-3 fake base dispatched a stale slot-b UKI (same image
 # bytes, fake release label; its pending record was already dropped as
 # superseded). A reboot now would land on slot-b — which carries no
@@ -1083,13 +1125,24 @@ TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
 echo "PASS: scenario 4 — full generation live after reboot (timers + boot-want executed, borg down, TZ JST)"
 # ============ scenario 8 (boot-time converge heals a missing generation) ==
 echo "==> scenario 8: no generation + placed declaration must heal at boot"
-# M-1: the heal must prove a NETWORK-REQUIRED pull without relying on
-# surviving state — not a same-digest, state-present, stub-idle heal.
-# Stage a new smart digest (forces apps_pull) and wipe the converge state
-# records (forces re-pull + re-render from the declaration alone), then
-# wipe the generation. The boot-time heal runs on image-default network
-# and must materialize the declared network FIRST (phase-0 order) before
-# the pull can succeed.
+# M-1: the heal must prove a NETWORK-REQUIRED pull with phase-0 ORDER —
+# not just any pull. The path unit is STOPPED before staging so no
+# pre-reboot converge can satisfy the pull (old order would also pass a
+# cumulative grep). podman.log is baselined: only a pull NEW beyond the
+# baseline counts, and the stub pull itself is conditional (fails unless
+# the generated network materialized + an address is assigned — old
+# pull-before-network order fails the stub). Base fetch is exercised by
+# the hermetic order unit (phase-0 swap+replay+networkd before base/pull);
+# the live heal proves the pull half, the unit proves the fetch half.
+ssh_root "systemctl stop dxp4800-site-converge.path" \
+    || { echo "FAIL: scenario 8 — cannot stop the path unit (pre-reboot pull route open)" >&2; exit 1; }
+echo "PASS: scenario 8 — path unit stopped (pre-reboot converge blocked)"
+ssh_root "wc -l < /persist/test-stubs/podman.log 2>/dev/null || echo 0" > /tmp/scen8-podman-before.log 2>/dev/null \
+    || { echo "FAIL: scenario 8 — cannot baseline podman.log" >&2; exit 1; }
+PODMAN_BEFORE="$(cat /tmp/scen8-podman-before.log 2>/dev/null || echo 0)"
+[[ "${PODMAN_BEFORE}" =~ ^[0-9]+$ ]] || { echo "FAIL: scenario 8 — podman baseline unreadable (${PODMAN_BEFORE})" >&2; exit 1; }
+[[ -s /tmp/scen8-podman-before.log ]] || { echo "FAIL: scenario 8 — podman baseline empty (capture failed)" >&2; exit 1; }
+echo "PASS: scenario 8 — podman.log baselined at ${PODMAN_BEFORE} lines"
 ssh_root "python3 - <<'PYEOF8'
 import yaml
 p = '/persist/user-persist/site.yaml'
@@ -1106,7 +1159,13 @@ ssh_root "rm -rf /persist/system-persist" \
     || { echo "FAIL: scenario 8 — cannot wipe the generation in-guest" >&2; exit 1; }
 ssh_root "test ! -e /persist/system-persist" \
     || { echo "FAIL: scenario 8 — system-persist not removed" >&2; exit 1; }
-echo "PASS: scenario 8 — pull-required digest staged, state wiped, system-persist removed (starting condition)"
+# The stopped path must have blocked the pre-reboot pull: podman.log
+# unchanged since baseline (otherwise the heal proof below would match a
+# pre-reboot pull, not the boot-time one).
+PODMAN_STAGED="$(ssh_root "wc -l < /persist/test-stubs/podman.log 2>/dev/null || echo 0" || true)"
+[[ "${PODMAN_STAGED}" == "${PODMAN_BEFORE}" ]] \
+    || { echo "FAIL: scenario 8 — podman.log grew pre-reboot (${PODMAN_BEFORE} -> ${PODMAN_STAGED}; path stop failed to block)" >&2; exit 1; }
+echo "PASS: scenario 8 — pull-required digest staged, state wiped, system-persist removed (no pre-reboot pull; starting condition)"
 RC_BEFORE="$(receipt_count)"
 DEGRADED_BEFORE="$(grep -cF "${EARLY_DEGRADED}" "${SERIAL_LOG}" 2>/dev/null || true)"
 REBOOTS_BEFORE="$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)"
@@ -1153,13 +1212,24 @@ PYEOF" \
          ssh_root "ls -la /persist/system-persist/ 2>&1 | head" >&2 || true;
          exit 1; }
 echo "PASS: scenario 8 — mutating boot-time converge receipt recorded"
-# M-1 proof: the heal pulled the staged digest (network-required pull ran
-# on the freshly materialized declared network, not skipped via surviving
-# state). The podman contract stub logs every pull.
-ssh_root "grep -q 'pull ghcr.io/chalharu/dxp4800-smart@sha256:dddd' /persist/test-stubs/podman.log" \
-    || { echo "FAIL: scenario 8 (M-1) — staged digest was not pulled during the heal (network-required pull missing)" >&2;
-         ssh_root "tail -n 10 /persist/test-stubs/podman.log" >&2 || true; exit 1; }
-echo "PASS: scenario 8 (M-1) — network-required pull ran during the heal (no state shortcut)"
+# M-1 proof: the heal pulled the staged digest NEW beyond the pre-reboot
+# baseline (network-required pull ran on the freshly materialized
+# declared network during the boot heal — not pre-reboot, not skipped
+# via surviving state). The stub pull itself is conditional (refuses
+# unless the generated network + address exist), so an old-order heal
+# (pull before phase-0 network) would fail the stub loudly.
+ssh_root "tail -n +$((PODMAN_BEFORE + 1)) /persist/test-stubs/podman.log 2>/dev/null || true" > /tmp/scen8-podman-new.log 2>/dev/null \
+    || { echo "FAIL: scenario 8 — cannot read podman.log tail beyond baseline" >&2; exit 1; }
+[[ -s /tmp/scen8-podman-new.log ]] || { echo "FAIL: scenario 8 (M-1) — no podman activity beyond baseline (heal pulled nothing)" >&2; exit 1; }
+grep -q 'pull ghcr.io/chalharu/dxp4800-smart@sha256:dddd' /tmp/scen8-podman-new.log \
+    || { echo "FAIL: scenario 8 (M-1) — staged digest not pulled NEW beyond baseline (network-required pull missing)" >&2;
+         echo "--- podman tail beyond baseline:" >&2; cat /tmp/scen8-podman-new.log >&2 || true; exit 1; }
+if grep -q 'stub-pull refused' /tmp/scen8-podman-new.log; then
+    echo "FAIL: scenario 8 (M-1) — stub refused a pull (phase-0 network not materialized first; order violated)" >&2
+    cat /tmp/scen8-podman-new.log >&2 || true
+    exit 1
+fi
+echo "PASS: scenario 8 (M-1) — network-required pull ran NEW during the boot heal (baseline diff, order-conditional stub)"
 # PB-6 degraded-notify arrival in-band: gate-watch mails the degraded
 # story when the sender confirms enqueue — the boot healed itself, but
 # the degraded start is still news. Bounded serial wait (never an
@@ -1184,7 +1254,7 @@ echo "PASS: scenario 8 — declaration timers live after boot-time heal (no seco
 TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
 [[ "${TZ_NOW}" == "Asia/Tokyo" ]] \
     || { echo "FAIL: scenario 8 — timedatectl reports '${TZ_NOW}' after heal, want Asia/Tokyo" >&2; exit 1; }
-echo "PASS: scenario 8 — timedatectl reports Asia/Tokyo after boot-time heal (slot-baked link)"
+echo "PASS: scenario 8 — timedatectl reports Asia/Tokyo after boot-time heal (generation bind-mounted, no base redeploy)"
 ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" \
     || { echo "FAIL: scenario 8 — resident iscsi not revived by the heal" >&2; exit 1; }
 echo "PASS: scenario 8 — first boot from a placed declaration converges generations, network (phase-0), timers + pull (no serial operation)"
@@ -1211,7 +1281,8 @@ ssh_root "printf '\n  BAD INDENT:\n   - [unclosed\n' | sudo tee -a /persist/user
     || { echo "FAIL: scenario 9 — cannot break the declaration in-guest" >&2; exit 1; }
 ssh_root "rm -rf /persist/system-persist" \
     || { echo "FAIL: scenario 9 — cannot wipe the generation in-guest" >&2; exit 1; }
-ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen9-receipts-before.log 2>/dev/null || true
+ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen9-receipts-before.log 2>/dev/null || { echo "FAIL: scenario 9 — cannot capture receipts baseline" >&2; exit 1; }
+[[ -s /tmp/scen9-receipts-before.log ]] || { echo "FAIL: scenario 9 — receipts baseline empty (capture failed)" >&2; exit 1; }
 FAIL_BEFORE="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
 REBOOTS_BEFORE="$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)"
 ssh_root "reboot" >/dev/null 2>&1 || true
@@ -1252,10 +1323,11 @@ sleep 20
 kill "${QEMU_PID}" 2>/dev/null || true
 wait "${QEMU_PID}" 2>/dev/null || true
 QEMU_PID=""
-LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")"
+LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")" || { echo "FAIL: scenario 9 — losetup re-attach failed" >&2; exit 1; }
+[[ -n "${LOOP}" ]] || { echo "FAIL: scenario 9 — losetup returned empty device" >&2; exit 1; }
 wait_for_part "${LOOP}p2" \
     || { echo "FAIL: scenario 9 — stopped-disk partition never appeared" >&2; exit 1; }
-"${SUDO[@]}" mkdir -p "${WORK}/mnt9"
+"${SUDO[@]}" mkdir -p "${WORK}/mnt9" || { echo "FAIL: scenario 9 — cannot mkdir ${WORK}/mnt9" >&2; exit 1; }
 "${SUDO[@]}" mount "${LOOP}p2" "${WORK}/mnt9" \
     || { echo "FAIL: scenario 9 — cannot mount the stopped disk" >&2; exit 1; }
 # Boot-4 triage from the stopped disk (no SSH exists in the degraded
@@ -1400,9 +1472,11 @@ echo "PASS: scenario 9 (PB-6) — gate cursor advanced past the degraded story"
 echo "==> scenario 9b: counted degraded boot must autoreboot, consume tries, fall back"
 # Baseline diff: notification/receipt asserts must prove NEW arrivals from
 # 9b, not re-count 9a outbox leftovers. Capture the pre-9b sets now.
-ssh_root "ls /persist/dxp4800-notify/outbox/ 2>/dev/null | sort" > /tmp/scen9b-outbox-before.log 2>/dev/null || true
-ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen9b-receipts-before.log 2>/dev/null || true
-ssh_root "wc -l < /persist/dxp4800-boot-gate.jsonl 2>/dev/null || echo 0" > /tmp/scen9b-gatelines-before.log 2>/dev/null || true
+ssh_root "ls /persist/dxp4800-notify/outbox/ 2>/dev/null | sort" > /tmp/scen9b-outbox-before.log 2>/dev/null || { echo "FAIL: scenario 9b — cannot capture outbox baseline" >&2; exit 1; }
+ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen9b-receipts-before.log 2>/dev/null || { echo "FAIL: scenario 9b — cannot capture receipts baseline" >&2; exit 1; }
+[[ -s /tmp/scen9b-receipts-before.log ]] || { echo "FAIL: scenario 9b — receipts baseline empty (capture failed)" >&2; exit 1; }
+ssh_root "wc -l < /persist/dxp4800-boot-gate.jsonl 2>/dev/null || echo 0" > /tmp/scen9b-gatelines-before.log 2>/dev/null || { echo "FAIL: scenario 9b — cannot capture gate baseline" >&2; exit 1; }
+[[ -s /tmp/scen9b-gatelines-before.log ]] || { echo "FAIL: scenario 9b — gate baseline empty (capture failed)" >&2; exit 1; }
 # Production-faithful counted trial (M-2): dispatch a fake newer base
 # to slot-b via the REAL converge->update-slot path (file:// seed, same
 # pattern as scenario 3), so the loader version-sorts the trial newest
@@ -1478,10 +1552,11 @@ sleep 20
 kill "${QEMU_PID}" 2>/dev/null || true
 wait "${QEMU_PID}" 2>/dev/null || true
 QEMU_PID=""
-LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")"
+LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")" || { echo "FAIL: scenario 9b — losetup re-attach failed" >&2; exit 1; }
+[[ -n "${LOOP}" ]] || { echo "FAIL: scenario 9b — losetup returned empty device" >&2; exit 1; }
 wait_for_part "${LOOP}p2" \
     || { echo "FAIL: scenario 9b — stopped-disk partition never appeared" >&2; exit 1; }
-"${SUDO[@]}" mkdir -p "${WORK}/mnt9b"
+"${SUDO[@]}" mkdir -p "${WORK}/mnt9b" || { echo "FAIL: scenario 9b — cannot mkdir ${WORK}/mnt9b" >&2; exit 1; }
 "${SUDO[@]}" mount "${LOOP}p2" "${WORK}/mnt9b" \
     || { echo "FAIL: scenario 9b — cannot mount the stopped disk" >&2; exit 1; }
 echo "SCEN9B-STOPPED-DISK-TRIAGE gate slot order (frozen, guest dead):" || true
@@ -1599,7 +1674,8 @@ echo "PASS: scenario 9b — frozen invalid receipt proves the counted-loop conve
 # converge since the restored declaration wants SITE_RELEASE again).
 "${SUDO[@]}" rm -rf "${WORK}/mnt9b/@persist/test-base9b" 2>/dev/null || true
 "${SUDO[@]}" sh -c 'rm -f /tmp/mnt9b-efi-scan; mkdir -p /tmp/mnt9b-efi-scan' 2>/dev/null || true
-ESP_SCAN="$("${SUDO[@]}" mktemp -d)"
+ESP_SCAN="$("${SUDO[@]}" mktemp -d)" || { echo "FAIL: scenario 9b — cannot mktemp ESP scan dir" >&2; exit 1; }
+[[ -n "${ESP_SCAN}" && -d "${ESP_SCAN}" ]] || { echo "FAIL: scenario 9b — ESP scan dir missing after mktemp" >&2; exit 1; }
 "${SUDO[@]}" mount "${LOOP}p1" "${ESP_SCAN}" \
     || { echo "FAIL: scenario 9b — cannot mount ESP for counted cleanup" >&2; exit 1; }
 "${SUDO[@]}" ls "${ESP_SCAN}"/EFI/Linux/ 2>&1 | sort > /tmp/scen9b-esp-frozen.log || true
@@ -1646,6 +1722,7 @@ echo "PASS: scenario 9b — fallback slot healthy again after repair (SSH up, bl
 # count with new fail records, and the outbox holds new arrivals.
 GATE_AFTER="$(ssh_root "wc -l < /persist/dxp4800-boot-gate.jsonl 2>/dev/null || echo 0" || true)"
 GATE_BEFORE="$(cat /tmp/scen9b-gatelines-before.log 2>/dev/null || echo 0)"
+[[ "${GATE_BEFORE}" =~ ^[0-9]+$ ]] || { echo "FAIL: scenario 9b — gate baseline unreadable (${GATE_BEFORE})" >&2; exit 1; }
 [[ "${GATE_AFTER}" -gt "${GATE_BEFORE}" ]] \
     || { echo "FAIL: scenario 9b — gate log did not grow beyond baseline (${GATE_BEFORE} -> ${GATE_AFTER})" >&2; exit 1; }
 echo "PASS: scenario 9b — gate log grew beyond baseline (fail records persisted)"
@@ -1676,5 +1753,148 @@ PYEOF9C" \
 # live outbox is diagnosis-only from here.
 echo "PASS: scenario 9b — arrivals proven by receipt baseline diff (live outbox is diagnosis-only)"
 
+# ============ scenario 9c (M-2 unattended: slot-specific panic -> fallback bless) ==
+echo "==> scenario 9c: slot-specific trial panic must fall back with no hand repair"
+# Slot-specific degradation (trial UKI panics pre-userspace) with SHARED
+# state healthy (generation + declaration intact): counted boots consume
+# tries, the loader falls back to plain slot-a, and slot-a blesses
+# AUTOMATICALLY — zero repair surgery between the fault and the healthy
+# SSH. Shared-broken 9/9b need surgery because no valid data exists to
+# heal from (last resort, documented); slot-specific with a healthy
+# fallback must never need a hand. Fault injection is stopped-disk
+# surgery (test setup); recovery is product-automatic (no SSH surgery,
+# no disk surgery after the fallback boot starts).
+# Baseline the pre-9c sets (receipts + gate lines + serial markers).
+ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen9c-receipts-before.log 2>/dev/null \
+    || { echo "FAIL: scenario 9c — cannot capture receipts baseline" >&2; exit 1; }
+[[ -s /tmp/scen9c-receipts-before.log ]] || { echo "FAIL: scenario 9c — receipts baseline empty" >&2; exit 1; }
+ssh_root "wc -l < /persist/dxp4800-boot-gate.jsonl 2>/dev/null || echo 0" > /tmp/scen9c-gatelines-before.log 2>/dev/null \
+    || { echo "FAIL: scenario 9c — cannot capture gate baseline" >&2; exit 1; }
+PANIC_BEFORE="$(grep -c "Kernel panic" "${SERIAL_LOG}" 2>/dev/null || true)"
+OK_BEFORE="$(grep -cF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
+FAIL9C_BEFORE="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
+# Dispatch a real trial to slot-b (production path, file:// seed) while
+# the shared generation stays HEALTHY (no wipe, no declaration break —
+# unlike 9/9b). The path unit is stopped for the dispatch (default-URL
+# race), then the fault is injected stopped-disk.
+FAKE9C_VER="9.9.7-9c"
+FAKE9C_RELEASE="v${FAKE9C_VER}"
+ssh_root "systemctl stop dxp4800-site-converge.path" \
+    || { echo "FAIL: scenario 9c — cannot stop the path unit for dispatch" >&2; exit 1; }
+ssh_root "sh -c 'mkdir -p /persist/test-base9c/v${FAKE9C_VER} && cp /persist/test-base-seed/v9.9.9-test/dxp4800-host_9.9.9-test.tar.gz /persist/test-base9c/v${FAKE9C_VER}/dxp4800-host_${FAKE9C_VER}.tar.gz && cd /persist/test-base9c/v${FAKE9C_VER} && sha256sum dxp4800-host_${FAKE9C_VER}.tar.gz > SHA256SUMS'" \
+    || { echo "FAIL: scenario 9c — cannot seed the fake trial base in-guest" >&2; exit 1; }
+ssh_root "sed -i 's/release: .*/release: ${FAKE9C_RELEASE}/' /persist/user-persist/site.yaml" \
+    || { echo "FAIL: scenario 9c — cannot declare the fake trial release" >&2; exit 1; }
+ssh_root "DXP4800_ALLOW_ENV=1 DXP4800_RELEASE_BASE_URL=file:///persist/test-base9c /usr/libexec/dxp4800/site-converge" \
+    || { echo "FAIL: scenario 9c — trial base dispatch failed" >&2; exit 1; }
+ssh_root "test -f /persist/dxp4800-converge/pending-base.json" \
+    || { echo "FAIL: scenario 9c — trial pending-base not recorded" >&2; exit 1; }
+ssh_root "ls /efi/EFI/Linux/*slot-b+*.efi >/dev/null 2>&1" \
+    || { echo "FAIL: scenario 9c — no counted slot-b trial UKI after dispatch" >&2; exit 1; }
+echo "PASS: scenario 9c — counted trial dispatched to slot-b (shared generation healthy)"
+# Fault injection: stopped-disk rebuild of the counted trial UKI with
+# rdinit nowhere (rollback-B method: true pre-userspace panic, boot
+# counting preserved via the same UKI filename + embedded .osrel).
+# Shared persist/generation/declaration are untouched — only the trial
+# slot's boot chain is broken (slot-specific).
+kill "${QEMU_PID}" 2>/dev/null || true
+wait "${QEMU_PID}" 2>/dev/null || true
+QEMU_PID=""
+LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")" || { echo "FAIL: scenario 9c — losetup re-attach failed" >&2; exit 1; }
+[[ -n "${LOOP}" ]] || { echo "FAIL: scenario 9c — losetup returned empty device" >&2; exit 1; }
+wait_for_part "${LOOP}p2" \
+    || { echo "FAIL: scenario 9c — stopped-disk partition never appeared" >&2; exit 1; }
+"${SUDO[@]}" mkdir -p "${WORK}/mnt9c" || { echo "FAIL: scenario 9c — cannot mkdir ${WORK}/mnt9c" >&2; exit 1; }
+"${SUDO[@]}" mount "${LOOP}p2" "${WORK}/mnt9c" \
+    || { echo "FAIL: scenario 9c — cannot mount the stopped disk" >&2; exit 1; }
+"${SUDO[@]}" btrfs property set -ts "${WORK}/mnt9c/@slot-b" ro false 2>/dev/null || true
+_PANIC_KERNEL="$(echo "${WORK}/mnt9c"/@slot-b/boot/vmlinuz-*)"
+[[ -f "${_PANIC_KERNEL}" ]] || { echo "FAIL: scenario 9c — no kernel in @slot-b for panic rebuild" >&2; exit 1; }
+_PANIC_INITRD="$(echo "${WORK}/mnt9c"/@slot-b/boot/initrd.img-*)"
+[[ -f "${_PANIC_INITRD}" ]] || { echo "FAIL: scenario 9c — no initrd in @slot-b for panic rebuild" >&2; exit 1; }
+"${SUDO[@]}" mkdir -p "${WORK}/esp9c"
+"${SUDO[@]}" mount "${LOOP}p1" "${WORK}/esp9c" \
+    || { echo "FAIL: scenario 9c — cannot mount ESP for panic rebuild" >&2; exit 1; }
+_PANIC_TARGETS=( "${WORK}/esp9c"/EFI/Linux/dxp4800-*-slot-b+*.efi )
+[[ -e "${_PANIC_TARGETS[0]}" ]] || { echo "FAIL: scenario 9c — no counted slot-b UKI on ESP for panic rebuild" >&2; exit 1; }
+[[ "${#_PANIC_TARGETS[@]}" -eq 1 ]] || { echo "FAIL: scenario 9c — expected exactly one counted slot-b UKI, found ${#_PANIC_TARGETS[@]}" >&2; exit 1; }
+command -v objcopy >/dev/null 2>&1 || { echo "FAIL: scenario 9c — objcopy missing for panic rebuild" >&2; exit 1; }
+command -v ukify >/dev/null 2>&1 || { echo "FAIL: scenario 9c — ukify missing for panic rebuild" >&2; exit 1; }
+"${SUDO[@]}" objcopy --dump-section ".osrel=${WORK}/slot9c.osrel" "${_PANIC_TARGETS[0]}" "${WORK}/slot9c-objcopy.tmp" \
+    || { echo "FAIL: scenario 9c — cannot read .osrel from the trial UKI" >&2; exit 1; }
+"${SUDO[@]}" chmod 644 "${WORK}/slot9c.osrel" || true
+tr -d '\0' < "${WORK}/slot9c.osrel" > "${WORK}/slot9c.osrel.clean"
+mv "${WORK}/slot9c.osrel.clean" "${WORK}/slot9c.osrel"
+[[ -s "${WORK}/slot9c.osrel" ]] || { echo "FAIL: scenario 9c — extracted os-release is empty" >&2; exit 1; }
+_PANIC_CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=ttyS0,115200n8 rd.emergency=reboot panic=5 rdinit=/does-not-exist"
+"${SUDO[@]}" ukify build --linux="${_PANIC_KERNEL}" --initrd="${_PANIC_INITRD}" --cmdline="${_PANIC_CMDLINE}" \
+    --os-release="@${WORK}/slot9c.osrel" --output="${WORK}/slot9c-panic.efi" \
+    || { echo "FAIL: scenario 9c — ukify panic rebuild failed" >&2; exit 1; }
+[[ -s "${WORK}/slot9c-panic.efi" ]] || { echo "FAIL: scenario 9c — rebuilt panic UKI is empty" >&2; exit 1; }
+"${SUDO[@]}" cp "${WORK}/slot9c-panic.efi" "${_PANIC_TARGETS[0]}" \
+    || { echo "FAIL: scenario 9c — cannot overwrite the trial UKI with the panic build" >&2; exit 1; }
+echo "PASS: scenario 9c — trial UKI rebuilt with rdinit nowhere (slot-specific panic injected, shared state untouched)"
+"${SUDO[@]}" umount "${WORK}/esp9c" 2>/dev/null || { echo "FAIL: scenario 9c — cannot unmount ESP" >&2; exit 1; }
+"${SUDO[@]}" rmdir "${WORK}/esp9c" 2>/dev/null || true
+"${SUDO[@]}" btrfs property set -ts "${WORK}/mnt9c/@slot-b" ro true 2>/dev/null || true
+"${SUDO[@]}" umount "${WORK}/mnt9c" 2>/dev/null \
+    || { echo "FAIL: scenario 9c — cannot unmount the fixed disk" >&2; exit 1; }
+"${SUDO[@]}" losetup -d "${LOOP}" 2>/dev/null || true
+LOOP=""
+# Boot the panicking trial: NO repair surgery from here — the product
+# must fall back and bless by itself. A new serial file keeps markers
+# unambiguous.
+SERIAL_LOG="${WORK}/serial4.log"
+# shellcheck disable=SC2086
+qemu-system-x86_64 \
+    -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
+    -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
+    -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd" \
+    -drive "file=${RAW},format=raw,if=virtio" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22,hostfwd=tcp:127.0.0.1:${SSHPORT2}-:2222" \
+    -device virtio-net-pci,netdev=net0 \
+    -nographic -serial "file:${SERIAL_LOG}" &
+QEMU_PID=$!
+# Guest-driven loop: tries=3 panics (panic=5 reboots), then the loader
+# exhausts the counter and falls back to plain slot-a — which boots
+# HEALTHY (shared generation intact) with no hand. Bounded at 15min.
+PANIC9C_BY=$((SECONDS + 900))
+while true; do
+    _PANICS_NOW="$(grep -c "Kernel panic" "${SERIAL_LOG}" 2>/dev/null || true)"
+    _OK_NOW="$(grep -cF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
+    _FAIL9C_NOW="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
+    _PANICS_NEW=$((_PANICS_NOW - PANIC_BEFORE))
+    if [[ "${_PANICS_NEW}" -ge 3 && "${_OK_NOW}" -gt "${OK_BEFORE}" && "${_FAIL9C_NOW}" -eq "${FAIL9C_BEFORE}" ]]; then
+        break
+    fi
+    if (( SECONDS >= PANIC9C_BY )); then
+        echo "FAIL: scenario 9c — panic->fallback->healthy loop never completed (panics_new=${_PANICS_NEW} ok=${_OK_NOW}/${OK_BEFORE} fail=${_FAIL9C_NOW}/${FAIL9C_BEFORE})" >&2
+        exit 1
+    fi
+    kill -0 "${QEMU_PID}" 2>/dev/null || { echo "FAIL: scenario 9c — qemu died mid-scenario" >&2; exit 1; }
+    sleep "${POLL}"
+done
+echo "PASS: scenario 9c — ${TRIES:-3} slot-specific panics consumed tries, fallback booted healthy (guest-driven, no hand repair)"
+# Fallback proof WITHOUT any repair surgery: SSH is up (keys from the
+# healthy shared generation), gate OK (not FAIL), and the trial counter
+# stands exhausted on the ESP. The pending 9c record must have been
+# rejected (gate fallback, no retry) — not left pending forever.
+wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
+echo "PASS: scenario 9c — fallback slot healthy with no repair surgery (SSH up, unattended)"
+ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
+    || { echo "FAIL: scenario 9c — resident iscsi not active on the fallback (shared generation not consumed?)" >&2; exit 1; }
+echo "PASS: scenario 9c — resident app live on the fallback (shared generation consumed)"
+# Teardown (test hygiene, NOT recovery — recovery already proven above
+# by SSH-up with zero surgery): restore SITE_RELEASE, clean the panic
+# trial UKI + seed, converge healthy.
+ssh_root "sed -i 's/release: .*/release: ${SITE_RELEASE}/' /persist/user-persist/site.yaml" \
+    || { echo "FAIL: scenario 9c — cannot restore SITE_RELEASE" >&2; exit 1; }
+ssh_root "rm -rf /persist/test-base9c" 2>/dev/null || true
+ssh_root "rm -f /efi/EFI/Linux/*slot-b*.efi" 2>/dev/null || true
+ssh_root "systemctl start dxp4800-site-converge.path" 2>/dev/null || true
+RC9C_BEFORE="$(receipt_count)"
+wait_receipt_count "${RC9C_BEFORE}" 180 || exit 1
+echo "PASS: scenario 9c — teardown converged healthy (trial cleaned, SITE_RELEASE restored)"
+
 echo ""
-echo "ALL GITOPS QEMU SCENARIOS PASSED (1..9 + 9b counted fallback)"
+echo "ALL GITOPS QEMU SCENARIOS PASSED (1..9 + 9b counted fallback + 9c slot-specific unattended)"

@@ -6,10 +6,10 @@
 #   <system-persist>/current -> gen-NNN/  (or last-good when current dangles)
 #   gen/network/*.network      -> /run/systemd/network/
 #   gen/hostname               -> transient hostname
-#   gen/timezone               -> verified against the effective
-#     /etc/localtime chain (repaired when the fs allows; timedated
-#     reads the direct link with a single readlink, so no indirection
-#     is used — v257 has no SYSTEMD_ETC_LOCALTIME override)
+#   gen/timezone               -> bind-mounted over /etc/localtime
+#     (regular-file placeholder; timedated content-matches the bound
+#     bytes, glibc/timers interpret them; declaration edits take effect
+#     with no base redeploy)
 #   gen/userdb/*.user          -> /run/userdb/ (nss-systemd merges /run)
 #   gen/keys/<user> (0600)     -> /run/dxp4800/keys/ (sshd AuthorizedKeysFile)
 #   gen/gate/zfs-pools.conf    -> /run/dxp4800/zfs-pools.conf (boot gate)
@@ -74,6 +74,12 @@ record_event() { # $1 = true|false (degraded), $2 = detail
 }
 
 GEN_DIR=""
+gen_json_valid() { # $1 = candidate dir: generation.json exists, non-empty, parses as JSON object
+    local _gf="$1/generation.json"
+    [[ -f "${_gf}" && -s "${_gf}" ]] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); assert isinstance(d,dict) and d, "empty/non-object"' "${_gf}" 2>/dev/null
+}
 for link in current last-good; do
     if [[ -L "${SYS_PERSIST}/${link}" ]]; then
         target="$(readlink "${SYS_PERSIST}/${link}" 2>/dev/null || true)"
@@ -81,7 +87,7 @@ for link in current last-good; do
             /*) candidate="${target}" ;;
             *) candidate="${SYS_PERSIST}/${target}" ;;
         esac
-        if [[ -f "${candidate}/generation.json" ]]; then
+        if gen_json_valid "${candidate}"; then
             GEN_DIR="${candidate}"
             GEN_NAME="$(basename "${candidate}")"
             break
@@ -98,14 +104,17 @@ if [[ -z "${GEN_DIR}" ]]; then
     # never even be queued (the sender dies pre-enqueue with exit 2 and
     # the gate cursor never advances). Secrets land 0600 in tmpfs /run,
     # same handling as the generated path.
-    # sops lookup mirrors updater/site_generate.py (image ships /usr/bin/sops
-    # since alpha.14; the deploy fallback is legacy): PATH first, then the
-    # fallback. The age key is the fixed operator-placed file both decrypt
-    # paths share (never an environment hook). No test-hook env override:
-    # on a real host the decryptor must never move.
+    # sops lookup mirrors updater/site_generate.py (bundled-first supply
+    # chain, alpha.14 §2): the image ships /usr/bin/sops (pinned upstream
+    # bytes, hash-verified); PATH operator tooling second; the deploy
+    # fallback last. The age key is the fixed operator-placed file both
+    # decrypt paths share (never an environment hook). No test-hook env
+    # override: on a real host the decryptor must never move.
     if [[ -f "${PERSIST}/user-persist/secrets/notify.sops.yaml" ]]; then
         sops_bin=""
-        if command -v sops >/dev/null 2>&1; then
+        if [[ -x /usr/bin/sops ]]; then
+            sops_bin="/usr/bin/sops"
+        elif command -v sops >/dev/null 2>&1; then
             sops_bin="sops"
         elif [[ -x "${PERSIST}/deploy/tools/bin/sops" ]]; then
             sops_bin="${PERSIST}/deploy/tools/bin/sops"
@@ -150,18 +159,15 @@ if [[ -f "${GEN_DIR}/hostname" ]]; then
     fi
 fi
 
-# Timezone verification (alpha.14 §2): the slot's /etc/localtime is a
-# deploy-baked DIRECT zoneinfo link (an indirection would display empty
-# in `timedatectl`: v257 timedated resolves with a single readlink and
-# has no SYSTEMD_ETC_LOCALTIME override). Glibc follows the whole chain
-# for conversions, so maintenance timers interpret whatever the link
-# resolves to — which must equal the generation's declared zone.
-# Validated (plain zoneinfo name, file must exist); a stale bake
-# (bootstrap without the declaration TZ) is repaired here when the fs
-# allows (fixtures, installer chroots), and on a read-only slot the
-# repair fails LOUD (serial + gate-visible note) until the next base
-# deploy re-bakes it from the same declaration — never a silent skew,
-# never a boot failure.
+# Timezone application (alpha.14 §2 revised 2026-12-12: operator
+# rejected image-update-only TZ). The canonical source is the
+# generation's `timezone` record; the slot file is a regular-file
+# placeholder (image postinst seeds UTC bytes). Every boot bind-mounts
+# the declared zoneinfo over /etc/localtime — works on read-only slots
+# (mount, not write), timedated displays the zone by CONTENT match for
+# regular files, glibc/timers interpret the bound bytes. A declaration
+# TZ edit takes effect at the next converge/boot with no base redeploy;
+# the base bake is only the initial value for diskless boots.
 if [[ -f "${GEN_DIR}/timezone" ]]; then
     tz_want="$(tr -d ' \t\r\n' < "${GEN_DIR}/timezone" 2>/dev/null || true)"
     if [[ "${tz_want}" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ && -f "/usr/share/zoneinfo/${tz_want}" && ! -d "/usr/share/zoneinfo/${tz_want}" ]]; then
@@ -171,23 +177,32 @@ if [[ -f "${GEN_DIR}/timezone" ]]; then
         echo "dxp4800-early-config: invalid timezone '${tz_want}' (keeping image default)"
         tz_want=""
     fi
-    # Effective-zone verification: glibc follows the whole /etc/localtime
-    # chain, so maintenance timers interpret whatever it resolves to —
-    # which must be the declared zone. A stale bake (bootstrap without
-    # the declaration TZ) still disagrees here: repair the /etc symlink
-    # when the fs allows (fixtures, installer chroots); on a read-only
-    # slot the repair fails and the mismatch is LOUD (serial +
-    # gate-visible note) until the next base deploy re-bakes it from the
-    # same declaration — never silent.
     if [[ -n "${tz_want}" ]]; then
         etc_link="${DXP4800_ETC_LOCALTIME:-/etc/localtime}"
-        effective="$(readlink -f "${etc_link}" 2>/dev/null || true)"
-        if [[ "${effective}" != "/usr/share/zoneinfo/${tz_want}" ]]; then
-            if ln -sfn "/usr/share/zoneinfo/${tz_want}" "${etc_link}" 2>/dev/null; then
-                echo "dxp4800-early-config: fixed effective timezone to ${tz_want} (was ${effective:-missing})"
+        zone_src="/usr/share/zoneinfo/${tz_want}"
+        # Content check: already-correct (bound or seeded) needs no mount.
+        if cmp -s "${etc_link}" "${zone_src}" 2>/dev/null; then
+            echo "dxp4800-early-config: effective timezone already ${tz_want}"
+        else
+            # Ensure a file exists to bind over (placeholder may be a
+            # stale symlink from older bakes; replace with a regular file
+            # first where the fs allows — bind itself works over either).
+            if [[ -L "${etc_link}" ]]; then
+                rm -f "${etc_link}" 2>/dev/null || true
+                cp "${zone_src}" "${etc_link}" 2>/dev/null || true
+            fi
+            if mount --bind "${zone_src}" "${etc_link}" 2>/dev/null; then
+                echo "dxp4800-early-config: bind-mounted effective timezone ${tz_want}"
+                echo "dxp4800-early-config: bind-mounted effective timezone ${tz_want}" > /dev/console 2>/dev/null || true
+            elif [[ -n "${DXP4800_ETC_LOCALTIME:-}" ]] && cp -f "${zone_src}" "${etc_link}" 2>/dev/null; then
+                # Fixture fallback (test hook only): unprivileged test
+                # runs cannot mount --bind, so copy the bytes instead.
+                # Production never sets the hook — a mount failure there
+                # stays loud below. Content-identical, timedated matches.
+                echo "dxp4800-early-config: copied effective timezone ${tz_want} (fixture fallback, no bind)"
             else
-                echo "dxp4800-early-config: effective timezone is ${effective:-missing}, want ${tz_want} (read-only slot; corrected at next base deploy)"
-                echo "dxp4800-early-config: effective timezone is ${effective:-missing}, want ${tz_want} (read-only slot; corrected at next base deploy)" > /dev/console 2>/dev/null || true
+                echo "dxp4800-early-config: FAILED to bind-mount timezone ${tz_want} (effective zone stale)"
+                echo "dxp4800-early-config: FAILED to bind-mount timezone ${tz_want} (effective zone stale)" > /dev/console 2>/dev/null || true
             fi
         fi
     fi

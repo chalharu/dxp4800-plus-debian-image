@@ -459,14 +459,38 @@ SYS_PERSIST_DIR="${PERSIST_MNT}/system-persist"
 if [[ "${PERSIST_MNT}" == "/persist" ]] && ! findmnt -n "${PERSIST_MNT}" >/dev/null 2>&1; then
     # Capture-then-grep (never `btrfs ... | grep -q`: grep -q quitting early
     # kills the producer with SIGPIPE under pipefail — SC2337).
-    _SUBVOLS="$(btrfs subvolume list / 2>/dev/null || true)"
-    if [[ "$(findmnt -n -o FSTYPE / 2>/dev/null || echo unknown)" == "btrfs" ]] \
-        && command -v btrfs >/dev/null 2>&1 \
-        && grep -qE '(^|[ /])@persist$' <<< "${_SUBVOLS}"; then
-        if boot_counted_active; then
-            fail "persist ${PERSIST_MNT} is not mounted but @persist exists (mount failed; refusing to bless blind on a counted boot)"
+    # Fail-closed on unreadable subvolume list (minor): `btrfs subvolume
+    # list` failing (missing binary, IO error) used to fall through to the
+    # dir-persist branch and bless a fresh-install — on a btrfs root with
+    # an unmounted persist that hides a mount failure. Track the exit.
+    _SUBVOLS=""; _BTRFS_RC=0
+    if command -v btrfs >/dev/null 2>&1; then
+        _SUBVOLS="$(btrfs subvolume list / 2>/dev/null || true)"; _BTRFS_RC=$?
+        # `|| true` above masks the code; re-probe cheaply when empty.
+        if [[ -z "${_SUBVOLS}" ]]; then
+            btrfs subvolume list / >/dev/null 2>&1; _BTRFS_RC=$?
+        fi
+    else
+        _BTRFS_RC=127
+    fi
+    _ROOT_FSTYPE="$(findmnt -n -o FSTYPE / 2>/dev/null || echo unknown)"
+    if [[ "${_ROOT_FSTYPE}" == "btrfs" ]]; then
+        if [[ ${_BTRFS_RC} -ne 0 ]]; then
+            # Cannot prove @persist absence on a btrfs root — never bless
+            # blind on a counted boot; stay loud uncounted.
+            if boot_counted_active; then
+                fail "persist ${PERSIST_MNT} is not mounted and subvolume list failed (rc=${_BTRFS_RC}; refusing to bless blind on a counted boot)"
+            else
+                log "persist ${PERSIST_MNT} is not mounted and subvolume list failed (rc=${_BTRFS_RC}; continuing uncounted, no trial consumed)"
+            fi
+        elif grep -qE '(^|[ /])@persist$' <<< "${_SUBVOLS}"; then
+            if boot_counted_active; then
+                fail "persist ${PERSIST_MNT} is not mounted but @persist exists (mount failed; refusing to bless blind on a counted boot)"
+            else
+                log "persist ${PERSIST_MNT} is not mounted but @persist exists (mount failed; continuing uncounted, no trial consumed)"
+            fi
         else
-            log "persist ${PERSIST_MNT} is not mounted but @persist exists (mount failed; continuing uncounted, no trial consumed)"
+            log "persist ${PERSIST_MNT} is not a mount and no @persist subvolume exists (dir-persist image; continuing)"
         fi
     else
         log "persist ${PERSIST_MNT} is not a mount and no @persist subvolume exists (dir-persist image; continuing)"
@@ -480,9 +504,17 @@ if [[ -d "${SYS_PERSIST_DIR}" ]]; then
                 /*) _candidate="${_target}" ;;
                 *) _candidate="${SYS_PERSIST_DIR}/${_target}" ;;
             esac
-            if [[ -f "${_candidate}/generation.json" ]]; then
-                GEN_OK=1
-                break
+            # Content check (minor): existence alone passes an empty or
+            # corrupt receipt through as "usable". Require non-empty,
+            # JSON-parses-to-object — same bar as early-config.
+            if [[ -f "${_candidate}/generation.json" && -s "${_candidate}/generation.json" ]]; then
+                if command -v python3 >/dev/null 2>&1 \
+                    && python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); assert isinstance(d,dict) and d' "${_candidate}/generation.json" 2>/dev/null; then
+                    GEN_OK=1
+                    break
+                else
+                    log "generation ${_candidate} has unreadable generation.json (skipping link ${_link})"
+                fi
             fi
         fi
     done

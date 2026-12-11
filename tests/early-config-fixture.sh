@@ -64,9 +64,9 @@ grep -q "hostname nas102" "${TMP}/calls" || fail "happy: hostname not set"
 # /etc/localtime chain is aimed at it (repaired here: the scratch link
 # starts missing).
 grep -q "timezone Asia/Tokyo" "${TMP}/out1" || fail "happy: no timezone note"
-[[ "$(readlink "${TMP}/etc-localtime")" == "/usr/share/zoneinfo/Asia/Tokyo" ]] \
-    || fail "happy: effective timezone not aimed at Asia/Tokyo"
-grep -q "fixed effective timezone to Asia/Tokyo" "${TMP}/out1" \
+cmp -s "${TMP}/etc-localtime" "/usr/share/zoneinfo/Asia/Tokyo" \
+    || fail "happy: effective timezone bytes not Asia/Tokyo"
+grep -qE "bind-mounted effective timezone Asia/Tokyo|copied effective timezone Asia/Tokyo" "${TMP}/out1" \
     || fail "happy: no effective repair note"
 [[ -f "${RUN}/userdb/siteadmin.user" ]] || fail "happy: userdb"
 [[ -f "${RUN}/userdb/1600.user" ]] || fail "happy: userdb uid alias"
@@ -159,12 +159,12 @@ rm -rf "${NORMAL}"
 seed_generation gen-tz
 printf '../../etc/evil\n' > "${SYS_PERSIST}/gen-tz/timezone"
 rm -f "${TMP}/etc-localtime"
-ln -s "../usr/share/zoneinfo/Etc/UTC" "${TMP}/etc-localtime"
+cp "/usr/share/zoneinfo/Etc/UTC" "${TMP}/etc-localtime"
 rm -rf "${RUN}"
 mkdir -p "${RUN}"
 "${EARLY}" > "${TMP}/out7" 2>&1 || fail "timezone-traversal: boot must not fail"
-[[ "$(readlink "${TMP}/etc-localtime")" == "../usr/share/zoneinfo/Etc/UTC" ]] \
-    || fail "timezone-traversal: hostile link escaped"
+cmp -s "${TMP}/etc-localtime" "/usr/share/zoneinfo/Etc/UTC" \
+    || fail "timezone-traversal: hostile bytes escaped"
 grep -q "invalid timezone" "${TMP}/out7" || fail "timezone-traversal: no invalid note"
 
 # 8. effective-zone repair (alpha.14 §2): a stale direct bake gets aimed
@@ -172,13 +172,13 @@ grep -q "invalid timezone" "${TMP}/out7" || fail "timezone-traversal: no invalid
 # note instead of a silent skew.
 seed_generation gen-eff
 rm -f "${TMP}/etc-localtime"
-ln -s "../usr/share/zoneinfo/Etc/UTC" "${TMP}/etc-localtime"
+cp "/usr/share/zoneinfo/Etc/UTC" "${TMP}/etc-localtime"
 rm -rf "${RUN}"
 mkdir -p "${RUN}"
 "${EARLY}" > "${TMP}/out8" 2>&1 || fail "effective-tz: boot must not fail"
-[[ "$(readlink "${TMP}/etc-localtime")" == "/usr/share/zoneinfo/Asia/Tokyo" ]] \
-    || fail "effective-tz: stale direct link not repaired"
-grep -q "fixed effective timezone to Asia/Tokyo" "${TMP}/out8" \
+cmp -s "${TMP}/etc-localtime" "/usr/share/zoneinfo/Asia/Tokyo" \
+    || fail "effective-tz: stale bytes not repaired"
+grep -qE "bind-mounted effective timezone Asia/Tokyo|copied effective timezone Asia/Tokyo" "${TMP}/out8" \
     || fail "effective-tz: no repair note"
 # Read-only parent: the repair fails and the skew is loud, never silent.
 # (Unprivileged only: root bypasses directory perms, so the read-only
@@ -186,17 +186,19 @@ grep -q "fixed effective timezone to Asia/Tokyo" "${TMP}/out8" \
 # mounts, which no uid can write through.)
 if [[ "$(id -u)" -ne 0 ]]; then
     mkdir -p "${TMP}/rodir"
-    ln -s "../usr/share/zoneinfo/Etc/UTC" "${TMP}/rodir/localtime"
+    cp "/usr/share/zoneinfo/Etc/UTC" "${TMP}/rodir/localtime"
+    chmod 444 "${TMP}/rodir/localtime"
     chmod 555 "${TMP}/rodir"
     export DXP4800_ETC_LOCALTIME="${TMP}/rodir/localtime"
     rm -rf "${RUN}"
     mkdir -p "${RUN}"
     "${EARLY}" > "${TMP}/out8b" 2>&1 || fail "effective-tz-ro: boot must not fail"
-    [[ "$(readlink "${TMP}/rodir/localtime")" == "../usr/share/zoneinfo/Etc/UTC" ]] \
-        || fail "effective-tz-ro: read-only link must stay untouched"
-    grep -q "read-only slot; corrected at next base deploy" "${TMP}/out8b" \
+    cmp -s "${TMP}/rodir/localtime" "/usr/share/zoneinfo/Etc/UTC" \
+        || fail "effective-tz-ro: read-only bytes must stay untouched"
+    grep -q "FAILED to bind-mount timezone Asia/Tokyo" "${TMP}/out8b" \
         || fail "effective-tz-ro: no loud skew note"
     chmod 755 "${TMP}/rodir"
+    chmod 644 "${TMP}/rodir/localtime" || true
     export DXP4800_ETC_LOCALTIME="${TMP}/etc-localtime"
 fi
 

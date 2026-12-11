@@ -629,14 +629,13 @@ def gen_notify(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
 
 
 def gen_timezone(data: dict) -> dict[str, tuple[bytes, int]]:
-    """Timezone record (audit only): the effective zone comes from the
-    slot-baked direct link (update.sh TIMEZONE), NOT from this file.
-    A declaration-only TZ edit without a base redeploy does not take
-    effect on read-only slots (spec: TZ changes ride a base deploy).
-    Early boot + converge verify the effective /etc/localtime chain and
-    report drift loudly (quiet note, never a perpetual full converge).
-    No indirection: v257 timedated has no SYSTEMD_ETC_LOCALTIME
-    override, so an indirection would display empty (v257 sources).
+    """Timezone record (canonical source, revised 2026-12-12).
+
+    The effective zone is bind-mounted from this record on every boot
+    (early-config) and every converge: the slot file is a regular-file
+    placeholder, timedated content-matches the bound bytes, glibc and
+    timers interpret them. A declaration-only TZ edit takes effect with
+    no base redeploy. The base bake is only the initial value.
     """
     tz = data["system"]["timezone"]
     return {"timezone": ((tz + "\n").encode(), 0o644)}

@@ -251,24 +251,20 @@ names because the fetch allowlist carries exactly those files:
 
 ## Timezone
 
-`system.timezone` is baked at base deploy (spec): the deploy writes
-the direct `/etc/localtime` link while the slot is still writable
-(`TIMEZONE` set — GitOps base deploys always pass the declaration
-zone; unset keeps the image default). A declaration-only TZ edit
-without a base redeploy does NOT take effect on read-only slots — the
-operator bumps `base_image.release` (same bytes, new generation) to
-re-bake it. Early boot plus converge verify the effective
-`/etc/localtime` chain against the declaration every run and report a
-mismatch loudly (quiet receipt note on the no-change path, never a
-perpetual full converge), repairing only where the fs allows
-(installer chroots, fixtures). No indirection is used: v257 timedated
-resolves `/etc/localtime` with a single readlink and has no
-SYSTEMD_ETC_LOCALTIME override (verified against the v257 sources), so
-an indirection would display empty in `timedatectl` on an otherwise
-correct host — while the direct link keeps glibc (timers, `date`) and
-the display correct with zero boot-time moving parts. QEMU TZ asserts
-prove the baked link, not generation-driven TZ (the generation carries
-a `timezone` record for audit; the effective zone comes from the slot).
+`system.timezone` is canonical in the generation (spec, revised
+2026-12-12: the operator rejected image-update-only TZ). The slot file
+`/etc/localtime` is a regular-file placeholder (the image postinst seeds
+UTC bytes; a base deploy copies the declared zoneinfo bytes as the
+initial value). Every boot (early-config) and every converge
+bind-mounts `/usr/share/zoneinfo/<tz>` over `/etc/localtime` — a mount,
+not a write, so it works on read-only slots. `timedated` displays the
+zone by CONTENT match when the path is a regular file, glibc and
+maintenance timers interpret the bound bytes. A declaration-only TZ edit
+takes effect at the next converge/boot with no base redeploy; converge
+re-binds, nudges `systemd-timedated`, and restarts the declaration
+timers to re-evaluate their schedules. QEMU `timedatectl` asserts prove
+the generation-driven zone (bind-mounted bytes), and the generation
+carries the `timezone` record as the source of truth.
 
 ## Declared-item consumption matrix
 
@@ -278,7 +274,7 @@ early boot populates `/run` from it, services read `/run` only):
 | Declared item | Consumed by |
 | --- | --- |
 | `system.hostname` | transient hostname at early boot |
-| `system.timezone` | deploy-baked link + early-config/converge effective repair (fast path included) |
+| `system.timezone` | generation-canonical bind-mount (early-config + converge; timedated content-match, timers re-evaluated) |
 | `system.admin` | userdb drop-ins, `/run/dxp4800/keys` for sshd |
 | `system.network` | `/run/systemd/network` via early boot |
 | `system.zfs_arc_max` | modprobe default |

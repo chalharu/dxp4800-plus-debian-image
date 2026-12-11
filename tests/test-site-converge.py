@@ -338,14 +338,17 @@ class ConvergeCase(unittest.TestCase):
         self.assertIn("no-change", proc.stdout)
 
     def test_timezone_link_applied_live(self):
-        # Alpha.14 §2: converge aims the effective /etc/localtime chain
-        # at the declared zone (repairing a stale bake when the fs
-        # allows). The hook path keeps the test host's real /etc/localtime
-        # untouched.
+        # Alpha.14 §2 revised: converge bind-mounts (fixture: copies) the
+        # effective /etc/localtime bytes to the declared zone. The hook
+        # path keeps the test host's real /etc/localtime untouched.
         config = self.write_config(base_doc())
         self.assertEqual(self.run_converge(config).returncode, 0)
         hook = os.path.join(self.tmp, "etc-localtime")
-        self.assertEqual(os.readlink(hook), "/usr/share/zoneinfo/Asia/Tokyo")
+        with open(hook, "rb") as fh:
+            hooked = fh.read()
+        with open("/usr/share/zoneinfo/Asia/Tokyo", "rb") as fh:
+            wanted = fh.read()
+        self.assertEqual(hooked, wanted)
 
     def test_timezone_drift_stays_quiet_with_loud_note(self):
         # M-3: an unrepairable drift (read-only slot analogue is not
@@ -363,12 +366,19 @@ class ConvergeCase(unittest.TestCase):
         self.assertTrue(receipts[-1].endswith("-nochange.json"), receipts[-1])
         hook = os.path.join(self.tmp, "etc-localtime")
         os.remove(hook)
-        os.symlink("/usr/share/zoneinfo/UTC", hook)
-        # Fixture fs is writable, so the normal path repairs the link
+        with open("/usr/share/zoneinfo/UTC", "rb") as fh:
+            utc_bytes = fh.read()
+        with open(hook, "wb") as fh:
+            fh.write(utc_bytes)
+        # Fixture fs is writable, so the normal path repairs the bytes
         # (first drift run is mutating) …
         proc = self.run_converge(config)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-        self.assertEqual(os.readlink(hook), "/usr/share/zoneinfo/Asia/Tokyo")
+        with open(hook, "rb") as fh:
+            hooked = fh.read()
+        with open("/usr/share/zoneinfo/Asia/Tokyo", "rb") as fh:
+            wanted = fh.read()
+        self.assertEqual(hooked, wanted)
         # … and the run after the repair is quiet again (no perpetual
         # full converge once the effective zone matches).
         proc = self.run_converge(config)
@@ -379,12 +389,15 @@ class ConvergeCase(unittest.TestCase):
             self.assertNotIn("drift", _json.load(fh).get("notes", []).__str__())
 
     def test_effective_timezone_fixed_when_writable(self):
-        # Alpha.14 §2: a stale /etc/localtime bake gets re-aimed at the
-        # declared zone when the fs allows (installer chroots, fixtures).
+        # Alpha.14 §2 revised: a stale /etc/localtime bake gets the
+        # declared bytes (bind in production, copy in fixtures).
         # The hook path keeps the test host's real /etc/localtime
         # untouched (PM-8: production always reads the real path).
         hook = os.path.join(self.tmp, "etc-localtime")
-        os.symlink("../usr/share/zoneinfo/Etc/UTC", hook)
+        with open("/usr/share/zoneinfo/Etc/UTC", "rb") as fh:
+            utc_bytes = fh.read()
+        with open(hook, "wb") as fh:
+            fh.write(utc_bytes)
         env = dict(self.env)
         env["DXP4800_ETC_LOCALTIME"] = hook
         config = self.write_config(base_doc())
@@ -396,9 +409,79 @@ class ConvergeCase(unittest.TestCase):
             env=env,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-        self.assertEqual(
-            os.readlink(hook), "/usr/share/zoneinfo/Asia/Tokyo"
+        with open(hook, "rb") as fh:
+            hooked = fh.read()
+        with open("/usr/share/zoneinfo/Asia/Tokyo", "rb") as fh:
+            wanted = fh.read()
+        self.assertEqual(hooked, wanted)
+
+    def test_phase_zero_order_network_before_base_and_pull(self):
+        # M-1 recovery order: generation swap + early-config replay +
+        # networkd restart run BEFORE base fetch and app pull. A recovery
+        # host with no generation has no declared network yet — fetching
+        # first would fail before the swap that provides it. Assert the
+        # call order hermetically (the live half is scenario 8).
+        import hashlib as _hashlib
+        import json as _json
+        import tarfile as _tarfile
+
+        stub = os.path.join(self.bin, "early-config")
+        with open(stub, "w") as fh:
+            fh.write("#!/usr/bin/env bash\n")
+            fh.write(f'echo "early-config replay $@" >> "{self.calls}"\n')
+            fh.write("exit 0\n")
+        os.chmod(stub, 0o755)
+        env = dict(self.env)
+        env["DXP4800_EARLY_CONFIG_BIN"] = stub
+        # First converge to establish baseline state.
+        config = self.write_config(base_doc())
+        proc = subprocess.run(
+            [sys.executable, CONVERGE, "--config", config],
+            capture_output=True, text=True, check=False, env=env,
         )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        open(self.calls, "w").close()
+        # Second run: network change (forces phase-0 restart) + new base
+        # (forces fetch/deploy) + new app digest (forces pull).
+        self.env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"
+        env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"
+        release_dir = os.path.join(self.tmp, "rel", "v0.1.0-alpha.99")
+        os.makedirs(release_dir, exist_ok=True)
+        tarball = os.path.join(release_dir, "dxp4800-host_0.1.0-alpha.99.tar.gz")
+        with _tarfile.open(tarball, "w:gz"):
+            pass
+        with open(tarball, "rb") as fh:
+            hexsum = _hashlib.sha256(fh.read()).hexdigest()
+        with open(os.path.join(release_dir, "SHA256SUMS"), "w") as fh:
+            fh.write(f"{hexsum}  dxp4800-host_0.1.0-alpha.99.tar.gz\n")
+        env["DXP4800_RELEASE_BASE_URL"] = "file://" + os.path.join(self.tmp, "rel")
+        doc = base_doc()
+        doc["base_image"]["release"] = "v0.1.0-alpha.99"
+        doc["system"]["network"]["interfaces"]["enp6s0"]["address"] = "203.0.113.99/24"
+        doc["apps"][0]["image"] = f"ghcr.io/chalharu/dxp4800-smart@sha256:{'e' * 64}"
+        config2 = self.write_config(doc)
+        proc = subprocess.run(
+            [sys.executable, CONVERGE, "--config", config2],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        with open(self.calls, encoding="utf-8") as fh:
+            calls = fh.read()
+        # All three phases must have run.
+        self.assertIn("early-config replay", calls)
+        self.assertIn("restart systemd-networkd.service", calls)
+        self.assertIn("update-slot --slot auto --image", calls)
+        self.assertIn("podman pull", calls)
+        # Order: replay + networkd restart BEFORE base fetch/deploy AND
+        # before the app pull. A pull-before-network order would fail on
+        # a recovery host with no declared network yet.
+        replay_pos = calls.index("early-config replay")
+        net_pos = calls.index("restart systemd-networkd.service")
+        slot_pos = calls.index("update-slot --slot auto --image")
+        pull_pos = calls.index("podman pull")
+        self.assertLess(replay_pos, net_pos, "replay must precede networkd restart")
+        self.assertLess(net_pos, slot_pos, "networkd restart must precede base deploy")
+        self.assertLess(net_pos, pull_pos, "networkd restart must precede app pull")
 
     def test_boot_completeness_replay(self):
         # Alpha.14 §1: a converge that swaps the generation replays

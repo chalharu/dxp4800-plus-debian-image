@@ -521,14 +521,14 @@ while true; do
         fi
         # Site network identity must arrive via the deploy (alpha.9
         # problem 7): the fixture .network file lands byte-identical in
-        # the slot, /etc/localtime is the DIRECT zoneinfo link (the
-        # fixture declares TIMEZONE, so no indirection is baked and no
-        # generation is needed), and timedatectl reports the declared
+        # the slot, /etc/localtime is the zoneinfo BYTES (regular-file
+        # seed; the fixture declares TIMEZONE so no generation is needed
+        # for the initial value), and timedatectl reports the declared
         # zone in the guest.
         NET_PROBE="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
             -o BatchMode=yes -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
-            "admin@127.0.0.1" "grep -qx 'Name=nonexistent99' /etc/systemd/network/10-test-site.network && test \"\$(readlink /etc/localtime)\" = '../usr/share/zoneinfo/Asia/Tokyo' && test \"\$(timedatectl show -p Timezone --value 2>/dev/null)\" = 'Asia/Tokyo' && echo NETIDENT_OK" 2>/dev/null || true)"
+            "admin@127.0.0.1" "grep -qx 'Name=nonexistent99' /etc/systemd/network/10-test-site.network && cmp -s /etc/localtime /usr/share/zoneinfo/Asia/Tokyo && test \"\$(timedatectl show -p Timezone --value 2>/dev/null)\" = 'Asia/Tokyo' && echo NETIDENT_OK" 2>/dev/null || true)"
         if grep -qx 'NETIDENT_OK' <<< "${NET_PROBE}"; then
             echo "PASS: site network file + Asia/Tokyo effective timezone in guest"
         else

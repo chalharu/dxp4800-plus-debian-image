@@ -487,7 +487,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "  [dry-run] no MOUNTPOINT_DIRS declared; no skeleton dirs created"
     fi
     if [[ -n "${TIMEZONE}" ]]; then
-        echo "  [dry-run] set ${TARGET_SUBVOL}/etc/localtime -> ../usr/share/zoneinfo/${TIMEZONE} (validated against the slot's zoneinfo; works with no generation)"
+        echo "  [dry-run] seed ${TARGET_SUBVOL}/etc/localtime with zoneinfo ${TIMEZONE} bytes (regular file; live bind-mount canonical)"
     else
         echo "  [dry-run] no TIMEZONE declared; slot keeps the image default"
     fi
@@ -665,23 +665,25 @@ echo "==> ensuring @persist carries the machine hostid"
 seed_slot_hostid "${MNT}/@persist"
 
 # Site network identity (alpha.9, validated above): install the declared
-# .network files and link the timezone while the slot is still writable.
-# Always the direct zoneinfo link when TIMEZONE is set (works with no
-# generation; timedated reads it with a single readlink, so the display
-# needs no bridge). TIMEZONE empty keeps the image default. No
-# indirection is used (alpha.14 §2): v257 timedated has no
-# SYSTEMD_ETC_LOCALTIME override, so an indirection would display empty
-# even with the link aimed correctly. A stale bake (bootstrap without
-# the declaration TZ) cannot be fixed live on a read-only slot;
-# early-config and converge detect it loudly and repair wherever the fs
-# allows, and the next base deploy re-bakes it from the same declaration.
+# .network files and seed the timezone while the slot is still writable.
+# The slot file is a REGULAR FILE copy (not a symlink): the image ships
+# /etc/localtime as a plain-file placeholder (postinst), timedated
+# displays the zone by CONTENT match (v257 reads the file bytes when the
+# path is not a symlink), and early-config/converge bind-mount the
+# declared zoneinfo over it on every boot/run — so a declaration-only TZ
+# edit takes effect with no base redeploy even on read-only slots. The
+# bake is the initial value (works with no generation); the canonical
+# source is the generation's `timezone` record. TIMEZONE empty keeps the
+# image default. No symlink/indirection is used: a stale bake is fixed
+# live via bind-mount, never requiring a redeploy.
 if [[ -n "${TIMEZONE}" ]]; then
-    echo "==> setting slot timezone to ${TIMEZONE}"
+    echo "==> setting slot timezone to ${TIMEZONE} (regular-file seed; live bind-mount canonical)"
     ZONEINFO="${MNT}/${TARGET_SUBVOL}/usr/share/zoneinfo/${TIMEZONE}"
     [[ -e "${ZONEINFO}" && ! -d "${ZONEINFO}" ]] \
         || { echo "error: zoneinfo '${TIMEZONE}' missing in the deployed slot (${ZONEINFO} absent)" >&2; exit 1; }
     rm -f "${MNT}/${TARGET_SUBVOL}/etc/localtime"
-    ln -s "../usr/share/zoneinfo/${TIMEZONE}" "${MNT}/${TARGET_SUBVOL}/etc/localtime"
+    cp "${ZONEINFO}" "${MNT}/${TARGET_SUBVOL}/etc/localtime"
+    chmod 644 "${MNT}/${TARGET_SUBVOL}/etc/localtime"
 fi
 if (( ${#NET_FILES[@]} > 0 )); then
     echo "==> installing site network files (${#NET_FILES[@]} file(s))"

@@ -879,19 +879,29 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     # Drift guard: a matching generation is not enough — a stopped or
     # missing long-running unit (hand-stopped, failed) or an inactive
     # declaration timer must be repaired, not skipped as "no-change".
-    # Timezone drift explicitly does NOT block the fast path (M-3): the
-    # slot's /etc/localtime is baked at base deploy (read-only slots
-    # cannot be repaired live), so treating an unrepairable drift as
-    # dirty would force a full mutating converge on EVERY run forever.
-    # The drift is recorded loudly on the quiet receipt instead, until a
-    # base redeploy re-bakes the link (TZ changes take effect via base
-    # deploy — see docs/site-yaml.md).
+    # Timezone drift does NOT block the fast path (M-3 revised
+    # 2026-12-12): the effective zone is bind-mounted from the
+    # generation (works on read-only slots), so the drift is repaired
+    # live here and the run stays quiet — a declaration-only TZ edit
+    # takes effect with no base redeploy, no full mutating converge.
     want_tz = data["system"]["timezone"]
     if os.environ.get("DXP4800_ALLOW_ENV") == "1":
         tz_etc_link = os.environ.get("DXP4800_ETC_LOCALTIME", "/etc/localtime")
     else:
         tz_etc_link = "/etc/localtime"
-    tz_drifted = os.path.realpath(tz_etc_link) != f"/usr/share/zoneinfo/{want_tz}"
+    want_target = f"/usr/share/zoneinfo/{want_tz}"
+
+    def _tz_content_matches() -> bool:
+        try:
+            with open(tz_etc_link, "rb") as fh:
+                current = fh.read()
+            with open(want_target, "rb") as fh:
+                want = fh.read()
+            return current == want
+        except OSError:
+            return False
+
+    tz_drifted = not _tz_content_matches()
     if (
         last_decl_sha == yaml_sha
         and not changed
@@ -950,31 +960,53 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             drifted.append(f"timers:{','.join(sorted(timer_drifted))}")
         if not drifted:
             if tz_drifted:
-                # Best-effort live repair on the quiet path (fixtures,
-                # installer chroots): a writable link is re-aimed now so
-                # the drift does not persist; a read-only slot keeps the
-                # loud note until the next base deploy re-bakes it. Either
-                # way the run stays quiet (no perpetual full converge).
+                # Live repair on the quiet path via bind-mount (works on
+                # read-only slots — mount, not write). A declaration-only
+                # TZ edit lands here: re-bind, note it, stay quiet.
                 try:
-                    want_target = f"/usr/share/zoneinfo/{want_tz}"
                     if os.path.isfile(want_target):
-                        tmp_etc = f"{tz_etc_link}.tmp-{os.getpid()}"
-                        if os.path.islink(tmp_etc) or os.path.exists(tmp_etc):
-                            os.remove(tmp_etc)
-                        os.symlink(want_target, tmp_etc)
-                        os.replace(tmp_etc, tz_etc_link)
-                        receipt["notes"].append(
-                            f"effective timezone fixed on quiet path: {want_tz}"
+                        bind_proc = subprocess.run(
+                            ["mount", "--bind", want_target, tz_etc_link],
+                            capture_output=True,
+                            text=True,
+                            check=False,
                         )
+                        if bind_proc.returncode == 0:
+                            receipt["notes"].append(
+                                f"effective timezone bind-mounted on quiet path: {want_tz}"
+                            )
+                        elif os.environ.get("DXP4800_ALLOW_ENV") == "1":
+                            # Fixture fallback: unprivileged test runs
+                            # cannot mount --bind; copy bytes instead.
+                            try:
+                                with open(want_target, "rb") as _src:
+                                    _bytes = _src.read()
+                                with open(tz_etc_link, "wb") as _dst:
+                                    _dst.write(_bytes)
+                                receipt["notes"].append(
+                                    f"effective timezone copied on quiet path "
+                                    f"(fixture fallback, no bind): {want_tz}"
+                                )
+                            except OSError as _exc:
+                                receipt["notes"].append(
+                                    f"effective timezone bind failed on quiet path "
+                                    f"({(bind_proc.stderr or '').strip()[:120]}); "
+                                    f"want {want_tz} ({_exc})"
+                                )
+                        else:
+                            receipt["notes"].append(
+                                f"effective timezone bind failed on quiet path "
+                                f"({(bind_proc.stderr or '').strip()[:120]}); "
+                                f"want {want_tz}"
+                            )
                     else:
                         receipt["notes"].append(
                             f"live timezone skipped: {want_target} absent on this host"
                         )
-                except OSError:
+                except OSError as exc:
                     receipt["notes"].append(
-                        f"effective timezone drift: {os.path.realpath(tz_etc_link)} "
-                        f"!= /usr/share/zoneinfo/{want_tz} "
-                        "(read-only slot; corrected at next base deploy)"
+                        f"effective timezone bind failed on quiet path: {exc} "
+                        f"(want {want_tz})"
                     )
             log("no-change converge (declaration already applied)")
             if pending_cleared:
@@ -1291,49 +1323,108 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             )
         # (Network was already restarted in phase 0 before any fetch;
         # no second restart here — one application per converge.)
-        # PM-4: timezone is kept effective (alpha.14 §2). Glibc follows
-        # the whole /etc/localtime chain, so maintenance timers interpret
-        # whatever it resolves to — which must be the declared zone. The
-        # deploy bakes the direct link; a stale bake (bootstrap without
-        # the declaration TZ) still disagrees here. Repair the /etc
-        # symlink itself when the fs allows (installer chroots,
-        # fixtures); on a read-only slot the repair fails and the
-        # mismatch is LOUD (receipt note) until the next base deploy
-        # re-bakes it from the same declaration — never a silent skew,
-        # never fatal to the converge. The apply fires not only when the
-        # generated file changed but whenever the effective zone
-        # disagrees with the declaration. The etc path is a test hook
-        # only with DXP4800_ALLOW_ENV=1 (PM-8: production always reads
-        # the real /etc/localtime). No indirection is used: v257
-        # timedated resolves /etc/localtime with a single readlink and
-        # has no SYSTEMD_ETC_LOCALTIME override, so an indirection would
-        # display empty in `timedatectl` on an otherwise correct host.
+        # PM-4: timezone canonical is the generation (alpha.14 §2 revised
+        # 2026-12-12). The slot file is a regular-file placeholder;
+        # effective zone is bind-mounted from the declared zoneinfo —
+        # works on read-only slots, timedated content-matches the bytes,
+        # glibc/timers interpret them. A declaration TZ edit re-binds
+        # here (no base redeploy), then timedated + timers re-evaluate.
+        # The apply fires when the generated record changed OR the live
+        # bytes disagree. The etc path is a test hook only with
+        # DXP4800_ALLOW_ENV=1 (PM-8: production always reads the real
+        # /etc/localtime).
         want_target = f"/usr/share/zoneinfo/{want_tz}"
         if os.environ.get("DXP4800_ALLOW_ENV") == "1":
             etc_link = os.environ.get("DXP4800_ETC_LOCALTIME", "/etc/localtime")
         else:
             etc_link = "/etc/localtime"
-        effective = os.path.realpath(etc_link)
-        if "timezone" in changed or effective != want_target:
+
+        def _tz_bytes_match() -> bool:
+            try:
+                with open(etc_link, "rb") as fh:
+                    current = fh.read()
+                with open(want_target, "rb") as fh:
+                    want = fh.read()
+                return current == want
+            except OSError:
+                return False
+
+        tz_rebound = False
+        if "timezone" in changed or not _tz_bytes_match():
             zone_file = want_target
             if os.path.isfile(zone_file):
                 try:
-                    tmp_etc = f"{etc_link}.tmp-{os.getpid()}"
-                    if os.path.islink(tmp_etc) or os.path.exists(tmp_etc):
-                        os.remove(tmp_etc)
-                    os.symlink(want_target, tmp_etc)
-                    os.replace(tmp_etc, etc_link)
-                    receipt["notes"].append(f"effective timezone fixed: {want_tz}")
+                    bind_proc = subprocess.run(
+                        ["mount", "--bind", want_target, etc_link],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if bind_proc.returncode == 0:
+                        receipt["notes"].append(
+                            f"effective timezone bind-mounted: {want_tz}"
+                        )
+                        tz_rebound = True
+                    elif os.environ.get("DXP4800_ALLOW_ENV") == "1":
+                        try:
+                            with open(want_target, "rb") as _src:
+                                _bytes = _src.read()
+                            with open(etc_link, "wb") as _dst:
+                                _dst.write(_bytes)
+                            receipt["notes"].append(
+                                f"effective timezone copied "
+                                f"(fixture fallback, no bind): {want_tz}"
+                            )
+                            tz_rebound = True
+                        except OSError as _exc:
+                            receipt["notes"].append(
+                                "effective timezone bind failed: "
+                                f"{(bind_proc.stderr or '').strip()[:200]} "
+                                f"(want {want_tz}: {_exc})"
+                            )
+                    else:
+                        receipt["notes"].append(
+                            "effective timezone bind failed: "
+                            f"{(bind_proc.stderr or '').strip()[:200]} "
+                            f"(want {want_tz})"
+                        )
                 except OSError as exc:
                     receipt["notes"].append(
-                        "effective timezone is "
-                        f"{effective or 'missing'}, want {want_tz} "
-                        f"(read-only slot; corrected at next base deploy: {exc})"
+                        f"effective timezone bind failed: {exc} (want {want_tz})"
                     )
             else:
                 receipt["notes"].append(
                     f"live timezone skipped: {zone_file} absent on this host"
                 )
+        if tz_rebound:
+            # Re-evaluate consumers of the zone: timedated re-reads the
+            # file on demand, but nudge it; timers interpret OnCalendar
+            # in the system zone — restart the declaration timers so a
+            # TZ-only edit reschedules without a reboot (loud path below
+            # starts any that are down; already-active ones are
+            # restarted here to pick up the new zone).
+            with contextlib.suppress(RuntimeError, OSError):
+                subprocess.run(
+                    [SYSTEMCTL, "try-restart", "systemd-timedated.service"],
+                    capture_output=True,
+                    check=False,
+                )
+            for _unit in (
+                "dxp4800-site-fetch.timer",
+                "dxp4800-scrub.timer",
+                "dxp4800-tempmon.timer",
+                "dxp4800-smart-collect.timer",
+                "dxp4800-borg-backup.timer",
+            ):
+                with contextlib.suppress(RuntimeError, OSError):
+                    probe = subprocess.run(
+                        [SYSTEMCTL, "is-active", "--quiet", _unit],
+                        capture_output=True,
+                        check=False,
+                    )
+                    if probe.returncode == 0:
+                        run_cmd([SYSTEMCTL, "restart", _unit], f"re-zone {_unit}")
+                        receipt["notes"].append(f"timer re-zoned: {_unit}")
         # Changed timers take effect without a reboot: the wants symlinks
         # only fire at timers.target, so start explicitly those that are not
         # already active. LOUD: a timer that cannot start is a failed
