@@ -67,8 +67,10 @@ apps:
   # capabilities, user, volumes, ports and exec are declaration-fixed in
   # tools/tool-images/dxp4800-<name>.app.yaml — never overridden here.
   # Digests are pinned (integrity); the operator writes them back after
-  # the GHCR publish (CI never writes). PLACEHOLDER digests below
-  # (all-zero) are rejected by validation — they only document the shape.
+  # the GHCR publish (CI never writes). All-zero PLACEHOLDER digests below
+  # only document the shape: they are rejected for enabled apps, and
+  # accepted only as an explicit "not yet pinned" marker for disabled
+  # apps (converge renders nothing for a disabled app).
   - name: smart
     image: ghcr.io/chalharu/dxp4800-smart@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: true

@@ -78,6 +78,10 @@ def valid_doc():
 
 
 class TestSiteSchema(unittest.TestCase):
+    def assert_valid(self, doc):
+        errors = site_schema.validate(doc)
+        self.assertEqual(errors, [], f"expected clean, got {errors}")
+
     def assert_invalid(self, doc, needle):
         errors = site_schema.validate(doc)
         self.assertTrue(errors, f"expected failure containing {needle!r}, got clean")
@@ -175,6 +179,21 @@ class TestSiteSchema(unittest.TestCase):
     def test_placeholder_digest_rejected(self):
         doc = valid_doc()
         doc["apps"][0]["image"] = "ghcr.io/chalharu/dxp4800-smart@sha256:" + "0" * 64
+        self.assert_invalid(doc, "placeholder digest")
+
+    def test_placeholder_digest_allowed_when_disabled(self):
+        # Alpha.14: a disabled app pins no bytes yet — the all-zero
+        # marker is accepted as explicit "not yet pinned" and converge
+        # renders nothing for it. Enabling with it stays refused.
+        doc = valid_doc()
+        doc["apps"][0]["image"] = "ghcr.io/chalharu/dxp4800-smart@sha256:" + "0" * 64
+        doc["apps"][0]["enabled"] = False
+        self.assert_valid(doc)
+
+    def test_placeholder_digest_rejected_when_enabling(self):
+        doc = valid_doc()
+        doc["apps"][0]["image"] = "ghcr.io/chalharu/dxp4800-smart@sha256:" + "0" * 64
+        doc["apps"][0]["enabled"] = True
         self.assert_invalid(doc, "placeholder digest")
 
     def test_unknown_app_rejected(self):

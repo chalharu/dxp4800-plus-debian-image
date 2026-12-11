@@ -174,8 +174,15 @@ def _validate_apps(apps: object, errors: list[str]) -> None:
         image = app.get("image")
         if not isinstance(image, str) or not _DIGEST_RE.match(image):
             errors.append(f"{where}.image: must be ghcr.io/<org>/<app>@sha256:<64hex>")
-        elif ZERO_DIGEST in image:
+        elif ZERO_DIGEST in image and app.get("enabled"):
             errors.append(f"{where}.image: placeholder digest is not deployable")
+        elif ZERO_DIGEST in image and not app.get("enabled"):
+            # Alpha.14: a disabled app pins no bytes yet (digest unknown
+            # until the GHCR mirror lands). The placeholder is accepted as
+            # an explicit "not yet pinned" marker — converge renders
+            # nothing for a disabled app, so no unpinned bytes can run.
+            # Enabling with the placeholder stays refused (fail-closed).
+            pass
         else:
             # The declaration owns the repo; the site owns only the digest.
             # An arbitrary GHCR repo (even another dxp4800 image) must never
