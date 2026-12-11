@@ -217,20 +217,24 @@ if [[ -x /usr/lib/systemd/system-generators/dxp4800-site-generator ]]; then
         # only while the target is still being reached — a persist that
         # mounted late lands after the target passed, so NOTHING would
         # start them this boot without these explicit starts. Every start
-        # is guarded (already-active units are left alone) and best effort
-        # (this script never fails the boot).
+        # is guarded (already-active units are left alone), best effort
+        # (this script never fails the boot) — and NON-BLOCKING: a service
+        # that orders After network-online/zfs (e.g. an app quadlet) would
+        # otherwise deadlock this very script (early-config runs
+        # Before networkd, which the start would then wait for). --no-block
+        # queues the start; systemd runs it once the deps are up, this boot.
         for marker in "${GEN_DIR}"/services/*.boot-want; do
             [[ -e "${marker}" ]] || continue
             unit="$(basename "${marker}" .boot-want).service"
             if ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
-                systemctl start "${unit}" 2>/dev/null || true
+                systemctl start --no-block "${unit}" 2>/dev/null || true
             fi
         done
         for quad in "${GEN_DIR}"/quadlets/*.container; do
             [[ -e "${quad}" ]] || continue
             unit="$(basename "${quad}" .container).service"
             if ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
-                systemctl start "${unit}" 2>/dev/null || true
+                systemctl start --no-block "${unit}" 2>/dev/null || true
             fi
         done
     fi

@@ -1165,6 +1165,9 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         # them). A newly enabled on_boot service (smart on_boot) must run
         # on this boot, not only after the next reboot — and when persist
         # mounted late, this converge is what guarantees the start.
+        # --no-block: a oneshot collection can run for minutes; its runtime
+        # must not become the converge's runtime (timers.target would also
+        # fire it asynchronously).
         for path in changed:
             if path.startswith("services/") and path.endswith(".boot-want"):
                 unit = os.path.basename(path)[: -len(".boot-want")] + ".service"
@@ -1175,7 +1178,10 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         check=False,
                     )
                     if probe.returncode != 0:
-                        run_cmd([SYSTEMCTL, "start", unit], f"start {unit}")
+                        run_cmd(
+                            [SYSTEMCTL, "start", "--no-block", unit],
+                            f"start {unit}",
+                        )
         # PM-17 live key refresh: sshd reads /run/dxp4800/keys (populated by
         # early boot); a key rotation converges the generation but the
         # running sshd would keep the old /run copy until reboot. Refresh
