@@ -66,6 +66,12 @@ if os.environ.get("DXP4800_ALLOW_ENV") == "1":
     )
     PODMAN = os.environ.get("DXP4800_PODMAN_BIN", "podman")
     SYSTEMCTL = os.environ.get("DXP4800_SYSTEMCTL_BIN", "systemctl")
+    # Test hook for the boot-completeness replay (fixtures point at a stub
+    # early-config with DXP4800_ALLOW_ENV=1). On a real host the path is
+    # fixed — the replay target must never move.
+    EARLY_CONFIG = os.environ.get(
+        "DXP4800_EARLY_CONFIG_BIN", "/usr/libexec/dxp4800/early-config"
+    )
     RELEASE_BASE = os.environ.get(
         "DXP4800_RELEASE_BASE_URL",
         "https://github.com/chalharu/dxp4800-plus-debian-image/releases/download",
@@ -78,6 +84,7 @@ else:
     UPDATE_SH = "/usr/libexec/dxp4800/site/update-slot"
     PODMAN = "podman"
     SYSTEMCTL = "systemctl"
+    EARLY_CONFIG = "/usr/libexec/dxp4800/early-config"
     RELEASE_BASE = (
         "https://github.com/chalharu/dxp4800-plus-debian-image/releases/download"
     )
@@ -1082,6 +1089,36 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 "dxp4800 converge failed (storage refs)",
             )
 
+    # Boot-completeness replay (alpha.14 §1): a converge that (re)swapped
+    # the generation must leave /run EXACTLY as early-config would have —
+    # userdb (login), keys + homes (auth), gate conf (the gate reads it),
+    # hostname, network files (networkd restarts below), timers replay.
+    # Without this, a boot-time heal leaves a generation on disk but an
+    # empty /run (no login, no gate config, no network files for the
+    # restart) until the next reboot — a healed boot that stays
+    # unreachable is not healed. Reuse early-config itself (idempotent,
+    # never fails the boot) instead of duplicating it; gate recording is
+    # suppressed here (gate records stay boot-only), and a missing script
+    # (fixtures) is a loud note, never a failure.
+    if changed:
+        try:
+            replay_env = dict(os.environ)
+            replay_env["DXP4800_GATE_LOG"] = os.devnull
+            replay_proc = subprocess.run(
+                [EARLY_CONFIG],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=replay_env,
+            )
+            replay_tail = (replay_proc.stdout or "").strip().splitlines()[-1:]
+            receipt["notes"].append(
+                "early-config replayed into /run"
+                + (f": {replay_tail[0][:160]}" if replay_tail else "")
+            )
+        except OSError as exc:
+            receipt["notes"].append(f"early-config replay skipped: {exc}")
+
     try:
         # Runtime sync (PB-1/PB-2): the newly swapped generation lives in
         # system-persist, but PID 1 only sees /run. Replay the boot generator
@@ -1217,31 +1254,6 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                             [SYSTEMCTL, "start", "--no-block", unit],
                             f"start {unit}",
                         )
-        # PM-17 live key refresh: sshd reads /run/dxp4800/keys (populated by
-        # early boot); a key rotation converges the generation but the
-        # running sshd would keep the old /run copy until reboot. Refresh
-        # the live copy here so rotation takes effect without a reboot.
-        if any(p.startswith("keys/") for p in changed):
-            try:
-                cur_gen = current_generation()
-                if cur_gen:
-                    import glob as _glob
-
-                    run_keys = os.path.join(RUN_DIR, "dxp4800", "keys")
-                    os.makedirs(run_keys, exist_ok=True)
-                    for src in _glob.glob(os.path.join(cur_gen, "keys", "*")):
-                        dest = os.path.join(run_keys, os.path.basename(src))
-                        shutil.copy2(src, dest)
-                        os.chmod(dest, 0o600)
-                        with contextlib.suppress(OSError):
-                            os.chown(
-                                dest,
-                                site_generate.SITE_ADMIN_UID,
-                                site_generate.SITE_ADMIN_UID,
-                            )
-                    receipt["notes"].append("live keys refreshed in /run")
-            except OSError as exc:
-                receipt["notes"].append(f"live key refresh skipped: {exc}")
     except RuntimeError as exc:
         return _fail(
             f"service: {exc} (generation swapped; service state needs attention)",

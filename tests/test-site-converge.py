@@ -389,6 +389,44 @@ class ConvergeCase(unittest.TestCase):
             os.readlink(hook), "/usr/share/zoneinfo/Asia/Tokyo"
         )
 
+    def test_boot_completeness_replay(self):
+        # Alpha.14 §1: a converge that swaps the generation replays
+        # early-config into /run (userdb/keys/hostname/...), so a healed
+        # boot is reachable without a reboot. The replay target is a test
+        # hook (production path fixed); a stub records the invocation.
+        stub = os.path.join(self.bin, "early-config")
+        with open(stub, "w") as fh:
+            fh.write("#!/usr/bin/env bash\n")
+            fh.write(f'echo "early-config replay $@" >> "{self.calls}"\n')
+            fh.write("exit 0\n")
+        os.chmod(stub, 0o755)
+        env = dict(self.env)
+        env["DXP4800_EARLY_CONFIG_BIN"] = stub
+        config = self.write_config(base_doc())
+        proc = subprocess.run(
+            [sys.executable, CONVERGE, "--config", config],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        with open(self.calls, encoding="utf-8") as fh:
+            calls = fh.read()
+        self.assertIn("early-config replay", calls)
+        replays_before = calls.count("early-config replay")
+        # A no-change rerun replays nothing (fast path stays quiet).
+        proc = subprocess.run(
+            [sys.executable, CONVERGE, "--config", config],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        with open(self.calls, encoding="utf-8") as fh:
+            self.assertEqual(fh.read().count("early-config replay"), replays_before)
+
     def test_declaration_rollback_returns_current(self):
         # Rolling the declaration back to an older revision must move
         # `current` back to that generation. The old directory already

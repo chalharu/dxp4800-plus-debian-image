@@ -813,6 +813,8 @@ check_grep tests/qemu-deployed-slot-test.sh "readlink /etc/localtime" "deployed-
 check_grep tests/qemu-deployed-slot-test.sh "timedatectl show -p Timezone" "deployed-slot test proves timedatectl reports the declared zone"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'read-only slot; corrected at next base deploy' "early-config reports a read-only TZ skew loudly instead of silently"
 check_grep updater/site_converge.py 'read-only slot; corrected at next base deploy' "converger reports a read-only TZ skew loudly instead of silently"
+check_grep updater/site_converge.py 'Boot-completeness replay' "converger replays early-config into /run after swapping the generation (healed boots are reachable)"
+check_grep updater/site_converge.py 'DXP4800_EARLY_CONFIG_BIN' "early-config replay target is a test-only hook (production path fixed)"
 check_grep updater/update.sh 'etc/systemd/network' "updater installs site network files into the slot"
 check_grep updater/update.sh 'HOSTNAME=""' "updater declares the hostname key (empty default)"
 check_grep updater/update.sh 'is not a valid hostname' "updater refuses a malformed HOSTNAME"
