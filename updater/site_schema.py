@@ -360,14 +360,23 @@ def validate(data: object) -> list[str]:
                 # PM-5: the fetcher only carries these fixed data names; an
                 # arbitrary ref would never arrive on the host, so refuse it
                 # at validation time instead of converging toward a file that
-                # pull-GitOps can never deliver. The zfs/ prefix matches the
+                # pull-GitOps can never deliver. The zfs/ pair matches the
                 # private repo layout (zfs/datasets.yaml lives beside the
-                # zedlet memo and policy doc, not at the user-persist root).
-                want = (
+                # zedlet memo and policy doc); the bare root names are
+                # deprecated but still accepted (B-1 transition: an alpha.13
+                # declaration carrying root refs must converge on alpha.14
+                # code, and a fetched snapshot may still carry root copies
+                # until the private repo migrates — refusing either side
+                # would open a converge-failure window whatever the merge
+                # order). New declarations should use the zfs/ form.
+                want_zfs = (
                     "zfs/datasets.yaml" if key == "datasets_ref" else "zfs/snapshot-policy.yaml"
                 )
-                if ref != want:
-                    errors.append(f"storage.{key}: must be {want!r} (fetch allowlist)")
+                want_root = (
+                    "datasets.yaml" if key == "datasets_ref" else "snapshot-policy.yaml"
+                )
+                if ref != want_zfs and ref != want_root:
+                    errors.append(f"storage.{key}: must be {want_zfs!r} (deprecated {want_root!r} still accepted) (fetch allowlist)")
 
     base_image = data["base_image"]
     if not isinstance(base_image, dict):

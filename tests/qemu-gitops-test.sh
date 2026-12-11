@@ -1075,10 +1075,30 @@ TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
 echo "PASS: scenario 4 — full generation live after reboot (timers + boot-want executed, borg down, TZ JST)"
 # ============ scenario 8 (boot-time converge heals a missing generation) ==
 echo "==> scenario 8: no generation + placed declaration must heal at boot"
-ssh_root "rm -rf /persist/system-persist" >/dev/null 2>&1 || true
+# M-1: the heal must prove a NETWORK-REQUIRED pull without relying on
+# surviving state — not a same-digest, state-present, stub-idle heal.
+# Stage a new smart digest (forces apps_pull) and wipe the converge state
+# records (forces re-pull + re-render from the declaration alone), then
+# wipe the generation. The boot-time heal runs on image-default network
+# and must materialize the declared network FIRST (phase-0 order) before
+# the pull can succeed.
+ssh_root "python3 - <<'PYEOF8'
+import yaml
+p = '/persist/user-persist/site.yaml'
+doc = yaml.safe_load(open(p))
+for a in doc['apps']:
+    if a.get('name') == 'smart':
+        a['image'] = 'ghcr.io/chalharu/dxp4800-smart@sha256:' + 'd' * 64
+open(p, 'w').write(yaml.safe_dump(doc, sort_keys=False))
+PYEOF8" \
+    || { echo "FAIL: scenario 8 — cannot stage the pull-required digest" >&2; exit 1; }
+ssh_root "rm -f /persist/dxp4800-converge/apps.json /persist/dxp4800-converge/declaration.sha" \
+    || { echo "FAIL: scenario 8 — cannot wipe converge state (stateless heal proof)" >&2; exit 1; }
+ssh_root "rm -rf /persist/system-persist" \
+    || { echo "FAIL: scenario 8 — cannot wipe the generation in-guest" >&2; exit 1; }
 ssh_root "test ! -e /persist/system-persist" \
     || { echo "FAIL: scenario 8 — system-persist not removed" >&2; exit 1; }
-echo "PASS: scenario 8 — system-persist removed (starting condition)"
+echo "PASS: scenario 8 — pull-required digest staged, state wiped, system-persist removed (starting condition)"
 RC_BEFORE="$(receipt_count)"
 DEGRADED_BEFORE="$(grep -cF "${EARLY_DEGRADED}" "${SERIAL_LOG}" 2>/dev/null || true)"
 REBOOTS_BEFORE="$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)"
@@ -1125,6 +1145,13 @@ PYEOF" \
          ssh_root "ls -la /persist/system-persist/ 2>&1 | head" >&2 || true;
          exit 1; }
 echo "PASS: scenario 8 — mutating boot-time converge receipt recorded"
+# M-1 proof: the heal pulled the staged digest (network-required pull ran
+# on the freshly materialized declared network, not skipped via surviving
+# state). The podman contract stub logs every pull.
+ssh_root "grep -q 'pull ghcr.io/chalharu/dxp4800-smart@sha256:dddd' /persist/test-stubs/podman.log" \
+    || { echo "FAIL: scenario 8 (M-1) — staged digest was not pulled during the heal (network-required pull missing)" >&2;
+         ssh_root "tail -n 10 /persist/test-stubs/podman.log" >&2 || true; exit 1; }
+echo "PASS: scenario 8 (M-1) — network-required pull ran during the heal (no state shortcut)"
 # PB-6 degraded-notify arrival in-band: gate-watch mails the degraded
 # story when the sender confirms enqueue — the boot healed itself, but
 # the degraded start is still news. Bounded serial wait (never an
@@ -1143,13 +1170,16 @@ for unit in dxp4800-site-fetch.timer dxp4800-smart-collect.timer dxp4800-scrub.t
         || { echo "FAIL: scenario 8 — ${unit} not live after boot-time heal" >&2; exit 1; }
 done
 echo "PASS: scenario 8 — declaration timers live after boot-time heal (no second reboot)"
+# TZ here proves the SLOT-BAKED direct link (spec: TZ rides the base
+# deploy), not generation-driven TZ — the generation carries only the
+# audit record. Not counted as a generation-driven proof (M-3).
 TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
 [[ "${TZ_NOW}" == "Asia/Tokyo" ]] \
     || { echo "FAIL: scenario 8 — timedatectl reports '${TZ_NOW}' after heal, want Asia/Tokyo" >&2; exit 1; }
-echo "PASS: scenario 8 — timedatectl reports Asia/Tokyo after boot-time heal"
+echo "PASS: scenario 8 — timedatectl reports Asia/Tokyo after boot-time heal (slot-baked link)"
 ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" \
     || { echo "FAIL: scenario 8 — resident iscsi not revived by the heal" >&2; exit 1; }
-echo "PASS: scenario 8 — first boot from a placed declaration converges generations, network, timers, TZ (no serial operation)"
+echo "PASS: scenario 8 — first boot from a placed declaration converges generations, network (phase-0), timers + pull (no serial operation)"
 
 # ============ scenario 9 (degraded boot fails the gate, then heals) ========
 echo "==> scenario 9: unconvergeable declaration + no generation must fail the gate"
@@ -1164,9 +1194,15 @@ ssh_root "cat /persist/user-persist/site.yaml" > "${WORK}/site-good9.yaml" 2>/de
 # Back up the good declaration, then break it (kept file, broken content)
 # and wipe the generation: converge cannot run, early-config degrades,
 # and the gate must FAIL instead of blessing an unmanageable boot.
-ssh_root "cp /persist/user-persist/site.yaml /persist/user-persist/site.yaml.good9"
-ssh_root "printf '\n  BAD INDENT:\n   - [unclosed\n' | sudo tee -a /persist/user-persist/site.yaml >/dev/null"
-ssh_root "rm -rf /persist/system-persist"
+# M-4 guards: every one of these left the harness with NO FAIL line when
+# it broke (unguarded ssh + stderr-discard under set -e dies silent).
+# Guard + diagnose each step so a recurrence is catchable from the job log.
+ssh_root "cp /persist/user-persist/site.yaml /persist/user-persist/site.yaml.good9" \
+    || { echo "FAIL: scenario 9 — cannot stage the good9 backup in-guest" >&2; exit 1; }
+ssh_root "printf '\n  BAD INDENT:\n   - [unclosed\n' | sudo tee -a /persist/user-persist/site.yaml >/dev/null" \
+    || { echo "FAIL: scenario 9 — cannot break the declaration in-guest" >&2; exit 1; }
+ssh_root "rm -rf /persist/system-persist" \
+    || { echo "FAIL: scenario 9 — cannot wipe the generation in-guest" >&2; exit 1; }
 FAIL_BEFORE="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
 REBOOTS_BEFORE="$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)"
 ssh_root "reboot" >/dev/null 2>&1 || true
@@ -1298,5 +1334,144 @@ ssh_root "python3 -c \"import json; d=json.load(open('/persist/dxp4800-notify/ga
     || { echo "FAIL: scenario 9 (PB-6) — gate cursor did not advance" >&2; exit 1; }
 echo "PASS: scenario 9 (PB-6) — gate cursor advanced past the degraded story"
 
+# ============ scenario 9b (M-2: counted degraded boot -> autoreboot -> fallback) ==
+echo "==> scenario 9b: counted degraded boot must autoreboot, consume tries, fall back"
+# Baseline diff: notification/receipt asserts must prove NEW arrivals from
+# 9b, not re-count 9a outbox leftovers. Capture the pre-9b sets now.
+ssh_root "ls /persist/dxp4800-notify/outbox/ 2>/dev/null | sort" > /tmp/scen9b-outbox-before.log 2>/dev/null || true
+ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen9b-receipts-before.log 2>/dev/null || true
+ssh_root "wc -l < /persist/dxp4800-boot-gate.jsonl 2>/dev/null || echo 0" > /tmp/scen9b-gatelines-before.log 2>/dev/null || true
+# A counted entry with a short trial budget (tries=2 keeps the
+# guest-driven loop bounded: 2 counted fails + 1 uncounted fallback).
+# Copy the blessed plain slot-a UKI to a counted +2 sibling (same bytes,
+# new trial) and steer the one-shot at it best-effort.
+PLAIN_A="$(ssh_root "ls /efi/EFI/Linux/*slot-a.efi 2>/dev/null | grep -v '+' | head -n 1" || true)"
+[[ -n "${PLAIN_A}" ]] \
+    || { echo "FAIL: scenario 9b — no plain slot-a UKI to clone counted from" >&2; exit 1; }
+COUNTED_A="${PLAIN_A%.efi}+2.efi"
+ssh_root "cp '${PLAIN_A}' '${COUNTED_A}'" \
+    || { echo "FAIL: scenario 9b — cannot clone the counted trial UKI" >&2; exit 1; }
+ssh_root "bootctl set-oneshot $(basename "${COUNTED_A}") >/dev/null 2>&1" || true
+echo "PASS: scenario 9b — counted trial UKI staged (+2, one-shot steered best-effort)"
+# Break the declaration + wipe the generation (guarded; see 9a M-4 note).
+ssh_root "cp /persist/user-persist/site.yaml /persist/user-persist/site.yaml.good9b" \
+    || { echo "FAIL: scenario 9b — cannot stage the good9b backup in-guest" >&2; exit 1; }
+ssh_root "printf '\n  BAD INDENT:\n   - [unclosed\n' | sudo tee -a /persist/user-persist/site.yaml >/dev/null" \
+    || { echo "FAIL: scenario 9b — cannot break the declaration in-guest" >&2; exit 1; }
+ssh_root "rm -rf /persist/system-persist" \
+    || { echo "FAIL: scenario 9b — cannot wipe the generation in-guest" >&2; exit 1; }
+FAIL9B_BEFORE="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
+AUTOREBOOT_BEFORE="$(grep -cF "counted-boot gate failure: automatic reboot" "${SERIAL_LOG}" 2>/dev/null || true)"
+ssh_root "reboot" >/dev/null 2>&1 || true
+# Guest-driven loop: 2 counted FAILs (each schedules + runs autoreboot)
+# then 1 uncounted fallback FAIL (stays up, no reboot). No harness reboot
+# in between — every reboot here is PID1-driven, which is the proof.
+FAIL9B_BY=$((SECONDS + TIMEOUT))
+while true; do
+    FAILS_NOW="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
+    AUTO_NOW="$(grep -cF "counted-boot gate failure: automatic reboot" "${SERIAL_LOG}" 2>/dev/null || true)"
+    if [[ "${FAILS_NOW}" -ge $((FAIL9B_BEFORE + 3)) && "${AUTO_NOW}" -ge $((AUTOREBOOT_BEFORE + 2)) ]]; then
+        break
+    fi
+    if (( SECONDS >= FAIL9B_BY )); then
+        echo "FAIL: scenario 9b — counted autoreboot loop never completed (fails=${FAILS_NOW} auto=${AUTO_NOW})" >&2
+        exit 1
+    fi
+    sleep "${POLL}"
+done
+echo "PASS: scenario 9b — counted fails autorebooted (guest-driven), tries consumed, fallback failed uncounted"
+# Fallback proof: the uncounted tail stays up (no further autoreboot) but
+# stays unreachable (closed default kept — no SSH without a generation).
+if grep -qF "uncounted boot: gate failed but this is not a counted update" "${SERIAL_LOG}"; then
+    echo "PASS: scenario 9b — fallback landed uncounted (stays up, no reboot due)"
+else
+    echo "FAIL: scenario 9b — no uncounted-fallback marker (fallback not proven)" >&2
+    exit 1
+fi
+ssh_admin "true" >/dev/null 2>&1 \
+    && { echo "FAIL: scenario 9b — admin SSH should be impossible with no generation" >&2; exit 1; } \
+    || echo "PASS: scenario 9b — no admin login from the counted-degraded loop (closed default kept)"
+sleep 20
+kill "${QEMU_PID}" 2>/dev/null || true
+wait "${QEMU_PID}" 2>/dev/null || true
+QEMU_PID=""
+LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")"
+wait_for_part "${LOOP}p2" \
+    || { echo "FAIL: scenario 9b — stopped-disk partition never appeared" >&2; exit 1; }
+"${SUDO[@]}" mkdir -p "${WORK}/mnt9b"
+"${SUDO[@]}" mount "${LOOP}p2" "${WORK}/mnt9b" \
+    || { echo "FAIL: scenario 9b — cannot mount the stopped disk" >&2; exit 1; }
+echo "SCEN9B-STOPPED-DISK-TRIAGE (baseline-diff) receipts:" || true
+"${SUDO[@]}" ls -la "${WORK}/mnt9b/@persist/dxp4800-converge/receipts/" 2>&1 | tail -n 8 || true
+cat /tmp/scen9b-receipts-before.log 2>/dev/null | tail -n 3 || true
+"${SUDO[@]}" python3 - "${WORK}/mnt9b/@persist/dxp4800-converge/receipts" 2>&1 <<'PYEOF9B' || true
+import glob, json, os, sys
+rece_dir = sys.argv[1]
+fs = sorted(glob.glob(os.path.join(rece_dir, "*.json")))
+print("STOPPED-RECEIPTS total:", len(fs))
+for f in fs[-6:]:
+    try:
+        with open(f, encoding="utf-8") as fh:
+            d = json.load(fh)
+    except (OSError, ValueError) as exc:
+        print("STOPPED-RECEIPT", os.path.basename(f), "UNREADABLE:", exc)
+        continue
+    print("STOPPED-RECEIPT", os.path.basename(f),
+          "changed:", d.get("changed"), "refused:", d.get("refused"),
+          "notify:", d.get("notify"), "kind:", d.get("kind", "converge"))
+PYEOF9B
+echo "SCEN9B-STOPPED-DISK-TRIAGE outbox (new beyond baseline):" || true
+"${SUDO[@]}" ls "${WORK}/mnt9b/@persist/dxp4800-notify/outbox/" 2>&1 | sort > /tmp/scen9b-outbox-after.log || true
+comm -13 /tmp/scen9b-outbox-before.log /tmp/scen9b-outbox-after.log > /tmp/scen9b-outbox-new.log || true
+cat /tmp/scen9b-outbox-new.log || true
+[[ -s /tmp/scen9b-outbox-new.log ]] \
+    || { echo "FAIL: scenario 9b — no NEW outbox mail beyond the 9a baseline (arrival not proven)" >&2; exit 1; }
+echo "PASS: scenario 9b — new degraded + converge-failed mails arrived beyond baseline"
+"${SUDO[@]}" cp "${WORK}/site-good9.yaml" "${WORK}/mnt9b/@persist/user-persist/site.yaml" \
+    || { echo "FAIL: scenario 9b — cannot restore the declaration on disk" >&2; exit 1; }
+"${SUDO[@]}" rm -f "${WORK}/mnt9b/@persist/user-persist/site.yaml.good9" "${WORK}/mnt9b/@persist/user-persist/site.yaml.good9b" || true
+"${SUDO[@]}" rm -f "${WORK}/mnt9b/@persist/EFI_LINUX_COUNTED_STALE" 2>/dev/null || true
+# Drop the counted trial UKI so the repair boot returns to the blessed
+# plain entry deterministically (scaffolding this scenario created).
+"${SUDO[@]}" rm -f "${WORK}/mnt9b/@slot-a"/efi/EFI/Linux/*+*.efi 2>/dev/null || true
+"${SUDO[@]}" sh -c 'rm -f /tmp/mnt9b-efi-scan; mkdir -p /tmp/mnt9b-efi-scan' 2>/dev/null || true
+ESP_SCAN="$("${SUDO[@]}" mktemp -d)"
+"${SUDO[@]}" mount "${LOOP}p1" "${ESP_SCAN}" \
+    || { echo "FAIL: scenario 9b — cannot mount ESP for counted cleanup" >&2; exit 1; }
+"${SUDO[@]}" rm -f "${ESP_SCAN}"/EFI/Linux/*slot-a+*.efi 2>/dev/null || true
+"${SUDO[@]}" umount "${ESP_SCAN}" 2>/dev/null || { echo "FAIL: scenario 9b — cannot unmount ESP" >&2; exit 1; }
+"${SUDO[@]}" rmdir "${ESP_SCAN}" 2>/dev/null || true
+"${SUDO[@]}" umount "${WORK}/mnt9b" 2>/dev/null \
+    || { echo "FAIL: scenario 9b — cannot unmount the fixed disk" >&2; exit 1; }
+"${SUDO[@]}" losetup -d "${LOOP}" 2>/dev/null || true
+LOOP=""
+echo "PASS: scenario 9b — declaration restored, counted trial cleaned (repair surgery done)"
+SERIAL_LOG="${WORK}/serial3.log"
+# shellcheck disable=SC2086
+qemu-system-x86_64 \
+    -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
+    -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
+    -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd" \
+    -drive "file=${RAW},format=raw,if=virtio" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22,hostfwd=tcp:127.0.0.1:${SSHPORT2}-:2222" \
+    -device virtio-net-pci,netdev=net0 \
+    -nographic -serial "file:${SERIAL_LOG}" &
+QEMU_PID=$!
+wait_boot_count 1 "${TIMEOUT}" || exit 1
+wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
+echo "PASS: scenario 9b — fallback slot healthy again after repair (SSH up, blessed)"
+# Baseline-diff proofs post-repair: gate log grew beyond the pre-9b line
+# count with new fail records, and the outbox holds new arrivals.
+GATE_AFTER="$(ssh_root "wc -l < /persist/dxp4800-boot-gate.jsonl 2>/dev/null || echo 0" || true)"
+GATE_BEFORE="$(cat /tmp/scen9b-gatelines-before.log 2>/dev/null || echo 0)"
+[[ "${GATE_AFTER}" -gt "${GATE_BEFORE}" ]] \
+    || { echo "FAIL: scenario 9b — gate log did not grow beyond baseline (${GATE_BEFORE} -> ${GATE_AFTER})" >&2; exit 1; }
+echo "PASS: scenario 9b — gate log grew beyond baseline (fail records persisted)"
+ssh_root "ls /persist/dxp4800-notify/outbox/ 2>/dev/null | sort" > /tmp/scen9b-outbox-final.log 2>/dev/null || true
+comm -13 /tmp/scen9b-outbox-before.log /tmp/scen9b-outbox-final.log > /tmp/scen9b-outbox-final-new.log || true
+[[ -s /tmp/scen9b-outbox-final-new.log ]] \
+    || { echo "FAIL: scenario 9b — no new outbox arrivals beyond baseline post-repair" >&2; exit 1; }
+echo "PASS: scenario 9b — outbox arrivals proven by baseline diff (not re-counted leftovers)"
+
 echo ""
-echo "ALL GITOPS QEMU SCENARIOS PASSED (1..9)"
+echo "ALL GITOPS QEMU SCENARIOS PASSED (1..9 + 9b counted fallback)"

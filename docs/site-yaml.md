@@ -233,10 +233,14 @@ and the operator reboots inside the window by hand.
 guaranteed in fresh slots by the updater. The data refs are fixed
 names because the fetch allowlist carries exactly those files:
 
-- `storage.datasets_ref` must be `zfs/datasets.yaml` when set, consumed
-  by `site-services/zfs/datasets-apply` on the host.
+- `storage.datasets_ref` must be `zfs/datasets.yaml` when set (the
+  deprecated `datasets.yaml` root spelling is still accepted for the
+  alpha.13 -> alpha.14 transition), consumed
+  by `site-services/zfs/datasets-apply` on the host (zfs/ preferred,
+  root fallback while either spelling is on disk).
 - `storage.snapshot_policy_ref` must be `zfs/snapshot-policy.yaml` when
-  set, consumed by `site-services/snapshot/snapshot`.
+  set (deprecated `snapshot-policy.yaml` still accepted), consumed by
+  `site-services/snapshot/snapshot` (same fallback).
 - An empty `storage.pools: []` disables the pool gate (the gate passes
   with no pools): correct for the single-disk QEMU image, never for
   hardware — production always names its pools.
@@ -247,20 +251,24 @@ names because the fetch allowlist carries exactly those files:
 
 ## Timezone
 
-`system.timezone` is effective from first boot with no hand steps.
-The deploy bakes the direct link while the slot is still writable
+`system.timezone` is baked at base deploy (spec): the deploy writes
+the direct `/etc/localtime` link while the slot is still writable
 (`TIMEZONE` set — GitOps base deploys always pass the declaration
-zone; unset keeps the image default), and early boot plus converge
-verify the effective `/etc/localtime` chain against the declaration
-every run: a stale bake (bootstrap without the declaration TZ) is
-repaired wherever the fs allows and reported loudly where it cannot
-(read-only slot), until the next base deploy re-bakes it from the same
-declaration. No indirection is used: v257 timedated resolves
-`/etc/localtime` with a single readlink and has no
+zone; unset keeps the image default). A declaration-only TZ edit
+without a base redeploy does NOT take effect on read-only slots — the
+operator bumps `base_image.release` (same bytes, new generation) to
+re-bake it. Early boot plus converge verify the effective
+`/etc/localtime` chain against the declaration every run and report a
+mismatch loudly (quiet receipt note on the no-change path, never a
+perpetual full converge), repairing only where the fs allows
+(installer chroots, fixtures). No indirection is used: v257 timedated
+resolves `/etc/localtime` with a single readlink and has no
 SYSTEMD_ETC_LOCALTIME override (verified against the v257 sources), so
 an indirection would display empty in `timedatectl` on an otherwise
 correct host — while the direct link keeps glibc (timers, `date`) and
-the display correct with zero boot-time moving parts.
+the display correct with zero boot-time moving parts. QEMU TZ asserts
+prove the baked link, not generation-driven TZ (the generation carries
+a `timezone` record for audit; the effective zone comes from the slot).
 
 ## Declared-item consumption matrix
 

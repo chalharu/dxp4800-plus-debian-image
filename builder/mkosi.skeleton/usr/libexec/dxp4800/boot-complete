@@ -439,13 +439,22 @@ IMPORT_FAIL=""
 # plane): blessing that state would bless an unmanageable slot. Fail the
 # gate so a counted boot keeps counting down and the loader falls back
 # instead. The test mirrors early-config's own (current then last-good,
-# each resolved to a directory); a boot-time converge that just healed
-# the generation (this unit orders After=dxp4800-site-converge.service,
-# see the unit file) already re-pointed the links, so a healed boot
-# passes. Fresh-install first boots (no site.yaml yet: "not configured")
-# are NOT failures — only a present-but-unconvergeable declaration is.
+# each resolved to a directory carrying a valid generation.json — a bare
+# directory without the receipt is not a generation, and a persist mount
+# failure must never read as a fresh-install bless); a boot-time converge
+# that just healed the generation (this unit orders
+# After=dxp4800-site-converge.service, see the unit file) already
+# re-pointed the links, so a healed boot passes. Fresh-install first
+# boots (no site.yaml yet: "not configured") are NOT failures — only a
+# present-but-unconvergeable declaration is.
 GEN_OK=0
 SYS_PERSIST_DIR="${PERSIST_MNT}/system-persist"
+# A persist that failed to mount is not a fresh-install (production only:
+# fixtures override PERSIST_MNT to a plain tmp dir, which is never a
+# mount — the mount check applies only to the real /persist path).
+if [[ "${PERSIST_MNT}" == "/persist" ]] && ! findmnt -n "${PERSIST_MNT}" >/dev/null 2>&1; then
+    fail "persist ${PERSIST_MNT} is not mounted (cannot prove fresh-install; refusing to bless blind)"
+fi
 if [[ -d "${SYS_PERSIST_DIR}" ]]; then
     for _link in current last-good; do
         if [[ -L "${SYS_PERSIST_DIR}/${_link}" ]]; then
@@ -454,7 +463,7 @@ if [[ -d "${SYS_PERSIST_DIR}" ]]; then
                 /*) _candidate="${_target}" ;;
                 *) _candidate="${SYS_PERSIST_DIR}/${_target}" ;;
             esac
-            if [[ -d "${_candidate}" ]]; then
+            if [[ -f "${_candidate}/generation.json" ]]; then
                 GEN_OK=1
                 break
             fi

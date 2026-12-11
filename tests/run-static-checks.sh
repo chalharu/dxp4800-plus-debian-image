@@ -705,8 +705,9 @@ if grep -q "no usable system-persist generation" <<< "${DEG_OUT}"; then
 else
     bad "degraded boot with a declaration must fail the gate (got: $(head -n 3 <<< "${DEG_OUT}"))"
 fi
-# Case 2: healed (valid current link) -> gate passes.
+# Case 2: healed (valid current link + generation.json) -> gate passes.
 mkdir -p "${DEG_TDIR}/p1/system-persist/gen-x"
+printf '{"yaml_sha":"aaa"}\n' > "${DEG_TDIR}/p1/system-persist/gen-x/generation.json"
 ln -s gen-x "${DEG_TDIR}/p1/system-persist/current"
 DEG_OUT="$(DXP4800_PERSIST_MNT="${DEG_TDIR}/p1" DXP4800_EFIVAR=/nonexistent-efivar \
     DXP4800_CMDLINE="${DEG_TDIR}/cmdline" \
@@ -815,6 +816,30 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'read-only sl
 check_grep updater/site_converge.py 'read-only slot; corrected at next base deploy' "converger reports a read-only TZ skew loudly instead of silently"
 check_grep updater/site_converge.py 'Boot-completeness replay' "converger replays early-config into /run after swapping the generation (healed boots are reachable)"
 check_grep updater/site_converge.py 'DXP4800_EARLY_CONFIG_BIN' "early-config replay target is a test-only hook (production path fixed)"
+check_grep updater/site_schema.py 'deprecated' "schema accepts deprecated root refs for the B-1 transition (no merge-order window)"
+check_grep updater/site_converge.py '_resolve_data_ref' "converger falls back between zfs/ and root data refs (B-1)"
+check_grep site-services/zfs/datasets-apply 'fall back to root' "datasets-apply falls back to root when zfs/ is absent (B-1)"
+check_grep site-services/snapshot/snapshot 'fall back' "snapshot falls back to root when zfs/ is absent (B-1)"
+check_grep updater/site_converge.py 'phase 0: runtime materialization FIRST' "converge materializes the generation before base/pull (M-1 recovery order)"
+check_grep updater/site_converge.py 'restart networkd' "converge restarts networkd before any fetch (M-1)"
+check_grep tests/qemu-gitops-test.sh 'network-required pull' "gitops scenario 8 proves a network-required pull (M-1, no state shortcut)"
+check_grep tests/qemu-gitops-test.sh 'counted degraded boot must autoreboot' "gitops scenario 9b proves counted autoreboot + fallback (M-2)"
+check_grep tests/qemu-gitops-test.sh 'beyond baseline' "gitops scenario 9b asserts by baseline diff (M-2, not re-counted leftovers)"
+check_grep updater/site_converge.py 'corrected at next base deploy' "TZ changes ride the base deploy (M-3 spec, no perpetual full converge)"
+check_grep docs/site-yaml.md 'baked at base deploy' "docs state the TZ bake spec (M-3)"
+check_grep tests/qemu-gitops-test.sh 'cannot break the declaration in-guest' "gitops scenario 9 break steps are guarded with FAIL lines (M-4)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'generation.json' "gate proves a real generation via generation.json (not a bare dir)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'refusing to bless blind' "gate refuses to bless blind when persist is unmounted"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'generation.json' "early-config resolves only generations carrying generation.json"
+check_grep updater/site_converge.py 'fresh-install idle' "converge idles quietly with no declaration and no generation (fresh-install)"
+check_grep updater/site_converge.py 'declaration changed during converge' "converge re-checks the declaration SHA at the end (no missed change)"
+check_grep updater/site_generate.py 'SOPS_AGE_KEY", None' "sops decryptor never inherits a parent SOPS_AGE_KEY"
+check_grep updater/site_generate.py 'bundled' "sops lookup prefers the bundled binary (supply chain)"
+check_grep updater/site_converge.py 'timer started:' "converge starts timers loudly (no silent half-dark site)"
+check_grep updater/site_converge.py 'timer drift repair' "no-change converge repairs inactive timers (no quiet drift)"
+check_grep updater/site_converge.py 'stopping prune' "prune stops when usage is unreadable (never drains everything)"
+check_grep docs/app-image-contract.md 'does not fail closed when the target exists' "docs correct the secrets_ref binding rationale (decrypt succeeds cross-envelope)"
+check_grep tests/test-site-converge.py 'ref_transition_root_to_zfs' "transition test proves root->zfs/ migration in one flow (B-1)"
 check_grep updater/update.sh 'etc/systemd/network' "updater installs site network files into the slot"
 check_grep updater/update.sh 'HOSTNAME=""' "updater declares the hostname key (empty default)"
 check_grep updater/update.sh 'is not a valid hostname' "updater refuses a malformed HOSTNAME"

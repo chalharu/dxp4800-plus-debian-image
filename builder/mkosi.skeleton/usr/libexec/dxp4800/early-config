@@ -81,7 +81,7 @@ for link in current last-good; do
             /*) candidate="${target}" ;;
             *) candidate="${SYS_PERSIST}/${target}" ;;
         esac
-        if [[ -d "${candidate}" ]]; then
+        if [[ -f "${candidate}/generation.json" ]]; then
             GEN_DIR="${candidate}"
             GEN_NAME="$(basename "${candidate}")"
             break

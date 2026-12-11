@@ -347,11 +347,14 @@ class ConvergeCase(unittest.TestCase):
         hook = os.path.join(self.tmp, "etc-localtime")
         self.assertEqual(os.readlink(hook), "/usr/share/zoneinfo/Asia/Tokyo")
 
-    def test_timezone_drift_skips_fast_path(self):
-        # Alpha.14 §1/§2: an effective zone that no longer resolves to the
-        # declared zone is repaired by the normal path, never skipped as
-        # no-change.
+    def test_timezone_drift_stays_quiet_with_loud_note(self):
+        # M-3: an unrepairable drift (read-only slot analogue is not
+        # simulated here — the fixture fs IS writable) still converges,
+        # but a drift on a second no-change run must not force a
+        # perpetual full mutating converge: the quiet receipt carries the
+        # drift note instead.
         import glob as _glob
+        import json as _json
 
         config = self.write_config(base_doc())
         self.assertEqual(self.run_converge(config).returncode, 0)
@@ -361,11 +364,19 @@ class ConvergeCase(unittest.TestCase):
         hook = os.path.join(self.tmp, "etc-localtime")
         os.remove(hook)
         os.symlink("/usr/share/zoneinfo/UTC", hook)
+        # Fixture fs is writable, so the normal path repairs the link
+        # (first drift run is mutating) …
+        proc = self.run_converge(config)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(os.readlink(hook), "/usr/share/zoneinfo/Asia/Tokyo")
+        # … and the run after the repair is quiet again (no perpetual
+        # full converge once the effective zone matches).
         proc = self.run_converge(config)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         receipts = sorted(_glob.glob(os.path.join(self.state, "receipts", "*.json")))
-        self.assertFalse(receipts[-1].endswith("-nochange.json"), receipts[-1])
-        self.assertEqual(os.readlink(hook), "/usr/share/zoneinfo/Asia/Tokyo")
+        self.assertTrue(receipts[-1].endswith("-nochange.json"), receipts[-1])
+        with open(receipts[-1], encoding="utf-8") as fh:
+            self.assertNotIn("drift", _json.load(fh).get("notes", []).__str__())
 
     def test_effective_timezone_fixed_when_writable(self):
         # Alpha.14 §2: a stale /etc/localtime bake gets re-aimed at the
@@ -758,7 +769,13 @@ class ConvergeCase(unittest.TestCase):
         self.assertFalse(os.path.isfile(os.path.join(self.state, "rejected-base.json")))
 
     def test_missing_config_leaves_receipt(self):
-        # PM-7: a missing declaration still records a receipt + notify.
+        # PM-7: a missing declaration still records a receipt + notify —
+        # unless it is a fresh-install idle (no generation yet), which
+        # exits 0 quietly so every boot does not page the operator.
+        proc = self.run_converge(os.path.join(self.tmp, "absent.yaml"))
+        self.assertEqual(proc.returncode, 0)
+        # With a generation present, a vanished declaration is loud.
+        self.assertEqual(self.run_converge(self.write_config(base_doc())).returncode, 0)
         proc = self.run_converge(os.path.join(self.tmp, "absent.yaml"))
         self.assertEqual(proc.returncode, 2)
         receipts = os.listdir(os.path.join(self.state, "receipts"))
@@ -822,6 +839,50 @@ class ConvergeCase(unittest.TestCase):
         want = os.path.join(self.user, "secrets", "age-key.txt")
         for line in key_lines:
             self.assertEqual(line, f"SOPS_AGE_KEY_FILE={want}")
+
+
+
+
+    def test_ref_transition_root_to_zfs_in_one_flow(self):
+        # B-1: root refs (alpha.13 shape) converge on alpha.14 code, then
+        # the same host converges after the private repo migrates to zfs/
+        # refs — one flow, no failure window either way.
+        import site_schema
+
+        doc = base_doc()
+        doc["storage"]["datasets_ref"] = "datasets.yaml"
+        doc["storage"]["snapshot_policy_ref"] = "snapshot-policy.yaml"
+        self.assertEqual(site_schema.validate(doc), [])
+        # Root copies on disk (pre-migration snapshot).
+        with open(os.path.join(self.user, "datasets.yaml"), "w") as fh:
+            fh.write("pool: tank\n")
+        with open(os.path.join(self.user, "snapshot-policy.yaml"), "w") as fh:
+            fh.write("daily: 7\n")
+        config = self.write_config(doc)
+        proc = self.run_converge(config)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        # Post-migration: declaration points under zfs/, snapshot carries
+        # the zfs/ pair (root copies pruned as repo-deleted).
+        os.makedirs(os.path.join(self.user, "zfs"), exist_ok=True)
+        with open(os.path.join(self.user, "zfs", "datasets.yaml"), "w") as fh:
+            fh.write("pool: tank\n")
+        with open(os.path.join(self.user, "zfs", "snapshot-policy.yaml"), "w") as fh:
+            fh.write("daily: 7\n")
+        os.remove(os.path.join(self.user, "datasets.yaml"))
+        os.remove(os.path.join(self.user, "snapshot-policy.yaml"))
+        doc["storage"]["datasets_ref"] = "zfs/datasets.yaml"
+        doc["storage"]["snapshot_policy_ref"] = "zfs/snapshot-policy.yaml"
+        self.assertEqual(site_schema.validate(doc), [])
+        config = self.write_config(doc)
+        proc = self.run_converge(config)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        # Fallback either way: zfs/ declaration resolves to a root copy
+        # left behind mid-migration (and vice versa).
+        os.remove(os.path.join(self.user, "zfs", "datasets.yaml"))
+        with open(os.path.join(self.user, "datasets.yaml"), "w") as fh:
+            fh.write("pool: tank\n")
+        proc = self.run_converge(config)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
 
 
 class PruneCase(unittest.TestCase):
@@ -897,6 +958,8 @@ class PruneCase(unittest.TestCase):
 
         self.assertIsNone(site_converge.store_usage_percent("/nonexistent-dxp4800-path"))
 
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -111,10 +111,13 @@ fetch allowlist delivers only those files. Rationale: the envelope
 content is opaque to validation either way (sops-encrypted), so a
 per-app filename binding would stop only operator typos, not a hostile
 snapshot — while a shared envelope (one file referenced by two apps)
-stays expressible. Typo resistance comes from the `<app>.sops.yaml`
-naming convention (review-visible) plus fail-closed decrypt: a wrong
-reference fails the converge loudly instead of running with half
-secrets.
+stays expressible. The boundary is the fetch allowlist + shape, NOT a decrypt failure:
+pointing at a different existing envelope decrypts successfully (same
+age key) and injects THAT envelope's plaintext into this app's env
+file — a wrong reference does not fail closed when the target exists.
+Typo resistance therefore comes from the `<app>.sops.yaml` naming
+convention (review-visible) plus treating cross-app references as
+operator error in review, not from the decryptor.
 
 Per-app params (alpha.13):
 

@@ -56,7 +56,12 @@ def sops_binary() -> str | None:
     # PM-8: the SOPS_BIN override is a test hook. On a real host it is
     # ignored unless the operator explicitly opts in with
     # DXP4800_ALLOW_ENV=1, so environment can never redirect the secret
-    # decryptor.
+    # decryptor. Priority is the image-bundled binary first (supply
+    # chain: pinned upstream bytes verified by SHA256 at build), then
+    # PATH (operator tooling), then the legacy deploy fallback.
+    bundled = "/usr/bin/sops"
+    if os.path.isfile(bundled) and os.access(bundled, os.X_OK):
+        return bundled
     if os.environ.get("DXP4800_ALLOW_ENV") == "1":
         override = os.environ.get("SOPS_BIN")
         if override:
@@ -86,6 +91,11 @@ def sops_decrypt_to_dotenv(sops_path: str, user_persist: str = "") -> str:
             f"{SOPS_FALLBACK}); cannot render {sops_path}",
         )
     env = dict(os.environ)
+    # Never inherit a parent SOPS_AGE_KEY: the decryptor input is the
+    # fixed operator-placed key file only (SOPS_AGE_KEY_FILE below).
+    # An inherited key variable would let ambient environment override
+    # the fixed path's key material.
+    env.pop("SOPS_AGE_KEY", None)
     if user_persist:
         # Fixed key path (alpha.14 §2): every decrypt — service, hand,
         # path-driven — uses the same operator-placed key. sops reads
@@ -619,15 +629,14 @@ def gen_notify(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
 
 
 def gen_timezone(data: dict) -> dict[str, tuple[bytes, int]]:
-    """Timezone is consumed two ways: the deploy bakes the direct link
-    from the declaration (update.sh TIMEZONE), and early boot + converge
-    verify the effective /etc/localtime chain against it every run —
-    repairing a stale bake wherever the fs allows and reporting loudly
-    where it cannot (read-only slot), until the next base deploy
-    re-bakes it. Timers interpret the effective zone; timedatectl reads
-    the direct link with a single readlink. No indirection is used:
-    v257 timedated has no SYSTEMD_ETC_LOCALTIME override, so an
-    indirection would display empty (verified against the v257 sources).
+    """Timezone record (audit only): the effective zone comes from the
+    slot-baked direct link (update.sh TIMEZONE), NOT from this file.
+    A declaration-only TZ edit without a base redeploy does not take
+    effect on read-only slots (spec: TZ changes ride a base deploy).
+    Early boot + converge verify the effective /etc/localtime chain and
+    report drift loudly (quiet note, never a perpetual full converge).
+    No indirection: v257 timedated has no SYSTEMD_ETC_LOCALTIME
+    override, so an indirection would display empty (v257 sources).
     """
     tz = data["system"]["timezone"]
     return {"timezone": ((tz + "\n").encode(), 0o644)}

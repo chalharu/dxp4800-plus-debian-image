@@ -50,6 +50,7 @@ seed_generation() { # $1 = gen name
     printf 'K=V\n' > "${gen}/secrets/notify.env"
     chmod 600 "${gen}/secrets/notify.env"
     printf '[Container]\n' > "${gen}/quadlets/dxp4800-app-iscsi.container"
+    printf '{"yaml_sha":"aaa","fingerprint":"bbb"}\n' > "${gen}/generation.json"
     ln -sfn "$1" "${SYS_PERSIST}/current"
 }
 

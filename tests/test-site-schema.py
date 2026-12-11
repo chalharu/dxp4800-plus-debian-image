@@ -147,15 +147,16 @@ class TestSiteSchema(unittest.TestCase):
         doc["storage"]["snapshot_policy_ref"] = "zfs/snapshot-policy.yaml"
         self.assert_valid(doc)
 
-    def test_root_data_refs_rejected(self):
-        # The pre-alpha.14 root names no longer validate: fetch delivers
-        # the zfs/ pair, so a root ref could never resolve on the host.
+    def test_root_data_refs_deprecated_but_accepted(self):
+        # B-1 transition: the pre-alpha.14 root names are deprecated but
+        # must still validate — refusing either spelling would open a
+        # converge-failure window whatever the public/private merge order.
         doc = valid_doc()
         doc["storage"]["datasets_ref"] = "datasets.yaml"
-        self.assert_invalid(doc, "must be 'zfs/datasets.yaml'")
+        self.assert_valid(doc)
         doc = valid_doc()
         doc["storage"]["snapshot_policy_ref"] = "snapshot-policy.yaml"
-        self.assert_invalid(doc, "must be 'zfs/snapshot-policy.yaml'")
+        self.assert_valid(doc)
 
     def test_absolute_ssh_key_ref_rejected(self):
         doc = valid_doc()

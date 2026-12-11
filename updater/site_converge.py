@@ -552,10 +552,17 @@ def main(argv: list[str] | None = None) -> int:
 def _converge(args, receipt: dict, stamp: str) -> int:
     # PM-7: a missing or unreadable declaration still leaves a receipt and
     # a notify — silent absence would look like a healthy idle host.
+    # Exception (fresh-install idle): no declaration AND no generation yet
+    # (first boot before the operator ports values) is "not configured",
+    # not a failure — exit 0 quietly so every boot doesn't page the
+    # operator. Once a generation exists, a vanished declaration is loud.
     if not os.path.isfile(args.config):
         err(f"config not found: {args.config} (nothing changed)")
         if args.dry_run:
             return 2
+        if current_generation() is None:
+            log("no declaration and no generation (fresh-install idle); doing nothing")
+            return 0
         receipt["notify"] = notify_summary(
             "dxp4800 converge failed (config missing)",
             json.dumps({"error": "config not found", "config": args.config}),
@@ -870,11 +877,15 @@ def _converge(args, receipt: dict, stamp: str) -> int:
 
     # Fast path: declaration already converged and generation matches.
     # Drift guard: a matching generation is not enough — a stopped or
-    # missing long-running unit (hand-stopped, failed) must be repaired,
-    # not skipped as "no-change". Same for the effective timezone: a slot
-    # whose /etc/localtime chain no longer resolves to the declared zone
-    # (alpha.14 §2) must be repaired by the normal path, not skipped as
-    # "no-change".
+    # missing long-running unit (hand-stopped, failed) or an inactive
+    # declaration timer must be repaired, not skipped as "no-change".
+    # Timezone drift explicitly does NOT block the fast path (M-3): the
+    # slot's /etc/localtime is baked at base deploy (read-only slots
+    # cannot be repaired live), so treating an unrepairable drift as
+    # dirty would force a full mutating converge on EVERY run forever.
+    # The drift is recorded loudly on the quiet receipt instead, until a
+    # base redeploy re-bakes the link (TZ changes take effect via base
+    # deploy — see docs/site-yaml.md).
     want_tz = data["system"]["timezone"]
     if os.environ.get("DXP4800_ALLOW_ENV") == "1":
         tz_etc_link = os.environ.get("DXP4800_ETC_LOCALTIME", "/etc/localtime")
@@ -888,7 +899,6 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         and not stopped
         and not receipt["apps_start"]
         and not pull_set
-        and not tz_drifted
     ):
         drifted: list[str] = []
         for name in want_enabled:
@@ -905,7 +915,67 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     drifted.append(name)
             except OSError:
                 break
+        # Inactive declaration timers are drift too (a quiet no-change
+        # must never leave a declared timer down): probe the timers this
+        # generation would enable (fetch + scrub + tempmon always, smart
+        # and borg when enabled).
+        timer_drifted: list[str] = []
+        try:
+            expected_timers = [
+                "dxp4800-site-fetch.timer",
+                "dxp4800-scrub.timer",
+                "dxp4800-tempmon.timer",
+            ]
+            if "smart" in want_enabled:
+                expected_timers.append("dxp4800-smart-collect.timer")
+            if "borg" in want_enabled:
+                expected_timers.append("dxp4800-borg-backup.timer")
+            for unit in expected_timers:
+                try:
+                    tprobe = subprocess.run(
+                        [SYSTEMCTL, "is-active", "--quiet", unit],
+                        capture_output=True,
+                        check=False,
+                    )
+                    if tprobe.returncode != 0:
+                        timer_drifted.append(unit)
+                except OSError:
+                    break
+        except OSError:
+            pass
+        if timer_drifted:
+            log(f"fast-path skipped: inactive timers need repair: {sorted(timer_drifted)}")
+            receipt["notes"].append(f"timer drift repair: {sorted(timer_drifted)}")
+            # Fall through to the normal path (which starts them loudly).
+            drifted.append(f"timers:{','.join(sorted(timer_drifted))}")
         if not drifted:
+            if tz_drifted:
+                # Best-effort live repair on the quiet path (fixtures,
+                # installer chroots): a writable link is re-aimed now so
+                # the drift does not persist; a read-only slot keeps the
+                # loud note until the next base deploy re-bakes it. Either
+                # way the run stays quiet (no perpetual full converge).
+                try:
+                    want_target = f"/usr/share/zoneinfo/{want_tz}"
+                    if os.path.isfile(want_target):
+                        tmp_etc = f"{tz_etc_link}.tmp-{os.getpid()}"
+                        if os.path.islink(tmp_etc) or os.path.exists(tmp_etc):
+                            os.remove(tmp_etc)
+                        os.symlink(want_target, tmp_etc)
+                        os.replace(tmp_etc, tz_etc_link)
+                        receipt["notes"].append(
+                            f"effective timezone fixed on quiet path: {want_tz}"
+                        )
+                    else:
+                        receipt["notes"].append(
+                            f"live timezone skipped: {want_target} absent on this host"
+                        )
+                except OSError:
+                    receipt["notes"].append(
+                        f"effective timezone drift: {os.path.realpath(tz_etc_link)} "
+                        f"!= /usr/share/zoneinfo/{want_tz} "
+                        "(read-only slot; corrected at next base deploy)"
+                    )
             log("no-change converge (declaration already applied)")
             if pending_cleared:
                 # The base this generation was staged for has now blessed
@@ -935,7 +1005,12 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             return 0
         log(f"fast-path skipped: drifted units need repair: {sorted(drifted)}")
         receipt["notes"].append(f"drift repair: {sorted(drifted)}")
-        receipt["apps_start"] = sorted(drifted)
+        # Timer pseudo-entries (timers:...) never become app restarts —
+        # only real long-running app names do; timers are started loudly
+        # by the normal path below.
+        receipt["apps_start"] = sorted(
+            n for n in drifted if not n.startswith("timers:")
+        )
 
     def _fail(note: str, notify_subject: str) -> int:
         err(note)
@@ -946,7 +1021,142 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         write_receipt(f"converge-{stamp}-failed.json", receipt)
         return 1
 
-    # --- phase 1: base image (design §4 order: base -> apps -> runtime) ---
+    # --- phase 0: runtime materialization FIRST (M-1 recovery order) ---
+    # A host with no generation has no declared network yet: fetching the
+    # base tarball or pulling app images first would fail for lack of
+    # network and never reach the swap that would have provided it. Swap
+    # the generation, replay it into /run, and restart networkd BEFORE
+    # any network fetch — then base/pull run on the declared network.
+    # A pull failure therefore never blocks materialization (the
+    # generation is already on disk when the pull is attempted).
+    # Declared data refs must exist when referenced (PM-4 + B-1 fallback):
+    # resolve the declared path first, then the counterpart spelling, so
+    # either snapshot shape converges with no merge-order window.
+    def _resolve_data_ref(ref: str) -> str | None:
+        candidates = [ref]
+        if ref == "zfs/datasets.yaml":
+            candidates.append("datasets.yaml")
+        elif ref == "datasets.yaml":
+            candidates.append("zfs/datasets.yaml")
+        elif ref == "zfs/snapshot-policy.yaml":
+            candidates.append("snapshot-policy.yaml")
+        elif ref == "snapshot-policy.yaml":
+            candidates.append("zfs/snapshot-policy.yaml")
+        for cand in candidates:
+            if os.path.isfile(os.path.join(USER_PERSIST, cand)):
+                return cand
+        return None
+
+    for ref_key in ("datasets_ref", "snapshot_policy_ref"):
+        ref = data["storage"].get(ref_key)
+        if ref:
+            resolved = _resolve_data_ref(ref)
+            if resolved is None:
+                return _fail(
+                    f"storage.{ref_key}: referenced file missing: {ref}",
+                    "dxp4800 converge failed (storage refs)",
+                )
+            if resolved != ref:
+                note = f"storage.{ref_key}: {ref} not on disk, using {resolved} (deprecated spelling fallback)"
+                log(note)
+                receipt["notes"].append(note)
+    try:
+        # PM-2: the generation name stays a content hash (yaml_sha +
+        # fingerprint), NOT the repo Git SHA. Reason: hand-placed and
+        # bootstrap declarations have no Git SHA at all, and equality must
+        # hold for identical content regardless of provenance. The fetch
+        # commit SHA is recorded alongside for audit when it exists.
+        source_sha = None
+        sha_sidecar = os.path.join(USER_PERSIST, ".site-sha")
+        try:
+            with open(sha_sidecar, encoding="utf-8") as fh:
+                candidate = fh.read().strip()
+            if len(candidate) == 40 and all(
+                c in "0123456789abcdef" for c in candidate.lower()
+            ):
+                source_sha = candidate.lower()
+        except OSError:
+            source_sha = None
+        meta = {
+            "yaml_sha": yaml_sha,
+            "source": args.config,
+            "source_sha": source_sha,
+            "fingerprint": fingerprint,
+            # PM-2: last-good follows only when no base reboot is pending
+            # (a broken new base must not become the fallback).
+            "mark_last_good": base_action == "none" or pending_cleared,
+        }
+        write_generation(files, meta)
+    except OSError as exc:
+        return _fail(
+            f"generation swap failed ({exc})",
+            "dxp4800 converge failed (generation)",
+        )
+
+    # Declared mountpoints exist (PM-4: storage.mountpoints is consumed).
+    # The enforcer is the base deploy (update.sh bakes the skeleton into the
+    # slot, which is writable then); the running slot root is read-only, so
+    # a missing mountpoint here is a loud note, not a failure — failing
+    # closed would brick every converge on a healthy ro-root host.
+    for point in data["storage"]["mountpoints"]:
+        if os.path.isdir(point):
+            continue
+        try:
+            os.makedirs(point, exist_ok=True)
+            receipt["notes"].append(f"mountpoint created live: {point}")
+        except OSError as exc:
+            note = (
+                f"mountpoint {point}: not present and root is read-only "
+                f"({exc}); baked at next base deploy (update.sh skeleton)"
+            )
+            log(note)
+            receipt["notes"].append(note)
+
+    # Boot-completeness replay (alpha.14 §1): a converge that (re)swapped
+    # the generation must leave /run EXACTLY as early-config would have —
+    # userdb (login), keys + homes (auth), gate conf (the gate reads it),
+    # hostname, network files (networkd restarts below), timers replay.
+    # Without this, a boot-time heal leaves a generation on disk but an
+    # empty /run (no login, no gate config, no network files for the
+    # restart) until the next reboot — a healed boot that stays
+    # unreachable is not healed. Reuse early-config itself (idempotent,
+    # never fails the boot) instead of duplicating it; gate recording is
+    # suppressed here (gate records stay boot-only), and a missing script
+    # (fixtures) is a loud note, never a failure.
+    if changed:
+        try:
+            replay_env = dict(os.environ)
+            replay_env["DXP4800_GATE_LOG"] = os.devnull
+            replay_proc = subprocess.run(
+                [EARLY_CONFIG],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=replay_env,
+            )
+            replay_tail = (replay_proc.stdout or "").strip().splitlines()[-1:]
+            receipt["notes"].append(
+                "early-config replayed into /run"
+                + (f": {replay_tail[0][:160]}" if replay_tail else "")
+            )
+        except OSError as exc:
+            receipt["notes"].append(f"early-config replay skipped: {exc}")
+
+    # Early network: the replayed network files only take effect after
+    # the restart — which must precede any fetch (M-1).
+    try:
+        if any(p.startswith("network/") for p in changed):
+            run_cmd(
+                [SYSTEMCTL, "restart", "systemd-networkd.service"],
+                "restart networkd",
+            )
+    except RuntimeError as exc:
+        return _fail(
+            f"service: {exc} (generation swapped; service state needs attention)",
+            "dxp4800 converge failed (services)",
+        )
+
+    # --- phase 1: base image (network is now the declared one) ---
     reboot_pending = False
     if base_action == "deploy":
         os.makedirs(STATE_DIR, exist_ok=True)
@@ -1028,97 +1238,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             )
     receipt["apps_pulled"] = pulled
 
-    # --- phase 3: runtime config (swap generation, restart affected only) ---
-    try:
-        # PM-2: the generation name stays a content hash (yaml_sha +
-        # fingerprint), NOT the repo Git SHA. Reason: hand-placed and
-        # bootstrap declarations have no Git SHA at all, and equality must
-        # hold for identical content regardless of provenance. The fetch
-        # commit SHA is recorded alongside for audit when it exists.
-        source_sha = None
-        sha_sidecar = os.path.join(USER_PERSIST, ".site-sha")
-        try:
-            with open(sha_sidecar, encoding="utf-8") as fh:
-                candidate = fh.read().strip()
-            if len(candidate) == 40 and all(
-                c in "0123456789abcdef" for c in candidate.lower()
-            ):
-                source_sha = candidate.lower()
-        except OSError:
-            source_sha = None
-        meta = {
-            "yaml_sha": yaml_sha,
-            "source": args.config,
-            "source_sha": source_sha,
-            "fingerprint": fingerprint,
-            # PM-2: last-good follows only when no base reboot is pending
-            # (a broken new base must not become the fallback).
-            "mark_last_good": base_action == "none" or pending_cleared,
-        }
-        write_generation(files, meta)
-    except OSError as exc:
-        return _fail(
-            f"generation swap failed ({exc})",
-            "dxp4800 converge failed (generation)",
-        )
-
-    # Declared mountpoints exist (PM-4: storage.mountpoints is consumed).
-    # The enforcer is the base deploy (update.sh bakes the skeleton into the
-    # slot, which is writable then); the running slot root is read-only, so
-    # a missing mountpoint here is a loud note, not a failure — failing
-    # closed would brick every converge on a healthy ro-root host.
-    for point in data["storage"]["mountpoints"]:
-        if os.path.isdir(point):
-            continue
-        try:
-            os.makedirs(point, exist_ok=True)
-            receipt["notes"].append(f"mountpoint created live: {point}")
-        except OSError as exc:
-            note = (
-                f"mountpoint {point}: not present and root is read-only "
-                f"({exc}); baked at next base deploy (update.sh skeleton)"
-            )
-            log(note)
-            receipt["notes"].append(note)
-    # Declared data refs must exist when referenced (PM-4).
-    for ref_key in ("datasets_ref", "snapshot_policy_ref"):
-        ref = data["storage"].get(ref_key)
-        if ref and not os.path.isfile(os.path.join(USER_PERSIST, ref)):
-            return _fail(
-                f"storage.{ref_key}: referenced file missing: {ref}",
-                "dxp4800 converge failed (storage refs)",
-            )
-
-    # Boot-completeness replay (alpha.14 §1): a converge that (re)swapped
-    # the generation must leave /run EXACTLY as early-config would have —
-    # userdb (login), keys + homes (auth), gate conf (the gate reads it),
-    # hostname, network files (networkd restarts below), timers replay.
-    # Without this, a boot-time heal leaves a generation on disk but an
-    # empty /run (no login, no gate config, no network files for the
-    # restart) until the next reboot — a healed boot that stays
-    # unreachable is not healed. Reuse early-config itself (idempotent,
-    # never fails the boot) instead of duplicating it; gate recording is
-    # suppressed here (gate records stay boot-only), and a missing script
-    # (fixtures) is a loud note, never a failure.
-    if changed:
-        try:
-            replay_env = dict(os.environ)
-            replay_env["DXP4800_GATE_LOG"] = os.devnull
-            replay_proc = subprocess.run(
-                [EARLY_CONFIG],
-                capture_output=True,
-                text=True,
-                check=False,
-                env=replay_env,
-            )
-            replay_tail = (replay_proc.stdout or "").strip().splitlines()[-1:]
-            receipt["notes"].append(
-                "early-config replayed into /run"
-                + (f": {replay_tail[0][:160]}" if replay_tail else "")
-            )
-        except OSError as exc:
-            receipt["notes"].append(f"early-config replay skipped: {exc}")
-
+    # --- phase 3: runtime services (generation already swapped in phase 0) ---
     try:
         # Runtime sync (PB-1/PB-2): the newly swapped generation lives in
         # system-persist, but PID 1 only sees /run. Replay the boot generator
@@ -1169,11 +1289,8 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 [SYSTEMCTL, "restart", f"dxp4800-app-{name}.service"],
                 f"start {name}",
             )
-        if any(p.startswith("network/") for p in changed):
-            run_cmd(
-                [SYSTEMCTL, "restart", "systemd-networkd.service"],
-                "restart networkd",
-            )
+        # (Network was already restarted in phase 0 before any fetch;
+        # no second restart here — one application per converge.)
         # PM-4: timezone is kept effective (alpha.14 §2). Glibc follows
         # the whole /etc/localtime chain, so maintenance timers interpret
         # whatever it resolves to — which must be the declared zone. The
@@ -1219,19 +1336,46 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 )
         # Changed timers take effect without a reboot: the wants symlinks
         # only fire at timers.target, so start explicitly those that are not
-        # already active (best effort; a reboot replays the same state via
-        # the generator).
+        # already active. LOUD: a timer that cannot start is a failed
+        # converge (receipt refused + notify), never a quiet note — an
+        # unstarted declaration timer would silently leave the site
+        # half-dark. Inactive timers with NO generation change are repaired
+        # too (timer drift from the fast-path guard lands here with an
+        # empty `changed`): probe the expected set, not just the diff.
+        _timer_units: list[str] = []
         for path in changed:
             if path.startswith("timers/") and path.endswith(".timer"):
-                unit = os.path.basename(path)
-                with contextlib.suppress(RuntimeError, OSError):
-                    probe = subprocess.run(
-                        [SYSTEMCTL, "is-active", "--quiet", unit],
-                        capture_output=True,
-                        check=False,
-                    )
-                    if probe.returncode != 0:
-                        run_cmd([SYSTEMCTL, "start", unit], f"start {unit}")
+                _timer_units.append(os.path.basename(path))
+        if not changed:
+            # Drift repair path (fast-path saw inactive timers): start the
+            # same expected set the fast-path probed.
+            if "smart" in want_enabled:
+                _timer_units.append("dxp4800-smart-collect.timer")
+            if "borg" in want_enabled:
+                _timer_units.append("dxp4800-borg-backup.timer")
+            _timer_units.extend(
+                [
+                    "dxp4800-site-fetch.timer",
+                    "dxp4800-scrub.timer",
+                    "dxp4800-tempmon.timer",
+                ]
+            )
+        for unit in sorted(set(_timer_units)):
+            # Disabled-app timers must never be started: a drift probe
+            # only lists enabled apps, but a `changed`-driven unit could
+            # name a timer whose app was just disabled in the same run.
+            if unit == "dxp4800-borg-backup.timer" and "borg" not in want_enabled:
+                continue
+            if unit == "dxp4800-smart-collect.timer" and "smart" not in want_enabled:
+                continue
+            probe = subprocess.run(
+                [SYSTEMCTL, "is-active", "--quiet", unit],
+                capture_output=True,
+                check=False,
+            )
+            if probe.returncode != 0:
+                run_cmd([SYSTEMCTL, "start", unit], f"start {unit}")
+                receipt["notes"].append(f"timer started: {unit}")
         # PB-1: boot-want services are declaration-enabled via the generator
         # wants symlink (like timers, daemon-reload alone never starts
         # them). A newly enabled on_boot service (smart on_boot) must run
@@ -1264,6 +1408,32 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     # Stops as soon as the store recovers (see prune_oldest_first); a
     # receipt that claims pressure describes a still-pressured store.
     if _prune_under_pressure(data, receipt, _fail) is None:
+        return 1
+
+    # Declaration re-check (a change that landed mid-converge must not be
+    # silently marked converged): re-hash the live file; a mismatch means
+    # the generation just swapped is already stale — record loudly and let
+    # the path unit's queued run converge the latest (do NOT advance the
+    # declaration SHA / apps record on a stale run).
+    try:
+        with open(args.config, "rb") as fh:
+            live_raw = fh.read()
+        live_sha = hashlib.sha256(live_raw).hexdigest()
+    except OSError as exc:
+        return _fail(
+            f"declaration re-read failed after converge ({exc})",
+            "dxp4800 converge failed (declaration changed)",
+        )
+    if live_sha != yaml_sha:
+        note = "declaration changed during converge; not marking converged (re-run converges the latest)"
+        log(note)
+        receipt["notes"].append(note)
+        receipt["refused"].append(note)
+        receipt["notify"] = notify_summary(
+            "dxp4800 converge needs re-run (declaration changed)",
+            json.dumps(receipt, indent=2, sort_keys=True),
+        )
+        write_receipt(f"converge-{stamp}-failed.json", receipt)
         return 1
 
     write_state(DECLARATION_FILE, {"sha": yaml_sha})
@@ -1331,9 +1501,14 @@ def prune_oldest_first(
         receipt_notes.append(f"pruned oldest-unused: {image_id}")
         # Stop as soon as the store recovers: deleting every dangling
         # image when the first removal already cleared the pressure
-        # destroys the local image cache for no reason.
+        # destroys the local image cache for no reason. An unreadable
+        # usage is also a stop (never a drain-everything): without a
+        # reading there is no proof the pressure persists.
         pct = usage_pct()
-        if pct is not None and pct < threshold:
+        if pct is None:
+            receipt_notes.append("store usage unreadable during prune; stopping")
+            break
+        if pct < threshold:
             note = f"store recovered to {pct}% < {threshold}%; stopping prune"
             receipt_notes.append(note)
             break

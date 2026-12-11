@@ -17,7 +17,21 @@
 set -euo pipefail
 
 USER_PERSIST="${DXP4800_USER_PERSIST:-/persist/user-persist}"
-DATASETS_FILE="${DATASETS_FILE:-${USER_PERSIST}/zfs/datasets.yaml}"
+# B-1 fallback: the default datasets file lives under zfs/ on migrated
+# snapshots, but a pre-migration snapshot (or a deprecated root ref)
+# carries it at the user-persist root. Prefer zfs/, fall back to root so
+# no merge order opens a converge-failure window. An explicit --datasets
+# is authoritative (no fallback).
+_default_datasets() {
+    if [[ -f "${USER_PERSIST}/zfs/datasets.yaml" ]]; then
+        printf '%s' "${USER_PERSIST}/zfs/datasets.yaml"
+    elif [[ -f "${USER_PERSIST}/datasets.yaml" ]]; then
+        printf '%s' "${USER_PERSIST}/datasets.yaml"
+    else
+        printf '%s' "${USER_PERSIST}/zfs/datasets.yaml"
+    fi
+}
+DATASETS_FILE="${DATASETS_FILE:-$(_default_datasets)}"
 DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
