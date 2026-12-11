@@ -449,11 +449,18 @@ IMPORT_FAIL=""
 # present-but-unconvergeable declaration is.
 GEN_OK=0
 SYS_PERSIST_DIR="${PERSIST_MNT}/system-persist"
-# A persist that failed to mount is not a fresh-install (production only:
-# fixtures override PERSIST_MNT to a plain tmp dir, which is never a
-# mount — the mount check applies only to the real /persist path).
+# A persist that failed to mount is not a fresh-install — but only a
+# COUNTED boot may refuse to bless blind over it (production update
+# trial: blessing blind would burn a trial on an unverifiable slot).
+# Uncounted boots (boot-md QEMU images where /persist is a plain dir, not
+# a mount; fresh installs) log and continue; fixtures override
+# PERSIST_MNT to a tmp dir and skip the check entirely.
 if [[ "${PERSIST_MNT}" == "/persist" ]] && ! findmnt -n "${PERSIST_MNT}" >/dev/null 2>&1; then
-    fail "persist ${PERSIST_MNT} is not mounted (cannot prove fresh-install; refusing to bless blind)"
+    if boot_counted_active; then
+        fail "persist ${PERSIST_MNT} is not mounted on a counted boot (cannot prove fresh-install; refusing to bless blind)"
+    else
+        log "persist ${PERSIST_MNT} is not mounted on an uncounted boot (test/fresh image; continuing)"
+    fi
 fi
 if [[ -d "${SYS_PERSIST_DIR}" ]]; then
     for _link in current last-good; do

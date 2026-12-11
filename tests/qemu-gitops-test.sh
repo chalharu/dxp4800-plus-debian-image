@@ -955,7 +955,12 @@ PYEOF" \
     || { echo "FAIL: scenario 4 — cannot re-enable iscsi" >&2; exit 1; }
 wait_receipt_count "${RC_BEFORE}" 180 || exit 1
 ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
-    || { echo "FAIL: scenario 4 — iscsi not active before the reboot" >&2; exit 1; }
+    || { echo "FAIL: scenario 4 — iscsi not active before the reboot (triage:)" >&2;
+         ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); print('LAST-RECEIPT', fs[-1]); print(' refused:', d.get('refused')); print(' notes:', d.get('notes')); print(' base_action:', d.get('base_action'), 'changed:', d.get('changed'), 'pull:', d.get('apps_pulled'), 'start:', d.get('apps_start'))\"" >&2 || true;
+         ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true;
+         ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 30" >&2 || true;
+         ssh_root "ls -la /persist/system-persist/current/quadlets/ 2>&1" >&2 || true;
+         exit 1; }
 echo "PASS: scenario 4 — resident app enabled pre-reboot"
 # PB-1 (reboot persistence): capture the receipt set before the reboot.
 # After the boot, the declaration timers must already be live from the
