@@ -17,7 +17,7 @@
 set -euo pipefail
 
 USER_PERSIST="${DXP4800_USER_PERSIST:-/persist/user-persist}"
-DATASETS_FILE="${DATASETS_FILE:-${USER_PERSIST}/datasets.yaml}"
+DATASETS_FILE="${DATASETS_FILE:-${USER_PERSIST}/zfs/datasets.yaml}"
 DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do

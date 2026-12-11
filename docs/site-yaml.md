@@ -100,8 +100,7 @@ unloading is capacity GC only (`prune` threshold).
 ├── user-persist/     # managed; ONLY backup target
 │   ├── site.yaml     # the declaration
 │   ├── admin.pub     # admin key (data)
-│   ├── datasets.yaml # optional ref
-│   ├── snapshot-policy.yaml  # optional ref
+│   ├── zfs/          # datasets.yaml + snapshot-policy.yaml (refs, data)
 │   └── secrets/      # age-key, app key, *.sops.yaml
 ├── system-persist/   # GENERATED (re-creatable)
 │   ├── <gen>/        # network, userdb, gate, ...
@@ -188,8 +187,8 @@ fetcher. `<user-persist>/fetch.conf` (operator-placed, outside the
 snapshot) wins when present; otherwise the `fetch` section of the live
 `site.yaml` applies; otherwise the image defaults apply and an empty
 repo means "not configured yet" (first boot idles safely). Only data
-files cross the channel (`site.yaml`, `admin.pub`, `datasets.yaml`,
-`snapshot-policy.yaml`, `secrets/*.sops.yaml`); a fetched declaration
+files cross the channel (`site.yaml`, `admin.pub`, `zfs/datasets.yaml`,
+`zfs/snapshot-policy.yaml`, `secrets/*.sops.yaml`); a fetched declaration
 is validated before it replaces the live one, and the install is
 atomic. Staged `site.yaml` lands `0600`.
 
@@ -214,9 +213,9 @@ and the operator reboots inside the window by hand.
 guaranteed in fresh slots by the updater. The data refs are fixed
 names because the fetch allowlist carries exactly those files:
 
-- `storage.datasets_ref` must be `datasets.yaml` when set, consumed
+- `storage.datasets_ref` must be `zfs/datasets.yaml` when set, consumed
   by `site-services/zfs/datasets-apply` on the host.
-- `storage.snapshot_policy_ref` must be `snapshot-policy.yaml` when
+- `storage.snapshot_policy_ref` must be `zfs/snapshot-policy.yaml` when
   set, consumed by `site-services/snapshot/snapshot`.
 - An empty `storage.pools: []` disables the pool gate (the gate passes
   with no pools): correct for the single-disk QEMU image, never for

@@ -15,8 +15,8 @@
 set -euo pipefail
 
 USER_PERSIST="${DXP4800_USER_PERSIST:-/persist/user-persist}"
-POLICY_FILE="${SNAPSHOT_POLICY_FILE:-${USER_PERSIST}/snapshot-policy.yaml}"
-DATASETS_FILE="${DATASETS_FILE:-${USER_PERSIST}/datasets.yaml}"
+POLICY_FILE="${SNAPSHOT_POLICY_FILE:-${USER_PERSIST}/zfs/snapshot-policy.yaml}"
+DATASETS_FILE="${DATASETS_FILE:-${USER_PERSIST}/zfs/datasets.yaml}"
 
 FREQ="${1:?usage: snapshot.sh <hourly|daily|weekly|monthly> [<dataset>] [--dry-run]}"
 ONLY_DATASET=""; DRY_RUN=0

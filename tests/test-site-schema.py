@@ -139,6 +139,24 @@ class TestSiteSchema(unittest.TestCase):
         doc["storage"]["pools"] = []
         self.assertEqual(site_schema.validate(doc), [])
 
+    def test_zfs_data_refs_accepted(self):
+        # Alpha.14: the zfs/ pair matches the private repo layout; the
+        # fetch allowlist carries exactly these names.
+        doc = valid_doc()
+        doc["storage"]["datasets_ref"] = "zfs/datasets.yaml"
+        doc["storage"]["snapshot_policy_ref"] = "zfs/snapshot-policy.yaml"
+        self.assert_valid(doc)
+
+    def test_root_data_refs_rejected(self):
+        # The pre-alpha.14 root names no longer validate: fetch delivers
+        # the zfs/ pair, so a root ref could never resolve on the host.
+        doc = valid_doc()
+        doc["storage"]["datasets_ref"] = "datasets.yaml"
+        self.assert_invalid(doc, "must be 'zfs/datasets.yaml'")
+        doc = valid_doc()
+        doc["storage"]["snapshot_policy_ref"] = "snapshot-policy.yaml"
+        self.assert_invalid(doc, "must be 'zfs/snapshot-policy.yaml'")
+
     def test_absolute_ssh_key_ref_rejected(self):
         doc = valid_doc()
         doc["system"]["admin"]["ssh_key_ref"] = "/etc/passwd"

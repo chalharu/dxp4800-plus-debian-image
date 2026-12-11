@@ -140,9 +140,18 @@ class FetchCase(unittest.TestCase):
         self.assertEqual(site_fetch.allowed_member("x/site.yaml"), "site.yaml")
         self.assertEqual(site_fetch.allowed_member("x/admin.pub"), "admin.pub")
         self.assertEqual(
+            site_fetch.allowed_member("x/zfs/datasets.yaml"),
+            "zfs/datasets.yaml",
+        )
+        self.assertEqual(
+            site_fetch.allowed_member("x/zfs/snapshot-policy.yaml"),
+            "zfs/snapshot-policy.yaml",
+        )
+        self.assertEqual(
             site_fetch.allowed_member("x/secrets/notify.sops.yaml"),
             "secrets/notify.sops.yaml",
         )
+        self.assertIsNone(site_fetch.allowed_member("x/zfs/README.md"))
         self.assertIsNone(site_fetch.allowed_member("x/deploy.sh"))
         self.assertIsNone(site_fetch.allowed_member("x/services/a.sh"))
         self.assertIsNone(site_fetch.allowed_member("x/secrets/plain.env"))
@@ -154,6 +163,8 @@ class FetchCase(unittest.TestCase):
         members = {
             "site.yaml": "schema_version: 1\n",
             "deploy.sh": "evil\n",
+            "zfs/datasets.yaml": "pool: tank\n",
+            "zfs/README.md": "docs\n",
             "secrets/notify.sops.yaml": "ENC[x]\n",
             "../escape": "evil\n",
         }
@@ -169,7 +180,13 @@ class FetchCase(unittest.TestCase):
         staging = os.path.join(self.tmp, "staging")
         os.makedirs(staging)
         placed = site_fetch.extract_allowlisted(tarball, staging)
-        self.assertEqual(sorted(placed), ["secrets/notify.sops.yaml", "site.yaml"])
+        self.assertEqual(
+            sorted(placed),
+            ["secrets/notify.sops.yaml", "site.yaml", "zfs/datasets.yaml"],
+        )
+        self.assertTrue(
+            os.path.isfile(os.path.join(staging, "zfs", "datasets.yaml"))
+        )
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "escape")))
 
     def test_mint_jwt_shape(self):

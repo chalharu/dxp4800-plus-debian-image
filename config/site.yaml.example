@@ -35,8 +35,8 @@ storage:
   pools: [tank]
   mountpoints: [/mnt/tank]
   # Optional declarative ZFS data files (kept as data, referenced here).
-  datasets_ref: datasets.yaml
-  snapshot_policy_ref: snapshot-policy.yaml
+  datasets_ref: zfs/datasets.yaml
+  snapshot_policy_ref: zfs/snapshot-policy.yaml
 base_image:
   # Desired release tag. The tarball digest has TWO independent checks:
   # the Release SHA256SUMS entry (transport checksum, always) plus the

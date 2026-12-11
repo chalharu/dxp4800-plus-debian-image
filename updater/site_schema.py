@@ -360,9 +360,11 @@ def validate(data: object) -> list[str]:
                 # PM-5: the fetcher only carries these fixed data names; an
                 # arbitrary ref would never arrive on the host, so refuse it
                 # at validation time instead of converging toward a file that
-                # pull-GitOps can never deliver.
+                # pull-GitOps can never deliver. The zfs/ prefix matches the
+                # private repo layout (zfs/datasets.yaml lives beside the
+                # zedlet memo and policy doc, not at the user-persist root).
                 want = (
-                    "datasets.yaml" if key == "datasets_ref" else "snapshot-policy.yaml"
+                    "zfs/datasets.yaml" if key == "datasets_ref" else "zfs/snapshot-policy.yaml"
                 )
                 if ref != want:
                     errors.append(f"storage.{key}: must be {want!r} (fetch allowlist)")
