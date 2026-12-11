@@ -1035,7 +1035,12 @@ fi
 if grep -q . /tmp/scen5-outbox.log 2>/dev/null; then
     echo "PASS: scenario 5 (PB-6) — degraded mail queued in the notify outbox"
 else
-    echo "FAIL: scenario 5 (PB-6) — no degraded mail in the notify outbox" >&2; exit 1
+    echo "FAIL: scenario 5 (PB-6) — no degraded mail in the notify outbox" >&2
+    echo "--- notify tree on the stopped disk:" >&2
+    "${SUDO[@]}" ls -laR "${WORK}/mnt2/@persist/dxp4800-notify/" 2>&1 | head -30 >&2 || true
+    echo "--- sender lines on serial:" >&2
+    grep -a 'dxp4800-gate-watch' "${SERIAL_LOG}" 2>/dev/null | tail -12 >&2 || true
+    exit 1
 fi
 if "${SUDO[@]}" python3 -c "import json; d=json.load(open('${WORK}/mnt2/@persist/dxp4800-notify/gate-cursor.json')); assert d.get('index', 0) > 0, d" 2>/dev/null; then
     echo "PASS: scenario 5 (PB-6) — gate cursor advanced past the degraded story"

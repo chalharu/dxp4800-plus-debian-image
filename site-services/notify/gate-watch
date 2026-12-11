@@ -354,13 +354,16 @@ def cmd_watch(args):
     # asserts THIS line on serial, i.e. the notification itself reached
     # the outbox and the cursor moved — a journal "sending one mail" plus
     # a receipt "notify ..." prefix would also pass when the sender was
-    # skipped or died pre-enqueue.
+    # skipped or died pre-enqueue. The sender's own (redacted) outcome
+    # rides along so the serial alone diagnoses delivery vs drop.
     if mailed:
         try:
             with open("/dev/console", "w") as fh:
                 fh.write(
                     "dxp4800-gate-watch: mailed {}\n".format(story["kind"])
                 )
+                for tail in proc.stdout.splitlines()[-4:]:
+                    fh.write("dxp4800-gate-watch-sender: {}\n".format(tail))
         except OSError:
             pass
     return 0
