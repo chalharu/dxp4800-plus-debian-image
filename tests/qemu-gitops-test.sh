@@ -1401,27 +1401,34 @@ ssh_root "rm -rf /persist/system-persist" \
     || { echo "FAIL: scenario 9b — cannot wipe the generation in-guest" >&2; exit 1; }
 FAIL9B_BEFORE="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
 AUTOREBOOT_BEFORE="$(grep -cF "counted-boot gate failure: automatic reboot" "${SERIAL_LOG}" 2>/dev/null || true)"
+# The uncounted-stay-up marker already fired once (9a boot-4 tail), so a
+# bare present/absent grep would pass vacuously — count it like the rest.
+UNCOUNTED_BEFORE="$(grep -cF "uncounted boot: gate failed" "${SERIAL_LOG}" 2>/dev/null || true)"
 ssh_root "reboot" >/dev/null 2>&1 || true
 # Guest-driven loop: 2 counted FAILs (each schedules + runs autoreboot)
 # then 1 uncounted fallback FAIL (stays up, no reboot). No harness reboot
 # in between — every reboot here is PID1-driven, which is the proof.
-FAIL9B_BY=$((SECONDS + TIMEOUT))
+# Bounded at 15min (a missed one-shot steering to the plain entry would
+# otherwise idle until the full TIMEOUT).
+FAIL9B_BY=$((SECONDS + 900))
 while true; do
     FAILS_NOW="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
     AUTO_NOW="$(grep -cF "counted-boot gate failure: automatic reboot" "${SERIAL_LOG}" 2>/dev/null || true)"
-    if [[ "${FAILS_NOW}" -ge $((FAIL9B_BEFORE + 3)) && "${AUTO_NOW}" -ge $((AUTOREBOOT_BEFORE + 2)) ]]; then
+    UNCOUNTED_NOW="$(grep -cF "uncounted boot: gate failed" "${SERIAL_LOG}" 2>/dev/null || true)"
+    if [[ "${FAILS_NOW}" -ge $((FAIL9B_BEFORE + 3)) && "${AUTO_NOW}" -ge $((AUTOREBOOT_BEFORE + 2)) && "${UNCOUNTED_NOW}" -gt "${UNCOUNTED_BEFORE}" ]]; then
         break
     fi
     if (( SECONDS >= FAIL9B_BY )); then
-        echo "FAIL: scenario 9b — counted autoreboot loop never completed (fails=${FAILS_NOW} auto=${AUTO_NOW})" >&2
+        echo "FAIL: scenario 9b — counted autoreboot loop never completed (fails=${FAILS_NOW} auto=${AUTO_NOW} uncounted=${UNCOUNTED_NOW})" >&2
         exit 1
     fi
     sleep "${POLL}"
 done
 echo "PASS: scenario 9b — counted fails autorebooted (guest-driven), tries consumed, fallback failed uncounted"
-# Fallback proof: the uncounted tail stays up (no further autoreboot) but
-# stays unreachable (closed default kept — no SSH without a generation).
-if grep -qF "uncounted boot: gate failed but this is not a counted update" "${SERIAL_LOG}"; then
+# Fallback proof: a NEW uncounted-stay-up marker beyond the 9a baseline
+# (the tail stays up with no further autoreboot) but stays unreachable
+# (closed default kept — no SSH without a generation).
+if [[ "$(grep -cF "uncounted boot: gate failed" "${SERIAL_LOG}" 2>/dev/null || true)" -gt "${UNCOUNTED_BEFORE}" ]]; then
     echo "PASS: scenario 9b — fallback landed uncounted (stays up, no reboot due)"
 else
     echo "FAIL: scenario 9b — no uncounted-fallback marker (fallback not proven)" >&2
@@ -1485,7 +1492,6 @@ echo "PASS: scenario 9b — new degraded + converge-failed mails arrived beyond 
 "${SUDO[@]}" rm -f "${WORK}/mnt9b/@persist/EFI_LINUX_COUNTED_STALE" 2>/dev/null || true
 # Drop the counted trial UKI so the repair boot returns to the blessed
 # plain entry deterministically (scaffolding this scenario created).
-"${SUDO[@]}" rm -f "${WORK}/mnt9b/@slot-a"/efi/EFI/Linux/*+*.efi 2>/dev/null || true
 "${SUDO[@]}" sh -c 'rm -f /tmp/mnt9b-efi-scan; mkdir -p /tmp/mnt9b-efi-scan' 2>/dev/null || true
 ESP_SCAN="$("${SUDO[@]}" mktemp -d)"
 "${SUDO[@]}" mount "${LOOP}p1" "${ESP_SCAN}" \
