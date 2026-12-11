@@ -1278,7 +1278,29 @@ for f in fs[-4:]:
 PYEOF
 echo "SCEN9-STOPPED-DISK-TRIAGE outbox:" || true
 "${SUDO[@]}" ls "${WORK}/mnt9/@persist/dxp4800-notify/outbox/" 2>&1 | tail -n 10 || true
-"${SUDO[@]}" grep -rh '\"subject\":' "${WORK}/mnt9/@persist/dxp4800-notify/outbox/" 2>/dev/null | tail -n 10 || true
+echo "SCEN9-STOPPED-DISK-TRIAGE outbox subjects (frozen, guest dead):" || true
+"${SUDO[@]}" python3 - "${WORK}/mnt9/@persist/dxp4800-notify/outbox" 2>&1 <<'PYEOF9' || true
+import glob, json, os, sys
+box = sys.argv[1]
+fs = sorted(glob.glob(os.path.join(box, "*.json")))
+print("FROZEN-OUTBOX total:", len(fs))
+for f in fs[-8:]:
+    try:
+        with open(f, encoding="utf-8") as fh:
+            d = json.load(fh)
+        print("FROZEN-OUTBOX", os.path.basename(f), "subject:", d.get("subject"))
+    except (OSError, ValueError) as exc:
+        print("FROZEN-OUTBOX", os.path.basename(f), "UNREADABLE:", exc)
+PYEOF9
+# Frozen arrival asserts (guest dead: no flush can race a stopped disk).
+# The boot-4 converge-failed mail must sit in the frozen outbox (the
+# invalid receipt already proves enqueue; this proves the file landed).
+"${SUDO[@]}" grep -rlF 'dxp4800 converge failed' "${WORK}/mnt9/@persist/dxp4800-notify/outbox/" > /tmp/scen9-frozen-converge.log 2>/dev/null || true
+if [[ ! -s /tmp/scen9-frozen-converge.log ]]; then
+    echo "FAIL: scenario 9 — frozen outbox lacks the boot-4 converge-failed mail (not queued)" >&2
+    exit 1
+fi
+echo "PASS: scenario 9 — frozen outbox proves the boot-4 converge failure was queued (no flush race possible)"
 echo "SCEN9-STOPPED-DISK-TRIAGE gate tail:" || true
 "${SUDO[@]}" tail -n 4 "${WORK}/mnt9/@persist/dxp4800-boot-gate.jsonl" 2>&1 | cut -c1-300 || true
 "${SUDO[@]}" cp "${WORK}/site-good9.yaml" "${WORK}/mnt9/@persist/user-persist/site.yaml" \
@@ -1331,10 +1353,22 @@ grep -q . /tmp/scen9-outbox.log \
     || { echo "FAIL: scenario 9 (PB-6) — degraded mail never reached the outbox" >&2;
          ssh_root "ls -laR /persist/dxp4800-notify/ 2>&1 | head -30" >&2 || true; exit 1; }
 echo "PASS: scenario 9 (PB-6) — degraded mail queued in the notify outbox"
-ssh_root "grep -rlF 'dxp4800 converge failed' /persist/dxp4800-notify/outbox/ 2>/dev/null || true" > /tmp/scen9-converge.log 2>/dev/null || true
-grep -q . /tmp/scen9-converge.log \
-    || { echo "FAIL: scenario 9 — boot-time converge failure left no notify (not loud)" >&2; exit 1; }
-echo "PASS: scenario 9 — boot-time converge failure recorded + notified (receipt + outbox)"
+# The converge-failed ARRIVAL was already proven on the frozen
+# stopped disk (receipt notify + frozen outbox asserts above): the live
+# outbox is flush-owned (a successful send DELETES the file), so asserting
+# its presence here would race the flush. What must survive repair is the
+# unflushable record — the invalid receipt with its loud notify string.
+ssh_root "python3 - <<'PYEOF9A'
+import glob, json
+fs = sorted(glob.glob('/persist/dxp4800-converge/receipts/converge-*-invalid.json'))
+assert fs, 'no invalid receipt survived repair'
+d = json.load(open(fs[-1]))
+assert d.get('refused'), d
+assert d.get('notify') in ('notify sent', 'notify queued (outbox owns redelivery)'), d.get('notify')
+print('INVALID-RECEIPT-SURVIVED', fs[-1], 'notify:', d.get('notify'))
+PYEOF9A" \
+    || { echo "FAIL: scenario 9 — boot-4 invalid receipt did not survive repair (refused + notify lost)" >&2; exit 1; }
+echo "PASS: scenario 9 — boot-time converge failure recorded + notified (frozen outbox proof + surviving invalid receipt)"
 ssh_root "python3 -c \"import json; d=json.load(open('/persist/dxp4800-notify/gate-cursor.json')); assert d.get('index', 0) > 0, d\"" \
     || { echo "FAIL: scenario 9 (PB-6) — gate cursor did not advance" >&2; exit 1; }
 echo "PASS: scenario 9 (PB-6) — gate cursor advanced past the degraded story"
@@ -1431,7 +1465,20 @@ comm -13 /tmp/scen9b-outbox-before.log /tmp/scen9b-outbox-after.log > /tmp/scen9
 cat /tmp/scen9b-outbox-new.log || true
 [[ -s /tmp/scen9b-outbox-new.log ]] \
     || { echo "FAIL: scenario 9b — no NEW outbox mail beyond the 9a baseline (arrival not proven)" >&2; exit 1; }
-echo "PASS: scenario 9b — new degraded + converge-failed mails arrived beyond baseline"
+# Frozen mail-content asserts (guest dead: no flush race): at least one
+# file NEW beyond the pre-9b baseline must carry the counted-loop
+# converge-failed subject (filename diff alone proves newness, not kind).
+SCEN9B_NEW_HIT=0
+while IFS= read -r _nf; do
+    [[ -n "${_nf}" ]] || continue
+    if "${SUDO[@]}" grep -qF 'dxp4800 converge failed' "${WORK}/mnt9b/@persist/dxp4800-notify/outbox/${_nf}" 2>/dev/null; then
+        SCEN9B_NEW_HIT=1
+        break
+    fi
+done < /tmp/scen9b-outbox-new.log
+[[ "${SCEN9B_NEW_HIT}" -eq 1 ]] \
+    || { echo "FAIL: scenario 9b — no NEW frozen outbox file carries the counted-loop converge-failed subject" >&2; exit 1; }
+echo "PASS: scenario 9b — new degraded + converge-failed mails arrived beyond baseline (frozen proof)" 
 "${SUDO[@]}" cp "${WORK}/site-good9.yaml" "${WORK}/mnt9b/@persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 9b — cannot restore the declaration on disk" >&2; exit 1; }
 "${SUDO[@]}" rm -f "${WORK}/mnt9b/@persist/user-persist/site.yaml.good9" "${WORK}/mnt9b/@persist/user-persist/site.yaml.good9b" || true
@@ -1472,11 +1519,30 @@ GATE_BEFORE="$(cat /tmp/scen9b-gatelines-before.log 2>/dev/null || echo 0)"
 [[ "${GATE_AFTER}" -gt "${GATE_BEFORE}" ]] \
     || { echo "FAIL: scenario 9b — gate log did not grow beyond baseline (${GATE_BEFORE} -> ${GATE_AFTER})" >&2; exit 1; }
 echo "PASS: scenario 9b — gate log grew beyond baseline (fail records persisted)"
-ssh_root "ls /persist/dxp4800-notify/outbox/ 2>/dev/null | sort" > /tmp/scen9b-outbox-final.log 2>/dev/null || true
-comm -13 /tmp/scen9b-outbox-before.log /tmp/scen9b-outbox-final.log > /tmp/scen9b-outbox-final-new.log || true
-[[ -s /tmp/scen9b-outbox-final-new.log ]] \
-    || { echo "FAIL: scenario 9b — no new outbox arrivals beyond baseline post-repair" >&2; exit 1; }
-echo "PASS: scenario 9b — outbox arrivals proven by baseline diff (not re-counted leftovers)"
+# Post-repair 9b proofs (stable records only): the gate log grew, a NEW
+# invalid receipt sits beyond the pre-9b baseline (refused + loud notify —
+# receipts are never flushed, so this diff cannot race), and the degraded
+# story is present in the live outbox (gate-watch re-queues it while the
+# cursor trails, so it survives flushes). The live outbox is NOT asserted
+# for the converge mail (flush-owned: a successful send deletes it).
+ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen9b-receipts-final.log 2>/dev/null || true
+comm -13 /tmp/scen9b-receipts-before.log /tmp/scen9b-receipts-final.log > /tmp/scen9b-receipts-final-new.log || true
+[[ -s /tmp/scen9b-receipts-final-new.log ]] \
+    || { echo "FAIL: scenario 9b — no new converge receipts beyond baseline post-repair" >&2; exit 1; }
+ssh_root "python3 - <<'PYEOF9C'
+import glob, json
+fs = sorted(glob.glob('/persist/dxp4800-converge/receipts/converge-*-invalid.json'))
+assert fs, 'no invalid receipt post-repair'
+d = json.load(open(fs[-1]))
+assert d.get('refused'), d
+assert d.get('notify') in ('notify sent', 'notify queued (outbox owns redelivery)'), d.get('notify')
+print('INVALID-RECEIPT-NEW', fs[-1], 'notify:', d.get('notify'))
+PYEOF9C" \
+    || { echo "FAIL: scenario 9b — newest invalid receipt lost its refused/notify post-repair" >&2; exit 1; }
+ssh_root "grep -rlF 'degraded boot (image defaults' /persist/dxp4800-notify/outbox/ 2>/dev/null || true" > /tmp/scen9b-degraded-final.log 2>/dev/null || true
+grep -q . /tmp/scen9b-degraded-final.log \
+    || { echo "FAIL: scenario 9b — degraded story missing from the live outbox post-repair" >&2; exit 1; }
+echo "PASS: scenario 9b — arrivals proven by receipt baseline diff + live degraded story (not re-counted leftovers)"
 
 echo ""
 echo "ALL GITOPS QEMU SCENARIOS PASSED (1..9 + 9b counted fallback)"

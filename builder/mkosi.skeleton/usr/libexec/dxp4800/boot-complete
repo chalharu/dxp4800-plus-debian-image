@@ -449,17 +449,27 @@ IMPORT_FAIL=""
 # present-but-unconvergeable declaration is.
 GEN_OK=0
 SYS_PERSIST_DIR="${PERSIST_MNT}/system-persist"
-# A persist that failed to mount is not a fresh-install — but only a
-# COUNTED boot may refuse to bless blind over it (production update
-# trial: blessing blind would burn a trial on an unverifiable slot).
-# Uncounted boots (boot-md QEMU images where /persist is a plain dir, not
-# a mount; fresh installs) log and continue; fixtures override
+# A persist that failed to mount is not a fresh-install — but only when
+# an @persist subvolume PROVABLY exists yet is not mounted (production
+# btrfs layout with a transient mount failure: blessing blind would burn
+# a counted trial on an unverifiable slot). mkosi raw images (ext4 root,
+# QEMU boot/md tests) carry no @persist at all — there a plain /persist
+# dir is the intended layout, never a failure. Fixtures override
 # PERSIST_MNT to a tmp dir and skip the check entirely.
 if [[ "${PERSIST_MNT}" == "/persist" ]] && ! findmnt -n "${PERSIST_MNT}" >/dev/null 2>&1; then
-    if boot_counted_active; then
-        fail "persist ${PERSIST_MNT} is not mounted on a counted boot (cannot prove fresh-install; refusing to bless blind)"
+    # Capture-then-grep (never `btrfs ... | grep -q`: grep -q quitting early
+    # kills the producer with SIGPIPE under pipefail — SC2337).
+    _SUBVOLS="$(btrfs subvolume list / 2>/dev/null || true)"
+    if [[ "$(findmnt -n -o FSTYPE / 2>/dev/null || echo unknown)" == "btrfs" ]] \
+        && command -v btrfs >/dev/null 2>&1 \
+        && grep -qE '(^|/)@persist$' <<< "${_SUBVOLS}"; then
+        if boot_counted_active; then
+            fail "persist ${PERSIST_MNT} is not mounted but @persist exists (mount failed; refusing to bless blind on a counted boot)"
+        else
+            log "persist ${PERSIST_MNT} is not mounted but @persist exists (mount failed; continuing uncounted, no trial consumed)"
+        fi
     else
-        log "persist ${PERSIST_MNT} is not mounted on an uncounted boot (test/fresh image; continuing)"
+        log "persist ${PERSIST_MNT} is not a mount and no @persist subvolume exists (dir-persist image; continuing)"
     fi
 fi
 if [[ -d "${SYS_PERSIST_DIR}" ]]; then
