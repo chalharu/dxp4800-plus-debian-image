@@ -106,7 +106,30 @@ mkdir -p "${RUN}"
 grep -q '"degraded": true' "${GATE_LOG}" || fail "degraded: gate log flag"
 [[ ! -e "${RUN}/systemd/network/10-site-enp6s0.network" ]] || fail "degraded: no network copy"
 
-# 5. generator with no generation links nothing and exits 0
+# 5. degraded notify: no generation, but the notify envelope decrypts so
+# gate-watch can still queue the degraded mail (PB-6). Best effort: no
+# sops, no envelope, or a failed decrypt leaves no file and the boot
+# stays degraded-but-healthy (exit 0 either way).
+mkdir -p "${PERSIST}/user-persist/secrets" "${PERSIST}/deploy/tools/bin"
+printf 'ENC[DUMMY]\n' > "${PERSIST}/user-persist/secrets/notify.sops.yaml"
+printf '#!/usr/bin/env bash\ncat <<DOTENV_EOF\nREPORT_EMAIL_FROM=a@example.invalid\nDOTENV_EOF\n' \
+    > "${PERSIST}/deploy/tools/bin/sops"
+chmod +x "${PERSIST}/deploy/tools/bin/sops"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out5" 2>&1
+[[ -f "${RUN}/dxp4800/secrets/notify.env" ]] || fail "degraded-notify: env not provisioned"
+[[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify.env")" == "600" ]] || fail "degraded-notify: env not 0600"
+grep -q "REPORT_EMAIL_FROM" "${RUN}/dxp4800/secrets/notify.env" || fail "degraded-notify: env content"
+# No decryptor at all: still a healthy degraded boot, just no notify env.
+rm -f "${RUN}/dxp4800/secrets/notify.env" "${PERSIST}/deploy/tools/bin/sops"
+PATH_SAVED="${PATH}"
+PATH="/usr/bin:/bin"
+"${EARLY}" > "${TMP}/out6" 2>&1 || fail "degraded-notify: boot must not fail without sops"
+export PATH="${PATH_SAVED}"
+[[ ! -e "${RUN}/dxp4800/secrets/notify.env" ]] || fail "degraded-notify: env must be absent without sops"
+
+# 6. generator with no generation links nothing and exits 0
 rm -rf "${NORMAL}"
 "${GENERATOR}" "${NORMAL}" || fail "generator-empty exit"
 [[ ! -e "${NORMAL}/timers.target.wants/dxp4800-smart-collect.timer" ]] || fail "gen-empty: no links"

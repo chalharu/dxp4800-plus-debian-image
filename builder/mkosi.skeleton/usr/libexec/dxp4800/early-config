@@ -85,6 +85,36 @@ done
 
 if [[ -z "${GEN_DIR}" ]]; then
     record_event true "no usable system-persist generation; image defaults active"
+    # PB-6 degraded-notify enabler: gate-watch mails this degraded story
+    # through notify-send, which needs the decrypted notify.env — but no
+    # generation exists to provide it. Decrypt the envelope directly here
+    # (best effort, never fatal): without this the degraded mail could
+    # never even be queued (the sender dies pre-enqueue with exit 2 and
+    # the gate cursor never advances). Secrets land 0600 in tmpfs /run,
+    # same handling as the generated path.
+    # sops lookup mirrors updater/site_generate.py (operator-provisioned
+    # binary): PATH first, then the deploy fallback. No test-hook env
+    # override: on a real host the decryptor must never move.
+    if [[ -f "${PERSIST}/user-persist/secrets/notify.sops.yaml" ]]; then
+        sops_bin=""
+        if command -v sops >/dev/null 2>&1; then
+            sops_bin="sops"
+        elif [[ -x "${PERSIST}/deploy/tools/bin/sops" ]]; then
+            sops_bin="${PERSIST}/deploy/tools/bin/sops"
+        fi
+        if [[ -n "${sops_bin}" ]]; then
+            mkdir -p "${RUN}/dxp4800/secrets" 2>/dev/null || true
+            if "${sops_bin}" --output-type dotenv -d \
+                    "${PERSIST}/user-persist/secrets/notify.sops.yaml" \
+                    > "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null; then
+                chmod 600 "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null || true
+                mv -f "${RUN}/dxp4800/secrets/notify.env.tmp" \
+                    "${RUN}/dxp4800/secrets/notify.env" 2>/dev/null || true
+            else
+                rm -f "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null || true
+            fi
+        fi
+    fi
     exit 0
 fi
 
