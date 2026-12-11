@@ -794,6 +794,10 @@ jobs:
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
           test -w /dev/kvm || {
             echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
             ls -la /dev/kvm 2>&1 || true
@@ -913,6 +917,10 @@ jobs:
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
           test -w /dev/kvm || {
             echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
             ls -la /dev/kvm 2>&1 || true
@@ -1008,6 +1016,10 @@ jobs:
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
           test -w /dev/kvm || {
             echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
             ls -la /dev/kvm 2>&1 || true
@@ -1111,6 +1123,10 @@ jobs:
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
           test -w /dev/kvm || {
             echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
             ls -la /dev/kvm 2>&1 || true
@@ -1194,6 +1210,10 @@ jobs:
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
           test -w /dev/kvm || {
             echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
             ls -la /dev/kvm 2>&1 || true
@@ -1275,6 +1295,10 @@ jobs:
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
           test -w /dev/kvm || {
             echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
             ls -la /dev/kvm 2>&1 || true
@@ -1370,6 +1394,10 @@ jobs:
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
           test -w /dev/kvm || {
             echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
             ls -la /dev/kvm 2>&1 || true
