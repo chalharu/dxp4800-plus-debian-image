@@ -1829,6 +1829,8 @@ echo "== GitOps loop (converge, generate, early boot, fetch) =="
 # no localhost tool refs survive outside tests, no site values leak into
 # public code, and every generated timer has a unit to trigger.
 check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops QEMU test covers all nine scenarios"
+check_grep tests/qemu-gitops-test.sh 'stale slot-b UKI removed' "gitops test returns to slot-a before the replay asserts (fake slot-b scaffolding removed)"
+check_grep tests/qemu-rollback-test.sh 'races SSH readiness' "rollback tests poll the bless line boundedly (no single-shot journal grep)"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the gitops QEMU test"
 check_grep .github/workflows/ci.yml 'Probe acceleration' "ci records the KVM/TCG measurement (timeout rationale)"
 if grep -q 'qemu-mechanism' .github/workflows/ci.yml \

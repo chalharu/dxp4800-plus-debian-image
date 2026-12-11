@@ -961,6 +961,28 @@ echo "PASS: scenario 4 — resident app enabled pre-reboot"
 # After the boot, the declaration timers must already be live from the
 # early-config replay — with no mutating converge in between.
 ssh_root "ls /persist/dxp4800-converge/receipts/*.json | sort" > /tmp/scen4-receipts-before.log 2>/dev/null || true
+# The scenario-3 fake base dispatched a stale slot-b UKI (same image
+# bytes, fake release label; its pending record was already dropped as
+# superseded). A reboot now would land on slot-b — which carries no
+# test intrusions (no bind unit, no debug probe) — while every later
+# assert needs them. Remove the stale UKI (scaffolding this harness
+# created) so the boot returns to slot-a deterministically, and steer
+# the one-shot there best-effort (a stale one-shot to the removed entry
+# fails soft back to the newest remaining entry by design).
+ssh_root "ls /efi/EFI/Linux/*slot-b+*.efi 2>/dev/null || true" > /tmp/scen4-stale.log 2>/dev/null || true
+if grep -q . /tmp/scen4-stale.log 2>/dev/null; then
+    ssh_root "rm -f /efi/EFI/Linux/*slot-b+*.efi" \
+        || { echo "FAIL: scenario 4 — cannot remove stale slot-b UKI" >&2; exit 1; }
+    echo "PASS: scenario 4 — stale slot-b UKI removed (boot returns to slot-a)"
+fi
+SLOT_A_UKI="$(ssh_root "ls /efi/EFI/Linux/*slot-a.efi 2>/dev/null | head -n 1" || true)"
+if [[ -n "${SLOT_A_UKI}" ]]; then
+    if ssh_root "bootctl set-oneshot $(basename "${SLOT_A_UKI}")" >/dev/null 2>&1; then
+        echo "PASS: scenario 4 — one-shot steered to slot-a"
+    else
+        echo "WARN: scenario 4 — one-shot steer failed (loader falls back by design)"
+    fi
+fi
 ssh_root "reboot" >/dev/null 2>&1 || true
 wait_boot_count 2 "${TIMEOUT}" || exit 1
 grep -qF "${EARLY_APPLIED}" "${SERIAL_LOG}" \
