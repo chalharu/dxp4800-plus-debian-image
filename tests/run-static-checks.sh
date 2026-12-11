@@ -1244,6 +1244,7 @@ else
     bad "skeleton enables the converge service at boot (declaration converges without a change event)"
 fi
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.service 'WantedBy=multi-user\.target' "converge service carries the multi-user boot drive"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.service 'TimeoutStartSec=15min' "converge survives slow first-boot heals (no 90s kill mid-phase)"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'NO After=multi-user\.target' "boot-complete unit documents the no-After contract"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'After=dxp4800-boot-complete\.service' "boot-complete unit documents the site After= contract"
 check_grep docs/update-rollback.md 'Unit ordering contract' "rollback docs carry the unit ordering contract"

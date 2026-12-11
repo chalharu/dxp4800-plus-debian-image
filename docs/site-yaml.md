@@ -315,6 +315,10 @@ touching `site.yaml` (the declaration is the only other trigger).
   trigger (path unit, fetch timer, hand run) waits up to 180s, then
   fails loud (never a fake success). The fetcher shares the same lock
   for its install, so converge never reads a half-installed snapshot.
+  A run may take up to 15min (`TimeoutStartSec`: first boots legitimately
+  fetch + deploy + pull on slow links — the default 90s would kill a
+  healthy heal mid-phase); a truly wedged run fails loud through
+  `OnFailure` like any other failure.
 - Receipts are unique per run (pid-suffixed): same-second runs never
   overwrite each other. Every run leaves one under
   `/persist/dxp4800-converge/receipts/` — including invalid declarations,
