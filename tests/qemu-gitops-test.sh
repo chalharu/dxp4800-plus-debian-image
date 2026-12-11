@@ -94,6 +94,7 @@ echo "work dir: ${WORK}"
 
 cleanup() {
     "${SUDO[@]}" umount "${WORK}/mnt" 2>/dev/null || true
+    "${SUDO[@]}" umount "${WORK}/mnt9" 2>/dev/null || true
     "${SUDO[@]}" umount "${WORK}/esp-mnt" 2>/dev/null || true
     if [[ -n "${LOOP:-}" ]]; then "${SUDO[@]}" losetup -d "${LOOP}" 2>/dev/null || true; fi
     kill "${QEMU_PID:-}" 2>/dev/null || true

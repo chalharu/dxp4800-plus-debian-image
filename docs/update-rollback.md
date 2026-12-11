@@ -160,6 +160,17 @@ to break it (hardware 2026-12-09: alpha.10 lost `boot-complete`,
 alpha.9 lost `gate-watch`). The static gate fails a unit file that
 reintroduces the `After=`.
 
+Alpha.14 adds one ordering edge: `boot-complete` carries
+`After=dxp4800-site-converge.service` (the degraded-generation verdict
+must see the boot-time converge's result, or a heal landing after the
+check would fail a boot that fixed itself). This is cycle-safe by
+construction: the converge service orders only against
+`local-fs`/`persist.mount`/`network-online` — never against
+`multi-user.target` or `boot-complete` — so the chain stays a DAG.
+Any future `After=` on `boot-complete` toward `multi-user.target`
+(or toward a unit that orders after it) reintroduces the alpha.11
+cycle and stays forbidden.
+
 ## Which mechanism covers which failure phase
 
 | Failure phase | What drives the return | Notes |

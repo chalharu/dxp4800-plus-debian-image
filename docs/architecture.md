@@ -39,8 +39,15 @@ updater/      update.sh --slot auto --image <tar>
   against `multi-user.target` (alpha.11: the site overlay's gate-watch uses
   `After=dxp4800-boot-complete.service`, so an `After=` here closed a
   cycle through multi-user.target that deleted one job every boot on
-  hardware 2026-12-09). It checks base health plus the optional
-  ZFS pool gate (`/etc/dxp4800/zfs-pools.conf`, absent = skipped), then runs
+  hardware 2026-12-09). It orders `After=dxp4800-site-converge.service`
+  (alpha.14: the boot-time converge heals a missing generation before the
+  gate judges it — cycle-safe, converge never orders back). It checks base
+  health plus the optional
+  ZFS pool gate (`/etc/dxp4800/zfs-pools.conf`, absent = skipped), plus the
+  generation gate (alpha.14 §1: a declaration present with no usable
+  system-persist generation fails the gate instead of blessing an
+  unmanageable slot; fresh-install boots with no declaration yet pass),
+  then runs
   `/usr/lib/systemd/systemd-bless-boot --path=/efi good` (absolute path;
   shipped by the `systemd-boot` package). The stock
   `systemd-bless-boot.service` is masked, so this gate is the sole blesser —
