@@ -248,31 +248,19 @@ names because the fetch allowlist carries exactly those files:
 ## Timezone
 
 `system.timezone` is effective from first boot with no hand steps.
-The deploy bakes the link while the slot is still writable; early boot
-and converge then keep the *effective* zone (what the whole
-`/etc/localtime` chain resolves to) aimed at the declaration:
-
-- `TIMEZONE` declared at deploy (GitOps: always — converge passes the
-  declaration zone): a DIRECT link
-  `/etc/localtime -> ../usr/share/zoneinfo/<zone>`. Works with no
-  generation at all; `timedatectl` reads it with a single readlink, so
-  the display needs no bridge.
-- `TIMEZONE` empty at deploy (installer slots before the first
-  converge, declaration-only flows): an indirection
-  `/etc/localtime -> /run/dxp4800/localtime` plus the timedated bridge
-  `systemd.setenv=SYSTEMD_ETC_LOCALTIME=/run/dxp4800/localtime` on the
-  slot cmdline. Early boot aims the `/run` link at the generation's
-  zoneinfo (validated, logged, never fatal); converge maintains the
-  same link live. The bridge is required because timedated resolves
-  `/etc/localtime` with a SINGLE readlink: a bare indirection would
-  display empty on an otherwise correct host — while glibc (timers,
-  `date`) keeps following the full chain either way.
-
-A stale bake (bootstrap without the declaration TZ) is detected loudly
-by early-config and converge (serial + receipt note) and repaired
-wherever the fs allows; a read-only slot keeps the mismatch visible
-until the next base deploy re-bakes it from the same declaration —
-never a silent skew, never a hand edit.
+The deploy bakes the direct link while the slot is still writable
+(`TIMEZONE` set — GitOps base deploys always pass the declaration
+zone; unset keeps the image default), and early boot plus converge
+verify the effective `/etc/localtime` chain against the declaration
+every run: a stale bake (bootstrap without the declaration TZ) is
+repaired wherever the fs allows and reported loudly where it cannot
+(read-only slot), until the next base deploy re-bakes it from the same
+declaration. No indirection is used: v257 timedated resolves
+`/etc/localtime` with a single readlink and has no
+SYSTEMD_ETC_LOCALTIME override (verified against the v257 sources), so
+an indirection would display empty in `timedatectl` on an otherwise
+correct host — while the direct link keeps glibc (timers, `date`) and
+the display correct with zero boot-time moving parts.
 
 ## Declared-item consumption matrix
 

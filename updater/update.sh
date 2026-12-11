@@ -269,18 +269,19 @@ parse_skeleton_dirs || exit 2
 # only writable moment — now stages them like POOLS and the skeleton:
 # NETWORK_DIR (a directory of site .network files, installed into the
 # slot's /etc/systemd/network/) and TIMEZONE (a zoneinfo name, e.g.
-# Asia/Tokyo, validated here against the slot's zoneinfo). A site file sorts
+# Asia/Tokyo, baked as the slot's direct /etc/localtime symlink,
+# validated here against the slot's zoneinfo). A site file sorts
 # before the image default 20-igc.network, so for an interface both match
 # the site file wins (networkd applies the lexically first match).
-# Timezone indirection (alpha.14 §2): the slot root is read-only, so no
-# boot-time step could ever fix /etc/localtime — the deploy therefore
-# links it at /run/dxp4800/localtime (tmpfs, writable every boot) and
-# early-config points that link at the generation's zoneinfo on every
-# boot (validated, logged, never fatal). Converge updates the same link
-# live, so a timezone-only change takes effect without a reboot and
-# without timedatectl (which cannot write a read-only /etc). timedatectl
-# then reports the declared zone because the link chain resolves to the
-# declared zoneinfo file.
+# Timezone shape (alpha.14 §2): always the direct link — never an
+# indirection. The slot root is read-only, so no boot-time step can
+# rewrite /etc/localtime; and timedated resolves it with a SINGLE
+# readlink (verified against the v257 sources: no SYSTEMD_ETC_LOCALTIME
+# override exists there), so an indirection would display empty in
+# `timedatectl` on an otherwise correct host. Early-config and converge
+# verify the effective zone against the declaration every run (loud on
+# mismatch, repair wherever the fs allows); a stale bake is re-baked
+# from the same declaration at the next base deploy.
 # Validation is fail-closed and runs before the dry-run plan prints, so
 # both paths share one gate. Test hook: DXP4800_HOSTID_SRC overrides the
 # running-host hostid source below (default /etc/hostid) so the seeding
@@ -382,19 +383,6 @@ fi
 # (An oops is deliberately NOT escalated: oops=panic would reboot-loop a
 # blessed slot on a flaky driver with no counter to stop it.)
 CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=${TARGET_SUBVOL},degraded ro console=ttyS0,115200n8 rd.emergency=reboot panic=60"
-# Timezone display bridge (alpha.14 §2): timedated resolves /etc/localtime
-# with a SINGLE readlink, so the /run indirection (/etc/localtime ->
-# /run/dxp4800/localtime, baked below when TIMEZONE is empty) would read
-# as "no zone" and `timedatectl` would show empty on an otherwise correct
-# host. Pointing timedated at the indirection target via the manager
-# environment makes the display (and `timedatectl set-timezone` writes)
-# follow the same link early-config aims every boot — while glibc
-# (timers, date) keeps following the full /etc/localtime chain. Only
-# baked alongside the indirection: direct links need no bridge. A path,
-# never a secret, so the world-readable /proc/cmdline exposure is fine.
-if [[ -z "${TIMEZONE}" ]]; then
-    CMDLINE="${CMDLINE} systemd.setenv=SYSTEMD_ETC_LOCALTIME=/run/dxp4800/localtime"
-fi
 # Site/test hook for extra kernel parameters (appended verbatim). The image
 # default stays untouched; e.g. QEMU harnesses blacklist the virtual
 # CD-ROM here (its empty-media probes stall udev coldplug past the device
@@ -501,7 +489,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     if [[ -n "${TIMEZONE}" ]]; then
         echo "  [dry-run] set ${TARGET_SUBVOL}/etc/localtime -> ../usr/share/zoneinfo/${TIMEZONE} (validated against the slot's zoneinfo; works with no generation)"
     else
-        echo "  [dry-run] link ${TARGET_SUBVOL}/etc/localtime -> /run/dxp4800/localtime + cmdline systemd.setenv=SYSTEMD_ETC_LOCALTIME (early-config aims it at the generation timezone at boot)"
+        echo "  [dry-run] no TIMEZONE declared; slot keeps the image default"
     fi
     if [[ -n "${HOSTNAME}" ]]; then
         echo "  [dry-run] set ${TARGET_SUBVOL}/etc/hostname to '${HOSTNAME}' (validated hostname; slot /etc/hosts aligned only when it references the image default)"
@@ -678,24 +666,15 @@ seed_slot_hostid "${MNT}/@persist"
 
 # Site network identity (alpha.9, validated above): install the declared
 # .network files and link the timezone while the slot is still writable.
-# Two shapes (alpha.14 §2):
-#   TIMEZONE set   -> DIRECT link /etc/localtime -> ../usr/share/zoneinfo/.
-#     Works with no generation at all (deployed-slot test, installer
-#     first boots); timedated reads it with a single readlink, so the
-#     display needs no bridge. A later TZ change re-bakes at the next
-#     base deploy (the slot root is read-only: nothing boot-time can
-#     rewrite it — a mismatch is detected loudly by early-config and
-#     converge and fixed at the next deploy).
-#   TIMEZONE empty -> INDIRECTION /etc/localtime -> /run/dxp4800/localtime
-#     plus the timedated bridge
-#     systemd.setenv=SYSTEMD_ETC_LOCALTIME=/run/dxp4800/localtime on the
-#     slot cmdline. Early boot aims the /run link at the generation's
-#     zoneinfo (validated, logged, never fatal); converge maintains it
-#     live, so a declaration-only timezone takes effect without a reboot.
-#     The bridge is required because timedated resolves /etc/localtime
-#     with a SINGLE readlink: a bare indirection would display empty on
-#     an otherwise correct host. A path, never a secret, so the
-#     world-readable /proc/cmdline exposure is fine.
+# Always the direct zoneinfo link when TIMEZONE is set (works with no
+# generation; timedated reads it with a single readlink, so the display
+# needs no bridge). TIMEZONE empty keeps the image default. No
+# indirection is used (alpha.14 §2): v257 timedated has no
+# SYSTEMD_ETC_LOCALTIME override, so an indirection would display empty
+# even with the link aimed correctly. A stale bake (bootstrap without
+# the declaration TZ) cannot be fixed live on a read-only slot;
+# early-config and converge detect it loudly and repair wherever the fs
+# allows, and the next base deploy re-bakes it from the same declaration.
 if [[ -n "${TIMEZONE}" ]]; then
     echo "==> setting slot timezone to ${TIMEZONE}"
     ZONEINFO="${MNT}/${TARGET_SUBVOL}/usr/share/zoneinfo/${TIMEZONE}"
@@ -703,10 +682,6 @@ if [[ -n "${TIMEZONE}" ]]; then
         || { echo "error: zoneinfo '${TIMEZONE}' missing in the deployed slot (${ZONEINFO} absent)" >&2; exit 1; }
     rm -f "${MNT}/${TARGET_SUBVOL}/etc/localtime"
     ln -s "../usr/share/zoneinfo/${TIMEZONE}" "${MNT}/${TARGET_SUBVOL}/etc/localtime"
-else
-    echo "==> linking slot localtime indirection (/etc/localtime -> /run/dxp4800/localtime)"
-    rm -f "${MNT}/${TARGET_SUBVOL}/etc/localtime"
-    ln -s "/run/dxp4800/localtime" "${MNT}/${TARGET_SUBVOL}/etc/localtime"
 fi
 if (( ${#NET_FILES[@]} > 0 )); then
     echo "==> installing site network files (${#NET_FILES[@]} file(s))"

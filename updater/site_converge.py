@@ -864,15 +864,16 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     # Fast path: declaration already converged and generation matches.
     # Drift guard: a matching generation is not enough — a stopped or
     # missing long-running unit (hand-stopped, failed) must be repaired,
-    # not skipped as "no-change". Same for the live timezone: a /run
-    # link that no longer aims at the declared zone (alpha.14 §2) must
-    # be repaired by the normal path, not skipped as "no-change".
+    # not skipped as "no-change". Same for the effective timezone: a slot
+    # whose /etc/localtime chain no longer resolves to the declared zone
+    # (alpha.14 §2) must be repaired by the normal path, not skipped as
+    # "no-change".
     want_tz = data["system"]["timezone"]
-    tz_live_link = os.path.join(RUN_DIR, "dxp4800", "localtime")
-    try:
-        tz_drifted = os.readlink(tz_live_link) != f"/usr/share/zoneinfo/{want_tz}"
-    except OSError:
-        tz_drifted = True
+    if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+        tz_etc_link = os.environ.get("DXP4800_ETC_LOCALTIME", "/etc/localtime")
+    else:
+        tz_etc_link = "/etc/localtime"
+    tz_drifted = os.path.realpath(tz_etc_link) != f"/usr/share/zoneinfo/{want_tz}"
     if (
         last_decl_sha == yaml_sha
         and not changed
@@ -1136,70 +1137,48 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 [SYSTEMCTL, "restart", "systemd-networkd.service"],
                 "restart networkd",
             )
-        # PM-4: timezone is live-applied through the /run indirection
-        # (alpha.14 §2): the slot's /etc/localtime is a deploy-baked link to
-        # <run>/dxp4800/localtime, so rewriting that link takes effect
-        # immediately on a read-only slot — no timedatectl, which cannot
-        # write a read-only /etc. Best effort, never fatal. The apply fires
-        # not only when the generated file changed but whenever the live
-        # link disagrees with the declaration (bootstrap skew, or a /run
-        # that early-config never aimed: same file, wrong live zone).
-        # Slots deployed before the indirection keep their baked link until
-        # the next base deploy; the /run link is still maintained so the
-        # deploy activates it with no further converge.
-        live_link = os.path.join(RUN_DIR, "dxp4800", "localtime")
-        try:
-            live_target = os.readlink(live_link)
-        except OSError:
-            live_target = ""
+        # PM-4: timezone is kept effective (alpha.14 §2). Glibc follows
+        # the whole /etc/localtime chain, so maintenance timers interpret
+        # whatever it resolves to — which must be the declared zone. The
+        # deploy bakes the direct link; a stale bake (bootstrap without
+        # the declaration TZ) still disagrees here. Repair the /etc
+        # symlink itself when the fs allows (installer chroots,
+        # fixtures); on a read-only slot the repair fails and the
+        # mismatch is LOUD (receipt note) until the next base deploy
+        # re-bakes it from the same declaration — never a silent skew,
+        # never fatal to the converge. The apply fires not only when the
+        # generated file changed but whenever the effective zone
+        # disagrees with the declaration. The etc path is a test hook
+        # only with DXP4800_ALLOW_ENV=1 (PM-8: production always reads
+        # the real /etc/localtime). No indirection is used: v257
+        # timedated resolves /etc/localtime with a single readlink and
+        # has no SYSTEMD_ETC_LOCALTIME override, so an indirection would
+        # display empty in `timedatectl` on an otherwise correct host.
         want_target = f"/usr/share/zoneinfo/{want_tz}"
-        if "timezone" in changed or live_target != want_target:
-            zone_file = f"/usr/share/zoneinfo/{want_tz}"
-            if os.path.isfile(zone_file):
-                try:
-                    os.makedirs(os.path.dirname(live_link), exist_ok=True)
-                    tmp_link = f"{live_link}.tmp-{os.getpid()}"
-                    if os.path.islink(tmp_link) or os.path.exists(tmp_link):
-                        os.remove(tmp_link)
-                    os.symlink(want_target, tmp_link)
-                    os.replace(tmp_link, live_link)
-                    receipt["notes"].append(f"live timezone applied: {want_tz}")
-                except OSError as exc:
-                    receipt["notes"].append(f"live timezone skipped: {exc}")
-            else:
-                receipt["notes"].append(
-                    f"live timezone skipped: {zone_file} absent on this host"
-                )
-        # Effective-zone verification: glibc follows the whole
-        # /etc/localtime chain, so maintenance timers interpret whatever
-        # it resolves to — which must be the declared zone. The /run
-        # maintenance above already settles indirection slots; a stale
-        # direct bake (bootstrap without the declaration TZ) still
-        # disagrees here. Repair the /etc symlink itself when the fs
-        # allows (installer chroots, fixtures); on a read-only slot the
-        # repair fails and the mismatch is LOUD (receipt note) until the
-        # next base deploy re-bakes it from the same declaration — never
-        # a silent skew. The etc path is a test hook only with
-        # DXP4800_ALLOW_ENV=1 (PM-8: production always reads the real
-        # /etc/localtime).
         if os.environ.get("DXP4800_ALLOW_ENV") == "1":
             etc_link = os.environ.get("DXP4800_ETC_LOCALTIME", "/etc/localtime")
         else:
             etc_link = "/etc/localtime"
         effective = os.path.realpath(etc_link)
-        if effective != want_target:
-            try:
-                tmp_etc = f"{etc_link}.tmp-{os.getpid()}"
-                if os.path.islink(tmp_etc) or os.path.exists(tmp_etc):
-                    os.remove(tmp_etc)
-                os.symlink(want_target, tmp_etc)
-                os.replace(tmp_etc, etc_link)
-                receipt["notes"].append(f"effective timezone fixed: {want_tz}")
-            except OSError as exc:
+        if "timezone" in changed or effective != want_target:
+            zone_file = want_target
+            if os.path.isfile(zone_file):
+                try:
+                    tmp_etc = f"{etc_link}.tmp-{os.getpid()}"
+                    if os.path.islink(tmp_etc) or os.path.exists(tmp_etc):
+                        os.remove(tmp_etc)
+                    os.symlink(want_target, tmp_etc)
+                    os.replace(tmp_etc, etc_link)
+                    receipt["notes"].append(f"effective timezone fixed: {want_tz}")
+                except OSError as exc:
+                    receipt["notes"].append(
+                        "effective timezone is "
+                        f"{effective or 'missing'}, want {want_tz} "
+                        f"(read-only slot; corrected at next base deploy: {exc})"
+                    )
+            else:
                 receipt["notes"].append(
-                    "effective timezone is "
-                    f"{effective or 'missing'}, want {want_tz} "
-                    f"(read-only slot; corrected at next base deploy: {exc})"
+                    f"live timezone skipped: {zone_file} absent on this host"
                 )
         # Changed timers take effect without a reboot: the wants symlinks
         # only fire at timers.target, so start explicitly those that are not

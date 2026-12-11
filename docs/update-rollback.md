@@ -39,10 +39,10 @@ list (written into the slot as `/etc/dxp4800/zfs-pools.conf` for the boot
 health gate), `MOUNTPOINT_DIRS` (skeleton directories created in the slot),
 `NETWORK_DIR` (site `.network` files installed into the slot's
 `/etc/systemd/network/`), `TIMEZONE` (a zoneinfo name, e.g.
-`Asia/Tokyo`, validated against the slot's zoneinfo; the deploy links
-the slot's `/etc/localtime` — direct when `TIMEZONE` is set, via the
-`/run` indirection otherwise — and early boot plus converge keep the
-effective zone aimed at the declaration, alpha.14 §2), and
+`Asia/Tokyo`, validated against the slot's zoneinfo; the deploy bakes
+the direct `/etc/localtime` link, unset keeps the image default —
+and early boot plus converge keep the effective zone aimed at the
+declaration, alpha.14 §2), and
 `HOSTNAME` (written into the slot's
 `/etc/hostname`; the slot's `/etc/hosts` is aligned only when it
 references the image default name — the stock image carries no such
@@ -61,13 +61,12 @@ before anything changes (fail closed, dry-run included).
 `NETWORK_DIR` (same site file, a directory of `<name>.network` files)
 installs the site network configuration into the slot's
 `/etc/systemd/network/`, and `TIMEZONE` (a zoneinfo name, e.g.
-`Asia/Tokyo`) arms the slot's `/etc/localtime` — direct link when
-`TIMEZONE` is set, `/run` indirection (+ timedated bridge on the
-cmdline) when it is empty — same writable moment, same fail-closed
-validation (a set-but-empty `NETWORK_DIR`, a non-plain `TIMEZONE`, or
-zoneinfo missing from the deployed slot aborts the deploy). A stale
-bake (bootstrap without the declaration TZ) is detected loudly by
-early-config/converge and repaired wherever the fs allows; a read-only
+`Asia/Tokyo`) bakes the slot's direct `/etc/localtime` link — same
+writable moment, same fail-closed validation (a set-but-empty
+`NETWORK_DIR`, a non-plain `TIMEZONE`, or zoneinfo missing from the
+deployed slot aborts the deploy). A stale bake (bootstrap without the
+declaration TZ) is detected loudly by early-config/converge and
+repaired wherever the fs allows; a read-only
 slot keeps the mismatch visible until the next base deploy re-bakes it
 from the same declaration.
 A site `.network` file sorts before the image default `20-igc.network`,

@@ -6,10 +6,10 @@
 #   <system-persist>/current -> gen-NNN/  (or last-good when current dangles)
 #   gen/network/*.network      -> /run/systemd/network/
 #   gen/hostname               -> transient hostname
-#   gen/timezone               -> /run/dxp4800/localtime (slot /etc/localtime
-#     is a deploy-baked indirection to it; early boot aims it at the
-#     declared zoneinfo so timers interpret the declared zone and
-#     timedatectl reports it even on a read-only slot)
+#   gen/timezone               -> verified against the effective
+#     /etc/localtime chain (repaired when the fs allows; timedated
+#     reads the direct link with a single readlink, so no indirection
+#     is used — v257 has no SYSTEMD_ETC_LOCALTIME override)
 #   gen/userdb/*.user          -> /run/userdb/ (nss-systemd merges /run)
 #   gen/keys/<user> (0600)     -> /run/dxp4800/keys/ (sshd AuthorizedKeysFile)
 #   gen/gate/zfs-pools.conf    -> /run/dxp4800/zfs-pools.conf (boot gate)
@@ -147,37 +147,35 @@ if [[ -f "${GEN_DIR}/hostname" ]]; then
     fi
 fi
 
-# Timezone indirection (alpha.14 §2): the slot's /etc/localtime is a
-# deploy-baked link to /run/dxp4800/localtime (the slot root is
-# read-only, so nothing here could rewrite /etc itself). Point the /run
-# link at the generation's zoneinfo every boot: that makes the declared
-# zone effective from early boot (maintenance timers interpret their
-# schedules in it) and lets timedatectl report the declared zone even on
-# a read-only slot. Validated (plain zoneinfo name, file must exist),
-# logged on the serial, never fatal.
+# Timezone verification (alpha.14 §2): the slot's /etc/localtime is a
+# deploy-baked DIRECT zoneinfo link (an indirection would display empty
+# in `timedatectl`: v257 timedated resolves with a single readlink and
+# has no SYSTEMD_ETC_LOCALTIME override). Glibc follows the whole chain
+# for conversions, so maintenance timers interpret whatever the link
+# resolves to — which must equal the generation's declared zone.
+# Validated (plain zoneinfo name, file must exist); a stale bake
+# (bootstrap without the declaration TZ) is repaired here when the fs
+# allows (fixtures, installer chroots), and on a read-only slot the
+# repair fails LOUD (serial + gate-visible note) until the next base
+# deploy re-bakes it from the same declaration — never a silent skew,
+# never a boot failure.
 if [[ -f "${GEN_DIR}/timezone" ]]; then
     tz_want="$(tr -d ' \t\r\n' < "${GEN_DIR}/timezone" 2>/dev/null || true)"
     if [[ "${tz_want}" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ && -f "/usr/share/zoneinfo/${tz_want}" && ! -d "/usr/share/zoneinfo/${tz_want}" ]]; then
-        mkdir -p "${RUN}/dxp4800" 2>/dev/null || true
-        if ln -sfn "/usr/share/zoneinfo/${tz_want}" "${RUN}/dxp4800/localtime" 2>/dev/null; then
-            echo "dxp4800-early-config: timezone ${tz_want}"
-            echo "dxp4800-early-config: timezone ${tz_want}" > /dev/console 2>/dev/null || true
-        else
-            echo "dxp4800-early-config: timezone link failed for ${tz_want} (continuing)"
-        fi
+        echo "dxp4800-early-config: timezone ${tz_want}"
+        echo "dxp4800-early-config: timezone ${tz_want}" > /dev/console 2>/dev/null || true
     else
         echo "dxp4800-early-config: invalid timezone '${tz_want}' (keeping image default)"
         tz_want=""
     fi
-    # Effective-zone verification (alpha.14 §2): glibc follows the whole
-    # /etc/localtime chain, so maintenance timers interpret whatever it
-    # resolves to — which must be the declared zone. On indirection slots
-    # the /run aiming above already settled it; on direct-link slots a
-    # stale bake (bootstrap without the declaration TZ) can still
-    # disagree. Repair the /etc symlink when the fs allows (fixtures,
-    # installer chroots); on a read-only slot the repair fails and the
-    # mismatch is LOUD (serial + gate-visible note) until the next base
-    # deploy re-bakes it from the same declaration — never silent.
+    # Effective-zone verification: glibc follows the whole /etc/localtime
+    # chain, so maintenance timers interpret whatever it resolves to —
+    # which must be the declared zone. A stale bake (bootstrap without
+    # the declaration TZ) still disagrees here: repair the /etc symlink
+    # when the fs allows (fixtures, installer chroots); on a read-only
+    # slot the repair fails and the mismatch is LOUD (serial +
+    # gate-visible note) until the next base deploy re-bakes it from the
+    # same declaration — never silent.
     if [[ -n "${tz_want}" ]]; then
         etc_link="${DXP4800_ETC_LOCALTIME:-/etc/localtime}"
         effective="$(readlink -f "${etc_link}" 2>/dev/null || true)"

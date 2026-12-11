@@ -59,11 +59,14 @@ seed_generation gen-aaa
 grep -q "applied generation gen-aaa" "${TMP}/out1" || fail "happy: no applied note"
 [[ "$(cat "${RUN}/systemd/network/10-site-enp6s0.network")" == "[Match]"* ]] || fail "happy: network"
 grep -q "hostname nas102" "${TMP}/calls" || fail "happy: hostname not set"
-# Timezone indirection (alpha.14 §2): the /run link aims at the declared
-# zoneinfo (the slot's /etc/localtime points here from the deploy).
-[[ "$(readlink "${RUN}/dxp4800/localtime")" == "/usr/share/zoneinfo/Asia/Tokyo" ]] \
-    || fail "happy: timezone link not aimed at Asia/Tokyo"
+# Timezone (alpha.14 §2): the declared zone is logged, and the effective
+# /etc/localtime chain is aimed at it (repaired here: the scratch link
+# starts missing).
 grep -q "timezone Asia/Tokyo" "${TMP}/out1" || fail "happy: no timezone note"
+[[ "$(readlink "${TMP}/etc-localtime")" == "/usr/share/zoneinfo/Asia/Tokyo" ]] \
+    || fail "happy: effective timezone not aimed at Asia/Tokyo"
+grep -q "fixed effective timezone to Asia/Tokyo" "${TMP}/out1" \
+    || fail "happy: no effective repair note"
 [[ -f "${RUN}/userdb/siteadmin.user" ]] || fail "happy: userdb"
 [[ -f "${RUN}/userdb/1600.user" ]] || fail "happy: userdb uid alias"
 [[ -d "${PERSIST}/homes/siteadmin" ]] || fail "happy: admin home"
@@ -154,10 +157,13 @@ rm -rf "${NORMAL}"
 # 7. hostile timezone never escapes zoneinfo (traversal refused, boot continues)
 seed_generation gen-tz
 printf '../../etc/evil\n' > "${SYS_PERSIST}/gen-tz/timezone"
+rm -f "${TMP}/etc-localtime"
+ln -s "../usr/share/zoneinfo/Etc/UTC" "${TMP}/etc-localtime"
 rm -rf "${RUN}"
 mkdir -p "${RUN}"
 "${EARLY}" > "${TMP}/out7" 2>&1 || fail "timezone-traversal: boot must not fail"
-[[ ! -L "${RUN}/dxp4800/localtime" ]] || fail "timezone-traversal: hostile link created"
+[[ "$(readlink "${TMP}/etc-localtime")" == "../usr/share/zoneinfo/Etc/UTC" ]] \
+    || fail "timezone-traversal: hostile link escaped"
 grep -q "invalid timezone" "${TMP}/out7" || fail "timezone-traversal: no invalid note"
 
 # 8. effective-zone repair (alpha.14 §2): a stale direct bake gets aimed

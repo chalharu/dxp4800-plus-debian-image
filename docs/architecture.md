@@ -46,8 +46,12 @@ updater/      update.sh --slot auto --image <tar>
   ZFS pool gate (`/etc/dxp4800/zfs-pools.conf`, absent = skipped), plus the
   generation gate (alpha.14 §1: a declaration present with no usable
   system-persist generation fails the gate instead of blessing an
-  unmanageable slot; fresh-install boots with no declaration yet pass),
-  then runs
+  unmanageable slot; fresh-install boots with no declaration yet pass).
+  Early boot and converge also verify the effective `/etc/localtime`
+  chain against the declared timezone every run (repairing a stale bake
+  wherever the fs allows, loud otherwise — no indirection is used: v257
+  timedated single-readlinks the direct link, so any indirection would
+  display empty), then runs
   `/usr/lib/systemd/systemd-bless-boot --path=/efi good` (absolute path;
   shipped by the `systemd-boot` package). The stock
   `systemd-bless-boot.service` is masked, so this gate is the sole blesser —

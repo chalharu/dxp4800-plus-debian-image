@@ -349,11 +349,11 @@ else
     bad "updater dry-run lists the direct timezone link"
 fi
 NET_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
-if grep -qF "link @slot-a/etc/localtime -> /run/dxp4800/localtime + cmdline systemd.setenv=SYSTEMD_ETC_LOCALTIME" <<< "${NET_OUT}" \
+if grep -qF "no TIMEZONE declared; slot keeps the image default" <<< "${NET_OUT}" \
     && grep -qF "no NETWORK_DIR declared; no site network files installed" <<< "${NET_OUT}"; then
-    ok "updater dry-run reports the indirection without declarations"
+    ok "updater dry-run reports defaults without declarations"
 else
-    bad "updater dry-run reports the indirection without declarations"
+    bad "updater dry-run reports defaults without declarations"
 fi
 printf 'TIMEZONE="../../etc"\n' > /tmp/site-net-bad.conf
 if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --config /tmp/site-net-bad.conf --dry-run >/dev/null 2>&1; then
@@ -806,13 +806,13 @@ check_grep updater/update.sh 'holds no .network files' "updater refuses an empty
 check_grep updater/update.sh 'seed_slot_hostid' "updater seeds @persist/hostid from the running slot"
 check_grep updater/update.sh 'never overwritten' "updater never overwrites @persist/hostid"
 check_grep updater/update.sh 'DXP4800_HOSTID_SRC' "updater seeding is hermetic-testable (test hook)"
-check_grep updater/update.sh 'etc/localtime' "updater links the slot localtime indirection"
+check_grep updater/update.sh 'etc/localtime' "updater links the slot localtime (direct zoneinfo link)"
 check_grep tests/qemu-gitops-test.sh "timedatectl show -p Timezone" "gitops test proves timedatectl reports the declared zone after boot and heal"
-check_grep updater/update.sh 'systemd\.setenv=SYSTEMD_ETC_LOCALTIME=/run/dxp4800/localtime' "updater bridges timedated at the /run indirection (single-readlink display)"
+check_grep updater/update.sh 'single readlink' "updater documents why no indirection is used (timedated display)"
 check_grep tests/qemu-deployed-slot-test.sh "readlink /etc/localtime" "deployed-slot test proves the direct zoneinfo link without a generation"
 check_grep tests/qemu-deployed-slot-test.sh "timedatectl show -p Timezone" "deployed-slot test proves timedatectl reports the declared zone"
-check_grep updater/update.sh '/run/dxp4800/localtime' "updater aims the slot localtime at the /run indirection"
-check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'dxp4800-early-config: timezone ' "early-config aims the /run localtime link at the declared zoneinfo"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'read-only slot; corrected at next base deploy' "early-config reports a read-only TZ skew loudly instead of silently"
+check_grep updater/site_converge.py 'read-only slot; corrected at next base deploy' "converger reports a read-only TZ skew loudly instead of silently"
 check_grep updater/update.sh 'etc/systemd/network' "updater installs site network files into the slot"
 check_grep updater/update.sh 'HOSTNAME=""' "updater declares the hostname key (empty default)"
 check_grep updater/update.sh 'is not a valid hostname' "updater refuses a malformed HOSTNAME"

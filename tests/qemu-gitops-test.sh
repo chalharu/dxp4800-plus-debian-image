@@ -211,11 +211,18 @@ P1="${LOOP}p1"; P2="${LOOP}p2"
 "${SUDO[@]}" umount "${WORK}/mnt"
 
 # --- 2. pristine slot deploy (the slot carries NO site config) ---------------
+# TIMEZONE rides along (alpha.14 §2): the harness declaration uses
+# Asia/Tokyo, so the slot bakes the matching direct link — exactly what
+# a GitOps base deploy does with the declaration timezone. Without it
+# the ro slot could never show the declared zone (nothing boot-time can
+# rewrite /etc/localtime).
+printf 'TIMEZONE="Asia/Tokyo"\n' > "${WORK}/site-tz.conf"
 mkdir -p "${ESPDIR}/EFI"
 SHA_ARGS=()
 if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
 "${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot a --image "${TAR}" \
     "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" --tries 3 \
+    --config "${WORK}/site-tz.conf" \
     --cmdline-extra "modprobe.blacklist=sr_mod,cdrom" --yes
 
 BOOTX64_SRC="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"

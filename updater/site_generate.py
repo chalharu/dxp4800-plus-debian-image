@@ -619,11 +619,15 @@ def gen_notify(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
 
 
 def gen_timezone(data: dict) -> dict[str, tuple[bytes, int]]:
-    """Timezone is consumed two ways: early boot aims the /run localtime
-    indirection at it (the slot's /etc/localtime is a deploy-baked link to
-    /run/dxp4800/localtime, so the declared zone is effective from early
-    boot on a read-only slot), and converge maintains the same link live.
-    The deploy validates TIMEZONE against the slot's zoneinfo (update.sh).
+    """Timezone is consumed two ways: the deploy bakes the direct link
+    from the declaration (update.sh TIMEZONE), and early boot + converge
+    verify the effective /etc/localtime chain against it every run —
+    repairing a stale bake wherever the fs allows and reporting loudly
+    where it cannot (read-only slot), until the next base deploy
+    re-bakes it. Timers interpret the effective zone; timedatectl reads
+    the direct link with a single readlink. No indirection is used:
+    v257 timedated has no SYSTEMD_ETC_LOCALTIME override, so an
+    indirection would display empty (verified against the v257 sources).
     """
     tz = data["system"]["timezone"]
     return {"timezone": ((tz + "\n").encode(), 0o644)}
