@@ -118,6 +118,9 @@ grep -q '"degraded": true' "${GATE_LOG}" || fail "degraded: gate log flag"
 # stays degraded-but-healthy (exit 0 either way).
 mkdir -p "${PERSIST}/user-persist/secrets" "${PERSIST}/deploy/tools/bin"
 printf 'ENC[DUMMY]\n' > "${PERSIST}/user-persist/secrets/notify.sops.yaml"
+# Single quotes are deliberate: this writes a stub script, so the stub's
+# $SOPS_AGE_KEY_FILE must stay literal until the stub itself runs.
+# shellcheck disable=SC2016
 printf '#!/usr/bin/env bash\necho "SOPS_AGE_KEY_FILE=${SOPS_AGE_KEY_FILE:-unset}" >> "%s/calls"\ncat <<DOTENV_EOF\nREPORT_EMAIL_FROM=a@example.invalid\nDOTENV_EOF\n' \
     "${TMP}" > "${PERSIST}/deploy/tools/bin/sops"
 chmod +x "${PERSIST}/deploy/tools/bin/sops"

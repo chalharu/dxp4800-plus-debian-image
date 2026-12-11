@@ -41,7 +41,8 @@ health gate), `MOUNTPOINT_DIRS` (skeleton directories created in the slot),
 `/etc/systemd/network/`), `TIMEZONE` (a zoneinfo name, e.g.
 `Asia/Tokyo`, validated against the slot's zoneinfo; the deploy links
 the slot's `/etc/localtime` at `/run/dxp4800/localtime` and early boot
-aims that indirection at the declared zone — alpha.14 §2), and `HOSTNAME` (written into the slot's
+aims that indirection at the declared zone — alpha.14 §2), and
+`HOSTNAME` (written into the slot's
 `/etc/hostname`; the slot's `/etc/hosts` is aligned only when it
 references the image default name — the stock image carries no such
 reference). `--ssh-key`
