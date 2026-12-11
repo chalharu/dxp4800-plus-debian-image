@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""Watch the boot-gate event log and notify on determined rollbacks.
+
+Reads @persist/dxp4800-boot-gate.jsonl (written by dxp4800-boot-complete),
+advances a cursor in @persist, and sends AT MOST one mail per determined
+story via notify-send.py (never imports it — subprocess only):
+
+- fail(s) followed by a pass  ->  one "rollback / recovered" mail, then
+  advance past everything examined. The pass may land runs after the
+  fails; unmailed fails hold the cursor (pending) until the pass arrives.
+- a pass with degraded=true   ->  one "degraded boot" mail (early-config
+  applied image defaults: no usable generation), then advance. A degraded
+  boot is news, not health.
+- only healthy passes          ->  advance silently, no mail. A plain
+  healthy boot is not news.
+- only fails (no pass yet)       ->  hold the cursor, no mail. An ongoing
+  failure is covered by the monthly report's gate summary, not by a mail
+  per failure cycle.
+
+Exit-code contract with notify-send.py (see its docstring): the cursor
+advances past the story ONLY when the sender confirms the mail reached
+the outbox (exit 0 = queued and flushed, exit 1 = queued but the flush
+is incomplete — the outbox owns redelivery, so advancing is safe).
+Exit 2 (or any other nonzero: unreadable secrets, missing keys, bad
+arguments, unwritable outbox, timeout) means the mail died BEFORE
+enqueue: the cursor MUST NOT advance, so the next run reprocesses the
+same story after the credentials are fixed. Sender output is already
+redacted (host:port + error type, never values), so it is safe to log.
+
+First run initializes the cursor at the end (no backlog spam). Rotation
+(index past end-of-file) resets to the end with a warning. Once notify-send
+confirms enqueue (exit 0/1) the mail sits in its outbox (at-least-once)
+even if the flush is incomplete here; only then does the cursor advance,
+because the outbox owns redelivery. A pre-enqueue death (exit 2/other)
+holds the cursor for the next run.
+
+Usage:
+    gate-watch.py [--log FILE] [--cursor FILE] [--sender CMD] [--dry-run]
+    gate-watch.py --summary [--log FILE]   # monthly digest lines, read-only
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+DEFAULT_LOG = "/persist/dxp4800-boot-gate.jsonl"
+DEFAULT_CURSOR = "/persist/dxp4800-notify/gate-cursor.json"
+DEFAULT_SENDER = "/usr/libexec/dxp4800/notify-send"
+
+
+def load_lines(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return [l for l in fh.read().splitlines() if l.strip()]
+    except OSError:
+        return []
+
+
+def load_cursor(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_cursor(path, cursor):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cursor, fh, sort_keys=True)
+            fh.write("\n")
+            # Same durability as the outbox enqueue above and the converge
+            # receipts: the cursor is the "already mailed" proof, so it
+            # must survive a power loss, not just reach page cache.
+            try:
+                fh.flush()
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+        try:
+            dirfd = os.open(os.path.dirname(path) or ".", os.O_DIRECTORY)
+        except OSError:
+            return
+        try:
+            os.fsync(dirfd)
+        except OSError:
+            pass
+        finally:
+            os.close(dirfd)
+    except OSError as exc:
+        print(f"gate-watch: cannot write cursor {path}: {exc}")
+
+
+def parse_records(lines):
+    recs = []
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and rec.get("schema") == 1:
+            recs.append(rec)
+    return recs
+
+
+def mail_text(story):
+    """Minimal body: host, pool, event type, time, summary. No serials."""
+    host = os.uname().nodename
+    lines = [
+        f"host: {host}",
+        "event: {}".format(story["kind"]),
+        "pool: {}".format(story["pool"]),
+        "first failure: {}".format(story["first_ts"]),
+        "recovered: {}".format(story["pass_ts"]),
+        "failed boots: {}".format(story["fail_count"]),
+        "auto reboot: {}".format(story["auto_reboot"]),
+        "from slot: {} -> slot: {}".format(story["from_slot"], story["to_slot"]),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def is_gate_verdict(record):
+    # Only boot-complete records are gate verdicts. early-config writes a
+    # pass record on EVERY boot (degraded or applied) so the boot continues
+    # on image defaults with a visible trail — those must never satisfy
+    # the fail->pass recovery matcher below.
+    return record.get("source", "boot-complete") == "boot-complete"
+
+
+def decide(records):
+    """Return (story|None, advance_to_end:bool).
+
+    story is a dict for mail_text when a fail run is followed by a pass,
+    or when a boot ran degraded (image defaults: no usable generation).
+    advance_to_end tells the caller whether the cursor may move past all
+    examined records (True) or must hold for pending fails (False).
+    """
+    verdicts = [r for r in records if is_gate_verdict(r)]
+    fails = [r for r in verdicts if r.get("result") == "fail"]
+    passes = [r for r in verdicts if r.get("result") == "pass"]
+    if passes and fails:
+        first_fail = fails[0]
+        last_pass = passes[-1]
+        pools = sorted({p for r in fails for p in r.get("pools", {})})
+        scheduled = all(r.get("auto_reboot_scheduled") for r in fails)
+        story = {
+            "kind": (
+                "rollback to slot {}".format(last_pass.get("slot"))
+                if last_pass.get("slot") != first_fail.get("slot")
+                else "recovered on slot {}".format(last_pass.get("slot"))
+            ),
+            "pool": ",".join(pools) if pools else "-",
+            "first_ts": first_fail.get("ts", "?"),
+            "pass_ts": last_pass.get("ts", "?"),
+            "fail_count": len(fails),
+            "from_slot": first_fail.get("slot"),
+            "to_slot": last_pass.get("slot"),
+            "auto_reboot": "scheduled" if scheduled else "not scheduled",
+        }
+        return story, True
+    if fails:
+        return None, False
+    # PB-6: a degraded boot (early-config applied image defaults: no usable
+    # system-persist generation) is news, not health. Mail it once like a
+    # rollback story — docs/site-yaml.md promises gate log + notify.
+    degraded = [
+        r
+        for r in records
+        if r.get("result") == "pass" and r.get("degraded") is True
+    ]
+    if degraded:
+        last = degraded[-1]
+        story = {
+            "kind": "degraded boot (image defaults, no usable generation)",
+            "pool": "-",
+            "first_ts": last.get("ts", "?"),
+            "pass_ts": last.get("ts", "?"),
+            "fail_count": 0,
+            "from_slot": last.get("slot"),
+            "to_slot": last.get("slot"),
+            "auto_reboot": "not scheduled",
+        }
+        return story, True
+    return None, True
+
+
+def cmd_summary(args):
+    recs = parse_records(load_lines(args.log))
+    # Only boot-complete records are gate verdicts: early-config writes a
+    # pass record on every boot (image defaults or applied), which must not
+    # inflate the gate pass tally the monthly report prints.
+    verdicts = [r for r in recs if is_gate_verdict(r)]
+    passes = sum(1 for r in verdicts if r.get("result") == "pass")
+    fails = [r for r in verdicts if r.get("result") == "fail"]
+    rollbacks = 0
+    last = None
+    for rec in verdicts:
+        if rec.get("result") == "fail":
+            last = rec
+        elif rec.get("result") == "pass" and last is not None:
+            rollbacks += 1
+            last = None
+    print(f"boot/gate events: {passes} pass, {len(fails)} fail")
+    print(f"rollbacks (fail run followed by a pass): {rollbacks}")
+    if verdicts:
+        print(
+            "last gate event: {} slot={} result={}".format(
+                verdicts[-1].get("ts", "?"),
+                verdicts[-1].get("slot", "?"),
+                verdicts[-1].get("result", "?"),
+            )
+        )
+    else:
+        print("last gate event: none recorded")
+    fail_pools = sorted({p for r in fails for p in r.get("pools", {})})
+    if fail_pools:
+        print("pools seen failing: {}".format(",".join(fail_pools)))
+    degraded_boots = sum(1 for r in recs if r.get("degraded") is True)
+    if degraded_boots:
+        print(f"degraded boots (image defaults): {degraded_boots}")
+    return 0
+
+
+def cmd_watch(args):
+    lines = load_lines(args.log)
+    cursor = load_cursor(args.cursor)
+    transient = False
+    if not cursor:
+        if args.dry_run:
+            # Dry-run evaluates without persisting anything.
+            print("gate-watch: no cursor yet (dry-run: evaluating without persisting)")
+            cursor = {"index": 0, "pending": False}
+            transient = True
+        else:
+            # First run: no backlog spam. Start watching from here.
+            save_cursor(args.cursor, {"index": len(lines), "pending": False})
+            print(
+                f"gate-watch: cursor initialized at end ({len(lines)} records, no backlog mail)"
+            )
+            return 0
+    index = cursor.get("index", len(lines))
+    if not isinstance(index, int) or index > len(lines):
+        print(
+            "gate-watch: WARNING log shrank/rotated under the cursor; "
+            "resuming at end (unexamined tail is mailed as new)"
+        )
+        index = 0 if cursor.get("pending") else len(lines)
+        if index == 0:
+            print("gate-watch: WARNING pending failures may predate rotation")
+    new_lines = lines[index:]
+    if not new_lines:
+        print("gate-watch: no new gate records")
+        return 0
+    story, advance = decide(parse_records(new_lines))
+    if story is None:
+        if not advance:
+            if not transient:
+                cursor["pending"] = True
+                save_cursor(args.cursor, cursor)
+            print(
+                "gate-watch: {} new fail record(s), no pass yet; "
+                "holding cursor (no mail until determined)".format(
+                    sum(1 for l in new_lines if '"fail"' in l)
+                )
+            )
+        else:
+            if not transient:
+                cursor["index"] = len(lines)
+                cursor["pending"] = False
+                save_cursor(args.cursor, cursor)
+            print("gate-watch: only passes, nothing to report")
+        return 0
+    subject = "DXP4800 gate: {} ({})".format(story["kind"], story["pool"])
+    body = mail_text(story)
+    if args.dry_run:
+        print(
+            f"[dry-run] would send subject={subject!r} via {args.sender}; cursor unchanged"
+        )
+        print("--- body ---")
+        print(body, end="")
+        print("--- end ---")
+        return 0
+    print("gate-watch: determined {}; sending one mail".format(story["kind"]))
+    # Console echo: the QEMU acceptance test asserts the degraded story on
+    # serial (journal-only would be invisible without login — and the
+    # degraded boot specifically has no working SSH).
+    try:
+        with open("/dev/console", "w") as fh:
+            fh.write(
+                "dxp4800-gate-watch: determined {}\n".format(story["kind"])
+            )
+    except OSError:
+        pass
+    try:
+        proc = subprocess.run(
+            [
+                args.sender,
+                "send",
+                "--subject",
+                subject,
+                "--body",
+                body,
+                "--tag",
+                "gate-watch",
+            ],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=300,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        # Sender never ran (missing binary, timeout): nothing was enqueued,
+        # so the cursor MUST stay — the next run reprocesses this story.
+        # The exception type carries no secret material.
+        print(f"gate-watch: sender did not run ({type(exc).__name__}); cursor held for retry")
+        return 0
+    # Sender output is redacted upstream (host:port + error type only).
+    print(proc.stdout, end="")
+    mailed = False
+    if proc.returncode == 0:
+        if not transient:
+            cursor["index"] = len(lines)
+            cursor["pending"] = False
+            save_cursor(args.cursor, cursor)
+        print("gate-watch: sender delivered (cursor advanced)")
+        mailed = True
+    elif proc.returncode == 1:
+        if not transient:
+            cursor["index"] = len(lines)
+            cursor["pending"] = False
+            save_cursor(args.cursor, cursor)
+        print("gate-watch: sender queued (flush incomplete, outbox owns it; cursor advanced)")
+        mailed = True
+    else:
+        # Exit 2 (or anything else): pre-enqueue death — secrets unreadable,
+        # keys missing, bad arguments, unwritable outbox. The mail is
+        # nowhere (not even the outbox), so the cursor stays and the next
+        # run resends the same story after the fix. Log the code and the
+        # (redacted) sender output above; never log secret values.
+        print(
+            f"gate-watch: sender died before enqueue (exit {proc.returncode}); "
+            "cursor held — fix credentials and the same story resends"
+        )
+    # Console echo of the arrival (not just the wiring): the QEMU test
+    # asserts THIS line on serial, i.e. the notification itself reached
+    # the outbox and the cursor moved — a journal "sending one mail" plus
+    # a receipt "notify ..." prefix would also pass when the sender was
+    # skipped or died pre-enqueue. The sender's own (redacted) outcome
+    # rides along so the serial alone diagnoses delivery vs drop.
+    if mailed:
+        try:
+            with open("/dev/console", "w") as fh:
+                fh.write(
+                    "dxp4800-gate-watch: mailed {}\n".format(story["kind"])
+                )
+                for tail in proc.stdout.splitlines()[-4:]:
+                    fh.write("dxp4800-gate-watch-sender: {}\n".format(tail))
+        except OSError:
+            pass
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--log", default=None)
+    parser.add_argument("--cursor", default=None)
+    parser.add_argument("--sender", default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="print the monthly digest lines, change nothing",
+    )
+    args = parser.parse_args(argv)
+    args.log = args.log or os.environ.get("NOTIFY_GATE_LOG") or DEFAULT_LOG
+    args.cursor = args.cursor or os.environ.get("NOTIFY_GATE_CURSOR") or DEFAULT_CURSOR
+    args.sender = args.sender or os.environ.get("NOTIFY_SENDER") or DEFAULT_SENDER
+    if args.summary:
+        return cmd_summary(args)
+    return cmd_watch(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

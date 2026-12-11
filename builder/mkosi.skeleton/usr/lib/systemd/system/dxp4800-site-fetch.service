@@ -1,0 +1,11 @@
+[Unit]
+Description=DXP4800 site snapshot fetch (GitHub App tarball, no git)
+Documentation=file:/etc/dxp4800/README
+After=local-fs.target persist.mount network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Reads fetch params from the current declaration (or the image defaults
+# on first boot); unchanged upstream SHA exits silently.
+ExecStart=/usr/libexec/dxp4800/site-fetch

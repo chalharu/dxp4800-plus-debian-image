@@ -1,0 +1,15 @@
+[Unit]
+Description=DXP4800 notify outbox flush (boot-time resend)
+Documentation=file:/etc/dxp4800/README
+# Every boot attempts the queued notifications once the network is up.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStartPre=-/usr/libexec/dxp4800/zed-spool-replay
+ExecStart=/usr/libexec/dxp4800/notify-send flush
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Scrub runner with skip (alpha.11): starts `zpool scrub <pool>` for every
+# pool in POOLS unless a scrub or resilver is already in progress on that
+# pool. The timer fires monthly; a still-running scrub (long disks) or an
+# active resilver must never be interrupted by a second scrub.
+#
+# Usage: zpool-scrub-run.sh [--dry-run]
+# POOLS comes from /run/dxp4800/zfs-pools.conf (populated by early boot
+# from the converged generation) with fallback POOLS="tank" when absent.
+# Test hook: DXP4800_ZPOOL_STUB overrides the zpool binary path.
+set -euo pipefail
+
+DRY_RUN=0
+[[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
+
+ZPOOL="${DXP4800_ZPOOL_STUB:-zpool}"
+
+POOLS="tank"
+if [[ -f /run/dxp4800/zfs-pools.conf ]]; then
+    # shellcheck disable=SC1091
+    source /run/dxp4800/zfs-pools.conf
+elif [[ -f /etc/dxp4800/zfs-pools.conf ]]; then
+    # shellcheck disable=SC1091
+    source /etc/dxp4800/zfs-pools.conf
+fi
+
+# shellcheck disable=SC2086
+for pool in ${POOLS}; do
+    [[ -n "${pool}" ]] || continue
+    scan="$("${ZPOOL}" status "${pool}" 2>/dev/null | grep -i "scan:" || true)"
+    if grep -qi "scrub in progress" <<< "${scan}"; then
+        echo "scrub: ${pool}: already in progress — skipping (no second scrub)"
+        continue
+    fi
+    if grep -qi "resilver in progress\|resilvering" <<< "$("${ZPOOL}" status "${pool}" 2>/dev/null || true)"; then
+        echo "scrub: ${pool}: resilver in progress — skipping (resilver wins)"
+        continue
+    fi
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+        echo "[dry-run] zpool scrub ${pool}"
+    else
+        echo "scrub: ${pool}: starting"
+        "${ZPOOL}" scrub "${pool}"
+    fi
+done

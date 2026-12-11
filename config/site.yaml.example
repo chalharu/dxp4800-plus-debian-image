@@ -1,0 +1,131 @@
+# Example site YAML (alpha.13 declarative GitOps model).
+#
+# DUMMY VALUES ONLY — this file documents the schema shape. Real values live
+# in the private site repo's site.yaml (root) and on the host at
+# /persist/user-persist/site.yaml. Never commit real hostnames, keys, IDs or
+# network addresses here (gitleaks gate enforced).
+#
+# Provenance: absorbs host.conf, update.conf, maintenance.conf,
+# tool-apps.conf and image.pin (see docs/site-yaml.md migration table).
+schema_version: 1
+# Local stop switch. true = converge validates the file but changes nothing
+# (receipt records "paused"). A host-local pause also exists:
+# /run/dxp4800-converge.pause (see docs/site-yaml.md).
+pause: false
+system:
+  hostname: sitehost01
+  timezone: Asia/Tokyo
+  admin:
+    user: siteadmin
+    # Path relative to /persist/user-persist (the public key file itself is
+    # a data file, never inline in YAML).
+    ssh_key_ref: admin.pub
+  network:
+    interfaces:
+      # TEST-NET-3 documentation range (RFC 5737) — replace with site values.
+      lan0:
+        address: 203.0.113.12/24
+        gateway: 203.0.113.1
+        dns: [203.0.113.1]
+  # Site tuning knobs (absorb host.conf ZFS_ARC_MAX / ZRAM_SIZE_MB).
+  # Bytes for ARC, MiB for zRAM.
+  zfs_arc_max: 8589934592
+  zram_size_mb: 8192
+storage:
+  pools: [tank]
+  mountpoints: [/mnt/tank]
+  # Optional declarative ZFS data files (kept as data, referenced here).
+  datasets_ref: datasets.yaml
+  snapshot_policy_ref: snapshot-policy.yaml
+base_image:
+  # Desired release tag. The tarball digest has TWO independent checks:
+  # the Release SHA256SUMS entry (transport checksum, always) plus the
+  # optional base_image.sha256 pin below (operator-written post-release;
+  # converge warns while it is unset). Either mismatch aborts the deploy.
+  release: v0.1.0-alpha.13
+  # sha256: <64 lowercase hex>  # operator writes back post-release
+# Base-image reboot policy: manual | maintenance-window | immediate.
+# manual/maintenance-window record a pending-reboot receipt and notify;
+# immediate reboots after a successful slot deploy.
+reboot_policy: manual
+fetch:
+  # Pull-GitOps source of the site repo snapshot (GitHub App, tarball
+  # snapshot, stdlib + openssl, no git on the host).
+  repo: example/dxp4800-plus-homelab
+  ref: main
+  on_calendar: "hourly"
+  # GitHub App identity (public identifiers, not secrets). client_id wins
+  # when set (any non-empty token-shaped string); app_id is the fallback.
+  # The private key itself is operator-placed data at
+  # /persist/user-persist/secrets/github-app.key (never in YAML).
+  client_id: Iv1.0123456789abcdef
+  app_id: 123456
+  installation_id: 12345678
+apps:
+  # Contract (alpha.13, docs/app-image-contract.md): the site holds ONLY
+  # name/image/enabled/params(+secrets_ref). Network, devices,
+  # capabilities, user, volumes, ports and exec are declaration-fixed in
+  # tools/tool-images/dxp4800-<name>.app.yaml — never overridden here.
+  # Digests are pinned (integrity); the operator writes them back after
+  # the GHCR publish (CI never writes). PLACEHOLDER digests below
+  # (all-zero) are rejected by validation — they only document the shape.
+  - name: smart
+    image: ghcr.io/chalharu/dxp4800-smart@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    enabled: true
+    # No params: devices/network/caps are declaration-fixed; thresholds
+    # live under maintenance.smart.
+  - name: iscsi
+    image: ghcr.io/chalharu/dxp4800-iscsi@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    enabled: true
+    # No params: zvol path, user, exec, network are declaration-fixed;
+    # IQN/ACL/CHAP arrive via the sops secrets file.
+    secrets_ref: secrets/iscsi.sops.yaml
+  - name: borg
+    image: ghcr.io/chalharu/dxp4800-borg@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    enabled: true
+    params:
+      source_dirs: [/mnt/tank/backup-src, /mnt/tank/containers-data]
+    secrets_ref: secrets/borg.sops.yaml
+  # Long-running example (disabled): samba params are validated against
+  # tools/tool-images/dxp4800-samba.app.yaml; guest paths, ports, user
+  # and the smb.conf template are fixed there.
+  - name: samba
+    image: ghcr.io/chalharu/dxp4800-samba@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    enabled: false
+    params:
+      workgroup: WORKGROUP
+      server_string: sitehost01
+      share_host_path: /mnt/tank/share
+      share_guest_path: /mnt/share
+      share_users: "@share-users"
+      tm_host_path: /mnt/tank/timemachine
+      tm_guest_path: /mnt/timemachine
+      tm_user: tm-user
+      tm_max_size: 1024G
+    secrets_ref: secrets/samba.sops.yaml
+maintenance:
+  # Absorbs maintenance.conf (all items).
+  smart:
+    on_calendar: daily
+    on_boot: true
+    # Alert when ANY of these is >= 1 (a single pending/reallocated sector
+    # is already a dying disk).
+    warn_pending: 1
+    warn_reallocated: 1
+    warn_uncorrectable: 1
+  scrub:
+    on_calendar: "Sun *-*-1..7 02:00:00"
+  backup:
+    on_calendar: daily
+  tempmon:
+    interval: 5min
+    drive_warn_c: 50
+    cpu_warn_c: 85
+  # 0 would disable the floor check; the site floor is 500 RPM.
+  fan_min_rpm: 500
+notify:
+  # Encrypted secrets only by reference (never plaintext credentials here).
+  secrets_ref: secrets/notify.sops.yaml
+prune:
+  # Image GC: above this /var/lib/containers usage, drop old unused images.
+  disk_pressure_threshold_percent: 85

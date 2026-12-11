@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+# Monthly status + heartbeat report: ZFS pool/scrub status, SMART summary,
+# boot/gate-event summary, outbox status, backup outcome — mailed AND
+# pushed via LINE Messaging API.
+#
+# Runs monthly from monthly-report.timer (1st 06:00, AFTER the SMART
+# collector at 00:30). The mail itself IS the dead-man's heartbeat
+# (no mail = investigate). Recipients, tokens and credentials come from
+# /run/dxp4800/secrets/notify.env (mode 0600, converged on the machine
+# from the sops-encrypted notify secrets); this script contains no
+# addresses, IDs or secrets — only DUMMY examples in comments. Usage:
+# send-monthly-report.sh [--dry-run]
+#
+# Collection (zpool, cache files, gate JSONL) runs on the host; delivery
+# runs through the single stdlib-only sender notify-send
+# (ships in the image at /usr/libexec/dxp4800/notify-send). Cache
+# freshness is explicit: a missing or
+# outdated cache is reported as MISSING / STALE and raises a warning —
+# never a silent blank. The gate-event digest comes from
+# /usr/libexec/dxp4800/gate-watch --summary (same reader the boot-time
+# watcher uses).
+set -euo pipefail
+
+DRY_RUN=0
+[[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
+
+SECRET_ENV="${DXP4800_SECRET_ENV:-/run/dxp4800/secrets/notify.env}"
+SENDER="${DXP4800_SENDER:-/usr/libexec/dxp4800/notify-send}"
+GATE_WATCH="${DXP4800_GATE_WATCH:-/usr/libexec/dxp4800/gate-watch}"
+# Test hook (same DXP4800_* family): DXP4800_CACHE_DIR overrides the cache
+# dir so the static gate proves the collector->report round trip against a
+# golden cache without touching the host's live caches.
+CACHE_DIR="${DXP4800_CACHE_DIR:-/persist/dxp4800-smart}"
+BORG_CACHE_DIR="${DXP4800_BORG_CACHE_DIR:-/persist/dxp4800-borg}"
+SMART_CACHE="${CACHE_DIR}/smart-summary.txt"
+BORG_CACHE="${BORG_CACHE_DIR}/borg-last.txt"
+# Attention thresholds come from the converged site-maintenance.env (placed by
+# early boot from the generation; test hook DXP4800_MAINT_ENV overrides).
+# Missing file keeps built-in defaults 1/1/1 — identical to the declared
+# defaults, so a declaration-less slot behaves the same.
+MAINT_ENV="${DXP4800_MAINT_ENV:-/run/dxp4800/services/site-maintenance.env}"
+if [[ -f "${MAINT_ENV}" ]]; then
+    # shellcheck disable=SC1090
+    source "${MAINT_ENV}"
+fi
+: "${SMART_WARN_PENDING:=1}"
+: "${SMART_WARN_REALLOCATED:=1}"
+: "${SMART_WARN_UNCORRECTABLE:=1}"
+# Freshness budgets: SMART/scrub run monthly (stale = a missed cycle + slack),
+# Borg runs daily (stale = today's run missing + timer jitter).
+SMART_STALE_DAYS=45
+SCRUB_STALE_DAYS=45
+BORG_STALE_HOURS=36
+
+warn_flags=()
+REPORT="$(mktemp)"
+trap 'rm -f "${REPORT}"' EXIT
+
+now_epoch() { date -u +%s; }
+age_hours() { # $1 = "2026-12-01T00:05:00Z"
+    local ts_epoch
+    ts_epoch="$(date -u -d "$1" +%s 2>/dev/null || echo "")"
+    [[ -n "${ts_epoch}" ]] || { echo "unparseable"; return 1; }
+    echo $(( ($(now_epoch) - ts_epoch) / 3600 ))
+}
+
+check_pool() {
+    local pool="$1" cap health
+    cap="$(zpool list -H -o capacity "${pool}" 2>/dev/null | tr -d '% ' || echo "?")"
+    health="$(zpool list -H -o health "${pool}" 2>/dev/null || echo UNKNOWN)"
+    echo "pool ${pool}: health=${health} capacity=${cap}%"
+    if [[ "${cap}" =~ ^[0-9]+$ && "${cap}" -ge 80 ]]; then
+        warn_flags+=("pool ${pool} at ${cap}% (>= 80% tripwire)")
+    fi
+    [[ "${health}" == "ONLINE" ]] || warn_flags+=("pool ${pool} health=${health}")
+}
+
+check_scrub() {
+    local pool="$1" scan errors finished
+    scan="$(zpool status "${pool}" 2>/dev/null | grep -i "scan:" || echo "")"
+    if [[ -z "${scan}" ]]; then
+        echo "scrub: MISSING (no scan line in zpool status — never scrubbed?)"
+        warn_flags+=("scrub state MISSING for ${pool}")
+        return 0
+    fi
+    echo "scrub: ${scan}"
+    if grep -qi "scrub in progress" <<< "${scan}"; then
+        echo "scrub: IN PROGRESS at report time (overran the monthly window?)"
+        warn_flags+=("scrub IN PROGRESS for ${pool} at report time")
+        return 0
+    fi
+    # Completed line: "scrub repaired 0B in 12:34:56 with 0 errors on Mon Dec  1 01:23:45 2026"
+    errors="$(grep -oiE 'with [0-9]+ errors' <<< "${scan}" | grep -oE '[0-9]+' || echo unknown)"
+    finished="$(grep -oE 'on [A-Z][a-z]{2} .*[0-9]{4}$' <<< "${scan}" | sed 's/^on //' || true)"
+    if [[ "${errors}" != 0 ]]; then
+        warn_flags+=("scrub finished WITH ERRORS (${errors}) on ${pool}")
+    fi
+    if [[ -n "${finished}" ]]; then
+        local age
+        if age="$(age_hours "$(date -u -d "${finished}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)")"; then
+            echo "scrub: last completed ${finished} (~${age}h ago)"
+            if [[ "${age}" -gt $(( SCRUB_STALE_DAYS * 24 )) ]]; then
+                echo "scrub: STALE (older than ${SCRUB_STALE_DAYS} days — monthly scrub missed?)"
+                warn_flags+=("scrub STALE for ${pool} (last: ${finished})")
+            fi
+        else
+            echo "scrub: last completion date unparseable: ${finished}"
+            warn_flags+=("scrub date unparseable for ${pool}")
+        fi
+    else
+        echo "scrub: no completion recorded (never scrubbed?)"
+        warn_flags+=("scrub never completed for ${pool}")
+    fi
+}
+
+check_smart() {
+    local ts age line rest
+    if [[ ! -f "${SMART_CACHE}" ]]; then
+        echo "SMART: MISSING (${SMART_CACHE} absent — collector never ran?)"
+        warn_flags+=("SMART summary MISSING")
+        return 0
+    fi
+    ts="$(awk -F= '/^timestamp=/ {print $2; exit}' "${SMART_CACHE}")"
+    if age="$(age_hours "${ts}")"; then
+        echo "SMART: collected ${ts} (~${age}h ago)"
+        if [[ "${age}" -gt $(( SMART_STALE_DAYS * 24 )) ]]; then
+            echo "SMART: STALE (older than ${SMART_STALE_DAYS} days — monthly collection missed?)"
+            warn_flags+=("SMART summary STALE (from ${ts})")
+        fi
+    else
+        echo "SMART: timestamp unparseable: '${ts}'"
+        warn_flags+=("SMART timestamp unparseable")
+    fi
+    while IFS= read -r line; do
+        [[ "${line}" == device\ * ]] || continue
+        echo "SMART: ${line}"
+        rest="${line#device }"
+        if grep -qE 'FAILED' <<< "${rest}"; then
+            warn_flags+=("SMART FAILED: ${line}")
+        fi
+        if grep -qE 'errors [1-9][0-9]*' <<< "${rest}"; then
+            warn_flags+=("SMART errors logged: ${line}")
+        fi
+        # "Needs attention" (alpha.11, THE single definition shared with the
+        # LED yellow rule; thresholds read from the converged site-maintenance.env,
+        # defaults 1/1/1 when the file is absent):
+        # pending / reallocated / uncorrectable >= threshold.
+        for _field in pending reallocated uncorrectable; do
+            _val="$(grep -oE "${_field} [0-9]+" <<< "${rest}" | awk '{print $2}' || true)"
+            _thr=1
+            case "${_field}" in
+                pending) _thr="${SMART_WARN_PENDING}" ;;
+                reallocated) _thr="${SMART_WARN_REALLOCATED}" ;;
+                uncorrectable) _thr="${SMART_WARN_UNCORRECTABLE}" ;;
+            esac
+            [[ "${_thr}" =~ ^[0-9]+$ ]] || _thr=1
+            if [[ "${_val}" =~ ^[0-9]+$ && "${_val}" -ge "${_thr}" ]]; then
+                warn_flags+=("SMART needs attention (${_field}=${_val}): ${line}")
+                break
+            fi
+        done
+        # SSD wear vs the OS SSDs' 170 TB TBW (SLOG burn monitoring):
+        # warn once a device passes 80% (136000 GB). Unparseable or
+        # missing counters stay display-only, never warnings.
+        written="$(grep -oE 'written [^, ]+' <<< "${rest}" | awk '{print $2}' || true)"
+        if [[ "${written:-unknown}" =~ ^[0-9]+(\.[0-9]+)?(GB|TB)$ ]]; then
+            num="${written%[GT]B}"; unit="${written##*[0-9.]}"
+            if [[ "${unit}" == TB ]]; then
+                wear_gb="$(awk -v v="${num}" 'BEGIN { printf "%d", v * 1000 }')"
+            else
+                wear_gb="$(awk -v v="${num}" 'BEGIN { printf "%d", v }')"
+            fi
+            if [[ "${wear_gb}" -ge 136000 ]]; then
+                warn_flags+=("SSD wear above 80% of 170TB TBW: ${line}")
+            fi
+        fi
+    done < "${SMART_CACHE}"
+}
+
+check_backup() {
+    local ts age result
+    if [[ ! -f "${BORG_CACHE}" ]]; then
+        echo "backup: UNBUILT (no successful BorgBackup run yet — backup infrastructure not operational; see zfs/README.md)"
+        warn_flags+=("backup infrastructure UNBUILT")
+        return 0
+    fi
+    ts="$(awk -F= '/^timestamp=/ {print $2; exit}' "${BORG_CACHE}")"
+    result="$(awk -F= '/^result=/ {print $2; exit}' "${BORG_CACHE}")"
+    if age="$(age_hours "${ts}")"; then
+        echo "backup: last run ${ts} (~${age}h ago): ${result:-<no result line>}"
+        if [[ "${age}" -gt "${BORG_STALE_HOURS}" ]]; then
+            echo "backup: STALE (older than ${BORG_STALE_HOURS}h — daily push missed?)"
+            warn_flags+=("BorgBackup record STALE (from ${ts})")
+        fi
+    else
+        echo "backup: timestamp unparseable: '${ts}'"
+        warn_flags+=("BorgBackup timestamp unparseable")
+    fi
+    [[ "${result}" == *OK* ]] || warn_flags+=("BorgBackup last result not OK: ${result:-<empty>}")
+    grep -vE '^(timestamp|archive|result)=' "${BORG_CACHE}" || true
+}
+
+check_gate() {
+    # Boot/gate-event summary from the same reader the boot-time watcher
+    # uses (gate-watch.py --summary is read-only: no cursor, no send).
+    if [[ -x "${GATE_WATCH}" ]]; then
+        "${GATE_WATCH}" --summary 2>/dev/null || echo "gate events: summary unavailable"
+    else
+        echo "gate events: gate-watch.py missing (${GATE_WATCH} absent — notify not installed?)"
+        warn_flags+=("gate-watch.py missing")
+    fi
+}
+
+check_outbox() {
+    # Undelivered notifications still waiting in the @persist outbox.
+    local outbox="${NOTIFY_OUTBOX_DIR:-/persist/dxp4800-notify/outbox}" count
+    if [[ ! -d "${outbox}" ]]; then
+        echo "outbox: none yet (no queued notifications)"
+        return 0
+    fi
+    count="$(find "${outbox}" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l)"
+    if [[ "${count}" -gt 0 ]]; then
+        echo "outbox: ${count} notification(s) still queued (delivery failing? see services/notify/README.md)"
+        warn_flags+=("${count} notification(s) stuck in outbox")
+    else
+        echo "outbox: empty (all delivered)"
+    fi
+}
+
+check_converge() {
+    # PM-7: converge receipts are readable from the monthly report. Count
+    # failed/invalid/nochange runs in the window and surface the latest
+    # receipt's verdict (a host that never converges is not healthy).
+    local dir="${DXP4800_CONVERGE_DIR:-/persist/dxp4800-converge/receipts}"
+    local window_days=30 now f mtime age_days
+    if [[ ! -d "${dir}" ]]; then
+        echo "converge: NO RECEIPTS (${dir} absent — converge never ran?)"
+        warn_flags+=("converge receipts MISSING (converge never ran?)")
+        return 0
+    fi
+    now="$(now_epoch)"
+    local failed=0 invalid=0 nochange=0 ok=0 last=""
+    for f in "${dir}"/converge-*.json; do
+        [[ -e "${f}" ]] || break
+        mtime="$(stat -c %Y "${f}" 2>/dev/null || echo "")"
+        [[ -n "${mtime}" ]] || continue
+        age_days=$(( (now - mtime) / 86400 ))
+        if [[ "${age_days}" -gt "${window_days}" ]]; then
+            continue
+        fi
+        last="${f}"
+        case "${f}" in
+            *-unit-failed.json) failed=$((failed + 1)) ;;
+            *-failed.json) failed=$((failed + 1)) ;;
+            *-invalid.json) invalid=$((invalid + 1)) ;;
+            *-nochange.json) nochange=$((nochange + 1)) ;;
+            *-paused.json) nochange=$((nochange + 1)) ;;
+            *) ok=$((ok + 1)) ;;
+        esac
+    done
+    if [[ -z "${last}" ]]; then
+        echo "converge: no receipts in the last ${window_days} days"
+        warn_flags+=("converge receipts STALE (none in ${window_days}d)")
+        return 0
+    fi
+    echo "converge (30d): ok=${ok} failed=${failed} invalid=${invalid} quiet=${nochange}; last: $(basename "${last}")"
+    if [[ "${failed}" -gt 0 ]]; then
+        warn_flags+=("converge FAILED ${failed} time(s) in 30d (see receipts)")
+    fi
+    if [[ "${invalid}" -gt 0 ]]; then
+        warn_flags+=("converge rejected ${invalid} declaration(s) in 30d")
+    fi
+}
+
+{
+    echo "DXP4800 monthly status ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+    echo "--- pools ---"
+    check_pool tank || warn_flags+=("zpool check failed")
+    echo "--- scrub ---"
+    check_scrub tank || warn_flags+=("scrub check failed")
+    echo "--- smart ---"
+    check_smart
+    echo "--- backup ---"
+    check_backup
+    echo "--- boot/gate events ---"
+    check_gate
+    echo "--- notify outbox ---"
+    check_outbox
+    echo "--- converge receipts ---"
+    check_converge
+    echo "--- warnings: ${#warn_flags[@]} ---"
+    printf '%s\n' "${warn_flags[@]}"
+} > "${REPORT}" 2>&1 || true
+cat "${REPORT}"
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] freshness vocabulary: MISSING (cache absent — producer never ran) /"
+    echo "[dry-run]   STALE (SMART/scrub older than ${SMART_STALE_DAYS}d, Borg older than ${BORG_STALE_HOURS}h)"
+    echo "[dry-run] deliver via ${SENDER} send (stdlib mail + LINE push, outbox-backed)"
+    echo "[dry-run] no mail sent, no push sent, report not deleted yet (trap cleans up)"
+    exit 0
+fi
+
+[[ -f "${SECRET_ENV}" ]] || { echo "error: secret env missing: ${SECRET_ENV} (decrypt secrets/notify.sops.yaml on the machine)" >&2; exit 2; }
+[[ -x "${SENDER}" ]] || { echo "error: sender missing: ${SENDER} (run services/notify/notify-apply.sh on the machine)" >&2; exit 2; }
+
+# Delivery through the single stdlib-only sender: the report is queued
+# first (at-least-once), then everything queued is attempted. A failed
+# flush keeps the report in the outbox for the boot-time and next
+# monthly flush — never silently dropped.
+"${SENDER}" send --subject "DXP4800 monthly status $(date -u +%Y-%m-%d)" \
+    --body-file "${REPORT}" --tag monthly || {
+    echo "warning: monthly send incomplete (report stays queued in the outbox)" >&2
+    exit 1
+}
+echo "monthly report sent (mail + LINE push)"

@@ -1,0 +1,54 @@
+#!/bin/sh
+# iSCSI LIO target setup — runs INSIDE the CI-built tool image (public
+# tools/tool-images/, pulled from GHCR by the converger), invoked as the
+# container's ExecStart.
+#
+# Re-applies the whole LIO configuration from scratch on every boot
+# (configfs is ephemeral, so there is no drift to manage):
+#   1. block backstore on the k8s zvol (path contract: /dev/zvol/tank/k8s,
+#      the zvol declared in zfs/datasets.yaml — services/iscsi/README.md)
+#   2. target IQN from the secret env (TARGET_IQN)
+#   3. one LUN mapping the backstore
+#   4. initiator ACLs (INITIATOR_ACL_<n>) + optional CHAP (CHAP_USER/_PASSWORD)
+#   5. saveconfig, then sleep forever so the Quadlet unit stays up
+#      (LIO itself lives in the host kernel; this process only holds the unit).
+#
+# Env comes from the Quadlet EnvironmentFile (sops-decrypted on the
+# machine, never committed). No default IQN/CHAP values: refuse to start
+# rather than export a guess.
+set -eu
+
+ZVOL_LUN="/dev/zvol/tank/k8s"
+BACKSTORE="lun0"
+
+: "${TARGET_IQN:?TARGET_IQN missing (iscsi.env)}"
+[ -b "${ZVOL_LUN}" ] || { echo "error: LUN backing device missing: ${ZVOL_LUN}" >&2; exit 1; }
+
+targetcli /backstores/block create "${BACKSTORE}" "${ZVOL_LUN}"
+targetcli /iscsi create "${TARGET_IQN}"
+TPG="/iscsi/${TARGET_IQN}/tpg1"
+targetcli "${TPG}/luns" create "/backstores/block/${BACKSTORE}"
+
+# Initiator allowlist: every INITIATOR_ACL_<n> in the environment.
+allowlisted=0
+for var in $(env | cut -d= -f1 | grep '^INITIATOR_ACL_' || true); do
+    iqn="$(eval "echo \$$var")"
+    [ -n "${iqn}" ] || continue
+    targetcli "${TPG}/acls" create "${iqn}"
+    allowlisted=$((allowlisted + 1))
+done
+if [ "${allowlisted}" -eq 0 ]; then
+    echo "error: no INITIATOR_ACL_<n> set (an open target exports to the whole LAN); refusing" >&2
+    exit 1
+fi
+
+# Mutual CHAP when the secret env provides it (optional but recommended).
+if [ -n "${CHAP_USER:-}" ]; then
+    : "${CHAP_PASSWORD:?CHAP_USER set without CHAP_PASSWORD (iscsi.env)}"
+    targetcli "${TPG}" set attribute authentication=1
+    targetcli "${TPG}" set auth userid="${CHAP_USER}" password="${CHAP_PASSWORD}"
+fi
+
+targetcli saveconfig
+echo "iSCSI target ready: ${TARGET_IQN} -> ${ZVOL_LUN} (${allowlisted} initiator ACL(s))"
+exec sleep infinity

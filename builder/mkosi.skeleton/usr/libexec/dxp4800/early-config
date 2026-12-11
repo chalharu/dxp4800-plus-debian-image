@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# dxp4800 early boot: populate /run from the converged system-persist
+# generation. Pure consumer: no YAML parsing, no conversion, no network.
+#
+# Layout contract (written by the converger, read here):
+#   <system-persist>/current -> gen-NNN/  (or last-good when current dangles)
+#   gen/network/*.network      -> /run/systemd/network/
+#   gen/hostname               -> transient hostname
+#   gen/userdb/*.user          -> /run/userdb/ (nss-systemd merges /run)
+#   gen/keys/<user> (0600)     -> /run/dxp4800/keys/ (sshd AuthorizedKeysFile)
+#   gen/gate/zfs-pools.conf    -> /run/dxp4800/zfs-pools.conf (boot gate)
+#   gen/defaults/dxp4800-zram  -> /run/dxp4800/dxp4800-zram (zram EnvironmentFile)
+#   gen/modprobe/*.conf        -> /run/modprobe.d/ (modprobe native path)
+#   gen/services/*.env         -> /run/dxp4800/services/ (service params)
+#   gen/secrets/*.env (0600)   -> /run/dxp4800/secrets/ (service secrets)
+#   gen/samba/smb.conf         -> /run/dxp4800/samba/ (container mount)
+#   gen/timers/*, gen/quadlets/*, gen/services/*.boot-want -> linked by the
+#     dxp4800-site-generator (runs before units load), not here.
+#
+# PB-1 boot race: the systemd generator above runs BEFORE /persist is
+# mounted, so on a real boot it sees no generation and links nothing. This
+# script runs AFTER persist.mount, so it replays the same linking here and
+# reloads PID 1: without this, declaration timers would silently never fire
+# after a reboot (YAML-unchanged steady state). The replay is idempotent
+# (same symlinks the generator would have made).
+#
+# Degraded boot: no usable generation -> image defaults stay in effect,
+# the fact is recorded in the boot-gate log (result pass + degraded flag,
+# so the gate consumer treats the boot as healthy but the monthly report
+# can count degradations), and the boot continues. This unit never fails
+# the boot (exit 0 always).
+#
+# Test hooks (env): DXP4800_SYS_PERSIST, DXP4800_PERSIST, DXP4800_RUN_ROOT,
+# DXP4800_GATE_LOG, DXP4800_HOSTNAME_BIN.
+set -u
+# NOTE: no -e: every step records and continues (degraded, never dead).
+
+SYS_PERSIST="${DXP4800_SYS_PERSIST:-/persist/system-persist}"
+PERSIST="${DXP4800_PERSIST:-/persist}"
+RUN="${DXP4800_RUN_ROOT:-/run}"
+GATE_LOG="${DXP4800_GATE_LOG:-/persist/dxp4800-boot-gate.jsonl}"
+HOSTNAME_BIN="${DXP4800_HOSTNAME_BIN:-hostname}"
+
+TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+COPY_FAILS=0
+
+cp_track() { # cp with failure accounting (no silent drops): usage cp_track <src...> <dest>
+    if ! cp "$@" 2>/dev/null; then
+        COPY_FAILS=$((COPY_FAILS + 1))
+    fi
+}
+
+record_event() { # $1 = true|false (degraded), $2 = detail
+    local degraded="$1" detail="$2" gen="${GEN_NAME:-null}"
+    if [[ "${COPY_FAILS}" -gt 0 ]]; then
+        detail="${detail} (${COPY_FAILS} copier failure(s)) -- degraded"
+        degraded=true
+    fi
+    [[ "${degraded}" == "true" ]] && gen="null" || gen="\"${GEN_NAME:-unknown}\""
+    local rec="{\"schema\": 1, \"ts\": \"${TS}\", \"result\": \"pass\", \"reason\": \"early-config: ${detail}\", \"source\": \"early-config\", \"degraded\": ${degraded}, \"generation\": ${gen}, \"pools\": {}}"
+    if [[ -d "${PERSIST}" ]]; then
+        printf '%s\n' "${rec}" >> "${GATE_LOG}" 2>/dev/null || true
+    fi
+    echo "dxp4800-early-config: ${detail}"
+    # Console echo: the QEMU acceptance test asserts the applied/degraded
+    # line on serial (journal-only would be invisible without login).
+    echo "dxp4800-early-config: ${detail}" > /dev/console 2>/dev/null || true
+}
+
+GEN_DIR=""
+for link in current last-good; do
+    if [[ -L "${SYS_PERSIST}/${link}" ]]; then
+        target="$(readlink "${SYS_PERSIST}/${link}" 2>/dev/null || true)"
+        case "${target}" in
+            /*) candidate="${target}" ;;
+            *) candidate="${SYS_PERSIST}/${target}" ;;
+        esac
+        if [[ -d "${candidate}" ]]; then
+            GEN_DIR="${candidate}"
+            GEN_NAME="$(basename "${candidate}")"
+            break
+        fi
+    fi
+done
+
+if [[ -z "${GEN_DIR}" ]]; then
+    record_event true "no usable system-persist generation; image defaults active"
+    # PB-6 degraded-notify enabler: gate-watch mails this degraded story
+    # through notify-send, which needs the decrypted notify.env — but no
+    # generation exists to provide it. Decrypt the envelope directly here
+    # (best effort, never fatal): without this the degraded mail could
+    # never even be queued (the sender dies pre-enqueue with exit 2 and
+    # the gate cursor never advances). Secrets land 0600 in tmpfs /run,
+    # same handling as the generated path.
+    # sops lookup mirrors updater/site_generate.py (operator-provisioned
+    # binary): PATH first, then the deploy fallback. No test-hook env
+    # override: on a real host the decryptor must never move.
+    if [[ -f "${PERSIST}/user-persist/secrets/notify.sops.yaml" ]]; then
+        sops_bin=""
+        if command -v sops >/dev/null 2>&1; then
+            sops_bin="sops"
+        elif [[ -x "${PERSIST}/deploy/tools/bin/sops" ]]; then
+            sops_bin="${PERSIST}/deploy/tools/bin/sops"
+        fi
+        if [[ -n "${sops_bin}" ]]; then
+            mkdir -p "${RUN}/dxp4800/secrets" 2>/dev/null || true
+            if "${sops_bin}" --output-type dotenv -d \
+                    "${PERSIST}/user-persist/secrets/notify.sops.yaml" \
+                    > "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null; then
+                chmod 600 "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null || true
+                mv -f "${RUN}/dxp4800/secrets/notify.env.tmp" \
+                    "${RUN}/dxp4800/secrets/notify.env" 2>/dev/null || true
+            else
+                rm -f "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null || true
+            fi
+        fi
+    fi
+    exit 0
+fi
+
+#   gen/services/*.env + gen/secrets/*.env -> /run/dxp4800/{services,secrets}/
+#     (runtime reads /run only; never system-persist directly)
+mkdir -p "${RUN}/systemd/network" "${RUN}/userdb" \
+    "${RUN}/dxp4800/keys" "${RUN}/dxp4800/services" \
+    "${RUN}/dxp4800/samba" \
+    "${RUN}/dxp4800/secrets" "${RUN}/modprobe.d" 2>/dev/null || true
+
+if compgen -G "${GEN_DIR}/network/*.network" > /dev/null; then
+    cp_track -f "${GEN_DIR}"/network/*.network "${RUN}/systemd/network/"
+fi
+
+if [[ -f "${GEN_DIR}/hostname" ]]; then
+    want="$(tr -d ' \t\r\n' < "${GEN_DIR}/hostname" 2>/dev/null || true)"
+    if [[ "${want}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+        "${HOSTNAME_BIN}" "${want}" 2>/dev/null || true
+    fi
+fi
+
+if compgen -G "${GEN_DIR}/userdb/*.user" > /dev/null; then
+    # nss-systemd merges /run/userdb (runtime counterpart of /etc/userdb).
+    # Name lookups are served from these drop-ins directly, but uid/gid
+    # lookups (getpwuid/getgrgid: id, sudo, ls -l) require the userdbd
+    # daemon, socket-activated via systemd-userdbd.socket (enabled in the
+    # image skeleton under sockets.target.wants).
+    cp_track -f "${GEN_DIR}"/userdb/*.user "${RUN}/userdb/"
+    if compgen -G "${GEN_DIR}/userdb/*.group" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/userdb/*.group "${RUN}/userdb/"
+    fi
+    chmod 644 "${RUN}"/userdb/*.user "${RUN}"/userdb/*.group 2>/dev/null || true
+    # Admin home directories live on persist (the slot is read-only).
+    # Owner uid comes from the user record itself (single source).
+    mkdir -p "${PERSIST}/homes" 2>/dev/null || true
+    for user_file in "${GEN_DIR}"/userdb/*.user; do
+        user_name="$(basename "${user_file}" .user)"
+        # Numeric stems are UID aliases for DropIn by-ID lookup
+        # (getpwuid opens <uid>.user, never scans contents); they carry
+        # no separate identity, so they must not sprout stray home dirs.
+        if [[ "${user_name}" =~ ^[0-9]+$ ]]; then
+            continue
+        fi
+        user_uid="$(sed -n 's/.*"uid":[[:space:]]*\([0-9][0-9]*\).*/\1/p' "${user_file}" 2>/dev/null | head -n 1 || true)"
+        if [[ "${user_uid}" =~ ^[0-9]+$ ]]; then
+            mkdir -p "${PERSIST}/homes/${user_name}" 2>/dev/null || true
+            chown "${user_uid}:${user_uid}" "${PERSIST}/homes/${user_name}" 2>/dev/null || true
+            chmod 755 "${PERSIST}/homes/${user_name}" 2>/dev/null || true
+        fi
+    done
+fi
+
+if compgen -G "${GEN_DIR}/keys/*" > /dev/null; then
+    # -p: preserve the converger-set ownership (sshd reads the key file
+    # AFTER setuid to the user, so it must stay user-owned).
+    if ! cp -fp "${GEN_DIR}"/keys/* "${RUN}/dxp4800/keys/" 2>/dev/null; then
+        cp_track -f "${GEN_DIR}"/keys/* "${RUN}/dxp4800/keys/"
+    fi
+    chmod 600 "${RUN}"/dxp4800/keys/* 2>/dev/null || true
+fi
+
+if [[ -f "${GEN_DIR}/gate/zfs-pools.conf" ]]; then
+    cp_track -f "${GEN_DIR}/gate/zfs-pools.conf" "${RUN}/dxp4800/zfs-pools.conf"
+fi
+
+if [[ -f "${GEN_DIR}/defaults/dxp4800-zram" ]]; then
+    cp_track -f "${GEN_DIR}/defaults/dxp4800-zram" "${RUN}/dxp4800/dxp4800-zram"
+fi
+
+if compgen -G "${GEN_DIR}/modprobe/*.conf" > /dev/null; then
+    cp_track -f "${GEN_DIR}"/modprobe/*.conf "${RUN}/modprobe.d/"
+fi
+
+if compgen -G "${GEN_DIR}/samba/*" > /dev/null; then
+    cp_track -f "${GEN_DIR}"/samba/* "${RUN}/dxp4800/samba/"
+    chmod 644 "${RUN}"/dxp4800/samba/* 2>/dev/null || true
+fi
+
+if compgen -G "${GEN_DIR}/services/*.env" > /dev/null; then
+    cp_track -f "${GEN_DIR}"/services/*.env "${RUN}/dxp4800/services/"
+    chmod 644 "${RUN}"/dxp4800/services/*.env 2>/dev/null || true
+fi
+
+if compgen -G "${GEN_DIR}/secrets/*.env" > /dev/null; then
+    # -p: preserve the converger-set ownership (e.g. borg.env is image-uid
+    # owned so the container user can read the bind mount).
+    if ! cp -fp "${GEN_DIR}"/secrets/*.env "${RUN}/dxp4800/secrets/" 2>/dev/null; then
+        cp_track -f "${GEN_DIR}"/secrets/*.env "${RUN}/dxp4800/secrets/"
+    fi
+    chmod 600 "${RUN}"/dxp4800/secrets/*.env 2>/dev/null || true
+fi
+
+record_event false "applied generation ${GEN_NAME}"
+# PB-1 replay: the boot-time generator may have run before /persist was
+# mounted (late/encrypted persist on hardware), so re-run the same linking
+# now that the generation is visible. The replay is change-gated: an
+# unconditional daemon-reload here races the timers.target transaction and
+# was observed killing one timer start job (smart-collect entered failed
+# state while its siblings started). When the boot generator already linked
+# this generation there is nothing to do and PID 1 is left untouched;
+# only genuinely new links reload, and only still-inactive timers are
+# started (timers.target pulls the rest; a late persist that missed the
+# target is covered by the explicit starts).
+if [[ -x /usr/lib/systemd/system-generators/dxp4800-site-generator ]]; then
+    links_snapshot() {
+        ls -la /run/systemd/system/timers.target.wants \
+            /run/systemd/system/multi-user.target.wants \
+            /run/systemd/system/default.target.wants \
+            /run/containers/systemd 2>/dev/null | md5sum || true
+    }
+    BEFORE_REPLAY="$(links_snapshot)"
+    /usr/lib/systemd/system-generators/dxp4800-site-generator \
+        /run/systemd/system 2>/dev/null || true
+    AFTER_REPLAY="$(links_snapshot)"
+    # Replay observability (serial-assertable): one line saying whether the
+    # boot generator had already linked this generation. Plain echo stays
+    # in the journal; the QEMU harness greps the serial, so mirror it to
+    # the console like record_event does.
+    say() {
+        echo "dxp4800-early-config: $1"
+        echo "dxp4800-early-config: $1" > /dev/console 2>/dev/null || true
+    }
+    if [[ "${BEFORE_REPLAY}" != "${AFTER_REPLAY}" ]]; then
+        say "replayed wants links (boot generator missed them)"
+    else
+        say "wants links already present (no replay needed)"
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        if [[ "${BEFORE_REPLAY}" != "${AFTER_REPLAY}" ]]; then
+            systemctl daemon-reload 2>/dev/null || true
+        fi
+        for timer in "${GEN_DIR}"/timers/*.timer; do
+            [[ -e "${timer}" ]] || continue
+            unit="$(basename "${timer}")"
+            if ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
+                if systemctl start "${unit}" 2>/dev/null; then
+                    say "started ${unit}"
+                fi
+            fi
+        done
+        # PB-1 wants guarantee: timers alone are not enough. Boot-want
+        # services (static oneshots enabled by services/*.boot-want, e.g.
+        # smart-collect with on_boot) and quadlet wants (long-running app
+        # services under default.target.wants) are pulled by their targets
+        # only while the target is still being reached — a persist that
+        # mounted late lands after the target passed, so NOTHING would
+        # start them this boot without these explicit starts. Every start
+        # is guarded (already-active units are left alone), best effort
+        # (this script never fails the boot) — and NON-BLOCKING: a service
+        # that orders After network-online/zfs (e.g. an app quadlet) would
+        # otherwise deadlock this very script (early-config runs
+        # Before networkd, which the start would then wait for). --no-block
+        # queues the start; systemd runs it once the deps are up, this boot.
+        for marker in "${GEN_DIR}"/services/*.boot-want; do
+            [[ -e "${marker}" ]] || continue
+            unit="$(basename "${marker}" .boot-want).service"
+            if ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
+                if systemctl start --no-block "${unit}" 2>/dev/null; then
+                    say "queued ${unit}"
+                else
+                    say "FAILED to queue ${unit}"
+                fi
+            fi
+        done
+        for quad in "${GEN_DIR}"/quadlets/*.container; do
+            [[ -e "${quad}" ]] || continue
+            unit="$(basename "${quad}" .container).service"
+            if ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
+                if systemctl start --no-block "${unit}" 2>/dev/null; then
+                    say "queued ${unit}"
+                else
+                    say "FAILED to queue ${unit}"
+                fi
+            fi
+        done
+    fi
+fi
+exit 0

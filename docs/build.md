@@ -2,7 +2,7 @@
 
 Prerequisites: Linux x86-64, `mkosi` at the pinned git commit (see
 `MKOSI_SHA` in `.github/workflows/ci.yml`; mkosi publishes no PyPI
-releases — install via `pipx install git+https://github.com/systemd/mkosi.git@<sha>`),
+releases — install it from the pinned git tag),
 root or user-namespace support, `zstd`, `gcc` + `make` (the it87 sensor
 module is compiled on the build host against the image kernel headers),
 ~10 GiB free space.
@@ -15,10 +15,9 @@ sudo ./tools/build-tool-images.sh
 ls out/
 # dxp4800-host_0.1.0.raw   bootable disk image (QEMU; also the rescue image)
 # dxp4800-host_0.1.0.tar.gz   gzip rootfs payload (updater)
-# dxp4800-tool-smart_0.1.0.tar.gz (+ -iscsi, -borg):
-# podman-loadable tool images
+# (tool images ship via GHCR, not as tarballs — see tools/tool-images/)
 # manifest-disk.json, manifest-tar.json   per-format package manifests
-# SHA256SUMS, SHA256SUMS.tools, sbom-<version>.spdx.json
+# SHA256SUMS, sbom-<version>.spdx.json
 # (added by CI after the build)
 ```
 
@@ -157,7 +156,8 @@ headers ship in the image; `WithRecommends=no` keeps the toolchain
 Recommends chain out), `binutils` (`objcopy`: the updater extracts
 `.initrd` from the bundled UKI on the main deploy path, and the deploying
 host IS this image once it runs — the alpha.7 gap), `zfs-zed` (the host
-ZED; site-specific zedlets plug into it from the private repo, plus an
+ZED; its zedlets ship in this image under site-services/notify/zedlets —
+the private site repo is data-only and holds no executable zedlets — plus an
 empty local `dxp4800-zfs-modules` stub providing the virtual
 `zfs-modules` name — without it `zfs-zed`'s `zfs-modules | zfs-dkms`
 alternative would pull the whole dkms toolchain into the image, while the

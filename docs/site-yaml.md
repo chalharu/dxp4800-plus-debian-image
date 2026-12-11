@@ -1,0 +1,338 @@
+# Site YAML: declarative site truth (alpha.13)
+
+One YAML file is the whole site declaration. The updater converges the host
+toward it; nothing else feeds site values.
+
+- Schema: `updater/site_schema.py` (`validate()`; fail-closed, unknown keys
+  rejected). Shape example: `config/site.yaml.example` (dummy values only).
+- Entry: `updater --config <path>` (only the config location; `--dry-run`
+  shows the diff without changes). Manual runs use the same entry as the
+  path-unit trigger.
+- Drive: systemd `dxp4800-site-converge.path` (PathModified on
+  `/persist/user-persist/site.yaml`). No time-based reconverge.
+  Start frequency is bounded by StartLimitIntervalSec/Burst; hitting the
+  limit refuses starts, and each refusal is recorded + notified through
+  `OnFailure=dxp4800-converge-onfailure.service` (unit-failed receipt).
+- Pause: `pause: true` in YAML, or host-local
+  `/run/dxp4800-converge.pause`. Both record a `paused` receipt and change
+  nothing.
+- No-retry: a base release that fails the gate is recorded with the exact
+  declaration that produced it; the same declaration is never retried.
+- Receipts: every run records what changed and what was refused under
+  `/persist/dxp4800-converge/` (readable from the monthly report).
+
+## Migration table (old key -> YAML path)
+
+| Old file | Old key | YAML path |
+| --- | --- | --- |
+| host.conf | HOSTNAME | system.hostname |
+| host.conf | TZ | system.timezone |
+| host.conf | ADMIN_USER | system.admin.user |
+| host/ssh/admin.pub | (file) | system.admin.ssh_key_ref |
+| host.conf | ZFS_ARC_MAX | system.zfs_arc_max |
+| host.conf | ZRAM_SIZE_MB | system.zram_size_mb |
+| host.conf | GITHUB_REPO | fetch.repo |
+| host.conf | GITHUB_REF | fetch.ref |
+| host.conf | GITHUB_CLIENT_ID | fetch.client_id |
+| host.conf | GITHUB_APP_ID | fetch.app_id |
+| host.conf | GITHUB_APP_INSTALLATION_ID | fetch.installation_id |
+| update.conf | POOLS | storage.pools |
+| update.conf | MOUNTPOINT_DIRS | storage.mountpoints |
+| image.pin | IMAGE_VERSION / RELEASE_TAG | base_image.release |
+| image.pin | TARBALL_SHA256 | base_image.sha256 (optional independent pin; Release SHA256SUMS always applies) |
+| maintenance.conf | SMART_* | maintenance.smart.* |
+| maintenance.conf | SCRUB_ONCALENDAR | maintenance.scrub.on_calendar |
+| (borg timer, fixed daily) | — | maintenance.backup.on_calendar |
+| maintenance.conf | TEMP_* | maintenance.tempmon.* |
+| maintenance.conf | FAN_MIN_RPM | maintenance.fan_min_rpm |
+| tool-apps.conf | TOOL_*_ENABLED | apps[name=...].enabled |
+| host/network/*.network | Match/.../DNS | system.network.interfaces |
+| host/modprobe/*.conf | zfs_arc_max | system.zfs_arc_max |
+| host/zram example | ZRAM_SIZE_MB | system.zram_size_mb |
+
+Notes: hostname validation (lower alnum-hyphen, 1–63) and the
+threshold renames (TEMP_ONCALENDAR is now a poll interval) are
+unchanged in meaning; the key file stays a data file under
+user-persist; `TARBALL_SHA256` stays Release-asset transport
+verification, and `base_image.sha256` is an optional independent pin
+checked in addition (see "Base image pin").
+
+## App contract (Quadlet / oneshot rendering)
+
+Canonical: `docs/app-image-contract.md` + `tools/tool-images/dxp4800-<name>.app.yaml`.
+The site holds ONLY `name`/`image`/`enabled`/`params` (+`secrets_ref` where
+the declaration needs secrets). Network, devices, capabilities, user,
+volumes, ports and exec are declaration-fixed — the schema rejects any
+site-side `network`/`devices`/`capabilities`/`config` key with a
+migration hint, plus unknown params, out-of-range values and anything
+that looks like a plaintext secret (fail-closed: nothing changes).
+
+| app | model | site params (only these) |
+| --- | --- | --- |
+| smart | job | none (devices/network/caps fixed; thresholds under `maintenance.smart`) |
+| iscsi | service | none (zvol path, user, exec, network fixed; IQN/ACL/CHAP via `secrets_ref`) |
+| borg | job | `source_dirs` (string-list under `/mnt/`) |
+| samba | service (example) | `workgroup`, `server_string`, `share_host_path`, `share_guest_path`, `share_users`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size` |
+
+Real host paths enter as param VALUES (e.g. `share_host_path:
+/mnt/tank/share`), never as raw `Volume=` strings — the generator
+renders `Volume=` from the declaration template + the validated path.
+Guest paths, ports (`445:445 139:139`), user and the smb.conf template
+are fixed in the declaration.
+
+App-specific rendering (fail-closed when the app is enabled):
+
+- samba renders `samba/smb.conf` from `site-services/samba/smb.conf.tmpl`
+  with the validated params; any leftover `@SMB_*@` aborts.
+- iscsi mounts the in-image `/usr/libexec/dxp4800/iscsi-apply` as
+  `/apply.sh` (entrypoint versions with the OS release, not the tool
+  image); LIO secrets come from the decrypted `iscsi.env`.
+
+`*.app.yaml` stays the source of the app's nature (smoke proof,
+privileges, scan waivers); site YAML holds use/version/enablement.
+Disabled apps converge to **stop** (units stopped+disabled); image
+unloading is capacity GC only (`prune` threshold).
+
+## @persist layout (two regions + runtime state)
+
+```text
+@persist (/persist)
+├── user-persist/     # managed; ONLY backup target
+│   ├── site.yaml     # the declaration
+│   ├── admin.pub     # admin key (data)
+│   ├── datasets.yaml # optional ref
+│   ├── snapshot-policy.yaml  # optional ref
+│   └── secrets/      # age-key, app key, *.sops.yaml
+├── system-persist/   # GENERATED (re-creatable)
+│   ├── <gen>/        # network, userdb, gate, ...
+│   ├── current -> <gen>   # atomic switch
+│   └── last-good -> <gen> # fallback
+├── dxp4800-converge/ # receipts, rejected-base
+├── dxp4800-smart/    # cache (off the ro root)
+├── dxp4800-notify/   # outbox, cursor, spool
+├── dxp4800-boot-gate.jsonl
+└── deploy/tools/bin/sops  # operator binary
+```
+
+system-persist is a pure derivative: if lost, the converger regenerates it
+from user-persist. Generation failures keep the old generation
+(last-known-good); boots without a usable generation run on image defaults
+and record the degradation in the gate log + notify.
+
+## Identity rule (userdb, no /etc/passwd writes)
+
+The site admin is a systemd-userdb identity, never an `/etc/passwd` entry
+(slots stay read-only; the admin home lives on persist). Each generation
+carries `userdb/<user>.user` plus the companion `userdb/<user>.group`
+(primary gid == uid, so `getgrgid`/group membership resolves too).
+Upstream DropIn design resolves by NAME via the `<name>` spelling but by
+ID (`getpwuid`/`getgrgid`: `id`, `sudo`, `ls -l`) only via a numeric
+`<uid>.user`/`<gid>.group` spelling — it opens that filename and never
+scans file contents. The converger therefore ships both spellings with
+identical content; the numeric aliases carry no separate identity
+(early boot skips numeric stems when provisioning homes). Name lookups
+are served from those drop-ins directly, but uid/gid lookups
+(`getpwuid`/`getgrgid`: `id`, `sudo`, `ls -l`) require the userdbd
+daemon, socket-activated via `systemd-userdbd.socket` (enabled in the
+image skeleton under `sockets.target.wants`). SSH keys stay out of
+userdb: sshd reads
+user-owned `/run/dxp4800/keys/%u` after setuid. Sudo follows the same
+read-only-slot logic: no boot-time step could write `/etc/sudoers.d`, so
+the image bakes `/etc/sudoers.d/50-site-admin` granting `#1600`
+(`SITE_ADMIN_UID`) `NOPASSWD: ALL` — uid-based, hence valid for any
+configured admin name and resolvable without NSS. Alpha.12 wrote a
+name-based line there per deploy via `provision-admin.sh`; the baked
+uid-based rule replaces it for GitOps slots, and `provision-admin.sh`
+itself stays repo-only for the one-time bootstrap (never staged in
+the image).
+
+## Secrets rule
+
+Plaintext credentials never appear in YAML. `*_ref` fields point at files
+under user-persist; `*.sops.yaml` references additionally require the
+suffix (validator rejects anything else). Decryption uses the
+operator-provisioned `sops` binary (`command -v sops`, else
+`/persist/deploy/tools/bin/sops`, else `$SOPS_BIN` test hook); when
+referenced secrets cannot be decrypted, generation fails closed on the old
+generation and the failure is loud (receipt + notify), never a silent skip.
+
+## Bootstrap (alpha.13 one-time)
+
+alpha.13 itself is deployed ONCE via the alpha.12 path, because the new
+updater only exists inside the alpha.13 image:
+
+1. Operator ports values: host.conf/update.conf/maintenance.conf/
+   tool-apps.conf/network/admin.pub -> `/persist/user-persist/site.yaml`
+   (+ `admin.pub`, secrets already in place). Real values never transit
+   chat or PRs; dummy shape is `config/site.yaml.example`.
+2. Fetch the alpha.13 host tarball + SHA256SUMS from the Release, verify
+   against the pin, and run the alpha.12 tree's `updater/update.sh`
+   directly (no site-deploy.sh: the alpha.13 Release carries no tool
+   tarballs and the alpha.12 mechanism fail-closes on their absence;
+   the shared @containers store already holds the `:1` tool images).
+3. Reboot into alpha.13; run the new updater once by hand
+   (`updater --config /persist/user-persist/site.yaml`) and confirm a
+   no-change converge; then small YAML edits prove path-unit convergence.
+4. Later releases flow through the new pull-GitOps loop.
+
+Deletions in alpha.13 (no return path by design): private `deploy.sh`
+wrapper, slot-writing apply groups, the seal window, `place-notify-env`,
+tool-tarball bundling in the OS Release. The alpha.12 checkout remains the
+documented recovery deploy path for this one bootstrap.
+
+## Fetch source (bootstrap wins)
+
+The fetch job is driven by bootstrap data, never by the declaration
+it is about to replace: a broken `site.yaml` must never strand the
+fetcher. `<user-persist>/fetch.conf` (operator-placed, outside the
+snapshot) wins when present; otherwise the `fetch` section of the live
+`site.yaml` applies; otherwise the image defaults apply and an empty
+repo means "not configured yet" (first boot idles safely). Only data
+files cross the channel (`site.yaml`, `admin.pub`, `datasets.yaml`,
+`snapshot-policy.yaml`, `secrets/*.sops.yaml`); a fetched declaration
+is validated before it replaces the live one, and the install is
+atomic. Staged `site.yaml` lands `0600`.
+
+## Base image pin
+
+`base_image.release` selects the Release tag. `base_image.sha256` is
+an optional independent pin: when set, the downloaded host tarball
+must match it in addition to the Release `SHA256SUMS` entry (either
+mismatch aborts the deploy).
+
+## Reboot policy
+
+`manual` stages the slot and records a pending-reboot receipt plus a
+notify; `immediate` reboots after a successful slot deploy.
+`maintenance-window` currently behaves as `manual`: no window reboot
+mechanism ships, so the pending reboot is recorded (receipt + notify)
+and the operator reboots inside the window by hand.
+
+## Storage and key refs
+
+`storage.mountpoints` are created by the converger (`mkdir -p`) and
+guaranteed in fresh slots by the updater. The data refs are fixed
+names because the fetch allowlist carries exactly those files:
+
+- `storage.datasets_ref` must be `datasets.yaml` when set, consumed
+  by `site-services/zfs/datasets-apply` on the host.
+- `storage.snapshot_policy_ref` must be `snapshot-policy.yaml` when
+  set, consumed by `site-services/snapshot/snapshot`.
+- An empty `storage.pools: []` disables the pool gate (the gate passes
+  with no pools): correct for the single-disk QEMU image, never for
+  hardware — production always names its pools.
+- A referenced file missing on the host fails the converge closed
+  (the old generation is kept).
+- `system.admin.ssh_key_ref` must be `admin.pub`: the admin key stays
+  a data file under user-persist, never inline in YAML.
+
+## Timezone
+
+`system.timezone` is baked into the next base slot (`update.sh`
+`TIMEZONE` links the slot's `/etc/localtime`) and applied live
+best-effort via `timedatectl`. Until declared, the image default
+(UTC) stays in effect.
+
+## Declared-item consumption matrix
+
+What consumes each declared item (converge renders the generation,
+early boot populates `/run` from it, services read `/run` only):
+
+| Declared item | Consumed by |
+| --- | --- |
+| `system.hostname` | transient hostname at early boot |
+| `system.timezone` | slot `/etc/localtime` + live `timedatectl` (on file change, or whenever the running zone disagrees — bootstrap skew self-heals) |
+| `system.admin` | userdb drop-ins, `/run/dxp4800/keys` for sshd |
+| `system.network` | `/run/systemd/network` via early boot |
+| `system.zfs_arc_max` | modprobe default |
+| `system.zram_size_mb` | zram default |
+| `storage.pools` | boot-gate `zfs-pools.conf` |
+| `storage.mountpoints` | converger `mkdir -p` + slot skeleton |
+| `storage.*_ref` | host appliers, fail-closed when missing |
+| `base_image` | slot deploy on release change |
+| `reboot_policy` | pending-reboot receipt + notify |
+| `fetch` | fetch timer schedule + snapshot source |
+| `apps` | quadlets (service, from declaration + validated params), env files (job), image pulls |
+| `maintenance` | timers + `site-maintenance.env` readers |
+| `notify` | `notify.env` via notify-send (mail + LINE) |
+| `prune` | image GC under disk pressure, oldest-unused-first (one-by-one `rmi`, loud on failure) |
+
+Rollback: generations are content-named, so rolling the declaration back
+reuses the older directory by fingerprint — `current`/`last-good` are
+ALWAYS re-pointed (a reused directory without the relink would silently
+keep the newer generation). After a base bless, even a quiet no-change
+converge advances `last-good` to the blessed generation, so a later
+fallback lands on the blessed build, not its predecessor.
+
+## Devices
+
+Device access is declaration-fixed (contract §2): smart declares the
+whole-disk `/dev/disk/by-id/` globs (`ata-*`, `nvme-*`), and the host
+collector enumerates them at run time with explicit `--device`
+(no `/dev` bulk mount, no site-side device list). At collection time the
+SMART collector resolves a bare NVMe controller node (`nvme0`) to its
+first namespace (`nvme0n1`) and skips partition aliases (`-partN`,
+`pN`), so an `ata-*` glob matching `-partN` aliases never collects
+partitions. Zero matched devices is a loud failure (the old cache is
+kept, never overwritten empty).
+
+## Key rotation
+
+The path unit watches `admin.pub` as well as `site.yaml`, so replacing
+the key file re-renders userdb/keys with no YAML edit; converge then
+refreshes the live `/run/dxp4800/keys` copy, so the rotation takes
+effect without a reboot. App and notify secret rotation rides on
+touching `site.yaml` (the declaration is the only other trigger).
+
+## Run semantics
+
+- `--dry-run` changes nothing: no receipts, no state, no reboot. It
+  prints the diff (generated files, base deploy, pulls, stops/starts).
+- Converge serializes on `converge.lock` in the state dir; a second
+  trigger (path unit, fetch timer, hand run) waits up to 180s, then
+  fails loud (never a fake success). The fetcher shares the same lock
+  for its install, so converge never reads a half-installed snapshot.
+- Receipts are unique per run (pid-suffixed): same-second runs never
+  overwrite each other. Every run leaves one under
+  `/persist/dxp4800-converge/receipts/` — including invalid declarations,
+  missing/unreadable configs, lock timeouts and prunes that failed.
+  The monthly report counts them (ok/failed/invalid/quiet).
+- Notify intent (PB-6): every converge that CHANGES something notifies
+  (success receipt included — the operator sees what moved); no-change,
+  paused and dry-run converges stay silent (nothing to say). The receipt
+  `notify` field records arrival, not just wiring: `notify sent`
+  (delivered), `notify queued (outbox owns redelivery)` (the sender's
+  exit-1 at-least-once contract: the mail reached the outbox, the flush
+  is what is pending), `notify FAILED ...` (sender died pre-enqueue or
+  never ran), `notify skipped ...` (no sender). A bare "notify ..."
+  prefix proves nothing — arrival asserts check the value and the outbox.
+  A refused start (notably a StartLimit trip, which never runs the
+  converger) notifies through `OnFailure=dxp4800-converge-onfailure.service`
+  (unit-failed receipt + notify), so refused runs are recorded too.
+  A degraded boot (no usable generation: image defaults) is mailed by
+  gate-watch as a "degraded boot" story; the monthly report's gate
+  summary also counts degraded boots.
+- `site.yaml` is placed `0600` by the fetcher; rendered secrets are
+  `0600`, other data `0644`.
+
+## Quadlet placement and boot replay
+
+Quadlet `.container` files live in `/run/containers/systemd` (never
+`/run/systemd/system`, where systemd would load the `.container` as
+a native unit); the podman generator turns them into
+`dxp4800-app-<name>.service` units. Enablement is generator-owned
+(the `default.target.wants` symlink the site generator links — never
+`systemctl enable`, which refuses generated units with "transient or
+generated"; `is-enabled` therefore reports `generated`). The systemd
+generator runs before `/persist` is mounted and so sees no generation
+on a real boot; `early-config` replays the same linking after
+`persist.mount` and runs `daemon-reload` (change-gated: reload only
+when links changed). Linking alone never starts anything late: after
+the reload, early-config explicitly starts every declaration timer,
+every boot-want service (`services/*.boot-want`, e.g. smart-collect
+with `on_boot`) and every quadlet want that is not already active —
+otherwise a late-mounted persist would leave the boot dark. The
+converger replays the same step live after swapping a generation (stop
+removed apps while loaded, reload, restart starters, start changed
+timers AND changed boot-want services), so a first-converged quadlet
+works without a reboot.

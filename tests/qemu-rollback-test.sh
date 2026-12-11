@@ -184,6 +184,14 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     KVM_ARGS=(-enable-kvm)
 else
     echo "warning: /dev/kvm not usable; falling back to TCG (slower)" >&2
+    # TCG boots several times slower; scale the stuck guard so slow runners
+    # prove the same functional fallback (the tries/counter asserts still
+    # catch real defects). Must stay below TIMEOUT.
+    STUCK_AFTER=$((STUCK_AFTER * 3))
+    # The outer deadline must cover the scaled guard: TCG needs more than
+    # the CI-passed 600s for three failed tries plus the fallback boot.
+    TIMEOUT=$((TIMEOUT * 2))
+    echo "note: no KVM, STUCK_AFTER scaled to ${STUCK_AFTER}s, TIMEOUT to ${TIMEOUT}s" >&2
 fi
 
 # --- disk + deploy -----------------------------------------------------------
@@ -271,6 +279,13 @@ boot_once() { # $1 = serial label; starts qemu, returns when caller breaks
     # must reboot ITSELF repeatedly inside this one QEMU instance — the
     # harness only observes. -no-reboot would kill QEMU on the first
     # guest-driven reboot and prove nothing.
+    # Reset-hang recovery affordance (scenario A TCG flake, seen twice):
+    # if the guest issues a reset ("machine restart" on serial) but QEMU
+    # never comes back, the harness can still drive a full system reset
+    # through this socket (stronger than the guest's ACPI reset) without
+    # losing the serial log or the disk state. Additive and inert: nothing
+    # uses it unless the reset-hang signature fires.
+    rm -f "${WORK}/qemu-monitor-${label}.sock"
     # shellcheck disable=SC2086
     qemu-system-x86_64 \
         -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
@@ -279,8 +294,30 @@ boot_once() { # $1 = serial label; starts qemu, returns when caller breaks
         -drive "file=${RAW},format=raw,if=virtio" \
         -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22" \
         -device virtio-net-pci,netdev=net0 \
+        -monitor "unix:${WORK}/qemu-monitor-${label}.sock,server=on,wait=off" \
         -nographic -serial "file:${SERIAL_LOG}" &
     QEMU_PID=$!
+}
+
+qemu_monitor_reset() { # $1 = serial label; best-effort monitor system_reset
+    # Never fails the test itself (returns 0 always): the watch loop
+    # decides from serial progress afterwards. python3 stdlib only.
+    local sock="${WORK}/qemu-monitor-$1.sock"
+    [[ -S "${sock}" ]] || return 0
+    python3 - "${sock}" <<'PYEOF' 2>/dev/null || true
+import socket, sys
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(10)
+    s.connect(sys.argv[1])
+    s.recv(65536)
+    s.sendall(b"system_reset\n")
+    s.recv(65536)
+    s.close()
+except Exception:
+    pass
+PYEOF
+    return 0
 }
 
 serial_count() { # $1 = fixed needle; prints occurrences in the current serial
@@ -346,6 +383,15 @@ scenario_a() {
     populate_esp
     boot_once a
     local start="${SECONDS}" last_progress="${SECONDS}" fails=0 slot=""
+    # Reset-hang watchdog (2 consecutive TCG stalls observed at exactly
+    # this point: guest prints "machine restart", then QEMU yields zero
+    # serial bytes until the 720s stuck timeout). A guest-issued reset
+    # that produces no firmware output for RESET_HANG_SECS gets ONE
+    # monitor system_reset (serial log and disk state continue intact);
+    # a second consecutive silent window fails fast instead of burning
+    # the full stuck timeout.
+    local RESET_HANG_SECS=240 reset_stall_since=0 reset_sent=0 serial_size=0
+    local stall_size=0
     while true; do
         fails="$(serial_count "DXP4800_BOOT_COMPLETE_FAIL")"
         # Runaway guard: more failures than tries means the loop never
@@ -365,6 +411,37 @@ scenario_a() {
                 pass "scenario A: fallback slot-a booted (findmnt ${slot})"
                 break
             fi
+        fi
+        # Reset-hang signature: the guest already issued its reset
+        # ("machine restart" is the last word) but no new serial byte
+        # arrives. First window: drive a monitor reset and keep waiting
+        # (the boot may simply be slow); second consecutive window:
+        # fail fast — QEMU is not coming back.
+        serial_size="$(stat -c %s "${SERIAL_LOG}" 2>/dev/null || echo 0)"
+        # Capture-then-grep (never `tail | grep -q`: grep -q quitting early
+        # kills the producer with SIGPIPE under pipefail — see SC2337).
+        serial_tail="$(tail -n 20 "${SERIAL_LOG}" 2>/dev/null || true)"
+        if grep -q -F "machine restart" <<< "${serial_tail}"; then
+            if (( reset_stall_since == 0 )); then
+                reset_stall_since="${SECONDS}"
+                stall_size="${serial_size}"
+            elif [[ "${serial_size}" != "${stall_size}" ]]; then
+                # Bytes arrived (slow boot, not a hang): reopen the window.
+                reset_stall_since="${SECONDS}"
+                stall_size="${serial_size}"
+            elif (( SECONDS - reset_stall_since >= RESET_HANG_SECS )); then
+                if (( reset_sent == 0 )); then
+                    echo "scenario A: no serial progress ${RESET_HANG_SECS}s after guest reset; driving monitor system_reset"
+                    qemu_monitor_reset a
+                    reset_sent=1
+                    reset_stall_since="${SECONDS}"
+                else
+                    fail "scenario A: reset hang (no serial ${RESET_HANG_SECS}s after monitor reset; QEMU reset path stuck)"
+                    break
+                fi
+            fi
+        else
+            reset_stall_since=0
         fi
         if (( SECONDS - last_progress >= STUCK_AFTER )); then
             fail "scenario A: stuck (no slot-a boot within ${STUCK_AFTER}s of last progress; fails=${fails})"

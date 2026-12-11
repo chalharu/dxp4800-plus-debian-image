@@ -1,0 +1,177 @@
+# App image contract (alpha.13, canonical)
+
+This document is the canonical boundary between **app images** (built in
+`tools/tool-images/`, published to GHCR) and the **site declaration**
+(`site.yaml` `apps[]`). The特権 and changeable-item boundary is frozen
+here in alpha.13; alpha.14 may only add new apps (e.g. notification
+channels) and wider structured output — never widen privilege or
+site-mutable surface without a contract revision.
+
+## 1. Execution models
+
+Two models, declared per app in `dxp4800-<name>.app.yaml` (`model:`):
+
+- `job` — run-to-completion oneshot. No listener, no ports.
+  Triggered by a systemd timer + static oneshot service in the image,
+  parameterized by a generated `.env` (never by Quadlet).
+  Examples: `smart` (SMART collection), `borg` (backup client).
+  `healthcheck: none` is explicit (liveness = timer/service state).
+- `service` — long-running daemon holding a Quadlet unit.
+  Declares its listen surface (`ports:`) and probe (`healthcheck:`).
+  Examples: `iscsi` (kernel LIO, host network, no published ports),
+  `samba` (SMB, publishes 445/139).
+
+A `job` MUST NOT gain ports or a listener; a `service` MUST declare
+every listen port and a genuine probe (or `none` with a reason when the
+kernel, not the process, is the data plane — iscsi documents this —
+or when no in-container probe endpoint exists — samba documents this
+in its declaration).
+
+## 2. Declaration (`*.app.yaml`) — what the app side owns
+
+Each `tools/tool-images/dxp4800-<name>.app.yaml` declares:
+
+| Key | Meaning |
+| --- | --- |
+| `app` / `version` / `image` / `containerfile` / `base_pin` | identity (GHCR ref `<upstream>-p<patch>`) |
+| `model` | `job` or `service` |
+| `user` | numeric uid the image runs as (non-root; `USER <uid>` in the Containerfile, verified by CI) |
+| `capabilities_max` | closed upper bound; the runtime grants a subset, never more; `ALL` forbidden |
+| `network` | `{ allow: [...], default: ... }` — fixed set (e.g. smart `[none]`, borg/iscsi/samba `[host]`); the site does NOT choose |
+| `devices` | `{ patterns: [...] }` — fixed host-enumerated globs (smart by-id); the site does NOT list devices |
+| `volumes` | fixed mount templates with `{{param}}` holes (paths come from site params, never raw volume strings) |
+| `ports` | (service only) fixed `PublishPort=` lines |
+| `params` | changeable parameters (see §3) — the ONLY site-overridable surface |
+| `healthcheck` | `none` (job) or exec probe (service) |
+| `smoke` | `{ run, expect }` harmless in-image probe + optional `smoke_caps`; CI executes it on build AND on the reloaded tarball |
+| `privileges` / `scan_waivers` | grants with reasons; waivers live ONLY here (no repo-wide `.trivyignore`) |
+
+Fixed means fixed: network, devices, capabilities, user, volumes,
+ports and exec entrypoints version with the app (declaration + image),
+not with the site. A site that needs a different network mode or an
+extra capability needs a new app revision — not a YAML override.
+
+## 3. Changeable parameters (`params`)
+
+Each entry:
+
+```yaml
+params:
+  - name: share_path
+    type: string
+    default: /mnt/share
+    pattern: "^/mnt/[A-Za-z0-9_.-]+$"
+    description: "guest-visible share root (host path comes from share_host_path)"
+```
+
+Fields: `name` (snake_case), `type` (`string`|`integer`|`boolean`|
+`string-list`), `default`, plus ONE bound: `enum:` (allowed values),
+`pattern:` (anchored regex), or `min:`/`max:` (integers). `secret: true`
+marks a param that MUST arrive via `secrets_ref`, never as plaintext.
+
+The site overrides ONLY declared params, within bounds. Anything else
+— unknown key, out-of-range value, a `..` path component
+(`/mnt/../etc` passes the `^/mnt/` pattern, so it is refused
+structurally for EVERY string param), plaintext that looks like a secret
+(private-key header, `ghp_`/`github_pat_`, long high-entropy token,
+`password=`-style) — fails closed at validation (nothing changes,
+receipt + notify).
+
+## 4. Site YAML side (`apps[]`)
+
+```yaml
+apps:
+  - name: smart
+    image: ghcr.io/chalharu/dxp4800-smart@sha256:<64hex>
+    enabled: true
+    params: {}            # only declared params, within bounds
+    secrets_ref: secrets/smart.sops.yaml   # only when the declaration needs secrets
+```
+
+The image REPO is declaration-fixed: `apps[].image` must be
+`<declaration image ref minus tag>@sha256:<digest>` (today
+`ghcr.io/chalharu/dxp4800-<name>` for all five apps). The site changes
+ONLY the digest; a swapped repo — even another dxp4800 image — is
+rejected, so an arbitrary image can never ride the declaration-fixed
+caps/devices. `versitygw` additionally pins `enableable: false`: the
+validator refuses `enabled: true` for the stub.
+
+Forbidden in `apps[]` (rejected with a migration hint):
+`network`, `devices`, `capabilities` (now declaration-fixed) and the
+old `config` structural keys (`volume`, `exec`, `user`, `publish`,
+`container_name`, `requires_mounts_for`). Real host paths enter as
+param VALUES (e.g. `share_host_path: /mnt/tank/share`), never as raw
+`Volume=` strings — the generator renders `Volume=` from the
+declaration template + the validated path.
+
+Per-app params (alpha.13):
+
+- `smart` (job): NO site params (devices, network, caps are fixed;
+  thresholds live under `maintenance.smart`, not in `apps[]`).
+- `iscsi` (service): NO site params (zvol path, user, exec, network
+  are fixed by contract; IQN/ACL/CHAP arrive via `secrets_ref`).
+- `borg` (job): `source_dirs` (string-list, each `^/mnt/[A-Za-z0-9_./-]+$`,
+  default `[/mnt/tank/backup-src /mnt/tank/containers-data]`).
+- `samba` (service, example): `workgroup` (pattern `^[A-Z0-9_.-]{1,15}$`),
+  `server_string` (hostname-ish), `share_host_path` + `tm_host_path`
+  (each `^/mnt/[A-Za-z0-9_./-]+$`), `share_users` (pattern),
+  `tm_user`, `tm_max_size` (pattern `^[0-9]+[GMKT]$`).
+  Guest paths, ports, user and smb.conf template are fixed.
+
+## 5. Generation (Quadlet / oneshot env)
+
+The converger renders ONLY from declaration + validated site params:
+
+- service: `quadlets/dxp4800-app-<name>.container` — `Network=` from
+  declaration default, `AddCapability=` = declaration max subset,
+  `User=` = declaration user name, `AddDevice=` = declaration patterns
+  (jobs enumerate at run time; services use none), `Volume=` from
+  template + params, `PublishPort=` from declaration, `Exec=` from
+  declaration, `EnvironmentFile=` when `secrets_ref` is set,
+  `Environment=` = validated string params only.
+- job: `services/<svc>.env` — `IMAGE`, `NETWORK`/`DEV_GLOBS`/`CAPS`
+  from the declaration, thresholds from `maintenance.*`, `STATE_DIR`
+  fixed, plus validated params.
+- samba additionally renders `samba/smb.conf` from the template with
+  the validated params (leftover placeholder = fail-closed).
+
+## 6. CI enforcement
+
+- Declaration↔image consistency: the app-images workflow asserts the
+  built image `USER` equals the declaration `user`, the smoke probe
+  passes (with `smoke_caps` when declared), and the healthcheck
+  metadata survived the build (docker format).
+- Example in-range: the static gate validates
+  `config/site.yaml.example` `apps[].params` against the declarations
+  (unknown key / out-of-range / secret-like = FAIL).
+- Negative tests (`tests/test-app-contract.py`): `volume: /:/host:rw`
+  equivalent (raw `Volume=` string), capabilities over max, devices
+  glob bypass (`"*"` alone, `/dev/../etc/passwd`), unknown param key,
+  plaintext secret, `..` path traversal (borg `source_dirs`, samba
+  host/guest paths), image repo swap (foreign repo under a fixed
+  declaration), stub enablement (`versitygw` refuses `enabled: true`)
+  — each MUST be rejected.
+
+## 7. Naming, distribution, logs, metadata
+
+- Naming: the image repo is `ghcr.io/chalharu/dxp4800-<app>` for every
+  app (built or declared-only); tags are `<upstream>-p<patch>` for
+  built images (`smart 7.4-p0`, `iscsi 2.1.53-p0`, `borg 1.4.0-p0`)
+  and `0.0.0-p0` for declared-only placeholders. A rename needs a
+  declaration change (which the schema gate pins), never a site edit.
+- Distribution: built images publish to public GHCR via the
+  app-images workflow (tag + digest; the site pins the digest).
+  Declared-only apps (samba: GHCR-mirrored ServerContainers image)
+  version outside this repo — the declaration still fixes their repo.
+- Logs: every converge decision lands in
+  `/persist/dxp4800-converge/receipts/` (ok / failed / invalid /
+  paused / quiet no-change / unit-failed). The monthly report
+  aggregates them; the boot-gate log (`dxp4800-boot-gate.jsonl`)
+  records applied/degraded boots for gate-watch.
+- Metadata: `generation.json` carries `yaml_sha`, `fingerprint`
+  (content hash — generations are NOT Git SHAs, so hand-placed and
+  bootstrap declarations compare equal by content) and `source_sha`
+  (the fetch commit SHA when the declaration arrived via pull-GitOps).
+  Rollbacks reuse the old generation directory by fingerprint, with
+  `current`/`last-good` ALWAYS re-pointed (a reused directory without
+  the relink would silently keep the newer generation).

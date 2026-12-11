@@ -32,6 +32,83 @@
 # ship without the sensor module.
 set -euo pipefail
 
+# Site updater payload (alpha.13 GitOps): the converger, fetcher, schema
+# and generator plus the slot deployer run FROM the image (self-update
+# without a build host). Staged on the build host by builder/build.sh into
+# ${SRCDIR}/.site-payload (only builder/ is visible in the mkosi sandbox;
+# ../updater and ../site-services do not resolve there) and copied from
+# there into the image; nothing here needs the chroot.
+echo "mkosi.build(site): staging updater payload"
+SITE_STAGED="${SRCDIR}/.site-payload"
+[[ -d "${SITE_STAGED}/updater" && -d "${SITE_STAGED}/site-services" ]] \
+    || { echo "mkosi.build(site): missing ${SITE_STAGED} (build via builder/build.sh)" >&2; exit 1; }
+SITE_LIB="${DESTDIR}/usr/libexec/dxp4800/site"
+mkdir -p "${SITE_LIB}" "${DESTDIR}/etc/dxp4800"
+for py in site_schema site_generate site_converge site_fetch app_contract; do
+    SRC="${SITE_STAGED}/updater/${py}.py"
+    [[ -f "${SRC}" ]] || { echo "mkosi.build(site): missing ${SRC}" >&2; exit 1; }
+    cp "${SRC}" "${SITE_LIB}/${py}.py"
+done
+python3 -m py_compile "${SITE_LIB}"/site_*.py \
+    || { echo "mkosi.build(site): updater payload does not compile" >&2; exit 1; }
+cp "${SITE_STAGED}/updater/update.sh" "${SITE_LIB}/update-slot"
+chmod +x "${SITE_LIB}/update-slot"
+# provision-admin.sh is NOT staged: alpha.12 wrote a name-based sudoers line
+# per deploy; GitOps slots carry the baked uid-based rule
+# (/etc/sudoers.d/50-site-admin) instead (PM-16). The repo-tree script stays
+# for the one-time alpha.13 bootstrap from the alpha.12 checkout.
+# shellcheck disable=SC1091
+source "${SRCDIR}/version.conf"
+: "${IMAGE_VERSION:?IMAGE_VERSION must be set in version.conf}"
+RELEASE_TAG="${DXP4800_RELEASE_TAG:-${IMAGE_VERSION}}"
+printf 'IMAGE_VERSION=%s\n' "${RELEASE_TAG}" > "${DESTDIR}/etc/dxp4800-version"
+echo "mkosi.build(site): payload staged (release ${RELEASE_TAG})"
+
+echo "mkosi.build(site-services): staging public service implementations"
+SITE_SVC_SRC="${SRCDIR}/.site-payload/site-services"
+SITE_BIN="${DESTDIR}/usr/libexec/dxp4800"
+SITE_UNITS="${DESTDIR}/usr/lib/systemd/system"
+SITE_ZED="${DESTDIR}/etc/zfs/zed.d"
+mkdir -p "${SITE_BIN}" "${SITE_UNITS}" "${SITE_ZED}"
+# The app-image contract declarations travel with the updater payload
+# (same versioning: the generator validates site params against these on
+# the host). Declared-only apps (samba, versitygw) ride along identically.
+mkdir -p "${SITE_LIB}/app-declarations"
+for decl in "${SITE_STAGED}"/tools/tool-images/dxp4800-*.app.yaml; do
+    [[ -f "${decl}" ]] || { echo "mkosi.build(site): missing ${decl}" >&2; exit 1; }
+    cp "${decl}" "${SITE_LIB}/app-declarations/"
+done
+cp "${SITE_STAGED}/site-services/samba/smb.conf.tmpl" "${SITE_LIB}/smb.conf.tmpl"
+for script in \
+    smart/smart-collect borg/borg-backup iscsi/iscsi-apply \
+    scrub/scrub-run snapshot/snapshot maint/tempmon led/led-policy \
+    notify/notify-send notify/gate-watch notify/gmail-auth.py \
+    notify/send-monthly-report notify/zed-spool-replay \
+    zfs/pool-create zfs/datasets-apply zfs/slog-add; do
+    SRC="${SITE_SVC_SRC}/${script}"
+    [[ -f "${SRC}" ]] || { echo "mkosi.build(site-services): missing ${SRC}" >&2; exit 1; }
+    name="$(basename "${script}")"
+    # Extensionless repo names stay extensionless in the image; gmail-auth
+    # keeps .py (operator-run tool, not a unit ExecStart).
+    cp "${SRC}" "${SITE_BIN}/${name}"
+    chmod +x "${SITE_BIN}/${name}"
+    bash -n "${SITE_BIN}/${name}" 2>/dev/null \
+        || python3 -m py_compile "${SITE_BIN}/${name}" \
+        || { echo "mkosi.build(site-services): neither bash nor python: ${name}" >&2; exit 1; }
+done
+for unit in "${SITE_SVC_SRC}"/units/*.service "${SITE_SVC_SRC}"/units/*.timer; do
+    [[ -f "${unit}" ]] || { echo "mkosi.build(site-services): missing ${unit}" >&2; exit 1; }
+    cp "${unit}" "${SITE_UNITS}/"
+done
+for zedlet in "${SITE_SVC_SRC}"/notify/zedlets/*.sh; do
+    [[ -f "${zedlet}" ]] || { echo "mkosi.build(site-services): missing ${zedlet}" >&2; exit 1; }
+    cp "${zedlet}" "${SITE_ZED}/"
+    chmod +x "${SITE_ZED}/$(basename "${zedlet}")"
+    bash -n "${SITE_ZED}/$(basename "${zedlet}")" \
+        || { echo "mkosi.build(site-services): bash syntax: ${zedlet}" >&2; exit 1; }
+done
+echo "mkosi.build(site-services): staged"
+
 : "${SRCDIR:?mkosi.build must run under mkosi (SRCDIR unset)}"
 : "${BUILDROOT:?mkosi.build must run under mkosi (BUILDROOT unset)}"
 : "${DESTDIR:?mkosi.build must run under mkosi (DESTDIR unset)}"

@@ -1,0 +1,222 @@
+name: app-images
+on:
+  push:
+    branches: [main]
+    paths:
+      - tools/tool-images/**
+      - tools/build-tool-images.sh
+      - .github/workflows/app-images.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/tool-images/**
+      - tools/build-tool-images.sh
+      - .github/workflows/app-images.yml
+  # Out-of-band app publish without an OS release (e.g. CVE rebuild):
+  # publishes only the selected app at its declared version.
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "App to publish (smart, iscsi, borg, or all)"
+        required: false
+        default: all
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  TRIVY_VERSION: "0.69.3"
+  TRIVY_SHA256: "1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75"
+jobs:
+  publish:
+    name: build, scan and push app images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        app: [smart, iscsi, borg]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # workflow_dispatch "all" builds every app; a named app builds one.
+      - name: Select app for dispatch builds
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          WANT: ${{ inputs.app }}
+        run: |
+          if [[ "${WANT}" != "all" && "${WANT}" != "${{ matrix.app }}" ]]; then
+            echo "dispatch selected '${WANT}': skipping ${{ matrix.app }}"
+            echo "SKIP_APP=1" >> "${GITHUB_ENV}"
+          fi
+      - name: Read app version and ref from the declaration
+        if: env.SKIP_APP != '1'
+        run: |
+          set -euo pipefail
+          APP="${{ matrix.app }}"
+          VERSION="$(grep -E '^version: ' "tools/tool-images/dxp4800-${APP}.app.yaml" | awk '{print $2}')"
+          IMAGE="$(grep -E '^image: ' "tools/tool-images/dxp4800-${APP}.app.yaml" | awk '{print $2}')"
+          [[ "${VERSION}" =~ ^[0-9]+(\.[0-9]+)+-p[0-9]+$ ]] \
+            || { echo "error: bad version '${VERSION}' (want <upstream>-p<N>)" >&2; exit 1; }
+          WANT="ghcr.io/chalharu/dxp4800-${APP}:${VERSION}"
+          [[ "${IMAGE}" == "${WANT}" ]] \
+            || { echo "error: image ref must be ${WANT}, got '${IMAGE}'" >&2; exit 1; }
+          echo "app version: ${VERSION}"
+          echo "APP_VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "APP_IMAGE=${IMAGE}" >> "${GITHUB_ENV}"
+      # Contract (§1.4): the built image must match its declaration —
+      # USER, capabilities ceiling, smoke probe and healthcheck. A
+      # declaration that promises non-root while the image runs root
+      # (or vice versa) fails here, never on the host.
+      - name: Verify image matches its declaration (contract)
+        if: env.SKIP_APP != '1'
+        run: |
+          set -euo pipefail
+          APP="${{ matrix.app }}"
+          DECL="tools/tool-images/dxp4800-${APP}.app.yaml"
+          CF="tools/tool-images/dxp4800-${APP}.Containerfile"
+          DUSER="$(grep -E '^user: ' "${DECL}" | awk '{print $2}')"
+          [[ -n "${DUSER}" ]] || { echo "error: declaration has no user:" >&2; exit 1; }
+          grep -qE "^USER ${DUSER}$" "${CF}" \
+            || { echo "error: Containerfile USER must be ${DUSER} (declaration)" >&2; exit 1; }
+          echo "USER OK: ${DUSER}"
+          grep -qE '^capabilities_max: \[' "${DECL}" \
+            || { echo "error: declaration has no capabilities_max:" >&2; exit 1; }
+          if grep -qE '^capabilities_max: \[\]$' "${DECL}"; then
+            echo "capabilities: none (job needs no caps)"
+          else
+            echo "capabilities ceiling: $(grep -E '^capabilities_max:' "${DECL}")"
+          fi
+          grep -qE '^model: (job|service)$' "${DECL}" \
+            || { echo "error: declaration has no model:" >&2; exit 1; }
+          SRUN="$(grep -E '^  run: ' "${DECL}" | head -n 1 | sed 's/^  run: //')"
+          SEXP="$(grep -E '^  expect: ' "${DECL}" | head -n 1 | sed 's/^  expect: //')"
+          [[ -n "${SRUN}" && -n "${SEXP}" ]] \
+            || { echo "error: declaration has no smoke run/expect" >&2; exit 1; }
+          echo "smoke: run '${SRUN}' expect '${SEXP}' (executed by the build step)"
+          DHEALTH="$(grep -E '^healthcheck: ' "${DECL}" | head -n 1 | sed 's/^healthcheck: //')"
+          if [[ "${DHEALTH}" == "none" ]]; then
+            grep -qE '^HEALTHCHECK NONE' "${CF}" \
+              || { echo "error: declaration says none but image has a probe" >&2; exit 1; }
+          else
+            grep -qE '^HEALTHCHECK ' "${CF}" \
+              || { echo "error: declaration promises a probe but image has none" >&2; exit 1; }
+          fi
+          echo "healthcheck OK: ${DHEALTH}"
+      - name: Build, smoke and save (load-back proof)
+        if: env.SKIP_APP != '1'
+        run: |
+          set -euo pipefail
+          command -v podman >/dev/null \
+            || { sudo apt-get update; sudo apt-get install -y podman; }
+          sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+            --only "${{ matrix.app }}" \
+            --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
+          sudo chown -R "$(id -u):$(id -g)" "out-${{ matrix.app }}/"
+          ls -l "out-${{ matrix.app }}/"
+      - name: Install trivy (image vulnerability scan, checksum-verified)
+        if: env.SKIP_APP != '1'
+        run: |
+          cd /tmp
+          curl -sSL -o "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSL -o "trivy_${TRIVY_VERSION}_checksums.txt" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
+          grep "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            "trivy_${TRIVY_VERSION}_checksums.txt" | sha256sum -c -
+          printf '%s  %s\n' "${TRIVY_SHA256}" "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/trivy-bin
+          tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C /tmp/trivy-bin trivy
+          echo "/tmp/trivy-bin" >> "${GITHUB_PATH}"
+      # PM-13: the waiver mechanism lives in the declarations and IS used
+      # here — the renderer output feeds the scan, so a future waiver takes
+      # effect through review of the declaration diff, never a side file.
+      # (Today every declaration waives nothing: the ignorefile is empty
+      # and the scan runs clean by construction.)
+      - name: Render waiver ignorefile from declarations (PM-13)
+        if: env.SKIP_APP != '1'
+        run: |
+          set -euo pipefail
+          ./tools/tool-images/render-trivyignore.sh > /tmp/dxp4800-trivy.ignore
+          echo "--- rendered ignorefile (from declarations) ---"
+          cat /tmp/dxp4800-trivy.ignore
+          echo "--- end ---"
+      - name: Vulnerability scan of the published bytes (fail closed)
+        # Single-build invariant: this scans the tarball the push step loads
+        # and pushes unmodified — the verdict covers the published bytes.
+        if: env.SKIP_APP != '1'
+        run: |
+          set -euo pipefail
+          APP="${{ matrix.app }}"
+          echo "==> trivy image scan: dxp4800-tool-${APP}_${APP_VERSION}.tar.gz"
+          trivy image --skip-version-check --disable-telemetry \
+            --quiet --format table --exit-code 1 \
+            --severity HIGH,CRITICAL --ignore-unfixed \
+            --ignorefile /tmp/dxp4800-trivy.ignore \
+            --input "out-${APP}/dxp4800-tool-${APP}_${APP_VERSION}.tar.gz"
+      # PR runs prove build+smoke+scan only: pushing a candidate tag from a
+      # PR would publish unreviewed bytes under a floating name.
+      # Single-build publish (PM-13): the tarball trivy just scanned above
+      # is the exact bytes pushed — no rebuild in between. The build step
+      # saved `podman save` output of localhost/dxp4800-<app>:1, so
+      # `podman load` restores that tag; tag it at the canonical GHCR ref
+      # and push. The digest is resolved from the pushed ref and recorded.
+      - name: Push to GHCR (main and dispatch only)
+        if: env.SKIP_APP != '1' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          APP="${{ matrix.app }}"
+          TARBALL="${GITHUB_WORKSPACE}/out-${APP}/dxp4800-tool-${APP}_${APP_VERSION}.tar.gz"
+          [[ -s "${TARBALL}" ]] \
+            || { echo "error: scanned tarball missing: ${TARBALL}" >&2; exit 1; }
+          echo "${GH_TOKEN}" | sudo podman login ghcr.io -u "${GH_ACTOR}" --password-stdin
+          gzip -dc "${TARBALL}" | sudo podman load
+          sudo podman tag "localhost/dxp4800-${APP}:1" "${APP_IMAGE}"
+          OUT="$(sudo podman push "${APP_IMAGE}" 2>&1)"
+          echo "${OUT}"
+          DIGEST="$(sudo podman image inspect "${APP_IMAGE}" \
+            --format '{{index .RepoDigests 0}}' 2>/dev/null | cut -d@ -f2 || true)"
+          if [[ -z "${DIGEST}" ]]; then
+            DIGEST="$(grep -oE 'digest: sha256:[0-9a-f]{64}' <<< "${OUT}" \
+              | head -n 1 | awk '{print $2}' || true)"
+          fi
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || { echo "error: could not determine pushed digest for ${APP_IMAGE}" >&2; exit 1; }
+          echo "${APP_IMAGE}@${DIGEST}" | tee "ghcr-digest-${{ matrix.app }}.txt"
+          {
+            echo "## ${{ matrix.app }} ${APP_VERSION}"
+            echo ""
+            echo "\`${APP_IMAGE}@${DIGEST}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Ensure GHCR package is public (main and dispatch only)
+        if: env.SKIP_APP != '1' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APP="${{ matrix.app }}"
+          PKG="/users/chalharu/packages/container/dxp4800-${APP}"
+          VIS="$(gh api "${PKG}" --jq .visibility 2>/dev/null || echo unknown)"
+          if [[ "${VIS}" != "public" ]]; then
+            echo "visibility '${VIS}': setting public (hosts pull without auth)"
+            gh api -X PATCH "/user/packages/container/dxp4800-${APP}" \
+              -f visibility=public \
+              || { echo "error: cannot publish dxp4800-${APP} as public" >&2; exit 1; }
+          else
+            echo "package dxp4800-${APP} is already public"
+          fi
+      - name: Upload digest record
+        if: env.SKIP_APP != '1' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ghcr-digest-${{ matrix.app }}
+          path: ghcr-digest-${{ matrix.app }}.txt
+          retention-days: 90

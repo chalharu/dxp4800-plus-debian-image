@@ -39,22 +39,17 @@ stable version identity.
    ```
 
 4. The `ci` workflow runs `lint` → `build` (build, manifest
-   cross-check, SHA256SUMS, SPDX SBOM) → four QEMU guest-proof jobs in
-   parallel (boot+bless, deployed slot, host identity, rollback) →
-   `publish-release`.
+   cross-check, SHA256SUMS, SPDX SBOM) → QEMU guest-proof jobs in
+   parallel (boot+bless, deployed slot, host identity, rollback,
+   GitOps loop) → `publish-release`.
    On success the tag page carries the Release with these assets:
    - `dxp4800-host_<version>.tar.gz` — slot deployment payload
      (updater input; plain `.tar` stays accepted)
-   - `dxp4800-tool-smart_<version>.tar.gz`,
-     `dxp4800-tool-iscsi_<version>.tar.gz`,
-     `dxp4800-tool-borg_<version>.tar.gz` — `podman load`-ready tool
-     images (smartmontools / LIO targetcli / borg), hardened
-     (non-root users, least-privilege runtime, HEALTHCHECK; zero
-     scanner waivers — see `tools/tool-images/`); the site deploy
-     loads them from this Release and verifies them against SHA256SUMS
-     (the iscsi image has no live consumer yet — CI load+smoke plus
-     unit start/healthcheck validation on hardware, no initiator
-     traffic proof is claimed)
+   - Tool images (smart / iscsi / borg) ship via GHCR, not as Release
+     assets: `ghcr.io/chalharu/dxp4800-<app>:<app-version>` (the app's
+     own version `<upstream>-p<patch>`), published by the independent
+     `app-images` workflow; the site pins digests in site.yaml and the
+     converger pulls them (public package, no-auth pull)
    - `dxp4800-host_<version>.raw.zst` — zstd-compressed disk image
      (QEMU / rescue use; skipped with a loud warning if it exceeds the
      2 GiB per-asset limit, everything else still publishes)

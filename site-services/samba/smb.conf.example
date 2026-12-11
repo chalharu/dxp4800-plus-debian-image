@@ -1,0 +1,42 @@
+# Example smb.conf (DUMMY share names/paths — adjust to real ones).
+#
+# Install next to samba.container (see the Volume= mapping). Previous
+# versions: shadow_copy2 over the visible ZFS snapdir; the snapshot names
+# (auto-*) must match zfs/snapshot-policy.md.
+#
+# Users/groups referenced here (share-users, tm-user) are provisioned from
+# ACCOUNT_<user> entries in the decrypted samba.env by the
+# ServerContainers entrypoint — verify on hardware that the custom
+# smb.conf mount and the image's user provisioning compose (fallback: the
+# image's SAMBA_CONF_* env scheme; see services/README.md).
+[global]
+   workgroup = WORKGROUP
+   server string = nas-example
+   security = user
+   map to guest = never
+   # Mac interoperability for the Time Machine share.
+   vfs objects = fruit streams_xattr
+   fruit:metadata = stream
+   fruit:veto_appledouble = no
+
+[share]
+   comment = General file share (DUMMY name)
+   path = /mnt/share
+   read only = no
+   valid users = @share-users
+   vfs objects = shadow_copy2 fruit streams_xattr
+   shadow:snapdir = .zfs/snapshot
+   shadow:sort = desc
+   shadow:format = auto-%Y%m%dT%H%M%SZ
+
+[TimeMachine]
+   comment = Time Machine target for 1 Mac (DUMMY name)
+   path = /mnt/timemachine
+   read only = no
+   valid users = tm-user
+   fruit:time machine = yes
+   fruit:time machine max size = 1024G
+   vfs objects = shadow_copy2 fruit streams_xattr
+   shadow:snapdir = .zfs/snapshot
+   shadow:sort = desc
+   shadow:format = auto-%Y%m%dT%H%M%SZ

@@ -1,9 +1,9 @@
 # BorgBackup client (borg + ssh client on Debian trixie-slim).
 #
 # Canonical source: this file (public repo tools/tool-images/). Built in CI
-# (tools/build-tool-images.sh, same workflow that builds the host image)
-# and published as a release asset (dxp4800-tool-borg_<ver>.tar.gz); the
-# private site repo loads it during deploy.sh — never built on the host
+# (tools/build-tool-images.sh, independent app-images workflow) and pushed
+# to GHCR (ghcr.io/chalharu/dxp4800-borg:<app-version>); the site converger
+# pulls the digest-pinned image — never built on the host
 # (host builds need netavark/nftables the thin image must not carry).
 # (apt pins refreshed with the monthly host update; see docs/build.md).
 #

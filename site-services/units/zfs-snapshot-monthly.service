@@ -1,0 +1,11 @@
+[Unit]
+Description=Scheduled ZFS monthly snapshots
+Documentation=file:/etc/dxp4800/README
+# Datasets from user-persist/datasets.yaml, keep counts from
+# user-persist/snapshot-policy.yaml (data files, referenced by site.yaml).
+After=zfs-import-cache.service zfs-mount.service
+RequiresMountsFor=/mnt/tank
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/snapshot monthly

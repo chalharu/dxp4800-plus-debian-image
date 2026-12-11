@@ -427,7 +427,13 @@ GATE_GRACE="${REBOOT_GRACE}"
 IMPORT_FAIL=""
 
 POOLS=""
-if [[ -f /etc/dxp4800/zfs-pools.conf ]]; then
+# GitOps order: the converged generation first (/run, written by
+# dxp4800-early-config from system-persist), then the legacy slot file
+# (alpha.12-path slots only; new slots never carry site config).
+if [[ -f /run/dxp4800/zfs-pools.conf ]]; then
+    # shellcheck disable=SC1091
+    source /run/dxp4800/zfs-pools.conf
+elif [[ -f /etc/dxp4800/zfs-pools.conf ]]; then
     # shellcheck disable=SC1091
     source /etc/dxp4800/zfs-pools.conf
 fi

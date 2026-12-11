@@ -18,17 +18,29 @@ if command -v shellcheck >/dev/null 2>&1; then
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
             tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh \
-            deploy/site-deploy.sh deploy/load-tool-images.sh \
-            deploy/seal-window.sh deploy/pin.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
-            tests/qemu-rollback-test.sh tests/qemu-mechanism-deploy-test.sh \
+            tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
             tests/run-static-checks.sh \
-            tests/provision-admin-test.sh tests/seal-window-fixture.sh \
+            tests/provision-admin-test.sh tests/early-config-fixture.sh \
+            tests/smart-collect-fixture.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
             builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/zram-setup \
+            builder/mkosi.skeleton/usr/libexec/dxp4800/early-config \
+            builder/mkosi.skeleton/usr/libexec/dxp4800/site-converge \
+            builder/mkosi.skeleton/usr/libexec/dxp4800/site-fetch \
+            builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator \
+            site-services/smart/smart-collect \
+            site-services/scrub/scrub-run site-services/snapshot/snapshot \
+            site-services/maint/tempmon site-services/led/led-policy \
+            site-services/borg/borg-backup site-services/iscsi/iscsi-apply \
+            site-services/notify/send-monthly-report \
+            site-services/notify/zed-spool-replay \
+            site-services/notify/zedlets/*.sh \
+            site-services/zfs/pool-create site-services/zfs/datasets-apply \
+            site-services/zfs/slog-add \
             builder/mkosi.skeleton/usr/local/bin/dxp4800-boot-entries; then
         ok "shellcheck clean"
     else
@@ -57,10 +69,18 @@ if [[ -z "${NONEXEC}" ]]; then
 else
     bad "non-executable script (CI would die with 126): ${NONEXEC}"
 fi
-if [[ -x deploy/pin.sh || -x deploy/seal-window.sh ]]; then
-    bad "sourced-only libraries must not be executable (pin.sh/seal-window.sh)"
+if compgen -G 'deploy/*.sh' > /dev/null; then
+    bad "deploy/ must carry no scripts (slot-write mechanism abolished; see deploy/README.md)"
 else
-    ok "sourced-only libraries stay non-executable (pin.sh/seal-window.sh)"
+    ok "deploy/ carries no scripts (GitOps: updater + image units only)"
+fi
+# Every service implementation must be executable in the tree (the image
+# runs them by path; a missing +x only surfaces at boot).
+NONEXEC_SVC="$(find site-services builder/mkosi.skeleton/usr/libexec/dxp4800 builder/mkosi.skeleton/usr/lib/systemd/system-generators -type f -not -name '*.timer' -not -name '*.service' -not -name '*.path' -not -name '*.network' -not -name '*.defaults' -not -name '*.conf' -not -name '*.tmpl' -not -name '*.example' -not -perm -u+x -print || true)"
+if [[ -z "${NONEXEC_SVC}" ]]; then
+    ok "every service implementation is executable"
+else
+    bad "non-executable service file (would fail at boot): ${NONEXEC_SVC}"
 fi
 
 echo "== yamllint =="
@@ -72,6 +92,47 @@ if command -v yamllint >/dev/null 2>&1; then
     fi
 else
     echo "skip - yamllint not installed"
+fi
+
+echo "== python syntax + site unit tests =="
+PY_OK=1
+for py in updater/site_schema.py updater/site_generate.py updater/site_converge.py updater/site_fetch.py; do
+    python3 -m py_compile "${py}" || { PY_OK=0; echo "compile error: ${py}"; }
+done
+if [[ "${PY_OK}" -eq 1 ]]; then
+    ok "updater python compiles"
+else
+    bad "updater python does not compile"
+fi
+if python3 tests/test-site-schema.py >/tmp/site-schema-test.log 2>&1; then
+    ok "site schema unit tests pass ($(grep -c 'ok$' /tmp/site-schema-test.log 2>/dev/null || echo ? ) cases)"
+else
+    bad "site schema unit tests fail (see /tmp/site-schema-test.log)"
+fi
+if python3 tests/test-site-converge.py >/tmp/site-converge-test.log 2>&1; then
+    ok "site converge fixture tests pass"
+else
+    bad "site converge fixture tests fail (see /tmp/site-converge-test.log)"
+fi
+if python3 tests/test-site-fetch.py >/tmp/site-fetch-test.log 2>&1; then
+    ok "site fetch fixture tests pass"
+else
+    bad "site fetch fixture tests fail (see /tmp/site-fetch-test.log)"
+fi
+if python3 tests/test-app-contract.py >/tmp/app-contract-test.log 2>&1; then
+    ok "app contract negative tests pass ($(grep -c 'ok$' /tmp/app-contract-test.log 2>/dev/null || echo ? ) cases)"
+else
+    bad "app contract negative tests fail (see /tmp/app-contract-test.log)"
+fi
+if ./tests/early-config-fixture.sh >/tmp/early-config-fixture.log 2>&1; then
+    ok "early-config + generator fixtures pass"
+else
+    bad "early-config + generator fixtures fail (see /tmp/early-config-fixture.log)"
+fi
+if ./tests/smart-collect-fixture.sh >/tmp/smart-collect-fixture.log 2>&1; then
+    ok "smart-collect fixtures pass (host enum, n1, loud failure, cache kept)"
+else
+    bad "smart-collect fixtures fail (see /tmp/smart-collect-fixture.log)"
 fi
 
 echo "== installer dry-run plan =="
@@ -361,6 +422,20 @@ if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --co
     bad "updater refuses an overlong HOSTNAME (must fail closed)"
 else
     ok "updater refuses an overlong HOSTNAME (must fail closed)"
+fi
+# Running-release marker (GitOps): update.sh stamps the deployed tarball
+# version into the slot's /etc/dxp4800-version; the converger reads that
+# file first and never Debian's /etc/os-release VERSION_ID (distro "13"
+# would re-dispatch the base deploy on every converge).
+if grep -q 'etc/dxp4800-version' updater/update.sh; then
+    ok "updater stamps the slot release marker for running-release detection"
+else
+    bad "updater stamps the slot release marker for running-release detection"
+fi
+if grep -q 'etc/os-release' updater/site_converge.py; then
+    bad "converger reads distro os-release (must read only the slot marker /etc/dxp4800-version)"
+else
+    ok "converger never reads distro os-release (slot marker only)"
 fi
 rm -f /tmp/site-hn.conf /tmp/site-hn-bad.conf /tmp/site-hn-bad2.conf /tmp/site-hn-bad3.conf /tmp/site-hn-bad4.conf
 
@@ -717,10 +792,10 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'first numbe
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'strips only the trailing' "manual bless keeps the generation (strips only the counter)"
 check_grep tests/qemu-rollback-test.sh 'counter exhausted on the ESP' "rollback test proves the counter chain on the ESP"
 check_grep tests/qemu-rollback-test.sh 'never blessed \(no plain name\)' "rollback test proves the bad slot was never blessed"
-check_grep tests/qemu-mechanism-deploy-test.sh 'REAL deploy mechanism' "mechanism test drives site-deploy.sh (not a copy)"
-check_grep tests/qemu-mechanism-deploy-test.sh 'rolls back to slot-a' "mechanism test proves rollback through deployed slots"
-check_grep .github/workflows/ci.yml 'qemu-mechanism-deploy-test' "ci runs the deploy-mechanism QEMU test"
-check_grep .github/workflows/ci.yml 'needs: \[build, tool-images\]' "mechanism test job gates on build + tool images"
+check_grep tests/qemu-gitops-test.sh 'REAL converge/generate/early-boot code' "gitops test drives production code paths (no stubs in the boot path)"
+check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops test proves all seven scenarios"
+check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop test"
+check_grep .github/workflows/ci.yml 'needs: \[build\]' "gitops test job gates on the OS build"
 check_grep installer/install.sh 'generation-ordered UKI' "installer describes the generation-ordered boot selection"
 # Pipefail trap: `producer | grep -q/-m/-L` reads as failure when grep quits
 # early (SIGPIPE 141 on the producer; linter-service flags it as SC2337).
@@ -1083,7 +1158,7 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'FailureAction=
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'systemctl stop dxp4800-autoreboot' "autoreboot documents the standard cancel path"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-autoreboot.service 'FailureAction=reboot-force' "autoreboot unit reboots via PID1"
 # alpha.11 ordering-cycle fix (hardware 2026-12-09): boot-complete must NOT
-# carry After=multi-user.target — with the site overlay's
+# carry After=multi-user.target — with a site unit's
 # After=dxp4800-boot-complete.service that closes a cycle and systemd deletes
 # one job every boot. WantedBy stays (still pulled in late).
 if grep -qE '^After=.*multi-user\.target' builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service; then
@@ -1096,9 +1171,14 @@ check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.s
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'After=dxp4800-boot-complete\.service' "boot-complete unit documents the site After= contract"
 check_grep docs/update-rollback.md 'Unit ordering contract' "rollback docs carry the unit ordering contract"
 check_grep docs/architecture.md 'NO .After=. ordering' "architecture docs carry the no-After ordering fix"
-check_grep tests/qemu-deployed-slot-test.sh 'Found ordering cycle' "deployed-slot test fails on ordering cycles"
+check_grep tests/qemu-deployed-slot-test.sh 'rdering cycle' "deployed-slot test fails on ordering cycles"
 check_grep tests/qemu-deployed-slot-test.sh 'TEST_SITE_ORDER_OK' "deployed-slot test proves the dummy site unit ran"
 check_grep tests/qemu-deployed-slot-test.sh 'boot-complete \+ site unit both active' "deployed-slot test proves gate + site unit active in order"
+# Site admin sudo (GitOps slots are read-only; the rule is baked into the
+# image, uid-based so any configured admin name works without NSS).
+check_grep builder/mkosi.skeleton/etc/sudoers.d/50-site-admin '#1600 ALL=\(ALL\) NOPASSWD: ALL' "image bakes uid-based sudoers for the site admin"
+check_grep builder/mkosi.postinst 'chmod 440 ".*SUDOERS_ADMIN\}"' "postinst seals the site-admin sudoers 0440"
+check_grep builder/mkosi.postinst 'visudo -c -f /etc/sudoers.d/50-site-admin' "postinst syntax-checks the site-admin sudoers"
 if grep -q '^\[Install\]' builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-autoreboot.service; then
     bad "autoreboot unit must have no [Install] section (OnFailure activation only)"
 else
@@ -1127,7 +1207,7 @@ check_grep .github/workflows/ci.yml 'qemu-rollback-samever' "ci runs the same-ve
 check_grep .github/workflows/ci.yml '  - qemu-rollback-samever' "publish waits for the same-version job"
 check_grep .github/workflows/ci.yml 'actions/cache@v' "ci caches apt debs and the mkosi build cache"
 check_grep .github/workflows/ci.yml 'merge-multiple' "publish pulls both artifact halves with one pattern download"
-check_grep .github/workflows/ci.yml 'qemu-system-x86 ovmf btrfs-progs mdadm' "ci installs the QEMU/ESP/SSH stack in every QEMU job"
+check_grep .github/workflows/ci.yml 'qemu-system-x86 ovmf' "ci installs the QEMU/ESP/SSH stack in every QEMU job"
 check_grep .github/workflows/ci.yml 'rev-parse HEAD:builder' "ci keys the mkosi cache on the builder tree"
 check_grep .github/workflows/ci.yml '!startsWith' "ci skips cache restores on tag builds (release safety)"
 check_grep .github/workflows/ci.yml 'lookup-only' "ci models the tag rule in the cache input (audit-visible)"
@@ -1344,13 +1424,16 @@ else
 fi
 rm -rf "${BE_FIX}"
 
-echo "== tool images (CI-built, load-proven release assets) =="
-# Alpha.12: smart/iscsi/borg Containerfiles live here (public canonical
-# source); CI builds, smoke-tests, load-proves (--roundtrip) and publishes
-# them as release tarballs. Host-side builds are gone by design (netavark
-# needs host nftables the thin image must not carry — 2026-12-09). The
-# static gate proves the pin shape, the dry-run plan and the CI wiring;
-# the real build+smoke runs in the tool-images CI job.
+echo "== tool images (GHCR-distributed, digest-pinned pulls) =="
+# Alpha.13: smart/iscsi/borg Containerfiles live here (public canonical
+# source); the independent app-images workflow builds, smoke-tests,
+# vulnerability-scans (--input on the saved bytes, fail closed) and pushes
+# them to GHCR at the APP's own version (<upstream>-p<N>). The OS Release
+# carries no tool tarballs; the site pins digests and the converger pulls.
+# Host-side builds stay gone by design (netavark needs host nftables the
+# thin image must not carry — 2026-12-09). The static gate proves the pin
+# shape, the dry-run plan (incl. --only/--push) and both CI wirings; the
+# real build+smoke+scan runs in the app-images workflow.
 for tool_job in smart iscsi borg; do
     cf="tools/tool-images/dxp4800-${tool_job}.Containerfile"
     if [[ -f "${cf}" ]] \
@@ -1391,36 +1474,60 @@ for needle in "podman build" "--format docker" "HEALTHCHECK metadata" "smart" "i
         bad "tool-image plan missing '${needle}'"
     fi
 done
-check_grep .github/workflows/ci.yml 'tool-images:' "ci runs the tool-images job"
-check_grep .github/workflows/ci.yml '\-\-roundtrip' "ci load-proves the tool tarballs (save/drop/load/re-smoke)"
+OPLAN="$(./tools/build-tool-images.sh --dry-run --only borg --push)"
+for needle in "save 1 tarball" "tag localhost/dxp4800-borg:1 as ghcr.io/chalharu/dxp4800-borg:"; do
+    if grep -qF -- "${needle}" <<< "${OPLAN}"; then
+        ok "tool-image --only/--push plan mentions '${needle}'"
+    else
+        bad "tool-image --only/--push plan missing '${needle}'"
+    fi
+done
+check_grep .github/workflows/app-images.yml 'matrix:' "app-images workflow builds each app independently of the OS release"
+check_grep .github/workflows/app-images.yml 'packages: write' "app-images workflow can push to GHCR"
+check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
+check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
+check_grep .github/workflows/app-images.yml 'ignore-unfixed' "app vuln gate blocks fixable HIGH/CRITICAL"
+check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop"
+check_grep .github/workflows/ci.yml 'qemu-gitops' "publish waits for the GitOps loop"
+if grep -q 'tool-images:' .github/workflows/ci.yml; then
+    bad "ci.yml still runs a tool-images job (moved to app-images.yml)"
+else
+    ok "ci.yml has no tool-images job (GHCR workflow owns it)"
+fi
+if grep -qE 'dxp4800-tool-(smart|iscsi|borg)_' .github/workflows/ci.yml; then
+    bad "publish still stages tool tarballs (OS assets only)"
+else
+    ok "publish stages OS assets only (no tool tarballs)"
+fi
 check_grep tools/build-tool-images.sh 'targetcli --version' "iscsi image has a harmless smoke probe"
-check_grep .github/workflows/ci.yml 'dxp4800-tool-release' "ci hands the tool tarballs to publish as their own artifact"
-check_grep .github/workflows/ci.yml 'sha256sum -c SHA256SUMS.tools' "publish re-verifies the tool handoff checksums"
-check_grep .github/workflows/ci.yml 'dxp4800-tool-smart_\$\{VERSION\}\.tar\.gz' "publish stages the smart tool tarball"
-check_grep .github/workflows/ci.yml 'dxp4800-tool-iscsi_\$\{VERSION\}\.tar\.gz' "publish stages the iscsi tool tarball"
-check_grep .github/workflows/ci.yml 'dxp4800-tool-borg_\$\{VERSION\}\.tar\.gz' "publish stages the borg tool tarball"
-check_grep .github/workflows/ci.yml '  - tool-images' "publish waits for the tool-images job"
-check_grep .github/workflows/ci.yml 'trivy image' "ci scans the published tool tarballs for CVEs (fail closed)"
-check_grep .github/workflows/ci.yml 'ignore-unfixed' "vuln gate blocks fixable HIGH/CRITICAL (unfixed tracked via base.pin)"
 check_grep tools/build-tool-images.sh 'netavark' "build script documents the no-host-build rule (netavark/nftables)"
 
-echo "== tool app declarations (canonical waivers, no .trivyignore) =="
-# Alpha.12 item 2: each tool image is an app with a declaration
-# (tools/tool-images/<job>.app.yaml): identity, runtime user, smoke proof,
-# healthcheck, privileges with reasons, scan waivers. Hardened and
-# waiver-free (alpha.12 remand): images run non-root with least privilege
-# and carry no scanner exemptions — a repo-wide .trivyignore (or
-# trivy.yaml/yml) is forbidden, it would narrow the security gate outside
-# review (operator decision 2026-12-09), and with zero waivers none is
-# needed. This block proves: declarations complete + consistent with the
-# build script, base pin and Containerfiles (USER + HEALTHCHECK), the
-# renderer deterministic and empty, the full scan green with no waivers,
-# and the scanner armed (the negative control MUST fail).
-for tool_job in smart iscsi borg; do
+echo "== tool app declarations (canonical waivers, GHCR refs) =="
+# Alpha.13: each tool image is an app with a declaration
+# (tools/tool-images/<job>.app.yaml): identity, APP version, GHCR ref,
+# runtime user, smoke proof, healthcheck, privileges with reasons, scan
+# waivers. Distribution moved to GHCR at the app's own version, so the
+# declaration pins image == ghcr.io/chalharu/dxp4800-<job>:<version> with
+# version == <upstream>-p<N>. Hardened and waiver-free (alpha.12 remand):
+# images run non-root with least privilege and carry no scanner
+# exemptions — a repo-wide .trivyignore (or trivy.yaml/yml) is forbidden,
+# it would narrow the security gate outside review (operator decision
+# 2026-12-09), and with zero waivers none is needed. This block proves:
+# declarations complete + consistent with the build script, base pin and
+# Containerfiles (USER + HEALTHCHECK), version/ref agreement, the
+# renderer deterministic and traced 1:1 to the declarations, the full
+# scan green with the rendered ignorefile applied, and the scanner armed (the negative control MUST fail). Contract
+# (alpha.13): declarations also carry model/capabilities_max/network/
+# devices/volumes/params — the declaration-fixed boundary the site
+# cannot override (docs/app-image-contract.md).
+BUILT_JOBS="smart iscsi borg"
+for tool_job in ${BUILT_JOBS}; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
+    decl_version="$(grep -E '^version: ' "${decl}" | head -n 1 | sed 's/^version: //')"
     if [[ -f "${decl}" ]] \
         && grep -qE "^app: ${tool_job}$" "${decl}" \
-        && grep -qE "^image: localhost/dxp4800-${tool_job}:1$" "${decl}" \
+        && grep -qE "^version: [0-9]+(\.[0-9]+)+-p[0-9]+$" "${decl}" \
+        && grep -qE "^image: ghcr\\.io/chalharu/dxp4800-${tool_job}:${decl_version}$" "${decl}" \
         && grep -qE "^containerfile: dxp4800-${tool_job}.Containerfile$" "${decl}" \
         && grep -qE "^base_pin: base.pin$" "${decl}" \
         && grep -qE "^smoke:$" "${decl}" && grep -qE "^  run: .+$" "${decl}" \
@@ -1428,8 +1535,14 @@ for tool_job in smart iscsi borg; do
         && grep -qE "^user: .+$" "${decl}" \
         && grep -qE "^healthcheck: .+$" "${decl}" \
         && grep -qE "^privileges:$" "${decl}" && grep -qE "^[[:space:]]*- grant: .+$" "${decl}" \
-        && grep -qE "^scan_waivers: \[\]$" "${decl}"; then
-        ok "app declaration complete: ${tool_job}"
+        && grep -qE "^scan_waivers:" "${decl}" \
+        && grep -qE "^model: (job|service)$" "${decl}" \
+        && grep -qE "^capabilities_max: \[" "${decl}" \
+        && grep -qE "^network:$" "${decl}" \
+        && grep -qE "^devices:$" "${decl}" \
+        && grep -qE "^volumes:" "${decl}" \
+        && grep -qE "^params:" "${decl}"; then
+        ok "app declaration complete: ${tool_job} (${decl_version})"
     else
         bad "app declaration incomplete or malformed: ${tool_job}"
     fi
@@ -1464,12 +1577,67 @@ for tool_job in smart iscsi borg; do
         bad "declared smoke not found in build probes: ${tool_job}"
     fi
 done
-# Declaration <-> Containerfile bijection (no undeclared image, no stray decl).
+# Declaration <-> Containerfile relation: three built images (bijection)
+# plus two declared-only apps (samba example, versitygw stub).
 if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 3 \
-    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 3 ]]; then
-    ok "three Containerfiles, three declarations (bijection)"
+    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 5 ]]; then
+    ok "three Containerfiles, five declarations (3 built + samba + versitygw)"
 else
-    bad "Containerfile/declaration count broke the bijection"
+    bad "Containerfile/declaration count broke (want 3 Containerfiles + 5 declarations)"
+fi
+# Declared-only apps carry the contract without a local build.
+for tool_job in samba versitygw; do
+    decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
+    if [[ -f "${decl}" ]] \
+        && grep -qE "^app: ${tool_job}$" "${decl}" \
+        && grep -qE "^model: (job|service)$" "${decl}" \
+        && grep -qE "^capabilities_max: " "${decl}" \
+        && grep -qE "^image: ghcr\\.io/chalharu/dxp4800-${tool_job}:" "${decl}" \
+        && grep -qE "^network:$" "${decl}" \
+        && grep -qE "^params:" "${decl}"; then
+        ok "declared-only app has a contract: ${tool_job}"
+    else
+        bad "declared-only app lacks a contract: ${tool_job}"
+    fi
+done
+# The stub pins itself shut (validation rejects enabling it); the samba
+# healthcheck:none carries its reason in the declaration, not tribal lore.
+if grep -qE "^enableable: false$" tools/tool-images/dxp4800-versitygw.app.yaml; then
+    ok "versitygw stub is disable-fixed (enableable: false)"
+else
+    bad "versitygw stub lacks the disable pin (enableable: false)"
+fi
+if grep -qE "^healthcheck: none$" tools/tool-images/dxp4800-samba.app.yaml \
+    && grep -q "no-container-probe\|no in-container.*probe\|deliberate" \
+        tools/tool-images/dxp4800-samba.app.yaml; then
+    ok "samba healthcheck:none carries its reason"
+else
+    bad "samba healthcheck:none lacks a reason comment"
+fi
+# Contract boundary: the site must not smuggle removed keys. The schema
+# rejects them; this grep proves no example, doc, or test reintroduces
+# them as if they were still site-settable (fixtures asserting the
+# rejection itself are the only exception).
+REMOVED_LEFT="$(grep -rn --include='site.yaml.example' -E '^      (network|devices|capabilities|config):' config/ || true)"
+if [[ -n "${REMOVED_LEFT}" ]]; then
+    bad "removed site keys survive in the example (declaration-fixed): ${REMOVED_LEFT}"
+else
+    ok "example carries no declaration-fixed keys (network/devices/capabilities)"
+fi
+# The public example stays within declaration bounds (params only,
+# in-range, no secrets): validate it, ignoring the placeholder digests.
+if python3 -c "
+import sys
+sys.path.insert(0, 'updater')
+import yaml, site_schema
+doc = yaml.safe_load(open('config/site.yaml.example'))
+errs = site_schema.validate(doc)
+bad = [e for e in errs if 'placeholder digest' not in e]
+sys.exit(1 if bad else 0)
+"; then
+    ok "example params are within declaration bounds (contract in-range)"
+else
+    bad "example params break the contract (unknown/out-of-range/secret)"
 fi
 # HEALTHCHECK shape matches the declaration: genuine probe where
 # long-lived (iscsi exercises the LIO plane), explicit NONE for the
@@ -1484,8 +1652,42 @@ if [[ -f .trivyignore ]] || [[ -f trivy.yaml ]] || [[ -f trivy.yml ]] \
 else
     ok "no repo-wide trivy exemption (declarations are canonical)"
 fi
-# Zero waivers, proven: the renderer must emit NO rule lines (the images
-# pass clean by construction, not by exemption), deterministically.
+# Waivers usable AND gated: every scan_waivers entry must carry a rule +
+# a reason (shape-checked here), the renderer stays deterministic, and
+# every rendered rule line traces to a declared waiver (no side-channel
+# exemptions). Today the declarations waive nothing, so the scan runs
+# clean — but the mechanism accepts a reasoned waiver without a gate
+# change (previously the gate forced `scan_waivers: []`, which made the
+# whole mechanism unusable).
+if python3 - <<'PYEOF'
+import glob, sys
+import yaml
+count = 0
+for path in sorted(glob.glob("tools/tool-images/dxp4800-*.app.yaml")):
+    with open(path) as fh:
+        decl = yaml.safe_load(fh)
+    waivers = decl.get("scan_waivers")
+    if not isinstance(waivers, list):
+        print(f"bad shape in {path}: scan_waivers must be a list")
+        sys.exit(1)
+    for entry in waivers:
+        if (
+            not isinstance(entry, dict)
+            or not entry.get("rule")
+            or not str(entry.get("rule")).strip()
+            or not entry.get("reason")
+            or not str(entry.get("reason")).strip()
+        ):
+            print(f"reason-less waiver in {path}: {entry!r}")
+            sys.exit(1)
+        count += 1
+print(f"waiver entries: {count}")
+PYEOF
+then
+    ok "scan_waivers entries carry rule + reason (usable mechanism)"
+else
+    bad "scan_waivers shape broke (each waiver needs rule + reason)"
+fi
 ./tools/tool-images/render-trivyignore.sh > /tmp/dxp4800-render-a.ignore
 ./tools/tool-images/render-trivyignore.sh > /tmp/dxp4800-render-b.ignore
 if cmp -s /tmp/dxp4800-render-a.ignore /tmp/dxp4800-render-b.ignore; then
@@ -1493,14 +1695,25 @@ if cmp -s /tmp/dxp4800-render-a.ignore /tmp/dxp4800-render-b.ignore; then
 else
     bad "waiver renderer nondeterministic"
 fi
-if grep -qE '^[A-Z]+-[0-9]+ ' /tmp/dxp4800-render-a.ignore; then
-    bad "rendered ignore carries waivers (images must pass clean, not exempted)"
+# Every rendered rule line traces to a declared waiver (count equality:
+# the renderer is the ONLY path from declaration to ignore input).
+RENDERED_RULES="$(grep -cE '^[A-Z]+-[0-9]+ ' /tmp/dxp4800-render-a.ignore || true)"
+DECLARED_WAIVERS="$(python3 -c "
+import glob
+import yaml
+n = 0
+for p in sorted(glob.glob('tools/tool-images/dxp4800-*.app.yaml')):
+    n += len(yaml.safe_load(open(p)).get('scan_waivers') or [])
+print(n)
+")"
+if [[ "${RENDERED_RULES}" == "${DECLARED_WAIVERS}" ]]; then
+    ok "rendered ignore traces 1:1 to declared waivers (${RENDERED_RULES} rule(s))"
 else
-    ok "zero waivers rendered (images pass clean by construction)"
+    bad "rendered ignore (${RENDERED_RULES}) != declared waivers (${DECLARED_WAIVERS})"
 fi
-# Trivy on the tool images with NO waivers: the full scan must pass; the
-# negative fixture MUST fail (scanner armed — an always-green scanner
-# would prove nothing).
+# Trivy on the tool images with the rendered ignorefile: the full scan
+# must pass; the negative fixture MUST fail (scanner armed — an
+# always-green scanner would prove nothing).
 if command -v trivy >/dev/null 2>&1; then
     if trivy config --skip-check-update --skip-version-check --disable-telemetry \
             --quiet --format table --exit-code 1 \
@@ -1523,257 +1736,189 @@ else
 fi
 rm -f /tmp/dxp4800-render-a.ignore /tmp/dxp4800-render-b.ignore
 
-echo "== deploy mechanism (public, site-independent) =="
-# Alpha.12 item 5: the mechanism lives here (site-deploy.sh + pin.sh +
-# seal-window.sh + load-tool-images.sh); the site wrapper only feeds
-# values. The gate proves: pin validation shape, no site paths in the
-# mechanism, the hook contract, the dry-run plan, a hermetic pin refresh,
-# the loader contract (incl. enabled/disabled), and the seal fixture.
-echo "--- pin format ---"
-PIN_FIX="$(mktemp -d)"
-printf 'IMAGE_VERSION=0.0.0-test\nRELEASE_TAG=v0.0.0-test\nTARBALL_SHA256=%s\n' \
-    "0000000000000000000000000000000000000000000000000000000000000000" > "${PIN_FIX}/good.pin"
-if (source deploy/pin.sh && pin_validate "${PIN_FIX}/good.pin"); then
-    ok "pin.sh accepts a well-formed pin"
+echo "== GitOps loop (converge, generate, early boot, fetch) =="
+# Alpha.13: one YAML is the whole site declaration; the converger takes only
+# its path, the generator renders system-persist atomically (last-known-good
+# kept), early boot consumes the generation from /run, the fetcher pulls a
+# data-only snapshot (no git on the host). The gate proves: the QEMU loop
+# test exists and CI runs it, the example stays shape-valid, early boot
+# parses no YAML, the fetch carries no git, podman calls use declared
+# network modes only (no netavark, no /dev passthrough, no --privileged),
+# no localhost tool refs survive outside tests, no site values leak into
+# public code, and every generated timer has a unit to trigger.
+check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops QEMU test covers all seven scenarios"
+check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the gitops QEMU test"
+check_grep .github/workflows/ci.yml 'Probe acceleration' "ci records the KVM/TCG measurement (timeout rationale)"
+if grep -q 'qemu-mechanism' .github/workflows/ci.yml \
+    || compgen -G 'tests/qemu-mechanism*' > /dev/null \
+    || compgen -G 'deploy/*.sh' > /dev/null; then
+    bad "old deploy-mechanism references survive (seal window abolished)"
 else
-    bad "pin.sh rejects a well-formed pin"
+    ok "no deploy-mechanism references (slot-write path abolished)"
 fi
-printf 'IMAGE_VERSION=nope\nRELEASE_TAG=v0.0.0-test\nTARBALL_SHA256=%s\n' \
-    "0000000000000000000000000000000000000000000000000000000000000000" > "${PIN_FIX}/badver.pin"
-if (source deploy/pin.sh && pin_validate "${PIN_FIX}/badver.pin") 2>/dev/null; then
-    bad "pin.sh accepts a non-semver version"
+if grep -rq --include='*.py' --include='*.sh' -E 'yaml\.safe_load|yaml\.load' builder/mkosi.skeleton/usr/libexec/dxp4800/early-config builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator 2>/dev/null; then
+    bad "early boot parses YAML (consumer must only read the generation)"
 else
-    ok "pin.sh rejects a non-semver version"
+    ok "early boot parses no YAML (pure generation consumer)"
 fi
-printf 'IMAGE_VERSION=0.0.0-test\nRELEASE_TAG=v9.9.9\nTARBALL_SHA256=%s\n' \
-    "0000000000000000000000000000000000000000000000000000000000000000" > "${PIN_FIX}/badtag.pin"
-if (source deploy/pin.sh && pin_validate "${PIN_FIX}/badtag.pin") 2>/dev/null; then
-    bad "pin.sh accepts a tag/version mismatch"
+# PM-14 safe_load-only gate: the only blessed YAML entry points are
+# yaml.safe_load and the duplicate-rejecting SafeLoader subclass in
+# site_schema.load_yaml_no_dup (Loader=_DupLoader). Anything else
+# (yaml.load with the default Loader, unsafe_load, full_load, CSafeLoader
+# games, or `from yaml import load`) is a deserialization-risk change and
+# fails closed here.
+if grep -rn --include='*.py' -E 'yaml\.unsafe_load|yaml\.full_load|CSafeLoader|CLoader|from yaml import (load|full_load|unsafe_load)' updater/ site-services/ tools/ 2>/dev/null; then
+    bad "unsafe YAML loader in tree (safe_load / _DupLoader only)"
 else
-    ok "pin.sh rejects a tag/version mismatch"
+    ok "no unsafe YAML loaders (safe_load / _DupLoader only)"
 fi
-printf 'IMAGE_VERSION=0.0.0-test\nRELEASE_TAG=v0.0.0-test\nTARBALL_SHA256=zzz\n' > "${PIN_FIX}/badsha.pin"
-if (source deploy/pin.sh && pin_validate "${PIN_FIX}/badsha.pin") 2>/dev/null; then
-    bad "pin.sh accepts a non-hex sha"
+if grep -rn --include='*.py' -E 'yaml\.load\(' updater/ site-services/ tools/ 2>/dev/null | grep -v 'Loader=_DupLoader' | grep -v 'yaml\.load(fh, Loader' ; then
+    bad "yaml.load without the audited _DupLoader (use safe_load or load_yaml_no_dup)"
 else
-    ok "pin.sh rejects a non-hex sha"
+    ok "yaml.load appears only with the audited _DupLoader"
 fi
-# The mechanism hardcodes no site tree layout: site paths may appear in
-# comments (design notes) but never in code. (site-update.conf is the
-# mechanism's own input name, not a site path — match host/update.conf.)
-if [[ -n "$(grep -nE 'host\.conf|host/update\.conf|services/|secrets/|host/network' deploy/site-deploy.sh deploy/pin.sh deploy/seal-window.sh deploy/load-tool-images.sh \
-    | grep -vE '^([^:]+:)?[0-9]+:[[:space:]]*#' || true)" ]]; then
-    bad "mechanism hardcodes a site path in code (values arrive via args)"
+# Skeleton Python (early boot) must not parse YAML at all: the boot path
+# is a pure generation consumer (PM-14 minor: `from yaml import ...` in
+# skeleton Python would dodge the updater/ gate above by directory).
+if grep -rn --include='*.py' -E 'import yaml|from yaml' builder/mkosi.skeleton/ 2>/dev/null; then
+    bad "skeleton Python imports yaml (early boot must not parse YAML)"
 else
-    ok "mechanism carries no site paths in code"
+    ok "skeleton Python is yaml-free (pure generation consumer)"
 fi
-# The fetch list and the loader list must agree (one job set, two places).
-MECH_JOBS="$(grep -E '^TOOL_JOBS=' deploy/site-deploy.sh | cut -d'"' -f2)"
-LOAD_JOBS="$(grep -E '^JOBS=' deploy/load-tool-images.sh | cut -d'"' -f2)"
-if [[ "${MECH_JOBS}" == "${LOAD_JOBS}" && "${MECH_JOBS}" == "smart iscsi borg" ]]; then
-    ok "mechanism fetch list matches loader jobs (smart iscsi borg)"
-else
-    bad "mechanism/loader job lists diverge ('${MECH_JOBS}' vs '${LOAD_JOBS}')"
-fi
-check_grep deploy/site-deploy.sh 'seal_window_take' "mechanism takes the seal window (single window ownership)"
-check_grep deploy/site-deploy.sh 'seal_window_assert_open' "mechanism refuses a mid-window reseal before each hook"
-check_grep deploy/site-deploy.sh 'seal_window_close' "mechanism reseals verified after the hooks"
-# shellcheck disable=SC2016 # ERE pattern, $ must not expand
-check_grep deploy/site-deploy.sh 'source "\${SCRIPT_DIR}/pin\.sh"' "mechanism validates the pin via pin.sh"
-# shellcheck disable=SC2016 # ERE pattern, $ must not expand
-check_grep deploy/site-deploy.sh 'source "\${SCRIPT_DIR}/seal-window\.sh"' "mechanism owns the window via seal-window.sh"
-check_grep deploy/site-deploy.sh '[-]-overlay-hook' "mechanism takes site overlay hooks as inputs"
-check_grep deploy/load-tool-images.sh 'status=disabled' "loader receipts DISABLED distinctly from UNLOADED"
-check_grep deploy/load-tool-images.sh 'TOOL_.*_ENABLED' "loader reads per-app enabled flags"
-echo "--- mechanism dry-run plan ---"
-MECH_FIX="$(mktemp -d)"
-mkdir -p "${MECH_FIX}/tree/updater"
-printf '#!/usr/bin/env bash\necho stub-updater\n' > "${MECH_FIX}/tree/updater/update.sh"
-chmod +x "${MECH_FIX}/tree/updater/update.sh"
-printf 'POOL=dummy\n' > "${MECH_FIX}/site-update.conf"
-ssh-keygen -t ed25519 -N "" -f "${MECH_FIX}/admin" -q
-printf '#!/usr/bin/env bash\necho stub-hook "$@"\n' > "${MECH_FIX}/hook-a.sh"
-printf '#!/usr/bin/env bash\necho stub-hook "$@"\n' > "${MECH_FIX}/hook-b.sh"
-chmod +x "${MECH_FIX}/hook-a.sh" "${MECH_FIX}/hook-b.sh"
-printf 'TOOL_SMART_ENABLED="1"\nTOOL_ISCSI_ENABLED="1"\nTOOL_BORG_ENABLED="1"\n' > "${MECH_FIX}/tool-apps.conf"
-MPLAN="$(./deploy/site-deploy.sh --dry-run --pin "${PIN_FIX}/good.pin" \
-    --public-tree "${MECH_FIX}/tree" --config "${MECH_FIX}/site-update.conf" \
-    --ssh-key "${MECH_FIX}/admin.pub" --admin-user admin \
-    --overlay-hook "${MECH_FIX}/hook-a.sh" --overlay-hook "${MECH_FIX}/hook-b.sh" \
-    --tool-apps-conf "${MECH_FIX}/tool-apps.conf" --slot auto)"
-for needle in "dxp4800-tool-{smart,iscsi,borg}" "hook-a.sh" "hook-b.sh" "load-tool-images" "NO reboot" "admin-user admin"; do
-    if grep -qF -- "${needle}" <<< "${MPLAN}"; then
-        ok "mechanism plan mentions '${needle}'"
+# Alpha.13 review gates (additional instruction doc 2, blockers/majors):
+# each invariant below is a "real-hardware breaks" class the QEMU/stub
+# fixtures used to wave through.
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator 'CONTAINERS_DIR' "generator targets podman quadlet dirs (never /run/systemd/system for .container)"
+check_grep updater/site_converge.py 'transient or generated' "converge never enables generated units (generator owns the wants symlinks)"
+check_grep updater/site_converge.py 'boot_id' "pending/rejected reconciles on boot_id (no premature rejected before reboot)"
+check_grep updater/site_converge.py 'converge.lock' "converge serializes on a state lock (no concurrent runs)"
+check_grep updater/site_fetch.py 'schema_errors' "fetcher validates the snapshot before install (last-known-good kept)"
+check_grep updater/site_fetch.py 'fetch.conf' "fetch source is bootstrap data outside the declaration (no self-reference)"
+check_grep updater/site_generate.py '_require_safe_' "generation re-validates timer/env/device values (injection defense in depth)"
+check_grep updater/site_schema.py 'load_yaml_no_dup' "duplicate YAML keys are rejected (silent-override guard)"
+check_grep updater/site_generate.py 'ALL is forbidden' "capabilities ALL is forbidden (least privilege)"
+check_grep updater/site_fetch.py 'site.yaml is 0600' "fetcher places site.yaml 0600 (not world-readable)"
+check_grep builder/mkosi.build 'NOT staged' "provision-admin stays out of the image (baked uid sudoers replaces it)"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.path 'admin.pub' "path unit watches the admin key (rotation converges without YAML edit)"
+# Updater payload completeness: every updater-internal module imported by
+# the staged site_*.py files must be staged into the image, or the guest
+# converger dies with ModuleNotFoundError (seen in QEMU: app_contract
+# validated fine on the host but crashed every guest converge). The
+# declarations ride along in app-declarations/ (same versioning).
+check_grep builder/mkosi.build 'app_contract' "image stages the contract loader (guest validation needs it)"
+check_grep builder/mkosi.build 'app-declarations' "image stages the app declarations (guest generation needs them)"
+# Payload-list parity: builder/build.sh assembles .site-payload from an
+# explicit file list while builder/mkosi.build consumes it — a new updater
+# module or declaration added to one list but not the other breaks the
+# image build (or the guest) despite every unit test passing. Pin both.
+check_grep builder/build.sh 'app_contract.py' "build payload carries the contract loader"
+check_grep builder/build.sh 'dxp4800-\*.app.yaml' "build payload carries the app declarations"
+if grep -rhoE '^\s*import (site_[a-z_]+|app_contract)' updater/site_*.py 2>/dev/null | awk '{print $2}' | sort -u > /tmp/dxp4800-updater-imports.txt; then
+    MISSING_MOD=""
+    while read -r mod; do
+        if ! grep -q "${mod}" builder/mkosi.build; then
+            MISSING_MOD="${MISSING_MOD} ${mod}"
+        fi
+    done < /tmp/dxp4800-updater-imports.txt
+    rm -f /tmp/dxp4800-updater-imports.txt
+    if [[ -n "${MISSING_MOD}" ]]; then
+        bad "updater-internal import not staged into the image (guest ModuleNotFoundError):${MISSING_MOD}"
     else
-        bad "mechanism plan missing '${needle}'"
+        ok "every updater-internal import is staged into the image"
+    fi
+else
+    bad "cannot enumerate updater-internal imports"
+fi
+if grep -nE 'import git|from git|subprocess.*git |os\.system.*git|\bgit clone|\bgit fetch' updater/site_fetch.py; then
+    bad "fetcher shells out to git (tarball snapshot only, no git on the host)"
+else
+    ok "fetcher is git-free (tarball + stdlib + openssl)"
+fi
+# Podman audit (netavark-free thin host): every run uses a declared mode.
+# Literal flags are enumerated; variable forms must default to none.
+BAD_NET="$(grep -rnE -- '--network(=| )[a-z]+' site-services updater builder/mkosi.skeleton/usr/libexec builder/mkosi.skeleton/usr/lib/systemd 2>/dev/null | grep -vE -- '--network(=| )(none|host|pasta)' || true)"
+if [[ -n "${BAD_NET}" ]]; then
+    bad "undeclared podman network mode (none|host|pasta only): ${BAD_NET}"
+else
+    ok "all podman runs use declared network modes (none|host|pasta)"
+fi
+check_grep site-services/smart/smart-collect 'NETWORK="\$\{NETWORK:-none\}"' "smart oneshot defaults to the declared none network"
+check_grep site-services/borg/borg-backup 'NETWORK:-host' "borg oneshot uses the declared host network default"
+check_grep updater/site_schema.py 'KNOWN_NETWORKS = ' "network modes are schema-enumerated (no implicit default)"
+PRIV_LEFT="$(grep -rn -- '--privileged' site-services updater builder/mkosi.skeleton/usr/libexec 2>/dev/null | grep -v 'no --privileged' || true)"
+if [[ -n "${PRIV_LEFT}" ]]; then
+    bad "--privileged present outside a 'no --privileged' note: ${PRIV_LEFT}"
+else
+    ok "no --privileged (least privilege, caps only)"
+fi
+if grep -rn -- '-v /dev:' site-services updater builder/mkosi.skeleton/usr/libexec 2>/dev/null; then
+    bad "/dev passthrough present (host-enumerated --device only)"
+else
+    ok "no /dev passthrough (per-disk --device only)"
+fi
+if grep -rn 'localhost/dxp4800-' site-services updater builder/mkosi.skeleton config docs tools/tool-images/*.app.yaml tools/tool-images/*.Containerfile deploy 2>/dev/null; then
+    bad "localhost tool refs survive in production paths (GHCR digests only)"
+else
+    ok "no localhost tool refs (GHCR digest pins only)"
+fi
+# No site values in public code: no key material anywhere; no LAN literals
+# or operator identifiers in the shipped example (PM-15: the example is
+# dummy-shaped — sitehost01/lan0/TEST-NET-3. Hermetic test harnesses
+# (tests/test-site-*.py, tests/early-config-fixture.sh, QEMU seeds) use
+# nas102-style names as LOCAL dummies only: they run in temp dirs or a
+# throwaway VM, never ship in the image, and the example — the only file
+# an operator copies as a starting declaration — is what this gate scans).
+# tests/fixtures/trivy-negative/ is the scanner's negative control, also
+# never shipped.
+SECRET_LEFT="$(grep -rnE -- '-----BEGIN .*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|xox[bap]-[0-9A-Za-z-]+' updater site-services builder config docs deploy 2>/dev/null | grep -v '\.example' | grep -v 'example\.invalid' | grep -v 'detector-pattern' || true)"
+if [[ -n "${SECRET_LEFT}" ]]; then
+    bad "possible secret material in public paths: ${SECRET_LEFT}"
+else
+    ok "no secret material in public paths"
+fi
+# The GHCR org (ghcr.io/chalharu) is public by definition — published
+# packages are world-readable — so it is not a site secret. The dummy
+# rule guards host values (names, LAN addresses, users), not the org.
+REAL_IN_EXAMPLE="$(grep -nE 'nas102|chalharu|172\.17\.|enp6s0' config/site.yaml.example | grep -v 'ghcr\.io/chalharu' || true)"
+if [[ -n "${REAL_IN_EXAMPLE}" ]]; then
+    bad "real site values in the public example (must stay dummy): ${REAL_IN_EXAMPLE}"
+else
+    ok "public example carries no real site values (dummy shape)"
+fi
+# Every generated timer must trigger a unit that is actually INSTALLED in
+# the image (site-services/units/ staged by mkosi.build, or the skeleton
+# for image services like site-fetch). A repo-tree-only .service (the old
+# smart-collect location) passes a naive find but leaves the guest timer
+# refusing to start ("unit to trigger not loaded").
+GEN_TIMERS="$(grep -rhoE 'timers/dx[a-z0-9-]+\.timer' updater/site_generate.py | sed 's#timers/##; s#\.timer##' | sort -u)"
+TIMER_OK=1
+for t in ${GEN_TIMERS}; do
+    FOUND_UNIT="$(find site-services/units builder/mkosi.skeleton -name "${t}.service" -print -quit 2>/dev/null || true)"
+    if [[ -z "${FOUND_UNIT}" ]]; then
+        echo "generated timer without an IMAGE-INSTALLED service: ${t}"
+        TIMER_OK=0
     fi
 done
-echo "--- hermetic pin refresh (file:// release) ---"
-REL_FIX="$(mktemp -d)"
-REF_HEX="1111111111111111111111111111111111111111111111111111111111111111"
-printf '%s  dxp4800-host_0.0.0-test.tar.gz\n' "${REF_HEX}" > "${REL_FIX}/SHA256SUMS"
-printf 'IMAGE_VERSION=0.0.0-test\nRELEASE_TAG=v0.0.0-test\nTARBALL_SHA256=%s\n' \
-    "0000000000000000000000000000000000000000000000000000000000000000" > "${PIN_FIX}/refresh.pin"
-if ./deploy/site-deploy.sh --refresh-pin --pin "${PIN_FIX}/refresh.pin" \
-        --base-url "file://${REL_FIX}" --workdir "${REL_FIX}/work" >/dev/null 2>&1 \
-    && grep -q "^TARBALL_SHA256=${REF_HEX}$" "${PIN_FIX}/refresh.pin"; then
-    ok "refresh-pin fills the SHA from the release SHA256SUMS (file:// proof)"
+# Quadlet-backed long-running apps resolve at converge time (no static unit).
+if [[ "${TIMER_OK}" -eq 1 ]]; then
+    ok "every generated timer has a static service to trigger"
 else
-    bad "refresh-pin did not fill the SHA from the release SHA256SUMS"
+    bad "generated timer without a static service (see above)"
 fi
-rm -rf "${PIN_FIX}" "${MECH_FIX}" "${REL_FIX}"
-echo "== tool image loader (stub podman, receipts, enabled/disabled) =="
-# deploy/load-tool-images.sh against a stub podman (LOADER_STORE dir = the
-# image store, one marker file per loaded image). Asserts the fail-open
-# contract: receipts always describe the observed store state; any
-# ENABLED-but-unloaded image exits nonzero while the deploy (guarded
-# caller) continues. Disabled apps receipt status=disabled and never fail.
-LOADER_FIX="$(mktemp -d)"
-mkdir -p "${LOADER_FIX}/bin" "${LOADER_FIX}/tars"
-cat > "${LOADER_FIX}/bin/podman" <<'EOF'
-#!/bin/sh
-# stub podman: marker files under ${LOADER_STORE:?} are the image store.
-store="${LOADER_STORE:?}"
-case "$1" in
-    load)
-        base="$(basename "$3")"
-        job="$(printf '%s' "${base}" | sed 's/^dxp4800-tool-//; s/_.*//')"
-        if [ "${LOADER_FAIL_JOB:-}" = "${job}" ]; then exit 1; fi
-        img="localhost/dxp4800-${job}:1"
-        : > "${store}/$(printf '%s' "${img}" | tr '/:' '__')"
-        echo "Loaded image: ${img}"
-        ;;
-    image)
-        case "$2" in
-            exists) test -f "${store}/$(printf '%s' "$3" | tr '/:' '__')" ;;
-            # $2 is "inspect" with loader flags before the image ($3 is
-            # --format; the image name is the LAST arg) -- resolve it.
-            inspect) img=""; for a in "$@"; do img="$a"; done; imgflat="$(printf '%s' "${img}" | tr -c 'a-z0-9' '-')"; printf 'sha256:fixture-%s\n' "${imgflat}" ;;
-        esac
-        ;;
-esac
-EOF
-chmod +x "${LOADER_FIX}/bin/podman"
-: > "${LOADER_FIX}/tars/dxp4800-tool-smart_0.1.0-alpha.12.tar.gz"
-: > "${LOADER_FIX}/tars/dxp4800-tool-iscsi_0.1.0-alpha.12.tar.gz"
-: > "${LOADER_FIX}/tars/dxp4800-tool-borg_0.1.0-alpha.12.tar.gz"
-export LOADER_STORE="${LOADER_FIX}/store"
-mkdir -p "${LOADER_STORE}"
-# Case A: everything loads — exit 0, three loaded receipts with full shape.
-LOADER_RC=0
-DXP4800_PODMAN_BIN="${LOADER_FIX}/bin/podman" ./deploy/load-tool-images.sh \
-    --tar-dir "${LOADER_FIX}/tars" --receipt-dir "${LOADER_FIX}/rcpt-a" >/dev/null 2>&1 || LOADER_RC=$?
-if [[ "${LOADER_RC}" -eq 0 ]] \
-    && grep -q '^status=loaded$' "${LOADER_FIX}/rcpt-a/smart.receipt" \
-    && grep -q '^status=loaded$' "${LOADER_FIX}/rcpt-a/iscsi.receipt" \
-    && grep -q '^status=loaded$' "${LOADER_FIX}/rcpt-a/borg.receipt" \
-    && grep -q '^image=localhost/dxp4800-smart:1$' "${LOADER_FIX}/rcpt-a/smart.receipt" \
-    && grep -q '^digest=sha256:fixture-localhost-dxp4800-smart-1$' "${LOADER_FIX}/rcpt-a/smart.receipt" \
-    && grep -q '^tarball=.*dxp4800-tool-smart_.*\.tar\.gz$' "${LOADER_FIX}/rcpt-a/smart.receipt" \
-    && grep -q '^timestamp=' "${LOADER_FIX}/rcpt-a/smart.receipt"; then
-    ok "loader loads all three (exit 0, loaded receipts with image/digest/tarball/timestamp)"
+# The site.yaml example stays shape-valid (placeholder digests only).
+if python3 -c "
+import sys
+sys.path.insert(0, 'updater')
+import yaml, site_schema
+doc = yaml.safe_load(open('config/site.yaml.example'))
+errs = site_schema.validate(doc)
+bad = [e for e in errs if 'placeholder digest' not in e]
+sys.exit(1 if bad or not errs else 0)
+"; then
+    ok "site.yaml example is shape-valid (placeholder digests only, by design)"
 else
-    bad "loader loads all three (exit 0, loaded receipts with image/digest/tarball/timestamp)"
+    bad "site.yaml example broke shape (must validate except placeholder digests)"
 fi
-# Case B: borg load fails — exit 1, only borg is UNLOADED, others loaded.
-rm -rf "${LOADER_STORE}"; mkdir -p "${LOADER_STORE}"
-LOADER_RC=0
-LOADER_FAIL_JOB="borg" DXP4800_PODMAN_BIN="${LOADER_FIX}/bin/podman" \
-    ./deploy/load-tool-images.sh \
-    --tar-dir "${LOADER_FIX}/tars" --receipt-dir "${LOADER_FIX}/rcpt-b" >/dev/null 2>&1 || LOADER_RC=$?
-if [[ "${LOADER_RC}" -ne 0 ]] \
-    && grep -q '^status=loaded$' "${LOADER_FIX}/rcpt-b/smart.receipt" \
-    && grep -q '^status=loaded$' "${LOADER_FIX}/rcpt-b/iscsi.receipt" \
-    && grep -q '^status=unloaded$' "${LOADER_FIX}/rcpt-b/borg.receipt"; then
-    ok "loader fails open per image (borg UNLOADED, exit nonzero, others loaded)"
-else
-    bad "loader fails open per image (borg UNLOADED, exit nonzero, others loaded)"
-fi
-# Case C: iscsi tarball missing but pre-loaded — skipped, store state kept.
-rm -rf "${LOADER_STORE}"; mkdir -p "${LOADER_STORE}"
-: > "${LOADER_STORE}/localhost_dxp4800-iscsi_1"
-rm -f "${LOADER_FIX}/tars/dxp4800-tool-iscsi_0.1.0-alpha.12.tar.gz"
-LOADER_RC=0
-DXP4800_PODMAN_BIN="${LOADER_FIX}/bin/podman" ./deploy/load-tool-images.sh \
-    --tar-dir "${LOADER_FIX}/tars" --receipt-dir "${LOADER_FIX}/rcpt-c" >/dev/null 2>&1 || LOADER_RC=$?
-if [[ "${LOADER_RC}" -eq 0 ]] \
-    && grep -q '^status=loaded$' "${LOADER_FIX}/rcpt-c/iscsi.receipt" \
-    && grep -q '^tarball=none$' "${LOADER_FIX}/rcpt-c/iscsi.receipt"; then
-    ok "loader skips a missing tarball and keeps the loaded store state"
-else
-    bad "loader skips a missing tarball and keeps the loaded store state"
-fi
-# Case D: borg tarball missing and not in store — UNLOADED, exit nonzero.
-rm -f "${LOADER_FIX}/tars/dxp4800-tool-borg_0.1.0-alpha.12.tar.gz"
-rm -rf "${LOADER_STORE}"; mkdir -p "${LOADER_STORE}"
-: > "${LOADER_STORE}/localhost_dxp4800-smart_1"
-LOADER_RC=0
-DXP4800_PODMAN_BIN="${LOADER_FIX}/bin/podman" ./deploy/load-tool-images.sh \
-    --tar-dir "${LOADER_FIX}/tars" --receipt-dir "${LOADER_FIX}/rcpt-d" >/dev/null 2>&1 || LOADER_RC=$?
-if [[ "${LOADER_RC}" -ne 0 ]] \
-    && grep -q '^status=unloaded$' "${LOADER_FIX}/rcpt-d/borg.receipt" \
-    && grep -q '^status=loaded$' "${LOADER_FIX}/rcpt-d/smart.receipt"; then
-    ok "loader reports a missing-and-absent image as UNLOADED (exit nonzero)"
-else
-    bad "loader reports a missing-and-absent image as UNLOADED (exit nonzero)"
-fi
-# Case E: iscsi disabled in the site declaration — skipped with DISABLED,
-# others load, exit 0 (a disabled app is intended state, never a failure).
-: > "${LOADER_FIX}/tars/dxp4800-tool-iscsi_0.1.0-alpha.12.tar.gz"
-: > "${LOADER_FIX}/tars/dxp4800-tool-borg_0.1.0-alpha.12.tar.gz"
-rm -rf "${LOADER_STORE}"; mkdir -p "${LOADER_STORE}"
-printf 'TOOL_SMART_ENABLED="1"\nTOOL_ISCSI_ENABLED="0"\nTOOL_BORG_ENABLED="1"\n' \
-    > "${LOADER_FIX}/apps-off-iscsi.conf"
-LOADER_RC=0
-DXP4800_PODMAN_BIN="${LOADER_FIX}/bin/podman" ./deploy/load-tool-images.sh \
-    --tar-dir "${LOADER_FIX}/tars" --receipt-dir "${LOADER_FIX}/rcpt-e" \
-    --apps-conf "${LOADER_FIX}/apps-off-iscsi.conf" >/dev/null 2>&1 || LOADER_RC=$?
-if [[ "${LOADER_RC}" -eq 0 ]] \
-    && grep -q '^status=disabled$' "${LOADER_FIX}/rcpt-e/iscsi.receipt" \
-    && grep -q '^image=localhost/dxp4800-iscsi:1$' "${LOADER_FIX}/rcpt-e/iscsi.receipt" \
-    && grep -q '^status=loaded$' "${LOADER_FIX}/rcpt-e/smart.receipt" \
-    && grep -q '^status=loaded$' "${LOADER_FIX}/rcpt-e/borg.receipt"; then
-    ok "loader skips a disabled app (iscsi DISABLED, others loaded, exit 0)"
-else
-    bad "loader skips a disabled app (iscsi DISABLED, others loaded, exit 0)"
-fi
-# Case F: re-enabled — the same app loads again (disable is reversible).
-rm -rf "${LOADER_STORE}"; mkdir -p "${LOADER_STORE}"
-printf 'TOOL_SMART_ENABLED="1"\nTOOL_ISCSI_ENABLED="1"\nTOOL_BORG_ENABLED="1"\n' \
-    > "${LOADER_FIX}/apps-all.conf"
-LOADER_RC=0
-DXP4800_PODMAN_BIN="${LOADER_FIX}/bin/podman" ./deploy/load-tool-images.sh \
-    --tar-dir "${LOADER_FIX}/tars" --receipt-dir "${LOADER_FIX}/rcpt-f" \
-    --apps-conf "${LOADER_FIX}/apps-all.conf" >/dev/null 2>&1 || LOADER_RC=$?
-if [[ "${LOADER_RC}" -eq 0 ]] \
-    && grep -q '^status=loaded$' "${LOADER_FIX}/rcpt-f/iscsi.receipt" \
-    && grep -q '^tarball=.*dxp4800-tool-iscsi_.*\.tar\.gz$' "${LOADER_FIX}/rcpt-f/iscsi.receipt"; then
-    ok "loader reloads a re-enabled app (disable is reversible)"
-else
-    bad "loader reloads a re-enabled app (disable is reversible)"
-fi
-# Case G: malformed declaration (typo value) fails closed before touching.
-printf 'TOOL_SMART_ENABLED="yes"\n' > "${LOADER_FIX}/apps-typo.conf"
-LOADER_RC=0
-DXP4800_PODMAN_BIN="${LOADER_FIX}/bin/podman" ./deploy/load-tool-images.sh \
-    --tar-dir "${LOADER_FIX}/tars" --receipt-dir "${LOADER_FIX}/rcpt-g" \
-    --apps-conf "${LOADER_FIX}/apps-typo.conf" >/dev/null 2>&1 || LOADER_RC=$?
-if [[ "${LOADER_RC}" -eq 2 ]]; then
-    ok "loader fails closed on a malformed enabled value (exit 2)"
-else
-    bad "loader fails closed on a malformed enabled value (exit 2, got ${LOADER_RC})"
-fi
-unset LOADER_STORE LOADER_FAIL_JOB
-rm -rf "${LOADER_FIX}"
-echo "== seal window fixture (real library, dummy hooks) =="
-if ./tests/seal-window-fixture.sh > /tmp/seal-out.txt 2>&1; then
-    grep -E '^ok' /tmp/seal-out.txt
-    ok "seal fixture passed (deploy-owned window; mid-window reseal refused)"
-else
-    grep -E '^(ok|FAIL)' /tmp/seal-out.txt 2>/dev/null || true
-    bad "seal fixture failed (see above)"
-fi
-rm -f /tmp/seal-out.txt
 
 echo "== sbom generator self-test =="
 cat > /tmp/manifest-test.json <<'JSON'

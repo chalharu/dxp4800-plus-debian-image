@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# SMART collector (public code, runs on the host).
+#
+# Reads the site declaration's rendered env (never the YAML, never secrets):
+#   /run/dxp4800/services/dxp4800-smart-collect.env  (IMAGE, NETWORK,
+#   DEV_GLOBS, CAPS, WARN_* thresholds, STATE_DIR)
+#
+# Cache contract (/persist/dxp4800-smart/smart-summary.txt — persist side,
+# never the ro root; consumed by the monthly report and the LED rule):
+#   line 1: comment naming the producer (hand-editing is unsupported)
+#   line 2: timestamp=<UTC> (report freshness check)
+#   line 3: devices=<space-separated kernel names seen this run>
+#   line 4: thresholds=pending:<N>,reallocated:<N>,uncorrectable:<N>
+#   then one line per device:
+#     device <dev>: <PASSED|FAILED|UNKNOWN>, temp <N>C|unknown,
+#       errors <N|unknown>, pending <N>, reallocated <N>, uncorrectable <N>,
+#       serial <serial|unknown>, written <NGB|NTB|unknown>
+#
+# Hard rules (§9): host-side enumeration + explicit --device (NVMe uses the
+# namespace node, n1); the container network is the declared mode (default
+# none — never an implicit netavark network); zero devices or any podman
+# failure is a LOUD non-zero exit and the old cache is left untouched
+# (never overwritten with an empty result).
+#
+# Usage: smart-collect [--dry-run]
+# Test hooks: DXP4800_PODMAN_BIN, DXP4800_RUN_ENV (env file override).
+set -euo pipefail
+
+DRY_RUN=0
+[[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
+
+ENV_FILE="${DXP4800_RUN_ENV:-/run/dxp4800/services/dxp4800-smart-collect.env}"
+# shellcheck disable=SC1090
+[[ -f "${ENV_FILE}" ]] && source "${ENV_FILE}"
+
+IMAGE="${IMAGE:-}"
+NETWORK="${NETWORK:-none}"
+DEV_GLOBS="${DEV_GLOBS:-}"
+CAPS="${CAPS:-SYS_RAWIO SYS_ADMIN}"
+STATE_DIR="${STATE_DIR:-/persist/dxp4800-smart}"
+WARN_PENDING="${WARN_PENDING:-1}"
+WARN_REALLOCATED="${WARN_REALLOCATED:-1}"
+WARN_UNCORRECTABLE="${WARN_UNCORRECTABLE:-1}"
+PODMAN="${DXP4800_PODMAN_BIN:-podman}"
+CACHE_FILE="${STATE_DIR}/smart-summary.txt"
+
+[[ -n "${IMAGE}" ]] || { echo "error: IMAGE unset (${ENV_FILE} missing?)" >&2; exit 2; }
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] enumerate host devices from DEV_GLOBS='${DEV_GLOBS}' (NVMe -> n1 nodes, by-id -> kernel names)"
+    echo "[dry-run] podman run --rm --network=${NETWORK} ${IMAGE} -H -A -i <each disk> (--device, caps ${CAPS})"
+    echo "[dry-run] write ${CACHE_FILE} atomically (timestamp + devices + thresholds + one line per disk)"
+    exit 0
+fi
+
+# --- host-side enumeration (patterns from the declaration) ---
+shopt -s nullglob
+DEVICES=()
+for glob in ${DEV_GLOBS}; do
+    # shellcheck disable=SC2086
+    for match in ${glob}; do
+        dev="${match}"
+        valid=0
+        # NVMe controller node (nvme0) carries no namespace: use n1.
+        if [[ "$(basename "${dev}")" =~ ^nvme[0-9]+$ ]] && [[ -e "${dev}n1" ]]; then
+            dev="${dev}n1"
+        fi
+        # Partitions are never whole disks: skip trailing p<N>/digit
+        # partition nodes so a /dev/disk/by-id/ata-* glob (which matches
+        # -partN aliases) does not collect partitions as devices.
+        if [[ "$(basename "${dev}")" =~ -part[0-9]+$|p[0-9]+$ ]]; then
+            continue
+        fi
+        [[ -b "${dev}" ]] && valid=1
+        # Fixture hook: allow regular files as fake disks (tests only).
+        [[ "${DXP4800_ALLOW_NONBLOCK:-0}" == "1" && -e "${dev}" ]] && valid=1
+        [[ "${valid:-0}" -eq 1 ]] || continue
+        skip=0
+        for seen in ${DEVICES[@]+"${DEVICES[@]}"}; do
+            [[ "${seen}" == "${dev}" ]] && skip=1 && break
+        done
+        [[ "${skip}" -eq 0 ]] && DEVICES+=("${dev}")
+    done
+done
+shopt -u nullglob
+
+# PM-15 minor (LED contract): the cache is keyed by KERNEL names, never by
+# by-id paths. A by-id glob can match several aliases of one disk (ata-*
+# plus wwn-*); resolve each hit to its real node and dedupe, so the LED
+# yellow rule (kernel-name match) fires for by-id collections too.
+# readlink -f on a non-symlink returns the path itself (regular-file
+# fixtures, direct /dev/sdX use), so this is a no-op there.
+KDEVS=()
+for dev in ${DEVICES[@]+"${DEVICES[@]}"}; do
+    resolved="$(readlink -f "${dev}" 2>/dev/null || true)"
+    [[ -n "${resolved}" ]] || resolved="${dev}"
+    kdev="$(basename "${resolved}")"
+    # NVMe controller node without namespace: use n1 (same rule as above).
+    if [[ "${kdev}" =~ ^nvme[0-9]+$ ]]; then
+        kdev="${kdev}n1"
+    fi
+    # A resolved partition (a by-id part alias that slipped through) is
+    # never a collection target: strip the check to kernel partition
+    # shapes only (enumeration already excluded part basenames).
+    case "${kdev}" in
+        nvme[0-9]n[0-9]p[0-9]*|mmcblk[0-9]p[0-9]*|sd[a-z][0-9]*|hd[a-z][0-9]*|vd[a-z][0-9]*) continue ;;
+    esac
+    skip=0
+    for seen in ${KDEVS[@]+"${KDEVS[@]}"}; do
+        [[ "${seen}" == "${kdev}" ]] && skip=1 && break
+    done
+    [[ "${skip}" -eq 0 ]] && KDEVS+=("${kdev}")
+done
+
+[[ "${#KDEVS[@]}" -gt 0 ]] \
+    || { echo "error: no block devices matched DEV_GLOBS='${DEV_GLOBS}' (cache left untouched)" >&2; exit 3; }
+
+"${PODMAN}" image exists "${IMAGE}" \
+    || { echo "error: tool image missing: ${IMAGE} (converge pulls it; see receipts)" >&2; exit 2; }
+mkdir -p "${STATE_DIR}"
+
+CAP_ARGS=()
+for cap in ${CAPS}; do CAP_ARGS+=(--cap-add "${cap}"); done
+
+smart_run() { # $1 = device; rest = smartctl args
+    local dev="$1"; shift
+    local dtype=()
+    [[ "$(basename "${dev}")" =~ ^nvme[0-9]+n[0-9]+$ ]] && dtype=(-d nvme)
+    "${PODMAN}" run --rm --network="${NETWORK}" \
+        "${CAP_ARGS[@]}" --device "${dev}" \
+        "${IMAGE}" "${dtype[@]}" "$@"
+}
+
+TMP="$(mktemp "${STATE_DIR}/smart-summary.XXXXXX")"
+trap 'rm -f "${TMP}"' EXIT
+
+fail() { echo "error: smart-collect: $*" >&2; exit 1; }
+
+{
+    echo "# generated by smart-collect (site-services/smart/); do not hand-edit."
+    echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "devices=${KDEVS[*]}"
+    echo "thresholds=pending:${WARN_PENDING},reallocated:${WARN_REALLOCATED},uncorrectable:${WARN_UNCORRECTABLE}"
+    # PM-11: every device's stderr lands in last-error.log (truncate once
+    # here, append per device): a single-device truncation would keep only
+    # the last disk's errors.
+    : > "${STATE_DIR}/last-error.log"
+    for kdev in "${KDEVS[@]}"; do
+        dev="/dev/${kdev}"
+        # PM-11: smartctl exit status carries the FINDING (bit 3 = SMART
+        # failure, e.g. DISK FAILING), not just infra errors. A failing disk
+        # must land in the cache as FAILED (LED + monthly report read the
+        # cache), not abort the whole collection leaving a stale PASSED.
+        # Only an empty output (podman/infra failure) aborts loudly.
+        # A disk whose health line cannot be parsed is UNKNOWN (displayed,
+        # never a warning): without a readable line there is no evidence
+        # for PASSED and no evidence for FAILED either.
+        detail="$(smart_run "${dev}" -A -i "${dev}" 2>>"${STATE_DIR}/last-error.log")" || true
+        [[ -n "${detail}" ]] || fail "smartctl produced no output for ${dev} (see ${STATE_DIR}/last-error.log; cache left untouched)"
+        health_out="$(smart_run "${dev}" -H "${dev}" 2>>"${STATE_DIR}/last-error.log")" || true
+        health="$(awk -F': ' '/overall-health|SMART Health Status/ {print $2}' <<< "${health_out}" | head -n1 || true)"
+        case "${health}" in
+            *OK*|*PASSED*) health=PASSED ;;
+            *FAIL*) health=FAILED ;;
+            *) health=UNKNOWN ;;
+        esac
+        serial="$(awk '/Serial [Nn]umber:/ {sub(/.*Serial [Nn]umber:[[:space:]]*/, ""); print; exit}' <<< "${detail}")"
+        temp="$(awk '/^194 Temperature_Celsius/ {print $10"C"; exit} /Current Drive Temperature:/ {print $4"C"; exit} /Temperature:/ {gsub(/[^0-9]/, "", $2); print $2"C"; exit}' <<< "${detail}")"
+        errors="$(awk '/Elements in grown defect list:/ {print $NF; exit} /Error Information Log Entries:/ {gsub(/[^0-9]/, "", $NF); print $NF; exit} /^No Errors Logged/ {print 0; exit} /ATAPI.*error|Error [0-9]+ / {c++} END {if (c=="") print "unknown"; else print c}' <<< "${detail}")"
+        if grep -q "No Errors Logged" <<< "${detail}"; then errors=0; fi
+        pending="$(awk '/^197 Current_Pending_Sector/ {gsub(/,/, "", $10); print $10; exit}' <<< "${detail}")"
+        realloc="$(awk '/^  5 Reallocated_Sector_Ct/ {gsub(/,/, "", $10); print $10; exit}' <<< "${detail}")"
+        uncorr="$(awk '/^198 Offline_Uncorrectable/ {gsub(/,/, "", $10); print $10; exit} /Media and Data Integrity Errors:/ {gsub(/[^0-9]/, "", $NF); print $NF; exit}' <<< "${detail}")"
+        [[ "${pending:-}" =~ ^[0-9]+$ ]] || pending=0
+        [[ "${realloc:-}" =~ ^[0-9]+$ ]] || realloc=0
+        [[ "${uncorr:-}" =~ ^[0-9]+$ ]] || uncorr=0
+        written="$(awk '/Data Units Written:/ { if (match($0, /\[[^]]*\]/)) { w=substr($0, RSTART+1, RLENGTH-2); gsub(/[ ,]/, "", w); print w } else { gsub(/,/, "", $4); printf "%.1fGB", $4*512/1e6 } found=1; exit } /^241 Total_LBAs_Written/ { gsub(/,/, "", $10); printf "%.1fGB", $10*512/1e9; found=1; exit } END { if (!found) print "unknown" }' <<< "${detail}")"
+        echo "device ${kdev}: ${health:-UNKNOWN}, temp ${temp:-unknown}, errors ${errors:-unknown}, pending ${pending}, reallocated ${realloc}, uncorrectable ${uncorr}, serial ${serial:-unknown}, written ${written:-unknown}"
+    done
+} > "${TMP}"
+mv "${TMP}" "${CACHE_FILE}"
+trap - EXIT
+echo "SMART summary written to ${CACHE_FILE} (${#KDEVS[@]} device(s))"

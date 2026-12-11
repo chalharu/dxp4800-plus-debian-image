@@ -1,0 +1,13 @@
+[Unit]
+Description=DXP4800 site snapshot fetch schedule (image default)
+Documentation=file:/etc/dxp4800/README
+# Default cadence only: the converger regenerates this timer from the
+# fetch.on_calendar declaration into system-persist, which shadows this
+# file via /run (unit precedence /etc > /run > /usr/lib).
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

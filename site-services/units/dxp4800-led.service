@@ -1,0 +1,15 @@
+[Unit]
+Description=DXP4800 bay LED policy (pool health display)
+Documentation=file:/etc/dxp4800/README
+# Runs after the boot gate (the gate judges first; LEDs never gate the
+# boot) on every boot, plus the 5-minute reconcile timer and the zed event
+# path. Without the LED device this is a quiet no-op.
+After=dxp4800-boot-complete.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/led-policy
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

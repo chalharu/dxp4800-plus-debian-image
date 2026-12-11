@@ -6,8 +6,25 @@ on:
     # The Release is the supported distribution channel; CI artifacts are
     # debug-only (90-day retention, no stable URL).
     tags: ['v*']
+    # Docs-only changes skip the whole pipeline (no code, image or test
+    # input changed). Merge-gate note: branch protection "required checks"
+    # stay absent on such runs — either exempt docs-only PRs from the
+    # requirement or merge them with an explicit bypass. Tag releases are
+    # always cut from code-change commits, so the filter never skips a
+    # publish.
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'LICENSE'
+      - 'NOTICE'
   pull_request:
     branches: [main]
+    # Same docs-only skip as push above (same merge-gate caveat).
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'LICENSE'
+      - 'NOTICE'
   # Manual re-runs for transient infra flakes (runner startup failures,
   # snapshot CDN hiccups): the Actions "Run workflow" button. A dispatched
   # run builds and tests like a PR run; the tag-only publish-release job
@@ -103,11 +120,14 @@ jobs:
   # fraction of the wall time. What is tested is byte-for-byte what is
   # distributed: the tag-only publish-release job downloads this workflow
   # run's artifacts and publishes them as a GitHub Release.
+  # CI-shortening: build starts in parallel with lint (no needs: [lint]) —
+  # the ~1m40 lint gate is off the critical path. Both stay required
+  # branch-protection checks, and publish-release still needs lint, so a
+  # release can never ship unlinted code.
   build:
     name: build and verify artifacts
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    needs: [lint]
     permissions:
       contents: read
     steps:
@@ -178,13 +198,17 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
-          # Exact key only (no restore-keys): a builder/ change must rebuild
-          # from scratch, never reuse a stale image cache. Docs/tests-only
-          # changes keep hitting the warm cache. No restores on tag builds
-          # (same guard as the apt cache): a published release must never
-          # read a potentially poisoned cache.
+          # Exact key, prefix fallback (restore-keys): an unchanged
+          # builder/ tree hits the exact warm cache; a builder/ change falls
+          # back to the newest cache for the same mkosi version + runner and
+          # rebuilds incrementally instead of from scratch. The fallback
+          # never crosses mkosi versions or runners. No restores on tag
+          # builds (same guard as the apt cache): a published release must
+          # never read a potentially poisoned cache.
           path: mkosi-cache
           key: mkosi-${{ env.MKOSI_SHA }}-${{ runner.os }}-${{ steps.builder-hash.outputs.hash }}
+          restore-keys: |
+            mkosi-${{ env.MKOSI_SHA }}-${{ runner.os }}-
       - name: Install build and test dependencies
         run: |
           # The apt package cache below is restored from actions/cache, but
@@ -707,89 +731,12 @@ jobs:
           retention-days: 90
   # Tool images (smart/iscsi/borg), built once here and published with the
   # host image in the same Release. Host-side builds are NOT a fallback:
-  # plain `podman build` needs netavark, and netavark needs the host
-  # nftables the thin image deliberately lacks (the 2026-12-09 hardware
-  # failure: every RUN step died on the machine). The bar is not
-  # "built" but "the published tarball loads and runs": the script below
-  # --roundtrips (save, drop, podman load, re-smoke the reloaded image),
-  # so what is published is byte-for-byte what was proven.
-  tool-images:
-    name: build and smoke tool images
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    needs: [lint]
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      # Asset names embed the version: the tag on tag builds (same rule as
-      # the host image version), version.conf IMAGE_VERSION otherwise.
-      - name: Derive tool version
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="$(grep -E '^IMAGE_VERSION=' builder/version.conf | cut -d= -f2)"
-          fi
-          [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] \
-            || { echo "error: tool version is not a valid version (expected X.Y.Z[-suffix]): ${VERSION}" >&2; exit 1; }
-          echo "tool version: ${VERSION}"
-          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
-      - name: Build, smoke and save tool images (load-back proof)
-        run: |
-          set -euo pipefail
-          command -v podman >/dev/null \
-            || { sudo apt-get update; sudo apt-get install -y podman; }
-          # Rootful build: the runner user's rootless storage is not relied
-          # on; artifacts are handed back like the mkosi build above.
-          sudo ./tools/build-tool-images.sh --version "${VERSION}" \
-            --output-dir "${GITHUB_WORKSPACE}/out" --roundtrip
-          sudo chown -R "$(id -u):$(id -g)" out/
-          ls -l out/
-      - name: Install trivy (image vulnerability scan, checksum-verified)
-        run: |
-          cd /tmp
-          curl -sSL -o "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
-            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          curl -sSL -o "trivy_${TRIVY_VERSION}_checksums.txt" \
-            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
-          grep "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
-            "trivy_${TRIVY_VERSION}_checksums.txt" | sha256sum -c -
-          printf '%s  %s\n' "${TRIVY_SHA256}" "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" | sha256sum -c -
-          mkdir -p /tmp/trivy-bin
-          tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C /tmp/trivy-bin trivy
-          echo "/tmp/trivy-bin" >> "${GITHUB_PATH}"
-      - name: Vulnerability scan of the published tool tarballs (fail closed)
-        # Head-on image security (alpha.12 remand): Dockerfile lint alone
-        # never finds CVEs, so the PUBLISHED bytes are scanned directly
-        # (--input reads the podman-save tarball, no daemon needed).
-        # Fixable HIGH/CRITICAL CVEs block the release: bump base.pin or
-        # the apt pins and rebuild. Not-yet-fixed upstream CVEs do not
-        # block (nothing actionable); the monthly base.pin refresh tracks
-        # them (see tools/tool-images/README.md).
-        run: |
-          set -euo pipefail
-          for tool_job in smart iscsi borg; do
-            echo "==> trivy image scan: dxp4800-tool-${tool_job}_${VERSION}.tar.gz"
-            trivy image --skip-version-check --disable-telemetry \
-              --quiet --format table --exit-code 1 \
-              --severity HIGH,CRITICAL --ignore-unfixed \
-              --input "out/dxp4800-tool-${tool_job}_${VERSION}.tar.gz"
-          done
-      - name: Upload tool image release set
-        # Debug only (90-day retention, no stable URL). The supported
-        # distribution channel is the GitHub Release published by the
-        # tag-only publish-release job from these exact tarballs.
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: dxp4800-tool-release
-          path: |
-            out/dxp4800-tool-*.tar.gz
-            out/SHA256SUMS.tools
-          retention-days: 90
+  # Tool images left this pipeline (alpha.13): GHCR distribution via the
+  # independent app-images workflow (per-app versions, digest-pinned pulls).
+  # The OS Release carries OS assets only; no tool tarballs, no combined
+  # SHA256SUMS. QEMU still proves the host image; app pulls are proven by
+  # the app workflow (build+smoke+trivy) and the GitOps QEMU loop below
+  # (converge/generate/early-boot/login with the real code paths).
   # Guest proofs, one job per artifact family. Each downloads the build
   # job's exact artifacts (same workflow run) and runs its harness against
   # them — no rebuild, no drift. Deadlines are ~2-3x the observed TCG means
@@ -822,19 +769,41 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
-        # Same cache discipline as the build job: warm cache unpacks,
-        # cold cache downloads. The union below covers every QEMU harness
-        # (boot/bless/md/deployed/hostid/rollback): qemu+ovmf to boot,
-        # btrfs-progs+mdadm+dosfstools for disk setup, openssh-client for
-        # guest SSH, ukify for the rollback scenario-B UKI rebuild.
-        # .debs land in the runner-owned cache dir (cached across runs);
-        # re-chown afterwards so the tar-as-runner save can read them.
+        # Minimal set for boot + bless + md-bless (fixed-cost trim): qemu and
+        # ovmf to boot; fdisk (sfdisk) to locate the ESP; dosfstools
+        # (mkfs.vfat) for the md member partitions; btrfs-progs for the root
+        # mounts. The RAID1 mirror is created IN-GUEST (same stack as the
+        # image), so no host mdadm; these harnesses use no SSH and rebuild
+        # no UKI (no openssh-client/systemd-ukify), and the raw boots its own
+        # ESP (no systemd-boot-efi). Same cache discipline as the build job.
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
-            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs dosfstools
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU boot test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
@@ -921,14 +890,43 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
-        # .debs land in the runner-owned cache dir (cached across runs);
-        # re-chown afterwards so the tar-as-runner save can read them.
+        # Minimal set for the deployed-slot harness: qemu+ovmf to boot,
+        # fdisk (sfdisk) to partition, btrfs-progs + dosfstools (mkfs.vfat)
+        # for disk setup, openssh-client for the admin-login proofs, and
+        # systemd-boot-efi for the bootloader binaries the harness copies
+        # onto the ESP. No mdadm here (plain-partition ESP) and no UKI
+        # rebuild (no systemd-ukify). .debs land in the runner-owned cache
+        # dir (cached across runs); re-chown afterwards so the tar-as-runner
+        # save can read them.
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
-            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
             dosfstools openssh-client systemd-ukify systemd-boot-efi
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU deployed-slot acceptance test
         # End-to-end proof of the alpha.6 acceptance criteria on a slot
         # deployed by update.sh: /persist mounted, admin SSH key login works,
@@ -993,14 +991,41 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
-        # .debs land in the runner-owned cache dir (cached across runs);
-        # re-chown afterwards so the tar-as-runner save can read them.
+        # Minimal set for the hostid A/B harness: same shape as the
+        # deployed-slot job (boot, partition, btrfs+vfat setup, SSH probes,
+        # bootloader binaries) — no mdadm (plain-partition ESP) and no UKI
+        # rebuild (no systemd-ukify). .debs land in the runner-owned cache
+        # dir (cached across runs); re-chown afterwards so the tar-as-runner
+        # save can read them.
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
-            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
             dosfstools openssh-client systemd-ukify systemd-boot-efi
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU host identity (A/B) test
         # Alpha.9 problem 1 end-to-end: both slots must present the same
         # @persist/hostid, and the guest must track the live value. Three
@@ -1070,14 +1095,44 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
-        # .debs land in the runner-owned cache dir (cached across runs);
-        # re-chown afterwards so the tar-as-runner save can read them.
+        # Minimal set for the rollback harness (all three scenarios share
+        # qemu-rollback-test.sh): boot + partition + btrfs/vfat setup + SSH
+        # probes + bootloader binaries, plus systemd-ukify (scenario-B
+        # initrd-less UKI rebuild), binutils (objcopy section reads) and
+        # python3 (guest-state parsing) — all hard-required by the harness.
+        # No mdadm (plain-partition ESPs). .debs land in the runner-owned
+        # cache dir (cached across runs); re-chown afterwards so the
+        # tar-as-runner save can read them.
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
-            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi \
+            binutils python3
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU rollback on gate failure
         # Rollback V2 acceptance, scenario A: a counted gate failure
         # (nonexistent pool, same import branch as the hostid field failure)
@@ -1131,12 +1186,40 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
+        # Same minimal rollback-harness set as scenario A (boot, partition,
+        # btrfs/vfat, SSH, bootloader binaries, ukify UKI rebuild, objcopy,
+        # python3) — no mdadm. See the scenario-A install step for the
+        # rationale.
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
-            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi \
+            binutils python3
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU rollback on kernel panic
         # Rollback V2 acceptance, scenario B: a kernel panic before
         # userspace (initrd-less UKI rebuild) must fall back the same way.
@@ -1188,12 +1271,40 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
+        # Same minimal rollback-harness set as scenario A (boot, partition,
+        # btrfs/vfat, SSH, bootloader binaries, ukify UKI rebuild, objcopy,
+        # python3) — no mdadm. See the scenario-A install step for the
+        # rationale.
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
-            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi \
+            binutils python3
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU same-version redeploy
         # Alpha.11 acceptance, scenario C: a same-version redeploy against a
         # blessed slot must still try the new slot first (version-sort via
@@ -1218,14 +1329,29 @@ jobs:
           name: qemu-serial-rollback-samever
           path: qemu-artifacts/
           retention-days: 14
-  qemu-mechanism:
-    name: QEMU deploy-mechanism acceptance test
+  qemu-gitops:
+    name: QEMU GitOps loop acceptance test
     runs-on: ubuntu-24.04
+    # Empirical ceiling (see PR body): the loop took ~4-6 min on TCG
+    # (measured, incl. the PB-1/PB-2/PB-6 scenario additions) and is
+    # expected much faster on KVM (this workflow now asserts /dev/kvm
+    # writable in every QEMU job). 30 min stays as ~3-6x headroom over the
+    # TCG figure; a hung run fails 10 min earlier than the old 40.
+    # Tightening further risks timeout-rerun cycles (scenario C hit the
+    # 20-min ceiling once under TCG) which cost more than the timeout.
     timeout-minutes: 30
-    needs: [build, tool-images]
+    needs: [build]
     permissions:
       contents: read
     steps:
+      - name: Probe acceleration (pre-rule KVM state for the record)
+        # Runs BEFORE the QEMU install below (no qemu binary needed) and
+        # before the 99-kvm4all rule: records the stock /dev/kvm ownership
+        # so the record shows what the KVM step below had to fix. The step
+        # must show root:kvm 0660 here and writable afterwards — if a future
+        # runner image ever ships a usable /dev/kvm, this line proves it.
+        run: |
+          ls -la /dev/kvm 2>&1 || echo "NO-KVM-DEVICE (see PR body)"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -1233,10 +1359,6 @@ jobs:
         with:
           name: dxp4800-host-release
           path: artifacts
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          name: dxp4800-tool-release
-          path: tool-artifacts
       - name: Prepare apt cache directory
         run: mkdir -p "${HOME}/.cache/apt-archives"
       - name: Restore apt package cache
@@ -1249,18 +1371,44 @@ jobs:
           restore-keys: |
             apt-debs-${{ runner.os }}-
       - name: Install QEMU test dependencies
+        # GitOps loop harness: boot + partition + btrfs/vfat setup + SSH/SCP
+        # probes, update.sh slot deploy (systemd-ukify + bootloader
+        # binaries), plus python3-yaml for the host-side converge runs.
+        # No mdadm (plain-partition disk).
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
-            install -y qemu-system-x86 ovmf btrfs-progs mdadm \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
-      - name: QEMU deploy-mechanism acceptance test
-        # Alpha.12 item 5 acceptance: the REAL public deploy mechanism
-        # (deploy/site-deploy.sh) deploys the image with dummy site
-        # values — slot-a boot, same-version slot-b switch, then a
-        # failing-gate slot-b that must fall back to slot-a. Tool
-        # tarballs ride a stub podman (the loader is real).
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: QEMU GitOps loop acceptance test
+        # Alpha.13 acceptance: the REAL converge/generate/early-boot code
+        # (no stubs in the boot path) through all seven scenarios —
+        # config-only converge, digest change, no-retry, broken YAML,
+        # missing system-persist, userdb login, path firing + StartLimit.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
         run: |
@@ -1268,17 +1416,18 @@ jobs:
           tars=(artifacts/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in artifacts/" >&2; exit 1; }
-          grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/mech-tar.sums \
+          grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/gitops-tar.sums \
             || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
-          echo "testing deploy mechanism from ${TARBALL}"
-          ./tests/qemu-mechanism-deploy-test.sh --tar "${TARBALL}" \
-            --sha256 /tmp/mech-tar.sums --tool-dir tool-artifacts --timeout 1200
-          rm -f /tmp/mech-tar.sums
+          echo "testing GitOps loop from ${TARBALL}"
+          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+            ./tests/qemu-gitops-test.sh --tar "${TARBALL}" \
+            --sha256 /tmp/gitops-tar.sums --timeout 1500
+          rm -f /tmp/gitops-tar.sums
       - name: Upload QEMU serial log on failure
         if: failure()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: qemu-serial-mechanism
+          name: qemu-serial-gitops
           path: qemu-artifacts/
           retention-days: 14
   # Tag-only publisher: downloads the EXACT artifacts the build job
@@ -1295,11 +1444,10 @@ jobs:
     needs:
       - lint
       - build
-      - tool-images
       - qemu-boot-md
       - qemu-deployed
       - qemu-hostid
-      - qemu-mechanism
+      - qemu-gitops
       - qemu-rollback-gate
       - qemu-rollback-panic
       - qemu-rollback-samever
@@ -1316,13 +1464,6 @@ jobs:
           pattern: dxp4800-host-*
           path: dist
           merge-multiple: true
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          # Tool image handoff (third artifact): the CI-built, load-proven
-          # tool tarballs. Kept separate (not merged) so the handoff
-          # checksums stay attributable to their own producer.
-          name: dxp4800-tool-release
-          path: dist-tools
       - name: Derive version from tag
         run: |
           set -euo pipefail
@@ -1339,9 +1480,8 @@ jobs:
           fi
       - name: Re-verify checksums after artifact handoff
         run: |
-          ls -l dist/ dist-tools/
+          ls -l dist/
           (cd dist && sha256sum -c SHA256SUMS)
-          (cd dist-tools && sha256sum -c SHA256SUMS.tools)
       - name: Stage and validate release assets
         run: |
           VERSION="${VERSION:?VERSION not set by tag check}"
@@ -1363,18 +1503,6 @@ jobs:
           else
             echo "error: no mkosi manifest (manifest-*.json) handed off" >&2; exit 1
           fi
-          # Tool image tarballs (same version line as the host payload):
-          # move the verified handoff into dist/ so the combined SHA256SUMS
-          # below covers exactly the published files — the site deploy
-          # verifies the tool tarballs against these very entries.
-          for tool in smart iscsi borg; do
-            TOOL_TAR="dxp4800-tool-${tool}_${VERSION}.tar.gz"
-            [[ -s "dist-tools/${TOOL_TAR}" ]] \
-              || { echo "error: missing handoff tool asset: dist-tools/${TOOL_TAR}" >&2; exit 1; }
-            mv "dist-tools/${TOOL_TAR}" "dist/${TOOL_TAR}"
-          done
-          rm -f dist-tools/SHA256SUMS.tools
-          rmdir dist-tools 2>/dev/null || true
           python3 -c "import json; json.load(open('dist/manifest-${VERSION}.json')); \
             json.load(open('dist/${SBOM}')); print('manifest + SBOM are valid JSON')"
           # The tarball (not the raw image) is the deployment payload; ship
@@ -1394,10 +1522,9 @@ jobs:
           echo "SKIP_RAW=${SKIP_RAW}" >> "${GITHUB_ENV}"
           # Publish a SHA256SUMS covering exactly the published files (the
           # handoff itself was already verified against the build-time file).
-          FILES=( "${TARBALL}" "${SBOM}" "manifest-${VERSION}.json"
-                  "dxp4800-tool-smart_${VERSION}.tar.gz"
-                  "dxp4800-tool-iscsi_${VERSION}.tar.gz"
-                  "dxp4800-tool-borg_${VERSION}.tar.gz" )
+          # OS assets only (alpha.13): tool images ship via GHCR, never
+          # as Release tarballs (no combined SHA256SUMS coupling).
+          FILES=( "${TARBALL}" "${SBOM}" "manifest-${VERSION}.json" )
           if [[ "${SKIP_RAW}" != "true" ]]; then FILES+=( "${RAWZST}" ); fi
           (cd dist && sha256sum "${FILES[@]}" > SHA256SUMS && cat SHA256SUMS)
           TARBALL_SHA="$(awk '$2 ~ /\.tar\.gz$/ {print $1}' dist/SHA256SUMS | head -n 1)"
@@ -1432,11 +1559,9 @@ jobs:
 
           - \`dxp4800-host_${VERSION}.tar.gz\` — slot deployment payload
             (the updater input; plain \`.tar\` stays accepted)
-          - \`dxp4800-tool-smart_${VERSION}.tar.gz\`,
-            \`dxp4800-tool-iscsi_${VERSION}.tar.gz\`,
-            \`dxp4800-tool-borg_${VERSION}.tar.gz\` — \`podman load\`-ready tool images
-            (smartmontools / LIO targetcli / borg); the site deploy loads them
-            from this Release and verifies them against SHA256SUMS
+          - Tool images (smart / iscsi / borg) ship via GHCR
+            (\`ghcr.io/chalharu/dxp4800-<app>:<app-version>\`, digest-pinned
+            in site.yaml); this Release carries no tool tarballs
           - \`dxp4800-host_${VERSION}.raw.zst\` — zstd-compressed disk image for QEMU / rescue use
             (omitted only if it exceeds the 2 GiB per-asset limit)
           - \`SHA256SUMS\` — checksums of every published asset (verify before deploying)
@@ -1459,9 +1584,6 @@ jobs:
             dist/SHA256SUMS
             "dist/sbom-${VERSION}.spdx.json"
             "dist/manifest-${VERSION}.json"
-            "dist/dxp4800-tool-smart_${VERSION}.tar.gz"
-            "dist/dxp4800-tool-iscsi_${VERSION}.tar.gz"
-            "dist/dxp4800-tool-borg_${VERSION}.tar.gz"
           )
           if [[ "${SKIP_RAW}" != "true" ]]; then
             ASSETS+=( "dist/dxp4800-host_${VERSION}.raw.zst" )

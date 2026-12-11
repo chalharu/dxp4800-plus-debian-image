@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""Single notify sender for the site (stdlib only, no extra packages).
+
+Sends a subject+body to mail (Gmail API users.messages.send, OAuth2
+refresh-token flow) and LINE Messaging API push (urllib). Used by
+zedlets, the gate watcher, the monthly report, and future callers —
+always via this CLI, never imported.
+
+Delivery is at-least-once: every notification is queued in an @persist
+outbox FIRST, and only removed after ALL channels succeed. Sending is
+attempted on every invocation (event time), plus by the boot flush unit
+and the monthly timer, so a reboot or a transient outage never loses one.
+
+Exit-code contract (consumed by gate-watch.py and the zedlet spool path —
+both advance their cursor / drop their spool ONLY on 0 or 1):
+
+  0 = the notification was queued AND the flush drained everything
+      (fully delivered; nothing remains).
+  1 = the notification was queued, but the flush could not drain
+      everything (outbox owns redelivery; safe to advance past it).
+  2 = died BEFORE enqueue (unreadable secrets file, missing keys, bad
+      arguments, unwritable outbox). Nothing was queued: the caller MUST
+      NOT advance — the same event has to be reprocessed after the fix.
+  other nonzero (uncaught exception, timeout) = treat as NOT enqueued:
+      the caller MUST NOT advance.
+
+`queue` never touches the network and needs no secrets, so it returns 0
+whenever the record hits disk (it is the spool-replay path when secrets
+are still broken: spool -> outbox now, deliver later via flush).
+
+Secrets and addresses come from the site notify.env (KEY=VALUE, mode 0600,
+populated from secrets/notify.sops.yaml — never committed, never logged):
+REPORT_EMAIL_FROM, REPORT_EMAIL_TO, GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET,
+GMAIL_REFRESH_TOKEN, LINE_CHANNEL_TOKEN, LINE_NOTIFY_ID. Optional
+overrides (same names with a NOTIFY_ prefix, plus NOTIFY_SECRETS_FILE /
+NOTIFY_OUTBOX_DIR) win over the file, which is how the fixture tests
+point at stub servers. The Gmail token/API endpoints default to Google
+and are overridable for tests via GMAIL_TOKEN_URL / GMAIL_API_URL
+(environment only, never committed).
+
+Mail transport (least privilege, owner decision 2026-12-08): the Gmail
+API with the send-to-self-only `gmail.send.self` OAuth scope — never SMTP, never an
+app password (an app password can read the whole mailbox via IMAP, while
+`gmail.send.self` can only send to self and is revocable per client). The sender
+exchanges the refresh token for a short-lived access token on every
+flush, keeps the token in process memory only, and never logs it.
+
+Usage:
+    notify-send.py send --subject "S" [--body TEXT | --body-file F]
+        [--tag T] [--dry-run]
+    notify-send.py queue --subject "S" ...   (enqueue only, no send attempt)
+    notify-send.py flush [--dry-run]         (attempt every queued record)
+"""
+
+import argparse
+import base64
+import json
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+from email.message import EmailMessage
+
+SCHEMA = 1
+LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
+LINE_BODY_LIMIT = 4000
+GMAIL_TOKEN_URL_DEFAULT = "https://oauth2.googleapis.com/token"
+GMAIL_API_URL_DEFAULT = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
+NET_TIMEOUT = 30
+
+DEFAULT_SECRETS = "/run/dxp4800/secrets/notify.env"
+DEFAULT_OUTBOX = "/persist/dxp4800-notify/outbox"
+
+SECRET_KEYS = (
+    "REPORT_EMAIL_FROM",
+    "REPORT_EMAIL_TO",
+    "GMAIL_CLIENT_ID",
+    "GMAIL_CLIENT_SECRET",
+    "GMAIL_REFRESH_TOKEN",
+    "LINE_CHANNEL_TOKEN",
+    "LINE_NOTIFY_ID",
+)
+
+
+def die(msg):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def load_config(secrets_path):
+    """Read KEY=VALUE secrets file, overlaid by NOTIFY_* environment."""
+    conf = {}
+    try:
+        with open(secrets_path, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key = key.strip()
+                value = value.strip().strip("'").strip('"')
+                if key:
+                    conf[key] = value
+    except OSError as exc:
+        die(f"cannot read secrets file {secrets_path}: {exc}")
+    for key in SECRET_KEYS:
+        override = os.environ.get("NOTIFY_" + key)
+        if override is not None:
+            conf[key] = override
+    return conf
+
+
+def check_config(conf, need_mail=True):
+    """Fail closed on missing values. Never prints the values themselves."""
+    missing = []
+    if need_mail:
+        for key in (
+            "REPORT_EMAIL_FROM",
+            "REPORT_EMAIL_TO",
+            "GMAIL_CLIENT_ID",
+            "GMAIL_CLIENT_SECRET",
+            "GMAIL_REFRESH_TOKEN",
+        ):
+            if not conf.get(key):
+                missing.append(key)
+    if not conf.get("LINE_CHANNEL_TOKEN") or not conf.get("LINE_NOTIFY_ID"):
+        missing.append("LINE_CHANNEL_TOKEN/LINE_NOTIFY_ID")
+    if missing:
+        die(f"notify not configured, missing: {', '.join(missing)} (see secrets/notify.sops.yaml)")
+
+
+def gmail_token_url(conf=None):
+    return (
+        os.environ.get("GMAIL_TOKEN_URL")
+        or os.environ.get("NOTIFY_GMAIL_TOKEN_URL")
+        or (conf or {}).get("GMAIL_TOKEN_URL")
+        or GMAIL_TOKEN_URL_DEFAULT
+    )
+
+
+def gmail_api_url(conf=None):
+    return (
+        os.environ.get("GMAIL_API_URL")
+        or os.environ.get("NOTIFY_GMAIL_API_URL")
+        or (conf or {}).get("GMAIL_API_URL")
+        or GMAIL_API_URL_DEFAULT
+    )
+
+
+def line_url():
+    return os.environ.get("NOTIFY_LINE_URL") or LINE_PUSH_URL
+
+
+def get_access_token(conf):
+    """Exchange the refresh token for a short-lived access token.
+
+    The token lives in process memory only (never persisted, never
+    logged). Any failure raises: the caller treats it as a post-enqueue
+    send failure (exit 1, outbox retries) — including invalid_grant
+    (revoked refresh token).
+    """
+    form = urllib.parse.urlencode(
+        {
+            "client_id": conf["GMAIL_CLIENT_ID"],
+            "client_secret": conf["GMAIL_CLIENT_SECRET"],
+            "refresh_token": conf["GMAIL_REFRESH_TOKEN"],
+            "grant_type": "refresh_token",
+        }
+    ).encode("ascii")
+    req = urllib.request.Request(
+        gmail_token_url(conf),
+        data=form,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=NET_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"token exchange failed ({type(exc).__name__})") from exc
+    token = data.get("access_token") if isinstance(data, dict) else None
+    if not token:
+        # Only the error CODE is surfaced (e.g. invalid_grant); the body
+        # is never logged because it travels next to secret material.
+        err = data.get("error") if isinstance(data, dict) else None
+        raise RuntimeError(f"token exchange refused ({err or 'no access_token'})")
+    return token
+
+
+def send_mail(conf, subject, body):
+    """Send one mail via the Gmail API. Raises on failure; never logs secrets."""
+    msg = EmailMessage()
+    msg["From"] = conf["REPORT_EMAIL_FROM"]
+    msg["To"] = conf["REPORT_EMAIL_TO"]
+    msg["Subject"] = subject
+    msg.set_content(body or "")
+    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+    token = get_access_token(conf)  # process memory only, never logged
+    payload = json.dumps({"raw": raw}).encode("utf-8")
+    req = urllib.request.Request(
+        gmail_api_url(conf),
+        data=payload,
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=NET_TIMEOUT) as resp:
+        resp.read()
+
+
+def send_line(conf, body):
+    """Push one LINE message. Raises on any failure; never logs the token."""
+    payload = json.dumps(
+        {
+            "to": conf["LINE_NOTIFY_ID"],
+            "messages": [{"type": "text", "text": (body or "")[:LINE_BODY_LIMIT]}],
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        line_url(),
+        data=payload,
+        headers={
+            "Authorization": "Bearer " + conf["LINE_CHANNEL_TOKEN"],
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=NET_TIMEOUT) as resp:
+        resp.read()
+
+
+def outbox_path(outbox_dir, record_id):
+    safe = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in record_id)
+    return os.path.join(outbox_dir, safe + ".json")
+
+
+def enqueue(outbox_dir, subject, body, tag):
+    """Queue first (at-least-once): the record hits disk before any send."""
+    os.makedirs(outbox_dir, exist_ok=True)
+    record_id = f"{int(time.time())}-{os.getpid()}-{tag or 'manual'}"
+    record = {
+        "schema": SCHEMA,
+        "id": record_id,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "subject": subject,
+        "body": body or "",
+        "tag": tag or "",
+        "attempts": 0,
+    }
+    tmp = outbox_path(outbox_dir, record_id) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, ensure_ascii=False, sort_keys=True)
+        fh.write("\n")
+        # Durability (at-least-once means on-disk, not in page cache): a
+        # power loss between enqueue and the next btrfs commit must never
+        # lose a queued mail. Same fsync discipline as the converge
+        # receipts (updater/site_converge.py write_receipt).
+        try:
+            fh.flush()
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
+    os.replace(tmp, outbox_path(outbox_dir, record_id))
+    try:
+        dirfd = os.open(outbox_dir, os.O_DIRECTORY)
+    except OSError:
+        return record_id
+    try:
+        os.fsync(dirfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dirfd)
+    return record_id
+
+
+def list_queued(outbox_dir):
+    try:
+        names = sorted(os.listdir(outbox_dir))
+    except OSError:
+        return []
+    records = []
+    for name in names:
+        if not name.endswith(".json") or name.endswith(".tmp"):
+            continue
+        path = os.path.join(outbox_dir, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                records.append((path, json.load(fh)))
+        except (OSError, ValueError):
+            continue
+    return records
+
+
+def try_send_one(conf, path, record):
+    """Attempt both channels; delete only on full success. Returns ok bool."""
+    ok_mail = ok_line = False
+    try:
+        send_mail(conf, record.get("subject", "(no subject)"), record.get("body", ""))
+        ok_mail = True
+    except Exception as exc:  # noqa: BLE001 - transport redacted below
+        print(f"notify: mail FAILED (gmail-api: {type(exc).__name__})")
+    try:
+        send_line(
+            conf, f"{record.get('subject', '')}\n{record.get('body', '')}"
+        )
+        ok_line = True
+    except Exception as exc:  # noqa: BLE001 - transport redacted below
+        print(f"notify: LINE FAILED ({type(exc).__name__})")
+    if ok_mail and ok_line:
+        try:
+            os.unlink(path)
+        except OSError as exc:
+            print(f"notify: sent but cannot drop outbox {path}: {exc}")
+            return False
+        return True
+    try:
+        record["attempts"] = int(record.get("attempts", 0)) + 1
+        with open(path + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(record, fh, ensure_ascii=False, sort_keys=True)
+            fh.write("\n")
+        os.replace(path + ".tmp", path)
+    except OSError as exc:
+        print(f"notify: cannot update outbox {path}: {exc}")
+    return False
+
+
+def cmd_send(args, conf, outbox_dir):
+    body = args.body
+    if args.body_file:
+        try:
+            with open(args.body_file, encoding="utf-8") as fh:
+                body = fh.read()
+        except OSError as exc:
+            die(f"cannot read --body-file: {exc}")
+    if args.dry_run:
+        queued = list_queued(outbox_dir)
+        print(
+            f"[dry-run] would queue subject={args.subject!r} ({len(body or '')} bytes body) "
+            f"then flush {len(queued)} queued record(s); no network, no outbox change"
+        )
+        return 0
+    # Enqueue failures (unwritable @persist, read-only slot) are
+    # pre-enqueue deaths: exit 2 so callers hold their cursor/spool.
+    # An uncaught traceback would exit 1 and look like "queued", which
+    # would silently drop the event — never let that happen.
+    try:
+        record_id = enqueue(outbox_dir, args.subject, body or "", args.tag)
+    except OSError as exc:
+        die(f"cannot enqueue notification: {exc}")
+    print(f"notify: queued {record_id}")
+    return cmd_flush(args, conf, outbox_dir)
+
+
+def cmd_queue(args, conf, outbox_dir):
+    body = args.body
+    if args.body_file:
+        try:
+            with open(args.body_file, encoding="utf-8") as fh:
+                body = fh.read()
+        except OSError as exc:
+            die(f"cannot read --body-file: {exc}")
+    if args.dry_run:
+        print(f"[dry-run] would queue subject={args.subject!r}; no outbox change")
+        return 0
+    try:
+        record_id = enqueue(outbox_dir, args.subject, body or "", args.tag)
+    except OSError as exc:
+        die(f"cannot enqueue notification: {exc}")
+    print(f"notify: queued {record_id}")
+    return 0
+
+
+def cmd_flush(args, conf, outbox_dir):
+    if args.dry_run:
+        queued = list_queued(outbox_dir)
+        print(
+            f"[dry-run] would attempt {len(queued)} queued record(s); "
+            "no network, no outbox change"
+        )
+        return 0
+    queued = list_queued(outbox_dir)
+    if not queued:
+        print("notify: outbox empty, nothing to send")
+        return 0
+    sent = 0
+    for path, record in queued:
+        if try_send_one(conf, path, record):
+            sent += 1
+            print(f"notify: sent {record.get('id', '?')}")
+        else:
+            print(f"notify: kept {record.get('id', '?')} (will retry next flush)")
+    print(
+        f"notify: flush done ({sent}/{len(queued)} sent, {len(queued) - sent} remain queued)"
+    )
+    return 0 if sent == len(queued) else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--secrets",
+        default=None,
+        help="notify.env path (default /run/dxp4800/secrets/notify.env "
+        "or $NOTIFY_SECRETS_FILE)",
+    )
+    parser.add_argument(
+        "--outbox",
+        default=None,
+        help="outbox dir (default /persist/dxp4800-notify/outbox "
+        "or $NOTIFY_OUTBOX_DIR)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the plan; change nothing, contact nothing",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("send", "queue"):
+        p = sub.add_parser(name, help="enqueue (+send for send)")
+        p.add_argument("--subject", required=True)
+        group = p.add_mutually_exclusive_group()
+        group.add_argument("--body", default="")
+        group.add_argument("--body-file")
+        p.add_argument("--tag", default="")
+    sub.add_parser("flush", help="attempt every queued record")
+    args = parser.parse_args(argv)
+
+    secrets_path = (
+        args.secrets or os.environ.get("NOTIFY_SECRETS_FILE") or DEFAULT_SECRETS
+    )
+    outbox_dir = args.outbox or os.environ.get("NOTIFY_OUTBOX_DIR") or DEFAULT_OUTBOX
+    conf = load_config(secrets_path)
+    if args.command in ("send", "flush"):
+        check_config(conf)
+    if args.command == "send":
+        return cmd_send(args, conf, outbox_dir)
+    if args.command == "queue":
+        return cmd_queue(args, conf, outbox_dir)
+    return cmd_flush(args, conf, outbox_dir)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
