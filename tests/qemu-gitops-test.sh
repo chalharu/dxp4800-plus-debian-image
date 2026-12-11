@@ -693,26 +693,29 @@ echo "PASS: scenario 1 — smart boot-want service enabled (generator wants)"
 # M-3 revised (2026-12-12): declaration-only TZ edit takes effect with no
 # base redeploy (generation-canonical symlink via live remount rewrite,
 # even on ro slots; v257 single-readlink display, no bind file).
-# Round-trip Asia/Tokyo -> UTC -> Asia/Tokyo, proving timedatectl follows
-# the generation without a reboot or redeploy.
+# Round-trip Asia/Tokyo -> Europe/London -> Asia/Tokyo, proving
+# timedatectl follows the generation without a reboot or redeploy
+# (schema requires Area/Location form, so bare UTC is not a valid
+# round-trip target — fail-closed refusal is the correct product
+# behavior, proven by the schema negative tests).
 RC_BEFORE="$(receipt_count)"
-ssh_root "sed -i 's/timezone: Asia\/Tokyo/timezone: UTC/' /persist/user-persist/site.yaml" \
-    || { echo "FAIL: scenario 1 (M-3) — cannot stage UTC timezone" >&2; exit 1; }
+ssh_root "sed -i 's/timezone: Asia\/Tokyo/timezone: Europe\/London/' /persist/user-persist/site.yaml" \
+    || { echo "FAIL: scenario 1 (M-3) — cannot stage Europe/London timezone" >&2; exit 1; }
 wait_receipt_count "${RC_BEFORE}" 120 || exit 1
 TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
-[[ "${TZ_NOW}" == "UTC" ]] \
-    || { echo "FAIL: scenario 1 (M-3) — timedatectl reports '${TZ_NOW}' after TZ-only edit, want UTC (no redeploy)" >&2;
+[[ "${TZ_NOW}" == "Europe/London" ]] \
+    || { echo "FAIL: scenario 1 (M-3) — timedatectl reports '${TZ_NOW}' after TZ-only edit, want Europe/London (no redeploy)" >&2;
          echo "--- M-3 triage:" >&2;
-         ssh_root "readlink /etc/localtime && cmp -s /etc/localtime /usr/share/zoneinfo/UTC && echo BYTES-UTC || echo BYTES-NOT-UTC" >&2 || true;
+         ssh_root "readlink /etc/localtime && cmp -s /etc/localtime /usr/share/zoneinfo/Europe/London && echo BYTES-LONDON || echo BYTES-NOT-LONDON" >&2 || true;
          ssh_root "findmnt -n -o OPTIONS /; btrfs property get -ts / ro 2>&1 || echo NO-BTRFS-GET" >&2 || true;
          ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); conv=[f for f in fs if 'unit-failed' not in f]; d=json.load(open(conv[-1])); print('LAST-CONVERGE-RECEIPT', conv[-1]); print(' changed:', d.get('changed')); print(' refused:', d.get('refused')); print(' notes:', d.get('notes')); print(' notify:', d.get('notify'))\"" >&2 || true;
          ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 40" >&2 || true;
          exit 1; }
-ssh_root "cmp -s /etc/localtime /usr/share/zoneinfo/UTC" \
-    || { echo "FAIL: scenario 1 (M-3) — /etc/localtime bytes not UTC after TZ-only edit" >&2; exit 1; }
-echo "PASS: scenario 1 (M-3) — TZ-only edit to UTC effective with no base redeploy (bind-mounted)"
+ssh_root "cmp -s /etc/localtime /usr/share/zoneinfo/Europe/London" \
+    || { echo "FAIL: scenario 1 (M-3) — /etc/localtime bytes not Europe/London after TZ-only edit" >&2; exit 1; }
+echo "PASS: scenario 1 (M-3) — TZ-only edit to Europe/London effective with no base redeploy (live remount rewrite)"
 RC_BEFORE="$(receipt_count)"
-ssh_root "sed -i 's/timezone: UTC/timezone: Asia\/Tokyo/' /persist/user-persist/site.yaml" \
+ssh_root "sed -i 's/timezone: Europe\/London/timezone: Asia\/Tokyo/' /persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 1 (M-3) — cannot restore Asia/Tokyo timezone" >&2; exit 1; }
 wait_receipt_count "${RC_BEFORE}" 120 || exit 1
 TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
