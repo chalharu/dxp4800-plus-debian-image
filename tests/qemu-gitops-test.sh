@@ -1213,6 +1213,18 @@ wait_for_part "${LOOP}p2" \
 "${SUDO[@]}" mkdir -p "${WORK}/mnt9"
 "${SUDO[@]}" mount "${LOOP}p2" "${WORK}/mnt9" \
     || { echo "FAIL: scenario 9 — cannot mount the stopped disk" >&2; exit 1; }
+# Boot-4 triage from the stopped disk (no SSH exists in the degraded
+# boot, so this is the only converge-failure evidence): receipts written
+# by the boot-time run, outbox subjects queued, gate verdict, and the
+# broken declaration tail. Diagnosable from the job log, not just serial.
+echo "SCEN9-STOPPED-DISK-TRIAGE receipts:" || true
+"${SUDO[@]}" ls -la "${WORK}/mnt9/@persist/dxp4800-converge/receipts/" 2>&1 | tail -n 8 || true
+"${SUDO[@]}" python3 -c "import json,glob; fs=sorted(glob.glob('${WORK}/mnt9/@persist/dxp4800-converge/receipts/*.json')); print('STOPPED-RECEIPTS total:', len(fs)); [print('STOPPED-RECEIPT', f.split('/')[-1], 'changed:', __import__('json').load(open(f)).get('changed'), 'refused:', __import__('json').load(open(f)).get('refused'), 'notify:', __import__('json').load(open(f)).get('notify')) for f in fs[-4:]]" 2>&1 || true
+echo "SCEN9-STOPPED-DISK-TRIAGE outbox:" || true
+"${SUDO[@]}" ls "${WORK}/mnt9/@persist/dxp4800-notify/outbox/" 2>&1 | tail -n 10 || true
+"${SUDO[@]}" grep -rh '\"subject\":' "${WORK}/mnt9/@persist/dxp4800-notify/outbox/" 2>/dev/null | tail -n 10 || true
+echo "SCEN9-STOPPED-DISK-TRIAGE gate tail:" || true
+"${SUDO[@]}" tail -n 4 "${WORK}/mnt9/@persist/dxp4800-boot-gate.jsonl" 2>&1 | cut -c1-300 || true
 "${SUDO[@]}" cp "${WORK}/site-good9.yaml" "${WORK}/mnt9/@persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 9 — cannot restore the declaration on disk" >&2; exit 1; }
 "${SUDO[@]}" rm -f "${WORK}/mnt9/@persist/user-persist/site.yaml.good9"
