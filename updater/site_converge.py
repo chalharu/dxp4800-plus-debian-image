@@ -904,6 +904,44 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     # Fixture or production symlink text (absolute: valid from /etc and
     # from any hook dir; v257 single-readlink display needs a symlink,
     # never a bind-mounted file — proven 2026-12-11).
+    def _tz_make_slot_writable() -> bool:
+        """Brief rw window for the live TZ rewrite (no base redeploy).
+
+        The ro state is the btrfs subvolume property — a mount remount
+        alone cannot clear it (proven 2026-12-11). Clear the subvol flag
+        (same toggle update.sh uses for deploys) AND remount rw.
+        """
+        if shutil.which("btrfs") is not None:
+            with contextlib.suppress(OSError):
+                subprocess.run(
+                    ["btrfs", "property", "set", "-ts", "/", "ro", "false"],
+                    capture_output=True,
+                    check=False,
+                )
+        return (
+            subprocess.run(
+                ["mount", "-o", "remount,rw", "/"],
+                capture_output=True,
+                check=False,
+            ).returncode
+            == 0
+        )
+
+    def _tz_restore_slot_readonly() -> None:
+        if shutil.which("btrfs") is not None:
+            with contextlib.suppress(OSError):
+                subprocess.run(
+                    ["btrfs", "property", "set", "-ts", "/", "ro", "true"],
+                    capture_output=True,
+                    check=False,
+                )
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                ["mount", "-o", "remount,ro", "/"],
+                capture_output=True,
+                check=False,
+            )
+
     want_link = f"/usr/share/zoneinfo/{want_tz}"
     tz_drifted = not _tz_bytes_match()
     if (
@@ -983,10 +1021,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                                 f"effective timezone fixed on quiet path: {want_tz}"
                             )
                         except OSError:
-                            _remounted = subprocess.run(
-                                ["mount", "-o", "remount,rw", "/"],
-                                capture_output=True, check=False,
-                            ).returncode == 0
+                            _tz_make_slot_writable()
                             try:
                                 if os.path.islink(tz_etc_link) or os.path.exists(tz_etc_link):
                                     os.remove(tz_etc_link)
@@ -1016,11 +1051,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                                         f"(want {want_tz})"
                                     )
                             finally:
-                                if _remounted:
-                                    subprocess.run(
-                                        ["mount", "-o", "remount,ro", "/"],
-                                        capture_output=True, check=False,
-                                    )
+                                _tz_restore_slot_readonly()
                     else:
                         receipt["notes"].append(
                             f"live timezone skipped: {want_target} absent on this host"
@@ -1389,10 +1420,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     )
                     tz_rebound = True
                 except OSError:
-                    _remounted = subprocess.run(
-                        ["mount", "-o", "remount,rw", "/"],
-                        capture_output=True, check=False,
-                    ).returncode == 0
+                    _tz_make_slot_writable()
                     try:
                         _tz_symlink_rewrite()
                         receipt["notes"].append(
@@ -1422,11 +1450,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                                 f"(want {want_tz})"
                             )
                     finally:
-                        if _remounted:
-                            subprocess.run(
-                                ["mount", "-o", "remount,ro", "/"],
-                                capture_output=True, check=False,
-                            )
+                        _tz_restore_slot_readonly()
             else:
                 receipt["notes"].append(
                     f"live timezone skipped: {zone_file} absent on this host"
