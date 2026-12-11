@@ -701,7 +701,12 @@ ssh_root "sed -i 's/timezone: Asia\/Tokyo/timezone: UTC/' /persist/user-persist/
 wait_receipt_count "${RC_BEFORE}" 120 || exit 1
 TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
 [[ "${TZ_NOW}" == "UTC" ]] \
-    || { echo "FAIL: scenario 1 (M-3) — timedatectl reports '${TZ_NOW}' after TZ-only edit, want UTC (no redeploy)" >&2; exit 1; }
+    || { echo "FAIL: scenario 1 (M-3) — timedatectl reports '${TZ_NOW}' after TZ-only edit, want UTC (no redeploy)" >&2;
+         echo "--- M-3 triage:" >&2;
+         ssh_root "readlink /etc/localtime && cmp -s /etc/localtime /usr/share/zoneinfo/UTC && echo BYTES-UTC || echo BYTES-NOT-UTC" >&2 || true;
+         ssh_root "findmnt -n -o OPTIONS /; btrfs property get -ts / ro 2>&1 || echo NO-BTRFS-GET" >&2 || true;
+         ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); print('LAST-RECEIPT', fs[-1]); print(' changed:', d.get('changed')); print(' notes:', d.get('notes'))\"" >&2 || true;
+         exit 1; }
 ssh_root "cmp -s /etc/localtime /usr/share/zoneinfo/UTC" \
     || { echo "FAIL: scenario 1 (M-3) — /etc/localtime bytes not UTC after TZ-only edit" >&2; exit 1; }
 echo "PASS: scenario 1 (M-3) — TZ-only edit to UTC effective with no base redeploy (bind-mounted)"

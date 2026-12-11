@@ -657,6 +657,12 @@ ssh_root "test -f /persist/dxp4800-converge/pending-base.json" \
 ssh_root "ls /efi/EFI/Linux/*slot-b+*.efi >/dev/null 2>&1" \
     || { echo "FAIL: scenario 9c — no counted slot-b trial UKI after dispatch" >&2; exit 1; }
 echo "PASS: scenario 9c — counted trial dispatched to slot-b (shared generation healthy)"
+# Flush the freshly deployed trial UKI out of the guest page cache before
+# the SIGTERM kill below: a stopped-disk surgery that cannot see the file
+# would fail the fault injection itself (not the product). update.sh does
+# not fsync the ESP; the settle sleep covers the block layer.
+ssh_root "sync" 2>/dev/null || true
+sleep 20
 # Fault injection: stopped-disk rebuild of the counted trial UKI with
 # rdinit nowhere (rollback-B method: true pre-userspace panic, boot
 # counting preserved via the same UKI filename + embedded .osrel).
