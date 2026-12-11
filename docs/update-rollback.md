@@ -64,6 +64,13 @@ installs the site network configuration into the slot's
 zoneinfo by early boot) — same writable moment, same fail-closed
 validation (a set-but-empty `NETWORK_DIR`, a non-plain `TIMEZONE`, or
 zoneinfo missing from the deployed slot aborts the deploy).
+Transition (alpha.14): a slot deployed by a pre-alpha.14 updater keeps
+its baked direct zoneinfo link (the deploy-time updater is the RUNNING
+image's, so the indirection lands one base update later). The declared
+zone is still correct on such a slot — the updater bakes it from the
+same declaration — and early-config/converge already maintain the
+`/run` link, so the next base deploy activates the indirection with no
+further converge.
 A site `.network` file sorts before the image default `20-igc.network`,
 so for an interface both match the site file wins (networkd applies the
 lexically first match); unmatched interfaces still use the image default.

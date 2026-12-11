@@ -101,9 +101,13 @@ cleanup() {
     "${SUDO[@]}" rm -rf "${WORK}" 2>/dev/null || rm -rf "${WORK}" || true
 }
 save_artifact() {
-    if [[ -n "${QEMU_ARTIFACT_DIR:-}" && -f "${SERIAL_LOG}" ]]; then
+    if [[ -n "${QEMU_ARTIFACT_DIR:-}" ]]; then
         mkdir -p "${QEMU_ARTIFACT_DIR}"
-        cp "${SERIAL_LOG}" "${QEMU_ARTIFACT_DIR}/gitops-serial.log"
+        # Serial 1 covers boots 1-4; a second QEMU instance (post-repair)
+        # writes serial 2. Ship both when present.
+        for f in "${WORK}"/serial*.log; do
+            [[ -f "${f}" ]] && cp "${f}" "${QEMU_ARTIFACT_DIR}/"
+        done
     fi
 }
 trap 'save_artifact; cleanup' EXIT
@@ -1103,6 +1107,14 @@ echo "PASS: scenario 8 — first boot from a placed declaration converges genera
 
 # ============ scenario 9 (degraded boot fails the gate, then heals) ========
 echo "==> scenario 9: unconvergeable declaration + no generation must fail the gate"
+# Save the good declaration host-side first: site.yaml is 0600 root
+# (fetcher-staged), so capture it via the privileged probe, not scp.
+# Boot 4 has no SSH (closed default), so the repair below is host-side
+# disk surgery — never a serial-console login.
+ssh_root "cat /persist/user-persist/site.yaml" > "${WORK}/site-good9.yaml" 2>/dev/null \
+    || { echo "FAIL: scenario 9 — cannot back up the declaration" >&2; exit 1; }
+[[ -s "${WORK}/site-good9.yaml" ]] \
+    || { echo "FAIL: scenario 9 — declaration backup is empty" >&2; exit 1; }
 # Back up the good declaration, then break it (kept file, broken content)
 # and wipe the generation: converge cannot run, early-config degrades,
 # and the gate must FAIL instead of blessing an unmanageable boot.
@@ -1136,31 +1148,65 @@ echo "PASS: scenario 9 — degraded boot failed the gate (no bless, fail-closed)
 ssh_admin "true" >/dev/null 2>&1 \
     && { echo "FAIL: scenario 9 — admin SSH should be impossible with no generation" >&2; exit 1; } \
     || echo "PASS: scenario 9 — no admin login from the degraded boot (closed default kept)"
-# Repair in place (path-unit converge heals without a reboot), then reboot
-# into boot 5 and prove health plus the persisted fail record.
-# NOTE: the path unit fires on the restore; wait for the heal receipt.
-RC_BEFORE="$(receipt_count)"
-ssh_root "cp /persist/user-persist/site.yaml.good9 /persist/user-persist/site.yaml"
-wait_receipt_count "${RC_BEFORE}" 300 || exit 1
-ssh_root "test -L /persist/system-persist/current" \
-    || { echo "FAIL: scenario 9 — repair converge created no generation" >&2; exit 1; }
-echo "PASS: scenario 9 — repaired declaration converged (path drive, no reboot)"
-REBOOTS_BEFORE="$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)"
-ssh_root "reboot" >/dev/null 2>&1 || true
-REBOOT_BY=$((SECONDS + 120))
-while [[ "$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)" -le "${REBOOTS_BEFORE}" ]]; do
-    if (( SECONDS >= REBOOT_BY )); then
-        echo "FAIL: scenario 9 — repair reboot never initiated" >&2; exit 1
-    fi
-    sleep 5
-done
-wait_boot_count 4 "${TIMEOUT}" || exit 1
+# Settle for the host-side read: the gate verdict and the outbox enqueue
+# are fsynced at record time, but give QEMU's block layer a moment to
+# propagate the flush before the SIGTERM kill below.
+sleep 20
+# Repair is host-side surgery on the stopped disk (no SSH exists to do it
+# in place — that impossibility is the closed default under test).
+# wait_for_part first: losetup -P returns before udev creates the
+# partition nodes, and an early mount dies under set -e with NO
+# diagnostic (silent exit 1 — the tag-run flake shape). Guard + diagnose
+# every step so a recurrence is catchable from the job log.
+kill "${QEMU_PID}" 2>/dev/null || true
+wait "${QEMU_PID}" 2>/dev/null || true
+QEMU_PID=""
+LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")"
+wait_for_part "${LOOP}p2" \
+    || { echo "FAIL: scenario 9 — stopped-disk partition never appeared" >&2; exit 1; }
+"${SUDO[@]}" mkdir -p "${WORK}/mnt9"
+"${SUDO[@]}" mount "${LOOP}p2" "${WORK}/mnt9" \
+    || { echo "FAIL: scenario 9 — cannot mount the stopped disk" >&2; exit 1; }
+"${SUDO[@]}" cp "${WORK}/site-good9.yaml" "${WORK}/mnt9/@persist/user-persist/site.yaml" \
+    || { echo "FAIL: scenario 9 — cannot restore the declaration on disk" >&2; exit 1; }
+"${SUDO[@]}" rm -f "${WORK}/mnt9/@persist/user-persist/site.yaml.good9"
+if "${SUDO[@]}" grep -qF 'no usable system-persist generation' "${WORK}/mnt9/@persist/dxp4800-boot-gate.jsonl" 2>/dev/null; then
+    echo "PASS: scenario 9 — gate fail verdict persisted in the boot-gate log"
+else
+    echo "FAIL: scenario 9 — gate fail record missing from the stopped disk (contents:)" >&2
+    "${SUDO[@]}" tail -n 5 "${WORK}/mnt9/@persist/dxp4800-boot-gate.jsonl" 2>&1 | cut -c1-300 >&2 || true
+    "${SUDO[@]}" umount "${WORK}/mnt9" 2>/dev/null || true
+    "${SUDO[@]}" losetup -d "${LOOP}" 2>/dev/null || true
+    LOOP=""
+    exit 1
+fi
+"${SUDO[@]}" umount "${WORK}/mnt9" 2>/dev/null \
+    || { echo "FAIL: scenario 9 — cannot unmount the fixed disk" >&2; exit 1; }
+"${SUDO[@]}" losetup -d "${LOOP}" 2>/dev/null || true
+LOOP=""
+echo "PASS: scenario 9 — declaration restored on disk (repair surgery done)"
+# Boot 5: fresh QEMU start on the repaired disk (the pre-repair instance
+# was stopped for surgery). A new serial file keeps the per-boot markers
+# unambiguous; the artifact step ships both logs.
+SERIAL_LOG="${WORK}/serial2.log"
+# shellcheck disable=SC2086
+qemu-system-x86_64 \
+    -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
+    -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
+    -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd" \
+    -drive "file=${RAW},format=raw,if=virtio" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22,hostfwd=tcp:127.0.0.1:${SSHPORT2}-:2222" \
+    -device virtio-net-pci,netdev=net0 \
+    -nographic -serial "file:${SERIAL_LOG}" &
+QEMU_PID=$!
+wait_boot_count 1 "${TIMEOUT}" || exit 1
 wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
 echo "PASS: scenario 9 — repaired boot healthy again (SSH up)"
-# Persisted proofs over SSH (no disk surgery): the gate log still carries
-# the boot-4 fail record (fail-closed verdict survived), the degraded mail
-# reached the outbox (PB-6 arrival), the boot-time converge failure left
-# its loud notify (receipt + outbox), and the cursor advanced (no re-mail).
+# Persisted proofs over SSH (post-repair): the gate log still carries
+# the boot-4 fail record (fail-closed verdict survived the repair), the
+# degraded mail reached the outbox (PB-6 arrival), the boot-time converge
+# failure left its loud notify (receipt + outbox), and the cursor
+# advanced (no re-mail).
 ssh_root "grep -qF 'no usable system-persist generation' /persist/dxp4800-boot-gate.jsonl" \
     || { echo "FAIL: scenario 9 — gate fail record missing from the log" >&2; exit 1; }
 echo "PASS: scenario 9 — gate fail verdict persisted in the boot-gate log"
