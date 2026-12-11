@@ -1770,9 +1770,8 @@ ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen
 [[ -s /tmp/scen9c-receipts-before.log ]] || { echo "FAIL: scenario 9c — receipts baseline empty" >&2; exit 1; }
 ssh_root "wc -l < /persist/dxp4800-boot-gate.jsonl 2>/dev/null || echo 0" > /tmp/scen9c-gatelines-before.log 2>/dev/null \
     || { echo "FAIL: scenario 9c — cannot capture gate baseline" >&2; exit 1; }
-PANIC_BEFORE="$(grep -c "Kernel panic" "${SERIAL_LOG}" 2>/dev/null || true)"
-OK_BEFORE="$(grep -cF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
-FAIL9C_BEFORE="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
+# NOTE: serial baselines for panics/OK/FAIL are taken AFTER the switch to
+# serial4 (new file starts empty) — counts here are absolute, not deltas.
 # Dispatch a real trial to slot-b (production path, file:// seed) while
 # the shared generation stays HEALTHY (no wipe, no declaration break —
 # unlike 9/9b). The path unit is stopped for the dispatch (default-URL
@@ -1863,12 +1862,11 @@ while true; do
     _PANICS_NOW="$(grep -c "Kernel panic" "${SERIAL_LOG}" 2>/dev/null || true)"
     _OK_NOW="$(grep -cF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
     _FAIL9C_NOW="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
-    _PANICS_NEW=$((_PANICS_NOW - PANIC_BEFORE))
-    if [[ "${_PANICS_NEW}" -ge 3 && "${_OK_NOW}" -gt "${OK_BEFORE}" && "${_FAIL9C_NOW}" -eq "${FAIL9C_BEFORE}" ]]; then
+    if [[ "${_PANICS_NOW}" -ge 3 && "${_OK_NOW}" -ge 1 && "${_FAIL9C_NOW}" -eq 0 ]]; then
         break
     fi
     if (( SECONDS >= PANIC9C_BY )); then
-        echo "FAIL: scenario 9c — panic->fallback->healthy loop never completed (panics_new=${_PANICS_NEW} ok=${_OK_NOW}/${OK_BEFORE} fail=${_FAIL9C_NOW}/${FAIL9C_BEFORE})" >&2
+        echo "FAIL: scenario 9c — panic->fallback->healthy loop never completed (panics=${_PANICS_NOW} ok=${_OK_NOW} fail=${_FAIL9C_NOW})" >&2
         exit 1
     fi
     kill -0 "${QEMU_PID}" 2>/dev/null || { echo "FAIL: scenario 9c — qemu died mid-scenario" >&2; exit 1; }
