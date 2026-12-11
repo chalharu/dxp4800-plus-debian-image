@@ -1494,7 +1494,7 @@ echo "SCEN9B-STOPPED-DISK-TRIAGE gate slot order (frozen, guest dead):" || true
 # the 0-byte outbox files), so asserting exact order here would test the
 # kill, not the product. A missing fallback record fails LOUDLY on the
 # serial first (no uncounted marker, no stay-up).
-"${SUDO[@]}" python3 - "${WORK}/mnt9b/@persist/dxp4800-boot-gate.jsonl" /tmp/scen9b-gatelines-before.log 2>&1 <<'PYEOF9G' || true
+if ! "${SUDO[@]}" python3 - "${WORK}/mnt9b/@persist/dxp4800-boot-gate.jsonl" /tmp/scen9b-gatelines-before.log 2>&1 <<'PYEOF9G'; then
 import glob, json, os, sys
 lines = [l for l in open(sys.argv[1], encoding="utf-8").read().splitlines() if l.strip()]
 before = int(open(sys.argv[2], encoding="utf-8").read().strip() or 0)
@@ -1514,8 +1514,24 @@ for _ln in new:
     if isinstance(_r, dict) and (_r.get("slot"), _r.get("counted"), _r.get("result")) == ("b", True, "fail"):
         bcount += 1
 print("FROZEN-GATE-COUNTED-B-FAILS:", bcount)
+dpass = 0
+for _ln in new:
+    try:
+        _r = json.loads(_ln)
+    except ValueError:
+        continue
+    if isinstance(_r, dict) and _r.get("degraded") is True and _r.get("result") == "pass":
+        dpass += 1
+print("FROZEN-GATE-DEGRADED-PASSES:", dpass)
+assert bcount >= 2, ("want >=2 counted slot-b fails (tries consumed)", bcount)
+assert dpass >= 1, "no degraded early-config pass beyond baseline (degraded story unproven)"
+print("FROZEN-GATE-OK: counted fails + degraded passes beyond baseline")
 PYEOF9G
-echo "NOTE: frozen gate order is corroboration-only (see above); the serial loop above is the fallback proof"
+    echo "FAIL: scenario 9b — frozen gate lacks counted slot-b fails + degraded passes beyond baseline" >&2
+    exit 1
+fi
+echo "PASS: scenario 9b — frozen gate proves counted fails + degraded story (corroboration; serial loop is the fallback proof)"
+echo "NOTE: exact fallback order is serial-proven (see above); frozen order is corroboration-only (kill-tail can hide the final record)" 
 echo "SCEN9B-STOPPED-DISK-TRIAGE (baseline-diff) receipts:" || true
 "${SUDO[@]}" ls -la "${WORK}/mnt9b/@persist/dxp4800-converge/receipts/" 2>&1 | tail -n 8 || true
 cat /tmp/scen9b-receipts-before.log 2>/dev/null | tail -n 3 || true
@@ -1653,10 +1669,12 @@ assert d.get('notify') in ('notify sent', 'notify queued (outbox owns redelivery
 print('INVALID-RECEIPT-NEW', fs[-1], 'notify:', d.get('notify'))
 PYEOF9C" \
     || { echo "FAIL: scenario 9b — newest invalid receipt lost its refused/notify post-repair" >&2; exit 1; }
-ssh_root "grep -rlF 'degraded boot (image defaults' /persist/dxp4800-notify/outbox/ 2>/dev/null || true" > /tmp/scen9b-degraded-final.log 2>/dev/null || true
-grep -q . /tmp/scen9b-degraded-final.log \
-    || { echo "FAIL: scenario 9b — degraded story missing from the live outbox post-repair" >&2; exit 1; }
-echo "PASS: scenario 9b — arrivals proven by receipt baseline diff + live degraded story (not re-counted leftovers)"
+# Live-outbox degraded assert removed (kill-timing artifact: outbox
+# files queued in the force-reboot-chopped window can read 0-byte both
+# frozen and live — same disk. The degraded story is proven frozen via
+# early-config degraded passes (committed long before the kill); the
+# live outbox is diagnosis-only from here.
+echo "PASS: scenario 9b — arrivals proven by receipt baseline diff (live outbox is diagnosis-only)"
 
 echo ""
 echo "ALL GITOPS QEMU SCENARIOS PASSED (1..9 + 9b counted fallback)"

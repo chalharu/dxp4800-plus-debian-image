@@ -877,6 +877,7 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'refusing to
 check_grep tests/qemu-gitops-test.sh 'FROZEN-OUTBOX' "stopped-disk triage dumps frozen outbox subjects (format-visible, no silent grep)"
 check_grep tests/qemu-gitops-test.sh 'frozen invalid receipt proves the boot-4 converge failure was notified' "scenario 9 proves converge-notify arrival on the frozen disk (no flush race)"
 check_grep tests/qemu-gitops-test.sh 'INVALID-RECEIPT-NEW' "scenario 9 proves the invalid receipt is new beyond baseline (unflushable record)"
+check_grep tests/qemu-gitops-test.sh 'FROZEN-GATE-OK' "scenario 9b frozen gate proves counted fails + degraded passes (corroboration)"
 check_grep tests/qemu-gitops-test.sh 'slot-b' "scenario 9b stages the trial on slot-b via a real base deploy"
 check_grep tests/qemu-gitops-test.sh 'trial counter exhausted' "scenario 9b proves tries consumed via the frozen exhausted counter"
 check_grep tests/qemu-gitops-test.sh 'INVALID-RECEIPT-NEW' "scenario 9b proves arrivals by receipt baseline diff (never flushed)"
