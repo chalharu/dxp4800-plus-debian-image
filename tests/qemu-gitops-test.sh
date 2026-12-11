@@ -1015,16 +1015,26 @@ ssh_admin "true" >/dev/null 2>&1 \
 # this point is not asserted over SSH: the serial marker above plus the
 # gate-log record below are the degraded-boot proofs.
 # The gate log lives on the (now SSH-less) disk: stop QEMU, mount host-side.
+# wait_for_part first: losetup -P returns before udev creates the partition
+# nodes, and an early mount dies under set -e with NO diagnostic (silent
+# exit 1 — the tag-run flake shape). Guard + diagnose every step below so a
+# recurrence is catchable from the job log, not just the serial.
 kill "${QEMU_PID}" 2>/dev/null || true
 wait "${QEMU_PID}" 2>/dev/null || true
 QEMU_PID=""
 LOOP2="$("${SUDO[@]}" losetup --show -fP "${RAW}")"
+wait_for_part "${LOOP2}p2" \
+    || { echo "FAIL: scenario 5 — stopped-disk partition never appeared" >&2; exit 1; }
 "${SUDO[@]}" mkdir -p "${WORK}/mnt2"
-"${SUDO[@]}" mount "${LOOP2}p2" "${WORK}/mnt2"
+"${SUDO[@]}" mount "${LOOP2}p2" "${WORK}/mnt2" \
+    || { echo "FAIL: scenario 5 — cannot mount the stopped disk" >&2; exit 1; }
 if "${SUDO[@]}" grep -qF '"degraded": true' "${WORK}/mnt2/@persist/dxp4800-boot-gate.jsonl" 2>/dev/null; then
     echo "PASS: scenario 5 — degradation recorded in the boot-gate log"
 else
-    echo "FAIL: scenario 5 — no degraded record in the boot-gate log" >&2; exit 1
+    echo "FAIL: scenario 5 — no degraded record in the boot-gate log (disk contents:)" >&2
+    "${SUDO[@]}" ls -la "${WORK}/mnt2/@persist/" 2>&1 | head -20 >&2 || true
+    "${SUDO[@]}" tail -n 5 "${WORK}/mnt2/@persist/dxp4800-boot-gate.jsonl" 2>&1 | cut -c1-300 >&2 || true
+    exit 1
 fi
 # PB-6 arrival proofs (host-side, the disk is stopped): the degraded mail
 # sits in the notify outbox (at-least-once enqueue precedes the flush, so
@@ -1045,7 +1055,10 @@ fi
 if "${SUDO[@]}" python3 -c "import json; d=json.load(open('${WORK}/mnt2/@persist/dxp4800-notify/gate-cursor.json')); assert d.get('index', 0) > 0, d" 2>/dev/null; then
     echo "PASS: scenario 5 (PB-6) — gate cursor advanced past the degraded story"
 else
-    echo "FAIL: scenario 5 (PB-6) — gate cursor did not advance" >&2; exit 1
+    echo "FAIL: scenario 5 (PB-6) — gate cursor did not advance (disk contents:)" >&2
+    "${SUDO[@]}" cat "${WORK}/mnt2/@persist/dxp4800-notify/gate-cursor.json" 2>&1 | head -5 >&2 || true
+    "${SUDO[@]}" ls -la "${WORK}/mnt2/@persist/dxp4800-notify/" 2>&1 | head -12 >&2 || true
+    exit 1
 fi
 "${SUDO[@]}" umount "${WORK}/mnt2" 2>/dev/null || true
 "${SUDO[@]}" losetup -d "${LOOP2}" 2>/dev/null || true
