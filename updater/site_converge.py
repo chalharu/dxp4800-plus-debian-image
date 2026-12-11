@@ -1214,65 +1214,10 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         )
 
     # --- prune images only under disk pressure, oldest unused first ---
-    # PM-6: prune failures are LOUD (receipt refused + notify + nonzero
-    # exit), never a quiet note on a success receipt. A host that cannot
-    # free a pressured store must page the operator, not look healthy.
-    try:
-        usage = shutil.disk_usage("/var/lib/containers")
-    except OSError as exc:
-        receipt["notes"].append(f"prune skipped (store unreadable: {exc})")
-        usage = None
-    if usage is not None:
-        pct = round(100 * usage.used / usage.total)
-        threshold = data["prune"]["disk_pressure_threshold_percent"]
-        if pct >= threshold:
-            note = f"container store at {pct}% >= {threshold}%; pruning oldest first"
-            log(note)
-            receipt["notes"].append(note)
-            try:
-                listed = run_cmd(
-                    [
-                        PODMAN,
-                        "images",
-                        "--filter",
-                        "dangling=true",
-                        "--format",
-                        "{{.ID}} {{.CreatedAt}}",
-                    ],
-                    "list dangling",
-                )
-                rows = sorted(
-                    (
-                        line.split(None, 1)
-                        for line in listed.stdout.splitlines()
-                        if line.split()
-                    ),
-                    key=lambda parts: parts[1] if len(parts) > 1 else "",
-                )
-                receipt["notes"].append(
-                    "dangling images (oldest first): "
-                    + "; ".join(" ".join(parts) for parts in rows)
-                )
-            except RuntimeError as exc:
-                return _fail(
-                    f"prune: cannot list dangling images ({exc})",
-                    "dxp4800 converge failed (image prune)",
-                )
-            # Oldest-unused-first is the mechanism, not the listing: delete
-            # one image at a time from the oldest, so a receipt that claims
-            # "oldest first" describes the deletion order (a blanket
-            # `image prune -f` would delete newest-first-or-arbitrary while
-            # claiming otherwise).
-            for parts in rows:
-                image_id = parts[0]
-                try:
-                    run_cmd([PODMAN, "rmi", image_id], f"prune {image_id}")
-                    receipt["notes"].append(f"pruned oldest-unused: {image_id}")
-                except RuntimeError as exc:
-                    return _fail(
-                        f"prune: image prune failed ({exc})",
-                        "dxp4800 converge failed (image prune)",
-                    )
+    # Stops as soon as the store recovers (see prune_oldest_first); a
+    # receipt that claims pressure describes a still-pressured store.
+    if _prune_under_pressure(data, receipt, _fail) is None:
+        return 1
 
     write_state(DECLARATION_FILE, {"sha": yaml_sha})
     write_state(APPS_FILE, {"enabled": want_enabled, "images": want_images})
@@ -1282,6 +1227,97 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     )
     path = write_receipt(f"converge-{stamp}.json", receipt)
     log(f"converged (receipt {path})")
+    return 0
+
+
+def store_usage_percent(path: str = "/var/lib/containers") -> int | None:
+    """Container-store usage percent, or None when unreadable (PM-6: the
+    caller records the skip loudly on the receipt, never silently)."""
+    try:
+        usage = shutil.disk_usage(path)
+    except OSError:
+        return None
+    if not usage.total:
+        return None
+    return round(100 * usage.used / usage.total)
+
+
+def prune_oldest_first(
+    run: callable,
+    usage_pct: callable,
+    threshold: int,
+    receipt_notes: list,
+) -> str | None:
+    """Delete dangling images oldest-first until the store recovers below
+    the threshold. Returns None on success, or an error string (loud:
+    the caller fails the converge, never reports a pressured host as
+    healthy). The recovery check runs after EVERY removal: a receipt that
+    claims pressure must describe a store that is still pressured.
+    `run` executes argv (raising RuntimeError on failure) so fixtures
+    can drive the loop without podman; `usage_pct` reports the current
+    store usage percent.
+    """
+    try:
+        listed = run(
+            ["images", "--filter", "dangling=true", "--format", "{{.ID}} {{.CreatedAt}}"],
+            "list dangling",
+        )
+    except RuntimeError as exc:
+        return f"prune: cannot list dangling images ({exc})"
+    rows = sorted(
+        (line.split(None, 1) for line in listed.splitlines() if line.split()),
+        key=lambda parts: parts[1] if len(parts) > 1 else "",
+    )
+    receipt_notes.append(
+        "dangling images (oldest first): " + "; ".join(" ".join(parts) for parts in rows)
+    )
+    # Oldest-unused-first is the mechanism, not the listing: delete one
+    # image at a time from the oldest, so a receipt that claims "oldest
+    # first" describes the deletion order (a blanket `image prune -f`
+    # would delete newest-first-or-arbitrary while claiming otherwise).
+    for parts in rows:
+        image_id = parts[0]
+        try:
+            run(["rmi", image_id], f"prune {image_id}")
+        except RuntimeError as exc:
+            return f"prune: image prune failed ({exc})"
+        receipt_notes.append(f"pruned oldest-unused: {image_id}")
+        # Stop as soon as the store recovers: deleting every dangling
+        # image when the first removal already cleared the pressure
+        # destroys the local image cache for no reason.
+        pct = usage_pct()
+        if pct is not None and pct < threshold:
+            note = f"store recovered to {pct}% < {threshold}%; stopping prune"
+            receipt_notes.append(note)
+            break
+    return None
+
+
+def _prune_under_pressure(data: dict, receipt: dict, _fail: callable) -> int | None:
+    """Prune entry for _converge: checks pressure, delegates the loop to
+    prune_oldest_first, fails loudly on errors. Returns None on the loud
+    failure path (the caller already returned), else 0."""
+    # PM-6: prune failures are LOUD (receipt refused + notify + nonzero
+    # exit), never a quiet note on a success receipt. A host that cannot
+    # free a pressured store must page the operator, not look healthy.
+    pct = store_usage_percent()
+    if pct is None:
+        receipt["notes"].append("prune skipped (store unreadable)")
+        return 0
+    threshold = data["prune"]["disk_pressure_threshold_percent"]
+    if pct < threshold:
+        return 0
+    note = f"container store at {pct}% >= {threshold}%; pruning oldest first"
+    log(note)
+    receipt["notes"].append(note)
+
+    def _run(argv: list[str], what: str) -> str:
+        return run_cmd([PODMAN, *argv], what).stdout
+
+    problem = prune_oldest_first(_run, store_usage_percent, threshold, receipt["notes"])
+    if problem is not None:
+        _fail(problem, "dxp4800 converge failed (image prune)")
+        return None
     return 0
 
 

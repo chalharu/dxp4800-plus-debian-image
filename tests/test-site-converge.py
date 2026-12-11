@@ -702,5 +702,79 @@ class ConvergeCase(unittest.TestCase):
         self.assertIn("not pinned", proc.stdout)
 
 
+class PruneCase(unittest.TestCase):
+    """prune_oldest_first: oldest-first order + stop-on-recovery (alpha.14).
+
+    The loop deletes one dangling image at a time and re-checks pressure
+    after every removal: the first recovery stops the prune, so a receipt
+    that claims pressure describes a store that is still pressured.
+    """
+
+    def _run(self, calls, listing, fail_on=None):
+        def fake(argv, what):
+            calls.append(list(argv))
+            if argv[0] == "images":
+                return listing
+            if fail_on is not None and argv[1] == fail_on:
+                raise RuntimeError("rmi boom")
+            return ""
+
+        return fake
+
+    def test_stops_when_store_recovers(self):
+        import site_converge
+
+        calls = []
+        notes = []
+        usage = iter([90, 40])
+        err = site_converge.prune_oldest_first(
+            self._run(calls, "aaa 2024-01-01\nbbb 2024-02-01\nccc 2024-03-01\n"),
+            lambda: next(usage),
+            85,
+            notes,
+        )
+        self.assertIsNone(err)
+        self.assertEqual(
+            [c[1] for c in calls if c[0] == "rmi"], ["aaa", "bbb"]
+        )
+        self.assertTrue(any("recovered to 40%" in n for n in notes))
+
+    def test_drains_when_pressure_persists(self):
+        import site_converge
+
+        calls = []
+        notes = []
+        err = site_converge.prune_oldest_first(
+            self._run(calls, "bbb 2024-02-01\naaa 2024-01-01\n"),
+            lambda: 99,
+            85,
+            notes,
+        )
+        self.assertIsNone(err)
+        # Listing order is newest-first; deletion must be oldest-first.
+        self.assertEqual(
+            [c[1] for c in calls if c[0] == "rmi"], ["aaa", "bbb"]
+        )
+
+    def test_rmi_failure_is_loud(self):
+        import site_converge
+
+        calls = []
+        notes = []
+        err = site_converge.prune_oldest_first(
+            self._run(calls, "aaa 2024-01-01\n", fail_on="aaa"),
+            lambda: 99,
+            85,
+            notes,
+        )
+        self.assertIsNotNone(err)
+        self.assertIn("prune: image prune failed", err)
+
+    def test_unreadable_store_reports_none(self):
+        import site_converge
+
+        self.assertIsNone(site_converge.store_usage_percent("/nonexistent-dxp4800-path"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
