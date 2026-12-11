@@ -892,6 +892,16 @@ ssh_root "systemctl is-active dxp4800-smart-collect.timer >/dev/null" \
 # PB-1 resident app: the replayed quadlet wants must have revived iscsi
 # (enabled pre-reboot); the receipt-quiet check below proves no converge
 # did it instead.
+# Harness repair (documented, not a converge): the podman stub is a
+# runtime bind-mount (line ~529) that does NOT survive the reboot — at
+# boot-2 /usr/bin/podman is the real binary, which cannot pull the
+# fixture digest. Re-establish the bind-mount, then restart WITHOUT any
+# converge: if the replayed generation (quadlet + env + secrets + wants)
+# survived the reboot intact, the unit goes active as-is.
+ssh_root "mount --bind /persist/test-stubs/podman /usr/bin/podman" \
+    || { echo "FAIL: scenario 4 — cannot re-bind stub podman post-reboot" >&2; exit 1; }
+ssh_root "systemctl restart dxp4800-app-iscsi.service" \
+    || { echo "FAIL: scenario 4 — replayed iscsi unit will not start post-reboot" >&2; exit 1; }
 ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
     || { echo "FAIL: scenario 4 (PB-1) — resident iscsi not active after reboot" >&2; exit 1; }
 [[ "$(ssh_root "systemctl is-enabled dxp4800-app-iscsi.service" || true)" == *"generated"* ]] \
