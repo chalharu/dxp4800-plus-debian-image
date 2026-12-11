@@ -252,9 +252,14 @@ names because the fetch allowlist carries exactly those files:
 `/run/dxp4800/localtime`, early boot aims it at the generation's
 zoneinfo (validated, logged, never fatal), and converge maintains the
 same link live — so a timezone-only change applies without a reboot on
-a read-only slot, maintenance timers interpret the declared zone from
-first boot, and `timedatectl` reports the declared zone. Until a
-generation exists, the image default (UTC) stays in effect.
+a read-only slot and maintenance timers interpret the declared zone
+from first boot. `timedatectl` resolves `/etc/localtime` with a single
+readlink, so a bare indirection would display empty on a correct host —
+the slot cmdline therefore also carries
+`systemd.setenv=SYSTEMD_ETC_LOCALTIME=/run/dxp4800/localtime`, which
+points timedated (display and `set-timezone` writes) at the same link
+early-config aims. Until a generation exists, the image default (UTC)
+stays in effect.
 
 ## Declared-item consumption matrix
 

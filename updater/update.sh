@@ -382,6 +382,16 @@ fi
 # (An oops is deliberately NOT escalated: oops=panic would reboot-loop a
 # blessed slot on a flaky driver with no counter to stop it.)
 CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=${TARGET_SUBVOL},degraded ro console=ttyS0,115200n8 rd.emergency=reboot panic=60"
+# Timezone display bridge (alpha.14 §2): timedated resolves /etc/localtime
+# with a SINGLE readlink, so the /run indirection (/etc/localtime ->
+# /run/dxp4800/localtime) would read as "no zone" and `timedatectl` would
+# show empty on an otherwise correct host. Pointing timedated at the
+# indirection target via the manager environment makes the display (and
+# `timedatectl set-timezone` writes) follow the same link early-config
+# aims every boot — while glibc (timers, date) keeps following the full
+# /etc/localtime chain. A path, never a secret, so the world-readable
+# /proc/cmdline exposure is fine.
+CMDLINE="${CMDLINE} systemd.setenv=SYSTEMD_ETC_LOCALTIME=/run/dxp4800/localtime"
 # Site/test hook for extra kernel parameters (appended verbatim). The image
 # default stays untouched; e.g. QEMU harnesses blacklist the virtual
 # CD-ROM here (its empty-media probes stall udev coldplug past the device

@@ -807,6 +807,8 @@ check_grep updater/update.sh 'seed_slot_hostid' "updater seeds @persist/hostid f
 check_grep updater/update.sh 'never overwritten' "updater never overwrites @persist/hostid"
 check_grep updater/update.sh 'DXP4800_HOSTID_SRC' "updater seeding is hermetic-testable (test hook)"
 check_grep updater/update.sh 'etc/localtime' "updater links the slot localtime indirection"
+check_grep updater/update.sh 'systemd\.setenv=SYSTEMD_ETC_LOCALTIME=/run/dxp4800/localtime' "updater bridges timedated at the /run indirection (single-readlink display)"
+check_grep tests/qemu-deployed-slot-test.sh 'SYSTEMD_ETC_LOCALTIME' "deployed-slot test proves the timedated bridge on the slot cmdline"
 check_grep updater/update.sh '/run/dxp4800/localtime' "updater aims the slot localtime at the /run indirection"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'dxp4800-early-config: timezone ' "early-config aims the /run localtime link at the declared zoneinfo"
 check_grep updater/update.sh 'etc/systemd/network' "updater installs site network files into the slot"
