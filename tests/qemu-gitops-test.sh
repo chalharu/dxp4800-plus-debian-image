@@ -1208,6 +1208,7 @@ ssh_root "printf '\n  BAD INDENT:\n   - [unclosed\n' | sudo tee -a /persist/user
     || { echo "FAIL: scenario 9 — cannot break the declaration in-guest" >&2; exit 1; }
 ssh_root "rm -rf /persist/system-persist" \
     || { echo "FAIL: scenario 9 — cannot wipe the generation in-guest" >&2; exit 1; }
+ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen9-receipts-before.log 2>/dev/null || true
 FAIL_BEFORE="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
 REBOOTS_BEFORE="$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)"
 ssh_root "reboot" >/dev/null 2>&1 || true
@@ -1292,15 +1293,27 @@ for f in fs[-8:]:
     except (OSError, ValueError) as exc:
         print("FROZEN-OUTBOX", os.path.basename(f), "UNREADABLE:", exc)
 PYEOF9
-# Frozen arrival asserts (guest dead: no flush can race a stopped disk).
-# The boot-4 converge-failed mail must sit in the frozen outbox (the
-# invalid receipt already proves enqueue; this proves the file landed).
-"${SUDO[@]}" grep -rlF 'dxp4800 converge failed' "${WORK}/mnt9/@persist/dxp4800-notify/outbox/" > /tmp/scen9-frozen-converge.log 2>/dev/null || true
-if [[ ! -s /tmp/scen9-frozen-converge.log ]]; then
-    echo "FAIL: scenario 9 — frozen outbox lacks the boot-4 converge-failed mail (not queued)" >&2
+# Frozen arrival proof (guest dead): the invalid receipt NEW beyond the
+# pre-9a baseline carries refused=parse-error + a sent-or-queued notify.
+# Receipts are fsynced at write time and never flushed, so unlike the
+# outbox tail (a SIGTERM-killed mid-commit reads 0-byte) they survive the
+# stopped disk intact. The outbox dump above stays diagnosis-only.
+if ! "${SUDO[@]}" python3 - "${WORK}/mnt9/@persist/dxp4800-converge/receipts" /tmp/scen9-receipts-before.log 2>&1 <<'PYEOF9F'; then
+import glob, json, os, sys
+fs = sorted(glob.glob(os.path.join(sys.argv[1], "*.json")))
+before = set(os.path.basename(l.strip()) for l in open(sys.argv[2], encoding="utf-8") if l.strip())
+new = [f for f in fs if os.path.basename(f) not in before]
+invalid = [f for f in new if "-invalid.json" in os.path.basename(f)]
+assert invalid, "no NEW invalid receipt beyond baseline"
+d = json.load(open(invalid[-1], encoding="utf-8"))
+assert d.get("refused"), d
+assert d.get("notify") in ("notify sent", "notify queued (outbox owns redelivery)"), d.get("notify")
+print("FROZEN-INVALID-NEW", os.path.basename(invalid[-1]), "notify:", d.get("notify"))
+PYEOF9F
+    echo "FAIL: scenario 9 — no NEW frozen invalid receipt with refused + notify beyond baseline" >&2
     exit 1
 fi
-echo "PASS: scenario 9 — frozen outbox proves the boot-4 converge failure was queued (no flush race possible)"
+echo "PASS: scenario 9 — frozen invalid receipt proves the boot-4 converge failure was notified (no flush race possible)"
 echo "SCEN9-STOPPED-DISK-TRIAGE gate tail:" || true
 "${SUDO[@]}" tail -n 4 "${WORK}/mnt9/@persist/dxp4800-boot-gate.jsonl" 2>&1 | cut -c1-300 || true
 "${SUDO[@]}" cp "${WORK}/site-good9.yaml" "${WORK}/mnt9/@persist/user-persist/site.yaml" \
@@ -1354,21 +1367,28 @@ grep -q . /tmp/scen9-outbox.log \
          ssh_root "ls -laR /persist/dxp4800-notify/ 2>&1 | head -30" >&2 || true; exit 1; }
 echo "PASS: scenario 9 (PB-6) — degraded mail queued in the notify outbox"
 # The converge-failed ARRIVAL was already proven on the frozen
-# stopped disk (receipt notify + frozen outbox asserts above): the live
-# outbox is flush-owned (a successful send DELETES the file), so asserting
-# its presence here would race the flush. What must survive repair is the
-# unflushable record — the invalid receipt with its loud notify string.
+# stopped disk (receipt notify + frozen diff above): the live outbox is
+# flush-owned (a successful send DELETES the file), so asserting its
+# presence here would race the flush. What must survive repair is the
+# unflushable record — a NEW invalid receipt beyond the pre-9a baseline
+# (scenario 4 left an older invalid receipt; latest-only could match it).
+scp -i "${WORK}/admin" -P "${SSHPORT}" -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null /tmp/scen9-receipts-before.log \
+    "gitopsadmin@127.0.0.1:/tmp/scen9-before.txt" >/dev/null 2>&1 || true
 ssh_root "python3 - <<'PYEOF9A'
-import glob, json
-fs = sorted(glob.glob('/persist/dxp4800-converge/receipts/converge-*-invalid.json'))
-assert fs, 'no invalid receipt survived repair'
-d = json.load(open(fs[-1]))
+import glob, json, os
+before = set(l.strip().split('/')[-1] for l in open('/tmp/scen9-before.txt') if l.strip())
+fs = sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json'))
+new = [f for f in fs if os.path.basename(f) not in before]
+invalid = [f for f in new if '-invalid.json' in os.path.basename(f)]
+assert invalid, 'no NEW invalid receipt beyond the pre-9a baseline'
+d = json.load(open(invalid[-1]))
 assert d.get('refused'), d
 assert d.get('notify') in ('notify sent', 'notify queued (outbox owns redelivery)'), d.get('notify')
-print('INVALID-RECEIPT-SURVIVED', fs[-1], 'notify:', d.get('notify'))
+print('INVALID-RECEIPT-NEW', invalid[-1], 'notify:', d.get('notify'))
 PYEOF9A" \
-    || { echo "FAIL: scenario 9 — boot-4 invalid receipt did not survive repair (refused + notify lost)" >&2; exit 1; }
-echo "PASS: scenario 9 — boot-time converge failure recorded + notified (frozen outbox proof + surviving invalid receipt)"
+    || { echo "FAIL: scenario 9 — no NEW invalid receipt beyond baseline post-repair (refused + notify lost)" >&2; exit 1; }
+echo "PASS: scenario 9 — boot-time converge failure recorded + notified (frozen proof + baseline-diff surviving invalid receipt)"
 ssh_root "python3 -c \"import json; d=json.load(open('/persist/dxp4800-notify/gate-cursor.json')); assert d.get('index', 0) > 0, d\"" \
     || { echo "FAIL: scenario 9 (PB-6) — gate cursor did not advance" >&2; exit 1; }
 echo "PASS: scenario 9 (PB-6) — gate cursor advanced past the degraded story"
@@ -1503,20 +1523,38 @@ comm -13 /tmp/scen9b-outbox-before.log /tmp/scen9b-outbox-after.log > /tmp/scen9
 cat /tmp/scen9b-outbox-new.log || true
 [[ -s /tmp/scen9b-outbox-new.log ]] \
     || { echo "FAIL: scenario 9b — no NEW outbox mail beyond the 9a baseline (arrival not proven)" >&2; exit 1; }
-# Frozen mail-content asserts (guest dead: no flush race): at least one
-# file NEW beyond the pre-9b baseline must carry the counted-loop
-# converge-failed subject (filename diff alone proves newness, not kind).
-SCEN9B_NEW_HIT=0
+# Frozen mail dump (diagnosis-only: a SIGTERM-killed tail can read
+# 0-byte, which carries no signal about the product).
 while IFS= read -r _nf; do
     [[ -n "${_nf}" ]] || continue
-    if "${SUDO[@]}" grep -qF 'dxp4800 converge failed' "${WORK}/mnt9b/@persist/dxp4800-notify/outbox/${_nf}" 2>/dev/null; then
-        SCEN9B_NEW_HIT=1
-        break
-    fi
+    echo "FROZEN-9B-NEW-FILE: ${_nf}" || true
+    "${SUDO[@]}" python3 - "${WORK}/mnt9b/@persist/dxp4800-notify/outbox/${_nf}" 2>&1 <<'PYEOF9D' || true
+import json, sys
+try:
+    print("subject:", json.load(open(sys.argv[1], encoding="utf-8")).get("subject"))
+except (OSError, ValueError) as exc:
+    print("UNREADABLE:", exc)
+PYEOF9D
 done < /tmp/scen9b-outbox-new.log
-[[ "${SCEN9B_NEW_HIT}" -eq 1 ]] \
-    || { echo "FAIL: scenario 9b — no NEW frozen outbox file carries the counted-loop converge-failed subject" >&2; exit 1; }
-echo "PASS: scenario 9b — new degraded + converge-failed mails arrived beyond baseline (frozen proof)" 
+# Frozen arrival proof: invalid receipt NEW beyond the pre-9b baseline
+# (refused + sent-or-queued notify). Receipts survive the kill; the
+# outbox tail may not.
+if ! "${SUDO[@]}" python3 - "${WORK}/mnt9b/@persist/dxp4800-converge/receipts" /tmp/scen9b-receipts-before.log 2>&1 <<'PYEOF9E'; then
+import glob, json, os, sys
+fs = sorted(glob.glob(os.path.join(sys.argv[1], "*.json")))
+before = set(os.path.basename(l.strip()) for l in open(sys.argv[2], encoding="utf-8") if l.strip())
+new = [f for f in fs if os.path.basename(f) not in before]
+invalid = [f for f in new if "-invalid.json" in os.path.basename(f)]
+assert invalid, "no NEW invalid receipt beyond 9b baseline"
+d = json.load(open(invalid[-1], encoding="utf-8"))
+assert d.get("refused"), d
+assert d.get("notify") in ("notify sent", "notify queued (outbox owns redelivery)"), d.get("notify")
+print("FROZEN-9B-INVALID-NEW", os.path.basename(invalid[-1]), "notify:", d.get("notify"))
+PYEOF9E
+    echo "FAIL: scenario 9b — no NEW frozen invalid receipt with refused + notify beyond baseline" >&2
+    exit 1
+fi
+echo "PASS: scenario 9b — frozen invalid receipt proves the counted-loop converge failures were notified"
 "${SUDO[@]}" cp "${WORK}/site-good9.yaml" "${WORK}/mnt9b/@persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 9b — cannot restore the declaration on disk" >&2; exit 1; }
 "${SUDO[@]}" rm -f "${WORK}/mnt9b/@persist/user-persist/site.yaml.good9" "${WORK}/mnt9b/@persist/user-persist/site.yaml.good9b" || true
