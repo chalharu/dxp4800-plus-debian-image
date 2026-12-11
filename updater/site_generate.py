@@ -619,9 +619,11 @@ def gen_notify(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
 
 
 def gen_timezone(data: dict) -> dict[str, tuple[bytes, int]]:
-    """Timezone is consumed two ways: early boot applies it best-effort via
-    timedatectl (recorded, never fatal), and the next base slot deploy bakes
-    it via update.sh TIMEZONE (converger passes it from the declaration).
+    """Timezone is consumed two ways: early boot aims the /run localtime
+    indirection at it (the slot's /etc/localtime is a deploy-baked link to
+    /run/dxp4800/localtime, so the declared zone is effective from early
+    boot on a read-only slot), and converge maintains the same link live.
+    The deploy validates TIMEZONE against the slot's zoneinfo (update.sh).
     """
     tz = data["system"]["timezone"]
     return {"timezone": ((tz + "\n").encode(), 0o644)}

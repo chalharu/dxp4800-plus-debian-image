@@ -38,8 +38,10 @@ signing keys (build-time only, never written into the slot), the `POOLS`
 list (written into the slot as `/etc/dxp4800/zfs-pools.conf` for the boot
 health gate), `MOUNTPOINT_DIRS` (skeleton directories created in the slot),
 `NETWORK_DIR` (site `.network` files installed into the slot's
-`/etc/systemd/network/`), `TIMEZONE` (zoneinfo name linked as the slot's
-`/etc/localtime`), and `HOSTNAME` (written into the slot's
+`/etc/systemd/network/`), `TIMEZONE` (a zoneinfo name, e.g.
+`Asia/Tokyo`, validated against the slot's zoneinfo; the deploy links
+the slot's `/etc/localtime` at `/run/dxp4800/localtime` and early boot
+aims that indirection at the declared zone — alpha.14 §2), and `HOSTNAME` (written into the slot's
 `/etc/hostname`; the slot's `/etc/hosts` is aligned only when it
 references the image default name — the stock image carries no such
 reference). `--ssh-key`
@@ -57,9 +59,11 @@ before anything changes (fail closed, dry-run included).
 `NETWORK_DIR` (same site file, a directory of `<name>.network` files)
 installs the site network configuration into the slot's
 `/etc/systemd/network/`, and `TIMEZONE` (a zoneinfo name, e.g.
-`Asia/Tokyo`) links the slot's `/etc/localtime` — same writable moment,
-same fail-closed validation (a set-but-empty `NETWORK_DIR`, a non-plain
-`TIMEZONE`, or zoneinfo missing from the deployed slot aborts the deploy).
+`Asia/Tokyo`) arms the slot's `/etc/localtime` indirection
+(`/etc/localtime` -> `/run/dxp4800/localtime`, aimed at the declared
+zoneinfo by early boot) — same writable moment, same fail-closed
+validation (a set-but-empty `NETWORK_DIR`, a non-plain `TIMEZONE`, or
+zoneinfo missing from the deployed slot aborts the deploy).
 A site `.network` file sorts before the image default `20-igc.network`,
 so for an interface both match the site file wins (networkd applies the
 lexically first match); unmatched interfaces still use the image default.

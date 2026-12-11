@@ -32,6 +32,7 @@ seed_generation() { # $1 = gen name
     mkdir -p "${gen}"/{network,userdb,keys,gate,defaults,modprobe,timers,services,secrets,quadlets}
     printf '[Match]\nName=enp6s0\n' > "${gen}/network/10-site-enp6s0.network"
     printf 'nas102\n' > "${gen}/hostname"
+    printf 'Asia/Tokyo\n' > "${gen}/timezone"
     printf '{"userName":"siteadmin","uid":1600}\n' > "${gen}/userdb/siteadmin.user"
     # UID alias for DropIn by-ID lookup (same content, numeric stem).
     printf '{"userName":"siteadmin","uid":1600}\n' > "${gen}/userdb/1600.user"
@@ -55,6 +56,11 @@ seed_generation gen-aaa
 grep -q "applied generation gen-aaa" "${TMP}/out1" || fail "happy: no applied note"
 [[ "$(cat "${RUN}/systemd/network/10-site-enp6s0.network")" == "[Match]"* ]] || fail "happy: network"
 grep -q "hostname nas102" "${TMP}/calls" || fail "happy: hostname not set"
+# Timezone indirection (alpha.14 §2): the /run link aims at the declared
+# zoneinfo (the slot's /etc/localtime points here from the deploy).
+[[ "$(readlink "${RUN}/dxp4800/localtime")" == "/usr/share/zoneinfo/Asia/Tokyo" ]] \
+    || fail "happy: timezone link not aimed at Asia/Tokyo"
+grep -q "timezone Asia/Tokyo" "${TMP}/out1" || fail "happy: no timezone note"
 [[ -f "${RUN}/userdb/siteadmin.user" ]] || fail "happy: userdb"
 [[ -f "${RUN}/userdb/1600.user" ]] || fail "happy: userdb uid alias"
 [[ -d "${PERSIST}/homes/siteadmin" ]] || fail "happy: admin home"
@@ -138,5 +144,14 @@ export PATH="${PATH_SAVED}"
 rm -rf "${NORMAL}"
 "${GENERATOR}" "${NORMAL}" || fail "generator-empty exit"
 [[ ! -e "${NORMAL}/timers.target.wants/dxp4800-smart-collect.timer" ]] || fail "gen-empty: no links"
+
+# 7. hostile timezone never escapes zoneinfo (traversal refused, boot continues)
+seed_generation gen-tz
+printf '../../etc/evil\n' > "${SYS_PERSIST}/gen-tz/timezone"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out7" 2>&1 || fail "timezone-traversal: boot must not fail"
+[[ ! -L "${RUN}/dxp4800/localtime" ]] || fail "timezone-traversal: hostile link created"
+grep -q "invalid timezone" "${TMP}/out7" || fail "timezone-traversal: no invalid note"
 
 echo "early-config fixture: ALL OK"

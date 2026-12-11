@@ -66,7 +66,6 @@ if os.environ.get("DXP4800_ALLOW_ENV") == "1":
     )
     PODMAN = os.environ.get("DXP4800_PODMAN_BIN", "podman")
     SYSTEMCTL = os.environ.get("DXP4800_SYSTEMCTL_BIN", "systemctl")
-    TIMEDATECTL = os.environ.get("DXP4800_TIMEDATECTL_BIN", "timedatectl")
     RELEASE_BASE = os.environ.get(
         "DXP4800_RELEASE_BASE_URL",
         "https://github.com/chalharu/dxp4800-plus-debian-image/releases/download",
@@ -79,7 +78,6 @@ else:
     UPDATE_SH = "/usr/libexec/dxp4800/site/update-slot"
     PODMAN = "podman"
     SYSTEMCTL = "systemctl"
-    TIMEDATECTL = "timedatectl"
     RELEASE_BASE = (
         "https://github.com/chalharu/dxp4800-plus-debian-image/releases/download"
     )
@@ -473,9 +471,23 @@ def notify_summary(subject: str, body: str) -> str:
 def write_receipt(name: str, receipt: dict) -> str:
     receipts = os.path.join(STATE_DIR, "receipts")
     os.makedirs(receipts, exist_ok=True)
-    # Unique per run (PM-7): same-second runs must never overwrite each other.
+    # Unique per run (PM-7): same-second runs must never overwrite each
+    # other. The kind suffix stays LAST (converge-<stamp>-<pid>-<kind>.json)
+    # so filename-pattern consumers keep matching: the monthly report
+    # counts (*-nochange.json, *-paused.json), the QEMU quiet asserts
+    # (endswith -nochange.json) and the unit-failed glob. A pid-infixed
+    # kind (…-nochange-<pid>.json) would silently evade all of them.
+    receipt_kinds = ("nochange", "paused", "invalid", "failed")
     stem, dot, suffix = name.partition(".")
-    unique = f"{stem}-{os.getpid()}{('.' + suffix) if dot else ''}"
+    kind = ""
+    for candidate in receipt_kinds:
+        if stem.endswith(f"-{candidate}"):
+            stem, kind = stem[: -len(candidate) - 1], candidate
+            break
+    if kind:
+        unique = f"{stem}-{os.getpid()}-{kind}{('.' + suffix) if dot else ''}"
+    else:
+        unique = f"{stem}-{os.getpid()}{('.' + suffix) if dot else ''}"
     path = os.path.join(receipts, unique)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -852,7 +864,15 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     # Fast path: declaration already converged and generation matches.
     # Drift guard: a matching generation is not enough — a stopped or
     # missing long-running unit (hand-stopped, failed) must be repaired,
-    # not skipped as "no-change".
+    # not skipped as "no-change". Same for the live timezone: a /run
+    # link that no longer aims at the declared zone (alpha.14 §2) must
+    # be repaired by the normal path, not skipped as "no-change".
+    want_tz = data["system"]["timezone"]
+    tz_live_link = os.path.join(RUN_DIR, "dxp4800", "localtime")
+    try:
+        tz_drifted = os.readlink(tz_live_link) != f"/usr/share/zoneinfo/{want_tz}"
+    except OSError:
+        tz_drifted = True
     if (
         last_decl_sha == yaml_sha
         and not changed
@@ -860,6 +880,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         and not stopped
         and not receipt["apps_start"]
         and not pull_set
+        and not tz_drifted
     ):
         drifted: list[str] = []
         for name in want_enabled:
@@ -1115,36 +1136,40 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 [SYSTEMCTL, "restart", "systemd-networkd.service"],
                 "restart networkd",
             )
-        # PM-4: timezone is live-applied (best effort, never fatal). The
-        # slot deploy bakes it for the next boot; this covers the running
-        # system so a timezone-only converge takes effect immediately
-        # (a bootstrap slot that booted UTC stops staying UTC). The apply
-        # fires not only when the generated file changed but whenever the
-        # running clock disagrees with the declaration (bootstrap skew:
-        # same file, wrong live zone).
-        want_tz = data["system"]["timezone"]
-        live_tz: str | None = None
-        if "timezone" not in changed:
-            try:
-                probe = subprocess.run(
-                    [TIMEDATECTL, "show", "-p", "Timezone", "--value"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
+        # PM-4: timezone is live-applied through the /run indirection
+        # (alpha.14 §2): the slot's /etc/localtime is a deploy-baked link to
+        # <run>/dxp4800/localtime, so rewriting that link takes effect
+        # immediately on a read-only slot — no timedatectl, which cannot
+        # write a read-only /etc. Best effort, never fatal. The apply fires
+        # not only when the generated file changed but whenever the live
+        # link disagrees with the declaration (bootstrap skew, or a /run
+        # that early-config never aimed: same file, wrong live zone).
+        # Slots deployed before the indirection keep their baked link until
+        # the next base deploy; the /run link is still maintained so the
+        # deploy activates it with no further converge.
+        live_link = os.path.join(RUN_DIR, "dxp4800", "localtime")
+        try:
+            live_target = os.readlink(live_link)
+        except OSError:
+            live_target = ""
+        want_target = f"/usr/share/zoneinfo/{want_tz}"
+        if "timezone" in changed or live_target != want_target:
+            zone_file = f"/usr/share/zoneinfo/{want_tz}"
+            if os.path.isfile(zone_file):
+                try:
+                    os.makedirs(os.path.dirname(live_link), exist_ok=True)
+                    tmp_link = f"{live_link}.tmp-{os.getpid()}"
+                    if os.path.islink(tmp_link) or os.path.exists(tmp_link):
+                        os.remove(tmp_link)
+                    os.symlink(want_target, tmp_link)
+                    os.replace(tmp_link, live_link)
+                    receipt["notes"].append(f"live timezone applied: {want_tz}")
+                except OSError as exc:
+                    receipt["notes"].append(f"live timezone skipped: {exc}")
+            else:
+                receipt["notes"].append(
+                    f"live timezone skipped: {zone_file} absent on this host"
                 )
-                if probe.returncode == 0:
-                    live_tz = probe.stdout.strip()
-            except OSError:
-                live_tz = None
-        if "timezone" in changed or (live_tz is not None and live_tz != want_tz):
-            try:
-                run_cmd(
-                    [TIMEDATECTL, "set-timezone", want_tz],
-                    "live timezone",
-                )
-                receipt["notes"].append(f"live timezone applied: {want_tz}")
-            except RuntimeError as exc:
-                receipt["notes"].append(f"live timezone skipped: {exc}")
         # Changed timers take effect without a reboot: the wants symlinks
         # only fire at timers.target, so start explicitly those that are not
         # already active (best effort; a reboot replays the same state via

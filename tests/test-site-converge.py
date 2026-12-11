@@ -332,6 +332,34 @@ class ConvergeCase(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("no-change", proc.stdout)
 
+    def test_timezone_link_applied_live(self):
+        # Alpha.14 §2: converge maintains the /run localtime indirection
+        # (read-only-slot safe, no timedatectl). The fixture RUN_DIR gets
+        # the same link a real boot would serve from /etc/localtime.
+        config = self.write_config(base_doc())
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        link = os.path.join(self.run, "dxp4800", "localtime")
+        self.assertEqual(os.readlink(link), "/usr/share/zoneinfo/Asia/Tokyo")
+
+    def test_timezone_drift_skips_fast_path(self):
+        # Alpha.14 §1/§2: a live link that no longer aims at the declared
+        # zone is repaired by the normal path, never skipped as no-change.
+        import glob as _glob
+
+        config = self.write_config(base_doc())
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        receipts = sorted(_glob.glob(os.path.join(self.state, "receipts", "*.json")))
+        self.assertTrue(receipts[-1].endswith("-nochange.json"), receipts[-1])
+        link = os.path.join(self.run, "dxp4800", "localtime")
+        os.remove(link)
+        os.symlink("/usr/share/zoneinfo/UTC", link)
+        proc = self.run_converge(config)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        receipts = sorted(_glob.glob(os.path.join(self.state, "receipts", "*.json")))
+        self.assertFalse(receipts[-1].endswith("-nochange.json"), receipts[-1])
+        self.assertEqual(os.readlink(link), "/usr/share/zoneinfo/Asia/Tokyo")
+
     def test_declaration_rollback_returns_current(self):
         # Rolling the declaration back to an older revision must move
         # `current` back to that generation. The old directory already

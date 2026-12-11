@@ -343,17 +343,17 @@ if grep -qF "install site network files into @slot-a/etc/systemd/network/: 10-te
 else
     bad "updater dry-run lists the site network file"
 fi
-if grep -qF "set @slot-a/etc/localtime -> ../usr/share/zoneinfo/Asia/Tokyo" <<< "${NET_OUT}"; then
-    ok "updater dry-run lists the timezone link"
+if grep -qF "link @slot-a/etc/localtime -> /run/dxp4800/localtime (early-config points it at Asia/Tokyo" <<< "${NET_OUT}"; then
+    ok "updater dry-run lists the timezone indirection"
 else
-    bad "updater dry-run lists the timezone link"
+    bad "updater dry-run lists the timezone indirection"
 fi
 NET_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
-if grep -qF "no TIMEZONE declared; slot keeps the image default (UTC)" <<< "${NET_OUT}" \
+if grep -qF "link @slot-a/etc/localtime -> /run/dxp4800/localtime (early-config points it at the generation timezone at boot)" <<< "${NET_OUT}" \
     && grep -qF "no NETWORK_DIR declared; no site network files installed" <<< "${NET_OUT}"; then
-    ok "updater dry-run reports no network identity without declarations"
+    ok "updater dry-run reports indirection without declarations"
 else
-    bad "updater dry-run reports no network identity without declarations"
+    bad "updater dry-run reports indirection without declarations"
 fi
 printf 'TIMEZONE="../../etc"\n' > /tmp/site-net-bad.conf
 if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --config /tmp/site-net-bad.conf --dry-run >/dev/null 2>&1; then
@@ -806,7 +806,9 @@ check_grep updater/update.sh 'holds no .network files' "updater refuses an empty
 check_grep updater/update.sh 'seed_slot_hostid' "updater seeds @persist/hostid from the running slot"
 check_grep updater/update.sh 'never overwritten' "updater never overwrites @persist/hostid"
 check_grep updater/update.sh 'DXP4800_HOSTID_SRC' "updater seeding is hermetic-testable (test hook)"
-check_grep updater/update.sh 'etc/localtime' "updater links the slot localtime"
+check_grep updater/update.sh 'etc/localtime' "updater links the slot localtime indirection"
+check_grep updater/update.sh '/run/dxp4800/localtime' "updater aims the slot localtime at the /run indirection"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'dxp4800-early-config: timezone ' "early-config aims the /run localtime link at the declared zoneinfo"
 check_grep updater/update.sh 'etc/systemd/network' "updater installs site network files into the slot"
 check_grep updater/update.sh 'HOSTNAME=""' "updater declares the hostname key (empty default)"
 check_grep updater/update.sh 'is not a valid hostname' "updater refuses a malformed HOSTNAME"
@@ -923,7 +925,7 @@ check_grep .github/workflows/ci.yml 'usr/sbin/zgenhostid' "ci proves zgenhostid 
 check_grep .github/workflows/ci.yml 'dxp4800-ro-root.conf' "ci proves the logind drop-in ships in the tarball"
 check_grep .github/workflows/ci.yml 'zfs-import-cache.service' "ci proves the zfs-import mask ships in the tarball"
 check_grep .github/workflows/ci.yml 'site-network' "ci slot-apply stages the site network fixture"
-check_grep .github/workflows/ci.yml 'localtime links' "ci slot-apply proves the timezone link on the deployed bytes"
+check_grep .github/workflows/ci.yml 'localtime is the /run indirection' "ci slot-apply proves the timezone indirection on the deployed bytes"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'boot_id' "firstboot trace records the boot id"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'persist synced after provisioning' "firstboot syncs after minting (mint survives unclean shutdown)"
 check_grep tests/qemu-hostid-ab-test.sh 'sudo sync' "hostid harness flushes the guest before SIGTERM (mint reaches stable storage)"

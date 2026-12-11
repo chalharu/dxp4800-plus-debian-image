@@ -269,9 +269,18 @@ parse_skeleton_dirs || exit 2
 # only writable moment — now stages them like POOLS and the skeleton:
 # NETWORK_DIR (a directory of site .network files, installed into the
 # slot's /etc/systemd/network/) and TIMEZONE (a zoneinfo name, e.g.
-# Asia/Tokyo, linked as the slot's /etc/localtime). A site file sorts
+# Asia/Tokyo, validated here against the slot's zoneinfo). A site file sorts
 # before the image default 20-igc.network, so for an interface both match
 # the site file wins (networkd applies the lexically first match).
+# Timezone indirection (alpha.14 §2): the slot root is read-only, so no
+# boot-time step could ever fix /etc/localtime — the deploy therefore
+# links it at /run/dxp4800/localtime (tmpfs, writable every boot) and
+# early-config points that link at the generation's zoneinfo on every
+# boot (validated, logged, never fatal). Converge updates the same link
+# live, so a timezone-only change takes effect without a reboot and
+# without timedatectl (which cannot write a read-only /etc). timedatectl
+# then reports the declared zone because the link chain resolves to the
+# declared zoneinfo file.
 # Validation is fail-closed and runs before the dry-run plan prints, so
 # both paths share one gate. Test hook: DXP4800_HOSTID_SRC overrides the
 # running-host hostid source below (default /etc/hostid) so the seeding
@@ -477,9 +486,9 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "  [dry-run] no MOUNTPOINT_DIRS declared; no skeleton dirs created"
     fi
     if [[ -n "${TIMEZONE}" ]]; then
-        echo "  [dry-run] set ${TARGET_SUBVOL}/etc/localtime -> ../usr/share/zoneinfo/${TIMEZONE} (validated against the slot's zoneinfo)"
+        echo "  [dry-run] link ${TARGET_SUBVOL}/etc/localtime -> /run/dxp4800/localtime (early-config points it at ${TIMEZONE}, validated against the slot's zoneinfo)"
     else
-        echo "  [dry-run] no TIMEZONE declared; slot keeps the image default (UTC)"
+        echo "  [dry-run] link ${TARGET_SUBVOL}/etc/localtime -> /run/dxp4800/localtime (early-config points it at the generation timezone at boot)"
     fi
     if [[ -n "${HOSTNAME}" ]]; then
         echo "  [dry-run] set ${TARGET_SUBVOL}/etc/hostname to '${HOSTNAME}' (validated hostname; slot /etc/hosts aligned only when it references the image default)"
@@ -655,15 +664,18 @@ echo "==> ensuring @persist carries the machine hostid"
 seed_slot_hostid "${MNT}/@persist"
 
 # Site network identity (alpha.9, validated above): install the declared
-# .network files and link the timezone while the slot is still writable.
+# .network files and link the timezone indirection while the slot is
+# still writable (alpha.14 §2: /etc/localtime -> /run/dxp4800/localtime;
+# early-config aims it at the declared zoneinfo every boot).
 if [[ -n "${TIMEZONE}" ]]; then
-    echo "==> setting slot timezone to ${TIMEZONE}"
+    echo "==> validating slot timezone ${TIMEZONE}"
     ZONEINFO="${MNT}/${TARGET_SUBVOL}/usr/share/zoneinfo/${TIMEZONE}"
     [[ -e "${ZONEINFO}" && ! -d "${ZONEINFO}" ]] \
         || { echo "error: zoneinfo '${TIMEZONE}' missing in the deployed slot (${ZONEINFO} absent)" >&2; exit 1; }
-    rm -f "${MNT}/${TARGET_SUBVOL}/etc/localtime"
-    ln -s "../usr/share/zoneinfo/${TIMEZONE}" "${MNT}/${TARGET_SUBVOL}/etc/localtime"
 fi
+echo "==> linking slot localtime indirection (/etc/localtime -> /run/dxp4800/localtime)"
+rm -f "${MNT}/${TARGET_SUBVOL}/etc/localtime"
+ln -s "/run/dxp4800/localtime" "${MNT}/${TARGET_SUBVOL}/etc/localtime"
 if (( ${#NET_FILES[@]} > 0 )); then
     echo "==> installing site network files (${#NET_FILES[@]} file(s))"
     mkdir -p "${MNT}/${TARGET_SUBVOL}/etc/systemd/network"

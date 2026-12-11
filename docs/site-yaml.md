@@ -244,10 +244,14 @@ names because the fetch allowlist carries exactly those files:
 
 ## Timezone
 
-`system.timezone` is baked into the next base slot (`update.sh`
-`TIMEZONE` links the slot's `/etc/localtime`) and applied live
-best-effort via `timedatectl`. Until declared, the image default
-(UTC) stays in effect.
+`system.timezone` takes effect through the `/run` indirection
+(alpha.14 §2): the deploy links the slot's `/etc/localtime` at
+`/run/dxp4800/localtime`, early boot aims it at the generation's
+zoneinfo (validated, logged, never fatal), and converge maintains the
+same link live — so a timezone-only change applies without a reboot on
+a read-only slot, maintenance timers interpret the declared zone from
+first boot, and `timedatectl` reports the declared zone. Until a
+generation exists, the image default (UTC) stays in effect.
 
 ## Declared-item consumption matrix
 
@@ -257,7 +261,7 @@ early boot populates `/run` from it, services read `/run` only):
 | Declared item | Consumed by |
 | --- | --- |
 | `system.hostname` | transient hostname at early boot |
-| `system.timezone` | slot `/etc/localtime` + live `timedatectl` (on file change, or whenever the running zone disagrees — bootstrap skew self-heals) |
+| `system.timezone` | `/run` localtime link (early boot + live converge; no-change fast path repairs drift) |
 | `system.admin` | userdb drop-ins, `/run/dxp4800/keys` for sshd |
 | `system.network` | `/run/systemd/network` via early boot |
 | `system.zfs_arc_max` | modprobe default |

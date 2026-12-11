@@ -6,6 +6,10 @@
 #   <system-persist>/current -> gen-NNN/  (or last-good when current dangles)
 #   gen/network/*.network      -> /run/systemd/network/
 #   gen/hostname               -> transient hostname
+#   gen/timezone               -> /run/dxp4800/localtime (slot /etc/localtime
+#     is a deploy-baked indirection to it; early boot aims it at the
+#     declared zoneinfo so timers interpret the declared zone and
+#     timedatectl reports it even on a read-only slot)
 #   gen/userdb/*.user          -> /run/userdb/ (nss-systemd merges /run)
 #   gen/keys/<user> (0600)     -> /run/dxp4800/keys/ (sshd AuthorizedKeysFile)
 #   gen/gate/zfs-pools.conf    -> /run/dxp4800/zfs-pools.conf (boot gate)
@@ -138,6 +142,29 @@ if [[ -f "${GEN_DIR}/hostname" ]]; then
     want="$(tr -d ' \t\r\n' < "${GEN_DIR}/hostname" 2>/dev/null || true)"
     if [[ "${want}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
         "${HOSTNAME_BIN}" "${want}" 2>/dev/null || true
+    fi
+fi
+
+# Timezone indirection (alpha.14 §2): the slot's /etc/localtime is a
+# deploy-baked link to /run/dxp4800/localtime (the slot root is
+# read-only, so nothing here could rewrite /etc itself). Point the /run
+# link at the generation's zoneinfo every boot: that makes the declared
+# zone effective from early boot (maintenance timers interpret their
+# schedules in it) and lets timedatectl report the declared zone even on
+# a read-only slot. Validated (plain zoneinfo name, file must exist),
+# logged on the serial, never fatal.
+if [[ -f "${GEN_DIR}/timezone" ]]; then
+    tz_want="$(tr -d ' \t\r\n' < "${GEN_DIR}/timezone" 2>/dev/null || true)"
+    if [[ "${tz_want}" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ && -f "/usr/share/zoneinfo/${tz_want}" && ! -d "/usr/share/zoneinfo/${tz_want}" ]]; then
+        mkdir -p "${RUN}/dxp4800" 2>/dev/null || true
+        if ln -sfn "/usr/share/zoneinfo/${tz_want}" "${RUN}/dxp4800/localtime" 2>/dev/null; then
+            echo "dxp4800-early-config: timezone ${tz_want}"
+            echo "dxp4800-early-config: timezone ${tz_want}" > /dev/console 2>/dev/null || true
+        else
+            echo "dxp4800-early-config: timezone link failed for ${tz_want} (continuing)"
+        fi
+    else
+        echo "dxp4800-early-config: invalid timezone '${tz_want}' (keeping image default)"
     fi
 fi
 

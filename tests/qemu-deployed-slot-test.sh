@@ -521,13 +521,16 @@ while true; do
         fi
         # Site network identity must arrive via the deploy (alpha.9
         # problem 7): the fixture .network file lands byte-identical in
-        # the slot, and /etc/localtime links the declared zone.
+        # the slot, /etc/localtime is the /run indirection (alpha.14 §2),
+        # and timedatectl reports the declared zone from early boot
+        # (early-config aims the indirection at the generation zoneinfo,
+        # so maintenance timers interpret the declared zone).
         NET_PROBE="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
             -o BatchMode=yes -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
-            "admin@127.0.0.1" "grep -qx 'Name=nonexistent99' /etc/systemd/network/10-test-site.network && test \"\$(readlink /etc/localtime)\" = '../usr/share/zoneinfo/Asia/Tokyo' && echo NETIDENT_OK" 2>/dev/null || true)"
+            "admin@127.0.0.1" "grep -qx 'Name=nonexistent99' /etc/systemd/network/10-test-site.network && test \"\$(readlink /etc/localtime)\" = '/run/dxp4800/localtime' && test \"\$(timedatectl show -p Timezone --value 2>/dev/null)\" = 'Asia/Tokyo' && echo NETIDENT_OK" 2>/dev/null || true)"
         if grep -qx 'NETIDENT_OK' <<< "${NET_PROBE}"; then
-            echo "PASS: site network file + Asia/Tokyo localtime staged in guest"
+            echo "PASS: site network file + Asia/Tokyo effective timezone in guest"
         else
             echo "FAIL: site network identity missing in guest (probe: '${NET_PROBE}')" >&2
             break
