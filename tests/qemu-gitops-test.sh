@@ -1004,7 +1004,10 @@ while ! grep -qF "${GATE_MAILED_DEGRADED}" "${SERIAL_LOG}" 2>/dev/null; do
     sleep 5
 done
 echo "PASS: scenario 5 (PB-6) — degraded story mailed (gate-watch arrival on serial)"
-sleep 5
+# Settle for the host-side read: the outbox enqueue and the cursor save
+# fsync (durable at mailed time), but give QEMU's block layer a moment to
+# propagate the flush before the SIGTERM kill below.
+sleep 20
 ssh_admin "true" >/dev/null 2>&1 \
     && { echo "FAIL: scenario 5 — admin SSH should be impossible without a generation (keys live in it)" >&2; exit 1; } \
     || echo "PASS: scenario 5 — no admin login without converged keys (closed default kept)"

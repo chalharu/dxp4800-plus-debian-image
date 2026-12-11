@@ -76,7 +76,25 @@ def save_cursor(path, cursor):
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(cursor, fh, sort_keys=True)
             fh.write("\n")
+            # Same durability as the outbox enqueue above and the converge
+            # receipts: the cursor is the "already mailed" proof, so it
+            # must survive a power loss, not just reach page cache.
+            try:
+                fh.flush()
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
         os.replace(tmp, path)
+        try:
+            dirfd = os.open(os.path.dirname(path) or ".", os.O_DIRECTORY)
+        except OSError:
+            return
+        try:
+            os.fsync(dirfd)
+        except OSError:
+            pass
+        finally:
+            os.close(dirfd)
     except OSError as exc:
         print(f"gate-watch: cannot write cursor {path}: {exc}")
 

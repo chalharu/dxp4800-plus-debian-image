@@ -251,7 +251,26 @@ def enqueue(outbox_dir, subject, body, tag):
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(record, fh, ensure_ascii=False, sort_keys=True)
         fh.write("\n")
+        # Durability (at-least-once means on-disk, not in page cache): a
+        # power loss between enqueue and the next btrfs commit must never
+        # lose a queued mail. Same fsync discipline as the converge
+        # receipts (updater/site_converge.py write_receipt).
+        try:
+            fh.flush()
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
     os.replace(tmp, outbox_path(outbox_dir, record_id))
+    try:
+        dirfd = os.open(outbox_dir, os.O_DIRECTORY)
+    except OSError:
+        return record_id
+    try:
+        os.fsync(dirfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dirfd)
     return record_id
 
 
