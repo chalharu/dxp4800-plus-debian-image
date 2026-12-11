@@ -114,7 +114,10 @@ if [[ -z "${GEN_DIR}" ]]; then
             mkdir -p "${RUN}/dxp4800/secrets" 2>/dev/null || true
             # Fixed key path (alpha.14 §2): the operator-placed age key,
             # same file the converger uses — never an environment hook.
-            if SOPS_AGE_KEY_FILE="${PERSIST}/user-persist/secrets/age-key.txt" \
+            # The parent SOPS_AGE_KEY is stripped so only the fixed file
+            # feeds the decryptor.
+            if env -u SOPS_AGE_KEY \
+                    SOPS_AGE_KEY_FILE="${PERSIST}/user-persist/secrets/age-key.txt" \
                     "${sops_bin}" --output-type dotenv -d \
                     "${PERSIST}/user-persist/secrets/notify.sops.yaml" \
                     > "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null; then
