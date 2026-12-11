@@ -373,6 +373,7 @@ jobs:
                    usr/sbin/zpool usr/bin/lsblk usr/sbin/blkid usr/sbin/blockdev \
                    usr/bin/objcopy usr/sbin/zed usr/lib/systemd/systemd-logind \
                    usr/sbin/zgenhostid usr/bin/openssl usr/bin/python3 \
+                   usr/bin/sops \
                    usr/bin/tar \
                    etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf \
                    etc/systemd/system/zfs-import-cache.service \
@@ -388,6 +389,34 @@ jobs:
             fi
           done
           echo "host operational tool set complete in ${TARBALL}"
+      - name: Verify staged sops decryptor executes (alpha.14)
+        # The image carries the pinned upstream sops binary (Debian ships
+        # no sops package): prove the SHIPPED bytes execute and report the
+        # pinned tag. A hash-equal non-sops blob (or a bit-rotted copy)
+        # dies here. The guest-side decrypt contract (envelope handling,
+        # SOPS_AGE_KEY_FILE) stays proven by the converge/early-config
+        # fixtures plus the GitOps QEMU loop with the stub on PATH.
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source builder/sops-bin.conf
+          : "${SOPS_TAG:?SOPS_TAG must be set in sops-bin.conf}"
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          tar tzf "${TARBALL}" > /tmp/tar-sops.txt
+          SOPS_PATH="$(grep -E '(^|\./)usr/bin/sops$' /tmp/tar-sops.txt | head -n 1)"
+          [[ -n "${SOPS_PATH}" ]] || { echo "error: usr/bin/sops missing from ${TARBALL}" >&2; exit 1; }
+          echo "sops entry: ${SOPS_PATH}"
+          mkdir -p /tmp/sops-probe
+          tar -xzf "${TARBALL}" -C /tmp/sops-probe "${SOPS_PATH}"
+          SOPS_BIN="/tmp/sops-probe/${SOPS_PATH#./}"
+          chmod +x "${SOPS_BIN}"
+          "${SOPS_BIN}" --version 2>&1 | tee /tmp/sops-version.txt
+          grep -qF "${SOPS_TAG#v}" /tmp/sops-version.txt \
+            || { echo "error: shipped sops does not report ${SOPS_TAG}" >&2; exit 1; }
+          echo "shipped sops executes and reports ${SOPS_TAG}"
+          rm -rf /tmp/sops-probe /tmp/sops-version.txt /tmp/tar-sops.txt
       - name: Verify generated locales in tarball
         # Alpha.9 problem 3: every root shell warned 'cannot change locale
         # (en_US.UTF8)' because the image carried no generated locales.

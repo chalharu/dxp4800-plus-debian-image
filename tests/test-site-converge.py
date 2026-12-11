@@ -152,6 +152,10 @@ class ConvergeCase(unittest.TestCase):
         with open(path, "w") as fh:
             fh.write("#!/usr/bin/env bash\n")
             fh.write(f'echo "sops $@" >> "{self.calls}"\n')
+            # Record the key-file channel: every decrypt must carry the
+            # fixed operator-placed age key (alpha.14 §2), never an
+            # environment-redirected decryptor input.
+            fh.write('echo "SOPS_AGE_KEY_FILE=${SOPS_AGE_KEY_FILE:-unset}" >> "' + self.calls + '"\n')
             fh.write("cat <<'DOTENV_EOF'\n")
             fh.write(ENV_DOTENV)
             fh.write("DOTENV_EOF\n")
@@ -700,6 +704,29 @@ class ConvergeCase(unittest.TestCase):
         proc = self.run_converge(self.write_config(base_doc()))
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertIn("not pinned", proc.stdout)
+
+    def test_sops_decrypt_uses_fixed_age_key(self):
+        # Alpha.14 §2: every decrypt (notify + app secrets) carries the
+        # fixed operator-placed age key — the same file early-config
+        # uses on the degraded path. Service/hand/path invocations all
+        # exec this code path, so one converge proves all three.
+        doc = base_doc()
+        doc["apps"][1]["enabled"] = True  # borg with secrets_ref
+        doc["apps"][1]["secrets_ref"] = "secrets/borg.sops.yaml"
+        with open(os.path.join(self.user, "secrets", "borg.sops.yaml"), "w") as fh:
+            fh.write("ENC[DUMMY]\n")
+        proc = self.run_converge(self.write_config(doc))
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        with open(self.calls, encoding="utf-8") as fh:
+            calls = fh.read()
+        key_lines = [
+            line for line in calls.splitlines() if line.startswith("SOPS_AGE_KEY_FILE=")
+        ]
+        # notify + borg decrypts, each carrying the fixed key path.
+        self.assertEqual(len(key_lines), 2, calls)
+        want = os.path.join(self.user, "secrets", "age-key.txt")
+        for line in key_lines:
+            self.assertEqual(line, f"SOPS_AGE_KEY_FILE={want}")
 
 
 class PruneCase(unittest.TestCase):

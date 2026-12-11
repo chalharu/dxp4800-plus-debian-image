@@ -90,3 +90,13 @@ for zko in "${BUILDROOT}"/usr/lib/modules/"${kver}"/updates/*.ko; do
     fi
     echo "finalize: ${base} indexed for ${kver}"
 done
+
+# Same guarantee for the staged sops decryptor (alpha.14 §2): without it
+# the converger fail-closes on every secrets render and degraded boots
+# lose their notify path, so an image missing the binary must never ship.
+if [[ ! -x "${BUILDROOT}/usr/bin/sops" ]]; then
+    echo "finalize: ERROR: usr/bin/sops missing or not executable" \
+        "(mkosi.build did not stage the pinned sops binary)" >&2
+    exit 1
+fi
+echo "finalize: usr/bin/sops present and executable"

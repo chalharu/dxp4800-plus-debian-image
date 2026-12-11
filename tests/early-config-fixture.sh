@@ -112,15 +112,20 @@ grep -q '"degraded": true' "${GATE_LOG}" || fail "degraded: gate log flag"
 # stays degraded-but-healthy (exit 0 either way).
 mkdir -p "${PERSIST}/user-persist/secrets" "${PERSIST}/deploy/tools/bin"
 printf 'ENC[DUMMY]\n' > "${PERSIST}/user-persist/secrets/notify.sops.yaml"
-printf '#!/usr/bin/env bash\ncat <<DOTENV_EOF\nREPORT_EMAIL_FROM=a@example.invalid\nDOTENV_EOF\n' \
-    > "${PERSIST}/deploy/tools/bin/sops"
+printf '#!/usr/bin/env bash\necho "SOPS_AGE_KEY_FILE=${SOPS_AGE_KEY_FILE:-unset}" >> "%s/calls"\ncat <<DOTENV_EOF\nREPORT_EMAIL_FROM=a@example.invalid\nDOTENV_EOF\n' \
+    "${TMP}" > "${PERSIST}/deploy/tools/bin/sops"
 chmod +x "${PERSIST}/deploy/tools/bin/sops"
 rm -rf "${RUN}"
 mkdir -p "${RUN}"
+: > "${TMP}/calls"
 "${EARLY}" > "${TMP}/out5" 2>&1
 [[ -f "${RUN}/dxp4800/secrets/notify.env" ]] || fail "degraded-notify: env not provisioned"
 [[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify.env")" == "600" ]] || fail "degraded-notify: env not 0600"
 grep -q "REPORT_EMAIL_FROM" "${RUN}/dxp4800/secrets/notify.env" || fail "degraded-notify: env content"
+# The degraded decrypt uses the same fixed operator-placed age key as the
+# converger (alpha.14 §2) — not whatever the environment happens to carry.
+grep -q "SOPS_AGE_KEY_FILE=${PERSIST}/user-persist/secrets/age-key.txt" "${TMP}/calls" \
+    || fail "degraded-notify: fixed age key not passed"
 # No decryptor at all: still a healthy degraded boot, just no notify env.
 rm -f "${RUN}/dxp4800/secrets/notify.env" "${PERSIST}/deploy/tools/bin/sops"
 PATH_SAVED="${PATH}"

@@ -110,7 +110,8 @@ unloading is capacity GC only (`prune` threshold).
 ├── dxp4800-smart/    # cache (off the ro root)
 ├── dxp4800-notify/   # outbox, cursor, spool
 ├── dxp4800-boot-gate.jsonl
-└── deploy/tools/bin/sops  # operator binary
+└── deploy/tools/bin/sops  # legacy operator binary (alpha.13 bootstrap;
+    # the image ships /usr/bin/sops since alpha.14, looked up first)
 ```
 
 system-persist is a pure derivative: if lost, the converger regenerates it
@@ -150,10 +151,13 @@ the image).
 Plaintext credentials never appear in YAML. `*_ref` fields point at files
 under user-persist; `*.sops.yaml` references additionally require the
 suffix (validator rejects anything else). Decryption uses the
-operator-provisioned `sops` binary (`command -v sops`, else
-`/persist/deploy/tools/bin/sops`, else `$SOPS_BIN` test hook); when
-referenced secrets cannot be decrypted, generation fails closed on the old
-generation and the failure is loud (receipt + notify), never a silent skip.
+image-shipped `sops` binary (`command -v sops`, else the legacy
+`/persist/deploy/tools/bin/sops`, else `$SOPS_BIN` test hook) with the
+fixed operator-placed age key
+`<user-persist>/secrets/age-key.txt` (`SOPS_AGE_KEY_FILE`, never an
+environment hook); when referenced secrets cannot be decrypted,
+generation fails closed on the old generation and the failure is loud
+(receipt + notify), never a silent skip.
 
 ## Bootstrap (alpha.13 one-time)
 

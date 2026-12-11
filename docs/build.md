@@ -53,6 +53,17 @@ image version) and `builder/it87-driver.conf` (sensor module source).
   (never point the pin at a branch).
 - `SOURCE_DATE_EPOCH` is derived (midnight UTC of the snapshot day) and
   exported; mkosi clamps file mtimes to it.
+- `SOPS_UPSTREAM_URL` / `SOPS_TAG` / `SOPS_SHA256` pin the sops decryptor
+  binary byte-for-byte (alpha.14 §2: Debian ships no sops package, so
+  the image stages the upstream release binary into `/usr/bin/sops`).
+  `build.sh` downloads exactly that URL, refuses any SHA256 mismatch,
+  and proves the staged bytes execute (`sops --version` reports the
+  pinned tag); `builder/mkosi.build` repeats the hash proof inside the
+  image build before staging, and `mkosi.finalize` refuses an image
+  without an executable `/usr/bin/sops`. The age CLI is deliberately
+  NOT bundled: sops decrypts age envelopes natively (no external age
+  binary on the decrypt path); `age-keygen` runs off-host once when the
+  operator mints `/persist/user-persist/secrets/age-key.txt`.
 - `Seed=` in `builder/mkosi.conf` fixes repart UUID generation.
 
 Same `version.conf` + same mkosi version ⇒ same bytes (modulo documented

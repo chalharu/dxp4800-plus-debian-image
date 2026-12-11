@@ -92,9 +92,11 @@ if [[ -z "${GEN_DIR}" ]]; then
     # never even be queued (the sender dies pre-enqueue with exit 2 and
     # the gate cursor never advances). Secrets land 0600 in tmpfs /run,
     # same handling as the generated path.
-    # sops lookup mirrors updater/site_generate.py (operator-provisioned
-    # binary): PATH first, then the deploy fallback. No test-hook env
-    # override: on a real host the decryptor must never move.
+    # sops lookup mirrors updater/site_generate.py (image ships /usr/bin/sops
+    # since alpha.14; the deploy fallback is legacy): PATH first, then the
+    # fallback. The age key is the fixed operator-placed file both decrypt
+    # paths share (never an environment hook). No test-hook env override:
+    # on a real host the decryptor must never move.
     if [[ -f "${PERSIST}/user-persist/secrets/notify.sops.yaml" ]]; then
         sops_bin=""
         if command -v sops >/dev/null 2>&1; then
@@ -104,7 +106,10 @@ if [[ -z "${GEN_DIR}" ]]; then
         fi
         if [[ -n "${sops_bin}" ]]; then
             mkdir -p "${RUN}/dxp4800/secrets" 2>/dev/null || true
-            if "${sops_bin}" --output-type dotenv -d \
+            # Fixed key path (alpha.14 §2): the operator-placed age key,
+            # same file the converger uses — never an environment hook.
+            if SOPS_AGE_KEY_FILE="${PERSIST}/user-persist/secrets/age-key.txt" \
+                    "${sops_bin}" --output-type dotenv -d \
                     "${PERSIST}/user-persist/secrets/notify.sops.yaml" \
                     > "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null; then
                 chmod 600 "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null || true

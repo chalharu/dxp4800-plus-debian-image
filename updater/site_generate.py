@@ -6,8 +6,10 @@ whole set atomically as one generation. Generation never reads the live
 system: pure function of (YAML bytes, user-persist files, image defaults).
 
 Secrets: renderers that need plaintext (notify.env, app env files) call
-sops_decrypt() which shells out to the operator-provisioned sops binary
+sops_decrypt() which shells out to the image-shipped sops binary
 (command -v sops, else /persist/deploy/tools/bin/sops, else $SOPS_BIN).
+The age key is fixed at <user-persist>/secrets/age-key.txt (operator
+data, passed via SOPS_AGE_KEY_FILE — never an environment hook).
 No sops binary + referenced secrets = loud error (fail-closed); the old
 generation stays.
 """
@@ -68,19 +70,35 @@ def sops_binary() -> str | None:
     return None
 
 
-def sops_decrypt_to_dotenv(sops_path: str) -> str:
-    """Decrypt a *.sops.yaml to dotenv KEY=VALUE text (values never logged)."""
+def sops_decrypt_to_dotenv(sops_path: str, user_persist: str = "") -> str:
+    """Decrypt a *.sops.yaml to dotenv KEY=VALUE text (values never logged).
+
+    The age key file is a fixed operator-placed path
+    (<user-persist>/secrets/age-key.txt), passed to sops via
+    SOPS_AGE_KEY_FILE — never an environment hook (PM-8: on a real host
+    the decryptor input must not move). `user_persist` is the same root
+    the caller renders from; empty means "let sops use its default".
+    """
     binary = sops_binary()
     if binary is None:
         raise RuntimeError(
             "sops binary not found (PATH or "
             f"{SOPS_FALLBACK}); cannot render {sops_path}",
         )
+    env = dict(os.environ)
+    if user_persist:
+        # Fixed key path (alpha.14 §2): every decrypt — service, hand,
+        # path-driven — uses the same operator-placed key. sops reads
+        # SOPS_AGE_KEY_FILE natively; without the file it fail-closes.
+        env["SOPS_AGE_KEY_FILE"] = os.path.join(
+            user_persist, "secrets", "age-key.txt"
+        )
     proc = subprocess.run(
         [binary, "--output-type", "dotenv", "-d", sops_path],
         capture_output=True,
         check=False,
         text=True,
+        env=env,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"sops decrypt failed for {sops_path}")
@@ -513,7 +531,7 @@ def gen_apps(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
         secrets_ref = app.get("secrets_ref")
         if secrets_ref:
             sops_path = os.path.join(user_persist, secrets_ref)
-            dotenv = sops_decrypt_to_dotenv(sops_path)
+            dotenv = sops_decrypt_to_dotenv(sops_path, user_persist)
             out[f"secrets/{name}.env"] = (dotenv.encode(), 0o600)
         if decl.get("model") == "service" and name in LONG_RUNNING_APPS:
             out[f"quadlets/dxp4800-app-{name}.container"] = (
@@ -570,7 +588,7 @@ def gen_apps(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
 
 def gen_notify(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
     sops_path = os.path.join(user_persist, data["notify"]["secrets_ref"])
-    dotenv = sops_decrypt_to_dotenv(sops_path)
+    dotenv = sops_decrypt_to_dotenv(sops_path, user_persist)
     required = (
         "REPORT_EMAIL_FROM",
         "REPORT_EMAIL_TO",

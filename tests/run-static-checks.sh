@@ -989,6 +989,28 @@ else
     ok "ci toolchain ban no longer names binutils"
 fi
 check_grep .github/workflows/ci.yml 'no compiler binaries' "ci proves no compiler binaries ship in the tarball"
+# Pinned sops decryptor (alpha.14 §2): upstream release binary (Debian
+# ships no sops package), hash-verified at fetch and at stage, executed
+# in CI from the tarball bytes. Same pin-file shape discipline as it87.
+check_grep builder/sops-bin.conf '^SOPS_UPSTREAM_URL=https://github\.com/getsops/sops/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/sops-v[0-9]+\.[0-9]+\.[0-9]+\.linux\.amd64$' "sops pin: URL is the pinned release binary"
+check_grep builder/sops-bin.conf '^SOPS_TAG=v[0-9]+\.[0-9]+\.[0-9]+$' "sops pin: TAG is vX.Y.Z"
+check_grep builder/sops-bin.conf '^SOPS_SHA256=[0-9a-f]{64}$' "sops pin: SHA256 is 64-hex"
+if TAG="$(grep -E '^SOPS_TAG=' builder/sops-bin.conf | cut -d= -f2)" \
+    && grep -qF "releases/download/${TAG}/sops-${TAG}.linux.amd64" builder/sops-bin.conf; then
+    ok "sops pin: URL embeds the pinned TAG (${TAG})"
+else
+    bad "sops pin: URL embeds the pinned TAG"
+fi
+check_grep builder/build.sh 'sops-bin\.conf' "build.sh reads the sops pin file"
+check_grep builder/build.sh 'SOPS_SHA256.*SOPS_STAGING.*sha256sum -c' "build.sh verifies the sops binary hash"
+check_grep builder/build.sh 'SOPS_STAGING.*--version' "build.sh proves the staged sops executes"
+check_grep builder/mkosi.build 'sops-bin\.conf' "mkosi.build re-verifies the sops pin"
+check_grep builder/mkosi.build 'usr/bin/sops' "mkosi.build stages usr/bin/sops"
+check_grep builder/mkosi.finalize 'usr/bin/sops' "finalize refuses images without sops"
+check_grep .github/workflows/ci.yml 'usr/bin/sops' "ci proves sops ships in the tarball"
+check_grep .github/workflows/ci.yml 'shipped sops executes' "ci executes the shipped sops bytes (--version)"
+check_grep updater/site_generate.py 'SOPS_AGE_KEY_FILE' "converger passes the fixed age-key path to sops"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'SOPS_AGE_KEY_FILE=.*secrets/age-key.txt' "early-config decrypts the degraded notify env with the fixed age-key path"
 check_grep .github/workflows/ci.yml 'check-image-prereqs' "ci proves every updater require ships in the image manifest"
 check_grep .github/workflows/ci.yml 'usr/bin/objcopy' "ci proves objcopy ships in the tarball"
 check_grep .github/workflows/ci.yml 'usr/sbin/zed' "ci proves zed ships in the tarball"
