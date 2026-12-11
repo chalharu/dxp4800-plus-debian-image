@@ -6,10 +6,8 @@
 #   <system-persist>/current -> gen-NNN/  (or last-good when current dangles)
 #   gen/network/*.network      -> /run/systemd/network/
 #   gen/hostname               -> transient hostname
-#   gen/timezone               -> bind-mounted over /etc/localtime
-#     (regular-file placeholder; timedated content-matches the bound
-#     bytes, glibc/timers interpret them; declaration edits take effect
-#     with no base redeploy)
+#   gen/timezone               -> /etc/localtime direct symlink
+#     (v257 single-readlink display; live remount rewrite, no redeploy)
 #   gen/userdb/*.user          -> /run/userdb/ (nss-systemd merges /run)
 #   gen/keys/<user> (0600)     -> /run/dxp4800/keys/ (sshd AuthorizedKeysFile)
 #   gen/gate/zfs-pools.conf    -> /run/dxp4800/zfs-pools.conf (boot gate)
@@ -159,15 +157,17 @@ if [[ -f "${GEN_DIR}/hostname" ]]; then
     fi
 fi
 
-# Timezone application (alpha.14 §2 revised 2026-12-12: operator
-# rejected image-update-only TZ). The canonical source is the
-# generation's `timezone` record; the slot file is a regular-file
-# placeholder (image postinst seeds UTC bytes). Every boot bind-mounts
-# the declared zoneinfo over /etc/localtime — works on read-only slots
-# (mount, not write), timedated displays the zone by CONTENT match for
-# regular files, glibc/timers interpret the bound bytes. A declaration
-# TZ edit takes effect at the next converge/boot with no base redeploy;
-# the base bake is only the initial value for diskless boots.
+# Timezone application (alpha.14 M-3 revised 2026-12-12: operator
+# rejected image-update-only TZ — a declaration-only edit must take
+# effect with no base redeploy). The canonical source is the generation's
+# `timezone` record; the slot file stays the direct zoneinfo symlink
+# (v257 timedated resolves with a SINGLE readlink and has NO
+# content-match fallback — proven 2026-12-11: a byte-identical regular
+# file shows `timedatectl \'\'`, so a bind-mounted file can never display).
+# Direct rewrite works on writable fs; on a read-only slot the root is
+# briefly remounted rw, the symlink rewritten, and the root remounted ro
+# (no base redeploy; the bake stays the initial value for diskless
+# boots). A remount failure stays LOUD (serial), never a silent skew.
 if [[ -f "${GEN_DIR}/timezone" ]]; then
     tz_want="$(tr -d ' \t\r\n' < "${GEN_DIR}/timezone" 2>/dev/null || true)"
     if [[ "${tz_want}" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ && -f "/usr/share/zoneinfo/${tz_want}" && ! -d "/usr/share/zoneinfo/${tz_want}" ]]; then
@@ -180,29 +180,30 @@ if [[ -f "${GEN_DIR}/timezone" ]]; then
     if [[ -n "${tz_want}" ]]; then
         etc_link="${DXP4800_ETC_LOCALTIME:-/etc/localtime}"
         zone_src="/usr/share/zoneinfo/${tz_want}"
-        # Content check: already-correct (bound or seeded) needs no mount.
+        want_link="/usr/share/zoneinfo/${tz_want}"
+        # Already-correct (bytes match through the link) needs nothing.
         if cmp -s "${etc_link}" "${zone_src}" 2>/dev/null; then
             echo "dxp4800-early-config: effective timezone already ${tz_want}"
         else
-            # Ensure a file exists to bind over (placeholder may be a
-            # stale symlink from older bakes; replace with a regular file
-            # first where the fs allows — bind itself works over either).
-            if [[ -L "${etc_link}" ]]; then
-                rm -f "${etc_link}" 2>/dev/null || true
-                cp "${zone_src}" "${etc_link}" 2>/dev/null || true
-            fi
-            if mount --bind "${zone_src}" "${etc_link}" 2>/dev/null; then
-                echo "dxp4800-early-config: bind-mounted effective timezone ${tz_want}"
-                echo "dxp4800-early-config: bind-mounted effective timezone ${tz_want}" > /dev/console 2>/dev/null || true
-            elif [[ -n "${DXP4800_ETC_LOCALTIME:-}" ]] && cp -f "${zone_src}" "${etc_link}" 2>/dev/null; then
-                # Fixture fallback (test hook only): unprivileged test
-                # runs cannot mount --bind, so copy the bytes instead.
-                # Production never sets the hook — a mount failure there
-                # stays loud below. Content-identical, timedated matches.
-                echo "dxp4800-early-config: copied effective timezone ${tz_want} (fixture fallback, no bind)"
+            if ln -sfn "${want_link}" "${etc_link}" 2>/dev/null; then
+                echo "dxp4800-early-config: fixed effective timezone to ${tz_want}"
+                echo "dxp4800-early-config: fixed effective timezone to ${tz_want}" > /dev/console 2>/dev/null || true
+            elif mount -o remount,rw / 2>/dev/null; then
+                # Read-only slot: rewrite under a brief rw window, then
+                # always restore ro (even when the rewrite itself fails).
+                if ln -sfn "${want_link}" "${etc_link}" 2>/dev/null; then
+                    mount -o remount,ro / 2>/dev/null || true
+                    echo "dxp4800-early-config: fixed effective timezone to ${tz_want} via live remount (no redeploy)"
+                    echo "dxp4800-early-config: fixed effective timezone to ${tz_want} via live remount (no redeploy)" > /dev/console 2>/dev/null || true
+                else
+                    mount -o remount,ro / 2>/dev/null || true
+                    echo "dxp4800-early-config: FAILED to fix effective timezone ${tz_want} (effective zone stale)"
+                    echo "dxp4800-early-config: FAILED to fix effective timezone ${tz_want} (effective zone stale)" > /dev/console 2>/dev/null || true
+                fi
             else
-                echo "dxp4800-early-config: FAILED to bind-mount timezone ${tz_want} (effective zone stale)"
-                echo "dxp4800-early-config: FAILED to bind-mount timezone ${tz_want} (effective zone stale)" > /dev/console 2>/dev/null || true
+                mount -o remount,ro / 2>/dev/null || true
+                echo "dxp4800-early-config: FAILED to fix effective timezone ${tz_want} (effective zone stale)"
+                echo "dxp4800-early-config: FAILED to fix effective timezone ${tz_want} (effective zone stale)" > /dev/console 2>/dev/null || true
             fi
         fi
     fi

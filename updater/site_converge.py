@@ -891,7 +891,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         tz_etc_link = "/etc/localtime"
     want_target = f"/usr/share/zoneinfo/{want_tz}"
 
-    def _tz_content_matches() -> bool:
+    def _tz_bytes_match() -> bool:
         try:
             with open(tz_etc_link, "rb") as fh:
                 current = fh.read()
@@ -901,7 +901,11 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         except OSError:
             return False
 
-    tz_drifted = not _tz_content_matches()
+    # Fixture or production symlink text (absolute: valid from /etc and
+    # from any hook dir; v257 single-readlink display needs a symlink,
+    # never a bind-mounted file — proven 2026-12-11).
+    want_link = f"/usr/share/zoneinfo/{want_tz}"
+    tz_drifted = not _tz_bytes_match()
     if (
         last_decl_sha == yaml_sha
         and not changed
@@ -960,52 +964,70 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             drifted.append(f"timers:{','.join(sorted(timer_drifted))}")
         if not drifted:
             if tz_drifted:
-                # Live repair on the quiet path via bind-mount (works on
-                # read-only slots — mount, not write). A declaration-only
-                # TZ edit lands here: re-bind, note it, stay quiet.
+                # Live repair on the quiet path via symlink rewrite; on a
+                # read-only slot through a brief rw remount (no redeploy).
+                # Fixture copy fallback ONLY for the test-hook path (never
+                # the real /etc/localtime: host converges run with
+                # ALLOW_ENV=1 and must not rewrite the runner's clock).
                 try:
                     if os.path.isfile(want_target):
-                        bind_proc = subprocess.run(
-                            ["mount", "--bind", want_target, tz_etc_link],
-                            capture_output=True,
-                            text=True,
-                            check=False,
+                        _hook = (
+                            os.environ.get("DXP4800_ALLOW_ENV") == "1"
+                            and tz_etc_link != "/etc/localtime"
                         )
-                        if bind_proc.returncode == 0:
+                        try:
+                            if os.path.islink(tz_etc_link) or os.path.exists(tz_etc_link):
+                                os.remove(tz_etc_link)
+                            os.symlink(want_link, tz_etc_link)
                             receipt["notes"].append(
-                                f"effective timezone bind-mounted on quiet path: {want_tz}"
+                                f"effective timezone fixed on quiet path: {want_tz}"
                             )
-                        elif os.environ.get("DXP4800_ALLOW_ENV") == "1":
-                            # Fixture fallback: unprivileged test runs
-                            # cannot mount --bind; copy bytes instead.
+                        except OSError:
+                            _remounted = subprocess.run(
+                                ["mount", "-o", "remount,rw", "/"],
+                                capture_output=True, check=False,
+                            ).returncode == 0
                             try:
-                                with open(want_target, "rb") as _src:
-                                    _bytes = _src.read()
-                                with open(tz_etc_link, "wb") as _dst:
-                                    _dst.write(_bytes)
+                                if os.path.islink(tz_etc_link) or os.path.exists(tz_etc_link):
+                                    os.remove(tz_etc_link)
+                                os.symlink(want_link, tz_etc_link)
                                 receipt["notes"].append(
-                                    f"effective timezone copied on quiet path "
-                                    f"(fixture fallback, no bind): {want_tz}"
+                                    f"effective timezone fixed on quiet path via remount: {want_tz}"
                                 )
-                            except OSError as _exc:
-                                receipt["notes"].append(
-                                    f"effective timezone bind failed on quiet path "
-                                    f"({(bind_proc.stderr or '').strip()[:120]}); "
-                                    f"want {want_tz} ({_exc})"
-                                )
-                        else:
-                            receipt["notes"].append(
-                                f"effective timezone bind failed on quiet path "
-                                f"({(bind_proc.stderr or '').strip()[:120]}); "
-                                f"want {want_tz}"
-                            )
+                            except OSError as _exc2:
+                                if _hook:
+                                    try:
+                                        with open(want_target, "rb") as _src:
+                                            _bytes = _src.read()
+                                        with open(tz_etc_link, "wb") as _dst:
+                                            _dst.write(_bytes)
+                                        receipt["notes"].append(
+                                            f"effective timezone copied on quiet path "
+                                            f"(fixture fallback): {want_tz}"
+                                        )
+                                    except OSError as _exc3:
+                                        receipt["notes"].append(
+                                            f"effective timezone fix failed on quiet path: {_exc3} "
+                                            f"(want {want_tz})"
+                                        )
+                                else:
+                                    receipt["notes"].append(
+                                        f"effective timezone fix failed on quiet path: {_exc2} "
+                                        f"(want {want_tz})"
+                                    )
+                            finally:
+                                if _remounted:
+                                    subprocess.run(
+                                        ["mount", "-o", "remount,ro", "/"],
+                                        capture_output=True, check=False,
+                                    )
                     else:
                         receipt["notes"].append(
                             f"live timezone skipped: {want_target} absent on this host"
                         )
                 except OSError as exc:
                     receipt["notes"].append(
-                        f"effective timezone bind failed on quiet path: {exc} "
+                        f"effective timezone fix failed on quiet path: {exc} "
                         f"(want {want_tz})"
                     )
             log("no-change converge (declaration already applied)")
@@ -1323,17 +1345,15 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             )
         # (Network was already restarted in phase 0 before any fetch;
         # no second restart here — one application per converge.)
-        # PM-4: timezone canonical is the generation (alpha.14 §2 revised
-        # 2026-12-12). The slot file is a regular-file placeholder;
-        # effective zone is bind-mounted from the declared zoneinfo —
-        # works on read-only slots, timedated content-matches the bytes,
-        # glibc/timers interpret them. A declaration TZ edit re-binds
-        # here (no base redeploy), then timedated + timers re-evaluate.
-        # The apply fires when the generated record changed OR the live
-        # bytes disagree. The etc path is a test hook only with
-        # DXP4800_ALLOW_ENV=1 (PM-8: production always reads the real
-        # /etc/localtime).
+        # PM-4: timezone canonical is the generation (M-3 revised
+        # 2026-12-12: declaration-only edits land with no base redeploy).
+        # The slot file stays the direct zoneinfo symlink (v257 timedated
+        # single-readlink display; bind-mounted files show empty —
+        # proven 2026-12-11). Direct rewrite; on a read-only slot through
+        # a brief rw remount (always restored ro). Fixture copy fallback
+        # ONLY for the test-hook path, never the real /etc/localtime.
         want_target = f"/usr/share/zoneinfo/{want_tz}"
+        want_link = f"/usr/share/zoneinfo/{want_tz}"
         if os.environ.get("DXP4800_ALLOW_ENV") == "1":
             etc_link = os.environ.get("DXP4800_ETC_LOCALTIME", "/etc/localtime")
         else:
@@ -1349,49 +1369,64 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             except OSError:
                 return False
 
+        def _tz_symlink_rewrite() -> None:
+            if os.path.islink(etc_link) or os.path.exists(etc_link):
+                os.remove(etc_link)
+            os.symlink(want_link, etc_link)
+
         tz_rebound = False
         if "timezone" in changed or not _tz_bytes_match():
             zone_file = want_target
             if os.path.isfile(zone_file):
+                _hook = (
+                    os.environ.get("DXP4800_ALLOW_ENV") == "1"
+                    and etc_link != "/etc/localtime"
+                )
                 try:
-                    bind_proc = subprocess.run(
-                        ["mount", "--bind", want_target, etc_link],
-                        capture_output=True,
-                        text=True,
-                        check=False,
+                    _tz_symlink_rewrite()
+                    receipt["notes"].append(
+                        f"effective timezone fixed: {want_tz}"
                     )
-                    if bind_proc.returncode == 0:
+                    tz_rebound = True
+                except OSError:
+                    _remounted = subprocess.run(
+                        ["mount", "-o", "remount,rw", "/"],
+                        capture_output=True, check=False,
+                    ).returncode == 0
+                    try:
+                        _tz_symlink_rewrite()
                         receipt["notes"].append(
-                            f"effective timezone bind-mounted: {want_tz}"
+                            f"effective timezone fixed via remount: {want_tz}"
                         )
                         tz_rebound = True
-                    elif os.environ.get("DXP4800_ALLOW_ENV") == "1":
-                        try:
-                            with open(want_target, "rb") as _src:
-                                _bytes = _src.read()
-                            with open(etc_link, "wb") as _dst:
-                                _dst.write(_bytes)
+                    except OSError as _exc2:
+                        if _hook:
+                            try:
+                                with open(want_target, "rb") as _src:
+                                    _bytes = _src.read()
+                                with open(etc_link, "wb") as _dst:
+                                    _dst.write(_bytes)
+                                receipt["notes"].append(
+                                    f"effective timezone copied "
+                                    f"(fixture fallback): {want_tz}"
+                                )
+                                tz_rebound = True
+                            except OSError as _exc3:
+                                receipt["notes"].append(
+                                    f"effective timezone fix failed: {_exc3} "
+                                    f"(want {want_tz})"
+                                )
+                        else:
                             receipt["notes"].append(
-                                f"effective timezone copied "
-                                f"(fixture fallback, no bind): {want_tz}"
+                                f"effective timezone fix failed: {_exc2} "
+                                f"(want {want_tz})"
                             )
-                            tz_rebound = True
-                        except OSError as _exc:
-                            receipt["notes"].append(
-                                "effective timezone bind failed: "
-                                f"{(bind_proc.stderr or '').strip()[:200]} "
-                                f"(want {want_tz}: {_exc})"
+                    finally:
+                        if _remounted:
+                            subprocess.run(
+                                ["mount", "-o", "remount,ro", "/"],
+                                capture_output=True, check=False,
                             )
-                    else:
-                        receipt["notes"].append(
-                            "effective timezone bind failed: "
-                            f"{(bind_proc.stderr or '').strip()[:200]} "
-                            f"(want {want_tz})"
-                        )
-                except OSError as exc:
-                    receipt["notes"].append(
-                        f"effective timezone bind failed: {exc} (want {want_tz})"
-                    )
             else:
                 receipt["notes"].append(
                     f"live timezone skipped: {zone_file} absent on this host"

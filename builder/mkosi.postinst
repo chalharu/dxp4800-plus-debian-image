@@ -122,17 +122,3 @@ chroot "${BUILDROOT}" /usr/sbin/visudo -c -f /etc/sudoers.d/50-site-admin \
     || { echo "postinst: ERROR: site-admin sudoers failed visudo -c" >&2; exit 1; }
 chmod 440 "${SUDOERS_ADMIN}"
 echo "postinst: site-admin sudoers sealed 0440 (uid-based NOPASSWD)"
-
-# 8. /etc/localtime is a REGULAR FILE placeholder (alpha.14 §2 revised
-# 2026-12-12: operator rejected image-update-only TZ). The effective zone
-# comes from the generation via bind-mount (early-config + converge bind
-# the declared zoneinfo over this path on every boot/run, even on
-# read-only slots); timedated displays the zone by CONTENT match when the
-# path is a regular file, so no symlink is needed. Seed the UTC bytes so
-# a host with no declaration yet shows a sane zone.
-if [[ -f "${BUILDROOT}/usr/share/zoneinfo/Etc/UTC" ]]; then
-    rm -f "${BUILDROOT}/etc/localtime"
-    cp "${BUILDROOT}/usr/share/zoneinfo/Etc/UTC" "${BUILDROOT}/etc/localtime"
-    chmod 644 "${BUILDROOT}/etc/localtime"
-    echo "postinst: /etc/localtime seeded as regular file (UTC placeholder; generation bind-mount canonical)"
-fi

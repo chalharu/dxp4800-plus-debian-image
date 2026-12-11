@@ -21,6 +21,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
+            tests/qemu-gitops-9c-test.sh \
             tests/run-static-checks.sh \
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
             tests/smart-collect-fixture.sh \
@@ -343,10 +344,10 @@ if grep -qF "install site network files into @slot-a/etc/systemd/network/: 10-te
 else
     bad "updater dry-run lists the site network file"
 fi
-if grep -qF "seed @slot-a/etc/localtime with zoneinfo Asia/Tokyo bytes (regular file; live bind-mount canonical)" <<< "${NET_OUT}"; then
-    ok "updater dry-run lists the timezone file seed (regular file)"
+if grep -qF "set @slot-a/etc/localtime -> ../usr/share/zoneinfo/Asia/Tokyo" <<< "${NET_OUT}"; then
+    ok "updater dry-run lists the direct timezone link"
 else
-    bad "updater dry-run lists the timezone file seed (regular file)"
+    bad "updater dry-run lists the direct timezone link"
 fi
 NET_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
 if grep -qF "no TIMEZONE declared; slot keeps the image default" <<< "${NET_OUT}" \
@@ -850,13 +851,13 @@ check_grep updater/update.sh 'holds no .network files' "updater refuses an empty
 check_grep updater/update.sh 'seed_slot_hostid' "updater seeds @persist/hostid from the running slot"
 check_grep updater/update.sh 'never overwritten' "updater never overwrites @persist/hostid"
 check_grep updater/update.sh 'DXP4800_HOSTID_SRC' "updater seeding is hermetic-testable (test hook)"
-check_grep updater/update.sh 'regular-file seed' "updater seeds the slot localtime as a regular file (bind-mount canonical)"
+check_grep updater/update.sh 'direct symlink; live remount rewrite canonical' "updater seeds the slot localtime as a direct symlink (remount rewrite canonical)"
 check_grep tests/qemu-gitops-test.sh "timedatectl show -p Timezone" "gitops test proves timedatectl reports the declared zone after boot and heal"
-check_grep updater/update.sh 'live bind-mount canonical' "updater documents the bind-mount canonical TZ (no indirection, timedated content-match)"
+check_grep updater/update.sh 'content-match fallback' "updater documents why no bind/content-match is used (v257 single-readlink proof)"
 check_grep tests/qemu-deployed-slot-test.sh "cmp -s /etc/localtime" "deployed-slot test proves the timezone file bytes without a generation"
 check_grep tests/qemu-deployed-slot-test.sh "timedatectl show -p Timezone" "deployed-slot test proves timedatectl reports the declared zone"
-check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'FAILED to bind-mount timezone' "early-config reports a bind-mount TZ failure loudly instead of silently"
-check_grep updater/site_converge.py 'effective timezone bind' "converger bind-mounts the effective timezone (works on read-only slots)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'FAILED to fix effective timezone' "early-config reports a TZ rewrite failure loudly instead of silently"
+check_grep updater/site_converge.py 'effective timezone fixed' "converger rewrites the effective timezone live (remount on read-only slots)"
 check_grep updater/site_converge.py 'Boot-completeness replay' "converger replays early-config into /run after swapping the generation (healed boots are reachable)"
 check_grep updater/site_converge.py 'DXP4800_EARLY_CONFIG_BIN' "early-config replay target is a test-only hook (production path fixed)"
 check_grep updater/site_schema.py 'deprecated' "schema accepts deprecated root refs for the B-1 transition (no merge-order window)"
@@ -871,9 +872,9 @@ check_grep tests/qemu-gitops-test.sh 'podman.log baselined' "gitops scenario 8 b
 check_grep tests/qemu-gitops-test.sh 'stub-pull refused' "gitops stub pull is order-conditional (fails pre-network, M-1 order proof)"
 check_grep tests/test-site-converge.py 'phase_zero_order_network_before' "converge order unit proves swap+replay+networkd before base/pull (M-1 fetch half)"
 check_grep tests/qemu-gitops-test.sh 'counted degraded boot must autoreboot' "gitops scenario 9b proves counted autoreboot + fallback (M-2 shared-broken, last resort)"
-check_grep tests/qemu-gitops-test.sh 'slot-specific trial panic' "gitops scenario 9c proves slot-specific panic falls back with no hand repair (M-2 unattended)"
+check_grep tests/qemu-gitops-9c-test.sh 'slot-specific trial panic' "gitops-9c shard proves slot-specific panic falls back with no hand repair (M-2 unattended)"
 check_grep tests/qemu-gitops-test.sh 'beyond baseline' "gitops scenario 9b asserts by baseline diff (M-2, not re-counted leftovers)"
-check_grep updater/site_converge.py 'timezone canonical is the generation' "TZ canonical is the generation via bind-mount (M-3 revised, no base redeploy needed)"
+check_grep updater/site_converge.py 'timezone canonical is the generation' "TZ canonical is the generation via live remount rewrite (M-3 revised, no base redeploy)"
 check_grep docs/site-yaml.md 'canonical in the generation' "docs state the generation-canonical TZ spec (M-3 revised)"
 check_grep tests/qemu-gitops-test.sh 'cannot break the declaration in-guest' "gitops scenario 9 break steps are guarded with FAIL lines (M-4)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'generation.json' "gate proves a real generation via generation.json (not a bare dir)"
@@ -1231,9 +1232,9 @@ check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile
 # Split handoff: the raw disk goes only to the boot/bless job, the
 # tarball release set to the other QEMU jobs; publish pulls both
 # halves with a pattern download. Nobody downloads what it never uses.
-if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 7 \
+if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 8 \
     && "$(grep -c 'name: dxp4800-host-raw' .github/workflows/ci.yml)" -eq 2 ]]; then
-    ok "split handoff: raw -> boot job, release set -> 6 QEMU jobs, both -> publish"
+    ok "split handoff: raw -> boot job, release set -> 7 QEMU jobs, both -> publish"
 else
     bad "artifact handoff must be split (raw -> boot-md, release -> rest)"
 fi

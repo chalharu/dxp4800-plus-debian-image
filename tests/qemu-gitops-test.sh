@@ -216,11 +216,12 @@ P1="${LOOP}p1"; P2="${LOOP}p2"
 "${SUDO[@]}" umount "${WORK}/mnt"
 
 # --- 2. pristine slot deploy (the slot carries NO site config) ---------------
-# TIMEZONE rides along (alpha.14 §2 revised): the harness declaration
-# uses Asia/Tokyo, so the slot seeds the matching bytes (regular file —
-# exactly what a GitOps base deploy does). The canonical zone comes from
-# the generation via bind-mount every boot/run, so even a seed mismatch
-# would heal live; the seed is only the initial value for diskless boots.
+# TIMEZONE rides along (alpha.14 M-3 revised): the harness declaration
+# uses Asia/Tokyo, so the slot bakes the matching direct symlink —
+# exactly what a GitOps base deploy does. The canonical zone comes from
+# the generation via live remount rewrite every boot/run, so even a seed
+# mismatch would heal live with no redeploy; the seed is only the
+# initial value for diskless boots.
 printf 'TIMEZONE="Asia/Tokyo"\n' > "${WORK}/site-tz.conf"
 mkdir -p "${ESPDIR}/EFI"
 SHA_ARGS=()
@@ -690,7 +691,8 @@ echo "PASS: scenario 1 — disabled borg timer stays down"
     || { echo "FAIL: scenario 1 (PB-1) — smart boot-want service not declaration-enabled" >&2; exit 1; }
 echo "PASS: scenario 1 — smart boot-want service enabled (generator wants)"
 # M-3 revised (2026-12-12): declaration-only TZ edit takes effect with no
-# base redeploy (generation-canonical bind-mount, even on ro slots).
+# base redeploy (generation-canonical symlink via live remount rewrite,
+# even on ro slots; v257 single-readlink display, no bind file).
 # Round-trip Asia/Tokyo -> UTC -> Asia/Tokyo, proving timedatectl follows
 # the generation without a reboot or redeploy.
 RC_BEFORE="$(receipt_count)"
@@ -1254,7 +1256,7 @@ echo "PASS: scenario 8 — declaration timers live after boot-time heal (no seco
 TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
 [[ "${TZ_NOW}" == "Asia/Tokyo" ]] \
     || { echo "FAIL: scenario 8 — timedatectl reports '${TZ_NOW}' after heal, want Asia/Tokyo" >&2; exit 1; }
-echo "PASS: scenario 8 — timedatectl reports Asia/Tokyo after boot-time heal (generation bind-mounted, no base redeploy)"
+echo "PASS: scenario 8 — timedatectl reports Asia/Tokyo after boot-time heal (generation symlink, no base redeploy)"
 ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" \
     || { echo "FAIL: scenario 8 — resident iscsi not revived by the heal" >&2; exit 1; }
 echo "PASS: scenario 8 — first boot from a placed declaration converges generations, network (phase-0), timers + pull (no serial operation)"
@@ -1753,146 +1755,5 @@ PYEOF9C" \
 # live outbox is diagnosis-only from here.
 echo "PASS: scenario 9b — arrivals proven by receipt baseline diff (live outbox is diagnosis-only)"
 
-# ============ scenario 9c (M-2 unattended: slot-specific panic -> fallback bless) ==
-echo "==> scenario 9c: slot-specific trial panic must fall back with no hand repair"
-# Slot-specific degradation (trial UKI panics pre-userspace) with SHARED
-# state healthy (generation + declaration intact): counted boots consume
-# tries, the loader falls back to plain slot-a, and slot-a blesses
-# AUTOMATICALLY — zero repair surgery between the fault and the healthy
-# SSH. Shared-broken 9/9b need surgery because no valid data exists to
-# heal from (last resort, documented); slot-specific with a healthy
-# fallback must never need a hand. Fault injection is stopped-disk
-# surgery (test setup); recovery is product-automatic (no SSH surgery,
-# no disk surgery after the fallback boot starts).
-# Baseline the pre-9c sets (receipts + gate lines + serial markers).
-ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen9c-receipts-before.log 2>/dev/null \
-    || { echo "FAIL: scenario 9c — cannot capture receipts baseline" >&2; exit 1; }
-[[ -s /tmp/scen9c-receipts-before.log ]] || { echo "FAIL: scenario 9c — receipts baseline empty" >&2; exit 1; }
-ssh_root "wc -l < /persist/dxp4800-boot-gate.jsonl 2>/dev/null || echo 0" > /tmp/scen9c-gatelines-before.log 2>/dev/null \
-    || { echo "FAIL: scenario 9c — cannot capture gate baseline" >&2; exit 1; }
-# NOTE: serial baselines for panics/OK/FAIL are taken AFTER the switch to
-# serial4 (new file starts empty) — counts here are absolute, not deltas.
-# Dispatch a real trial to slot-b (production path, file:// seed) while
-# the shared generation stays HEALTHY (no wipe, no declaration break —
-# unlike 9/9b). The path unit is stopped for the dispatch (default-URL
-# race), then the fault is injected stopped-disk.
-FAKE9C_VER="9.9.7-9c"
-FAKE9C_RELEASE="v${FAKE9C_VER}"
-ssh_root "systemctl stop dxp4800-site-converge.path" \
-    || { echo "FAIL: scenario 9c — cannot stop the path unit for dispatch" >&2; exit 1; }
-ssh_root "sh -c 'mkdir -p /persist/test-base9c/v${FAKE9C_VER} && cp /persist/test-base-seed/v9.9.9-test/dxp4800-host_9.9.9-test.tar.gz /persist/test-base9c/v${FAKE9C_VER}/dxp4800-host_${FAKE9C_VER}.tar.gz && cd /persist/test-base9c/v${FAKE9C_VER} && sha256sum dxp4800-host_${FAKE9C_VER}.tar.gz > SHA256SUMS'" \
-    || { echo "FAIL: scenario 9c — cannot seed the fake trial base in-guest" >&2; exit 1; }
-ssh_root "sed -i 's/release: .*/release: ${FAKE9C_RELEASE}/' /persist/user-persist/site.yaml" \
-    || { echo "FAIL: scenario 9c — cannot declare the fake trial release" >&2; exit 1; }
-ssh_root "DXP4800_ALLOW_ENV=1 DXP4800_RELEASE_BASE_URL=file:///persist/test-base9c /usr/libexec/dxp4800/site-converge" \
-    || { echo "FAIL: scenario 9c — trial base dispatch failed" >&2; exit 1; }
-ssh_root "test -f /persist/dxp4800-converge/pending-base.json" \
-    || { echo "FAIL: scenario 9c — trial pending-base not recorded" >&2; exit 1; }
-ssh_root "ls /efi/EFI/Linux/*slot-b+*.efi >/dev/null 2>&1" \
-    || { echo "FAIL: scenario 9c — no counted slot-b trial UKI after dispatch" >&2; exit 1; }
-echo "PASS: scenario 9c — counted trial dispatched to slot-b (shared generation healthy)"
-# Fault injection: stopped-disk rebuild of the counted trial UKI with
-# rdinit nowhere (rollback-B method: true pre-userspace panic, boot
-# counting preserved via the same UKI filename + embedded .osrel).
-# Shared persist/generation/declaration are untouched — only the trial
-# slot's boot chain is broken (slot-specific).
-kill "${QEMU_PID}" 2>/dev/null || true
-wait "${QEMU_PID}" 2>/dev/null || true
-QEMU_PID=""
-LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")" || { echo "FAIL: scenario 9c — losetup re-attach failed" >&2; exit 1; }
-[[ -n "${LOOP}" ]] || { echo "FAIL: scenario 9c — losetup returned empty device" >&2; exit 1; }
-wait_for_part "${LOOP}p2" \
-    || { echo "FAIL: scenario 9c — stopped-disk partition never appeared" >&2; exit 1; }
-"${SUDO[@]}" mkdir -p "${WORK}/mnt9c" || { echo "FAIL: scenario 9c — cannot mkdir ${WORK}/mnt9c" >&2; exit 1; }
-"${SUDO[@]}" mount "${LOOP}p2" "${WORK}/mnt9c" \
-    || { echo "FAIL: scenario 9c — cannot mount the stopped disk" >&2; exit 1; }
-"${SUDO[@]}" btrfs property set -ts "${WORK}/mnt9c/@slot-b" ro false 2>/dev/null || true
-_PANIC_KERNEL="$(echo "${WORK}/mnt9c"/@slot-b/boot/vmlinuz-*)"
-[[ -f "${_PANIC_KERNEL}" ]] || { echo "FAIL: scenario 9c — no kernel in @slot-b for panic rebuild" >&2; exit 1; }
-_PANIC_INITRD="$(echo "${WORK}/mnt9c"/@slot-b/boot/initrd.img-*)"
-[[ -f "${_PANIC_INITRD}" ]] || { echo "FAIL: scenario 9c — no initrd in @slot-b for panic rebuild" >&2; exit 1; }
-"${SUDO[@]}" mkdir -p "${WORK}/esp9c"
-"${SUDO[@]}" mount "${LOOP}p1" "${WORK}/esp9c" \
-    || { echo "FAIL: scenario 9c — cannot mount ESP for panic rebuild" >&2; exit 1; }
-_PANIC_TARGETS=( "${WORK}/esp9c"/EFI/Linux/dxp4800-*-slot-b+*.efi )
-[[ -e "${_PANIC_TARGETS[0]}" ]] || { echo "FAIL: scenario 9c — no counted slot-b UKI on ESP for panic rebuild" >&2; exit 1; }
-[[ "${#_PANIC_TARGETS[@]}" -eq 1 ]] || { echo "FAIL: scenario 9c — expected exactly one counted slot-b UKI, found ${#_PANIC_TARGETS[@]}" >&2; exit 1; }
-command -v objcopy >/dev/null 2>&1 || { echo "FAIL: scenario 9c — objcopy missing for panic rebuild" >&2; exit 1; }
-command -v ukify >/dev/null 2>&1 || { echo "FAIL: scenario 9c — ukify missing for panic rebuild" >&2; exit 1; }
-"${SUDO[@]}" objcopy --dump-section ".osrel=${WORK}/slot9c.osrel" "${_PANIC_TARGETS[0]}" "${WORK}/slot9c-objcopy.tmp" \
-    || { echo "FAIL: scenario 9c — cannot read .osrel from the trial UKI" >&2; exit 1; }
-"${SUDO[@]}" chmod 644 "${WORK}/slot9c.osrel" || true
-tr -d '\0' < "${WORK}/slot9c.osrel" > "${WORK}/slot9c.osrel.clean"
-mv "${WORK}/slot9c.osrel.clean" "${WORK}/slot9c.osrel"
-[[ -s "${WORK}/slot9c.osrel" ]] || { echo "FAIL: scenario 9c — extracted os-release is empty" >&2; exit 1; }
-_PANIC_CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=ttyS0,115200n8 rd.emergency=reboot panic=5 rdinit=/does-not-exist"
-"${SUDO[@]}" ukify build --linux="${_PANIC_KERNEL}" --initrd="${_PANIC_INITRD}" --cmdline="${_PANIC_CMDLINE}" \
-    --os-release="@${WORK}/slot9c.osrel" --output="${WORK}/slot9c-panic.efi" \
-    || { echo "FAIL: scenario 9c — ukify panic rebuild failed" >&2; exit 1; }
-[[ -s "${WORK}/slot9c-panic.efi" ]] || { echo "FAIL: scenario 9c — rebuilt panic UKI is empty" >&2; exit 1; }
-"${SUDO[@]}" cp "${WORK}/slot9c-panic.efi" "${_PANIC_TARGETS[0]}" \
-    || { echo "FAIL: scenario 9c — cannot overwrite the trial UKI with the panic build" >&2; exit 1; }
-echo "PASS: scenario 9c — trial UKI rebuilt with rdinit nowhere (slot-specific panic injected, shared state untouched)"
-"${SUDO[@]}" umount "${WORK}/esp9c" 2>/dev/null || { echo "FAIL: scenario 9c — cannot unmount ESP" >&2; exit 1; }
-"${SUDO[@]}" rmdir "${WORK}/esp9c" 2>/dev/null || true
-"${SUDO[@]}" btrfs property set -ts "${WORK}/mnt9c/@slot-b" ro true 2>/dev/null || true
-"${SUDO[@]}" umount "${WORK}/mnt9c" 2>/dev/null \
-    || { echo "FAIL: scenario 9c — cannot unmount the fixed disk" >&2; exit 1; }
-"${SUDO[@]}" losetup -d "${LOOP}" 2>/dev/null || true
-LOOP=""
-# Boot the panicking trial: NO repair surgery from here — the product
-# must fall back and bless by itself. A new serial file keeps markers
-# unambiguous.
-SERIAL_LOG="${WORK}/serial4.log"
-# shellcheck disable=SC2086
-qemu-system-x86_64 \
-    -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
-    -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
-    -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd" \
-    -drive "file=${RAW},format=raw,if=virtio" \
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22,hostfwd=tcp:127.0.0.1:${SSHPORT2}-:2222" \
-    -device virtio-net-pci,netdev=net0 \
-    -nographic -serial "file:${SERIAL_LOG}" &
-QEMU_PID=$!
-# Guest-driven loop: tries=3 panics (panic=5 reboots), then the loader
-# exhausts the counter and falls back to plain slot-a — which boots
-# HEALTHY (shared generation intact) with no hand. Bounded at 15min.
-PANIC9C_BY=$((SECONDS + 900))
-while true; do
-    _PANICS_NOW="$(grep -c "Kernel panic" "${SERIAL_LOG}" 2>/dev/null || true)"
-    _OK_NOW="$(grep -cF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
-    _FAIL9C_NOW="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
-    if [[ "${_PANICS_NOW}" -ge 3 && "${_OK_NOW}" -ge 1 && "${_FAIL9C_NOW}" -eq 0 ]]; then
-        break
-    fi
-    if (( SECONDS >= PANIC9C_BY )); then
-        echo "FAIL: scenario 9c — panic->fallback->healthy loop never completed (panics=${_PANICS_NOW} ok=${_OK_NOW} fail=${_FAIL9C_NOW})" >&2
-        exit 1
-    fi
-    kill -0 "${QEMU_PID}" 2>/dev/null || { echo "FAIL: scenario 9c — qemu died mid-scenario" >&2; exit 1; }
-    sleep "${POLL}"
-done
-echo "PASS: scenario 9c — ${TRIES:-3} slot-specific panics consumed tries, fallback booted healthy (guest-driven, no hand repair)"
-# Fallback proof WITHOUT any repair surgery: SSH is up (keys from the
-# healthy shared generation), gate OK (not FAIL), and the trial counter
-# stands exhausted on the ESP. The pending 9c record must have been
-# rejected (gate fallback, no retry) — not left pending forever.
-wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
-echo "PASS: scenario 9c — fallback slot healthy with no repair surgery (SSH up, unattended)"
-ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
-    || { echo "FAIL: scenario 9c — resident iscsi not active on the fallback (shared generation not consumed?)" >&2; exit 1; }
-echo "PASS: scenario 9c — resident app live on the fallback (shared generation consumed)"
-# Teardown (test hygiene, NOT recovery — recovery already proven above
-# by SSH-up with zero surgery): restore SITE_RELEASE, clean the panic
-# trial UKI + seed, converge healthy.
-ssh_root "sed -i 's/release: .*/release: ${SITE_RELEASE}/' /persist/user-persist/site.yaml" \
-    || { echo "FAIL: scenario 9c — cannot restore SITE_RELEASE" >&2; exit 1; }
-ssh_root "rm -rf /persist/test-base9c" 2>/dev/null || true
-ssh_root "rm -f /efi/EFI/Linux/*slot-b*.efi" 2>/dev/null || true
-ssh_root "systemctl start dxp4800-site-converge.path" 2>/dev/null || true
-RC9C_BEFORE="$(receipt_count)"
-wait_receipt_count "${RC9C_BEFORE}" 180 || exit 1
-echo "PASS: scenario 9c — teardown converged healthy (trial cleaned, SITE_RELEASE restored)"
-
 echo ""
-echo "ALL GITOPS QEMU SCENARIOS PASSED (1..9 + 9b counted fallback + 9c slot-specific unattended)"
+echo "ALL GITOPS QEMU SCENARIOS PASSED (1..9 + 9b counted fallback)"

@@ -631,11 +631,13 @@ def gen_notify(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
 def gen_timezone(data: dict) -> dict[str, tuple[bytes, int]]:
     """Timezone record (canonical source, revised 2026-12-12).
 
-    The effective zone is bind-mounted from this record on every boot
-    (early-config) and every converge: the slot file is a regular-file
-    placeholder, timedated content-matches the bound bytes, glibc and
-    timers interpret them. A declaration-only TZ edit takes effect with
-    no base redeploy. The base bake is only the initial value.
+    The effective zone is enforced from this record on every boot
+    (early-config) and every converge via direct-symlink rewrite; on a
+    read-only slot through a brief rw remount (always restored ro), so
+    a declaration-only TZ edit takes effect with no base redeploy and
+    v257 timedated keeps displaying via single readlink (bind-mounted
+    files show empty — proven 2026-12-11 — so no bind is used).
+    The base bake is only the initial value for diskless boots.
     """
     tz = data["system"]["timezone"]
     return {"timezone": ((tz + "\n").encode(), 0o644)}

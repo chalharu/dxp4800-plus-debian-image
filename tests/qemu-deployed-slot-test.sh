@@ -521,10 +521,9 @@ while true; do
         fi
         # Site network identity must arrive via the deploy (alpha.9
         # problem 7): the fixture .network file lands byte-identical in
-        # the slot, /etc/localtime is the zoneinfo BYTES (regular-file
-        # seed; the fixture declares TIMEZONE so no generation is needed
-        # for the initial value), and timedatectl reports the declared
-        # zone in the guest.
+        # the slot, /etc/localtime is the direct zoneinfo symlink (the
+        # fixture declares TIMEZONE so no generation is needed for the
+        # initial value), and timedatectl reports the declared zone.
         NET_PROBE="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
             -o BatchMode=yes -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \

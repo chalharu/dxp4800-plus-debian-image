@@ -1463,6 +1463,83 @@ jobs:
           name: qemu-serial-gitops
           path: qemu-artifacts/
           retention-days: 14
+  qemu-gitops-9c:
+    name: QEMU GitOps slot-specific unattended fallback (9c)
+    runs-on: ubuntu-24.04
+    # Standalone shard of the GitOps loop (split for CI wall time): its own
+    # disk + boots, parallel with qemu-gitops (no shared state). Lean setup
+    # (healthy slot-a + generation + SSH) then the M-2 unattended proof:
+    # counted trial panic -> tries consumed -> fallback bless, no hands.
+    # ~15 min expected; 25 min stays as headroom (same KVM fail-fast rule
+    # as the sibling QEMU jobs).
+    timeout-minutes: 25
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - name: Probe acceleration (pre-rule KVM state for the record)
+        run: |
+          ls -la /dev/kvm 2>&1 || echo "NO-KVM-DEVICE (see PR body)"
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-host-release
+          path: artifacts
+      - name: Prepare apt cache directory
+        run: mkdir -p "${HOME}/.cache/apt-archives"
+      - name: Restore apt package cache
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-v1
+          restore-keys: |
+            apt-debs-${{ runner.os }}-
+      - name: Install QEMU test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          sudo udevadm settle --timeout=60 || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: QEMU GitOps 9c unattended fallback test
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9c
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          tars=(artifacts/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in artifacts/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/gitops9c-tar.sums \
+            || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
+          echo "testing GitOps 9c unattended fallback from ${TARBALL}"
+          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+            ./tests/qemu-gitops-9c-test.sh --tar "${TARBALL}" \
+            --sha256 /tmp/gitops9c-tar.sums --timeout 1200
+          rm -f /tmp/gitops9c-tar.sums
+      - name: Upload QEMU serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: qemu-serial-gitops-9c
+          path: qemu-artifacts-9c/
+          retention-days: 14
   # Tag-only publisher: downloads the EXACT artifacts the build job
   # built and the QEMU jobs tested in this workflow run, re-verifies them,
   # then publishes a GitHub Release with the runner's gh CLI (no third-party
@@ -1481,6 +1558,7 @@ jobs:
       - qemu-deployed
       - qemu-hostid
       - qemu-gitops
+      - qemu-gitops-9c
       - qemu-rollback-gate
       - qemu-rollback-panic
       - qemu-rollback-samever

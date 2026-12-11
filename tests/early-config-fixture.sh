@@ -66,7 +66,7 @@ grep -q "hostname nas102" "${TMP}/calls" || fail "happy: hostname not set"
 grep -q "timezone Asia/Tokyo" "${TMP}/out1" || fail "happy: no timezone note"
 cmp -s "${TMP}/etc-localtime" "/usr/share/zoneinfo/Asia/Tokyo" \
     || fail "happy: effective timezone bytes not Asia/Tokyo"
-grep -qE "bind-mounted effective timezone Asia/Tokyo|copied effective timezone Asia/Tokyo" "${TMP}/out1" \
+grep -q "fixed effective timezone to Asia/Tokyo" "${TMP}/out1" \
     || fail "happy: no effective repair note"
 [[ -f "${RUN}/userdb/siteadmin.user" ]] || fail "happy: userdb"
 [[ -f "${RUN}/userdb/1600.user" ]] || fail "happy: userdb uid alias"
@@ -178,7 +178,7 @@ mkdir -p "${RUN}"
 "${EARLY}" > "${TMP}/out8" 2>&1 || fail "effective-tz: boot must not fail"
 cmp -s "${TMP}/etc-localtime" "/usr/share/zoneinfo/Asia/Tokyo" \
     || fail "effective-tz: stale bytes not repaired"
-grep -qE "bind-mounted effective timezone Asia/Tokyo|copied effective timezone Asia/Tokyo" "${TMP}/out8" \
+grep -q "fixed effective timezone to Asia/Tokyo" "${TMP}/out8" \
     || fail "effective-tz: no repair note"
 # Read-only parent: the repair fails and the skew is loud, never silent.
 # (Unprivileged only: root bypasses directory perms, so the read-only
@@ -195,7 +195,7 @@ if [[ "$(id -u)" -ne 0 ]]; then
     "${EARLY}" > "${TMP}/out8b" 2>&1 || fail "effective-tz-ro: boot must not fail"
     cmp -s "${TMP}/rodir/localtime" "/usr/share/zoneinfo/Etc/UTC" \
         || fail "effective-tz-ro: read-only bytes must stay untouched"
-    grep -q "FAILED to bind-mount timezone Asia/Tokyo" "${TMP}/out8b" \
+    grep -q "FAILED to fix effective timezone Asia/Tokyo" "${TMP}/out8b" \
         || fail "effective-tz-ro: no loud skew note"
     chmod 755 "${TMP}/rodir"
     chmod 644 "${TMP}/rodir/localtime" || true

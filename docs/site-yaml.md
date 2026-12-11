@@ -252,19 +252,20 @@ names because the fetch allowlist carries exactly those files:
 ## Timezone
 
 `system.timezone` is canonical in the generation (spec, revised
-2026-12-12: the operator rejected image-update-only TZ). The slot file
-`/etc/localtime` is a regular-file placeholder (the image postinst seeds
-UTC bytes; a base deploy copies the declared zoneinfo bytes as the
-initial value). Every boot (early-config) and every converge
-bind-mounts `/usr/share/zoneinfo/<tz>` over `/etc/localtime` — a mount,
-not a write, so it works on read-only slots. `timedated` displays the
-zone by CONTENT match when the path is a regular file, glibc and
-maintenance timers interpret the bound bytes. A declaration-only TZ edit
-takes effect at the next converge/boot with no base redeploy; converge
-re-binds, nudges `systemd-timedated`, and restarts the declaration
-timers to re-evaluate their schedules. QEMU `timedatectl` asserts prove
-the generation-driven zone (bind-mounted bytes), and the generation
-carries the `timezone` record as the source of truth.
+2026-12-12: the operator rejected image-update-only TZ — a
+declaration-only edit must take effect with no base redeploy). The slot
+file stays the direct zoneinfo symlink: v257 `timedated` resolves
+`/etc/localtime` with a SINGLE readlink and has no content-match
+fallback (proven 2026-12-11: a byte-identical regular file shows
+`timedatectl ''`, so a bind-mounted file can never display). Every
+boot (early-config) and every converge rewrites the symlink to the
+declared zoneinfo; on a read-only slot through a brief rw remount of
+`/` (always restored ro). Converge then nudges `systemd-timedated` and
+restarts the declaration timers to re-evaluate their schedules. The base bake (direct
+link while the slot is writable) is only the initial value for
+diskless boots. QEMU `timedatectl` + `cmp -s /etc/localtime` asserts
+prove the generation-driven zone (readlink display + bytes), and the
+generation carries the `timezone` record as the source of truth.
 
 ## Declared-item consumption matrix
 
@@ -274,7 +275,7 @@ early boot populates `/run` from it, services read `/run` only):
 | Declared item | Consumed by |
 | --- | --- |
 | `system.hostname` | transient hostname at early boot |
-| `system.timezone` | generation-canonical bind-mount (early-config + converge; timedated content-match, timers re-evaluated) |
+| `system.timezone` | generation-canonical symlink (early-config + converge live remount rewrite; v257 readlink display, timers re-evaluated) |
 | `system.admin` | userdb drop-ins, `/run/dxp4800/keys` for sshd |
 | `system.network` | `/run/systemd/network` via early boot |
 | `system.zfs_arc_max` | modprobe default |
