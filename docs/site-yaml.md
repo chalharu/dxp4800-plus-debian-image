@@ -9,10 +9,23 @@ toward it; nothing else feeds site values.
   shows the diff without changes). Manual runs use the same entry as the
   path-unit trigger.
 - Drive: systemd `dxp4800-site-converge.path` (PathModified on
-  `/persist/user-persist/site.yaml`). No time-based reconverge.
+  `/persist/user-persist/site.yaml`) for steady state, plus
+  `dxp4800-site-converge.service` `WantedBy=multi-user.target` for boot:
+  a first boot with a pre-placed declaration but no generation converges
+  at boot instead of waiting for a change event that never comes. A
+  boot-time run that finds declaration == generation fast-paths to a
+  quiet no-change receipt; a boot-time failure is loud (receipt +
+  notify + failed unit, the boot itself continues). No time-based
+  reconverge.
   Start frequency is bounded by StartLimitIntervalSec/Burst; hitting the
   limit refuses starts, and each refusal is recorded + notified through
   `OnFailure=dxp4800-converge-onfailure.service` (unit-failed receipt).
+- Degraded boot: no usable generation with a declaration present means
+  early-config fell back to image defaults (no network, no keys). The
+  boot gate fails instead of blessing (counted boots fall back to the
+  previous slot; uncounted boots stay up loud). A boot-time converge
+  that healed the generation passes (the gate orders after converge);
+  fresh-install boots with no declaration yet are not failures.
 - Pause: `pause: true` in YAML, or host-local
   `/run/dxp4800-converge.pause`. Both record a `paused` receipt and change
   nothing.

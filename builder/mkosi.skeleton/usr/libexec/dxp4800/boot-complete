@@ -11,6 +11,14 @@
 #      fixed in alpha.11. Real prerequisites are handled below/inside.)
 #   2. If /etc/dxp4800/zfs-pools.conf lists POOLS, every pool must be
 #      imported (imported on demand) and healthy.
+#   3. A usable system-persist generation exists whenever a declaration
+#      is present (alpha.14 §1): early-config degraded (no generation)
+#      with site.yaml on disk means no network and no SSH keys — blessing
+#      that state would bless an unmanageable slot. The gate fails so a
+#      counted boot falls back instead. A boot-time converge that healed
+#      the generation already re-pointed the links (this unit orders
+#      After the converge service), so healed boots pass; fresh-install
+#      first boots with no declaration yet are not failures.
 #
 # On success: bless the boot and print DXP4800_BOOT_COMPLETE_OK on the
 # console. On failure: fail WITHOUT blessing, so the bootloader's attempt
@@ -425,6 +433,37 @@ if boot_counted_active; then
 fi
 GATE_GRACE="${REBOOT_GRACE}"
 IMPORT_FAIL=""
+
+# Alpha.14 §1: no usable generation with a declaration present means
+# early-config degraded (no network, no keys, no reachable management
+# plane): blessing that state would bless an unmanageable slot. Fail the
+# gate so a counted boot keeps counting down and the loader falls back
+# instead. The test mirrors early-config's own (current then last-good,
+# each resolved to a directory); a boot-time converge that just healed
+# the generation (this unit orders After=dxp4800-site-converge.service,
+# see the unit file) already re-pointed the links, so a healed boot
+# passes. Fresh-install first boots (no site.yaml yet: "not configured")
+# are NOT failures — only a present-but-unconvergeable declaration is.
+GEN_OK=0
+SYS_PERSIST_DIR="${PERSIST_MNT}/system-persist"
+if [[ -d "${SYS_PERSIST_DIR}" ]]; then
+    for _link in current last-good; do
+        if [[ -L "${SYS_PERSIST_DIR}/${_link}" ]]; then
+            _target="$(readlink "${SYS_PERSIST_DIR}/${_link}" 2>/dev/null || true)"
+            case "${_target}" in
+                /*) _candidate="${_target}" ;;
+                *) _candidate="${SYS_PERSIST_DIR}/${_target}" ;;
+            esac
+            if [[ -d "${_candidate}" ]]; then
+                GEN_OK=1
+                break
+            fi
+        fi
+    done
+fi
+if [[ "${GEN_OK}" -eq 0 && -f "${PERSIST_MNT}/user-persist/site.yaml" ]]; then
+    fail "no usable system-persist generation with a declaration present (early-config degraded)"
+fi
 
 POOLS=""
 # GitOps order: the converged generation first (/run, written by

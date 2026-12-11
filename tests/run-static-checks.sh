@@ -684,6 +684,51 @@ else
     rm -rf "${GATE_TDIR}" "${GATE_PERSIST}"
 fi
 
+echo "== boot gate degraded-generation verdict (alpha.14, no sudo needed) =="
+# A boot with a declaration but no usable generation (early-config
+# degraded: no network, no keys) must fail the gate instead of blessing
+# an unmanageable slot. A boot-time converge that healed the generation
+# already re-pointed the links (seen here as a valid current dir), so a
+# healed boot passes; a fresh-install boot with no declaration yet is not
+# a failure. No stubs: POOLS stay empty (no zfs-pools.conf), the boot is
+# uncounted (nonexistent efivar), so the bless path never runs.
+DEG_TDIR="$(mktemp -d)"
+printf 'root=LABEL=dxp4800-root rootflags=subvol=@slot-a ro' > "${DEG_TDIR}/cmdline"
+# Case 1: declaration present, system-persist empty -> gate fails.
+mkdir -p "${DEG_TDIR}/p1/system-persist" "${DEG_TDIR}/p1/user-persist"
+printf 'schema_version: 1\n' > "${DEG_TDIR}/p1/user-persist/site.yaml"
+DEG_OUT="$(DXP4800_PERSIST_MNT="${DEG_TDIR}/p1" DXP4800_EFIVAR=/nonexistent-efivar \
+    DXP4800_CMDLINE="${DEG_TDIR}/cmdline" \
+    ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
+if grep -q "no usable system-persist generation" <<< "${DEG_OUT}"; then
+    ok "degraded boot with a declaration fails the gate (no bless)"
+else
+    bad "degraded boot with a declaration must fail the gate (got: $(head -n 3 <<< "${DEG_OUT}"))"
+fi
+# Case 2: healed (valid current link) -> gate passes.
+mkdir -p "${DEG_TDIR}/p1/system-persist/gen-x"
+ln -s gen-x "${DEG_TDIR}/p1/system-persist/current"
+DEG_OUT="$(DXP4800_PERSIST_MNT="${DEG_TDIR}/p1" DXP4800_EFIVAR=/nonexistent-efivar \
+    DXP4800_CMDLINE="${DEG_TDIR}/cmdline" \
+    ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
+if grep -q "^dxp4800-boot-complete: OK" <<< "${DEG_OUT}"; then
+    ok "healed boot (valid generation) passes the gate"
+else
+    bad "healed boot must pass the gate (got: $(head -n 3 <<< "${DEG_OUT}"))"
+fi
+# Case 3: fresh install (no declaration, no generation) -> not a failure.
+rm -rf "${DEG_TDIR}/p1/system-persist" "${DEG_TDIR}/p1/user-persist/site.yaml"
+mkdir -p "${DEG_TDIR}/p1"
+DEG_OUT="$(DXP4800_PERSIST_MNT="${DEG_TDIR}/p1" DXP4800_EFIVAR=/nonexistent-efivar \
+    DXP4800_CMDLINE="${DEG_TDIR}/cmdline" \
+    ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
+if grep -q "^dxp4800-boot-complete: OK" <<< "${DEG_OUT}"; then
+    ok "fresh-install boot without a declaration still passes the gate"
+else
+    bad "fresh-install boot must not fail the gate (got: $(head -n 3 <<< "${DEG_OUT}"))"
+fi
+rm -rf "${DEG_TDIR}"
+
 echo "== installer populate handoff =="
 touch /tmp/dxp4800-fake.tar.gz
 IPLAN="$(./installer/install.sh \
@@ -1188,7 +1233,15 @@ if grep -qE '^After=.*multi-user\.target' builder/mkosi.skeleton/usr/lib/systemd
 else
     ok "boot-complete carries no After=multi-user.target (no ordering cycle)"
 fi
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'no usable system-persist generation with a declaration present' "boot-complete fails the gate on a degraded boot with a declaration (never bless unmanageable)"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'After=dxp4800-site-converge.service' "boot-complete orders after the converge service (healed boots pass)"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'WantedBy=multi-user\.target' "boot-complete is still pulled in by multi-user.target"
+if [[ -L builder/mkosi.skeleton/etc/systemd/system/multi-user.target.wants/dxp4800-site-converge.service ]]; then
+    ok "skeleton enables the converge service at boot (declaration converges without a change event)"
+else
+    bad "skeleton enables the converge service at boot (declaration converges without a change event)"
+fi
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.service 'WantedBy=multi-user\.target' "converge service carries the multi-user boot drive"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'NO After=multi-user\.target' "boot-complete unit documents the no-After contract"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'After=dxp4800-boot-complete\.service' "boot-complete unit documents the site After= contract"
 check_grep docs/update-rollback.md 'Unit ordering contract' "rollback docs carry the unit ordering contract"
