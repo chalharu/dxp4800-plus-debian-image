@@ -648,19 +648,18 @@ jobs:
             || { echo "error: deployed slot missing skeleton dir /mnt/tank" >&2; exit 1; }
           echo "deployed slot skeleton present: @slot-a/mnt/tank"
           # Site network identity on the deployed bytes (alpha.9 way): the
-          # fixture .network lands byte-identical and localtime is the
-          # /run indirection (the QEMU guest proves the effective zone
-          # from these).
+          # fixture .network lands byte-identical and localtime links the
+          # declared zone (the QEMU guest proves activation from these).
           cmp /tmp/site-network/10-test-site.network \
               /tmp/slotchk/@slot-a/etc/systemd/network/10-test-site.network \
             || { echo "error: deployed slot network file differs from the site fixture" >&2; exit 1; }
           echo "deployed slot site network file present and identical"
-          # Slot deploy bakes the indirection (/etc/localtime ->
-          # /run/dxp4800/localtime); early-config aims it at the declared
-          # zone at boot, so the guest proves the effective timezone.
-          [[ "$(sudo readlink /tmp/slotchk/@slot-a/etc/localtime)" == "/run/dxp4800/localtime" ]] \
-            || { echo "error: deployed slot localtime is not the /run indirection" >&2; exit 1; }
-          echo "deployed slot localtime is the /run indirection"
+          # Slot deploy bakes the direct zoneinfo link when TIMEZONE is
+          # declared (works with no generation); the indirection path
+          # (TIMEZONE empty) is covered by the GitOps QEMU loop.
+          [[ "$(sudo readlink /tmp/slotchk/@slot-a/etc/localtime)" == "../usr/share/zoneinfo/Asia/Tokyo" ]] \
+            || { echo "error: deployed slot localtime is not the Asia/Tokyo link" >&2; exit 1; }
+          echo "deployed slot localtime links Asia/Tokyo"
           sudo umount /tmp/slotchk
           objcopy -O binary --only-section=.osrel \
             "${SLOT_UKIS[0]}" /tmp/slot-osrel \

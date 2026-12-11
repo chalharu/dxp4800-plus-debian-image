@@ -126,6 +126,11 @@ class ConvergeCase(unittest.TestCase):
                 "DXP4800_SYSTEM_PERSIST": self.system,
                 "DXP4800_STATE_DIR": self.state,
                 "DXP4800_RUN_DIR": self.run,
+                # Effective-zone target (alpha.14 §2): fixtures must NEVER
+                # touch the test host's /etc/localtime — every run pins a
+                # scratch link instead (PM-8: production always reads the
+                # real path, this hook only exists with ALLOW_ENV=1).
+                "DXP4800_ETC_LOCALTIME": os.path.join(self.tmp, "etc-localtime"),
                 "DXP4800_RUNNING_RELEASE": "v0.1.0-alpha.13",
                 "DXP4800_IMAGE_VERSION_FILE": self.version_file,
                 "DXP4800_UPDATE_SH": os.path.join(self.bin, "update-slot"),
@@ -359,6 +364,28 @@ class ConvergeCase(unittest.TestCase):
         receipts = sorted(_glob.glob(os.path.join(self.state, "receipts", "*.json")))
         self.assertFalse(receipts[-1].endswith("-nochange.json"), receipts[-1])
         self.assertEqual(os.readlink(link), "/usr/share/zoneinfo/Asia/Tokyo")
+
+    def test_effective_timezone_fixed_when_writable(self):
+        # Alpha.14 §2: a stale /etc/localtime bake gets re-aimed at the
+        # declared zone when the fs allows (installer chroots, fixtures).
+        # The hook path keeps the test host's real /etc/localtime
+        # untouched (PM-8: production always reads the real path).
+        hook = os.path.join(self.tmp, "etc-localtime")
+        os.symlink("../usr/share/zoneinfo/Etc/UTC", hook)
+        env = dict(self.env)
+        env["DXP4800_ETC_LOCALTIME"] = hook
+        config = self.write_config(base_doc())
+        proc = subprocess.run(
+            [sys.executable, CONVERGE, "--config", config],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(
+            os.readlink(hook), "/usr/share/zoneinfo/Asia/Tokyo"
+        )
 
     def test_declaration_rollback_returns_current(self):
         # Rolling the declaration back to an older revision must move

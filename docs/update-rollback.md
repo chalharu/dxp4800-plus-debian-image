@@ -40,8 +40,9 @@ health gate), `MOUNTPOINT_DIRS` (skeleton directories created in the slot),
 `NETWORK_DIR` (site `.network` files installed into the slot's
 `/etc/systemd/network/`), `TIMEZONE` (a zoneinfo name, e.g.
 `Asia/Tokyo`, validated against the slot's zoneinfo; the deploy links
-the slot's `/etc/localtime` at `/run/dxp4800/localtime` and early boot
-aims that indirection at the declared zone — alpha.14 §2), and
+the slot's `/etc/localtime` — direct when `TIMEZONE` is set, via the
+`/run` indirection otherwise — and early boot plus converge keep the
+effective zone aimed at the declaration, alpha.14 §2), and
 `HOSTNAME` (written into the slot's
 `/etc/hostname`; the slot's `/etc/hosts` is aligned only when it
 references the image default name — the stock image carries no such
@@ -60,18 +61,15 @@ before anything changes (fail closed, dry-run included).
 `NETWORK_DIR` (same site file, a directory of `<name>.network` files)
 installs the site network configuration into the slot's
 `/etc/systemd/network/`, and `TIMEZONE` (a zoneinfo name, e.g.
-`Asia/Tokyo`) arms the slot's `/etc/localtime` indirection
-(`/etc/localtime` -> `/run/dxp4800/localtime`, aimed at the declared
-zoneinfo by early boot) — same writable moment, same fail-closed
+`Asia/Tokyo`) arms the slot's `/etc/localtime` — direct link when
+`TIMEZONE` is set, `/run` indirection (+ timedated bridge on the
+cmdline) when it is empty — same writable moment, same fail-closed
 validation (a set-but-empty `NETWORK_DIR`, a non-plain `TIMEZONE`, or
-zoneinfo missing from the deployed slot aborts the deploy).
-Transition (alpha.14): a slot deployed by a pre-alpha.14 updater keeps
-its baked direct zoneinfo link (the deploy-time updater is the RUNNING
-image's, so the indirection lands one base update later). The declared
-zone is still correct on such a slot — the updater bakes it from the
-same declaration — and early-config/converge already maintain the
-`/run` link, so the next base deploy activates the indirection with no
-further converge.
+zoneinfo missing from the deployed slot aborts the deploy). A stale
+bake (bootstrap without the declaration TZ) is detected loudly by
+early-config/converge and repaired wherever the fs allows; a read-only
+slot keeps the mismatch visible until the next base deploy re-bakes it
+from the same declaration.
 A site `.network` file sorts before the image default `20-igc.network`,
 so for an interface both match the site file wins (networkd applies the
 lexically first match); unmatched interfaces still use the image default.

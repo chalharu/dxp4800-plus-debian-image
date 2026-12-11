@@ -1170,6 +1170,37 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 receipt["notes"].append(
                     f"live timezone skipped: {zone_file} absent on this host"
                 )
+        # Effective-zone verification: glibc follows the whole
+        # /etc/localtime chain, so maintenance timers interpret whatever
+        # it resolves to — which must be the declared zone. The /run
+        # maintenance above already settles indirection slots; a stale
+        # direct bake (bootstrap without the declaration TZ) still
+        # disagrees here. Repair the /etc symlink itself when the fs
+        # allows (installer chroots, fixtures); on a read-only slot the
+        # repair fails and the mismatch is LOUD (receipt note) until the
+        # next base deploy re-bakes it from the same declaration — never
+        # a silent skew. The etc path is a test hook only with
+        # DXP4800_ALLOW_ENV=1 (PM-8: production always reads the real
+        # /etc/localtime).
+        if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+            etc_link = os.environ.get("DXP4800_ETC_LOCALTIME", "/etc/localtime")
+        else:
+            etc_link = "/etc/localtime"
+        effective = os.path.realpath(etc_link)
+        if effective != want_target:
+            try:
+                tmp_etc = f"{etc_link}.tmp-{os.getpid()}"
+                if os.path.islink(tmp_etc) or os.path.exists(tmp_etc):
+                    os.remove(tmp_etc)
+                os.symlink(want_target, tmp_etc)
+                os.replace(tmp_etc, etc_link)
+                receipt["notes"].append(f"effective timezone fixed: {want_tz}")
+            except OSError as exc:
+                receipt["notes"].append(
+                    "effective timezone is "
+                    f"{effective or 'missing'}, want {want_tz} "
+                    f"(read-only slot; corrected at next base deploy: {exc})"
+                )
         # Changed timers take effect without a reboot: the wants symlinks
         # only fire at timers.target, so start explicitly those that are not
         # already active (best effort; a reboot replays the same state via

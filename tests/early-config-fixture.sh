@@ -22,6 +22,9 @@ mkdir -p "${PERSIST}" "${RUN}"
 export DXP4800_SYS_PERSIST="${SYS_PERSIST}" DXP4800_PERSIST="${PERSIST}"
 export DXP4800_RUN_ROOT="${RUN}" DXP4800_GATE_LOG="${GATE_LOG}"
 export DXP4800_HOSTNAME_BIN="${TMP}/fake-hostname"
+# Effective-zone target (alpha.14 §2): the fixture must NEVER touch the
+# test host's /etc/localtime — every run pins a scratch link instead.
+export DXP4800_ETC_LOCALTIME="${TMP}/etc-localtime"
 printf '#!/usr/bin/env bash\necho "hostname $*" >> "%s/calls"\n' "${TMP}" > "${DXP4800_HOSTNAME_BIN}"
 chmod +x "${DXP4800_HOSTNAME_BIN}"
 
@@ -156,5 +159,38 @@ mkdir -p "${RUN}"
 "${EARLY}" > "${TMP}/out7" 2>&1 || fail "timezone-traversal: boot must not fail"
 [[ ! -L "${RUN}/dxp4800/localtime" ]] || fail "timezone-traversal: hostile link created"
 grep -q "invalid timezone" "${TMP}/out7" || fail "timezone-traversal: no invalid note"
+
+# 8. effective-zone repair (alpha.14 §2): a stale direct bake gets aimed
+# at the declared zone when the fs allows; a read-only fs gets a loud
+# note instead of a silent skew.
+seed_generation gen-eff
+rm -f "${TMP}/etc-localtime"
+ln -s "../usr/share/zoneinfo/Etc/UTC" "${TMP}/etc-localtime"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out8" 2>&1 || fail "effective-tz: boot must not fail"
+[[ "$(readlink "${TMP}/etc-localtime")" == "/usr/share/zoneinfo/Asia/Tokyo" ]] \
+    || fail "effective-tz: stale direct link not repaired"
+grep -q "fixed effective timezone to Asia/Tokyo" "${TMP}/out8" \
+    || fail "effective-tz: no repair note"
+# Read-only parent: the repair fails and the skew is loud, never silent.
+# (Unprivileged only: root bypasses directory perms, so the read-only
+# shape cannot be simulated as root — production slots are read-only
+# mounts, which no uid can write through.)
+if [[ "$(id -u)" -ne 0 ]]; then
+    mkdir -p "${TMP}/rodir"
+    ln -s "../usr/share/zoneinfo/Etc/UTC" "${TMP}/rodir/localtime"
+    chmod 555 "${TMP}/rodir"
+    export DXP4800_ETC_LOCALTIME="${TMP}/rodir/localtime"
+    rm -rf "${RUN}"
+    mkdir -p "${RUN}"
+    "${EARLY}" > "${TMP}/out8b" 2>&1 || fail "effective-tz-ro: boot must not fail"
+    [[ "$(readlink "${TMP}/rodir/localtime")" == "../usr/share/zoneinfo/Etc/UTC" ]] \
+        || fail "effective-tz-ro: read-only link must stay untouched"
+    grep -q "read-only slot; corrected at next base deploy" "${TMP}/out8b" \
+        || fail "effective-tz-ro: no loud skew note"
+    chmod 755 "${TMP}/rodir"
+    export DXP4800_ETC_LOCALTIME="${TMP}/etc-localtime"
+fi
 
 echo "early-config fixture: ALL OK"

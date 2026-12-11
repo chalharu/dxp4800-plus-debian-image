@@ -343,17 +343,17 @@ if grep -qF "install site network files into @slot-a/etc/systemd/network/: 10-te
 else
     bad "updater dry-run lists the site network file"
 fi
-if grep -qF "link @slot-a/etc/localtime -> /run/dxp4800/localtime (early-config points it at Asia/Tokyo" <<< "${NET_OUT}"; then
-    ok "updater dry-run lists the timezone indirection"
+if grep -qF "set @slot-a/etc/localtime -> ../usr/share/zoneinfo/Asia/Tokyo" <<< "${NET_OUT}"; then
+    ok "updater dry-run lists the direct timezone link"
 else
-    bad "updater dry-run lists the timezone indirection"
+    bad "updater dry-run lists the direct timezone link"
 fi
 NET_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
-if grep -qF "link @slot-a/etc/localtime -> /run/dxp4800/localtime (early-config points it at the generation timezone at boot)" <<< "${NET_OUT}" \
+if grep -qF "link @slot-a/etc/localtime -> /run/dxp4800/localtime + cmdline systemd.setenv=SYSTEMD_ETC_LOCALTIME" <<< "${NET_OUT}" \
     && grep -qF "no NETWORK_DIR declared; no site network files installed" <<< "${NET_OUT}"; then
-    ok "updater dry-run reports indirection without declarations"
+    ok "updater dry-run reports the indirection without declarations"
 else
-    bad "updater dry-run reports indirection without declarations"
+    bad "updater dry-run reports the indirection without declarations"
 fi
 printf 'TIMEZONE="../../etc"\n' > /tmp/site-net-bad.conf
 if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --config /tmp/site-net-bad.conf --dry-run >/dev/null 2>&1; then

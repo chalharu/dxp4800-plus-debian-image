@@ -247,19 +247,32 @@ names because the fetch allowlist carries exactly those files:
 
 ## Timezone
 
-`system.timezone` takes effect through the `/run` indirection
-(alpha.14 §2): the deploy links the slot's `/etc/localtime` at
-`/run/dxp4800/localtime`, early boot aims it at the generation's
-zoneinfo (validated, logged, never fatal), and converge maintains the
-same link live — so a timezone-only change applies without a reboot on
-a read-only slot and maintenance timers interpret the declared zone
-from first boot. `timedatectl` resolves `/etc/localtime` with a single
-readlink, so a bare indirection would display empty on a correct host —
-the slot cmdline therefore also carries
-`systemd.setenv=SYSTEMD_ETC_LOCALTIME=/run/dxp4800/localtime`, which
-points timedated (display and `set-timezone` writes) at the same link
-early-config aims. Until a generation exists, the image default (UTC)
-stays in effect.
+`system.timezone` is effective from first boot with no hand steps.
+The deploy bakes the link while the slot is still writable; early boot
+and converge then keep the *effective* zone (what the whole
+`/etc/localtime` chain resolves to) aimed at the declaration:
+
+- `TIMEZONE` declared at deploy (GitOps: always — converge passes the
+  declaration zone): a DIRECT link
+  `/etc/localtime -> ../usr/share/zoneinfo/<zone>`. Works with no
+  generation at all; `timedatectl` reads it with a single readlink, so
+  the display needs no bridge.
+- `TIMEZONE` empty at deploy (installer slots before the first
+  converge, declaration-only flows): an indirection
+  `/etc/localtime -> /run/dxp4800/localtime` plus the timedated bridge
+  `systemd.setenv=SYSTEMD_ETC_LOCALTIME=/run/dxp4800/localtime` on the
+  slot cmdline. Early boot aims the `/run` link at the generation's
+  zoneinfo (validated, logged, never fatal); converge maintains the
+  same link live. The bridge is required because timedated resolves
+  `/etc/localtime` with a SINGLE readlink: a bare indirection would
+  display empty on an otherwise correct host — while glibc (timers,
+  `date`) keeps following the full chain either way.
+
+A stale bake (bootstrap without the declaration TZ) is detected loudly
+by early-config and converge (serial + receipt note) and repaired
+wherever the fs allows; a read-only slot keeps the mismatch visible
+until the next base deploy re-bakes it from the same declaration —
+never a silent skew, never a hand edit.
 
 ## Declared-item consumption matrix
 
@@ -269,7 +282,7 @@ early boot populates `/run` from it, services read `/run` only):
 | Declared item | Consumed by |
 | --- | --- |
 | `system.hostname` | transient hostname at early boot |
-| `system.timezone` | `/run` localtime link (early boot + live converge; no-change fast path repairs drift) |
+| `system.timezone` | deploy-baked link + early-config/converge effective repair (fast path included) |
 | `system.admin` | userdb drop-ins, `/run/dxp4800/keys` for sshd |
 | `system.network` | `/run/systemd/network` via early boot |
 | `system.zfs_arc_max` | modprobe default |

@@ -167,6 +167,28 @@ if [[ -f "${GEN_DIR}/timezone" ]]; then
         fi
     else
         echo "dxp4800-early-config: invalid timezone '${tz_want}' (keeping image default)"
+        tz_want=""
+    fi
+    # Effective-zone verification (alpha.14 §2): glibc follows the whole
+    # /etc/localtime chain, so maintenance timers interpret whatever it
+    # resolves to — which must be the declared zone. On indirection slots
+    # the /run aiming above already settled it; on direct-link slots a
+    # stale bake (bootstrap without the declaration TZ) can still
+    # disagree. Repair the /etc symlink when the fs allows (fixtures,
+    # installer chroots); on a read-only slot the repair fails and the
+    # mismatch is LOUD (serial + gate-visible note) until the next base
+    # deploy re-bakes it from the same declaration — never silent.
+    if [[ -n "${tz_want}" ]]; then
+        etc_link="${DXP4800_ETC_LOCALTIME:-/etc/localtime}"
+        effective="$(readlink -f "${etc_link}" 2>/dev/null || true)"
+        if [[ "${effective}" != "/usr/share/zoneinfo/${tz_want}" ]]; then
+            if ln -sfn "/usr/share/zoneinfo/${tz_want}" "${etc_link}" 2>/dev/null; then
+                echo "dxp4800-early-config: fixed effective timezone to ${tz_want} (was ${effective:-missing})"
+            else
+                echo "dxp4800-early-config: effective timezone is ${effective:-missing}, want ${tz_want} (read-only slot; corrected at next base deploy)"
+                echo "dxp4800-early-config: effective timezone is ${effective:-missing}, want ${tz_want} (read-only slot; corrected at next base deploy)" > /dev/console 2>/dev/null || true
+            fi
+        fi
     fi
 fi
 
