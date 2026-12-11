@@ -175,7 +175,13 @@ def acquire_lock():
     lock_path = os.path.join(STATE_DIR, "converge.lock")
     fh = open(lock_path, "w", encoding="utf-8")  # noqa: SIM115
     try:
-        wait_secs = int(os.environ.get("DXP4800_LOCK_WAIT", "180"))
+        # PM-8: the wait override is a test hook (fixtures set a 2s wait
+        # with DXP4800_ALLOW_ENV=1). On a real host the wait is fixed at
+        # 180s — environment can never shorten the serialization window.
+        if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+            wait_secs = int(os.environ.get("DXP4800_LOCK_WAIT", "180"))
+        else:
+            wait_secs = 180
     except ValueError:
         wait_secs = 180
     deadline = time.monotonic() + max(wait_secs, 1)
@@ -297,8 +303,12 @@ def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
         if os.path.isdir(final):
             # PM-2: same-generation re-render must never delete the live
             # directory out from under the `current` symlink. An identical
-            # fingerprint means identical content: reuse it. Otherwise swap
-            # aside first so `current` never dangles mid-replace.
+            # fingerprint means identical content: reuse the directory — but
+            # still relink `current`/`last-good` below. (A rollback to an
+            # older declaration reuses its old directory; without the
+            # relink the links would keep pointing at the newer
+            # generation and the rollback would silently not happen.)
+            # Otherwise swap aside first so `current` never dangles.
             try:
                 with open(
                     os.path.join(final, "generation.json"), encoding="utf-8"
@@ -307,16 +317,15 @@ def write_generation(files: dict[str, tuple[bytes, int]], meta: dict) -> str:
                 same = old_meta.get("fingerprint") == meta.get("fingerprint")
             except (OSError, ValueError):
                 same = False
-            if same:
-                return final
-            backup = os.path.join(SYSTEM_PERSIST, f".old-{os.getpid()}")
-            if os.path.exists(backup):
-                shutil.rmtree(backup)
-            os.rename(final, backup)
-            try:
-                os.rename(staging, final)
-            finally:
-                shutil.rmtree(backup, ignore_errors=True)
+            if not same:
+                backup = os.path.join(SYSTEM_PERSIST, f".old-{os.getpid()}")
+                if os.path.exists(backup):
+                    shutil.rmtree(backup)
+                os.rename(final, backup)
+                try:
+                    os.rename(staging, final)
+                finally:
+                    shutil.rmtree(backup, ignore_errors=True)
         else:
             os.rename(staging, final)
     finally:
@@ -449,9 +458,14 @@ def notify_summary(subject: str, body: str) -> str:
             timeout=120,
             check=False,
         )
-        if proc.returncode != 0:
-            return "notify FAILED (recorded, converge unaffected)"
-        return "notify sent"
+        if proc.returncode == 0:
+            return "notify sent"
+        # Exit 1 is the sender's at-least-once contract (queued, outbox
+        # owns redelivery): the notification ARRIVED, the flush is what
+        # is pending. Report it as queued, never as failed.
+        if proc.returncode == 1:
+            return "notify queued (outbox owns redelivery)"
+        return "notify FAILED (recorded, converge unaffected)"
     except (subprocess.SubprocessError, OSError) as exc:
         return f"notify FAILED ({exc}; recorded, converge unaffected)"
 
@@ -864,6 +878,30 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 break
         if not drifted:
             log("no-change converge (declaration already applied)")
+            if pending_cleared:
+                # The base this generation was staged for has now blessed
+                # (running == pending release): last-good follows `current`
+                # on this quiet path too, so a later fallback lands on the
+                # blessed generation instead of its predecessor.
+                cur_gen = current_generation()
+                if cur_gen:
+                    try:
+                        last_good = os.path.join(SYSTEM_PERSIST, "last-good")
+                        tmp_good = os.path.join(
+                            SYSTEM_PERSIST, f".last-good-{os.getpid()}"
+                        )
+                        if os.path.islink(tmp_good) or os.path.exists(tmp_good):
+                            os.remove(tmp_good)
+                        os.symlink(os.path.basename(cur_gen), tmp_good)
+                        os.replace(tmp_good, last_good)
+                        receipt["notes"].append(
+                            "last-good advanced to the blessed generation "
+                            "(no-change fast path)"
+                        )
+                    except OSError as exc:
+                        receipt["notes"].append(
+                            f"last-good advance skipped: {exc}"
+                        )
             write_receipt(f"converge-{stamp}-nochange.json", receipt)
             return 0
         log(f"fast-path skipped: drifted units need repair: {sorted(drifted)}")
@@ -1080,16 +1118,31 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         # PM-4: timezone is live-applied (best effort, never fatal). The
         # slot deploy bakes it for the next boot; this covers the running
         # system so a timezone-only converge takes effect immediately
-        # (a bootstrap slot that booted UTC stops staying UTC).
-        if "timezone" in changed:
+        # (a bootstrap slot that booted UTC stops staying UTC). The apply
+        # fires not only when the generated file changed but whenever the
+        # running clock disagrees with the declaration (bootstrap skew:
+        # same file, wrong live zone).
+        want_tz = data["system"]["timezone"]
+        live_tz: str | None = None
+        if "timezone" not in changed:
+            try:
+                probe = subprocess.run(
+                    [TIMEDATECTL, "show", "-p", "Timezone", "--value"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if probe.returncode == 0:
+                    live_tz = probe.stdout.strip()
+            except OSError:
+                live_tz = None
+        if "timezone" in changed or (live_tz is not None and live_tz != want_tz):
             try:
                 run_cmd(
-                    [TIMEDATECTL, "set-timezone", data["system"]["timezone"]],
+                    [TIMEDATECTL, "set-timezone", want_tz],
                     "live timezone",
                 )
-                receipt["notes"].append(
-                    f"live timezone applied: {data['system']['timezone']}"
-                )
+                receipt["notes"].append(f"live timezone applied: {want_tz}")
             except RuntimeError as exc:
                 receipt["notes"].append(f"live timezone skipped: {exc}")
         # Changed timers take effect without a reboot: the wants symlinks
@@ -1099,6 +1152,22 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         for path in changed:
             if path.startswith("timers/") and path.endswith(".timer"):
                 unit = os.path.basename(path)
+                with contextlib.suppress(RuntimeError, OSError):
+                    probe = subprocess.run(
+                        [SYSTEMCTL, "is-active", "--quiet", unit],
+                        capture_output=True,
+                        check=False,
+                    )
+                    if probe.returncode != 0:
+                        run_cmd([SYSTEMCTL, "start", unit], f"start {unit}")
+        # PB-1: boot-want services are declaration-enabled via the generator
+        # wants symlink (like timers, daemon-reload alone never starts
+        # them). A newly enabled on_boot service (smart on_boot) must run
+        # on this boot, not only after the next reboot — and when persist
+        # mounted late, this converge is what guarantees the start.
+        for path in changed:
+            if path.startswith("services/") and path.endswith(".boot-want"):
+                unit = os.path.basename(path)[: -len(".boot-want")] + ".service"
                 with contextlib.suppress(RuntimeError, OSError):
                     probe = subprocess.run(
                         [SYSTEMCTL, "is-active", "--quiet", unit],
@@ -1166,22 +1235,38 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     ],
                     "list dangling",
                 )
+                rows = sorted(
+                    (
+                        line.split(None, 1)
+                        for line in listed.stdout.splitlines()
+                        if line.split()
+                    ),
+                    key=lambda parts: parts[1] if len(parts) > 1 else "",
+                )
                 receipt["notes"].append(
                     "dangling images (oldest first): "
-                    + "; ".join(sorted(listed.stdout.splitlines()))
+                    + "; ".join(" ".join(parts) for parts in rows)
                 )
             except RuntimeError as exc:
                 return _fail(
                     f"prune: cannot list dangling images ({exc})",
                     "dxp4800 converge failed (image prune)",
                 )
-            try:
-                run_cmd([PODMAN, "image", "prune", "-f"], "image prune")
-            except RuntimeError as exc:
-                return _fail(
-                    f"prune: image prune failed ({exc})",
-                    "dxp4800 converge failed (image prune)",
-                )
+            # Oldest-unused-first is the mechanism, not the listing: delete
+            # one image at a time from the oldest, so a receipt that claims
+            # "oldest first" describes the deletion order (a blanket
+            # `image prune -f` would delete newest-first-or-arbitrary while
+            # claiming otherwise).
+            for parts in rows:
+                image_id = parts[0]
+                try:
+                    run_cmd([PODMAN, "rmi", image_id], f"prune {image_id}")
+                    receipt["notes"].append(f"pruned oldest-unused: {image_id}")
+                except RuntimeError as exc:
+                    return _fail(
+                        f"prune: image prune failed ({exc})",
+                        "dxp4800 converge failed (image prune)",
+                    )
 
     write_state(DECLARATION_FILE, {"sha": yaml_sha})
     write_state(APPS_FILE, {"enabled": want_enabled, "images": want_images})

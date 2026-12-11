@@ -5,9 +5,15 @@
 # out-of-range values and plaintext secrets fail closed even though the
 # app is never enabled. When a real gateway image lands, expand this file
 # (model, user, network, volumes, params, smoke) — never site YAML.
+#
+# enableable: false pins the stub shut: enabling versitygw is rejected at
+# validation (the schema reads this flag), so the stub can never converge
+# onto a placeholder image. Flip to true only together with a real image,
+# model and params.
 app: versitygw
 version: 0.0.0-p0
-image: ghcr.io/example/dxp4800-versitygw:0.0.0-p0
+image: ghcr.io/chalharu/dxp4800-versitygw:0.0.0-p0
+enableable: false
 containerfile: null
 base_pin: null
 model: service

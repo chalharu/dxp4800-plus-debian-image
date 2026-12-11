@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "updater"))
 import site_schema
 
 DIGEST = (
-    "ghcr.io/example/dxp4800-smart@sha256:"
+    "ghcr.io/chalharu/dxp4800-smart@sha256:"
     "aa7a62603e687200382cf023f2e29e2e41d0acf89125c5adef123f2a916c42f9"
 )
 
@@ -174,7 +174,7 @@ class TestSiteSchema(unittest.TestCase):
 
     def test_placeholder_digest_rejected(self):
         doc = valid_doc()
-        doc["apps"][0]["image"] = "ghcr.io/example/dxp4800-smart@sha256:" + "0" * 64
+        doc["apps"][0]["image"] = "ghcr.io/chalharu/dxp4800-smart@sha256:" + "0" * 64
         self.assert_invalid(doc, "placeholder digest")
 
     def test_unknown_app_rejected(self):

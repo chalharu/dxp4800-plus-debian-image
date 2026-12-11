@@ -14,10 +14,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "updater"))
 import site_schema
 
 DIGEST = (
-    "ghcr.io/example/dxp4800-smart@sha256:"
+    "ghcr.io/chalharu/dxp4800-smart@sha256:"
     "aa7a62603e687200382cf023f2e29e2e41d0acf89125c5adef123f2a916c42f9"
 )
 DIGEST2 = DIGEST.replace("smart", "borg")
+SAMBA_DIGEST = (
+    "ghcr.io/chalharu/dxp4800-samba@sha256:"
+    "bb7a62603e687200382cf023f2e29e2e41d0acf89125c5adef123f2a916c42f9"
+)
 
 
 def base_apps():
@@ -138,7 +142,7 @@ class TestAppContract(unittest.TestCase):
             {"name": "smart", "image": DIGEST, "enabled": True},
             {
                 "name": "samba",
-                "image": DIGEST2,
+                "image": SAMBA_DIGEST,
                 "enabled": True,
                 "params": {
                     "workgroup": "WORKGROUP",
@@ -157,6 +161,65 @@ class TestAppContract(unittest.TestCase):
 
     def test_valid_contract_passes(self):
         self.assertEqual(site_schema.validate(doc_with(base_apps())), [])
+
+    def test_path_traversal_rejected(self):
+        # The declaration patterns allow dots and slashes, so `/mnt/../etc`
+        # would otherwise pass as "under /mnt". Every string param refuses
+        # `..` components (borg source_dirs + samba host/guest paths).
+        for evil in (
+            "/mnt/../etc",
+            "/mnt/tank/../../persist/secrets",
+            "/mnt/tank/backup-src/../..",
+        ):
+            apps = base_apps()
+            apps[1]["params"] = {"source_dirs": [evil]}
+            self.assert_rejected(apps, "must not contain '..'")
+        apps = [
+            {"name": "smart", "image": DIGEST, "enabled": True},
+            {
+                "name": "samba",
+                "image": SAMBA_DIGEST,
+                "enabled": True,
+                "params": {
+                    "workgroup": "WORKGROUP",
+                    "server_string": "nas-test",
+                    "share_host_path": "/mnt/tank/../../etc",
+                    "share_guest_path": "/mnt/share",
+                    "share_users": "@share-users",
+                    "tm_host_path": "/mnt/tank/timemachine",
+                    "tm_guest_path": "/mnt/timemachine",
+                    "tm_user": "tm-user",
+                    "tm_max_size": "1024G",
+                },
+            },
+        ]
+        self.assert_rejected(apps, "must not contain '..'")
+
+    def test_image_repo_swap_rejected(self):
+        # Only the digest is site-settable: the repo is declaration-fixed.
+        # A borg image under smart's repo (or any foreign repo) is refused.
+        apps = base_apps()
+        apps[0]["image"] = DIGEST2
+        self.assert_rejected(apps, "repo must be")
+        apps = base_apps()
+        apps[0]["image"] = (
+            "ghcr.io/attacker/dxp4800-smart@sha256:"
+            "aa7a62603e687200382cf023f2e29e2e41d0acf89125c5adef123f2a916c42f9"
+        )
+        self.assert_rejected(apps, "repo must be")
+
+    def test_stub_app_cannot_be_enabled(self):
+        # versitygw pins itself shut (enableable: false): the placeholder
+        # image must never converge.
+        apps = base_apps()
+        apps.append(
+            {
+                "name": "versitygw",
+                "image": DIGEST.replace("smart", "versitygw"),
+                "enabled": True,
+            }
+        )
+        self.assert_rejected(apps, "cannot be enabled")
 
 
 if __name__ == "__main__":

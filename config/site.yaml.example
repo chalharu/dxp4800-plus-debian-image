@@ -70,18 +70,18 @@ apps:
   # the GHCR publish (CI never writes). PLACEHOLDER digests below
   # (all-zero) are rejected by validation — they only document the shape.
   - name: smart
-    image: ghcr.io/example/dxp4800-smart@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    image: ghcr.io/chalharu/dxp4800-smart@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: true
     # No params: devices/network/caps are declaration-fixed; thresholds
     # live under maintenance.smart.
   - name: iscsi
-    image: ghcr.io/example/dxp4800-iscsi@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    image: ghcr.io/chalharu/dxp4800-iscsi@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: true
     # No params: zvol path, user, exec, network are declaration-fixed;
     # IQN/ACL/CHAP arrive via the sops secrets file.
     secrets_ref: secrets/iscsi.sops.yaml
   - name: borg
-    image: ghcr.io/example/dxp4800-borg@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    image: ghcr.io/chalharu/dxp4800-borg@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: true
     params:
       source_dirs: [/mnt/tank/backup-src, /mnt/tank/containers-data]
@@ -90,7 +90,7 @@ apps:
   # tools/tool-images/dxp4800-samba.app.yaml; guest paths, ports, user
   # and the smb.conf template are fixed there.
   - name: samba
-    image: ghcr.io/example/dxp4800-samba@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    image: ghcr.io/chalharu/dxp4800-samba@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: false
     params:
       workgroup: WORKGROUP

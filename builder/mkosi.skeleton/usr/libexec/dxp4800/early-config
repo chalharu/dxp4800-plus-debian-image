@@ -210,6 +210,29 @@ if [[ -x /usr/lib/systemd/system-generators/dxp4800-site-generator ]]; then
                 systemctl start "${unit}" 2>/dev/null || true
             fi
         done
+        # PB-1 wants guarantee: timers alone are not enough. Boot-want
+        # services (static oneshots enabled by services/*.boot-want, e.g.
+        # smart-collect with on_boot) and quadlet wants (long-running app
+        # services under default.target.wants) are pulled by their targets
+        # only while the target is still being reached — a persist that
+        # mounted late lands after the target passed, so NOTHING would
+        # start them this boot without these explicit starts. Every start
+        # is guarded (already-active units are left alone) and best effort
+        # (this script never fails the boot).
+        for marker in "${GEN_DIR}"/services/*.boot-want; do
+            [[ -e "${marker}" ]] || continue
+            unit="$(basename "${marker}" .boot-want).service"
+            if ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
+                systemctl start "${unit}" 2>/dev/null || true
+            fi
+        done
+        for quad in "${GEN_DIR}"/quadlets/*.container; do
+            [[ -e "${quad}" ]] || continue
+            unit="$(basename "${quad}" .container).service"
+            if ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
+                systemctl start "${unit}" 2>/dev/null || true
+            fi
+        done
     fi
 fi
 exit 0

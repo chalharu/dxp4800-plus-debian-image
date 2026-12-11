@@ -23,7 +23,9 @@ Two models, declared per app in `dxp4800-<name>.app.yaml` (`model:`):
 
 A `job` MUST NOT gain ports or a listener; a `service` MUST declare
 every listen port and a genuine probe (or `none` with a reason when the
-kernel, not the process, is the data plane — iscsi documents this).
+kernel, not the process, is the data plane — iscsi documents this —
+or when no in-container probe endpoint exists — samba documents this
+in its declaration).
 
 ## 2. Declaration (`*.app.yaml`) — what the app side owns
 
@@ -68,7 +70,9 @@ Fields: `name` (snake_case), `type` (`string`|`integer`|`boolean`|
 marks a param that MUST arrive via `secrets_ref`, never as plaintext.
 
 The site overrides ONLY declared params, within bounds. Anything else
-— unknown key, out-of-range value, plaintext that looks like a secret
+— unknown key, out-of-range value, a `..` path component
+(`/mnt/../etc` passes the `^/mnt/` pattern, so it is refused
+structurally for EVERY string param), plaintext that looks like a secret
 (private-key header, `ghp_`/`github_pat_`, long high-entropy token,
 `password=`-style) — fails closed at validation (nothing changes,
 receipt + notify).
@@ -78,11 +82,19 @@ receipt + notify).
 ```yaml
 apps:
   - name: smart
-    image: ghcr.io/<org>/dxp4800-smart@sha256:<64hex>
+    image: ghcr.io/chalharu/dxp4800-smart@sha256:<64hex>
     enabled: true
     params: {}            # only declared params, within bounds
     secrets_ref: secrets/smart.sops.yaml   # only when the declaration needs secrets
 ```
+
+The image REPO is declaration-fixed: `apps[].image` must be
+`<declaration image ref minus tag>@sha256:<digest>` (today
+`ghcr.io/chalharu/dxp4800-<name>` for all five apps). The site changes
+ONLY the digest; a swapped repo — even another dxp4800 image — is
+rejected, so an arbitrary image can never ride the declaration-fixed
+caps/devices. `versitygw` additionally pins `enableable: false`: the
+validator refuses `enabled: true` for the stub.
 
 Forbidden in `apps[]` (rejected with a migration hint):
 `network`, `devices`, `capabilities` (now declaration-fixed) and the
@@ -135,4 +147,31 @@ The converger renders ONLY from declaration + validated site params:
 - Negative tests (`tests/test-app-contract.py`): `volume: /:/host:rw`
   equivalent (raw `Volume=` string), capabilities over max, devices
   glob bypass (`"*"` alone, `/dev/../etc/passwd`), unknown param key,
-  plaintext secret — each MUST be rejected.
+  plaintext secret, `..` path traversal (borg `source_dirs`, samba
+  host/guest paths), image repo swap (foreign repo under a fixed
+  declaration), stub enablement (`versitygw` refuses `enabled: true`)
+  — each MUST be rejected.
+
+## 7. Naming, distribution, logs, metadata
+
+- Naming: the image repo is `ghcr.io/chalharu/dxp4800-<app>` for every
+  app (built or declared-only); tags are `<upstream>-p<patch>` for
+  built images (`smart 7.4-p0`, `iscsi 2.1.53-p0`, `borg 1.4.0-p0`)
+  and `0.0.0-p0` for declared-only placeholders. A rename needs a
+  declaration change (which the schema gate pins), never a site edit.
+- Distribution: built images publish to public GHCR via the
+  app-images workflow (tag + digest; the site pins the digest).
+  Declared-only apps (samba: GHCR-mirrored ServerContainers image)
+  version outside this repo — the declaration still fixes their repo.
+- Logs: every converge decision lands in
+  `/persist/dxp4800-converge/receipts/` (ok / failed / invalid /
+  paused / quiet no-change / unit-failed). The monthly report
+  aggregates them; the boot-gate log (`dxp4800-boot-gate.jsonl`)
+  records applied/degraded boots for gate-watch.
+- Metadata: `generation.json` carries `yaml_sha`, `fingerprint`
+  (content hash — generations are NOT Git SHAs, so hand-placed and
+  bootstrap declarations compare equal by content) and `source_sha`
+  (the fetch commit SHA when the declaration arrived via pull-GitOps).
+  Rollbacks reuse the old generation directory by fingerprint, with
+  `current`/`last-good` ALWAYS re-pointed (a reused directory without
+  the relink would silently keep the newer generation).

@@ -1,16 +1,19 @@
 # App declaration for the samba example (alpha.13 contract).
 #
-# Samba has NO CI-built image: it runs the upstream ServerContainers image
-# referenced by the site digest pin. This file still declares the full
-# contract (model, privileges, params) so the site validator and the
+# Samba has NO CI-built image: it runs a GHCR-mirrored ServerContainers
+# image referenced by the site digest pin. This file still declares the
+# full contract (model, privileges, params) so the site validator and the
 # generator treat samba exactly like the built apps. The image is the only
-# part that versions outside this repo.
+# part that versions outside this repo. The site image repo is fixed to
+# ghcr.io/chalharu/dxp4800-samba (validator-enforced; only the digest is
+# site-settable) — any other repo is rejected, so a swapped image can
+# never ride the declaration-fixed caps/ports.
 #
 # ServerContainers provisions share users from ACCOUNT_<user> entries in
 # the decrypted samba.env (never from the YAML).
 app: samba
 version: 0.0.0-p0
-image: ghcr.io/example/dxp4800-samba:0.0.0-p0
+image: ghcr.io/chalharu/dxp4800-samba:0.0.0-p0
 containerfile: null
 base_pin: null
 # Service: long-running SMB daemon holding dxp4800-app-samba.service.
@@ -81,6 +84,11 @@ params:
 smoke:
   run: null
   expect: null
+# healthcheck: none is deliberate, not missing: SMB serves through the
+# ServerContainers entrypoint supervised by the quadlet unit itself —
+# there is no in-container HTTP/TCP probe endpoint to query, and a fake
+# probe (e.g. pid-exists) would assert nothing about serving. Liveness is
+# the quadlet unit state (Restart=always) plus the monthly SMB checks.
 healthcheck: none
 privileges:
   - grant: host network + published SMB ports (fixed)

@@ -241,7 +241,7 @@ early boot populates `/run` from it, services read `/run` only):
 | Declared item | Consumed by |
 | --- | --- |
 | `system.hostname` | transient hostname at early boot |
-| `system.timezone` | slot `/etc/localtime` + live `timedatectl` |
+| `system.timezone` | slot `/etc/localtime` + live `timedatectl` (on file change, or whenever the running zone disagrees — bootstrap skew self-heals) |
 | `system.admin` | userdb drop-ins, `/run/dxp4800/keys` for sshd |
 | `system.network` | `/run/systemd/network` via early boot |
 | `system.zfs_arc_max` | modprobe default |
@@ -255,7 +255,14 @@ early boot populates `/run` from it, services read `/run` only):
 | `apps` | quadlets (service, from declaration + validated params), env files (job), image pulls |
 | `maintenance` | timers + `site-maintenance.env` readers |
 | `notify` | `notify.env` via notify-send (mail + LINE) |
-| `prune` | image GC under disk pressure |
+| `prune` | image GC under disk pressure, oldest-unused-first (one-by-one `rmi`, loud on failure) |
+
+Rollback: generations are content-named, so rolling the declaration back
+reuses the older directory by fingerprint — `current`/`last-good` are
+ALWAYS re-pointed (a reused directory without the relink would silently
+keep the newer generation). After a base bless, even a quiet no-change
+converge advances `last-good` to the blessed generation, so a later
+fallback lands on the blessed build, not its predecessor.
 
 ## Devices
 
@@ -292,9 +299,15 @@ touching `site.yaml` (the declaration is the only other trigger).
   The monthly report counts them (ok/failed/invalid/quiet).
 - Notify intent (PB-6): every converge that CHANGES something notifies
   (success receipt included — the operator sees what moved); no-change,
-  paused and dry-run converges stay silent (nothing to say). A refused
-  start (notably a StartLimit trip, which never runs the converger)
-  notifies through `OnFailure=dxp4800-converge-onfailure.service`
+  paused and dry-run converges stay silent (nothing to say). The receipt
+  `notify` field records arrival, not just wiring: `notify sent`
+  (delivered), `notify queued (outbox owns redelivery)` (the sender's
+  exit-1 at-least-once contract: the mail reached the outbox, the flush
+  is what is pending), `notify FAILED ...` (sender died pre-enqueue or
+  never ran), `notify skipped ...` (no sender). A bare "notify ..."
+  prefix proves nothing — arrival asserts check the value and the outbox.
+  A refused start (notably a StartLimit trip, which never runs the
+  converger) notifies through `OnFailure=dxp4800-converge-onfailure.service`
   (unit-failed receipt + notify), so refused runs are recorded too.
   A degraded boot (no usable generation: image defaults) is mailed by
   gate-watch as a "degraded boot" story; the monthly report's gate
@@ -313,7 +326,13 @@ a native unit); the podman generator turns them into
 generated"; `is-enabled` therefore reports `generated`). The systemd
 generator runs before `/persist` is mounted and so sees no generation
 on a real boot; `early-config` replays the same linking after
-`persist.mount` and runs `daemon-reload`. The converger replays the
-same step live after swapping a generation (stop removed apps while
-loaded, reload, restart starters), so a first-converged quadlet works
-without a reboot.
+`persist.mount` and runs `daemon-reload` (change-gated: reload only
+when links changed). Linking alone never starts anything late: after
+the reload, early-config explicitly starts every declaration timer,
+every boot-want service (`services/*.boot-want`, e.g. smart-collect
+with `on_boot`) and every quadlet want that is not already active —
+otherwise a late-mounted persist would leave the boot dark. The
+converger replays the same step live after swapping a generation (stop
+removed apps while loaded, reload, restart starters, start changed
+timers AND changed boot-want services), so a first-converged quadlet
+works without a reboot.

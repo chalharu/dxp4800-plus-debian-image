@@ -1515,8 +1515,8 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # 2026-12-09), and with zero waivers none is needed. This block proves:
 # declarations complete + consistent with the build script, base pin and
 # Containerfiles (USER + HEALTHCHECK), version/ref agreement, the
-# renderer deterministic and empty, the full scan green with no waivers,
-# and the scanner armed (the negative control MUST fail). Contract
+# renderer deterministic and traced 1:1 to the declarations, the full
+# scan green with the rendered ignorefile applied, and the scanner armed (the negative control MUST fail). Contract
 # (alpha.13): declarations also carry model/capabilities_max/network/
 # devices/volumes/params — the declaration-fixed boundary the site
 # cannot override (docs/app-image-contract.md).
@@ -1535,7 +1535,7 @@ for tool_job in ${BUILT_JOBS}; do
         && grep -qE "^user: .+$" "${decl}" \
         && grep -qE "^healthcheck: .+$" "${decl}" \
         && grep -qE "^privileges:$" "${decl}" && grep -qE "^[[:space:]]*- grant: .+$" "${decl}" \
-        && grep -qE "^scan_waivers: \[\]$" "${decl}" \
+        && grep -qE "^scan_waivers:" "${decl}" \
         && grep -qE "^model: (job|service)$" "${decl}" \
         && grep -qE "^capabilities_max: \[" "${decl}" \
         && grep -qE "^network:$" "${decl}" \
@@ -1592,6 +1592,7 @@ for tool_job in samba versitygw; do
         && grep -qE "^app: ${tool_job}$" "${decl}" \
         && grep -qE "^model: (job|service)$" "${decl}" \
         && grep -qE "^capabilities_max: " "${decl}" \
+        && grep -qE "^image: ghcr\\.io/chalharu/dxp4800-${tool_job}:" "${decl}" \
         && grep -qE "^network:$" "${decl}" \
         && grep -qE "^params:" "${decl}"; then
         ok "declared-only app has a contract: ${tool_job}"
@@ -1599,6 +1600,20 @@ for tool_job in samba versitygw; do
         bad "declared-only app lacks a contract: ${tool_job}"
     fi
 done
+# The stub pins itself shut (validation rejects enabling it); the samba
+# healthcheck:none carries its reason in the declaration, not tribal lore.
+if grep -qE "^enableable: false$" tools/tool-images/dxp4800-versitygw.app.yaml; then
+    ok "versitygw stub is disable-fixed (enableable: false)"
+else
+    bad "versitygw stub lacks the disable pin (enableable: false)"
+fi
+if grep -qE "^healthcheck: none$" tools/tool-images/dxp4800-samba.app.yaml \
+    && grep -q "no-container-probe\|no in-container.*probe\|deliberate" \
+        tools/tool-images/dxp4800-samba.app.yaml; then
+    ok "samba healthcheck:none carries its reason"
+else
+    bad "samba healthcheck:none lacks a reason comment"
+fi
 # Contract boundary: the site must not smuggle removed keys. The schema
 # rejects them; this grep proves no example, doc, or test reintroduces
 # them as if they were still site-settable (fixtures asserting the
@@ -1637,8 +1652,42 @@ if [[ -f .trivyignore ]] || [[ -f trivy.yaml ]] || [[ -f trivy.yml ]] \
 else
     ok "no repo-wide trivy exemption (declarations are canonical)"
 fi
-# Zero waivers, proven: the renderer must emit NO rule lines (the images
-# pass clean by construction, not by exemption), deterministically.
+# Waivers usable AND gated: every scan_waivers entry must carry a rule +
+# a reason (shape-checked here), the renderer stays deterministic, and
+# every rendered rule line traces to a declared waiver (no side-channel
+# exemptions). Today the declarations waive nothing, so the scan runs
+# clean — but the mechanism accepts a reasoned waiver without a gate
+# change (previously the gate forced `scan_waivers: []`, which made the
+# whole mechanism unusable).
+if python3 - <<'PYEOF'
+import glob, sys
+import yaml
+count = 0
+for path in sorted(glob.glob("tools/tool-images/dxp4800-*.app.yaml")):
+    with open(path) as fh:
+        decl = yaml.safe_load(fh)
+    waivers = decl.get("scan_waivers")
+    if not isinstance(waivers, list):
+        print(f"bad shape in {path}: scan_waivers must be a list")
+        sys.exit(1)
+    for entry in waivers:
+        if (
+            not isinstance(entry, dict)
+            or not entry.get("rule")
+            or not str(entry.get("rule")).strip()
+            or not entry.get("reason")
+            or not str(entry.get("reason")).strip()
+        ):
+            print(f"reason-less waiver in {path}: {entry!r}")
+            sys.exit(1)
+        count += 1
+print(f"waiver entries: {count}")
+PYEOF
+then
+    ok "scan_waivers entries carry rule + reason (usable mechanism)"
+else
+    bad "scan_waivers shape broke (each waiver needs rule + reason)"
+fi
 ./tools/tool-images/render-trivyignore.sh > /tmp/dxp4800-render-a.ignore
 ./tools/tool-images/render-trivyignore.sh > /tmp/dxp4800-render-b.ignore
 if cmp -s /tmp/dxp4800-render-a.ignore /tmp/dxp4800-render-b.ignore; then
@@ -1646,14 +1695,25 @@ if cmp -s /tmp/dxp4800-render-a.ignore /tmp/dxp4800-render-b.ignore; then
 else
     bad "waiver renderer nondeterministic"
 fi
-if grep -qE '^[A-Z]+-[0-9]+ ' /tmp/dxp4800-render-a.ignore; then
-    bad "rendered ignore carries waivers (images must pass clean, not exempted)"
+# Every rendered rule line traces to a declared waiver (count equality:
+# the renderer is the ONLY path from declaration to ignore input).
+RENDERED_RULES="$(grep -cE '^[A-Z]+-[0-9]+ ' /tmp/dxp4800-render-a.ignore || true)"
+DECLARED_WAIVERS="$(python3 -c "
+import glob
+import yaml
+n = 0
+for p in sorted(glob.glob('tools/tool-images/dxp4800-*.app.yaml')):
+    n += len(yaml.safe_load(open(p)).get('scan_waivers') or [])
+print(n)
+")"
+if [[ "${RENDERED_RULES}" == "${DECLARED_WAIVERS}" ]]; then
+    ok "rendered ignore traces 1:1 to declared waivers (${RENDERED_RULES} rule(s))"
 else
-    ok "zero waivers rendered (images pass clean by construction)"
+    bad "rendered ignore (${RENDERED_RULES}) != declared waivers (${DECLARED_WAIVERS})"
 fi
-# Trivy on the tool images with NO waivers: the full scan must pass; the
-# negative fixture MUST fail (scanner armed — an always-green scanner
-# would prove nothing).
+# Trivy on the tool images with the rendered ignorefile: the full scan
+# must pass; the negative fixture MUST fail (scanner armed — an
+# always-green scanner would prove nothing).
 if command -v trivy >/dev/null 2>&1; then
     if trivy config --skip-check-update --skip-version-check --disable-telemetry \
             --quiet --format table --exit-code 1 \
@@ -1816,7 +1876,10 @@ if [[ -n "${SECRET_LEFT}" ]]; then
 else
     ok "no secret material in public paths"
 fi
-REAL_IN_EXAMPLE="$(grep -nE 'nas102|chalharu|172\.17\.|enp6s0' config/site.yaml.example || true)"
+# The GHCR org (ghcr.io/chalharu) is public by definition — published
+# packages are world-readable — so it is not a site secret. The dummy
+# rule guards host values (names, LAN addresses, users), not the org.
+REAL_IN_EXAMPLE="$(grep -nE 'nas102|chalharu|172\.17\.|enp6s0' config/site.yaml.example | grep -v 'ghcr\.io/chalharu' || true)"
 if [[ -n "${REAL_IN_EXAMPLE}" ]]; then
     bad "real site values in the public example (must stay dummy): ${REAL_IN_EXAMPLE}"
 else

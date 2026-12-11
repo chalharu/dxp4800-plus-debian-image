@@ -176,8 +176,34 @@ def _validate_apps(apps: object, errors: list[str]) -> None:
             errors.append(f"{where}.image: must be ghcr.io/<org>/<app>@sha256:<64hex>")
         elif ZERO_DIGEST in image:
             errors.append(f"{where}.image: placeholder digest is not deployable")
+        else:
+            # The declaration owns the repo; the site owns only the digest.
+            # An arbitrary GHCR repo (even another dxp4800 image) must never
+            # run under this app's declaration-fixed caps/devices.
+            try:
+                want_repo = (
+                    app_contract.expected_image_repo(name)
+                    if isinstance(name, str) and name in KNOWN_APPS
+                    else ""
+                )
+            except (RuntimeError, TypeError):
+                want_repo = ""
+            if want_repo and image.split("@")[0] != want_repo:
+                errors.append(
+                    f"{where}.image: repo must be {want_repo} "
+                    "(declaration-fixed; only the digest is site-settable)"
+                )
         if not _is_bool(app.get("enabled")):
             errors.append(f"{where}.enabled: must be a boolean")
+        elif app.get("enabled") and isinstance(name, str) and name in KNOWN_APPS:
+            # Stubs pin themselves shut (versitygw enableable: false): a
+            # stub must never converge onto a placeholder image.
+            try:
+                decl = app_contract.load_declaration(name)
+            except (RuntimeError, TypeError):
+                decl = {}
+            if isinstance(decl, dict) and decl.get("enableable") is False:
+                errors.append(f"{where}.enabled: {name} is a stub and cannot be enabled")
         # Params: only declared names, within bounds, no plaintext secrets.
         if isinstance(name, str) and name in KNOWN_APPS:
             params = app.get("params", {}) or {}

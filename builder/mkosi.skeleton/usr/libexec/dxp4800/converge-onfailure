@@ -24,10 +24,15 @@ DETAIL="$(mktemp 2>/dev/null || echo /tmp/converge-onfailure.detail)"
 } > "${DETAIL}" 2>&1 || true
 NOTIFY="notify skipped (no sender configured)"
 if [[ -x /usr/libexec/dxp4800/notify-send ]]; then
-    if /usr/libexec/dxp4800/notify-send send \
+    rc=0
+    /usr/libexec/dxp4800/notify-send send \
         --subject "dxp4800 converge start failed/refused" \
-        --body-file "${DETAIL}" --tag converge-onfailure >/dev/null 2>&1; then
+        --body-file "${DETAIL}" --tag converge-onfailure >/dev/null 2>&1 || rc=$?
+    if (( rc == 0 )); then
         NOTIFY="notify sent"
+    elif (( rc == 1 )); then
+        # Sender contract: exit 1 = queued, outbox owns redelivery.
+        NOTIFY="notify queued (outbox owns redelivery)"
     else
         NOTIFY="notify FAILED (recorded, converge unaffected)"
     fi

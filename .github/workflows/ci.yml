@@ -781,6 +781,25 @@ jobs:
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y qemu-system-x86 ovmf fdisk btrfs-progs dosfstools
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU boot test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
@@ -881,6 +900,25 @@ jobs:
             install -y qemu-system-x86 ovmf fdisk btrfs-progs \
             dosfstools openssh-client systemd-ukify systemd-boot-efi
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU deployed-slot acceptance test
         # End-to-end proof of the alpha.6 acceptance criteria on a slot
         # deployed by update.sh: /persist mounted, admin SSH key login works,
@@ -957,6 +995,25 @@ jobs:
             install -y qemu-system-x86 ovmf fdisk btrfs-progs \
             dosfstools openssh-client systemd-ukify systemd-boot-efi
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU host identity (A/B) test
         # Alpha.9 problem 1 end-to-end: both slots must present the same
         # @persist/hostid, and the guest must track the live value. Three
@@ -1041,6 +1098,25 @@ jobs:
             dosfstools openssh-client systemd-ukify systemd-boot-efi \
             binutils python3
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU rollback on gate failure
         # Rollback V2 acceptance, scenario A: a counted gate failure
         # (nonexistent pool, same import branch as the hostid field failure)
@@ -1105,6 +1181,25 @@ jobs:
             dosfstools openssh-client systemd-ukify systemd-boot-efi \
             binutils python3
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU rollback on kernel panic
         # Rollback V2 acceptance, scenario B: a kernel panic before
         # userspace (initrd-less UKI rebuild) must fall back the same way.
@@ -1167,6 +1262,25 @@ jobs:
             dosfstools openssh-client systemd-ukify systemd-boot-efi \
             binutils python3
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU same-version redeploy
         # Alpha.11 acceptance, scenario C: a same-version redeploy against a
         # blessed slot must still try the new slot first (version-sort via
@@ -1194,9 +1308,11 @@ jobs:
   qemu-gitops:
     name: QEMU GitOps loop acceptance test
     runs-on: ubuntu-24.04
-    # Empirical ceiling (see PR body): the loop takes ~5-9 min on TCG
-    # (measured, incl. the PB-1/PB-2/PB-6 scenario additions). 30 min is
-    # ~3-6x headroom; a hung TCG fails 10 min earlier than the old 40.
+    # Empirical ceiling (see PR body): the loop took ~4-6 min on TCG
+    # (measured, incl. the PB-1/PB-2/PB-6 scenario additions) and is
+    # expected much faster on KVM (this workflow now asserts /dev/kvm
+    # writable in every QEMU job). 30 min stays as ~3-6x headroom over the
+    # TCG figure; a hung run fails 10 min earlier than the old 40.
     # Tightening further risks timeout-rerun cycles (scenario C hit the
     # 20-min ceiling once under TCG) which cost more than the timeout.
     timeout-minutes: 30
@@ -1204,13 +1320,14 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Probe acceleration (KVM/TCG measurement for the record)
-        # Runs BEFORE the QEMU install below (no qemu binary needed):
-        # records whether /dev/kvm exists so the PR body can cite why the
-        # loop runs on TCG. The harness itself uses -enable-kvm whenever
-        # the device is readable (see qemu-*-test.sh KVM_ARGS).
+      - name: Probe acceleration (pre-rule KVM state for the record)
+        # Runs BEFORE the QEMU install below (no qemu binary needed) and
+        # before the 99-kvm4all rule: records the stock /dev/kvm ownership
+        # so the record shows what the KVM step below had to fix. The step
+        # must show root:kvm 0660 here and writable afterwards — if a future
+        # runner image ever ships a usable /dev/kvm, this line proves it.
         run: |
-          ls -la /dev/kvm 2>&1 || echo "NO-KVM: TCG fallback (see PR body)"
+          ls -la /dev/kvm 2>&1 || echo "NO-KVM-DEVICE (see PR body)"
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -1240,6 +1357,25 @@ jobs:
             install -y qemu-system-x86 ovmf fdisk btrfs-progs \
             dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU GitOps loop acceptance test
         # Alpha.13 acceptance: the REAL converge/generate/early-boot code
         # (no stubs in the boot path) through all seven scenarios —

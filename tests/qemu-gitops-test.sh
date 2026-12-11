@@ -38,6 +38,7 @@ set -euo pipefail
 MARKER="DXP4800_BOOT_COMPLETE_OK"
 EARLY_APPLIED="dxp4800-early-config: applied generation"
 EARLY_DEGRADED="dxp4800-early-config: no usable system-persist generation"
+GATE_MAILED_DEGRADED="dxp4800-gate-watch: mailed degraded boot"
 POLL=5
 
 TAR=""; SHA256=""; TIMEOUT=1800; SSHPORT=2223
@@ -324,10 +325,10 @@ fetch:
   installation_id: 42
 apps:
   - name: smart
-    image: ghcr.io/example-test/dxp4800-smart@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    image: ghcr.io/chalharu/dxp4800-smart@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     enabled: true
   - name: borg
-    image: ghcr.io/example-test/dxp4800-borg@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    image: ghcr.io/chalharu/dxp4800-borg@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
     enabled: false
 maintenance:
   smart:
@@ -386,7 +387,7 @@ printf '#!/usr/bin/env bash\necho "podman $@" >> "%s/host-podman.log"\nexit 0\n'
 # would fail on an always-empty podman.log). `run` pretends the container
 # started: it notifies readiness (quadlet units are Type=notify, so real
 # systemd marks them active) and sleeps as the main process — the only
-# stubbed layer is the container runtime (example-test images are not
+# stubbed layer is the container runtime (fixture digests are not
 # pullable); enable/restart runs on the guest's real systemd (PB-2).
 cat > "${WORK}/stubs/podman-guest" <<'GUEST_EOF'
 #!/usr/bin/env bash
@@ -421,7 +422,7 @@ python3 "${REPO_ROOT}/updater/site_converge.py" \
     || { echo "FAIL: host converge failed" >&2; exit 1; }
 [[ -L "${PPERSIST}/system-persist/current" ]] \
     || { echo "FAIL: no generation after host converge" >&2; exit 1; }
-grep -q "podman pull ghcr.io/example-test/dxp4800-smart" "${WORK}/host-podman.log" \
+grep -q "podman pull ghcr.io/chalharu/dxp4800-smart" "${WORK}/host-podman.log" \
     || { echo "FAIL: host converge never pulled the smart image" >&2; exit 1; }
 echo "PASS: host converge produced a generation + pulled via stub"
 "${SUDO[@]}" rm -f "${PPERSIST}/${VERSION_FILE_BASENAME}"
@@ -563,6 +564,22 @@ if ! ssh_root "systemctl status dxp4800-smart-collect.timer --no-pager" >/tmp/sc
     exit 1
 fi
 echo "PASS: scenario 1 — generated timers live without reboot (PB-1)"
+# PB-1 broadened: EVERY declaration timer must be live (not just smart),
+# and the boot-want service must be declaration-enabled. A replay that
+# only revived the edited timer would pass the narrow assert and still
+# leave the site half-dark.
+for unit in dxp4800-site-fetch.timer dxp4800-smart-collect.timer dxp4800-scrub.timer dxp4800-tempmon.timer; do
+    ssh_root "systemctl is-active ${unit} >/dev/null" \
+        || { echo "FAIL: scenario 1 (PB-1) — ${unit} not live after converge" >&2; exit 1; }
+done
+echo "PASS: scenario 1 — all declaration timers live (fetch/smart/scrub/tempmon)"
+if ssh_root "systemctl is-active dxp4800-borg-backup.timer >/dev/null" 2>/dev/null; then
+    echo "FAIL: scenario 1 (PB-1) — disabled borg timer is live" >&2; exit 1
+fi
+echo "PASS: scenario 1 — disabled borg timer stays down"
+[[ "$(ssh_root "systemctl is-enabled dxp4800-smart-collect.service" || true)" == *"enabled"* ]] \
+    || { echo "FAIL: scenario 1 (PB-1) — smart boot-want service not declaration-enabled" >&2; exit 1; }
+echo "PASS: scenario 1 — smart boot-want service enabled (generator wants)"
 
 # ============ scenario 2 (digest change -> pull + re-render) ==================
 echo "==> scenario 2: digest change must pull and re-render"
@@ -571,7 +588,7 @@ NEW_DIGEST="cccc$(printf 'd%.0s' {1..60})"
 [[ "${#NEW_DIGEST}" == "64" ]] || { echo "FAIL: test digest length" >&2; exit 1; }
 ssh_root "sed -i 's/sha256:aaa[^\"]*/sha256:${NEW_DIGEST}/' /persist/user-persist/site.yaml"
 wait_receipt_count "${RC_BEFORE}" 120 || exit 1
-ssh_root "grep -q 'pull ghcr.io/example-test/dxp4800-smart@sha256:cccc' /persist/test-stubs/podman.log" \
+ssh_root "grep -q 'pull ghcr.io/chalharu/dxp4800-smart@sha256:cccc' /persist/test-stubs/podman.log" \
     || { echo "FAIL: scenario 2 — new digest was not pulled" >&2; exit 1; }
 ssh_root "grep -q 'sha256:cccc' /persist/system-persist/current/services/dxp4800-smart-collect.env" \
     || { echo "FAIL: scenario 2 — service env not re-rendered" >&2; exit 1; }
@@ -581,7 +598,7 @@ echo "PASS: scenario 2 — digest change pulled + units re-rendered"
 echo "==> scenario 2b: long-running app converges on real systemd"
 # First-converge proof with no host-side stubs: wipe apps.json (as if the
 # state dir was lost) and enable iscsi. The pull goes through the contract
-# stub (example-test digests are not pullable); enable/restart runs on the
+# stub (fixture digests are not pullable); enable/restart runs on the
 # guest's REAL systemd, and the quadlet unit must go active (the stub
 # notifies readiness + sleeps as the container process).
 ssh_root "printf 'ENC[DUMMY]\n' | sudo tee /persist/user-persist/secrets/iscsi.sops.yaml >/dev/null"
@@ -597,7 +614,7 @@ p = '/persist/user-persist/site.yaml'
 doc = yaml.safe_load(open(p))
 doc['apps'].append({
     'name': 'iscsi',
-    'image': 'ghcr.io/example-test/dxp4800-iscsi@sha256:' + 'e' * 64,
+    'image': 'ghcr.io/chalharu/dxp4800-iscsi@sha256:' + 'e' * 64,
     'enabled': True,
     'secrets_ref': 'secrets/iscsi.sops.yaml',
 })
@@ -744,6 +761,15 @@ else
     echo "${SVC_STATUS}" >&2
     exit 1
 fi
+# Structural trip proof: the PATH unit (not just the journal tail) must
+# report the limiter state. A "repeated too quickly" grep alone passes on
+# any coincidental status text; Result=start-limit-hit is the limiter field.
+PATH_RESULT="$(ssh_root "systemctl show dxp4800-site-converge.path -p Result --value" || true)"
+if [[ "${PATH_RESULT}" != *"start-limit-hit"* ]]; then
+    echo "FAIL: scenario 7 — path Result is '${PATH_RESULT}', not a start-limit trip" >&2
+    exit 1
+fi
+echo "PASS: scenario 7 — path unit reports start-limit-hit (structural trip proof)"
 # PB-6: refused starts leave no per-run receipt (the converger never ran),
 # so OnFailure must have recorded a unit-failed receipt + notify instead.
 echo "==> scenario 7: waiting for the OnFailure record (up to 90s)"
@@ -759,8 +785,16 @@ while true; do
     fi
     sleep 5
 done
-ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/converge-*-unit-failed.json')); d=json.load(open(fs[-1])); n=str(d.get('notify','')); assert d.get('kind')=='unit-failure', d; assert n.startswith('notify '), n; print('ONFAILURE-WIRED:', n)\"" \
-    || { echo "FAIL: scenario 7 (PB-6) — unit-failed receipt lacks the notify record" >&2; exit 1; }
+ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/converge-*-unit-failed.json')); d=json.load(open(fs[-1])); n=str(d.get('notify','')); assert d.get('kind')=='unit-failure', d; assert n in ('notify sent', 'notify queued (outbox owns redelivery)'), n; print('ONFAILURE-WIRED:', n)\"" \
+    || { echo "FAIL: scenario 7 (PB-6) — unit-failed receipt lacks the notify arrival record" >&2; exit 1; }
+# Arrival, not wiring: the onfailure mail must sit in the notify outbox
+# (exit 1 = queued, outbox owns redelivery). A receipt string alone also
+# passes when the sender was skipped or died pre-enqueue. Capture-then-grep
+# (never `ssh ... | grep -q`: grep -q quitting early kills the producer
+# with SIGPIPE under pipefail — see SC2337).
+ONFAILURE_OUTBOX="$(ssh_root "grep -rlF 'converge start failed/refused' /persist/dxp4800-notify/outbox/ || true")"
+grep -q . <<< "${ONFAILURE_OUTBOX}" \
+    || { echo "FAIL: scenario 7 (PB-6) — onfailure mail never reached the outbox" >&2; exit 1; }
 echo "PASS: scenario 7 (PB-6) — refused starts recorded + notified via OnFailure"
 ssh_root "systemctl reset-failed dxp4800-site-converge.service dxp4800-site-converge.path" || true
 ssh_root "systemctl restart dxp4800-site-converge.path" \
@@ -775,13 +809,17 @@ wait_receipt_count "${RC_RECOVER}" 180 || {
     exit 1
 }
 echo "PASS: scenario 7 — limiter reset, path unit fires again"
-# PB-6: the notification path is wired (converge reports through notify-send
-# by default). Prove the handoff: the last receipt carries a notify result
-# that is not "skipped", i.e. the sender was invoked and its outcome
-# recorded (delivery itself needs operator credentials; CI proves wiring).
-ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); n=str(d.get('notify','')); assert n.startswith('notify '), n; print('NOTIFY-WIRED:', n)\"" \
-    || { echo "FAIL: scenario 7 (PB-6) — converge never invoked the notify sender" >&2; exit 1; }
-echo "PASS: scenario 7 — notify sender wired (receipt records the outcome)"
+# PB-6: the notification path is wired AND arriving (converge reports
+# through notify-send by default; exit 0/1 both mean the outbox owns the
+# mail). Prove the arrival: the receipt must record sent-or-queued (a bare
+# 'notify ' prefix also passes on skipped/FAILED) and the outbox must hold
+# a converge record.
+ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); n=str(d.get('notify','')); assert n in ('notify sent', 'notify queued (outbox owns redelivery)'), n; print('NOTIFY-ARRIVED:', n)\"" \
+    || { echo "FAIL: scenario 7 (PB-6) — converge notify never arrived (skipped or failed)" >&2; exit 1; }
+ssh_root "grep -rlF 'dxp4800 converge ' /persist/dxp4800-notify/outbox/ || true" > /tmp/scen7-outbox.log 2>/dev/null || true
+grep -q . /tmp/scen7-outbox.log \
+    || { echo "FAIL: scenario 7 (PB-6) — no converge mail in the outbox" >&2; exit 1; }
+echo "PASS: scenario 7 — notify arrival proven (receipt + outbox)"
 
 # ============ scenario 4 (broken YAML keeps old generation + boot) ============
 echo "==> scenario 4: broken YAML must keep the old generation"
@@ -812,6 +850,26 @@ GEN_FIXED="$(ssh_root "readlink /persist/system-persist/current" || true)"
 [[ "${GEN_FIXED}" != "${GEN_BEFORE}" ]] \
     || { echo "FAIL: scenario 4 — repaired YAML did not converge" >&2; exit 1; }
 echo "PASS: scenario 4 — repaired declaration converged again"
+# PB-1 resident-app persistence: re-enable iscsi BEFORE the reboot (the
+# 2b entry survives with its secrets_ref; only the flag was flipped).
+# After the reboot it must be back active from the replayed wants — with
+# no mutating converge in between (the post-boot receipt check below
+# covers that for the app too).
+RC_BEFORE="$(receipt_count)"
+ssh_root "python3 - <<'PYEOF'
+import yaml
+p = '/persist/user-persist/site.yaml'
+doc = yaml.safe_load(open(p))
+for a in doc['apps']:
+    if a.get('name') == 'iscsi':
+        a['enabled'] = True
+open(p, 'w').write(yaml.safe_dump(doc, sort_keys=False))
+PYEOF" \
+    || { echo "FAIL: scenario 4 — cannot re-enable iscsi" >&2; exit 1; }
+wait_receipt_count "${RC_BEFORE}" 180 || exit 1
+ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
+    || { echo "FAIL: scenario 4 — iscsi not active before the reboot" >&2; exit 1; }
+echo "PASS: scenario 4 — resident app enabled pre-reboot"
 # PB-1 (reboot persistence): capture the receipt set before the reboot.
 # After the boot, the declaration timers must already be live from the
 # early-config replay — with no mutating converge in between.
@@ -831,6 +889,14 @@ wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
 # mutating converge.
 ssh_root "systemctl is-active dxp4800-smart-collect.timer >/dev/null" \
     || { echo "FAIL: scenario 4 (PB-1) — smart timer not live after reboot, convergeなし" >&2; exit 1; }
+# PB-1 resident app: the replayed quadlet wants must have revived iscsi
+# (enabled pre-reboot); the receipt-quiet check below proves no converge
+# did it instead.
+ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
+    || { echo "FAIL: scenario 4 (PB-1) — resident iscsi not active after reboot" >&2; exit 1; }
+[[ "$(ssh_root "systemctl is-enabled dxp4800-app-iscsi.service" || true)" == *"generated"* ]] \
+    || { echo "FAIL: scenario 4 (PB-1) — resident iscsi not generator-enabled after reboot" >&2; exit 1; }
+echo "PASS: scenario 4 (PB-1) — resident app live after reboot (wants replay)"
 # FragmentPath proves the loaded timer comes from the /run replay (the boot
 # generator + early-config), not from a stale slot file. Capture-then-grep
 # (never `ssh ... | grep -q`: grep -q quitting early kills the producer
@@ -855,6 +921,22 @@ print('post-boot receipts all quiet:', new)
 PYEOF" \
     || { echo "FAIL: scenario 4 (PB-1) — mutating converge ran across the reboot" >&2; exit 1; }
 echo "PASS: scenario 4 (PB-1) — timers live after reboot with no mutating converge"
+# PB-1 broadened (post-reboot): every declaration timer live from /run,
+# the boot-want link replayed, the disabled timer still down. Proves the
+# early-config replay revived the WHOLE generation, not just smart.
+for unit in dxp4800-site-fetch.timer dxp4800-smart-collect.timer dxp4800-scrub.timer dxp4800-tempmon.timer; do
+    ssh_root "systemctl is-active ${unit} >/dev/null" \
+        || { echo "FAIL: scenario 4 (PB-1) — ${unit} not live after reboot" >&2; exit 1; }
+    ssh_root "systemctl show ${unit} -p FragmentPath" > /tmp/scen4-one-frag.log 2>/dev/null || true
+    grep -q /run/ /tmp/scen4-one-frag.log \
+        || { echo "FAIL: scenario 4 (PB-1) — ${unit} not served from /run after reboot" >&2; exit 1; }
+done
+ssh_root "test -L /run/systemd/system/multi-user.target.wants/dxp4800-smart-collect.service" \
+    || { echo "FAIL: scenario 4 (PB-1) — smart boot-want link missing after reboot" >&2; exit 1; }
+if ssh_root "systemctl is-active dxp4800-borg-backup.timer >/dev/null" 2>/dev/null; then
+    echo "FAIL: scenario 4 (PB-1) — disabled borg timer live after reboot" >&2; exit 1
+fi
+echo "PASS: scenario 4 — full generation live after reboot (timers + boot-want, borg still down)"
 ssh_root "rm -rf /persist/system-persist" >/dev/null 2>&1 || true
 ssh_root "test ! -e /persist/system-persist" \
     || { echo "FAIL: scenario 5 — system-persist not removed" >&2; exit 1; }
@@ -874,6 +956,19 @@ wait_boot_count 3 "${TIMEOUT}" || exit 1
 grep -qF "${EARLY_DEGRADED}" "${SERIAL_LOG}" \
     || { echo "FAIL: scenario 5 — degraded line missing on serial" >&2; exit 1; }
 echo "PASS: scenario 5 — degraded boot recorded on serial"
+# PB-6 degraded notify: the story itself must ARRIVE, not just be wired.
+# gate-watch prints the mailed line to the console when the sender confirms
+# enqueue (exit 0/1: outbox owns redelivery) — wait for it bounded, then
+# prove the outbox record + cursor host-side after the stop.
+GATE_BY=$((SECONDS + 300))
+while ! grep -qF "${GATE_MAILED_DEGRADED}" "${SERIAL_LOG}" 2>/dev/null; do
+    if (( SECONDS >= GATE_BY )); then
+        echo "FAIL: scenario 5 (PB-6) — gate-watch never mailed the degraded story" >&2
+        exit 1
+    fi
+    sleep 5
+done
+echo "PASS: scenario 5 (PB-6) — degraded story mailed (gate-watch arrival on serial)"
 sleep 5
 ssh_admin "true" >/dev/null 2>&1 \
     && { echo "FAIL: scenario 5 — admin SSH should be impossible without a generation (keys live in it)" >&2; exit 1; } \
@@ -892,6 +987,22 @@ if "${SUDO[@]}" grep -qF '"degraded": true' "${WORK}/mnt2/@persist/dxp4800-boot-
     echo "PASS: scenario 5 — degradation recorded in the boot-gate log"
 else
     echo "FAIL: scenario 5 — no degraded record in the boot-gate log" >&2; exit 1
+fi
+# PB-6 arrival proofs (host-side, the disk is stopped): the degraded mail
+# sits in the notify outbox (at-least-once enqueue precedes the flush, so
+# the record exists even though the flush to the fake address failed),
+# and the gate cursor moved past the story (no re-mail on next boot).
+# Capture-then-grep (never `grep ... | grep -q`: SC2337, see above).
+"${SUDO[@]}" grep -rlF "degraded boot (image defaults" "${WORK}/mnt2/@persist/dxp4800-notify/outbox/" > /tmp/scen5-outbox.log 2>/dev/null || true
+if grep -q . /tmp/scen5-outbox.log 2>/dev/null; then
+    echo "PASS: scenario 5 (PB-6) — degraded mail queued in the notify outbox"
+else
+    echo "FAIL: scenario 5 (PB-6) — no degraded mail in the notify outbox" >&2; exit 1
+fi
+if "${SUDO[@]}" python3 -c "import json; d=json.load(open('${WORK}/mnt2/@persist/dxp4800-notify/gate-cursor.json')); assert d.get('index', 0) > 0, d" 2>/dev/null; then
+    echo "PASS: scenario 5 (PB-6) — gate cursor advanced past the degraded story"
+else
+    echo "FAIL: scenario 5 (PB-6) — gate cursor did not advance" >&2; exit 1
 fi
 "${SUDO[@]}" umount "${WORK}/mnt2" 2>/dev/null || true
 "${SUDO[@]}" losetup -d "${LOOP2}" 2>/dev/null || true

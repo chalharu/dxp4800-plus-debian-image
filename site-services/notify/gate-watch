@@ -271,6 +271,16 @@ def cmd_watch(args):
         print("--- end ---")
         return 0
     print("gate-watch: determined {}; sending one mail".format(story["kind"]))
+    # Console echo: the QEMU acceptance test asserts the degraded story on
+    # serial (journal-only would be invisible without login — and the
+    # degraded boot specifically has no working SSH).
+    try:
+        with open("/dev/console", "w") as fh:
+            fh.write(
+                "dxp4800-gate-watch: determined {}\n".format(story["kind"])
+            )
+    except OSError:
+        pass
     try:
         proc = subprocess.run(
             [
@@ -297,18 +307,21 @@ def cmd_watch(args):
         return 0
     # Sender output is redacted upstream (host:port + error type only).
     print(proc.stdout, end="")
+    mailed = False
     if proc.returncode == 0:
         if not transient:
             cursor["index"] = len(lines)
             cursor["pending"] = False
             save_cursor(args.cursor, cursor)
         print("gate-watch: sender delivered (cursor advanced)")
+        mailed = True
     elif proc.returncode == 1:
         if not transient:
             cursor["index"] = len(lines)
             cursor["pending"] = False
             save_cursor(args.cursor, cursor)
         print("gate-watch: sender queued (flush incomplete, outbox owns it; cursor advanced)")
+        mailed = True
     else:
         # Exit 2 (or anything else): pre-enqueue death — secrets unreadable,
         # keys missing, bad arguments, unwritable outbox. The mail is
@@ -319,6 +332,19 @@ def cmd_watch(args):
             f"gate-watch: sender died before enqueue (exit {proc.returncode}); "
             "cursor held — fix credentials and the same story resends"
         )
+    # Console echo of the arrival (not just the wiring): the QEMU test
+    # asserts THIS line on serial, i.e. the notification itself reached
+    # the outbox and the cursor moved — a journal "sending one mail" plus
+    # a receipt "notify ..." prefix would also pass when the sender was
+    # skipped or died pre-enqueue.
+    if mailed:
+        try:
+            with open("/dev/console", "w") as fh:
+                fh.write(
+                    "dxp4800-gate-watch: mailed {}\n".format(story["kind"])
+                )
+        except OSError:
+            pass
     return 0
 
 

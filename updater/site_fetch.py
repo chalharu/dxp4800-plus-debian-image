@@ -436,9 +436,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--site-yaml", default="/persist/user-persist/site.yaml")
     parser.add_argument("--user-persist", default="/persist/user-persist")
     parser.add_argument("--defaults", default="/etc/dxp4800/site-fetch.defaults")
+    # PM-8: the state-dir override is a test hook (fixtures point at a
+    # temp dir with DXP4800_ALLOW_ENV=1). On a real host the lock lives at
+    # the fixed path — environment can never move the shared lock.
+    _allow_env = os.environ.get("DXP4800_ALLOW_ENV") == "1"
     parser.add_argument(
         "--state-dir",
-        default=os.environ.get("DXP4800_STATE_DIR", "/persist/dxp4800-converge"),
+        default=(
+            os.environ.get("DXP4800_STATE_DIR", "/persist/dxp4800-converge")
+            if _allow_env
+            else "/persist/dxp4800-converge"
+        ),
         help="converge state dir (lock shared with the converger)",
     )
     args = parser.parse_args(argv)

@@ -54,12 +54,12 @@ def base_doc():
         "apps": [
             {
                 "name": "smart",
-                "image": f"ghcr.io/example/dxp4800-smart@sha256:{DIGEST_A}",
+                "image": f"ghcr.io/chalharu/dxp4800-smart@sha256:{DIGEST_A}",
                 "enabled": True,
             },
             {
                 "name": "borg",
-                "image": f"ghcr.io/example/dxp4800-borg@sha256:{DIGEST_B}",
+                "image": f"ghcr.io/chalharu/dxp4800-borg@sha256:{DIGEST_B}",
                 "enabled": False,
             },
         ],
@@ -225,7 +225,7 @@ class ConvergeCase(unittest.TestCase):
         ) as fh:
             env_body = fh.read()
             self.assertIn(
-                f"IMAGE='ghcr.io/example/dxp4800-smart@sha256:{DIGEST_A}'",
+                f"IMAGE='ghcr.io/chalharu/dxp4800-smart@sha256:{DIGEST_A}'",
                 env_body,
             )
             self.assertIn("NETWORK='none'", env_body)
@@ -327,6 +327,28 @@ class ConvergeCase(unittest.TestCase):
         proc = self.run_converge(config)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("no-change", proc.stdout)
+
+    def test_declaration_rollback_returns_current(self):
+        # Rolling the declaration back to an older revision must move
+        # `current` back to that generation. The old directory already
+        # exists (same fingerprint): the links must still be re-pointed,
+        # never left on the newer generation.
+        doc_a = base_doc()
+        config = self.write_config(doc_a)
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        gen_a = os.readlink(os.path.join(self.system, "current"))
+        doc_b = base_doc()
+        doc_b["system"]["hostname"] = "nas103"
+        self.write_config(doc_b)
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        gen_b = os.readlink(os.path.join(self.system, "current"))
+        self.assertNotEqual(gen_a, gen_b)
+        self.write_config(doc_a)
+        proc = self.run_converge(config)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(os.readlink(os.path.join(self.system, "current")), gen_a)
+        with open(os.path.join(self.system, gen_a, "hostname")) as fh:
+            self.assertEqual(fh.read(), "nas102\n")
 
     def test_generation_failure_keeps_old(self):
         config = self.write_config(base_doc())
@@ -485,7 +507,7 @@ class ConvergeCase(unittest.TestCase):
         doc["apps"].append(
             {
                 "name": "iscsi",
-                "image": f"ghcr.io/example/dxp4800-iscsi@sha256:{DIGEST_B}",
+                "image": f"ghcr.io/chalharu/dxp4800-iscsi@sha256:{DIGEST_B}",
                 "enabled": True,
                 "secrets_ref": "secrets/iscsi.sops.yaml",
             },
@@ -515,7 +537,7 @@ class ConvergeCase(unittest.TestCase):
         doc["apps"].append(
             {
                 "name": "samba",
-                "image": f"ghcr.io/example/dxp4800-samba@sha256:{DIGEST_B}",
+                "image": f"ghcr.io/chalharu/dxp4800-samba@sha256:{DIGEST_B}",
                 "enabled": True,
                 "params": {
                     "workgroup": "WORKGROUP",
@@ -650,7 +672,7 @@ class ConvergeCase(unittest.TestCase):
         doc["apps"].append(
             {
                 "name": "iscsi",
-                "image": f"ghcr.io/example/dxp4800-iscsi@sha256:{DIGEST_B}",
+                "image": f"ghcr.io/chalharu/dxp4800-iscsi@sha256:{DIGEST_B}",
                 "enabled": False,
             },
         )

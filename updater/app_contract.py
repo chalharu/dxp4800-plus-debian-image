@@ -92,6 +92,32 @@ def _looks_like_secret(name: str, value: object) -> str | None:
     return None
 
 
+def _has_dotdot(value: str) -> bool:
+    # Path traversal guard (applies to EVERY string param, not just known
+    # path params): a `..` component survives the declaration patterns
+    # (`^/mnt/[A-Za-z0-9_./-]+$` allows dots and slashes), so
+    # `/mnt/../etc` or `/mnt/tank/../../persist/secrets` would otherwise
+    # validate. Reject the component, not the substring: `..` only counts
+    # between slashes (a literal `..` inside a filename is still refused —
+    # fail-closed beats cleverness for host paths).
+    return any(part == ".." for part in value.split("/"))
+
+
+def expected_image_repo(app: str) -> str:
+    """The only GHCR repo the site may pin for this app (declaration-fixed).
+
+    The site holds just the digest; the repo comes from the declaration's
+    `image:` ref with the `:tag` stripped. A swapped repo (even another
+    dxp4800 image) is rejected at validation, so an arbitrary image can
+    never ride the declaration-fixed caps/devices.
+    """
+    decl = load_declaration(app)
+    ref = decl.get("image")
+    if not isinstance(ref, str) or "/" not in ref:
+        raise RuntimeError(f"app {app!r}: declaration has no image ref")
+    return ref.split(":")[0]
+
+
 def validate_param_value(decl_name: str, entry: dict, value: object) -> str | None:
     """Validate one site param value against its declaration. None = OK."""
     ptype = entry.get("type", "string")
@@ -146,6 +172,10 @@ def validate_param_value(decl_name: str, entry: dict, value: object) -> str | No
     for needle in needles:
         if isinstance(needle, str) and ("\n" in needle or "\r" in needle):
             return f"param {entry['name']!r}: must not contain newlines"
+        # `..` components never survive either: patterns allow dots, so
+        # `/mnt/../etc` would otherwise pass as "under /mnt".
+        if isinstance(needle, str) and _has_dotdot(needle):
+            return f"param {entry['name']!r}: must not contain '..'"
     return None
 
 

@@ -91,7 +91,8 @@ led_write() { # <led> <color|"off"> <blink|steady|off>
 resolve_leaf_dev() { # <zpool leaf name> -> whole-disk kernel basename or ""
     # Real-machine leaves are /dev/disk/by-id entry names (e.g.
     # ata-WDC_WD40EFZZ-68CPAN0_WD-WX42D763HJJ9-part1, NVMe eui names alike),
-    # while the SMART cache is keyed by kernel names (device /dev/sda: ...).
+    # while the SMART cache is keyed by kernel basenames (device sda: ...,
+    # never /dev/sda).
     # So resolve the by-id symlink to the real device and strip any
     # partition suffix. Rationale (over serial matching): the leaf IS the
     # by-id entry name, so readlink is exact for ATA and NVMe uniformly;

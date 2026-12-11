@@ -58,7 +58,7 @@ export DXP4800_ALLOW_NONBLOCK=1
 export CALLS_LOG="${TMP}/calls"
 export DXP4800_RUN_ENV="${TMP}/collect.env"
 cat > "${DXP4800_RUN_ENV}" <<EOF
-IMAGE=ghcr.io/example/dxp4800-smart@sha256:aaaa
+IMAGE=ghcr.io/chalharu/dxp4800-smart@sha256:aaaa
 NETWORK=none
 DEV_GLOBS='${TMP}/dev/sda ${TMP}/dev/nvme0'
 CAPS='SYS_RAWIO SYS_ADMIN'
@@ -89,7 +89,7 @@ grep -q -- "--privileged" "${CALLS_LOG}" && fail "happy: privileged must be gone
 # 2. zero devices: exit 3, old cache preserved
 cp "${CACHE}" "${TMP}/cache-before"
 cat > "${DXP4800_RUN_ENV}" <<EOF
-IMAGE=ghcr.io/example/dxp4800-smart@sha256:aaaa
+IMAGE=ghcr.io/chalharu/dxp4800-smart@sha256:aaaa
 DEV_GLOBS=${TMP}/dev/does-not-exist-*
 STATE_DIR=${TMP}/state
 EOF
@@ -151,7 +151,7 @@ exit 0
 EOF
 chmod +x "${TMP}/bin/podman"
 cat > "${DXP4800_RUN_ENV}" <<EOF
-IMAGE=ghcr.io/example/dxp4800-smart@sha256:aaaa
+IMAGE=ghcr.io/chalharu/dxp4800-smart@sha256:aaaa
 NETWORK=none
 DEV_GLOBS='${TMP}/dev/sda ${TMP}/dev/sdb ${TMP}/dev/sdc'
 CAPS='SYS_RAWIO SYS_ADMIN'
@@ -181,7 +181,7 @@ exit 1
 EOF
 chmod +x "${TMP}/bin/podman"
 cat > "${DXP4800_RUN_ENV}" <<EOF
-IMAGE=ghcr.io/example/dxp4800-smart@sha256:aaaa
+IMAGE=ghcr.io/chalharu/dxp4800-smart@sha256:aaaa
 DEV_GLOBS='${TMP}/dev/sda'
 STATE_DIR=${TMP}/state
 EOF
