@@ -199,6 +199,9 @@ _tz_topmount_rewrite() { # $1 = want_link (absolute zoneinfo path)
         return 1
     fi
     _dev="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+    # Newer findmnt annotates btrfs subvol mounts ("/dev/vda2[/@slot-a]"):
+    # the kernel device node is the part before the bracket.
+    _dev="${_dev%%\[*}"
     if [[ -z "${_dev}" ]]; then
         _top_detail="root device unknown"
         return 1

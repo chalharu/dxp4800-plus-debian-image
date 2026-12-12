@@ -959,7 +959,13 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             dev = (probe.stdout or "").strip().split()
             if not dev:
                 return None
-            return (dev[0], slot)
+            # Newer findmnt annotates btrfs subvol mounts
+            # ("/dev/vda2[/@slot-a]"): the kernel device node is the
+            # part before the bracket.
+            dev = dev[0].split("[", 1)[0]
+            if not dev:
+                return None
+            return (dev, slot)
         except OSError:
             return None
 
