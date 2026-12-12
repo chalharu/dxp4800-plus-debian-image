@@ -98,8 +98,61 @@ for link in current last-good; do
     fi
 done
 
+# Flag self-heal, ALWAYS-ON (review 5): the ro flag is independent of
+# the timezone state — a cleared flag (power cut inside a toggle
+# window) must heal on EVERY boot, whether or not a generation exists
+# and whether or not the declared zone is valid. Re-assert ro here and
+# verify — loud either way, never a fake success. Order: remount rw
+# FIRST (the flag cannot be set through a ro mount either — same EROFS
+# as clearing). Only btrfs roots carry a flag: anything else skips
+# quietly. An unreadable flag on a btrfs root is UNKNOWN and leans
+# loud (FAILED serial + degraded gate record), never a silent skip —
+# the next converge's every-run flag check then fails loud with notify
+# while the root is still writable. Never fatal (this unit exits 0
+# always; counted boots still bless — the boot gate judges base health
+# plus generation validity, never the slot flag; see
+# docs/architecture.md).
+if command -v btrfs >/dev/null 2>&1 \
+    && [[ "$(findmnt -n -o FSTYPE / 2>/dev/null || echo unknown)" == "btrfs" ]]; then
+    # Capture-then-grep (never `btrfs ... | grep -q`: grep -q
+    # quitting early kills the producer with SIGPIPE — SC2337).
+    _ro_flag="$(btrfs property get -ts / ro 2>/dev/null)"
+    _get_rc=$?
+    if [[ "${_get_rc}" -ne 0 || -z "${_ro_flag}" ]]; then
+        echo "dxp4800-early-config: FAILED to read slot ro flag (rc=${_get_rc} out=[${_ro_flag:0:80}]; treating unknown as loud — root may be writable)"
+        echo "dxp4800-early-config: FAILED to read slot ro flag (rc=${_get_rc} out=[${_ro_flag:0:80}]; treating unknown as loud — root may be writable)" > /dev/console 2>/dev/null || true
+        _heal_failed=1
+    elif grep -qi 'false' <<< "${_ro_flag}"; then
+        echo "dxp4800-early-config: slot ro flag cleared (toggle never closed); re-asserting ro"
+        echo "dxp4800-early-config: slot ro flag cleared (toggle never closed); re-asserting ro" > /dev/console 2>/dev/null || true
+        mount -o remount,rw / >/dev/null 2>&1
+        _rw_rc=$?
+        btrfs property set -ts / ro true >/dev/null 2>&1
+        _set_rc=$?
+        mount -o remount,ro / >/dev/null 2>&1
+        _ro_rc=$?
+        _ro_flag="$(btrfs property get -ts / ro 2>/dev/null)"
+        _verify_rc=$?
+        _mnt_opts="$(findmnt -n -o OPTIONS / 2>/dev/null || echo unknown)"
+        if [[ "${_rw_rc}" -eq 0 && "${_set_rc}" -eq 0 && "${_ro_rc}" -eq 0 && "${_verify_rc}" -eq 0 ]] \
+            && ! grep -qi 'false' <<< "${_ro_flag}" \
+            && [[ ",${_mnt_opts}," == *,ro,* ]]; then
+            echo "dxp4800-early-config: slot ro flag restored (toggle healed)"
+            echo "dxp4800-early-config: slot ro flag restored (toggle healed)" > /dev/console 2>/dev/null || true
+        else
+            echo "dxp4800-early-config: FAILED to restore slot ro flag (rw_rc=${_rw_rc} set_rc=${_set_rc} ro_rc=${_ro_rc} verify_rc=${_verify_rc} flag=[${_ro_flag}] opts=[${_mnt_opts}]; root left writable)"
+            echo "dxp4800-early-config: FAILED to restore slot ro flag (rw_rc=${_rw_rc} set_rc=${_set_rc} ro_rc=${_ro_rc} verify_rc=${_verify_rc} flag=[${_ro_flag}] opts=[${_mnt_opts}]; root left writable)" > /dev/console 2>/dev/null || true
+            _heal_failed=1
+        fi
+    fi
+fi
+
 if [[ -z "${GEN_DIR}" ]]; then
-    record_event true "no usable system-persist generation; image defaults active"
+    if [[ "${_heal_failed}" == "1" ]]; then
+        record_event true "no usable system-persist generation; image defaults active (slot ro flag restore FAILED — root left writable)"
+    else
+        record_event true "no usable system-persist generation; image defaults active"
+    fi
     # PB-6 degraded-notify enabler: gate-watch mails this degraded story
     # through notify-send, which needs the decrypted notify.env — but no
     # generation exists to provide it. Decrypt the envelope directly here
@@ -222,11 +275,15 @@ _tz_topmount_rewrite() { # $1 = want_link (absolute zoneinfo path)
         if _out="$(btrfs property set -ts "${_mp}/${_slot}" ro false 2>&1)"; then
             if _out="$(ln -sfn "$1" "${_mp}/${_slot}/etc/localtime" 2>&1)"; then
                 if _out="$(btrfs property set -ts "${_mp}/${_slot}" ro true 2>&1)"; then
-                    if [[ "$(btrfs property get -ts "${_mp}/${_slot}" ro 2>/dev/null)" == "ro=true" ]] \
+                    # Minor (review 5): the read-back needs its rc too — a
+                    # failed get is unknown, not verified.
+                    _verify="$(btrfs property get -ts "${_mp}/${_slot}" ro 2>/dev/null)"
+                    _verify_rc=$?
+                    if [[ "${_verify_rc}" -eq 0 && "${_verify}" == "ro=true" ]] \
                         && cmp -s "${_mp}/${_slot}/etc/localtime" "${zone_src}" 2>/dev/null; then
                         _rc=0
                     else
-                        _top_detail="${_top_detail}flag/bytes verify failed; "
+                        _top_detail="${_top_detail}flag/bytes verify failed (rc=${_verify_rc}); "
                     fi
                 else
                     _top_detail="${_top_detail}flag restore failed: ${_out:0:120}; "
@@ -240,7 +297,9 @@ _tz_topmount_rewrite() { # $1 = want_link (absolute zoneinfo path)
             # for the next boot/converge to bless silently.
             if [[ "${_rc}" != "0" ]]; then
                 if _heal_out="$(btrfs property set -ts "${_mp}/${_slot}" ro true 2>&1)"; then
-                    if [[ "$(btrfs property get -ts "${_mp}/${_slot}" ro 2>/dev/null)" == "ro=true" ]]; then
+                    _heal_verify="$(btrfs property get -ts "${_mp}/${_slot}" ro 2>/dev/null)"
+                    _heal_rc=$?
+                    if [[ "${_heal_rc}" -eq 0 && "${_heal_verify}" == "ro=true" ]]; then
                         _top_detail="${_top_detail}(flag re-asserted after failure); "
                     else
                         _top_detail="${_top_detail}(FLAG LEFT CLEARED — slot writable); "
@@ -274,8 +333,14 @@ if [[ -f "${GEN_DIR}/timezone" ]]; then
         etc_link="${DXP4800_ETC_LOCALTIME:-/etc/localtime}"
         zone_src="/usr/share/zoneinfo/${tz_want}"
         want_link="/usr/share/zoneinfo/${tz_want}"
-        # Already-correct (bytes match through the link) needs nothing.
-        if cmp -s "${etc_link}" "${zone_src}" 2>/dev/null; then
+        # Already-correct means the real chain (review 5): a symlink
+        # whose readlink target is the declared zoneinfo, with matching
+        # bytes. A regular file with correct bytes still shows an empty
+        # zone in v257 timedated (single-readlink display), so it must
+        # repair — never ride along quietly.
+        if [[ -L "${etc_link}" ]] \
+            && [[ "$(readlink "${etc_link}" 2>/dev/null)" == "${want_link}" ]] \
+            && cmp -s "${etc_link}" "${zone_src}" 2>/dev/null; then
             echo "dxp4800-early-config: effective timezone already ${tz_want}"
         else
             # Direct rewrite first (works on writable fs and in fixtures);
@@ -293,47 +358,12 @@ if [[ -f "${GEN_DIR}/timezone" ]]; then
                 echo "dxp4800-early-config: FAILED to fix effective timezone ${tz_want} (effective zone stale; ln=[${_ln_err:0:120}] topmount=[${_top_detail:0:200}])" > /dev/console 2>/dev/null || true
             fi
         fi
-        # Flag self-heal (2026-12-12 review): a power cut inside a flag
-        # toggle leaves the btrfs ro flag cleared (the subvol flag
-        # persists across reboots; the mount state does not). Re-assert
-        # ro on EVERY boot through this block (already or fixed) and
-        # verify — loud either way, never a fake success. Order:
-        # remount rw FIRST (the flag cannot be set through a ro mount
-        # either — same EROFS as clearing). Gated on an explicit
-        # ro=false read: dev/rw roots (no btrfs signal) are left alone.
-        # Item-3 (2026-12-12 review): every step's rc is verified and the
-        # "restored" note requires the mount to read back ro too — a
-        # failed restore is a FAILED line plus a degraded gate record
-        # (gate-visible), never a fake "restored". Never fatal (this
-        # unit exits 0 always); the next converge's every-run flag check
-        # fails loud with notify if the root is still writable.
-        if command -v btrfs >/dev/null 2>&1; then
-            # Capture-then-grep (never `btrfs ... | grep -q`: grep -q
-            # quitting early kills the producer with SIGPIPE — SC2337).
-            _ro_flag="$(btrfs property get -ts / ro 2>/dev/null || true)"
-            if grep -qi 'false' <<< "${_ro_flag}"; then
-                echo "dxp4800-early-config: slot ro flag cleared (toggle never closed); re-asserting ro"
-                echo "dxp4800-early-config: slot ro flag cleared (toggle never closed); re-asserting ro" > /dev/console 2>/dev/null || true
-                mount -o remount,rw / >/dev/null 2>&1
-                _rw_rc=$?
-                btrfs property set -ts / ro true >/dev/null 2>&1
-                _set_rc=$?
-                mount -o remount,ro / >/dev/null 2>&1
-                _ro_rc=$?
-                _ro_flag="$(btrfs property get -ts / ro 2>/dev/null || true)"
-                _mnt_opts="$(findmnt -n -o OPTIONS / 2>/dev/null || echo unknown)"
-                if [[ "${_rw_rc}" -eq 0 && "${_set_rc}" -eq 0 && "${_ro_rc}" -eq 0 ]] \
-                    && ! grep -qi 'false' <<< "${_ro_flag}" \
-                    && [[ ",${_mnt_opts}," == *,ro,* ]]; then
-                    echo "dxp4800-early-config: slot ro flag restored (toggle healed)"
-                    echo "dxp4800-early-config: slot ro flag restored (toggle healed)" > /dev/console 2>/dev/null || true
-                else
-                    echo "dxp4800-early-config: FAILED to restore slot ro flag (rw_rc=${_rw_rc} set_rc=${_set_rc} ro_rc=${_ro_rc} flag=[${_ro_flag}] opts=[${_mnt_opts}]; root left writable)"
-                    echo "dxp4800-early-config: FAILED to restore slot ro flag (rw_rc=${_rw_rc} set_rc=${_set_rc} ro_rc=${_ro_rc} flag=[${_ro_flag}] opts=[${_mnt_opts}]; root left writable)" > /dev/console 2>/dev/null || true
-                    _heal_failed=1
-                fi
-            fi
-        fi
+        # Flag self-heal runs ALWAYS-ON just below (after GEN_DIR
+        # resolution, outside the timezone block — review 5): the ro
+        # flag is independent of TZ validity and generation presence.
+        # (Historical note: a power cut inside a flag toggle leaves the
+        # btrfs ro subvol flag cleared while the mount state does not
+        # persist it; the always-on block re-asserts ro on every boot.)
     fi
 fi
 

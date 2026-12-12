@@ -229,7 +229,7 @@ STUBEOF
 cat > "${TMP}/stubbin/findmnt" <<STUBEOF
 #!/usr/bin/env bash
 echo "findmnt \$*" >> "${TMP}/stub-calls"
-echo "ro,relatime"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; else echo "ro,relatime"; fi
 exit 0
 STUBEOF
 chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/mount" "${TMP}/stubbin/findmnt"
@@ -289,6 +289,110 @@ grep -q 'restore FAILED' <<< "${_last_gate}" \
     || fail "ro-heal-fail: gate reason must name the restore failure"
 grep -q '"generation": "gen-heal"' <<< "${_last_gate}" \
     || fail "ro-heal-fail: degraded record keeps the applied generation"
+# 11. remount-rc failure (minor, review 5): the remount,rw itself fails
+# (rc != 0), so the set that follows cannot be trusted — FAILED plus
+# degraded gate, never "restored".
+cat > "${TMP}/stubbin/mount" <<STUBEOF
+#!/usr/bin/env bash
+echo "mount \$*" >> "${TMP}/stub-calls"
+exit 1
+STUBEOF
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then cat "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then printf 'ro=true\n' > "${TMP}/btrfs-flag"; exit 0; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/mount" "${TMP}/stubbin/btrfs"
+printf 'ro=false\n' > "${TMP}/btrfs-flag"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out11" 2>&1 || fail "ro-heal-remount: boot must not fail"
+grep -q "FAILED to restore slot ro flag" "${TMP}/out11" \
+    || fail "ro-heal-remount: no FAILED note"
+grep -q "rw_rc=1" "${TMP}/out11" \
+    || fail "ro-heal-remount: FAILED must name the remount rc"
+grep -q "slot ro flag restored" "${TMP}/out11" \
+    && fail "ro-heal-remount: must not print a fake restored note"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "ro-heal-remount: gate log must stay degraded-visible"
+# 12. unreadable flag is UNKNOWN and leans loud (review 5): the get
+# stub fails, so the flag state is unprovable — FAILED serial plus
+# degraded gate, never a silent skip.
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then exit 5; fi
+if [[ "\$1 \$2" == "property set" ]]; then printf 'ro=true\n' > "${TMP}/btrfs-flag"; exit 0; fi
+exit 0
+STUBEOF
+cat > "${TMP}/stubbin/mount" <<STUBEOF
+#!/usr/bin/env bash
+echo "mount \$*" >> "${TMP}/stub-calls"
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/mount"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out12" 2>&1 || fail "ro-heal-unknown: boot must not fail"
+grep -q "FAILED to read slot ro flag" "${TMP}/out12" \
+    || fail "ro-heal-unknown: no FAILED note"
+grep -q "slot ro flag restored" "${TMP}/out12" \
+    && fail "ro-heal-unknown: must not print a fake restored note"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "ro-heal-unknown: gate log must stay degraded-visible"
+# 13. regular file with correct bytes still repairs (review 5, item-3):
+# the v257 display needs the real chain (symlink + target), so a
+# byte-correct regular file is drift, not "already".
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then printf 'ro=true\n'; exit 0; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs"
+rm -f "${TMP}/etc-localtime"
+cp "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
+[[ -L "${TMP}/etc-localtime" ]] && fail "ro-heal-regular: setup must be a regular file"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out13" 2>&1 || fail "ro-heal-regular: boot must not fail"
+grep -q "effective timezone already" "${TMP}/out13" \
+    && fail "ro-heal-regular: regular file must not count as already-correct"
+grep -q "fixed effective timezone to Asia/Tokyo" "${TMP}/out13" \
+    || fail "ro-heal-regular: no repair note"
+[[ -L "${TMP}/etc-localtime" ]] \
+    || fail "ro-heal-regular: hook must be a symlink after repair"
+cmp -s "${TMP}/etc-localtime" "/usr/share/zoneinfo/Asia/Tokyo" \
+    || fail "ro-heal-regular: repaired bytes must match"
+# 14. heal runs with no generation at all (review 5, item-2): the flag
+# is independent of generation presence — a cleared flag heals even
+# when there is nothing to apply. The degraded boot stays healthy
+# (exit 0) and carries the heal note.
+rm -f "${SYS_PERSIST}/current" "${SYS_PERSIST}/last-good"
+printf 'ro=false\n' > "${TMP}/btrfs-flag"
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then cat "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then printf 'ro=true\n' > "${TMP}/btrfs-flag"; exit 0; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out14" 2>&1 || fail "ro-heal-nogen: boot must not fail"
+grep -q "slot ro flag restored (toggle healed)" "${TMP}/out14" \
+    || fail "ro-heal-nogen: heal must run with no generation"
+[[ "$(cat "${TMP}/btrfs-flag")" == "ro=true" ]] \
+    || fail "ro-heal-nogen: flag still cleared after heal"
 export PATH="${PATH_SAVED}"
 
 echo "early-config fixture: ALL OK"
