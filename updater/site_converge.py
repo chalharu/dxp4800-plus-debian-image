@@ -123,10 +123,14 @@ TZ_REZONE_PENDING_FILE = "tz-rezone-pending.json"
 # Review 9, item-1: TZ re-zone targets = every wall-clock (OnCalendar)
 # timer the host can run. Declaration-generated timers come from
 # site_generate.gen_timers(); image-bundled static timers ship in
-# site-services/units/*.timer. The list below is pinned by the
-# nudge-correspondence unit test (generated set + static OnCalendar
-# set minus the monotonic exclusions), so a new timer file without a
-# classification fails the suite instead of drifting silently.
+# site-services/units/*.timer AND are enabled through the skeleton
+# wants links (builder/mkosi.skeleton/etc/systemd/system/
+# timers.target.wants/ — the generator's /run timers.target.wants
+# carries the generated ones at runtime). The list below is pinned
+# by the nudge-correspondence unit test (generated set + static
+# OnCalendar set + skeleton wants entities, minus the monotonic
+# exclusions), so a new timer file without a classification fails
+# the suite instead of drifting silently.
 _TZ_STATIC_WALLCLOCK_TIMERS = (
     "zfs-snapshot-hourly.timer",
     "zfs-snapshot-daily.timer",
@@ -144,15 +148,97 @@ _TZ_MONOTONIC_ONLY_TIMERS = {
     ),
 }
 
+# Review 10, item-1: distro-bundled (Debian package) wall-clock
+# timers. The image is thin (builder/mkosi.conf: WithRecommends=no,
+# explicit Packages list; unit states are explicit skeleton symlinks
+# instead of presets, and no preset-all runs at boot), so package
+# timers ship WITHOUT any timers.target.wants enablement: nothing
+# enables them, so they never fire and keep no schedule to re-arm.
+# Documented here with that reason — an exclusion by image fact,
+# not by omission. If one is ever enabled (a wants link appears),
+# the runtime wants discovery below picks it up automatically, so
+# the exclusion can never silently strand a live schedule.
+_TZ_DISTRO_WALLCLOCK_KNOWN = {
+    # util-linux (Essential/required: blkid+mount are hard deps).
+    "fstrim.timer": "weekly OnCalendar; not enabled in the image (no wants link)",
+    # systemd package itself.
+    "systemd-tmpfiles-clean.timer": (
+        "daily OnCalendar; not enabled in the image (no wants link)"
+    ),
+    # dpkg (Essential): ships dpkg-db-backup.timer since 1.22.
+    "dpkg-db-backup.timer": (
+        "daily OnCalendar; not enabled in the image (no wants link)"
+    ),
+    # e2fsprogs (pulled via dependencies): monthly scrub timer.
+    "e2scrub_all.timer": (
+        "monthly OnCalendar; not enabled in the image (no wants link)"
+    ),
+    # Packages NOT in the image at all (alpha.14 package list has no
+    # apt-daily/logrotate/man-db carriers): absent, nothing to nudge.
+    # Listed so the inventory visibly accounts for the usual
+    # suspects instead of omitting them.
+    "apt-daily.timer": "carrier (apt) not in the image package list: absent",
+    "apt-daily-upgrade.timer": "carrier (apt) not in the image package list: absent",
+    "logrotate.timer": "carrier (logrotate) not in the image package list: absent",
+    "man-db.timer": "carrier (man-db) not in the image package list: absent",
+}
 
-def _tz_rezone_targets(want_enabled) -> list[str]:
+
+def _tz_wants_timer_names(
+    wants_dirs: list[str] | tuple[str, ...] | None = None,
+) -> set[str]:
+    """Enabled timer names from timers.target.wants entities (review 10, item-1).
+
+    The mechanical wants truth: every timers.target.wants symlink or
+    unit file across /run, /etc and /usr/lib names an enabled timer
+    (generator /run links for generated timers, skeleton /etc links
+    for static ones, package /usr/lib links for distro ones). A new
+    timer enabled by any of these paths is discovered here — the
+    re-zone set can never drift behind the enablement.
+    wants_dirs is a test seam (production scans the real dirs).
+    """
+    if wants_dirs is None:
+        if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+            hook = os.environ.get("DXP4800_WANTS_DIRS")
+            if hook:
+                wants_dirs = hook.split(os.pathsep)
+            else:
+                wants_dirs = (
+                    "/run/systemd/system/timers.target.wants",
+                    "/etc/systemd/system/timers.target.wants",
+                    "/usr/lib/systemd/system/timers.target.wants",
+                )
+        else:
+            wants_dirs = (
+                "/run/systemd/system/timers.target.wants",
+                "/etc/systemd/system/timers.target.wants",
+                "/usr/lib/systemd/system/timers.target.wants",
+            )
+    found: set[str] = set()
+    for wants in wants_dirs:
+        try:
+            names = os.listdir(wants)
+        except OSError:
+            continue
+        for name in names:
+            if name.endswith(".timer"):
+                found.add(name)
+    return found
+
+
+def _tz_rezone_targets(want_enabled, wants_extra: set[str] | None = None) -> list[str]:
     """Every wall-clock timer a re-zone must re-arm after a TZ repair.
 
     Declaration timers (fetch always, smart/borg when enabled, scrub
     always) plus the image-bundled static wall-clock timers, minus
-    the documented monotonic-only exclusions. want_enabled is the
-    declaration's enabled-app names (None = all declaration timers,
-    the pre-review-9 shape, kept for direct helper tests).
+    the documented monotonic-only exclusions. Review 10, item-1:
+    wants_extra merges the runtime wants discovery (timers enabled
+    through any timers.target.wants entity — generator /run links,
+    skeleton /etc links, package /usr/lib links) so an enabled timer
+    is nudged even when no hardcoded list names it; monotonic-only
+    exclusions still apply. want_enabled is the declaration's
+    enabled-app names (None = all declaration timers, the direct
+    helper-test shape).
     """
     enabled = {"smart", "borg"} if want_enabled is None else set(want_enabled)
     targets = ["dxp4800-site-fetch.timer", "dxp4800-scrub.timer"]
@@ -161,7 +247,9 @@ def _tz_rezone_targets(want_enabled) -> list[str]:
     if "borg" in enabled:
         targets.append("dxp4800-borg-backup.timer")
     targets.extend(_TZ_STATIC_WALLCLOCK_TIMERS)
-    return sorted(t for t in targets if t not in _TZ_MONOTONIC_ONLY_TIMERS)
+    if wants_extra:
+        targets.extend(sorted(wants_extra))
+    return sorted({t for t in targets if t not in _TZ_MONOTONIC_ONLY_TIMERS})
 
 
 def _tz_rezone_pending() -> bool:
@@ -174,12 +262,77 @@ def _tz_rezone_pending() -> bool:
     """
     path = os.path.join(STATE_DIR, TZ_REZONE_PENDING_FILE)
     try:
-        os.stat(path)
+        # Review 10, item-5: lstat, never stat — a dangling symlink
+        # marker is still a marker ("no record" would skip the retry
+        # the previous run died trying to leave behind).
+        os.lstat(path)
     except FileNotFoundError:
         return False
     except OSError:
         return True
     return True
+
+
+def _tz_rezone_pending_write(want_tz: str) -> None:
+    """Write the pending re-zone marker, loud on ANY failure (review 10, item-5).
+
+    write_state suppresses fsync failures (best-effort state); the
+    pending marker is load-bearing (the next run's retry depends on
+    it), so its data fsync AND dir fsync failures raise instead of
+    passing silently. A crash between the display verify and the
+    last timer restart must still leave the retry marker behind.
+    """
+    path = os.path.join(STATE_DIR, TZ_REZONE_PENDING_FILE)
+    tmp = os.path.join(STATE_DIR, f".{TZ_REZONE_PENDING_FILE}.{os.getpid()}.tmp")
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"want_tz": want_tz}, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        dirfd = os.open(STATE_DIR, os.O_DIRECTORY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise RuntimeError(f"timer re-zone pending record unwritable: {exc}")
+
+
+def _tz_rezone_pending_clear() -> str | None:
+    """Clear the pending re-zone marker, loud on failure (review 10, item-5).
+
+    A removal failure raises (a silent drop would strand the retry:
+    every later link-ok run would re-nudge forever with no signal).
+    A directory at the marker path (hand edit, stray mkdir) is
+    self-healed with rmtree — the marker must be a file, and a dir
+    can never be "cleared" by os.remove. Returns a note when a
+    self-heal happened, else None.
+    """
+    path = os.path.join(STATE_DIR, TZ_REZONE_PENDING_FILE)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RuntimeError(f"timer re-zone pending marker unreadable: {exc}")
+    import stat as _stat
+
+    if _stat.S_ISDIR(st.st_mode):
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            raise RuntimeError(f"timer re-zone pending marker removal failed: {exc}")
+        return "pending marker was a directory (self-healed)"
+    try:
+        os.remove(path)
+    except OSError as exc:
+        raise RuntimeError(f"timer re-zone pending marker removal failed: {exc}")
+    return None
 
 
 def log(msg: str) -> None:
@@ -1552,10 +1705,11 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         receipt["notes"].append(
                             "pending timer re-zone completed on quiet path"
                         )
-            # Review 9, item-3: a residual private topmount (ours or
-            # early-config's — both use tzswap-) keeps a writable
-            # top-level view of the slot. Success must scan for it:
-            # the early degraded record it left must not be
+            # Review 9, item-3 + review 10, item-2: a residual private
+            # topmount (converge's, early-config's, or the slot
+            # deployer's — plus any subvolid=5 top-level view) keeps a
+            # writable top-level view of the slot. Success must scan for
+            # it: the early degraded record it left must not be
             # overwritten by a quiet no-change success.
             _resid = _tz_residual_topmounts()
             if _resid:
@@ -2155,9 +2309,10 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         write_receipt(f"converge-{stamp}-failed.json", receipt)
         return 1
 
-    # Review 9, item-3: the success receipt also scans for residual
-    # private topmounts (this run's or a previous run's, converge's or
-    # early-config's) — a leaked writable top-level view must fail
+    # Review 9, item-3 + review 10, item-2: the success receipt also
+    # scans for residual private topmounts (this run's or a previous
+    # run's — converge's, early-config's, the deployer's, or any
+    # subvolid=5 top-level view) — a leaked writable view must fail
     # loud here, never hide under a success receipt.
     _resid_final = _tz_residual_topmounts()
     if _resid_final:
@@ -2226,6 +2381,8 @@ def _tz_proc_mounts_field(index: int, path: str | None = None) -> str:
 
     index 0 = device, 2 = fstype for the / mount. Returns "" when the
     file is unreadable or carries no / entry — never raises.
+    Review 10, item-5: the LAST / entry wins — mounts stack, so the
+    effective entry is the last one, not the first.
     path is a test seam (review 7, item-5): fixtures pin a stub
     mounts table with DXP4800_ALLOW_ENV=1 + DXP4800_PROC_MOUNTS so
     the stubbed findmnt and the fallback agree the way two live
@@ -2236,15 +2393,16 @@ def _tz_proc_mounts_field(index: int, path: str | None = None) -> str:
             path = os.environ.get("DXP4800_PROC_MOUNTS", "/proc/mounts")
         else:
             path = "/proc/mounts"
+    found = ""
     try:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
                 parts = line.split()
                 if len(parts) > index and parts[1] == "/":
-                    return parts[index]
+                    found = parts[index]
     except OSError:
         pass
-    return ""
+    return found
 
 
 def _tz_root_fs() -> str:
@@ -2280,6 +2438,29 @@ def _tz_root_fs() -> str:
     return "unknown"
 
 
+def _tz_norm_dev(dev: str) -> str:
+    """Normalize a / device string for detector agreement (review 10, item-4).
+
+    Newer findmnt annotates btrfs subvol mounts ("/dev/vda2[/@slot-a]"):
+    the kernel device node is the part before the bracket. /dev/disk
+    symlinks (by-label/by-uuid) resolve to the same node as the direct
+    path via realpath — best effort (a stub path that does not exist
+    keeps its string form, so fixtures still compare). A findmnt
+    SOURCE naming another btrfs device must never silently select
+    another disk's same-named slot.
+    """
+    parts = (dev or "").split()
+    if not parts:
+        return ""
+    node = parts[0].split("[", 1)[0]
+    if not node:
+        return ""
+    try:
+        return os.path.realpath(node)
+    except OSError:
+        return node
+
+
 def _tz_slot_topmount() -> tuple[str, str] | None:
     """(device, slot) for the top-level rewrite, or None (not a slot).
 
@@ -2313,15 +2494,15 @@ def _tz_slot_topmount() -> tuple[str, str] | None:
     slot = _tz_slot_subvol(cmdline_src)
     if not slot:
         return None
-    dev = _tz_findmnt_field("SOURCE")
-    if not dev:
-        dev = _tz_proc_mounts_field(0)
-    if not dev:
+    dev_find = _tz_norm_dev(_tz_findmnt_field("SOURCE"))
+    dev_proc = _tz_norm_dev(_tz_proc_mounts_field(0))
+    if dev_find and dev_proc and dev_find != dev_proc:
+        # Review 10, item-4: the detectors name different devices —
+        # verifying the wrong disk's same-named slot (or clearing its
+        # flag) while the booted slot stays writable must never ride
+        # under a success receipt. Unknown, never a confident slot.
         return None
-    # Newer findmnt annotates btrfs subvol mounts
-    # ("/dev/vda2[/@slot-a]"): the kernel device node is the
-    # part before the bracket.
-    dev = dev.split()[0].split("[", 1)[0]
+    dev = dev_find or dev_proc
     if not dev:
         return None
     return (dev, slot)
@@ -2362,10 +2543,11 @@ def _tz_root_mount_ro() -> str:
     return "ro" if ",ro," in f",{opts}," else "rw"
 
 
-# Prefixes of private top-level mountpoints (converge tzswap-/tzflag-
-# and early-config tzswap-): a still-mounted one keeps the slot
-# writable, so success must never ride over it (review 9, item-3).
-_TZ_TOPMOUNT_PREFIXES = ("tzswap-", "tzflag-")
+# Prefixes of private top-level mountpoints (converge tzswap-/tzflag-,
+# early-config tzswap-, update.sh update-slot-top-): a still-mounted
+# one keeps the slot writable, so success must never ride over it
+# (review 9, item-3; review 10, item-2).
+_TZ_TOPMOUNT_PREFIXES = ("tzswap-", "tzflag-", "update-slot-top-")
 
 
 def _tz_residual_topmounts(
@@ -2374,11 +2556,17 @@ def _tz_residual_topmounts(
     """Private topmount mountpoints still listed as mounted.
 
     Scans the mounts table for our private prefixes under the run
-    dir — converge's AND early-config's (both use tzswap-). Any hit
-    means a previous rewrite leaked a writable top-level view, and
+    dir — converge's AND early-config's (both use tzswap-) plus the
+    slot deployer's (update.sh update-slot-top-). Any hit means a
+    previous rewrite or deploy leaked a writable top-level view, and
     the early degraded record it left must not be overwritten by a
-    converge success. An unreadable table is itself a hit
-    (unverifiable residue, fail-closed). Returns sorted residuals.
+    converge success. Review 10, item-2: the scan ALSO generalizes
+    beyond prefixes — ANY btrfs subvolid=5 mount other than / is a
+    leaked top-level view of the root device by construction (the
+    top level is subvolid=5; the booted slot root never is), so an
+    unnamed topmount cannot hide from the success bar either. An
+    unreadable — or empty — table is itself a hit (unverifiable or
+    unparseable residue, fail-closed). Returns sorted residuals.
     """
     if run_dir is None:
         run_dir = RUN_DIR
@@ -2387,20 +2575,32 @@ def _tz_residual_topmounts(
             mounts_path = os.environ.get("DXP4800_PROC_MOUNTS", "/proc/mounts")
         else:
             mounts_path = "/proc/mounts"
-    prefix = run_dir.rstrip("/") + "/"
     found: list[str] = []
+    entries = 0
     try:
         with open(mounts_path, encoding="utf-8") as fh:
             for line in fh:
                 parts = line.split()
-                if len(parts) >= 2:
-                    mp = parts[1]
-                    if mp.startswith(prefix) and os.path.basename(mp).startswith(
-                        _TZ_TOPMOUNT_PREFIXES
-                    ):
-                        found.append(mp)
+                if len(parts) < 4:
+                    continue
+                entries += 1
+                mp, fstype, opts = parts[1], parts[2], parts[3]
+                # Review 10, item-2: the named private topmounts match
+                # by basename anywhere — converge/early-config mount
+                # under the run dir, but the slot deployer (update.sh)
+                # mounts under $TMPDIR, so a run-dir prefix alone would
+                # miss it. The prefixes are deployer-controlled
+                # (mktemp templates), so a basename hit is ours.
+                if os.path.basename(mp).startswith(_TZ_TOPMOUNT_PREFIXES):
+                    found.append(mp)
+                elif (
+                    fstype == "btrfs" and "subvolid=5" in opts.split(",") and mp != "/"
+                ):
+                    found.append(f"{mp} (subvolid=5 top-level view)")
     except OSError as exc:
         return [f"{mounts_path} unreadable (residue unverifiable: {exc})"]
+    if entries == 0:
+        return [f"{mounts_path} empty (residue unverifiable: no entries parsed)"]
     return sorted(set(found))
 
 
@@ -2795,10 +2995,13 @@ def _tz_nudge_consumers(
     that fail are loud. Every failure raises RuntimeError (never
     OSError: spawn failures are wrapped) — the caller fails loud.
 
-    Re-zone targets (review 9, item-1) are every wall-clock timer
-    from _tz_rezone_targets() — declaration timers for the enabled
-    apps plus the image-bundled static wall-clock timers
-    (zfs-snapshot-*, monthly-report, led). want_enabled carries the
+    Re-zone targets (review 9, item-1; review 10, item-1) are every
+    wall-clock timer from _tz_rezone_targets() — declaration timers
+    for the enabled apps plus the image-bundled static wall-clock
+    timers (zfs-snapshot-*, monthly-report, led) — merged with the
+    runtime timers.target.wants discovery, so a timer enabled
+    through any wants entity is re-armed even when no hardcoded
+    list names it. want_enabled carries the
     declaration's enabled apps (None = all declaration timers, the
     direct-helper-test shape). Monotonic-only timers
     (tempmon: no OnCalendar) are excluded by decision, documented in
@@ -2818,10 +3021,13 @@ def _tz_nudge_consumers(
     all timer re-zones); link-ok runs with a pending entry force the
     nudge instead of skipping it. The write itself is loud (a
     suppressed write would let the next run ride the old schedule
-    with no retry marker), and the read side is existence-based (a
-    corrupt/null/unreadable marker still forces the re-zone).
+    with no retry marker), and the read side is existence-based via
+    lstat (a corrupt/null/unreadable/dangling marker still forces
+    the re-zone). Review 10, item-5: the write fsyncs loudly (data
+    AND dir), the clear is loud too, and a directory at the marker
+    path is self-healed (rmtree).
     """
-    targets = _tz_rezone_targets(want_enabled)
+    targets = _tz_rezone_targets(want_enabled, _tz_wants_timer_names())
     if hook:
         with contextlib.suppress(RuntimeError, OSError):
             subprocess.run(
@@ -2849,10 +3055,8 @@ def _tz_nudge_consumers(
     # leaves the retry marker behind. Review 9, item-2: an
     # unwritable record is loud — suppressing it would let the next
     # run succeed over the old schedule with no retry marker.
-    try:
-        write_state(TZ_REZONE_PENDING_FILE, {"want_tz": want_tz})
-    except OSError as exc:
-        raise RuntimeError(f"timer re-zone pending record unwritable: {exc}")
+    # Review 10, item-5: the write fsyncs loudly (data AND dir).
+    _tz_rezone_pending_write(want_tz)
     try:
         proc = subprocess.run(
             [SYSTEMCTL, "try-restart", "systemd-timedated.service"],
@@ -2920,9 +3124,12 @@ def _tz_nudge_consumers(
                 f"{(probe.stderr or '').strip()[:160]}"
             )
     # Full success (display + every timer re-zone): the retry marker
-    # is cleared. Any raise above leaves it behind for the next run.
-    with contextlib.suppress(OSError):
-        os.remove(os.path.join(STATE_DIR, TZ_REZONE_PENDING_FILE))
+    # is cleared — loudly (review 10, item-5: a silent drop would
+    # strand the retry with no signal) with directory-marker
+    # self-heal. Any raise above leaves it behind for the next run.
+    _heal_note = _tz_rezone_pending_clear()
+    if _heal_note:
+        receipt["notes"].append(_heal_note)
 
 
 def prune_oldest_first(

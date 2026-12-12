@@ -873,4 +873,146 @@ STUBEOF
 chmod +x "${TMP}/stubbin/mount" "${TMP}/stubbin/findmnt"
 printf '/dev/vda2 / btrfs ro,relatime 0 0\n' > "${TMP}/proc-mounts"
 
+# 28. mount-options detectors disagree on the already path (review
+# 10, item-3): findmnt says rw while the mounts table says ro —
+# unknown, never a quiet already-ro over a possibly writable /.
+# FAILED serial + degraded gate.
+seed_generation gen-optsdis
+rm -f "${TMP}/etc-localtime"
+ln -sfn "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
+printf 'ro=true\n' > "${TMP}/btrfs-flag"
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then printf 'ro=true\n'; exit 0; fi
+exit 0
+STUBEOF
+cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; exit 0; fi
+if [[ "\$*" == *"OPTIONS"* ]]; then echo "rw,relatime"; exit 0; fi
+echo "ro,relatime"
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/findmnt"
+printf '/dev/vda2 / btrfs ro,relatime 0 0\n' > "${TMP}/proc-mounts"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out28" 2>&1 || fail "opts-disagree: boot must not fail"
+grep -q "mount detectors disagree" "${TMP}/out28" \
+    || fail "opts-disagree: no FAILED note for the disagreeing detectors"
+grep -q "slot ro flag restored" "${TMP}/out28" \
+    && fail "opts-disagree: must not print a fake restored note"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "opts-disagree: gate log must stay degraded-visible"
+
+# 30. heal-verify mount-options disagree (review 10, item-3): the
+# rw/set/ro steps all succeed but findmnt says ro while the table
+# says rw — the verify is unknown, never a verified ro. FAILED
+# names the disagreement, with a degraded gate.
+printf 'ro=false\n' > "${TMP}/btrfs-flag"
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then cat "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then printf 'ro=true\n' > "${TMP}/btrfs-flag"; exit 0; fi
+exit 0
+STUBEOF
+cat > "${TMP}/stubbin/mount" <<STUBEOF
+#!/usr/bin/env bash
+echo "mount \$*" >> "${TMP}/stub-calls"
+exit 0
+STUBEOF
+cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; exit 0; fi
+if [[ "\$*" == *"OPTIONS"* ]]; then echo "ro,relatime"; exit 0; fi
+echo "ro,relatime"
+exit 0
+STUBEOF
+printf '/dev/vda2 / btrfs rw,relatime 0 0\n' > "${TMP}/proc-mounts"
+chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/mount" "${TMP}/stubbin/findmnt"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out30" 2>&1 || fail "heal-verify-disagree: boot must not fail"
+grep -q "FAILED to restore slot ro flag" "${TMP}/out30" \
+    || fail "heal-verify-disagree: no FAILED note"
+grep -q "detectors-disagree" "${TMP}/out30" \
+    || fail "heal-verify-disagree: FAILED must name the detector disagreement"
+grep -q "slot ro flag restored" "${TMP}/out30" \
+    && fail "heal-verify-disagree: must not print a fake restored note"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "heal-verify-disagree: gate log must stay degraded-visible"
+# Restore the healthy-slot stubs for any later runs.
+cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; else echo "ro,relatime"; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/findmnt"
+printf '/dev/vda2 / btrfs ro,relatime 0 0\n' > "${TMP}/proc-mounts"
+
+# 29. root-device detectors disagree (review 10, item-4): findmnt
+# SOURCE names another btrfs device while the table names this one
+# — the wrong disk's same-named slot must never be rewritten.
+# Same reachability gate as 21/22 (real /etc/localtime path).
+if [[ "$(id -u)" -eq 0 ]]; then
+    echo "source-disagree: skipped (needs an unprivileged runner)"
+elif [[ "$(readlink /etc/localtime 2>/dev/null || true)" == *Asia/Tokyo* ]]; then
+    echo "source-disagree: skipped (host already on the declared zone)"
+else
+    seed_generation gen-srcdis
+    printf 'root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n' > "${TMP}/src-cmdline"
+    export DXP4800_CMDLINE="${TMP}/src-cmdline"
+    export DXP4800_ETC_LOCALTIME="/etc/localtime"
+    cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then printf 'ro=true\n'; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then exit 0; fi
+exit 0
+STUBEOF
+    cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; exit 0; fi
+if [[ "\$*" == *"SOURCE"* ]]; then echo "/dev/vdb9"; exit 0; fi
+if [[ "\$*" == *"TARGET"* ]]; then echo ""; exit 1; fi
+echo "ro,relatime"
+exit 0
+STUBEOF
+    cat > "${TMP}/stubbin/mount" <<STUBEOF
+#!/usr/bin/env bash
+echo "mount \$*" >> "${TMP}/stub-calls"
+exit 0
+STUBEOF
+    cat > "${TMP}/stubbin/umount" <<STUBEOF
+#!/usr/bin/env bash
+echo "umount \$*" >> "${TMP}/stub-calls"
+exit 0
+STUBEOF
+    chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/findmnt" "${TMP}/stubbin/mount" "${TMP}/stubbin/umount"
+    printf '/dev/vda2 / btrfs ro,relatime 0 0\n' > "${TMP}/proc-mounts"
+    : > "${TMP}/stub-calls"
+    rm -rf "${RUN}"
+    mkdir -p "${RUN}"
+    "${EARLY}" > "${TMP}/out29" 2>&1 || fail "source-disagree: boot must not fail"
+    grep -q "root device detectors disagree" "${TMP}/out29" \
+        || fail "source-disagree: no FAILED note for the disagreeing devices"
+    grep -q "FAILED to fix effective timezone Asia/Tokyo" "${TMP}/out29" \
+        || fail "source-disagree: repair must read FAILED"
+    _last_gate="$(tail -n 1 "${GATE_LOG}")"
+    grep -q '"degraded": true' <<< "${_last_gate}" \
+        || fail "source-disagree: gate log must stay degraded-visible"
+    export DXP4800_ETC_LOCALTIME="${TMP}/etc-localtime"
+    unset DXP4800_CMDLINE
+fi
+
 echo "early-config fixture: ALL OK"

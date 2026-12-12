@@ -143,6 +143,12 @@ class ConvergeCase(unittest.TestCase):
                 "DXP4800_ALLOW_ENV": "1",
                 "SOPS_BIN": os.path.join(self.bin, "sops"),
                 "DXP4800_NOTIFY_SEND": "",
+                # Review 10, item-1: the wants discovery reads the live
+                # host dirs by default — pin it at an absent dir so every
+                # run below is hermetic (no host timer leaks into the
+                # re-zone set). The discovery itself is covered by the
+                # dedicated wants unit test + the end-to-end merge run.
+                "DXP4800_WANTS_DIRS": os.path.join(self.tmp, "no-such-wants"),
             },
         )
 
@@ -1398,9 +1404,11 @@ class ConvergeCase(unittest.TestCase):
         )
 
     def test_rezone_targets_match_wants_entities(self):
-        # Review 9, item-1: the nudge set is not a handwritten list —
-        # it must equal (generated timers + static OnCalendar timers)
-        # minus the documented monotonic exclusions. A new timer file
+        # Review 9, item-1 + review 10, item-1: the nudge set is not a
+        # handwritten list — it must equal (generated timers + static
+        # OnCalendar timers + skeleton timers.target.wants entities)
+        # minus the documented exclusions, and every wants entity is
+        # classified exactly once. A new timer file or wants link
         # without a classification fails here instead of drifting.
         import site_converge as _sc
         import site_generate as _sg
@@ -1428,18 +1436,102 @@ class ConvergeCase(unittest.TestCase):
                 static_oncal.add(name)
             else:
                 static_offcal.add(name)
+        # Skeleton wants entities: every timers.target.wants link in
+        # the image skeleton names an enabled static timer.
+        skel_wants = os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "builder",
+            "mkosi.skeleton",
+            "etc",
+            "systemd",
+            "system",
+            "timers.target.wants",
+        )
+        self.assertTrue(os.path.isdir(skel_wants), "skeleton wants dir must exist")
+        skel_names = {
+            name for name in os.listdir(skel_wants) if name.endswith(".timer")
+        }
+        self.assertTrue(skel_names, "skeleton must enable static timers via wants")
+        skel_unit_dir = os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "builder",
+            "mkosi.skeleton",
+            "usr",
+            "lib",
+            "systemd",
+            "system",
+        )
+        for name in sorted(skel_names):
+            link = os.path.join(skel_wants, name)
+            if os.path.islink(link):
+                target_base = os.path.basename(os.readlink(link))
+                self.assertTrue(
+                    os.path.isfile(os.path.join(units_dir, target_base))
+                    or os.path.isfile(os.path.join(skel_unit_dir, target_base)),
+                    f"wants link {name} must resolve to a shipped unit",
+                )
+            # The wall-clock content lives in site-services/units for
+            # the static timers; the generated-shadowed site-fetch
+            # default lives in the skeleton unit dir.
+            content_path = os.path.join(units_dir, name)
+            if not os.path.isfile(content_path):
+                content_path = os.path.join(skel_unit_dir, name)
+            with open(content_path, encoding="utf-8") as fh:
+                self.assertIn(
+                    "OnCalendar=",
+                    fh.read(),
+                    f"skeleton wants timer {name} must be wall-clock",
+                )
+        # The generator maps every generated timer into
+        # timers.target.wants (the /run side of the same truth).
+        gen_script = os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "builder",
+            "mkosi.skeleton",
+            "usr",
+            "lib",
+            "systemd",
+            "system-generators",
+            "dxp4800-site-generator",
+        )
+        with open(gen_script, encoding="utf-8") as fh:
+            gen_body = fh.read()
+        self.assertIn("timers.target.wants", gen_body)
+        self.assertIn("timers/*.timer", gen_body)
         targets = set(_sc._tz_rezone_targets({"smart", "borg"}))
         self.assertEqual(
             targets,
-            (gen_names | static_oncal) - set(_sc._TZ_MONOTONIC_ONLY_TIMERS),
+            (gen_names | static_oncal | skel_names)
+            - set(_sc._TZ_MONOTONIC_ONLY_TIMERS),
         )
-        # Every static timer is classified exactly once: wall-clock
-        # timers are nudged, the rest are documented exclusions.
+        # Every timer file under site-services/units is classified
+        # exactly once: wall-clock timers are nudged, the rest are
+        # documented exclusions.
         self.assertEqual(set(_sc._TZ_STATIC_WALLCLOCK_TIMERS), static_oncal)
+        self.assertEqual(skel_names - {"dxp4800-site-fetch.timer"}, static_oncal)
         self.assertEqual(
             set(_sc._TZ_MONOTONIC_ONLY_TIMERS),
             static_offcal | {"dxp4800-tempmon.timer"},
         )
+        # Distro inventory: every entry carries its reason — an
+        # exclusion by image fact, never a silent omission.
+        self.assertTrue(_sc._TZ_DISTRO_WALLCLOCK_KNOWN)
+        for name, reason in _sc._TZ_DISTRO_WALLCLOCK_KNOWN.items():
+            self.assertTrue(name.endswith(".timer"), name)
+            self.assertTrue(reason.strip(), f"{name} needs its exclusion reason")
+        # Runtime discovery merges an enabled timer even when no
+        # hardcoded list names it; monotonic exclusions still apply.
+        discovered = {"fstrim.timer", "custom-wall.timer"}
+        merged = set(_sc._tz_rezone_targets({"smart", "borg"}, discovered))
+        self.assertIn("fstrim.timer", merged)
+        self.assertIn("custom-wall.timer", merged)
+        merged_mono = set(
+            _sc._tz_rezone_targets({"smart", "borg"}, {"dxp4800-tempmon.timer"})
+        )
+        self.assertNotIn("dxp4800-tempmon.timer", merged_mono)
         # Monotonic-only timers carry no OnCalendar anywhere.
         for name in _sc._TZ_MONOTONIC_ONLY_TIMERS:
             if name in static_oncal:
@@ -1449,6 +1541,194 @@ class ConvergeCase(unittest.TestCase):
                     "OnCalendar=",
                     _sg.gen_timers(doc)["timers/dxp4800-tempmon.timer"][0].decode(),
                 )
+
+    def test_wants_discovery_lists_enabled_timers(self):
+        # Review 10, item-1: the wants truth is mechanical — every
+        # timers.target.wants *.timer entry is discovered, nothing
+        # else is, and a missing dir reads as empty (never loud).
+        import site_converge as _sc
+
+        wants = os.path.join(self.tmp, "timers.target.wants")
+        os.makedirs(wants)
+        os.symlink("/usr/lib/systemd/system/a.timer", os.path.join(wants, "a.timer"))
+        with open(os.path.join(wants, "b.timer"), "w") as fh:
+            fh.write("[Timer]\n")
+        with open(os.path.join(wants, "not-a-timer.service"), "w") as fh:
+            fh.write("[Service]\n")
+        self.assertEqual(_sc._tz_wants_timer_names([wants]), {"a.timer", "b.timer"})
+        self.assertEqual(
+            _sc._tz_wants_timer_names([os.path.join(self.tmp, "no-such-dir")]),
+            set(),
+        )
+
+    def test_slot_source_mismatch_is_unknown(self):
+        # Review 10, item-4: a findmnt SOURCE naming another btrfs
+        # device while /proc/mounts names this one is unknown (never
+        # the findmnt side alone) — the wrong disk's same-named slot
+        # must never be verified or rewritten. Normalization strips
+        # the subvol annotation and resolves by-label links first.
+        import site_converge as _sc
+
+        self.assertEqual(_sc._tz_norm_dev("/dev/vda2[/@slot-a]"), "/dev/vda2")
+        self.assertEqual(_sc._tz_norm_dev("/dev/vda2 extra"), "/dev/vda2")
+        self.assertEqual(_sc._tz_norm_dev(""), "")
+        link = os.path.join(self.tmp, "by-label-link")
+        real = os.path.join(self.tmp, "real-dev")
+        with open(real, "w"):
+            pass
+        os.symlink(real, link)
+        self.assertEqual(_sc._tz_norm_dev(link), _sc._tz_norm_dev(real))
+        cmdline = os.path.join(self.tmp, "cmdline-slot")
+        with open(cmdline, "w") as fh:
+            fh.write("root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n")
+        old_env = dict(os.environ)
+        orig_findmnt = _sc._tz_findmnt_field
+        orig_mounts = _sc._tz_proc_mounts_field
+        try:
+            os.environ["DXP4800_ALLOW_ENV"] = "1"
+            os.environ["DXP4800_CMDLINE"] = cmdline
+            # Agreeing detectors (bracket annotation tolerated) detect.
+            _sc._tz_findmnt_field = lambda f: (
+                "btrfs" if f == "FSTYPE" else "/dev/vda2[/@slot-a]"
+            )
+            _sc._tz_proc_mounts_field = lambda i: "btrfs" if i == 2 else "/dev/vda2"
+            self.assertEqual(_sc._tz_slot_topmount(), ("/dev/vda2", "@slot-a"))
+            # Disagreeing devices refuse.
+            _sc._tz_proc_mounts_field = lambda i: "btrfs" if i == 2 else "/dev/vdb1"
+            self.assertIsNone(_sc._tz_slot_topmount())
+            self.assertEqual(_sc._tz_root_fs(), "btrfs")
+        finally:
+            _sc._tz_findmnt_field = orig_findmnt
+            _sc._tz_proc_mounts_field = orig_mounts
+            os.environ.clear()
+            os.environ.update(old_env)
+
+    def test_proc_mounts_last_match_wins(self):
+        # Review 10, item-5: mounts stack — the effective / entry is
+        # the last one, not the first.
+        import site_converge as _sc
+
+        stacked = os.path.join(self.tmp, "stacked-mounts")
+        with open(stacked, "w") as fh:
+            fh.write("/dev/vda1 / overlay rw,relatime 0 0\n")
+            fh.write("/dev/vda2 / btrfs ro,relatime 0 0\n")
+        self.assertEqual(_sc._tz_proc_mounts_field(2, path=stacked), "btrfs")
+        with open(stacked, "w") as fh:
+            fh.write("/dev/vda2 / btrfs ro,relatime 0 0\n")
+            fh.write("/dev/vda1 / overlay rw,relatime 0 0\n")
+        self.assertEqual(_sc._tz_proc_mounts_field(2, path=stacked), "overlay")
+
+    def test_residual_scan_generalized(self):
+        # Review 10, item-2 + item-5: the success bar covers the slot
+        # deployer's named topmount, ANY subvolid=5 top-level view
+        # other than / (even unnamed), and an empty table never reads
+        # as clean. / itself at subvolid=5 is not a leak.
+        import site_converge as _sc
+
+        mounts = os.path.join(self.tmp, "general-mounts")
+        with open(mounts, "w") as fh:
+            fh.write("/dev/vda2 / btrfs ro,relatime 0 0\n")
+            fh.write("/dev/vda2 /tmp/update-slot-top-ABC btrfs rw,relatime 0 0\n")
+            fh.write("/dev/vda2 /mnt/stray btrfs rw,subvolid=5,subvol=/ 0 0\n")
+        found = _sc._tz_residual_topmounts(run_dir=self.run, mounts_path=mounts)
+        self.assertIn("/tmp/update-slot-top-ABC", found)
+        self.assertTrue(
+            any("subvolid=5" in hit for hit in found),
+            f"unnamed subvolid=5 view must be a hit: {found}",
+        )
+        with open(mounts, "w") as fh:
+            fh.write("/dev/vda2 / btrfs rw,subvolid=5 0 0\n")
+        self.assertEqual(
+            _sc._tz_residual_topmounts(run_dir=self.run, mounts_path=mounts),
+            [],
+            "/ itself is never a residual",
+        )
+        with open(mounts, "w") as fh:
+            fh.write("")
+        found = _sc._tz_residual_topmounts(run_dir=self.run, mounts_path=mounts)
+        self.assertEqual(len(found), 1, "an empty table must not read as clean")
+        self.assertIn("empty", found[0])
+
+    def test_rezone_pending_lstat_dangling(self):
+        # Review 10, item-5: a dangling symlink marker is still a
+        # marker (lstat, never stat) — "no record" would skip the
+        # retry the previous run died trying to leave behind.
+        import site_converge as _sc
+
+        old_state = _sc.STATE_DIR
+        _sc.STATE_DIR = self.state
+        try:
+            marker = os.path.join(self.state, _sc.TZ_REZONE_PENDING_FILE)
+            os.symlink(os.path.join(self.tmp, "no-such-target"), marker)
+            self.assertTrue(_sc._tz_rezone_pending(), "dangling marker still retries")
+            self.assertEqual(_sc._tz_rezone_pending_clear(), None)
+            self.assertFalse(os.path.lexists(marker), "symlink marker clears")
+        finally:
+            _sc.STATE_DIR = old_state
+
+    def test_rezone_pending_clear_removal_failure_is_loud(self):
+        # Review 10, item-5: a marker that cannot be removed fails
+        # loud — a silent drop would strand the retry with no signal.
+        import site_converge as _sc
+
+        old_state = _sc.STATE_DIR
+        _sc.STATE_DIR = self.state
+        real_remove = _sc.os.remove
+        try:
+            with open(os.path.join(self.state, _sc.TZ_REZONE_PENDING_FILE), "w") as fh:
+                fh.write("{}\n")
+
+            def _boom(path):
+                raise OSError("simulated removal failure")
+
+            _sc.os.remove = _boom
+            with self.assertRaises(RuntimeError) as ctx:
+                _sc._tz_rezone_pending_clear()
+            self.assertIn("marker removal failed", str(ctx.exception))
+        finally:
+            _sc.os.remove = real_remove
+            _sc.STATE_DIR = old_state
+
+    def test_rezone_pending_clear_dir_self_heal(self):
+        # Review 10, item-5: a directory at the marker path is
+        # self-healed (rmtree) — a dir can never be "cleared" by
+        # os.remove, so without the heal every later run would
+        # re-nudge forever with no signal.
+        import site_converge as _sc
+
+        old_state = _sc.STATE_DIR
+        _sc.STATE_DIR = self.state
+        try:
+            marker = os.path.join(self.state, _sc.TZ_REZONE_PENDING_FILE)
+            os.makedirs(marker)
+            with open(os.path.join(marker, "stray.txt"), "w") as fh:
+                fh.write("stray\n")
+            note = _sc._tz_rezone_pending_clear()
+            self.assertIn("self-healed", note or "")
+            self.assertFalse(os.path.exists(marker))
+            self.assertFalse(_sc._tz_rezone_pending())
+        finally:
+            _sc.STATE_DIR = old_state
+
+    def test_rezone_pending_write_fsync_failure_is_loud(self):
+        # Review 10, item-5: the pending write fsyncs loudly (data
+        # AND dir) — a suppressed fsync would let the retry marker
+        # die on the page cache with no signal.
+        import site_converge as _sc
+
+        old_state = _sc.STATE_DIR
+        _sc.STATE_DIR = self.state
+        real_fsync = _sc.os.fsync
+        try:
+            _sc.os.fsync = lambda fd: (_ for _ in ()).throw(
+                OSError("simulated fsync failure")
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                _sc._tz_rezone_pending_write("Asia/Tokyo")
+            self.assertIn("pending record unwritable", str(ctx.exception))
+        finally:
+            _sc.os.fsync = real_fsync
+            _sc.STATE_DIR = old_state
 
     def test_rezone_pending_is_existence_based(self):
         # Review 9, item-2 (read side): a corrupt, null, or unreadable
@@ -1468,45 +1748,46 @@ class ConvergeCase(unittest.TestCase):
             self.assertTrue(_sc._tz_rezone_pending(), "null marker retries")
             from unittest import mock as _mock
 
-            real_stat = os.stat
+            real_lstat = os.lstat
             with _mock.patch.object(
-                _sc.os, "stat", side_effect=PermissionError("denied")
+                _sc.os, "lstat", side_effect=PermissionError("denied")
             ):
                 self.assertTrue(_sc._tz_rezone_pending(), "unreadable marker retries")
             with _mock.patch.object(
                 _sc.os,
-                "stat",
+                "lstat",
                 side_effect=lambda p: (_ for _ in ()).throw(FileNotFoundError("gone")),
             ):
                 self.assertFalse(_sc._tz_rezone_pending(), "absent marker skips")
-            self.assertIs(real_stat, os.stat)
+            self.assertIs(real_lstat, os.lstat)
         finally:
             _sc.STATE_DIR = old_state
 
     def test_rezone_pending_write_failure_is_loud(self):
-        # Review 9, item-2 (write side): an unwritable pending record
-        # fails the nudge loud — suppressing it would let the next run
-        # ride the old schedule with no retry marker.
+        # Review 9, item-2 + review 10, item-5 (write side): an
+        # unwritable pending record fails the nudge loud — the write
+        # fsyncs loudly (data AND dir), so suppressing it would let
+        # the next run ride the old schedule with no retry marker.
         import site_converge as _sc
 
         old_path = os.environ.get("PATH")
         old_state = _sc.STATE_DIR
         old_systemctl = _sc.SYSTEMCTL
-        old_write = _sc.write_state
+        old_makedirs = _sc.os.makedirs
         _sc.STATE_DIR = self.state
         _sc.SYSTEMCTL = os.path.join(self.bin, "systemctl")
         try:
             os.environ["PATH"] = self.bin + os.pathsep + (old_path or "")
 
-            def _boom(name, obj):
+            def _boom(*args, **kwargs):
                 raise OSError("simulated state-dir failure")
 
-            _sc.write_state = _boom
+            _sc.os.makedirs = _boom
             with self.assertRaises(RuntimeError) as ctx:
                 _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
             self.assertIn("pending record unwritable", str(ctx.exception))
         finally:
-            _sc.write_state = old_write
+            _sc.os.makedirs = old_makedirs
             _sc.SYSTEMCTL = old_systemctl
             _sc.STATE_DIR = old_state
             if old_path is None:
@@ -1567,6 +1848,50 @@ class ConvergeCase(unittest.TestCase):
         self.assertFalse(
             os.path.exists(os.path.join(self.state, "tz-rezone-pending.json")),
             "marker clears on full success",
+        )
+
+    def test_wants_discovery_merges_into_nudge_real_run(self):
+        # Review 10, item-1: a timer enabled through a wants entity
+        # but named in no hardcoded list is still re-armed (runtime
+        # discovery merge), while a monotonic exclusion in the same
+        # wants dir stays skipped. Real converge, quiet path.
+        import json as _json
+
+        zone = self._host_zone()
+        self._stub_timedatectl(zone)
+        env, _flag = self._stub_slot_detection(
+            "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n"
+        )
+        config = self.write_config(self._tz_doc(zone))
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        env_nh = dict(env)
+        env_nh.pop("DXP4800_ETC_LOCALTIME", None)
+        self.assertEqual(self.run_converge(config, env=env_nh).returncode, 0)
+        wants = os.path.join(self.tmp, "merge-wants")
+        os.makedirs(wants)
+        with open(os.path.join(wants, "custom-wall.timer"), "w") as fh:
+            fh.write("[Timer]\nOnCalendar=daily\n")
+        with open(os.path.join(wants, "dxp4800-tempmon.timer"), "w") as fh:
+            fh.write("[Timer]\n")
+        with open(os.path.join(self.state, "tz-rezone-pending.json"), "w") as fh:
+            _json.dump({"want_tz": zone}, fh)
+        with open(self.calls, "w"):
+            pass
+        env_merge = dict(env_nh)
+        env_merge["DXP4800_WANTS_DIRS"] = wants
+        proc = self.run_converge(config, env=env_merge)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        with open(self.calls) as fh:
+            calls = fh.read()
+        self.assertIn(
+            "restart custom-wall.timer",
+            calls,
+            "a wants-enabled timer rides the nudge with no hardcoded entry",
+        )
+        self.assertNotIn(
+            "restart dxp4800-tempmon.timer",
+            calls,
+            "monotonic exclusions survive the wants merge",
         )
 
     def test_pending_failure_retained_and_retried_real_run(self):

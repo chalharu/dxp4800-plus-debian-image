@@ -560,10 +560,46 @@ if [[ ! -d "${ESP}/EFI" ]]; then
     exit 1
 fi
 
-MNT="$(mktemp -d)"
+MNT="$(mktemp -d "${TMPDIR:-/tmp}/update-slot-top-XXXXXX")"
+MOUNTED=0
 OSREL_TMP=""
-trap 'rm -f "${OSREL_TMP:-}"; umount "${MNT}" 2>/dev/null || true; rmdir "${MNT}" 2>/dev/null || true' EXIT
+# Review 10, item-2: the top-level mount is named (update-slot-top-*)
+# so the converge residual scan covers it, and the EXIT trap verifies
+# the unmount loudly — retry, then lazy-unmount, then prove the
+# residue gone via the mounts table. A residual rw top-level view
+# (or an unverifiable unmount) fails the deploy, never rides silently
+# into a sealed slot. The dir is removed rmdir-only (never rmtree a
+# possibly still-mounted topmount).
+verify_top_umount() { # $1 = mountpoint: retry, lazy, prove gone
+    local mp="$1" um_err="" ok=0
+    local _try listed awk_out awk_rc
+    for _try in 1 2; do
+        if um_err="$(umount "${mp}" 2>&1)"; then
+            ok=1
+            break
+        fi
+        sleep 1
+    done
+    if [[ "${ok}" != "1" ]]; then
+        umount -l "${mp}" 2>/dev/null || true
+    fi
+    listed="$(findmnt -n -o TARGET "${mp}" 2>/dev/null || true)"
+    awk_out="$(awk -v mp="${mp}" '$2 == mp {hit=$2} END {print hit}' /proc/mounts 2>/dev/null)"
+    awk_rc=$?
+    if [[ -n "${listed}" || -n "${awk_out}" ]]; then
+        echo "error: top-level mount at ${mp} still mounted after umount (slot left writable via ${mp}; last: ${um_err:0:160})" >&2
+        return 1
+    fi
+    if [[ "${awk_rc}" -ne 0 && -z "${listed}" ]]; then
+        echo "error: top-level umount at ${mp} UNVERIFIABLE (/proc/mounts unreadable; last: ${um_err:0:160})" >&2
+        return 1
+    fi
+    return 0
+}
+# shellcheck disable=SC2154 # trap_rc is assigned inside the single-quoted EXIT trap below (fresh $? at trap time).
+trap 'trap_rc=$?; rm -f "${OSREL_TMP:-}"; if [[ "${MOUNTED}" == "1" ]]; then verify_top_umount "${MNT}" || trap_rc=1; fi; rmdir "${MNT}" 2>/dev/null || true; exit "${trap_rc}"' EXIT
 mount -o subvol=/,degraded "${ROOT_DEV}" "${MNT}"
+MOUNTED=1
 
 if [[ -e "${MNT}/${TARGET_SUBVOL}" ]]; then
     echo "==> removing previous ${TARGET_SUBVOL}"

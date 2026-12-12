@@ -494,6 +494,61 @@ else
 fi
 rm -rf "${SEED_FIX}"
 
+echo "== deployer topmount umount verify (review 10, item-2) =="
+# verify_top_umount retries, lazy-unmounts, then proves the residue
+# gone via the mounts table: residual and unverifiable both fail
+# loud, a clean unmount passes. Stub umount/findmnt/awk via PATH.
+TOP_FIX="$(mktemp -d)"
+sed -n '/^verify_top_umount() {/,/^}/p' updater/update.sh > "${TOP_FIX}/func.sh"
+# shellcheck disable=SC1091
+source "${TOP_FIX}/func.sh"
+mkdir -p "${TOP_FIX}/stubbin"
+cat > "${TOP_FIX}/stubbin/umount" <<'STUBEOF'
+#!/usr/bin/env bash
+exit 0
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/umount"
+PATH_SAVED_STATIC="${PATH}"
+export PATH="${TOP_FIX}/stubbin:${PATH}"
+if verify_top_umount "${TOP_FIX}/mp-clean" >/dev/null 2>&1; then
+    ok "deployer topmount verify passes on a clean unmount"
+else
+    bad "deployer topmount verify passes on a clean unmount"
+fi
+cat > "${TOP_FIX}/stubbin/umount" <<'STUBEOF'
+#!/usr/bin/env bash
+exit 1
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/umount"
+cat > "${TOP_FIX}/stubbin/findmnt" <<'STUBEOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"TARGET"* ]]; then echo "/dev/vda2"; exit 0; fi
+exit 1
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/findmnt"
+if verify_top_umount "${TOP_FIX}/mp-residual" >/dev/null 2>&1; then
+    bad "deployer topmount verify fails loud on a residual mount"
+else
+    ok "deployer topmount verify fails loud on a residual mount"
+fi
+cat > "${TOP_FIX}/stubbin/findmnt" <<'STUBEOF'
+#!/usr/bin/env bash
+exit 1
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/findmnt"
+cat > "${TOP_FIX}/stubbin/awk" <<'STUBEOF'
+#!/usr/bin/env bash
+exit 1
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/awk"
+if verify_top_umount "${TOP_FIX}/mp-unverifiable" >/dev/null 2>&1; then
+    bad "deployer topmount verify fails loud on an unverifiable unmount"
+else
+    ok "deployer topmount verify fails loud on an unverifiable unmount"
+fi
+export PATH="${PATH_SAVED_STATIC}"
+rm -rf "${TOP_FIX}"
+
 echo "== firstboot hostid minting (alpha.9 problem 1) =="
 # Generation / keep / short-keep via a stub zgenhostid (writes 4 binary
 # bytes, the canonical form) and a scratch persist dir (DXP4800_PERSIST_DIR
@@ -1038,7 +1093,7 @@ check_grep updater/site_converge.py 'def _tz_root_mount_ro' "the / mount options
 check_grep updater/site_converge.py 'root mount / is' "a writable / under ro=true fails loud (EBUSY/lost remount,ro, review 9, item-4)"
 check_grep updater/site_converge.py 'def _tz_live_link_ok' "the live link read-back is a behaviorally pinned helper (review 9, minor-6)"
 check_grep updater/site_converge.py 'refusing to create a nested link' "the direct rewrite refuses a directory link path before nesting (review 9, minor-6)"
-check_grep tests/test-site-converge.py 'test_rezone_targets_match_wants_entities' "unit test pins the nudge set to generated + static OnCalendar timers (review 9, item-1)"
+check_grep tests/test-site-converge.py 'test_rezone_targets_match_wants_entities' "unit test pins the nudge set to generated + static OnCalendar + skeleton wants entities (review 9, item-1; review 10, item-1)"
 check_grep tests/test-site-converge.py 'test_rezone_pending_is_existence_based' "unit test proves corrupt/null/unreadable markers retry (review 9, item-2)"
 check_grep tests/test-site-converge.py 'test_rezone_pending_write_failure_is_loud' "unit test proves an unwritable pending record is loud (review 9, item-2)"
 check_grep tests/test-site-converge.py 'test_pending_forces_nudge_quiet_real_run' "real run proves pending forces the quiet nudge incl. static timers (review 9, item-5)"
@@ -1053,6 +1108,38 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'remount,ro l
 check_grep tests/early-config-fixture.sh 'flagtrue-mountrw' "fixture proves flag-true + mount-rw is FAILED degraded (review 9, item-4)"
 check_grep tests/early-config-fixture.sh 'ro-heal-ro-rc' "fixture proves the remount,ro single-failure cell names its rc (review 9, minor-6)"
 check_grep tests/early-config-fixture.sh 'nested link' "fixture asserts no nested link pollutes a directory path (review 9, minor-6)"
+echo "== review 10 (2026-12-13): wants discovery, deployer residue, dual opts, source agreement, minors =="
+check_grep updater/site_converge.py 'def _tz_wants_timer_names' "nudge discovers enabled timers from timers.target.wants entities (review 10, item-1)"
+check_grep updater/site_converge.py 'wants_extra' "re-zone targets merge the runtime wants discovery (review 10, item-1)"
+check_grep updater/site_converge.py '_TZ_DISTRO_WALLCLOCK_KNOWN' "distro wall-clock timers are inventoried with exclusion reasons (review 10, item-1)"
+check_grep updater/site_converge.py 'subvolid=5' "the residual scan generalizes to any subvolid=5 top-level view (review 10, item-2)"
+check_grep updater/site_converge.py 'update-slot-top-' "the deployer topmount joins the residual scan by named prefix (review 10, item-2)"
+check_grep updater/site_converge.py 'empty [(]residue unverifiable' "an empty mounts table never reads as clean (review 10, item-5)"
+check_grep updater/site_converge.py 'def _tz_norm_dev' "device detectors are normalized before agreement (review 10, item-4)"
+check_grep updater/site_converge.py 'detectors name different devices' "converge refuses on disagreeing SOURCE detectors (review 10, item-4)"
+check_grep updater/site_converge.py 'lstat' "the pending marker reads via lstat so a dangling symlink still retries (review 10, item-5)"
+check_grep updater/site_converge.py 'marker removal failed' "a pending-marker removal failure is loud (review 10, item-5)"
+check_grep updater/site_converge.py 'pending record unwritable' "the pending write fsyncs loudly, data and dir (review 10, item-5)"
+check_grep updater/site_converge.py 'self-healed' "a directory marker is self-healed (review 10, item-5)"
+check_grep updater/update.sh 'update-slot-top-' "the deployer topmount is named for the residual scan (review 10, item-2)"
+check_grep updater/update.sh 'verify_top_umount' "the deployer verifies its topmount umount loudly (review 10, item-2)"
+check_grep updater/update.sh 'still mounted after umount' "a residual deployer topmount fails the deploy (review 10, item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'mount detectors disagree' "early-config dual-sources / mount options, mismatch is degraded (review 10, item-3)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'root device detectors disagree' "early-config refuses on disagreeing SOURCE detectors (review 10, item-4)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'detectors-disagree' "early-config heal verify treats opts disagreement as unknown (review 10, item-3)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'LAST' "stacked mounts read the last / entry as effective (review 10, item-5)"
+check_grep tests/test-site-converge.py 'test_wants_discovery_lists_enabled_timers' "unit test proves wants discovery lists enabled timers, missing dirs read empty (review 10, item-1)"
+check_grep tests/test-site-converge.py 'test_slot_source_mismatch_is_unknown' "unit test proves a SOURCE disagreement is unknown with normalization (review 10, item-4)"
+check_grep tests/test-site-converge.py 'test_proc_mounts_last_match_wins' "unit test proves stacked mounts read last-match (review 10, item-5)"
+check_grep tests/test-site-converge.py 'test_residual_scan_generalized' "unit test proves deployer-prefix, subvolid-5 and empty-table scan bars (review 10, items 2+5)"
+check_grep tests/test-site-converge.py 'test_rezone_pending_lstat_dangling' "unit test proves a dangling marker still retries (review 10, item-5)"
+check_grep tests/test-site-converge.py 'test_rezone_pending_clear_removal_failure_is_loud' "unit test proves marker removal failure is loud (review 10, item-5)"
+check_grep tests/test-site-converge.py 'test_rezone_pending_clear_dir_self_heal' "unit test proves a directory marker self-heals (review 10, item-5)"
+check_grep tests/test-site-converge.py 'test_rezone_pending_write_fsync_failure_is_loud' "unit test proves pending-write fsync failure is loud (review 10, item-5)"
+check_grep tests/test-site-converge.py 'test_wants_discovery_merges_into_nudge_real_run' "real run proves wants discovery merges an unlisted timer into the nudge (review 10, item-1)"
+check_grep tests/early-config-fixture.sh 'opts-disagree' "fixture proves mount-opts disagreement is FAILED degraded (review 10, item-3)"
+check_grep tests/early-config-fixture.sh 'source-disagree' "fixture proves root-device disagreement refuses loudly (review 10, item-4)"
+check_grep tests/early-config-fixture.sh 'heal-verify-disagree' "fixture proves heal-verify opts disagreement is FAILED degraded (review 10, item-3)"
 check_grep site-services/notify/gate-watch 'rescue_degraded' "gate-watch mails the degraded story without advancing past pending fails (9a PB-6 structural)"
 check_grep site-services/notify/gate-watch 'advance is True .to end.' "rescue advances the cursor past degraded records only (rollback mail preserved)"
 check_grep tests/gate-watch-fixture.sh 'GATE-WATCH-FIXTURE FAIL' "gate-watch fixture pins rescue + hold + sender-death contract"
