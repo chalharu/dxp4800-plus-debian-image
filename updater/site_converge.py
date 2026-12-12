@@ -1045,18 +1045,82 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 flag = f"spawn-failed:{exc}"
         return f"mount[/]={mount_opts} btrfs[{flag}]"
 
-    def _tz_restore_slot_readonly() -> bool:
-        """Restore the slot ro after the live TZ rewrite; True iff verified.
+    def _tz_remount_blockers() -> str:
+        """Name processes holding / writable (best effort, capped).
+
+        A stuck `remount,ro` (EBUSY) fails the verified restore; this
+        names the holder so the next CI failure carries the cause
+        instead of a bare "target is busy". Only runs on the failure
+        path. Same-filesystem neighbours that never block a remount
+        of / (/persist state, /efi, /run, virtual fss) are skipped; so
+        is read-only access — only O_WRONLY/O_RDWR fds on / count.
+        """
+        skip_prefixes = ("/proc", "/sys", "/dev", "/run", "/persist", "/efi")
+        try:
+            root_dev = os.stat("/").st_dev
+        except OSError:
+            return "stat-/-failed"
+        try:
+            pids = [p for p in os.listdir("/proc") if p.isdigit()]
+        except OSError:
+            return "proc-unreadable"
+        hits: list[str] = []
+        for pid in pids:
+            try:
+                with open(f"/proc/{pid}/comm", encoding="utf-8") as fh:
+                    comm = fh.read().strip()
+            except OSError:
+                continue
+            try:
+                fds = os.listdir(f"/proc/{pid}/fd")
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    target = os.readlink(f"/proc/{pid}/fd/{fd}")
+                except OSError:
+                    continue
+                if not target.startswith("/") or target.startswith(skip_prefixes):
+                    continue
+                try:
+                    if os.stat(target).st_dev != root_dev:
+                        continue
+                except OSError:
+                    continue
+                try:
+                    with open(f"/proc/{pid}/fdinfo/{fd}", encoding="utf-8") as fh:
+                        info = fh.read()
+                except OSError:
+                    continue
+                mode = ""
+                for line in info.splitlines():
+                    if line.startswith("flags:"):
+                        mode = line.split(":")[1].strip()
+                        break
+                try:
+                    writable = (int(mode, 8) & 0o3) != 0 if mode else False
+                except ValueError:
+                    writable = False
+                if writable:
+                    hits.append(f"{pid}/{comm}:{target[:120]}")
+                    if len(hits) >= 8:
+                        return "; ".join(hits)
+        return "; ".join(hits) if hits else "none-found"
+
+    def _tz_restore_slot_readonly() -> tuple[bool, str]:
+        """Restore the slot ro after the live TZ rewrite; (ok, detail).
 
         Item-1: best-effort restore is not enough — when the caller
-        opened an rw window and this returns False (root left writable),
-        the converge fails loud instead of recording success. The ro
+        opened an rw window and ok is False (root left writable), the
+        converge fails loud instead of recording success. The ro
         remount is retried (an EBUSY transient from a concurrent writer
-        must not wedge a valid rewrite into a loud failure); a still-ro
-        failure is reported, never swallowed.
+        must not wedge a valid rewrite into a loud failure); detail
+        carries the last remount stderr so a persistent refusal (e.g.
+        target is busy) is diagnosable instead of silent.
         """
         import time as _time
 
+        detail = ""
         if shutil.which("btrfs") is not None:
             with contextlib.suppress(OSError):
                 subprocess.run(
@@ -1065,16 +1129,25 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     check=False,
                 )
         for _attempt in range(5):
-            with contextlib.suppress(OSError):
-                subprocess.run(
+            try:
+                remount = subprocess.run(
                     ["mount", "-o", "remount,ro", "/"],
                     capture_output=True,
+                    text=True,
                     check=False,
                 )
+                detail = (
+                    f"remount,ro rc={remount.returncode} "
+                    f"err={(remount.stderr or '').strip()[:200]}"
+                )
+            except OSError as exc:
+                detail = f"remount spawn failed: {exc}"
             if _tz_root_ro_verified():
-                return True
+                return (True, detail)
             _time.sleep(1)
-        return _tz_root_ro_verified()
+        if _tz_root_ro_verified():
+            return (True, detail)
+        return (False, detail + f" holders: {_tz_remount_blockers()}")
 
     want_link = f"/usr/share/zoneinfo/{want_tz}"
     tz_drifted = not _tz_bytes_match()
@@ -1196,13 +1269,16 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                                     f"(want {want_tz}; rw window: {_rw_detail})"
                                 )
                         finally:
-                            if _entered_rw and not _tz_restore_slot_readonly():
-                                _ro_restore_failed = True
+                            if _entered_rw:
+                                _restored, _restore_detail = _tz_restore_slot_readonly()
+                                if not _restored:
+                                    _ro_restore_failed = True
                         if _ro_restore_failed:
                             return _fail(
                                 "slot ro restore failed after TZ rewrite "
                                 f"window ({_tz_ro_state_detail()}; "
-                                f"open: {_rw_detail}; fail-closed)",
+                                f"open: {_rw_detail}; close: {_restore_detail}; "
+                                "fail-closed)",
                                 "dxp4800 converge failed (timezone)",
                             )
                 except OSError as exc:
@@ -1577,6 +1653,8 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             os.symlink(want_link, etc_link)
 
         tz_rebound = False
+        _ro_restore_failed = False
+        _restore_detail = ""
         if "timezone" in changed or not _tz_bytes_match():
             zone_file = want_target
             # Item-2 (fail-closed): a declared zone with no zoneinfo on
@@ -1633,22 +1711,25 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                             f"(want {want_tz}; rw window: {_rw_detail})"
                         )
                 finally:
-                    if _entered_rw and not _tz_restore_slot_readonly():
-                        _ro_restore_failed = True
-                if _ro_restore_failed:
-                    return _fail(
-                        "slot ro restore failed after TZ rewrite "
-                        f"window ({_tz_ro_state_detail()}; "
-                        f"open: {_rw_detail}; fail-closed)",
-                        "dxp4800 converge failed (timezone)",
-                    )
+                    if _entered_rw:
+                        _restored, _restore_detail = _tz_restore_slot_readonly()
+                        if not _restored:
+                            _ro_restore_failed = True
+                # No early return here: the timedated nudge + timer
+                # re-zone below still run when the link is correct, so a
+                # stuck mount does not also wedge the zone stale. The
+                # mount problem stays loud via the failed receipt after
+                # the nudge — never a fake success.
         if tz_rebound:
-            # Re-evaluate consumers of the zone: timedated re-reads the
-            # file on demand, but nudge it; timers interpret OnCalendar
-            # in the system zone — restart the declaration timers so a
-            # TZ-only edit reschedules without a reboot (loud path below
-            # starts any that are down; already-active ones are
-            # restarted here to pick up the new zone).
+            # Re-evaluate consumers of the zone: timedated serves a
+            # cached zone until restarted (proven 2026-12-12: correct
+            # link bytes with stale `timedatectl` until the nudge), so
+            # the restart is load-bearing, not a courtesy. Timers
+            # interpret OnCalendar in the system zone — restart the
+            # declaration timers so a TZ-only edit reschedules without
+            # a reboot (loud path below starts any that are down;
+            # already-active ones are restarted here to pick up the new
+            # zone).
             with contextlib.suppress(RuntimeError, OSError):
                 subprocess.run(
                     [SYSTEMCTL, "try-restart", "systemd-timedated.service"],
@@ -1671,6 +1752,14 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     if probe.returncode == 0:
                         run_cmd([SYSTEMCTL, "restart", _unit], f"re-zone {_unit}")
                         receipt["notes"].append(f"timer re-zoned: {_unit}")
+        if _ro_restore_failed:
+            return _fail(
+                "slot ro restore failed after TZ rewrite "
+                f"window ({_tz_ro_state_detail()}; "
+                f"open: {_rw_detail}; close: {_restore_detail}; "
+                "fail-closed)",
+                "dxp4800 converge failed (timezone)",
+            )
         # Changed timers take effect without a reboot: the wants symlinks
         # only fire at timers.target, so start explicitly those that are not
         # already active. LOUD: a timer that cannot start is a failed

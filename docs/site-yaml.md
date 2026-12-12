@@ -266,7 +266,9 @@ cut inside the window is healed by early-config's every-boot ro
 re-assert, also loud). A declared zone with no zoneinfo on the host
 (a typo that still matches the `Area/Location` shape) fails closed:
 refused + notify + failed receipt, never a green run over a stale
-zone. Converge then nudges `systemd-timedated` and
+zone. Converge then restarts `systemd-timedated` (load-bearing, not
+a courtesy: the daemon serves a cached zone until restarted — proven
+2026-12-12, when correct link bytes still showed the old zone) and
 restarts the declaration timers to re-evaluate their schedules. The base bake (direct
 link while the slot is writable) is only the initial value for
 diskless boots. QEMU `timedatectl` + `cmp -s /etc/localtime` asserts
