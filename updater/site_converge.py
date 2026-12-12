@@ -422,6 +422,17 @@ def fetch_base_release(
     the tarball must match it; the Release SHA256SUMS check still applies
     as the transport checksum.
     """
+    # M-1 order-test hook (fixtures only): record the fetch position so the
+    # phase-zero order unit can prove the fetch runs AFTER the network
+    # restart (a fetch moved before phase 0 would regress silently: the
+    # deploy stub alone cannot see it). Production ignores this (no
+    # ALLOW_ENV, no log path).
+    if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+        _flog = os.environ.get("DXP4800_FETCH_LOG")
+        if _flog:
+            with contextlib.suppress(OSError):
+                with open(_flog, "a", encoding="utf-8") as _fh:
+                    _fh.write(f"fetch {release}\n")
     version = release.removeprefix("v")
     tarball = f"dxp4800-host_{version}.tar.gz"
     sums = "SHA256SUMS"
@@ -875,15 +886,25 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             log(f"dry-run: would start {name}")
         return 0
 
+    def _fail(note: str, notify_subject: str) -> int:
+        err(note)
+        receipt["refused"].append(note)
+        receipt["notify"] = notify_summary(
+            notify_subject, json.dumps(receipt, indent=2, sort_keys=True)
+        )
+        write_receipt(f"converge-{stamp}-failed.json", receipt)
+        return 1
+
     # Fast path: declaration already converged and generation matches.
     # Drift guard: a matching generation is not enough — a stopped or
     # missing long-running unit (hand-stopped, failed) or an inactive
     # declaration timer must be repaired, not skipped as "no-change".
     # Timezone drift does NOT block the fast path (M-3 revised
-    # 2026-12-12): the effective zone is bind-mounted from the
-    # generation (works on read-only slots), so the drift is repaired
-    # live here and the run stays quiet — a declaration-only TZ edit
-    # takes effect with no base redeploy, no full mutating converge.
+    # 2026-12-12): the effective zone is the generation-canonical
+    # symlink (live remount rewrite works on read-only slots), so the
+    # drift is repaired live here and the run stays quiet — a
+    # declaration-only TZ edit takes effect with no base redeploy, no
+    # full mutating converge.
     want_tz = data["system"]["timezone"]
     if os.environ.get("DXP4800_ALLOW_ENV") == "1":
         tz_etc_link = os.environ.get("DXP4800_ETC_LOCALTIME", "/etc/localtime")
@@ -904,12 +925,52 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     # Fixture or production symlink text (absolute: valid from /etc and
     # from any hook dir; v257 single-readlink display needs a symlink,
     # never a bind-mounted file — proven 2026-12-11).
+    def _tz_root_ro_verified() -> bool:
+        """True only when / is provably read-only (mount opts + btrfs flag).
+
+        Item-1 (2026-12-12 review): a remount that silently fails must
+        never read as "ro restored" — the rw window the live TZ rewrite
+        opens has to close verifiably, or the converge fails loud (never
+        a fake success note). Fixtures (non-root, overlay /) cannot
+        remount: the mount table decides, and a btrfs query that errors
+        (non-btrfs fs) is not a signal — only an explicit ro=false is.
+        """
+        try:
+            with open("/proc/mounts", encoding="utf-8") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[1] == "/":
+                        if "ro" not in parts[3].split(","):
+                            return False
+                        break
+                else:
+                    return False
+        except OSError:
+            return False
+        if shutil.which("btrfs") is not None:
+            try:
+                probe = subprocess.run(
+                    ["btrfs", "property", "get", "-ts", "/", "ro"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            except OSError:
+                probe = None
+            if probe is not None and probe.returncode == 0:
+                if "false" in (probe.stdout or "").lower():
+                    return False
+        return True
+
     def _tz_make_slot_writable() -> bool:
         """Brief rw window for the live TZ rewrite (no base redeploy).
 
         The ro state is the btrfs subvolume property — a mount remount
         alone cannot clear it (proven 2026-12-11). Clear the subvol flag
         (same toggle update.sh uses for deploys) AND remount rw.
+        Returns True only when the rw window actually opened: the caller
+        verifies the restore closes it (item-1), so a power cut inside
+        the window is healed by early-config's every-boot re-assert.
         """
         if shutil.which("btrfs") is not None:
             with contextlib.suppress(OSError):
@@ -927,7 +988,13 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             == 0
         )
 
-    def _tz_restore_slot_readonly() -> None:
+    def _tz_restore_slot_readonly() -> bool:
+        """Restore the slot ro after the live TZ rewrite; True iff verified.
+
+        Item-1: best-effort restore is not enough — when the caller
+        opened an rw window and this returns False (root left writable),
+        the converge fails loud instead of recording success.
+        """
         if shutil.which("btrfs") is not None:
             with contextlib.suppress(OSError):
                 subprocess.run(
@@ -941,6 +1008,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 capture_output=True,
                 check=False,
             )
+        return _tz_root_ro_verified()
 
     want_link = f"/usr/share/zoneinfo/{want_tz}"
     tz_drifted = not _tz_bytes_match()
@@ -1007,55 +1075,68 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 # Fixture copy fallback ONLY for the test-hook path (never
                 # the real /etc/localtime: host converges run with
                 # ALLOW_ENV=1 and must not rewrite the runner's clock).
+                # Item-2 (fail-closed): a declared zone with no zoneinfo on
+                # this host is a failed converge (refused + notify), never
+                # a quiet note over a stale zone. Item-1: an rw window we
+                # opened must close verifiably, or the run fails loud.
                 try:
-                    if os.path.isfile(want_target):
-                        _hook = (
-                            os.environ.get("DXP4800_ALLOW_ENV") == "1"
-                            and tz_etc_link != "/etc/localtime"
+                    if not os.path.isfile(want_target):
+                        return _fail(
+                            f"system.timezone: unknown zone {want_tz} "
+                            f"({want_target} absent on this host)",
+                            "dxp4800 converge failed (timezone)",
                         )
+                    _hook = (
+                        os.environ.get("DXP4800_ALLOW_ENV") == "1"
+                        and tz_etc_link != "/etc/localtime"
+                    )
+                    try:
+                        if os.path.islink(tz_etc_link) or os.path.exists(tz_etc_link):
+                            os.remove(tz_etc_link)
+                        os.symlink(want_link, tz_etc_link)
+                        receipt["notes"].append(
+                            f"effective timezone fixed on quiet path: {want_tz}"
+                        )
+                    except OSError:
+                        _entered_rw = _tz_make_slot_writable()
+                        _ro_restore_failed = False
                         try:
                             if os.path.islink(tz_etc_link) or os.path.exists(tz_etc_link):
                                 os.remove(tz_etc_link)
                             os.symlink(want_link, tz_etc_link)
                             receipt["notes"].append(
-                                f"effective timezone fixed on quiet path: {want_tz}"
+                                f"effective timezone fixed on quiet path via remount: {want_tz}"
                             )
-                        except OSError:
-                            _tz_make_slot_writable()
-                            try:
-                                if os.path.islink(tz_etc_link) or os.path.exists(tz_etc_link):
-                                    os.remove(tz_etc_link)
-                                os.symlink(want_link, tz_etc_link)
-                                receipt["notes"].append(
-                                    f"effective timezone fixed on quiet path via remount: {want_tz}"
-                                )
-                            except OSError as _exc2:
-                                if _hook:
-                                    try:
-                                        with open(want_target, "rb") as _src:
-                                            _bytes = _src.read()
-                                        with open(tz_etc_link, "wb") as _dst:
-                                            _dst.write(_bytes)
-                                        receipt["notes"].append(
-                                            f"effective timezone copied on quiet path "
-                                            f"(fixture fallback): {want_tz}"
-                                        )
-                                    except OSError as _exc3:
-                                        receipt["notes"].append(
-                                            f"effective timezone fix failed on quiet path: {_exc3} "
-                                            f"(want {want_tz})"
-                                        )
-                                else:
+                        except OSError as _exc2:
+                            if _hook:
+                                try:
+                                    with open(want_target, "rb") as _src:
+                                        _bytes = _src.read()
+                                    with open(tz_etc_link, "wb") as _dst:
+                                        _dst.write(_bytes)
                                     receipt["notes"].append(
-                                        f"effective timezone fix failed on quiet path: {_exc2} "
+                                        f"effective timezone copied on quiet path "
+                                        f"(fixture fallback): {want_tz}"
+                                    )
+                                except OSError as _exc3:
+                                    receipt["notes"].append(
+                                        f"effective timezone fix failed on quiet path: {_exc3} "
                                         f"(want {want_tz})"
                                     )
-                            finally:
-                                _tz_restore_slot_readonly()
-                    else:
-                        receipt["notes"].append(
-                            f"live timezone skipped: {want_target} absent on this host"
-                        )
+                            else:
+                                receipt["notes"].append(
+                                    f"effective timezone fix failed on quiet path: {_exc2} "
+                                    f"(want {want_tz})"
+                                )
+                        finally:
+                            if _entered_rw and not _tz_restore_slot_readonly():
+                                _ro_restore_failed = True
+                        if _ro_restore_failed:
+                            return _fail(
+                                "slot ro restore failed after TZ rewrite "
+                                "window (root left writable; fail-closed)",
+                                "dxp4800 converge failed (timezone)",
+                            )
                 except OSError as exc:
                     receipt["notes"].append(
                         f"effective timezone fix failed on quiet path: {exc} "
@@ -1096,15 +1177,6 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         receipt["apps_start"] = sorted(
             n for n in drifted if not n.startswith("timers:")
         )
-
-    def _fail(note: str, notify_subject: str) -> int:
-        err(note)
-        receipt["refused"].append(note)
-        receipt["notify"] = notify_summary(
-            notify_subject, json.dumps(receipt, indent=2, sort_keys=True)
-        )
-        write_receipt(f"converge-{stamp}-failed.json", receipt)
-        return 1
 
     # --- phase 0: runtime materialization FIRST (M-1 recovery order) ---
     # A host with no generation has no declared network yet: fetching the
@@ -1439,53 +1511,67 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         tz_rebound = False
         if "timezone" in changed or not _tz_bytes_match():
             zone_file = want_target
-            if os.path.isfile(zone_file):
-                _hook = (
-                    os.environ.get("DXP4800_ALLOW_ENV") == "1"
-                    and etc_link != "/etc/localtime"
+            # Item-2 (fail-closed): a declared zone with no zoneinfo on
+            # this host fails the converge (refused + notify) — a "live
+            # skipped" note over a stale zone would leave timers on the
+            # old zone with no signal. Item-1: verify the rw-window
+            # restore; fail loud when the root is left writable.
+            if not os.path.isfile(zone_file):
+                return _fail(
+                    f"system.timezone: unknown zone {want_tz} "
+                    f"({zone_file} absent on this host)",
+                    "dxp4800 converge failed (timezone)",
                 )
+            _hook = (
+                os.environ.get("DXP4800_ALLOW_ENV") == "1"
+                and etc_link != "/etc/localtime"
+            )
+            try:
+                _tz_symlink_rewrite()
+                receipt["notes"].append(
+                    f"effective timezone fixed: {want_tz}"
+                )
+                tz_rebound = True
+            except OSError:
+                _entered_rw = _tz_make_slot_writable()
+                _ro_restore_failed = False
                 try:
                     _tz_symlink_rewrite()
                     receipt["notes"].append(
-                        f"effective timezone fixed: {want_tz}"
+                        f"effective timezone fixed via remount: {want_tz}"
                     )
                     tz_rebound = True
-                except OSError:
-                    _tz_make_slot_writable()
-                    try:
-                        _tz_symlink_rewrite()
-                        receipt["notes"].append(
-                            f"effective timezone fixed via remount: {want_tz}"
-                        )
-                        tz_rebound = True
-                    except OSError as _exc2:
-                        if _hook:
-                            try:
-                                with open(want_target, "rb") as _src:
-                                    _bytes = _src.read()
-                                with open(etc_link, "wb") as _dst:
-                                    _dst.write(_bytes)
-                                receipt["notes"].append(
-                                    f"effective timezone copied "
-                                    f"(fixture fallback): {want_tz}"
-                                )
-                                tz_rebound = True
-                            except OSError as _exc3:
-                                receipt["notes"].append(
-                                    f"effective timezone fix failed: {_exc3} "
-                                    f"(want {want_tz})"
-                                )
-                        else:
+                except OSError as _exc2:
+                    if _hook:
+                        try:
+                            with open(want_target, "rb") as _src:
+                                _bytes = _src.read()
+                            with open(etc_link, "wb") as _dst:
+                                _dst.write(_bytes)
                             receipt["notes"].append(
-                                f"effective timezone fix failed: {_exc2} "
+                                f"effective timezone copied "
+                                f"(fixture fallback): {want_tz}"
+                            )
+                            tz_rebound = True
+                        except OSError as _exc3:
+                            receipt["notes"].append(
+                                f"effective timezone fix failed: {_exc3} "
                                 f"(want {want_tz})"
                             )
-                    finally:
-                        _tz_restore_slot_readonly()
-            else:
-                receipt["notes"].append(
-                    f"live timezone skipped: {zone_file} absent on this host"
-                )
+                    else:
+                        receipt["notes"].append(
+                            f"effective timezone fix failed: {_exc2} "
+                            f"(want {want_tz})"
+                        )
+                finally:
+                    if _entered_rw and not _tz_restore_slot_readonly():
+                        _ro_restore_failed = True
+                if _ro_restore_failed:
+                    return _fail(
+                        "slot ro restore failed after TZ rewrite "
+                        "window (root left writable; fail-closed)",
+                        "dxp4800 converge failed (timezone)",
+                    )
         if tz_rebound:
             # Re-evaluate consumers of the zone: timedated re-reads the
             # file on demand, but nudge it; timers interpret OnCalendar

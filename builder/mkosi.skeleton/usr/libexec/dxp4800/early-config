@@ -166,8 +166,12 @@ fi
 # file shows `timedatectl \'\'`, so a bind-mounted file can never display).
 # Direct rewrite works on writable fs; on a read-only slot the root is
 # briefly remounted rw, the symlink rewritten, and the root remounted ro
-# (no base redeploy; the bake stays the initial value for diskless
-# boots). A remount failure stays LOUD (serial), never a silent skew.
+# with the restore VERIFIED (a failed restore is loud, never recorded as
+# success; no base redeploy; the bake stays the initial value for
+# diskless boots). A remount failure stays LOUD (serial), never a silent
+# skew. A power cut inside the rw window is healed on the next boot: the
+# ro flag is re-asserted on every boot through this block (even the
+# already-correct path) and the outcome logged.
 if [[ -f "${GEN_DIR}/timezone" ]]; then
     tz_want="$(tr -d ' \t\r\n' < "${GEN_DIR}/timezone" 2>/dev/null || true)"
     if [[ "${tz_want}" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ && -f "/usr/share/zoneinfo/${tz_want}" && ! -d "/usr/share/zoneinfo/${tz_want}" ]]; then
@@ -216,6 +220,35 @@ if [[ -f "${GEN_DIR}/timezone" ]]; then
                     mount -o remount,ro / 2>/dev/null || true
                     echo "dxp4800-early-config: FAILED to fix effective timezone ${tz_want} (effective zone stale; rw_window=${_rw_ok})"
                     echo "dxp4800-early-config: FAILED to fix effective timezone ${tz_want} (effective zone stale; rw_window=${_rw_ok})" > /dev/console 2>/dev/null || true
+                fi
+            fi
+        fi
+        # Item-1 self-heal (2026-12-12 review): a power cut inside a
+        # converge/early-config rw window leaves the btrfs ro flag cleared
+        # (the subvol flag persists across reboots; the mount state does
+        # not). The already-correct path above does no rewrite, so without
+        # this the flag would stay cleared forever. Re-assert ro on EVERY
+        # boot through this block (already or fixed) and verify — loud
+        # either way, never a fake success. Gated on an explicit
+        # ro=false read: dev/rw roots (no btrfs signal) are left alone,
+        # and a flag that already reads true needs no remount. Never
+        # fatal (this unit exits 0 always).
+        if command -v btrfs >/dev/null 2>&1; then
+            # Capture-then-grep (never `btrfs ... | grep -q`: grep -q
+            # quitting early kills the producer with SIGPIPE — SC2337).
+            _ro_flag="$(btrfs property get -ts / ro 2>/dev/null || true)"
+            if grep -qi 'false' <<< "${_ro_flag}"; then
+                echo "dxp4800-early-config: slot ro flag cleared (rw window never closed); re-asserting ro"
+                echo "dxp4800-early-config: slot ro flag cleared (rw window never closed); re-asserting ro" > /dev/console 2>/dev/null || true
+                btrfs property set -ts / ro true 2>/dev/null || true
+                mount -o remount,ro / 2>/dev/null || true
+                _ro_flag="$(btrfs property get -ts / ro 2>/dev/null || true)"
+                if grep -qi 'false' <<< "${_ro_flag}"; then
+                    echo "dxp4800-early-config: FAILED to restore slot ro flag (root left writable)"
+                    echo "dxp4800-early-config: FAILED to restore slot ro flag (root left writable)" > /dev/console 2>/dev/null || true
+                else
+                    echo "dxp4800-early-config: slot ro flag restored (rw window healed)"
+                    echo "dxp4800-early-config: slot ro flag restored (rw window healed)" > /dev/console 2>/dev/null || true
                 fi
             fi
         fi

@@ -260,7 +260,13 @@ fallback (proven 2026-12-11: a byte-identical regular file shows
 `timedatectl ''`, so a bind-mounted file can never display). Every
 boot (early-config) and every converge rewrites the symlink to the
 declared zoneinfo; on a read-only slot through a brief rw remount of
-`/` (always restored ro). Converge then nudges `systemd-timedated` and
+`/` that is VERIFIED closed afterwards (a failed restore fails the
+converge loud — never a success note over a writable root; a power
+cut inside the window is healed by early-config's every-boot ro
+re-assert, also loud). A declared zone with no zoneinfo on the host
+(a typo that still matches the `Area/Location` shape) fails closed:
+refused + notify + failed receipt, never a green run over a stale
+zone. Converge then nudges `systemd-timedated` and
 restarts the declaration timers to re-evaluate their schedules. The base bake (direct
 link while the slot is writable) is only the initial value for
 diskless boots. QEMU `timedatectl` + `cmp -s /etc/localtime` asserts
@@ -297,6 +303,31 @@ ALWAYS re-pointed (a reused directory without the relink would silently
 keep the newer generation). After a base bless, even a quiet no-change
 converge advances `last-good` to the blessed generation, so a later
 fallback lands on the blessed build, not its predecessor.
+
+Degradation kinds (2026-12-12 review mapping — what heals unmanned,
+what stays loud, what is unproven):
+
+- Declaration broken + generation healthy: converge refuses fail-closed
+  (invalid receipt + notify, the swap never happens), so the running
+  host keeps serving the healthy generation and the boot gate is
+  unaffected (its `generation.json` is valid). The next good
+  declaration converges normally. Proven by the unit fail-closed tests
+  (schema-invalid declarations leave no generation behind and change
+  nothing); no repair surgery is ever needed for this kind.
+- `current` broken + `last-good` healthy: early-config and the boot
+  gate both resolve `current` then `last-good`, so the boot applies and
+  passes on the last-good generation. Proven by the early-config
+  fixture (last-good fallback case). A wiped `current` with a broken
+  declaration too (shared-broken) has no valid data to heal from and
+  stays loud instead (QEMU scenarios 9/9b: fail-closed gate, frozen
+  triage, repair surgery).
+- UNPROVEN kind (operator judgment required, stated here instead of
+  silently scoped out): a schema-valid but semantically wrong
+  declaration (e.g. a wrong static network that still parses). It
+  converges green, so `last-good` advances onto the polluted generation
+  and no automatic path can tell it apart from a good one. Recovery is
+  a manual declaration restore (same surgery shape as 9/9b repair).
+  This kind has no QEMU proof and is not claimed as unattended.
 
 ## Devices
 

@@ -656,6 +656,10 @@ ssh_root "test -f /persist/dxp4800-converge/pending-base.json" \
     || { echo "FAIL: scenario 9c — trial pending-base not recorded" >&2; exit 1; }
 ssh_root "ls /efi/EFI/Linux/*slot-b+*.efi >/dev/null 2>&1" \
     || { echo "FAIL: scenario 9c — no counted slot-b trial UKI after dispatch" >&2; exit 1; }
+ssh_root "ls /efi/EFI/Linux/ 2>/dev/null | sort" > /tmp/scen9c-esp-dispatch.log 2>/dev/null \
+    || { echo "FAIL: scenario 9c — cannot capture ESP baseline after dispatch" >&2; exit 1; }
+grep -qE 'slot-b\+' /tmp/scen9c-esp-dispatch.log \
+    || { echo "FAIL: scenario 9c — no counted slot-b UKI on ESP after dispatch" >&2; exit 1; }
 echo "PASS: scenario 9c — counted trial dispatched to slot-b (shared generation healthy)"
 # Flush the freshly deployed trial UKI out of the guest page cache before
 # the SIGTERM kill below: a stopped-disk surgery that cannot see the file
@@ -757,6 +761,77 @@ echo "PASS: scenario 9c — fallback slot healthy with no repair surgery (SSH up
 ssh_root "systemctl is-active dxp4800-smart-collect.timer >/dev/null" \
     || { echo "FAIL: scenario 9c — smart timer not live on the fallback (shared generation not consumed?)" >&2; exit 1; }
 echo "PASS: scenario 9c — declaration timer live on the fallback (shared generation consumed)"
+# Item-4 proof strengthening (2026-12-12 review): the serial
+# panic->OK loop above proves the fallback happened; these asserts prove
+# WHAT the product recorded about it, all baseline-diffed beyond the
+# pre-9c capture (never re-counted leftovers).
+# (a) ESP: the trial counter stands exhausted (+0-3, default tries=3)
+# and the plain slot-a entry is intact (the fallback target) — and the
+# counted name MOVED from the dispatch baseline, so tries were consumed
+# by this loop, not pre-seeded.
+ssh_root "ls /efi/EFI/Linux/ 2>/dev/null | sort" > /tmp/scen9c-esp-after.log 2>/dev/null \
+    || { echo "FAIL: scenario 9c — cannot read ESP on the fallback" >&2; exit 1; }
+if grep -qE 'slot-b\+0-3\.efi' /tmp/scen9c-esp-after.log; then
+    echo "PASS: scenario 9c — trial counter exhausted on the ESP (+0-3, all tries consumed)"
+else
+    echo "FAIL: scenario 9c — no exhausted slot-b counter on the ESP (files: $(tr '\n' ' ' < /tmp/scen9c-esp-after.log))" >&2
+    exit 1
+fi
+if grep -qE 'slot-a\.efi$' /tmp/scen9c-esp-after.log; then
+    echo "PASS: scenario 9c — plain slot-a entry intact (fallback target present)"
+else
+    echo "FAIL: scenario 9c — plain slot-a entry missing from the ESP" >&2
+    exit 1
+fi
+if diff <(grep -oE 'slot-b[^ ]*\.efi' /tmp/scen9c-esp-dispatch.log | sort) \
+        <(grep -oE 'slot-b[^ ]*\.efi' /tmp/scen9c-esp-after.log | sort) >/dev/null 2>&1; then
+    echo "FAIL: scenario 9c — slot-b UKI name unchanged since dispatch (tries never consumed?)" >&2
+    exit 1
+fi
+echo "PASS: scenario 9c — slot-b counter moved since dispatch (tries consumed by the loop)"
+# (b) Rejected, not pending forever: the fallback boot's automatic
+# converge (boot-time service, no hands) must have recorded the consumed
+# trial as rejected — and must NOT retry it while the declaration still
+# wants it. Bounded wait: the converge may still be running when SSH
+# comes up.
+REJ9C_BY=$((SECONDS + 300))
+while true; do
+    if ssh_root "test -f /persist/dxp4800-converge/rejected-base.json" 2>/dev/null; then break; fi
+    (( SECONDS >= REJ9C_BY )) && { echo "FAIL: scenario 9c — consumed trial never recorded rejected (pending left forever?)" >&2; exit 1; }
+    sleep "${POLL}"
+done
+REJ9C_REL="$(ssh_root "python3 -c \"import json; print(json.load(open('/persist/dxp4800-converge/rejected-base.json')).get('release',''))\"")"
+[[ "${REJ9C_REL}" == "${FAKE9C_RELEASE}" ]] \
+    || { echo "FAIL: scenario 9c — rejected release is '${REJ9C_REL}', want ${FAKE9C_RELEASE}" >&2; exit 1; }
+ssh_root "test ! -f /persist/dxp4800-converge/pending-base.json" \
+    || { echo "FAIL: scenario 9c — pending-base still present after rejection (would retry forever)" >&2; exit 1; }
+echo "PASS: scenario 9c — consumed trial recorded rejected (${REJ9C_REL}), not pending, no retry"
+# (c) Gate: the log grew beyond the pre-9c baseline with a slot-a
+# uncounted PASS (fallback gate OK — the healthy proof). The three
+# panics are pre-userspace (rdinit nowhere): boot-complete never runs
+# there, so they leave no gate record by design — the serial Kernel
+# panic lines above are their proof, and no FAIL may follow the
+# fallback (a gate FAIL on slot-a would mean the fallback is sick).
+GATE9C_AFTER="$(ssh_root "wc -l < /persist/dxp4800-boot-gate.jsonl 2>/dev/null || echo 0" || true)"
+GATE9C_BEFORE="$(cat /tmp/scen9c-gatelines-before.log 2>/dev/null || echo 0)"
+[[ "${GATE9C_BEFORE}" =~ ^[0-9]+$ ]] || { echo "FAIL: scenario 9c — gate baseline unreadable (${GATE9C_BEFORE})" >&2; exit 1; }
+[[ "${GATE9C_AFTER}" -gt "${GATE9C_BEFORE}" ]] \
+    || { echo "FAIL: scenario 9c — gate log did not grow beyond baseline (${GATE9C_BEFORE} -> ${GATE9C_AFTER})" >&2; exit 1; }
+ssh_root "python3 - <<PYEOF9C
+import json
+base = ${GATE9C_BEFORE}
+lines = open('/persist/dxp4800-boot-gate.jsonl').read().splitlines()
+new = [json.loads(l) for l in lines[base:] if l.strip()]
+passes = [r for r in new if r.get('result') == 'pass']
+ok = [r for r in passes if r.get('slot') == 'a' and not r.get('counted')]
+fails = [r for r in new if r.get('result') == 'fail']
+print('GATE-9C-NEW total:', len(new), 'passes:', len(passes), 'slot-a-uncounted-pass:', len(ok), 'fails:', len(fails))
+assert new, 'no gate records beyond baseline'
+assert ok, 'no slot-a uncounted pass beyond baseline (fallback gate OK unproven)'
+assert not fails, 'gate FAIL after fallback: %s' % (fails,)
+PYEOF9C" \
+    || { echo "FAIL: scenario 9c — no slot-a gate-OK pass beyond baseline (fallback health unproven)" >&2; exit 1; }
+echo "PASS: scenario 9c — gate log grew with a slot-a uncounted pass beyond baseline (fallback gate OK)"
 # Teardown (test hygiene, NOT recovery — recovery already proven above
 # by SSH-up with zero surgery): restore SITE_RELEASE, clean the panic
 # trial UKI + seed, converge healthy.

@@ -722,6 +722,25 @@ TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
 [[ "${TZ_NOW}" == "Asia/Tokyo" ]] \
     || { echo "FAIL: scenario 1 (M-3) — timedatectl reports '${TZ_NOW}' after restore, want Asia/Tokyo" >&2; exit 1; }
 echo "PASS: scenario 1 (M-3) — TZ restored to Asia/Tokyo with no base redeploy"
+# Item-1 (2026-12-12 review): the live remount rewrite's rw window must
+# be closed verifiably after the round-trip — the slot root is ro again
+# (mount table + btrfs subvol flag), not left writable with a success
+# note. Both converges above took the remount path, so this asserts the
+# verified restore on the live host. Capture-then-grep throughout (never
+# `ssh ... | grep -q`: SC2337 SIGPIPE ban).
+MNT_OPTS="$(ssh_root "findmnt -n -o OPTIONS /" 2>/dev/null || true)"
+case ",${MNT_OPTS}," in
+    *,ro,*) echo "PASS: scenario 1 (M-3) — slot root remounted ro after TZ round-trip" ;;
+    *) echo "FAIL: scenario 1 (M-3) — slot root not remounted ro after TZ round-trip (options: ${MNT_OPTS}; rw window left open)" >&2; exit 1 ;;
+esac
+BTRFS_RO="$(ssh_root "btrfs property get -ts / ro" 2>/dev/null || true)"
+if grep -qi 'ro=false' <<< "${BTRFS_RO}"; then
+    echo "FAIL: scenario 1 (M-3) — btrfs ro flag still cleared after TZ round-trip (${BTRFS_RO}; rw window left open)" >&2
+    exit 1
+fi
+[[ "${BTRFS_RO}" == *"true"* ]] \
+    || { echo "FAIL: scenario 1 (M-3) — btrfs ro flag unreadable after TZ round-trip (${BTRFS_RO})" >&2; exit 1; }
+echo "PASS: scenario 1 (M-3) — slot ro restored + verified after TZ round-trip (mount ro, btrfs ro=true)"
 # Rate-limiter hygiene: boot-1 + threshold + London + restore + scen2 +
 # 2b would be 6 service starts inside StartLimitBurst=5/300s, and the 2b
 # trigger would be refused (dropped path event — the product working as

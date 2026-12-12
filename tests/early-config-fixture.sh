@@ -202,4 +202,53 @@ if [[ "$(id -u)" -ne 0 ]]; then
     export DXP4800_ETC_LOCALTIME="${TMP}/etc-localtime"
 fi
 
+# 9. ro-flag self-heal (item-1, 2026-12-12 review): a cleared btrfs ro
+# flag (power cut inside a converge/early-config rw window) is
+# re-asserted on the next boot even when the zone is already correct —
+# the already path heals too. Stub btrfs/mount shadow any real binaries
+# via PATH; the flag state lives in a file the stub serves.
+seed_generation gen-heal
+rm -f "${TMP}/etc-localtime"
+ln -sfn "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
+mkdir -p "${TMP}/stubbin"
+printf 'ro=false\n' > "${TMP}/btrfs-flag"
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then cat "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then printf 'ro=true\n' > "${TMP}/btrfs-flag"; exit 0; fi
+exit 0
+STUBEOF
+cat > "${TMP}/stubbin/mount" <<STUBEOF
+#!/usr/bin/env bash
+echo "mount \$*" >> "${TMP}/stub-calls"
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/mount"
+PATH_SAVED="${PATH}"
+export PATH="${TMP}/stubbin:${PATH}"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out9" 2>&1 || fail "ro-heal: boot must not fail"
+grep -q "effective timezone already Asia/Tokyo" "${TMP}/out9" \
+    || fail "ro-heal: expected the already-correct path"
+grep -q "slot ro flag restored (rw window healed)" "${TMP}/out9" \
+    || fail "ro-heal: no heal note on the already path"
+grep -q "property set -ts / ro true" "${TMP}/stub-calls" \
+    || fail "ro-heal: ro flag never re-asserted"
+[[ "$(cat "${TMP}/btrfs-flag")" == "ro=true" ]] \
+    || fail "ro-heal: flag still cleared after heal"
+# Flag already true: no heal, no rewrite, boot stays quiet.
+printf 'ro=true\n' > "${TMP}/btrfs-flag"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out9b" 2>&1 || fail "ro-heal-quiet: boot must not fail"
+grep -q "rw window healed" "${TMP}/out9b" \
+    && fail "ro-heal-quiet: must not heal when the flag already reads true"
+grep -q "property set" "${TMP}/stub-calls" \
+    && fail "ro-heal-quiet: must not touch the ro flag when already true"
+export PATH="${PATH_SAVED}"
+
 echo "early-config fixture: ALL OK"

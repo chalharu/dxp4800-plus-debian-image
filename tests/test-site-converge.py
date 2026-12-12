@@ -338,9 +338,10 @@ class ConvergeCase(unittest.TestCase):
         self.assertIn("no-change", proc.stdout)
 
     def test_timezone_link_applied_live(self):
-        # Alpha.14 §2 revised: converge bind-mounts (fixture: copies) the
-        # effective /etc/localtime bytes to the declared zone. The hook
-        # path keeps the test host's real /etc/localtime untouched.
+        # Alpha.14 §2 revised: converge rewrites the effective
+        # /etc/localtime symlink to the declared zone (fixture: scratch
+        # hook path). The hook path keeps the test host's real
+        # /etc/localtime untouched.
         config = self.write_config(base_doc())
         self.assertEqual(self.run_converge(config).returncode, 0)
         hook = os.path.join(self.tmp, "etc-localtime")
@@ -390,7 +391,8 @@ class ConvergeCase(unittest.TestCase):
 
     def test_effective_timezone_fixed_when_writable(self):
         # Alpha.14 §2 revised: a stale /etc/localtime bake gets the
-        # declared bytes (bind in production, copy in fixtures).
+        # declared zone via symlink rewrite (fixture: scratch hook path;
+        # copy fallback only when the hook symlink itself is unusable).
         # The hook path keeps the test host's real /etc/localtime
         # untouched (PM-8: production always reads the real path).
         hook = os.path.join(self.tmp, "etc-localtime")
@@ -415,12 +417,42 @@ class ConvergeCase(unittest.TestCase):
             wanted = fh.read()
         self.assertEqual(hooked, wanted)
 
+    def test_unknown_timezone_fails_closed_with_notify(self):
+        # Item-2 (2026-12-12 review): a declared zone with no zoneinfo on
+        # this host (a typo that still matches the Area/Location shape,
+        # so schema validation passes) fails the converge loud — refused
+        # + notify + failed receipt — instead of converging green over a
+        # stale zone with timers silently on the old zone.
+        import glob as _glob
+        import json as _json
+
+        doc = base_doc()
+        doc["system"]["timezone"] = "Asia/TypoFixture"
+        config = self.write_config(doc)
+        proc = self.run_converge(config)
+        self.assertNotEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        receipts = sorted(
+            _glob.glob(os.path.join(self.state, "receipts", "converge-*-failed.json"))
+        )
+        self.assertTrue(receipts, "no failed receipt for the unknown timezone")
+        with open(receipts[-1], encoding="utf-8") as fh:
+            rec = _json.load(fh)
+        refused = rec.get("refused", [])
+        self.assertTrue(
+            any("unknown zone" in r for r in refused),
+            f"failed receipt refuses nothing about the zone: {refused}",
+        )
+        self.assertIn("notify", rec)
+
     def test_phase_zero_order_network_before_base_and_pull(self):
         # M-1 recovery order: generation swap + early-config replay +
-        # networkd restart run BEFORE base fetch and app pull. A recovery
-        # host with no generation has no declared network yet — fetching
-        # first would fail before the swap that provides it. Assert the
-        # call order hermetically (the live half is scenario 8).
+        # networkd restart run BEFORE the base fetch, the base deploy, and
+        # the app pull. A recovery host with no generation has no declared
+        # network yet — fetching first would fail before the swap that
+        # provides it. Assert the call order hermetically (the live half
+        # is scenario 8). The fetch position is recorded by the
+        # DXP4800_FETCH_LOG hook: asserting only the deploy position
+        # would let a fetch-moved-before-phase-0 regression through.
         import hashlib as _hashlib
         import tarfile as _tarfile
 
@@ -432,6 +464,7 @@ class ConvergeCase(unittest.TestCase):
         os.chmod(stub, 0o755)
         env = dict(self.env)
         env["DXP4800_EARLY_CONFIG_BIN"] = stub
+        env["DXP4800_FETCH_LOG"] = self.calls
         # First converge to establish baseline state.
         config = self.write_config(base_doc())
         proc = subprocess.run(
@@ -466,19 +499,26 @@ class ConvergeCase(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         with open(self.calls, encoding="utf-8") as fh:
             calls = fh.read()
-        # All three phases must have run.
+        # All four phases must have run.
         self.assertIn("early-config replay", calls)
         self.assertIn("restart systemd-networkd.service", calls)
+        self.assertIn("fetch v0.1.0-alpha.99", calls)
         self.assertIn("update-slot --slot auto --image", calls)
         self.assertIn("podman pull", calls)
-        # Order: replay + networkd restart BEFORE base fetch/deploy AND
-        # before the app pull. A pull-before-network order would fail on
-        # a recovery host with no declared network yet.
+        # Order: replay + networkd restart BEFORE base fetch, base
+        # deploy, and the app pull. A pull-before-network order would
+        # fail on a recovery host with no declared network yet — and a
+        # fetch-before-network order would fail the same way, so the
+        # fetch position is asserted too (deploy-only coverage would
+        # miss a fetch moved above phase 0).
         replay_pos = calls.index("early-config replay")
         net_pos = calls.index("restart systemd-networkd.service")
+        fetch_pos = calls.index("fetch v0.1.0-alpha.99")
         slot_pos = calls.index("update-slot --slot auto --image")
         pull_pos = calls.index("podman pull")
         self.assertLess(replay_pos, net_pos, "replay must precede networkd restart")
+        self.assertLess(net_pos, fetch_pos, "networkd restart must precede base fetch")
+        self.assertLess(fetch_pos, slot_pos, "base fetch must precede slot deploy")
         self.assertLess(net_pos, slot_pos, "networkd restart must precede base deploy")
         self.assertLess(net_pos, pull_pos, "networkd restart must precede app pull")
 
