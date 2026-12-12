@@ -250,6 +250,21 @@ jobs:
         run: |
           (cd out && sha256sum dxp4800-host_*.raw dxp4800-host_*.tar.gz > SHA256SUMS)
           cat out/SHA256SUMS
+      - name: List tarball contents once
+        # CI-shortening (review 6, item-8): every content proof below used
+        # to run its own `tar tzf` — each one re-decompresses the multi-GB
+        # gzip from scratch (~1 min a piece). The listing is materialized
+        # ONCE here and every proof greps the same file: identical greps,
+        # identical failure lines, same coverage, less job time. /tmp
+        # persists across steps of this job (same runner). Steps that need
+        # member BYTES (depmod entries, sops probe) still extract them.
+        run: |
+          set -euo pipefail
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          tar tzf "${TARBALL}" > /tmp/tar-list.txt
+          echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
       - name: Verify it87 sensor module in tarball
         # The tarball is the deployment payload: prove the image kernel
         # carries the pinned sensor module with depmod metadata, in exactly
@@ -263,8 +278,9 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          mapfile -t KO_PATHS < <(tar tzf "${TARBALL}" \
-            | grep -E '(^|\./)usr/lib/modules/[^/]+/updates/it87\.ko$' || true)
+          # Listing reused from the "List tarball contents once" step
+          # (review 6, item-8): no re-decompression per proof.
+          mapfile -t KO_PATHS < <(grep -E '(^|\./)usr/lib/modules/[^/]+/updates/it87\.ko$' /tmp/tar-list.txt || true)
           if [[ "${#KO_PATHS[@]}" -ne 1 ]]; then
             echo "error: expected exactly one updates/it87.ko in ${TARBALL}," \
               "found: ${KO_PATHS[*]:-<none>}" >&2
@@ -299,7 +315,7 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          tar tzf "${TARBALL}" > /tmp/tar-list.txt
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
           echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
           for f in usr/lib/systemd/systemd-bless-boot \
                    usr/lib/systemd/system/systemd-bless-boot.service \
@@ -327,8 +343,7 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          tar tzf "${TARBALL}" > /tmp/tar-list.txt
-          echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
           for f in usr/bin/login etc/pam.d/login; do
             if grep -qE "(^|\./)${f}$" /tmp/tar-list.txt; then
               echo "login file present: $(grep -E "(^|\./)${f}$" /tmp/tar-list.txt | head -n 1)"
@@ -367,8 +382,7 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          tar tzf "${TARBALL}" > /tmp/tar-list.txt
-          echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
           for f in usr/sbin/hdparm usr/sbin/sgdisk usr/sbin/partprobe \
                    usr/sbin/zpool usr/bin/lsblk usr/sbin/blkid usr/sbin/blockdev \
                    usr/bin/objcopy usr/sbin/zed usr/lib/systemd/systemd-logind \
@@ -404,8 +418,8 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          tar tzf "${TARBALL}" > /tmp/tar-sops.txt
-          SOPS_PATH="$(grep -E '(^|\./)usr/bin/sops$' /tmp/tar-sops.txt | head -n 1)"
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
+          SOPS_PATH="$(grep -E '(^|\./)usr/bin/sops$' /tmp/tar-list.txt | head -n 1)"
           [[ -n "${SOPS_PATH}" ]] || { echo "error: usr/bin/sops missing from ${TARBALL}" >&2; exit 1; }
           echo "sops entry: ${SOPS_PATH}"
           mkdir -p /tmp/sops-probe
@@ -416,7 +430,7 @@ jobs:
           grep -qF "${SOPS_TAG#v}" /tmp/sops-version.txt \
             || { echo "error: shipped sops does not report ${SOPS_TAG}" >&2; exit 1; }
           echo "shipped sops executes and reports ${SOPS_TAG}"
-          rm -rf /tmp/sops-probe /tmp/sops-version.txt /tmp/tar-sops.txt
+          rm -rf /tmp/sops-probe /tmp/sops-version.txt
       - name: Verify generated locales in tarball
         # Alpha.9 problem 3: every root shell warned 'cannot change locale
         # (en_US.UTF8)' because the image carried no generated locales.
@@ -428,12 +442,12 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          tar tzf "${TARBALL}" > /tmp/tar-locale.txt
-          if grep -qE '(^|\./)usr/lib/locale/locale-archive$' /tmp/tar-locale.txt; then
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
+          if grep -qE '(^|\./)usr/lib/locale/locale-archive$' /tmp/tar-list.txt; then
             echo "locale archive present in ${TARBALL}"
           else
             echo "error: usr/lib/locale/locale-archive missing from ${TARBALL} (locales not generated?)" >&2
-            grep -E 'locale' /tmp/tar-locale.txt >&2 || echo "(no locale entries at all)" >&2
+            grep -E 'locale' /tmp/tar-list.txt >&2 || echo "(no locale entries at all)" >&2
             exit 1
           fi
       - name: Verify ZFS modules in tarball
@@ -448,7 +462,7 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          tar tzf "${TARBALL}" > /tmp/tar-list.txt
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
           mapfile -t ZFSKO < <(grep -E '(^|\./)usr/lib/modules/[^/]+/updates/[^/]+\.ko$' /tmp/tar-list.txt || true)
           echo "updates/ modules in tarball: ${ZFSKO[*]:-<none>}"
           # Capture-then-grep throughout: piping tar/grep output straight
@@ -514,8 +528,8 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          tar tzf "${TARBALL}" > /tmp/tar-tools.txt
-          TOOLBIN="$(grep -E '(^|\./)usr/bin/(gcc|g\+\+|cpp|cc|c\+\+|make|patch)$' /tmp/tar-tools.txt || true)"
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
+          TOOLBIN="$(grep -E '(^|\./)usr/bin/(gcc|g\+\+|cpp|cc|c\+\+|make|patch)$' /tmp/tar-list.txt || true)"
           if [[ -n "${TOOLBIN}" ]]; then
               echo "error: compiler binaries in tarball:" >&2
               echo "${TOOLBIN}" >&2
@@ -686,8 +700,9 @@ jobs:
           # objcopy-from-bundled-UKI initrd path (no loose initrd ships).
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
-          KFILE="$(tar tzf "${TARBALL}" | grep -E '(^|\./)boot/vmlinuz-' | head -n 1)"
-          EFILE="$(tar tzf "${TARBALL}" | grep -E '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' | head -n 1)"
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
+          KFILE="$(grep -E '(^|\./)boot/vmlinuz-' /tmp/tar-list.txt | head -n 1)"
+          EFILE="$(grep -E '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' /tmp/tar-list.txt | head -n 1)"
           [[ -n "${KFILE}" && -n "${EFILE}" ]] \
             || { echo "error: no kernel + bundled UKI in ${TARBALL}" >&2; exit 1; }
           tar -xzf "${TARBALL}" -C "${FIX}" "${KFILE}" "${EFILE}"

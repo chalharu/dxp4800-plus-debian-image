@@ -116,7 +116,9 @@ class ConvergeCase(unittest.TestCase):
         self.calls = os.path.join(self.tmp, "calls.log")
         self._stub("podman", "exit 0\n")
         self._stub("systemctl", "exit 0\n")
-        self._stub("timedatectl", "exit 0\n")
+        # The nudge verifies the effective zone through timedatectl
+        # (review 6, item-4): the stub reports the declared test zone.
+        self._stub("timedatectl", 'echo "Asia/Tokyo"\n')
         self._stub("update-slot", "exit 0\n")
         self._stubsops()
         self.env = dict(os.environ)
@@ -665,7 +667,7 @@ class ConvergeCase(unittest.TestCase):
 
     def test_undetectable_slot_on_btrfs_fails_loud(self):
         # Item-1 (review 5): btrfs-rooted but no detectable slot on a
-        # real (non-hook) run fails loud BEFORE touching anything — a
+        # real (non-hook) run fails loud BEFORE touching the slot — a
         # cleared flag plus a direct-rewrite success can never ride
         # along silently. The host clock link stays byte-identical.
         import glob as _glob
@@ -742,6 +744,209 @@ class ConvergeCase(unittest.TestCase):
         self.assertIsNone(_slot("root=/dev/sda1 ro\n"))
         self.assertIsNone(_slot(""))
         self.assertIsNone(_sc._tz_slot_subvol("/nonexistent-cmdline-xyz"))
+
+    def test_root_fs_tristate_findmnt_outage_is_unknown(self):
+        # Review 6, item-2: a findmnt outage must never read as "not
+        # btrfs" — with both sources blind the answer is unknown (the
+        # callers fail loud on unknown), and /proc/mounts alone still
+        # detects a btrfs root when findmnt dies.
+        import site_converge as _sc
+
+        orig_findmnt = _sc._tz_findmnt_field
+        orig_mounts = _sc._tz_proc_mounts_field
+        try:
+            _sc._tz_findmnt_field = lambda _f: ""
+            _sc._tz_proc_mounts_field = lambda _i: ""
+            self.assertEqual(_sc._tz_root_fs(), "unknown")
+            self.assertFalse(_sc._tz_btrfs_root())
+            _sc._tz_proc_mounts_field = lambda _i: "btrfs"
+            self.assertEqual(_sc._tz_root_fs(), "btrfs")
+            self.assertTrue(_sc._tz_btrfs_root())
+            _sc._tz_findmnt_field = lambda _f: "ext4"
+            _sc._tz_proc_mounts_field = lambda _i: ""
+            self.assertEqual(_sc._tz_root_fs(), "other")
+        finally:
+            _sc._tz_findmnt_field = orig_findmnt
+            _sc._tz_proc_mounts_field = orig_mounts
+
+    def test_cmdline_hook_ignored_without_allow_env(self):
+        # Review 6, item-7: DXP4800_CMDLINE is a fixture hook gated by
+        # ALLOW_ENV — without it the detector always reads the real
+        # /proc/cmdline, so environment can never redirect slot
+        # detection on a real host.
+        import site_converge as _sc
+
+        env, _ = self._stub_slot_detection(
+            "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n"
+        )
+        env.pop("DXP4800_ALLOW_ENV", None)
+        old_path, old_cmd = os.environ.get("PATH"), os.environ.get("DXP4800_CMDLINE")
+        try:
+            os.environ["PATH"] = env["PATH"]
+            os.environ["DXP4800_CMDLINE"] = env["DXP4800_CMDLINE"]
+            # The real /proc/cmdline names no @slot-* on a CI runner, so
+            # no slot may be detected despite the hook file naming one.
+            self.assertIsNone(_sc._tz_slot_topmount())
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+            if old_cmd is None:
+                os.environ.pop("DXP4800_CMDLINE", None)
+            else:
+                os.environ["DXP4800_CMDLINE"] = old_cmd
+
+    def test_garbage_flag_answer_heals_never_trusts(self):
+        # Review 6, item-2: only an exact ro=true counts as already-ro.
+        # A garbage answer (rc 0, unparseable) must take the heal path —
+        # and, once re-asserted and verified, report the heal.
+        import glob as _glob
+        import json as _json
+
+        env, flag_path = self._stub_slot_detection(
+            "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n"
+        )
+        stubbin = os.path.join(self.tmp, "slotstub")
+        with open(os.path.join(stubbin, "btrfs"), "w") as fh:
+            fh.write("#!/usr/bin/env bash\n")
+            # A lying-then-truthful detector: the first read is garbage
+            # (rc 0, unparseable), the set heals, later reads verify.
+            fh.write('if [[ "$1 $2" == "property get" ]]; then cat "' + flag_path + '"; exit 0; fi\n')
+            fh.write('if [[ "$1 $2" == "property set" ]]; then ')
+            fh.write(f'printf \'ro=true\\n\' > "{flag_path}"; exit 0; fi\n')
+            fh.write("exit 0\n")
+        os.chmod(os.path.join(stubbin, "btrfs"), 0o755)
+        with open(flag_path, "w") as fh:
+            fh.write("ro=maybe\n")
+        config = self.write_config(base_doc())
+        self.assertEqual(self.run_converge(config, env=env).returncode, 0)
+        # Second run is the fast path: garbage must not read as already-ro.
+        proc = self.run_converge(config, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        receipts = sorted(
+            _glob.glob(os.path.join(self.state, "receipts", "converge-*-nochange.json"))
+        )
+        self.assertTrue(receipts)
+        with open(receipts[-1], encoding="utf-8") as fh:
+            self.assertIn("re-asserted", _json.load(fh).get("notes", []).__str__())
+
+    def test_direct_rewrite_directory_fails_loud(self):
+        # Review 6, item-5: a directory at the link path must never
+        # count as "fixed" — the read-back refuses anything but the
+        # declared symlink chain.
+        import site_converge as _sc
+
+        zone = "/usr/share/zoneinfo/Asia/Tokyo"
+        linkdir = os.path.join(self.tmp, "localtime-dir")
+        os.makedirs(linkdir)
+        ok, note, rebounded = _sc._tz_direct_rewrite(
+            linkdir, zone, zone, "Asia/Tokyo", False, ""
+        )
+        self.assertFalse(ok, "directory must fail loud on a real path")
+        self.assertIn("direct rewrite failed", note)
+        self.assertFalse(rebounded)
+        self.assertTrue(os.path.isdir(linkdir), "directory must be untouched")
+
+    def test_nudge_rejects_stale_zone_display(self):
+        # Review 6, item-4: a repaired link with timedated still showing
+        # the old zone is a failure (refused + notify + failed receipt),
+        # never a success receipt over a stale display.
+        import glob as _glob
+        import json as _json
+
+        config = self.write_config(base_doc())
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        hook = os.path.join(self.tmp, "etc-localtime")
+        os.remove(hook)
+        with open("/usr/share/zoneinfo/UTC", "rb") as fh:
+            utc = fh.read()
+        with open(hook, "wb") as fh:
+            fh.write(utc)
+        stale = os.path.join(self.bin, "timedatectl-stale")
+        with open(stale, "w") as fh:
+            fh.write("#!/usr/bin/env bash\n")
+            fh.write('echo "timedatectl $@" >> "' + self.calls + '"\n')
+            fh.write('echo "Etc/UTC"\n')
+        os.chmod(stale, 0o755)
+        env = dict(self.env)
+        env["DXP4800_TIMEDATECTL_BIN"] = stale
+        proc = self.run_converge(config, env=env)
+        self.assertNotEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        failed = sorted(
+            _glob.glob(os.path.join(self.state, "receipts", "converge-*-failed.json"))
+        )
+        self.assertTrue(failed, "stale timedated display must fail loud")
+        with open(failed[-1], encoding="utf-8") as fh:
+            rec = _json.load(fh)
+        self.assertTrue(
+            any("read-back mismatch" in r for r in rec.get("refused", [])),
+            rec.get("refused"),
+        )
+        self.assertIn("notify", rec)
+
+    def test_nudge_rejects_failed_restart(self):
+        # Review 6, item-4: an unchecked try-restart rc used to ride
+        # along silently — now a nonzero rc fails loud.
+        import glob as _glob
+
+        shaky = os.path.join(self.bin, "systemctl-shaky")
+        with open(shaky, "w") as fh:
+            fh.write("#!/usr/bin/env bash\n")
+            fh.write('echo "systemctl $@" >> "' + self.calls + '"\n')
+            fh.write('if [[ "$*" == *"try-restart"* ]]; then exit 3; fi\n')
+            fh.write("exit 0\n")
+        os.chmod(shaky, 0o755)
+        config = self.write_config(base_doc())
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        hook = os.path.join(self.tmp, "etc-localtime")
+        os.remove(hook)
+        with open("/usr/share/zoneinfo/UTC", "rb") as fh:
+            utc = fh.read()
+        with open(hook, "wb") as fh:
+            fh.write(utc)
+        env = dict(self.env)
+        env["DXP4800_SYSTEMCTL_BIN"] = shaky
+        proc = self.run_converge(config, env=env)
+        self.assertNotEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        failed = sorted(
+            _glob.glob(os.path.join(self.state, "receipts", "converge-*-failed.json"))
+        )
+        self.assertTrue(failed, "failed try-restart must fail loud")
+
+    def test_umount_residual_is_loud(self):
+        # Review 6, item-6: a umount that leaves the topmount behind
+        # (retry + lazy both fail) is a loud failure, never a noted
+        # warning over a writable slot.
+        import site_converge as _sc
+
+        stubbin = os.path.join(self.tmp, "umountstub")
+        os.makedirs(stubbin, exist_ok=True)
+        for name in ("umount",):
+            with open(os.path.join(stubbin, name), "w") as fh:
+                fh.write("#!/usr/bin/env bash\nexit 1\n")
+            os.chmod(os.path.join(stubbin, name), 0o755)
+        mp = os.path.join(self.tmp, "tzswap-fake")
+        os.makedirs(mp, exist_ok=True)
+        mounts = os.path.join(self.tmp, "mounts")
+        with open(mounts, "w") as fh:
+            fh.write(f"/dev/vda2 {mp} btrfs rw,relatime 0 0\n")
+        old_path = os.environ.get("PATH")
+        try:
+            os.environ["PATH"] = stubbin + os.pathsep + (old_path or "")
+            ok, detail = _sc._tz_umount_tree(mp, mounts_path=mounts)
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        self.assertFalse(ok, "residual topmount must be loud")
+        self.assertIn("residual", detail)
+        # Clean unmount still verifies.
+        ok, _detail = _sc._tz_umount_tree(
+            os.path.join(self.tmp, "tzswap-absent"), mounts_path=mounts
+        )
+        self.assertTrue(ok)
 
     def test_phase_zero_order_network_before_base_and_pull(self):
         # M-1 recovery order: generation swap + early-config replay +

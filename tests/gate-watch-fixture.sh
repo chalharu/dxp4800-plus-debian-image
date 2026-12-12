@@ -96,4 +96,36 @@ STUB_RC=2 run_watch
 grep -q "cursor held\|died before enqueue\|cursor held for retry" "${TMP}/out" \
     || fail "sender-death: no hold diagnosis"
 
+# 6. a FAIL before the degraded record is NOT consumed (review 6,
+# item-7): the cursor stays (mailed marker), the degraded story goes
+# out exactly once, and the later rollback counts every FAIL.
+: > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
+rec fail "cannot import ZFS pool 'tank'" false boot-complete
+rec pass "early-config: no usable system-persist generation" true early-config
+rec fail "no usable system-persist generation with a declaration present" false boot-complete
+printf '{"index": 0, "pending": false}' > "${CURSOR}"
+run_watch
+grep -q "degraded boot (image defaults" "${CALLS}" \
+    || fail "pre-fail: degraded story not mailed from mixed window"
+[[ "$(cursor_index)" == "0" ]] \
+    || fail "pre-fail: cursor must hold for the pending fails (got $(cursor_index))"
+python3 -c "import json; assert json.load(open('${CURSOR}')).get('degraded_mailed_to') == 1" \
+    || fail "pre-fail: mailed marker must record the degraded position"
+# A second run with no new records must not re-mail the degraded story
+# (one --subject line per mail; the body echoes its own event line).
+run_watch
+[[ "$(grep -c -- "--subject DXP4800 gate: degraded" "${CALLS}")" == "1" ]] \
+    || fail "pre-fail: degraded story mailed twice"
+[[ "$(cursor_index)" == "0" ]] \
+    || fail "pre-fail: cursor must still hold (got $(cursor_index))"
+# The later pass recovers with BOTH fails counted.
+rec pass "blessed via systemd-bless-boot" false boot-complete
+run_watch
+grep -q "recovered on slot a" "${CALLS}" \
+    || fail "pre-fail: pending fails lost their rollback mail"
+grep -q "failed boots: 2" "${CALLS}" \
+    || fail "pre-fail: rollback must count both fails"
+[[ "$(cursor_index)" == "4" ]] \
+    || fail "pre-fail: cursor must reach end after rollback (got $(cursor_index))"
+
 echo "gate-watch fixture: ALL OK"

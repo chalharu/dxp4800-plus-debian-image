@@ -393,6 +393,121 @@ grep -q "slot ro flag restored (toggle healed)" "${TMP}/out14" \
     || fail "ro-heal-nogen: heal must run with no generation"
 [[ "$(cat "${TMP}/btrfs-flag")" == "ro=true" ]] \
     || fail "ro-heal-nogen: flag still cleared after heal"
+
+# 15. directory at the link path (review 6, item-5): ln -sfn succeeds
+# by nesting inside the directory (rc 0) while the effective path
+# stays a directory — the read-back must refuse it (FAILED serial +
+# degraded gate), never "fixed".
+seed_generation gen-dir
+rm -f "${TMP}/etc-localtime"
+mkdir -p "${TMP}/etc-localtime"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out15" 2>&1 || fail "tz-dir: boot must not fail"
+[[ -d "${TMP}/etc-localtime" && ! -L "${TMP}/etc-localtime" ]] \
+    || fail "tz-dir: directory form must be untouched"
+grep -q "FAILED to fix effective timezone Asia/Tokyo" "${TMP}/out15" \
+    || fail "tz-dir: no FAILED note"
+grep -q "fixed effective timezone to Asia/Tokyo" "${TMP}/out15" \
+    && fail "tz-dir: must not print a fake fixed note"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "tz-dir: gate log must stay degraded-visible"
+grep -q 'FAILED to fix effective timezone' <<< "${_last_gate}" \
+    || fail "tz-dir: gate reason must name the repair failure"
+rm -rf "${TMP}/etc-localtime"
+
+# 16. garbage flag answer is unknown and leans loud (review 6,
+# item-2): only an exact ro=true counts as already-ro. The get stub
+# answers garbage with rc 0, so the heal path must not claim quiet —
+# FAILED serial plus degraded gate, never a silent skip.
+seed_generation gen-garbage
+rm -f "${TMP}/etc-localtime"
+ln -sfn "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then echo "ro=maybe"; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then printf 'ro=true\n' > "${TMP}/btrfs-flag"; exit 0; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out16" 2>&1 || fail "ro-garbage: boot must not fail"
+grep -q "FAILED to read slot ro flag (unexpected answer" "${TMP}/out16" \
+    || fail "ro-garbage: no FAILED note for garbage answer"
+grep -q "slot ro flag restored" "${TMP}/out16" \
+    && fail "ro-garbage: must not print a fake restored note"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "ro-garbage: gate log must stay degraded-visible"
+
+# 17. invalid timezone is gate-visible (review 6, item-3): the serial
+# alone used to be the only trace while the final record claimed a
+# clean applied generation.
+seed_generation gen-badtz
+printf '../../etc/evil\n' > "${SYS_PERSIST}/gen-badtz/timezone"
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then printf 'ro=true\n'; exit 0; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out17" 2>&1 || fail "tz-invalid: boot must not fail"
+grep -q "invalid timezone" "${TMP}/out17" \
+    || fail "tz-invalid: no invalid note"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "tz-invalid: gate log must stay degraded-visible"
+grep -q 'invalid timezone' <<< "${_last_gate}" \
+    || fail "tz-invalid: gate reason must name the invalid zone"
+grep -q '"generation": "gen-badtz"' <<< "${_last_gate}" \
+    || fail "tz-invalid: degraded record keeps the applied generation"
+
+# 18. undetectable root filesystem is unknown and leans loud (review 6,
+# item-2): both findmnt and the /proc/mounts fallback blind. The
+# fixture blinds both via PATH stubs (findmnt fails, awk answers
+# empty); the flag state is then unprovable — FAILED serial plus
+# degraded gate, never a silent skip.
+seed_generation gen-unknown
+rm -f "${TMP}/etc-localtime"
+ln -sfn "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
+cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+exit 1
+STUBEOF
+cat > "${TMP}/stubbin/awk" <<STUBEOF
+#!/usr/bin/env bash
+echo "awk \$*" >> "${TMP}/stub-calls"
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/findmnt" "${TMP}/stubbin/awk"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out18" 2>&1 || fail "root-unknown: boot must not fail"
+grep -q "FAILED to detect root filesystem" "${TMP}/out18" \
+    || fail "root-unknown: no FAILED note"
+grep -q "slot ro flag restored" "${TMP}/out18" \
+    && fail "root-unknown: must not print a fake restored note"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "root-unknown: gate log must stay degraded-visible"
+rm -f "${TMP}/stubbin/awk"
+cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; else echo "ro,relatime"; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/findmnt"
 export PATH="${PATH_SAVED}"
 
 echo "early-config fixture: ALL OK"
