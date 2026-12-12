@@ -866,6 +866,7 @@ check_grep updater/site_converge.py 'cached zone until restarted' "converger doc
 check_grep updater/site_converge.py 'unknown zone' "unknown timezone fails closed with refuse+notify (item-2, no stale-zone success)"
 check_grep tests/test-site-converge.py 'test_unknown_timezone_fails_closed' "invalid-TZ negative test proves fail-closed (item-2)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'rw window healed' "early-config re-asserts the ro flag every boot (power-cut window heals, item-1)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'boot slot state' "early-config records the boot mount+flag baseline (pre-window remount diagnosis)"
 check_grep tests/early-config-fixture.sh 'ro-heal' "early-config fixture proves ro self-heal on the already path (item-1)"
 check_grep tests/qemu-gitops-test.sh 'btrfs ro flag still cleared' "gitops TZ round-trip asserts verified ro restore (mount + btrfs flag, item-1)"
 check_grep updater/site_converge.py 'Boot-completeness replay' "converger replays early-config into /run after swapping the generation (healed boots are reachable)"

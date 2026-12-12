@@ -282,6 +282,17 @@ if [[ -f "${GEN_DIR}/timezone" ]]; then
     fi
 fi
 
+# Boot slot-state record (2026-12-12: the pre-window baseline for the
+# remount-restore diagnosis — proves whether / booted ro and whether
+# the subvol flag is set, before any window opens).
+_boot_opts="$(findmnt -n -o OPTIONS / 2>/dev/null || echo unknown)"
+_boot_ro="no-btrfs-in-PATH"
+if command -v btrfs >/dev/null 2>&1; then
+    _boot_ro="$(btrfs property get -ts / ro 2>/dev/null || echo unknown)"
+fi
+echo "dxp4800-early-config: boot slot state (mount[/]=${_boot_opts} btrfs[${_boot_ro}])"
+echo "dxp4800-early-config: boot slot state (mount[/]=${_boot_opts} btrfs[${_boot_ro}])" > /dev/console 2>/dev/null || true
+
 if compgen -G "${GEN_DIR}/userdb/*.user" > /dev/null; then
     # nss-systemd merges /run/userdb (runtime counterpart of /etc/userdb).
     # Name lookups are served from these drop-ins directly, but uid/gid

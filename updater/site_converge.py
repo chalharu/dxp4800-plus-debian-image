@@ -1045,6 +1045,30 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 flag = f"spawn-failed:{exc}"
         return f"mount[/]={mount_opts} btrfs[{flag}]"
 
+    def _tz_btrfs_ops_state() -> str:
+        """btrfs-internal blockers (balance/scrub) for the failure detail.
+
+        A running balance/scrub can refuse the remount independently of
+        any writable fd; capture both states (truncated) so that hypothesis
+        dies with evidence instead of lingering. Failure path only.
+        """
+        if shutil.which("btrfs") is None:
+            return "no-btrfs-in-PATH"
+        parts: list[str] = []
+        for argv in (["balance", "status", "/"], ["scrub", "status", "/"]):
+            try:
+                probe = subprocess.run(
+                    ["btrfs", *argv],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                out = (probe.stdout or probe.stderr or "").strip().replace("\n", " ")
+                parts.append(f"{argv[0]}={out[:120] or f'rc={probe.returncode}'}")
+            except OSError as exc:
+                parts.append(f"{argv[0]}-spawn-failed:{exc}")
+        return "; ".join(parts)
+
     def _tz_restore_slot_readonly() -> tuple[bool, str]:
         """Restore the slot ro after the live TZ rewrite; (ok, detail).
 
@@ -1085,7 +1109,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             _time.sleep(1)
         if _tz_root_ro_verified():
             return (True, detail)
-        return (False, detail + f" holders: {_tz_remount_blockers()}")
+        return (False, detail + f" holders: {_tz_remount_blockers()} btrfsops: {_tz_btrfs_ops_state()}")
 
     want_link = f"/usr/share/zoneinfo/{want_tz}"
     tz_drifted = not _tz_bytes_match()
