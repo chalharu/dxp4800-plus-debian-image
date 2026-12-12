@@ -637,7 +637,8 @@ STUBEOF
     grep -q '"degraded": true' <<< "${_last_gate}" \
         || fail "topmount-residual: gate log must stay degraded-visible"
     # 22. unverifiable: findmnt blind AND the mounts table unreadable
-    # (a directory here, so awk errors) — loud, never "gone".
+    # (a nonexistent path here, so every awk errors the same way) —
+    # loud, never "gone". A wherever-it-fails table proves nothing.
     cat > "${TMP}/stubbin/findmnt" <<STUBEOF
 #!/usr/bin/env bash
 echo "findmnt \$*" >> "${TMP}/stub-calls"
@@ -646,8 +647,7 @@ if [[ "\$*" == *"SOURCE"* ]]; then echo "/dev/vda2"; exit 0; fi
 exit 1
 STUBEOF
     chmod +x "${TMP}/stubbin/findmnt"
-    mkdir -p "${TMP}/mounts-dir"
-    export DXP4800_PROC_MOUNTS="${TMP}/mounts-dir"
+    export DXP4800_PROC_MOUNTS="${TMP}/mounts-nonexistent"
     : > "${TMP}/stub-calls"
     rm -rf "${RUN}"
     mkdir -p "${RUN}"
