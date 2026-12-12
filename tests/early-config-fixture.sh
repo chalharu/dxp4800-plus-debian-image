@@ -233,7 +233,7 @@ mkdir -p "${RUN}"
 "${EARLY}" > "${TMP}/out9" 2>&1 || fail "ro-heal: boot must not fail"
 grep -q "effective timezone already Asia/Tokyo" "${TMP}/out9" \
     || fail "ro-heal: expected the already-correct path"
-grep -q "slot ro flag restored (rw window healed)" "${TMP}/out9" \
+grep -q "slot ro flag restored (toggle healed)" "${TMP}/out9" \
     || fail "ro-heal: no heal note on the already path"
 grep -q "property set -ts / ro true" "${TMP}/stub-calls" \
     || fail "ro-heal: ro flag never re-asserted"
@@ -245,7 +245,7 @@ printf 'ro=true\n' > "${TMP}/btrfs-flag"
 rm -rf "${RUN}"
 mkdir -p "${RUN}"
 "${EARLY}" > "${TMP}/out9b" 2>&1 || fail "ro-heal-quiet: boot must not fail"
-grep -q "rw window healed" "${TMP}/out9b" \
+grep -q "toggle healed" "${TMP}/out9b" \
     && fail "ro-heal-quiet: must not heal when the flag already reads true"
 grep -q "property set" "${TMP}/stub-calls" \
     && fail "ro-heal-quiet: must not touch the ro flag when already true"

@@ -691,8 +691,9 @@ echo "PASS: scenario 1 — disabled borg timer stays down"
     || { echo "FAIL: scenario 1 (PB-1) — smart boot-want service not declaration-enabled" >&2; exit 1; }
 echo "PASS: scenario 1 — smart boot-want service enabled (generator wants)"
 # M-3 revised (2026-12-12): declaration-only TZ edit takes effect with no
-# base redeploy (generation-canonical symlink via live remount rewrite,
-# even on ro slots; v257 single-readlink display, no bind file).
+# base redeploy (generation-canonical symlink via private top-level
+# mount — /'s mount table is never touched, so there is no rw window
+# to restore and no remount,ro to wedge).
 # Round-trip Asia/Tokyo -> Europe/London -> Asia/Tokyo, proving
 # timedatectl follows the generation without a reboot or redeploy
 # (schema requires Area/Location form, so bare UTC is not a valid
@@ -722,12 +723,13 @@ TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
 [[ "${TZ_NOW}" == "Asia/Tokyo" ]] \
     || { echo "FAIL: scenario 1 (M-3) — timedatectl reports '${TZ_NOW}' after restore, want Asia/Tokyo" >&2; exit 1; }
 echo "PASS: scenario 1 (M-3) — TZ restored to Asia/Tokyo with no base redeploy"
-# Item-1 (2026-12-12 review): the live remount rewrite's rw window must
-# be closed verifiably after the round-trip — the slot root is ro again
-# (mount table + btrfs subvol flag), not left writable with a success
-# note. Both converges above took the remount path, so this asserts the
-# verified restore on the live host. Capture-then-grep throughout (never
-# `ssh ... | grep -q`: SC2337 SIGPIPE ban).
+# Item-1 (2026-12-12 review): the TZ rewrite must leave the slot ro —
+# the flag re-asserted (verified by the rewrite itself) and / never
+# remounted (the top-level approach touches only a private mount, so
+# there is no rw window to close and nothing to wedge). Assert both
+# the mount table (ro, i.e. / was never remounted) and the btrfs
+# subvol flag (ro=true) on the live host. Capture-then-grep throughout
+# (never `ssh ... | grep -q`: SC2337 SIGPIPE ban).
 MNT_OPTS="$(ssh_root "findmnt -n -o OPTIONS /" 2>/dev/null || true)"
 case ",${MNT_OPTS}," in
     *,ro,*) echo "PASS: scenario 1 (M-3) — slot root remounted ro after TZ round-trip" ;;

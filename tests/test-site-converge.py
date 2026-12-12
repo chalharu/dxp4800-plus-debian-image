@@ -444,32 +444,32 @@ class ConvergeCase(unittest.TestCase):
         )
         self.assertIn("notify", rec)
 
-    def test_remount_blocker_scan_names_holders(self):
-        # The remount-blocker scan (item-1 restore diagnostics) must see
-        # writable fds, deleted-but-open files, and shared writable
-        # mmaps — otherwise a stuck remount reports "none-found" and the
-        # next failure is undiagnosable again.
-        import mmap as _mmap
+    def test_slot_subvol_parses_uki_rootflags(self):
+        # The top-level TZ rewrite gates on the booted slot parsed from
+        # the UKI cmdline (same field boot-complete reads): slot roots
+        # take the topmount path, everything else the direct rewrite.
         import tempfile as _tempfile
 
         import site_converge as _sc
 
-        d = _tempfile.mkdtemp(prefix="blockers-")
-        self.addCleanup(shutil.rmtree, d, True)
-        with open(os.path.join(d, "writable.txt"), "w") as fh:
-            fh.write("x")
-            fh.flush()
-            with open(os.path.join(d, "gone.txt"), "w"):
-                os.remove(os.path.join(d, "gone.txt"))
-                with open(os.path.join(d, "shared.bin"), "wb") as fh_init:
-                    fh_init.write(b"\0" * 4096)
-                with open(os.path.join(d, "shared.bin"), "r+b") as fh3, _mmap.mmap(
-                    fh3.fileno(), 4096, access=_mmap.ACCESS_WRITE
-                ):
-                    out = _sc._tz_remount_blockers(d)
-        self.assertIn("writable.txt", out, out)
-        self.assertIn("gone.txt", out, out)
-        self.assertIn("shared.bin", out, out)
+        def _slot(cmdline: str):
+            with _tempfile.NamedTemporaryFile("w", delete=False) as fh:
+                fh.write(cmdline)
+                path = fh.name
+            self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+            return _sc._tz_slot_subvol(path)
+
+        self.assertEqual(
+            _slot("root=LABEL=x rootflags=subvol=@slot-a,degraded ro console=ttyS0\n"),
+            "@slot-a",
+        )
+        self.assertEqual(
+            _slot("root=LABEL=x rootflags=subvol=@slot-b,degraded ro\n"),
+            "@slot-b",
+        )
+        self.assertIsNone(_slot("root=/dev/sda1 ro\n"))
+        self.assertIsNone(_slot(""))
+        self.assertIsNone(_sc._tz_slot_subvol("/nonexistent-cmdline-xyz"))
 
     def test_phase_zero_order_network_before_base_and_pull(self):
         # M-1 recovery order: generation swap + early-config replay +

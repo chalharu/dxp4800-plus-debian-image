@@ -259,14 +259,17 @@ file stays the direct zoneinfo symlink: v257 `timedated` resolves
 fallback (proven 2026-12-11: a byte-identical regular file shows
 `timedatectl ''`, so a bind-mounted file can never display). Every
 boot (early-config) and every converge rewrites the symlink to the
-declared zoneinfo; on a read-only slot through a brief rw remount of
-`/` that is VERIFIED closed afterwards (a failed restore fails the
-converge loud — never a success note over a writable root; a power
-cut inside the window is healed by early-config's every-boot ro
-re-assert, also loud). A declared zone with no zoneinfo on the host
-(a typo that still matches the `Area/Location` shape) fails closed:
-refused + notify + failed receipt, never a green run over a stale
-zone. Converge then restarts `systemd-timedated` (load-bearing, not
+declared zoneinfo through a private top-level btrfs mount
+(`subvolid=5`, update.sh's proven pattern): the slot's ro flag is
+toggled through that rw view, so `/`'s own mount table is never
+touched — there is no rw window on `/` to restore and no
+`remount,ro` that the running system can refuse (a remount-based
+design was proven unworkable in-guest 2026-12-12: persistent EBUSY
+with no attributable holder). The rewrite verifies the flag reads
+back `ro=true` plus the link bytes, fail-closed (refused + notify) on
+any mismatch; a declared zone with no zoneinfo on the host fails
+closed the same way instead of converging green over a stale zone.
+Converge then restarts `systemd-timedated` (load-bearing, not
 a courtesy: the daemon serves a cached zone until restarted — proven
 2026-12-12, when correct link bytes still showed the old zone) and
 restarts the declaration timers to re-evaluate their schedules. The base bake (direct

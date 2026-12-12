@@ -33,6 +33,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -924,192 +925,137 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     # Fixture or production symlink text (absolute: valid from /etc and
     # from any hook dir; v257 single-readlink display needs a symlink,
     # never a bind-mounted file — proven 2026-12-11).
-    def _tz_root_ro_verified() -> bool:
-        """True only when / is provably read-only (mount opts + btrfs flag).
+    def _tz_slot_topmount() -> tuple[str, str] | None:
+        """(device, slot) for the top-level rewrite, or None (not a slot).
 
-        Item-1 (2026-12-12 review): a remount that silently fails must
-        never read as "ro restored" — the rw window the live TZ rewrite
-        opens has to close verifiably, or the converge fails loud (never
-        a fake success note). Fixtures (non-root, overlay /) cannot
-        remount: the mount table decides, and a btrfs query that errors
-        (non-btrfs fs) is not a signal — only an explicit ro=false is.
+        A real slot is btrfs-rooted with the booted slot named on the
+        kernel cmdline (UKI rootflags). Anything else (fixtures with a
+        hook path, dev machines, non-btrfs images) takes the direct
+        rewrite instead — no top-level mount is attempted there.
         """
+        if shutil.which("btrfs") is None:
+            return None
         try:
-            with open("/proc/mounts", encoding="utf-8") as fh:
-                for line in fh:
-                    parts = line.split()
-                    if len(parts) >= 4 and parts[1] == "/":
-                        if "ro" not in parts[3].split(","):
-                            return False
-                        break
-                else:
-                    return False
-        except OSError:
-            return False
-        if shutil.which("btrfs") is not None:
-            try:
-                probe = subprocess.run(
-                    ["btrfs", "property", "get", "-ts", "/", "ro"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-            except OSError:
-                probe = None
-            if (
-                probe is not None
-                and probe.returncode == 0
-                and "false" in (probe.stdout or "").lower()
-            ):
-                return False
-        return True
-
-    def _tz_make_slot_writable() -> tuple[bool, bool, str]:
-        """Brief rw window for the live TZ rewrite (no base redeploy).
-
-        The ro state is the btrfs subvolume property — a mount remount
-        alone cannot clear it (proven 2026-12-11). Order matters
-        (proven 2026-12-12: the flag CANNOT be cleared through a ro
-        mount — `btrfs property set` dies EROFS there): remount rw
-        FIRST, then clear the subvol flag (same toggle update.sh uses
-        for deploys), then the caller rewrites.
-        Returns (remounted, flag_cleared, detail): detail carries the
-        tool outputs (truncated) so a failed toggle is diagnosable
-        instead of silent. The caller verifies the restore closes the
-        window (item-1); a power cut inside the window is healed by
-        early-config's every-boot re-assert.
-        """
-        detail = ""
-        remounted = False
-        try:
-            remount = subprocess.run(
-                ["mount", "-o", "remount,rw", "/"],
+            probe = subprocess.run(
+                ["findmnt", "-n", "-o", "FSTYPE", "/"],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            detail += (
-                f"remount,rw rc={remount.returncode} "
-                f"err={(remount.stderr or '').strip()[:160]}; "
-            )
-            remounted = remount.returncode == 0
-        except OSError as exc:
-            detail += f"remount spawn failed: {exc}; "
-            return (False, False, detail)
-        cleared = False
-        if shutil.which("btrfs") is not None:
-            try:
-                probe = subprocess.run(
-                    ["btrfs", "property", "set", "-ts", "/", "ro", "false"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                detail += (
-                    f"btrfs rc={probe.returncode} "
-                    f"err={(probe.stderr or '').strip()[:160]}"
-                )
-                cleared = probe.returncode == 0
-            except OSError as exc:
-                detail += f"btrfs spawn failed: {exc}"
-        else:
-            detail += "no-btrfs-in-PATH"
-            cleared = True
-        return (remounted, cleared, detail)
-
-    def _tz_ro_state_detail() -> str:
-        """One-line ro state (mount opts + btrfs flag) for loud notes."""
-        try:
-            with open("/proc/mounts", encoding="utf-8") as fh:
-                mount_opts = "no-/-entry"
-                for line in fh:
-                    parts = line.split()
-                    if len(parts) >= 4 and parts[1] == "/":
-                        mount_opts = parts[3]
-                        break
+            if (probe.stdout or "").strip() != "btrfs":
+                return None
         except OSError:
-            mount_opts = "mounts-unreadable"
-        flag = "no-btrfs-in-PATH"
-        if shutil.which("btrfs") is not None:
-            try:
-                probe = subprocess.run(
-                    ["btrfs", "property", "get", "-ts", "/", "ro"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                flag = (probe.stdout or "").strip().replace("\n", " ")[:80] or (
-                    f"rc={probe.returncode}"
-                )
-            except OSError as exc:
-                flag = f"spawn-failed:{exc}"
-        return f"mount[/]={mount_opts} btrfs[{flag}]"
+            return None
+        slot = _tz_slot_subvol()
+        if not slot:
+            return None
+        try:
+            probe = subprocess.run(
+                ["findmnt", "-n", "-o", "SOURCE", "/"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            dev = (probe.stdout or "").strip().split()
+            if not dev:
+                return None
+            return (dev[0], slot)
+        except OSError:
+            return None
 
-    def _tz_btrfs_ops_state() -> str:
-        """btrfs-internal blockers (balance/scrub) for the failure detail.
+    def _tz_rewrite_via_topmount(dev: str, slot: str) -> tuple[bool, str]:
+        """Rewrite /etc/localtime through a private top-level mount.
 
-        A running balance/scrub can refuse the remount independently of
-        any writable fd; capture both states (truncated) so that hypothesis
-        dies with evidence instead of lingering. Failure path only.
+        The btrfs ro flag cannot be cleared through the ro-mounted /
+        itself (EROFS, proven 2026-12-12), and remounting / rw leaves a
+        restore the running system can refuse (EBUSY with no attributable
+        holder — fd+mmap+deleted scan clean across runs, no btrfs
+        balance/scrub activity). So /'s mount table is never touched
+        here at all: mount the top level (subvolid=5, always rw) at a
+        private dir, toggle the slot flag through it (update.sh's proven
+        in-guest pattern), swap the link, verify flag+bytes, unmount.
+        Returns (ok, detail); ok requires the flag re-asserted AND the
+        bytes to match (fail-closed: anything less is a loud failure at
+        the call site).
         """
-        if shutil.which("btrfs") is None:
-            return "no-btrfs-in-PATH"
-        parts: list[str] = []
-        for argv in (["balance", "status", "/"], ["scrub", "status", "/"]):
+        mp = tempfile.mkdtemp(prefix="tzswap-", dir=RUN_DIR)
+        detail = f"dev={dev} slot={slot}; "
+        try:
+            mnt = subprocess.run(
+                ["mount", "-o", "subvolid=5", dev, mp],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if mnt.returncode != 0:
+                return (
+                    False,
+                    detail + f"topmount failed rc={mnt.returncode} err={(mnt.stderr or '').strip()[:160]}",
+                )
             try:
-                probe = subprocess.run(
-                    ["btrfs", *argv],
+                target = os.path.join(mp, slot, "etc", "localtime")
+                clear = subprocess.run(
+                    ["btrfs", "property", "set", "-ts", f"{mp}/{slot}", "ro", "false"],
                     capture_output=True,
                     text=True,
                     check=False,
                 )
-                out = (probe.stdout or probe.stderr or "").strip().replace("\n", " ")
-                parts.append(f"{argv[0]}={out[:120] or f'rc={probe.returncode}'}")
-            except OSError as exc:
-                parts.append(f"{argv[0]}-spawn-failed:{exc}")
-        return "; ".join(parts)
-
-    def _tz_restore_slot_readonly() -> tuple[bool, str]:
-        """Restore the slot ro after the live TZ rewrite; (ok, detail).
-
-        Item-1: best-effort restore is not enough — when the caller
-        opened an rw window and ok is False (root left writable), the
-        converge fails loud instead of recording success. The ro
-        remount is retried (an EBUSY transient from a concurrent writer
-        must not wedge a valid rewrite into a loud failure); detail
-        carries the last remount stderr so a persistent refusal (e.g.
-        target is busy) is diagnosable instead of silent.
-        """
-        import time as _time
-
-        detail = ""
-        if shutil.which("btrfs") is not None:
-            with contextlib.suppress(OSError):
-                subprocess.run(
-                    ["btrfs", "property", "set", "-ts", "/", "ro", "true"],
-                    capture_output=True,
-                    check=False,
-                )
-        for _attempt in range(5):
-            try:
-                remount = subprocess.run(
-                    ["mount", "-o", "remount,ro", "/"],
+                if clear.returncode != 0:
+                    return (
+                        False,
+                        detail + f"flag clear failed rc={clear.returncode} err={(clear.stderr or '').strip()[:160]}",
+                    )
+                try:
+                    if os.path.islink(target) or os.path.exists(target):
+                        os.remove(target)
+                    os.symlink(want_link, target)
+                except OSError as exc:
+                    return (False, detail + f"link rewrite failed: {exc}")
+                restore = subprocess.run(
+                    ["btrfs", "property", "set", "-ts", f"{mp}/{slot}", "ro", "true"],
                     capture_output=True,
                     text=True,
                     check=False,
                 )
-                detail = (
-                    f"remount,ro rc={remount.returncode} "
-                    f"err={(remount.stderr or '').strip()[:200]}"
+                if restore.returncode != 0:
+                    return (
+                        False,
+                        detail + f"flag restore failed rc={restore.returncode} err={(restore.stderr or '').strip()[:160]}",
+                    )
+                get = subprocess.run(
+                    ["btrfs", "property", "get", "-ts", f"{mp}/{slot}", "ro"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
                 )
-            except OSError as exc:
-                detail = f"remount spawn failed: {exc}"
-            if _tz_root_ro_verified():
-                return (True, detail)
-            _time.sleep(1)
-        if _tz_root_ro_verified():
-            return (True, detail)
-        return (False, detail + f" holders: {_tz_remount_blockers()} btrfsops: {_tz_btrfs_ops_state()}")
+                if (get.stdout or "").strip() != "ro=true":
+                    return (
+                        False,
+                        detail + f"flag verify failed ({(get.stdout or '').strip()[:80] or f'rc={get.returncode}'})",
+                    )
+                try:
+                    with open(target, "rb") as fh:
+                        current = fh.read()
+                    with open(want_target, "rb") as fh:
+                        want = fh.read()
+                except OSError as exc:
+                    return (False, detail + f"bytes verify failed: {exc}")
+                if current != want:
+                    return (False, detail + "bytes mismatch after rewrite")
+                return (True, detail + "link swapped + flag ro + bytes verified")
+            finally:
+                try:
+                    um = subprocess.run(
+                        ["umount", mp], capture_output=True, text=True, check=False
+                    )
+                    if um.returncode != 0:
+                        err(
+                            f"tzswap umount failed (noted, reboot clears): {(um.stderr or '').strip()[:160]}"
+                        )
+                except OSError as exc:
+                    err(f"tzswap umount spawn failed (noted): {exc}")
+        finally:
+            shutil.rmtree(mp, ignore_errors=True)
 
     want_link = f"/usr/share/zoneinfo/{want_tz}"
     tz_drifted = not _tz_bytes_match()
@@ -1171,15 +1117,15 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             drifted.append(f"timers:{','.join(sorted(timer_drifted))}")
         if not drifted:
             if tz_drifted:
-                # Live repair on the quiet path via symlink rewrite; on a
-                # read-only slot through a brief rw remount (no redeploy).
+                # Live repair on the quiet path: a real slot rewrites via
+                # a private top-level mount (no / remount at all); fixtures
+                # and non-slot roots rewrite the symlink directly.
                 # Fixture copy fallback ONLY for the test-hook path (never
                 # the real /etc/localtime: host converges run with
                 # ALLOW_ENV=1 and must not rewrite the runner's clock).
                 # Item-2 (fail-closed): a declared zone with no zoneinfo on
                 # this host is a failed converge (refused + notify), never
-                # a quiet note over a stale zone. Item-1: an rw window we
-                # opened must close verifiably, or the run fails loud.
+                # a quiet note over a stale zone.
                 try:
                     if not os.path.isfile(want_target):
                         return _fail(
@@ -1191,57 +1137,49 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         os.environ.get("DXP4800_ALLOW_ENV") == "1"
                         and tz_etc_link != "/etc/localtime"
                     )
+                    # Slot rewrite via a private top-level mount (no /
+                    # remount at all); fixtures/dev/ext4 take the direct
+                    # symlink rewrite with the hook copy fallback.
+                    _slot_mount = None if _hook else _tz_slot_topmount()
                     try:
-                        if os.path.islink(tz_etc_link) or os.path.exists(tz_etc_link):
-                            os.remove(tz_etc_link)
-                        os.symlink(want_link, tz_etc_link)
-                        receipt["notes"].append(
-                            f"effective timezone fixed on quiet path: {want_tz}"
-                        )
-                    except OSError:
-                        _remounted, _cleared, _rw_detail = _tz_make_slot_writable()
-                        _entered_rw = _remounted and _cleared
-                        _ro_restore_failed = False
-                        try:
+                        if _slot_mount is None:
                             if os.path.islink(tz_etc_link) or os.path.exists(tz_etc_link):
                                 os.remove(tz_etc_link)
                             os.symlink(want_link, tz_etc_link)
                             receipt["notes"].append(
-                                f"effective timezone fixed on quiet path via remount: {want_tz}"
+                                f"effective timezone fixed on quiet path: {want_tz}"
                             )
-                        except OSError as _exc2:
-                            if _hook:
-                                try:
-                                    with open(want_target, "rb") as _src:
-                                        _bytes = _src.read()
-                                    with open(tz_etc_link, "wb") as _dst:
-                                        _dst.write(_bytes)
-                                    receipt["notes"].append(
-                                        f"effective timezone copied on quiet path "
-                                        f"(fixture fallback): {want_tz}"
-                                    )
-                                except OSError as _exc3:
-                                    receipt["notes"].append(
-                                        f"effective timezone fix failed on quiet path: {_exc3} "
-                                        f"(want {want_tz}; rw window: {_rw_detail})"
-                                    )
-                            else:
-                                receipt["notes"].append(
-                                    f"effective timezone fix failed on quiet path: {_exc2} "
-                                    f"(want {want_tz}; rw window: {_rw_detail})"
+                        else:
+                            _ok, _detail = _tz_rewrite_via_topmount(*_slot_mount)
+                            if not _ok:
+                                return _fail(
+                                    f"effective timezone fix failed on quiet path: {_detail} "
+                                    f"(want {want_tz})",
+                                    "dxp4800 converge failed (timezone)",
                                 )
-                        finally:
-                            if _entered_rw:
-                                _restored, _restore_detail = _tz_restore_slot_readonly()
-                                if not _restored:
-                                    _ro_restore_failed = True
-                        if _ro_restore_failed:
-                            return _fail(
-                                "slot ro restore failed after TZ rewrite "
-                                f"window ({_tz_ro_state_detail()}; "
-                                f"open: {_rw_detail}; close: {_restore_detail}; "
-                                "fail-closed)",
-                                "dxp4800 converge failed (timezone)",
+                            receipt["notes"].append(
+                                f"effective timezone fixed on quiet path via topmount (no / remount): {want_tz}"
+                            )
+                    except OSError as _exc2:
+                        if _hook:
+                            try:
+                                with open(want_target, "rb") as _src:
+                                    _bytes = _src.read()
+                                with open(tz_etc_link, "wb") as _dst:
+                                    _dst.write(_bytes)
+                                receipt["notes"].append(
+                                    f"effective timezone copied on quiet path "
+                                    f"(fixture fallback): {want_tz}"
+                                )
+                            except OSError as _exc3:
+                                receipt["notes"].append(
+                                    f"effective timezone fix failed on quiet path: {_exc3} "
+                                    f"(want {want_tz})"
+                                )
+                        else:
+                            receipt["notes"].append(
+                                f"effective timezone fix failed on quiet path: {_exc2} "
+                                f"(want {want_tz})"
                             )
                 except OSError as exc:
                     receipt["notes"].append(
@@ -1589,9 +1527,10 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         # 2026-12-12: declaration-only edits land with no base redeploy).
         # The slot file stays the direct zoneinfo symlink (v257 timedated
         # single-readlink display; bind-mounted files show empty —
-        # proven 2026-12-11). Direct rewrite; on a read-only slot through
-        # a brief rw remount (always restored ro). Fixture copy fallback
-        # ONLY for the test-hook path, never the real /etc/localtime.
+        # proven 2026-12-11). On a real slot the rewrite goes through a
+        # private top-level mount (no / remount at all); elsewhere the
+        # direct rewrite applies. Fixture copy fallback ONLY for the
+        # test-hook path, never the real /etc/localtime.
         want_target = f"/usr/share/zoneinfo/{want_tz}"
         want_link = f"/usr/share/zoneinfo/{want_tz}"
         if os.environ.get("DXP4800_ALLOW_ENV") == "1":
@@ -1615,15 +1554,12 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             os.symlink(want_link, etc_link)
 
         tz_rebound = False
-        _ro_restore_failed = False
-        _restore_detail = ""
         if "timezone" in changed or not _tz_bytes_match():
             zone_file = want_target
             # Item-2 (fail-closed): a declared zone with no zoneinfo on
             # this host fails the converge (refused + notify) — a "live
             # skipped" note over a stale zone would leave timers on the
-            # old zone with no signal. Item-1: verify the rw-window
-            # restore; fail loud when the root is left writable.
+            # old zone with no signal.
             if not os.path.isfile(zone_file):
                 return _fail(
                     f"system.timezone: unknown zone {want_tz} "
@@ -1634,23 +1570,19 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 os.environ.get("DXP4800_ALLOW_ENV") == "1"
                 and etc_link != "/etc/localtime"
             )
-            try:
-                _tz_symlink_rewrite()
-                receipt["notes"].append(
-                    f"effective timezone fixed: {want_tz}"
-                )
-                tz_rebound = True
-            except OSError:
-                _remounted, _cleared, _rw_detail = _tz_make_slot_writable()
-                _entered_rw = _remounted and _cleared
-                _ro_restore_failed = False
+            # Slot rewrite via a private top-level mount (no / remount
+            # at all — /'s mount table is never touched, so there is no
+            # rw window to restore and no remount,ro to wedge); fixtures
+            # and non-slot roots take the direct symlink rewrite.
+            _slot_mount = None if _hook else _tz_slot_topmount()
+            if _slot_mount is None:
                 try:
                     _tz_symlink_rewrite()
                     receipt["notes"].append(
-                        f"effective timezone fixed via remount: {want_tz}"
+                        f"effective timezone fixed: {want_tz}"
                     )
                     tz_rebound = True
-                except OSError as _exc2:
+                except OSError as _exc:
                     if _hook:
                         try:
                             with open(want_target, "rb") as _src:
@@ -1665,23 +1597,25 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         except OSError as _exc3:
                             receipt["notes"].append(
                                 f"effective timezone fix failed: {_exc3} "
-                                f"(want {want_tz}; rw window: {_rw_detail})"
+                                f"(want {want_tz})"
                             )
                     else:
                         receipt["notes"].append(
-                            f"effective timezone fix failed: {_exc2} "
-                            f"(want {want_tz}; rw window: {_rw_detail})"
+                            f"effective timezone fix failed: {_exc} "
+                            f"(want {want_tz})"
                         )
-                finally:
-                    if _entered_rw:
-                        _restored, _restore_detail = _tz_restore_slot_readonly()
-                        if not _restored:
-                            _ro_restore_failed = True
-                # No early return here: the timedated nudge + timer
-                # re-zone below still run when the link is correct, so a
-                # stuck mount does not also wedge the zone stale. The
-                # mount problem stays loud via the failed receipt after
-                # the nudge — never a fake success.
+            else:
+                _ok, _detail = _tz_rewrite_via_topmount(*_slot_mount)
+                if not _ok:
+                    return _fail(
+                        f"effective timezone fix failed: {_detail} "
+                        f"(want {want_tz})",
+                        "dxp4800 converge failed (timezone)",
+                    )
+                receipt["notes"].append(
+                    f"effective timezone fixed via topmount (no / remount): {want_tz}"
+                )
+                tz_rebound = True
         if tz_rebound:
             # Re-evaluate consumers of the zone: timedated serves a
             # cached zone until restarted (proven 2026-12-12: correct
@@ -1714,14 +1648,6 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     if probe.returncode == 0:
                         run_cmd([SYSTEMCTL, "restart", _unit], f"re-zone {_unit}")
                         receipt["notes"].append(f"timer re-zoned: {_unit}")
-        if _ro_restore_failed:
-            return _fail(
-                "slot ro restore failed after TZ rewrite "
-                f"window ({_tz_ro_state_detail()}; "
-                f"open: {_rw_detail}; close: {_restore_detail}; "
-                "fail-closed)",
-                "dxp4800 converge failed (timezone)",
-            )
         # Changed timers take effect without a reboot: the wants symlinks
         # only fire at timers.target, so start explicitly those that are not
         # already active. LOUD: a timer that cannot start is a failed
@@ -1847,114 +1773,21 @@ def store_usage_percent(path: str = "/var/lib/containers") -> int | None:
     return round(100 * usage.used / usage.total)
 
 
-def _tz_remount_blockers(root: str = "/") -> str:
-    """Name processes holding `root` writable (best effort, capped).
+def _tz_slot_subvol(cmdline_path: str = "/proc/cmdline") -> str | None:
+    """Booted slot subvol (@slot-a/@slot-b) from kernel rootflags.
 
-    A stuck `remount,ro` (EBUSY) fails the verified restore; this
-    names the holder so the next CI failure carries the cause
-    instead of a bare "target is busy". Only runs on the failure
-    path. Same-filesystem neighbours that never block a remount
-    of / (/persist state, /efi, /run, virtual fss) are skipped; so
-    is read-only access — only O_WRONLY/O_RDWR fds and shared
-    writable mmaps on `root` count (deleted-but-open files count
-    too: the kernel still refuses the remount for them).
+    The updater bakes rootflags=subvol=@slot-<x> into every UKI cmdline
+    (boot-complete parses the same field); a host without it is not a
+    slot and takes the direct rewrite instead.
     """
-    skip_prefixes = ("/proc", "/sys", "/dev", "/run", "/persist", "/efi")
-
-    def _on_root(pid: str, fd: str, target: str) -> bool:
-        # Deleted-but-open files keep blocking the remount, but the
-        # path no longer stats — resolve the device through the fd
-        # itself (O_PATH needs no access rights).
-        if not target.startswith("/"):
-            return False
-        if target.startswith(skip_prefixes):
-            return False
-        try:
-            handle = os.open(f"/proc/{pid}/fd/{fd}", os.O_PATH | os.O_CLOEXEC)
-        except OSError:
-            return False
-        try:
-            return os.fstat(handle).st_dev == root_dev
-        except OSError:
-            return False
-        finally:
-            with contextlib.suppress(OSError):
-                os.close(handle)
-
-    def _on_root_path(path: str) -> bool:
-        # Maps entries have no fd to resolve through (and a deleted
-        # mmap shows a bare "(deleted)" tail, unattributable here —
-        # the fd scan above covers the deleted case).
-        if not path.startswith("/") or path.startswith(skip_prefixes):
-            return False
-        try:
-            return os.stat(path).st_dev == root_dev
-        except OSError:
-            return False
-
-    def _flags_writable(flags_line: str) -> bool:
-        try:
-            return (int(flags_line.strip().split(":")[1].strip(), 8) & 0o3) != 0
-        except (ValueError, IndexError):
-            return False
-
     try:
-        root_dev = os.stat(root).st_dev
+        with open(cmdline_path, encoding="utf-8") as fh:
+            cmdline = fh.read()
     except OSError:
-        return "stat-root-failed"
-    try:
-        pids = [p for p in os.listdir("/proc") if p.isdigit()]
-    except OSError:
-        return "proc-unreadable"
-    hits: list[str] = []
-    for pid in pids:
-        try:
-            with open(f"/proc/{pid}/comm", encoding="utf-8") as fh:
-                comm = fh.read().strip()
-        except OSError:
-            continue
-        try:
-            fds = os.listdir(f"/proc/{pid}/fd")
-        except OSError:
-            continue
-        for fd in fds:
-            try:
-                target = os.readlink(f"/proc/{pid}/fd/{fd}")
-            except OSError:
-                continue
-            if not _on_root(pid, fd, target):
-                continue
-            try:
-                with open(f"/proc/{pid}/fdinfo/{fd}", encoding="utf-8") as fh:
-                    info = fh.read()
-            except OSError:
-                continue
-            mode = ""
-            for line in info.splitlines():
-                if line.startswith("flags:"):
-                    mode = line
-                    break
-            if _flags_writable(mode):
-                hits.append(f"{pid}/{comm}:fd:{target[:120]}")
-                if len(hits) >= 64:
-                    return "; ".join(hits)
-        # Shared writable mmaps also refuse the remount (no fd
-        # access mode involved): lines like
-        # `7f00-7f01 rw-s ... /path`.
-        try:
-            with open(f"/proc/{pid}/maps", encoding="utf-8") as fh:
-                maps = fh.read()
-        except OSError:
-            continue
-        for line in maps.splitlines():
-            parts = line.split()
-            if len(parts) < 6 or "s" not in parts[1][:4] or "w" not in parts[1][:4]:
-                continue
-            if _on_root_path(parts[-1]):
-                hits.append(f"{pid}/{comm}:map:{parts[-1][:120]}")
-                if len(hits) >= 64:
-                    return "; ".join(hits)
-    return "; ".join(hits) if hits else "none-found"
+        return None
+    match = re.search(r"subvol=@slot-(a|b)(?![a-z])", cmdline)
+    return f"@slot-{match.group(1)}" if match else None
+
 
 def prune_oldest_first(
     run: callable,
