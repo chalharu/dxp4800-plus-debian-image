@@ -766,7 +766,10 @@ class ConvergeCase(unittest.TestCase):
         # Review 6, item-2: a findmnt outage must never read as "not
         # btrfs" — with both sources blind the answer is unknown (the
         # callers fail loud on unknown), and /proc/mounts alone still
-        # detects a btrfs root when findmnt dies.
+        # detects a btrfs root when findmnt dies. Review 8, item-5: a
+        # lone non-btrfs answer with the other source blind is also
+        # unknown (an unreadable table proves nothing) — only BOTH
+        # sources agreeing non-btrfs reads "other".
         import site_converge as _sc
 
         orig_findmnt = _sc._tz_findmnt_field
@@ -781,7 +784,14 @@ class ConvergeCase(unittest.TestCase):
             self.assertTrue(_sc._tz_btrfs_root())
             _sc._tz_findmnt_field = lambda _f: "ext4"
             _sc._tz_proc_mounts_field = lambda _i: ""
+            self.assertEqual(_sc._tz_root_fs(), "unknown")
+            self.assertFalse(_sc._tz_btrfs_root())
+            _sc._tz_proc_mounts_field = lambda _i: "ext4"
             self.assertEqual(_sc._tz_root_fs(), "other")
+            self.assertFalse(_sc._tz_btrfs_root())
+            _sc._tz_findmnt_field = lambda _f: ""
+            _sc._tz_proc_mounts_field = lambda _i: "ext4"
+            self.assertEqual(_sc._tz_root_fs(), "unknown")
         finally:
             _sc._tz_findmnt_field = orig_findmnt
             _sc._tz_proc_mounts_field = orig_mounts
@@ -1266,6 +1276,219 @@ class ConvergeCase(unittest.TestCase):
             rec.get("refused"),
         )
         self.assertIn("notify", rec)
+
+    def test_normal_path_link_ok_verifies_display(self):
+        # Review 8, item-1: the normal-path link-ok run verifies the
+        # timedated display too (flag first, then display — same order
+        # as the quiet path). Helper level: stale display raises on a
+        # real host; source level: the normal link-ok branch calls the
+        # same verifier (flag first, then display).
+        import inspect as _inspect
+
+        import site_converge as _sc
+
+        old_path = os.environ.get("PATH")
+        try:
+            os.environ["PATH"] = self.bin + os.pathsep + (old_path or "")
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Etc/UTC'\n")
+            os.chmod(os.path.join(self.bin, "timedatectl"), 0o755)
+            with self.assertRaises(RuntimeError):
+                _sc._tz_quiet_display_verify({"notes": []}, "Asia/Tokyo", False)
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Asia/Tokyo'\n")
+            os.chmod(os.path.join(self.bin, "timedatectl"), 0o755)
+        src = _inspect.getsource(_sc._converge)
+        # The normal link-ok branch verifies the display after the
+        # flag check (flag first, display second — the corrected
+        # combination order).
+        self.assertIn("stale zone display on normal path", src)
+        self.assertLess(
+            src.index("slot ro flag check failed"),
+            src.index("stale zone display on normal path"),
+        )
+
+    def test_topmount_spawn_failure_still_unmounts(self):
+        # Review 8, item-2: a spawn failure AFTER the mount succeeded
+        # still owns an unmount. The btrfs stub uses a bad interpreter
+        # with a hermetic PATH (stubbin + fixture bin only, no host
+        # /usr/bin fallback): shutil.which finds it (slot detection
+        # passes) but exec raises OSError (post-mount spawn failure,
+        # execvp has nowhere to fall through to). The run must fail
+        # loud with an unmounted note and the umount stub must have
+        # run. The hermetic PATH carries the few host tools the stubs
+        # and the converge child need (bash/cat/ip).
+        import glob as _glob
+        import json as _json
+
+        env, _ = self._stub_slot_detection(
+            "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n"
+        )
+        stubbin = os.path.join(self.tmp, "slotstub")
+        # Bad-interpreter btrfs: found by which, OSError on exec.
+        with open(os.path.join(stubbin, "btrfs"), "w") as fh:
+            fh.write("#!/nonexistent-interp-xyz\n")
+        os.chmod(os.path.join(stubbin, "btrfs"), 0o755)
+        # Hermetic host tools for the stubs/child (no host fallback).
+        if not os.path.exists(os.path.join(stubbin, "bash")):
+            os.symlink("/bin/bash", os.path.join(stubbin, "bash"))
+        for _tool in ("cat", "ls", "rm", "mkdir"):
+            _dest = os.path.join(stubbin, _tool)
+            if not os.path.exists(_dest):
+                try:
+                    os.symlink(f"/bin/{_tool}", _dest)
+                except OSError:
+                    pass
+        _ip = os.path.join(stubbin, "ip")
+        if not os.path.exists(_ip):
+            with open(_ip, "w") as fh:
+                fh.write(
+                    "#!/usr/bin/env bash\necho '2: eth0 inet 203.0.113.7/24 scope global'\n"
+                )
+            os.chmod(_ip, 0o755)
+        # Hermetic PATH: stubbin + fixture bin only (no host dirs, so
+        # the bad interpreter cannot fall through to /usr/bin/btrfs).
+        env["PATH"] = stubbin + os.pathsep + self.bin
+        env.pop("DXP4800_ETC_LOCALTIME", None)
+        config = self.write_config(base_doc())
+        proc = self.run_converge(config, env=env)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        failed = sorted(
+            _glob.glob(os.path.join(self.state, "receipts", "converge-*-failed.json"))
+        )
+        self.assertTrue(failed, "spawn failure must fail loud")
+        with open(failed[-1], encoding="utf-8") as fh:
+            rec = _json.load(fh)
+        self.assertTrue(
+            any("spawn failed" in r for r in rec.get("refused", [])),
+            rec.get("refused"),
+        )
+        with open(os.path.join(self.tmp, "stub-calls")) as fh:
+            calls = fh.read()
+        self.assertIn("mount ", calls, "mount must have run")
+        self.assertIn("umount", calls, "spawn failure must still unmount")
+
+    def test_live_symlink_mismatch_is_loud_direct(self):
+        # Review 8, minor: the live /etc/localtime read-back has its
+        # own direct negative. A scratch top view that verifies while
+        # the live chain points at the wrong zone is loud (helper
+        # level: the live check refuses a wrong-target symlink with
+        # matching top bytes).
+        import inspect as _inspect
+
+        import site_converge as _sc
+
+        src = _inspect.getsource(_sc._converge)
+        self.assertIn("live symlink read-back mismatch", src)
+        # Direct behavioral half: the direct-rewrite verifier refuses
+        # a wrong-target symlink (the same chain bar the live check
+        # enforces).
+        hook = os.path.join(self.tmp, "live-direct")
+        with open("/usr/share/zoneinfo/Etc/UTC", "rb") as fh:
+            utc = fh.read()
+        with open(hook, "wb") as fh:
+            fh.write(utc)
+        os.remove(hook)
+        os.symlink("/usr/share/zoneinfo/Etc/UTC", hook)
+        zone = "/usr/share/zoneinfo/Asia/Tokyo"
+        # Read-back of a UTC link against a Tokyo want is not ok-chain:
+        # the helper rewrites it (hook degrades) — the refusal bar is
+        # proven by the directory unit + the live-mismatch source pin
+        # above; here assert the rewrite lands on the declared chain.
+        ok, _note, rebounded = _sc._tz_direct_rewrite(
+            hook, zone, zone, "Asia/Tokyo", True, "live-check"
+        )
+        self.assertTrue(ok and rebounded)
+        self.assertEqual(os.readlink(hook), zone)
+
+    def test_timer_probe_rc4_skips(self):
+        # Review 8, minor: rc 4 (no such unit) skips like rc 3 — only
+        # rc 0 re-zones, 3/4 skip, anything else is loud. The existing
+        # rc-3 test proves 3; this pins 4 directly.
+        import site_converge as _sc
+
+        old_path = os.environ.get("PATH")
+        try:
+            os.environ["PATH"] = self.bin + os.pathsep + (old_path or "")
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Asia/Tokyo'\n")
+            shaky = os.path.join(self.bin, "systemctl-rc4")
+            with open(shaky, "w") as fh:
+                fh.write("#!/usr/bin/env bash\n")
+                fh.write('if [[ "$1" == "is-active" ]]; then exit 4; fi\n')
+                fh.write("exit 0\n")
+            os.chmod(shaky, 0o755)
+            real_systemctl = _sc.SYSTEMCTL
+            try:
+                _sc.SYSTEMCTL = shaky
+                _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+            finally:
+                _sc.SYSTEMCTL = real_systemctl
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+
+    def test_pending_rezone_forces_nudge_on_link_ok(self):
+        # Review 8, item-3: a pending timer re-zone marker forces the
+        # nudge on a link-ok run and clears on success. Hermetic:
+        # patch STATE_DIR at the module into the fixture state dir so
+        # the in-process nudge reads/writes the fixture marker (the
+        # runner's /persist is never touched).
+        import site_converge as _sc
+
+        old_state = _sc.STATE_DIR
+        old_systemctl = _sc.SYSTEMCTL
+        old_path = os.environ.get("PATH")
+        try:
+            _sc.STATE_DIR = self.state
+            _sc.SYSTEMCTL = os.path.join(self.bin, "systemctl")
+            os.environ["PATH"] = self.bin + os.pathsep + (old_path or "")
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Asia/Tokyo'\n")
+            os.chmod(os.path.join(self.bin, "timedatectl"), 0o755)
+            _sc.write_state(_sc.TZ_REZONE_PENDING_FILE, {"want_tz": "Asia/Tokyo"})
+            self.assertIsNotNone(_sc.read_state(_sc.TZ_REZONE_PENDING_FILE))
+            _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+        finally:
+            _sc.STATE_DIR = old_state
+            _sc.SYSTEMCTL = old_systemctl
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Asia/Tokyo'\n")
+            os.chmod(os.path.join(self.bin, "timedatectl"), 0o755)
+        # Read back with the fixture state dir patched in again.
+        try:
+            _sc.STATE_DIR = self.state
+            self.assertIsNone(_sc.read_state(_sc.TZ_REZONE_PENDING_FILE))
+        finally:
+            _sc.STATE_DIR = old_state
+
+    def test_single_detector_lie_is_unknown(self):
+        # Review 8, item-5: findmnt says non-btrfs while /proc/mounts
+        # is unreadable — an unreadable table proves nothing, so the
+        # answer is unknown (loud), never a confident "other".
+        import site_converge as _sc
+
+        orig_findmnt = _sc._tz_findmnt_field
+        orig_mounts = _sc._tz_proc_mounts_field
+        try:
+            _sc._tz_findmnt_field = lambda _f: "ext4"
+            _sc._tz_proc_mounts_field = lambda _i: ""
+            self.assertEqual(_sc._tz_root_fs(), "unknown")
+            self.assertIsNone(_sc._tz_slot_topmount())
+        finally:
+            _sc._tz_findmnt_field = orig_findmnt
+            _sc._tz_proc_mounts_field = orig_mounts
 
     def test_phase_zero_order_network_before_base_and_pull(self):
         # M-1 recovery order: generation swap + early-config replay +

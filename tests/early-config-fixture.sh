@@ -693,4 +693,91 @@ grep -q '"degraded": true' <<< "${_last_gate}" \
     || fail "detector-disagree: gate log must stay degraded-visible"
 export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts"
 
+# 24. invalid zone + failed flag heal compose in ONE degraded record
+# (review 8, item-4): the flag heal runs first, the TZ reason second —
+# the heal never masks the TZ reason. A single record carries both.
+seed_generation gen-composed
+printf '../../etc/evil\n' > "${SYS_PERSIST}/gen-composed/timezone"
+rm -f "${TMP}/etc-localtime"
+ln -sfn "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
+printf 'ro=false\n' > "${TMP}/btrfs-flag"
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then cat "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then exit 3; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs"
+printf '/dev/vda2 / btrfs rw,relatime 0 0\n' > "${TMP}/proc-mounts"
+export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts"
+cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; else echo "ro,relatime"; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/findmnt"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out24" 2>&1 || fail "tz-heal-composed: boot must not fail"
+grep -q "invalid timezone" "${TMP}/out24" \
+    || fail "tz-heal-composed: no invalid note"
+grep -q "FAILED to restore slot ro flag" "${TMP}/out24" \
+    || fail "tz-heal-composed: no heal FAILED note"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "tz-heal-composed: gate log must stay degraded-visible"
+grep -q 'invalid timezone' <<< "${_last_gate}" \
+    || fail "tz-heal-composed: gate reason must name the invalid zone"
+grep -q 'restore FAILED' <<< "${_last_gate}" \
+    || fail "tz-heal-composed: gate reason must keep the heal failure (no masking)"
+grep -q '"generation": "gen-composed"' <<< "${_last_gate}" \
+    || fail "tz-heal-composed: degraded record keeps the applied generation"
+
+# 25. lone non-btrfs detector with the other blind is unknown
+# (review 8, item-5): findmnt says ext4 while the mounts table is
+# unreadable — an unreadable table proves nothing, so the answer is
+# unknown (FAILED + degraded), never a quiet non-btrfs skip over an
+# unchecked flag.
+seed_generation gen-loneother
+rm -f "${TMP}/etc-localtime"
+ln -sfn "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
+export DXP4800_PROC_MOUNTS="${TMP}/mounts-nonexistent"
+cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "ext4"; else echo "rw,relatime"; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/findmnt"
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then printf 'ro=true\n'; exit 0; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out25" 2>&1 || fail "lone-other: boot must not fail"
+grep -q "FAILED to detect root filesystem" "${TMP}/out25" \
+    || fail "lone-other: no FAILED note for the lone-other unknown"
+grep -q "slot ro flag restored" "${TMP}/out25" \
+    && fail "lone-other: must not print a fake restored note"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "lone-other: gate log must stay degraded-visible"
+export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts"
+# Restore the btrfs-agreeing findmnt stub for any later runs.
+cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; else echo "ro,relatime"; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/findmnt"
+
 echo "early-config fixture: ALL OK"

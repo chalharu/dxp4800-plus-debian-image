@@ -147,16 +147,31 @@ _tz_root_fstype() {
     local _fstype="" _fallback=""
     _fstype="$(findmnt -n -o FSTYPE / 2>/dev/null || true)"
     _fallback="$(awk '$2 == "/" {print $3; exit}' "${MOUNTS_FILE}" 2>/dev/null || true)"
-    if [[ -n "${_fstype}" && -n "${_fallback}" && "${_fstype}" != "${_fallback}" ]]; then
-        # Review 7, item-5: disagreeing detectors are unknown, never
-        # a confident answer over a lying findmnt.
+    if [[ -n "${_fstype}" && -n "${_fallback}" ]]; then
+        if [[ "${_fstype}" != "${_fallback}" ]]; then
+            # Review 7, item-5: disagreeing detectors are unknown, never
+            # a confident answer over a lying findmnt.
+            printf ''
+            return
+        fi
+        printf '%s' "${_fstype}"
+        return
+    fi
+    # Review 8, item-5: a lone non-btrfs answer with the other
+    # source blind is unknown — an unreadable table proves
+    # nothing, so a single "other" can never bless a quiet skip
+    # over an unchecked flag. A lone btrfs answer still reads
+    # btrfs (the loud path: the heal block runs).
+    local _lone="${_fstype}${_fallback}"
+    if [[ -z "${_lone}" ]]; then
         printf ''
         return
     fi
-    if [[ -z "${_fstype}" ]]; then
-        _fstype="${_fallback}"
+    if [[ "${_lone}" == "btrfs" ]]; then
+        printf 'btrfs'
+        return
     fi
-    printf '%s' "${_fstype}"
+    printf ''
 }
 if command -v btrfs >/dev/null 2>&1; then
     _root_fstype="$(_tz_root_fstype)"
@@ -374,8 +389,14 @@ _tz_topmount_rewrite() { # $1 = want_link (absolute zoneinfo path)
     _top_detail="dev=${_dev} slot=${_slot}; "
     _rc=1
     if _out="$(mount -o subvolid=5 "${_dev}" "${_mp}" 2>&1)"; then
-        if _out="$(btrfs property set -ts "${_mp}/${_slot}" ro false 2>&1)"; then
-            if _out="$(ln -sfn "$1" "${_mp}/${_slot}/etc/localtime" 2>&1)"; then
+        # Review 8, item-5: a directory at the link path makes plain
+        # `ln -sfn` succeed by nesting INSIDE it (rc 0) while the
+        # effective path stays a directory — refuse before touching
+        # it, never pollute the slot with a nested link.
+        if [[ -d "${_mp}/${_slot}/etc/localtime" && ! -L "${_mp}/${_slot}/etc/localtime" ]]; then
+            _top_detail="${_top_detail}link path is a directory (refusing to nest); "
+        elif _out="$(btrfs property set -ts "${_mp}/${_slot}" ro false 2>&1)"; then
+            if _out="$(ln -sfnT "$1" "${_mp}/${_slot}/etc/localtime" 2>&1 || ln -sfn "$1" "${_mp}/${_slot}/etc/localtime" 2>&1)"; then
                 if _out="$(btrfs property set -ts "${_mp}/${_slot}" ro true 2>&1)"; then
                     # Minor (review 5): the read-back needs its rc too — a
                     # failed get is unknown, not verified.
@@ -620,13 +641,20 @@ if compgen -G "${GEN_DIR}/secrets/*.env" > /dev/null; then
     chmod 600 "${RUN}"/dxp4800/secrets/*.env 2>/dev/null || true
 fi
 
-# Item-3 (+ review 6, item-3): a failed slot ro-flag heal OR a failed
-# effective-timezone repair stays gate-visible — degraded pass carrying
-# the applied generation plus the FAILED reason, so the monthly report
-# counts it and the next converge fails loud with notify while the
-# root is still writable / the zone still stale.
+# Item-3 (+ review 6, item-3, review 8 item-4): a failed slot
+# ro-flag heal OR a failed effective-timezone repair stays
+# gate-visible — degraded pass carrying the applied generation plus
+# the FAILED reason(s), so the monthly report counts it and the next
+# converge fails loud with notify while the root is still writable /
+# the zone still stale. A single record composes BOTH reasons when
+# both fail (heal never masks the TZ reason): the order is flag
+# first (the heal block runs before the TZ block needs it), then TZ.
 if [[ "${_heal_failed}" == "1" ]]; then
-    record_event true "applied generation ${GEN_NAME} (slot ro flag restore FAILED — ${_heal_detail:-root left writable})" "\"${GEN_NAME:-unknown}\""
+    _degraded_reason="slot ro flag restore FAILED — ${_heal_detail:-root left writable}"
+    if [[ "${_tz_failed}" == "1" ]]; then
+        _degraded_reason="${_degraded_reason}; ${_tz_fail_detail}"
+    fi
+    record_event true "applied generation ${GEN_NAME} (${_degraded_reason})" "\"${GEN_NAME:-unknown}\""
 elif [[ "${_tz_failed}" == "1" ]]; then
     record_event true "applied generation ${GEN_NAME} (${_tz_fail_detail})" "\"${GEN_NAME:-unknown}\""
 else

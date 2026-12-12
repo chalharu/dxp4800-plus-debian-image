@@ -113,6 +113,12 @@ DECLARATION_FILE = "declaration.sha"
 APPS_FILE = "apps.json"
 PENDING_BASE_FILE = "pending-base.json"
 REJECTED_BASE_FILE = "rejected-base.json"
+# Review 8, item-3: a nudge that fails AFTER the timedated restart /
+# display read-back (timer re-zone) must be retried on the next run
+# even though the link + display already read correct. The pending
+# file records the zone needing a full re-zone; link-ok runs with a
+# pending entry force the nudge instead of skipping it.
+TZ_REZONE_PENDING_FILE = "tz-rezone-pending.json"
 
 
 def log(msg: str) -> None:
@@ -1194,9 +1200,27 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                             _note += f" ({_udetail})"
                     return (_ok, detail + _note)
                 except OSError as exc:
-                    # Same failed-receipt shaping as the mount-block
-                    # handler below (never an uncaught traceback).
-                    return (False, detail + f"spawn failed: {exc}")
+                    # Review 8, item-2: a spawn failure AFTER the mount
+                    # succeeded still owns an unmount — the mount is
+                    # already up here, so return through the umount
+                    # (never leave a residual rw topmount) with the
+                    # residual state named, never an unmounted note.
+                    try:
+                        _uok, _udetail = _tz_umount_tree(mp)
+                    except OSError as _uexc:
+                        return (
+                            False,
+                            detail
+                            + f"spawn failed: {exc} (umount spawn failed: {_uexc} — RESIDUAL TOPMOUNT AT {mp})",
+                        )
+                    _note = detail + f"spawn failed: {exc}"
+                    if not _uok:
+                        _note += f"; {_udetail}"
+                    elif _udetail:
+                        _note += f" ({_udetail})"
+                    else:
+                        _note += " (unmounted after spawn failure)"
+                    return (False, _note)
             except OSError as exc:
                 # Minor (review 5): a spawn failure (missing binary, bad
                 # fd) is a failed receipt + notify at the call site, never
@@ -1544,6 +1568,11 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 # success — the timedated display must also read back
                 # the declared zone on a real host (helper raises on
                 # stale/empty/unreadable, hook skips).
+                # Review 8, item-3: a pending re-zone (previous nudge
+                # failed after the display check, on the timers) forces
+                # the nudge even when the link + display already read
+                # correct — otherwise the old-schedule timer rides along
+                # under a success receipt with no retry.
                 if not _hook:
                     try:
                         _tz_quiet_display_verify(receipt, want_tz, False)
@@ -1551,6 +1580,18 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         return _fail(
                             f"stale zone display on quiet path: {_exc_d}",
                             "dxp4800 converge failed (timezone)",
+                        )
+                    _pending = read_state(TZ_REZONE_PENDING_FILE)
+                    if isinstance(_pending, dict):
+                        try:
+                            _tz_nudge_consumers(receipt, want_tz, False)
+                        except RuntimeError as _exc_p:
+                            return _fail(
+                                f"pending timer re-zone on quiet path: {_exc_p}",
+                                "dxp4800 converge failed (services)",
+                            )
+                        receipt["notes"].append(
+                            "pending timer re-zone completed on quiet path"
                         )
             log("no-change converge (declaration already applied)")
             if pending_cleared:
@@ -2006,6 +2047,32 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     "possibly-writable success receipt",
                     "dxp4800 converge failed (slot flag)",
                 )
+            # Review 8, item-1: the normal-path link-ok run verifies the
+            # timedated display too (flag first, then display — same
+            # order as the quiet path). A stale display goes through
+            # the verified nudge, loud on failure; hook runs skip.
+            # Review 8, item-3: a pending timer re-zone forces the nudge
+            # even when link + display already read correct.
+            if not _hook_n:
+                try:
+                    _tz_quiet_display_verify(receipt, want_tz, False)
+                except RuntimeError as _exc_dn:
+                    return _fail(
+                        f"stale zone display on normal path: {_exc_dn}",
+                        "dxp4800 converge failed (timezone)",
+                    )
+                _pending_n = read_state(TZ_REZONE_PENDING_FILE)
+                if isinstance(_pending_n, dict):
+                    try:
+                        _tz_nudge_consumers(receipt, want_tz, False)
+                    except RuntimeError as _exc_pn:
+                        return _fail(
+                            f"pending timer re-zone on normal path: {_exc_pn}",
+                            "dxp4800 converge failed (services)",
+                        )
+                    receipt["notes"].append(
+                        "pending timer re-zone completed on normal path"
+                    )
         if tz_rebound:
             _tz_nudge_consumers(receipt, want_tz, _hook)
         # Changed timers take effect without a reboot: the wants symlinks
@@ -2207,16 +2274,27 @@ def _tz_root_fs() -> str:
     sources fail; callers fail loud on unknown. Review 7, item-5:
     when both sources answer but DISAGREE (a lying findmnt), the
     answer is also unknown — a wrong non-empty fstype must never
-    read as a confident "other".
+    read as a confident "other". Review 8, item-5: a single
+    non-btrfs answer with the other source blind (findmnt says
+    ext4 while /proc/mounts is unreadable, or vice versa) is also
+    unknown — an unreadable table proves nothing, so a lone
+    "other" can never bless a success over an unchecked flag.
+    "other" requires BOTH sources to agree non-btrfs; a lone
+    btrfs answer still reads btrfs (the loud path: flag checks
+    run, never a silent success).
     """
     primary = _tz_findmnt_field("FSTYPE")
     fallback = _tz_proc_mounts_field(2)
-    if primary and fallback and primary != fallback:
+    if primary and fallback:
+        if primary != fallback:
+            return "unknown"
+        return "btrfs" if primary == "btrfs" else "other"
+    lone = primary or fallback
+    if not lone:
         return "unknown"
-    fstype = primary or fallback
-    if not fstype:
-        return "unknown"
-    return "btrfs" if fstype == "btrfs" else "other"
+    if lone == "btrfs":
+        return "btrfs"
+    return "unknown"
 
 
 def _tz_slot_topmount() -> tuple[str, str] | None:
@@ -2491,6 +2569,14 @@ def _tz_nudge_consumers(receipt: dict, want_tz: str, hook: bool) -> None:
     read-back would be a false positive — the nudge stays best-effort
     (review-5 behavior, failures suppressed): the scratch link itself
     is already verified by the direct-rewrite read-back.
+
+    Review 8, item-3: the pending re-zone record. A nudge that fails
+    AFTER the display read-back (timer probe/restart) must be retried
+    on the next run even though the link + display already read
+    correct. The pending file is written on real-host entry and
+    cleared only on full success (display + all timer re-zones);
+    link-ok runs with a pending entry force the nudge instead of
+    skipping it.
     """
     if hook:
         with contextlib.suppress(RuntimeError, OSError):
@@ -2520,6 +2606,13 @@ def _tz_nudge_consumers(receipt: dict, want_tz: str, hook: bool) -> None:
                     )
         receipt["notes"].append("hook nudge best-effort (host zone not re-read)")
         return
+    # Real-host entry owns the pending record from here on: a crash
+    # between the display verify and the last timer restart still
+    # leaves the retry marker behind.
+    try:
+        write_state(TZ_REZONE_PENDING_FILE, {"want_tz": want_tz})
+    except OSError:
+        pass
     try:
         proc = subprocess.run(
             [SYSTEMCTL, "try-restart", "systemd-timedated.service"],
@@ -2592,6 +2685,10 @@ def _tz_nudge_consumers(receipt: dict, want_tz: str, hook: bool) -> None:
                 f"timer {_unit} probe unexpected rc={probe.returncode}: "
                 f"{(probe.stderr or '').strip()[:160]}"
             )
+    # Full success (display + every timer re-zone): the retry marker
+    # is cleared. Any raise above leaves it behind for the next run.
+    with contextlib.suppress(OSError):
+        os.remove(os.path.join(STATE_DIR, TZ_REZONE_PENDING_FILE))
 
 
 def prune_oldest_first(
