@@ -1,8 +1,14 @@
 [Unit]
 Description=DXP4800 site converge (site.yaml -> system-persist -> services)
 Documentation=file:/etc/dxp4800/README
-# Triggered by dxp4800-site-converge.path (PathModified on the declaration)
-# and runnable by hand with the same entry:
+# Two drives (alpha.14 §1): the path unit below (PathModified on the
+# declaration — the steady-state drive) AND multi-user.target (the boot
+# drive: a first boot with a pre-placed declaration but no generation
+# must converge at boot, not wait for a change event that never comes).
+# A boot-time run that finds declaration == generation fast-paths to a
+# quiet no-change receipt (cheap); a boot-time FAILURE is loud (receipt
+# + notify + failed unit) and never blocks the boot (oneshot, no
+# Requires). Hand runs use the same entry:
 #   /usr/libexec/dxp4800/site-converge [--dry-run via python directly]
 # Start frequency is bounded here, not in custom code: hitting the burst
 # limit means "converge is flapping". Refused runs never execute the
@@ -19,6 +25,15 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/usr/libexec/dxp4800/site-converge
 RemainAfterExit=no
+# A first boot can legitimately converge long (base fetch + slot deploy +
+# image pulls on a slow link): the default 90s start timeout would kill a
+# healthy heal mid-phase and leave half-started services behind a swapped
+# generation. 15min still fails loud on a truly wedged run (failed unit ->
+# OnFailure receipt + notify).
+TimeoutStartSec=15min
 # Always exit with the converger's status: failures are loud (receipt +
 # logs), never silent. No Restart: the path unit re-fires on the next
 # declaration change; StartLimit bounds flapping.
+
+[Install]
+WantedBy=multi-user.target

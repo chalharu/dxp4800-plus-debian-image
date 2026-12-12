@@ -507,7 +507,17 @@ scenario_a() {
     else
         fail "scenario A: /persist not mounted in fallback slot" >&2
     fi
-    BLESS_JOURNAL="$(ssh_guest "sudo journalctl -u dxp4800-boot-complete --no-pager" 2>/dev/null | grep -iE 'blessed via|OK$' || true)"
+    # The bless line lands when boot-complete finishes, which races SSH
+    # readiness (sshd and the gate run in parallel; alpha.14 boot-time
+    # converge adds seconds before the gate). A single-shot grep would
+    # flake on a slow first query — poll boundedly instead.
+    BLESS_BY=$((SECONDS + 90)); BLESS_JOURNAL=""
+    while true; do
+        BLESS_JOURNAL="$(ssh_guest "sudo journalctl -u dxp4800-boot-complete --no-pager" 2>/dev/null | grep -iE 'blessed via|OK$' || true)"
+        if grep -q "blessed via" <<< "${BLESS_JOURNAL}"; then break; fi
+        if (( SECONDS >= BLESS_BY )); then break; fi
+        sleep 5
+    done
     if grep -q "blessed via" <<< "${BLESS_JOURNAL}"; then
         pass "scenario A: fallback slot blessed (regular path)"
     else
@@ -663,7 +673,14 @@ scenario_b() {
             fail "scenario B: no exhausted slot-b counter on the ESP (files: $(tr '\n' ' ' <<< "${ESP_LIST}"))"
         fi
     fi
-    BLESS_JOURNAL="$(ssh_guest "sudo journalctl -u dxp4800-boot-complete --no-pager" 2>/dev/null | grep -iE 'blessed via|OK$' || true)"
+    # Same bounded poll as scenario A: the bless line races SSH readiness.
+    BLESS_BY=$((SECONDS + 90)); BLESS_JOURNAL=""
+    while true; do
+        BLESS_JOURNAL="$(ssh_guest "sudo journalctl -u dxp4800-boot-complete --no-pager" 2>/dev/null | grep -iE 'blessed via|OK$' || true)"
+        if grep -q "blessed via" <<< "${BLESS_JOURNAL}"; then break; fi
+        if (( SECONDS >= BLESS_BY )); then break; fi
+        sleep 5
+    done
     if grep -q "blessed via" <<< "${BLESS_JOURNAL}"; then
         pass "scenario B: fallback slot blessed (regular path)"
     else

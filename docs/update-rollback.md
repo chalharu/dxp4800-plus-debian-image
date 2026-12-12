@@ -38,8 +38,12 @@ signing keys (build-time only, never written into the slot), the `POOLS`
 list (written into the slot as `/etc/dxp4800/zfs-pools.conf` for the boot
 health gate), `MOUNTPOINT_DIRS` (skeleton directories created in the slot),
 `NETWORK_DIR` (site `.network` files installed into the slot's
-`/etc/systemd/network/`), `TIMEZONE` (zoneinfo name linked as the slot's
-`/etc/localtime`), and `HOSTNAME` (written into the slot's
+`/etc/systemd/network/`), `TIMEZONE` (a zoneinfo name, e.g.
+`Asia/Tokyo`, validated against the slot's zoneinfo; the deploy bakes
+the direct `/etc/localtime` link, unset keeps the image default —
+and early boot plus converge keep the effective zone aimed at the
+declaration, alpha.14 §2), and
+`HOSTNAME` (written into the slot's
 `/etc/hostname`; the slot's `/etc/hosts` is aligned only when it
 references the image default name — the stock image carries no such
 reference). `--ssh-key`
@@ -57,9 +61,15 @@ before anything changes (fail closed, dry-run included).
 `NETWORK_DIR` (same site file, a directory of `<name>.network` files)
 installs the site network configuration into the slot's
 `/etc/systemd/network/`, and `TIMEZONE` (a zoneinfo name, e.g.
-`Asia/Tokyo`) links the slot's `/etc/localtime` — same writable moment,
-same fail-closed validation (a set-but-empty `NETWORK_DIR`, a non-plain
-`TIMEZONE`, or zoneinfo missing from the deployed slot aborts the deploy).
+`Asia/Tokyo`) bakes the slot's direct `/etc/localtime` link — same
+writable moment, same fail-closed validation (a set-but-empty
+`NETWORK_DIR`, a non-plain `TIMEZONE`, or zoneinfo missing from the
+deployed slot aborts the deploy). A stale bake (bootstrap without the
+declaration TZ) is detected loudly by early-config/converge and
+repaired live through the private top-level btrfs mount (`subvolid=5`
+with flag toggle plus read-back verify and `timedated` restart, no /
+remount) from the same declaration; the bake stays only the initial
+value for diskless boots.
 A site `.network` file sorts before the image default `20-igc.network`,
 so for an interface both match the site file wins (networkd applies the
 lexically first match); unmatched interfaces still use the image default.
@@ -149,6 +159,17 @@ to break it (hardware 2026-12-09: alpha.10 lost `boot-complete`,
 alpha.9 lost `gate-watch`). The static gate fails a unit file that
 reintroduces the `After=`.
 
+Alpha.14 adds one ordering edge: `boot-complete` carries
+`After=dxp4800-site-converge.service` (the degraded-generation verdict
+must see the boot-time converge's result, or a heal landing after the
+check would fail a boot that fixed itself). This is cycle-safe by
+construction: the converge service orders only against
+`local-fs`/`persist.mount`/`network-online` — never against
+`multi-user.target` or `boot-complete` — so the chain stays a DAG.
+Any future `After=` on `boot-complete` toward `multi-user.target`
+(or toward a unit that orders after it) reintroduces the alpha.11
+cycle and stays forbidden.
+
 ## Which mechanism covers which failure phase
 
 | Failure phase | What drives the return | Notes |
@@ -157,7 +178,7 @@ reintroduces the `After=`.
 | Kernel panic before userspace (e.g. broken init handoff — no working init; the scenario-B harness rebuilds the slot UKI with rdinit pointing nowhere) | `panic=60` kernel cmdline (deployed slots) → reboot 60s after the panic → attempt consumed → fallback after tries | Panic-timeout reboot, not orderly shutdown. An oops is deliberately NOT escalated (`oops=panic` would reboot-loop a blessed slot with no counter to stop it). An unmountable root instead lands in initrd emergency, which `rd.emergency=reboot` turns into a reboot (otherwise it prompts forever on serial). |
 | initrd emergency (root cannot mount) | `rd.emergency=reboot` kernel cmdline → reboot instead of the emergency prompt | Without it the boot would hang at the emergency shell with nobody to answer. |
 | Hang with no panic and no emergency (wedged driver, deadlock) | Hardware watchdog (`it87_wdt` → `/dev/watchdog1`, systemd `RuntimeWatchdogSec=30` / `RebootWatchdogSec=120`, alpha.11; BIOS watchdog must be ENABLED, see docs/install.md) → hardware reset | Separate system from the gate-failure reboot path (that path never runs when PID1 is wedged). QEMU cannot emulate IT87 WDT, so CI only proves the boot completes with the device absent (systemd warns and continues); real arming is a hardware acceptance item (`wdctl`, `watchdog1/state = active`). |
-| Gate failure on a counted boot (pool import, health, bless) | `dxp4800-boot-complete` fails → `OnFailure=` → `dxp4800-autoreboot` sleeps the grace (cancellable with `systemctl stop`) → `FailureAction=reboot-force` (PID1, no logind/D-Bus) → attempt consumed → fallback after tries | Grace default 60s (`REBOOT_GRACE` in `/etc/dxp4800/boot-gate.conf`); `AUTO_REBOOT=0` disables. |
+| Gate failure on a counted boot (pool import, health, bless, generation) | `dxp4800-boot-complete` fails → `OnFailure=` → `dxp4800-autoreboot` sleeps the grace (cancellable with `systemctl stop`) → `FailureAction=reboot-force` (PID1, no logind/D-Bus) → attempt consumed → fallback after tries | Grace default 60s (`REBOOT_GRACE` in `/etc/dxp4800/boot-gate.conf`); `AUTO_REBOOT=0` disables. Since alpha.14 a declaration with no usable generation also fails here. |
 | Gate failure on an uncounted (blessed) boot | Nobody reboots: the machine stays up with a loud gate failure | A blessed-boot failure is storage trouble, not a bad update; reboot-looping it would be wrong. |
 
 Every gate evaluation appends one JSON record to

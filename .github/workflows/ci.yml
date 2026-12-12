@@ -250,6 +250,21 @@ jobs:
         run: |
           (cd out && sha256sum dxp4800-host_*.raw dxp4800-host_*.tar.gz > SHA256SUMS)
           cat out/SHA256SUMS
+      - name: List tarball contents once
+        # CI-shortening (review 6, item-8): every content proof below used
+        # to run its own `tar tzf` — each one re-decompresses the multi-GB
+        # gzip from scratch (~1 min a piece). The listing is materialized
+        # ONCE here and every proof greps the same file: identical greps,
+        # identical failure lines, same coverage, less job time. /tmp
+        # persists across steps of this job (same runner). Steps that need
+        # member BYTES (depmod entries, sops probe) still extract them.
+        run: |
+          set -euo pipefail
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          tar tzf "${TARBALL}" > /tmp/tar-list.txt
+          echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
       - name: Verify it87 sensor module in tarball
         # The tarball is the deployment payload: prove the image kernel
         # carries the pinned sensor module with depmod metadata, in exactly
@@ -263,8 +278,9 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          mapfile -t KO_PATHS < <(tar tzf "${TARBALL}" \
-            | grep -E '(^|\./)usr/lib/modules/[^/]+/updates/it87\.ko$' || true)
+          # Listing reused from the "List tarball contents once" step
+          # (review 6, item-8): no re-decompression per proof.
+          mapfile -t KO_PATHS < <(grep -E '(^|\./)usr/lib/modules/[^/]+/updates/it87\.ko$' /tmp/tar-list.txt || true)
           if [[ "${#KO_PATHS[@]}" -ne 1 ]]; then
             echo "error: expected exactly one updates/it87.ko in ${TARBALL}," \
               "found: ${KO_PATHS[*]:-<none>}" >&2
@@ -299,7 +315,7 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          tar tzf "${TARBALL}" > /tmp/tar-list.txt
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
           echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
           for f in usr/lib/systemd/systemd-bless-boot \
                    usr/lib/systemd/system/systemd-bless-boot.service \
@@ -327,8 +343,7 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          tar tzf "${TARBALL}" > /tmp/tar-list.txt
-          echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
           for f in usr/bin/login etc/pam.d/login; do
             if grep -qE "(^|\./)${f}$" /tmp/tar-list.txt; then
               echo "login file present: $(grep -E "(^|\./)${f}$" /tmp/tar-list.txt | head -n 1)"
@@ -367,12 +382,12 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          tar tzf "${TARBALL}" > /tmp/tar-list.txt
-          echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
           for f in usr/sbin/hdparm usr/sbin/sgdisk usr/sbin/partprobe \
                    usr/sbin/zpool usr/bin/lsblk usr/sbin/blkid usr/sbin/blockdev \
                    usr/bin/objcopy usr/sbin/zed usr/lib/systemd/systemd-logind \
                    usr/sbin/zgenhostid usr/bin/openssl usr/bin/python3 \
+                   usr/bin/sops \
                    usr/bin/tar \
                    etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf \
                    etc/systemd/system/zfs-import-cache.service \
@@ -388,6 +403,34 @@ jobs:
             fi
           done
           echo "host operational tool set complete in ${TARBALL}"
+      - name: Verify staged sops decryptor executes (alpha.14)
+        # The image carries the pinned upstream sops binary (Debian ships
+        # no sops package): prove the SHIPPED bytes execute and report the
+        # pinned tag. A hash-equal non-sops blob (or a bit-rotted copy)
+        # dies here. The guest-side decrypt contract (envelope handling,
+        # SOPS_AGE_KEY_FILE) stays proven by the converge/early-config
+        # fixtures plus the GitOps QEMU loop with the stub on PATH.
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source builder/sops-bin.conf
+          : "${SOPS_TAG:?SOPS_TAG must be set in sops-bin.conf}"
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
+          SOPS_PATH="$(grep -E '(^|\./)usr/bin/sops$' /tmp/tar-list.txt | head -n 1)"
+          [[ -n "${SOPS_PATH}" ]] || { echo "error: usr/bin/sops missing from ${TARBALL}" >&2; exit 1; }
+          echo "sops entry: ${SOPS_PATH}"
+          mkdir -p /tmp/sops-probe
+          tar -xzf "${TARBALL}" -C /tmp/sops-probe "${SOPS_PATH}"
+          SOPS_BIN="/tmp/sops-probe/${SOPS_PATH#./}"
+          chmod +x "${SOPS_BIN}"
+          "${SOPS_BIN}" --version 2>&1 | tee /tmp/sops-version.txt
+          grep -qF "${SOPS_TAG#v}" /tmp/sops-version.txt \
+            || { echo "error: shipped sops does not report ${SOPS_TAG}" >&2; exit 1; }
+          echo "shipped sops executes and reports ${SOPS_TAG}"
+          rm -rf /tmp/sops-probe /tmp/sops-version.txt
       - name: Verify generated locales in tarball
         # Alpha.9 problem 3: every root shell warned 'cannot change locale
         # (en_US.UTF8)' because the image carried no generated locales.
@@ -399,12 +442,12 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          tar tzf "${TARBALL}" > /tmp/tar-locale.txt
-          if grep -qE '(^|\./)usr/lib/locale/locale-archive$' /tmp/tar-locale.txt; then
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
+          if grep -qE '(^|\./)usr/lib/locale/locale-archive$' /tmp/tar-list.txt; then
             echo "locale archive present in ${TARBALL}"
           else
             echo "error: usr/lib/locale/locale-archive missing from ${TARBALL} (locales not generated?)" >&2
-            grep -E 'locale' /tmp/tar-locale.txt >&2 || echo "(no locale entries at all)" >&2
+            grep -E 'locale' /tmp/tar-list.txt >&2 || echo "(no locale entries at all)" >&2
             exit 1
           fi
       - name: Verify ZFS modules in tarball
@@ -419,7 +462,7 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          tar tzf "${TARBALL}" > /tmp/tar-list.txt
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
           mapfile -t ZFSKO < <(grep -E '(^|\./)usr/lib/modules/[^/]+/updates/[^/]+\.ko$' /tmp/tar-list.txt || true)
           echo "updates/ modules in tarball: ${ZFSKO[*]:-<none>}"
           # Capture-then-grep throughout: piping tar/grep output straight
@@ -485,8 +528,8 @@ jobs:
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
-          tar tzf "${TARBALL}" > /tmp/tar-tools.txt
-          TOOLBIN="$(grep -E '(^|\./)usr/bin/(gcc|g\+\+|cpp|cc|c\+\+|make|patch)$' /tmp/tar-tools.txt || true)"
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
+          TOOLBIN="$(grep -E '(^|\./)usr/bin/(gcc|g\+\+|cpp|cc|c\+\+|make|patch)$' /tmp/tar-list.txt || true)"
           if [[ -n "${TOOLBIN}" ]]; then
               echo "error: compiler binaries in tarball:" >&2
               echo "${TOOLBIN}" >&2
@@ -625,9 +668,12 @@ jobs:
               /tmp/slotchk/@slot-a/etc/systemd/network/10-test-site.network \
             || { echo "error: deployed slot network file differs from the site fixture" >&2; exit 1; }
           echo "deployed slot site network file present and identical"
-          [[ "$(sudo readlink /tmp/slotchk/@slot-a/etc/localtime)" == "../usr/share/zoneinfo/Asia/Tokyo" ]] \
-            || { echo "error: deployed slot localtime is not the Asia/Tokyo link" >&2; exit 1; }
-          echo "deployed slot localtime links Asia/Tokyo"
+          # Slot deploy seeds the zoneinfo bytes when TIMEZONE is
+          # declared (regular file; works with no generation); the empty
+          # path (TIMEZONE empty) is covered by the GitOps QEMU loop.
+          sudo cmp -s /tmp/slotchk/@slot-a/etc/localtime /usr/share/zoneinfo/Asia/Tokyo \
+            || { echo "error: deployed slot localtime is not the Asia/Tokyo bytes" >&2; exit 1; }
+          echo "deployed slot localtime Asia/Tokyo bytes"
           sudo umount /tmp/slotchk
           objcopy -O binary --only-section=.osrel \
             "${SLOT_UKIS[0]}" /tmp/slot-osrel \
@@ -654,8 +700,9 @@ jobs:
           # objcopy-from-bundled-UKI initrd path (no loose initrd ships).
           tars=(out/dxp4800-host_*.tar.gz)
           TARBALL="${tars[0]}"
-          KFILE="$(tar tzf "${TARBALL}" | grep -E '(^|\./)boot/vmlinuz-' | head -n 1)"
-          EFILE="$(tar tzf "${TARBALL}" | grep -E '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' | head -n 1)"
+          # Shared listing (review 6, item-8) — see "List tarball contents once".
+          KFILE="$(grep -E '(^|\./)boot/vmlinuz-' /tmp/tar-list.txt | head -n 1)"
+          EFILE="$(grep -E '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' /tmp/tar-list.txt | head -n 1)"
           [[ -n "${KFILE}" && -n "${EFILE}" ]] \
             || { echo "error: no kernel + bundled UKI in ${TARBALL}" >&2; exit 1; }
           tar -xzf "${TARBALL}" -C "${FIX}" "${KFILE}" "${EFILE}"
@@ -1405,10 +1452,11 @@ jobs:
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
       - name: QEMU GitOps loop acceptance test
-        # Alpha.13 acceptance: the REAL converge/generate/early-boot code
-        # (no stubs in the boot path) through all seven scenarios —
+        # Alpha.14 acceptance: the REAL converge/generate/early-boot code
+        # (no stubs in the boot path) through scenarios 1..9 —
         # config-only converge, digest change, no-retry, broken YAML,
-        # missing system-persist, userdb login, path firing + StartLimit.
+        # userdb login, path firing + StartLimit, boot-time self-heal
+        # from a missing generation, degraded-boot gate fail + repair.
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
         run: |
@@ -1430,6 +1478,241 @@ jobs:
           name: qemu-serial-gitops
           path: qemu-artifacts/
           retention-days: 14
+  qemu-gitops-9a:
+    name: QEMU GitOps recovery scenario 9a (gate fail + repair)
+    runs-on: ubuntu-24.04
+    # Standalone shard of the GitOps loop (split for CI wall time): its own
+    # disk + boots, parallel with the main loop, the sibling recovery shard
+    # and the 9c shard (no shared state). The 9a (uncounted gate fail +
+    # repair) block standalone with the standard healthy setup prepended.
+    # ~8 min expected; 20 min stays as headroom (same KVM
+    # fail-fast rule as the sibling QEMU jobs).
+    timeout-minutes: 20
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - name: Probe acceleration (pre-rule KVM state for the record)
+        run: |
+          ls -la /dev/kvm 2>&1 || echo "NO-KVM-DEVICE (see PR body)"
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-host-release
+          path: artifacts
+      - name: Prepare apt cache directory
+        run: mkdir -p "${HOME}/.cache/apt-archives"
+      - name: Restore apt package cache
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-v1
+          restore-keys: |
+            apt-debs-${{ runner.os }}-
+      - name: Install QEMU test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml \
+            binutils
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          sudo udevadm settle --timeout=60 || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: QEMU GitOps recovery scenario 9a (gate fail + repair) test
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9a
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          tars=(artifacts/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in artifacts/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/gitops9a-tar.sums \
+            || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
+          echo "testing GitOps qemu-gitops-9a from ${TARBALL}"
+          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+            ./tests/qemu-gitops-9a-test.sh --tar "${TARBALL}" \
+            --sha256 /tmp/gitops9a-tar.sums --timeout 1200
+          rm -f /tmp/gitops9a-tar.sums
+      - name: Upload QEMU serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: qemu-serial-gitops-9a
+          path: qemu-artifacts-9a/
+          retention-days: 14
+  qemu-gitops-9b:
+    name: QEMU GitOps recovery scenario 9b (counted fallback)
+    runs-on: ubuntu-24.04
+    # Standalone shard of the GitOps loop (split for CI wall time): its own
+    # disk + boots, parallel with the main loop, the sibling recovery shard
+    # and the 9c shard (no shared state). The 9b (counted trial +
+    # autoreboot loop + fallback + repair) block standalone with the
+    # standard healthy setup prepended and its own declaration backup.
+    # ~13 min expected; 25 min stays as headroom (same KVM
+    # fail-fast rule as the sibling QEMU jobs).
+    timeout-minutes: 25
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - name: Probe acceleration (pre-rule KVM state for the record)
+        run: |
+          ls -la /dev/kvm 2>&1 || echo "NO-KVM-DEVICE (see PR body)"
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-host-release
+          path: artifacts
+      - name: Prepare apt cache directory
+        run: mkdir -p "${HOME}/.cache/apt-archives"
+      - name: Restore apt package cache
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-v1
+          restore-keys: |
+            apt-debs-${{ runner.os }}-
+      - name: Install QEMU test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml \
+            binutils
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          sudo udevadm settle --timeout=60 || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: QEMU GitOps recovery scenario 9b (counted fallback) test
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9b
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          tars=(artifacts/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in artifacts/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/gitops9b-tar.sums \
+            || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
+          echo "testing GitOps qemu-gitops-9b from ${TARBALL}"
+          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+            ./tests/qemu-gitops-9b-test.sh --tar "${TARBALL}" \
+            --sha256 /tmp/gitops9b-tar.sums --timeout 1500
+          rm -f /tmp/gitops9b-tar.sums
+      - name: Upload QEMU serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: qemu-serial-gitops-9b
+          path: qemu-artifacts-9b/
+          retention-days: 14
+  qemu-gitops-9c:
+    name: QEMU GitOps slot-specific unattended fallback (9c)
+    runs-on: ubuntu-24.04
+    # Standalone shard of the GitOps loop (split for CI wall time): its own
+    # disk + boots, parallel with qemu-gitops (no shared state). Lean setup
+    # (healthy slot-a + generation + SSH) then the M-2 unattended proof:
+    # counted trial panic -> tries consumed -> fallback bless, no hands.
+    # ~15 min expected; 25 min stays as headroom (same KVM fail-fast rule
+    # as the sibling QEMU jobs).
+    timeout-minutes: 25
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - name: Probe acceleration (pre-rule KVM state for the record)
+        run: |
+          ls -la /dev/kvm 2>&1 || echo "NO-KVM-DEVICE (see PR body)"
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-host-release
+          path: artifacts
+      - name: Prepare apt cache directory
+        run: mkdir -p "${HOME}/.cache/apt-archives"
+      - name: Restore apt package cache
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-v1
+          restore-keys: |
+            apt-debs-${{ runner.os }}-
+      - name: Install QEMU test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml \
+            binutils
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          sudo udevadm settle --timeout=60 || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: QEMU GitOps 9c unattended fallback test
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9c
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          tars=(artifacts/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in artifacts/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/gitops9c-tar.sums \
+            || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
+          echo "testing GitOps 9c unattended fallback from ${TARBALL}"
+          sudo QEMU_ARTIFACT_DIR="${QEMU_ARTIFACT_DIR}" \
+            ./tests/qemu-gitops-9c-test.sh --tar "${TARBALL}" \
+            --sha256 /tmp/gitops9c-tar.sums --timeout 1200
+          rm -f /tmp/gitops9c-tar.sums
+      - name: Upload QEMU serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: qemu-serial-gitops-9c
+          path: qemu-artifacts-9c/
+          retention-days: 14
   # Tag-only publisher: downloads the EXACT artifacts the build job
   # built and the QEMU jobs tested in this workflow run, re-verifies them,
   # then publishes a GitHub Release with the runner's gh CLI (no third-party
@@ -1448,6 +1731,9 @@ jobs:
       - qemu-deployed
       - qemu-hostid
       - qemu-gitops
+      - qemu-gitops-9a
+      - qemu-gitops-9b
+      - qemu-gitops-9c
       - qemu-rollback-gate
       - qemu-rollback-panic
       - qemu-rollback-samever

@@ -39,8 +39,34 @@ updater/      update.sh --slot auto --image <tar>
   against `multi-user.target` (alpha.11: the site overlay's gate-watch uses
   `After=dxp4800-boot-complete.service`, so an `After=` here closed a
   cycle through multi-user.target that deleted one job every boot on
-  hardware 2026-12-09). It checks base health plus the optional
-  ZFS pool gate (`/etc/dxp4800/zfs-pools.conf`, absent = skipped), then runs
+  hardware 2026-12-09). It orders `After=dxp4800-site-converge.service`
+  (alpha.14: the boot-time converge heals a missing generation before the
+  gate judges it — cycle-safe, converge never orders back). It checks base
+  health plus the optional
+  ZFS pool gate (`/etc/dxp4800/zfs-pools.conf`, absent = skipped), plus the
+  generation gate (alpha.14 §1: a declaration present with no usable
+  system-persist generation fails the gate instead of blessing an
+  unmanageable slot; fresh-install boots with no declaration yet pass).
+  Early boot and converge also verify the effective `/etc/localtime`
+  chain against the declared timezone every run: "already correct"
+  means a symlink whose readlink target is the declared zoneinfo with
+  matching bytes (a byte-correct regular file still shows empty in
+  v257 timedated, so it repairs — never rides along quietly). Repair
+  goes live through the private top-level btrfs mount (`subvolid=5`,
+  always rw) with flag toggle + read-back verify (`ro=true` + link
+  bytes, rc-checked) + `timedated` restart, fail-closed and loud
+  otherwise — `/`'s mount table is never touched, so there is no rw
+  window to restore. No indirection is used: v257 timedated
+  single-readlinks the direct link, so any indirection would display
+  empty. The ro-flag heal runs on every boot independent of TZ and
+  generation state; a failed heal is a FAILED serial line plus a
+  degraded gate record (gate-visible) but never fails this unit — and
+  it never blocks the bless below either: the gate judges base health
+  plus generation validity, never the slot flag, so even a counted
+  boot with a cleared flag still blesses. That is by design (early
+  boot must never wedge the boot): the cleared flag is re-asserted on
+  the next boot, and the next converge's every-run flag check fails
+  loud with notify while the root is still writable. The gate then runs
   `/usr/lib/systemd/systemd-bless-boot --path=/efi good` (absolute path;
   shipped by the `systemd-boot` package). The stock
   `systemd-bless-boot.service` is masked, so this gate is the sole blesser —

@@ -269,9 +269,22 @@ parse_skeleton_dirs || exit 2
 # only writable moment — now stages them like POOLS and the skeleton:
 # NETWORK_DIR (a directory of site .network files, installed into the
 # slot's /etc/systemd/network/) and TIMEZONE (a zoneinfo name, e.g.
-# Asia/Tokyo, linked as the slot's /etc/localtime). A site file sorts
+# Asia/Tokyo, baked as the slot's direct /etc/localtime symlink,
+# validated here against the slot's zoneinfo). A site file sorts
 # before the image default 20-igc.network, so for an interface both match
 # the site file wins (networkd applies the lexically first match).
+# Timezone shape (alpha.14 §2): always the direct link — never an
+# indirection. The slot root is read-only, so no boot-time step can
+# rewrite /etc/localtime through / itself; and timedated resolves it
+# with a SINGLE readlink (verified against the v257 sources: no
+# SYSTEMD_ETC_LOCALTIME override exists there), so an indirection would
+# display empty in `timedatectl` on an otherwise correct host.
+# Early-config and converge verify the effective zone against the
+# declaration every run (loud on mismatch, repaired live through a
+# private top-level btrfs mount with flag toggle + read-back verify —
+# no / remount); a stale bake is re-aimed from the same declaration by
+# that path, and the bake stays only the initial value for diskless
+# boots.
 # Validation is fail-closed and runs before the dry-run plan prints, so
 # both paths share one gate. Test hook: DXP4800_HOSTID_SRC overrides the
 # running-host hostid source below (default /etc/hostid) so the seeding
@@ -477,9 +490,9 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "  [dry-run] no MOUNTPOINT_DIRS declared; no skeleton dirs created"
     fi
     if [[ -n "${TIMEZONE}" ]]; then
-        echo "  [dry-run] set ${TARGET_SUBVOL}/etc/localtime -> ../usr/share/zoneinfo/${TIMEZONE} (validated against the slot's zoneinfo)"
+        echo "  [dry-run] set ${TARGET_SUBVOL}/etc/localtime -> ../usr/share/zoneinfo/${TIMEZONE} (validated against the slot zoneinfo; topmount rewrite canonical)"
     else
-        echo "  [dry-run] no TIMEZONE declared; slot keeps the image default (UTC)"
+        echo "  [dry-run] no TIMEZONE declared; slot keeps the image default"
     fi
     if [[ -n "${HOSTNAME}" ]]; then
         echo "  [dry-run] set ${TARGET_SUBVOL}/etc/hostname to '${HOSTNAME}' (validated hostname; slot /etc/hosts aligned only when it references the image default)"
@@ -656,8 +669,16 @@ seed_slot_hostid "${MNT}/@persist"
 
 # Site network identity (alpha.9, validated above): install the declared
 # .network files and link the timezone while the slot is still writable.
+# Always the direct zoneinfo symlink when TIMEZONE is set (works with no
+# generation; v257 timedated resolves /etc/localtime with a SINGLE
+# readlink and has no SYSTEMD_ETC_LOCALTIME override and no
+# content-match fallback — proven 2026-12-11: a byte-identical regular
+# file shows `timedatectl \'\'`, so a bind-mounted file can never display.
+# Declaration-only TZ edits land LIVE via remount+symlink rewrite in
+# early-config/converge (no base redeploy); the bake is the initial value
+# for diskless boots. TIMEZONE empty keeps the image default.
 if [[ -n "${TIMEZONE}" ]]; then
-    echo "==> setting slot timezone to ${TIMEZONE}"
+    echo "==> setting slot timezone to ${TIMEZONE} (direct symlink; topmount rewrite canonical)"
     ZONEINFO="${MNT}/${TARGET_SUBVOL}/usr/share/zoneinfo/${TIMEZONE}"
     [[ -e "${ZONEINFO}" && ! -d "${ZONEINFO}" ]] \
         || { echo "error: zoneinfo '${TIMEZONE}' missing in the deployed slot (${ZONEINFO} absent)" >&2; exit 1; }

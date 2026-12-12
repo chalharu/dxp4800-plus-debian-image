@@ -16,6 +16,12 @@ Documentation=file:/etc/dxp4800/README
 # and its real prerequisites (local-fs, @persist mount, device settle) are
 # handled inside the script. Site contract: site units MAY safely use
 # After=dxp4800-boot-complete.service with WantedBy=multi-user.target.
+# Alpha.14 adds After=dxp4800-site-converge.service: the degraded-generation
+# verdict above must see the boot-time converge's result (a heal that lands
+# after this check would fail a boot that fixed itself). No cycle: the
+# converge service orders only against local-fs/persist/network-online —
+# never against multi-user.target or this unit — so the chain stays a DAG.
+After=dxp4800-site-converge.service
 OnFailure=dxp4800-autoreboot.service
 
 [Service]

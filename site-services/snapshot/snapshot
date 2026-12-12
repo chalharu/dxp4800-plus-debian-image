@@ -15,8 +15,20 @@
 set -euo pipefail
 
 USER_PERSIST="${DXP4800_USER_PERSIST:-/persist/user-persist}"
-POLICY_FILE="${SNAPSHOT_POLICY_FILE:-${USER_PERSIST}/snapshot-policy.yaml}"
-DATASETS_FILE="${DATASETS_FILE:-${USER_PERSIST}/datasets.yaml}"
+# B-1 fallback (same contract as datasets-apply): prefer the migrated
+# zfs/ pair, fall back to the deprecated root copies so either snapshot
+# shape converges.
+_default_data_file() { # $1 = zfs/... relative, $2 = root relative
+    if [[ -f "${USER_PERSIST}/$1" ]]; then
+        printf '%s' "${USER_PERSIST}/$1"
+    elif [[ -f "${USER_PERSIST}/$2" ]]; then
+        printf '%s' "${USER_PERSIST}/$2"
+    else
+        printf '%s' "${USER_PERSIST}/$1"
+    fi
+}
+POLICY_FILE="${SNAPSHOT_POLICY_FILE:-$(_default_data_file zfs/snapshot-policy.yaml snapshot-policy.yaml)}"
+DATASETS_FILE="${DATASETS_FILE:-$(_default_data_file zfs/datasets.yaml datasets.yaml)}"
 
 FREQ="${1:?usage: snapshot.sh <hourly|daily|weekly|monthly> [<dataset>] [--dry-run]}"
 ONLY_DATASET=""; DRY_RUN=0

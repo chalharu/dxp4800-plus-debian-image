@@ -263,6 +263,35 @@ cp "${UGREEN_WORK}/led-ugreen.ko" "${DESTDIR}/usr/lib/modules/${KVER}/updates/le
 rm -rf "${UGREEN_WORK}"
 echo "mkosi.build(ugreen-leds): staged updates/led-ugreen.ko for ${KVER}"
 
+# --- sops decryptor binary (alpha.14 §2, staged — not compiled) ------------
+# Debian ships no sops package, so the image carries the pinned upstream
+# release binary (statically linked Go, no runtime deps). The converger
+# and early-config find it on PATH; the legacy operator fallback at
+# /persist/deploy/tools/bin/sops stays but nothing image-side depends on
+# it anymore (CI proves the shipped bytes execute: tarball --version).
+# shellcheck disable=SC1091
+source "${SRCDIR}/sops-bin.conf"
+: "${SOPS_TAG:?SOPS_TAG must be set in sops-bin.conf}"
+: "${SOPS_SHA256:?SOPS_SHA256 must be set in sops-bin.conf}"
+SOPS_STAGED="${SRCDIR}/.sops-linux.amd64"
+if [[ ! -f "${SOPS_STAGED}" ]]; then
+    echo "mkosi.build(sops): missing ${SOPS_STAGED}: build via builder/build.sh" >&2
+    exit 1
+fi
+echo "mkosi.build(sops): verifying ${SOPS_STAGED}"
+echo "${SOPS_SHA256}  ${SOPS_STAGED}" | sha256sum -c -
+mkdir -p "${DESTDIR}/usr/bin"
+cp "${SOPS_STAGED}" "${DESTDIR}/usr/bin/sops"
+chmod 755 "${DESTDIR}/usr/bin/sops"
+# Prove the staged bytes execute as the pinned sops (static binary runs
+# on the build host too): a hash-equal non-sops blob would die here.
+# Capture-then-grep (never a live pipe into grep -q: SIGPIPE under
+# pipefail, see SC2337).
+SOPS_VER_OUT="$("${DESTDIR}/usr/bin/sops" --version 2>&1)"
+grep -qF "${SOPS_TAG#v}" <<< "${SOPS_VER_OUT}" \
+    || { echo "mkosi.build(sops): staged binary does not report ${SOPS_TAG}" >&2; exit 1; }
+echo "mkosi.build(sops): staged usr/bin/sops ${SOPS_TAG} (verified, executes)"
+
 # --- ZFS kernel modules (same out-of-tree pattern as it87) -----------------
 # zfs-dkms + linux-headers-amd64 are BuildPackages: present in the build
 # overlay for this script, absent from the final image (the host never

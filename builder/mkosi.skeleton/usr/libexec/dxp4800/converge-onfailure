@@ -40,10 +40,23 @@ fi
 BODY="$(cat "${DETAIL}" 2>/dev/null || echo unavailable)"
 # Minimal JSON escaping for the captured status text.
 ESCAPED="$(printf '%s' "${BODY}" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))' 2>/dev/null || echo '""')"
-printf '{"kind": "unit-failure", "stamp": "%s", "notify": "%s", "detail": %s}\n' \
+# Atomic, never-empty receipt: a 0-byte receipt (killed mid-write, full
+# disk) would break every JSON consumer (monthly report, QEMU asserts).
+# Write the tmp, verify it is non-empty, fsync, then move into place.
+TMP="${RECEIPTS}/converge-${STAMP}-$$-unit-failed.json.tmp"
+FINAL="${RECEIPTS}/converge-${STAMP}-$$-unit-failed.json"
+if printf '{"kind": "unit-failure", "stamp": "%s", "notify": "%s", "detail": %s}\n' \
     "${STAMP}" "${NOTIFY}" "${ESCAPED}" \
-    > "${RECEIPTS}/converge-${STAMP}-$$-unit-failed.json.tmp" 2>/dev/null || exit 0
-mv "${RECEIPTS}/converge-${STAMP}-$$-unit-failed.json.tmp" \
-    "${RECEIPTS}/converge-${STAMP}-$$-unit-failed.json" 2>/dev/null || true
+    > "${TMP}" 2>/dev/null \
+    && [[ -s "${TMP}" ]]; then
+    python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "${TMP}" 2>/dev/null \
+        || printf '{"kind": "unit-failure", "stamp": "%s", "notify": "%s", "detail": ""}\n' \
+            "${STAMP}" "${NOTIFY}" > "${TMP}" 2>/dev/null || true
+    [[ -s "${TMP}" ]] || exit 0
+    python3 -c 'import os,sys; f=os.open(sys.argv[1], os.O_RDONLY); os.fsync(f); os.close(f)' "${TMP}" 2>/dev/null || true
+    mv "${TMP}" "${FINAL}" 2>/dev/null || true
+else
+    rm -f "${TMP}" 2>/dev/null || true
+fi
 rm -f "${DETAIL}" 2>/dev/null || true
 exit 0

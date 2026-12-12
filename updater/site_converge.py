@@ -14,6 +14,7 @@ YAML. Environment overrides exist for tests and fixed host paths:
   DXP4800_UPDATE_SH       slot deployer (default /usr/libexec/dxp4800/update-slot)
   DXP4800_PODMAN_BIN      podman (default podman)
   DXP4800_SYSTEMCTL_BIN   systemctl (default systemctl)
+  DXP4800_TIMEDATECTL_BIN timedatectl (default timedatectl)
   DXP4800_NO_REBOOT=1     never reboot (tests / degraded hosts)
   DXP4800_RELEASE_BASE_URL base for Release assets (default github releases)
   DXP4800_NOTIFY_SEND     notify sender (optional best-effort summary)
@@ -33,6 +34,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -67,6 +69,12 @@ if os.environ.get("DXP4800_ALLOW_ENV") == "1":
     PODMAN = os.environ.get("DXP4800_PODMAN_BIN", "podman")
     SYSTEMCTL = os.environ.get("DXP4800_SYSTEMCTL_BIN", "systemctl")
     TIMEDATECTL = os.environ.get("DXP4800_TIMEDATECTL_BIN", "timedatectl")
+    # Test hook for the boot-completeness replay (fixtures point at a stub
+    # early-config with DXP4800_ALLOW_ENV=1). On a real host the path is
+    # fixed — the replay target must never move.
+    EARLY_CONFIG = os.environ.get(
+        "DXP4800_EARLY_CONFIG_BIN", "/usr/libexec/dxp4800/early-config"
+    )
     RELEASE_BASE = os.environ.get(
         "DXP4800_RELEASE_BASE_URL",
         "https://github.com/chalharu/dxp4800-plus-debian-image/releases/download",
@@ -80,6 +88,7 @@ else:
     PODMAN = "podman"
     SYSTEMCTL = "systemctl"
     TIMEDATECTL = "timedatectl"
+    EARLY_CONFIG = "/usr/libexec/dxp4800/early-config"
     RELEASE_BASE = (
         "https://github.com/chalharu/dxp4800-plus-debian-image/releases/download"
     )
@@ -417,6 +426,19 @@ def fetch_base_release(
     the tarball must match it; the Release SHA256SUMS check still applies
     as the transport checksum.
     """
+    # M-1 order-test hook (fixtures only): record the fetch position so the
+    # phase-zero order unit can prove the fetch runs AFTER the network
+    # restart (a fetch moved before phase 0 would regress silently: the
+    # deploy stub alone cannot see it). Production ignores this (no
+    # ALLOW_ENV, no log path).
+    if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+        _flog = os.environ.get("DXP4800_FETCH_LOG")
+        if _flog:
+            with (
+                contextlib.suppress(OSError),
+                open(_flog, "a", encoding="utf-8") as _fh,
+            ):
+                _fh.write(f"fetch {release}\n")
     version = release.removeprefix("v")
     tarball = f"dxp4800-host_{version}.tar.gz"
     sums = "SHA256SUMS"
@@ -473,9 +495,23 @@ def notify_summary(subject: str, body: str) -> str:
 def write_receipt(name: str, receipt: dict) -> str:
     receipts = os.path.join(STATE_DIR, "receipts")
     os.makedirs(receipts, exist_ok=True)
-    # Unique per run (PM-7): same-second runs must never overwrite each other.
+    # Unique per run (PM-7): same-second runs must never overwrite each
+    # other. The kind suffix stays LAST (converge-<stamp>-<pid>-<kind>.json)
+    # so filename-pattern consumers keep matching: the monthly report
+    # counts (*-nochange.json, *-paused.json), the QEMU quiet asserts
+    # (endswith -nochange.json) and the unit-failed glob. A pid-infixed
+    # kind (…-nochange-<pid>.json) would silently evade all of them.
+    receipt_kinds = ("nochange", "paused", "invalid", "failed")
     stem, dot, suffix = name.partition(".")
-    unique = f"{stem}-{os.getpid()}{('.' + suffix) if dot else ''}"
+    kind = ""
+    for candidate in receipt_kinds:
+        if stem.endswith(f"-{candidate}"):
+            stem, kind = stem[: -len(candidate) - 1], candidate
+            break
+    if kind:
+        unique = f"{stem}-{os.getpid()}-{kind}{('.' + suffix) if dot else ''}"
+    else:
+        unique = f"{stem}-{os.getpid()}{('.' + suffix) if dot else ''}"
     path = os.path.join(receipts, unique)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -533,10 +569,17 @@ def main(argv: list[str] | None = None) -> int:
 def _converge(args, receipt: dict, stamp: str) -> int:
     # PM-7: a missing or unreadable declaration still leaves a receipt and
     # a notify — silent absence would look like a healthy idle host.
+    # Exception (fresh-install idle): no declaration AND no generation yet
+    # (first boot before the operator ports values) is "not configured",
+    # not a failure — exit 0 quietly so every boot doesn't page the
+    # operator. Once a generation exists, a vanished declaration is loud.
     if not os.path.isfile(args.config):
         err(f"config not found: {args.config} (nothing changed)")
         if args.dry_run:
             return 2
+        if current_generation() is None:
+            log("no declaration and no generation (fresh-install idle); doing nothing")
+            return 0
         receipt["notify"] = notify_summary(
             "dxp4800 converge failed (config missing)",
             json.dumps({"error": "config not found", "config": args.config}),
@@ -588,6 +631,29 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             json.dumps({"refused": errors, "config": args.config}),
         )
         write_receipt(f"converge-{stamp}-invalid.json", {**receipt, "refused": errors})
+        return 2
+
+    # Item-4 (2026-12-12 review): a declared zone with no zoneinfo on this
+    # host fails BEFORE the generation swap, so a typo never pollutes
+    # current/last-good with an unusable generation. The later phase
+    # checks stay as defense-in-depth; this is the gate that keeps the
+    # bad generation off disk (proven by the current-unchanged assert).
+    _tz_declared = (data.get("system") or {}).get("timezone")
+    if _tz_declared and not os.path.isfile(f"/usr/share/zoneinfo/{_tz_declared}"):
+        _tz_msg = (
+            f"system.timezone: unknown zone {_tz_declared} "
+            f"(/usr/share/zoneinfo/{_tz_declared} absent on this host)"
+        )
+        err(f"{_tz_msg} (fail-closed: nothing changed)")
+        if args.dry_run:
+            return 2
+        receipt["notify"] = notify_summary(
+            "dxp4800 converge failed (timezone)",
+            json.dumps({"refused": [_tz_msg], "config": args.config}),
+        )
+        write_receipt(
+            f"converge-{stamp}-failed.json", {**receipt, "refused": [_tz_msg]}
+        )
         return 2
 
     yaml_sha = hashlib.sha256(raw).hexdigest()
@@ -849,10 +915,419 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             log(f"dry-run: would start {name}")
         return 0
 
+    def _fail(note: str, notify_subject: str) -> int:
+        err(note)
+        receipt["refused"].append(note)
+        receipt["notify"] = notify_summary(
+            notify_subject, json.dumps(receipt, indent=2, sort_keys=True)
+        )
+        write_receipt(f"converge-{stamp}-failed.json", receipt)
+        return 1
+
     # Fast path: declaration already converged and generation matches.
     # Drift guard: a matching generation is not enough — a stopped or
-    # missing long-running unit (hand-stopped, failed) must be repaired,
-    # not skipped as "no-change".
+    # missing long-running unit (hand-stopped, failed) or an inactive
+    # declaration timer must be repaired, not skipped as "no-change".
+    # Timezone drift does NOT block the fast path (M-3 revised
+    # 2026-12-12): the effective zone is the generation-canonical
+    # symlink (topmount rewrite works on read-only slots), so the
+    # drift is repaired live here and the run stays quiet — a
+    # declaration-only TZ edit takes effect with no base redeploy, no
+    # full mutating converge.
+    want_tz = data["system"]["timezone"]
+    if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+        tz_etc_link = os.environ.get("DXP4800_ETC_LOCALTIME", "/etc/localtime")
+    else:
+        tz_etc_link = "/etc/localtime"
+    want_target = f"/usr/share/zoneinfo/{want_tz}"
+
+    def _tz_link_ok() -> bool:
+        # Item-3 (review 5): "already correct" requires the real chain —
+        # a symlink whose target is the declared zoneinfo — not just
+        # matching bytes. A regular file with correct content still shows
+        # an empty zone in v257 timedated (single-readlink display), so
+        # it must repair, never ride along quietly.
+        try:
+            if not os.path.islink(tz_etc_link):
+                return False
+            if os.readlink(tz_etc_link) != want_link:
+                return False
+            with open(tz_etc_link, "rb") as fh:
+                current = fh.read()
+            with open(want_target, "rb") as fh:
+                want = fh.read()
+            return current == want
+        except OSError:
+            return False
+
+    # Fixture or production symlink text (absolute: valid from /etc and
+    # from any hook dir; v257 single-readlink display needs a symlink,
+    # never a bind-mounted file — proven 2026-12-11).
+    def _tz_rewrite_via_topmount(dev: str, slot: str) -> tuple[bool, str]:
+        """Rewrite /etc/localtime through a private top-level mount.
+
+        The btrfs ro flag cannot be cleared through the ro-mounted /
+        itself (EROFS, proven 2026-12-12), and remounting / rw leaves a
+        restore the running system can refuse (EBUSY with no attributable
+        holder — fd+mmap+deleted scan clean across runs, no btrfs
+        balance/scrub activity). So /'s mount table is never touched
+        here at all: mount the top level (subvolid=5, always rw) at a
+        private dir, toggle the slot flag through it (update.sh's proven
+        in-guest pattern), swap the link, verify flag+bytes, unmount.
+        Returns (ok, detail); ok requires the flag re-asserted AND the
+        bytes to match (fail-closed: anything less is a loud failure at
+        the call site).
+        """
+        try:
+            mp = tempfile.mkdtemp(prefix="tzswap-", dir=RUN_DIR)
+        except OSError as exc:
+            return (False, f"tzswap mkdtemp failed: {exc}")
+        detail = f"dev={dev} slot={slot}; "
+        try:
+            try:
+                mnt = subprocess.run(
+                    ["mount", "-o", "subvolid=5", dev, mp],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if mnt.returncode != 0:
+                    return (
+                        False,
+                        detail
+                        + f"topmount failed rc={mnt.returncode} err={(mnt.stderr or '').strip()[:160]}",
+                    )
+                try:
+                    target = os.path.join(mp, slot, "etc", "localtime")
+                    clear = subprocess.run(
+                        [
+                            "btrfs",
+                            "property",
+                            "set",
+                            "-ts",
+                            f"{mp}/{slot}",
+                            "ro",
+                            "false",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if clear.returncode != 0:
+                        # Review 7 blocker: the topmount is already
+                        # mounted here — return through the umount,
+                        # never leave a residual rw mount behind.
+                        _uok, _udetail = _tz_umount_tree(mp)
+                        _note = (
+                            detail
+                            + f"flag clear failed rc={clear.returncode} err={(clear.stderr or '').strip()[:160]}"
+                        )
+                        if not _uok:
+                            _note += f"; {_udetail}"
+                        elif _udetail:
+                            _note += f" ({_udetail})"
+                        _tz_cleanup_mp(mp)
+                        return (False, _note)
+                    # Item-1 (2026-12-12 review): the flag is cleared from
+                    # here on — every failure exit below re-asserts it
+                    # first (finally-equivalent). A link/verify failure
+                    # must never leave the slot writable for the next
+                    # no-change run to bless with a success receipt.
+                    _ok = False
+                    _note = ""
+                    try:
+                        try:
+                            if os.path.islink(target) or os.path.exists(target):
+                                os.remove(target)
+                            os.symlink(want_link, target)
+                        except OSError as exc:
+                            _note = f"link rewrite failed: {exc}"
+                        else:
+                            restore = subprocess.run(
+                                [
+                                    "btrfs",
+                                    "property",
+                                    "set",
+                                    "-ts",
+                                    f"{mp}/{slot}",
+                                    "ro",
+                                    "true",
+                                ],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                            )
+                            if restore.returncode != 0:
+                                _note = f"flag restore failed rc={restore.returncode} err={(restore.stderr or '').strip()[:160]}"
+                            else:
+                                get = subprocess.run(
+                                    [
+                                        "btrfs",
+                                        "property",
+                                        "get",
+                                        "-ts",
+                                        f"{mp}/{slot}",
+                                        "ro",
+                                    ],
+                                    capture_output=True,
+                                    text=True,
+                                    check=False,
+                                )
+                                # Minor (review 5): the read-back needs its
+                                # rc too — a failed get is unknown, not
+                                # verified.
+                                if (
+                                    get.returncode != 0
+                                    or (get.stdout or "").strip() != "ro=true"
+                                ):
+                                    _note = f"flag verify failed ({(get.stdout or '').strip()[:80] or f'rc={get.returncode}'})"
+                                else:
+                                    try:
+                                        with open(target, "rb") as fh:
+                                            current = fh.read()
+                                        with open(want_target, "rb") as fh:
+                                            want = fh.read()
+                                    except OSError as exc:
+                                        _note = f"bytes verify failed: {exc}"
+                                    else:
+                                        if current != want:
+                                            _note = "bytes mismatch after rewrite"
+                                        else:
+                                            # Review 7, item-5: the live
+                                            # host clock must show the same
+                                            # chain — the topmount view
+                                            # alone never counts. On a
+                                            # real host (no hook) the
+                                            # running slot's file IS the
+                                            # live /etc/localtime, so a
+                                            # live mismatch is loud.
+                                            _live_hook = (
+                                                os.environ.get("DXP4800_ALLOW_ENV")
+                                                == "1"
+                                                and tz_etc_link != "/etc/localtime"
+                                            )
+                                            _live_ok = True
+                                            if not _live_hook:
+                                                try:
+                                                    if (
+                                                        not os.path.islink(tz_etc_link)
+                                                        or os.readlink(tz_etc_link)
+                                                        != want_link
+                                                    ):
+                                                        _live_ok = False
+                                                    else:
+                                                        with open(
+                                                            tz_etc_link, "rb"
+                                                        ) as _lfh:
+                                                            _live = _lfh.read()
+                                                        _live_ok = _live == want
+                                                except OSError:
+                                                    _live_ok = False
+                                            if not _live_ok:
+                                                _note = (
+                                                    "live symlink read-back mismatch "
+                                                    f"(live {tz_etc_link} is not {want_link} "
+                                                    "with matching bytes)"
+                                                )
+                                            else:
+                                                _ok = True
+                                                _note = "link swapped + flag ro + bytes verified"
+                    finally:
+                        if not _ok:
+                            try:
+                                heal = subprocess.run(
+                                    [
+                                        "btrfs",
+                                        "property",
+                                        "set",
+                                        "-ts",
+                                        f"{mp}/{slot}",
+                                        "ro",
+                                        "true",
+                                    ],
+                                    capture_output=True,
+                                    text=True,
+                                    check=False,
+                                )
+                            except OSError as exc:
+                                _note += f" (flag heal spawn failed: {exc} — FLAG LEFT CLEARED)"
+                            else:
+                                try:
+                                    heal_get = subprocess.run(
+                                        [
+                                            "btrfs",
+                                            "property",
+                                            "get",
+                                            "-ts",
+                                            f"{mp}/{slot}",
+                                            "ro",
+                                        ],
+                                        capture_output=True,
+                                        text=True,
+                                        check=False,
+                                    )
+                                except OSError as exc:
+                                    _note += f" (flag verify spawn failed: {exc} — FLAG LEFT CLEARED)"
+                                else:
+                                    if (
+                                        heal.returncode == 0
+                                        and heal_get.returncode == 0
+                                        and (heal_get.stdout or "").strip() == "ro=true"
+                                    ):
+                                        _note += " (flag re-asserted after failure)"
+                                    else:
+                                        _note += " (FLAG LEFT CLEARED — slot writable)"
+                    if _ok:
+                        # Review 6, item-6: a residual rw topmount keeps the
+                        # whole slot writable until reboot — the unmount is
+                        # part of the success bar, never a noted warning.
+                        _uok, _udetail = _tz_umount_tree(mp)
+                        if not _uok:
+                            return (False, detail + _note + f"; {_udetail}")
+                        if _udetail:
+                            _note += f" ({_udetail})"
+                    else:
+                        _uok, _udetail = _tz_umount_tree(mp)
+                        if not _uok:
+                            _note += f"; {_udetail}"
+                        elif _udetail:
+                            _note += f" ({_udetail})"
+                    return (_ok, detail + _note)
+                except OSError as exc:
+                    # Same failed-receipt shaping as the mount-block
+                    # handler below (never an uncaught traceback).
+                    return (False, detail + f"spawn failed: {exc}")
+            except OSError as exc:
+                # Minor (review 5): a spawn failure (missing binary, bad
+                # fd) is a failed receipt + notify at the call site, never
+                # an uncaught traceback with no receipt.
+                return (False, detail + f"spawn failed: {exc}")
+        finally:
+            # Review 7 blocker: NEVER rmtree the mountpoint — on a
+            # residual umount that descends into the still-mounted rw
+            # topmount and deletes live slot data. rmdir-only after the
+            # umount proof (a residual mount leaves the dir behind).
+            _tz_cleanup_mp(mp)
+
+    def _tz_ensure_slot_ro(dev: str, slot: str) -> tuple[bool, str]:
+        """Re-assert a cleared ro flag through the top-level view (item-1).
+
+        Every converge verifies the flag even when the zone is already
+        correct: a power cut inside a toggle window clears the flag on
+        disk, and the next run must heal it or fail loud — never record
+        success over a writable slot. Returns (ok, detail); ok requires
+        the flag read-back to succeed (rc 0) AND read ro=true.
+        """
+        try:
+            mp = tempfile.mkdtemp(prefix="tzflag-", dir=RUN_DIR)
+        except OSError as exc:
+            return (False, f"tzflag mkdtemp failed: {exc}")
+        try:
+            try:
+                mnt = subprocess.run(
+                    ["mount", "-o", "subvolid=5", dev, mp],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if mnt.returncode != 0:
+                    return (
+                        False,
+                        f"flag check topmount failed rc={mnt.returncode} err={(mnt.stderr or '').strip()[:160]}",
+                    )
+                _result: tuple[bool, str] | None = None
+                try:
+                    get = subprocess.run(
+                        ["btrfs", "property", "get", "-ts", f"{mp}/{slot}", "ro"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    # Minor (review 5): a failed/empty read-back is
+                    # unknown, never "already ro". A non-false garbage
+                    # answer is unknown too (review 6, item-2): only an
+                    # exact ro=true counts as already-ro, anything else
+                    # goes through the heal path and its verify.
+                    if get.returncode != 0:
+                        _result = (
+                            False,
+                            f"flag read-back failed rc={get.returncode} err={(get.stderr or '').strip()[:160]}",
+                        )
+                    elif (get.stdout or "").strip() == "ro=true":
+                        _result = (True, "flag already ro=true")
+                    else:
+                        fix = subprocess.run(
+                            [
+                                "btrfs",
+                                "property",
+                                "set",
+                                "-ts",
+                                f"{mp}/{slot}",
+                                "ro",
+                                "true",
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if fix.returncode != 0:
+                            _result = (
+                                False,
+                                f"flag re-assert failed rc={fix.returncode} err={(fix.stderr or '').strip()[:160]}",
+                            )
+                        else:
+                            get2 = subprocess.run(
+                                [
+                                    "btrfs",
+                                    "property",
+                                    "get",
+                                    "-ts",
+                                    f"{mp}/{slot}",
+                                    "ro",
+                                ],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                            )
+                            if (
+                                get2.returncode == 0
+                                and (get2.stdout or "").strip() == "ro=true"
+                            ):
+                                _result = (
+                                    True,
+                                    "flag re-asserted (stale toggle healed)",
+                                )
+                            else:
+                                _result = (
+                                    False,
+                                    f"flag still cleared after re-assert ({(get2.stdout or '').strip()[:80] or f'rc={get2.returncode}'})",
+                                )
+                finally:
+                    # Review 6, item-6: the unmount is part of the bar —
+                    # a residual rw topmount keeps the slot writable, so
+                    # it fails loud even when the flag itself verified.
+                    _uok, _udetail = _tz_umount_tree(mp)
+                    if not _uok:
+                        _result = (
+                            False,
+                            f"{(_result[1] + '; ') if _result else ''}{_udetail}",
+                        )
+                    elif _udetail and _result is not None and _result[0]:
+                        _result = (_result[0], f"{_result[1]} ({_udetail})")
+                return (
+                    _result if _result is not None else (False, "flag check: no result")
+                )
+            except OSError as exc:
+                # Minor (review 5): spawn failure is a failed receipt +
+                # notify at the call site, never an uncaught traceback.
+                return (False, f"flag check spawn failed: {exc}")
+        finally:
+            # Review 7 blocker: rmdir-only (never rmtree a possibly
+            # still-mounted topmount).
+            _tz_cleanup_mp(mp)
+
+    want_link = f"/usr/share/zoneinfo/{want_tz}"
+    tz_drifted = not _tz_link_ok()
     if (
         last_decl_sha == yaml_sha
         and not changed
@@ -874,9 +1349,209 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 )
                 if probe.returncode != 0:
                     drifted.append(name)
-            except OSError:
-                break
+            except OSError as exc:
+                # Review 7, item-3: a probe that cannot even spawn
+                # must fail loud — breaking out here used to record
+                # a no-change success over unknown unit state.
+                return _fail(
+                    f"service probe spawn failed ({exc}); unit state unknown",
+                    "dxp4800 converge failed (services)",
+                )
+        # Inactive declaration timers are drift too (a quiet no-change
+        # must never leave a declared timer down): probe the timers this
+        # generation would enable (fetch + scrub + tempmon always, smart
+        # and borg when enabled).
+        timer_drifted: list[str] = []
+        try:
+            expected_timers = [
+                "dxp4800-site-fetch.timer",
+                "dxp4800-scrub.timer",
+                "dxp4800-tempmon.timer",
+            ]
+            if "smart" in want_enabled:
+                expected_timers.append("dxp4800-smart-collect.timer")
+            if "borg" in want_enabled:
+                expected_timers.append("dxp4800-borg-backup.timer")
+            for unit in expected_timers:
+                try:
+                    tprobe = subprocess.run(
+                        [SYSTEMCTL, "is-active", "--quiet", unit],
+                        capture_output=True,
+                        check=False,
+                    )
+                    if tprobe.returncode != 0:
+                        timer_drifted.append(unit)
+                except OSError as exc:
+                    # Review 7, item-3: same loud rule as the app
+                    # probe above — unknown timer state is loud.
+                    return _fail(
+                        f"timer probe spawn failed ({exc}); timer state unknown",
+                        "dxp4800 converge failed (services)",
+                    )
+        except OSError:
+            pass
+        if timer_drifted:
+            log(
+                f"fast-path skipped: inactive timers need repair: {sorted(timer_drifted)}"
+            )
+            receipt["notes"].append(f"timer drift repair: {sorted(timer_drifted)}")
+            # Fall through to the normal path (which starts them loudly).
+            drifted.append(f"timers:{','.join(sorted(timer_drifted))}")
         if not drifted:
+            # Item-2 (2026-12-12 review): the fixture hook is test-only
+            # (never the real /etc/localtime). A non-fixture direct
+            # rewrite failure is loud (_fail), never a quiet note — on a
+            # real slot a broken detector must not slip past as success.
+            _hook = (
+                os.environ.get("DXP4800_ALLOW_ENV") == "1"
+                and tz_etc_link != "/etc/localtime"
+            )
+            if tz_drifted:
+                # Live repair on the quiet path: a real slot rewrites via
+                # a private top-level mount (no / remount at all); fixtures
+                # and non-slot roots rewrite the symlink directly.
+                # Fixture copy fallback ONLY for the test-hook path (never
+                # the real /etc/localtime: host converges run with
+                # ALLOW_ENV=1 and must not rewrite the runner's clock).
+                # Item-2 (fail-closed): a declared zone with no zoneinfo on
+                # this host is a failed converge (refused + notify), never
+                # a quiet note over a stale zone.
+                try:
+                    if not os.path.isfile(want_target):
+                        return _fail(
+                            f"system.timezone: unknown zone {want_tz} "
+                            f"({want_target} absent on this host)",
+                            "dxp4800 converge failed (timezone)",
+                        )
+                    # Slot rewrite via a private top-level mount (no /
+                    # remount at all); fixtures/dev/ext4 take the direct
+                    # symlink rewrite with the hook copy fallback.
+                    _slot_mount = None if _hook else _tz_slot_topmount()
+                    _root_fs = _tz_root_fs()
+                    if _slot_mount is None and not _hook and _root_fs != "other":
+                        # Item-1 (review 5) + item-2 (review 6): btrfs-rooted
+                        # but the booted slot is not detectable — the flag
+                        # state is unknowable without the slot path, so a
+                        # cleared flag plus a direct-rewrite success must
+                        # never ride along under a success receipt. An
+                        # undetectable root ("unknown": both findmnt and
+                        # /proc/mounts failed) is equally loud — a failed
+                        # detector must never read as "not btrfs". Loud
+                        # fail BEFORE touching the slot or the host clock
+                        # (detection is reads/probes only; on the normal
+                        # path the generation swap precedes this gate).
+                        return _fail(
+                            f"{'btrfs root but booted slot not detectable' if _root_fs == 'btrfs' else 'root filesystem undetectable (findmnt + /proc/mounts failed)'} "
+                            "(flag state unknown); refusing a "
+                            "possibly-writable success receipt",
+                            "dxp4800 converge failed (slot flag)",
+                        )
+                    try:
+                        if _slot_mount is None:
+                            _dok, _dnote, _drebound = _tz_direct_rewrite(
+                                tz_etc_link,
+                                want_link,
+                                want_target,
+                                want_tz,
+                                _hook,
+                                "on quiet path",
+                            )
+                            if not _dok:
+                                # Item-2 loud direct failure (non-fixture).
+                                return _fail(
+                                    f"effective timezone fix failed on quiet path: {_dnote} "
+                                    f"(want {want_tz})",
+                                    "dxp4800 converge failed (timezone)",
+                                )
+                            receipt["notes"].append(_dnote)
+                            _rebound_q = _drebound
+                        else:
+                            _ok, _detail = _tz_rewrite_via_topmount(*_slot_mount)
+                            if not _ok:
+                                return _fail(
+                                    f"effective timezone fix failed on quiet path: {_detail} "
+                                    f"(want {want_tz})",
+                                    "dxp4800 converge failed (timezone)",
+                                )
+                            receipt["notes"].append(
+                                f"effective timezone fixed on quiet path via topmount (no / remount): {want_tz}"
+                            )
+                            _rebound_q = True
+                    except OSError as _exc2:
+                        # Item-2 loud direct failure (non-fixture).
+                        return _fail(
+                            f"effective timezone fix failed on quiet path: {_exc2} "
+                            f"(want {want_tz})",
+                            "dxp4800 converge failed (timezone)",
+                        )
+                    if _rebound_q:
+                        # Minor (review 5): a quiet repair is still a
+                        # repair — timedated caches the old zone and the
+                        # declaration timers keep the old schedule until
+                        # re-zoned. A re-zone failure fails loud, never
+                        # an uncaught traceback.
+                        try:
+                            _tz_nudge_consumers(receipt, want_tz, _hook)
+                        except RuntimeError as _exc_n:
+                            return _fail(
+                                f"re-zone after quiet TZ repair failed: {_exc_n}",
+                                "dxp4800 converge failed (services)",
+                            )
+                except OSError as exc:
+                    if _hook:
+                        receipt["notes"].append(
+                            f"effective timezone fix failed on quiet path: {exc} "
+                            f"(want {want_tz})"
+                        )
+                    else:
+                        # Item-2 loud direct failure (non-fixture).
+                        return _fail(
+                            f"effective timezone fix failed on quiet path: {exc} "
+                            f"(want {want_tz})",
+                            "dxp4800 converge failed (timezone)",
+                        )
+            else:
+                # Item-1 (2026-12-12 review + review 5): the zone is
+                # already correct, but a cleared ro flag (power cut inside
+                # a toggle window) must heal here or fail loud — never
+                # ride along under a success receipt. The check is
+                # decoupled from the hook: it runs whenever a slot is
+                # detected (fixtures opt in via stubbed detection).
+                _slot_mount = _tz_slot_topmount()
+                if _slot_mount is not None:
+                    _fok, _fdetail = _tz_ensure_slot_ro(*_slot_mount)
+                    if not _fok:
+                        return _fail(
+                            f"slot ro flag check failed on quiet path: {_fdetail}",
+                            "dxp4800 converge failed (slot flag)",
+                        )
+                    if "re-asserted" in _fdetail:
+                        receipt["notes"].append(
+                            f"slot ro flag {_fdetail} on quiet path"
+                        )
+                elif not _hook and _tz_root_fs() != "other":
+                    # Item-1 (review 5) + item-2 (review 6): btrfs root
+                    # with no detectable slot, or an undetectable root —
+                    # the flag state is unknowable, so even a byte-correct
+                    # zone must not pass silently.
+                    return _fail(
+                        "btrfs root but booted slot not detectable "
+                        "(flag state unknown); refusing a "
+                        "possibly-writable success receipt",
+                        "dxp4800 converge failed (slot flag)",
+                    )
+                # Review 7, item-3: a byte-correct link is not yet
+                # success — the timedated display must also read back
+                # the declared zone on a real host (helper raises on
+                # stale/empty/unreadable, hook skips).
+                if not _hook:
+                    try:
+                        _tz_quiet_display_verify(receipt, want_tz, False)
+                    except RuntimeError as _exc_d:
+                        return _fail(
+                            f"stale zone display on quiet path: {_exc_d}",
+                            "dxp4800 converge failed (timezone)",
+                        )
             log("no-change converge (declaration already applied)")
             if pending_cleared:
                 # The base this generation was staged for has now blessed
@@ -899,25 +1574,185 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                             "(no-change fast path)"
                         )
                     except OSError as exc:
-                        receipt["notes"].append(
-                            f"last-good advance skipped: {exc}"
-                        )
+                        receipt["notes"].append(f"last-good advance skipped: {exc}")
             write_receipt(f"converge-{stamp}-nochange.json", receipt)
             return 0
         log(f"fast-path skipped: drifted units need repair: {sorted(drifted)}")
         receipt["notes"].append(f"drift repair: {sorted(drifted)}")
-        receipt["apps_start"] = sorted(drifted)
-
-    def _fail(note: str, notify_subject: str) -> int:
-        err(note)
-        receipt["refused"].append(note)
-        receipt["notify"] = notify_summary(
-            notify_subject, json.dumps(receipt, indent=2, sort_keys=True)
+        # Timer pseudo-entries (timers:...) never become app restarts —
+        # only real long-running app names do; timers are started loudly
+        # by the normal path below.
+        receipt["apps_start"] = sorted(
+            n for n in drifted if not n.startswith("timers:")
         )
-        write_receipt(f"converge-{stamp}-failed.json", receipt)
-        return 1
 
-    # --- phase 1: base image (design §4 order: base -> apps -> runtime) ---
+    # --- phase 0: runtime materialization FIRST (M-1 recovery order) ---
+    # A host with no generation has no declared network yet: fetching the
+    # base tarball or pulling app images first would fail for lack of
+    # network and never reach the swap that would have provided it. Swap
+    # the generation, replay it into /run, and restart networkd BEFORE
+    # any network fetch — then base/pull run on the declared network.
+    # A pull failure therefore never blocks materialization (the
+    # generation is already on disk when the pull is attempted).
+    # Declared data refs must exist when referenced (PM-4 + B-1 fallback):
+    # resolve the declared path first, then the counterpart spelling, so
+    # either snapshot shape converges with no merge-order window.
+    def _resolve_data_ref(ref: str) -> str | None:
+        candidates = [ref]
+        if ref == "zfs/datasets.yaml":
+            candidates.append("datasets.yaml")
+        elif ref == "datasets.yaml":
+            candidates.append("zfs/datasets.yaml")
+        elif ref == "zfs/snapshot-policy.yaml":
+            candidates.append("snapshot-policy.yaml")
+        elif ref == "snapshot-policy.yaml":
+            candidates.append("zfs/snapshot-policy.yaml")
+        for cand in candidates:
+            if os.path.isfile(os.path.join(USER_PERSIST, cand)):
+                return cand
+        return None
+
+    for ref_key in ("datasets_ref", "snapshot_policy_ref"):
+        ref = data["storage"].get(ref_key)
+        if ref:
+            resolved = _resolve_data_ref(ref)
+            if resolved is None:
+                return _fail(
+                    f"storage.{ref_key}: referenced file missing: {ref}",
+                    "dxp4800 converge failed (storage refs)",
+                )
+            if resolved != ref:
+                note = f"storage.{ref_key}: {ref} not on disk, using {resolved} (deprecated spelling fallback)"
+                log(note)
+                receipt["notes"].append(note)
+    try:
+        # PM-2: the generation name stays a content hash (yaml_sha +
+        # fingerprint), NOT the repo Git SHA. Reason: hand-placed and
+        # bootstrap declarations have no Git SHA at all, and equality must
+        # hold for identical content regardless of provenance. The fetch
+        # commit SHA is recorded alongside for audit when it exists.
+        source_sha = None
+        sha_sidecar = os.path.join(USER_PERSIST, ".site-sha")
+        try:
+            with open(sha_sidecar, encoding="utf-8") as fh:
+                candidate = fh.read().strip()
+            if len(candidate) == 40 and all(
+                c in "0123456789abcdef" for c in candidate.lower()
+            ):
+                source_sha = candidate.lower()
+        except OSError:
+            source_sha = None
+        meta = {
+            "yaml_sha": yaml_sha,
+            "source": args.config,
+            "source_sha": source_sha,
+            "fingerprint": fingerprint,
+            # PM-2: last-good follows only when no base reboot is pending
+            # (a broken new base must not become the fallback).
+            "mark_last_good": base_action == "none" or pending_cleared,
+        }
+        write_generation(files, meta)
+    except OSError as exc:
+        return _fail(
+            f"generation swap failed ({exc})",
+            "dxp4800 converge failed (generation)",
+        )
+
+    # Declared mountpoints exist (PM-4: storage.mountpoints is consumed).
+    # The enforcer is the base deploy (update.sh bakes the skeleton into the
+    # slot, which is writable then); the running slot root is read-only, so
+    # a missing mountpoint here is a loud note, not a failure — failing
+    # closed would brick every converge on a healthy ro-root host.
+    for point in data["storage"]["mountpoints"]:
+        if os.path.isdir(point):
+            continue
+        try:
+            os.makedirs(point, exist_ok=True)
+            receipt["notes"].append(f"mountpoint created live: {point}")
+        except OSError as exc:
+            note = (
+                f"mountpoint {point}: not present and root is read-only "
+                f"({exc}); baked at next base deploy (update.sh skeleton)"
+            )
+            log(note)
+            receipt["notes"].append(note)
+
+    # Boot-completeness replay (alpha.14 §1): a converge that (re)swapped
+    # the generation must leave /run EXACTLY as early-config would have —
+    # userdb (login), keys + homes (auth), gate conf (the gate reads it),
+    # hostname, network files (networkd restarts below), timers replay.
+    # Without this, a boot-time heal leaves a generation on disk but an
+    # empty /run (no login, no gate config, no network files for the
+    # restart) until the next reboot — a healed boot that stays
+    # unreachable is not healed. Reuse early-config itself (idempotent,
+    # never fails the boot) instead of duplicating it; gate recording is
+    # suppressed here (gate records stay boot-only), and a missing script
+    # (fixtures) is a loud note, never a failure.
+    if changed:
+        try:
+            replay_env = dict(os.environ)
+            replay_env["DXP4800_GATE_LOG"] = os.devnull
+            replay_proc = subprocess.run(
+                [EARLY_CONFIG],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=replay_env,
+            )
+            replay_tail = (replay_proc.stdout or "").strip().splitlines()[-1:]
+            receipt["notes"].append(
+                "early-config replayed into /run"
+                + (f": {replay_tail[0][:160]}" if replay_tail else "")
+            )
+        except OSError as exc:
+            receipt["notes"].append(f"early-config replay skipped: {exc}")
+
+    # Early network: the replayed network files only take effect after
+    # the restart — which must precede any fetch (M-1). A restart alone
+    # is not readiness: networkd reports active before addresses are
+    # assigned, and an immediate fetch/pull would fail on a host whose
+    # declared network is still coming up (caught by the order-
+    # conditional test stub: a pre-address pull refuses loudly). Wait for
+    # a global address before any network use; a timeout fails loudly
+    # (declared network unavailable is degraded, never silent).
+    def _wait_for_network_ready(timeout_secs: int = 60) -> None:
+        import time as _time
+
+        deadline = _time.monotonic() + max(timeout_secs, 1)
+        while True:
+            try:
+                probe = subprocess.run(
+                    ["ip", "-4", "addr", "show", "scope", "global"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if "inet " in (probe.stdout or ""):
+                    return
+            except OSError:
+                pass
+            if _time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "declared network not ready: no global IPv4 address "
+                    f"within {timeout_secs}s after networkd restart"
+                )
+            _time.sleep(2)
+
+    try:
+        if any(p.startswith("network/") for p in changed):
+            run_cmd(
+                [SYSTEMCTL, "restart", "systemd-networkd.service"],
+                "restart networkd",
+            )
+            _wait_for_network_ready()
+            receipt["notes"].append("declared network ready (global address assigned)")
+    except RuntimeError as exc:
+        return _fail(
+            f"service: {exc} (generation swapped; service state needs attention)",
+            "dxp4800 converge failed (services)",
+        )
+
+    # --- phase 1: base image (network is now the declared one) ---
     reboot_pending = False
     if base_action == "deploy":
         os.makedirs(STATE_DIR, exist_ok=True)
@@ -999,67 +1834,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             )
     receipt["apps_pulled"] = pulled
 
-    # --- phase 3: runtime config (swap generation, restart affected only) ---
-    try:
-        # PM-2: the generation name stays a content hash (yaml_sha +
-        # fingerprint), NOT the repo Git SHA. Reason: hand-placed and
-        # bootstrap declarations have no Git SHA at all, and equality must
-        # hold for identical content regardless of provenance. The fetch
-        # commit SHA is recorded alongside for audit when it exists.
-        source_sha = None
-        sha_sidecar = os.path.join(USER_PERSIST, ".site-sha")
-        try:
-            with open(sha_sidecar, encoding="utf-8") as fh:
-                candidate = fh.read().strip()
-            if len(candidate) == 40 and all(
-                c in "0123456789abcdef" for c in candidate.lower()
-            ):
-                source_sha = candidate.lower()
-        except OSError:
-            source_sha = None
-        meta = {
-            "yaml_sha": yaml_sha,
-            "source": args.config,
-            "source_sha": source_sha,
-            "fingerprint": fingerprint,
-            # PM-2: last-good follows only when no base reboot is pending
-            # (a broken new base must not become the fallback).
-            "mark_last_good": base_action == "none" or pending_cleared,
-        }
-        write_generation(files, meta)
-    except OSError as exc:
-        return _fail(
-            f"generation swap failed ({exc})",
-            "dxp4800 converge failed (generation)",
-        )
-
-    # Declared mountpoints exist (PM-4: storage.mountpoints is consumed).
-    # The enforcer is the base deploy (update.sh bakes the skeleton into the
-    # slot, which is writable then); the running slot root is read-only, so
-    # a missing mountpoint here is a loud note, not a failure — failing
-    # closed would brick every converge on a healthy ro-root host.
-    for point in data["storage"]["mountpoints"]:
-        if os.path.isdir(point):
-            continue
-        try:
-            os.makedirs(point, exist_ok=True)
-            receipt["notes"].append(f"mountpoint created live: {point}")
-        except OSError as exc:
-            note = (
-                f"mountpoint {point}: not present and root is read-only "
-                f"({exc}); baked at next base deploy (update.sh skeleton)"
-            )
-            log(note)
-            receipt["notes"].append(note)
-    # Declared data refs must exist when referenced (PM-4).
-    for ref_key in ("datasets_ref", "snapshot_policy_ref"):
-        ref = data["storage"].get(ref_key)
-        if ref and not os.path.isfile(os.path.join(USER_PERSIST, ref)):
-            return _fail(
-                f"storage.{ref_key}: referenced file missing: {ref}",
-                "dxp4800 converge failed (storage refs)",
-            )
-
+    # --- phase 3: runtime services (generation already swapped in phase 0) ---
     try:
         # Runtime sync (PB-1/PB-2): the newly swapped generation lives in
         # system-persist, but PID 1 only sees /run. Replay the boot generator
@@ -1110,56 +1885,177 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 [SYSTEMCTL, "restart", f"dxp4800-app-{name}.service"],
                 f"start {name}",
             )
-        if any(p.startswith("network/") for p in changed):
-            run_cmd(
-                [SYSTEMCTL, "restart", "systemd-networkd.service"],
-                "restart networkd",
-            )
-        # PM-4: timezone is live-applied (best effort, never fatal). The
-        # slot deploy bakes it for the next boot; this covers the running
-        # system so a timezone-only converge takes effect immediately
-        # (a bootstrap slot that booted UTC stops staying UTC). The apply
-        # fires not only when the generated file changed but whenever the
-        # running clock disagrees with the declaration (bootstrap skew:
-        # same file, wrong live zone).
-        want_tz = data["system"]["timezone"]
-        live_tz: str | None = None
-        if "timezone" not in changed:
+        # (Network was already restarted in phase 0 before any fetch;
+        # no second restart here — one application per converge.)
+        # PM-4: timezone canonical is the generation (M-3 revised
+        # 2026-12-12: declaration-only edits land with no base redeploy).
+        # The slot file stays the direct zoneinfo symlink (v257 timedated
+        # single-readlink display; bind-mounted files show empty —
+        # proven 2026-12-11). On a real slot the rewrite goes through a
+        # private top-level mount (no / remount at all); elsewhere the
+        # direct rewrite applies. Fixture copy fallback ONLY for the
+        # test-hook path, never the real /etc/localtime.
+        want_target = f"/usr/share/zoneinfo/{want_tz}"
+        want_link = f"/usr/share/zoneinfo/{want_tz}"
+        if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+            etc_link = os.environ.get("DXP4800_ETC_LOCALTIME", "/etc/localtime")
+        else:
+            etc_link = "/etc/localtime"
+
+        def _tz_link_ok() -> bool:
+            # Item-3 (review 5): same real-chain bar as the fast path —
+            # symlink + declared target + bytes, never bytes alone.
             try:
-                probe = subprocess.run(
-                    [TIMEDATECTL, "show", "-p", "Timezone", "--value"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if probe.returncode == 0:
-                    live_tz = probe.stdout.strip()
+                if not os.path.islink(etc_link):
+                    return False
+                if os.readlink(etc_link) != want_link:
+                    return False
+                with open(etc_link, "rb") as fh:
+                    current = fh.read()
+                with open(want_target, "rb") as fh:
+                    want = fh.read()
+                return current == want
             except OSError:
-                live_tz = None
-        if "timezone" in changed or (live_tz is not None and live_tz != want_tz):
-            try:
-                run_cmd(
-                    [TIMEDATECTL, "set-timezone", want_tz],
-                    "live timezone",
+                return False
+
+        tz_rebound = False
+        if "timezone" in changed or not _tz_link_ok():
+            zone_file = want_target
+            # Item-2 (fail-closed): a declared zone with no zoneinfo on
+            # this host fails the converge (refused + notify) — a "live
+            # skipped" note over a stale zone would leave timers on the
+            # old zone with no signal.
+            if not os.path.isfile(zone_file):
+                return _fail(
+                    f"system.timezone: unknown zone {want_tz} "
+                    f"({zone_file} absent on this host)",
+                    "dxp4800 converge failed (timezone)",
                 )
-                receipt["notes"].append(f"live timezone applied: {want_tz}")
-            except RuntimeError as exc:
-                receipt["notes"].append(f"live timezone skipped: {exc}")
+            _hook = (
+                os.environ.get("DXP4800_ALLOW_ENV") == "1"
+                and etc_link != "/etc/localtime"
+            )
+            # Slot rewrite via a private top-level mount (no / remount
+            # at all — /'s mount table is never touched, so there is no
+            # rw window to restore and no remount,ro to wedge); fixtures
+            # and non-slot roots take the direct symlink rewrite.
+            # Item-2 (2026-12-12 review): a non-fixture direct rewrite
+            # failure is loud (_fail) — on a real host a broken detector
+            # must not slip past as success.
+            _slot_mount = None if _hook else _tz_slot_topmount()
+            _root_fs_n = _tz_root_fs()
+            if _slot_mount is None and not _hook and _root_fs_n != "other":
+                # Item-1 (review 5) + item-2 (review 6): btrfs root, no
+                # detectable slot, or an undetectable root (same loud
+                # gate as the quiet path) — fail BEFORE touching the
+                # slot or the host clock, so a direct success can never
+                # mask a cleared flag.
+                return _fail(
+                    f"{'btrfs root but booted slot not detectable' if _root_fs_n == 'btrfs' else 'root filesystem undetectable (findmnt + /proc/mounts failed)'} "
+                    "(flag state unknown); refusing a "
+                    "possibly-writable success receipt",
+                    "dxp4800 converge failed (slot flag)",
+                )
+            if _slot_mount is None:
+                _dok, _dnote, _drebound = _tz_direct_rewrite(
+                    etc_link, want_link, want_target, want_tz, _hook, ""
+                )
+                if not _dok:
+                    return _fail(
+                        f"effective timezone fix failed: {_dnote} (want {want_tz})",
+                        "dxp4800 converge failed (timezone)",
+                    )
+                receipt["notes"].append(_dnote)
+                tz_rebound = _drebound
+            else:
+                _ok, _detail = _tz_rewrite_via_topmount(*_slot_mount)
+                if not _ok:
+                    return _fail(
+                        f"effective timezone fix failed: {_detail} (want {want_tz})",
+                        "dxp4800 converge failed (timezone)",
+                    )
+                receipt["notes"].append(
+                    f"effective timezone fixed via topmount (no / remount): {want_tz}"
+                )
+                tz_rebound = True
+        else:
+            # Item-1 (2026-12-12 review + review 5): the zone is already
+            # correct, but a cleared ro flag (power cut inside a toggle
+            # window) must heal here or fail loud — never ride along
+            # under a success receipt. Decoupled from the hook: runs
+            # whenever a slot is detected (fixtures opt in via stubbed
+            # detection); btrfs-rooted but undetectable fails loud.
+            _hook_n = (
+                os.environ.get("DXP4800_ALLOW_ENV") == "1"
+                and etc_link != "/etc/localtime"
+            )
+            _slot_mount_n = _tz_slot_topmount()
+            if _slot_mount_n is not None:
+                _fok_n, _fdetail_n = _tz_ensure_slot_ro(*_slot_mount_n)
+                if not _fok_n:
+                    return _fail(
+                        f"slot ro flag check failed: {_fdetail_n}",
+                        "dxp4800 converge failed (slot flag)",
+                    )
+                if "re-asserted" in _fdetail_n:
+                    receipt["notes"].append(f"slot ro flag {_fdetail_n}")
+            elif not _hook_n and _tz_root_fs() != "other":
+                return _fail(
+                    "btrfs root but booted slot not detectable "
+                    "(flag state unknown); refusing a "
+                    "possibly-writable success receipt",
+                    "dxp4800 converge failed (slot flag)",
+                )
+        if tz_rebound:
+            _tz_nudge_consumers(receipt, want_tz, _hook)
         # Changed timers take effect without a reboot: the wants symlinks
         # only fire at timers.target, so start explicitly those that are not
-        # already active (best effort; a reboot replays the same state via
-        # the generator).
+        # already active. LOUD: a timer that cannot start is a failed
+        # converge (receipt refused + notify), never a quiet note — an
+        # unstarted declaration timer would silently leave the site
+        # half-dark. Inactive timers with NO generation change are repaired
+        # too (timer drift from the fast-path guard lands here with an
+        # empty `changed`): probe the expected set, not just the diff.
+        _timer_units: list[str] = []
         for path in changed:
             if path.startswith("timers/") and path.endswith(".timer"):
-                unit = os.path.basename(path)
-                with contextlib.suppress(RuntimeError, OSError):
-                    probe = subprocess.run(
-                        [SYSTEMCTL, "is-active", "--quiet", unit],
-                        capture_output=True,
-                        check=False,
-                    )
-                    if probe.returncode != 0:
-                        run_cmd([SYSTEMCTL, "start", unit], f"start {unit}")
+                _timer_units.append(os.path.basename(path))
+        if not changed:
+            # Drift repair path (fast-path saw inactive timers): start the
+            # same expected set the fast-path probed.
+            if "smart" in want_enabled:
+                _timer_units.append("dxp4800-smart-collect.timer")
+            if "borg" in want_enabled:
+                _timer_units.append("dxp4800-borg-backup.timer")
+            _timer_units.extend(
+                [
+                    "dxp4800-site-fetch.timer",
+                    "dxp4800-scrub.timer",
+                    "dxp4800-tempmon.timer",
+                ]
+            )
+        for unit in sorted(set(_timer_units)):
+            # Disabled-app timers must never be started: a drift probe
+            # only lists enabled apps, but a `changed`-driven unit could
+            # name a timer whose app was just disabled in the same run.
+            if unit == "dxp4800-borg-backup.timer" and "borg" not in want_enabled:
+                continue
+            if unit == "dxp4800-smart-collect.timer" and "smart" not in want_enabled:
+                continue
+            try:
+                probe = subprocess.run(
+                    [SYSTEMCTL, "is-active", "--quiet", unit],
+                    capture_output=True,
+                    check=False,
+                )
+            except OSError as exc:
+                return _fail(
+                    f"timer probe spawn failed ({exc}); timer state unknown",
+                    "dxp4800 converge failed (services)",
+                )
+            if probe.returncode != 0:
+                run_cmd([SYSTEMCTL, "start", unit], f"start {unit}")
+                receipt["notes"].append(f"timer started: {unit}")
         # PB-1: boot-want services are declaration-enabled via the generator
         # wants symlink (like timers, daemon-reload alone never starts
         # them). A newly enabled on_boot service (smart on_boot) must run
@@ -1182,31 +2078,6 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                             [SYSTEMCTL, "start", "--no-block", unit],
                             f"start {unit}",
                         )
-        # PM-17 live key refresh: sshd reads /run/dxp4800/keys (populated by
-        # early boot); a key rotation converges the generation but the
-        # running sshd would keep the old /run copy until reboot. Refresh
-        # the live copy here so rotation takes effect without a reboot.
-        if any(p.startswith("keys/") for p in changed):
-            try:
-                cur_gen = current_generation()
-                if cur_gen:
-                    import glob as _glob
-
-                    run_keys = os.path.join(RUN_DIR, "dxp4800", "keys")
-                    os.makedirs(run_keys, exist_ok=True)
-                    for src in _glob.glob(os.path.join(cur_gen, "keys", "*")):
-                        dest = os.path.join(run_keys, os.path.basename(src))
-                        shutil.copy2(src, dest)
-                        os.chmod(dest, 0o600)
-                        with contextlib.suppress(OSError):
-                            os.chown(
-                                dest,
-                                site_generate.SITE_ADMIN_UID,
-                                site_generate.SITE_ADMIN_UID,
-                            )
-                    receipt["notes"].append("live keys refreshed in /run")
-            except OSError as exc:
-                receipt["notes"].append(f"live key refresh skipped: {exc}")
     except RuntimeError as exc:
         return _fail(
             f"service: {exc} (generation swapped; service state needs attention)",
@@ -1214,65 +2085,36 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         )
 
     # --- prune images only under disk pressure, oldest unused first ---
-    # PM-6: prune failures are LOUD (receipt refused + notify + nonzero
-    # exit), never a quiet note on a success receipt. A host that cannot
-    # free a pressured store must page the operator, not look healthy.
+    # Stops as soon as the store recovers (see prune_oldest_first); a
+    # receipt that claims pressure describes a still-pressured store.
+    if _prune_under_pressure(data, receipt, _fail) is None:
+        return 1
+
+    # Declaration re-check (a change that landed mid-converge must not be
+    # silently marked converged): re-hash the live file; a mismatch means
+    # the generation just swapped is already stale — record loudly and let
+    # the path unit's queued run converge the latest (do NOT advance the
+    # declaration SHA / apps record on a stale run).
     try:
-        usage = shutil.disk_usage("/var/lib/containers")
+        with open(args.config, "rb") as fh:
+            live_raw = fh.read()
+        live_sha = hashlib.sha256(live_raw).hexdigest()
     except OSError as exc:
-        receipt["notes"].append(f"prune skipped (store unreadable: {exc})")
-        usage = None
-    if usage is not None:
-        pct = round(100 * usage.used / usage.total)
-        threshold = data["prune"]["disk_pressure_threshold_percent"]
-        if pct >= threshold:
-            note = f"container store at {pct}% >= {threshold}%; pruning oldest first"
-            log(note)
-            receipt["notes"].append(note)
-            try:
-                listed = run_cmd(
-                    [
-                        PODMAN,
-                        "images",
-                        "--filter",
-                        "dangling=true",
-                        "--format",
-                        "{{.ID}} {{.CreatedAt}}",
-                    ],
-                    "list dangling",
-                )
-                rows = sorted(
-                    (
-                        line.split(None, 1)
-                        for line in listed.stdout.splitlines()
-                        if line.split()
-                    ),
-                    key=lambda parts: parts[1] if len(parts) > 1 else "",
-                )
-                receipt["notes"].append(
-                    "dangling images (oldest first): "
-                    + "; ".join(" ".join(parts) for parts in rows)
-                )
-            except RuntimeError as exc:
-                return _fail(
-                    f"prune: cannot list dangling images ({exc})",
-                    "dxp4800 converge failed (image prune)",
-                )
-            # Oldest-unused-first is the mechanism, not the listing: delete
-            # one image at a time from the oldest, so a receipt that claims
-            # "oldest first" describes the deletion order (a blanket
-            # `image prune -f` would delete newest-first-or-arbitrary while
-            # claiming otherwise).
-            for parts in rows:
-                image_id = parts[0]
-                try:
-                    run_cmd([PODMAN, "rmi", image_id], f"prune {image_id}")
-                    receipt["notes"].append(f"pruned oldest-unused: {image_id}")
-                except RuntimeError as exc:
-                    return _fail(
-                        f"prune: image prune failed ({exc})",
-                        "dxp4800 converge failed (image prune)",
-                    )
+        return _fail(
+            f"declaration re-read failed after converge ({exc})",
+            "dxp4800 converge failed (declaration changed)",
+        )
+    if live_sha != yaml_sha:
+        note = "declaration changed during converge; not marking converged (re-run converges the latest)"
+        log(note)
+        receipt["notes"].append(note)
+        receipt["refused"].append(note)
+        receipt["notify"] = notify_summary(
+            "dxp4800 converge needs re-run (declaration changed)",
+            json.dumps(receipt, indent=2, sort_keys=True),
+        )
+        write_receipt(f"converge-{stamp}-failed.json", receipt)
+        return 1
 
     write_state(DECLARATION_FILE, {"sha": yaml_sha})
     write_state(APPS_FILE, {"enabled": want_enabled, "images": want_images})
@@ -1282,6 +2124,564 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     )
     path = write_receipt(f"converge-{stamp}.json", receipt)
     log(f"converged (receipt {path})")
+    return 0
+
+
+def store_usage_percent(path: str = "/var/lib/containers") -> int | None:
+    """Container-store usage percent, or None when unreadable (PM-6: the
+    caller records the skip loudly on the receipt, never silently)."""
+    try:
+        usage = shutil.disk_usage(path)
+    except OSError:
+        return None
+    if not usage.total:
+        return None
+    return round(100 * usage.used / usage.total)
+
+
+def _tz_slot_subvol(cmdline_path: str = "/proc/cmdline") -> str | None:
+    """Booted slot subvol (@slot-a/@slot-b) from kernel rootflags.
+
+    The updater bakes rootflags=subvol=@slot-<x> into every UKI cmdline
+    (boot-complete parses the same field); a host without it is not a
+    slot and takes the direct rewrite instead.
+    """
+    try:
+        with open(cmdline_path, encoding="utf-8") as fh:
+            cmdline = fh.read()
+    except OSError:
+        return None
+    match = re.search(r"subvol=@slot-(a|b)(?![a-z])", cmdline)
+    return f"@slot-{match.group(1)}" if match else None
+
+
+def _tz_findmnt_field(field: str) -> str:
+    """findmnt value for / ("" on spawn failure/empty output)."""
+    try:
+        probe = subprocess.run(
+            ["findmnt", "-n", "-o", field, "/"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return ""
+    if probe.returncode != 0:
+        return ""
+    return (probe.stdout or "").strip()
+
+
+def _tz_proc_mounts_field(index: int, path: str | None = None) -> str:
+    """Independent / detector from /proc/mounts (review 6, item-2).
+
+    index 0 = device, 2 = fstype for the / mount. Returns "" when the
+    file is unreadable or carries no / entry — never raises.
+    path is a test seam (review 7, item-5): fixtures pin a stub
+    mounts table with DXP4800_ALLOW_ENV=1 + DXP4800_PROC_MOUNTS so
+    the stubbed findmnt and the fallback agree the way two live
+    detectors would; production always reads /proc/mounts.
+    """
+    if path is None:
+        if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+            path = os.environ.get("DXP4800_PROC_MOUNTS", "/proc/mounts")
+        else:
+            path = "/proc/mounts"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) > index and parts[1] == "/":
+                    return parts[index]
+    except OSError:
+        pass
+    return ""
+
+
+def _tz_root_fs() -> str:
+    """Tri-state / filesystem: "btrfs", "other", or "unknown".
+
+    findmnt is primary, /proc/mounts is the independent fallback —
+    a findmnt outage must never read as "not btrfs" (review 6,
+    item-2: that misread used to bless a success receipt over a
+    cleared flag + failed detector). "unknown" when BOTH
+    sources fail; callers fail loud on unknown. Review 7, item-5:
+    when both sources answer but DISAGREE (a lying findmnt), the
+    answer is also unknown — a wrong non-empty fstype must never
+    read as a confident "other".
+    """
+    primary = _tz_findmnt_field("FSTYPE")
+    fallback = _tz_proc_mounts_field(2)
+    if primary and fallback and primary != fallback:
+        return "unknown"
+    fstype = primary or fallback
+    if not fstype:
+        return "unknown"
+    return "btrfs" if fstype == "btrfs" else "other"
+
+
+def _tz_slot_topmount() -> tuple[str, str] | None:
+    """(device, slot) for the top-level rewrite, or None (not a slot).
+
+    A real slot is btrfs-rooted with the booted slot named on the
+    kernel cmdline (UKI rootflags). Anything else (fixtures with a
+    hook path, dev machines, non-btrfs images) takes the direct
+    rewrite instead — no top-level mount is attempted there.
+    DXP4800_CMDLINE overrides the cmdline source ONLY with
+    DXP4800_ALLOW_ENV=1 (fixtures); production always reads
+    /proc/cmdline, so environment can never redirect slot
+    detection on a real host. findmnt is the primary detector
+    with /proc/mounts as the independent fallback (review 6,
+    item-2): a findmnt outage must not read as non-btrfs.
+    """
+    if shutil.which("btrfs") is None:
+        return None
+    fstype = _tz_findmnt_field("FSTYPE")
+    fallback_fstype = _tz_proc_mounts_field(2)
+    if fstype and fallback_fstype and fstype != fallback_fstype:
+        # Review 7, item-5: disagreeing detectors are unknown, never
+        # a confident "other" over a lying findmnt.
+        return None
+    if not fstype:
+        fstype = fallback_fstype
+    if fstype != "btrfs":
+        return None
+    if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+        cmdline_src = os.environ.get("DXP4800_CMDLINE", "/proc/cmdline")
+    else:
+        cmdline_src = "/proc/cmdline"
+    slot = _tz_slot_subvol(cmdline_src)
+    if not slot:
+        return None
+    dev = _tz_findmnt_field("SOURCE")
+    if not dev:
+        dev = _tz_proc_mounts_field(0)
+    if not dev:
+        return None
+    # Newer findmnt annotates btrfs subvol mounts
+    # ("/dev/vda2[/@slot-a]"): the kernel device node is the
+    # part before the bracket.
+    dev = dev.split()[0].split("[", 1)[0]
+    if not dev:
+        return None
+    return (dev, slot)
+
+
+def _tz_btrfs_root() -> bool:
+    """True when / is provably btrfs-rooted (item-1, 2026-12-12 review).
+
+    A slot detector that finds nothing on a btrfs root is abnormal:
+    the flag state is unknowable without the slot path, so a
+    non-fixture run must fail loud instead of blessing a
+    possibly-writable slot. Fixture/non-slot roots take the direct
+    path (False here). Spawn failure/empty reads are "unknown",
+    never "not btrfs" (review 6, item-2) — the callers fail loud
+    on unknown via _tz_root_fs, so this stays a strict predicate.
+    """
+    return _tz_root_fs() == "btrfs"
+
+
+def _tz_cleanup_mp(mp: str, mounts_path: str = "/proc/mounts") -> bool:
+    """Remove a private topmount dir ONLY when provably unmounted.
+
+    Review 7 blocker: `shutil.rmtree(mp)` on a residual umount
+    descends into the still-mounted rw topmount and deletes live
+    slot data (@persist and friends are writable through it).
+    This helper checks the mounts table first — a listed mp is
+    left alone (loud residue, handled by the caller), never
+    descended into — and otherwise removes the (empty) dir with
+    rmdir, never rmtree. Returns True when the dir is gone.
+    """
+    try:
+        with open(mounts_path, encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == mp:
+                    return False
+    except OSError:
+        # Unverifiable counts as still-mounted: never descend.
+        return False
+    with contextlib.suppress(OSError):
+        os.rmdir(mp)
+    return not os.path.exists(mp)
+
+
+def _tz_umount_tree(mp: str, mounts_path: str = "/proc/mounts") -> tuple[bool, str]:
+    """Unmount a private top-level mount (review 6, item-6).
+
+    A failed umount leaves the subvolid=5 rw top-level mount behind
+    until reboot, and the whole slot stays writable through that
+    path — so a residual mount is LOUD, never a noted warning.
+    Retry once, then lazy-unmount, then check the mounts table for
+    the residue. Returns (ok, detail); ok requires the mount gone.
+    mounts_path is a test hook (production always reads
+    /proc/mounts).
+    """
+    import time as _time
+
+    last = ""
+    for attempt in (1, 2):
+        try:
+            um = subprocess.run(
+                ["umount", mp], capture_output=True, text=True, check=False
+            )
+        except OSError as exc:
+            last = f"spawn failed: {exc}"
+            break
+        if um.returncode == 0:
+            last = ""
+            break
+        last = (um.stderr or "").strip()[:160]
+        _time.sleep(1)
+    if last:
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                ["umount", "-l", mp], capture_output=True, text=True, check=False
+            )
+    try:
+        with open(mounts_path, encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == mp:
+                    return (
+                        False,
+                        f"umount FAILED (residual rw topmount at {mp} — slot writable; last: {last})",
+                    )
+    except OSError:
+        # The residue cannot be proven gone — without the mounts table
+        # the unmount is unverifiable, which is loud, not success.
+        return (False, f"umount unverifiable ({mounts_path} unreadable; last: {last})")
+    if last:
+        return (True, f"umount needed lazy fallback ({last})")
+    return (True, "")
+
+
+def _tz_direct_rewrite(
+    link: str, want_link: str, want_target: str, want_tz: str, hook: bool, where: str
+) -> tuple[bool, str, bool]:
+    """Direct symlink rewrite shared by the quiet/normal paths.
+
+    Returns (ok, note, rebounded). ok=False ONLY when a non-fixture
+    (hook=False) rewrite fails — the caller turns it loud (_fail:
+    refused + notify + failed receipt). Fixture (hook=True) failures
+    degrade to the byte-copy fallback and stay ok=True with a note,
+    never touching the real /etc/localtime.
+
+    Success requires the read-back (review 6, item-5): the link is a
+    symlink whose target is the declared zoneinfo AND the bytes match.
+    A directory at the link path makes os.remove raise (or, via ln,
+    would nest inside it) — either way the read-back refuses it, so a
+    directory can never count as "fixed".
+    """
+    _w = f" {where}" if where else ""
+
+    def _verify() -> bool:
+        try:
+            if not os.path.islink(link):
+                return False
+            if os.readlink(link) != want_link:
+                return False
+            with open(link, "rb") as fh:
+                current = fh.read()
+            with open(want_target, "rb") as fh:
+                want = fh.read()
+            return current == want
+        except OSError:
+            return False
+
+    try:
+        if os.path.islink(link) or os.path.exists(link):
+            os.remove(link)
+        os.symlink(want_link, link)
+    except OSError as exc:
+        if not hook:
+            return (False, f"direct rewrite failed: {exc}", False)
+        try:
+            with open(want_target, "rb") as _src:
+                _bytes = _src.read()
+            with open(link, "wb") as _dst:
+                _dst.write(_bytes)
+        except OSError as exc2:
+            return (
+                True,
+                f"effective timezone fix failed{_w}: {exc2} (want {want_tz})",
+                False,
+            )
+        if not _verify():
+            return (
+                True,
+                f"effective timezone copied{_w} but read-back mismatch (want {want_tz})",
+                False,
+            )
+        return (
+            True,
+            f"effective timezone copied{_w} (fixture fallback): {want_tz}",
+            True,
+        )
+    if not _verify():
+        # The rewrite reported success but the effective state is not
+        # the declared chain (directory nesting, raced replacement,
+        # unreadable bytes) — loud on a real host, never "fixed".
+        if not hook:
+            return (
+                False,
+                (
+                    "direct rewrite read-back mismatch "
+                    f"(link is not {want_link} with matching bytes)"
+                ),
+                False,
+            )
+        return (
+            True,
+            f"effective timezone fix failed{_w}: read-back mismatch (want {want_tz})",
+            False,
+        )
+    return (True, f"effective timezone fixed{_w}: {want_tz}", True)
+
+
+def _tz_quiet_display_verify(receipt: dict, want_tz: str, hook: bool) -> None:
+    """Real-host effective-zone check for the link-already-correct run.
+
+    Review 7, item-3: a byte-correct link is not yet success — the
+    timedated display must also read back the declared zone. A
+    stale/empty display (or an unreadable one) goes through the
+    verified nudge (restart + read-back); a nudge failure raises
+    RuntimeError, never a success receipt over a stale display.
+    Hook runs skip (the scratch link is already verified by the
+    direct-rewrite read-back; the host timedated never reads it).
+    """
+    if hook:
+        return
+    try:
+        show = subprocess.run(
+            [TIMEDATECTL, "show", "-p", "Timezone", "--value"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"effective zone read-back spawn failed ({exc})")
+    effective = (show.stdout or "").strip()
+    if show.returncode != 0 or effective != want_tz:
+        try:
+            _tz_nudge_consumers(receipt, want_tz, False)
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"stale zone display (timedated shows {effective!r}, "
+                f"want {want_tz!r}): {exc}"
+            )
+
+
+def _tz_nudge_consumers(receipt: dict, want_tz: str, hook: bool) -> None:
+    """Restart timedated + re-zone active timers after a TZ repair.
+
+    timedated serves a cached zone until restarted (proven
+    2026-12-12), so the restart is load-bearing, not a courtesy —
+    the quiet path needs it exactly like the normal path, or a
+    repaired link keeps displaying the old zone with no signal.
+
+    Verified, not fire-and-forget, on a REAL host (hook=False;
+    review 6, item-4): the try-restart rc is checked, the effective
+    zone is read back through timedatectl and must equal the declared
+    zone (a stale or empty display is a failure), and timer re-zones
+    that fail are loud. Every failure raises RuntimeError (never
+    OSError: spawn failures are wrapped) — the caller fails loud.
+
+    On a HOOK run (fixtures/seeded persists) the repaired link is a
+    scratch file the host's timedated never reads, so a host zone
+    read-back would be a false positive — the nudge stays best-effort
+    (review-5 behavior, failures suppressed): the scratch link itself
+    is already verified by the direct-rewrite read-back.
+    """
+    if hook:
+        with contextlib.suppress(RuntimeError, OSError):
+            subprocess.run(
+                [SYSTEMCTL, "try-restart", "systemd-timedated.service"],
+                capture_output=True,
+                check=False,
+            )
+        for _unit in (
+            "dxp4800-site-fetch.timer",
+            "dxp4800-scrub.timer",
+            "dxp4800-tempmon.timer",
+            "dxp4800-smart-collect.timer",
+            "dxp4800-borg-backup.timer",
+        ):
+            with contextlib.suppress(RuntimeError, OSError):
+                probe = subprocess.run(
+                    [SYSTEMCTL, "is-active", "--quiet", _unit],
+                    capture_output=True,
+                    check=False,
+                )
+                if probe.returncode == 0:
+                    subprocess.run(
+                        [SYSTEMCTL, "restart", _unit],
+                        capture_output=True,
+                        check=False,
+                    )
+        receipt["notes"].append("hook nudge best-effort (host zone not re-read)")
+        return
+    try:
+        proc = subprocess.run(
+            [SYSTEMCTL, "try-restart", "systemd-timedated.service"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"timedated restart spawn failed: {exc}")
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"timedated restart failed (rc={proc.returncode}): "
+            f"{(proc.stderr or '').strip()[:160]}"
+        )
+    try:
+        show = subprocess.run(
+            [TIMEDATECTL, "show", "-p", "Timezone", "--value"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"effective zone read-back spawn failed: {exc}")
+    effective = (show.stdout or "").strip()
+    if show.returncode != 0 or effective != want_tz:
+        raise RuntimeError(
+            "effective zone read-back mismatch: "
+            f"timedated shows {effective!r}, want {want_tz!r}"
+        )
+    for _unit in (
+        "dxp4800-site-fetch.timer",
+        "dxp4800-scrub.timer",
+        "dxp4800-tempmon.timer",
+        "dxp4800-smart-collect.timer",
+        "dxp4800-borg-backup.timer",
+    ):
+        try:
+            probe = subprocess.run(
+                [SYSTEMCTL, "is-active", "--quiet", _unit],
+                capture_output=True,
+                check=False,
+            )
+        except OSError as exc:
+            raise RuntimeError(f"timer {_unit} probe spawn failed: {exc}")
+        # Review 7, item-3: only rc 0 (active → re-zone) and rc
+        # 3 (inactive) / 4 (no such unit) are answerable. Any other
+        # rc (1 failed, 2 incompatible, D-Bus down, …) is unknown
+        # timer state — loud, never a silent skip over a timer that
+        # may be running on the old schedule.
+        if probe.returncode == 0:
+            try:
+                restarted = subprocess.run(
+                    [SYSTEMCTL, "restart", _unit],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            except OSError as exc:
+                raise RuntimeError(f"re-zone {_unit} spawn failed: {exc}")
+            if restarted.returncode != 0:
+                raise RuntimeError(
+                    f"re-zone {_unit} failed (rc={restarted.returncode}): "
+                    f"{(restarted.stderr or '').strip()[:160]}"
+                )
+            receipt["notes"].append(f"timer re-zoned: {_unit}")
+        elif probe.returncode in (3, 4):
+            continue
+        else:
+            raise RuntimeError(
+                f"timer {_unit} probe unexpected rc={probe.returncode}: "
+                f"{(probe.stderr or '').strip()[:160]}"
+            )
+
+
+def prune_oldest_first(
+    run: callable,
+    usage_pct: callable,
+    threshold: int,
+    receipt_notes: list,
+) -> str | None:
+    """Delete dangling images oldest-first until the store recovers below
+    the threshold. Returns None on success, or an error string (loud:
+    the caller fails the converge, never reports a pressured host as
+    healthy). The recovery check runs after EVERY removal: a receipt that
+    claims pressure must describe a store that is still pressured.
+    `run` executes argv (raising RuntimeError on failure) so fixtures
+    can drive the loop without podman; `usage_pct` reports the current
+    store usage percent.
+    """
+    try:
+        listed = run(
+            [
+                "images",
+                "--filter",
+                "dangling=true",
+                "--format",
+                "{{.ID}} {{.CreatedAt}}",
+            ],
+            "list dangling",
+        )
+    except RuntimeError as exc:
+        return f"prune: cannot list dangling images ({exc})"
+    rows = sorted(
+        (line.split(None, 1) for line in listed.splitlines() if line.split()),
+        key=lambda parts: parts[1] if len(parts) > 1 else "",
+    )
+    receipt_notes.append(
+        "dangling images (oldest first): "
+        + "; ".join(" ".join(parts) for parts in rows)
+    )
+    # Oldest-unused-first is the mechanism, not the listing: delete one
+    # image at a time from the oldest, so a receipt that claims "oldest
+    # first" describes the deletion order (a blanket `image prune -f`
+    # would delete newest-first-or-arbitrary while claiming otherwise).
+    for parts in rows:
+        image_id = parts[0]
+        try:
+            run(["rmi", image_id], f"prune {image_id}")
+        except RuntimeError as exc:
+            return f"prune: image prune failed ({exc})"
+        receipt_notes.append(f"pruned oldest-unused: {image_id}")
+        # Stop as soon as the store recovers: deleting every dangling
+        # image when the first removal already cleared the pressure
+        # destroys the local image cache for no reason. An unreadable
+        # usage is also a stop (never a drain-everything): without a
+        # reading there is no proof the pressure persists.
+        pct = usage_pct()
+        if pct is None:
+            receipt_notes.append("store usage unreadable during prune; stopping")
+            break
+        if pct < threshold:
+            note = f"store recovered to {pct}% < {threshold}%; stopping prune"
+            receipt_notes.append(note)
+            break
+    return None
+
+
+def _prune_under_pressure(data: dict, receipt: dict, _fail: callable) -> int | None:
+    """Prune entry for _converge: checks pressure, delegates the loop to
+    prune_oldest_first, fails loudly on errors. Returns None on the loud
+    failure path (the caller already returned), else 0."""
+    # PM-6: prune failures are LOUD (receipt refused + notify + nonzero
+    # exit), never a quiet note on a success receipt. A host that cannot
+    # free a pressured store must page the operator, not look healthy.
+    pct = store_usage_percent()
+    if pct is None:
+        receipt["notes"].append("prune skipped (store unreadable)")
+        return 0
+    threshold = data["prune"]["disk_pressure_threshold_percent"]
+    if pct < threshold:
+        return 0
+    note = f"container store at {pct}% >= {threshold}%; pruning oldest first"
+    log(note)
+    receipt["notes"].append(note)
+
+    def _run(argv: list[str], what: str) -> str:
+        return run_cmd([PODMAN, *argv], what).stdout
+
+    problem = prune_oldest_first(_run, store_usage_percent, threshold, receipt["notes"])
+    if problem is not None:
+        _fail(problem, "dxp4800 converge failed (image prune)")
+        return None
     return 0
 
 

@@ -78,6 +78,10 @@ def valid_doc():
 
 
 class TestSiteSchema(unittest.TestCase):
+    def assert_valid(self, doc):
+        errors = site_schema.validate(doc)
+        self.assertEqual(errors, [], f"expected clean, got {errors}")
+
     def assert_invalid(self, doc, needle):
         errors = site_schema.validate(doc)
         self.assertTrue(errors, f"expected failure containing {needle!r}, got clean")
@@ -135,6 +139,25 @@ class TestSiteSchema(unittest.TestCase):
         doc["storage"]["pools"] = []
         self.assertEqual(site_schema.validate(doc), [])
 
+    def test_zfs_data_refs_accepted(self):
+        # Alpha.14: the zfs/ pair matches the private repo layout; the
+        # fetch allowlist carries exactly these names.
+        doc = valid_doc()
+        doc["storage"]["datasets_ref"] = "zfs/datasets.yaml"
+        doc["storage"]["snapshot_policy_ref"] = "zfs/snapshot-policy.yaml"
+        self.assert_valid(doc)
+
+    def test_root_data_refs_deprecated_but_accepted(self):
+        # B-1 transition: the pre-alpha.14 root names are deprecated but
+        # must still validate — refusing either spelling would open a
+        # converge-failure window whatever the public/private merge order.
+        doc = valid_doc()
+        doc["storage"]["datasets_ref"] = "datasets.yaml"
+        self.assert_valid(doc)
+        doc = valid_doc()
+        doc["storage"]["snapshot_policy_ref"] = "snapshot-policy.yaml"
+        self.assert_valid(doc)
+
     def test_absolute_ssh_key_ref_rejected(self):
         doc = valid_doc()
         doc["system"]["admin"]["ssh_key_ref"] = "/etc/passwd"
@@ -175,6 +198,21 @@ class TestSiteSchema(unittest.TestCase):
     def test_placeholder_digest_rejected(self):
         doc = valid_doc()
         doc["apps"][0]["image"] = "ghcr.io/chalharu/dxp4800-smart@sha256:" + "0" * 64
+        self.assert_invalid(doc, "placeholder digest")
+
+    def test_placeholder_digest_allowed_when_disabled(self):
+        # Alpha.14: a disabled app pins no bytes yet — the all-zero
+        # marker is accepted as explicit "not yet pinned" and converge
+        # renders nothing for it. Enabling with it stays refused.
+        doc = valid_doc()
+        doc["apps"][0]["image"] = "ghcr.io/chalharu/dxp4800-smart@sha256:" + "0" * 64
+        doc["apps"][0]["enabled"] = False
+        self.assert_valid(doc)
+
+    def test_placeholder_digest_rejected_when_enabling(self):
+        doc = valid_doc()
+        doc["apps"][0]["image"] = "ghcr.io/chalharu/dxp4800-smart@sha256:" + "0" * 64
+        doc["apps"][0]["enabled"] = True
         self.assert_invalid(doc, "placeholder digest")
 
     def test_unknown_app_rejected(self):
