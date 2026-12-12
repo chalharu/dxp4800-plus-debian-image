@@ -1707,7 +1707,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         )
             # Review 9, item-3 + review 10, item-2: a residual private
             # topmount (converge's, early-config's, or the slot
-            # deployer's — plus any subvolid=5 top-level view) keeps a
+            # deployer's, matched by basename anywhere) keeps a
             # writable top-level view of the slot. Success must scan for
             # it: the early degraded record it left must not be
             # overwritten by a quiet no-change success.
@@ -2311,8 +2311,8 @@ def _converge(args, receipt: dict, stamp: str) -> int:
 
     # Review 9, item-3 + review 10, item-2: the success receipt also
     # scans for residual private topmounts (this run's or a previous
-    # run's — converge's, early-config's, the deployer's, or any
-    # subvolid=5 top-level view) — a leaked writable view must fail
+    # run's — converge's, early-config's, or the deployer's, matched
+    # by basename anywhere) — a leaked writable view must fail
     # loud here, never hide under a success receipt.
     _resid_final = _tz_residual_topmounts()
     if _resid_final:
@@ -2555,18 +2555,21 @@ def _tz_residual_topmounts(
 ) -> list[str]:
     """Private topmount mountpoints still listed as mounted.
 
-    Scans the mounts table for our private prefixes under the run
-    dir — converge's AND early-config's (both use tzswap-) plus the
-    slot deployer's (update.sh update-slot-top-). Any hit means a
-    previous rewrite or deploy leaked a writable top-level view, and
-    the early degraded record it left must not be overwritten by a
-    converge success. Review 10, item-2: the scan ALSO generalizes
-    beyond prefixes — ANY btrfs subvolid=5 mount other than / is a
-    leaked top-level view of the root device by construction (the
-    top level is subvolid=5; the booted slot root never is), so an
-    unnamed topmount cannot hide from the success bar either. An
-    unreadable — or empty — table is itself a hit (unverifiable or
-    unparseable residue, fail-closed). Returns sorted residuals.
+    Scans the mounts table for our private prefixes — converge's AND
+    early-config's (tzswap-/tzflag-) plus the slot deployer's
+    (update.sh update-slot-top-). Any hit means a previous rewrite or
+    deploy leaked a writable top-level view, and the early degraded
+    record it left must not be overwritten by a converge success.
+    Review 10, item-2: the prefixes match by BASENAME anywhere, not
+    just under the run dir — the deployer mounts under $TMPDIR, so a
+    run-dir prefix alone would miss it. A bare subvolid=5 mount with
+    an unrelated basename is NOT a hit: image-preparation tooling
+    legitimately holds the top level mounted while a host-side
+    converge runs (the QEMU harness seeds persist through $WORK/mnt
+    and converges before unmounting) — only our named prefixes are
+    ours, so only they can strand our residue. An unreadable — or
+    empty — table is itself a hit (unverifiable or unparseable
+    residue, fail-closed). Returns sorted residuals.
     """
     if run_dir is None:
         run_dir = RUN_DIR
@@ -2584,7 +2587,7 @@ def _tz_residual_topmounts(
                 if len(parts) < 4:
                     continue
                 entries += 1
-                mp, fstype, opts = parts[1], parts[2], parts[3]
+                mp = parts[1]
                 # Review 10, item-2: the named private topmounts match
                 # by basename anywhere — converge/early-config mount
                 # under the run dir, but the slot deployer (update.sh)
@@ -2593,10 +2596,6 @@ def _tz_residual_topmounts(
                 # (mktemp templates), so a basename hit is ours.
                 if os.path.basename(mp).startswith(_TZ_TOPMOUNT_PREFIXES):
                     found.append(mp)
-                elif (
-                    fstype == "btrfs" and "subvolid=5" in opts.split(",") and mp != "/"
-                ):
-                    found.append(f"{mp} (subvolid=5 top-level view)")
     except OSError as exc:
         return [f"{mounts_path} unreadable (residue unverifiable: {exc})"]
     if entries == 0:

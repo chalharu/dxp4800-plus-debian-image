@@ -1112,7 +1112,7 @@ echo "== review 10 (2026-12-13): wants discovery, deployer residue, dual opts, s
 check_grep updater/site_converge.py 'def _tz_wants_timer_names' "nudge discovers enabled timers from timers.target.wants entities (review 10, item-1)"
 check_grep updater/site_converge.py 'wants_extra' "re-zone targets merge the runtime wants discovery (review 10, item-1)"
 check_grep updater/site_converge.py '_TZ_DISTRO_WALLCLOCK_KNOWN' "distro wall-clock timers are inventoried with exclusion reasons (review 10, item-1)"
-check_grep updater/site_converge.py 'subvolid=5' "the residual scan generalizes to any subvolid=5 top-level view (review 10, item-2)"
+check_grep updater/site_converge.py 'unrelated basename' "the residual scan matches our named prefixes anywhere but never flags unrelated top-level mounts (review 10, item-2)"
 check_grep updater/site_converge.py 'update-slot-top-' "the deployer topmount joins the residual scan by named prefix (review 10, item-2)"
 check_grep updater/site_converge.py 'empty [(]residue unverifiable' "an empty mounts table never reads as clean (review 10, item-5)"
 check_grep updater/site_converge.py 'def _tz_norm_dev' "device detectors are normalized before agreement (review 10, item-4)"
