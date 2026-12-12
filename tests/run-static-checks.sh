@@ -25,7 +25,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/qemu-gitops-9b-test.sh \
             tests/run-static-checks.sh \
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
-            tests/smart-collect-fixture.sh \
+            tests/smart-collect-fixture.sh tests/gate-watch-fixture.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
             builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot \
@@ -136,6 +136,15 @@ if ./tests/smart-collect-fixture.sh >/tmp/smart-collect-fixture.log 2>&1; then
 else
     bad "smart-collect fixtures fail (see /tmp/smart-collect-fixture.log)"
 fi
+if ./tests/gate-watch-fixture.sh >/tmp/gate-watch-fixture.log 2>&1; then
+    ok "gate-watch fixtures pass (degraded rescue + hold + sender-death)"
+else
+    bad "gate-watch fixtures fail (see /tmp/gate-watch-fixture.log)"
+fi
+# NOTE: no separate py_compile for site-services/notify/gate-watch: the
+# fixture above executes it, so a syntax error fails the fixture. A
+# py_compile here would leave __pycache__ under site-services/ and trip
+# the service-executable gate below.
 
 echo "== installer dry-run plan =="
 PLAN="$(./installer/install.sh \
@@ -894,6 +903,9 @@ check_grep tests/early-config-fixture.sh 'ro-heal-unknown' "fixture proves unkno
 check_grep tests/early-config-fixture.sh 'ro-heal-nogen' "fixture proves heal runs with no generation (review 5, item-2)"
 check_grep tests/early-config-fixture.sh 'ro-heal-regular' "fixture proves regular-file correct-bytes repair (review 5, item-3)"
 check_grep tests/early-config-fixture.sh 'rw_rc=1' "fixture proves remount-rc failure is loud (review 5)"
+check_grep site-services/notify/gate-watch 'rescue_degraded' "gate-watch mails the degraded story without advancing past pending fails (9a PB-6 structural)"
+check_grep site-services/notify/gate-watch 'advance is True .to end.' "rescue advances the cursor past degraded records only (rollback mail preserved)"
+check_grep tests/gate-watch-fixture.sh 'GATE-WATCH-FIXTURE FAIL' "gate-watch fixture pins rescue + hold + sender-death contract"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'boot slot state' "early-config records the boot mount+flag baseline (TZ mount-state evidence)"
 check_grep tests/early-config-fixture.sh 'ro-heal' "early-config fixture proves ro self-heal on the already path (item-1)"
 check_grep tests/qemu-gitops-test.sh 'btrfs ro flag still cleared' "gitops TZ round-trip asserts verified ro restore (mount + btrfs flag, item-1)"

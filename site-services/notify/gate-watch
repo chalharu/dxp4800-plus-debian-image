@@ -10,7 +10,12 @@ story via notify-send.py (never imports it — subprocess only):
   fails; unmailed fails hold the cursor (pending) until the pass arrives.
 - a pass with degraded=true   ->  one "degraded boot" mail (early-config
   applied image defaults: no usable generation), then advance. A degraded
-  boot is news, not health.
+  boot is news, not health — and it is mailed even when the same window
+  also holds unrecovered fails (a degraded boot fails its own gate by
+  construction, so requiring a fail-free window would lose the story
+  whenever the gate FAIL shares it, e.g. 9a: the cursor advances only
+  past the degraded records and keeps holding the pending fails for
+  the later rollback mail).
 - only healthy passes          ->  advance silently, no mail. A plain
   healthy boot is not news.
 - only fails (no pass yet)       ->  hold the cursor, no mail. An ongoing
@@ -178,18 +183,49 @@ def decide(records):
     ]
     if degraded:
         last = degraded[-1]
-        story = {
-            "kind": "degraded boot (image defaults, no usable generation)",
-            "pool": "-",
-            "first_ts": last.get("ts", "?"),
-            "pass_ts": last.get("ts", "?"),
-            "fail_count": 0,
-            "from_slot": last.get("slot"),
-            "to_slot": last.get("slot"),
-            "auto_reboot": "not scheduled",
-        }
-        return story, True
+        return degraded_story(last), True
     return None, True
+
+
+def degraded_story(last):
+    """The PB-6 degraded-boot story for one degraded-pass record."""
+    return {
+        "kind": "degraded boot (image defaults, no usable generation)",
+        "pool": "-",
+        "first_ts": last.get("ts", "?"),
+        "pass_ts": last.get("ts", "?"),
+        "fail_count": 0,
+        "from_slot": last.get("slot"),
+        "to_slot": last.get("slot"),
+        "auto_reboot": "not scheduled",
+    }
+
+
+def rescue_degraded(new_lines):
+    """Find the last degraded-pass record in a raw window.
+
+    Returns (record, raw_pos) or (None, None). Used when decide() holds
+    the cursor for pending fails: the degraded story must still go out
+    (it shares the failing boot's window by construction), while the
+    fails stay pending for the later rollback mail.
+    """
+    found = None
+    pos = None
+    for i, raw in enumerate(new_lines):
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        if (
+            isinstance(rec, dict)
+            and rec.get("result") == "pass"
+            and rec.get("degraded") is True
+        ):
+            found = rec
+            pos = i
+    if found is None:
+        return None, None
+    return found, pos
 
 
 def cmd_summary(args):
@@ -260,6 +296,18 @@ def cmd_watch(args):
         print("gate-watch: no new gate records")
         return 0
     story, advance = decide(parse_records(new_lines))
+    if story is None and not advance and not args.dry_run:
+        # Structural (9a PB-6): a degraded boot shares its cursor window
+        # with its own gate FAIL by construction (gate-watch runs After
+        # boot-complete), so the hold above would let the degraded story
+        # die with the cursor advance on the later rollback mail. Mail
+        # it now WITHOUT advancing past the pending fails: the cursor
+        # moves just past the last degraded record, and the fails stay
+        # pending for the rollback mail on the next pass.
+        rescued, rescued_pos = rescue_degraded(new_lines)
+        if rescued is not None:
+            story = degraded_story(rescued)
+            advance = index + rescued_pos + 1
     if story is None:
         if not advance:
             if not transient:
@@ -326,16 +374,20 @@ def cmd_watch(args):
     # Sender output is redacted upstream (host:port + error type only).
     print(proc.stdout, end="")
     mailed = False
+    # advance is True (to end) from decide(), or an int cursor index for
+    # the rescued degraded story (past the degraded records only — the
+    # pending fails stay for the later rollback mail).
+    advance_to = len(lines) if advance is True else advance
     if proc.returncode == 0:
         if not transient:
-            cursor["index"] = len(lines)
+            cursor["index"] = advance_to
             cursor["pending"] = False
             save_cursor(args.cursor, cursor)
         print("gate-watch: sender delivered (cursor advanced)")
         mailed = True
     elif proc.returncode == 1:
         if not transient:
-            cursor["index"] = len(lines)
+            cursor["index"] = advance_to
             cursor["pending"] = False
             save_cursor(args.cursor, cursor)
         print("gate-watch: sender queued (flush incomplete, outbox owns it; cursor advanced)")
@@ -362,8 +414,10 @@ def cmd_watch(args):
                 fh.write(
                     "dxp4800-gate-watch: mailed {}\n".format(story["kind"])
                 )
-                for tail in proc.stdout.splitlines()[-4:]:
-                    fh.write("dxp4800-gate-watch-sender: {}\n".format(tail))
+                fh.writelines(
+                    f"dxp4800-gate-watch-sender: {tail}\n"
+                    for tail in proc.stdout.splitlines()[-4:]
+                )
         except OSError:
             pass
     return 0
