@@ -507,6 +507,7 @@ DXP4800_UPDATE_SH="${REPO_ROOT}/updater/update.sh" \
 DXP4800_PODMAN_BIN="${WORK}/stubs/podman" \
 DXP4800_SYSTEMCTL_BIN="${WORK}/stubs/systemctl" \
 DXP4800_NO_REBOOT=1 SOPS_BIN="${PPERSIST}/deploy/tools/bin/sops" \
+DXP4800_ETC_LOCALTIME="${WORK}/etc-localtime" \
 DXP4800_NOTIFY_SEND="" DXP4800_ALLOW_ENV=1 \
 python3 "${REPO_ROOT}/updater/site_converge.py" \
     --config "${PPERSIST}/user-persist/site.yaml" \

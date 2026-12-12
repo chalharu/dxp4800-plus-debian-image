@@ -1361,7 +1361,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         # re-zoned. A re-zone failure fails loud, never
                         # an uncaught traceback.
                         try:
-                            _tz_nudge_consumers(receipt, want_tz)
+                            _tz_nudge_consumers(receipt, want_tz, _hook)
                         except RuntimeError as _exc_n:
                             return _fail(
                                 f"re-zone after quiet TZ repair failed: {_exc_n}",
@@ -1871,7 +1871,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     "dxp4800 converge failed (slot flag)",
                 )
         if tz_rebound:
-            _tz_nudge_consumers(receipt, want_tz)
+            _tz_nudge_consumers(receipt, want_tz, _hook)
         # Changed timers take effect without a reboot: the wants symlinks
         # only fire at timers.target, so start explicitly those that are not
         # already active. LOUD: a timer that cannot start is a failed
@@ -2249,7 +2249,7 @@ def _tz_direct_rewrite(
     return (True, f"effective timezone fixed{_w}: {want_tz}", True)
 
 
-def _tz_nudge_consumers(receipt: dict, want_tz: str) -> None:
+def _tz_nudge_consumers(receipt: dict, want_tz: str, hook: bool) -> None:
     """Restart timedated + re-zone active timers after a TZ repair.
 
     timedated serves a cached zone until restarted (proven
@@ -2257,13 +2257,47 @@ def _tz_nudge_consumers(receipt: dict, want_tz: str) -> None:
     the quiet path needs it exactly like the normal path, or a
     repaired link keeps displaying the old zone with no signal.
 
-    Verified, not fire-and-forget (review 6, item-4): the try-restart
-    rc is checked, the effective zone is read back through
-    timedatectl and must equal the declared zone (a stale or empty
-    display is a failure), and timer re-zones that fail are loud.
-    Every failure raises RuntimeError (never OSError: spawn failures
-    are wrapped) — the caller fails loud.
+    Verified, not fire-and-forget, on a REAL host (hook=False;
+    review 6, item-4): the try-restart rc is checked, the effective
+    zone is read back through timedatectl and must equal the declared
+    zone (a stale or empty display is a failure), and timer re-zones
+    that fail are loud. Every failure raises RuntimeError (never
+    OSError: spawn failures are wrapped) — the caller fails loud.
+
+    On a HOOK run (fixtures/seeded persists) the repaired link is a
+    scratch file the host's timedated never reads, so a host zone
+    read-back would be a false positive — the nudge stays best-effort
+    (review-5 behavior, failures suppressed): the scratch link itself
+    is already verified by the direct-rewrite read-back.
     """
+    if hook:
+        with contextlib.suppress(RuntimeError, OSError):
+            subprocess.run(
+                [SYSTEMCTL, "try-restart", "systemd-timedated.service"],
+                capture_output=True,
+                check=False,
+            )
+        for _unit in (
+            "dxp4800-site-fetch.timer",
+            "dxp4800-scrub.timer",
+            "dxp4800-tempmon.timer",
+            "dxp4800-smart-collect.timer",
+            "dxp4800-borg-backup.timer",
+        ):
+            with contextlib.suppress(RuntimeError, OSError):
+                probe = subprocess.run(
+                    [SYSTEMCTL, "is-active", "--quiet", _unit],
+                    capture_output=True,
+                    check=False,
+                )
+                if probe.returncode == 0:
+                    subprocess.run(
+                        [SYSTEMCTL, "restart", _unit],
+                        capture_output=True,
+                        check=False,
+                    )
+        receipt["notes"].append("hook nudge best-effort (host zone not re-read)")
+        return
     try:
         proc = subprocess.run(
             [SYSTEMCTL, "try-restart", "systemd-timedated.service"],

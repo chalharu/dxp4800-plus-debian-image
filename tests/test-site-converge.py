@@ -850,69 +850,62 @@ class ConvergeCase(unittest.TestCase):
 
     def test_nudge_rejects_stale_zone_display(self):
         # Review 6, item-4: a repaired link with timedated still showing
-        # the old zone is a failure (refused + notify + failed receipt),
-        # never a success receipt over a stale display.
-        import glob as _glob
-        import json as _json
+        # the old zone is a failure on real-host runs (hook=False),
+        # never a success receipt over a stale display. On hook runs
+        # the repaired link is a scratch file the host's timedated never
+        # reads, so the nudge stays best-effort there (helper level, so
+        # the strict path is proven without touching the host clock).
+        import site_converge as _sc
 
-        config = self.write_config(base_doc())
-        self.assertEqual(self.run_converge(config).returncode, 0)
-        hook = os.path.join(self.tmp, "etc-localtime")
-        os.remove(hook)
-        with open("/usr/share/zoneinfo/UTC", "rb") as fh:
-            utc = fh.read()
-        with open(hook, "wb") as fh:
-            fh.write(utc)
-        stale = os.path.join(self.bin, "timedatectl-stale")
-        with open(stale, "w") as fh:
-            fh.write("#!/usr/bin/env bash\n")
-            fh.write('echo "timedatectl $@" >> "' + self.calls + '"\n')
-            fh.write('echo "Etc/UTC"\n')
-        os.chmod(stale, 0o755)
-        env = dict(self.env)
-        env["DXP4800_TIMEDATECTL_BIN"] = stale
-        proc = self.run_converge(config, env=env)
-        self.assertNotEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-        failed = sorted(
-            _glob.glob(os.path.join(self.state, "receipts", "converge-*-failed.json"))
-        )
-        self.assertTrue(failed, "stale timedated display must fail loud")
-        with open(failed[-1], encoding="utf-8") as fh:
-            rec = _json.load(fh)
-        self.assertTrue(
-            any("read-back mismatch" in r for r in rec.get("refused", [])),
-            rec.get("refused"),
-        )
-        self.assertIn("notify", rec)
+        old_path = os.environ.get("PATH")
+        try:
+            os.environ["PATH"] = self.bin + os.pathsep + (old_path or "")
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Etc/UTC'\n")
+            with self.assertRaises(RuntimeError):
+                _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Asia/Tokyo'\n")
+            _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+            # Hook runs stay best-effort (review-5 behavior): a stale
+            # host display must not fail a scratch-link repair.
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Etc/UTC'\n")
+            receipt: dict = {"notes": []}
+            _sc._tz_nudge_consumers(receipt, "Asia/Tokyo", True)
+            self.assertIn("hook nudge best-effort", str(receipt["notes"]))
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Asia/Tokyo'\n")
+            os.chmod(os.path.join(self.bin, "timedatectl"), 0o755)
 
     def test_nudge_rejects_failed_restart(self):
         # Review 6, item-4: an unchecked try-restart rc used to ride
-        # along silently — now a nonzero rc fails loud.
-        import glob as _glob
+        # along silently — now a nonzero rc fails loud on real-host
+        # runs (helper level; hook runs stay best-effort).
+        import site_converge as _sc
 
         shaky = os.path.join(self.bin, "systemctl-shaky")
         with open(shaky, "w") as fh:
             fh.write("#!/usr/bin/env bash\n")
-            fh.write('echo "systemctl $@" >> "' + self.calls + '"\n')
             fh.write('if [[ "$*" == *"try-restart"* ]]; then exit 3; fi\n')
             fh.write("exit 0\n")
         os.chmod(shaky, 0o755)
-        config = self.write_config(base_doc())
-        self.assertEqual(self.run_converge(config).returncode, 0)
-        hook = os.path.join(self.tmp, "etc-localtime")
-        os.remove(hook)
-        with open("/usr/share/zoneinfo/UTC", "rb") as fh:
-            utc = fh.read()
-        with open(hook, "wb") as fh:
-            fh.write(utc)
-        env = dict(self.env)
-        env["DXP4800_SYSTEMCTL_BIN"] = shaky
-        proc = self.run_converge(config, env=env)
-        self.assertNotEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-        failed = sorted(
-            _glob.glob(os.path.join(self.state, "receipts", "converge-*-failed.json"))
-        )
-        self.assertTrue(failed, "failed try-restart must fail loud")
+        real_systemctl = _sc.SYSTEMCTL
+        try:
+            _sc.SYSTEMCTL = shaky
+            with self.assertRaises(RuntimeError):
+                _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+            # Best-effort on hook runs: the same failure is suppressed.
+            receipt: dict = {"notes": []}
+            _sc._tz_nudge_consumers(receipt, "Asia/Tokyo", True)
+            self.assertIn("hook nudge best-effort", str(receipt["notes"]))
+        finally:
+            _sc.SYSTEMCTL = real_systemctl
 
     def test_umount_residual_is_loud(self):
         # Review 6, item-6: a umount that leaves the topmount behind
