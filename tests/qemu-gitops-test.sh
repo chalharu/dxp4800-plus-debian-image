@@ -722,6 +722,13 @@ TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
 [[ "${TZ_NOW}" == "Asia/Tokyo" ]] \
     || { echo "FAIL: scenario 1 (M-3) — timedatectl reports '${TZ_NOW}' after restore, want Asia/Tokyo" >&2; exit 1; }
 echo "PASS: scenario 1 (M-3) — TZ restored to Asia/Tokyo with no base redeploy"
+# Rate-limiter hygiene: boot-1 + threshold + London + restore + scen2 +
+# 2b would be 6 service starts inside StartLimitBurst=5/300s, and the 2b
+# trigger would be refused (dropped path event — the product working as
+# designed, proven by scenario 7). Reset the counters now so scenarios
+# stay independent (same reset scen7 uses after its trip); the limiter
+# itself is unchanged and still proven by scen7.
+ssh_root "systemctl reset-failed dxp4800-site-converge.service dxp4800-site-converge.path" || true
 
 # ============ scenario 2 (digest change -> pull + re-render) ==================
 echo "==> scenario 2: digest change must pull and re-render"
