@@ -422,7 +422,6 @@ class ConvergeCase(unittest.TestCase):
         # first would fail before the swap that provides it. Assert the
         # call order hermetically (the live half is scenario 8).
         import hashlib as _hashlib
-        import json as _json
         import tarfile as _tarfile
 
         stub = os.path.join(self.bin, "early-config")

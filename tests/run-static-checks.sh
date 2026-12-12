@@ -21,7 +21,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
-            tests/qemu-gitops-9c-test.sh \
+            tests/qemu-gitops-9c-test.sh tests/qemu-gitops-recovery-test.sh \
             tests/run-static-checks.sh \
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
             tests/smart-collect-fixture.sh \
@@ -738,6 +738,7 @@ fi
 # /persist path) and findmnt/btrfs come from the stub bin.
 PERSIST_FIX="${DEG_TDIR}/persist-fix"
 mkdir -p "${PERSIST_FIX}/bin"
+# shellcheck disable=SC2016 # single quotes deliberate: $a must stay literal in the generated stub
 printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = "FSTYPE" ] && has_fmt=1; [ "$a" = "/" ] && has_root=1; done\nif [ "$has_fmt" = 1 ] && [ "$has_root" = 1 ]; then echo btrfs; else exit 1; fi\n' > "${PERSIST_FIX}/bin/findmnt"
 printf '#!/bin/sh\necho "ID 256 gen 1 top level 5 path @persist"\n' > "${PERSIST_FIX}/bin/btrfs"
 chmod +x "${PERSIST_FIX}/bin/"*
@@ -871,22 +872,20 @@ check_grep tests/qemu-gitops-test.sh 'path unit is STOPPED' "gitops scenario 8 s
 check_grep tests/qemu-gitops-test.sh 'podman.log baselined' "gitops scenario 8 baselines podman.log (no cumulative-grep false pass)"
 check_grep tests/qemu-gitops-test.sh 'stub-pull refused' "gitops stub pull is order-conditional (fails pre-network, M-1 order proof)"
 check_grep tests/test-site-converge.py 'phase_zero_order_network_before' "converge order unit proves swap+replay+networkd before base/pull (M-1 fetch half)"
-check_grep tests/qemu-gitops-test.sh 'counted degraded boot must autoreboot' "gitops scenario 9b proves counted autoreboot + fallback (M-2 shared-broken, last resort)"
 check_grep tests/qemu-gitops-9c-test.sh 'slot-specific trial panic' "gitops-9c shard proves slot-specific panic falls back with no hand repair (M-2 unattended)"
-check_grep tests/qemu-gitops-test.sh 'beyond baseline' "gitops scenario 9b asserts by baseline diff (M-2, not re-counted leftovers)"
 check_grep updater/site_converge.py 'timezone canonical is the generation' "TZ canonical is the generation via live remount rewrite (M-3 revised, no base redeploy)"
 check_grep docs/site-yaml.md 'canonical in the generation' "docs state the generation-canonical TZ spec (M-3 revised)"
-check_grep tests/qemu-gitops-test.sh 'cannot break the declaration in-guest' "gitops scenario 9 break steps are guarded with FAIL lines (M-4)"
+check_grep tests/qemu-gitops-recovery-test.sh 'cannot break the declaration in-guest' "recovery shard break steps are guarded with FAIL lines (M-4)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'generation.json' "gate proves a real generation via generation.json (not a bare dir)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'no @persist subvolume exists' "gate tells dir-persist images apart from a failed persist mount (@persist existence)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'refusing to bless blind on a counted boot' "gate refuses to bless blind on a counted boot whose @persist mount failed"
-check_grep tests/qemu-gitops-test.sh 'FROZEN-OUTBOX' "stopped-disk triage dumps frozen outbox subjects (format-visible, no silent grep)"
-check_grep tests/qemu-gitops-test.sh 'frozen invalid receipt proves the boot-4 converge failure was notified' "scenario 9 proves converge-notify arrival on the frozen disk (no flush race)"
-check_grep tests/qemu-gitops-test.sh 'INVALID-RECEIPT-NEW' "scenario 9 proves the invalid receipt is new beyond baseline (unflushable record)"
-check_grep tests/qemu-gitops-test.sh 'FROZEN-GATE-OK' "scenario 9b frozen gate proves counted fails + degraded passes (corroboration)"
-check_grep tests/qemu-gitops-test.sh 'slot-b' "scenario 9b stages the trial on slot-b via a real base deploy"
-check_grep tests/qemu-gitops-test.sh 'trial counter exhausted' "scenario 9b proves tries consumed via the frozen exhausted counter"
-check_grep tests/qemu-gitops-test.sh 'INVALID-RECEIPT-NEW' "scenario 9b proves arrivals by receipt baseline diff (never flushed)"
+check_grep tests/qemu-gitops-recovery-test.sh 'FROZEN-OUTBOX' "recovery shard dumps frozen outbox subjects (format-visible, no silent grep)"
+check_grep tests/qemu-gitops-recovery-test.sh 'frozen invalid receipt proves the boot-4 converge failure was notified' "recovery shard proves converge-notify arrival on the frozen disk (no flush race)"
+check_grep tests/qemu-gitops-recovery-test.sh 'INVALID-RECEIPT-NEW' "recovery shard proves the invalid receipt is new beyond baseline (unflushable record)"
+check_grep tests/qemu-gitops-recovery-test.sh 'FROZEN-GATE-OK' "recovery shard frozen gate proves counted fails + degraded passes (corroboration)"
+check_grep tests/qemu-gitops-recovery-test.sh 'slot-b' "recovery shard stages the trial on slot-b via a real base deploy"
+check_grep tests/qemu-gitops-recovery-test.sh 'trial counter exhausted' "recovery shard proves tries consumed via the frozen exhausted counter"
+check_grep tests/qemu-gitops-recovery-test.sh 'INVALID-RECEIPT-NEW' "recovery shard proves arrivals by receipt baseline diff (never flushed)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'generation.json' "early-config resolves only generations carrying generation.json"
 check_grep updater/site_converge.py 'fresh-install idle' "converge idles quietly with no declaration and no generation (fresh-install)"
 check_grep updater/site_converge.py 'declaration changed during converge' "converge re-checks the declaration SHA at the end (no missed change)"
@@ -1232,9 +1231,9 @@ check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile
 # Split handoff: the raw disk goes only to the boot/bless job, the
 # tarball release set to the other QEMU jobs; publish pulls both
 # halves with a pattern download. Nobody downloads what it never uses.
-if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 8 \
+if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 9 \
     && "$(grep -c 'name: dxp4800-host-raw' .github/workflows/ci.yml)" -eq 2 ]]; then
-    ok "split handoff: raw -> boot job, release set -> 7 QEMU jobs, both -> publish"
+    ok "split handoff: raw -> boot job, release set -> 8 QEMU jobs, both -> publish"
 else
     bad "artifact handoff must be split (raw -> boot-md, release -> rest)"
 fi
@@ -1916,6 +1915,8 @@ echo "== GitOps loop (converge, generate, early boot, fetch) =="
 # public code, and every generated timer has a unit to trigger.
 check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops QEMU test covers all nine scenarios"
 check_grep tests/qemu-gitops-test.sh 'stale slot-b UKI removed' "gitops test returns to slot-a before the replay asserts (fake slot-b scaffolding removed)"
+check_grep tests/qemu-gitops-recovery-test.sh 'counted degraded boot must autoreboot' "recovery shard proves counted autoreboot + fallback (M-2 shared-broken, last resort)"
+check_grep tests/qemu-gitops-recovery-test.sh 'beyond baseline' "recovery shard asserts by baseline diff (M-2, not re-counted leftovers)"
 check_grep tests/qemu-rollback-test.sh 'races SSH readiness' "rollback tests poll the bless line boundedly (no single-shot journal grep)"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the gitops QEMU test"
 check_grep .github/workflows/ci.yml 'Probe acceleration' "ci records the KVM/TCG measurement (timeout rationale)"
