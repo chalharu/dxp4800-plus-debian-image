@@ -964,19 +964,39 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 return False
         return True
 
-    def _tz_make_slot_writable() -> tuple[bool, str]:
+    def _tz_make_slot_writable() -> tuple[bool, bool, str]:
         """Brief rw window for the live TZ rewrite (no base redeploy).
 
         The ro state is the btrfs subvolume property — a mount remount
-        alone cannot clear it (proven 2026-12-11). Clear the subvol flag
-        (same toggle update.sh uses for deploys) AND remount rw.
-        Returns (opened, detail): detail carries the tool outputs
-        (truncated) so a failed toggle is diagnosable instead of silent
-        (2026-12-12: a bare rc hid the in-guest errno). The caller
-        verifies the restore closes it (item-1), so a power cut inside
-        the window is healed by early-config's every-boot re-assert.
+        alone cannot clear it (proven 2026-12-11). Order matters
+        (proven 2026-12-12: the flag CANNOT be cleared through a ro
+        mount — `btrfs property set` dies EROFS there): remount rw
+        FIRST, then clear the subvol flag (same toggle update.sh uses
+        for deploys), then the caller rewrites.
+        Returns (remounted, flag_cleared, detail): detail carries the
+        tool outputs (truncated) so a failed toggle is diagnosable
+        instead of silent. The caller verifies the restore closes the
+        window (item-1); a power cut inside the window is healed by
+        early-config's every-boot re-assert.
         """
         detail = ""
+        remounted = False
+        try:
+            remount = subprocess.run(
+                ["mount", "-o", "remount,rw", "/"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            detail += (
+                f"remount,rw rc={remount.returncode} "
+                f"err={(remount.stderr or '').strip()[:160]}; "
+            )
+            remounted = remount.returncode == 0
+        except OSError as exc:
+            detail += f"remount spawn failed: {exc}; "
+            return (False, False, detail)
+        cleared = False
         if shutil.which("btrfs") is not None:
             try:
                 probe = subprocess.run(
@@ -987,26 +1007,15 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 )
                 detail += (
                     f"btrfs rc={probe.returncode} "
-                    f"err={(probe.stderr or '').strip()[:160]}; "
+                    f"err={(probe.stderr or '').strip()[:160]}"
                 )
+                cleared = probe.returncode == 0
             except OSError as exc:
-                detail += f"btrfs spawn failed: {exc}; "
+                detail += f"btrfs spawn failed: {exc}"
         else:
-            detail += "no-btrfs-in-PATH; "
-        try:
-            remount = subprocess.run(
-                ["mount", "-o", "remount,rw", "/"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            detail += (
-                f"remount,rw rc={remount.returncode} "
-                f"err={(remount.stderr or '').strip()[:160]}"
-            )
-            return (remount.returncode == 0, detail)
-        except OSError as exc:
-            return (False, detail + f"remount spawn failed: {exc}")
+            detail += "no-btrfs-in-PATH"
+            cleared = True
+        return (remounted, cleared, detail)
 
     def _tz_ro_state_detail() -> str:
         """One-line ro state (mount opts + btrfs flag) for loud notes."""
@@ -1041,8 +1050,13 @@ def _converge(args, receipt: dict, stamp: str) -> int:
 
         Item-1: best-effort restore is not enough — when the caller
         opened an rw window and this returns False (root left writable),
-        the converge fails loud instead of recording success.
+        the converge fails loud instead of recording success. The ro
+        remount is retried (an EBUSY transient from a concurrent writer
+        must not wedge a valid rewrite into a loud failure); a still-ro
+        failure is reported, never swallowed.
         """
+        import time as _time
+
         if shutil.which("btrfs") is not None:
             with contextlib.suppress(OSError):
                 subprocess.run(
@@ -1050,12 +1064,16 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     capture_output=True,
                     check=False,
                 )
-        with contextlib.suppress(OSError):
-            subprocess.run(
-                ["mount", "-o", "remount,ro", "/"],
-                capture_output=True,
-                check=False,
-            )
+        for _attempt in range(5):
+            with contextlib.suppress(OSError):
+                subprocess.run(
+                    ["mount", "-o", "remount,ro", "/"],
+                    capture_output=True,
+                    check=False,
+                )
+            if _tz_root_ro_verified():
+                return True
+            _time.sleep(1)
         return _tz_root_ro_verified()
 
     want_link = f"/usr/share/zoneinfo/{want_tz}"
@@ -1146,7 +1164,8 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                             f"effective timezone fixed on quiet path: {want_tz}"
                         )
                     except OSError:
-                        _entered_rw, _rw_detail = _tz_make_slot_writable()
+                        _remounted, _cleared, _rw_detail = _tz_make_slot_writable()
+                        _entered_rw = _remounted and _cleared
                         _ro_restore_failed = False
                         try:
                             if os.path.islink(tz_etc_link) or os.path.exists(tz_etc_link):
@@ -1582,7 +1601,8 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 )
                 tz_rebound = True
             except OSError:
-                _entered_rw, _rw_detail = _tz_make_slot_writable()
+                _remounted, _cleared, _rw_detail = _tz_make_slot_writable()
+                _entered_rw = _remounted and _cleared
                 _ro_restore_failed = False
                 try:
                     _tz_symlink_rewrite()
