@@ -39,17 +39,36 @@
 set -u
 # NOTE: no -e: every step records and continues (degraded, never dead).
 
-SYS_PERSIST="${DXP4800_SYS_PERSIST:-/persist/system-persist}"
-PERSIST="${DXP4800_PERSIST:-/persist}"
-RUN="${DXP4800_RUN_ROOT:-/run}"
-GATE_LOG="${DXP4800_GATE_LOG:-/persist/dxp4800-boot-gate.jsonl}"
-HOSTNAME_BIN="${DXP4800_HOSTNAME_BIN:-hostname}"
+# Test hooks (env) are test-only: on a real host every path below is
+# fixed and environment can never redirect execution (PM-8). Each
+# DXP4800_* override below applies ONLY with DXP4800_ALLOW_ENV=1
+# (fixtures set it); production always uses the fixed paths.
+if [[ "${DXP4800_ALLOW_ENV:-}" == "1" ]]; then
+    SYS_PERSIST="${DXP4800_SYS_PERSIST:-/persist/system-persist}"
+    PERSIST="${DXP4800_PERSIST:-/persist}"
+    RUN="${DXP4800_RUN_ROOT:-/run}"
+    GATE_LOG="${DXP4800_GATE_LOG:-/persist/dxp4800-boot-gate.jsonl}"
+    HOSTNAME_BIN="${DXP4800_HOSTNAME_BIN:-hostname}"
+    ETC_OVERRIDE="${DXP4800_ETC_LOCALTIME:-}"
+    MOUNTS_FILE="${DXP4800_PROC_MOUNTS:-/proc/mounts}"
+else
+    SYS_PERSIST="/persist/system-persist"
+    PERSIST="/persist"
+    RUN="/run"
+    GATE_LOG="/persist/dxp4800-boot-gate.jsonl"
+    HOSTNAME_BIN="hostname"
+    ETC_OVERRIDE=""
+    MOUNTS_FILE="/proc/mounts"
+fi
 
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
 COPY_FAILS=0
 # Item-3: 1 while a slot ro-flag heal is failing keeps the final gate
 # record degraded (gate-visible). Set in the TZ heal block below.
 _heal_failed=0
+# Review 7, item-2: the missing-tool path names itself in the gate
+# record (empty unless the tool branch fires).
+_heal_detail=""
 # Review 6, item-3: TZ failures (invalid zone, failed repair) also stay
 # gate-visible — a degraded record carrying the applied generation,
 # never a clean "applied" over a stale effective zone.
@@ -125,10 +144,17 @@ done
 # fail the answer is unknown and leans loud (FAILED serial + degraded
 # gate), never a silent skip.
 _tz_root_fstype() {
-    local _fstype=""
+    local _fstype="" _fallback=""
     _fstype="$(findmnt -n -o FSTYPE / 2>/dev/null || true)"
+    _fallback="$(awk '$2 == "/" {print $3; exit}' "${MOUNTS_FILE}" 2>/dev/null || true)"
+    if [[ -n "${_fstype}" && -n "${_fallback}" && "${_fstype}" != "${_fallback}" ]]; then
+        # Review 7, item-5: disagreeing detectors are unknown, never
+        # a confident answer over a lying findmnt.
+        printf ''
+        return
+    fi
     if [[ -z "${_fstype}" ]]; then
-        _fstype="$(awk '$2 == "/" {print $3; exit}' /proc/mounts 2>/dev/null || true)"
+        _fstype="${_fallback}"
     fi
     printf '%s' "${_fstype}"
 }
@@ -178,6 +204,19 @@ if command -v btrfs >/dev/null 2>&1; then
     elif [[ -z "${_root_fstype}" ]]; then
         echo "dxp4800-early-config: FAILED to detect root filesystem (findmnt + /proc/mounts failed; treating unknown as loud — flag state unprovable)"
         echo "dxp4800-early-config: FAILED to detect root filesystem (findmnt + /proc/mounts failed; treating unknown as loud — flag state unprovable)" > /dev/console 2>/dev/null || true
+        _heal_failed=1
+    fi
+else
+    # Review 7, item-2: the heal tool itself is missing. On a
+    # btrfs or unknown root the flag state is unknowable — loud
+    # (FAILED serial + degraded gate), never a silent skip over a
+    # possibly-cleared flag. On a provably non-btrfs root there is
+    # no flag to heal: quiet skip stays correct.
+    _no_btrfs_fstype="$(_tz_root_fstype)"
+    if [[ "${_no_btrfs_fstype}" == "btrfs" || -z "${_no_btrfs_fstype}" ]]; then
+        _heal_detail="btrfs tool missing (root [${_no_btrfs_fstype:-unknown}] may be writable; flag state unprovable)"
+        echo "dxp4800-early-config: FAILED ${_heal_detail}"
+        echo "dxp4800-early-config: FAILED ${_heal_detail}" > /dev/console 2>/dev/null || true
         _heal_failed=1
     fi
 fi
@@ -283,13 +322,23 @@ _tz_topmount_rewrite() { # $1 = want_link (absolute zoneinfo path)
     fi
     # Dual-source root detection (review 6, item-2): findmnt first,
     # /proc/mounts as the independent fallback — never read a
-    # findmnt outage as non-btrfs.
+    # findmnt outage as non-btrfs. Review 7, item-5: disagreeing
+    # detectors are unknown (refuse), never non-btrfs over a lie.
     _top_fstype="$(findmnt -n -o FSTYPE / 2>/dev/null || true)"
+    _top_fallback="$(awk '$2 == "/" {print $3; exit}' "${MOUNTS_FILE}" 2>/dev/null || true)"
+    if [[ -n "${_top_fstype}" && -n "${_top_fallback}" && "${_top_fstype}" != "${_top_fallback}" ]]; then
+        _top_detail="root detectors disagree ([${_top_fstype}] vs [${_top_fallback}]); refusing"
+        return 1
+    fi
     if [[ -z "${_top_fstype}" ]]; then
-        _top_fstype="$(awk '$2 == "/" {print $3; exit}' /proc/mounts 2>/dev/null || true)"
+        _top_fstype="${_top_fallback}"
     fi
     if [[ "${_top_fstype}" != "btrfs" ]]; then
-        _top_detail="non-btrfs root, skipping"
+        if [[ -z "${_top_fstype}" ]]; then
+            _top_detail="root filesystem unknown (detectors blind); refusing"
+        else
+            _top_detail="non-btrfs root, skipping"
+        fi
         return 1
     fi
     # DXP4800_CMDLINE is a fixture hook gated by DXP4800_ALLOW_ENV
@@ -307,7 +356,7 @@ _tz_topmount_rewrite() { # $1 = want_link (absolute zoneinfo path)
     fi
     _dev="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
     if [[ -z "${_dev}" ]]; then
-        _dev="$(awk '$2 == "/" {print $1; exit}' /proc/mounts 2>/dev/null || true)"
+        _dev="$(awk '$2 == "/" {print $1; exit}' "${MOUNTS_FILE}" 2>/dev/null || true)"
     fi
     # Newer findmnt annotates btrfs subvol mounts ("/dev/vda2[/@slot-a]"):
     # the kernel device node is the part before the bracket.
@@ -317,7 +366,7 @@ _tz_topmount_rewrite() { # $1 = want_link (absolute zoneinfo path)
         _top_detail="root device unknown"
         return 1
     fi
-    _mp="$(mktemp -d /run/tzswap-XXXXXX 2>/dev/null || true)"
+    _mp="$(mktemp -d "${RUN}/tzswap-XXXXXX" 2>/dev/null || true)"
     if [[ -z "${_mp}" || ! -d "${_mp}" ]]; then
         _top_detail="tmp mountpoint unavailable"
         return 1
@@ -370,7 +419,9 @@ _tz_topmount_rewrite() { # $1 = want_link (absolute zoneinfo path)
         # Review 6, item-6: a residual rw topmount keeps the whole slot
         # writable until reboot — retry, then lazy-unmount, then prove
         # the residue is gone. A leftover mount fails the rewrite loud
-        # (return 1 with the detail), never a noted warning.
+        # (return 1 with the detail), never a noted warning. Review 7,
+        # item-2: unverifiable is loud too — an unreadable mounts
+        # table proves nothing, so it can never read as "gone".
         _um_ok=0
         _um_err=""
         for _um_try in 1 2; do
@@ -383,10 +434,18 @@ _tz_topmount_rewrite() { # $1 = want_link (absolute zoneinfo path)
         if [[ "${_um_ok}" != "1" ]]; then
             umount -l "${_mp}" 2>/dev/null || true
         fi
-        if [[ -n "$(findmnt -n -o TARGET "${_mp}" 2>/dev/null || true)" ]] \
-            || awk -v mp="${_mp}" '$2 == mp {found=1; exit} END {exit !found}' /proc/mounts 2>/dev/null; then
+        _um_find="$(findmnt -n -o TARGET "${_mp}" 2>/dev/null || true)"
+        _um_awk_out="$(awk -v mp="${_mp}" '$2 == mp {print $2; exit}' "${MOUNTS_FILE}" 2>/dev/null)"
+        _um_awk_rc=$?
+        if [[ -n "${_um_find}" || -n "${_um_awk_out}" ]]; then
             _top_detail="${_top_detail}(umount FAILED — topmount residual at ${_mp}, slot writable via ${_mp}/${_slot}; last: ${_um_err:0:120}); "
+            echo "dxp4800-early-config: FAILED tzswap umount (residual topmount at ${_mp} — slot writable until reboot)"
             echo "dxp4800-early-config: FAILED tzswap umount (residual topmount at ${_mp} — slot writable until reboot)" > /dev/console 2>/dev/null || true
+            _rc=1
+        elif [[ "${_um_awk_rc}" -ne 0 && -z "${_um_find}" ]]; then
+            _top_detail="${_top_detail}(umount UNVERIFIABLE — mounts table unreadable at ${_mp}; last: ${_um_err:0:120}); "
+            echo "dxp4800-early-config: FAILED tzswap umount (UNVERIFIABLE — mounts table unreadable at ${_mp})"
+            echo "dxp4800-early-config: FAILED tzswap umount (UNVERIFIABLE — mounts table unreadable at ${_mp})" > /dev/console 2>/dev/null || true
             _rc=1
         fi
     else
@@ -409,7 +468,14 @@ if [[ -f "${GEN_DIR}/timezone" ]]; then
         tz_want=""
     fi
     if [[ -n "${tz_want}" ]]; then
-        etc_link="${DXP4800_ETC_LOCALTIME:-/etc/localtime}"
+        # Review 7, item-5: the clock path is a test hook gated by
+        # ALLOW_ENV (fixtures pin a scratch file); production always
+        # repairs the real /etc/localtime.
+        if [[ -n "${ETC_OVERRIDE:-}" ]]; then
+            etc_link="${ETC_OVERRIDE}"
+        else
+            etc_link="/etc/localtime"
+        fi
         zone_src="/usr/share/zoneinfo/${tz_want}"
         want_link="/usr/share/zoneinfo/${tz_want}"
         # Already-correct means the real chain (review 5): a symlink
@@ -462,6 +528,14 @@ if [[ -f "${GEN_DIR}/timezone" ]]; then
         # btrfs ro subvol flag cleared while the mount state does not
         # persist it; the always-on block re-asserts ro on every boot.)
     fi
+else
+    # Review 7, item-2: the generation always carries a `timezone`
+    # record (the converger writes it unconditionally) — a missing
+    # file is generation corruption, not "nothing to do". Loud
+    # (FAILED serial via the degraded gate below), never a silent
+    # non-degraded record over a possibly stale effective zone.
+    _tz_failed=1
+    _tz_fail_detail="timezone record missing in ${GEN_NAME} (generation corrupt?)"
 fi
 
 # Boot slot-state record (2026-12-12: proves whether / booted ro and
@@ -552,7 +626,7 @@ fi
 # counts it and the next converge fails loud with notify while the
 # root is still writable / the zone still stale.
 if [[ "${_heal_failed}" == "1" ]]; then
-    record_event true "applied generation ${GEN_NAME} (slot ro flag restore FAILED — root left writable)" "\"${GEN_NAME:-unknown}\""
+    record_event true "applied generation ${GEN_NAME} (slot ro flag restore FAILED — ${_heal_detail:-root left writable})" "\"${GEN_NAME:-unknown}\""
 elif [[ "${_tz_failed}" == "1" ]]; then
     record_event true "applied generation ${GEN_NAME} (${_tz_fail_detail})" "\"${GEN_NAME:-unknown}\""
 else

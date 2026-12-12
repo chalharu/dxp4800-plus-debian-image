@@ -162,7 +162,11 @@ class ConvergeCase(unittest.TestCase):
             # Record the key-file channel: every decrypt must carry the
             # fixed operator-placed age key (alpha.14 §2), never an
             # environment-redirected decryptor input.
-            fh.write('echo "SOPS_AGE_KEY_FILE=${SOPS_AGE_KEY_FILE:-unset}" >> "' + self.calls + '"\n')
+            fh.write(
+                'echo "SOPS_AGE_KEY_FILE=${SOPS_AGE_KEY_FILE:-unset}" >> "'
+                + self.calls
+                + '"\n'
+            )
             fh.write("cat <<'DOTENV_EOF'\n")
             fh.write(ENV_DOTENV)
             fh.write("DOTENV_EOF\n")
@@ -564,7 +568,9 @@ class ConvergeCase(unittest.TestCase):
         self.assertTrue(os.path.islink(good))
         self.assertEqual(os.readlink(good), zone)
 
-    def _stub_slot_detection(self, cmdline, get_fail=False, set_fail=False):
+    def _stub_slot_detection(
+        self, cmdline, get_fail=False, set_fail=False, mount_fail=False
+    ):
         # Stub btrfs slot detection (review 5, item-1): findmnt reports a
         # btrfs root, the btrfs stub serves the flag file, mount/umount
         # succeed. Returns (env, flag_path) for the converge child.
@@ -593,12 +599,15 @@ class ConvergeCase(unittest.TestCase):
             if set_fail:
                 fh.write("  exit 3\n")
             else:
-                fh.write(f'  printf \'ro=true\\n\' > "{flag_path}"; exit 0\n')
+                fh.write(f"  printf 'ro=true\\n' > \"{flag_path}\"; exit 0\n")
             fh.write("fi\nexit 0\n")
         with open(os.path.join(stubbin, "mount"), "w") as fh:
             fh.write("#!/usr/bin/env bash\n")
             fh.write(f'echo "mount $@" >> "{calls}"\n')
-            fh.write("exit 0\n")
+            if mount_fail:
+                fh.write("exit 1\n")
+            else:
+                fh.write("exit 0\n")
         with open(os.path.join(stubbin, "umount"), "w") as fh:
             fh.write("#!/usr/bin/env bash\n")
             fh.write(f'echo "umount $@" >> "{calls}"\n')
@@ -608,9 +617,17 @@ class ConvergeCase(unittest.TestCase):
         cmdline_path = os.path.join(self.tmp, "stub-cmdline")
         with open(cmdline_path, "w") as fh:
             fh.write(cmdline)
+        # Review 7, item-5: the /proc/mounts fallback reads a stub
+        # table too (ALLOW_ENV-gated hook), so the stubbed findmnt
+        # and the fallback agree the way two live detectors would —
+        # a stub-vs-host mismatch must never read as a lying detector.
+        mounts_path = os.path.join(self.tmp, "stub-mounts")
+        with open(mounts_path, "w") as fh:
+            fh.write("/dev/vda2 / btrfs rw,relatime 0 0\n")
         env = dict(self.env)
         env["PATH"] = stubbin + os.pathsep + env.get("PATH", "")
         env["DXP4800_CMDLINE"] = cmdline_path
+        env["DXP4800_PROC_MOUNTS"] = mounts_path
         return env, flag_path
 
     def test_slot_flag_cleared_heals_on_nochange(self):
@@ -812,9 +829,13 @@ class ConvergeCase(unittest.TestCase):
             fh.write("#!/usr/bin/env bash\n")
             # A lying-then-truthful detector: the first read is garbage
             # (rc 0, unparseable), the set heals, later reads verify.
-            fh.write('if [[ "$1 $2" == "property get" ]]; then cat "' + flag_path + '"; exit 0; fi\n')
+            fh.write(
+                'if [[ "$1 $2" == "property get" ]]; then cat "'
+                + flag_path
+                + '"; exit 0; fi\n'
+            )
             fh.write('if [[ "$1 $2" == "property set" ]]; then ')
-            fh.write(f'printf \'ro=true\\n\' > "{flag_path}"; exit 0; fi\n')
+            fh.write(f"printf 'ro=true\\n' > \"{flag_path}\"; exit 0; fi\n")
             fh.write("exit 0\n")
         os.chmod(os.path.join(stubbin, "btrfs"), 0o755)
         with open(flag_path, "w") as fh:
@@ -941,6 +962,311 @@ class ConvergeCase(unittest.TestCase):
         )
         self.assertTrue(ok)
 
+    def test_root_fs_disagreeing_detectors_is_unknown(self):
+        # Review 7, item-5: a findmnt answer that disagrees with
+        # /proc/mounts (a lying findmnt) is unknown, never a confident
+        # "other" over the lie — and the slot detector refuses with it.
+        import site_converge as _sc
+
+        orig_findmnt = _sc._tz_findmnt_field
+        orig_mounts = _sc._tz_proc_mounts_field
+        try:
+            _sc._tz_findmnt_field = lambda _f: "ext4"
+            _sc._tz_proc_mounts_field = lambda _i: "btrfs"
+            self.assertEqual(_sc._tz_root_fs(), "unknown")
+            self.assertFalse(_sc._tz_btrfs_root())
+            self.assertIsNone(_sc._tz_slot_topmount())
+            _sc._tz_findmnt_field = lambda _f: "btrfs"
+            _sc._tz_proc_mounts_field = lambda _i: "btrfs"
+            self.assertEqual(_sc._tz_root_fs(), "btrfs")
+        finally:
+            _sc._tz_findmnt_field = orig_findmnt
+            _sc._tz_proc_mounts_field = orig_mounts
+
+    def test_cleanup_mp_never_descends_into_residual(self):
+        # Review 7 blocker: the mountpoint cleanup must never rmtree
+        # a residual mount — a listed mp is left alone (files intact),
+        # only a provably-unmounted dir is removed, with rmdir.
+        import site_converge as _sc
+
+        mp = os.path.join(self.tmp, "tzswap-cleanup")
+        os.makedirs(mp)
+        sentinel = os.path.join(mp, "slot-data.txt")
+        with open(sentinel, "w") as fh:
+            fh.write("live slot data")
+        mounts = os.path.join(self.tmp, "mounts-cleanup")
+        with open(mounts, "w") as fh:
+            fh.write(f"/dev/vda2 {mp} btrfs rw,relatime 0 0\n")
+        self.assertFalse(_sc._tz_cleanup_mp(mp, mounts_path=mounts))
+        self.assertTrue(os.path.isfile(sentinel), "residual data must survive")
+        self.assertTrue(os.path.isdir(mp), "residual mountpoint must stay")
+        with open(mounts, "w") as fh:
+            fh.write("/dev/vda2 / btrfs rw,relatime 0 0\n")
+        # The private dir is empty in production (only mount artifacts
+        # live there); rmdir removes it, never a recursive delete.
+        os.remove(sentinel)
+        self.assertTrue(_sc._tz_cleanup_mp(mp, mounts_path=mounts))
+        self.assertFalse(os.path.exists(mp), "unmounted dir must be removed")
+        # Unverifiable (unreadable table) counts as still-mounted.
+        os.makedirs(mp)
+        with open(sentinel, "w") as fh:
+            fh.write("live slot data")
+        self.assertFalse(
+            _sc._tz_cleanup_mp(mp, mounts_path=os.path.join(self.tmp, "no-such-mounts"))
+        )
+        self.assertTrue(os.path.isfile(sentinel), "unverifiable must not descend")
+
+    def test_quiet_display_verify_stale_empty_and_spawn(self):
+        # Review 7, item-3: on a real host the link-already-correct run
+        # still verifies the timedated display — stale/empty/unreadable
+        # raises (the caller fails loud), matching display passes, and
+        # hook runs skip without touching the host timedated.
+        import site_converge as _sc
+
+        old_path = os.environ.get("PATH")
+        try:
+            os.environ["PATH"] = self.bin + os.pathsep + (old_path or "")
+            tctl = os.path.join(self.bin, "timedatectl")
+            with open(tctl, "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Etc/UTC'\n")
+            os.chmod(tctl, 0o755)
+            with self.assertRaises(RuntimeError):
+                _sc._tz_quiet_display_verify({"notes": []}, "Asia/Tokyo", False)
+            with open(tctl, "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho ''\n")
+            os.chmod(tctl, 0o755)
+            with self.assertRaises(RuntimeError):
+                _sc._tz_quiet_display_verify({"notes": []}, "Asia/Tokyo", False)
+            with open(tctl, "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Asia/Tokyo'\n")
+            os.chmod(tctl, 0o755)
+            _sc._tz_quiet_display_verify({"notes": []}, "Asia/Tokyo", False)
+            # Hook runs skip: even a stale host display passes, because
+            # the scratch link (already verified) is the repaired state.
+            with open(tctl, "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Etc/UTC'\n")
+            os.chmod(tctl, 0o755)
+            _sc._tz_quiet_display_verify({"notes": []}, "Asia/Tokyo", True)
+            # Spawn failure (no timedatectl at all) is loud, never quiet.
+            saved_tctl = _sc.TIMEDATECTL
+            try:
+                _sc.TIMEDATECTL = "/nonexistent-timedatectl-xyz"
+                with self.assertRaises(RuntimeError):
+                    _sc._tz_quiet_display_verify({"notes": []}, "Asia/Tokyo", False)
+            finally:
+                _sc.TIMEDATECTL = saved_tctl
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Asia/Tokyo'\n")
+            os.chmod(os.path.join(self.bin, "timedatectl"), 0o755)
+
+    def test_nudge_timer_probe_unexpected_rc_is_loud(self):
+        # Review 7, item-3: on a real host only rc 0 (re-zone) and rc
+        # 3/4 (inactive/absent, nothing to re-zone) are answerable — any
+        # other probe rc is unknown timer state and fails loud.
+        import site_converge as _sc
+
+        old_path = os.environ.get("PATH")
+        try:
+            os.environ["PATH"] = self.bin + os.pathsep + (old_path or "")
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Asia/Tokyo'\n")
+            shaky = os.path.join(self.bin, "systemctl-probe")
+            with open(shaky, "w") as fh:
+                fh.write("#!/usr/bin/env bash\n")
+                fh.write('if [[ "$1" == "is-active" ]]; then exit 1; fi\n')
+                fh.write("exit 0\n")
+            os.chmod(shaky, 0o755)
+            real_systemctl = _sc.SYSTEMCTL
+            try:
+                _sc.SYSTEMCTL = shaky
+                with self.assertRaises(RuntimeError):
+                    _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+                with open(shaky, "w") as fh:
+                    fh.write("#!/usr/bin/env bash\n")
+                    fh.write('if [[ "$1" == "is-active" ]]; then exit 3; fi\n')
+                    fh.write("exit 0\n")
+                os.chmod(shaky, 0o755)
+                _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+                # A timer restart that fails is loud too (re-zone, not
+                # fire-and-forget): active timer + failing restart.
+                with open(shaky, "w") as fh:
+                    fh.write("#!/usr/bin/env bash\n")
+                    fh.write('if [[ "$1" == "restart" ]]; then exit 2; fi\n')
+                    fh.write("exit 0\n")
+                os.chmod(shaky, 0o755)
+                with self.assertRaises(RuntimeError):
+                    _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+                # A timer probe that cannot spawn is unknown state,
+                # loud — the try-restart succeeds, only is-active dies.
+                import subprocess as _subprocess
+
+                real_run = _subprocess.run
+
+                def _fake_run(argv, **kwargs):
+                    if "is-active" in argv:
+                        raise OSError("simulated probe spawn failure")
+                    return real_run(argv, **kwargs)
+
+                _subprocess.run = _fake_run
+                try:
+                    with self.assertRaises(RuntimeError):
+                        _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+                finally:
+                    _subprocess.run = real_run
+            finally:
+                _sc.SYSTEMCTL = real_systemctl
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Asia/Tokyo'\n")
+            os.chmod(os.path.join(self.bin, "timedatectl"), 0o755)
+
+    def test_topmount_mount_failure_fails_loud(self):
+        # Review 7, item-4: a topmount that never mounts fails loud
+        # (no flag/link touched, umount correctly skipped — nothing
+        # was mounted), never a quiet note or a residual.
+        import glob as _glob
+        import json as _json
+
+        env, _ = self._stub_slot_detection(
+            "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+            mount_fail=True,
+        )
+        env.pop("DXP4800_ETC_LOCALTIME", None)
+        config = self.write_config(base_doc())
+        proc = self.run_converge(config, env=env)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        failed = sorted(
+            _glob.glob(os.path.join(self.state, "receipts", "converge-*-failed.json"))
+        )
+        self.assertTrue(failed, "topmount mount failure must fail loud")
+        with open(failed[-1], encoding="utf-8") as fh:
+            rec = _json.load(fh)
+        self.assertTrue(
+            any("topmount failed" in r for r in rec.get("refused", [])),
+            rec.get("refused"),
+        )
+        with open(os.path.join(self.tmp, "stub-calls")) as fh:
+            calls = fh.read()
+        self.assertNotIn("umount", calls, "nothing mounted, nothing to unmount")
+
+    def test_topmount_link_failure_fails_loud(self):
+        # Review 7, item-4: mount ok + flag toggled, but the link swap
+        # itself fails (here: the stub mount is fake so the slot dir is
+        # absent under the private view) — loud after the heal and the
+        # umount, never a success over an unverified link. The host
+        # clock is untouched: the failure lands before any live verify.
+        import glob as _glob
+        import json as _json
+
+        env, _ = self._stub_slot_detection(
+            "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n"
+        )
+        host_link = "/etc/localtime"
+        host_before = None
+        if os.path.isfile(host_link):
+            with open(host_link, "rb") as fh:
+                host_before = fh.read()
+        env.pop("DXP4800_ETC_LOCALTIME", None)
+        config = self.write_config(base_doc())
+        proc = self.run_converge(config, env=env)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        failed = sorted(
+            _glob.glob(os.path.join(self.state, "receipts", "converge-*-failed.json"))
+        )
+        self.assertTrue(failed, "topmount link failure must fail loud")
+        with open(failed[-1], encoding="utf-8") as fh:
+            rec = _json.load(fh)
+        self.assertTrue(
+            any("link rewrite failed" in r for r in rec.get("refused", [])),
+            rec.get("refused"),
+        )
+        with open(os.path.join(self.tmp, "stub-calls")) as fh:
+            calls = fh.read()
+        self.assertIn("umount", calls, "link failure must still unmount")
+        self.assertIn("property set", calls, "link failure must re-assert the flag")
+        if host_before is not None:
+            with open(host_link, "rb") as fh:
+                self.assertEqual(fh.read(), host_before, "host clock untouched")
+
+    def test_topmount_flag_clear_failure_unmounts_and_fails_loud(self):
+        # Review 7 blocker: when the flag clear fails the topmount is
+        # already mounted — the failure exit must still unmount (never
+        # a residual rw mount) and fail loud (never rmtree the point).
+        import glob as _glob
+        import json as _json
+
+        env, _ = self._stub_slot_detection(
+            "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+            set_fail=True,
+        )
+        # Non-hook production branch (real /etc/localtime): the drift
+        # repair takes the topmount path. The host clock is never
+        # written — the rewrite fails inside the fake topmount (slot
+        # dir absent under the stub mount) before any live verify.
+        host_link = "/etc/localtime"
+        host_before = None
+        if os.path.isfile(host_link):
+            with open(host_link, "rb") as fh:
+                host_before = fh.read()
+        env.pop("DXP4800_ETC_LOCALTIME", None)
+        config = self.write_config(base_doc())
+        proc = self.run_converge(config, env=env)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        failed = sorted(
+            _glob.glob(os.path.join(self.state, "receipts", "converge-*-failed.json"))
+        )
+        self.assertTrue(failed, "flag clear failure must fail loud")
+        with open(failed[-1], encoding="utf-8") as fh:
+            rec = _json.load(fh)
+        self.assertTrue(
+            any("flag clear failed" in r for r in rec.get("refused", [])),
+            rec.get("refused"),
+        )
+        with open(os.path.join(self.tmp, "stub-calls")) as fh:
+            calls = fh.read()
+        self.assertIn("umount", calls, "flag-clear failure must still unmount")
+        self.assertLess(
+            calls.index("mount "), calls.index("umount"), "unmount follows the mount"
+        )
+        if host_before is not None:
+            with open(host_link, "rb") as fh:
+                self.assertEqual(fh.read(), host_before, "host clock untouched")
+
+    def test_fast_path_probe_spawn_failure_is_loud(self):
+        # Review 7, item-3: when the drift probe cannot even spawn, the
+        # state is unknown — the run fails loud instead of recording a
+        # no-change success over unknown unit state.
+        import glob as _glob
+        import json as _json
+
+        config = self.write_config(base_doc())
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        env = dict(self.env)
+        env["DXP4800_SYSTEMCTL_BIN"] = "/nonexistent-systemctl-xyz"
+        proc = self.run_converge(config, env=env)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        failed = sorted(
+            _glob.glob(os.path.join(self.state, "receipts", "converge-*-failed.json"))
+        )
+        self.assertTrue(failed, "probe spawn failure must fail loud")
+        with open(failed[-1], encoding="utf-8") as fh:
+            rec = _json.load(fh)
+        self.assertTrue(
+            any("spawn failed" in r for r in rec.get("refused", [])),
+            rec.get("refused"),
+        )
+        self.assertIn("notify", rec)
+
     def test_phase_zero_order_network_before_base_and_pull(self):
         # M-1 recovery order: generation swap + early-config replay +
         # networkd restart run BEFORE the base fetch, the base deploy, and
@@ -966,7 +1292,10 @@ class ConvergeCase(unittest.TestCase):
         config = self.write_config(base_doc())
         proc = subprocess.run(
             [sys.executable, CONVERGE, "--config", config],
-            capture_output=True, text=True, check=False, env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         open(self.calls, "w").close()
@@ -991,7 +1320,10 @@ class ConvergeCase(unittest.TestCase):
         config2 = self.write_config(doc)
         proc = subprocess.run(
             [sys.executable, CONVERGE, "--config", config2],
-            capture_output=True, text=True, check=False, env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         with open(self.calls, encoding="utf-8") as fh:
@@ -1459,9 +1791,6 @@ class ConvergeCase(unittest.TestCase):
         for line in key_lines:
             self.assertEqual(line, f"SOPS_AGE_KEY_FILE={want}")
 
-
-
-
     def test_ref_transition_root_to_zfs_in_one_flow(self):
         # B-1: root refs (alpha.13 shape) converge on alpha.14 code, then
         # the same host converges after the private repo migrates to zfs/
@@ -1536,9 +1865,7 @@ class PruneCase(unittest.TestCase):
             notes,
         )
         self.assertIsNone(err)
-        self.assertEqual(
-            [c[1] for c in calls if c[0] == "rmi"], ["aaa", "bbb"]
-        )
+        self.assertEqual([c[1] for c in calls if c[0] == "rmi"], ["aaa", "bbb"])
         self.assertTrue(any("recovered to 40%" in n for n in notes))
 
     def test_drains_when_pressure_persists(self):
@@ -1554,9 +1881,7 @@ class PruneCase(unittest.TestCase):
         )
         self.assertIsNone(err)
         # Listing order is newest-first; deletion must be oldest-first.
-        self.assertEqual(
-            [c[1] for c in calls if c[0] == "rmi"], ["aaa", "bbb"]
-        )
+        self.assertEqual([c[1] for c in calls if c[0] == "rmi"], ["aaa", "bbb"])
 
     def test_rmi_failure_is_loud(self):
         import site_converge
@@ -1575,7 +1900,10 @@ class PruneCase(unittest.TestCase):
     def test_unreadable_store_reports_none(self):
         import site_converge
 
-        self.assertIsNone(site_converge.store_usage_percent("/nonexistent-dxp4800-path"))
+        self.assertIsNone(
+            site_converge.store_usage_percent("/nonexistent-dxp4800-path")
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

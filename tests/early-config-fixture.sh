@@ -19,6 +19,7 @@ RUN="${TMP}/run"
 GATE_LOG="${PERSIST}/dxp4800-boot-gate.jsonl"
 mkdir -p "${PERSIST}" "${RUN}"
 
+export DXP4800_ALLOW_ENV=1
 export DXP4800_SYS_PERSIST="${SYS_PERSIST}" DXP4800_PERSIST="${PERSIST}"
 export DXP4800_RUN_ROOT="${RUN}" DXP4800_GATE_LOG="${GATE_LOG}"
 export DXP4800_HOSTNAME_BIN="${TMP}/fake-hostname"
@@ -233,6 +234,13 @@ if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; else echo "ro,relatime"; fi
 exit 0
 STUBEOF
 chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/mount" "${TMP}/stubbin/findmnt"
+# Independent-detector agreement (review 7, item-5): from here on the
+# findmnt stub claims a btrfs root, so the /proc/mounts fallback reads
+# a matching stub table (ALLOW_ENV-gated hook) — the way two live
+# detectors would agree. A stub-vs-host mismatch must never read as a
+# lying detector.
+printf '/dev/vda2 / btrfs rw,relatime 0 0\n' > "${TMP}/proc-mounts"
+export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts"
 PATH_SAVED="${PATH}"
 export PATH="${TMP}/stubbin:${PATH}"
 : > "${TMP}/stub-calls"
@@ -478,6 +486,10 @@ grep -q '"generation": "gen-badtz"' <<< "${_last_gate}" \
 seed_generation gen-unknown
 rm -f "${TMP}/etc-localtime"
 ln -sfn "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
+# Blind BOTH detectors: the findmnt stub fails AND the stub mounts
+# table carries no / entry (empty file) — flag state unprovable.
+printf '' > "${TMP}/proc-mounts-empty"
+export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts-empty"
 cat > "${TMP}/stubbin/findmnt" <<STUBEOF
 #!/usr/bin/env bash
 echo "findmnt \$*" >> "${TMP}/stub-calls"
@@ -501,6 +513,10 @@ _last_gate="$(tail -n 1 "${GATE_LOG}")"
 grep -q '"degraded": true' <<< "${_last_gate}" \
     || fail "root-unknown: gate log must stay degraded-visible"
 rm -f "${TMP}/stubbin/awk"
+export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts"
+# The stub PATH stays up for the remaining cases (19 brings its own
+# shadow PATH; 20-22 reuse these stubs).
+export PATH="${TMP}/stubbin:${PATH_SAVED}"
 cat > "${TMP}/stubbin/findmnt" <<STUBEOF
 #!/usr/bin/env bash
 echo "findmnt \$*" >> "${TMP}/stub-calls"
@@ -509,5 +525,172 @@ exit 0
 STUBEOF
 chmod +x "${TMP}/stubbin/findmnt"
 export PATH="${PATH_SAVED}"
+
+# 19. btrfs tool missing on a btrfs root is UNKNOWN and leans loud
+# (review 7, item-2): without the tool the flag state is unprovable
+# — FAILED serial plus degraded gate, never a silent skip. The tool
+# axis joins the failure-mode table. Simulated with a shadow PATH
+# holding every binary except btrfs (production: tool absent).
+seed_generation gen-notool
+rm -f "${TMP}/etc-localtime"
+ln -sfn "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
+mkdir -p "${TMP}/nobin" "${TMP}/nostub"
+for _d in /usr/bin /bin; do
+    for _f in "${_d}"/*; do
+        _b="$(basename "${_f}")"
+        [[ "${_b}" == btrfs* ]] && continue
+        [[ -e "${TMP}/nobin/${_b}" ]] && continue
+        ln -sfn "${_f}" "${TMP}/nobin/${_b}" 2>/dev/null || true
+    done
+done
+cp "${TMP}/stubbin/findmnt" "${TMP}/nostub/findmnt"
+cp "${TMP}/stubbin/mount" "${TMP}/nostub/mount"
+chmod +x "${TMP}/nostub/"*
+export PATH="${TMP}/nostub:${TMP}/nobin"
+command -v btrfs >/dev/null 2>&1 && fail "no-btrfs-tool: simulation leaks a btrfs tool"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out19" 2>&1 || fail "no-btrfs-tool: boot must not fail"
+grep -q "btrfs tool missing" "${TMP}/out19" \
+    || fail "no-btrfs-tool: no FAILED note for the missing tool"
+grep -q "slot ro flag restored" "${TMP}/out19" \
+    && fail "no-btrfs-tool: must not print a fake restored note"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "no-btrfs-tool: gate log must stay degraded-visible"
+grep -q 'btrfs tool missing' <<< "${_last_gate}" \
+    || fail "no-btrfs-tool: gate reason must name the missing tool"
+# Cases 20-22 reuse the findmnt/btrfs/mount stubs.
+export PATH="${TMP}/stubbin:${PATH_SAVED}"
+
+# 20. a missing generation timezone record is corruption, not "nothing
+# to do" (review 7, item-2): the converger always writes it, so its
+# absence is gate-visible degraded, never a silent non-degraded record
+# over a possibly stale effective zone. The link stays untouched.
+seed_generation gen-notz
+rm -f "${SYS_PERSIST}/gen-notz/timezone"
+rm -f "${TMP}/etc-localtime"
+cp "/usr/share/zoneinfo/Etc/UTC" "${TMP}/etc-localtime"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out20" 2>&1 || fail "tz-missing: boot must not fail"
+cmp -s "${TMP}/etc-localtime" "/usr/share/zoneinfo/Etc/UTC" \
+    || fail "tz-missing: link must stay untouched"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "tz-missing: gate log must stay degraded-visible"
+grep -q 'timezone record missing' <<< "${_last_gate}" \
+    || fail "tz-missing: gate reason must name the missing record"
+grep -q '"generation": "gen-notz"' <<< "${_last_gate}" \
+    || fail "tz-missing: degraded record keeps the applied generation"
+
+# 21-22. topmount umount residual / unverifiable are loud (review 7,
+# items 2+4): a leftover rw topmount keeps the slot writable, and an
+# unreadable mounts table proves nothing — both fail loud with a
+# degraded gate, never a noted warning or a silent skip. Reached via
+# the real /etc/localtime path with stubbed mount/btrfs/findmnt, so
+# they run only unprivileged (root would rewrite the host clock
+# through the direct path first) and only when the host zone is not
+# already the declared one (else there is no drift to repair).
+if [[ "$(id -u)" -eq 0 ]]; then
+    echo "topmount-umount cases: skipped (needs an unprivileged runner)"
+elif [[ "$(readlink /etc/localtime 2>/dev/null || true)" == *Asia/Tokyo* ]]; then
+    echo "topmount-umount cases: skipped (host already on the declared zone)"
+else
+    seed_generation gen-topumount
+    printf 'root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n' > "${TMP}/top-cmdline"
+    export DXP4800_CMDLINE="${TMP}/top-cmdline"
+    export DXP4800_ETC_LOCALTIME="/etc/localtime"
+    cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then printf 'ro=true\n'; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then exit 0; fi
+exit 0
+STUBEOF
+    cat > "${TMP}/stubbin/umount" <<STUBEOF
+#!/usr/bin/env bash
+echo "umount \$*" >> "${TMP}/stub-calls"
+exit 1
+STUBEOF
+    chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/umount"
+    # 21. residual: findmnt still lists the mountpoint after
+    # retry + lazy — loud.
+    cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; exit 0; fi
+if [[ "\$*" == *"SOURCE"* ]]; then echo "/dev/vda2"; exit 0; fi
+if [[ "\$*" == *"TARGET"* ]]; then echo "/dev/vda2"; exit 0; fi
+exit 1
+STUBEOF
+    chmod +x "${TMP}/stubbin/findmnt"
+    : > "${TMP}/stub-calls"
+    rm -rf "${RUN}"
+    mkdir -p "${RUN}"
+    "${EARLY}" > "${TMP}/out21" 2>&1 || fail "topmount-residual: boot must not fail"
+    grep -q "FAILED tzswap umount (residual" "${TMP}/out21" \
+        || fail "topmount-residual: no loud residual note"
+    grep -q "FAILED to fix effective timezone Asia/Tokyo" "${TMP}/out21" \
+        || fail "topmount-residual: repair must read FAILED"
+    _last_gate="$(tail -n 1 "${GATE_LOG}")"
+    grep -q '"degraded": true' <<< "${_last_gate}" \
+        || fail "topmount-residual: gate log must stay degraded-visible"
+    # 22. unverifiable: findmnt blind AND the mounts table unreadable
+    # (a directory here, so awk errors) — loud, never "gone".
+    cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; exit 0; fi
+if [[ "\$*" == *"SOURCE"* ]]; then echo "/dev/vda2"; exit 0; fi
+exit 1
+STUBEOF
+    chmod +x "${TMP}/stubbin/findmnt"
+    mkdir -p "${TMP}/mounts-dir"
+    export DXP4800_PROC_MOUNTS="${TMP}/mounts-dir"
+    : > "${TMP}/stub-calls"
+    rm -rf "${RUN}"
+    mkdir -p "${RUN}"
+    "${EARLY}" > "${TMP}/out22" 2>&1 || fail "topmount-unverifiable: boot must not fail"
+    grep -q "UNVERIFIABLE" "${TMP}/out22" \
+        || fail "topmount-unverifiable: no loud unverifiable note"
+    grep -q "FAILED to fix effective timezone Asia/Tokyo" "${TMP}/out22" \
+        || fail "topmount-unverifiable: repair must read FAILED"
+    _last_gate="$(tail -n 1 "${GATE_LOG}")"
+    grep -q '"degraded": true' <<< "${_last_gate}" \
+        || fail "topmount-unverifiable: gate log must stay degraded-visible"
+    export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts"
+    export DXP4800_ETC_LOCALTIME="${TMP}/etc-localtime"
+    unset DXP4800_CMDLINE
+fi
+
+# 23. disagreeing detectors are unknown, never a confident answer over
+# a lie (review 7, item-5): findmnt claims btrfs while the stub mounts
+# table says overlay — the heal block refuses (FAILED + degraded),
+# never a quiet skip or a fake restore.
+seed_generation gen-disagree
+rm -f "${TMP}/etc-localtime"
+ln -sfn "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
+printf '/dev/vda2 / overlay rw,relatime 0 0\n' > "${TMP}/proc-mounts-lie"
+export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts-lie"
+cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; else echo "ro,relatime"; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/findmnt"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out23" 2>&1 || fail "detector-disagree: boot must not fail"
+grep -q "FAILED to detect root filesystem" "${TMP}/out23" \
+    || fail "detector-disagree: no FAILED note for the disagreement"
+grep -q "slot ro flag restored" "${TMP}/out23" \
+    && fail "detector-disagree: must not print a fake restored note"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "detector-disagree: gate log must stay degraded-visible"
+export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts"
 
 echo "early-config fixture: ALL OK"

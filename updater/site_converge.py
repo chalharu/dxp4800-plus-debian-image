@@ -434,7 +434,10 @@ def fetch_base_release(
     if os.environ.get("DXP4800_ALLOW_ENV") == "1":
         _flog = os.environ.get("DXP4800_FETCH_LOG")
         if _flog:
-            with contextlib.suppress(OSError), open(_flog, "a", encoding="utf-8") as _fh:
+            with (
+                contextlib.suppress(OSError),
+                open(_flog, "a", encoding="utf-8") as _fh,
+            ):
                 _fh.write(f"fetch {release}\n")
     version = release.removeprefix("v")
     tarball = f"dxp4800-host_{version}.tar.gz"
@@ -991,21 +994,40 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 if mnt.returncode != 0:
                     return (
                         False,
-                        detail + f"topmount failed rc={mnt.returncode} err={(mnt.stderr or '').strip()[:160]}",
+                        detail
+                        + f"topmount failed rc={mnt.returncode} err={(mnt.stderr or '').strip()[:160]}",
                     )
                 try:
                     target = os.path.join(mp, slot, "etc", "localtime")
                     clear = subprocess.run(
-                        ["btrfs", "property", "set", "-ts", f"{mp}/{slot}", "ro", "false"],
+                        [
+                            "btrfs",
+                            "property",
+                            "set",
+                            "-ts",
+                            f"{mp}/{slot}",
+                            "ro",
+                            "false",
+                        ],
                         capture_output=True,
                         text=True,
                         check=False,
                     )
                     if clear.returncode != 0:
-                        return (
-                            False,
-                            detail + f"flag clear failed rc={clear.returncode} err={(clear.stderr or '').strip()[:160]}",
+                        # Review 7 blocker: the topmount is already
+                        # mounted here — return through the umount,
+                        # never leave a residual rw mount behind.
+                        _uok, _udetail = _tz_umount_tree(mp)
+                        _note = (
+                            detail
+                            + f"flag clear failed rc={clear.returncode} err={(clear.stderr or '').strip()[:160]}"
                         )
+                        if not _uok:
+                            _note += f"; {_udetail}"
+                        elif _udetail:
+                            _note += f" ({_udetail})"
+                        _tz_cleanup_mp(mp)
+                        return (False, _note)
                     # Item-1 (2026-12-12 review): the flag is cleared from
                     # here on — every failure exit below re-asserts it
                     # first (finally-equivalent). A link/verify failure
@@ -1022,18 +1044,31 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                             _note = f"link rewrite failed: {exc}"
                         else:
                             restore = subprocess.run(
-                                ["btrfs", "property", "set", "-ts", f"{mp}/{slot}", "ro", "true"],
+                                [
+                                    "btrfs",
+                                    "property",
+                                    "set",
+                                    "-ts",
+                                    f"{mp}/{slot}",
+                                    "ro",
+                                    "true",
+                                ],
                                 capture_output=True,
                                 text=True,
                                 check=False,
                             )
                             if restore.returncode != 0:
-                                _note = (
-                                    f"flag restore failed rc={restore.returncode} err={(restore.stderr or '').strip()[:160]}"
-                                )
+                                _note = f"flag restore failed rc={restore.returncode} err={(restore.stderr or '').strip()[:160]}"
                             else:
                                 get = subprocess.run(
-                                    ["btrfs", "property", "get", "-ts", f"{mp}/{slot}", "ro"],
+                                    [
+                                        "btrfs",
+                                        "property",
+                                        "get",
+                                        "-ts",
+                                        f"{mp}/{slot}",
+                                        "ro",
+                                    ],
                                     capture_output=True,
                                     text=True,
                                     check=False,
@@ -1041,10 +1076,11 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                                 # Minor (review 5): the read-back needs its
                                 # rc too — a failed get is unknown, not
                                 # verified.
-                                if get.returncode != 0 or (get.stdout or "").strip() != "ro=true":
-                                    _note = (
-                                        f"flag verify failed ({(get.stdout or '').strip()[:80] or f'rc={get.returncode}'})"
-                                    )
+                                if (
+                                    get.returncode != 0
+                                    or (get.stdout or "").strip() != "ro=true"
+                                ):
+                                    _note = f"flag verify failed ({(get.stdout or '').strip()[:80] or f'rc={get.returncode}'})"
                                 else:
                                     try:
                                         with open(target, "rb") as fh:
@@ -1057,13 +1093,58 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                                         if current != want:
                                             _note = "bytes mismatch after rewrite"
                                         else:
-                                            _ok = True
-                                            _note = "link swapped + flag ro + bytes verified"
+                                            # Review 7, item-5: the live
+                                            # host clock must show the same
+                                            # chain — the topmount view
+                                            # alone never counts. On a
+                                            # real host (no hook) the
+                                            # running slot's file IS the
+                                            # live /etc/localtime, so a
+                                            # live mismatch is loud.
+                                            _live_hook = (
+                                                os.environ.get("DXP4800_ALLOW_ENV")
+                                                == "1"
+                                                and tz_etc_link != "/etc/localtime"
+                                            )
+                                            _live_ok = True
+                                            if not _live_hook:
+                                                try:
+                                                    if (
+                                                        not os.path.islink(tz_etc_link)
+                                                        or os.readlink(tz_etc_link)
+                                                        != want_link
+                                                    ):
+                                                        _live_ok = False
+                                                    else:
+                                                        with open(
+                                                            tz_etc_link, "rb"
+                                                        ) as _lfh:
+                                                            _live = _lfh.read()
+                                                        _live_ok = _live == want
+                                                except OSError:
+                                                    _live_ok = False
+                                            if not _live_ok:
+                                                _note = (
+                                                    "live symlink read-back mismatch "
+                                                    f"(live {tz_etc_link} is not {want_link} "
+                                                    "with matching bytes)"
+                                                )
+                                            else:
+                                                _ok = True
+                                                _note = "link swapped + flag ro + bytes verified"
                     finally:
                         if not _ok:
                             try:
                                 heal = subprocess.run(
-                                    ["btrfs", "property", "set", "-ts", f"{mp}/{slot}", "ro", "true"],
+                                    [
+                                        "btrfs",
+                                        "property",
+                                        "set",
+                                        "-ts",
+                                        f"{mp}/{slot}",
+                                        "ro",
+                                        "true",
+                                    ],
                                     capture_output=True,
                                     text=True,
                                     check=False,
@@ -1073,7 +1154,14 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                             else:
                                 try:
                                     heal_get = subprocess.run(
-                                        ["btrfs", "property", "get", "-ts", f"{mp}/{slot}", "ro"],
+                                        [
+                                            "btrfs",
+                                            "property",
+                                            "get",
+                                            "-ts",
+                                            f"{mp}/{slot}",
+                                            "ro",
+                                        ],
                                         capture_output=True,
                                         text=True,
                                         check=False,
@@ -1115,7 +1203,11 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 # an uncaught traceback with no receipt.
                 return (False, detail + f"spawn failed: {exc}")
         finally:
-            shutil.rmtree(mp, ignore_errors=True)
+            # Review 7 blocker: NEVER rmtree the mountpoint — on a
+            # residual umount that descends into the still-mounted rw
+            # topmount and deletes live slot data. rmdir-only after the
+            # umount proof (a residual mount leaves the dir behind).
+            _tz_cleanup_mp(mp)
 
     def _tz_ensure_slot_ro(dev: str, slot: str) -> tuple[bool, str]:
         """Re-assert a cleared ro flag through the top-level view (item-1).
@@ -1165,7 +1257,15 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         _result = (True, "flag already ro=true")
                     else:
                         fix = subprocess.run(
-                            ["btrfs", "property", "set", "-ts", f"{mp}/{slot}", "ro", "true"],
+                            [
+                                "btrfs",
+                                "property",
+                                "set",
+                                "-ts",
+                                f"{mp}/{slot}",
+                                "ro",
+                                "true",
+                            ],
                             capture_output=True,
                             text=True,
                             check=False,
@@ -1177,13 +1277,26 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                             )
                         else:
                             get2 = subprocess.run(
-                                ["btrfs", "property", "get", "-ts", f"{mp}/{slot}", "ro"],
+                                [
+                                    "btrfs",
+                                    "property",
+                                    "get",
+                                    "-ts",
+                                    f"{mp}/{slot}",
+                                    "ro",
+                                ],
                                 capture_output=True,
                                 text=True,
                                 check=False,
                             )
-                            if get2.returncode == 0 and (get2.stdout or "").strip() == "ro=true":
-                                _result = (True, "flag re-asserted (stale toggle healed)")
+                            if (
+                                get2.returncode == 0
+                                and (get2.stdout or "").strip() == "ro=true"
+                            ):
+                                _result = (
+                                    True,
+                                    "flag re-asserted (stale toggle healed)",
+                                )
                             else:
                                 _result = (
                                     False,
@@ -1201,13 +1314,17 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         )
                     elif _udetail and _result is not None and _result[0]:
                         _result = (_result[0], f"{_result[1]} ({_udetail})")
-                return _result if _result is not None else (False, "flag check: no result")
+                return (
+                    _result if _result is not None else (False, "flag check: no result")
+                )
             except OSError as exc:
                 # Minor (review 5): spawn failure is a failed receipt +
                 # notify at the call site, never an uncaught traceback.
                 return (False, f"flag check spawn failed: {exc}")
         finally:
-            shutil.rmtree(mp, ignore_errors=True)
+            # Review 7 blocker: rmdir-only (never rmtree a possibly
+            # still-mounted topmount).
+            _tz_cleanup_mp(mp)
 
     want_link = f"/usr/share/zoneinfo/{want_tz}"
     tz_drifted = not _tz_link_ok()
@@ -1232,8 +1349,14 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 )
                 if probe.returncode != 0:
                     drifted.append(name)
-            except OSError:
-                break
+            except OSError as exc:
+                # Review 7, item-3: a probe that cannot even spawn
+                # must fail loud — breaking out here used to record
+                # a no-change success over unknown unit state.
+                return _fail(
+                    f"service probe spawn failed ({exc}); unit state unknown",
+                    "dxp4800 converge failed (services)",
+                )
         # Inactive declaration timers are drift too (a quiet no-change
         # must never leave a declared timer down): probe the timers this
         # generation would enable (fetch + scrub + tempmon always, smart
@@ -1258,12 +1381,19 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     )
                     if tprobe.returncode != 0:
                         timer_drifted.append(unit)
-                except OSError:
-                    break
+                except OSError as exc:
+                    # Review 7, item-3: same loud rule as the app
+                    # probe above — unknown timer state is loud.
+                    return _fail(
+                        f"timer probe spawn failed ({exc}); timer state unknown",
+                        "dxp4800 converge failed (services)",
+                    )
         except OSError:
             pass
         if timer_drifted:
-            log(f"fast-path skipped: inactive timers need repair: {sorted(timer_drifted)}")
+            log(
+                f"fast-path skipped: inactive timers need repair: {sorted(timer_drifted)}"
+            )
             receipt["notes"].append(f"timer drift repair: {sorted(timer_drifted)}")
             # Fall through to the normal path (which starts them loudly).
             drifted.append(f"timers:{','.join(sorted(timer_drifted))}")
@@ -1410,6 +1540,18 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         "possibly-writable success receipt",
                         "dxp4800 converge failed (slot flag)",
                     )
+                # Review 7, item-3: a byte-correct link is not yet
+                # success — the timedated display must also read back
+                # the declared zone on a real host (helper raises on
+                # stale/empty/unreadable, hook skips).
+                if not _hook:
+                    try:
+                        _tz_quiet_display_verify(receipt, want_tz, False)
+                    except RuntimeError as _exc_d:
+                        return _fail(
+                            f"stale zone display on quiet path: {_exc_d}",
+                            "dxp4800 converge failed (timezone)",
+                        )
             log("no-change converge (declaration already applied)")
             if pending_cleared:
                 # The base this generation was staged for has now blessed
@@ -1432,9 +1574,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                             "(no-change fast path)"
                         )
                     except OSError as exc:
-                        receipt["notes"].append(
-                            f"last-good advance skipped: {exc}"
-                        )
+                        receipt["notes"].append(f"last-good advance skipped: {exc}")
             write_receipt(f"converge-{stamp}-nochange.json", receipt)
             return 0
         log(f"fast-path skipped: drifted units need repair: {sorted(drifted)}")
@@ -1822,8 +1962,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 )
                 if not _dok:
                     return _fail(
-                        f"effective timezone fix failed: {_dnote} "
-                        f"(want {want_tz})",
+                        f"effective timezone fix failed: {_dnote} (want {want_tz})",
                         "dxp4800 converge failed (timezone)",
                     )
                 receipt["notes"].append(_dnote)
@@ -1832,8 +1971,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 _ok, _detail = _tz_rewrite_via_topmount(*_slot_mount)
                 if not _ok:
                     return _fail(
-                        f"effective timezone fix failed: {_detail} "
-                        f"(want {want_tz})",
+                        f"effective timezone fix failed: {_detail} (want {want_tz})",
                         "dxp4800 converge failed (timezone)",
                     )
                 receipt["notes"].append(
@@ -1860,9 +1998,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         "dxp4800 converge failed (slot flag)",
                     )
                 if "re-asserted" in _fdetail_n:
-                    receipt["notes"].append(
-                        f"slot ro flag {_fdetail_n}"
-                    )
+                    receipt["notes"].append(f"slot ro flag {_fdetail_n}")
             elif not _hook_n and _tz_root_fs() != "other":
                 return _fail(
                     "btrfs root but booted slot not detectable "
@@ -1906,11 +2042,17 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 continue
             if unit == "dxp4800-smart-collect.timer" and "smart" not in want_enabled:
                 continue
-            probe = subprocess.run(
-                [SYSTEMCTL, "is-active", "--quiet", unit],
-                capture_output=True,
-                check=False,
-            )
+            try:
+                probe = subprocess.run(
+                    [SYSTEMCTL, "is-active", "--quiet", unit],
+                    capture_output=True,
+                    check=False,
+                )
+            except OSError as exc:
+                return _fail(
+                    f"timer probe spawn failed ({exc}); timer state unknown",
+                    "dxp4800 converge failed (services)",
+                )
             if probe.returncode != 0:
                 run_cmd([SYSTEMCTL, "start", unit], f"start {unit}")
                 receipt["notes"].append(f"timer started: {unit}")
@@ -2029,14 +2171,23 @@ def _tz_findmnt_field(field: str) -> str:
     return (probe.stdout or "").strip()
 
 
-def _tz_proc_mounts_field(index: int) -> str:
+def _tz_proc_mounts_field(index: int, path: str | None = None) -> str:
     """Independent / detector from /proc/mounts (review 6, item-2).
 
     index 0 = device, 2 = fstype for the / mount. Returns "" when the
     file is unreadable or carries no / entry — never raises.
+    path is a test seam (review 7, item-5): fixtures pin a stub
+    mounts table with DXP4800_ALLOW_ENV=1 + DXP4800_PROC_MOUNTS so
+    the stubbed findmnt and the fallback agree the way two live
+    detectors would; production always reads /proc/mounts.
     """
+    if path is None:
+        if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+            path = os.environ.get("DXP4800_PROC_MOUNTS", "/proc/mounts")
+        else:
+            path = "/proc/mounts"
     try:
-        with open("/proc/mounts", encoding="utf-8") as fh:
+        with open(path, encoding="utf-8") as fh:
             for line in fh:
                 parts = line.split()
                 if len(parts) > index and parts[1] == "/":
@@ -2052,12 +2203,17 @@ def _tz_root_fs() -> str:
     findmnt is primary, /proc/mounts is the independent fallback —
     a findmnt outage must never read as "not btrfs" (review 6,
     item-2: that misread used to bless a success receipt over a
-    cleared flag + failed detector). "unknown" only when BOTH
-    sources fail; callers fail loud on unknown.
+    cleared flag + failed detector). "unknown" when BOTH
+    sources fail; callers fail loud on unknown. Review 7, item-5:
+    when both sources answer but DISAGREE (a lying findmnt), the
+    answer is also unknown — a wrong non-empty fstype must never
+    read as a confident "other".
     """
-    fstype = _tz_findmnt_field("FSTYPE")
-    if not fstype:
-        fstype = _tz_proc_mounts_field(2)
+    primary = _tz_findmnt_field("FSTYPE")
+    fallback = _tz_proc_mounts_field(2)
+    if primary and fallback and primary != fallback:
+        return "unknown"
+    fstype = primary or fallback
     if not fstype:
         return "unknown"
     return "btrfs" if fstype == "btrfs" else "other"
@@ -2080,8 +2236,13 @@ def _tz_slot_topmount() -> tuple[str, str] | None:
     if shutil.which("btrfs") is None:
         return None
     fstype = _tz_findmnt_field("FSTYPE")
+    fallback_fstype = _tz_proc_mounts_field(2)
+    if fstype and fallback_fstype and fstype != fallback_fstype:
+        # Review 7, item-5: disagreeing detectors are unknown, never
+        # a confident "other" over a lying findmnt.
+        return None
     if not fstype:
-        fstype = _tz_proc_mounts_field(2)
+        fstype = fallback_fstype
     if fstype != "btrfs":
         return None
     if os.environ.get("DXP4800_ALLOW_ENV") == "1":
@@ -2117,6 +2278,31 @@ def _tz_btrfs_root() -> bool:
     on unknown via _tz_root_fs, so this stays a strict predicate.
     """
     return _tz_root_fs() == "btrfs"
+
+
+def _tz_cleanup_mp(mp: str, mounts_path: str = "/proc/mounts") -> bool:
+    """Remove a private topmount dir ONLY when provably unmounted.
+
+    Review 7 blocker: `shutil.rmtree(mp)` on a residual umount
+    descends into the still-mounted rw topmount and deletes live
+    slot data (@persist and friends are writable through it).
+    This helper checks the mounts table first — a listed mp is
+    left alone (loud residue, handled by the caller), never
+    descended into — and otherwise removes the (empty) dir with
+    rmdir, never rmtree. Returns True when the dir is gone.
+    """
+    try:
+        with open(mounts_path, encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == mp:
+                    return False
+    except OSError:
+        # Unverifiable counts as still-mounted: never descend.
+        return False
+    with contextlib.suppress(OSError):
+        os.rmdir(mp)
+    return not os.path.exists(mp)
 
 
 def _tz_umount_tree(mp: str, mounts_path: str = "/proc/mounts") -> tuple[bool, str]:
@@ -2167,6 +2353,7 @@ def _tz_umount_tree(mp: str, mounts_path: str = "/proc/mounts") -> tuple[bool, s
     if last:
         return (True, f"umount needed lazy fallback ({last})")
     return (True, "")
+
 
 def _tz_direct_rewrite(
     link: str, want_link: str, want_target: str, want_tz: str, hook: bool, where: str
@@ -2237,8 +2424,10 @@ def _tz_direct_rewrite(
         if not hook:
             return (
                 False,
-                ("direct rewrite read-back mismatch "
-                 f"(link is not {want_link} with matching bytes)"),
+                (
+                    "direct rewrite read-back mismatch "
+                    f"(link is not {want_link} with matching bytes)"
+                ),
                 False,
             )
         return (
@@ -2247,6 +2436,39 @@ def _tz_direct_rewrite(
             False,
         )
     return (True, f"effective timezone fixed{_w}: {want_tz}", True)
+
+
+def _tz_quiet_display_verify(receipt: dict, want_tz: str, hook: bool) -> None:
+    """Real-host effective-zone check for the link-already-correct run.
+
+    Review 7, item-3: a byte-correct link is not yet success — the
+    timedated display must also read back the declared zone. A
+    stale/empty display (or an unreadable one) goes through the
+    verified nudge (restart + read-back); a nudge failure raises
+    RuntimeError, never a success receipt over a stale display.
+    Hook runs skip (the scratch link is already verified by the
+    direct-rewrite read-back; the host timedated never reads it).
+    """
+    if hook:
+        return
+    try:
+        show = subprocess.run(
+            [TIMEDATECTL, "show", "-p", "Timezone", "--value"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"effective zone read-back spawn failed ({exc})")
+    effective = (show.stdout or "").strip()
+    if show.returncode != 0 or effective != want_tz:
+        try:
+            _tz_nudge_consumers(receipt, want_tz, False)
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"stale zone display (timedated shows {effective!r}, "
+                f"want {want_tz!r}): {exc}"
+            )
 
 
 def _tz_nudge_consumers(receipt: dict, want_tz: str, hook: bool) -> None:
@@ -2342,6 +2564,11 @@ def _tz_nudge_consumers(receipt: dict, want_tz: str, hook: bool) -> None:
             )
         except OSError as exc:
             raise RuntimeError(f"timer {_unit} probe spawn failed: {exc}")
+        # Review 7, item-3: only rc 0 (active → re-zone) and rc
+        # 3 (inactive) / 4 (no such unit) are answerable. Any other
+        # rc (1 failed, 2 incompatible, D-Bus down, …) is unknown
+        # timer state — loud, never a silent skip over a timer that
+        # may be running on the old schedule.
         if probe.returncode == 0:
             try:
                 restarted = subprocess.run(
@@ -2358,7 +2585,13 @@ def _tz_nudge_consumers(receipt: dict, want_tz: str, hook: bool) -> None:
                     f"{(restarted.stderr or '').strip()[:160]}"
                 )
             receipt["notes"].append(f"timer re-zoned: {_unit}")
-
+        elif probe.returncode in (3, 4):
+            continue
+        else:
+            raise RuntimeError(
+                f"timer {_unit} probe unexpected rc={probe.returncode}: "
+                f"{(probe.stderr or '').strip()[:160]}"
+            )
 
 
 def prune_oldest_first(
@@ -2378,7 +2611,13 @@ def prune_oldest_first(
     """
     try:
         listed = run(
-            ["images", "--filter", "dangling=true", "--format", "{{.ID}} {{.CreatedAt}}"],
+            [
+                "images",
+                "--filter",
+                "dangling=true",
+                "--format",
+                "{{.ID}} {{.CreatedAt}}",
+            ],
             "list dangling",
         )
     except RuntimeError as exc:
@@ -2388,7 +2627,8 @@ def prune_oldest_first(
         key=lambda parts: parts[1] if len(parts) > 1 else "",
     )
     receipt_notes.append(
-        "dangling images (oldest first): " + "; ".join(" ".join(parts) for parts in rows)
+        "dangling images (oldest first): "
+        + "; ".join(" ".join(parts) for parts in rows)
     )
     # Oldest-unused-first is the mechanism, not the listing: delete one
     # image at a time from the oldest, so a receipt that claims "oldest

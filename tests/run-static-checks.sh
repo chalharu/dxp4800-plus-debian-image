@@ -591,7 +591,7 @@ chmod +x "${BLESS_TDIR}/bless-stub"
 FAKE_EFI="$(mktemp -d)"
 FAKE_EFIVAR="$(mktemp)"; FAKE_CMDLINE="$(mktemp)"
 printf 'root=LABEL=dxp4800-root rootflags=subvol=@slot-a ro' > "${FAKE_CMDLINE}"
-if DXP4800_BLESS_BIN="${BLESS_TDIR}/bless-stub" DXP4800_EFI_MNT="${FAKE_EFI}" \
+if DXP4800_ALLOW_ENV=1 DXP4800_BLESS_BIN="${BLESS_TDIR}/bless-stub" DXP4800_EFI_MNT="${FAKE_EFI}" \
     DXP4800_CMDLINE="${FAKE_CMDLINE}" DXP4800_EFIVAR="${FAKE_EFIVAR}" \
     DXP4800_PERSIST_MNT=/nonexistent-persist-dir \
     ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
@@ -636,7 +636,7 @@ else
     "${SUDO_G[@]}" cp "${GATE_TDIR}/zfs-pools.conf" /etc/dxp4800/zfs-pools.conf
     "${SUDO_G[@]}" cp "${GATE_TDIR}/boot-gate.conf" /etc/dxp4800/boot-gate.conf
     if PATH="${GATE_TDIR}/bin:${PATH}" \
-        DXP4800_BLESS_BIN="${GATE_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${GATE_TDIR}" \
+        DXP4800_ALLOW_ENV=1 DXP4800_BLESS_BIN="${GATE_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${GATE_TDIR}" \
         DXP4800_CMDLINE="${GATE_TDIR}/cmdline" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
         DXP4800_PERSIST_MNT="${GATE_PERSIST}" \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
@@ -656,7 +656,7 @@ else
         | "${SUDO_G[@]}" tee /etc/dxp4800/boot-gate.conf >/dev/null
     "${SUDO_G[@]}" rm -f /etc/dxp4800/zfs-pools.conf
     GATE_BAD_OUT="$(PATH="${GATE_TDIR}/bin:${PATH}" \
-        DXP4800_BLESS_BIN="${GATE_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${GATE_TDIR}" \
+        DXP4800_ALLOW_ENV=1 DXP4800_BLESS_BIN="${GATE_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${GATE_TDIR}" \
         DXP4800_CMDLINE="${GATE_TDIR}/cmdline" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
         DXP4800_PERSIST_MNT="${GATE_PERSIST}" \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
@@ -670,21 +670,21 @@ else
     fi
     # autoreboot decisions: uncounted and disabled stay (exit 0), counted
     # with grace exits 1 fast (the reboot itself is PID1's job, not tested).
-    if DXP4800_EFIVAR=/nonexistent-efivar \
+    if DXP4800_ALLOW_ENV=1 DXP4800_EFIVAR=/nonexistent-efivar \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot >/dev/null 2>&1; then
         ok "autoreboot stays on an uncounted boot (exit 0)"
     else
         bad "autoreboot stays on an uncounted boot (exit 0)"
     fi
     printf 'AUTO_REBOOT=0\nREBOOT_GRACE=1\n' > "${GATE_TDIR}/off-gate.conf"
-    if DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/off-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+    if DXP4800_ALLOW_ENV=1 DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/off-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot >/dev/null 2>&1; then
         ok "autoreboot stays with AUTO_REBOOT=0 (exit 0)"
     else
         bad "autoreboot stays with AUTO_REBOOT=0 (exit 0)"
     fi
     printf 'AUTO_REBOOT=1\nREBOOT_GRACE=1\n' > "${GATE_TDIR}/on-gate.conf"
-    if DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/on-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+    if DXP4800_ALLOW_ENV=1 DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/on-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot >/dev/null 2>&1; then
         bad "autoreboot with grace exits 1 (expected: PID1 would reboot)"
     else
@@ -708,7 +708,7 @@ printf 'root=LABEL=dxp4800-root rootflags=subvol=@slot-a ro' > "${DEG_TDIR}/cmdl
 # Case 1: declaration present, system-persist empty -> gate fails.
 mkdir -p "${DEG_TDIR}/p1/system-persist" "${DEG_TDIR}/p1/user-persist"
 printf 'schema_version: 1\n' > "${DEG_TDIR}/p1/user-persist/site.yaml"
-DEG_OUT="$(DXP4800_PERSIST_MNT="${DEG_TDIR}/p1" DXP4800_EFIVAR=/nonexistent-efivar \
+DEG_OUT="$(DXP4800_ALLOW_ENV=1 DXP4800_PERSIST_MNT="${DEG_TDIR}/p1" DXP4800_EFIVAR=/nonexistent-efivar \
     DXP4800_CMDLINE="${DEG_TDIR}/cmdline" \
     ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
 if grep -q "no usable system-persist generation" <<< "${DEG_OUT}"; then
@@ -720,7 +720,7 @@ fi
 mkdir -p "${DEG_TDIR}/p1/system-persist/gen-x"
 printf '{"yaml_sha":"aaa"}\n' > "${DEG_TDIR}/p1/system-persist/gen-x/generation.json"
 ln -s gen-x "${DEG_TDIR}/p1/system-persist/current"
-DEG_OUT="$(DXP4800_PERSIST_MNT="${DEG_TDIR}/p1" DXP4800_EFIVAR=/nonexistent-efivar \
+DEG_OUT="$(DXP4800_ALLOW_ENV=1 DXP4800_PERSIST_MNT="${DEG_TDIR}/p1" DXP4800_EFIVAR=/nonexistent-efivar \
     DXP4800_CMDLINE="${DEG_TDIR}/cmdline" \
     ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
 if grep -q "^dxp4800-boot-complete: OK" <<< "${DEG_OUT}"; then
@@ -731,7 +731,7 @@ fi
 # Case 3: fresh install (no declaration, no generation) -> not a failure.
 rm -rf "${DEG_TDIR}/p1/system-persist" "${DEG_TDIR}/p1/user-persist/site.yaml"
 mkdir -p "${DEG_TDIR}/p1"
-DEG_OUT="$(DXP4800_PERSIST_MNT="${DEG_TDIR}/p1" DXP4800_EFIVAR=/nonexistent-efivar \
+DEG_OUT="$(DXP4800_ALLOW_ENV=1 DXP4800_PERSIST_MNT="${DEG_TDIR}/p1" DXP4800_EFIVAR=/nonexistent-efivar \
     DXP4800_CMDLINE="${DEG_TDIR}/cmdline" \
     ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
 if grep -q "^dxp4800-boot-complete: OK" <<< "${DEG_OUT}"; then
@@ -754,7 +754,7 @@ printf '#!/bin/sh\necho "ID 256 gen 1 top level 5 path @persist"\n' > "${PERSIST
 chmod +x "${PERSIST_FIX}/bin/"*
 printf 'root=LABEL=dxp4800-root rootflags=subvol=@slot-a ro' > "${DEG_TDIR}/cmdline"
 touch "${DEG_TDIR}/efivar"
-DEG_OUT="$(PATH="${PERSIST_FIX}/bin:${PATH}" \
+DEG_OUT="$(PATH="${PERSIST_FIX}/bin:${PATH}" DXP4800_ALLOW_ENV=1 \
     DXP4800_BLESS_BIN="${PERSIST_FIX}/bin/bless-stub" DXP4800_EFI_MNT="${PERSIST_FIX}" \
     DXP4800_CMDLINE="${DEG_TDIR}/cmdline" DXP4800_EFIVAR="${DEG_TDIR}/efivar" \
     ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
@@ -763,7 +763,7 @@ if grep -q "refusing to bless blind on a counted boot" <<< "${DEG_OUT}"; then
 else
     bad "counted boot with unmounted @persist must refuse to bless (got: $(head -n 3 <<< "${DEG_OUT}"))"
 fi
-DEG_OUT="$(PATH="${PERSIST_FIX}/bin:${PATH}" \
+DEG_OUT="$(PATH="${PERSIST_FIX}/bin:${PATH}" DXP4800_ALLOW_ENV=1 \
     DXP4800_BLESS_BIN="${PERSIST_FIX}/bin/bless-stub" DXP4800_EFI_MNT="${PERSIST_FIX}" \
     DXP4800_CMDLINE="${DEG_TDIR}/cmdline" DXP4800_EFIVAR=/nonexistent-efivar \
     ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
@@ -774,7 +774,7 @@ else
 fi
 printf '#!/bin/sh\nexit 0\n' > "${PERSIST_FIX}/bin/btrfs"
 chmod +x "${PERSIST_FIX}/bin/btrfs"
-DEG_OUT="$(PATH="${PERSIST_FIX}/bin:${PATH}" \
+DEG_OUT="$(PATH="${PERSIST_FIX}/bin:${PATH}" DXP4800_ALLOW_ENV=1 \
     DXP4800_BLESS_BIN="${PERSIST_FIX}/bin/bless-stub" DXP4800_EFI_MNT="${PERSIST_FIX}" \
     DXP4800_CMDLINE="${DEG_TDIR}/cmdline" DXP4800_EFIVAR="${DEG_TDIR}/efivar" \
     ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
@@ -939,6 +939,76 @@ check_grep tests/qemu-gitops-test.sh 'DXP4800_ETC_LOCALTIME' "host converge neve
 check_grep tests/qemu-gitops-9a-test.sh 'DXP4800_ETC_LOCALTIME' "9a host converge never touches the runner clock (hermetic hook)"
 check_grep tests/qemu-gitops-9b-test.sh 'DXP4800_ETC_LOCALTIME' "9b host converge never touches the runner clock (hermetic hook)"
 check_grep tests/qemu-gitops-9c-test.sh 'DXP4800_ETC_LOCALTIME' "9c host converge never touches the runner clock (hermetic hook)"
+echo "== review 7 (2026-12-12): blocker rmtree, silent cells, per-state bar =="
+# Blocker: the private topmount dir is removed rmdir-only after the
+# umount proof — rmtree on a residual mount would descend into the
+# still-mounted rw topmount and delete live slot data.
+if grep -qE "^[[:space:]]*shutil\.rmtree\(mp" updater/site_converge.py; then
+    bad "converger still rmtree()s a private topmount dir (blocker: residual data loss)"
+else
+    ok "converger never rmtree()s a private topmount dir (rmdir-only blocker fix)"
+fi
+check_grep updater/site_converge.py 'def _tz_cleanup_mp' "cleanup helper removes the mountpoint only when provably unmounted (review 7 blocker)"
+check_grep updater/site_converge.py 'flag clear failed rc=' "flag-clear failure unmounts before returning loud (review 7 blocker)"
+check_grep updater/site_converge.py 'live symlink read-back mismatch' "topmount rewrite verifies the live host clock chain, not just the top view (review 7, item-5)"
+# Remount axis: the slot TZ path must never invoke `mount -o remount`
+# (the / mount table stays untouched — docstring mentions of remount
+# are rationale, not invocations, so this is an AST check on call
+# arguments, not a word grep).
+if python3 -c "
+import ast, sys
+tree = ast.parse(open('updater/site_converge.py').read())
+hits = []
+class V(ast.NodeVisitor):
+    def __init__(self):
+        self.stack = []
+    def visit_FunctionDef(self, node):
+        self.stack.append(node.name)
+        self.generic_visit(node)
+        self.stack.pop()
+    def visit_Call(self, node):
+        if any(n in ('_tz_rewrite_via_topmount', '_tz_ensure_slot_ro') for n in self.stack):
+            for a in node.args:
+                if isinstance(a, ast.Constant) and isinstance(a.value, str) and 'remount' in a.value:
+                    hits.append((self.stack[-1], a.value.strip()[:60]))
+        self.generic_visit(node)
+V().visit(tree)
+if hits:
+    print(hits)
+sys.exit(1 if hits else 0)
+" >/dev/null 2>&1; then
+    ok "topmount rewrite never remounts / (remount axis of the failure-mode table)"
+else
+    bad "topmount rewrite touches a remount (the / mount table must stay untouched)"
+fi
+check_grep updater/site_converge.py 'def _tz_quiet_display_verify' "link-already-correct runs verify the timedated display too (review 7, item-3)"
+check_grep updater/site_converge.py 'stale zone display on quiet path' "a stale display on the quiet path fails loud (review 7, item-3)"
+check_grep updater/site_converge.py 'service probe spawn failed' "a probe that cannot spawn fails loud instead of a no-change success (review 7, item-3)"
+check_grep updater/site_converge.py 'timer probe spawn failed' "a timer probe that cannot spawn fails loud (review 7, item-3)"
+check_grep updater/site_converge.py 'in \(3, 4\)' "only rc 3/4 timer probes skip, any other rc is loud (review 7, item-3)"
+check_grep updater/site_converge.py 'DXP4800_PROC_MOUNTS' "mounts fallback is an ALLOW_ENV-gated hook so stub detectors agree (review 7, item-5)"
+check_grep updater/site_converge.py 'disagreeing detectors are unknown' "disagreeing root detectors read as unknown, never a confident other (review 7, item-5)"
+check_grep tests/test-site-converge.py 'test_root_fs_disagreeing_detectors_is_unknown' "unit test proves detector disagreement is unknown (review 7, item-5)"
+check_grep tests/test-site-converge.py 'test_cleanup_mp_never_descends_into_residual' "unit test proves cleanup never descends into a residual mount (review 7 blocker)"
+check_grep tests/test-site-converge.py 'test_quiet_display_verify_stale_empty_and_spawn' "unit test proves the quiet display bar: stale/empty/spawn-fail loud, hook skips (review 7, item-3)"
+check_grep tests/test-site-converge.py 'test_nudge_timer_probe_unexpected_rc_is_loud' "unit test proves unexpected timer probe rcs fail loud (review 7, item-3)"
+check_grep tests/test-site-converge.py 'test_topmount_flag_clear_failure_unmounts_and_fails_loud' "unit test proves flag-clear failure unmounts and fails loud with the host clock untouched (review 7 blocker)"
+check_grep tests/test-site-converge.py 'test_topmount_mount_failure_fails_loud' "unit test proves a topmount mount failure fails loud with no unmount owed (review 7, item-4)"
+check_grep tests/test-site-converge.py 'test_topmount_link_failure_fails_loud' "unit test proves a topmount link failure heals, unmounts, and fails loud (review 7, item-4)"
+check_grep tests/test-site-converge.py 'test_fast_path_probe_spawn_failure_is_loud' "unit test proves unknown probe state fails loud, never a quiet no-change (review 7, item-3)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'MOUNTS_FILE' "early-config reads the mounts table through the ALLOW_ENV-gated hook (review 7, item-5)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'disagreeing' "early-config treats disagreeing detectors as unknown (review 7, item-5)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'ETC_OVERRIDE' "early-config gates the clock path by ALLOW_ENV, production always repairs /etc/localtime (review 7, item-5)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'btrfs tool missing' "early-config leans loud when the heal tool is missing on btrfs/unknown roots (review 7, item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'timezone record missing' "early-config treats a missing generation timezone record as corruption, gate-visible (review 7, item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'UNVERIFIABLE' "early-config treats an unreadable mounts table as unverifiable loud, never gone (review 7, item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'DXP4800_ALLOW_ENV' "boot-complete gates every test hook by ALLOW_ENV (review 7, item-5)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'DXP4800_ALLOW_ENV' "autoreboot gates every test hook by ALLOW_ENV (review 7, item-5)"
+check_grep tests/early-config-fixture.sh 'no-btrfs-tool' "fixture proves a missing heal tool leans loud with the tool axis (review 7, item-2)"
+check_grep tests/early-config-fixture.sh 'tz-missing' "fixture proves a missing timezone record is gate-visible degraded (review 7, item-2)"
+check_grep tests/early-config-fixture.sh 'topmount-residual' "fixture proves an early residual topmount is loud (review 7, item-4)"
+check_grep tests/early-config-fixture.sh 'topmount-unverifiable' "fixture proves an unverifiable early umount is loud (review 7, item-2)"
+check_grep tests/early-config-fixture.sh 'detector-disagree' "fixture proves disagreeing detectors read as unknown loud (review 7, item-5)"
 check_grep site-services/notify/gate-watch 'rescue_degraded' "gate-watch mails the degraded story without advancing past pending fails (9a PB-6 structural)"
 check_grep site-services/notify/gate-watch 'advance is True .to end.' "rescue advances the cursor past degraded records only (rollback mail preserved)"
 check_grep tests/gate-watch-fixture.sh 'GATE-WATCH-FIXTURE FAIL' "gate-watch fixture pins rescue + hold + sender-death contract"

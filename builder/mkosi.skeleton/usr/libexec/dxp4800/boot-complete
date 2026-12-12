@@ -99,16 +99,19 @@
 #   DXP4800_EFIVAR      override for the LoaderBootCountPath efivar path
 set -u
 
-BLESS_BIN="${DXP4800_BLESS_BIN:-/usr/lib/systemd/systemd-bless-boot}"
-EFI_MNT="${DXP4800_EFI_MNT:-/efi}"
-CMDLINE_FILE="${DXP4800_CMDLINE:-/proc/cmdline}"
-# Assigned here (not next to its first informational use below): fail() and
-# the event recorder can run before the POOLS block, and set -u aborts on
-# first use of an unassigned variable.
-PERSIST_MNT="${DXP4800_PERSIST_MNT:-/persist}"
-# Vendor UUID 4a67b082-0a4c-41cf-b6c7-440b29bb8c4f per systemd-bless-boot(8):
-# present only when the boot loader booted a counted entry.
-BOOT_COUNT_EFIVAR="${DXP4800_EFIVAR:-/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f}"
+if [[ "${DXP4800_ALLOW_ENV:-}" == "1" ]]; then
+    BLESS_BIN="${DXP4800_BLESS_BIN:-/usr/lib/systemd/systemd-bless-boot}"
+    EFI_MNT="${DXP4800_EFI_MNT:-/efi}"
+    CMDLINE_FILE="${DXP4800_CMDLINE:-/proc/cmdline}"
+    PERSIST_MNT="${DXP4800_PERSIST_MNT:-/persist}"
+    BOOT_COUNT_EFIVAR="${DXP4800_EFIVAR:-/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f}"
+else
+    BLESS_BIN="/usr/lib/systemd/systemd-bless-boot"
+    EFI_MNT="/efi"
+    CMDLINE_FILE="/proc/cmdline"
+    PERSIST_MNT="/persist"
+    BOOT_COUNT_EFIVAR="/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+fi
 
 log() {
     # stdout -> journal (this unit); /dev/console -> serial log in QEMU.
@@ -136,9 +139,13 @@ fail() {
 #                 fails the gate (5..3600; U-10 owns the production value).
 # Malformed values log loudly and fall back to the defaults (a broken
 # config must never break the gate itself). Test hook (same DXP4800_*
-# family): DXP4800_BOOT_GATE_CONF overrides the path so the static gate
-# proves parsing/validation against fixtures.
-BOOT_GATE_CONF="${DXP4800_BOOT_GATE_CONF:-/etc/dxp4800/boot-gate.conf}"
+# family): DXP4800_BOOT_GATE_CONF overrides the path (ALLOW_ENV-gated)
+# so the static gate proves parsing/validation against fixtures.
+if [[ "${DXP4800_ALLOW_ENV:-}" == "1" ]]; then
+    BOOT_GATE_CONF="${DXP4800_BOOT_GATE_CONF:-/etc/dxp4800/boot-gate.conf}"
+else
+    BOOT_GATE_CONF="/etc/dxp4800/boot-gate.conf"
+fi
 AUTO_REBOOT=1; REBOOT_GRACE=60; EVENT_LOG=1; IMPORT_BUDGET_SECS=60
 if [[ -f "${BOOT_GATE_CONF}" ]]; then
     # Test-overridable path, never a static file.
