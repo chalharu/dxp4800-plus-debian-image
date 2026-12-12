@@ -1228,13 +1228,44 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             receipt["notes"].append(f"early-config replay skipped: {exc}")
 
     # Early network: the replayed network files only take effect after
-    # the restart — which must precede any fetch (M-1).
+    # the restart — which must precede any fetch (M-1). A restart alone
+    # is not readiness: networkd reports active before addresses are
+    # assigned, and an immediate fetch/pull would fail on a host whose
+    # declared network is still coming up (caught by the order-
+    # conditional test stub: a pre-address pull refuses loudly). Wait for
+    # a global address before any network use; a timeout fails loudly
+    # (declared network unavailable is degraded, never silent).
+    def _wait_for_network_ready(timeout_secs: int = 60) -> None:
+        import time as _time
+
+        deadline = _time.monotonic() + max(timeout_secs, 1)
+        while True:
+            try:
+                probe = subprocess.run(
+                    ["ip", "-4", "addr", "show", "scope", "global"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if "inet " in (probe.stdout or ""):
+                    return
+            except OSError:
+                pass
+            if _time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "declared network not ready: no global IPv4 address "
+                    f"within {timeout_secs}s after networkd restart"
+                )
+            _time.sleep(2)
+
     try:
         if any(p.startswith("network/") for p in changed):
             run_cmd(
                 [SYSTEMCTL, "restart", "systemd-networkd.service"],
                 "restart networkd",
             )
+            _wait_for_network_ready()
+            receipt["notes"].append("declared network ready (global address assigned)")
     except RuntimeError as exc:
         return _fail(
             f"service: {exc} (generation swapped; service state needs attention)",
