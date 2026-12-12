@@ -765,7 +765,12 @@ PYEOF" \
     || { echo "FAIL: scenario 2b — cannot enable iscsi" >&2; exit 1; }
 wait_receipt_count "${RC_BEFORE}" 180 || exit 1
 ssh_root "grep -q 'Network=host' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
-    || { echo "FAIL: scenario 2b — iscsi quadlet not rendered (declaration-fixed Network)" >&2; exit 1; }
+    || { echo "FAIL: scenario 2b — iscsi quadlet not rendered (declaration-fixed Network)" >&2;
+         echo "--- 2b triage:" >&2;
+         ssh_root "ls /persist/system-persist/current/quadlets/ 2>&1" >&2 || true;
+         ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); print('LAST-RECEIPT', fs[-1]); print(' changed:', d.get('changed')); print(' refused:', d.get('refused')); print(' notes:', d.get('notes')); print(' pulled:', d.get('apps_pulled'), 'start:', d.get('apps_start'))\"" >&2 || true;
+         ssh_root "tail -n 6 /persist/test-stubs/podman.log" >&2 || true;
+         exit 1; }
 ssh_root "grep -q 'User=1731' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
     || { echo "FAIL: scenario 2b — iscsi quadlet lacks the declaration user" >&2; exit 1; }
 ssh_root "grep -q 'EnvironmentFile=/run/dxp4800/secrets/iscsi.env' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
