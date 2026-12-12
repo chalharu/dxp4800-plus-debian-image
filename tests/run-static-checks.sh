@@ -130,6 +130,8 @@ if ./tests/early-config-fixture.sh >/tmp/early-config-fixture.log 2>&1; then
     ok "early-config + generator fixtures pass"
 else
     bad "early-config + generator fixtures fail (see /tmp/early-config-fixture.log)"
+    echo "--- early-config-fixture.log tail (first FAIL context) ---"
+    grep -a -B8 "EARLY-CONFIG-FIXTURE FAIL" /tmp/early-config-fixture.log | head -30 || tail -n 15 /tmp/early-config-fixture.log
 fi
 if ./tests/smart-collect-fixture.sh >/tmp/smart-collect-fixture.log 2>&1; then
     ok "smart-collect fixtures pass (host enum, n1, loud failure, cache kept)"
