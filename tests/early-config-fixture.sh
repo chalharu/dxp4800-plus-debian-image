@@ -238,8 +238,10 @@ chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/mount" "${TMP}/stubbin/findmnt"
 # findmnt stub claims a btrfs root, so the /proc/mounts fallback reads
 # a matching stub table (ALLOW_ENV-gated hook) — the way two live
 # detectors would agree. A stub-vs-host mismatch must never read as a
-# lying detector.
-printf '/dev/vda2 / btrfs rw,relatime 0 0\n' > "${TMP}/proc-mounts"
+# lying detector. The table models a healthy slot (ro /) so the
+# already-ro path (review 9, item-4: flag true also needs a ro /)
+# stays quiet here; the rw cell has its own case 26 below.
+printf '/dev/vda2 / btrfs ro,relatime 0 0\n' > "${TMP}/proc-mounts"
 export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts"
 PATH_SAVED="${PATH}"
 export PATH="${TMP}/stubbin:${PATH}"
@@ -414,6 +416,10 @@ mkdir -p "${RUN}"
 "${EARLY}" > "${TMP}/out15" 2>&1 || fail "tz-dir: boot must not fail"
 [[ -d "${TMP}/etc-localtime" && ! -L "${TMP}/etc-localtime" ]] \
     || fail "tz-dir: directory form must be untouched"
+# Review 9, minor-6: no nested link may pollute the directory (plain
+# ln -sfn used to succeed by nesting inside it with rc 0).
+[[ ! -e "${TMP}/etc-localtime/Tokyo" ]] \
+    || fail "tz-dir: nested link created inside the directory"
 grep -q "FAILED to fix effective timezone Asia/Tokyo" "${TMP}/out15" \
     || fail "tz-dir: no FAILED note"
 grep -q "fixed effective timezone to Asia/Tokyo" "${TMP}/out15" \
@@ -709,7 +715,7 @@ if [[ "\$1 \$2" == "property set" ]]; then exit 3; fi
 exit 0
 STUBEOF
 chmod +x "${TMP}/stubbin/btrfs"
-printf '/dev/vda2 / btrfs rw,relatime 0 0\n' > "${TMP}/proc-mounts"
+printf '/dev/vda2 / btrfs ro,relatime 0 0\n' > "${TMP}/proc-mounts"
 export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts"
 cat > "${TMP}/stubbin/findmnt" <<STUBEOF
 #!/usr/bin/env bash
@@ -779,5 +785,92 @@ if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; else echo "ro,relatime"; fi
 exit 0
 STUBEOF
 chmod +x "${TMP}/stubbin/findmnt"
+
+# 26. flag ro=true but / mounted rw (review 9, item-4): a lost
+# remount,ro (EBUSY in an earlier heal, or a hand remount) leaves /
+# writable under a true flag — FAILED serial + degraded gate, never
+# a quiet already-ro. Both detectors report rw here.
+seed_generation gen-flagtrue-mountrw
+rm -f "${TMP}/etc-localtime"
+ln -sfn "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
+printf 'ro=true\n' > "${TMP}/btrfs-flag"
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then printf 'ro=true\n'; exit 0; fi
+exit 0
+STUBEOF
+cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; else echo "rw,relatime"; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/findmnt"
+printf '/dev/vda2 / btrfs rw,relatime 0 0\n' > "${TMP}/proc-mounts"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out26" 2>&1 || fail "flagtrue-mountrw: boot must not fail"
+grep -q "FAILED / mounted \[rw,relatime\] under a ro=true flag" "${TMP}/out26" \
+    || fail "flagtrue-mountrw: no FAILED note for the writable / mount"
+grep -q "slot ro flag restored" "${TMP}/out26" \
+    && fail "flagtrue-mountrw: must not print a fake restored note"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "flagtrue-mountrw: gate log must stay degraded-visible"
+grep -q 'remount,ro lost' <<< "${_last_gate}" \
+    || fail "flagtrue-mountrw: gate reason must name the lost remount"
+
+# 27. remount,ro single failure (review 9, minor-6): the heal's
+# rw/set steps succeed but the ro restore fails alone (EBUSY rc 32)
+# — FAILED names the ro rc plus the still-rw mount, with a degraded
+# gate, never "restored". The findmnt stub answers rw for OPTIONS
+# (faithful: a failed remount,ro leaves / writable) while still
+# reporting a btrfs root.
+printf 'ro=false\n' > "${TMP}/btrfs-flag"
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then cat "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then printf 'ro=true\n' > "${TMP}/btrfs-flag"; exit 0; fi
+exit 0
+STUBEOF
+cat > "${TMP}/stubbin/mount" <<STUBEOF
+#!/usr/bin/env bash
+echo "mount \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"remount,ro"* ]]; then echo "mount: /: target is busy" >&2; exit 32; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/mount"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out27" 2>&1 || fail "ro-heal-ro-rc: boot must not fail"
+grep -q "FAILED to restore slot ro flag" "${TMP}/out27" \
+    || fail "ro-heal-ro-rc: no FAILED note"
+grep -q "ro_rc=32" "${TMP}/out27" \
+    || fail "ro-heal-ro-rc: FAILED must name the remount,ro rc"
+grep -q "opts=\[rw,relatime\]" "${TMP}/out27" \
+    || fail "ro-heal-ro-rc: FAILED must show the still-writable mount"
+grep -q "slot ro flag restored" "${TMP}/out27" \
+    && fail "ro-heal-ro-rc: must not print a fake restored note"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "ro-heal-ro-rc: gate log must stay degraded-visible"
+# Restore the healthy-slot stubs for any later runs.
+cat > "${TMP}/stubbin/mount" <<STUBEOF
+#!/usr/bin/env bash
+echo "mount \$*" >> "${TMP}/stub-calls"
+exit 0
+STUBEOF
+cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; else echo "ro,relatime"; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/mount" "${TMP}/stubbin/findmnt"
+printf '/dev/vda2 / btrfs ro,relatime 0 0\n' > "${TMP}/proc-mounts"
 
 echo "early-config fixture: ALL OK"

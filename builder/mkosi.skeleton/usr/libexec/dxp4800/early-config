@@ -185,8 +185,27 @@ if command -v btrfs >/dev/null 2>&1; then
         echo "dxp4800-early-config: FAILED to read slot ro flag (rc=${_get_rc} out=[${_ro_flag:0:80}]; treating unknown as loud — root may be writable)" > /dev/console 2>/dev/null || true
         _heal_failed=1
     elif [[ "${_ro_flag}" == "ro=true" ]]; then
-        : # already ro — quiet. Only an exact ro=true counts (review 6,
-          # item-2): garbage answers fall through to unknown below.
+        # Review 9, item-4: the flag is ro, but the / mount itself
+        # must be ro too — a lost remount,ro (EBUSY in an earlier
+        # heal, or a hand remount) leaves / writable under a ro=true
+        # flag. findmnt first, the mounts table as the independent
+        # fallback; blind on both sides, or a rw mount, leans loud.
+        _heal_mnt_opts="$(findmnt -n -o OPTIONS / 2>/dev/null || true)"
+        if [[ -z "${_heal_mnt_opts}" ]]; then
+            _heal_mnt_opts="$(awk '$2 == "/" {print $4; exit}' "${MOUNTS_FILE}" 2>/dev/null || true)"
+        fi
+        if [[ -z "${_heal_mnt_opts}" ]]; then
+            echo "dxp4800-early-config: FAILED to read / mount options (detectors blind; treating unknown as loud — root may be writable)"
+            echo "dxp4800-early-config: FAILED to read / mount options (detectors blind; treating unknown as loud — root may be writable)" > /dev/console 2>/dev/null || true
+            _heal_failed=1
+        elif [[ ",${_heal_mnt_opts}," != *,ro,* ]]; then
+            _heal_detail="/ mounted [${_heal_mnt_opts}] under a ro=true flag (remount,ro lost — root left writable)"
+            echo "dxp4800-early-config: FAILED ${_heal_detail}"
+            echo "dxp4800-early-config: FAILED ${_heal_detail}" > /dev/console 2>/dev/null || true
+            _heal_failed=1
+        fi
+        # Only an exact ro=true counts (review 6, item-2): garbage
+        # answers fall through to unknown below.
     elif grep -qi 'false' <<< "${_ro_flag}"; then
         echo "dxp4800-early-config: slot ro flag cleared (toggle never closed); re-asserting ro"
         echo "dxp4800-early-config: slot ro flag cleared (toggle never closed); re-asserting ro" > /dev/console 2>/dev/null || true
@@ -518,7 +537,15 @@ if [[ -f "${GEN_DIR}/timezone" ]]; then
             # nesting inside it (rc 0) while the effective path stays a
             # directory — only the symlink-target+bytes read-back counts.
             _tz_fixed=0
-            if _ln_err="$(ln -sfn "${want_link}" "${etc_link}" 2>&1)"; then
+            # Review 9, minor-6: a directory at the link path makes
+            # plain `ln -sfn` succeed by nesting INSIDE it (rc 0) while
+            # the effective path stays a directory — refuse before
+            # touching it, never pollute the path with a nested link.
+            # -T treats the destination as a plain file (no descent);
+            # the -sfn fallback covers linkers without -T.
+            if [[ -d "${etc_link}" && ! -L "${etc_link}" ]]; then
+                _ln_err="link path is a directory (refusing to create a nested link)"
+            elif _ln_err="$(ln -sfnT "${want_link}" "${etc_link}" 2>&1 || ln -sfn "${want_link}" "${etc_link}" 2>&1)"; then
                 if [[ -L "${etc_link}" ]] \
                     && [[ "$(readlink "${etc_link}" 2>/dev/null)" == "${want_link}" ]] \
                     && cmp -s "${etc_link}" "${zone_src}" 2>/dev/null; then

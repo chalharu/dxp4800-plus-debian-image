@@ -120,6 +120,67 @@ REJECTED_BASE_FILE = "rejected-base.json"
 # pending entry force the nudge instead of skipping it.
 TZ_REZONE_PENDING_FILE = "tz-rezone-pending.json"
 
+# Review 9, item-1: TZ re-zone targets = every wall-clock (OnCalendar)
+# timer the host can run. Declaration-generated timers come from
+# site_generate.gen_timers(); image-bundled static timers ship in
+# site-services/units/*.timer. The list below is pinned by the
+# nudge-correspondence unit test (generated set + static OnCalendar
+# set minus the monotonic exclusions), so a new timer file without a
+# classification fails the suite instead of drifting silently.
+_TZ_STATIC_WALLCLOCK_TIMERS = (
+    "zfs-snapshot-hourly.timer",
+    "zfs-snapshot-daily.timer",
+    "zfs-snapshot-weekly.timer",
+    "zfs-snapshot-monthly.timer",
+    "monthly-report.timer",
+    "dxp4800-led.timer",
+)
+# Monotonic-only timers carry no wall-clock schedule: a TZ repair
+# changes nothing for them, so the re-zone skips them. Documented
+# here with the reason — an exclusion by decision, not by omission.
+_TZ_MONOTONIC_ONLY_TIMERS = {
+    "dxp4800-tempmon.timer": (
+        "OnBootSec/OnUnitActiveSec only, no OnCalendar: monotonic clock, TZ-independent"
+    ),
+}
+
+
+def _tz_rezone_targets(want_enabled) -> list[str]:
+    """Every wall-clock timer a re-zone must re-arm after a TZ repair.
+
+    Declaration timers (fetch always, smart/borg when enabled, scrub
+    always) plus the image-bundled static wall-clock timers, minus
+    the documented monotonic-only exclusions. want_enabled is the
+    declaration's enabled-app names (None = all declaration timers,
+    the pre-review-9 shape, kept for direct helper tests).
+    """
+    enabled = {"smart", "borg"} if want_enabled is None else set(want_enabled)
+    targets = ["dxp4800-site-fetch.timer", "dxp4800-scrub.timer"]
+    if "smart" in enabled:
+        targets.append("dxp4800-smart-collect.timer")
+    if "borg" in enabled:
+        targets.append("dxp4800-borg-backup.timer")
+    targets.extend(_TZ_STATIC_WALLCLOCK_TIMERS)
+    return sorted(t for t in targets if t not in _TZ_MONOTONIC_ONLY_TIMERS)
+
+
+def _tz_rezone_pending() -> bool:
+    """Pending iff the re-zone marker file exists in ANY form.
+
+    Review 9, item-2: a corrupt, null, or unreadable marker still
+    forces the re-zone — only a proven-absent file (ENOENT) reads as
+    "no retry needed". Fail toward re-zone, never toward a silent
+    old-schedule success.
+    """
+    path = os.path.join(STATE_DIR, TZ_REZONE_PENDING_FILE)
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
 
 def log(msg: str) -> None:
     print(f"site-converge: {msg}", flush=True)
@@ -1113,28 +1174,36 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                                                 and tz_etc_link != "/etc/localtime"
                                             )
                                             _live_ok = True
+                                            _live_note = ""
                                             if not _live_hook:
-                                                try:
-                                                    if (
-                                                        not os.path.islink(tz_etc_link)
-                                                        or os.readlink(tz_etc_link)
-                                                        != want_link
-                                                    ):
-                                                        _live_ok = False
-                                                    else:
-                                                        with open(
-                                                            tz_etc_link, "rb"
-                                                        ) as _lfh:
-                                                            _live = _lfh.read()
-                                                        _live_ok = _live == want
-                                                except OSError:
+                                                # Review 9, item-4/minor-6:
+                                                # the live read-back goes
+                                                # through the shared helper
+                                                # (behaviorally pinned),
+                                                # and the / mount itself
+                                                # must be ro too — a flag
+                                                # of ro=true over a
+                                                # writable / (lost
+                                                # remount,ro, EBUSY or
+                                                # hand remount) is loud.
+                                                if not _tz_live_link_ok(
+                                                    tz_etc_link, want_link, want_target
+                                                ):
                                                     _live_ok = False
+                                                    _live_note = (
+                                                        "live symlink read-back mismatch "
+                                                        f"(live {tz_etc_link} is not {want_link} "
+                                                        "with matching bytes)"
+                                                    )
+                                                elif _tz_root_mount_ro() != "ro":
+                                                    _live_ok = False
+                                                    _live_note = (
+                                                        "root mount / is not ro "
+                                                        "(remount,ro lost — refusing "
+                                                        "success over a writable root)"
+                                                    )
                                             if not _live_ok:
-                                                _note = (
-                                                    "live symlink read-back mismatch "
-                                                    f"(live {tz_etc_link} is not {want_link} "
-                                                    "with matching bytes)"
-                                                )
+                                                _note = _live_note
                                             else:
                                                 _ok = True
                                                 _note = "link swapped + flag ro + bytes verified"
@@ -1231,123 +1300,6 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             # residual umount that descends into the still-mounted rw
             # topmount and deletes live slot data. rmdir-only after the
             # umount proof (a residual mount leaves the dir behind).
-            _tz_cleanup_mp(mp)
-
-    def _tz_ensure_slot_ro(dev: str, slot: str) -> tuple[bool, str]:
-        """Re-assert a cleared ro flag through the top-level view (item-1).
-
-        Every converge verifies the flag even when the zone is already
-        correct: a power cut inside a toggle window clears the flag on
-        disk, and the next run must heal it or fail loud — never record
-        success over a writable slot. Returns (ok, detail); ok requires
-        the flag read-back to succeed (rc 0) AND read ro=true.
-        """
-        try:
-            mp = tempfile.mkdtemp(prefix="tzflag-", dir=RUN_DIR)
-        except OSError as exc:
-            return (False, f"tzflag mkdtemp failed: {exc}")
-        try:
-            try:
-                mnt = subprocess.run(
-                    ["mount", "-o", "subvolid=5", dev, mp],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if mnt.returncode != 0:
-                    return (
-                        False,
-                        f"flag check topmount failed rc={mnt.returncode} err={(mnt.stderr or '').strip()[:160]}",
-                    )
-                _result: tuple[bool, str] | None = None
-                try:
-                    get = subprocess.run(
-                        ["btrfs", "property", "get", "-ts", f"{mp}/{slot}", "ro"],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    # Minor (review 5): a failed/empty read-back is
-                    # unknown, never "already ro". A non-false garbage
-                    # answer is unknown too (review 6, item-2): only an
-                    # exact ro=true counts as already-ro, anything else
-                    # goes through the heal path and its verify.
-                    if get.returncode != 0:
-                        _result = (
-                            False,
-                            f"flag read-back failed rc={get.returncode} err={(get.stderr or '').strip()[:160]}",
-                        )
-                    elif (get.stdout or "").strip() == "ro=true":
-                        _result = (True, "flag already ro=true")
-                    else:
-                        fix = subprocess.run(
-                            [
-                                "btrfs",
-                                "property",
-                                "set",
-                                "-ts",
-                                f"{mp}/{slot}",
-                                "ro",
-                                "true",
-                            ],
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                        if fix.returncode != 0:
-                            _result = (
-                                False,
-                                f"flag re-assert failed rc={fix.returncode} err={(fix.stderr or '').strip()[:160]}",
-                            )
-                        else:
-                            get2 = subprocess.run(
-                                [
-                                    "btrfs",
-                                    "property",
-                                    "get",
-                                    "-ts",
-                                    f"{mp}/{slot}",
-                                    "ro",
-                                ],
-                                capture_output=True,
-                                text=True,
-                                check=False,
-                            )
-                            if (
-                                get2.returncode == 0
-                                and (get2.stdout or "").strip() == "ro=true"
-                            ):
-                                _result = (
-                                    True,
-                                    "flag re-asserted (stale toggle healed)",
-                                )
-                            else:
-                                _result = (
-                                    False,
-                                    f"flag still cleared after re-assert ({(get2.stdout or '').strip()[:80] or f'rc={get2.returncode}'})",
-                                )
-                finally:
-                    # Review 6, item-6: the unmount is part of the bar —
-                    # a residual rw topmount keeps the slot writable, so
-                    # it fails loud even when the flag itself verified.
-                    _uok, _udetail = _tz_umount_tree(mp)
-                    if not _uok:
-                        _result = (
-                            False,
-                            f"{(_result[1] + '; ') if _result else ''}{_udetail}",
-                        )
-                    elif _udetail and _result is not None and _result[0]:
-                        _result = (_result[0], f"{_result[1]} ({_udetail})")
-                return (
-                    _result if _result is not None else (False, "flag check: no result")
-                )
-            except OSError as exc:
-                # Minor (review 5): spawn failure is a failed receipt +
-                # notify at the call site, never an uncaught traceback.
-                return (False, f"flag check spawn failed: {exc}")
-        finally:
-            # Review 7 blocker: rmdir-only (never rmtree a possibly
-            # still-mounted topmount).
             _tz_cleanup_mp(mp)
 
     want_link = f"/usr/share/zoneinfo/{want_tz}"
@@ -1515,7 +1467,9 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         # re-zoned. A re-zone failure fails loud, never
                         # an uncaught traceback.
                         try:
-                            _tz_nudge_consumers(receipt, want_tz, _hook)
+                            _tz_nudge_consumers(
+                                receipt, want_tz, _hook, set(want_enabled)
+                            )
                         except RuntimeError as _exc_n:
                             return _fail(
                                 f"re-zone after quiet TZ repair failed: {_exc_n}",
@@ -1568,23 +1522,28 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 # success — the timedated display must also read back
                 # the declared zone on a real host (helper raises on
                 # stale/empty/unreadable, hook skips).
-                # Review 8, item-3: a pending re-zone (previous nudge
-                # failed after the display check, on the timers) forces
-                # the nudge even when the link + display already read
-                # correct — otherwise the old-schedule timer rides along
-                # under a success receipt with no retry.
+                # Review 8, item-3 + review 9, item-2: a pending re-zone
+                # (previous nudge failed after the display check, on the
+                # timers) forces the nudge even when the link + display
+                # already read correct — otherwise the old-schedule
+                # timer rides along under a success receipt with no
+                # retry. Existence-based: a corrupt/null/unreadable
+                # marker still forces the re-zone.
                 if not _hook:
                     try:
-                        _tz_quiet_display_verify(receipt, want_tz, False)
+                        _tz_quiet_display_verify(
+                            receipt, want_tz, False, set(want_enabled)
+                        )
                     except RuntimeError as _exc_d:
                         return _fail(
                             f"stale zone display on quiet path: {_exc_d}",
                             "dxp4800 converge failed (timezone)",
                         )
-                    _pending = read_state(TZ_REZONE_PENDING_FILE)
-                    if isinstance(_pending, dict):
+                    if _tz_rezone_pending():
                         try:
-                            _tz_nudge_consumers(receipt, want_tz, False)
+                            _tz_nudge_consumers(
+                                receipt, want_tz, False, set(want_enabled)
+                            )
                         except RuntimeError as _exc_p:
                             return _fail(
                                 f"pending timer re-zone on quiet path: {_exc_p}",
@@ -1593,6 +1552,18 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         receipt["notes"].append(
                             "pending timer re-zone completed on quiet path"
                         )
+            # Review 9, item-3: a residual private topmount (ours or
+            # early-config's — both use tzswap-) keeps a writable
+            # top-level view of the slot. Success must scan for it:
+            # the early degraded record it left must not be
+            # overwritten by a quiet no-change success.
+            _resid = _tz_residual_topmounts()
+            if _resid:
+                return _fail(
+                    f"residual private topmount(s) still mounted: {_resid} "
+                    "(refusing no-change success over a writable view)",
+                    "dxp4800 converge failed (stale mount)",
+                )
             log("no-change converge (declaration already applied)")
             if pending_cleared:
                 # The base this generation was staged for has now blessed
@@ -2051,20 +2022,21 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             # timedated display too (flag first, then display — same
             # order as the quiet path). A stale display goes through
             # the verified nudge, loud on failure; hook runs skip.
-            # Review 8, item-3: a pending timer re-zone forces the nudge
-            # even when link + display already read correct.
+            # Review 8, item-3 + review 9, item-2: a pending timer
+            # re-zone forces the nudge even when link + display
+            # already read correct (existence-based: corrupt/null/
+            # unreadable markers still force the re-zone).
             if not _hook_n:
                 try:
-                    _tz_quiet_display_verify(receipt, want_tz, False)
+                    _tz_quiet_display_verify(receipt, want_tz, False, set(want_enabled))
                 except RuntimeError as _exc_dn:
                     return _fail(
                         f"stale zone display on normal path: {_exc_dn}",
                         "dxp4800 converge failed (timezone)",
                     )
-                _pending_n = read_state(TZ_REZONE_PENDING_FILE)
-                if isinstance(_pending_n, dict):
+                if _tz_rezone_pending():
                     try:
-                        _tz_nudge_consumers(receipt, want_tz, False)
+                        _tz_nudge_consumers(receipt, want_tz, False, set(want_enabled))
                     except RuntimeError as _exc_pn:
                         return _fail(
                             f"pending timer re-zone on normal path: {_exc_pn}",
@@ -2074,7 +2046,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         "pending timer re-zone completed on normal path"
                     )
         if tz_rebound:
-            _tz_nudge_consumers(receipt, want_tz, _hook)
+            _tz_nudge_consumers(receipt, want_tz, _hook, set(want_enabled))
         # Changed timers take effect without a reboot: the wants symlinks
         # only fire at timers.target, so start explicitly those that are not
         # already active. LOUD: a timer that cannot start is a failed
@@ -2183,6 +2155,17 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         write_receipt(f"converge-{stamp}-failed.json", receipt)
         return 1
 
+    # Review 9, item-3: the success receipt also scans for residual
+    # private topmounts (this run's or a previous run's, converge's or
+    # early-config's) — a leaked writable top-level view must fail
+    # loud here, never hide under a success receipt.
+    _resid_final = _tz_residual_topmounts()
+    if _resid_final:
+        return _fail(
+            f"residual private topmount(s) still mounted: {_resid_final} "
+            "(refusing success over a writable view)",
+            "dxp4800 converge failed (stale mount)",
+        )
     write_state(DECLARATION_FILE, {"sha": yaml_sha})
     write_state(APPS_FILE, {"enabled": want_enabled, "images": want_images})
     receipt["notify"] = notify_summary(
@@ -2358,6 +2341,238 @@ def _tz_btrfs_root() -> bool:
     return _tz_root_fs() == "btrfs"
 
 
+def _tz_root_mount_ro() -> str:
+    """ro / rw / unknown for the / mount (review 9, item-4).
+
+    The btrfs ro flag is not the whole story: a lost remount,ro
+    (EBUSY in the same boot) or a hand remount leaves / writable
+    while the flag still reads ro=true. findmnt is primary,
+    /proc/mounts the independent fallback; disagreement or a
+    double-blind read is unknown (fail-closed at the call site).
+    """
+    opts = _tz_findmnt_field("OPTIONS")
+    fallback = _tz_proc_mounts_field(3)
+    if opts and fallback:
+        if (",ro," in f",{opts},") != (",ro," in f",{fallback},"):
+            return "unknown"
+    elif fallback:
+        opts = fallback
+    if not opts:
+        return "unknown"
+    return "ro" if ",ro," in f",{opts}," else "rw"
+
+
+# Prefixes of private top-level mountpoints (converge tzswap-/tzflag-
+# and early-config tzswap-): a still-mounted one keeps the slot
+# writable, so success must never ride over it (review 9, item-3).
+_TZ_TOPMOUNT_PREFIXES = ("tzswap-", "tzflag-")
+
+
+def _tz_residual_topmounts(
+    run_dir: str | None = None, mounts_path: str | None = None
+) -> list[str]:
+    """Private topmount mountpoints still listed as mounted.
+
+    Scans the mounts table for our private prefixes under the run
+    dir — converge's AND early-config's (both use tzswap-). Any hit
+    means a previous rewrite leaked a writable top-level view, and
+    the early degraded record it left must not be overwritten by a
+    converge success. An unreadable table is itself a hit
+    (unverifiable residue, fail-closed). Returns sorted residuals.
+    """
+    if run_dir is None:
+        run_dir = RUN_DIR
+    if mounts_path is None:
+        if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+            mounts_path = os.environ.get("DXP4800_PROC_MOUNTS", "/proc/mounts")
+        else:
+            mounts_path = "/proc/mounts"
+    prefix = run_dir.rstrip("/") + "/"
+    found: list[str] = []
+    try:
+        with open(mounts_path, encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2:
+                    mp = parts[1]
+                    if mp.startswith(prefix) and os.path.basename(mp).startswith(
+                        _TZ_TOPMOUNT_PREFIXES
+                    ):
+                        found.append(mp)
+    except OSError as exc:
+        return [f"{mounts_path} unreadable (residue unverifiable: {exc})"]
+    return sorted(set(found))
+
+
+def _tz_live_link_ok(etc_link: str, want_link: str, want_target: str) -> bool:
+    """Live /etc/localtime read-back (review 9, minor-6 helper).
+
+    The running slot's file IS the live /etc/localtime: the chain
+    must be the declared symlink with matching bytes, read live —
+    never inferred from the top-level view alone.
+    """
+    try:
+        if not os.path.islink(etc_link) or os.readlink(etc_link) != want_link:
+            return False
+        with open(etc_link, "rb") as fh:
+            live = fh.read()
+        with open(want_target, "rb") as fh:
+            want = fh.read()
+        return live == want
+    except OSError:
+        return False
+
+
+def _tz_ensure_slot_ro(dev: str, slot: str) -> tuple[bool, str]:
+    """Re-assert a cleared ro flag through the top-level view (item-1).
+
+    Every converge verifies the flag even when the zone is already
+    correct: a power cut inside a toggle window clears the flag on
+    disk, and the next run must heal it or fail loud — never record
+    success over a writable slot. Returns (ok, detail); ok requires
+    the flag read-back to succeed (rc 0) AND read ro=true.
+    """
+    try:
+        mp = tempfile.mkdtemp(prefix="tzflag-", dir=RUN_DIR)
+    except OSError as exc:
+        return (False, f"tzflag mkdtemp failed: {exc}")
+    # Review 9, item-3: initialized before the try — the OSError
+    # handler below must combine the umount verdict instead of
+    # erasing it, and only when the mount actually succeeded.
+    _mounted = False
+    _result: tuple[bool, str] | None = None
+    try:
+        try:
+            mnt = subprocess.run(
+                ["mount", "-o", "subvolid=5", dev, mp],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if mnt.returncode != 0:
+                return (
+                    False,
+                    f"flag check topmount failed rc={mnt.returncode} err={(mnt.stderr or '').strip()[:160]}",
+                )
+            _mounted = True
+            try:
+                get = subprocess.run(
+                    ["btrfs", "property", "get", "-ts", f"{mp}/{slot}", "ro"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                # Minor (review 5): a failed/empty read-back is
+                # unknown, never "already ro". A non-false garbage
+                # answer is unknown too (review 6, item-2): only an
+                # exact ro=true counts as already-ro, anything else
+                # goes through the heal path and its verify.
+                if get.returncode != 0:
+                    _result = (
+                        False,
+                        f"flag read-back failed rc={get.returncode} err={(get.stderr or '').strip()[:160]}",
+                    )
+                elif (get.stdout or "").strip() == "ro=true":
+                    # Review 9, item-4: the flag is ro, but the /
+                    # mount itself must be ro too (EBUSY or hand
+                    # remount can leave / writable under ro=true).
+                    _root_ro = _tz_root_mount_ro()
+                    if _root_ro != "ro":
+                        _result = (
+                            False,
+                            f"root mount / is {_root_ro} (remount,ro lost — refusing success over a writable root)",
+                        )
+                    else:
+                        _result = (True, "flag already ro=true")
+                else:
+                    fix = subprocess.run(
+                        [
+                            "btrfs",
+                            "property",
+                            "set",
+                            "-ts",
+                            f"{mp}/{slot}",
+                            "ro",
+                            "true",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if fix.returncode != 0:
+                        _result = (
+                            False,
+                            f"flag re-assert failed rc={fix.returncode} err={(fix.stderr or '').strip()[:160]}",
+                        )
+                    else:
+                        get2 = subprocess.run(
+                            [
+                                "btrfs",
+                                "property",
+                                "get",
+                                "-ts",
+                                f"{mp}/{slot}",
+                                "ro",
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if (
+                            get2.returncode == 0
+                            and (get2.stdout or "").strip() == "ro=true"
+                        ):
+                            # Review 9, item-4: same /-mount bar on
+                            # the healed path — a healed flag over a
+                            # writable / is still loud.
+                            _root_ro2 = _tz_root_mount_ro()
+                            if _root_ro2 != "ro":
+                                _result = (
+                                    False,
+                                    f"root mount / is {_root_ro2} (remount,ro lost — refusing success over a writable root)",
+                                )
+                            else:
+                                _result = (
+                                    True,
+                                    "flag re-asserted (stale toggle healed)",
+                                )
+                        else:
+                            _result = (
+                                False,
+                                f"flag still cleared after re-assert ({(get2.stdout or '').strip()[:80] or f'rc={get2.returncode}'})",
+                            )
+            finally:
+                # Review 6, item-6: the unmount is part of the bar —
+                # a residual rw topmount keeps the slot writable, so
+                # it fails loud even when the flag itself verified.
+                _uok, _udetail = _tz_umount_tree(mp)
+                if not _uok:
+                    _result = (
+                        False,
+                        f"{(_result[1] + '; ') if _result else ''}{_udetail}",
+                    )
+                elif _udetail and _result is not None and _result[0]:
+                    _result = (_result[0], f"{_result[1]} ({_udetail})")
+            return _result if _result is not None else (False, "flag check: no result")
+        except OSError as exc:
+            # Review 9, item-3: a spawn failure AFTER the mount
+            # succeeded already ran the umount in the finally above —
+            # its verdict lives in _result and must ride along,
+            # never be erased by this exception. A pre-mount spawn
+            # failure owns no umount (plain note, as before).
+            _note = f"flag check spawn failed: {exc}"
+            if _mounted:
+                if _result is not None and _result[1]:
+                    _note += f" ({_result[1]})" if _result[0] else f"; {_result[1]}"
+                else:
+                    _note += " (unmounted after spawn failure)"
+            return (False, _note)
+    finally:
+        # Review 7 blocker: rmdir-only (never rmtree a possibly
+        # still-mounted topmount).
+        _tz_cleanup_mp(mp)
+
+
 def _tz_cleanup_mp(mp: str, mounts_path: str = "/proc/mounts") -> bool:
     """Remove a private topmount dir ONLY when provably unmounted.
 
@@ -2466,6 +2681,16 @@ def _tz_direct_rewrite(
         except OSError:
             return False
 
+    # Review 9, minor-6: refuse a directory at the link path BEFORE
+    # touching it — never pollute the path with a nested link. (The
+    # read-back below would refuse it anyway; the early refusal names
+    # the cause instead of a bare OSError.)
+    if os.path.isdir(link) and not os.path.islink(link):
+        _dir_note = "link path is a directory (refusing to create a nested link)"
+        if not hook:
+            return (False, _dir_note, False)
+        return (True, f"effective timezone fix failed{_w}: {_dir_note}", False)
+
     try:
         if os.path.islink(link) or os.path.exists(link):
             os.remove(link)
@@ -2516,7 +2741,9 @@ def _tz_direct_rewrite(
     return (True, f"effective timezone fixed{_w}: {want_tz}", True)
 
 
-def _tz_quiet_display_verify(receipt: dict, want_tz: str, hook: bool) -> None:
+def _tz_quiet_display_verify(
+    receipt: dict, want_tz: str, hook: bool, want_enabled=None
+) -> None:
     """Real-host effective-zone check for the link-already-correct run.
 
     Review 7, item-3: a byte-correct link is not yet success — the
@@ -2526,6 +2753,8 @@ def _tz_quiet_display_verify(receipt: dict, want_tz: str, hook: bool) -> None:
     RuntimeError, never a success receipt over a stale display.
     Hook runs skip (the scratch link is already verified by the
     direct-rewrite read-back; the host timedated never reads it).
+    want_enabled threads the declaration's enabled apps into the
+    nudge's re-zone target set (None = all declaration timers).
     """
     if hook:
         return
@@ -2541,7 +2770,7 @@ def _tz_quiet_display_verify(receipt: dict, want_tz: str, hook: bool) -> None:
     effective = (show.stdout or "").strip()
     if show.returncode != 0 or effective != want_tz:
         try:
-            _tz_nudge_consumers(receipt, want_tz, False)
+            _tz_nudge_consumers(receipt, want_tz, False, want_enabled)
         except RuntimeError as exc:
             raise RuntimeError(
                 f"stale zone display (timedated shows {effective!r}, "
@@ -2549,7 +2778,9 @@ def _tz_quiet_display_verify(receipt: dict, want_tz: str, hook: bool) -> None:
             )
 
 
-def _tz_nudge_consumers(receipt: dict, want_tz: str, hook: bool) -> None:
+def _tz_nudge_consumers(
+    receipt: dict, want_tz: str, hook: bool, want_enabled=None
+) -> None:
     """Restart timedated + re-zone active timers after a TZ repair.
 
     timedated serves a cached zone until restarted (proven
@@ -2564,20 +2795,33 @@ def _tz_nudge_consumers(receipt: dict, want_tz: str, hook: bool) -> None:
     that fail are loud. Every failure raises RuntimeError (never
     OSError: spawn failures are wrapped) — the caller fails loud.
 
+    Re-zone targets (review 9, item-1) are every wall-clock timer
+    from _tz_rezone_targets() — declaration timers for the enabled
+    apps plus the image-bundled static wall-clock timers
+    (zfs-snapshot-*, monthly-report, led). want_enabled carries the
+    declaration's enabled apps (None = all declaration timers, the
+    direct-helper-test shape). Monotonic-only timers
+    (tempmon: no OnCalendar) are excluded by decision, documented in
+    _TZ_MONOTONIC_ONLY_TIMERS.
+
     On a HOOK run (fixtures/seeded persists) the repaired link is a
     scratch file the host's timedated never reads, so a host zone
     read-back would be a false positive — the nudge stays best-effort
     (review-5 behavior, failures suppressed): the scratch link itself
     is already verified by the direct-rewrite read-back.
 
-    Review 8, item-3: the pending re-zone record. A nudge that fails
-    AFTER the display read-back (timer probe/restart) must be retried
-    on the next run even though the link + display already read
-    correct. The pending file is written on real-host entry and
-    cleared only on full success (display + all timer re-zones);
-    link-ok runs with a pending entry force the nudge instead of
-    skipping it.
+    Review 8, item-3 + review 9, item-2: the pending re-zone record.
+    A nudge that fails AFTER the display read-back (timer
+    probe/restart) must be retried on the next run even though the
+    link + display already read correct. The pending file is written
+    on real-host entry and cleared only on full success (display +
+    all timer re-zones); link-ok runs with a pending entry force the
+    nudge instead of skipping it. The write itself is loud (a
+    suppressed write would let the next run ride the old schedule
+    with no retry marker), and the read side is existence-based (a
+    corrupt/null/unreadable marker still forces the re-zone).
     """
+    targets = _tz_rezone_targets(want_enabled)
     if hook:
         with contextlib.suppress(RuntimeError, OSError):
             subprocess.run(
@@ -2585,13 +2829,7 @@ def _tz_nudge_consumers(receipt: dict, want_tz: str, hook: bool) -> None:
                 capture_output=True,
                 check=False,
             )
-        for _unit in (
-            "dxp4800-site-fetch.timer",
-            "dxp4800-scrub.timer",
-            "dxp4800-tempmon.timer",
-            "dxp4800-smart-collect.timer",
-            "dxp4800-borg-backup.timer",
-        ):
+        for _unit in targets:
             with contextlib.suppress(RuntimeError, OSError):
                 probe = subprocess.run(
                     [SYSTEMCTL, "is-active", "--quiet", _unit],
@@ -2608,11 +2846,13 @@ def _tz_nudge_consumers(receipt: dict, want_tz: str, hook: bool) -> None:
         return
     # Real-host entry owns the pending record from here on: a crash
     # between the display verify and the last timer restart still
-    # leaves the retry marker behind.
+    # leaves the retry marker behind. Review 9, item-2: an
+    # unwritable record is loud — suppressing it would let the next
+    # run succeed over the old schedule with no retry marker.
     try:
         write_state(TZ_REZONE_PENDING_FILE, {"want_tz": want_tz})
-    except OSError:
-        pass
+    except OSError as exc:
+        raise RuntimeError(f"timer re-zone pending record unwritable: {exc}")
     try:
         proc = subprocess.run(
             [SYSTEMCTL, "try-restart", "systemd-timedated.service"],
@@ -2642,13 +2882,7 @@ def _tz_nudge_consumers(receipt: dict, want_tz: str, hook: bool) -> None:
             "effective zone read-back mismatch: "
             f"timedated shows {effective!r}, want {want_tz!r}"
         )
-    for _unit in (
-        "dxp4800-site-fetch.timer",
-        "dxp4800-scrub.timer",
-        "dxp4800-tempmon.timer",
-        "dxp4800-smart-collect.timer",
-        "dxp4800-borg-backup.timer",
-    ):
+    for _unit in targets:
         try:
             probe = subprocess.run(
                 [SYSTEMCTL, "is-active", "--quiet", _unit],
