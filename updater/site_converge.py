@@ -627,6 +627,29 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         write_receipt(f"converge-{stamp}-invalid.json", {**receipt, "refused": errors})
         return 2
 
+    # Item-4 (2026-12-12 review): a declared zone with no zoneinfo on this
+    # host fails BEFORE the generation swap, so a typo never pollutes
+    # current/last-good with an unusable generation. The later phase
+    # checks stay as defense-in-depth; this is the gate that keeps the
+    # bad generation off disk (proven by the current-unchanged assert).
+    _tz_declared = (data.get("system") or {}).get("timezone")
+    if _tz_declared and not os.path.isfile(f"/usr/share/zoneinfo/{_tz_declared}"):
+        _tz_msg = (
+            f"system.timezone: unknown zone {_tz_declared} "
+            f"(/usr/share/zoneinfo/{_tz_declared} absent on this host)"
+        )
+        err(f"{_tz_msg} (fail-closed: nothing changed)")
+        if args.dry_run:
+            return 2
+        receipt["notify"] = notify_summary(
+            "dxp4800 converge failed (timezone)",
+            json.dumps({"refused": [_tz_msg], "config": args.config}),
+        )
+        write_receipt(
+            f"converge-{stamp}-failed.json", {**receipt, "refused": [_tz_msg]}
+        )
+        return 2
+
     yaml_sha = hashlib.sha256(raw).hexdigest()
     receipt["declaration_sha"] = yaml_sha
     # PM-3: the independent tarball pin is optional in the schema, but an
@@ -901,7 +924,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
     # declaration timer must be repaired, not skipped as "no-change".
     # Timezone drift does NOT block the fast path (M-3 revised
     # 2026-12-12): the effective zone is the generation-canonical
-    # symlink (live remount rewrite works on read-only slots), so the
+    # symlink (topmount rewrite works on read-only slots), so the
     # drift is repaired live here and the run stays quiet — a
     # declaration-only TZ edit takes effect with no base redeploy, no
     # full mutating converge.
@@ -1011,44 +1034,75 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         False,
                         detail + f"flag clear failed rc={clear.returncode} err={(clear.stderr or '').strip()[:160]}",
                     )
+                # Item-1 (2026-12-12 review): the flag is cleared from here
+                # on — every failure exit below re-asserts it first
+                # (finally-equivalent). A link/verify failure must never
+                # leave the slot writable for the next no-change run to
+                # bless with a success receipt.
+                _ok = False
+                _note = ""
                 try:
-                    if os.path.islink(target) or os.path.exists(target):
-                        os.remove(target)
-                    os.symlink(want_link, target)
-                except OSError as exc:
-                    return (False, detail + f"link rewrite failed: {exc}")
-                restore = subprocess.run(
-                    ["btrfs", "property", "set", "-ts", f"{mp}/{slot}", "ro", "true"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if restore.returncode != 0:
-                    return (
-                        False,
-                        detail + f"flag restore failed rc={restore.returncode} err={(restore.stderr or '').strip()[:160]}",
-                    )
-                get = subprocess.run(
-                    ["btrfs", "property", "get", "-ts", f"{mp}/{slot}", "ro"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if (get.stdout or "").strip() != "ro=true":
-                    return (
-                        False,
-                        detail + f"flag verify failed ({(get.stdout or '').strip()[:80] or f'rc={get.returncode}'})",
-                    )
-                try:
-                    with open(target, "rb") as fh:
-                        current = fh.read()
-                    with open(want_target, "rb") as fh:
-                        want = fh.read()
-                except OSError as exc:
-                    return (False, detail + f"bytes verify failed: {exc}")
-                if current != want:
-                    return (False, detail + "bytes mismatch after rewrite")
-                return (True, detail + "link swapped + flag ro + bytes verified")
+                    try:
+                        if os.path.islink(target) or os.path.exists(target):
+                            os.remove(target)
+                        os.symlink(want_link, target)
+                    except OSError as exc:
+                        _note = f"link rewrite failed: {exc}"
+                    else:
+                        restore = subprocess.run(
+                            ["btrfs", "property", "set", "-ts", f"{mp}/{slot}", "ro", "true"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if restore.returncode != 0:
+                            _note = (
+                                f"flag restore failed rc={restore.returncode} err={(restore.stderr or '').strip()[:160]}"
+                            )
+                        else:
+                            get = subprocess.run(
+                                ["btrfs", "property", "get", "-ts", f"{mp}/{slot}", "ro"],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                            )
+                            if (get.stdout or "").strip() != "ro=true":
+                                _note = (
+                                    f"flag verify failed ({(get.stdout or '').strip()[:80] or f'rc={get.returncode}'})"
+                                )
+                            else:
+                                try:
+                                    with open(target, "rb") as fh:
+                                        current = fh.read()
+                                    with open(want_target, "rb") as fh:
+                                        want = fh.read()
+                                except OSError as exc:
+                                    _note = f"bytes verify failed: {exc}"
+                                else:
+                                    if current != want:
+                                        _note = "bytes mismatch after rewrite"
+                                    else:
+                                        _ok = True
+                                        _note = "link swapped + flag ro + bytes verified"
+                finally:
+                    if not _ok:
+                        heal = subprocess.run(
+                            ["btrfs", "property", "set", "-ts", f"{mp}/{slot}", "ro", "true"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        heal_get = subprocess.run(
+                            ["btrfs", "property", "get", "-ts", f"{mp}/{slot}", "ro"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if heal.returncode == 0 and (heal_get.stdout or "").strip() == "ro=true":
+                            _note += " (flag re-asserted after failure)"
+                        else:
+                            _note += " (FLAG LEFT CLEARED — slot writable)"
+                return (_ok, detail + _note)
             finally:
                 try:
                     um = subprocess.run(
@@ -1060,6 +1114,74 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         )
                 except OSError as exc:
                     err(f"tzswap umount spawn failed (noted): {exc}")
+        finally:
+            shutil.rmtree(mp, ignore_errors=True)
+
+    def _tz_ensure_slot_ro(dev: str, slot: str) -> tuple[bool, str]:
+        """Re-assert a cleared ro flag through the top-level view (item-1).
+
+        Every converge verifies the flag even when the zone is already
+        correct: a power cut inside a toggle window clears the flag on
+        disk, and the next run must heal it or fail loud — never record
+        success over a writable slot. Returns (ok, detail); ok requires
+        the flag to read back ro=true.
+        """
+        mp = tempfile.mkdtemp(prefix="tzflag-", dir=RUN_DIR)
+        try:
+            mnt = subprocess.run(
+                ["mount", "-o", "subvolid=5", dev, mp],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if mnt.returncode != 0:
+                return (
+                    False,
+                    f"flag check topmount failed rc={mnt.returncode} err={(mnt.stderr or '').strip()[:160]}",
+                )
+            try:
+                get = subprocess.run(
+                    ["btrfs", "property", "get", "-ts", f"{mp}/{slot}", "ro"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if (get.stdout or "").strip() == "ro=true":
+                    return (True, "flag already ro=true")
+                fix = subprocess.run(
+                    ["btrfs", "property", "set", "-ts", f"{mp}/{slot}", "ro", "true"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if fix.returncode != 0:
+                    return (
+                        False,
+                        f"flag re-assert failed rc={fix.returncode} err={(fix.stderr or '').strip()[:160]}",
+                    )
+                get2 = subprocess.run(
+                    ["btrfs", "property", "get", "-ts", f"{mp}/{slot}", "ro"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if (get2.stdout or "").strip() == "ro=true":
+                    return (True, "flag re-asserted (stale toggle healed)")
+                return (
+                    False,
+                    f"flag still cleared after re-assert ({(get2.stdout or '').strip()[:80] or f'rc={get2.returncode}'})",
+                )
+            finally:
+                try:
+                    um = subprocess.run(
+                        ["umount", mp], capture_output=True, text=True, check=False
+                    )
+                    if um.returncode != 0:
+                        err(
+                            f"tzflag umount failed (noted, reboot clears): {(um.stderr or '').strip()[:160]}"
+                        )
+                except OSError as exc:
+                    err(f"tzflag umount spawn failed (noted): {exc}")
         finally:
             shutil.rmtree(mp, ignore_errors=True)
 
@@ -1122,6 +1244,14 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             # Fall through to the normal path (which starts them loudly).
             drifted.append(f"timers:{','.join(sorted(timer_drifted))}")
         if not drifted:
+            # Item-2 (2026-12-12 review): the fixture hook is test-only
+            # (never the real /etc/localtime). A non-fixture direct
+            # rewrite failure is loud (_fail), never a quiet note — on a
+            # real slot a broken detector must not slip past as success.
+            _hook = (
+                os.environ.get("DXP4800_ALLOW_ENV") == "1"
+                and tz_etc_link != "/etc/localtime"
+            )
             if tz_drifted:
                 # Live repair on the quiet path: a real slot rewrites via
                 # a private top-level mount (no / remount at all); fixtures
@@ -1139,10 +1269,6 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                             f"({want_target} absent on this host)",
                             "dxp4800 converge failed (timezone)",
                         )
-                    _hook = (
-                        os.environ.get("DXP4800_ALLOW_ENV") == "1"
-                        and tz_etc_link != "/etc/localtime"
-                    )
                     # Slot rewrite via a private top-level mount (no /
                     # remount at all); fixtures/dev/ext4 take the direct
                     # symlink rewrite with the hook copy fallback.
@@ -1183,15 +1309,42 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                                     f"(want {want_tz})"
                                 )
                         else:
-                            receipt["notes"].append(
+                            # Item-2 loud direct failure (non-fixture).
+                            return _fail(
                                 f"effective timezone fix failed on quiet path: {_exc2} "
-                                f"(want {want_tz})"
+                                f"(want {want_tz})",
+                                "dxp4800 converge failed (timezone)",
                             )
                 except OSError as exc:
-                    receipt["notes"].append(
-                        f"effective timezone fix failed on quiet path: {exc} "
-                        f"(want {want_tz})"
-                    )
+                    if _hook:
+                        receipt["notes"].append(
+                            f"effective timezone fix failed on quiet path: {exc} "
+                            f"(want {want_tz})"
+                        )
+                    else:
+                        # Item-2 loud direct failure (non-fixture).
+                        return _fail(
+                            f"effective timezone fix failed on quiet path: {exc} "
+                            f"(want {want_tz})",
+                            "dxp4800 converge failed (timezone)",
+                        )
+            elif not _hook:
+                # Item-1 (2026-12-12 review): the zone is already correct,
+                # but a cleared ro flag (power cut inside a toggle window)
+                # must heal here or fail loud — never ride along under a
+                # success receipt.
+                _slot_mount = _tz_slot_topmount()
+                if _slot_mount is not None:
+                    _fok, _fdetail = _tz_ensure_slot_ro(*_slot_mount)
+                    if not _fok:
+                        return _fail(
+                            f"slot ro flag check failed on quiet path: {_fdetail}",
+                            "dxp4800 converge failed (slot flag)",
+                        )
+                    if "re-asserted" in _fdetail:
+                        receipt["notes"].append(
+                            f"slot ro flag {_fdetail} on quiet path"
+                        )
             log("no-change converge (declaration already applied)")
             if pending_cleared:
                 # The base this generation was staged for has now blessed
@@ -1580,6 +1733,9 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             # at all — /'s mount table is never touched, so there is no
             # rw window to restore and no remount,ro to wedge); fixtures
             # and non-slot roots take the direct symlink rewrite.
+            # Item-2 (2026-12-12 review): a non-fixture direct rewrite
+            # failure is loud (_fail) — on a real host a broken detector
+            # must not slip past as success.
             _slot_mount = None if _hook else _tz_slot_topmount()
             if _slot_mount is None:
                 try:
@@ -1606,9 +1762,10 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                                 f"(want {want_tz})"
                             )
                     else:
-                        receipt["notes"].append(
+                        return _fail(
                             f"effective timezone fix failed: {_exc} "
-                            f"(want {want_tz})"
+                            f"(want {want_tz})",
+                            "dxp4800 converge failed (timezone)",
                         )
             else:
                 _ok, _detail = _tz_rewrite_via_topmount(*_slot_mount)
@@ -1622,6 +1779,28 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     f"effective timezone fixed via topmount (no / remount): {want_tz}"
                 )
                 tz_rebound = True
+        else:
+            # Item-1 (2026-12-12 review): the zone is already correct, but
+            # a cleared ro flag (power cut inside a toggle window) must
+            # heal here or fail loud — never ride along under a success
+            # receipt.
+            _hook_n = (
+                os.environ.get("DXP4800_ALLOW_ENV") == "1"
+                and etc_link != "/etc/localtime"
+            )
+            if not _hook_n:
+                _slot_mount_n = _tz_slot_topmount()
+                if _slot_mount_n is not None:
+                    _fok_n, _fdetail_n = _tz_ensure_slot_ro(*_slot_mount_n)
+                    if not _fok_n:
+                        return _fail(
+                            f"slot ro flag check failed: {_fdetail_n}",
+                            "dxp4800 converge failed (slot flag)",
+                        )
+                    if "re-asserted" in _fdetail_n:
+                        receipt["notes"].append(
+                            f"slot ro flag {_fdetail_n}"
+                        )
         if tz_rebound:
             # Re-evaluate consumers of the zone: timedated serves a
             # cached zone until restarted (proven 2026-12-12: correct

@@ -286,7 +286,7 @@ early boot populates `/run` from it, services read `/run` only):
 | Declared item | Consumed by |
 | --- | --- |
 | `system.hostname` | transient hostname at early boot |
-| `system.timezone` | generation-canonical symlink (early-config + converge live remount rewrite; v257 readlink display, timers re-evaluated) |
+| `system.timezone` | generation-canonical symlink (early-config + converge topmount rewrite + flag verify + timedated restart; v257 readlink display, timers re-evaluated) |
 | `system.admin` | userdb drop-ins, `/run/dxp4800/keys` for sshd |
 | `system.network` | `/run/systemd/network` via early boot |
 | `system.zfs_arc_max` | modprobe default |

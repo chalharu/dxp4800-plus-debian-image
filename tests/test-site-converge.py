@@ -423,8 +423,24 @@ class ConvergeCase(unittest.TestCase):
         # so schema validation passes) fails the converge loud — refused
         # + notify + failed receipt — instead of converging green over a
         # stale zone with timers silently on the old zone.
+        # Item-4 (2026-12-12 review): the failure lands BEFORE the
+        # generation swap, so current stays on the good generation and
+        # no directory for the typo generation appears on disk.
         import glob as _glob
         import json as _json
+
+        # A good converge first: current points at a usable generation.
+        proc = self.run_converge(self.write_config(base_doc()))
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        current_link = os.path.join(self.system, "current")
+        self.assertTrue(os.path.islink(current_link))
+        before = os.readlink(current_link)
+        gens_before = sorted(
+            d
+            for d in os.listdir(self.system)
+            if os.path.isdir(os.path.join(self.system, d)) and d.startswith("gen-")
+        )
+        self.assertTrue(gens_before)
 
         doc = base_doc()
         doc["system"]["timezone"] = "Asia/TypoFixture"
@@ -443,6 +459,24 @@ class ConvergeCase(unittest.TestCase):
             f"failed receipt refuses nothing about the zone: {refused}",
         )
         self.assertIn("notify", rec)
+        # Item-4: current stays on the good generation and the typo
+        # leaves no generation directory behind.
+        self.assertTrue(os.path.islink(current_link))
+        self.assertEqual(
+            os.readlink(current_link),
+            before,
+            "current must stay on the good generation",
+        )
+        gens_after = sorted(
+            d
+            for d in os.listdir(self.system)
+            if os.path.isdir(os.path.join(self.system, d)) and d.startswith("gen-")
+        )
+        self.assertEqual(
+            gens_after,
+            gens_before,
+            "the typo generation must never reach disk",
+        )
 
     def test_slot_subvol_parses_uki_rootflags(self):
         # The top-level TZ rewrite gates on the booted slot parsed from

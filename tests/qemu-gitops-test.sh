@@ -219,7 +219,7 @@ P1="${LOOP}p1"; P2="${LOOP}p2"
 # TIMEZONE rides along (alpha.14 M-3 revised): the harness declaration
 # uses Asia/Tokyo, so the slot bakes the matching direct symlink —
 # exactly what a GitOps base deploy does. The canonical zone comes from
-# the generation via live remount rewrite every boot/run, so even a seed
+# the generation via topmount rewrite every boot/run, so even a seed
 # mismatch would heal live with no redeploy; the seed is only the
 # initial value for diskless boots.
 printf 'TIMEZONE="Asia/Tokyo"\n' > "${WORK}/site-tz.conf"
@@ -714,7 +714,7 @@ TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
          exit 1; }
 ssh_root "cmp -s /etc/localtime /usr/share/zoneinfo/Europe/London" \
     || { echo "FAIL: scenario 1 (M-3) — /etc/localtime bytes not Europe/London after TZ-only edit" >&2; exit 1; }
-echo "PASS: scenario 1 (M-3) — TZ-only edit to Europe/London effective with no base redeploy (live remount rewrite)"
+echo "PASS: scenario 1 (M-3) — TZ-only edit to Europe/London effective with no base redeploy (topmount rewrite)"
 RC_BEFORE="$(receipt_count)"
 ssh_root "sed -i 's/timezone: Europe\/London/timezone: Asia\/Tokyo/' /persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 1 (M-3) — cannot restore Asia/Tokyo timezone" >&2; exit 1; }

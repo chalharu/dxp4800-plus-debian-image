@@ -66,9 +66,9 @@ writable moment, same fail-closed validation (a set-but-empty
 `NETWORK_DIR`, a non-plain `TIMEZONE`, or zoneinfo missing from the
 deployed slot aborts the deploy). A stale bake (bootstrap without the
 declaration TZ) is detected loudly by early-config/converge and
-repaired wherever the fs allows; a read-only
-slot keeps the mismatch visible until the next base deploy re-bakes it
-from the same declaration.
+repaired live through the private top-level btrfs mount (flag toggle
++ read-back verify, no / remount) from the same declaration; the bake
+stays only the initial value for diskless boots.
 A site `.network` file sorts before the image default `20-igc.network`,
 so for an interface both match the site file wins (networkd applies the
 lexically first match); unmatched interfaces still use the image default.

@@ -6,8 +6,8 @@
 #   <system-persist>/current -> gen-NNN/  (or last-good when current dangles)
 #   gen/network/*.network      -> /run/systemd/network/
 #   gen/hostname               -> transient hostname
-#   gen/timezone               -> /etc/localtime direct symlink
-#     (v257 single-readlink display; live remount rewrite, no redeploy)
+#   `gen/timezone`               -> /etc/localtime direct symlink
+#     (v257 single-readlink display; topmount rewrite, no redeploy)
 #   gen/userdb/*.user          -> /run/userdb/ (nss-systemd merges /run)
 #   gen/keys/<user> (0600)     -> /run/dxp4800/keys/ (sshd AuthorizedKeysFile)
 #   gen/gate/zfs-pools.conf    -> /run/dxp4800/zfs-pools.conf (boot gate)
@@ -47,6 +47,9 @@ HOSTNAME_BIN="${DXP4800_HOSTNAME_BIN:-hostname}"
 
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
 COPY_FAILS=0
+# Item-3: 1 while a slot ro-flag heal is failing keeps the final gate
+# record degraded (gate-visible). Set in the TZ heal block below.
+_heal_failed=0
 
 cp_track() { # cp with failure accounting (no silent drops): usage cp_track <src...> <dest>
     if ! cp "$@" 2>/dev/null; then
@@ -54,13 +57,15 @@ cp_track() { # cp with failure accounting (no silent drops): usage cp_track <src
     fi
 }
 
-record_event() { # $1 = true|false (degraded), $2 = detail
-    local degraded="$1" detail="$2" gen="${GEN_NAME:-null}"
+record_event() { # $1 = true|false (degraded), $2 = detail; $3 = generation override ("null" or quoted name, default: auto from $1)
+    local degraded="$1" detail="$2" gen="${3:-}"
     if [[ "${COPY_FAILS}" -gt 0 ]]; then
         detail="${detail} (${COPY_FAILS} copier failure(s)) -- degraded"
         degraded=true
     fi
-    [[ "${degraded}" == "true" ]] && gen="null" || gen="\"${GEN_NAME:-unknown}\""
+    if [[ -z "${gen}" ]]; then
+        [[ "${degraded}" == "true" ]] && gen="null" || gen="\"${GEN_NAME:-unknown}\""
+    fi
     local rec="{\"schema\": 1, \"ts\": \"${TS}\", \"result\": \"pass\", \"reason\": \"early-config: ${detail}\", \"source\": \"early-config\", \"degraded\": ${degraded}, \"generation\": ${gen}, \"pools\": {}}"
     if [[ -d "${PERSIST}" ]]; then
         printf '%s\n' "${rec}" >> "${GATE_LOG}" 2>/dev/null || true
@@ -229,6 +234,21 @@ _tz_topmount_rewrite() { # $1 = want_link (absolute zoneinfo path)
             else
                 _top_detail="${_top_detail}link rewrite failed: ${_out:0:120}; "
             fi
+            # Item-1 (2026-12-12 review): the flag was cleared above, so
+            # every failure exit re-asserts it first (finally-equivalent)
+            # — a link/verify failure must never leave the slot writable
+            # for the next boot/converge to bless silently.
+            if [[ "${_rc}" != "0" ]]; then
+                if _heal_out="$(btrfs property set -ts "${_mp}/${_slot}" ro true 2>&1)"; then
+                    if [[ "$(btrfs property get -ts "${_mp}/${_slot}" ro 2>/dev/null)" == "ro=true" ]]; then
+                        _top_detail="${_top_detail}(flag re-asserted after failure); "
+                    else
+                        _top_detail="${_top_detail}(FLAG LEFT CLEARED — slot writable); "
+                    fi
+                else
+                    _top_detail="${_top_detail}(flag re-assert ALSO failed: ${_heal_out:0:80}); "
+                fi
+            fi
         else
             _top_detail="${_top_detail}flag clear failed: ${_out:0:120}; "
         fi
@@ -281,7 +301,12 @@ if [[ -f "${GEN_DIR}/timezone" ]]; then
         # remount rw FIRST (the flag cannot be set through a ro mount
         # either — same EROFS as clearing). Gated on an explicit
         # ro=false read: dev/rw roots (no btrfs signal) are left alone.
-        # Never fatal (this unit exits 0 always).
+        # Item-3 (2026-12-12 review): every step's rc is verified and the
+        # "restored" note requires the mount to read back ro too — a
+        # failed restore is a FAILED line plus a degraded gate record
+        # (gate-visible), never a fake "restored". Never fatal (this
+        # unit exits 0 always); the next converge's every-run flag check
+        # fails loud with notify if the root is still writable.
         if command -v btrfs >/dev/null 2>&1; then
             # Capture-then-grep (never `btrfs ... | grep -q`: grep -q
             # quitting early kills the producer with SIGPIPE — SC2337).
@@ -289,16 +314,23 @@ if [[ -f "${GEN_DIR}/timezone" ]]; then
             if grep -qi 'false' <<< "${_ro_flag}"; then
                 echo "dxp4800-early-config: slot ro flag cleared (toggle never closed); re-asserting ro"
                 echo "dxp4800-early-config: slot ro flag cleared (toggle never closed); re-asserting ro" > /dev/console 2>/dev/null || true
-                mount -o remount,rw / 2>/dev/null || true
-                btrfs property set -ts / ro true 2>/dev/null || true
-                mount -o remount,ro / 2>/dev/null || true
+                mount -o remount,rw / >/dev/null 2>&1
+                _rw_rc=$?
+                btrfs property set -ts / ro true >/dev/null 2>&1
+                _set_rc=$?
+                mount -o remount,ro / >/dev/null 2>&1
+                _ro_rc=$?
                 _ro_flag="$(btrfs property get -ts / ro 2>/dev/null || true)"
-                if grep -qi 'false' <<< "${_ro_flag}"; then
-                    echo "dxp4800-early-config: FAILED to restore slot ro flag (root left writable)"
-                    echo "dxp4800-early-config: FAILED to restore slot ro flag (root left writable)" > /dev/console 2>/dev/null || true
-                else
+                _mnt_opts="$(findmnt -n -o OPTIONS / 2>/dev/null || echo unknown)"
+                if [[ "${_rw_rc}" -eq 0 && "${_set_rc}" -eq 0 && "${_ro_rc}" -eq 0 ]] \
+                    && ! grep -qi 'false' <<< "${_ro_flag}" \
+                    && [[ ",${_mnt_opts}," == *,ro,* ]]; then
                     echo "dxp4800-early-config: slot ro flag restored (toggle healed)"
                     echo "dxp4800-early-config: slot ro flag restored (toggle healed)" > /dev/console 2>/dev/null || true
+                else
+                    echo "dxp4800-early-config: FAILED to restore slot ro flag (rw_rc=${_rw_rc} set_rc=${_set_rc} ro_rc=${_ro_rc} flag=[${_ro_flag}] opts=[${_mnt_opts}]; root left writable)"
+                    echo "dxp4800-early-config: FAILED to restore slot ro flag (rw_rc=${_rw_rc} set_rc=${_set_rc} ro_rc=${_ro_rc} flag=[${_ro_flag}] opts=[${_mnt_opts}]; root left writable)" > /dev/console 2>/dev/null || true
+                    _heal_failed=1
                 fi
             fi
         fi
@@ -387,7 +419,15 @@ if compgen -G "${GEN_DIR}/secrets/*.env" > /dev/null; then
     chmod 600 "${RUN}"/dxp4800/secrets/*.env 2>/dev/null || true
 fi
 
-record_event false "applied generation ${GEN_NAME}"
+# Item-3: a failed slot ro-flag heal stays gate-visible — degraded
+# pass carrying the applied generation plus the FAILED reason, so the
+# monthly report counts it and the next converge fails loud with
+# notify while the root is still writable.
+if [[ "${_heal_failed}" == "1" ]]; then
+    record_event true "applied generation ${GEN_NAME} (slot ro flag restore FAILED — root left writable)" "\"${GEN_NAME:-unknown}\""
+else
+    record_event false "applied generation ${GEN_NAME}"
+fi
 # PB-1 replay: the boot-time generator may have run before /persist was
 # mounted (late/encrypted persist on hardware), so re-run the same linking
 # now that the generation is visible. The replay is change-gated: an

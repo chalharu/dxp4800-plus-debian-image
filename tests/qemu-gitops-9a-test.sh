@@ -194,7 +194,7 @@ P1="${LOOP}p1"; P2="${LOOP}p2"
 # TIMEZONE rides along (alpha.14 M-3 revised): the harness declaration
 # uses Asia/Tokyo, so the slot bakes the matching direct symlink —
 # exactly what a GitOps base deploy does. The canonical zone comes from
-# the generation via live remount rewrite every boot/run, so even a seed
+# the generation via topmount rewrite every boot/run, so even a seed
 # mismatch would heal live with no redeploy; the seed is only the
 # initial value for diskless boots.
 printf 'TIMEZONE="Asia/Tokyo"\n' > "${WORK}/site-tz.conf"

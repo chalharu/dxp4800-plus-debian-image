@@ -203,10 +203,12 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 
 # 9. ro-flag self-heal (item-1, 2026-12-12 review): a cleared btrfs ro
-# flag (power cut inside a converge/early-config rw window) is
+# flag (power cut inside a converge/early-config toggle window) is
 # re-asserted on the next boot even when the zone is already correct —
-# the already path heals too. Stub btrfs/mount shadow any real binaries
-# via PATH; the flag state lives in a file the stub serves.
+# the already path heals too. Stub btrfs/mount/findmnt shadow any real
+# binaries via PATH; the flag state lives in a file the stub serves.
+# (findmnt is stubbed because the item-3 mount-ro verification must see
+# the healed ro mount, not the fixture host's rw root.)
 seed_generation gen-heal
 rm -f "${TMP}/etc-localtime"
 ln -sfn "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
@@ -224,7 +226,13 @@ cat > "${TMP}/stubbin/mount" <<STUBEOF
 echo "mount \$*" >> "${TMP}/stub-calls"
 exit 0
 STUBEOF
-chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/mount"
+cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+echo "ro,relatime"
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/mount" "${TMP}/stubbin/findmnt"
 PATH_SAVED="${PATH}"
 export PATH="${TMP}/stubbin:${PATH}"
 : > "${TMP}/stub-calls"
@@ -249,6 +257,38 @@ grep -q "toggle healed" "${TMP}/out9b" \
     && fail "ro-heal-quiet: must not heal when the flag already reads true"
 grep -q "property set" "${TMP}/stub-calls" \
     && fail "ro-heal-quiet: must not touch the ro flag when already true"
+# 10. heal failure (item-3, 2026-12-12 review): a failed re-assert is a
+# FAILED line plus a degraded gate record (gate-visible) — never a fake
+# "restored". The set stub fails so the flag stays cleared; the mount
+# and findmnt stubs still report success/ro.
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then cat "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then exit 3; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs"
+printf 'ro=false\n' > "${TMP}/btrfs-flag"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out10" 2>&1 || fail "ro-heal-fail: boot must not fail"
+grep -q "FAILED to restore slot ro flag" "${TMP}/out10" \
+    || fail "ro-heal-fail: no FAILED note"
+grep -q "slot ro flag restored" "${TMP}/out10" \
+    && fail "ro-heal-fail: must not print a fake restored note"
+[[ "$(cat "${TMP}/btrfs-flag")" == "ro=false" ]] \
+    || fail "ro-heal-fail: stub must keep the flag cleared"
+# Capture-then-grep (never `tail ... | grep -q`: grep -q quitting early
+# kills the producer with SIGPIPE — SC2337).
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "ro-heal-fail: gate log must stay degraded-visible"
+grep -q 'restore FAILED' <<< "${_last_gate}" \
+    || fail "ro-heal-fail: gate reason must name the restore failure"
+grep -q '"generation": "gen-heal"' <<< "${_last_gate}" \
+    || fail "ro-heal-fail: degraded record keeps the applied generation"
 export PATH="${PATH_SAVED}"
 
 echo "early-config fixture: ALL OK"
