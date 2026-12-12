@@ -964,31 +964,77 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 return False
         return True
 
-    def _tz_make_slot_writable() -> bool:
+    def _tz_make_slot_writable() -> tuple[bool, str]:
         """Brief rw window for the live TZ rewrite (no base redeploy).
 
         The ro state is the btrfs subvolume property — a mount remount
         alone cannot clear it (proven 2026-12-11). Clear the subvol flag
         (same toggle update.sh uses for deploys) AND remount rw.
-        Returns True only when the rw window actually opened: the caller
+        Returns (opened, detail): detail carries the tool outputs
+        (truncated) so a failed toggle is diagnosable instead of silent
+        (2026-12-12: a bare rc hid the in-guest errno). The caller
         verifies the restore closes it (item-1), so a power cut inside
         the window is healed by early-config's every-boot re-assert.
         """
+        detail = ""
         if shutil.which("btrfs") is not None:
-            with contextlib.suppress(OSError):
-                subprocess.run(
+            try:
+                probe = subprocess.run(
                     ["btrfs", "property", "set", "-ts", "/", "ro", "false"],
                     capture_output=True,
+                    text=True,
                     check=False,
                 )
-        return (
-            subprocess.run(
+                detail += (
+                    f"btrfs rc={probe.returncode} "
+                    f"err={(probe.stderr or '').strip()[:160]}; "
+                )
+            except OSError as exc:
+                detail += f"btrfs spawn failed: {exc}; "
+        else:
+            detail += "no-btrfs-in-PATH; "
+        try:
+            remount = subprocess.run(
                 ["mount", "-o", "remount,rw", "/"],
                 capture_output=True,
+                text=True,
                 check=False,
-            ).returncode
-            == 0
-        )
+            )
+            detail += (
+                f"remount,rw rc={remount.returncode} "
+                f"err={(remount.stderr or '').strip()[:160]}"
+            )
+            return (remount.returncode == 0, detail)
+        except OSError as exc:
+            return (False, detail + f"remount spawn failed: {exc}")
+
+    def _tz_ro_state_detail() -> str:
+        """One-line ro state (mount opts + btrfs flag) for loud notes."""
+        try:
+            with open("/proc/mounts", encoding="utf-8") as fh:
+                mount_opts = "no-/-entry"
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[1] == "/":
+                        mount_opts = parts[3]
+                        break
+        except OSError:
+            mount_opts = "mounts-unreadable"
+        flag = "no-btrfs-in-PATH"
+        if shutil.which("btrfs") is not None:
+            try:
+                probe = subprocess.run(
+                    ["btrfs", "property", "get", "-ts", "/", "ro"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                flag = (probe.stdout or "").strip().replace("\n", " ")[:80] or (
+                    f"rc={probe.returncode}"
+                )
+            except OSError as exc:
+                flag = f"spawn-failed:{exc}"
+        return f"mount[/]={mount_opts} btrfs[{flag}]"
 
     def _tz_restore_slot_readonly() -> bool:
         """Restore the slot ro after the live TZ rewrite; True iff verified.
@@ -1100,7 +1146,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                             f"effective timezone fixed on quiet path: {want_tz}"
                         )
                     except OSError:
-                        _entered_rw = _tz_make_slot_writable()
+                        _entered_rw, _rw_detail = _tz_make_slot_writable()
                         _ro_restore_failed = False
                         try:
                             if os.path.islink(tz_etc_link) or os.path.exists(tz_etc_link):
@@ -1123,12 +1169,12 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                                 except OSError as _exc3:
                                     receipt["notes"].append(
                                         f"effective timezone fix failed on quiet path: {_exc3} "
-                                        f"(want {want_tz})"
+                                        f"(want {want_tz}; rw window: {_rw_detail})"
                                     )
                             else:
                                 receipt["notes"].append(
                                     f"effective timezone fix failed on quiet path: {_exc2} "
-                                    f"(want {want_tz})"
+                                    f"(want {want_tz}; rw window: {_rw_detail})"
                                 )
                         finally:
                             if _entered_rw and not _tz_restore_slot_readonly():
@@ -1136,7 +1182,8 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         if _ro_restore_failed:
                             return _fail(
                                 "slot ro restore failed after TZ rewrite "
-                                "window (root left writable; fail-closed)",
+                                f"window ({_tz_ro_state_detail()}; "
+                                f"open: {_rw_detail}; fail-closed)",
                                 "dxp4800 converge failed (timezone)",
                             )
                 except OSError as exc:
@@ -1535,7 +1582,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 )
                 tz_rebound = True
             except OSError:
-                _entered_rw = _tz_make_slot_writable()
+                _entered_rw, _rw_detail = _tz_make_slot_writable()
                 _ro_restore_failed = False
                 try:
                     _tz_symlink_rewrite()
@@ -1558,12 +1605,12 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         except OSError as _exc3:
                             receipt["notes"].append(
                                 f"effective timezone fix failed: {_exc3} "
-                                f"(want {want_tz})"
+                                f"(want {want_tz}; rw window: {_rw_detail})"
                             )
                     else:
                         receipt["notes"].append(
                             f"effective timezone fix failed: {_exc2} "
-                            f"(want {want_tz})"
+                            f"(want {want_tz}; rw window: {_rw_detail})"
                         )
                 finally:
                     if _entered_rw and not _tz_restore_slot_readonly():
@@ -1571,7 +1618,8 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 if _ro_restore_failed:
                     return _fail(
                         "slot ro restore failed after TZ rewrite "
-                        "window (root left writable; fail-closed)",
+                        f"window ({_tz_ro_state_detail()}; "
+                        f"open: {_rw_detail}; fail-closed)",
                         "dxp4800 converge failed (timezone)",
                     )
         if tz_rebound:

@@ -199,14 +199,21 @@ if [[ -f "${GEN_DIR}/timezone" ]]; then
                 # the subvol ro flag AND remount rw, rewrite, then always
                 # restore both (even when the rewrite itself fails).
                 # Same toggle update.sh uses for deploys; no base redeploy.
+                # Tool outputs are captured, not dropped (2026-12-12: a
+                # silent `2>/dev/null || true` hid the errno when the
+                # toggle failed in-guest; the FAILED line now carries
+                # the outputs truncated).
                 _rw_ok=0
+                _btrfs_out="no-btrfs-in-PATH"
+                _mount_out=""
+                _ln_out=""
                 if command -v btrfs >/dev/null 2>&1; then
-                    btrfs property set -ts / ro false 2>/dev/null || true
+                    _btrfs_out="$(btrfs property set -ts / ro false 2>&1; echo "rc=$?")"
                 fi
-                if mount -o remount,rw / 2>/dev/null; then
+                if _mount_out="$(mount -o remount,rw / 2>&1)"; then
                     _rw_ok=1
                 fi
-                if ln -sfn "${want_link}" "${etc_link}" 2>/dev/null; then
+                if _ln_out="$(ln -sfn "${want_link}" "${etc_link}" 2>&1)"; then
                     if command -v btrfs >/dev/null 2>&1; then
                         btrfs property set -ts / ro true 2>/dev/null || true
                     fi
@@ -218,8 +225,8 @@ if [[ -f "${GEN_DIR}/timezone" ]]; then
                         btrfs property set -ts / ro true 2>/dev/null || true
                     fi
                     mount -o remount,ro / 2>/dev/null || true
-                    echo "dxp4800-early-config: FAILED to fix effective timezone ${tz_want} (effective zone stale; rw_window=${_rw_ok})"
-                    echo "dxp4800-early-config: FAILED to fix effective timezone ${tz_want} (effective zone stale; rw_window=${_rw_ok})" > /dev/console 2>/dev/null || true
+                    echo "dxp4800-early-config: FAILED to fix effective timezone ${tz_want} (effective zone stale; rw_window=${_rw_ok} btrfs=[${_btrfs_out:0:120}] mount=[${_mount_out:0:120}] ln=[${_ln_out:0:120}])"
+                    echo "dxp4800-early-config: FAILED to fix effective timezone ${tz_want} (effective zone stale; rw_window=${_rw_ok} btrfs=[${_btrfs_out:0:120}] mount=[${_mount_out:0:120}] ln=[${_ln_out:0:120}])" > /dev/console 2>/dev/null || true
                 fi
             fi
         fi
