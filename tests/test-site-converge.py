@@ -444,6 +444,33 @@ class ConvergeCase(unittest.TestCase):
         )
         self.assertIn("notify", rec)
 
+    def test_remount_blocker_scan_names_holders(self):
+        # The remount-blocker scan (item-1 restore diagnostics) must see
+        # writable fds, deleted-but-open files, and shared writable
+        # mmaps — otherwise a stuck remount reports "none-found" and the
+        # next failure is undiagnosable again.
+        import mmap as _mmap
+        import tempfile as _tempfile
+
+        import site_converge as _sc
+
+        d = _tempfile.mkdtemp(prefix="blockers-")
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "writable.txt"), "w") as fh:
+            fh.write("x")
+            fh.flush()
+            with open(os.path.join(d, "gone.txt"), "w"):
+                os.remove(os.path.join(d, "gone.txt"))
+                with open(os.path.join(d, "shared.bin"), "wb") as fh_init:
+                    fh_init.write(b"\0" * 4096)
+                with open(os.path.join(d, "shared.bin"), "r+b") as fh3, _mmap.mmap(
+                    fh3.fileno(), 4096, access=_mmap.ACCESS_WRITE
+                ):
+                    out = _sc._tz_remount_blockers(d)
+        self.assertIn("writable.txt", out, out)
+        self.assertIn("gone.txt", out, out)
+        self.assertIn("shared.bin", out, out)
+
     def test_phase_zero_order_network_before_base_and_pull(self):
         # M-1 recovery order: generation swap + early-config replay +
         # networkd restart run BEFORE the base fetch, the base deploy, and

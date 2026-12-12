@@ -1045,68 +1045,6 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 flag = f"spawn-failed:{exc}"
         return f"mount[/]={mount_opts} btrfs[{flag}]"
 
-    def _tz_remount_blockers() -> str:
-        """Name processes holding / writable (best effort, capped).
-
-        A stuck `remount,ro` (EBUSY) fails the verified restore; this
-        names the holder so the next CI failure carries the cause
-        instead of a bare "target is busy". Only runs on the failure
-        path. Same-filesystem neighbours that never block a remount
-        of / (/persist state, /efi, /run, virtual fss) are skipped; so
-        is read-only access — only O_WRONLY/O_RDWR fds on / count.
-        """
-        skip_prefixes = ("/proc", "/sys", "/dev", "/run", "/persist", "/efi")
-        try:
-            root_dev = os.stat("/").st_dev
-        except OSError:
-            return "stat-/-failed"
-        try:
-            pids = [p for p in os.listdir("/proc") if p.isdigit()]
-        except OSError:
-            return "proc-unreadable"
-        hits: list[str] = []
-        for pid in pids:
-            try:
-                with open(f"/proc/{pid}/comm", encoding="utf-8") as fh:
-                    comm = fh.read().strip()
-            except OSError:
-                continue
-            try:
-                fds = os.listdir(f"/proc/{pid}/fd")
-            except OSError:
-                continue
-            for fd in fds:
-                try:
-                    target = os.readlink(f"/proc/{pid}/fd/{fd}")
-                except OSError:
-                    continue
-                if not target.startswith("/") or target.startswith(skip_prefixes):
-                    continue
-                try:
-                    if os.stat(target).st_dev != root_dev:
-                        continue
-                except OSError:
-                    continue
-                try:
-                    with open(f"/proc/{pid}/fdinfo/{fd}", encoding="utf-8") as fh:
-                        info = fh.read()
-                except OSError:
-                    continue
-                mode = ""
-                for line in info.splitlines():
-                    if line.startswith("flags:"):
-                        mode = line.split(":")[1].strip()
-                        break
-                try:
-                    writable = (int(mode, 8) & 0o3) != 0 if mode else False
-                except ValueError:
-                    writable = False
-                if writable:
-                    hits.append(f"{pid}/{comm}:{target[:120]}")
-                    if len(hits) >= 8:
-                        return "; ".join(hits)
-        return "; ".join(hits) if hits else "none-found"
-
     def _tz_restore_slot_readonly() -> tuple[bool, str]:
         """Restore the slot ro after the live TZ rewrite; (ok, detail).
 
@@ -1884,6 +1822,115 @@ def store_usage_percent(path: str = "/var/lib/containers") -> int | None:
         return None
     return round(100 * usage.used / usage.total)
 
+
+def _tz_remount_blockers(root: str = "/") -> str:
+    """Name processes holding `root` writable (best effort, capped).
+
+    A stuck `remount,ro` (EBUSY) fails the verified restore; this
+    names the holder so the next CI failure carries the cause
+    instead of a bare "target is busy". Only runs on the failure
+    path. Same-filesystem neighbours that never block a remount
+    of / (/persist state, /efi, /run, virtual fss) are skipped; so
+    is read-only access — only O_WRONLY/O_RDWR fds and shared
+    writable mmaps on `root` count (deleted-but-open files count
+    too: the kernel still refuses the remount for them).
+    """
+    skip_prefixes = ("/proc", "/sys", "/dev", "/run", "/persist", "/efi")
+
+    def _on_root(pid: str, fd: str, target: str) -> bool:
+        # Deleted-but-open files keep blocking the remount, but the
+        # path no longer stats — resolve the device through the fd
+        # itself (O_PATH needs no access rights).
+        if not target.startswith("/"):
+            return False
+        if target.startswith(skip_prefixes):
+            return False
+        try:
+            handle = os.open(f"/proc/{pid}/fd/{fd}", os.O_PATH | os.O_CLOEXEC)
+        except OSError:
+            return False
+        try:
+            return os.fstat(handle).st_dev == root_dev
+        except OSError:
+            return False
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(handle)
+
+    def _on_root_path(path: str) -> bool:
+        # Maps entries have no fd to resolve through (and a deleted
+        # mmap shows a bare "(deleted)" tail, unattributable here —
+        # the fd scan above covers the deleted case).
+        if not path.startswith("/") or path.startswith(skip_prefixes):
+            return False
+        try:
+            return os.stat(path).st_dev == root_dev
+        except OSError:
+            return False
+
+    def _flags_writable(flags_line: str) -> bool:
+        try:
+            return (int(flags_line.strip().split(":")[1].strip(), 8) & 0o3) != 0
+        except (ValueError, IndexError):
+            return False
+
+    try:
+        root_dev = os.stat(root).st_dev
+    except OSError:
+        return "stat-root-failed"
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return "proc-unreadable"
+    hits: list[str] = []
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/comm", encoding="utf-8") as fh:
+                comm = fh.read().strip()
+        except OSError:
+            continue
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if not _on_root(pid, fd, target):
+                continue
+            try:
+                with open(f"/proc/{pid}/fdinfo/{fd}", encoding="utf-8") as fh:
+                    info = fh.read()
+            except OSError:
+                continue
+            mode = ""
+            for line in info.splitlines():
+                if line.startswith("flags:"):
+                    mode = line
+                    break
+            if _flags_writable(mode):
+                hits.append(f"{pid}/{comm}:fd:{target[:120]}")
+                if len(hits) >= 64:
+                    return "; ".join(hits)
+        # Shared writable mmaps also refuse the remount (no fd
+        # access mode involved): lines like
+        # `7f00-7f01 rw-s ... /path`.
+        try:
+            with open(f"/proc/{pid}/maps", encoding="utf-8") as fh:
+                maps = fh.read()
+        except OSError:
+            continue
+        for line in maps.splitlines():
+            parts = line.split()
+            if len(parts) < 6 or "s" not in parts[1][:4] or "w" not in parts[1][:4]:
+                continue
+            if _on_root_path(parts[-1]):
+                hits.append(f"{pid}/{comm}:map:{parts[-1][:120]}")
+                if len(hits) >= 64:
+                    return "; ".join(hits)
+    return "; ".join(hits) if hits else "none-found"
 
 def prune_oldest_first(
     run: callable,
