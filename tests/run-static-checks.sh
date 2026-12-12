@@ -861,6 +861,8 @@ check_grep tests/qemu-deployed-slot-test.sh "timedatectl show -p Timezone" "depl
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'FAILED to fix effective timezone' "early-config reports a TZ rewrite failure loudly instead of silently"
 check_grep updater/site_converge.py 'effective timezone fixed' "converger rewrites the effective timezone live (remount on read-only slots)"
 check_grep updater/site_converge.py '_tz_root_ro_verified' "converger verifies the ro restore after the TZ rw window (loud fail, item-1)"
+check_grep updater/site_converge.py '_tz_remount_blockers' "converger names the remount blocker on restore failure (diagnosable EBUSY)"
+check_grep updater/site_converge.py 'serves a cached zone' "converger documents the load-bearing timedated restart (nudge is required)"
 check_grep updater/site_converge.py 'unknown zone' "unknown timezone fails closed with refuse+notify (item-2, no stale-zone success)"
 check_grep tests/test-site-converge.py 'test_unknown_timezone_fails_closed' "invalid-TZ negative test proves fail-closed (item-2)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'rw window healed' "early-config re-asserts the ro flag every boot (power-cut window heals, item-1)"
