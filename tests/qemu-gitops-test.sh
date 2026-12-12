@@ -731,7 +731,11 @@ echo "PASS: scenario 1 (M-3) — TZ restored to Asia/Tokyo with no base redeploy
 MNT_OPTS="$(ssh_root "findmnt -n -o OPTIONS /" 2>/dev/null || true)"
 case ",${MNT_OPTS}," in
     *,ro,*) echo "PASS: scenario 1 (M-3) — slot root remounted ro after TZ round-trip" ;;
-    *) echo "FAIL: scenario 1 (M-3) — slot root not remounted ro after TZ round-trip (options: ${MNT_OPTS}; rw window left open)" >&2; exit 1 ;;
+    *) echo "FAIL: scenario 1 (M-3) — slot root not remounted ro after TZ round-trip (options: ${MNT_OPTS}; rw window left open)" >&2;
+       echo "--- M-3 ro-restore triage (last receipt carries the blocker scan):" >&2;
+       ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); print('LAST-RECEIPT', fs[-1]); print(' refused:', d.get('refused')); print(' notes:', d.get('notes'))\"" >&2 || true;
+       ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 25" >&2 || true;
+       exit 1 ;;
 esac
 BTRFS_RO="$(ssh_root "btrfs property get -ts / ro" 2>/dev/null || true)"
 if grep -qi 'ro=false' <<< "${BTRFS_RO}"; then
