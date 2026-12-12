@@ -21,7 +21,8 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
-            tests/qemu-gitops-9c-test.sh tests/qemu-gitops-recovery-test.sh \
+            tests/qemu-gitops-9c-test.sh tests/qemu-gitops-9a-test.sh \
+            tests/qemu-gitops-9b-test.sh \
             tests/run-static-checks.sh \
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
             tests/smart-collect-fixture.sh \
@@ -886,17 +887,18 @@ check_grep tests/qemu-gitops-9c-test.sh 'GATE-9C-NEW' "gitops-9c shard proves fa
 check_grep updater/site_converge.py 'timezone canonical is the generation' "TZ canonical is the generation via live remount rewrite (M-3 revised, no base redeploy)"
 check_grep docs/site-yaml.md 'canonical in the generation' "docs state the generation-canonical TZ spec (M-3 revised)"
 check_grep docs/site-yaml.md 'UNPROVEN kind' "docs states the semantically-wrong-but-valid kind as unproven (item-5, operator judgment)"
-check_grep tests/qemu-gitops-recovery-test.sh 'cannot break the declaration in-guest' "recovery shard break steps are guarded with FAIL lines (M-4)"
+check_grep tests/qemu-gitops-9a-test.sh 'cannot break the declaration in-guest' "9a shard break steps are guarded with FAIL lines (M-4)"
+check_grep tests/qemu-gitops-9b-test.sh 'cannot break the declaration in-guest' "9b shard break steps are guarded with FAIL lines (M-4)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'generation.json' "gate proves a real generation via generation.json (not a bare dir)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'no @persist subvolume exists' "gate tells dir-persist images apart from a failed persist mount (@persist existence)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'refusing to bless blind on a counted boot' "gate refuses to bless blind on a counted boot whose @persist mount failed"
-check_grep tests/qemu-gitops-recovery-test.sh 'FROZEN-OUTBOX' "recovery shard dumps frozen outbox subjects (format-visible, no silent grep)"
-check_grep tests/qemu-gitops-recovery-test.sh 'frozen invalid receipt proves the boot-4 converge failure was notified' "recovery shard proves converge-notify arrival on the frozen disk (no flush race)"
-check_grep tests/qemu-gitops-recovery-test.sh 'INVALID-RECEIPT-NEW' "recovery shard proves the invalid receipt is new beyond baseline (unflushable record)"
-check_grep tests/qemu-gitops-recovery-test.sh 'FROZEN-GATE-OK' "recovery shard frozen gate proves counted fails + degraded passes (corroboration)"
-check_grep tests/qemu-gitops-recovery-test.sh 'slot-b' "recovery shard stages the trial on slot-b via a real base deploy"
-check_grep tests/qemu-gitops-recovery-test.sh 'trial counter exhausted' "recovery shard proves tries consumed via the frozen exhausted counter"
-check_grep tests/qemu-gitops-recovery-test.sh 'INVALID-RECEIPT-NEW' "recovery shard proves arrivals by receipt baseline diff (never flushed)"
+check_grep tests/qemu-gitops-9a-test.sh 'FROZEN-OUTBOX' "9a shard dumps frozen outbox subjects (format-visible, no silent grep)"
+check_grep tests/qemu-gitops-9a-test.sh 'frozen invalid receipt proves the boot-4 converge failure was notified' "9a shard proves converge-notify arrival on the frozen disk (no flush race)"
+check_grep tests/qemu-gitops-9a-test.sh 'INVALID-RECEIPT-NEW' "9a shard proves the invalid receipt is new beyond baseline (unflushable record)"
+check_grep tests/qemu-gitops-9b-test.sh 'FROZEN-GATE-OK' "9b shard frozen gate proves counted fails + degraded passes (corroboration)"
+check_grep tests/qemu-gitops-9b-test.sh 'slot-b' "9b shard stages the trial on slot-b via a real base deploy"
+check_grep tests/qemu-gitops-9b-test.sh 'trial counter exhausted' "9b shard proves tries consumed via the frozen exhausted counter"
+check_grep tests/qemu-gitops-9b-test.sh 'INVALID-RECEIPT-NEW' "9b shard proves arrivals by receipt baseline diff (never flushed)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'generation.json' "early-config resolves only generations carrying generation.json"
 check_grep updater/site_converge.py 'fresh-install idle' "converge idles quietly with no declaration and no generation (fresh-install)"
 check_grep updater/site_converge.py 'declaration changed during converge' "converge re-checks the declaration SHA at the end (no missed change)"
@@ -1242,9 +1244,9 @@ check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile
 # Split handoff: the raw disk goes only to the boot/bless job, the
 # tarball release set to the other QEMU jobs; publish pulls both
 # halves with a pattern download. Nobody downloads what it never uses.
-if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 9 \
+if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 10 \
     && "$(grep -c 'name: dxp4800-host-raw' .github/workflows/ci.yml)" -eq 2 ]]; then
-    ok "split handoff: raw -> boot job, release set -> 8 QEMU jobs, both -> publish"
+    ok "split handoff: raw -> boot job, release set -> 9 QEMU jobs, both -> publish"
 else
     bad "artifact handoff must be split (raw -> boot-md, release -> rest)"
 fi
@@ -1926,8 +1928,8 @@ echo "== GitOps loop (converge, generate, early boot, fetch) =="
 # public code, and every generated timer has a unit to trigger.
 check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops QEMU test covers all nine scenarios"
 check_grep tests/qemu-gitops-test.sh 'stale slot-b UKI removed' "gitops test returns to slot-a before the replay asserts (fake slot-b scaffolding removed)"
-check_grep tests/qemu-gitops-recovery-test.sh 'counted degraded boot must autoreboot' "recovery shard proves counted autoreboot + fallback (M-2 shared-broken, last resort)"
-check_grep tests/qemu-gitops-recovery-test.sh 'beyond baseline' "recovery shard asserts by baseline diff (M-2, not re-counted leftovers)"
+check_grep tests/qemu-gitops-9b-test.sh 'counted degraded boot must autoreboot' "9b shard proves counted autoreboot + fallback (M-2 shared-broken, last resort)"
+check_grep tests/qemu-gitops-9b-test.sh 'beyond baseline' "9b shard asserts by baseline diff (M-2, not re-counted leftovers)"
 check_grep tests/qemu-rollback-test.sh 'races SSH readiness' "rollback tests poll the bless line boundedly (no single-shot journal grep)"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the gitops QEMU test"
 check_grep .github/workflows/ci.yml 'Probe acceleration' "ci records the KVM/TCG measurement (timeout rationale)"

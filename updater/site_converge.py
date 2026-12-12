@@ -430,9 +430,8 @@ def fetch_base_release(
     if os.environ.get("DXP4800_ALLOW_ENV") == "1":
         _flog = os.environ.get("DXP4800_FETCH_LOG")
         if _flog:
-            with contextlib.suppress(OSError):
-                with open(_flog, "a", encoding="utf-8") as _fh:
-                    _fh.write(f"fetch {release}\n")
+            with contextlib.suppress(OSError), open(_flog, "a", encoding="utf-8") as _fh:
+                _fh.write(f"fetch {release}\n")
     version = release.removeprefix("v")
     tarball = f"dxp4800-host_{version}.tar.gz"
     sums = "SHA256SUMS"
@@ -957,9 +956,12 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 )
             except OSError:
                 probe = None
-            if probe is not None and probe.returncode == 0:
-                if "false" in (probe.stdout or "").lower():
-                    return False
+            if (
+                probe is not None
+                and probe.returncode == 0
+                and "false" in (probe.stdout or "").lower()
+            ):
+                return False
         return True
 
     def _tz_make_slot_writable() -> bool:
