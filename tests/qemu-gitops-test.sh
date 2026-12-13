@@ -1058,7 +1058,16 @@ echo "PASS: scenario 4 — repaired declaration converged again"
 # After the reboot it must be back active from the replayed wants — with
 # no mutating converge in between (the post-boot receipt check below
 # covers that for the app too).
+# Deterministic converge (NOT the path unit): scenario 4's own repair
+# converge may still be running when this edit lands, and a path trigger
+# that fires while the service is active is swallowed (no second run),
+# so a receipt-count wait can be satisfied by the WRONG receipt and the
+# re-enable never converges — observed as changed:[] start:[] with the
+# unit dead (run 49104325647). Scenario 3 uses this same stop-manual-
+# converge-restart shape for the same reason.
 RC_BEFORE="$(receipt_count)"
+ssh_root "systemctl stop dxp4800-site-converge.path" \
+    || { echo "FAIL: scenario 4 — cannot stop the path unit" >&2; exit 1; }
 ssh_root "python3 - <<'PYEOF'
 import yaml
 p = '/persist/user-persist/site.yaml'
@@ -1069,6 +1078,10 @@ for a in doc['apps']:
 open(p, 'w').write(yaml.safe_dump(doc, sort_keys=False))
 PYEOF" \
     || { echo "FAIL: scenario 4 — cannot re-enable iscsi" >&2; exit 1; }
+ssh_root "/usr/libexec/dxp4800/site-converge" \
+    || { echo "FAIL: scenario 4 — re-enable converge failed" >&2; exit 1; }
+ssh_root "systemctl start dxp4800-site-converge.path" \
+    || { echo "FAIL: scenario 4 — cannot restart the path unit" >&2; exit 1; }
 wait_receipt_count "${RC_BEFORE}" 180 || exit 1
 ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
     || { echo "FAIL: scenario 4 — iscsi not active before the reboot (triage:)" >&2;

@@ -20,4 +20,11 @@
 # sorts after 64-btrfs.rules; last assignment wins). The upstream
 # scan/retrigger logic is untouched, and non-mirror btrfs filesystems
 # (ID_FS_LABEL other than ours) keep the gate.
+#
+# LOCATION (load-bearing): this MUST live under /usr/lib, not /etc.
+# The slot root is mounted by the mkosi-built initrd, and that initrd
+# carries /usr/lib/udev/rules.d from the image but NOT
+# /etc/udev/rules.d (proven by extracting the shipped UKI's initrd:
+# 49 rules under usr/lib, zero under etc). A copy under /etc would
+# apply to the main system only — useless for the mount that matters.
 SUBSYSTEM=="block", ENV{ID_FS_TYPE}=="btrfs", ENV{ID_FS_LABEL}=="dxp4800-root", ENV{SYSTEMD_READY}="1"

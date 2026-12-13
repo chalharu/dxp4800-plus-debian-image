@@ -44,10 +44,13 @@
 #      unmanned recovery from an unmountable root).
 #
 # The emergency side (unattended-recovery proof): diskE is diskA with
-# the root member's superblocks destroyed. The boot must reach
-# emergency mode and REBOOT on its own (systemd.emergency_action) —
-# never hang at the root-locked prompt the old rd.emergency left
-# behind (dracut-only, proven ignored by the T2 serial).
+# the root member's superblocks destroyed. The boot must time out on
+# the root device and REBOOT on its own (the image's emergency.service
+# drop-in queues a reboot before sulogin starts) — never hang at the
+# root-locked prompt the old rd.emergency left behind (dracut-only,
+# proven ignored by the T2 serial; and the tempting
+# systemd.emergency_action=reboot does not exist at all — no such
+# option in systemd v257).
 #
 # Passes per side iff ALL hold:
 #   1. boot-complete marker on serial (unmanned completion, no emergency);
@@ -74,6 +77,11 @@ BLESSED_RE="blessed via systemd-bless-boot"
 FALLBACK_RE="blessed via manual rename fallback"
 TIMEOUT_NEEDLE="Timed out waiting for device"
 EMERGENCY_NEEDLE="Welcome to emergency mode"
+# The emergency-side proof must not depend on sulogin text: the unmanned
+# reboot (emergency.service drop-in) can win the race and kill sulogin
+# before it prints. The device timeout is the deterministic pre-reboot
+# evidence (it is what proves the root was unmountable).
+ROOT_TIMEOUT_NEEDLE="Timed out waiting for device"
 SULOGIN_NEEDLE="Give root password"
 POLL_INTERVAL=5
 
@@ -320,9 +328,12 @@ done
 # a copy of diskA with the root member's superblocks destroyed (first
 # 128M of p2: primary at 64K plus the 64M mirror; GPT + ESP p1 are
 # untouched so the UKI still loads). Root is unmountable -> the boot
-# must reach emergency and REBOOT on its own (systemd.emergency_action)
-# instead of hanging at a locked-root prompt (the old rd.emergency is
-# dracut-only and proven ignored). p2 starts at 513M (512M ESP after
+# must time out on the root device and REBOOT on its own (the image's
+# emergency.service drop-in under /usr/lib queues a reboot before
+# sulogin starts) instead of hanging at a locked-root prompt (the old
+# rd.emergency is dracut-only and proven ignored; the tempting
+# systemd.emergency_action=reboot does not exist in systemd v257).
+# p2 starts at 513M (512M ESP after
 # the 1M alignment gap + 2048-sector alignment).
 EMERGENCY_DISK="${WORK}/diskE.raw"
 cp --reflink=auto "${DISKA}" "${EMERGENCY_DISK}"
@@ -530,10 +541,10 @@ boot_emergency() { # $1 = label; $2 = broken disk; $3 = witness disk
     else
         pass "${label}: no boot-complete marker on the broken root (expected)"
     fi
-    if grep -qF "${EMERGENCY_NEEDLE}" "${SERIAL_LOG}" 2>/dev/null; then
-        pass "${label}: emergency mode reached (unmountable root detected)"
+    if grep -qF "${ROOT_TIMEOUT_NEEDLE}" "${SERIAL_LOG}" 2>/dev/null; then
+        pass "${label}: device timeout recorded (unmountable root detected)"
     else
-        fail "${label}: emergency mode never reached (see serial)"
+        fail "${label}: no device timeout on serial (wrong failure mode?)"
     fi
     if kill -0 "${QEMU_PID}" 2>/dev/null; then
         fail "${label}: guest still runs at the deadline (locked prompt hung instead of rebooting)"

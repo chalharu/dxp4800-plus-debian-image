@@ -560,7 +560,8 @@ scenario_b() {
     deploy_slot a "${WORK}/site-a.conf" ""
     printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > "${WORK}/site-b.conf"
     # panic=5: the test knob (last cmdline value wins over the image
-    # default panic=60). rd.emergency stays from the updater base.
+    # default panic=60). Unmanned emergency recovery comes from the
+    # image's emergency.service drop-in, not the cmdline.
     deploy_slot b "${WORK}/site-b.conf" "panic=5"
     GATECONF="$(printf 'AUTO_REBOOT=1\nREBOOT_GRACE=%s\nEVENT_LOG=1\nIMPORT_BUDGET_SECS=15\n' "${GRACE}")"
     intrude_slot a "${GATECONF}"
@@ -604,7 +605,7 @@ scenario_b() {
     mv "${WORK}/slot-b.osrel.clean" "${WORK}/slot-b.osrel"
     [[ -s "${WORK}/slot-b.osrel" ]] \
         || { fail "scenario B: extracted os-release is empty"; return 0; }
-    CMDLINE_B="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=tty0 console=ttyS0,115200n8 systemd.emergency_action=reboot panic=5 rdinit=/does-not-exist"
+    CMDLINE_B="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=tty0 console=ttyS0,115200n8 panic=5 rdinit=/does-not-exist"
     "${SUDO[@]}" ukify build --linux="${KERNEL}" --initrd="${INITRD}" --cmdline="${CMDLINE_B}" \
         --os-release="@${WORK}/slot-b.osrel" \
         --output="${WORK}/slot-b-panic.efi" \
