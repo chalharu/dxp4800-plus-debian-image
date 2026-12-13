@@ -65,14 +65,24 @@
 # option in systemd v257, verified against the shipped binary).
 # Two layers provide the reboot: (a) the image's emergency.service
 # drop-in queues a client-side reboot before sulogin starts (covers
-# every emergency shell, including host-side ones), and (b) the root
-# device unit's JobTimeoutAction=reboot-force fires the instant the
-# device start job times out (covers the timeout path itself, which
-# T2 proved can reach emergency.service without executing layer (a):
-# same initrd bytes echo+reboot under systemd.unit=emergency.target
-# yet reach sulogin with neither on the timeout isolation). Layer (b)
-# preempts the shell entirely, so the timeout side asserts the QEMU
-# exit plus the absence of sulogin text rather than the echo.
+# every emergency shell, including host-side ones); (b) the
+# initrd-root-device.target FailureAction=reboot-force fires when the
+# target enters failed state — PID1 itself reboots with no exec to
+# skip and no job to lose, under a static name with no escaping. T2
+# proved the timeout isolation can reach emergency.service without
+# executing layer (a) (same initrd bytes echo+reboot under
+# systemd.unit=emergency.target yet reach sulogin with neither on the
+# timeout path). A device-unit JobTimeoutAction was tried and
+# deliberately removed: the by-label device is legitimately absent on
+# raw/uncounted boots (nofail mounts), so a device-level action
+# reboots healthy machines — the target layer only fires when the
+# initrd root target itself fails. Layer (b) preempts the shell
+# entirely, so the timeout side asserts the QEMU exit plus the
+# absence of sulogin text rather than the echo.
+# The debug-timeout UKI adds systemd.log_target=console so the
+# manager's own drop-in/job/action lines reach serial (its debug is
+# journal-only by default and could never tell "not loaded" from
+# "loaded but not fired").
 #
 # Passes per side iff ALL hold:
 #   1. boot-complete marker on serial (unmanned completion, no emergency);
@@ -529,16 +539,20 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
     else
         pass "${label}: emergency.service verifies (drop-in parses)"
     fi
-    # --- alpha.15 item-1b timeout-action proof (image carries it) ---------
-    # Same fail-fast rule for the device-unit timeout reboot: the initrd
-    # copy is repacked from this same skeleton file, so a missing or
-    # stale file here means the timeout path can never reboot.
-    local TDEV
-    TDEV="$(ssh_guest "cat '/usr/lib/systemd/system/dev-disk-by\\x2dlabel-dxp4800\\x2droot.device.d/10-dxp4800-timeout-reboot.conf' 2>/dev/null" || true)"
-    if grep -q 'JobTimeoutAction=reboot-force' <<< "${TDEV}"; then
-        pass "${label}: timeout-reboot drop-in present in the image (initrd repack source)"
+    # --- alpha.15 item-1b target-layer proof (image carries it) ----------
+    # Same fail-fast rule for the target-layer reboot: it fires on the
+    # failed initrd-root-device.target with no escaping involved, and
+    # the initrd copy is repacked from this same skeleton file. The
+    # device-unit layer was deliberately removed: the by-label device
+    # is legitimately absent on raw/uncounted boots (nofail mounts),
+    # so a device-level action overreaches — the target layer only
+    # fires when the initrd root target itself fails.
+    local TTGT
+    TTGT="$(ssh_guest "cat /usr/lib/systemd/system/initrd-root-device.target.d/10-dxp4800-timeout-reboot.conf 2>/dev/null" || true)"
+    if grep -q 'FailureAction=reboot-force' <<< "${TTGT}"; then
+        pass "${label}: target-layer timeout reboot present in the image (initrd repack source)"
     else
-        fail "${label}: timeout-reboot drop-in missing or stale in the image"
+        fail "${label}: target-layer timeout reboot missing or stale in the image"
     fi
 
     local OPTS
@@ -953,10 +967,14 @@ boot_debug_timeout_path() { # $1 = broken disk (unmountable root)
     # sulogin still forked — so the drop-in never took effect on that
     # path; the manager-internal reason is journal-only and unreachable
     # from serial, which is why this scenario no longer greps for
-    # drop-in load lines). The structural fix is the device-unit
-    # JobTimeoutAction (dev-disk-by\x2dlabel-dxp4800\x2droot.device.d):
-    # the timeout IS that unit's start-job timeout, so the action
-    # reboots the instant it fires — before any emergency shell exists.
+    # The structural fix is the initrd-root-device.target FailureAction
+    # (initrd-root-device.target.d): when the device wait expires the
+    # target enters failed state and PID1 itself reboots — no exec to
+    # skip, no manager job to lose, before any emergency shell exists.
+    # (A device-unit JobTimeoutAction was tried first and deliberately
+    # removed: the by-label device is legitimately absent on
+    # raw/uncounted boots, so a device-level action reboots healthy
+    # machines — the target layer only fires on initrd root failure.)
     # The timeout needle proves the broken-root path was reached; the
     # guest EXIT (not the echo) is the regression pin for the hang, and
     # the absence of sulogin text proves the wedge is gone rather than
@@ -966,7 +984,11 @@ boot_debug_timeout_path() { # $1 = broken disk (unmountable root)
     echo "=== ${label}: broken-root boot with initrd debug logging ==="
     debug_extract \
         || { fail "${label}: debug extraction failed"; return 0; }
-    build_debug_uki "${WORK}/debug-timeout-path.efi" "systemd.log_level=debug" \
+    # log_target=console keeps the manager's own lines (drop-in loads,
+    # job timeout, target failure, action taken) on serial: with the
+    # default journal target the debug above is journal-only and the
+    # serial can never tell "not loaded" from "loaded but not fired".
+    build_debug_uki "${WORK}/debug-timeout-path.efi" "systemd.log_level=debug systemd.log_target=console" \
         || { fail "${label}: ukify rebuild failed"; return 0; }
     # Gen-98 on the broken disk's ESP (nothing boots after this one, so
     # the name only needs to win version-sort over the g1 entry).
@@ -1014,7 +1036,7 @@ boot_debug_timeout_path() { # $1 = broken disk (unmountable root)
         stop_qemu "${label}"
         return 0
     fi
-    # The device-unit timeout action must reboot the guest on its own:
+    # The target-layer action must reboot the guest on its own:
     # wait past the timeout for the QEMU exit (reboot with -no-reboot).
     local RSTART="${SECONDS}"
     while true; do
