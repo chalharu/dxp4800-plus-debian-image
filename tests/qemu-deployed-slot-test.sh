@@ -447,22 +447,25 @@ while true; do
             echo "FAIL: ZFS module does not load in guest (probe: '${ZFS_PROBE}')" >&2
             break
         fi
-        # Image self-hosting: the deployed host must carry its own deploy
-        # and storage-daemon tools. Alpha.7 proved the gap: the deploy FROM
-        # the host succeeded while the image lacked objcopy, breaking only
-        # the NEXT deploy run from the new host. Absolute paths: a
-        # non-interactive SSH session carries no /usr/sbin in PATH, so
-        # command -v would flake on location, not on presence — and presence
-        # in the guest filesystem is exactly what this asserts (the
-        # host-side slot-apply structurally cannot make it).
+        # Image thin-host contract (alpha.15 item-5): the deployed host
+        # must carry its storage-daemon tool (zed) but must NOT carry
+        # UKI-build tools — deploys install CI-built UKIs verbatim, so a
+        # guest objcopy/ukify would be dead weight with no consumer
+        # (the updater's objcopy fallback is gone). Alpha.7 proved the
+        # gap for tools the host DOES need; this is the dual assert for
+        # tools it must NOT ship. Absolute paths: a non-interactive SSH
+        # session carries no /usr/sbin in PATH, so command -v would flake
+        # on location, not on presence — and presence/absence in the guest
+        # filesystem is exactly what this asserts (the host-side
+        # slot-apply structurally cannot make it).
         GUEST_TOOLS="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
             -o BatchMode=yes -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
-            "admin@127.0.0.1" "test -x /usr/bin/objcopy && test -x /usr/sbin/zed && echo GUEST_TOOLS_OK" 2>/dev/null || true)"
+            "admin@127.0.0.1" "test -x /usr/sbin/zed && test ! -e /usr/bin/objcopy && test ! -e /usr/bin/ukify && echo GUEST_TOOLS_OK" 2>/dev/null || true)"
         if grep -qx 'GUEST_TOOLS_OK' <<< "${GUEST_TOOLS}"; then
-            echo "PASS: guest ships its own objcopy and zed (image is self-hosting)"
+            echo "PASS: guest ships zed and stays thin (no objcopy/ukify)"
         else
-            echo "FAIL: guest lacks objcopy or zed (probe: '${GUEST_TOOLS}')" >&2
+            echo "FAIL: guest tool contract broken (want +x zed, absent objcopy/ukify; probe: '${GUEST_TOOLS}')" >&2
             break
         fi
         # Skeleton proof on the booted system: the pool mountpoint skeleton

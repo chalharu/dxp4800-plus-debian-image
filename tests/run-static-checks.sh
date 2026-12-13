@@ -2100,7 +2100,7 @@ check_grep .github/workflows/ci.yml 'shipped sops executes' "ci executes the shi
 check_grep updater/site_generate.py 'SOPS_AGE_KEY_FILE' "converger passes the fixed age-key path to sops"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'SOPS_AGE_KEY_FILE=.*secrets/age-key.txt' "early-config decrypts the degraded notify env with the fixed age-key path"
 check_grep .github/workflows/ci.yml 'check-image-prereqs' "ci proves every updater require ships in the image manifest"
-check_grep .github/workflows/ci.yml 'usr/bin/objcopy' "ci proves objcopy ships in the tarball"
+check_grep .github/workflows/ci.yml 'usr/bin/objcopy' "ci proves objcopy stays out of the tarball (thin host, item-5)"
 check_grep .github/workflows/ci.yml 'usr/sbin/zed' "ci proves zed ships in the tarball"
 check_grep .github/workflows/ci.yml 'updates/zfs.ko' "ci proves the ZFS modules exist in the tarball"
 echo "== updater prerequisite coverage =="
@@ -2135,7 +2135,7 @@ fi
 rm -f /tmp/prereq-full.json /tmp/prereq-notar.json
 check_grep tests/qemu-deployed-slot-test.sh 'ZFS_MODULE_OK' "deployed-slot test proves the ZFS module loads in the guest"
 check_grep tests/qemu-deployed-slot-test.sh 'modprobe zfs' "deployed-slot test loads ZFS via modprobe"
-check_grep tests/qemu-deployed-slot-test.sh 'GUEST_TOOLS_OK' "deployed-slot test proves the guest ships its own objcopy and zed"
+check_grep tests/qemu-deployed-slot-test.sh 'GUEST_TOOLS_OK' "deployed-slot test proves the guest ships zed and stays thin (no objcopy/ukify)"
 check_grep tests/qemu-deployed-slot-test.sh 'MOUNTPOINT_DIRS="/mnt/tank"' "deployed-slot test deploys with a skeleton site config"
 check_grep tests/qemu-deployed-slot-test.sh 'skeleton dir present in deployed slot' "deployed-slot test asserts the skeleton on the deployed bytes"
 check_grep tests/qemu-deployed-slot-test.sh 'SKELETON_OK' "deployed-slot test proves /mnt/tank in the booted slot"
