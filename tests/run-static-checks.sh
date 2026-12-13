@@ -8,6 +8,12 @@ set -euo pipefail
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
+# Review 15, item-4: update.sh now honors TIMEZONE/MOUNTPOINT_DIRS/etc
+# from the environment — neutralize the runner's own values so the
+# "no declaration" dry-run expectations below stay hermetic (the
+# env-honoring path is proven explicitly by the dedicated env test).
+export HOSTNAME="" TIMEZONE="" MOUNTPOINT_DIRS="" NETWORK_DIR="" POOLS=""
+
 PASS=0; FAIL=0
 ok()   { echo "ok   - $*"; PASS=$((PASS+1)); }
 bad()  { echo "FAIL - $*"; FAIL=$((FAIL+1)); }
@@ -356,11 +362,29 @@ if grep -qF "install site network files into @slot-a/etc/systemd/network/: 10-te
 else
     bad "updater dry-run lists the site network file"
 fi
-if grep -qF "set @slot-a/etc/localtime -> ../usr/share/zoneinfo/Asia/Tokyo" <<< "${NET_OUT}"; then
+if grep -qF "set @slot-a/etc/localtime -> /usr/share/zoneinfo/Asia/Tokyo" <<< "${NET_OUT}"; then
     ok "updater dry-run lists the direct timezone link"
 else
     bad "updater dry-run lists the direct timezone link"
 fi
+# Review 15, item-4: the same bake/skeleton must happen via environment
+# (converge passes TIMEZONE/MOUNTPOINT_DIRS that way) — no --config.
+ENV_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" TIMEZONE="Asia/Tokyo" MOUNTPOINT_DIRS="/mnt/tank" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
+if grep -qF "set @slot-a/etc/localtime -> /usr/share/zoneinfo/Asia/Tokyo" <<< "${ENV_OUT}" \
+    && grep -qF "create skeleton mountpoint dirs in @slot-a: /mnt/tank" <<< "${ENV_OUT}"; then
+    ok "updater dry-run honors TIMEZONE/MOUNTPOINT_DIRS from the environment (review 15, item-4)"
+else
+    bad "updater dry-run honors TIMEZONE/MOUNTPOINT_DIRS from the environment (review 15, item-4)"
+fi
+# An explicit --config wins over the environment when both set it.
+printf 'TIMEZONE="Etc/UTC"\n' > /tmp/site-env-override.conf
+OVR_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" TIMEZONE="Asia/Tokyo" ./updater/update.sh --slot a --image x.tar --config /tmp/site-env-override.conf --dry-run 2>/dev/null || true)"
+if grep -qF "set @slot-a/etc/localtime -> /usr/share/zoneinfo/Etc/UTC" <<< "${OVR_OUT}"; then
+    ok "updater --config overrides the environment TIMEZONE (review 15, item-4)"
+else
+    bad "updater --config overrides the environment TIMEZONE (review 15, item-4)"
+fi
+rm -f /tmp/site-env-override.conf
 NET_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
 if grep -qF "no TIMEZONE declared; slot keeps the image default" <<< "${NET_OUT}" \
     && grep -qF "no NETWORK_DIR declared; no site network files installed" <<< "${NET_OUT}"; then
@@ -800,6 +824,69 @@ if gate_run "${GATE_BR}"; then
 else
     ok "timer gate fails a dangling classified static timer"
 fi
+gate_make_base "${GATE_BR}"
+# Review 15, item-1: a type-wide timer.d drop-in adding OnCalendar to a
+# monotonic timer fails — the schedule would run with no nudge cover.
+mkdir -p "${GATE_BR}/usr/lib/systemd/system/timer.d"
+printf '[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/timer.d/10-wall.conf"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a monotonic timer wall-clock-ified via timer.d"
+else
+    ok "timer gate fails a monotonic timer wall-clock-ified via timer.d"
+fi
+gate_make_base "${GATE_BR}"
+# Review 15, item-1: a dash-prefix drop-in (dxp4800-.timer.d for
+# dxp4800-tempmon.timer) adding OnCalendar fails too.
+mkdir -p "${GATE_BR}/usr/lib/systemd/system/systemd-.timer.d"
+printf '[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/systemd-.timer.d/10-wall.conf"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a monotonic timer wall-clock-ified via prefix drop-in"
+else
+    ok "timer gate fails a monotonic timer wall-clock-ified via prefix drop-in"
+fi
+gate_make_base "${GATE_BR}"
+# Review 15, item-3: a masked static timer (unit symlink to /dev/null)
+# fails — it can never fire, never "classified so safe".
+rm "${GATE_BR}/usr/lib/systemd/system/dxp4800-led.timer"
+ln -s "/dev/null" "${GATE_BR}/usr/lib/systemd/system/dxp4800-led.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a masked static timer"
+else
+    ok "timer gate fails a masked static timer"
+fi
+gate_make_base "${GATE_BR}"
+# Review 15, item-3: a masked static enablement (wants entry to
+# /dev/null) fails too.
+rm "${GATE_BR}/etc/systemd/system/timers.target.wants/dxp4800-led.timer"
+ln -s "/dev/null" "${GATE_BR}/etc/systemd/system/timers.target.wants/dxp4800-led.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a masked static enablement"
+else
+    ok "timer gate fails a masked static enablement"
+fi
+gate_make_base "${GATE_BR}"
+# Review 15, minor (claim correction): enablement is
+# existence-based — a wants entry counts whether symlink or regular
+# file (synthetic fixtures use touch). No loud fail here; the alias
+# and mask checks stay symlink-only.
+touch "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+printf '[Unit]\nDescription=tmpfiles\n[Timer]\nOnBootSec=15min\nOnUnitActiveSec=1d\n' > "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    ok "timer gate treats a regular-file monotonic enablement as enabled (existence-based, review 15 minor)"
+else
+    bad "timer gate treats a regular-file monotonic enablement as enabled (existence-based, review 15 minor)"
+fi
+gate_make_base "${GATE_BR}"
+# Review 15, minor: an ENABLED distro target with no unit file is
+# dangling, not "probe-safe" — fails loudly.
+printf '[Unit]\nDescription=ghost\n[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/fstrim.timer"
+touch "${GATE_BR}/etc/systemd/system/timers.target.wants/fstrim.timer"
+rm "${GATE_BR}/usr/lib/systemd/system/fstrim.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a dangling enabled distro target"
+else
+    ok "timer gate fails a dangling enabled distro target"
+fi
 rm -rf "${GATE_FIX}" "${GATE_BR}"
 
 echo "== firstboot hostid minting (alpha.9 problem 1) =="
@@ -1154,7 +1241,7 @@ check_grep installer/install.sh 'FAILED=0' "installer arms the trap only on fail
 check_grep installer/install.sh 'mkfs\.btrfs -f' "installer re-formats btrfs without prompting"
 check_grep updater/update.sh 'require btrfs btrfs-progs' "updater pre-checks btrfs with package hint"
 check_grep updater/update.sh 'require objcopy binutils' "updater pre-checks objcopy with package hint"
-check_grep updater/update.sh 'MOUNTPOINT_DIRS=""' "updater declares the skeleton key (empty default)"
+check_grep updater/update.sh 'MOUNTPOINT_DIRS:-\}' "updater declares the skeleton key (env-honoring default, review 15 item-4)"
 check_grep updater/update.sh 'is not an absolute path' "updater rejects relative skeleton dirs"
 check_grep updater/update.sh "contains '\.\.'" "updater rejects '..' in skeleton dirs"
 check_grep updater/update.sh "must not list '/' itself" "updater rejects '/' as a skeleton dir"
@@ -1164,15 +1251,15 @@ check_grep config/update.conf.example 'MOUNTPOINT_DIRS=""' "config example docum
 check_grep config/update.conf.example 'NETWORK_DIR=""' "config example documents the site network dir key"
 check_grep config/update.conf.example 'TIMEZONE=""' "config example documents the timezone key"
 check_grep config/update.conf.example 'lexically first match' "config example explains the site-file precedence over 20-igc"
-check_grep updater/update.sh 'NETWORK_DIR=""' "updater declares the network dir key (empty default)"
-check_grep updater/update.sh 'TIMEZONE=""' "updater declares the timezone key (empty default)"
+check_grep updater/update.sh 'NETWORK_DIR:-\}' "updater declares the network dir key (env-honoring default, review 15 item-4)"
+check_grep updater/update.sh 'TIMEZONE:-\}' "updater declares the timezone key (env-honoring default, review 15 item-4)"
 check_grep updater/update.sh 'parse_site_network' "updater validates the site network identity fail-closed"
 check_grep updater/update.sh 'is not a plain zoneinfo name' "updater refuses a non-plain TIMEZONE"
 check_grep updater/update.sh 'holds no .network files' "updater refuses an empty NETWORK_DIR"
 check_grep updater/update.sh 'seed_slot_hostid' "updater seeds @persist/hostid from the running slot"
 check_grep updater/update.sh 'never overwritten' "updater never overwrites @persist/hostid"
 check_grep updater/update.sh 'DXP4800_HOSTID_SRC' "updater seeding is hermetic-testable (test hook)"
-check_grep updater/update.sh 'direct symlink; topmount rewrite canonical' "updater seeds the slot localtime as a direct symlink (topmount rewrite canonical)"
+check_grep updater/update.sh 'direct absolute symlink' "updater seeds the slot localtime as a direct symlink (topmount rewrite canonical)"
 check_grep updater/site_converge.py 'fails BEFORE the generation swap' "converger validates the zone before swapping the generation (item-4, typo never pollutes current)"
 check_grep tests/test-site-converge.py 'current stays on the good generation' "invalid-TZ negative test proves current stays on the good generation (item-4)"
 check_grep tests/qemu-gitops-test.sh "timedatectl show -p Timezone" "gitops test proves timedatectl reports the declared zone after boot and heal"
@@ -1424,6 +1511,26 @@ check_grep builder/mkosi.finalize 'dangling symlink [(]or unreadable[)]' "the bu
 check_grep builder/mkosi.finalize 'never a traceback' "the build gate shapes non-UTF-8 failures (review 14, item-3)"
 check_grep builder/mkosi.finalize 'dangling enablement' "the build gate fails a dangling classified static timer (review 14, item-3)"
 check_grep updater/site_converge.py '"/lib/systemd/system"' "system roots list the /lib compat alias explicitly (review 14, item-3)"
+echo "== review 15 (2026-12-13): type-wide/prefix drop-ins, pending-before-rewrite, static supervision, env deploy =="
+check_grep builder/mkosi.finalize 'dropin_dirs_for' "the build gate scans type-wide and prefix drop-ins (review 15, item-1)"
+check_grep builder/mkosi.finalize 'timer.d' "the build gate covers the type-wide timer.d drop-ins (review 15, item-1)"
+check_grep updater/site_converge.py '_tz_dropin_dirs_for' "the runtime expands drop-in dirs beyond unit.d (review 15, item-1)"
+check_grep updater/site_converge.py '_tz_wallclockified_monotonic' "the runtime re-arms wall-clock-ified monotonic timers (review 15, item-1)"
+check_grep tests/test-site-converge.py 'test_wallclockified_monotonic_via_typewide_and_prefix' "unit test proves type-wide and prefix drop-in re-inclusion (review 15, item-1)"
+check_grep updater/site_converge.py 'recorded before TZ repair' "pending is recorded before the link rewrite (review 15, item-2)"
+check_grep tests/test-site-converge.py 'test_pending_write_failure_keeps_retry_real_run' "real-run test proves a failed pending write keeps the retry (review 15, item-2)"
+check_grep updater/site_converge.py 'expected_timers.extend' "drift guard probes static timers (review 15, item-3)"
+check_grep updater/site_converge.py 'static timer.*not active' "the nudge fails loud on inactive static timers (review 15, item-3)"
+check_grep updater/site_converge.py 'is masked' "masked timers fail loud instead of riding silently (review 15, item-3)"
+check_grep builder/mkosi.finalize 'is masked at' "the build gate fails masked static timers (review 15, item-3)"
+check_grep tests/test-site-converge.py 'test_static_inactive_and_masked_are_loud' "unit test proves inactive/masked static timers fail loud (review 15, item-3)"
+check_grep updater/update.sh 'POOLS:-' "the deployer respects environment variables (review 15, item-4)"
+check_grep updater/update.sh 'seal read-back mismatch' "the deployer reads the seal back (review 15, minor)"
+check_grep updater/update.sh 'bake read-back mismatch' "the deployer reads the timezone bake back (review 15, minor)"
+check_grep updater/site_converge.py '"TIMEZONE": data' "converge passes TIMEZONE to the deployer (review 15, item-4)"
+check_grep updater/site_converge.py 'no realpath dedupe' "runtime documents the set-merge dedupe (review 15, minor)"
+check_grep updater/site_converge.py 'refusing to rmtree through it' "pending dir heal refuses mounts (review 15, minor)"
+check_grep updater/site_converge.py 'runtime unit sync failed' "a failed runtime unit sync fails loud (review 15, minor)"
 echo "== review 12 (2026-12-13): monotonic schedule proof, enablement roots, topmount success, root-entry bar =="
 check_grep updater/site_converge.py '_WANTS_SUFFIXES' "enablement scan covers .wants and .requires (review 12, item-2)"
 check_grep updater/site_converge.py '/run/systemd/generator' "system roots cover the systemd generator output (review 12, item-2)"
@@ -1519,7 +1626,7 @@ check_grep updater/site_converge.py 'stopping prune' "prune stops when usage is 
 check_grep docs/app-image-contract.md 'does not fail closed when the target exists' "docs correct the secrets_ref binding rationale (decrypt succeeds cross-envelope)"
 check_grep tests/test-site-converge.py 'ref_transition_root_to_zfs' "transition test proves root->zfs/ migration in one flow (B-1)"
 check_grep updater/update.sh 'etc/systemd/network' "updater installs site network files into the slot"
-check_grep updater/update.sh 'HOSTNAME=""' "updater declares the hostname key (empty default)"
+check_grep updater/update.sh 'HOSTNAME:-\}' "updater declares the hostname key (env-honoring default)"
 check_grep updater/update.sh 'is not a valid hostname' "updater refuses a malformed HOSTNAME"
 check_grep updater/update.sh 'etc/hostname' "updater writes the slot hostname"
 check_grep updater/update.sh 'aligning image-default reference' "updater aligns /etc/hosts only when it references the image default"

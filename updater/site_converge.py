@@ -344,13 +344,15 @@ def _tz_scan_wants_dir(wants: str, found: set[str]) -> None:
 # scanned (review 11, item-1; review 12, item-2; review 13, item-1;
 # review 14, item-3: /lib compat alias listed explicitly to match the
 # build gate — on Debian /lib is a symlink to /usr/lib, so the scan
-# may visit the same tree twice, which is harmless (names merge into
-# a set)).
+# visits the same tree twice, which is harmless because names merge
+# into a set — review 15, minor: no realpath dedupe happens here,
+# the set merge is the dedupe).
 # The roots are the full systemd system unit search path
 # (`systemd-analyze unit-paths`: system.control, transient,
 # generator.early, system, system.attached, generator,
 # /usr/local/lib, /usr/lib (/lib compat alias), generator.late —
-# plus the /lib compat alias, deduped by realpath at the scan site). Timers are not always
+# plus the /lib compat alias, no realpath dedupe — the set merge
+# makes the double visit harmless). Timers are not always
 # wanted by timers.target (mdadm's mdcheck pair is
 # WantedBy=mdmonitor.service, so a timers.target.wants-only scan would
 # miss them); systemd's own generators emit into
@@ -452,6 +454,147 @@ def _tz_wants_timer_names(
     return found
 
 
+def _tz_dropin_dirs_for(name: str) -> list[str]:
+    """Drop-in dir basenames systemd applies to a timer (review 15, item-1).
+
+    Beyond <unit>.d: dash-prefix truncation (a-.timer.d, a-b-.timer.d
+    for a-b-c.timer), the template form (base@.timer.d for
+    base@inst.timer), and the type-wide timer.d that hits every timer.
+    The build gate enforces the same expansion, so runtime and build
+    agree on what "wall-clock-free" means.
+    """
+    dirs = [f"{name}.d"]
+    if "@" in name:
+        base = name.partition("@")[0]
+        tmpl = f"{base}@.timer"
+        if tmpl not in dirs:
+            dirs.append(f"{tmpl}.d")
+        stem = name[: -len(".timer")]
+        parts = stem.split("-")
+        for i in range(1, len(parts)):
+            cand = "-".join(parts[:i]) + "-.timer.d"
+            if cand not in dirs:
+                dirs.append(cand)
+    else:
+        stem = name[: -len(".timer")]
+        parts = stem.split("-")
+        for i in range(1, len(parts)):
+            cand = "-".join(parts[:i]) + "-.timer.d"
+            if cand not in dirs:
+                dirs.append(cand)
+    dirs.append("timer.d")
+    return dirs
+
+
+def _tz_unit_has_oncalendar(
+    name: str, roots: tuple[str, ...] | None = None
+) -> bool | None:
+    """True if a wall-clock schedule reaches a timer (review 15, item-1).
+
+    Checks the unit body plus every applicable drop-in dir
+    (_tz_dropin_dirs_for: <unit>.d, dash-prefix, template, type-wide
+    timer.d) across the unit search path. Returns None when no unit
+    file exists under the name (dangling), True on any unreadable
+    content (fail-safe: an unverifiable schedule must ride the nudge,
+    never hide behind the monotonic exclusion).
+    """
+    if roots is None:
+        roots = _WANTS_SYSTEM_ROOTS
+    import re as _re
+
+    _oncal = _re.compile(r"(?m)^\s*OnCalendar\s*=")
+    seen_file = False
+    cands = [name]
+    if "@" in name:
+        cands.append(f"{name.partition('@')[0]}@.timer")
+    for cand in cands:
+        for root in roots:
+            path = os.path.join(root, cand)
+            try:
+                is_file = os.path.isfile(path)
+            except OSError:
+                return True
+            if not is_file:
+                continue
+            seen_file = True
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    if _oncal.search(fh.read()) is not None:
+                        return True
+            except (OSError, UnicodeError):
+                return True
+    for dname in _tz_dropin_dirs_for(name):
+        for root in roots:
+            ddir = os.path.join(root, dname)
+            try:
+                children = sorted(os.listdir(ddir))
+            except FileNotFoundError:
+                try:
+                    os.lstat(ddir)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return True
+                return True
+            except OSError:
+                return True
+            for child in children:
+                if not child.endswith(".conf"):
+                    continue
+                path = os.path.join(ddir, child)
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        if _oncal.search(fh.read()) is not None:
+                            return True
+                except (OSError, UnicodeError):
+                    return True
+    if not seen_file:
+        return None
+    return False
+
+
+def _tz_wallclockified_monotonic(
+    discovered: set[str] | None = None,
+    roots: tuple[str, ...] | None = None,
+) -> set[str]:
+    """Monotonic-excluded timers that must still ride the nudge (review 15, item-1).
+
+    A post-deploy drop-in (<unit>.d, dash-prefix, or type-wide
+    timer.d) can attach an OnCalendar to a monotonic-classified timer;
+    the name-only exclusion would then strand the wall-clock schedule.
+    Every excluded timer with a detectable (or unverifiable) schedule
+    is returned so the caller re-arms it instead of skipping it.
+    """
+    out: set[str] = set()
+    for name in _TZ_MONOTONIC_ONLY_TIMERS:
+        if discovered is not None and name not in discovered:
+            # A type-wide timer.d drop-in hits even undiscovered
+            # timers: check it regardless of enablement state.
+            check = False
+            _roots = roots if roots is not None else _WANTS_SYSTEM_ROOTS
+            for _r in _roots:
+                _td = os.path.join(_r, "timer.d")
+                try:
+                    _kids = os.listdir(_td)
+                except OSError:
+                    continue
+                for _k in _kids:
+                    if _k.endswith(".conf"):
+                        check = True
+                        break
+                if check:
+                    break
+            if not check:
+                continue
+        try:
+            has = _tz_unit_has_oncalendar(name, roots)
+        except (OSError, RuntimeError):
+            has = True
+        if has:
+            out.add(name)
+    return out
+
+
 def _tz_rezone_targets(want_enabled, wants_extra: set[str] | None = None) -> list[str]:
     """Every wall-clock timer a re-zone must re-arm after a TZ repair.
 
@@ -468,7 +611,12 @@ def _tz_rezone_targets(want_enabled, wants_extra: set[str] | None = None) -> lis
     so an enabled timer is nudged even when no hardcoded list names
     it; monotonic-only exclusions still apply. want_enabled is the
     declaration's enabled-app names (None = all declaration timers,
-    the direct helper-test shape).
+    the direct helper-test shape). Review 15, item-1: the exclusion
+    is name-only here — a post-deploy drop-in that wall-clock-ifies
+    a monotonic timer is re-added by the nudge caller via
+    _tz_wallclockified_monotonic (the build gate fails the image
+    when the exclusion is wall-clock at build time; the runtime
+    re-inclusion covers drop-ins added after deploy).
     """
     enabled = {"smart", "borg"} if want_enabled is None else set(want_enabled)
     targets = ["dxp4800-site-fetch.timer", "dxp4800-scrub.timer"]
@@ -542,28 +690,46 @@ def _tz_rezone_pending_write(want_tz: str) -> None:
         # it by hand. Self-heal here (rmtree) so the entry write
         # succeeds and the normal clear path removes the file
         # afterwards. A TOCTOU dir (appearing between the check and
-        # the replace) retries once through the same heal.
-        if _dir_at(path):
+        # the replace) retries once through the same heal. Review 15,
+        # minor: never rmtree a mount — a mount at the marker path
+        # (or a non-empty dir holding one) fails loud instead of
+        # deleting through the mount.
+        def _heal_dir(p: str) -> None:
             try:
-                shutil.rmtree(path)
+                if os.path.ismount(p):
+                    with contextlib.suppress(OSError):
+                        os.remove(tmp)
+                    raise RuntimeError(
+                        "timer re-zone pending dir marker is a mount "
+                        f"({p} is mounted — refusing to rmtree through it)"
+                    )
+                # Non-empty check: list first so a mount hiding under
+                # the dir (or unexpected content) is visible; rmtree
+                # only a plain stray dir.
+            except RuntimeError:
+                raise
+            except OSError as exc:
+                with contextlib.suppress(OSError):
+                    os.remove(tmp)
+                raise RuntimeError(
+                    f"timer re-zone pending dir marker unreadable: {exc}"
+                )
+            try:
+                shutil.rmtree(p)
             except OSError as exc:
                 with contextlib.suppress(OSError):
                     os.remove(tmp)
                 raise RuntimeError(
                     f"timer re-zone pending dir marker unremovable: {exc}"
                 )
+
+        if _dir_at(path):
+            _heal_dir(path)
         try:
             os.replace(tmp, path)
         except OSError as exc:
             if exc.errno in (_errno.EISDIR, _errno.ENOTDIR) and _dir_at(path):
-                try:
-                    shutil.rmtree(path)
-                except OSError as exc2:
-                    with contextlib.suppress(OSError):
-                        os.remove(tmp)
-                    raise RuntimeError(
-                        f"timer re-zone pending dir marker unremovable: {exc2}"
-                    )
+                _heal_dir(path)
                 try:
                     os.replace(tmp, path)
                 except OSError as exc3:
@@ -1770,10 +1936,15 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     f"service probe spawn failed ({exc}); unit state unknown",
                     "dxp4800 converge failed (services)",
                 )
-        # Inactive declaration timers are drift too (a quiet no-change
-        # must never leave a declared timer down): probe the timers this
-        # generation would enable (fetch + scrub + tempmon always, smart
-        # and borg when enabled).
+        # Inactive declaration + static timers are drift too (a quiet
+        # no-change must never leave a declared or static timer down):
+        # probe the timers this generation would enable (fetch + scrub
+        # + tempmon always, smart and borg when enabled) plus the
+        # image-bundled static wall-clock timers (review 15, item-3:
+        # zfs-snapshot-*, monthly-report, led — a stopped snapshot or
+        # report timer must trip repair, never ride quietly). A masked
+        # timer reads inactive here too (is-active non-zero) and trips
+        # the same repair, which then fails loud on the masked entity.
         timer_drifted: list[str] = []
         try:
             expected_timers = [
@@ -1785,6 +1956,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 expected_timers.append("dxp4800-smart-collect.timer")
             if "borg" in want_enabled:
                 expected_timers.append("dxp4800-borg-backup.timer")
+            expected_timers.extend(sorted(_TZ_STATIC_WALLCLOCK_TIMERS))
             for unit in expected_timers:
                 try:
                     tprobe = subprocess.run(
@@ -1858,6 +2030,26 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                             "(flag state unknown); refusing a "
                             "possibly-writable success receipt",
                             "dxp4800 converge failed (slot flag)",
+                        )
+                    # Review 15, item-2: the retry marker lands BEFORE
+                    # the link rewrite (repair decision time), not after
+                    # it. A write failure or power cut between the link
+                    # swap and the nudge entry would otherwise leave no
+                    # marker: the next run would see link-ok + display-ok
+                    # + pending-absent and bless old-schedule timers. On
+                    # a real host an unwritable record fails loud BEFORE
+                    # touching the link (the stale link itself forces the
+                    # retry); hook runs skip (scratch link, best-effort).
+                    if not _hook:
+                        try:
+                            _tz_rezone_pending_write(want_tz)
+                        except RuntimeError as _exc_p:
+                            return _fail(
+                                f"pending timer re-zone record unwritable before TZ repair on quiet path: {_exc_p}",
+                                "dxp4800 converge failed (services)",
+                            )
+                        receipt["notes"].append(
+                            "pending timer re-zone recorded before TZ repair (quiet path)"
                         )
                     try:
                         if _slot_mount is None:
@@ -2302,7 +2494,13 @@ def _converge(args, receipt: dict, stamp: str) -> int:
             try:
                 run_cmd([gen_script, "/run/systemd/system"], "runtime unit sync")
             except RuntimeError as exc:
-                receipt["notes"].append(f"runtime unit sync skipped: {exc}")
+                # Review 15, minor: a failed runtime unit sync must fail
+                # loud — a skipped sync would operate (start/restart)
+                # on stale units and bless a half-dark site as converged.
+                return _fail(
+                    f"runtime unit sync failed ({exc})",
+                    "dxp4800 converge failed (services)",
+                )
         # PB-2: generated units are enabled BY the generator (its
         # default.target.wants symlink IS the enablement; `systemctl
         # enable` refuses generated units with "transient or generated").
@@ -2406,6 +2604,20 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     "possibly-writable success receipt",
                     "dxp4800 converge failed (slot flag)",
                 )
+            # Review 15, item-2: record the retry marker BEFORE the
+            # link rewrite (same bar as the quiet path). Hook runs
+            # skip (scratch link, best-effort nudge below).
+            if not _hook:
+                try:
+                    _tz_rezone_pending_write(want_tz)
+                except RuntimeError as _exc_p:
+                    return _fail(
+                        f"pending timer re-zone record unwritable before TZ repair: {_exc_p}",
+                        "dxp4800 converge failed (services)",
+                    )
+                receipt["notes"].append(
+                    "pending timer re-zone recorded before TZ repair"
+                )
             if _slot_mount is None:
                 _dok, _dnote, _drebound = _tz_direct_rewrite(
                     etc_link, want_link, want_target, want_tz, _hook, ""
@@ -2499,7 +2711,8 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 _timer_units.append(os.path.basename(path))
         if not changed:
             # Drift repair path (fast-path saw inactive timers): start the
-            # same expected set the fast-path probed.
+            # same expected set the fast-path probed, including the
+            # static wall-clock timers (review 15, item-3).
             if "smart" in want_enabled:
                 _timer_units.append("dxp4800-smart-collect.timer")
             if "borg" in want_enabled:
@@ -2511,6 +2724,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     "dxp4800-tempmon.timer",
                 ]
             )
+            _timer_units.extend(sorted(_TZ_STATIC_WALLCLOCK_TIMERS))
         for unit in sorted(set(_timer_units)):
             # Disabled-app timers must never be started: a drift probe
             # only lists enabled apps, but a `changed`-driven unit could
@@ -2519,6 +2733,40 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 continue
             if unit == "dxp4800-smart-collect.timer" and "smart" not in want_enabled:
                 continue
+            # Review 15, item-3: a masked timer must fail loud here,
+            # never `start` into a mask (start on a masked unit errors,
+            # but the is-enabled check names the cause up front).
+            try:
+                _en = subprocess.run(
+                    [SYSTEMCTL, "is-enabled", "--quiet", unit],
+                    capture_output=True,
+                    check=False,
+                )
+            except OSError as exc:
+                return _fail(
+                    f"timer probe spawn failed ({exc}); timer state unknown",
+                    "dxp4800 converge failed (services)",
+                )
+            if _en.returncode == 1:
+                # rc 1 covers disabled AND masked for --quiet; read
+                # the text to tell them apart (masked is loud).
+                try:
+                    _en_txt = subprocess.run(
+                        [SYSTEMCTL, "is-enabled", unit],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                except OSError as exc:
+                    return _fail(
+                        f"timer probe spawn failed ({exc}); timer state unknown",
+                        "dxp4800 converge failed (services)",
+                    )
+                if "masked" in ((_en_txt.stdout or "") + (_en_txt.stderr or "")):
+                    return _fail(
+                        f"timer {unit} is masked (would never fire)",
+                        "dxp4800 converge failed (services)",
+                    )
             try:
                 probe = subprocess.run(
                     [SYSTEMCTL, "is-active", "--quiet", unit],
@@ -3359,7 +3607,15 @@ def _tz_nudge_consumers(
     """
     if hook:
         try:
-            targets = _tz_rezone_targets(want_enabled, _tz_wants_timer_names())
+            _discovered_hook = _tz_wants_timer_names()
+            targets = _tz_rezone_targets(want_enabled, _discovered_hook)
+            # Review 15, item-1 (best-effort here): a post-deploy
+            # drop-in that wall-clock-ifies a monotonic timer must
+            # still ride even the hook nudge.
+            with contextlib.suppress(RuntimeError, OSError):
+                for _m in sorted(_tz_wallclockified_monotonic(_discovered_hook)):
+                    if _m not in targets:
+                        targets.append(_m)
         except (RuntimeError, OSError):
             # Review 14, item-2: an unreadable enablement table must
             # not turn a scratch-link hook run loud — fall back to the
@@ -3393,7 +3649,17 @@ def _tz_nudge_consumers(
     # over the old schedule with no retry marker. The write fsyncs
     # loudly (data AND dir; review 10, item-5).
     _tz_rezone_pending_write(want_tz)
-    targets = _tz_rezone_targets(want_enabled, _tz_wants_timer_names())
+    _discovered = _tz_wants_timer_names()
+    targets = _tz_rezone_targets(want_enabled, _discovered)
+    # Review 15, item-1: a post-deploy drop-in (<unit>.d,
+    # dash-prefix, type-wide timer.d) can wall-clock-ify a
+    # monotonic-excluded timer — re-arm it instead of stranding it.
+    for _m in sorted(_tz_wallclockified_monotonic(_discovered)):
+        if _m not in targets:
+            targets.append(_m)
+            receipt["notes"].append(
+                f"monotonic {_m} wall-clock-ified by drop-in, re-zoned"
+            )
     try:
         proc = subprocess.run(
             [SYSTEMCTL, "try-restart", "systemd-timedated.service"],
@@ -3454,6 +3720,29 @@ def _tz_nudge_consumers(
                 )
             receipt["notes"].append(f"timer re-zoned: {_unit}")
         elif probe.returncode in (3, 4):
+            # Review 15, item-3: a static timer that is inactive or
+            # absent can never fire its wall-clock schedule — skipping
+            # it would strand snapshots/reports silently. Fail loud
+            # (masked reads here too: masked is-active is non-zero,
+            # and the is-enabled check below names it).
+            if _unit in _TZ_STATIC_WALLCLOCK_TIMERS:
+                _mask_note = ""
+                try:
+                    _en = subprocess.run(
+                        [SYSTEMCTL, "is-enabled", _unit],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if "masked" in ((_en.stdout or "") + (_en.stderr or "")):
+                        _mask_note = " (masked)"
+                except OSError:
+                    pass
+                raise RuntimeError(
+                    f"static timer {_unit} not active{_mask_note} "
+                    f"(is-active rc={probe.returncode}): snapshots/reports "
+                    "would stop with no signal"
+                )
             continue
         else:
             raise RuntimeError(

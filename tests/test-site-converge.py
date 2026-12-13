@@ -1131,10 +1131,34 @@ class ConvergeCase(unittest.TestCase):
                     _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
                 with open(shaky, "w") as fh:
                     fh.write("#!/usr/bin/env bash\n")
-                    fh.write('if [[ "$1" == "is-active" ]]; then exit 3; fi\n')
+                    # Review 15, item-3: rc 3 still skips for non-static
+                    # timers, but static timers stay active (exit 0) here
+                    # so the skip path is proven without tripping the
+                    # static loud bar (pinned separately below).
+                    fh.write('if [[ "$1" == "is-active" ]]; then\n')
+                    fh.write('  case "$3" in\n')
+                    fh.write(
+                        "    dxp4800-led.timer|monthly-report.timer|zfs-snapshot-*.timer) exit 0;;\n"
+                    )
+                    fh.write("    *) exit 3;;\n")
+                    fh.write("  esac\n")
+                    fh.write("fi\n")
                     fh.write("exit 0\n")
                 os.chmod(shaky, 0o755)
                 _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+                # Review 15, item-3: a static timer that is inactive
+                # (rc 3) fails loud — snapshots/reports would stop
+                # silently if it were skipped.
+                with open(shaky, "w") as fh:
+                    fh.write("#!/usr/bin/env bash\n")
+                    fh.write(
+                        'if [[ "$1" == "is-active" && "$3" == "dxp4800-led.timer" ]]; then exit 3; fi\n'
+                    )
+                    fh.write("exit 0\n")
+                os.chmod(shaky, 0o755)
+                with self.assertRaises(RuntimeError) as _ctx:
+                    _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+                self.assertIn("dxp4800-led.timer", str(_ctx.exception))
                 # A timer restart that fails is loud too (re-zone, not
                 # fire-and-forget): active timer + failing restart.
                 with open(shaky, "w") as fh:
@@ -2135,6 +2159,143 @@ class ConvergeCase(unittest.TestCase):
                 fh.write("#!/usr/bin/env bash\necho 'Asia/Tokyo'\n")
             os.chmod(os.path.join(self.bin, "timedatectl"), 0o755)
 
+    def test_wallclockified_monotonic_via_typewide_and_prefix(self):
+        # Review 15, item-1: a post-deploy drop-in under timer.d
+        # (type-wide) or a dash-prefix dir wall-clock-ifies a
+        # monotonic-excluded timer — the runtime must re-arm it
+        # instead of stranding it by name.
+        import site_converge as _sc
+
+        roots = os.path.join(self.tmp, "unit-roots")
+        os.makedirs(os.path.join(roots, "usr/lib/systemd/system"), exist_ok=True)
+        mono = "dxp4800-tempmon.timer"
+        with open(os.path.join(roots, "usr/lib/systemd/system", mono), "w") as fh:
+            fh.write("[Unit]\nDescription=t\n[Timer]\nOnBootSec=5min\n")
+        r = (os.path.join(roots, "usr/lib/systemd/system"),)
+        self.assertFalse(_sc._tz_unit_has_oncalendar(mono, r))
+        self.assertEqual(_sc._tz_wallclockified_monotonic({mono}, r), set())
+        # Type-wide timer.d drop-in hits every timer.
+        os.makedirs(
+            os.path.join(roots, "usr/lib/systemd/system", "timer.d"),
+            exist_ok=True,
+        )
+        with open(
+            os.path.join(roots, "usr/lib/systemd/system", "timer.d", "10-wall.conf"),
+            "w",
+        ) as fh:
+            fh.write("[Timer]\nOnCalendar=daily\n")
+        self.assertTrue(_sc._tz_unit_has_oncalendar(mono, r))
+        self.assertIn(mono, _sc._tz_wallclockified_monotonic({mono}, r))
+        # Prefix form (dxp4800-.timer.d for dxp4800-tempmon.timer)
+        # counts too — remove the type-wide hit first.
+        os.remove(
+            os.path.join(roots, "usr/lib/systemd/system", "timer.d", "10-wall.conf")
+        )
+        self.assertFalse(_sc._tz_unit_has_oncalendar(mono, r))
+        os.makedirs(
+            os.path.join(roots, "usr/lib/systemd/system", "dxp4800-.timer.d"),
+            exist_ok=True,
+        )
+        with open(
+            os.path.join(
+                roots,
+                "usr/lib/systemd/system",
+                "dxp4800-.timer.d",
+                "10-wall.conf",
+            ),
+            "w",
+        ) as fh:
+            fh.write("[Timer]\nOnCalendar=hourly\n")
+        self.assertTrue(_sc._tz_unit_has_oncalendar(mono, r))
+        self.assertIn(mono, _sc._tz_wallclockified_monotonic({mono}, r))
+
+    def test_static_inactive_and_masked_are_loud(self):
+        # Review 15, item-3: a static timer that is inactive (rc 3) or
+        # masked fails the nudge loud — never a silent skip.
+        import site_converge as _sc
+
+        old_path = os.environ.get("PATH")
+        old_state = _sc.STATE_DIR
+        _sc.STATE_DIR = self.state
+        try:
+            os.environ["PATH"] = self.bin + os.pathsep + (old_path or "")
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Asia/Tokyo'\n")
+            os.chmod(os.path.join(self.bin, "timedatectl"), 0o755)
+            shaky = os.path.join(self.bin, "systemctl-static-loud")
+            with open(shaky, "w") as fh:
+                fh.write("#!/usr/bin/env bash\n")
+                fh.write(
+                    'if [[ "$1" == "is-active" && "$3" == "zfs-snapshot-hourly.timer" ]]; then exit 3; fi\n'
+                )
+                fh.write("exit 0\n")
+            os.chmod(shaky, 0o755)
+            real_systemctl = _sc.SYSTEMCTL
+            try:
+                _sc.SYSTEMCTL = shaky
+                with self.assertRaises(RuntimeError) as ctx:
+                    _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+                self.assertIn("zfs-snapshot-hourly.timer", str(ctx.exception))
+                # Masked: is-active non-zero + is-enabled reports masked.
+                with open(shaky, "w") as fh:
+                    fh.write("#!/usr/bin/env bash\n")
+                    fh.write(
+                        'if [[ "$1" == "is-active" && "$3" == "monthly-report.timer" ]]; then exit 3; fi\n'
+                    )
+                    fh.write(
+                        'if [[ "$1" == "is-enabled" && "$2" == "monthly-report.timer" ]]; then echo "masked"; exit 1; fi\n'
+                    )
+                    fh.write("exit 0\n")
+                os.chmod(shaky, 0o755)
+                with self.assertRaises(RuntimeError) as ctx2:
+                    _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+                self.assertIn("masked", str(ctx2.exception))
+            finally:
+                _sc.SYSTEMCTL = real_systemctl
+        finally:
+            _sc.STATE_DIR = old_state
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+
+    def test_pending_write_failure_keeps_retry_real_run(self):
+        # Review 15, item-2: when the pending write fails, the retry
+        # marker equivalent must survive and the next run must retry.
+        # Real converge: plant a pending marker, make the state dir
+        # read-only so the nudge-entry write fails loud, prove the old
+        # marker is still there, then restore and prove retry clears.
+        zone = self._host_zone()
+        self._stub_timedatectl(zone)
+        env, _flag = self._stub_slot_detection(
+            "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n"
+        )
+        config = self.write_config(self._tz_doc(zone))
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        env_nh = dict(env)
+        env_nh.pop("DXP4800_ETC_LOCALTIME", None)
+        self.assertEqual(self.run_converge(config, env=env_nh).returncode, 0)
+        import json as _json
+
+        with open(os.path.join(self.state, "tz-rezone-pending.json"), "w") as fh:
+            _json.dump({"want_tz": zone}, fh)
+        os.chmod(self.state, 0o555)
+        try:
+            proc = self.run_converge(config, env=env_nh)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue(
+                os.path.isfile(os.path.join(self.state, "tz-rezone-pending.json")),
+                "a failed pending write must keep the retry marker",
+            )
+        finally:
+            os.chmod(self.state, 0o755)
+        proc = self.run_converge(config, env=env_nh)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(
+            os.path.exists(os.path.join(self.state, "tz-rezone-pending.json")),
+            "retry clears the marker on full success",
+        )
+
     def test_rezone_pending_write_dir_self_heal(self):
         # Review 11, item-3: a directory at the marker path must
         # self-heal on the WRITE side — otherwise every nudge entry
@@ -2691,7 +2852,9 @@ class ConvergeCase(unittest.TestCase):
     def test_timer_probe_rc4_skips(self):
         # Review 8, minor: rc 4 (no such unit) skips like rc 3 — only
         # rc 0 re-zones, 3/4 skip, anything else is loud. The existing
-        # rc-3 test proves 3; this pins 4 directly.
+        # rc-3 test proves 3; this pins 4 directly. Review 15, item-3:
+        # the skip holds for non-static timers only — static timers
+        # fail loud on rc 4 (pinned here too).
         import site_converge as _sc
 
         old_path = os.environ.get("PATH")
@@ -2704,13 +2867,30 @@ class ConvergeCase(unittest.TestCase):
             shaky = os.path.join(self.bin, "systemctl-rc4")
             with open(shaky, "w") as fh:
                 fh.write("#!/usr/bin/env bash\n")
-                fh.write('if [[ "$1" == "is-active" ]]; then exit 4; fi\n')
+                fh.write('if [[ "$1" == "is-active" ]]; then\n')
+                fh.write('  case "$3" in\n')
+                fh.write(
+                    "    dxp4800-led.timer|monthly-report.timer|zfs-snapshot-*.timer) exit 0;;\n"
+                )
+                fh.write("    *) exit 4;;\n")
+                fh.write("  esac\n")
+                fh.write("fi\n")
                 fh.write("exit 0\n")
             os.chmod(shaky, 0o755)
             real_systemctl = _sc.SYSTEMCTL
             try:
                 _sc.SYSTEMCTL = shaky
                 _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+                with open(shaky, "w") as fh:
+                    fh.write("#!/usr/bin/env bash\n")
+                    fh.write(
+                        'if [[ "$1" == "is-active" && "$3" == "monthly-report.timer" ]]; then exit 4; fi\n'
+                    )
+                    fh.write("exit 0\n")
+                os.chmod(shaky, 0o755)
+                with self.assertRaises(RuntimeError) as _ctx:
+                    _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+                self.assertIn("monthly-report.timer", str(_ctx.exception))
             finally:
                 _sc.SYSTEMCTL = real_systemctl
         finally:

@@ -102,7 +102,7 @@ fi
 echo "finalize: usr/bin/sops present and executable"
 
 # Timer inventory gate (review 11, item-1; review 12, items 1+2+5;
-# review 13, items 1+2; review 14, items 1+3):
+# review 13, items 1+2; review 14, items 1+3; review 15, items 1+3):
 # runs AFTER `systemctl preset-all` (mkosi Execution Flow, after
 # postinst — see builder/mkosi.conf header), so the scan below sees
 # the REAL enablement the image will boot with — skeleton symlinks
@@ -258,48 +258,80 @@ def unit_file_has_oncalendar(path):
         fail(f"cannot read unit file {path}: {exc}")
 
 
+def dropin_dirs_for(name):
+    # Review 15, item-1: systemd applies drop-ins beyond <unit>.d —
+    # the dash-prefix truncation (foo-.timer.d, foo-bar-.timer.d for
+    # foo-bar-baz.timer) and the template form (foo@.timer.d for
+    # foo@inst.timer), plus the type-wide timer.d/*.conf that hits
+    # every timer. All of them can inject OnCalendar into a
+    # monotonic-classified timer, so all are scanned.
+    dirs = [f"{name}.d"]
+    if "@" in name:
+        base = name.partition("@")[0]
+        tmpl = f"{base}@.timer"
+        if tmpl not in dirs:
+            dirs.append(f"{tmpl}.d")
+        stem = name[: -len(".timer")]
+        # Instance-prefix truncation on the full stem as well.
+        parts = stem.split("-")
+        for i in range(1, len(parts)):
+            cand = "-".join(parts[:i]) + "-.timer.d"
+            if cand not in dirs:
+                dirs.append(cand)
+    else:
+        stem = name[: -len(".timer")]
+        parts = stem.split("-")
+        for i in range(1, len(parts)):
+            cand = "-".join(parts[:i]) + "-.timer.d"
+            if cand not in dirs:
+                dirs.append(cand)
+    dirs.append("timer.d")
+    return dirs
+
+
 def dropin_has_oncalendar(name):
     hits = []
     for unit_dir in unit_dirs:
-        ddir = os.path.join(unit_dir, f"{name}.d")
-        try:
-            children = sorted(os.listdir(ddir))
-        except FileNotFoundError as exc:
-            # Review 14, item-3: a dangling drop-in-dir symlink raises
-            # FileNotFoundError just like an absent dir — tell them
-            # apart via lstat (absent passes silently, dangling
-            # fails loud, never "no schedule").
+        for dname in dropin_dirs_for(name):
+            ddir = os.path.join(unit_dir, dname)
             try:
-                os.lstat(ddir)
-            except FileNotFoundError:
-                continue
-            except OSError as exc2:
-                fail(f"cannot stat drop-in dir {ddir}: {exc2}")
-            fail(f"drop-in dir {ddir} is a dangling symlink (or unreadable): {exc}")
-        except OSError as exc:
-            fail(f"cannot list drop-in dir {ddir}: {exc}")
-        for child in children:
-            if not child.endswith(".conf"):
-                continue
-            path = os.path.join(ddir, child)
-            try:
-                with open(path, encoding="utf-8") as fh:
-                    body = fh.read()
+                children = sorted(os.listdir(ddir))
             except FileNotFoundError as exc:
-                # Review 13, item-2/3: listdir just saw this entry —
-                # a dangling drop-in symlink (or a mid-scan deletion)
-                # must fail, never pass silently as "no schedule".
+                # Review 14, item-3: a dangling drop-in-dir symlink raises
+                # FileNotFoundError just like an absent dir — tell them
+                # apart via lstat (absent passes silently, dangling
+                # fails loud, never "no schedule").
                 try:
-                    os.lstat(path)
-                except OSError:
-                    pass
-                fail(f"drop-in {path} unreadable (dangling symlink?): {exc}")
-            except (OSError, UnicodeError) as exc:
-                # Review 14, item-3: non-UTF-8 drop-ins fail shaped,
-                # never a traceback.
-                fail(f"cannot read drop-in {path}: {exc}")
-            if oncal_re.search(body) is not None:
-                hits.append(path)
+                    os.lstat(ddir)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc2:
+                    fail(f"cannot stat drop-in dir {ddir}: {exc2}")
+                fail(f"drop-in dir {ddir} is a dangling symlink (or unreadable): {exc}")
+            except OSError as exc:
+                fail(f"cannot list drop-in dir {ddir}: {exc}")
+            for child in children:
+                if not child.endswith(".conf"):
+                    continue
+                path = os.path.join(ddir, child)
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        body = fh.read()
+                except FileNotFoundError as exc:
+                    # Review 13, item-2/3: listdir just saw this entry —
+                    # a dangling drop-in symlink (or a mid-scan deletion)
+                    # must fail, never pass silently as "no schedule".
+                    try:
+                        os.lstat(path)
+                    except OSError:
+                        pass
+                    fail(f"drop-in {path} unreadable (dangling symlink?): {exc}")
+                except (OSError, UnicodeError) as exc:
+                    # Review 14, item-3: non-UTF-8 drop-ins fail shaped,
+                    # never a traceback.
+                    fail(f"cannot read drop-in {path}: {exc}")
+                if oncal_re.search(body) is not None:
+                    hits.append(path)
     return hits
 
 
@@ -360,6 +392,18 @@ for name in sorted(enabled):
 import stat as _stat2
 
 for name in sorted(monotonic):
+    # Review 15, item-3: a masked unit (symlink to /dev/null,
+    # either as the unit file or as the enablement entry) is not an
+    # inactive timer — it can never fire. A masked static timer must
+    # fail the build, never ride as "classified so safe".
+    def _is_masked_link(p):
+        try:
+            if os.path.islink(p) and os.readlink(p) == "/dev/null":
+                return True
+        except OSError as exc:
+            fail(f"cannot read link {p}: {exc}")
+        return False
+
     cands = [name]
     checked_any = False
     for cand in cands:
@@ -371,6 +415,11 @@ for name in sorted(monotonic):
                 continue
             except OSError as exc:
                 fail(f"cannot stat monotonic unit {path}: {exc}")
+            if _is_masked_link(path):
+                fail(
+                    f"monotonic-classified {name} is masked at {path} "
+                    "(symlink to /dev/null — unmask or reclassify first)"
+                )
             if _stat2.S_ISDIR(lst.st_mode):
                 fail(
                     f"monotonic-classified {name} is a directory at {path} "
@@ -408,6 +457,18 @@ for name in sorted(monotonic):
         for wants_dir in enabled[name]:
             entry = os.path.join(wants_dir, name)
             try:
+                # Review 15, minor (claim): enablement is
+                # existence-based — a wants entry counts whether it is
+                # a symlink (the production form) or a regular file
+                # (the synthetic-fixture form). Only symlinks can be
+                # aliases or masks, so those checks are symlink-only;
+                # a non-symlink entry is simply "enabled", never
+                # "unverifiable".
+                if _is_masked_link(entry):
+                    fail(
+                        f"monotonic-classified {name} is masked via {entry} "
+                        "(symlink to /dev/null — unmask or reclassify first)"
+                    )
                 if os.path.islink(entry):
                     target = os.readlink(entry)
                     if os.path.basename(target.rstrip("/")) not in (name,):
@@ -521,9 +582,61 @@ for name in sorted(static | {fetch_default}):
             f"skeleton timer {name} enabled but has no unit file in the image "
             "(dangling enablement — restore the unit file or drop the enablement first)"
         )
+    else:
+        # Review 15, item-3: a masked static timer can never fire —
+        # fail, never bless a dead schedule as "classified".
+        for unit_dir in unit_dirs:
+            _p = os.path.join(unit_dir, name)
+            try:
+                if os.path.islink(_p) and os.readlink(_p) == "/dev/null":
+                    fail(
+                        f"skeleton timer {name} is masked at {_p} "
+                        "(symlink to /dev/null — unmask or drop the enablement first)"
+                    )
+            except OSError as exc:
+                fail(f"cannot read link {_p}: {exc}")
+        for wants_dir in enabled.get(name, []):
+            _e = os.path.join(wants_dir, name)
+            try:
+                if os.path.islink(_e) and os.readlink(_e) == "/dev/null":
+                    fail(
+                        f"skeleton timer {name} is masked via {_e} "
+                        "(symlink to /dev/null — unmask or drop the enablement first)"
+                    )
+            except OSError as exc:
+                fail(f"cannot read enablement link {_e}: {exc}")
 for name in sorted(targets):
     if name not in enabled:
         print(f"finalize:   distro target not enabled (probe-safe): {name}")
+    else:
+        # Review 15, minor: an ENABLED distro target must resolve to
+        # a real unit file — a dangling or masked entity is
+        # unverifiable, fail loud instead of riding as "classified".
+        if has_oncalendar(name) is None:
+            fail(
+                f"distro target {name} enabled but has no unit file in the image "
+                "(dangling enablement — restore the unit file or drop the enablement first)"
+            )
+        for unit_dir in unit_dirs:
+            _p = os.path.join(unit_dir, name)
+            try:
+                if os.path.islink(_p) and os.readlink(_p) == "/dev/null":
+                    fail(
+                        f"distro target {name} is masked at {_p} "
+                        "(symlink to /dev/null — unmask or drop the enablement first)"
+                    )
+            except OSError as exc:
+                fail(f"cannot read link {_p}: {exc}")
+        for wants_dir in enabled.get(name, []):
+            _e = os.path.join(wants_dir, name)
+            try:
+                if os.path.islink(_e) and os.readlink(_e) == "/dev/null":
+                    fail(
+                        f"distro target {name} is masked via {_e} "
+                        "(symlink to /dev/null — unmask or drop the enablement first)"
+                    )
+            except OSError as exc:
+                fail(f"cannot read enablement link {_e}: {exc}")
 if unclassified_wallclock:
     fail(
         "wall-clock timer(s) enabled in the image without a "

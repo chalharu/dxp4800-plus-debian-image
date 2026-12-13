@@ -213,12 +213,15 @@ check_root_btrfs() {
 # POOLS for the boot health gate, MOUNTPOINT_DIRS for site-owned mountpoint
 # skeleton directories, NETWORK_DIR for site .network files installed into
 # the slot, TIMEZONE for the slot clock, HOSTNAME for the slot hostname).
-# Lives outside this repo.
-POOLS=""
-MOUNTPOINT_DIRS=""
-NETWORK_DIR=""
-TIMEZONE=""
-HOSTNAME=""
+# Lives outside this repo. Review 15, item-4: the deployer honors the
+# environment (converge passes TIMEZONE/MOUNTPOINT_DIRS that way) — an
+# explicit --config file wins when it sets a value (sourced after, so a
+# set value overwrites the environment; an unset value keeps it).
+POOLS="${POOLS:-}"
+MOUNTPOINT_DIRS="${MOUNTPOINT_DIRS:-}"
+NETWORK_DIR="${NETWORK_DIR:-}"
+TIMEZONE="${TIMEZONE:-}"
+HOSTNAME="${HOSTNAME:-}"
 SIGN_ARGS=()
 if [[ -n "${CONFIG}" ]]; then
     [[ -f "${CONFIG}" ]] || { echo "error: config file not found: ${CONFIG}" >&2; exit 2; }
@@ -490,7 +493,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "  [dry-run] no MOUNTPOINT_DIRS declared; no skeleton dirs created"
     fi
     if [[ -n "${TIMEZONE}" ]]; then
-        echo "  [dry-run] set ${TARGET_SUBVOL}/etc/localtime -> ../usr/share/zoneinfo/${TIMEZONE} (validated against the slot zoneinfo; topmount rewrite canonical)"
+        echo "  [dry-run] set ${TARGET_SUBVOL}/etc/localtime -> /usr/share/zoneinfo/${TIMEZONE} (validated against the slot zoneinfo; absolute link, topmount rewrite canonical)"
     else
         echo "  [dry-run] no TIMEZONE declared; slot keeps the image default"
     fi
@@ -729,12 +732,20 @@ seed_slot_hostid "${MNT}/@persist"
 # early-config/converge (no base redeploy); the bake is the initial value
 # for diskless boots. TIMEZONE empty keeps the image default.
 if [[ -n "${TIMEZONE}" ]]; then
-    echo "==> setting slot timezone to ${TIMEZONE} (direct symlink; topmount rewrite canonical)"
+    echo "==> setting slot timezone to ${TIMEZONE} (direct absolute symlink)"
     ZONEINFO="${MNT}/${TARGET_SUBVOL}/usr/share/zoneinfo/${TIMEZONE}"
     [[ -e "${ZONEINFO}" && ! -d "${ZONEINFO}" ]] \
         || { echo "error: zoneinfo '${TIMEZONE}' missing in the deployed slot (${ZONEINFO} absent)" >&2; exit 1; }
     rm -f "${MNT}/${TARGET_SUBVOL}/etc/localtime"
-    ln -s "../usr/share/zoneinfo/${TIMEZONE}" "${MNT}/${TARGET_SUBVOL}/etc/localtime"
+    # Review 15, minor: the bake is the absolute zoneinfo link (the
+    # same canonical form converge verifies: readlink must equal
+    # /usr/share/zoneinfo/<zone>), never a relative ../ form.
+    ln -s "/usr/share/zoneinfo/${TIMEZONE}" "${MNT}/${TARGET_SUBVOL}/etc/localtime"
+    # Review 15, minor: read the bake back — a mis-linked clock must
+    # fail the deploy, never ride silently into a sealed slot.
+    _baked="$(readlink "${MNT}/${TARGET_SUBVOL}/etc/localtime" 2>/dev/null || true)"
+    [[ "${_baked}" == "/usr/share/zoneinfo/${TIMEZONE}" ]] \
+        || { echo "error: slot timezone bake read-back mismatch (readlink='${_baked}', want='/usr/share/zoneinfo/${TIMEZONE}')" >&2; exit 1; }
 fi
 if (( ${#NET_FILES[@]} > 0 )); then
     echo "==> installing site network files (${#NET_FILES[@]} file(s))"
@@ -915,6 +926,11 @@ printf '# no default: newest generation-ordered entry auto-boots (fallback-safe)
 
 echo "==> sealing slot read-only"
 btrfs property set -ts "${MNT}/${TARGET_SUBVOL}" ro true
+# Review 15, minor: read the seal back — a flag that did not stick
+# must fail the deploy, never ride silently into a "sealed" slot.
+_sealed="$(btrfs property get -ts "${MNT}/${TARGET_SUBVOL}" ro 2>/dev/null || true)"
+[[ "${_sealed}" == *"ro=true"* ]] \
+    || { echo "error: slot seal read-back mismatch (${_sealed:-get failed}; flag did not stick)" >&2; exit 1; }
 
 echo ""
 echo "Slot ${SLOT} deployed. Reboot to try it: with ${TRIES} counted attempts,"
