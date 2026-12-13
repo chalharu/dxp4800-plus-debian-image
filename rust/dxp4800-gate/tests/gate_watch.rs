@@ -1,0 +1,251 @@
+//! Fixture tests for the gate watcher, ported from
+//! `tests/gate-watch-fixture.sh`.
+//!
+//! Hermetic: temp log, cursor, and stub sender; the binary under test is
+//! the built `gate-watch`. Exit nonzero on the first failure (cargo
+//! harnesses report it the same way).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_gate-watch"))
+}
+
+struct Harness {
+    dir: PathBuf,
+    log: PathBuf,
+    cursor: PathBuf,
+    calls: PathBuf,
+}
+
+impl Harness {
+    fn fresh(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "gate-watch-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sender = dir.join("sender");
+        fs::write(
+            &sender,
+            "#!/usr/bin/env bash\necho \"sender $*\" >> \"$CALLS\"\nexit \"${STUB_RC:-0}\"\n"
+                .replace("$CALLS", &dir.join("calls").to_string_lossy()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sender, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Self {
+            log: dir.join("gate.jsonl"),
+            cursor: dir.join("cursor.json"),
+            calls: dir.join("calls"),
+            dir,
+        }
+    }
+
+    fn rec(&self, result: &str, reason: &str, degraded: bool, source: &str) {
+        use std::fmt::Write as _;
+        let mut line = String::new();
+        write!(
+            line,
+            "{{\"schema\": 1, \"ts\": \"2026-12-12T00:00:00Z\", \"slot\": \"a\", \"counted\": false, \"tries_remaining\": null, \"result\": \"{result}\", \"reason\": \"{reason}\", \"source\": \"{source}\", \"degraded\": {degraded}, \"generation\": null, \"pools\": {{}}, \"auto_reboot_scheduled\": false, \"grace_secs\": 60}}\n"
+        )
+        .unwrap();
+        let mut fh = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .unwrap();
+        use std::io::Write as _;
+        fh.write_all(line.as_bytes()).unwrap();
+    }
+
+    fn set_cursor(&self, index: u64, pending: bool) {
+        fs::write(
+            &self.cursor,
+            format!("{{\"index\": {index}, \"pending\": {pending}}}\n"),
+        )
+        .unwrap();
+    }
+
+    fn run(&self, stub_rc: Option<&str>) -> (i32, String) {
+        let mut cmd = Command::new(bin());
+        cmd.arg("--log")
+            .arg(&self.log)
+            .arg("--cursor")
+            .arg(&self.cursor)
+            .arg("--sender")
+            .arg(self.dir.join("sender"));
+        if let Some(rc) = stub_rc {
+            cmd.env("STUB_RC", rc);
+        }
+        let out = cmd.output().unwrap();
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        (out.status.code().unwrap_or(99), text)
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(&self.calls).unwrap_or_default()
+    }
+
+    fn cursor_index(&self) -> u64 {
+        let text = fs::read_to_string(&self.cursor).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        v["index"].as_u64().unwrap()
+    }
+}
+
+fn clear(h: &Harness) {
+    let _ = fs::remove_file(&h.log);
+    let _ = fs::remove_file(&h.cursor);
+    let _ = fs::remove_file(&h.calls);
+}
+
+#[test]
+fn mixed_window_mails_degraded_and_holds_fail() {
+    let h = Harness::fresh("mixed");
+    clear(&h);
+    h.rec("pass", "early-config: applied generation gen-1", false, "early-config");
+    h.rec("pass", "early-config: no usable system-persist generation", true, "early-config");
+    h.rec("fail", "no usable system-persist generation with a declaration present", false, "boot-complete");
+    h.set_cursor(1, false);
+    let (rc, _out) = h.run(None);
+    assert_eq!(rc, 0);
+    assert!(
+        h.calls().contains("degraded boot (image defaults"),
+        "degraded story not mailed from mixed window: {}",
+        h.calls()
+    );
+    assert_eq!(h.cursor_index(), 2, "cursor must stop before the pending FAIL");
+}
+
+#[test]
+fn pending_fail_recovers_on_later_pass() {
+    let h = Harness::fresh("recover");
+    clear(&h);
+    h.rec("pass", "early-config: applied generation gen-1", false, "early-config");
+    h.rec("pass", "early-config: no usable system-persist generation", true, "early-config");
+    h.rec("fail", "no usable system-persist generation with a declaration present", false, "boot-complete");
+    h.set_cursor(1, false);
+    h.run(None);
+    h.rec("pass", "blessed via systemd-bless-boot", false, "boot-complete");
+    let (rc, _out) = h.run(None);
+    assert_eq!(rc, 0);
+    assert!(h.calls().contains("recovered on slot a"), "pending FAIL lost its rollback mail");
+    assert_eq!(h.cursor_index(), 4);
+}
+
+#[test]
+fn degraded_alone_mails() {
+    let h = Harness::fresh("alone");
+    clear(&h);
+    h.rec("pass", "early-config: no usable system-persist generation", true, "early-config");
+    h.set_cursor(0, false);
+    h.run(None);
+    assert!(h.calls().contains("degraded boot (image defaults"), "degraded-alone: story not mailed");
+    assert_eq!(h.cursor_index(), 1);
+}
+
+#[test]
+fn fail_only_holds_quietly() {
+    let h = Harness::fresh("failonly");
+    clear(&h);
+    h.rec("fail", "cannot import ZFS pool 'tank'", false, "boot-complete");
+    h.set_cursor(0, false);
+    h.run(None);
+    assert!(h.calls().is_empty(), "fail-only: must not mail while holding");
+    assert_eq!(h.cursor_index(), 0);
+}
+
+#[test]
+fn sender_death_holds_everything() {
+    let h = Harness::fresh("senderdeath");
+    clear(&h);
+    h.rec("pass", "early-config: no usable system-persist generation", true, "early-config");
+    h.rec("fail", "no usable system-persist generation with a declaration present", false, "boot-complete");
+    h.set_cursor(0, false);
+    let (rc, out) = h.run(Some("2"));
+    assert_eq!(rc, 0);
+    assert!(!h.calls().is_empty(), "sender-death: stub must record the attempt");
+    assert_eq!(h.cursor_index(), 0);
+    assert!(
+        out.contains("cursor held") || out.contains("died before enqueue"),
+        "sender-death: no hold diagnosis: {out}"
+    );
+}
+
+#[test]
+fn pre_fail_degraded_mails_once_and_counts_both() {
+    let h = Harness::fresh("prefail");
+    clear(&h);
+    h.rec("fail", "cannot import ZFS pool 'tank'", false, "boot-complete");
+    h.rec("pass", "early-config: no usable system-persist generation", true, "early-config");
+    h.rec("fail", "no usable system-persist generation with a declaration present", false, "boot-complete");
+    h.set_cursor(0, false);
+    h.run(None);
+    assert!(
+        h.calls().contains("degraded boot (image defaults"),
+        "pre-fail: degraded story not mailed from mixed window"
+    );
+    assert_eq!(h.cursor_index(), 0, "pre-fail: cursor must hold for the pending fails");
+    // Second run with no new records must not re-mail.
+    h.run(None);
+    let subjects = h.calls().matches("--subject DXP4800 gate: degraded").count();
+    assert_eq!(subjects, 1, "pre-fail: degraded story mailed twice");
+    assert_eq!(h.cursor_index(), 0);
+    // The later pass recovers with BOTH fails counted.
+    h.rec("pass", "blessed via systemd-bless-boot", false, "boot-complete");
+    h.run(None);
+    assert!(h.calls().contains("recovered on slot a"), "pre-fail: pending fails lost their rollback mail");
+    assert!(h.calls().contains("failed boots: 2"), "pre-fail: rollback must count both fails");
+    assert_eq!(h.cursor_index(), 4);
+}
+
+#[test]
+fn limping_mirror_mails_mirror_subject() {
+    let h = Harness::fresh("mirror");
+    clear(&h);
+    h.rec(
+        "pass",
+        "early-config: applied generation gen-42 (root mirror limping: root btrfs mirror missing member(s) (single-lung boot))",
+        true,
+        "early-config",
+    );
+    h.rec("pass", "blessed via systemd-bless-boot", false, "boot-complete");
+    h.set_cursor(0, false);
+    let (rc, _out) = h.run(None);
+    assert_eq!(rc, 0);
+    assert!(
+        h.calls().contains("degraded boot (root mirror limping"),
+        "mirror-story: limping mirror must mail the mirror subject: {}",
+        h.calls()
+    );
+    assert_eq!(h.cursor_index(), 2);
+}
+
+#[test]
+fn dry_run_evaluates_without_persisting() {
+    let h = Harness::fresh("dryrun");
+    clear(&h);
+    h.rec("pass", "early-config: no usable system-persist generation", true, "early-config");
+    let out = Command::new(bin())
+        .arg("--log")
+        .arg(&h.log)
+        .arg("--cursor")
+        .arg(h.dir.join("no-such-cursor.json"))
+        .arg("--sender")
+        .arg(h.dir.join("sender"))
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("no cursor yet (dry-run: evaluating without persisting)"), "{text}");
+    assert!(text.contains("would send subject=") && text.contains("degraded boot"), "{text}");
+    assert!(!h.dir.join("no-such-cursor.json").exists(), "dry-run must not persist a cursor");
+}

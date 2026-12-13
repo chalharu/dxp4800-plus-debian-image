@@ -1,0 +1,24 @@
+[package]
+name = "dxp4800-tools"
+version = "0.1.0"
+edition = "2024"
+description = "Host/CI tools (Rust port of builder/repack_initrd.py, tools/check-image-prereqs.py, tools/sbom-generate.py)"
+license = "Apache-2.0"
+
+[[bin]]
+name = "dxp4800-repack-initrd"
+path = "src/bin/repack_initrd.rs"
+
+[[bin]]
+name = "dxp4800-check-image-prereqs"
+path = "src/bin/check_image_prereqs.rs"
+
+[[bin]]
+name = "dxp4800-sbom-generate"
+path = "src/bin/sbom_generate.rs"
+
+[dependencies]
+dxp4800-core = { path = "../dxp4800-core" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+regex = "=1.13.2"

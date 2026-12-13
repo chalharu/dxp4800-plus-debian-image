@@ -1,3 +1,10 @@
 [workspace]
-resolver = "2"
-members = ["dxp4800-outbox"]
+resolver = "3"
+members = [
+    "dxp4800-core",
+    "dxp4800-outbox",
+    "dxp4800-gate",
+    "dxp4800-notify",
+    "dxp4800-site",
+    "dxp4800-tools",
+]

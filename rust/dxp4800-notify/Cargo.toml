@@ -1,0 +1,23 @@
+[package]
+name = "dxp4800-notify"
+version = "0.1.0"
+edition = "2024"
+description = "Single notify sender + Gmail OAuth helper (Rust port of site-services/notify/notify-send and gmail-auth.py)"
+license = "Apache-2.0"
+
+[[bin]]
+name = "notify-send"
+path = "src/bin/notify_send.rs"
+
+[[bin]]
+name = "gmail-auth"
+path = "src/bin/gmail_auth.rs"
+
+[dependencies]
+dxp4800-core = { path = "../dxp4800-core" }
+dxp4800-outbox = { path = "../dxp4800-outbox" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+time = { version = "=0.3.55", features = ["formatting"] }
+ureq = "=3.6.0"
+base64 = "=0.23.1"

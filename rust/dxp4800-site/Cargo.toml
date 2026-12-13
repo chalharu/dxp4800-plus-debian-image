@@ -1,0 +1,27 @@
+[package]
+name = "dxp4800-site"
+version = "0.1.0"
+edition = "2024"
+description = "Site YAML schema, app contracts, generation renderer, snapshot fetcher and converger (Rust port of updater/site_*.py)"
+license = "Apache-2.0"
+
+[[bin]]
+name = "dxp4800-site-converge"
+path = "src/bin/site_converge.rs"
+
+[[bin]]
+name = "dxp4800-site-fetch"
+path = "src/bin/site_fetch.rs"
+
+[dependencies]
+dxp4800-core = { path = "../dxp4800-core" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+serde-saphyr = "=3.0.0"
+regex = "=1.13.2"
+ureq = "=3.6.0"
+flate2 = "=1.1.11"
+tar = "=0.4.46"
+libc = "=0.2.191"
+base64 = "=0.23.1"
+time = { version = "=0.3.55", features = ["formatting"] }
