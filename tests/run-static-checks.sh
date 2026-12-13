@@ -28,7 +28,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
             tests/qemu-gitops-9c-test.sh tests/qemu-gitops-9a-test.sh \
-            tests/qemu-gitops-9b-test.sh \
+            tests/qemu-gitops-9b-test.sh tests/qemu-degraded-root-test.sh \
             tests/run-static-checks.sh \
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
             tests/smart-collect-fixture.sh tests/gate-watch-fixture.sh \
@@ -1659,6 +1659,8 @@ check_grep tests/qemu-gitops-test.sh 'REAL converge/generate/early-boot code' "g
 check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops test proves all nine scenarios"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop test"
 check_grep .github/workflows/ci.yml 'needs: \[build\]' "gitops test job gates on the OS build"
+check_grep .github/workflows/ci.yml 'qemu-degraded-root-test' "ci runs the single-lung root QEMU test (alpha.15 item-1)"
+check_grep tests/qemu-degraded-root-test.sh 'Some devices missing' "degraded-root test reads back the limping mirror (no silent success)"
 check_grep installer/install.sh 'generation-ordered UKI' "installer describes the generation-ordered boot selection"
 # Pipefail trap: `producer | grep -q/-m/-L` reads as failure when grep quits
 # early (SIGPIPE 141 on the producer; linter-service flags it as SC2337).

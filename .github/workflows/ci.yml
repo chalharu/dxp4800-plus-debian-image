@@ -1000,6 +1000,110 @@ jobs:
           name: qemu-serial-deployed
           path: qemu-artifacts/
           retention-days: 14
+  qemu-degraded-root:
+    name: QEMU single-lung root boot (T2/T3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-host-release
+          path: artifacts
+      - name: Prepare apt cache directory
+        # Runner-owned dir (not /var/cache): a /var/cache save fails on the
+        # root-owned partial/ subdir the install creates.
+        run: mkdir -p "${HOME}/.cache/apt-archives"
+      - name: Restore apt package cache
+        # Release safety (zizmor cache-poisoning): tag builds publish from
+        # these artifacts, so they never touch a cache another ref could have
+        # written. The step-level `if:` skips the step entirely on tags at
+        # runtime; the `lookup-only` expression is the audit's model of the
+        # same rule (it only understands the action input, not step
+        # conditions): on a tag push it evaluates to true, i.e. caching
+        # disabled. On branches/PRs it is false and the cache works normally.
+        # Static key (bump v1 when a package list changes): hashing this
+        # file would bust the cache on every CI comment/timeout tweak.
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-v1
+          restore-keys: |
+            apt-debs-${{ runner.os }}-
+      - name: Install QEMU test dependencies
+        # Minimal set for the degraded-root harness: qemu+ovmf to boot,
+        # fdisk (sfdisk) to partition, btrfs-progs + dosfstools (mkfs.vfat)
+        # for the two-disk RAID1 setup, openssh-client for the admin-login
+        # proofs, systemd-boot-efi for the bootloader binaries the harness
+        # copies onto both ESP members, systemd-ukify + binutils (objcopy)
+        # because update.sh builds the slot UKI on the host, python3 for
+        # guest-state parsing. .debs land in the runner-owned cache dir
+        # (cached across runs); re-chown afterwards so the tar-as-runner
+        # save can read them.
+        run: |
+          sudo apt-get update
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi \
+            binutils python3
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: QEMU single-lung root boot (T2/T3)
+        # Alpha.15 item-1: two-disk btrfs-RAID1 root, then boot with each
+        # disk alone (plus a partitionless witness disk, the T2 shape).
+        # Proves unmanned completion, SSH reachability, the degraded mount
+        # option, and the limping-mirror read-back per side. Boots three
+        # guests (control + lung-a + lung-b); the download stays untouched
+        # (re-verified by SHA256SUMS at publish time).
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          tars=(artifacts/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in artifacts/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/degraded-tar.sums \
+            || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
+          echo "testing single-lung root boot from ${TARBALL}"
+          ./tests/qemu-degraded-root-test.sh --tar "${TARBALL}" \
+            --sha256 /tmp/degraded-tar.sums --side both --timeout 480
+          rm -f /tmp/degraded-tar.sums
+      - name: Upload QEMU serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: qemu-serial-degraded-root
+          path: qemu-artifacts/
+          retention-days: 14
   qemu-hostid:
     name: QEMU host identity (A/B) test
     runs-on: ubuntu-24.04
@@ -1729,6 +1833,7 @@ jobs:
       - build
       - qemu-boot-md
       - qemu-deployed
+      - qemu-degraded-root
       - qemu-hostid
       - qemu-gitops
       - qemu-gitops-9a
