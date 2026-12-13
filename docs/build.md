@@ -143,19 +143,27 @@ the scanner is armed (`tests/fixtures/trivy-negative/`). Details in
 The tarball guarantees under `boot/`:
 
 - `vmlinuz-<kver>` (exactly one kernel; the build fails otherwise),
-- the initrd EITHER as a loose `boot/initrd.img-<kver>` OR only inside
-  the bundled UKI `boot/EFI/Linux/dxp4800-host-<kver>.efi` (its `.initrd`
-  section; the bundled `.cmdline` is the raw-image console default,
-  never slot boot parameters).
+- the loose initrd `boot/initrd.img-<kver>` (always present since
+  alpha.15 item-5; CI inserts it alongside the slot UKIs below),
+- the per-slot CI-built UKIs `boot/EFI/Linux/dxp4800-slot-a.efi` and
+  `dxp4800-slot-b.efi`, built by CI (`update.sh --emit-slot-ukis`)
+  from the same kernel+initrd with the slot command line
+  (`root=LABEL=dxp4800-root rootflags=subvol=@slot-<x>,degraded ro
+  console=tty0 console=ttyS0,115200n8 panic=60`) and the slot
+  os-release — plus the initrd-only files the mkosi default-initrd
+  cannot inherit (btrfs gate lift, unmanned emergency reboot, sr
+  blacklist), injected by the emit step and verified by re-listing.
+  The bundled `boot/EFI/Linux/dxp4800-host-<kver>.efi` remains as the
+  raw-image console UKI (its `.cmdline` is the console default, never
+  slot boot params).
 
-The updater always builds the slot UKI from a loose kernel+initrd pair
-with the slot command line (`root=LABEL=dxp4800-root
-rootflags=subvol=@slot-<x>,degraded ro console=tty0
-console=ttyS0,115200n8 ...`): when no loose initrd ships,
-it extracts `.initrd` from the bundled UKI with
-`objcopy -O binary --only-section=.initrd` (needs `binutils` on the
-deploying host) and fails loudly when neither source exists — including
-in `--dry-run`, which reports the detected source.
+The updater verifies the tarball by checksum, extracts the prebuilt
+slot UKI for the target slot plus the loose kernel+initrd into the
+slot's `/boot`, copies the UKI onto the ESP with the per-deploy
+generation filename — and never runs ukify/objcopy (the host image
+carries neither; the CI runner keeps its own for emission). QEMU
+deploys from this exact tarball, so the verified bytes are the booted
+bytes.
 
 ### Why root stays by-label (alpha.15 item-1 decision)
 
@@ -175,14 +183,14 @@ fix lifts the gate for our label
 ## Image contents (thin host)
 
 Kernel (`linux-image-amd64`), systemd + networkd/resolved, systemd-boot
-(incl. `systemd-bless-boot` for A/B boot assessment) + `ukify`, `mdadm`,
+(incl. `systemd-bless-boot` for A/B boot assessment), `mdadm`,
 `btrfs-progs`, OpenZFS userspace (`zfsutils-linux`) with kernel modules
 built at image-build time (from `zfs-dkms` sources + headers as
 build-only inputs, like the `it87` module below — no compiler, dkms, or
 headers ship in the image; `WithRecommends=no` keeps the toolchain
-Recommends chain out), `binutils` (`objcopy`: the updater extracts
-`.initrd` from the bundled UKI on the main deploy path, and the deploying
-host IS this image once it runs — the alpha.7 gap), `zfs-zed` (the host
+Recommends chain out — and since alpha.15 item-5 no `ukify`/`binutils`
+either: the host installs CI-built slot UKIs verbatim, never
+rebuilding), `zfs-zed` (the host
 ZED; its zedlets ship in this image under site-services/notify/zedlets —
 the private site repo is data-only and holds no executable zedlets — plus an
 empty local `dxp4800-zfs-modules` stub providing the virtual

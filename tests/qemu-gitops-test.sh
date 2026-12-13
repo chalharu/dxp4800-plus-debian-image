@@ -232,7 +232,7 @@ if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
 "${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot a --image "${TAR}" \
     "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" --tries 3 \
     --config "${WORK}/site-tz.conf" \
-    --cmdline-extra "modprobe.blacklist=sr_mod,cdrom" --yes
+    --yes
 
 BOOTX64_SRC="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 [[ -f "${BOOTX64_SRC}" ]] || { echo "error: ${BOOTX64_SRC} missing (install package 'systemd-boot-efi')" >&2; exit 1; }

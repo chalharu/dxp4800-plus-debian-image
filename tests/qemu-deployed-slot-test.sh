@@ -163,7 +163,7 @@ printf 'MOUNTPOINT_DIRS="/mnt/tank"\nTIMEZONE="Asia/Tokyo"\nNETWORK_DIR="%s"\nHO
     "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" \
     --ssh-key "${ADMIN_PUB}" --admin-user admin --tries 3 \
     --config "${WORK}/site-update.conf" \
-    --cmdline-extra "modprobe.blacklist=sr_mod,cdrom" --yes
+    --yes
 
 # Bootloader binaries: on hardware installer/install.sh lays these from the
 # host systemd-boot-efi package (bootctl cannot drive md); the harness does

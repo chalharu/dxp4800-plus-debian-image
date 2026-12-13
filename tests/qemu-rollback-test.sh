@@ -228,16 +228,15 @@ EOF
 ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q
 ADMIN_PUB="${WORK}/admin.pub"
 
-deploy_slot() { # $1 = a|b ; $2 = site-update.conf path; $3 = extra cmdline-extra
-    local slot="$1" conf="$2" extra="$3"
-    shift 3
+deploy_slot() { # $1 = a|b ; $2 = site-update.conf path
+    local slot="$1" conf="$2"
+    shift 2
     SHA_ARGS=()
     if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
     "${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot "${slot}" --image "${TAR}" \
         "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" \
         --ssh-key "${ADMIN_PUB}" --admin-user admin --tries "${TRIES}" \
-        --config "${conf}" \
-        --cmdline-extra "modprobe.blacklist=sr_mod,cdrom${extra:+ ${extra}}" --yes
+        --config "${conf}" --yes
 }
 
 intrude_slot() { # $1 = slot; test-only DHCP + timeouts + boot-gate.conf ($2 = file content or empty to skip)
@@ -352,11 +351,11 @@ scenario_a() {
     setup_disk
     # slot-a stays healthy (no POOLS: gate skips ZFS, blesses on boot).
     printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > "${WORK}/site-a.conf"
-    deploy_slot a "${WORK}/site-a.conf" ""
+    deploy_slot a "${WORK}/site-a.conf"
     # slot-b points at a pool that cannot exist: the import branch fails
     # deterministically (same branch as the hostid-mismatch field failure).
     printf 'MOUNTPOINT_DIRS="/mnt/tank"\nPOOLS="dxp4800-no-such-pool"\n' > "${WORK}/site-b.conf"
-    deploy_slot b "${WORK}/site-b.conf" ""
+    deploy_slot b "${WORK}/site-b.conf"
     GATECONF="$(printf 'AUTO_REBOOT=1\nREBOOT_GRACE=%s\nEVENT_LOG=1\nIMPORT_BUDGET_SECS=15\n' "${GRACE}")"
     if [[ "${NEGATE}" == "autoreboot-off" ]]; then
         GATECONF="$(printf 'AUTO_REBOOT=0\nREBOOT_GRACE=%s\nEVENT_LOG=1\nIMPORT_BUDGET_SECS=15\n' "${GRACE}")"
@@ -557,12 +556,12 @@ scenario_b() {
     echo "=== scenario B: kernel panic must roll back to slot-a ==="
     setup_disk
     printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > "${WORK}/site-a.conf"
-    deploy_slot a "${WORK}/site-a.conf" ""
+    deploy_slot a "${WORK}/site-a.conf"
     printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > "${WORK}/site-b.conf"
     # panic=5: the test knob (last cmdline value wins over the image
     # default panic=60). Unmanned emergency recovery comes from the
     # image's emergency.service drop-in, not the cmdline.
-    deploy_slot b "${WORK}/site-b.conf" "panic=5"
+    deploy_slot b "${WORK}/site-b.conf"
     GATECONF="$(printf 'AUTO_REBOOT=1\nREBOOT_GRACE=%s\nEVENT_LOG=1\nIMPORT_BUDGET_SECS=15\n' "${GRACE}")"
     intrude_slot a "${GATECONF}"
     intrude_slot b "${GATECONF}"
@@ -716,10 +715,10 @@ scenario_c() {
     # Slot-a healthy (no POOLS): will be blessed to simulate the previously
     # blessed slot from hardware T1.
     printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > "${WORK}/site-a.conf"
-    deploy_slot a "${WORK}/site-a.conf" ""
+    deploy_slot a "${WORK}/site-a.conf"
     # Slot-b SAME tarball (same upstream version) with a failing gate.
     printf 'MOUNTPOINT_DIRS="/mnt/tank"\nPOOLS="dxp4800-no-such-pool"\n' > "${WORK}/site-b.conf"
-    deploy_slot b "${WORK}/site-b.conf" ""
+    deploy_slot b "${WORK}/site-b.conf"
     GATECONF="$(printf 'AUTO_REBOOT=1\nREBOOT_GRACE=%s\nEVENT_LOG=1\nIMPORT_BUDGET_SECS=15\n' "${GRACE}")"
     intrude_slot a "${GATECONF}"
     intrude_slot b "${GATECONF}"

@@ -19,8 +19,8 @@ installer/    install.sh --disk1 --disk2 [--image] [--ssh-key]
    |  optionally calls updater/ to populate @slot-a
    v
 updater/      update.sh --slot auto --image <tar>
-              deploys tarball into inactive slot, builds UKI with ukify,
-              switches loader default, seals slot read-only
+              deploys tarball into inactive slot, installs the CI-built
+              slot UKI, switches loader default, seals slot read-only
 ```
 
 ## A/B slots and rollback

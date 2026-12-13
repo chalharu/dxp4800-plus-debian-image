@@ -242,6 +242,41 @@ jobs:
           # mkosi cache, which actions/cache saves as the runner user) back.
           sudo chown -R "$(id -u):$(id -g)" out/ mkosi-cache/ 2>/dev/null || \
             sudo chown -R "$(id -u):$(id -g)" out/
+      - name: Build slot UKIs and complete the tarball (alpha.15 item-5)
+        # CI builds the per-slot UKIs from the tarball's kernel+initrd
+        # (update.sh --emit-slot-ukis: same cmdline/osrel code the old
+        # host build used, now frozen at CI time) and inserts them plus
+        # the loose initrd into the tarball — the host verifies the
+        # tarball checksum and copies, never rebuilds. The initrd is
+        # repacked with the initrd-only files (btrfs gate lift, unmanned
+        # emergency reboot, sr blacklist) that the mkosi default-initrd
+        # sub-image cannot inherit from the main skeleton (scope=local).
+        # QEMU deploys from this exact tarball, so the verified bytes are
+        # the booted bytes.
+        run: |
+          set -euo pipefail
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          command -v ukify >/dev/null || sudo apt-get install -y systemd-ukify
+          command -v objcopy >/dev/null || sudo apt-get install -y binutils
+          ./updater/update.sh --image "${TARBALL}" --emit-slot-ukis /tmp/slot-ukis
+          ls -l /tmp/slot-ukis/
+          [[ -s /tmp/slot-ukis/dxp4800-slot-a.efi && -s /tmp/slot-ukis/dxp4800-slot-b.efi ]] \
+            || { echo "error: slot UKI emission failed" >&2; exit 1; }
+          ls /tmp/slot-ukis/initrd.img-* >/dev/null \
+            || { echo "error: loose initrd not emitted" >&2; exit 1; }
+          mkdir -p /tmp/tarball-edit
+          tar -xzf "${TARBALL}" -C /tmp/tarball-edit
+          mkdir -p /tmp/tarball-edit/boot/EFI/Linux
+          cp /tmp/slot-ukis/dxp4800-slot-a.efi /tmp/slot-ukis/dxp4800-slot-b.efi \
+            /tmp/tarball-edit/boot/EFI/Linux/
+          cp /tmp/slot-ukis/initrd.img-* /tmp/tarball-edit/boot/
+          (cd /tmp/tarball-edit && tar -czf "${GITHUB_WORKSPACE}/out/$(basename "${TARBALL}").new" ./)
+          mv "${GITHUB_WORKSPACE}/out/$(basename "${TARBALL}").new" "${TARBALL}"
+          tar -tzf "${TARBALL}" | grep -E "boot/EFI/Linux/dxp4800-slot-[ab]\.efi|boot/initrd\.img-" \
+            || { echo "error: slot UKIs / loose initrd missing after insert" >&2; exit 1; }
+          echo "tarball completed with CI-built slot UKIs + loose initrd"
       - name: Checksums
         # Hash exactly the release/handoff set: mkosi also emits split UKI
         # artifacts (.efi/.initrd/.vmlinuz) and a convenience symlink that
@@ -387,7 +422,7 @@ jobs:
           for f in usr/sbin/hdparm usr/sbin/sgdisk usr/sbin/fdisk usr/sbin/sfdisk \
                    usr/sbin/partprobe \
                    usr/sbin/zpool usr/bin/lsblk usr/sbin/blkid usr/sbin/blockdev \
-                   usr/bin/objcopy usr/sbin/zed usr/lib/systemd/systemd-logind \
+                   usr/sbin/zed usr/lib/systemd/systemd-logind \
                    usr/sbin/zgenhostid usr/bin/openssl usr/bin/python3 \
                    usr/bin/sops \
                    usr/bin/tar \
@@ -399,12 +434,34 @@ jobs:
             else
               echo "error: ${f} missing from ${TARBALL}" >&2
               echo "--- storage-tool entries actually in the tarball: ---" >&2
-              TOOL_RE='hdparm|sgdisk|fdisk|sfdisk|partprobe|zpool|lsblk|blkid|blockdev|objcopy|/zed$|systemd-logind|zgenhostid|zfs-import'
+              TOOL_RE='hdparm|sgdisk|fdisk|sfdisk|partprobe|zpool|lsblk|blkid|blockdev|/zed$|systemd-logind|zgenhostid|zfs-import'
               grep -E "${TOOL_RE}" /tmp/tar-list.txt >&2 || echo "(none)" >&2
               exit 1
             fi
           done
           echo "host operational tool set complete in ${TARBALL}"
+          # Alpha.15 item-5: the host never rebuilds UKIs — ukify and
+          # objcopy must NOT ship in the image (CI runner keeps its own
+          # for --emit-slot-ukis; the updater has no objcopy fallback
+          # anymore). Their presence is a thin-host violation.
+          for f in usr/bin/ukify usr/bin/objcopy; do
+            if grep -qE "(^|\./)${f}$" /tmp/tar-list.txt; then
+              echo "error: ${f} ships in ${TARBALL} (must not: item-5 thin host)" >&2
+              exit 1
+            fi
+          done
+          echo "thin host verified: no ukify, no objcopy in ${TARBALL}"
+          # Alpha.15 item-5 /boot contract: the tarball carries the
+          # CI-built per-slot UKIs and the loose initrd the deploy
+          # installs verbatim (verified by the tarball checksum).
+          for f in boot/EFI/Linux/dxp4800-slot-a.efi boot/EFI/Linux/dxp4800-slot-b.efi; do
+            grep -qE "(^|\./)${f}$" /tmp/tar-list.txt \
+              || { echo "error: CI-built ${f} missing from ${TARBALL}" >&2; exit 1; }
+            echo "CI-built slot UKI present: ${f}"
+          done
+          grep -qE '(^|\./)boot/initrd\.img-' /tmp/tar-list.txt \
+            || { echo "error: loose boot/initrd.img-* missing from ${TARBALL}" >&2; exit 1; }
+          echo "loose slot initrd present in ${TARBALL}"
       - name: Verify Intel i915 firmware (alpha.15)
         # The N100 iGPU needs GuC + DMC (+HuC for QSV) from
         # firmware-intel-graphics; without them i915 wedges on init.
@@ -510,17 +567,17 @@ jobs:
           fi
           echo "zfs.ko present for kernel ${ZFSKVER} and indexed in modules.dep"
       - name: Verify no toolchain in image manifest
-        # The thin-host guarantee: no compiler, dkms, headers or packaging
-        # tools in the final image (they live in BuildPackages only, for
-        # mkosi.build). Fails the build if any banned package — or the
-        # zfs-dkms re-pull via the zfsutils-linux Recommends
+        # The thin-host guarantee: no compiler, dkms, headers, packaging
+        # tools, ukify or objcopy in the final image (they live in
+        # BuildPackages only, for mkosi.build, or on the CI runner for
+        # --emit-slot-ukis). Fails the build if any banned package — or
+        # the zfs-dkms re-pull via the zfsutils-linux Recommends
         # (zfs-modules | zfs-dkms) — lands in the payload tree.
-        # binutils is NOT banned: the updater extracts .initrd from the
-        # bundled UKI with objcopy on the main deploy path, and the
-        # deploying host IS this image once it runs (alpha.7 field lesson).
-        # One exception: gcc-<ver>-base is a hard dependency of libstdc++6 /
-        # libgcc-s1 (a metadata stub, not a compiler), so it stays; the
-        # tarball binary check below proves no compiler frontend ships.
+        # (Alpha.15 item-5: ukify/objcopy joined the ban — the host never
+        # rebuilds UKIs. One exception: gcc-<ver>-base is a hard
+        # dependency of libstdc++6 / libgcc-s1 (a metadata stub, not a
+        # compiler), so it stays; the tarball binary check below proves
+        # no compiler frontend ships.)
         run: |
           set -euo pipefail
           MANIFEST="out/manifest-tar.json"
@@ -530,7 +587,7 @@ jobs:
           python3 - "${MANIFEST}" <<'EOF'
           import json, re, sys
           banned = re.compile(
-              r'^(gcc|g\+\+|cpp|dkms|dpkg-dev|make|patch)(-.+)?$'
+              r'^(gcc|g\+\+|cpp|dkms|dpkg-dev|make|patch|binutils|systemd-ukify)(-.+)?$'
               r'|^linux-headers|^zfs-dkms$'
           )
           # Hard runtime stub (libstdc++6/libgcc-s1 depend on it), no
@@ -605,18 +662,16 @@ jobs:
           python3 -c "import json; json.load(open('out/sbom-${VERSION}.spdx.json')); print('SBOM JSON valid')"
       - name: Updater slot-apply test on current tarball
         # The deploy path the hardware bug came from: apply update.sh to the
-        # just-built tarball (current /boot layout, no loose initrd) and
-        # prove a slot UKI is generated. Runs on a loop-mounted btrfs file
+        # just-built tarball (current /boot layout: loose kernel+initrd and
+        # CI-built slot UKIs) and prove the prebuilt slot UKI is installed
+        # with a generation-ordered name. Runs on a loop-mounted btrfs file
         # plus a scratch ESP directory; the original artifacts stay untouched
         # (re-verified by SHA256SUMS at publish time).
-        # NOTE on the alpha.7 objcopy gap: this test deploys FROM the CI
-        # host, so host objcopy legitimately satisfies the updater's require
-        # gate here (same as a rescue stick on hardware). It can therefore
-        # never prove the IMAGE ships objcopy — the manifest step and the
-        # tarball tool step above are that proof. Keep the host fallback
-        # below for what it is (host tooling), not an image assertion.
         run: |
           set -euo pipefail
+          # Host objcopy stays for TEST-side inspection only (.osrel
+          # read-back below): the deploy itself never runs it anymore
+          # (alpha.15 item-5 — the host installs CI-built bytes).
           command -v objcopy >/dev/null || { sudo apt-get update && sudo apt-get install -y binutils; }
           command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing" >&2; exit 1; }
           tars=(out/dxp4800-host_*.tar.gz)
@@ -663,7 +718,7 @@ jobs:
           if grep -q '^default' "${ESPDIR}/loader/loader.conf"; then
             echo "error: loader.conf pins a default (fallback would loop on a bad slot)" >&2; exit 1;
           fi
-          echo "slot UKI generated from current tarball:"
+          echo "slot UKI installed from CI-built bytes:"
           ls -l "${ESPDIR}/EFI/Linux/"
           # Item 1: every fstab mountpoint must exist in the deployed slot
           # (a missing /persist broke SSH + firstboot on hardware while the
@@ -715,19 +770,16 @@ jobs:
         run: |
           set -euo pipefail
           command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing" >&2; exit 1; }
-          FIX="$(mktemp -d)"; mkdir -p "${FIX}/boot" "${FIX}/etc"
-          # Real kernel + bundled UKI from the just-built tarball: ukify
-          # scrapes the kernel version off --linux (a fake blob dies with
-          # "unknown file format"), and the updater takes the
-          # objcopy-from-bundled-UKI initrd path (no loose initrd ships).
-          tars=(out/dxp4800-host_*.tar.gz)
-          TARBALL="${tars[0]}"
-          # Shared listing (review 6, item-8) — see "List tarball contents once".
-          KFILE="$(grep -E '(^|\./)boot/vmlinuz-' /tmp/tar-list.txt | head -n 1)"
-          EFILE="$(grep -E '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' /tmp/tar-list.txt | head -n 1)"
-          [[ -n "${KFILE}" && -n "${EFILE}" ]] \
-            || { echo "error: no kernel + bundled UKI in ${TARBALL}" >&2; exit 1; }
-          tar -xzf "${TARBALL}" -C "${FIX}" "${KFILE}" "${EFILE}"
+          FIX="$(mktemp -d)"; mkdir -p "${FIX}/boot" "${FIX}/boot/EFI/Linux" "${FIX}/etc"
+          # Minimal fixture tarball in the CURRENT /boot contract
+          # (alpha.15 item-5): loose kernel + loose initrd + CI-built
+          # slot UKIs (fake bytes — the updater verifies presence and
+          # copies, never parses; the real bytes are proven by the
+          # slot-apply test above and every QEMU deploy).
+          echo kernel > "${FIX}/boot/vmlinuz-6.12.0-test"
+          echo initrd > "${FIX}/boot/initrd.img-6.12.0-test"
+          echo slotuki > "${FIX}/boot/EFI/Linux/dxp4800-slot-a.efi"
+          echo slotuki > "${FIX}/boot/EFI/Linux/dxp4800-slot-b.efi"
           # Minimal fstab: the updater guarantees every listed mountpoint
           # exists in the slot (and refuses a slot without fstab).
           printf 'LABEL=dxp4800-root  /persist  btrfs  defaults  0  0\n' > "${FIX}/etc/fstab"
@@ -1938,7 +1990,18 @@ jobs:
           # handoff itself was already verified against the build-time file).
           # OS assets only (alpha.13): tool images ship via GHCR, never
           # as Release tarballs (no combined SHA256SUMS coupling).
-          FILES=( "${TARBALL}" "${SBOM}" "manifest-${VERSION}.json" )
+          # Alpha.15 item-5: the CI-built slot UKIs ship as standalone
+          # assets too (same bytes as inside the tarball — audit/diff
+          # without unpacking 500 MB).
+          tar -xzf "dist/${TARBALL}" -C dist/ ./boot/EFI/Linux/dxp4800-slot-a.efi \
+            || { echo "error: cannot extract slot-a UKI from tarball" >&2; exit 1; }
+          tar -xzf "dist/${TARBALL}" -C dist/ ./boot/EFI/Linux/dxp4800-slot-b.efi \
+            || { echo "error: cannot extract slot-b UKI from tarball" >&2; exit 1; }
+          mv "dist/boot/EFI/Linux/dxp4800-slot-a.efi" "dist/dxp4800-slot-a_${VERSION}.efi"
+          mv "dist/boot/EFI/Linux/dxp4800-slot-b.efi" "dist/dxp4800-slot-b_${VERSION}.efi"
+          rm -rf dist/boot
+          FILES=( "${TARBALL}" "dxp4800-slot-a_${VERSION}.efi"
+            "dxp4800-slot-b_${VERSION}.efi" "${SBOM}" "manifest-${VERSION}.json" )
           if [[ "${SKIP_RAW}" != "true" ]]; then FILES+=( "${RAWZST}" ); fi
           (cd dist && sha256sum "${FILES[@]}" > SHA256SUMS && cat SHA256SUMS)
           TARBALL_SHA="$(awk '$2 ~ /\.tar\.gz$/ {print $1}' dist/SHA256SUMS | head -n 1)"
@@ -1973,6 +2036,9 @@ jobs:
 
           - \`dxp4800-host_${VERSION}.tar.gz\` — slot deployment payload
             (the updater input; plain \`.tar\` stays accepted)
+          - \`dxp4800-slot-a_${VERSION}.efi\`, \`dxp4800-slot-b_${VERSION}.efi\` —
+            CI-built per-slot UKIs (byte-identical to the tarball's
+            \`boot/EFI/Linux/\` copies; the updater installs these bytes verbatim)
           - Tool images (smart / iscsi / borg) ship via GHCR
             (\`ghcr.io/chalharu/dxp4800-<app>:<app-version>\`, digest-pinned
             in site.yaml); this Release carries no tool tarballs
@@ -1995,6 +2061,8 @@ jobs:
           VERSION="${VERSION:?VERSION not set by tag check}"
           ASSETS=(
             "dist/dxp4800-host_${VERSION}.tar.gz"
+            "dist/dxp4800-slot-a_${VERSION}.efi"
+            "dist/dxp4800-slot-b_${VERSION}.efi"
             dist/SHA256SUMS
             "dist/sbom-${VERSION}.spdx.json"
             "dist/manifest-${VERSION}.json"

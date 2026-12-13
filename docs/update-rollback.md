@@ -27,7 +27,9 @@ Stage the image's own snapshot `binutils` (plus its library dependencies)
 under `/persist` and prepend it to `PATH`/`LD_LIBRARY_PATH` for that one
 run — the same-snapshot debs unpacked, never installed. Once alpha.8
 runs, the host carries `objcopy` itself and later deploys need no
-staging. `--dry-run` prints every step without changing anything.
+staging. (Alpha.15 item-5 removes the objcopy/ukify need entirely:
+deploys install CI-built bytes, so post-item-5 hosts drop both tools.)
+`--dry-run` prints every step without changing anything.
 The root device auto-resolves from the running system (a booted btrfs
 subvolume reports `/dev/xxx[/@slot-y]`; the suffix is stripped, so a
 copied `findmnt` value also works as an explicit `--root-dev`) and is
@@ -83,21 +85,23 @@ extracts the tarball, ensures every fstab mountpoint plus every declared
 identity (network files, timezone link, hostname; `/etc/hosts` is aligned
 only when it references the image default), installs
 key/gate config, picks the newest
-`vmlinuz` plus its initrd (a loose `initrd.img-*`, or `.initrd`
-extracted from the bundled UKI when the tarball ships none — see the
-`/boot` contract in [docs/build.md](build.md)), removes BOTH the previous blessed
-(plain-name) and counted UKIs of that slot — both the pre-generation plain
-names and the generation-ordered names — so a stale file can neither match
-the loader glob nor sort as a good entry (a stale plain-name file would
-match the loader default glob and boot an old kernel — or bypass boot
-counting), builds `/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi` with ukify
-(`... rootflags=subvol=@slot-<x>,degraded ro console=tty0
-console=ttyS0,115200n8 ...`, `<gen>` is the per-deploy
-generation: max generation on the ESP + 1; the UKI version is
-`<image-ver>.g<gen>` so the loader version-sort orders every deploy strictly
-newer, including same-version redeploys — see Rollback below), sets
-`LoaderEntryOneShot` to the new entry for the first reboot (counter-less ID,
-fail-soft), refreshes `loader.conf` WITHOUT a pinned `default` line (pinning a
+`vmlinuz` plus its loose `initrd.img-*` (both required — see the
+`/boot` contract in [docs/build.md](build.md)), installs the CI-built
+per-slot UKI (`boot/EFI/Linux/dxp4800-slot-<x>.efi` from the tarball,
+verified by the tarball checksum — the host never rebuilds it) as
+`/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi`, removing BOTH the
+previous blessed (plain-name) and counted UKIs of that slot — both the
+pre-generation plain names and the generation-ordered names — so a stale
+file can neither match the loader glob nor sort as a good entry (a stale
+plain-name file would match the loader default glob and boot an old
+kernel — or bypass boot counting). `<gen>` is the per-deploy
+generation (max generation on the ESP + 1) carried by the filename;
+the embedded `.osrel` `VERSION_ID` is the plain image version (CI
+cannot know the deploy-time gen, and the host must not rebuild), so
+same-version ties fall through to the generation-ordered filenames
+(proven by QEMU scenario C) with `LoaderEntryOneShot` steering the
+first reboot best-effort (counter-less ID, fail-soft). Refreshes
+`loader.conf` WITHOUT a pinned `default` line (pinning a
 slot glob would re-select even a counter-exhausted entry and the loader
 would loop on the broken slot instead of falling back — see Rollback
 below), seals the slot read-only.
@@ -105,22 +109,22 @@ below), seals the slot read-only.
 ## Rollback (automatic)
 
 1. The updater installs the new slot as
-   `/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi` (UKI version
-   `<image-ver>.g<gen>`) and refreshes
+   `/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi` (CI-built bytes,
+   generation-ordered filename) and refreshes
    `loader.conf` WITHOUT a pinned `default` line (deliberately: pinning a
    slot glob would re-select even a counter-exhausted entry and the loader
    would loop on the broken slot instead of falling back). `<gen>` is a
-   per-deploy generation (max generation on the ESP + 1), embedded both in
-   the filename AND in the UKI version: the filename alone does not sort
-   (systemd-boot sorts Type #2 by `.osrel` `VERSION_ID`, then by filename
-   version-sort — same upstream versions tie without the suffix, and the
-   2026-12-09 hardware redeploy alpha.9→slot-a lost the tie to the blessed
-   slot-b). With the suffix the just-deployed slot sorts strictly newest
-   and the loader's automatic selection boots it first; the deploy
-   additionally sets `LoaderEntryOneShot` to the new entry (counter-less
-   ID, fail-soft) so the first reboot is steered even if sorting ever ties
-   again, and the failure path re-arms the one-shot to itself while tries
-   remain (a one-shot steers only one boot).
+   per-deploy generation (max generation on the ESP + 1) carried by the
+   filename; the embedded `.osrel` `VERSION_ID` is the plain image
+   version, so same-version ties fall through to the filename ordering
+   (newest deploy sorts first — proven by QEMU scenario C, which
+   redeploys identical bytes). The deploy additionally sets
+   `LoaderEntryOneShot` to the new entry (counter-less ID, fail-soft)
+   so the first reboot is steered best-effort, and the failure path
+   re-arms the one-shot to itself while tries remain (a one-shot steers
+   only one boot). (Pre-item-5, the gen also lived in the UKI version
+   as `<image-ver>.g<gen>`; CI cannot know the deploy-time gen, so the
+   filename carries it alone now.)
 2. On a healthy boot, `dxp4800-boot-complete.service` (health gate: base
    system + optional ZFS pool import from `/etc/dxp4800/zfs-pools.conf`,
    pulled in by `multi-user.target` with no `After=` on it — alpha.11

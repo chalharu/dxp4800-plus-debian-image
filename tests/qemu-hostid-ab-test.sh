@@ -162,7 +162,7 @@ deploy_slot() { # $1 = a|b, $2 = hostid-src for the updater seeding
         "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" \
         --ssh-key "${ADMIN_PUB}" --admin-user admin --tries 3 \
         --config "${WORK}/site-update.conf" \
-        --cmdline-extra "modprobe.blacklist=sr_mod,cdrom" --yes
+        --yes
 }
 
 prep_booted_slot() { # $1 = slot just deployed: DHCP intrusion + timeouts

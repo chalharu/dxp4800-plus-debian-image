@@ -10,6 +10,10 @@ alpha.7 objcopy gap (the deploying host IS this image once it runs, so a
 require the image does not ship breaks the NEXT deploy, and the QEMU
 slot-apply test never sees it because it deploys FROM the CI host).
 
+`require_ci` lines are deliberately NOT parsed: CI-runner-only tools for
+--emit-slot-ukis (ukify/objcopy on the runner; alpha.15 item-5 thin host)
+must never become image prerequisites.
+
 Manifest shapes follow builder/build.sh compare_manifests: a dict holding
 a "packages"/"Packages" list, or a bare list; entries are {"name": ...}
 dicts (or plain name strings).
