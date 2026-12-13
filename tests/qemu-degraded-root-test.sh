@@ -2,8 +2,8 @@
 # QEMU single-lung root test (alpha.15 item-1, T2/T3 acceptance harness).
 #
 # Usage: qemu-degraded-root-test.sh --tar out/dxp4800-host_<ver>.tar.gz
-#        [--sha256 <file|hex>] [--side a|b|both|emergency|debug] [--timeout 1500]
-#        [--ssh-port 2225]
+#        [--sha256 <file|hash>] [--side a|b|both|emergency|debug|debug-timeout]
+#        [--timeout 1500] [--ssh-port 2225]
 #
 # This is the regression test for the 2026-12-13 hardware T2 finding: with
 # one OS SSD's GPT deleted, the host stopped in initrd with
@@ -136,7 +136,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "${TAR}" && -f "${TAR}" ]] || { echo "error: --tar <slot tarball> is required" >&2; exit 2; }
-[[ "${SIDE}" == a || "${SIDE}" == b || "${SIDE}" == both || "${SIDE}" == emergency || "${SIDE}" == debug ]] \
+[[ "${SIDE}" == a || "${SIDE}" == b || "${SIDE}" == both || "${SIDE}" == emergency || "${SIDE}" == debug || "${SIDE}" == debug-timeout ]] \
     || { echo "error: --side must be a, b, both, or emergency" >&2; exit 2; }
 command -v qemu-system-x86_64 >/dev/null || { echo "error: qemu-system-x86_64 missing" >&2; exit 1; }
 command -v sfdisk >/dev/null || { echo "error: sfdisk missing" >&2; exit 1; }
@@ -501,15 +501,16 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
         fail "${label}: unmanned-reboot drop-in missing or stale in the image"
     fi
     # Parse proof on the booted system (diagnostic, never fatal by
-    # itself: verify reports ambient warnings; only a verdict line
-    # naming emergency.service fails the run). The output below is the
-    # audit trail either way.
+    # itself: verify reports ambient warnings such as the man(1)
+    # renderer failing on Documentation= links — those name no unit
+    # file and must not fail the run; only a verdict line naming OUR
+    # drop-in fails it). The output below is the audit trail either way.
     local VERIFY
     VERIFY="$(ssh_guest "sudo systemd-analyze verify emergency.service 2>&1 || true")"
     echo "--- systemd-analyze verify emergency.service (${label}) ---"
     echo "${VERIFY:-<empty>}"
-    if grep -qiE "emergency\.service[^:]*:.*(fail|error|invalid|unknown|not found)" <<< "${VERIFY}"; then
-        fail "${label}: emergency.service fails verify (see output above)"
+    if grep -qiE "10-dxp4800-unmanned-reboot\.conf[^:]*:.*(fail|error|invalid|unknown)|Unknown key name.*emergency" <<< "${VERIFY}"; then
+        fail "${label}: emergency.service drop-in fails verify (see output above)"
     else
         pass "${label}: emergency.service verifies (drop-in parses)"
     fi
@@ -775,6 +776,61 @@ boot_emergency() { # $1 = label; $2 = broken disk; $3 = witness disk
 }
 
 # --- debug: forced initrd emergency (drop-in loading isolation) -----------
+# Shared extractor for the debug UKIs: stock kernel + the repacked
+# loose initrd from the tarball, plus the staged UKI's os-release
+# (PE section dump, NUL-strip — ukify-version independent, same
+# technique as the rollback scenario B). Idempotent: the tarball is
+# read once, later calls reuse the files.
+debug_extract() {
+    if [[ -s "${WORK}/debug-kernel" && -s "${WORK}/debug-initrd" && -s "${WORK}/debug.osrel" ]]; then
+        return 0
+    fi
+    local TAR_LIST KERNEL_M INITRD_M
+    TAR_LIST="$(tar -tzf "${TAR}" 2>/dev/null || true)"
+    KERNEL_M="$(grep -E '(^|\./)boot/vmlinuz-' <<< "${TAR_LIST}" | sort -V | tail -n 1 || true)"
+    INITRD_M="$(grep -E '(^|\./)boot/initrd\.img-' <<< "${TAR_LIST}" | sort -V | tail -n 1 || true)"
+    if [[ -z "${KERNEL_M}" || -z "${INITRD_M}" ]]; then
+        echo "debug-extract: no kernel/initrd in ${TAR}" >&2
+        return 1
+    fi
+    if ! tar -xzf "${TAR}" -C "${WORK}" "${KERNEL_M}" "${INITRD_M}" 2>/dev/null; then
+        tar -xf "${TAR}" -C "${WORK}" "${KERNEL_M}" "${INITRD_M}" || return 1
+    fi
+    cp "${WORK}/${KERNEL_M#./}" "${WORK}/debug-kernel"
+    cp "${WORK}/${INITRD_M#./}" "${WORK}/debug-initrd"
+    local STAGED
+    STAGED="$(ls "${ESPDIR}"/EFI/Linux/*slot-a+*.efi 2>/dev/null | head -n 1)"
+    [[ -n "${STAGED}" ]] || { echo "debug-extract: no staged counted UKI" >&2; return 1; }
+    "${SUDO[@]}" objcopy --dump-section ".osrel=${WORK}/debug.osrel" \
+        "${STAGED}" "${WORK}/objcopy.tmp" || return 1
+    rm -f "${WORK}/objcopy.tmp"
+    "${SUDO[@]}" chmod 644 "${WORK}/debug.osrel"
+    tr -d '\0' < "${WORK}/debug.osrel" > "${WORK}/debug.osrel.clean"
+    mv "${WORK}/debug.osrel.clean" "${WORK}/debug.osrel"
+    [[ -s "${WORK}/debug.osrel" ]] || { echo "debug-extract: empty os-release" >&2; return 1; }
+}
+# Canonical slot-a cmdline is update.sh slot_cmdline() (single source);
+# the debug knobs append to it (a second unit= would conflict, and the
+# base carries none).
+SLOT_A_BASE="root=LABEL=dxp4800-root rootflags=subvol=@slot-a,degraded ro console=tty0 console=ttyS0,115200n8 panic=60"
+build_debug_uki() { # $1 = output efi path; $2 = extra cmdline
+    "${SUDO[@]}" ukify build --linux="${WORK}/debug-kernel" --initrd="${WORK}/debug-initrd" \
+        --cmdline="${SLOT_A_BASE} $2" \
+        --os-release="@${WORK}/debug.osrel" \
+        --output="$1" || return 1
+    [[ -s "$1" ]] || return 1
+}
+install_debug_uki() { # $1 = disk file; $2 = built efi; $3 = esp filename
+    local loop part
+    loop="$("${SUDO[@]}" losetup --show -fP "$1")"
+    wait_for_part "${loop}p1"
+    part="${loop}p1"
+    "${SUDO[@]}" mkdir -p "${WORK}/esp-debug"
+    "${SUDO[@]}" mount "${part}" "${WORK}/esp-debug"
+    "${SUDO[@]}" cp "$2" "${WORK}/esp-debug/EFI/Linux/$3"
+    "${SUDO[@]}" umount "${WORK}/esp-debug"
+    "${SUDO[@]}" losetup -d "${loop}"
+}
 boot_debug_initrd_emergency() { # $1 = healthy disk (root intact)
     # When the timeout-path emergency hangs, this isolates drop-in
     # LOADING from the timeout path: a healthy disk booted with
@@ -785,56 +841,20 @@ boot_debug_initrd_emergency() { # $1 = healthy disk (root intact)
     # fail independently, so each is its own verdict.
     local label="debug-initrd-emergency" disk1="$1"
     echo "=== ${label}: forced initrd emergency on healthy $(basename "${disk1}") ==="
-    local TAR_LIST KERNEL_M INITRD_M
-    TAR_LIST="$(tar -tzf "${TAR}" 2>/dev/null || true)"
-    KERNEL_M="$(grep -E '(^|\./)boot/vmlinuz-' <<< "${TAR_LIST}" | sort -V | tail -n 1 || true)"
-    INITRD_M="$(grep -E '(^|\./)boot/initrd\.img-' <<< "${TAR_LIST}" | sort -V | tail -n 1 || true)"
-    if [[ -z "${KERNEL_M}" || -z "${INITRD_M}" ]]; then
-        fail "${label}: no kernel/initrd in ${TAR}"
-        return 0
-    fi
-    tar -xzf "${TAR}" -C "${WORK}" "${KERNEL_M}" "${INITRD_M}" 2>/dev/null \
-    || tar -xf "${TAR}" -C "${WORK}" "${KERNEL_M}" "${INITRD_M}" \
-        || { fail "${label}: cannot extract kernel/initrd from tarball"; return 0; }
-    local KERNEL="${WORK}/${KERNEL_M#./}" INITRD="${WORK}/${INITRD_M#./}"
-    # os-release from the staged counted UKI (same technique as the
-    # rollback scenario B: PE section dump, NUL-strip, ukify-version
-    # independent) so the debug entry keeps the image version sort.
-    local STAGED
-    STAGED="$(ls "${ESPDIR}"/EFI/Linux/*slot-a+*.efi 2>/dev/null | head -n 1)"
-    [[ -n "${STAGED}" ]] || { fail "${label}: no staged counted UKI"; return 0; }
-    "${SUDO[@]}" objcopy --dump-section ".osrel=${WORK}/debug.osrel" \
-        "${STAGED}" "${WORK}/debug-objcopy.tmp" \
-        || { fail "${label}: cannot read .osrel from the staged UKI"; return 0; }
-    rm -f "${WORK}/debug-objcopy.tmp"
-    "${SUDO[@]}" chmod 644 "${WORK}/debug.osrel"
-    tr -d '\0' < "${WORK}/debug.osrel" > "${WORK}/debug.osrel.clean"
-    mv "${WORK}/debug.osrel.clean" "${WORK}/debug.osrel"
-    [[ -s "${WORK}/debug.osrel" ]] || { fail "${label}: extracted os-release is empty"; return 0; }
-    # Canonical slot-a cmdline is update.sh slot_cmdline() (single
-    # source); the debug knob appends the forced emergency target
-    # (last value wins nowhere here — a second unit= would conflict,
-    # and the base carries none).
-    local CMDLINE_DEBUG="root=LABEL=dxp4800-root rootflags=subvol=@slot-a,degraded ro console=tty0 console=ttyS0,115200n8 panic=60 systemd.unit=emergency.target"
-    "${SUDO[@]}" ukify build --linux="${KERNEL}" --initrd="${INITRD}" --cmdline="${CMDLINE_DEBUG}" \
-        --os-release="@${WORK}/debug.osrel" \
-        --output="${WORK}/debug-initrd-emergency.efi" \
+    # Isolates initrd drop-in LOADING from the timeout path: a healthy
+    # disk booted with systemd.unit=emergency.target must print the
+    # drop-in echo on serial (the initrd unit loaded the drop-in) and
+    # reboot (the client-side reboot fired). Either half can fail
+    # independently, so each is its own verdict.
+    debug_extract \
+        || { fail "${label}: debug extraction failed"; return 0; }
+    build_debug_uki "${WORK}/debug-initrd-emergency.efi" "systemd.unit=emergency.target" \
         || { fail "${label}: ukify rebuild failed"; return 0; }
-    [[ -s "${WORK}/debug-initrd-emergency.efi" ]] \
-        || { fail "${label}: rebuilt debug UKI is empty"; return 0; }
     # Gen-99 counted name wins version-sort over the deployed g1 entry
     # on the same ESP; the slot os-release keeps the image version.
-    local DEBUG_NAME="dxp4800-g99-slot-a+3.efi"
-    local loop part
-    loop="$("${SUDO[@]}" losetup --show -fP "${disk1}")"
-    wait_for_part "${loop}p1"
-    part="${loop}p1"
-    "${SUDO[@]}" mkdir -p "${WORK}/esp-debug"
-    "${SUDO[@]}" mount "${part}" "${WORK}/esp-debug"
-    "${SUDO[@]}" cp "${WORK}/debug-initrd-emergency.efi" "${WORK}/esp-debug/EFI/Linux/${DEBUG_NAME}"
-    "${SUDO[@]}" umount "${WORK}/esp-debug"
-    "${SUDO[@]}" losetup -d "${loop}"
-    echo "${label}: debug UKI installed as ${DEBUG_NAME} (forced initrd emergency)"
+    install_debug_uki "${disk1}" "${WORK}/debug-initrd-emergency.efi" "dxp4800-g99-slot-a+3.efi" \
+        || { fail "${label}: debug UKI install failed"; return 0; }
+    echo "${label}: debug UKI installed as dxp4800-g99-slot-a+3.efi (forced initrd emergency)"
 
     SERIAL_LOG="${WORK}/serial-${label}.log"
     echo "booting ${label}: vda=$(basename "${disk1}") (deadline 180s)"
@@ -883,17 +903,92 @@ boot_debug_initrd_emergency() { # $1 = healthy disk (root intact)
     stop_qemu "${label}"
 }
 
+# --- debug: timeout-path emergency with initrd debug logging -------------
+boot_debug_timeout_path() { # $1 = broken disk (unmountable root)
+    # The timeout path hangs where the forced path reboots, with the
+    # same initrd bytes. systemd.log_level=debug on a broken-root boot
+    # records exactly what the initrd manager does with emergency.service:
+    # drop-in load lines, ExecStartPre execution, or the skip reason.
+    # The timeout needle proves the broken-root path was reached; the
+    # drop-in evidence lines are the regression pin for the hang.
+    local label="debug-timeout-path" disk1="$1"
+    echo "=== ${label}: broken-root boot with initrd debug logging ==="
+    debug_extract \
+        || { fail "${label}: debug extraction failed"; return 0; }
+    build_debug_uki "${WORK}/debug-timeout-path.efi" "systemd.log_level=debug" \
+        || { fail "${label}: ukify rebuild failed"; return 0; }
+    # Gen-98 on the broken disk's ESP (nothing boots after this one, so
+    # the name only needs to win version-sort over the g1 entry).
+    install_debug_uki "${disk1}" "${WORK}/debug-timeout-path.efi" "dxp4800-g98-slot-a+3.efi" \
+        || { fail "${label}: debug UKI install failed"; return 0; }
+    echo "${label}: debug UKI installed as dxp4800-g98-slot-a+3.efi (debug-logged timeout path)"
+
+    SERIAL_LOG="${WORK}/serial-${label}.log"
+    echo "booting ${label}: vda=$(basename "${disk1}") (deadline 300s)"
+    rm -f "${WORK}/OVMF_VARS-${label}.fd"
+    cp "${WORK}/OVMF_VARS.fd" "${WORK}/OVMF_VARS-${label}.fd"
+    # shellcheck disable=SC2086
+    qemu-system-x86_64 \
+        -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
+        -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
+        -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS-${label}.fd" \
+        -drive "file=${disk1},format=raw,if=virtio" \
+        -drive "file=${WIPED},format=raw,if=virtio" \
+        -drive "file=${TANKDISK},format=raw,if=virtio" \
+        -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22" \
+        -device virtio-net-pci,netdev=net0 \
+        -nographic -serial "file:${SERIAL_LOG}" \
+        -no-reboot &
+    QEMU_PID=$!
+    local START="${SECONDS}"
+    while true; do
+        if grep -qF "${ROOT_TIMEOUT_NEEDLE}" "${SERIAL_LOG}" 2>/dev/null; then
+            echo "device timeout observed after $((SECONDS - START))s"
+            break
+        fi
+        if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+            echo "qemu exited before the timeout (check serial)"
+            break
+        fi
+        if (( SECONDS - START >= 300 )); then
+            echo "deadline reached without the device timeout"
+            break
+        fi
+        sleep "${POLL_INTERVAL}"
+    done
+    if grep -qF "${ROOT_TIMEOUT_NEEDLE}" "${SERIAL_LOG}" 2>/dev/null; then
+        pass "${label}: device timeout recorded on the debug-logged path"
+    else
+        fail "${label}: no device timeout on the debug path (wrong failure mode?)"
+        stop_qemu "${label}"
+        return 0
+    fi
+    if grep -qF "10-dxp4800-unmanned-reboot" "${SERIAL_LOG}" 2>/dev/null; then
+        pass "${label}: initrd manager read the drop-in on the timeout path"
+    else
+        fail "${label}: initrd manager never mentions the drop-in (not loaded?)"
+    fi
+    if grep -qF "${UNMANNED_NEEDLE}" "${SERIAL_LOG}" 2>/dev/null; then
+        pass "${label}: drop-in echo on the timeout path"
+    else
+        fail "${label}: no drop-in echo on the timeout path (hang root cause?)"
+    fi
+    stop_qemu "${label}"
+}
+
 case "${SIDE}" in
     both) boot_side control "${DISKA}" "${DISKB}"
           rearm_counted "${DISKA}"
           boot_side lung-a "${DISKA}" "${WIPED}"
           boot_side lung-b "${DISKB}" "${WIPED}"
           boot_emergency emergency "${EMERGENCY_DISK}" "${WIPED}"
-          boot_debug_initrd_emergency "${DISKA}" ;;
+          boot_debug_initrd_emergency "${DISKA}"
+          boot_debug_timeout_path "${EMERGENCY_DISK}" ;;
     a) boot_side lung-a "${DISKA}" "${WIPED}" ;;
     b) boot_side lung-b "${DISKB}" "${WIPED}" ;;
     emergency) boot_emergency emergency "${EMERGENCY_DISK}" "${WIPED}" ;;
     debug) boot_debug_initrd_emergency "${DISKA}" ;;
+    debug-timeout) boot_debug_timeout_path "${EMERGENCY_DISK}" ;;
 esac
 
 if (( FAILURES > 0 )); then

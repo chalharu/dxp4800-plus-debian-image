@@ -1166,11 +1166,13 @@ jobs:
         # disk alone (plus a partitionless witness disk, the T2 shape).
         # Proves unmanned completion, SSH reachability, the degraded mount
         # option, and the limping-mirror read-back per side, plus the
-        # emergency side (unmountable root reboots unmanned). Boots five
+        # emergency side (unmountable root reboots unmanned). Boots six
         # guests (control + lung-a + lung-b + emergency + a forced
         # initrd-emergency debug entry that isolates drop-in loading
-        # from the device-timeout path); the download
-        # stays untouched (re-verified by SHA256SUMS at publish time).
+        # from the device-timeout path + a debug-logged timeout-path
+        # entry that records the manager's drop-in handling); the
+        # download stays untouched (re-verified by SHA256SUMS at
+        # publish time).
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
         run: |
