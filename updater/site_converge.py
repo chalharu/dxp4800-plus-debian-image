@@ -1257,6 +1257,100 @@ def fetch_base_release(
     return tarball_path, actual
 
 
+def write_back_base_pin(config_path: str, release: str, hexsum: str) -> str | None:
+    """Insert base_image.sha256 into the declaration file (alpha.15 item-7).
+
+    Comment/format-preserving line surgery — never a YAML round-trip, so
+    operator comments and layout survive. Only inserts a missing pin;
+    an equal pin is a no-op (returns None: idempotent rerun); a
+    differing pin raises (fail loud: the fetched bytes disagree with the
+    declared pin, which the fetch already rejects when a pin is set —
+    reaching here with a different pin means the file changed mid-run).
+    """
+    try:
+        with open(config_path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines(keepends=True)
+    except OSError as exc:
+        raise RuntimeError(f"cannot read declaration for pin write-back: {exc}")
+    out: list[str] = []
+    in_base = False
+    base_indent: int | None = None
+    release_idx = -1
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            out.append(line)
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0 and ":" in line:
+            in_base = line.split(":")[0].strip() == "base_image"
+            base_indent = None
+            out.append(line)
+            continue
+        if in_base:
+            if base_indent is None:
+                base_indent = indent
+            if indent < base_indent:
+                in_base = False
+                out.append(line)
+                continue
+            key = stripped.split(":")[0].strip()
+            if key == "release":
+                val = stripped.partition(":")[2].strip().strip("\"'")
+                # Trailing comments are not part of the value (release
+                # tags never contain '#'; Renovate tracks this line and
+                # keeps it comment-free, but be liberal on read).
+                val = val.split("#")[0].strip().strip("\"'")
+                if val != release:
+                    raise RuntimeError(
+                        f"declaration release moved during fetch (want {release}, "
+                        f"file says {val}); refusing pin write-back"
+                    )
+                release_idx = len(out)
+            elif key == "sha256":
+                val = stripped.partition(":")[2].strip().strip("\"'")
+                val = val.split("#")[0].strip().strip("\"'")
+                if val.lower() == hexsum.lower():
+                    return None
+                raise RuntimeError(
+                    "base_image.sha256 present but differs from the fetched "
+                    "tarball; refusing pin write-back"
+                )
+        out.append(line)
+    if release_idx < 0:
+        raise RuntimeError("no base_image.release line for pin write-back")
+    pad = " " * (base_indent if base_indent is not None else 2)
+    out.insert(release_idx + 1, f"{pad}sha256: {hexsum}\n")
+    try:
+        with open(config_path, "w", encoding="utf-8") as fh:
+            fh.write("".join(out))
+    except OSError as exc:
+        raise RuntimeError(f"cannot write declaration for pin write-back: {exc}")
+    return f"base_image.sha256 pinned to {hexsum} (verified fetch)"
+
+
+def _restrict_persist_dirs() -> list[str]:
+    """Clamp persist roots invisible to general users (alpha.15 item-7).
+
+    user-persist holds the age key + secrets references, system-persist
+    holds generations with secrets: both must be 0700 (the admin works
+    through root, never a direct read). Creation happens in several
+    places with default modes, so converge re-asserts on every run.
+    Returns loud failure notes (empty when clean); never fatal — the
+    boot-time early-config owns the gate-visible enforcement, this
+    closes the first-boot window between creation and the next boot.
+    """
+    failures: list[str] = []
+    for path in (USER_PERSIST, SYSTEM_PERSIST):
+        if not os.path.isdir(path):
+            continue
+        try:
+            os.chmod(path, 0o700)
+        except OSError as exc:
+            failures.append(f"cannot restrict {path} to 0700 ({exc})")
+    return failures
+
+
 def notify_summary(subject: str, body: str) -> str:
     if not NOTIFY_SEND or not os.path.isfile(NOTIFY_SEND):
         return "notify skipped (no sender configured)"
@@ -1446,14 +1540,24 @@ def _converge(args, receipt: dict, stamp: str) -> int:
 
     yaml_sha = hashlib.sha256(raw).hexdigest()
     receipt["declaration_sha"] = yaml_sha
+    # Alpha.15 item-7: persist invisibility on every run (the boot-time
+    # early-config owns the gate-visible enforcement; this closes the
+    # window between creation and the next boot). Dry-run changes
+    # nothing (PB-5), so the clamp is skipped there too.
+    if not args.dry_run:
+        for _perm_fail in _restrict_persist_dirs():
+            log(_perm_fail)
+            receipt["notes"].append(_perm_fail)
     # PM-3: the independent tarball pin is optional in the schema, but an
     # unset pin means Release-asset checksums are the only integrity anchor.
     # Say so loudly (receipt + notify) so an operator never assumes a pin
-    # that is not there.
+    # that is not there. (A verified fetch writes the pin back into the
+    # declaration automatically — alpha.15 item-7 — so this note appears
+    # only until the first fetch for the release lands.)
     if not data.get("base_image", {}).get("sha256"):
         note = (
             "base_image.sha256 is not pinned: trusting Release SHA256SUMS only "
-            "(operator writes the pin back post-release)"
+            "(the verified fetch writes the pin back post-release)"
         )
         log(note)
         receipt["notes"].append(note)
@@ -2579,6 +2683,44 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                     "mountpoints": sorted(data["storage"]["mountpoints"]),
                 },
             )
+            # Alpha.15 item-7: pin write-back. The fetch just verified the
+            # tarball (Release SHA256SUMS + optional declared pin); when
+            # the declaration carries no pin, record the verified hash
+            # back into site.yaml so the next run pins independently of
+            # the transport. Comment-preserving surgery (never a YAML
+            # round-trip). Our own edit re-hashes yaml_sha so the
+            # end-of-run re-check does not misread it as an external
+            # change; a failed write-back stays a loud note (the pin
+            # simply stays unset, like before).
+            if not pin_sha256:
+                try:
+                    wb_note = write_back_base_pin(
+                        args.config, want_release, tarball_hex
+                    )
+                except RuntimeError as exc:
+                    note = (
+                        "base_image.sha256 pin write-back failed "
+                        f"({exc}); pin stays unset"
+                    )
+                    log(note)
+                    receipt["notes"].append(note)
+                else:
+                    if wb_note is None:
+                        note = "base_image.sha256 already pinned (unchanged)"
+                    else:
+                        note = wb_note
+                        try:
+                            with open(args.config, "rb") as _fh:
+                                yaml_sha = hashlib.sha256(_fh.read()).hexdigest()
+                        except OSError as exc:
+                            return _fail(
+                                "declaration re-read failed after pin "
+                                f"write-back ({exc})",
+                                "dxp4800 converge failed (pin write-back)",
+                            )
+                        receipt["declaration_sha"] = yaml_sha
+                    log(note)
+                    receipt["notes"].append(note)
             policy = data["reboot_policy"]
             if policy == "immediate" and not NO_REBOOT:
                 log(f"rebooting into {want_release} (policy immediate)")

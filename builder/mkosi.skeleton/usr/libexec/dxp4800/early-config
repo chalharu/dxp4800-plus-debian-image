@@ -66,6 +66,26 @@ fi
 
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
 COPY_FAILS=0
+# Alpha.15 item-7: persist invisibility. user-persist holds the age key
+# plus secrets references, system-persist holds generations with
+# secrets: both must be 0700 (the admin works through root, never a
+# direct read). Creation happens in several places with default modes,
+# so every boot re-asserts; a failed enforcement is FAILED serial plus
+# a degraded gate record — an unenforced permission is never a quiet
+# skip. (The converger re-asserts on every run too, closing the window
+# between creation and the next boot.)
+_persist_failed=0
+_persist_detail=""
+for _pdir in "${SYS_PERSIST}" "${PERSIST}/user-persist"; do
+    if [[ -d "${_pdir}" ]]; then
+        if ! chmod 700 "${_pdir}" 2>/dev/null; then
+            _persist_failed=1
+            _persist_detail="cannot restrict ${_pdir} to 0700"
+            echo "dxp4800-early-config: FAILED ${_persist_detail}"
+            echo "dxp4800-early-config: FAILED ${_persist_detail}" > /dev/console 2>/dev/null || true
+        fi
+    fi
+done
 # Item-3: 1 while a slot ro-flag heal is failing keeps the final gate
 # record degraded (gate-visible). Set in the TZ heal block below.
 _heal_failed=0
@@ -809,6 +829,8 @@ elif [[ "${_tz_failed}" == "1" ]]; then
     record_event true "applied generation ${GEN_NAME} (${_tz_fail_detail})" "\"${GEN_NAME:-unknown}\""
 elif [[ "${_mirror_limping}" == "1" ]]; then
     record_event true "applied generation ${GEN_NAME} (root mirror limping: ${_mirror_detail})" "\"${GEN_NAME:-unknown}\""
+elif [[ "${_persist_failed}" == "1" ]]; then
+    record_event true "applied generation ${GEN_NAME} (persist perms unenforced: ${_persist_detail})" "\"${GEN_NAME:-unknown}\""
 else
     record_event false "applied generation ${GEN_NAME}"
 fi

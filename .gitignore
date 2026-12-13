@@ -3,6 +3,8 @@ out/
 output/
 build/
 dist/
+rust/target/
+rust/Cargo.lock
 *.img
 *.raw
 *.qcow2

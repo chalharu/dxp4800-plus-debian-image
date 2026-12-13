@@ -63,6 +63,9 @@ import urllib.request
 from email.message import EmailMessage
 
 SCHEMA = 1
+# Per-process enqueue sequence (see enqueue()): same-second same-tag
+# uniqueness for at-least-once (alpha.15 item-6).
+_ENQUEUE_SEQ = 0
 LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
 LINE_BODY_LIMIT = 4000
 GMAIL_TOKEN_URL_DEFAULT = "https://oauth2.googleapis.com/token"
@@ -237,7 +240,13 @@ def outbox_path(outbox_dir, record_id):
 def enqueue(outbox_dir, subject, body, tag):
     """Queue first (at-least-once): the record hits disk before any send."""
     os.makedirs(outbox_dir, exist_ok=True)
-    record_id = f"{int(time.time())}-{os.getpid()}-{tag or 'manual'}"
+    # Per-process sequence: two enqueues in the same second with the same
+    # tag must never share an id (the old {time}-{pid}-{tag} shape let the
+    # second os.replace silently overwrite the first — an at-least-once
+    # hole; alpha.15 item-6 hardens both implementations).
+    global _ENQUEUE_SEQ
+    _ENQUEUE_SEQ += 1
+    record_id = f"{int(time.time())}-{os.getpid()}-{tag or 'manual'}-{_ENQUEUE_SEQ:04d}"
     record = {
         "schema": SCHEMA,
         "id": record_id,

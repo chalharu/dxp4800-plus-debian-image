@@ -128,4 +128,20 @@ grep -q "failed boots: 2" "${CALLS}" \
 [[ "$(cursor_index)" == "4" ]] \
     || fail "pre-fail: cursor must reach end after rollback (got $(cursor_index))"
 
+# 7. same-second same-tag enqueues never collide (alpha.15 item-6):
+# five rapid queue-only enqueues must leave five records. The old
+# {time}-{pid}-{tag} id shape let the second os.replace silently
+# overwrite the first — an at-least-once hole in both implementations
+# (the Rust outbox crate carries the same per-process sequence).
+NOTIFY="${REPO_ROOT}/site-services/notify/notify-send"
+OUTBOX="${TMP}/outbox"
+: > "${TMP}/empty-notify.env"
+for _ in 1 2 3 4 5; do
+    NOTIFY_SECRETS_FILE="${TMP}/empty-notify.env" \
+        "${NOTIFY}" --outbox "${OUTBOX}" queue --subject "collision probe" --tag t >/dev/null \
+        || fail "enqueue-collision: queue command failed"
+done
+[[ "$(ls "${OUTBOX}"/*.json 2>/dev/null | wc -l)" == "5" ]] \
+    || fail "enqueue-collision: rapid enqueues collapsed (want 5 records, got $(ls "${OUTBOX}" | wc -l))"
+
 echo "gate-watch fixture: ALL OK"

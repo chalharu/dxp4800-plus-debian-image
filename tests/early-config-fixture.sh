@@ -1228,4 +1228,42 @@ grep -q '"degraded": false' <<< "${_last_gate}" \
 grep -q '"generation": "gen-full"' <<< "${_last_gate}" \
     || fail "mirror-healthy: record keeps the applied generation"
 
+# 37. persist invisibility (alpha.15 item-7): user-persist and
+# system-persist left world-readable are clamped to 0700 on boot —
+# the age key and generation secrets must be invisible to general
+# users (the admin works through root). A clamp failure would stay
+# degraded-visible; here the clamp succeeds so the record stays clean.
+seed_generation gen-perms
+rm -f "${TMP}/etc-localtime"
+ln -sfn "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
+printf 'ro=true\n' > "${TMP}/btrfs-flag"
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then cat "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then printf 'ro=true\n' > "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "filesystem show" ]]; then cat "${TMP}/btrfs-show"; exit 0; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs"
+cat > "${TMP}/btrfs-show" <<SHOWEOF
+Label: 'dxp4800-root'  uuid: 11111111-2222-3333-4444-555555555555
+        Total devices 2 FS bytes used 1.00GiB
+        devid    1 size 5.00GiB used 2.00GiB path /dev/vda2
+        devid    2 size 5.00GiB used 2.00GiB path /dev/vdb2
+SHOWEOF
+mkdir -p "${PERSIST}/user-persist"
+chmod 755 "${SYS_PERSIST}" "${PERSIST}/user-persist"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out37" 2>&1 || fail "persist-perms: boot must not fail"
+[[ "$(stat -c %a "${SYS_PERSIST}")" == "700" ]] \
+    || fail "persist-perms: system-persist not clamped to 0700"
+[[ "$(stat -c %a "${PERSIST}/user-persist")" == "700" ]] \
+    || fail "persist-perms: user-persist not clamped to 0700"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": false' <<< "${_last_gate}" \
+    || fail "persist-perms: successful clamp must stay non-degraded"
+
 echo "early-config fixture: ALL OK"

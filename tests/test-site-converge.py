@@ -3543,6 +3543,77 @@ class ConvergeCase(unittest.TestCase):
             pending = json.load(fh)
         self.assertEqual(pending["release"], "v0.1.0-alpha.13")
 
+    def test_write_back_base_pin_surgery(self):
+        # Alpha.15 item-7: the pin write-back is comment-preserving line
+        # surgery (never a YAML round-trip); equal pin is an idempotent
+        # no-op; differing pin or moved release fails loud.
+        import site_converge
+
+        cfg = os.path.join(self.tmp, "pin.yaml")
+        with open(cfg, "w") as fh:
+            fh.write(
+                "# operator comment stays\n"
+                "schema_version: 1\n"
+                "base_image:\n"
+                "  release: v0.1.0-alpha.13\n"
+                "# trailing comment stays\n"
+                "pause: false\n"
+            )
+        note = site_converge.write_back_base_pin(cfg, "v0.1.0-alpha.13", "c" * 64)
+        self.assertIn("pinned", note)
+        with open(cfg, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("# operator comment stays", text)
+        self.assertIn("# trailing comment stays", text)
+        self.assertIn("  sha256: " + "c" * 64, text)
+        self.assertIsNone(
+            site_converge.write_back_base_pin(cfg, "v0.1.0-alpha.13", "c" * 64)
+        )
+        with self.assertRaises(RuntimeError):
+            site_converge.write_back_base_pin(cfg, "v0.1.0-alpha.13", "d" * 64)
+        with self.assertRaises(RuntimeError):
+            site_converge.write_back_base_pin(cfg, "v0.1.0-alpha.14", "c" * 64)
+
+    def test_base_pin_written_back_on_deploy(self):
+        # Alpha.15 item-7: a verified fetch with no declared pin writes
+        # the pin back into site.yaml (comments preserved); the receipt
+        # says so and the run still converges (reboot pending).
+        self.env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"
+        release_dir = os.path.join(self.tmp, "rel", "v0.1.0-alpha.13")
+        os.makedirs(release_dir)
+        tarball = os.path.join(release_dir, "dxp4800-host_0.1.0-alpha.13.tar.gz")
+        import tarfile
+
+        with tarfile.open(tarball, "w:gz"):
+            pass
+        with open(tarball, "rb") as fh:
+            hexsum = hashlib.sha256(fh.read()).hexdigest()
+        with open(os.path.join(release_dir, "SHA256SUMS"), "w") as fh:
+            fh.write(f"{hexsum}  dxp4800-host_0.1.0-alpha.13.tar.gz\n")
+        self.env["DXP4800_RELEASE_BASE_URL"] = "file://" + os.path.join(self.tmp, "rel")
+        config = self.write_config(base_doc())
+        with open(config, "a", encoding="utf-8") as fh:
+            fh.write("# operator comment survives the pin write-back\n")
+        proc = self.run_converge(config)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        with open(config, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn(f"sha256: {hexsum}", text)
+        self.assertIn("# operator comment survives", text)
+        self.assertIn("pinned to", proc.stdout)
+
+    def test_persist_dirs_clamped_invisible(self):
+        # Alpha.15 item-7: user-persist and system-persist left
+        # world-readable are clamped to 0700 on every converge (the
+        # admin works through root; general users must not see the age
+        # key or generation secrets).
+        os.chmod(self.user, 0o755)
+        os.chmod(self.system, 0o755)
+        proc = self.run_converge(self.write_config(base_doc()))
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(stat.S_IMODE(os.stat(self.user).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(self.system).st_mode), 0o700)
+
     def test_long_running_app_renders_quadlet(self):
         doc = base_doc()
         doc["apps"].append(

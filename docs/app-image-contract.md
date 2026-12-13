@@ -155,7 +155,11 @@ The converger renders ONLY from declaration + validated site params:
 - Declaration↔image consistency: the app-images workflow asserts the
   built image `USER` equals the declaration `user`, the smoke probe
   passes (with `smoke_caps` when declared), and the healthcheck
-  metadata survived the build (docker format).
+  metadata survived the build (docker format). Mirrored images
+  (samba) are asserted the same way by the mirror job: pull by the
+  pinned digest (a tag float can never slip in), image `USER` equals
+  the declaration `user`, the version probe answers, and trivy scans
+  the pulled bytes with the declaration waivers.
 - Example in-range: the static gate validates
   `config/site.yaml.example` `apps[].params` against the declarations
   (unknown key / out-of-range / secret-like = FAIL).
@@ -170,14 +174,17 @@ The converger renders ONLY from declaration + validated site params:
 ## 7. Naming, distribution, logs, metadata
 
 - Naming: the image repo is `ghcr.io/chalharu/dxp4800-<app>` for every
-  app (built or declared-only); tags are `<upstream>-p<patch>` for
-  built images (`smart 7.4-p0`, `iscsi 2.1.53-p0`, `borg 1.4.0-p0`)
-  and `0.0.0-p0` for declared-only placeholders. A rename needs a
-  declaration change (which the schema gate pins), never a site edit.
+  app (built, mirrored, or stub); tags are `<upstream>-p<patch>` for
+  built images (`smart 7.4-p0`, `iscsi 2.1.53-p0`, `borg 1.4.0-p0`),
+  `<upstream-version>-p<patch>` for mirrors (`samba 4.23.8-p0` tracks
+  the mirrored Samba), and `0.0.0-p0` for declared-only placeholders
+  (versitygw stub). A rename needs a declaration change (which the
+  schema gate pins), never a site edit.
 - Distribution: built images publish to public GHCR via the
   app-images workflow (tag + digest; the site pins the digest).
-  Declared-only apps (samba: GHCR-mirrored ServerContainers image)
-  version outside this repo — the declaration still fixes their repo.
+  Mirrored images (samba) publish through the same workflow's mirror
+  job: pull the pinned upstream digest, scan, push the exact bytes,
+  record the digest — the site pins that digest before enabling.
 - Logs: every converge decision lands in
   `/persist/dxp4800-converge/receipts/` (ok / failed / invalid /
   paused / quiet no-change / unit-failed). The monthly report

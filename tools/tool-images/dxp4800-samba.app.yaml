@@ -1,19 +1,31 @@
-# App declaration for the samba example (alpha.13 contract).
+# App declaration for the samba mirror (alpha.13 contract, alpha.15 CI).
 #
-# Samba has NO CI-built image: it runs a GHCR-mirrored ServerContainers
-# image referenced by the site digest pin. This file still declares the
-# full contract (model, privileges, params) so the site validator and the
-# generator treat samba exactly like the built apps. The image is the only
-# part that versions outside this repo. The site image repo is fixed to
-# ghcr.io/chalharu/dxp4800-samba (validator-enforced; only the digest is
-# site-settable) — any other repo is rejected, so a swapped image can
-# never ride the declaration-fixed caps/ports.
+# Samba is a GHCR mirror of a pinned ServerContainers image — built
+# nowhere in this repo (containerfile: null). The mirror job in
+# .github/workflows/app-images.yml pulls the upstream image BY DIGEST
+# (immutable), verifies it against this declaration (user, version
+# probe), trivy-scans it with the waivers below, and pushes the exact
+# bytes to ghcr.io/chalharu/dxp4800-samba. The site pins the pushed
+# digest in site.yaml; the repo is validator-enforced (any other repo
+# is rejected, so a swapped image can never ride the
+# declaration-fixed caps/ports).
+#
+# Upstream choice (2026-12-13): smbd-only, Alpine 3.24.1 + Samba 4.23.8.
+# Minimal variant on purpose (no avahi, no wsdd2 — discovery protocols
+# are attack surface the site does not need; Time Machine works over
+# plain SMB). A variant change is a declaration diff + fresh digest pin,
+# never a silent float: the mirror job refuses any bytes whose digest
+# differs from `mirror.digest` below.
 #
 # ServerContainers provisions share users from ACCOUNT_<user> entries in
 # the decrypted samba.env (never from the YAML).
 app: samba
-version: 0.0.0-p0
-image: ghcr.io/chalharu/dxp4800-samba:0.0.0-p0
+version: 4.23.8-p0
+image: ghcr.io/chalharu/dxp4800-samba:4.23.8-p0
+mirror:
+  upstream: docker.io/servercontainers/samba
+  tag: smbd-only-a3.24.1-s4.23.8-r0
+  digest: sha256:03bdd347ddb54577e5be499ca98c456e5f36d7d80c33819f46849ec2413b7b04
 containerfile: null
 base_pin: null
 # Service: long-running SMB daemon holding dxp4800-app-samba.service.

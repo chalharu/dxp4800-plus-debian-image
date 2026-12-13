@@ -136,6 +136,11 @@ if python3 tests/test-app-contract.py >/tmp/app-contract-test.log 2>&1; then
 else
     bad "app contract negative tests fail (see /tmp/app-contract-test.log)"
 fi
+if python3 tests/test-repack-initrd.py >/tmp/repack-initrd-test.log 2>&1; then
+    ok "initrd repack fixture tests pass"
+else
+    bad "initrd repack fixture tests fail (see /tmp/repack-initrd-test.log)"
+fi
 if ./tests/early-config-fixture.sh >/tmp/early-config-fixture.log 2>&1; then
     ok "early-config + generator fixtures pass"
 else
@@ -239,42 +244,44 @@ else
     bad "updater dry-run passes with sbin-less PATH"
 fi
 
-echo "== updater initrd source probe =="
+echo "== updater prebuilt slot-UKI probe =="
 TDIR="$(mktemp -d)"
-mkdir -p "${TDIR}/loose/boot" "${TDIR}/bundled/boot/EFI/Linux" "${TDIR}/bare/boot"
-echo kernel > "${TDIR}/loose/boot/vmlinuz-6.12.0-test"
-echo initrd > "${TDIR}/loose/boot/initrd.img-6.12.0-test"
-echo kernel > "${TDIR}/bundled/boot/vmlinuz-6.12.0-test"
-echo fakeuki > "${TDIR}/bundled/boot/EFI/Linux/dxp4800-host-6.12.0-test.efi"
+mkdir -p "${TDIR}/full/boot/EFI/Linux" "${TDIR}/nouki/boot" "${TDIR}/bare/boot"
+echo kernel > "${TDIR}/full/boot/vmlinuz-6.12.0-test"
+echo initrd > "${TDIR}/full/boot/initrd.img-6.12.0-test"
+echo slotuki > "${TDIR}/full/boot/EFI/Linux/dxp4800-slot-a.efi"
+echo kernel > "${TDIR}/nouki/boot/vmlinuz-6.12.0-test"
+echo initrd > "${TDIR}/nouki/boot/initrd.img-6.12.0-test"
 echo kernel > "${TDIR}/bare/boot/vmlinuz-6.12.0-test"
-tar -cf /tmp/case-loose.tar -C "${TDIR}/loose" boot
-tar -cf /tmp/case-bundled.tar -C "${TDIR}/bundled" boot
+tar -cf /tmp/case-full.tar -C "${TDIR}/full" boot
+tar -cf /tmp/case-nouki.tar -C "${TDIR}/nouki" boot
 tar -cf /tmp/case-bare.tar -C "${TDIR}/bare" boot
 rm -rf "${TDIR}"
-CASE_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-loose.tar --dry-run 2>/dev/null || true)"
-if grep -q "initrd: loose" <<< "${CASE_OUT}"; then
-    ok "updater dry-run sees the loose initrd"
+CASE_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-full.tar --dry-run 2>/dev/null || true)"
+if grep -q "CI-built slot UKI" <<< "${CASE_OUT}"; then
+    ok "updater dry-run sees the CI-built slot UKI"
 else
-    bad "updater dry-run sees the loose initrd"
+    bad "updater dry-run sees the CI-built slot UKI"
 fi
-CASE_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-bundled.tar --dry-run 2>/dev/null || true)"
-if grep -q "extract .initrd from bundled UKI" <<< "${CASE_OUT}"; then
-    ok "updater dry-run plans objcopy extraction from the bundled UKI"
+if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-nouki.tar --dry-run >/dev/null 2>&1; then
+    bad "updater dry-run accepted a tarball with no CI-built slot UKI"
 else
-    bad "updater dry-run plans objcopy extraction from the bundled UKI"
+    ok "updater dry-run refuses a tarball with no CI-built slot UKI"
 fi
 if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-bare.tar --dry-run >/dev/null 2>&1; then
-    bad "updater dry-run accepted a tarball with no initrd source"
+    bad "updater dry-run accepted a tarball with no loose initrd"
 else
-    ok "updater dry-run refuses a tarball with no initrd source"
+    ok "updater dry-run refuses a tarball with no loose initrd"
 fi
-rm -f /tmp/case-loose.tar /tmp/case-bundled.tar /tmp/case-bare.tar
+rm -f /tmp/case-full.tar /tmp/case-nouki.tar /tmp/case-bare.tar
 
 echo "== updater tarball format (gzip + plain compat) =="
 FDIR="$(mktemp -d)"
-mkdir -p "${FDIR}/root/boot"
+mkdir -p "${FDIR}/root/boot" "${FDIR}/root/boot/EFI/Linux"
 echo kernel > "${FDIR}/root/boot/vmlinuz-6.12.0-test"
 echo initrd > "${FDIR}/root/boot/initrd.img-6.12.0-test"
+echo slotuki > "${FDIR}/root/boot/EFI/Linux/dxp4800-slot-a.efi"
+echo slotuki > "${FDIR}/root/boot/EFI/Linux/dxp4800-slot-b.efi"
 tar -cf /tmp/case-plain.tar -C "${FDIR}/root" boot
 tar -czf /tmp/case-gz.tar.gz -C "${FDIR}/root" boot
 # Same gzip bytes under a .tar name: magic (not the extension) must decide.
@@ -286,10 +293,10 @@ if grep -q "gzip-compressed tarball" <<< "${GZ_OUT}"; then
 else
     bad "updater dry-run detects the gzip tarball format"
 fi
-if grep -q "initrd: loose" <<< "${GZ_OUT}"; then
-    ok "updater lists the initrd through the gzip tarball (explicit --gzip)"
+if grep -q "CI-built slot UKI" <<< "${GZ_OUT}"; then
+    ok "updater lists the CI-built slot UKI through the gzip tarball (explicit --gzip)"
 else
-    bad "updater lists the initrd through the gzip tarball (explicit --gzip)"
+    bad "updater lists the CI-built slot UKI through the gzip tarball (explicit --gzip)"
 fi
 PLAIN_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image /tmp/case-plain.tar --dry-run 2>/dev/null || true)"
 if grep -q "plain tarball" <<< "${PLAIN_OUT}"; then
@@ -1410,8 +1417,11 @@ else
     ok "installer no longer invokes bootctl"
 fi
 check_grep installer/install.sh 'require partprobe parted' "installer names the package for partprobe"
-check_grep installer/install.sh 'require ukify systemd-ukify' "installer pre-checks the updater's ukify"
-check_grep installer/install.sh 'require objcopy binutils' "installer pre-checks the updater's objcopy"
+if grep -qE 'require (ukify|objcopy) ' installer/install.sh; then
+    bad "installer still pre-checks ukify/objcopy (item-5: host never rebuilds UKIs)"
+else
+    ok "installer no longer pre-checks ukify/objcopy (CI-built slot UKIs)"
+fi
 check_grep installer/install.sh 'require sha256sum coreutils' "installer pre-checks tarball tooling"
 check_grep installer/install.sh '\-\-bitmap=none' "mdadm create is non-interactive (no bitmap prompt)"
 check_grep installer/install.sh 'wiping stale signatures' "installer wipes stale signatures before mdadm create"
@@ -1421,7 +1431,10 @@ check_grep installer/install.sh 'CREATED_MD=1' "installer tracks the array it cr
 check_grep installer/install.sh 'FAILED=0' "installer arms the trap only on failure"
 check_grep installer/install.sh 'mkfs\.btrfs -f' "installer re-formats btrfs without prompting"
 check_grep updater/update.sh 'require btrfs btrfs-progs' "updater pre-checks btrfs with package hint"
-check_grep updater/update.sh 'require objcopy binutils' "updater pre-checks objcopy with package hint"
+check_grep updater/update.sh 'require_ci ukify systemd-ukify' "updater gates CI-only ukify behind require_ci (never an image prerequisite)"
+check_grep updater/update.sh 'require_ci objcopy binutils' "updater gates CI-only objcopy behind require_ci (never an image prerequisite)"
+check_grep tools/check-image-prereqs.py 'require_ci' "prereq checker documents the CI-only require exemption"
+check_grep updater/update.sh 'emit-slot-ukis' "updater offers the CI slot-UKI emission mode (alpha.15 item-5)"
 check_grep updater/update.sh 'MOUNTPOINT_DIRS:-\}' "updater declares the skeleton key (env-honoring default, review 15 item-4)"
 check_grep updater/update.sh 'is not an absolute path' "updater rejects relative skeleton dirs"
 check_grep updater/update.sh "contains '\.\.'" "updater rejects '..' in skeleton dirs"
@@ -1443,6 +1456,11 @@ check_grep updater/update.sh 'DXP4800_HOSTID_SRC' "updater seeding is hermetic-t
 check_grep updater/update.sh 'direct absolute symlink' "updater seeds the slot localtime as a direct symlink (topmount rewrite canonical)"
 check_grep updater/site_converge.py 'fails BEFORE the generation swap' "converger validates the zone before swapping the generation (item-4, typo never pollutes current)"
 check_grep tests/test-site-converge.py 'current stays on the good generation' "invalid-TZ negative test proves current stays on the good generation (item-4)"
+check_grep tests/test-site-converge.py 'test_write_back_base_pin_surgery' "pin write-back test proves comment-preserving idempotent surgery (alpha.15 item-7)"
+check_grep tests/test-site-converge.py 'test_base_pin_written_back_on_deploy' "deploy test proves the verified pin is written back (alpha.15 item-7)"
+check_grep tests/test-site-converge.py 'test_persist_dirs_clamped_invisible' "converge test proves persist roots clamp to 0700 (alpha.15 item-7)"
+check_grep tests/gate-watch-fixture.sh 'enqueue-collision' "fixture proves rapid enqueues never collide (alpha.15 item-6)"
+check_grep tests/early-config-fixture.sh 'persist-perms' "fixture proves persist roots clamp to 0700 on boot (alpha.15 item-7)"
 check_grep tests/qemu-gitops-test.sh "timedatectl show -p Timezone" "gitops test proves timedatectl reports the declared zone after boot and heal"
 check_grep updater/update.sh 'content-match fallback' "updater documents why no bind/content-match is used (v257 single-readlink proof)"
 check_grep tests/qemu-deployed-slot-test.sh "cmp -s /etc/localtime" "deployed-slot test proves the timezone file bytes without a generation"
@@ -1891,8 +1909,7 @@ if grep -E '^\s*[^#]*\| grep -[qmL]' .github/workflows/ci.yml; then
 else
     ok "no live pipe into grep -q/-m/-L in ci.yml"
 fi
-check_grep docs/install.md 'systemd-ukify' "install docs list systemd-ukify"
-check_grep docs/install.md 'binutils' "install docs list binutils"
+check_grep docs/install.md 'never rebuilding' "install docs explain the CI-built slot UKIs (alpha.15 item-5)"
 check_grep docs/install.md 'parted' "install docs list parted"
 check_grep docs/install.md 'git clone' "install docs cover fetching the repo"
 check_grep docs/install.md 're-run' "install docs promise re-runnability"
@@ -2010,7 +2027,6 @@ check_grep .github/workflows/ci.yml 'expect openssl' "ci expects openssl in the 
 check_grep builder/mkosi.conf '^[[:space:]]+hdparm,$' "mkosi ships hdparm (HPA handling on the host)"
 check_grep builder/mkosi.conf '^[[:space:]]+gdisk,$' "mkosi ships gdisk (sgdisk for the GPT fix-up)"
 check_grep builder/mkosi.conf '^[[:space:]]+parted,$' "mkosi ships parted (partprobe after HPA changes)"
-check_grep builder/mkosi.conf '^[[:space:]]+binutils,$' "mkosi ships binutils (updater objcopy on the main deploy path)"
 check_grep builder/mkosi.conf '^[[:space:]]+zfs-zed,$' "mkosi ships zfs-zed (host ZED for the site zedlets)"
 check_grep builder/mkosi.conf 'Provides: zfs-modules' "mkosi documents the zfs-modules stub (zfs-dkms must not enter)"
 check_grep builder/zfs-modules-stub/DEBIAN/control 'Provides: zfs-modules' "stub provides the virtual zfs-modules name"
@@ -2018,29 +2034,25 @@ check_grep builder/build.sh 'dpkg-deb -b' "build.sh assembles the stub with dpkg
 check_grep builder/build.sh 'mkosi.packages' "build.sh stages the stub into mkosi.packages (auto-consumed by mkosi)"
 check_grep .gitignore 'mkosi.packages' "generated stub package is gitignored (never committed)"
 check_grep docs/build.md 'dxp4800-zfs-modules' "build docs explain the stub"
-check_grep builder/mkosi.conf 'objcopy on the main deploy' "mkosi documents binutils as a deploy tool, not a leftover"
+check_grep .github/workflows/ci.yml 'thin host verified' "ci asserts ukify/objcopy absent from the image (alpha.15 item-5)"
 # Thin-host toolchain ban: the compiler/dkms/headers must live in
 # BuildPackages only (for mkosi.build), never in the runtime Packages
-# section. binutils is NOT banned (updater objcopy); everything else that
-# compiles, builds modules, or packages stays out. Section-aware and
-# comment-proof: the explanatory comments between Packages= and
-# BuildPackages= name some of these tools, so full-line comments are
-# stripped before the package lines are judged.
+# section. ukify/objcopy joined the ban (alpha.15 item-5: the host never
+# rebuilds UKIs). Everything else that compiles, builds modules, or
+# packages stays out. Section-aware and comment-proof: the explanatory
+# comments between Packages= and BuildPackages= name some of these
+# tools, so full-line comments are stripped before the package lines
+# are judged.
 PKG_SECT="$(awk '/^Packages=/{f=1} /^BuildPackages=/{f=0} f' builder/mkosi.conf)"
 PKG_LINES="$(grep -vE '^[[:space:]]*#' <<< "${PKG_SECT}" | grep -vE '^[[:space:]]*$' || true)"
 PKG_BAD=0
-for ban in gcc 'g\+\+' cpp dkms dpkg-dev make patch 'linux-headers' zfs-dkms; do
+for ban in gcc 'g\+\+' cpp dkms dpkg-dev make patch 'linux-headers' zfs-dkms binutils systemd-ukify; do
     if grep -qE "^[[:space:]]+${ban}(-|,|$)" <<< "${PKG_LINES}"; then
         bad "mkosi runtime Packages still carry '${ban}' (build-time only)"
         PKG_BAD=1
     fi
 done
-[[ "${PKG_BAD}" -eq 0 ]] && ok "mkosi runtime Packages carry no toolchain (gcc/g++/cpp/dkms/dpkg-dev/make/patch/headers/zfs-dkms)"
-if grep -qE '^[[:space:]]+binutils,$' <<< "${PKG_LINES}"; then
-    ok "binutils is in runtime Packages (updater objcopy ships)"
-else
-    bad "binutils is in runtime Packages (updater objcopy ships)"
-fi
+[[ "${PKG_BAD}" -eq 0 ]] && ok "mkosi runtime Packages carry no toolchain (gcc/g++/cpp/dkms/dpkg-dev/make/patch/headers/zfs-dkms/binutils/ukify)"
 check_grep builder/mkosi.conf 'WithRecommends=no' "mkosi installs no Recommends (cuts the zfs-dkms/gcc Recommends chain)"
 check_grep builder/mkosi.conf '^[[:space:]]+dbus,$' "mkosi names dbus explicitly (logind needs the system bus)"
 check_grep builder/mkosi.conf '^[[:space:]]+locales,$' "mkosi ships the locales package (site locales are generated)"
@@ -2112,15 +2124,15 @@ else
     bad "prereq checker passes on the full require set (+ zfs-zed, locales, openssl)"
 fi
 python3 -c \
-    'import json,sys; pkgs=[p for p in json.load(open(sys.argv[1])) if p["name"] != "binutils"]; print(json.dumps(pkgs))' \
-    /tmp/prereq-full.json > /tmp/prereq-nobinutils.json
-if python3 tools/check-image-prereqs.py --manifest /tmp/prereq-nobinutils.json \
+    'import json,sys; pkgs=[p for p in json.load(open(sys.argv[1])) if p["name"] != "tar"]; print(json.dumps(pkgs))' \
+    /tmp/prereq-full.json > /tmp/prereq-notar.json
+if python3 tools/check-image-prereqs.py --manifest /tmp/prereq-notar.json \
         --expect zfs-zed updater/update.sh >/dev/null 2>&1; then
-    bad "prereq checker fails when binutils is missing from the manifest (alpha.7 negative control)"
+    bad "prereq checker fails when tar is missing from the manifest (negative control)"
 else
-    ok "prereq checker fails when binutils is missing from the manifest (alpha.7 negative control)"
+    ok "prereq checker fails when tar is missing from the manifest (negative control)"
 fi
-rm -f /tmp/prereq-full.json /tmp/prereq-nobinutils.json
+rm -f /tmp/prereq-full.json /tmp/prereq-notar.json
 check_grep tests/qemu-deployed-slot-test.sh 'ZFS_MODULE_OK' "deployed-slot test proves the ZFS module loads in the guest"
 check_grep tests/qemu-deployed-slot-test.sh 'modprobe zfs' "deployed-slot test loads ZFS via modprobe"
 check_grep tests/qemu-deployed-slot-test.sh 'GUEST_TOOLS_OK' "deployed-slot test proves the guest ships its own objcopy and zed"
@@ -2195,12 +2207,11 @@ check_grep docs/install.md '\-\-admin-user' "install docs cover --admin-user"
 check_grep config/host.conf.example 'ADMIN_USER' "host.conf.example documents ADMIN_USER"
 check_grep .github/workflows/ci.yml 'openssh-server' "ci installs openssh-server for the sshd -T proof"
 check_grep tests/run-static-checks.sh 'provision-admin-test' "static gate runs the provisioning test"
-check_grep updater/update.sh 'only-section=.initrd' "updater extracts .initrd from the bundled UKI"
-check_grep updater/update.sh 'objcopy missing' "updater pre-checks objcopy with a package hint"
-check_grep updater/update.sh 'no loose initrd.*no bundled UKI' "updater fails loudly with no initrd source"
-check_grep updater/update.sh 'initrd: extract .initrd from bundled UKI' "updater dry-run reports the extraction plan"
+check_grep updater/update.sh 'only-section=.initrd' "updater emit extracts .initrd from the bundled UKI when no loose initrd ships"
+check_grep updater/update.sh 'no loose initrd.*in deployed slot' "updater fails loudly with no loose initrd (objcopy fallback is gone)"
+check_grep updater/update.sh 'no CI-built slot UKI' "updater fails loudly with no CI-built slot UKI"
 check_grep docs/build.md '/boot contract' "build docs state the /boot contract"
-check_grep docs/update-rollback.md 'bundled UKI' "rollback docs mention the initrd fallback"
+check_grep docs/update-rollback.md 'host never rebuilds' "rollback docs state the host installs CI-built bytes verbatim"
 check_grep .github/workflows/ci.yml 'slot-apply' "ci applies the updater to the current tarball"
 check_grep .github/workflows/ci.yml 'sha256sum -c' "ci verifies gitleaks checksum"
 # alpha.6 hardware findings (one assertion per fix, so a silent revert fails
@@ -2214,7 +2225,15 @@ check_grep installer/install.sh 'verifying slot-a fstab mountpoints' "installer 
 check_grep builder/mkosi.postinst 'fstab mountpoints ensured' "postinst ships fstab mountpoints in the image"
 check_grep builder/mkosi.postinst 'BUILDROOT.\$\{mp\}' "postinst derives mountpoints from the image fstab"
 check_grep updater/update.sh 'os-release' "updater embeds a slot os-release in the UKI"
-check_grep updater/update.sh 'cmdline-extra' "updater accepts extra kernel parameters"
+check_grep builder/repack_initrd.py 'TRAILER!!!' "initrd repack preserves the cpio trailer contract (alpha.15 item-1)"
+check_grep builder/mkosi.skeleton/usr/lib/modprobe.d/dxp4800-no-sr.conf 'blacklist sr_mod' "image denylists sr_mod for udev coldplug (alpha.15 item-1/item-5)"
+check_grep .github/workflows/ci.yml 'emit-slot-ukis' "CI emits per-slot UKIs into the tarball (alpha.15 item-5)"
+check_grep .github/workflows/ci.yml 'dxp4800-slot-a.efi' "CI inserts both slot UKIs into the tarball (alpha.15 item-5)"
+if grep -rq -- "--cmdline-extra \"" tests/qemu-*.sh updater/*.sh installer/*.sh 2>/dev/null; then
+    bad "harness still passes --cmdline-extra (frozen CI UKIs take no deploy-time extras)"
+else
+    ok "no harness passes --cmdline-extra (frozen CI UKIs; blacklist lives in image modprobe.d)"
+fi
 check_grep .github/workflows/ci.yml 'usr/sbin/sgdisk' "ci proves sgdisk in the tarball"
 check_grep .github/workflows/ci.yml 'usr/sbin/hdparm' "ci proves hdparm in the tarball"
 check_grep .github/workflows/ci.yml 'usr/sbin/partprobe' "ci proves partprobe in the tarball"
@@ -2225,8 +2244,8 @@ check_grep docs/install.md 'tar\.gz' "install docs name the gzip payload"
 check_grep docs/update-rollback.md 'tar\.gz' "rollback docs name the gzip payload"
 check_grep docs/build.md 'tar\.gz' "build docs describe the gzip payload"
 check_grep updater/update.sh 'PRETTY_NAME=\\"DXP4800 slot-' "updater display name carries slot and version"
-check_grep updater/update.sh 'UKI_VERSION=.*\.g\$\{DEPLOY_GEN\}' "updater versions the UKI as <image-ver>.g<gen> (same-version redeploys sort strictly newer)"
-check_grep updater/update.sh 'VERSION_ID=\$\{UKI_VERSION\}' "updater embeds the generation-suffixed VERSION_ID (the sort-effective field)"
+check_grep updater/update.sh 'VERSION_ID=\${IMAGE_VERSION}' "updater embeds the plain image VERSION_ID (per-deploy gen lives in filenames only)"
+check_grep updater/update.sh 'slot_cmdline' "updater builds slot cmdlines from the single slot_cmdline source (CI emit)"
 check_grep updater/update.sh 'NEW_UKI_ONESHOT=' "updater derives the counter-less one-shot ID (hardware: +tries form is invalid)"
 check_grep updater/update.sh 'bootctl set-oneshot' "updater steers the first reboot via LoaderEntryOneShot (fail-soft)"
 check_grep updater/update.sh 'LoaderEntryOneShot to' "updater dry-run plans the one-shot steering"
@@ -2604,6 +2623,8 @@ check_grep .github/workflows/app-images.yml 'matrix:' "app-images workflow build
 check_grep .github/workflows/app-images.yml 'packages: write' "app-images workflow can push to GHCR"
 check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
+check_grep .github/workflows/app-images.yml 'mirror-samba' "app-images workflow mirrors samba by pinned digest (alpha.15 item-7)"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'digest: sha256:' "samba declaration pins the upstream digest (alpha.15 item-7)"
 check_grep .github/workflows/app-images.yml 'ignore-unfixed' "app vuln gate blocks fixable HIGH/CRITICAL"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop"
 check_grep .github/workflows/ci.yml 'qemu-gitops' "publish waits for the GitOps loop"
