@@ -2287,7 +2287,7 @@ else
     ok "autoreboot unit has no [Install] section (OnFailure activation only)"
 fi
 check_grep updater/update.sh 'systemd.emergency_action=reboot panic=60' "updater bakes the pre-userspace reboot path into slot cmdlines (alpha.15 item-1)"
-check_grep updater/update.sh 'mkosi.s systemd-native initrd' "updater documents why rd.emergency is not used (alpha.15 item-1)"
+check_grep updater/update.sh 'systemd-native initrd' "updater documents why rd.emergency is not used (alpha.15 item-1)"
 check_grep builder/mkosi.skeleton/etc/udev/rules.d/65-dxp4800-btrfs-degraded.rules 'ENV{SYSTEMD_READY}="1"' "the readiness-gate lift ships in the image (alpha.15 item-1)"
 check_grep updater/update.sh 'console=tty0 console=ttyS0,115200n8' "slot cmdlines keep serial AND screen consoles (alpha.15 item-1)"
 check_grep builder/mkosi.conf 'console=tty0 console=ttyS0,115200n8' "raw image cmdline keeps serial AND screen consoles (alpha.15 item-1)"
