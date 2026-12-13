@@ -267,7 +267,7 @@ printf 'MOUNTPOINT_DIRS="/mnt/tank"\nTIMEZONE="Asia/Tokyo"\nHOSTNAME="qemu-lung"
     "${SHA_ARGS[@]}" --root-dev "${APB}" --esp "${ESPDIR}" \
     --ssh-key "${ADMIN_PUB}" --admin-user admin --tries 3 \
     --config "${WORK}/site-update.conf" \
-    --cmdline-extra "modprobe.blacklist=sr_mod,cdrom" --yes
+    --yes
 
 # Bootloader binaries on the staging ESP (installer lays these from the
 # host systemd-boot-efi package; update.sh only owns EFI/Linux + loader).
@@ -483,20 +483,20 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
     # mirror: the gate record must read degraded (early-config probe)
     # and gate-watch must decide to mail the degraded story (--dry-run
     # proves the decision; delivery is hardware acceptance — QEMU has
-    # no network or keys).
-    local LAST_GATE
-    LAST_GATE="$(ssh_guest "tail -n 1 /persist/dxp4800-boot-gate.jsonl 2>/dev/null || true")"
+    # no network or keys). The log holds both the early-config record
+    # (carries "degraded") and the boot-complete record (no such key),
+    # so the assert greps the window, not just the last line.
     if [[ "${label}" == "control" ]]; then
-        if grep -q '"degraded": false' <<< "${LAST_GATE}"; then
-            pass "${label}: gate record non-degraded on the assembled mirror"
+        if grep -q '"degraded": true' <<< "${GATE}"; then
+            fail "${label}: gate log degraded on the assembled mirror (early-config probe misfired?)"
         else
-            fail "${label}: gate record degraded on the healthy pair (last: '${LAST_GATE:-<none>}')"
+            pass "${label}: gate log non-degraded on the assembled mirror"
         fi
     else
-        if grep -q '"degraded": true' <<< "${LAST_GATE}"; then
-            pass "${label}: gate record degraded on the limping mirror"
+        if grep -q '"degraded": true' <<< "${GATE}"; then
+            pass "${label}: gate log degraded on the limping mirror"
         else
-            fail "${label}: gate record not degraded on a single-lung boot (notify would never fire; last: '${LAST_GATE:-<none>}')"
+            fail "${label}: gate log not degraded on a single-lung boot (notify would never fire)"
         fi
         local DRYRUN
         DRYRUN="$(ssh_guest "sudo /usr/libexec/dxp4800/gate-watch --dry-run 2>&1 || true")"
@@ -551,12 +551,25 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
         # The OS lung must not break the data pool: import the
         # control-created tank (or create it when this side runs
         # standalone), read-write, export for the next boot.
+        local IMPORT_LIST
+        IMPORT_LIST="$(ssh_guest "sudo zpool list -H -o name tank 2>/dev/null || true")"
         local IMPORT
-        IMPORT="$(ssh_guest "sudo zpool import -o cachefile=none -f tank 2>&1 || sudo zpool create -f -o cachefile=none -o ashift=12 tank /dev/vdc 2>&1; sudo zfs set mountpoint=/mnt/tank tank 2>/dev/null; sudo zfs list -H -o name tank/qemuds 2>/dev/null || sudo zfs create tank/qemuds 2>/dev/null; echo IMPORT_OK" || true)"
+        if grep -qx 'tank' <<< "${IMPORT_LIST}"; then
+            IMPORT="IMPORT_OK"
+        else
+            IMPORT="$(ssh_guest "sudo zpool import -o cachefile=none -f tank 2>/dev/null && echo IMPORT_OK || { sudo zpool create -f -o cachefile=none -o ashift=12 tank /dev/vdc 2>/dev/null && echo IMPORT_OK || echo IMPORT_FAIL; }" || true)"
+        fi
         if grep -qx 'IMPORT_OK' <<< "${IMPORT}"; then
             pass "${label}: tank pool available on the lung boot (imported)"
         else
             fail "${label}: tank pool unavailable on the lung boot (out: '${IMPORT:-<none>}')"
+        fi
+        local LUNG_DS
+        LUNG_DS="$(ssh_guest "sudo zfs set mountpoint=/mnt/tank tank 2>/dev/null; sudo zfs list -H -o name tank/qemuds 2>/dev/null || sudo zfs create tank/qemuds 2>/dev/null; sudo zfs list -H -o name tank/qemuds 2>/dev/null || true" || true)"
+        if grep -qx 'tank/qemuds' <<< "${LUNG_DS}"; then
+            pass "${label}: lung dataset present (imported or created)"
+        else
+            fail "${label}: lung dataset missing (out: '${LUNG_DS:-<none>}')"
         fi
         local LUNG_RW
         LUNG_RW="$(ssh_guest "echo qemu-lung-rw-probe | sudo tee /mnt/tank/qemuds/lung-rw-probe >/dev/null && sudo cat /mnt/tank/qemuds/lung-rw-probe 2>/dev/null || true")"

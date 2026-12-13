@@ -5,7 +5,10 @@
 #   update.sh --slot a|b|auto --image <tarball (.tar.gz or .tar)>
 #             [--sha256 <file|hex>] [--ssh-key key.pub] [--admin-user <name>]
 #             [--root-dev /dev/...] [--esp /efi] [--tries N] [--config update.conf]
-#             [--cmdline-extra "<opts>"] [--dry-run] [--yes]
+#             [--dry-run] [--yes]
+#   update.sh --image <tarball> --emit-slot-ukis <dir> [--sha256 <file|hex>]
+#             (CI-only: build the per-slot UKIs from the tarball's
+#             kernel+initrd and write them to <dir>, no deploy)
 #
 # Flow:
 #   1. Resolve target slot (auto = the one NOT currently booted).
@@ -25,31 +28,32 @@
 #      admin user when --admin-user is given (key-only account + sshd Match
 #      mapping + NOPASSWD sudo, authorized_keys.d owned by that user for
 #      sshd StrictModes), and write the ZFS pool gate config when provided.
-#   4. Build a UKI with ukify from the slot's kernel+initrd, embedding an
-#      os-release that names the slot and image version (so the
-#      systemd-boot menu / bootctl list tells slot-a from slot-b).
-#      command line pins the slot and mounts it read-only:
-#      root=LABEL=dxp4800-root rootflags=subvol=@slot-<x>,degraded ro
-#      The UKI is installed as /EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi
-#      so systemd-boot automatic boot assessment counts attempts. <gen> is a
-#      per-deploy generation (max generation on the ESP + 1). The generation
-#      is ALSO embedded into the UKI version as <image-ver>.g<gen> (alpha.11:
-#      filename generation alone does NOT sort — systemd-boot sorts Type #2
-#      by .osrel VERSION_ID per the Boot Loader Spec Sorting rules, then by
-#      filename version-sort; same upstream versions tie without the suffix,
-#      and hardware 2026-12-09 showed the bless side winning the tie).
-#      With the suffix every deploy is strictly newer than every previous
-#      one, so automatic selection boots the just-deployed slot first and,
-#      once its counter is exhausted (bad sorts after all non-bad), falls
-#      back to the previous slot. loader.conf carries NO `default` line on
-#      purpose: pinning a slot glob would re-select even a counter-exhausted
-#      (bad) entry and fallback would never happen. As belt-and-braces the
-#      deploy also sets LoaderEntryOneShot to the new entry (counter-less ID,
-#      fail-soft when efivars/bootctl are unavailable): the first reboot is
-#      then steered even if sorting ever ties again. The failure path
-#      (autoreboot) re-arms the one-shot to itself while tries remain.
-#      BOTH the old (gen-less) and the new UKI names of the slot are removed
-#      first so a stale kernel can never shadow the new deployment.
+#   4. Install the CI-built per-slot UKI (alpha.15 item-5): the tarball
+#      carries boot/EFI/Linux/dxp4800-slot-<x>.efi, built by CI from the
+#      same kernel+initrd with the slot command line and os-release that
+#      names the slot and image version (so the systemd-boot menu /
+#      bootctl list tells slot-a from slot-b). The host VERIFIES (tarball
+#      checksum) and COPIES — it never rebuilds: the UKI bytes QEMU
+#      verified are the UKI bytes that boot. The copy is installed as
+#      /EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi so systemd-boot
+#      automatic boot assessment counts attempts. <gen> is a per-deploy
+#      generation (max generation on the ESP + 1) carried by the
+#      FILENAME (display, cleanup, OneShot IDs); the embedded .osrel
+#      VERSION_ID is the plain image version (no per-deploy suffix: CI
+#      cannot know the deploy-time gen, and the host must not rebuild).
+#      First-boot steering is LoaderEntryOneShot (deterministic even on
+#      a version tie); version-sort orders different releases; filename
+#      gens keep every deploy's entries distinct and ordered for
+#      cleanup and the menu. loader.conf carries NO `default` line on
+#      purpose: pinning a slot glob would re-select even a
+#      counter-exhausted (bad) entry and fallback would never happen.
+#      The failure path (autoreboot) re-arms the one-shot to itself
+#      while tries remain. BOTH the old (gen-less) and the new UKI
+#      names of the slot are removed first so a stale kernel can never
+#      shadow the new deployment. (OneShot-failure fallback on a
+#      same-version tie now rests on filename ordering instead of the
+#      old .g<gen> version suffix — QEMU scenario C proves the steered
+#      path; efivar-less environments keep the fail-soft warning.)
 #   5. Refresh loader.conf for the new slot (no pinned `default`: the
 #      newest generation-ordered entry auto-boots, see above) and seal the
 #      slot read-only (read-only at rest; the booted slot mounts read-only
@@ -73,10 +77,10 @@ fi
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 SLOT="auto"; IMAGE=""; IMAGE_SHA256=""; SSH_KEY=""; ADMIN_USER=""
-ROOT_DEV=""; ESP="/efi"; TRIES=3; CONFIG=""; CMDLINE_EXTRA=""
+ROOT_DEV=""; ESP="/efi"; TRIES=3; CONFIG=""; EMIT_UKIS=""
 DRY_RUN=0; ASSUME_YES=0
 
-usage() { sed -n '2,27p' "$0"; }
+usage() { sed -n '2,30p' "$0"; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -89,7 +93,7 @@ while [[ $# -gt 0 ]]; do
         --esp) ESP="${2:?}"; shift 2 ;;
         --tries) TRIES="${2:?}"; shift 2 ;;
         --config) CONFIG="${2:?}"; shift 2 ;;
-        --cmdline-extra) CMDLINE_EXTRA="${2:?}"; shift 2 ;;
+        --emit-slot-ukis) EMIT_UKIS="${2:?}"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         --yes) ASSUME_YES=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -124,14 +128,33 @@ require() { # <command> <package>
     command -v "$1" >/dev/null 2>&1 \
         || { echo "error: $1 missing (install package '$2' on the deploying host)" >&2; exit 1; }
 }
-require btrfs btrfs-progs
-require ukify systemd-ukify
-require objcopy binutils
-require tar tar
-require sha256sum coreutils
-require blkid util-linux
-require mount util-linux
-require umount util-linux
+# require_ci: same gate for CI-runner-only tools (--emit-slot-ukis).
+# tools/check-image-prereqs.py parses require lines to prove the IMAGE
+# ships them; require_ci lines are deliberately invisible to that check
+# (the deploying host must never need them — alpha.15 item-5 thin host).
+require_ci() { # <command> <package>
+    command -v "$1" >/dev/null 2>&1 \
+        || { echo "error: $1 missing (install package '$2' on the CI runner)" >&2; exit 1; }
+}
+if [[ -n "${EMIT_UKIS}" ]]; then
+    # CI-only UKI emission (alpha.15 item-5): read the tarball, run
+    # ukify twice, write the slot UKIs. No block devices, no mounts —
+    # and the deploying host never runs these tools (ukify/objcopy
+    # live on the CI runner only; the host image carries neither).
+    require_ci tar tar
+    require_ci sha256sum coreutils
+    require_ci ukify systemd-ukify
+    require_ci objcopy binutils
+    require_ci zstd zstd
+    require_ci python3 python3
+else
+    require btrfs btrfs-progs
+    require tar tar
+    require sha256sum coreutils
+    require blkid util-linux
+    require mount util-linux
+    require umount util-linux
+fi
 
 # Tarball format is decided explicitly here, never by GNU tar's implicit
 # auto-detect: .tar.gz/.tgz by extension, anything else by a gzip-magic
@@ -155,6 +178,144 @@ if [[ "${TAR_IS_GZ}" -eq 1 ]]; then
     # does not exist there, xz is slow to unpack — hence gzip by design).
     require gzip gzip
     TAR_DECOMPRESS=(--gzip)
+fi
+
+# Slot kernel command line (alpha.15 item-5: single source, used ONLY by
+# --emit-slot-ukis on the CI runner; the deploy path installs those
+# CI-built bytes verbatim and never rebuilds this string). No
+# site-specific values ride here (deploy principle, unchanged); the
+# QEMU sr_mod/cdrom blacklist moved to the image modprobe.d drop-in
+# (initrd honors it; a deploy-time cmdline extra is impossible on
+# frozen UKI bytes, so --cmdline-extra is gone).
+slot_cmdline() { # $1 = a|b
+    printf '%s' "root=LABEL=dxp4800-root rootflags=subvol=@slot-$1,degraded ro console=tty0 console=ttyS0,115200n8 panic=60"
+}
+
+# Display version for the UKI-embedded os-release and the slot release
+# marker: the tarball name carries the version
+# (dxp4800-host_<ver>.tar.gz, plain .tar stays accepted); anything else
+# deploys as "unknown" rather than guessing wrong. The osrel
+# VERSION_ID is the plain image version (alpha.15 item-5: CI bakes the
+# UKIs without a per-deploy generation suffix — it cannot know the
+# deploy-time gen, and the host must not rebuild; the per-deploy gen
+# lives in the ESP filenames). PRETTY_NAME keeps the slot + version
+# for the menu.
+IMAGE_VERSION="unknown"
+TARBALL_BASE="$(basename "${IMAGE}")"
+if [[ "${TARBALL_BASE}" =~ ^dxp4800-host_(.+)\.tar(\.gz)?$ ]]; then
+    IMAGE_VERSION="${BASH_REMATCH[1]}"
+fi
+
+verify_tarball() {
+    # $1 = tarball, $2 = --sha256 value (file or hex). Returns 0 iff matching.
+    local tarball="$1" want="$2" expected actual
+    if [[ -f "${want}" ]]; then
+        expected="$(awk '{print $1}' "${want}" | head -n 1)"
+    else
+        expected="${want}"
+    fi
+    [[ "${expected}" =~ ^[0-9a-fA-F]{64}$ ]] \
+        || { echo "error: --sha256 is neither a checksum file nor a 64-hex digest" >&2; return 2; }
+    actual="$(sha256sum "${tarball}" | awk '{print $1}')"
+    if [[ "${actual,,}" != "${expected,,}" ]]; then
+        echo "error: checksum mismatch for ${tarball}" >&2
+        echo "  expected: ${expected}" >&2
+        echo "  actual:   ${actual}" >&2
+        return 1
+    fi
+    echo "checksum OK (${actual})"
+}
+
+# CI-only slot-UKI emission (alpha.15 item-5): build the per-slot UKIs
+# from the tarball's kernel+initrd and write them to the given dir —
+# no slot, no ESP, no mounts. The deploy path installs these bytes
+# verbatim (verified by the tarball checksum); the host never runs
+# ukify. Slot command lines come from slot_cmdline() (single source);
+# os-release names the slot and image version. Signing honors --config
+# keys when provided (future Secure Boot; empty today).
+if [[ -n "${EMIT_UKIS}" ]]; then
+    [[ -f "${IMAGE}" ]] || { echo "error: image tarball not found: ${IMAGE}" >&2; exit 2; }
+    if [[ -n "${IMAGE_SHA256}" ]]; then
+        verify_tarball "${IMAGE}" "${IMAGE_SHA256}" || exit 1
+    else
+        echo "warning: no --sha256; emitting UKIs from unverified bytes (CI passes SHA256SUMS)" >&2
+    fi
+    EMIT_SIGN=()
+    if [[ -n "${CONFIG}" ]]; then
+        [[ -f "${CONFIG}" ]] || { echo "error: config file not found: ${CONFIG}" >&2; exit 2; }
+        # shellcheck disable=SC1090
+        source "${CONFIG}"
+        [[ -z "${SecureBootPrivateKey:-}" ]] || EMIT_SIGN+=(--secure-boot-private-key="${SecureBootPrivateKey}")
+        [[ -z "${SecureBootCertificate:-}" ]] || EMIT_SIGN+=(--secure-boot-certificate="${SecureBootCertificate}")
+    fi
+    mkdir -p "${EMIT_UKIS}"
+    EMIT_LIST="$(tar "${TAR_DECOMPRESS[@]}" -tf "${IMAGE}" 2>/dev/null || true)"
+    EMIT_KERNEL="$(grep -E '(^|\./)boot/vmlinuz-' <<< "${EMIT_LIST}" | sort -V | tail -n 1 || true)"
+    [[ -n "${EMIT_KERNEL}" ]] || { echo "error: no boot/vmlinuz-* in ${IMAGE}" >&2; exit 1; }
+    EMIT_INITRD="$(grep -E '(^|\./)boot/initrd\.img-' <<< "${EMIT_LIST}" | sort -V | tail -n 1 || true)"
+    EMIT_WORK="$(mktemp -d)"
+    trap 'rm -rf "${EMIT_WORK}"' EXIT
+    EMIT_KVER="${EMIT_KERNEL##*/vmlinuz-}"
+    tar "${TAR_DECOMPRESS[@]}" -xf "${IMAGE}" -C "${EMIT_WORK}" "${EMIT_KERNEL}" || exit 1
+    if [[ -n "${EMIT_INITRD}" ]]; then
+        tar "${TAR_DECOMPRESS[@]}" -xf "${IMAGE}" -C "${EMIT_WORK}" "${EMIT_INITRD}" || exit 1
+        EMIT_INITRD_PATH="${EMIT_WORK}/${EMIT_INITRD#./}"
+    else
+        # No loose initrd in this tarball: extract .initrd from the
+        # bundled UKI (same fallback the old deploy path used; new
+        # tarballs always carry the loose files, so this branch only
+        # serves old ones).
+        EMIT_BUNDLED="$(grep -E '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' <<< "${EMIT_LIST}" | sort -V | tail -n 1 || true)"
+        [[ -n "${EMIT_BUNDLED}" ]] || { echo "error: no initrd source in ${IMAGE} (neither boot/initrd.img-* nor a bundled UKI)" >&2; exit 1; }
+        tar "${TAR_DECOMPRESS[@]}" -xf "${IMAGE}" -C "${EMIT_WORK}" "${EMIT_BUNDLED}" || exit 1
+        EMIT_INITRD_PATH="${EMIT_WORK}/boot/initrd.img-${EMIT_KVER}"
+        mkdir -p "${EMIT_WORK}/boot"
+        objcopy -O binary --only-section=.initrd "${EMIT_WORK}/${EMIT_BUNDLED#./}" "${EMIT_INITRD_PATH}" \
+            || { echo "error: cannot extract .initrd from ${EMIT_BUNDLED}" >&2; exit 1; }
+        [[ -s "${EMIT_INITRD_PATH}" ]] || { echo "error: extracted initrd is empty" >&2; exit 1; }
+    fi
+    EMIT_KERNEL_PATH="${EMIT_WORK}/${EMIT_KERNEL#./}"
+    # Initrd injection (alpha.15 item-1): the mkosi default-initrd is a
+    # separate sub-image — the main image's skeleton trees (scope=local)
+    # never reach it (proven by extracting the shipped UKI: the image
+    # carries the udev lift + emergency drop-in, the initrd has
+    # neither). The root mount happens IN the initrd, so the gate lift
+    # and the unmanned reboot MUST be in these bytes. The .initrd
+    # section is multi-part (main cpio + firmware cpio); the repack
+    # tool splits at the first verified frame boundary, injects into
+    # the head cpio, and preserves the tail bit-identically.
+    EMIT_SKEL="${SCRIPT_DIR}/../builder/mkosi.skeleton"
+    EMIT_REPACKED="${EMIT_WORK}/initrd-injected.img"
+    "${EMIT_PYTHON:-python3}" "${SCRIPT_DIR}/../builder/repack_initrd.py" \
+        --section "${EMIT_INITRD_PATH}" --out "${EMIT_REPACKED}" \
+        --add "usr/lib/udev/rules.d/65-dxp4800-btrfs-degraded.rules=${EMIT_SKEL}/usr/lib/udev/rules.d/65-dxp4800-btrfs-degraded.rules" \
+        --add "usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf=${EMIT_SKEL}/usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf" \
+        --add "usr/lib/modprobe.d/dxp4800-no-sr.conf=${EMIT_SKEL}/usr/lib/modprobe.d/dxp4800-no-sr.conf" \
+        || { echo "error: initrd injection failed" >&2; exit 1; }
+    EMIT_INITRD_PATH="${EMIT_REPACKED}"
+    for EMIT_SLOT in a b; do
+        EMIT_OSREL="$(mktemp)"
+        printf '%s\n' "NAME=DXP4800" "ID=dxp4800" \
+            "VERSION=${IMAGE_VERSION} slot ${EMIT_SLOT}" "VERSION_ID=${IMAGE_VERSION}" \
+            "PRETTY_NAME=\"DXP4800 slot-${EMIT_SLOT} (${IMAGE_VERSION})\"" > "${EMIT_OSREL}"
+        # shellcheck disable=SC2086
+        ukify build --linux="${EMIT_KERNEL_PATH}" --initrd="${EMIT_INITRD_PATH}" \
+            --cmdline="$(slot_cmdline "${EMIT_SLOT}")" --os-release="@${EMIT_OSREL}" \
+            ${EMIT_SIGN[@]+"${EMIT_SIGN[@]}"} --output="${EMIT_UKIS}/dxp4800-slot-${EMIT_SLOT}.efi" \
+            || { echo "error: ukify build failed for slot ${EMIT_SLOT}" >&2; exit 1; }
+        rm -f "${EMIT_OSREL}"
+        [[ -s "${EMIT_UKIS}/dxp4800-slot-${EMIT_SLOT}.efi" ]] \
+            || { echo "error: emitted slot UKI is empty" >&2; exit 1; }
+        echo "emitted slot UKI: ${EMIT_UKIS}/dxp4800-slot-${EMIT_SLOT}.efi"
+    done
+    # Loose initrd for the tarball (alpha.15 item-5 /boot contract: the
+    # tarball always carries loose kernel+initrd AND the prebuilt slot
+    # UKIs, so the deploy path never extracts sections). Always the
+    # injected initrd — the slot UKIs and the slot /boot share these
+    # exact bytes (single stream, verified by the repack re-list).
+    cp "${EMIT_INITRD_PATH}" "${EMIT_UKIS}/initrd.img-${EMIT_KVER}"
+    echo "emitted loose initrd: ${EMIT_UKIS}/initrd.img-${EMIT_KVER}"
+    exit 0
 fi
 
 run() {
@@ -343,23 +504,25 @@ if [[ -n "${HOSTNAME}" ]]; then
 fi
 
 TARGET_SUBVOL="@slot-${SLOT}"
-# Deploy generation (alpha.11): the new slot's UKI embeds a per-deploy
-# generation in TWO places so the loader's newest-first automatic selection
-# boots the just-deployed slot and falls back once the counter is exhausted
-# (a pinned `default` glob would re-select even the exhausted entry):
-#   (a) filename dxp4800-g<gen>-slot-<x>+<tries>.efi (max ESP generation + 1;
-#       ESP without any generation-ordered UKI starts at 1), and
-#   (b) the UKI .osrel VERSION_ID <image-ver>.g<gen> — the sort-effective
-#       field. systemd-boot sorts Type #2 by .osrel VERSION_ID (Boot Loader
-#       Spec Sorting: bad sorts after all non-bad; then sort-key/machine-id/
-#       version, else filename version-sort; Type #2 has no sort-key or
-#       machine-id, so VERSION_ID then filename decide). Filename generation
-#       alone does NOT break a same-version tie — hardware 2026-12-09
-#       (alpha.9 redeployed onto slot-a, bless side slot-b won). The .g<gen>
-#       suffix is strictly monotonic per deploy (UAPI Version Format: '+' is
-#       a separator and SHOULD NOT be used; '.' separates components, so
-#       <ver>.g5 > <ver>.g4 > <ver> numerically), making every deploy newer
-#       than every previous one even for identical upstream versions.
+# Deploy generation (alpha.11, filenames only since alpha.15 item-5):
+# the new slot's UKI filename carries a per-deploy generation
+# (max ESP generation + 1; ESP without any generation-ordered UKI
+# starts at 1) so the loader's newest-first automatic selection boots
+# the just-deployed slot and falls back once the counter is exhausted
+# (a pinned `default` glob would re-select even the exhausted entry).
+# systemd-boot sorts Type #2 by .osrel VERSION_ID (Boot Loader Spec
+# Sorting: bad sorts after all non-bad; then sort-key/machine-id/
+# version, else filename version-sort; Type #2 has no sort-key or
+# machine-id, so VERSION_ID then filename decide). The embedded
+# VERSION_ID is the plain image version (CI cannot know the deploy-time
+# gen and the host must not rebuild); same-version ties fall through
+# to the generation-ordered filenames, where the newest deploy sorts
+# first (proven by QEMU scenario C, which redeploys the identical
+# bytes), and LoaderEntryOneShot steers the first reboot
+# best-effort. A stale plain-name file would match nothing anymore
+# (no default pin) but would still sort as a good entry and could
+# shadow the new deployment; a stale counted file would consume
+# attempts meant for the new deployment.
 # In dry-run the ESP may be absent, so the plan shows symbolic placeholders
 # instead of failing the plan.
 ESP_MAX_GEN=0
@@ -406,54 +569,9 @@ fi
 # systemd-boot's attempt counter advances and the loader falls back.
 # (An oops is deliberately NOT escalated: oops=panic would reboot-loop a
 # blessed slot on a flaky driver with no counter to stop it.)
-CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=${TARGET_SUBVOL},degraded ro console=tty0 console=ttyS0,115200n8 panic=60"
-# Site/test hook for extra kernel parameters (appended verbatim). The image
-# default stays untouched; e.g. QEMU harnesses blacklist the virtual
-# CD-ROM here (its empty-media probes stall udev coldplug past the device
-# timeout, which would hide the real device under test).
-if [[ -n "${CMDLINE_EXTRA}" ]]; then
-    CMDLINE="${CMDLINE} ${CMDLINE_EXTRA}"
-fi
-
-# Display version for the UKI-embedded os-release: the slot and the image
-# version must be recognizable in the systemd-boot menu / bootctl list. The
-# tarball name carries the version (dxp4800-host_<ver>.tar.gz, plain .tar
-# stays accepted); anything else deploys as "unknown" rather than guessing
-# wrong. Alpha.11: the sort-effective VERSION_ID carries the deploy
-# generation as <image-ver>.g<gen> (see generation block above), so the
-# loader's version-sort orders every deploy strictly newer than every
-# previous one — including same-version redeploys. PRETTY_NAME keeps the
-# same string for the menu.
-IMAGE_VERSION="unknown"
-TARBALL_BASE="$(basename "${IMAGE}")"
-if [[ "${TARBALL_BASE}" =~ ^dxp4800-host_(.+)\.tar(\.gz)?$ ]]; then
-    IMAGE_VERSION="${BASH_REMATCH[1]}"
-fi
-if [[ -n "${DEPLOY_GEN}" ]]; then
-    UKI_VERSION="${IMAGE_VERSION}.g${DEPLOY_GEN}"
-else
-    UKI_VERSION="${IMAGE_VERSION}.g<GEN>"
-fi
-
-verify_tarball() {
-    # $1 = tarball, $2 = --sha256 value (file or hex). Returns 0 iff matching.
-    local tarball="$1" want="$2" expected actual
-    if [[ -f "${want}" ]]; then
-        expected="$(awk '{print $1}' "${want}" | head -n 1)"
-    else
-        expected="${want}"
-    fi
-    [[ "${expected}" =~ ^[0-9a-fA-F]{64}$ ]] \
-        || { echo "error: --sha256 is neither a checksum file nor a 64-hex digest" >&2; return 2; }
-    actual="$(sha256sum "${tarball}" | awk '{print $1}')"
-    if [[ "${actual,,}" != "${expected,,}" ]]; then
-        echo "error: checksum mismatch for ${tarball}" >&2
-        echo "  expected: ${expected}" >&2
-        echo "  actual:   ${actual}" >&2
-        return 1
-    fi
-    echo "checksum OK (${actual})"
-}
+# Slot kernel command line lives in slot_cmdline() above (alpha.15
+# item-5: single source for the CI emit; the deploy path installs
+# those CI-built bytes verbatim).
 
 echo "=== DXP4800 Plus updater ==="
 echo "active slot : ${ACTIVE}"
@@ -467,12 +585,7 @@ fi
 echo "root device : ${ROOT_DEV}"
 echo "esp         : ${ESP}"
 echo "new UKI     : /EFI/Linux/${NEW_UKI}"
-echo "cmdline     : ${CMDLINE}"
-if (( ${#SIGN_ARGS[@]} > 0 )); then
-    echo "uki signing : ${SIGN_ARGS[*]}"
-else
-    echo "uki signing : none (unsigned UKI; Secure Boot OFF by design)"
-fi
+echo "uki source  : boot/EFI/Linux/dxp4800-slot-${SLOT}.efi (CI-built, verified by tarball checksum; host never rebuilds)"
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     # The btrfs gate runs in the dry-run too (same function as the real
@@ -527,23 +640,30 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     fi
     echo "  [dry-run] seed @persist/hostid from the running slot when missing (never overwrite; first boot generates when unseedable)"
     echo "  [dry-run] stamp ${TARGET_SUBVOL}/etc/dxp4800-version with the tarball version (running-release marker)"
-    # Initrd source probe: mirror the deploy-time decision so a tarball
-    # without any initrd source fails here, not halfway through a deploy.
-    # (Explicit --gzip for gzip payloads; never tar's implicit handling.)
+    # Prebuilt slot-UKI probe: mirror the deploy-time decision so a
+    # tarball without the CI-built slot UKIs fails here, not halfway
+    # through a deploy. (Explicit --gzip for gzip payloads; never tar's
+    # implicit handling.)
     if TAR_LIST="$(tar "${TAR_DECOMPRESS[@]}" -tf "${IMAGE}" 2>/dev/null)"; then
-        if grep -qE '(^|\./)boot/initrd\.img-' <<< "${TAR_LIST}"; then
-            echo "  [dry-run] initrd: loose boot/initrd.img-* present in tarball"
-        elif grep -qE '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' <<< "${TAR_LIST}"; then
-            echo "  [dry-run] initrd: extract .initrd from bundled UKI via objcopy (no loose initrd in tarball)"
+        if grep -qE "(^|\./)boot/EFI/Linux/dxp4800-slot-${SLOT}\\.efi" <<< "${TAR_LIST}"; then
+            echo "  [dry-run] slot UKI: CI-built boot/EFI/Linux/dxp4800-slot-${SLOT}.efi present (verified by tarball checksum at deploy; host copies, never rebuilds)"
         else
-            echo "error: tarball has no initrd source (neither boot/initrd.img-* nor a bundled boot/EFI/Linux/dxp4800-host-*.efi)" >&2
+            echo "error: tarball has no CI-built slot UKI boot/EFI/Linux/dxp4800-slot-${SLOT}.efi (rebuild with --emit-slot-ukis; the host never builds UKIs)" >&2
+            exit 2
+        fi
+        if grep -qE '(^|\./)boot/initrd\.img-' <<< "${TAR_LIST}"; then
+            echo "  [dry-run] slot boot files: loose boot/vmlinuz-* + boot/initrd.img-* present (materialized into the slot)"
+        else
+            echo "error: tarball has no loose boot/initrd.img-* (slot /boot materialization needs it)" >&2
             exit 2
         fi
     else
-        echo "  [dry-run] initrd: image not listable here; source decided at deploy time"
+        echo "  [dry-run] slot UKI: image not listable here; source decided at deploy time"
     fi
-    echo "  [dry-run] ukify build --linux=<slot>/boot/vmlinuz-* --initrd=<slot>/boot/initrd.img-* --cmdline='${CMDLINE}' --os-release=<generated: PRETTY_NAME='DXP4800 slot-${SLOT} (${UKI_VERSION})', VERSION_ID='${UKI_VERSION}'> --output=${ESP}/EFI/Linux/${NEW_UKI}"
-    echo "  [dry-run] deploy generation ${DEPLOY_GEN:-<GEN>} (max ESP generation + 1; <GEN> when the ESP is not readable here; VERSION_ID carries <image-ver>.g<gen> so the loader version-sort orders every deploy strictly newer)"
+    echo "  [dry-run] install CI-built slot UKI -> ${ESP}/EFI/Linux/${NEW_UKI} (generation-ordered copy; no rebuild)"
+    echo "  [dry-run] slot kernel cmdline (frozen at CI): $(slot_cmdline "${SLOT}")"
+    echo "  [dry-run] slot os-release: embedded in CI-built boot/EFI/Linux/dxp4800-slot-${SLOT}.efi (PRETTY_NAME 'DXP4800 slot-${SLOT} (${IMAGE_VERSION})')"
+    echo "  [dry-run] deploy generation ${DEPLOY_GEN:-<GEN>} (max ESP generation + 1; <GEN> when the ESP is not readable here; OneShot steers the first boot, version-sort orders releases)"
     echo "  [dry-run] remove stale ${ESP}/EFI/Linux/dxp4800-*-slot-${SLOT}.efi (both gen-less and generation-ordered names)"
     echo "  [dry-run] loader.conf carries no pinned default (newest generation-ordered entry auto-boots; exhausted entries sort out)"
     echo "  [dry-run] set LoaderEntryOneShot to ${NEW_UKI_ONESHOT} for the first reboot (fail-soft when efivars/bootctl unavailable; failure path re-arms while tries remain)"
@@ -552,10 +672,9 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     exit 0
 fi
 
-# (objcopy/binutils is for the bundled-UKI initrd fallback; useradd for
-# --admin-user is checked inside provision-admin.sh itself. The require()
-# gate above already ran before the dry-run exit, so it is NOT repeated
-# here: one gate covers both paths by construction.)
+# (useradd for --admin-user is checked inside provision-admin.sh itself.
+# The require() gate above already ran before the dry-run exit, so it is
+# NOT repeated here: one gate covers both paths by construction.)
 if [[ ! -f "${IMAGE}" ]]; then
     echo "error: image tarball not found: ${IMAGE}" >&2; exit 2
 fi
@@ -583,7 +702,6 @@ fi
 
 MNT="$(mktemp -d "${TMPDIR:-/tmp}/update-slot-top-XXXXXX")"
 MOUNTED=0
-OSREL_TMP=""
 # Review 10, item-2: the top-level mount is named (update-slot-top-*)
 # so the converge residual scan covers it, and the EXIT trap verifies
 # the unmount loudly — retry, then lazy-unmount, then prove the
@@ -633,7 +751,7 @@ verify_top_umount() { # $1 = mountpoint: retry, lazy, prove gone
     return 0
 }
 # shellcheck disable=SC2154 # trap_rc is assigned inside the single-quoted EXIT trap below (fresh $? at trap time).
-trap 'trap_rc=$?; rm -f "${OSREL_TMP:-}"; if [[ "${MOUNTED}" == "1" ]]; then verify_top_umount "${MNT}" || trap_rc=1; fi; rmdir "${MNT}" 2>/dev/null || true; exit "${trap_rc}"' EXIT
+trap 'trap_rc=$?; rm -rf "${PREBUILT_TMP:-}" 2>/dev/null; if [[ "${MOUNTED}" == "1" ]]; then verify_top_umount "${MNT}" || trap_rc=1; fi; rmdir "${MNT}" 2>/dev/null || true; exit "${trap_rc}"' EXIT
 mount -o subvol=/,degraded "${ROOT_DEV}" "${MNT}"
 MOUNTED=1
 
@@ -845,57 +963,24 @@ KERNEL="$(pick_latest "${MNT}/${TARGET_SUBVOL}/boot/vmlinuz-*")"
 INITRD="$(pick_latest "${MNT}/${TARGET_SUBVOL}/boot/initrd.img-*")"
 [[ -n "${KERNEL}" ]] \
     || { echo "error: no kernel (boot/vmlinuz-*) found in deployed slot" >&2; exit 1; }
-if [[ -z "${INITRD}" ]]; then
-    # Current build format: the initrd ships ONLY inside the bundled UKI
-    # (boot/EFI/Linux/dxp4800-host-<kver>.efi, .initrd section; its
-    # .cmdline is the raw-image console default, never slot boot params —
-    # see docs/build.md "/boot contract"). Materialize a loose
-    # boot/initrd.img-<kver> from it so ukify below sees its documented
-    # input. Pair with the deployed kernel version when possible.
-    KVER="${KERNEL##*/vmlinuz-}"
-    SLOT_BOOT="${MNT}/${TARGET_SUBVOL}/boot"
-    BUNDLED=""
-    [[ -f "${SLOT_BOOT}/EFI/Linux/dxp4800-host-${KVER}.efi" ]] \
-        && BUNDLED="${SLOT_BOOT}/EFI/Linux/dxp4800-host-${KVER}.efi"
-    [[ -z "${BUNDLED}" ]] \
-        && BUNDLED="$(pick_latest "${SLOT_BOOT}/EFI/Linux/dxp4800-host-*.efi")"
-    [[ -n "${BUNDLED}" ]] \
-        || { echo "error: no loose initrd (boot/initrd.img-*) and no bundled UKI (boot/EFI/Linux/dxp4800-host-*.efi) in deployed slot" >&2; exit 1; }
-    command -v objcopy >/dev/null \
-        || { echo "error: objcopy missing (install package 'binutils'): needed to extract .initrd from ${BUNDLED##*/}" >&2; exit 1; }
-    echo "==> extracting initrd from bundled UKI ${BUNDLED##*/}"
-    INITRD="${SLOT_BOOT}/initrd.img-${KVER}"
-    objcopy -O binary --only-section=.initrd "${BUNDLED}" "${INITRD}" \
-        || { echo "error: cannot extract .initrd from ${BUNDLED} (bundled UKI without an .initrd section?)" >&2; exit 1; }
-    [[ -s "${INITRD}" ]] \
-        || { echo "error: extracted initrd is empty: ${INITRD}" >&2; exit 1; }
-fi
+[[ -n "${INITRD}" ]] \
+    || { echo "error: no loose initrd (boot/initrd.img-*) in deployed slot (the tarball must carry it; the objcopy extraction fallback is gone with host ukify)" >&2; exit 1; }
 echo "kernel: ${KERNEL##*/}"
 echo "initrd: ${INITRD##*/}"
 
-UKI_ARGS=(build --linux="${KERNEL}" --initrd="${INITRD}"
-    --cmdline="${CMDLINE}" --output="${ESP}/EFI/Linux/${NEW_UKI}")
-# Slot-identifying display name: without this every entry reads as
-# generic "Debian GNU/Linux" and operators cannot tell slot-a from slot-b
-# in the systemd-boot menu. ukify embeds this file as the UKI .osrel
-# section; bootctl list / the menu then show "DXP4800 slot-<x> (<ver>)".
-# Alpha.11: VERSION_ID carries <image-ver>.g<gen> (see generation block):
-# the loader's version-sort then orders every deploy strictly newer than
-# every previous one, including same-version redeploys (filename generation
-# alone does not sort — proven against the Boot Loader Spec Sorting rules;
-# hardware 2026-12-09 showed the tie going to the blessed side).
-# (ukify takes the file with @path syntax: a bare path would be embedded
-# as literal text, see ukify resolve_at_path/Section.create.)
-OSREL_TMP="$(mktemp)"
-printf '%s\n' "NAME=DXP4800" "ID=dxp4800" \
-    "VERSION=${UKI_VERSION} slot ${SLOT}" "VERSION_ID=${UKI_VERSION}" \
-    "PRETTY_NAME=\"DXP4800 slot-${SLOT} (${UKI_VERSION})\"" > "${OSREL_TMP}"
-UKI_ARGS+=(--os-release="@${OSREL_TMP}")
-# Unsigned by default (Secure Boot OFF). Signing keys, when introduced, come
-# from external site configuration only (see --config).
-UKI_ARGS+=("${SIGN_ARGS[@]}")
+# Install the CI-built slot UKI (alpha.15 item-5): extracted from the
+# tarball (already checksum-verified), copied onto the ESP with the
+# per-deploy generation filename. No ukify, no objcopy, no rebuild on
+# the host — the bytes QEMU verified are the bytes that boot.
+PREBUILT_TMP="$(mktemp -d)"
+if ! tar "${TAR_DECOMPRESS[@]}" -xzOf "${IMAGE}" "./boot/EFI/Linux/dxp4800-slot-${SLOT}.efi" > "${PREBUILT_TMP}/dxp4800-slot-${SLOT}.efi" 2>/dev/null; then
+    echo "error: tarball has no CI-built slot UKI boot/EFI/Linux/dxp4800-slot-${SLOT}.efi (emit it with update.sh --emit-slot-ukis; the host never builds UKIs)" >&2
+    exit 1
+fi
+[[ -s "${PREBUILT_TMP}/dxp4800-slot-${SLOT}.efi" ]] \
+    || { echo "error: CI-built slot UKI is empty" >&2; exit 1; }
 
-echo "==> building UKI ${NEW_UKI} (generation ${DEPLOY_GEN}, version ${UKI_VERSION})"
+echo "==> installing CI-built slot UKI as ${NEW_UKI} (generation ${DEPLOY_GEN})"
 mkdir -p "${ESP}/EFI/Linux"
 # Remove BOTH the previous blessed (plain-name) and counted UKIs of this
 # slot, in BOTH name formats: the current generation-ordered names and the
@@ -903,11 +988,23 @@ mkdir -p "${ESP}/EFI/Linux"
 # match nothing anymore (no default pin) but would still sort as a good
 # entry and could shadow the new deployment; a stale counted file would
 # consume attempts meant for the new deployment.
+# NOTE (alpha.15 item-5): NO counter-less one-shot copy is installed.
+# The LoaderEntryOneShot ID below stays counter-less (the +<tries> form
+# is rejected as invalid), and bootctl set-oneshot against the
+# generation-ordered counted file fails soft — exactly like the
+# alpha.11 host-built flow, where the one-shot file was likewise never
+# materialized. Installing an uncounted twin would shadow the counted
+# entry on version ties (no counter to exhaust) and, combined with the
+# unmanned emergency reboot, could loop a broken slot forever instead
+# of falling back. First-boot steering rests on the generation-ordered
+# filename sort (proven by scenario C); the one-shot stays a
+# best-effort steer, never a second boot path.
 rm -f "${ESP}/EFI/Linux/dxp4800-slot-${SLOT}.efi"
 rm -f "${ESP}"/EFI/Linux/dxp4800-slot-"${SLOT}"+*.efi
 rm -f "${ESP}"/EFI/Linux/dxp4800-*-slot-"${SLOT}".efi
 rm -f "${ESP}"/EFI/Linux/dxp4800-*-slot-"${SLOT}"+*.efi
-ukify "${UKI_ARGS[@]}"
+cp "${PREBUILT_TMP}/dxp4800-slot-${SLOT}.efi" "${ESP}/EFI/Linux/${NEW_UKI}"
+rm -rf "${PREBUILT_TMP}"
 
 # First-boot steering (alpha.11, belt-and-braces beside the version-sort):
 # set LoaderEntryOneShot to the new entry so the next reboot tries it even
