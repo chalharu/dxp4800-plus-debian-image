@@ -758,6 +758,48 @@ if gate_run "${GATE_BR}"; then
 else
     ok "timer gate fails a dangling drop-in symlink"
 fi
+gate_make_base "${GATE_BR}"
+# Review 14, item-1: a same-basename wants alias pointing OUTSIDE the
+# search path fails even though the basename matches — the outside
+# file's wall-clock schedule would otherwise run under the monotonic
+# name with no nudge cover.
+mkdir -p "${GATE_BR}/opt/evil" "${GATE_BR}/etc/systemd/system/timers.target.wants"
+printf '[Unit]\nDescription=evil\n[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/opt/evil/systemd-tmpfiles-clean.timer"
+touch "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+rm "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+ln -s "/opt/evil/systemd-tmpfiles-clean.timer" "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a same-basename outside-search-path monotonic alias"
+else
+    ok "timer gate fails a same-basename outside-search-path monotonic alias"
+fi
+gate_make_base "${GATE_BR}"
+# Review 14, item-3: a dangling drop-in-DIR symlink fails loudly
+# (never skipped as "absent").
+rm -rf "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer.d"
+ln -s "/nonexistent-dropin-dir" "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer.d"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a dangling drop-in-dir symlink"
+else
+    ok "timer gate fails a dangling drop-in-dir symlink"
+fi
+gate_make_base "${GATE_BR}"
+# Review 14, item-3: a non-UTF-8 monotonic body fails shaped (no traceback).
+printf '[Unit]\nDescription=tmpfiles\n[Timer]\nOnBootSec=\xff\xfe\n' > "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a non-UTF-8 monotonic body loudly"
+else
+    ok "timer gate fails a non-UTF-8 monotonic body loudly"
+fi
+gate_make_base "${GATE_BR}"
+# Review 14, item-3: a classified static timer with no unit file is
+# dangling, not "classified so safe" — fails loudly.
+rm "${GATE_BR}/usr/lib/systemd/system/dxp4800-led.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a dangling classified static timer"
+else
+    ok "timer gate fails a dangling classified static timer"
+fi
 rm -rf "${GATE_FIX}" "${GATE_BR}"
 
 echo "== firstboot hostid minting (alpha.9 problem 1) =="
@@ -1373,6 +1415,15 @@ check_grep builder/mkosi.finalize 'is a directory at' "the build gate fails a di
 check_grep builder/mkosi.finalize 'enabled as an alias' "the build gate fails a wants-alias monotonic enablement (review 13, item-2)"
 check_grep tests/qemu-gitops-test.sh 'dxp4800-early-config: fixed effective timezone to Asia/Tokyo via topmount' "gitops boot asserts the early-specific topmount line (review 13, item-3)"
 check_grep tests/test-site-converge.py 'generator.late' "unit test pins the full unit-path roots (review 13, item-1)"
+echo "== review 14 (2026-12-13): outside-path alias, pending-before-scan, gate hardening =="
+check_grep builder/mkosi.finalize 'outside-search-path alias' "the build gate fails a same-basename outside-search-path monotonic alias (review 14, item-1)"
+check_grep updater/site_converge.py 'BEFORE the enablement scan' "the nudge writes pending before scanning enablement (review 14, item-2)"
+check_grep updater/site_converge.py 'scan failure stays' "hook branch is decided before the scan (review 14, item-2)"
+check_grep tests/test-site-converge.py 'test_nudge_wants_unreadable_leaves_pending_for_retry' "unit test proves a failed scan leaves pending for retry (review 14, item-2)"
+check_grep builder/mkosi.finalize 'dangling symlink [(]or unreadable[)]' "the build gate fails a dangling drop-in-dir symlink loudly (review 14, item-3)"
+check_grep builder/mkosi.finalize 'never a traceback' "the build gate shapes non-UTF-8 failures (review 14, item-3)"
+check_grep builder/mkosi.finalize 'dangling enablement' "the build gate fails a dangling classified static timer (review 14, item-3)"
+check_grep updater/site_converge.py '"/lib/systemd/system"' "system roots list the /lib compat alias explicitly (review 14, item-3)"
 echo "== review 12 (2026-12-13): monotonic schedule proof, enablement roots, topmount success, root-entry bar =="
 check_grep updater/site_converge.py '_WANTS_SUFFIXES' "enablement scan covers .wants and .requires (review 12, item-2)"
 check_grep updater/site_converge.py '/run/systemd/generator' "system roots cover the systemd generator output (review 12, item-2)"

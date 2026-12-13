@@ -1735,11 +1735,12 @@ class ConvergeCase(unittest.TestCase):
                             fh.read(),
                             f"{name} body must stay monotonic (build gate re-verifies)",
                         )
-        # Review 12, item-2 + review 13, item-1: the production roots
+        # Review 12, item-2 + review 13, item-1 + review 14, item-3:
+        # the production roots
         # cover the FULL system unit search path (control/transient/
         # generator.early/system/attached/generator//usr/local/lib/
-        # /usr/lib/generator.late) — a regression to a timers.target-
-        # only scan fails here.
+        # /usr/lib//lib/generator.late) — a regression to a
+        # timers.target-only scan fails here.
         for _root in (
             "/etc/systemd/system.control",
             "/run/systemd/system.control",
@@ -1752,6 +1753,7 @@ class ConvergeCase(unittest.TestCase):
             "/run/systemd/generator",
             "/usr/local/lib/systemd/system",
             "/usr/lib/systemd/system",
+            "/lib/systemd/system",
             "/run/systemd/generator.late",
         ):
             self.assertIn(_root, _sc._WANTS_SYSTEM_ROOTS)
@@ -2074,6 +2076,64 @@ class ConvergeCase(unittest.TestCase):
                 os.environ.pop("PATH", None)
             else:
                 os.environ["PATH"] = old_path
+
+    def test_nudge_wants_unreadable_leaves_pending_for_retry(self):
+        # Review 14, item-2: the pending write lands BEFORE the
+        # enablement scan, so a scan failure still leaves the retry
+        # marker behind. Real-run (hook=False): an unreadable wants
+        # table fails the nudge loud AND leaves the marker; the next
+        # run with a readable table retries and clears it. A hook
+        # run under the same unreadable table stays best-effort
+        # (suppressed), never loud.
+        from unittest import mock as _mock
+
+        import site_converge as _sc
+
+        old_path = os.environ.get("PATH")
+        old_state = _sc.STATE_DIR
+        old_systemctl = _sc.SYSTEMCTL
+        _sc.STATE_DIR = self.state
+        _sc.SYSTEMCTL = os.path.join(self.bin, "systemctl")
+        try:
+            os.environ["PATH"] = self.bin + os.pathsep + (old_path or "")
+            marker = os.path.join(self.state, _sc.TZ_REZONE_PENDING_FILE)
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Asia/Tokyo'\n")
+            os.chmod(os.path.join(self.bin, "timedatectl"), 0o755)
+            if os.path.exists(marker):
+                if os.path.isdir(marker):
+                    shutil.rmtree(marker)
+                else:
+                    os.remove(marker)
+            with _mock.patch.object(
+                _sc.os, "listdir", side_effect=PermissionError("denied")
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+                self.assertIn("unreadable", str(ctx.exception))
+                # Hook runs suppress the same failure (best-effort).
+                receipt: dict = {"notes": []}
+                _sc._tz_nudge_consumers(receipt, "Asia/Tokyo", True)
+                self.assertIn("hook nudge best-effort", str(receipt["notes"]))
+            self.assertTrue(
+                _sc._tz_rezone_pending(),
+                "a failed scan must leave the pending marker for retry",
+            )
+            # Next run with a readable table retries and clears.
+            _sc._tz_nudge_consumers({"notes": []}, "Asia/Tokyo", False)
+            self.assertFalse(
+                _sc._tz_rezone_pending(), "retry must clear the marker on success"
+            )
+        finally:
+            _sc.SYSTEMCTL = old_systemctl
+            _sc.STATE_DIR = old_state
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+            with open(os.path.join(self.bin, "timedatectl"), "w") as fh:
+                fh.write("#!/usr/bin/env bash\necho 'Asia/Tokyo'\n")
+            os.chmod(os.path.join(self.bin, "timedatectl"), 0o755)
 
     def test_rezone_pending_write_dir_self_heal(self):
         # Review 11, item-3: a directory at the marker path must

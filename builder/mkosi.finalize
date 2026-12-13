@@ -102,7 +102,7 @@ fi
 echo "finalize: usr/bin/sops present and executable"
 
 # Timer inventory gate (review 11, item-1; review 12, items 1+2+5;
-# review 13, items 1+2):
+# review 13, items 1+2; review 14, items 1+3):
 # runs AFTER `systemctl preset-all` (mkosi Execution Flow, after
 # postinst — see builder/mkosi.conf header), so the scan below sees
 # the REAL enablement the image will boot with — skeleton symlinks
@@ -121,12 +121,21 @@ echo "finalize: usr/bin/sops present and executable"
 # enablement (no unit file), a directory shadowing the unit name, a
 # dangling unit symlink, or a wants-alias pointing at another unit
 # fails here instead of passing silently behind the nudge exclusion.
-# Review 13, item-1: both the enablement scan and the unit-file
-# lookup cover the FULL system unit search path (control/transient/
+# Review 14, item-1: the alias check additionally resolves a
+# same-basename wants symlink and requires the target to be the
+# scanned same-name file inside the unit search path — an alias at
+# the monotonic name pointing outside the path (e.g. /opt/evil)
+# fails even when the basename matches, and the resolved outside
+# file is inspected for OnCalendar as well. Review 13, item-1:
+# both the enablement scan and the unit-file lookup cover the FULL
+# system unit search path (control/transient/
 # generator.early/system/attached/generator//usr/local/lib//usr/lib/
-# generator.late + the /lib compat alias); a *.wants/*.requires path
-# that exists but is not a directory, and a dangling drop-in symlink,
-# fail instead of passing silently. Scope: enablement ENTITIES only —
+# /lib/generator.late + the /lib compat alias); a *.wants/*.requires
+# path that exists but is not a directory, a dangling drop-in
+# symlink, and a dangling drop-in-dir symlink all fail instead of
+# passing silently. Encodings are fail-closed too: a non-UTF-8 body
+# or drop-in fails with a shaped message, never a traceback.
+# Scope: enablement ENTITIES only —
 # `[Unit] Wants=`/`Requires=` directives with no on-disk entity are
 # not discovered here (stated, not claimed). A full inventory dump
 # goes to the build log as the real-image evidence. Only builder/ is
@@ -170,7 +179,7 @@ try:
                 fetch_default = name
             else:
                 fail(f"unknown class {cls!r} for {name!r} in image-timers.allow")
-except OSError as exc:
+except (OSError, UnicodeError) as exc:
     fail(f"cannot read {allow_path}: {exc}")
 if fetch_default is None:
     fail("no fetch-default entry in image-timers.allow")
@@ -243,7 +252,9 @@ def unit_file_has_oncalendar(path):
     try:
         with open(path, encoding="utf-8") as fh:
             return oncal_re.search(fh.read()) is not None
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
+        # Review 14, item-3: a non-UTF-8 body is unverifiable schedule
+        # content — fail with a shaped message, never a traceback.
         fail(f"cannot read unit file {path}: {exc}")
 
 
@@ -253,8 +264,18 @@ def dropin_has_oncalendar(name):
         ddir = os.path.join(unit_dir, f"{name}.d")
         try:
             children = sorted(os.listdir(ddir))
-        except FileNotFoundError:
-            continue
+        except FileNotFoundError as exc:
+            # Review 14, item-3: a dangling drop-in-dir symlink raises
+            # FileNotFoundError just like an absent dir — tell them
+            # apart via lstat (absent passes silently, dangling
+            # fails loud, never "no schedule").
+            try:
+                os.lstat(ddir)
+            except FileNotFoundError:
+                continue
+            except OSError as exc2:
+                fail(f"cannot stat drop-in dir {ddir}: {exc2}")
+            fail(f"drop-in dir {ddir} is a dangling symlink (or unreadable): {exc}")
         except OSError as exc:
             fail(f"cannot list drop-in dir {ddir}: {exc}")
         for child in children:
@@ -273,7 +294,9 @@ def dropin_has_oncalendar(name):
                 except OSError:
                     pass
                 fail(f"drop-in {path} unreadable (dangling symlink?): {exc}")
-            except OSError as exc:
+            except (OSError, UnicodeError) as exc:
+                # Review 14, item-3: non-UTF-8 drop-ins fail shaped,
+                # never a traceback.
                 fail(f"cannot read drop-in {path}: {exc}")
             if oncal_re.search(body) is not None:
                 hits.append(path)
@@ -373,8 +396,15 @@ for name in sorted(monotonic):
                     "tables and re-sync the allow file first)"
                 )
     # Wants-alias check for enabled monotonic timers: the enablement
-    # entry itself must not point at another unit basename.
+    # entry itself must resolve to the scanned same-name file inside
+    # the unit search path (review 13, item-2 + review 14, item-1).
     if name in enabled:
+        # Realpath-compared canonical targets: /lib is a symlink to
+        # /usr/lib on Debian, so compare by realpath (deduped, like
+        # the unit_dirs build above).
+        canonical = {
+            os.path.realpath(os.path.join(ud, name)) for ud in unit_dirs
+        }
         for wants_dir in enabled[name]:
             entry = os.path.join(wants_dir, name)
             try:
@@ -396,6 +426,56 @@ for name in sorted(monotonic):
                                 "run under the monotonic name with no nudge cover "
                                 "(reclassify as a nudge target or drop the alias first)"
                             )
+                    # Review 14, item-1: same basename is not enough —
+                    # resolve the symlink under BUILDROOT semantics
+                    # (absolute targets re-rooted at BUILDROOT) and
+                    # require the target to be the scanned same-name
+                    # file. A same-basename alias pointing outside the
+                    # search path (e.g. /opt/evil/...) would otherwise
+                    # pass while systemd runs the outside file's
+                    # wall-clock schedule under the monotonic name.
+                    if os.path.isabs(target):
+                        resolved = os.path.normpath(
+                            os.path.join(buildroot, target.lstrip("/"))
+                        )
+                    else:
+                        resolved = os.path.normpath(
+                            os.path.join(os.path.dirname(entry), target)
+                        )
+                    if os.path.realpath(resolved) not in canonical:
+                        # Belt-and-braces: inspect the outside file
+                        # itself — a wall-clock schedule there is the
+                        # exact stranding this gate exists to stop.
+                        try:
+                            with open(resolved, encoding="utf-8") as _fh:
+                                _outside = _fh.read()
+                        except FileNotFoundError as exc:
+                            fail(
+                                f"monotonic-classified {name} enabled via "
+                                f"outside-search-path alias ({entry} -> {target}): "
+                                f"target not in the unit search path ({exc})"
+                            )
+                        except (OSError, UnicodeError) as exc:
+                            fail(
+                                f"monotonic-classified {name} enabled via "
+                                f"outside-search-path alias ({entry} -> {target}): "
+                                f"cannot read target ({exc})"
+                            )
+                        if oncal_re.search(_outside) is not None:
+                            fail(
+                                f"monotonic-classified {name} enabled via "
+                                f"outside-search-path alias ({entry} -> {target}) "
+                                "carrying OnCalendar: the wall-clock schedule would "
+                                "run under the monotonic name with no nudge cover "
+                                "(reclassify as a nudge target or drop the alias first)"
+                            )
+                        fail(
+                            f"monotonic-classified {name} enabled via "
+                            f"outside-search-path alias ({entry} -> {target}): "
+                            "target is not the scanned same-name file in the "
+                            "unit search path (unverifiable schedule — move the "
+                            "unit into the search path or drop the alias first)"
+                        )
             except OSError as exc:
                 fail(f"cannot read enablement link {entry}: {exc}")
     hits = dropin_has_oncalendar(name)
@@ -432,6 +512,15 @@ if unclassified_monotonic:
 for name in sorted(static | {fetch_default}):
     if name not in enabled:
         fail(f"skeleton timer {name} NOT enabled in the image")
+    elif has_oncalendar(name) is None:
+        # Review 14, item-3: a classified wall-clock timer with no
+        # unit file in the image is dangling, not "classified so
+        # safe" — the schedule is unverifiable, fail like the
+        # unclassified-dangling branch above.
+        fail(
+            f"skeleton timer {name} enabled but has no unit file in the image "
+            "(dangling enablement — restore the unit file or drop the enablement first)"
+        )
 for name in sorted(targets):
     if name not in enabled:
         print(f"finalize:   distro target not enabled (probe-safe): {name}")

@@ -341,12 +341,16 @@ def _tz_scan_wants_dir(wants: str, found: set[str]) -> None:
 
 
 # System enablement roots: every *.wants/*.requires dir under these is
-# scanned (review 11, item-1; review 12, item-2; review 13, item-1).
+# scanned (review 11, item-1; review 12, item-2; review 13, item-1;
+# review 14, item-3: /lib compat alias listed explicitly to match the
+# build gate — on Debian /lib is a symlink to /usr/lib, so the scan
+# may visit the same tree twice, which is harmless (names merge into
+# a set)).
 # The roots are the full systemd system unit search path
 # (`systemd-analyze unit-paths`: system.control, transient,
 # generator.early, system, system.attached, generator,
-# /usr/local/lib, /usr/lib, generator.late — plus the /lib compat
-# alias, deduped by realpath at the scan site). Timers are not always
+# /usr/local/lib, /usr/lib (/lib compat alias), generator.late —
+# plus the /lib compat alias, deduped by realpath at the scan site). Timers are not always
 # wanted by timers.target (mdadm's mdcheck pair is
 # WantedBy=mdmonitor.service, so a timers.target.wants-only scan would
 # miss them); systemd's own generators emit into
@@ -377,6 +381,7 @@ _WANTS_SYSTEM_ROOTS = (
     "/run/systemd/generator",
     "/usr/local/lib/systemd/system",
     "/usr/lib/systemd/system",
+    "/lib/systemd/system",
     "/run/systemd/generator.late",
 )
 _WANTS_SUFFIXES = (".wants", ".requires")
@@ -385,12 +390,13 @@ _WANTS_SUFFIXES = (".wants", ".requires")
 def _tz_wants_timer_names(
     wants_dirs: list[str] | tuple[str, ...] | None = None,
 ) -> set[str]:
-    """Enabled timer names from systemd enablement entities (review 11-13).
+    """Enabled timer names from systemd enablement entities (review 11-14).
 
     The mechanical enablement truth: every *.timer entry under any
     *.wants/*.requires dir in the system roots (the full unit search
     path: /etc + /run control/transient/generator.early/system/
-    attached/generator + /usr/local/lib + /usr/lib +
+    attached/generator + /usr/local/lib + /usr/lib (+ /lib compat,
+    same tree on Debian) +
     generator.late) names an enabled timer — regardless of WHICH
     target or service pulls it. A new timer enabled through any of
     these paths is discovered here — the re-zone set tracks the
@@ -3331,22 +3337,34 @@ def _tz_nudge_consumers(
     (review-5 behavior, failures suppressed): the scratch link itself
     is already verified by the direct-rewrite read-back.
 
-    Review 8, item-3 + review 9, item-2: the pending re-zone record.
-    A nudge that fails AFTER the display read-back (timer
-    probe/restart) must be retried on the next run even though the
-    link + display already read correct. The pending file is written
-    on real-host entry and cleared only on full success (display +
-    all timer re-zones); link-ok runs with a pending entry force the
-    nudge instead of skipping it. The write itself is loud (a
-    suppressed write would let the next run ride the old schedule
-    with no retry marker), and the read side is existence-based via
-    lstat (a corrupt/null/unreadable/dangling marker still forces
-    the re-zone). Review 10, item-5: the write fsyncs loudly (data
-    AND dir), the clear is loud too, and a directory at the marker
-    path is self-healed (rmtree).
+    Review 8, item-3 + review 9, item-2 + review 14, item-2: the
+    pending re-zone record. A nudge that fails AFTER the display
+    read-back (timer probe/restart) must be retried on the next run
+    even though the link + display already read correct — and a nudge
+    that fails IN the enablement scan itself must be retried too (a
+    scan failure with no marker would leave the next run
+    link-ok+display-ok+pending-absent: a success receipt over
+    old-schedule timers). The pending file is therefore written on
+    real-host entry BEFORE the targets scan, and cleared only on full
+    success (display + all timer re-zones); link-ok runs with a
+    pending entry force the nudge instead of skipping it. The write
+    itself is loud (a suppressed write would let the next run ride
+    the old schedule with no retry marker), and the read side is
+    existence-based via lstat (a corrupt/null/unreadable/dangling
+    marker still forces the re-zone). Review 10, item-5: the write
+    fsyncs loudly (data AND dir), the clear is loud too, and a
+    directory at the marker path is self-healed (rmtree). The hook
+    branch is decided BEFORE the scan so a scan failure stays
+    best-effort there (suppressed), never loud.
     """
-    targets = _tz_rezone_targets(want_enabled, _tz_wants_timer_names())
     if hook:
+        try:
+            targets = _tz_rezone_targets(want_enabled, _tz_wants_timer_names())
+        except (RuntimeError, OSError):
+            # Review 14, item-2: an unreadable enablement table must
+            # not turn a scratch-link hook run loud — fall back to the
+            # hardcoded targets (still best-effort below).
+            targets = _tz_rezone_targets(want_enabled, set())
         with contextlib.suppress(RuntimeError, OSError):
             subprocess.run(
                 [SYSTEMCTL, "try-restart", "systemd-timedated.service"],
@@ -3368,13 +3386,14 @@ def _tz_nudge_consumers(
                     )
         receipt["notes"].append("hook nudge best-effort (host zone not re-read)")
         return
-    # Real-host entry owns the pending record from here on: a crash
-    # between the display verify and the last timer restart still
-    # leaves the retry marker behind. Review 9, item-2: an
-    # unwritable record is loud — suppressing it would let the next
-    # run succeed over the old schedule with no retry marker.
-    # Review 10, item-5: the write fsyncs loudly (data AND dir).
+    # Real-host entry owns the pending record from here on: the write
+    # lands BEFORE the enablement scan (review 14, item-2), so a scan
+    # failure still leaves the retry marker behind. An unwritable
+    # record is loud — suppressing it would let the next run succeed
+    # over the old schedule with no retry marker. The write fsyncs
+    # loudly (data AND dir; review 10, item-5).
     _tz_rezone_pending_write(want_tz)
+    targets = _tz_rezone_targets(want_enabled, _tz_wants_timer_names())
     try:
         proc = subprocess.run(
             [SYSTEMCTL, "try-restart", "systemd-timedated.service"],
