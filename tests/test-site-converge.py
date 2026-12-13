@@ -1621,8 +1621,44 @@ class ConvergeCase(unittest.TestCase):
                 f"{name}: carrier {carrier} claimed absent but implicitly retained",
             )
         # The build gate enforces the same closure against the REAL
-        # built tree (post preset-all): it exists, is executable, and
-        # pins the same tables.
+        # built tree (post preset-all): builder/image-timers.allow is
+        # the build-visible copy of the tables below (only builder/
+        # is visible in the mkosi sandbox), the unit test asserts
+        # exact equality so the copy cannot drift, and mkosi.finalize
+        # enforces it (executable, references the allow file).
+        allow_file = os.path.join(
+            os.path.dirname(__file__), "..", "builder", "image-timers.allow"
+        )
+        self.assertTrue(os.path.isfile(allow_file), "image-timers.allow must exist")
+        allow_static: set[str] = set()
+        allow_targets: set[str] = set()
+        allow_monotonic: set[str] = set()
+        allow_known: set[str] = set()
+        allow_fetch: str | None = None
+        with open(allow_file, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                name, _, cls = line.partition(":")
+                name, cls = name.strip(), cls.strip()
+                if cls == "static":
+                    allow_static.add(name)
+                elif cls == "distro-target":
+                    allow_targets.add(name)
+                elif cls == "monotonic":
+                    allow_monotonic.add(name)
+                elif cls == "known":
+                    allow_known.add(name)
+                elif cls == "fetch-default":
+                    allow_fetch = name
+                else:
+                    self.fail(f"unknown class {cls} for {name} in allow file")
+        self.assertEqual(allow_static, set(_sc._TZ_STATIC_WALLCLOCK_TIMERS))
+        self.assertEqual(allow_targets, set(_sc._TZ_DISTRO_WALLCLOCK_TARGETS))
+        self.assertEqual(allow_monotonic, set(_sc._TZ_MONOTONIC_ONLY_TIMERS))
+        self.assertEqual(allow_known, set(_sc._TZ_DISTRO_WALLCLOCK_KNOWN))
+        self.assertEqual(allow_fetch, _sc._TZ_SKELETON_FETCH_DEFAULT)
         finalize = os.path.join(
             os.path.dirname(__file__), "..", "builder", "mkosi.finalize"
         )
@@ -1630,14 +1666,12 @@ class ConvergeCase(unittest.TestCase):
         self.assertTrue(os.access(finalize, os.X_OK), "mkosi.finalize must run")
         with open(finalize, encoding="utf-8") as fh:
             fin_body = fh.read()
-        for pinned in (
-            "_TZ_STATIC_WALLCLOCK_TIMERS",
-            "_TZ_DISTRO_WALLCLOCK_TARGETS",
-            "_TZ_MONOTONIC_ONLY_TIMERS",
-            "_TZ_DISTRO_WALLCLOCK_KNOWN",
-            "_TZ_SKELETON_FETCH_DEFAULT",
-        ):
-            self.assertIn(pinned, fin_body, f"finalize must pin {pinned}")
+        self.assertIn(
+            "image-timers.allow", fin_body, "finalize must pin the allow file"
+        )
+        self.assertIn(
+            "unclassified", fin_body, "finalize must fail on unclassified timers"
+        )
         # Distro inventory: every entry carries its reason — an
         # exclusion by image fact, never a silent omission.
         self.assertTrue(_sc._TZ_DISTRO_WALLCLOCK_KNOWN)

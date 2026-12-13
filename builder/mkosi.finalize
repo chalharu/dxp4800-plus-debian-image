@@ -106,30 +106,22 @@ echo "finalize: usr/bin/sops present and executable"
 # the REAL enablement the image will boot with — skeleton symlinks
 # plus everything the Debian enable-everything preset policy turned
 # on. Fails the build if a wall-clock (OnCalendar) timer is enabled in
-# the built tree without a classification in
-# updater/site_converge.py (_TZ_STATIC_WALLCLOCK_TIMERS,
-# _TZ_DISTRO_WALLCLOCK_TARGETS, _TZ_MONOTONIC_ONLY_TIMERS,
-# _TZ_DISTRO_WALLCLOCK_KNOWN, _TZ_SKELETON_FETCH_DEFAULT) — an
-# unclassified enabled wall-clock timer would keep its old schedule
+# the built tree without a classification in builder/image-timers.allow
+# (build-visible copy of the updater/site_converge.py _TZ_* tables;
+# the unit test asserts exact equality, so the copy cannot drift) —
+# an unclassified enabled wall-clock timer would keep its old schedule
 # after a TZ repair with no nudge covering it. A full inventory dump
 # goes to the build log as the real-image evidence. Monotonic
-# unknowns only warn (they need no re-arm). The pinned sets are read
-# by AST (stdlib only — the build host may lack the converger's yaml
-# dep), never by import.
-# mkosi runs this script with cwd=/work and a bare $0, so the
-# script path cannot locate the repo — $SRCDIR (the builder/ dir,
-# same mechanism mkosi.build uses) is the anchor instead.
+# unknowns only warn (they need no re-arm). Only builder/ is visible
+# in the mkosi sandbox, hence the in-builder allow file ($SRCDIR).
 : "${SRCDIR:?mkosi.finalize must run under mkosi (SRCDIR unset)}"
-export TIMER_GATE_REPO="${SRCDIR}/.."
 python3 - <<"PYEOF"
-import ast
 import os
 import re
 import sys
 
-repo = os.environ["TIMER_GATE_REPO"]
+allow_path = os.path.join(os.environ["SRCDIR"], "image-timers.allow")
 buildroot = os.environ.get("BUILDROOT", "")
-conv_src = os.path.join(repo, "updater", "site_converge.py")
 oncal_re = re.compile(r"(?m)^\s*OnCalendar\s*=")
 
 
@@ -138,33 +130,32 @@ def fail(msg):
     sys.exit(1)
 
 
+static, targets, monotonic, known = set(), set(), set(), set()
+fetch_default = None
 try:
-    with open(conv_src, encoding="utf-8") as fh:
-        tree = ast.parse(fh.read())
+    with open(allow_path, encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            name, _, cls = line.partition(":")
+            name, cls = name.strip(), cls.strip()
+            if cls == "static":
+                static.add(name)
+            elif cls == "distro-target":
+                targets.add(name)
+            elif cls == "monotonic":
+                monotonic.add(name)
+            elif cls == "known":
+                known.add(name)
+            elif cls == "fetch-default":
+                fetch_default = name
+            else:
+                fail(f"unknown class {cls!r} for {name!r} in image-timers.allow")
 except OSError as exc:
-    fail(f"cannot read {conv_src}: {exc}")
-found = {}
-for node in tree.body:
-    if isinstance(node, ast.Assign) and len(node.targets) == 1:
-        target = node.targets[0]
-        if isinstance(target, ast.Name) and target.id in (
-            "_TZ_STATIC_WALLCLOCK_TIMERS",
-            "_TZ_DISTRO_WALLCLOCK_TARGETS",
-            "_TZ_MONOTONIC_ONLY_TIMERS",
-            "_TZ_DISTRO_WALLCLOCK_KNOWN",
-            "_TZ_SKELETON_FETCH_DEFAULT",
-        ):
-            try:
-                found[target.id] = ast.literal_eval(node.value)
-            except (ValueError, SyntaxError) as exc:
-                fail(f"cannot evaluate {target.id}: {exc}")
-if len(found) != 5:
-    fail("pinned sets missing in site_converge.py")
-static = set(found["_TZ_STATIC_WALLCLOCK_TIMERS"])
-targets = set(found["_TZ_DISTRO_WALLCLOCK_TARGETS"])
-monotonic = set(found["_TZ_MONOTONIC_ONLY_TIMERS"])
-known = set(found["_TZ_DISTRO_WALLCLOCK_KNOWN"])
-fetch_default = found["_TZ_SKELETON_FETCH_DEFAULT"]
+    fail(f"cannot read {allow_path}: {exc}")
+if fetch_default is None:
+    fail("no fetch-default entry in image-timers.allow")
 allowed_wallclock = static | targets | {fetch_default}
 template_bases = {name for name in known if "@." in name}
 
@@ -254,9 +245,8 @@ for name in sorted(targets):
 if unclassified_wallclock:
     fail(
         "wall-clock timer(s) enabled in the image without a "
-        f"site_converge.py classification: {sorted(unclassified_wallclock)} "
-        "(classify in _TZ_DISTRO_WALLCLOCK_TARGETS / "
-        "_TZ_MONOTONIC_ONLY_TIMERS / _TZ_DISTRO_WALLCLOCK_KNOWN first)"
+        f"builder/image-timers.allow classification: {sorted(unclassified_wallclock)} "
+        "(classify in site_converge.py _TZ_* tables and re-sync the allow file first)"
     )
 print("finalize: timer gate OK (no unclassified enabled wall-clock timer)")
 PYEOF

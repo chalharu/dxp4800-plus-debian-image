@@ -1,0 +1,37 @@
+# Pinned image-timer inventory (review 11, item-1).
+# Build-visible copy of the updater/site_converge.py _TZ_* tables:
+# the unit test test_rezone_targets_match_wants_entities asserts
+# exact equality, so drift fails the suite. builder/mkosi.finalize
+# enforces this file against the built tree post preset-all.
+# Format: <timer>: <class>  (class: static | distro-target |
+# monotonic | known | fetch-default; @-templates keep their @. name)
+
+dxp4800-led.timer: static
+monthly-report.timer: static
+zfs-snapshot-daily.timer: static
+zfs-snapshot-hourly.timer: static
+zfs-snapshot-monthly.timer: static
+zfs-snapshot-weekly.timer: static
+apt-daily-upgrade.timer: distro-target
+apt-daily.timer: distro-target
+dpkg-db-backup.timer: distro-target
+e2scrub_all.timer: distro-target
+fstrim.timer: distro-target
+mdcheck_continue.timer: distro-target
+mdcheck_start.timer: distro-target
+podman-auto-update.timer: distro-target
+dxp4800-tempmon.timer: monotonic
+systemd-tmpfiles-clean.timer: monotonic
+btrfs-balance.timer: known
+btrfs-defrag.timer: known
+btrfs-scrub.timer: known
+btrfs-trim.timer: known
+logrotate.timer: known
+man-db.timer: known
+mdadm-last-resort@.timer: known
+mdmonitor-oneshot.timer: known
+zfs-scrub-monthly@.timer: known
+zfs-scrub-weekly@.timer: known
+zfs-trim-monthly@.timer: known
+zfs-trim-weekly@.timer: known
+dxp4800-site-fetch.timer: fetch-default
