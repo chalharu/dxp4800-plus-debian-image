@@ -405,6 +405,26 @@ jobs:
             fi
           done
           echo "host operational tool set complete in ${TARBALL}"
+      - name: Verify Intel i915 firmware (alpha.15)
+        # The N100 iGPU needs GuC + DMC (+HuC for QSV) from
+        # firmware-intel-graphics; without them i915 wedges on init.
+        # Filenames carry firmware revisions (adlp_dmc_ver2_*.bin), so
+        # the check is prefix-based, not version-pinned: at least one
+        # Alder Lake-P GuC and one DMC blob must ship. Init success and
+        # QSV stay hardware acceptance (QEMU has no Intel GPU).
+        # Capture-then-test (never a live pipe into grep -c: SIGPIPE
+        # under pipefail reads as failure, cf. the SC2337 ban).
+        run: |
+          set -euo pipefail
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          GUC_N="$(grep -cE '(^|\./)lib/firmware/i915/adlp.*guc' /tmp/tar-list.txt || true)"
+          DMC_N="$(grep -cE '(^|\./)lib/firmware/i915/adlp.*dmc' /tmp/tar-list.txt || true)"
+          echo "adlp GuC blobs: ${GUC_N}, adlp DMC blobs: ${DMC_N}"
+          [[ "${GUC_N}" -ge 1 ]] || { echo "error: no adlp GuC firmware in ${TARBALL}" >&2; exit 1; }
+          [[ "${DMC_N}" -ge 1 ]] || { echo "error: no adlp DMC firmware in ${TARBALL}" >&2; exit 1; }
+          echo "i915 adlp firmware present in ${TARBALL}"
       - name: Verify staged sops decryptor executes (alpha.14)
         # The image carries the pinned upstream sops binary (Debian ships
         # no sops package): prove the SHIPPED bytes execute and report the

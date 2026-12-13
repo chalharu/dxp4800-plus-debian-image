@@ -46,6 +46,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             site-services/smart/smart-collect \
             site-services/scrub/scrub-run site-services/snapshot/snapshot \
             site-services/maint/tempmon site-services/led/led-policy \
+            site-services/led/led-instantiate \
             site-services/borg/borg-backup site-services/iscsi/iscsi-apply \
             site-services/notify/send-monthly-report \
             site-services/notify/zed-spool-replay \
@@ -1239,6 +1240,40 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'declared mo
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'no ZFS pools present, skipping' "gate skips mountpoint verification with no pools (alpha.15 item-2)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'GEN_DIR}/mountpoints' "early-config replays declared mountpoints (alpha.15 item-2)"
 
+echo "== LED controller instantiate (alpha.15 item-4, no sudo needed) =="
+# Fixture sysfs: the I801 adapter is found by name and the client is
+# instantiated; without one the script skips quietly (QEMU); with LEDs
+# already present it does nothing. Best-effort everywhere (exit 0).
+LED_TDIR="$(mktemp -d)"
+mkdir -p "${LED_TDIR}/sys/bus/i2c/devices/i2c-1" "${LED_TDIR}/sys/class/leds"
+printf 'SMBus I801 adapter at efa0\n' > "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/name"
+touch "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device"
+if DXP4800_SYSFS="${LED_TDIR}/sys" ./site-services/led/led-instantiate >/dev/null 2>&1 \
+    && grep -qx "led-ugreen 0x3a" "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device"; then
+    ok "led-instantiate writes the client on the I801 adapter (alpha.15 item-4)"
+else
+    bad "led-instantiate missed the I801 adapter (got: $(cat "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device" 2>/dev/null))"
+fi
+rm -rf "${LED_TDIR}/sys"
+mkdir -p "${LED_TDIR}/sys/bus/i2c/devices/i2c-0" "${LED_TDIR}/sys/class/leds"
+printf 'Synopsys DesignWare I2C adapter\n' > "${LED_TDIR}/sys/bus/i2c/devices/i2c-0/name"
+if DXP4800_SYSFS="${LED_TDIR}/sys" ./site-services/led/led-instantiate >/dev/null 2>&1; then
+    ok "led-instantiate skips quietly without an I801 adapter (alpha.15 item-4)"
+else
+    bad "led-instantiate failed without an adapter (must skip quietly)"
+fi
+rm -rf "${LED_TDIR}/sys"
+mkdir -p "${LED_TDIR}/sys/bus/i2c/devices/i2c-1" "${LED_TDIR}/sys/class/leds"
+printf 'SMBus I801 adapter at efa0\n' > "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/name"
+printf 'led-ugreen-disk1::white\n' > "${LED_TDIR}/sys/class/leds/present"
+if DXP4800_SYSFS="${LED_TDIR}/sys" ./site-services/led/led-instantiate >/dev/null 2>&1 \
+    && [[ ! -e "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device" ]]; then
+    ok "led-instantiate does nothing when LEDs already exist (alpha.15 item-4)"
+else
+    bad "led-instantiate touched the bus with LEDs present (must be a no-op)"
+fi
+rm -rf "${LED_TDIR}"
+
 echo "== boot gate degraded-generation verdict (alpha.14, no sudo needed) =="
 # A boot with a declaration but no usable generation (early-config
 # degraded: no network, no keys) must fail the gate instead of blessing
@@ -2250,6 +2285,10 @@ check_grep updater/update.sh 'rd.emergency=reboot panic=60' "updater bakes the p
 check_grep updater/update.sh 'console=tty0 console=ttyS0,115200n8' "slot cmdlines keep serial AND screen consoles (alpha.15 item-1)"
 check_grep builder/mkosi.conf 'console=tty0 console=ttyS0,115200n8' "raw image cmdline keeps serial AND screen consoles (alpha.15 item-1)"
 check_grep builder/mkosi.conf '^[[:space:]]+fdisk,$' "mkosi ships fdisk for on-host disk exchange (alpha.15 item-3)"
+check_grep builder/mkosi.conf 'non-free-firmware' "mkosi enables non-free-firmware for the i915 blobs (alpha.15 item-4)"
+check_grep builder/mkosi.conf '^[[:space:]]+firmware-intel-graphics,$' "mkosi ships Intel GPU firmware (alpha.15 item-4)"
+check_grep .github/workflows/ci.yml 'adlp.*guc' "ci proves the adlp GuC blob ships (alpha.15 item-4)"
+check_grep site-services/led/led-instantiate 'new_device' "led-instantiate binds the controller via new_device (alpha.15 item-4)"
 check_grep docs/boot-gate-events.md 'auto_reboot_scheduled' "event record documents the scheduled-reboot flag"
 check_grep docs/boot-gate-events.md 'tries_remaining' "event record documents remaining tries"
 check_grep docs/update-rollback.md 'Which mechanism covers which failure phase' "rollback docs carry the failure-phase coverage table"
