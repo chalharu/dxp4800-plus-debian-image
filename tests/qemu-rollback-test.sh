@@ -724,7 +724,8 @@ scenario_c() {
     intrude_slot b "${GATECONF}"
     # Bless slot-a by hand (rename counted -> plain, generation kept): the
     # previously blessed side of the T1 tie. Slot-b stays counted with a
-    # higher generation and a strictly newer UKI version (<ver>.g<gen>).
+    # higher generation filename but the IDENTICAL UKI version (CI-built
+    # bytes installed verbatim — alpha.15 item-5).
     mapfile -t BLESS_A < <(ls "${ESPDIR}"/EFI/Linux/dxp4800-*-slot-a+*.efi 2>/dev/null || true)
     if (( ${#BLESS_A[@]} != 1 )); then
         fail "scenario C: expected exactly one counted slot-a file, found ${#BLESS_A[@]}"
@@ -733,10 +734,15 @@ scenario_c() {
     "${SUDO[@]}" mv "${BLESS_A[0]}" \
         "${ESPDIR}/EFI/Linux/$(basename "${BLESS_A[0]%%+*}.efi")"
     echo "scenario C: slot-a blessed (plain name), slot-b counted same-version redeploy"
-    # Version-sort proof on the ESP before boot: slot-b's UKI version must
-    # be strictly newer than slot-a's (the .g<gen> suffix breaks the tie).
-    # Extract .osrel VERSION_ID from both UKIs via objcopy (ukify-version
-    # independent, same technique as scenario B).
+    # Same-bytes proof (alpha.15 item-5): the redeploy installs the
+    # CI-built UKI verbatim, so both slots carry the IDENTICAL version —
+    # the old .g<gen> version suffix is gone by design (CI cannot know
+    # the deploy-time gen). Ordering on a version tie comes from the
+    # generation-ordered filenames (newest gen sorts first) plus
+    # LoaderEntryOneShot steering; the boot below proves the loader
+    # actually tries the redeployed slot first and falls back when its
+    # gate fails. Extract .osrel VERSION_ID from both UKIs via objcopy
+    # (ukify-version independent, same technique as scenario B).
     "${SUDO[@]}" objcopy --dump-section ".osrel=${WORK}/slot-a.osrel" \
         "${ESPDIR}/EFI/Linux/$(basename "${BLESS_A[0]%%+*}.efi")" \
         "${WORK}/slot-a-objcopy.tmp" \
@@ -760,21 +766,20 @@ scenario_c() {
         fail "scenario C: empty VERSION_ID (a='${VER_A}' b='${VER_B}')"
         return 0
     fi
-    # Capture-then-grep (never `python3 ... | grep -q`: the pipe quits grep
-    # early and the producer dies with SIGPIPE under pipefail — see SC2337).
-    VER_CMP="$(python3 -c "
-import sys
-def parse(v):
-    import re
-    return [int(x) if x.isdigit() else x for x in re.split(r'([0-9]+)', v) if x not in ('', '.', '-', '+')]
-a, b = sys.argv[1], sys.argv[2]
-# suffix rule: longer-with-common-prefix is newer (covers .g<gen>)
-print('NEWER' if parse(b) > parse(a) else 'NOT-NEWER')
-" "${VER_A}" "${VER_B}")"
-    if [[ "${VER_B}" != "${VER_A}" ]] && grep -q NEWER <<< "${VER_CMP}"; then
-        pass "scenario C: slot-b UKI version strictly newer (${VER_B} > ${VER_A})"
+    if [[ "${VER_B}" == "${VER_A}" ]]; then
+        pass "scenario C: identical UKI versions (CI-built bytes installed verbatim: '${VER_A}')"
     else
-        fail "scenario C: slot-b UKI version not newer (a='${VER_A}' b='${VER_B}')"
+        fail "scenario C: UKI versions differ on a same-tarball redeploy (a='${VER_A}' b='${VER_B}'; expected identical)"
+        return 0
+    fi
+    # Generation-ordered filenames carry the deploy order (the only
+    # per-deploy sort key left): slot-b's generation must exceed slot-a's.
+    GEN_A="$(basename "${BLESS_A[0]}" | grep -oE 'g[0-9]+' | tr -d 'g')"
+    GEN_B="$(basename "${COUNT_B[0]}" | grep -oE 'g[0-9]+' | tr -d 'g')"
+    if [[ -n "${GEN_A}" && -n "${GEN_B}" && "${GEN_B}" -gt "${GEN_A}" ]]; then
+        pass "scenario C: slot-b filename generation newer (g${GEN_B} > g${GEN_A})"
+    else
+        fail "scenario C: slot-b filename generation not newer (a='${GEN_A}' b='${GEN_B}')"
         return 0
     fi
     populate_esp

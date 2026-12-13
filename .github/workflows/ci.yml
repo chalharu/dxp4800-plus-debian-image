@@ -253,6 +253,12 @@ jobs:
         # sub-image cannot inherit from the main skeleton (scope=local).
         # QEMU deploys from this exact tarball, so the verified bytes are
         # the booted bytes.
+        # Ownership discipline (thin-image invariant): the tarball tree is
+        # root-owned throughout (mkosi builds as root). The edit below
+        # runs as root so extraction preserves owners and the repack
+        # records root ownership — a runner-owned tree breaks sshd
+        # StrictModes on every path (/ must be root-owned) and strips
+        # setuid bits. Artifacts return to the runner user afterwards.
         run: |
           set -euo pipefail
           tars=(out/dxp4800-host_*.tar.gz)
@@ -266,14 +272,18 @@ jobs:
             || { echo "error: slot UKI emission failed" >&2; exit 1; }
           ls /tmp/slot-ukis/initrd.img-* >/dev/null \
             || { echo "error: loose initrd not emitted" >&2; exit 1; }
-          mkdir -p /tmp/tarball-edit
-          tar -xzf "${TARBALL}" -C /tmp/tarball-edit
-          mkdir -p /tmp/tarball-edit/boot/EFI/Linux
-          cp /tmp/slot-ukis/dxp4800-slot-a.efi /tmp/slot-ukis/dxp4800-slot-b.efi \
+          sudo chown -R root:root /tmp/slot-ukis
+          sudo mkdir -p /tmp/tarball-edit && sudo rm -rf /tmp/tarball-edit
+          sudo mkdir -p /tmp/tarball-edit
+          sudo tar -xzf "${TARBALL}" -C /tmp/tarball-edit
+          sudo mkdir -p /tmp/tarball-edit/boot/EFI/Linux
+          sudo cp /tmp/slot-ukis/dxp4800-slot-a.efi /tmp/slot-ukis/dxp4800-slot-b.efi \
             /tmp/tarball-edit/boot/EFI/Linux/
-          cp /tmp/slot-ukis/initrd.img-* /tmp/tarball-edit/boot/
-          (cd /tmp/tarball-edit && tar -czf "${GITHUB_WORKSPACE}/out/$(basename "${TARBALL}").new" ./)
-          mv "${GITHUB_WORKSPACE}/out/$(basename "${TARBALL}").new" "${TARBALL}"
+          sudo cp /tmp/slot-ukis/initrd.img-* /tmp/tarball-edit/boot/
+          (cd /tmp/tarball-edit && sudo tar -czf "${GITHUB_WORKSPACE}/out/$(basename "${TARBALL}").new" ./)
+          sudo mv "${GITHUB_WORKSPACE}/out/$(basename "${TARBALL}").new" "${TARBALL}"
+          sudo chown -R "$(id -u):$(id -g)" "${GITHUB_WORKSPACE}/out" /tmp/slot-ukis
+          sudo rm -rf /tmp/tarball-edit
           tar -tzf "${TARBALL}" | grep -E "boot/EFI/Linux/dxp4800-slot-[ab]\.efi|boot/initrd\.img-" \
             || { echo "error: slot UKIs / loose initrd missing after insert" >&2; exit 1; }
           echo "tarball completed with CI-built slot UKIs + loose initrd"

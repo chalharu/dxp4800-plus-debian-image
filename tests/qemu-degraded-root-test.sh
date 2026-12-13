@@ -299,6 +299,11 @@ echo "test-udev-probe: --- live blkid:"
 blkid 2>&1
 echo "test-udev-probe: --- btrfs filesystem show:"
 btrfs filesystem show 2>&1 | head -n 20
+echo "test-udev-probe: --- user resolution (alpha.15 SSH triage, temporary):"
+getent passwd admin 2>&1 || echo "getent admin FAILED ($?)"
+id admin 2>&1 || echo "id admin FAILED ($?)"
+ls -la /etc/passwd /etc/shadow /etc/nsswitch.conf 2>&1
+grep -E '^passwd:' /etc/nsswitch.conf 2>&1 || echo "(no nsswitch passwd line)"
 } > /dev/console 2>&1 || true
 SCRIPT
 "${SUDO[@]}" chmod +x "${WORK}/mnt/@slot-a/usr/local/sbin/test-udev-probe.sh"

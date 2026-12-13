@@ -2229,6 +2229,7 @@ check_grep builder/repack_initrd.py 'TRAILER!!!' "initrd repack preserves the cp
 check_grep builder/mkosi.skeleton/usr/lib/modprobe.d/dxp4800-no-sr.conf 'blacklist sr_mod' "image denylists sr_mod for udev coldplug (alpha.15 item-1/item-5)"
 check_grep .github/workflows/ci.yml 'emit-slot-ukis' "CI emits per-slot UKIs into the tarball (alpha.15 item-5)"
 check_grep .github/workflows/ci.yml 'dxp4800-slot-a.efi' "CI inserts both slot UKIs into the tarball (alpha.15 item-5)"
+check_grep .github/workflows/ci.yml 'chown -R root:root /tmp/slot-ukis' "CI repack keeps root ownership (sshd StrictModes breaks otherwise)"
 if grep -rq -- "--cmdline-extra \"" tests/qemu-*.sh updater/*.sh installer/*.sh 2>/dev/null; then
     bad "harness still passes --cmdline-extra (frozen CI UKIs take no deploy-time extras)"
 else
@@ -2314,7 +2315,7 @@ fi
 check_grep updater/update.sh 'panic=60' "updater bakes the pre-userspace reboot path into slot cmdlines (alpha.15 item-1)"
 check_grep updater/update.sh 'systemd-native initrd' "updater documents why rd.emergency is not used (alpha.15 item-1)"
 check_grep builder/mkosi.skeleton/usr/lib/udev/rules.d/65-dxp4800-btrfs-degraded.rules 'ENV{SYSTEMD_READY}="1"' "the readiness-gate lift ships in the image initrd path (alpha.15 item-1)"
-check_grep builder/mkosi.skeleton/usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf 'systemctl --no-block reboot' "the unmanned emergency reboot ships in the image initrd path (alpha.15 item-1)"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf 'reboot --force --force' "the unmanned emergency reboot ships in the image initrd path (alpha.15 item-1)"
 check_grep updater/update.sh 'console=tty0 console=ttyS0,115200n8' "slot cmdlines keep serial AND screen consoles (alpha.15 item-1)"
 check_grep builder/mkosi.conf 'console=tty0 console=ttyS0,115200n8' "raw image cmdline keeps serial AND screen consoles (alpha.15 item-1)"
 check_grep builder/mkosi.conf '^[[:space:]]+fdisk,$' "mkosi ships fdisk for on-host disk exchange (alpha.15 item-3)"
