@@ -213,12 +213,15 @@ check_root_btrfs() {
 # POOLS for the boot health gate, MOUNTPOINT_DIRS for site-owned mountpoint
 # skeleton directories, NETWORK_DIR for site .network files installed into
 # the slot, TIMEZONE for the slot clock, HOSTNAME for the slot hostname).
-# Lives outside this repo.
-POOLS=""
-MOUNTPOINT_DIRS=""
-NETWORK_DIR=""
-TIMEZONE=""
-HOSTNAME=""
+# Lives outside this repo. Review 15, item-4: the deployer honors the
+# environment (converge passes TIMEZONE/MOUNTPOINT_DIRS that way) — an
+# explicit --config file wins when it sets a value (sourced after, so a
+# set value overwrites the environment; an unset value keeps it).
+POOLS="${POOLS:-}"
+MOUNTPOINT_DIRS="${MOUNTPOINT_DIRS:-}"
+NETWORK_DIR="${NETWORK_DIR:-}"
+TIMEZONE="${TIMEZONE:-}"
+HOSTNAME="${HOSTNAME:-}"
 SIGN_ARGS=()
 if [[ -n "${CONFIG}" ]]; then
     [[ -f "${CONFIG}" ]] || { echo "error: config file not found: ${CONFIG}" >&2; exit 2; }
@@ -269,9 +272,22 @@ parse_skeleton_dirs || exit 2
 # only writable moment — now stages them like POOLS and the skeleton:
 # NETWORK_DIR (a directory of site .network files, installed into the
 # slot's /etc/systemd/network/) and TIMEZONE (a zoneinfo name, e.g.
-# Asia/Tokyo, linked as the slot's /etc/localtime). A site file sorts
+# Asia/Tokyo, baked as the slot's direct /etc/localtime symlink,
+# validated here against the slot's zoneinfo). A site file sorts
 # before the image default 20-igc.network, so for an interface both match
 # the site file wins (networkd applies the lexically first match).
+# Timezone shape (alpha.14 §2): always the direct link — never an
+# indirection. The slot root is read-only, so no boot-time step can
+# rewrite /etc/localtime through / itself; and timedated resolves it
+# with a SINGLE readlink (verified against the v257 sources: no
+# SYSTEMD_ETC_LOCALTIME override exists there), so an indirection would
+# display empty in `timedatectl` on an otherwise correct host.
+# Early-config and converge verify the effective zone against the
+# declaration every run (loud on mismatch, repaired live through a
+# private top-level btrfs mount with flag toggle + read-back verify —
+# no / remount); a stale bake is re-aimed from the same declaration by
+# that path, and the bake stays only the initial value for diskless
+# boots.
 # Validation is fail-closed and runs before the dry-run plan prints, so
 # both paths share one gate. Test hook: DXP4800_HOSTID_SRC overrides the
 # running-host hostid source below (default /etc/hostid) so the seeding
@@ -477,9 +493,9 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "  [dry-run] no MOUNTPOINT_DIRS declared; no skeleton dirs created"
     fi
     if [[ -n "${TIMEZONE}" ]]; then
-        echo "  [dry-run] set ${TARGET_SUBVOL}/etc/localtime -> ../usr/share/zoneinfo/${TIMEZONE} (validated against the slot's zoneinfo)"
+        echo "  [dry-run] set ${TARGET_SUBVOL}/etc/localtime -> /usr/share/zoneinfo/${TIMEZONE} (validated against the slot zoneinfo; absolute link, topmount rewrite canonical)"
     else
-        echo "  [dry-run] no TIMEZONE declared; slot keeps the image default (UTC)"
+        echo "  [dry-run] no TIMEZONE declared; slot keeps the image default"
     fi
     if [[ -n "${HOSTNAME}" ]]; then
         echo "  [dry-run] set ${TARGET_SUBVOL}/etc/hostname to '${HOSTNAME}' (validated hostname; slot /etc/hosts aligned only when it references the image default)"
@@ -547,10 +563,61 @@ if [[ ! -d "${ESP}/EFI" ]]; then
     exit 1
 fi
 
-MNT="$(mktemp -d)"
+MNT="$(mktemp -d "${TMPDIR:-/tmp}/update-slot-top-XXXXXX")"
+MOUNTED=0
 OSREL_TMP=""
-trap 'rm -f "${OSREL_TMP:-}"; umount "${MNT}" 2>/dev/null || true; rmdir "${MNT}" 2>/dev/null || true' EXIT
+# Review 10, item-2: the top-level mount is named (update-slot-top-*)
+# so the converge residual scan covers it, and the EXIT trap verifies
+# the unmount loudly — retry, then lazy-unmount, then prove the
+# residue gone via the mounts table. A residual rw top-level view
+# (or an unverifiable unmount) fails the deploy, never rides silently
+# into a sealed slot. The dir is removed rmdir-only (never rmtree a
+# possibly still-mounted topmount).
+verify_top_umount() { # $1 = mountpoint: retry, lazy, prove gone
+    local mp="$1" um_err="" ok=0
+    local _try listed awk_out awk_rc table_lines has_root
+    for _try in 1 2; do
+        if um_err="$(umount "${mp}" 2>&1)"; then
+            ok=1
+            break
+        fi
+        sleep 1
+    done
+    if [[ "${ok}" != "1" ]]; then
+        umount -l "${mp}" 2>/dev/null || true
+    fi
+    listed="$(findmnt -n -o TARGET "${mp}" 2>/dev/null || true)"
+    awk_out="$(awk -v mp="${mp}" '$2 == mp {hit=$2} END {print hit}' /proc/mounts 2>/dev/null)"
+    awk_rc=$?
+    table_lines="$(awk 'NF>=4 {count++} END {print count+0}' /proc/mounts 2>/dev/null)"
+    has_root="$(awk '$2 == "/" {found=1} END {print found+0}' /proc/mounts 2>/dev/null)"
+    if [[ -n "${listed}" || -n "${awk_out}" ]]; then
+        echo "error: top-level mount at ${mp} still mounted after umount (slot left writable via ${mp}; last: ${um_err:0:160})" >&2
+        return 1
+    fi
+    if [[ "${awk_rc}" -ne 0 && -z "${listed}" ]]; then
+        echo "error: top-level umount at ${mp} UNVERIFIABLE (/proc/mounts unreadable; last: ${um_err:0:160})" >&2
+        return 1
+    fi
+    # Review 11, item-4 + review 12, item-5: the gone-proof needs a
+    # readable table WITH entries AND the / root entry — an empty
+    # table, or a table with no / (garbage single line, truncated
+    # read), proves nothing. Unverifiable fails the deploy, never
+    # rides silently into a sealed slot.
+    if [[ -z "${listed}" && "${table_lines:-0}" == "0" ]]; then
+        echo "error: top-level umount at ${mp} UNVERIFIABLE (/proc/mounts empty — no entries parsed; last: ${um_err:0:160})" >&2
+        return 1
+    fi
+    if [[ -z "${listed}" && "${has_root:-0}" != "1" ]]; then
+        echo "error: top-level umount at ${mp} UNVERIFIABLE (/proc/mounts has no / entry — table unparseable; last: ${um_err:0:160})" >&2
+        return 1
+    fi
+    return 0
+}
+# shellcheck disable=SC2154 # trap_rc is assigned inside the single-quoted EXIT trap below (fresh $? at trap time).
+trap 'trap_rc=$?; rm -f "${OSREL_TMP:-}"; if [[ "${MOUNTED}" == "1" ]]; then verify_top_umount "${MNT}" || trap_rc=1; fi; rmdir "${MNT}" 2>/dev/null || true; exit "${trap_rc}"' EXIT
 mount -o subvol=/,degraded "${ROOT_DEV}" "${MNT}"
+MOUNTED=1
 
 if [[ -e "${MNT}/${TARGET_SUBVOL}" ]]; then
     echo "==> removing previous ${TARGET_SUBVOL}"
@@ -656,13 +723,29 @@ seed_slot_hostid "${MNT}/@persist"
 
 # Site network identity (alpha.9, validated above): install the declared
 # .network files and link the timezone while the slot is still writable.
+# Always the direct zoneinfo symlink when TIMEZONE is set (works with no
+# generation; v257 timedated resolves /etc/localtime with a SINGLE
+# readlink and has no SYSTEMD_ETC_LOCALTIME override and no
+# content-match fallback — proven 2026-12-11: a byte-identical regular
+# file shows `timedatectl \'\'`, so a bind-mounted file can never display.
+# Declaration-only TZ edits land LIVE via remount+symlink rewrite in
+# early-config/converge (no base redeploy); the bake is the initial value
+# for diskless boots. TIMEZONE empty keeps the image default.
 if [[ -n "${TIMEZONE}" ]]; then
-    echo "==> setting slot timezone to ${TIMEZONE}"
+    echo "==> setting slot timezone to ${TIMEZONE} (direct absolute symlink)"
     ZONEINFO="${MNT}/${TARGET_SUBVOL}/usr/share/zoneinfo/${TIMEZONE}"
     [[ -e "${ZONEINFO}" && ! -d "${ZONEINFO}" ]] \
         || { echo "error: zoneinfo '${TIMEZONE}' missing in the deployed slot (${ZONEINFO} absent)" >&2; exit 1; }
     rm -f "${MNT}/${TARGET_SUBVOL}/etc/localtime"
-    ln -s "../usr/share/zoneinfo/${TIMEZONE}" "${MNT}/${TARGET_SUBVOL}/etc/localtime"
+    # Review 15, minor: the bake is the absolute zoneinfo link (the
+    # same canonical form converge verifies: readlink must equal
+    # /usr/share/zoneinfo/<zone>), never a relative ../ form.
+    ln -s "/usr/share/zoneinfo/${TIMEZONE}" "${MNT}/${TARGET_SUBVOL}/etc/localtime"
+    # Review 15, minor: read the bake back — a mis-linked clock must
+    # fail the deploy, never ride silently into a sealed slot.
+    _baked="$(readlink "${MNT}/${TARGET_SUBVOL}/etc/localtime" 2>/dev/null || true)"
+    [[ "${_baked}" == "/usr/share/zoneinfo/${TIMEZONE}" ]] \
+        || { echo "error: slot timezone bake read-back mismatch (readlink='${_baked}', want='/usr/share/zoneinfo/${TIMEZONE}')" >&2; exit 1; }
 fi
 if (( ${#NET_FILES[@]} > 0 )); then
     echo "==> installing site network files (${#NET_FILES[@]} file(s))"
@@ -843,6 +926,11 @@ printf '# no default: newest generation-ordered entry auto-boots (fallback-safe)
 
 echo "==> sealing slot read-only"
 btrfs property set -ts "${MNT}/${TARGET_SUBVOL}" ro true
+# Review 15, minor: read the seal back — a flag that did not stick
+# must fail the deploy, never ride silently into a "sealed" slot.
+_sealed="$(btrfs property get -ts "${MNT}/${TARGET_SUBVOL}" ro 2>/dev/null || true)"
+[[ "${_sealed}" == *"ro=true"* ]] \
+    || { echo "error: slot seal read-back mismatch (${_sealed:-get failed}; flag did not stick)" >&2; exit 1; }
 
 echo ""
 echo "Slot ${SLOT} deployed. Reboot to try it: with ${TRIES} counted attempts,"

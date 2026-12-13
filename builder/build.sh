@@ -76,7 +76,19 @@ cleanup_stub_pkg() { rm -rf "${STUB_PKGDIR}"; }
 # mkosi.build copies into the image, verified here, removed on exit.
 SITE_PAYLOAD="${SCRIPT_DIR}/.site-payload"
 cleanup_site_payload() { rm -rf "${SITE_PAYLOAD}"; }
-trap 'cleanup_it87_staging; cleanup_ugreen_leds_staging; cleanup_stub_pkg; cleanup_site_payload' EXIT
+# Pinned sops binary (alpha.14 §2): Debian ships no sops package, so the
+# image stages the upstream release binary. Same fetch-verify-stage shape
+# as the driver tarballs above: re-downloaded every build, hash-verified
+# here and again inside mkosi.build, removed on exit (never stale, never
+# committed).
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/sops-bin.conf"
+: "${SOPS_UPSTREAM_URL:?SOPS_UPSTREAM_URL must be set in sops-bin.conf}"
+: "${SOPS_TAG:?SOPS_TAG must be set in sops-bin.conf}"
+: "${SOPS_SHA256:?SOPS_SHA256 must be set in sops-bin.conf}"
+SOPS_STAGING="${SCRIPT_DIR}/.sops-linux.amd64"
+cleanup_sops_staging() { rm -f "${SOPS_STAGING}"; }
+trap 'cleanup_it87_staging; cleanup_ugreen_leds_staging; cleanup_stub_pkg; cleanup_site_payload; cleanup_sops_staging' EXIT
 echo "==> fetching pinned it87 driver (${IT87_TAG})"
 curl -fsSL -o "${IT87_STAGING}" "${IT87_UPSTREAM_URL}"
 echo "${IT87_SHA256}  ${IT87_STAGING}" | sha256sum -c -
@@ -113,6 +125,17 @@ if [[ "${UGREEN_LEDS_STAGED_COMMIT}" != "${UGREEN_LEDS_COMMIT}" ]]; then
     exit 1
 fi
 echo "ugreen LEDs driver: ${UGREEN_LEDS_TAG} @ ${UGREEN_LEDS_COMMIT} (verified)"
+echo "==> fetching pinned sops binary (${SOPS_TAG})"
+curl -fsSL -o "${SOPS_STAGING}" "${SOPS_UPSTREAM_URL}"
+echo "${SOPS_SHA256}  ${SOPS_STAGING}" | sha256sum -c -
+chmod +x "${SOPS_STAGING}"
+# Prove the staged bytes execute as sops (not just hash-equal): the image
+# decryptor is proven before it ever ships. Capture-then-grep (never a
+# live pipe into grep -q: SIGPIPE under pipefail, see SC2337).
+SOPS_VER_OUT="$("${SOPS_STAGING}" --version 2>&1)"
+grep -qF "${SOPS_TAG#v}" <<< "${SOPS_VER_OUT}" \
+    || { echo "error: staged sops does not report ${SOPS_TAG}" >&2; exit 1; }
+echo "sops binary: ${SOPS_TAG} (verified, executes)"
 
 # Local zfs-modules stub (alpha.8): zfs-zed hard-depends on
 # "zfs-modules | zfs-dkms", and zfs-modules is purely virtual in Debian, so

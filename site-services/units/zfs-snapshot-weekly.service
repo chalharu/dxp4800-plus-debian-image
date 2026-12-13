@@ -1,8 +1,8 @@
 [Unit]
 Description=Scheduled ZFS weekly snapshots
 Documentation=file:/etc/dxp4800/README
-# Datasets from user-persist/datasets.yaml, keep counts from
-# user-persist/snapshot-policy.yaml (data files, referenced by site.yaml).
+# Datasets from user-persist/zfs/datasets.yaml, keep counts from
+# user-persist/zfs/snapshot-policy.yaml (data files, referenced by site.yaml).
 After=zfs-import-cache.service zfs-mount.service
 RequiresMountsFor=/mnt/tank
 

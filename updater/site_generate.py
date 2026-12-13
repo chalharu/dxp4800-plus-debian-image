@@ -6,8 +6,10 @@ whole set atomically as one generation. Generation never reads the live
 system: pure function of (YAML bytes, user-persist files, image defaults).
 
 Secrets: renderers that need plaintext (notify.env, app env files) call
-sops_decrypt() which shells out to the operator-provisioned sops binary
+sops_decrypt() which shells out to the image-shipped sops binary
 (command -v sops, else /persist/deploy/tools/bin/sops, else $SOPS_BIN).
+The age key is fixed at <user-persist>/secrets/age-key.txt (operator
+data, passed via SOPS_AGE_KEY_FILE — never an environment hook).
 No sops binary + referenced secrets = loud error (fail-closed); the old
 generation stays.
 """
@@ -54,7 +56,12 @@ def sops_binary() -> str | None:
     # PM-8: the SOPS_BIN override is a test hook. On a real host it is
     # ignored unless the operator explicitly opts in with
     # DXP4800_ALLOW_ENV=1, so environment can never redirect the secret
-    # decryptor.
+    # decryptor. Priority is the image-bundled binary first (supply
+    # chain: pinned upstream bytes verified by SHA256 at build), then
+    # PATH (operator tooling), then the legacy deploy fallback.
+    bundled = "/usr/bin/sops"
+    if os.path.isfile(bundled) and os.access(bundled, os.X_OK):
+        return bundled
     if os.environ.get("DXP4800_ALLOW_ENV") == "1":
         override = os.environ.get("SOPS_BIN")
         if override:
@@ -68,19 +75,40 @@ def sops_binary() -> str | None:
     return None
 
 
-def sops_decrypt_to_dotenv(sops_path: str) -> str:
-    """Decrypt a *.sops.yaml to dotenv KEY=VALUE text (values never logged)."""
+def sops_decrypt_to_dotenv(sops_path: str, user_persist: str = "") -> str:
+    """Decrypt a *.sops.yaml to dotenv KEY=VALUE text (values never logged).
+
+    The age key file is a fixed operator-placed path
+    (<user-persist>/secrets/age-key.txt), passed to sops via
+    SOPS_AGE_KEY_FILE — never an environment hook (PM-8: on a real host
+    the decryptor input must not move). `user_persist` is the same root
+    the caller renders from; empty means "let sops use its default".
+    """
     binary = sops_binary()
     if binary is None:
         raise RuntimeError(
             "sops binary not found (PATH or "
             f"{SOPS_FALLBACK}); cannot render {sops_path}",
         )
+    env = dict(os.environ)
+    # Never inherit a parent SOPS_AGE_KEY: the decryptor input is the
+    # fixed operator-placed key file only (SOPS_AGE_KEY_FILE below).
+    # An inherited key variable would let ambient environment override
+    # the fixed path's key material.
+    env.pop("SOPS_AGE_KEY", None)
+    if user_persist:
+        # Fixed key path (alpha.14 §2): every decrypt — service, hand,
+        # path-driven — uses the same operator-placed key. sops reads
+        # SOPS_AGE_KEY_FILE natively; without the file it fail-closes.
+        env["SOPS_AGE_KEY_FILE"] = os.path.join(
+            user_persist, "secrets", "age-key.txt"
+        )
     proc = subprocess.run(
         [binary, "--output-type", "dotenv", "-d", sops_path],
         capture_output=True,
         check=False,
         text=True,
+        env=env,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"sops decrypt failed for {sops_path}")
@@ -513,7 +541,7 @@ def gen_apps(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
         secrets_ref = app.get("secrets_ref")
         if secrets_ref:
             sops_path = os.path.join(user_persist, secrets_ref)
-            dotenv = sops_decrypt_to_dotenv(sops_path)
+            dotenv = sops_decrypt_to_dotenv(sops_path, user_persist)
             out[f"secrets/{name}.env"] = (dotenv.encode(), 0o600)
         if decl.get("model") == "service" and name in LONG_RUNNING_APPS:
             out[f"quadlets/dxp4800-app-{name}.container"] = (
@@ -570,7 +598,7 @@ def gen_apps(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
 
 def gen_notify(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
     sops_path = os.path.join(user_persist, data["notify"]["secrets_ref"])
-    dotenv = sops_decrypt_to_dotenv(sops_path)
+    dotenv = sops_decrypt_to_dotenv(sops_path, user_persist)
     required = (
         "REPORT_EMAIL_FROM",
         "REPORT_EMAIL_TO",
@@ -601,9 +629,17 @@ def gen_notify(data: dict, user_persist: str) -> dict[str, tuple[bytes, int]]:
 
 
 def gen_timezone(data: dict) -> dict[str, tuple[bytes, int]]:
-    """Timezone is consumed two ways: early boot applies it best-effort via
-    timedatectl (recorded, never fatal), and the next base slot deploy bakes
-    it via update.sh TIMEZONE (converger passes it from the declaration).
+    """Timezone record (canonical source, revised 2026-12-12).
+
+    The effective zone is enforced from this record on every boot
+    (early-config) and every converge via direct-symlink rewrite; on a
+    read-only slot through a private top-level btrfs mount (subvolid=5,
+    always rw) with flag toggle + read-back verify — /'s mount table is
+    never touched, so there is no rw window to restore. A
+    declaration-only TZ edit takes effect with no base redeploy and
+    v257 timedated keeps displaying via single readlink (bind-mounted
+    files show empty — proven 2026-12-11 — so no bind is used).
+    The base bake is only the initial value for diskless boots.
     """
     tz = data["system"]["timezone"]
     return {"timezone": ((tz + "\n").encode(), 0o644)}

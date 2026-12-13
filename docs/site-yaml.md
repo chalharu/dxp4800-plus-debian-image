@@ -9,10 +9,23 @@ toward it; nothing else feeds site values.
   shows the diff without changes). Manual runs use the same entry as the
   path-unit trigger.
 - Drive: systemd `dxp4800-site-converge.path` (PathModified on
-  `/persist/user-persist/site.yaml`). No time-based reconverge.
+  `/persist/user-persist/site.yaml`) for steady state, plus
+  `dxp4800-site-converge.service` `WantedBy=multi-user.target` for boot:
+  a first boot with a pre-placed declaration but no generation converges
+  at boot instead of waiting for a change event that never comes. A
+  boot-time run that finds declaration == generation fast-paths to a
+  quiet no-change receipt; a boot-time failure is loud (receipt +
+  notify + failed unit, the boot itself continues). No time-based
+  reconverge.
   Start frequency is bounded by StartLimitIntervalSec/Burst; hitting the
   limit refuses starts, and each refusal is recorded + notified through
   `OnFailure=dxp4800-converge-onfailure.service` (unit-failed receipt).
+- Degraded boot: no usable generation with a declaration present means
+  early-config fell back to image defaults (no network, no keys). The
+  boot gate fails instead of blessing (counted boots fall back to the
+  previous slot; uncounted boots stay up loud). A boot-time converge
+  that healed the generation passes (the gate orders after converge);
+  fresh-install boots with no declaration yet are not failures.
 - Pause: `pause: true` in YAML, or host-local
   `/run/dxp4800-converge.pause`. Both record a `paused` receipt and change
   nothing.
@@ -100,8 +113,7 @@ unloading is capacity GC only (`prune` threshold).
 ├── user-persist/     # managed; ONLY backup target
 │   ├── site.yaml     # the declaration
 │   ├── admin.pub     # admin key (data)
-│   ├── datasets.yaml # optional ref
-│   ├── snapshot-policy.yaml  # optional ref
+│   ├── zfs/          # datasets.yaml + snapshot-policy.yaml (refs, data)
 │   └── secrets/      # age-key, app key, *.sops.yaml
 ├── system-persist/   # GENERATED (re-creatable)
 │   ├── <gen>/        # network, userdb, gate, ...
@@ -111,13 +123,17 @@ unloading is capacity GC only (`prune` threshold).
 ├── dxp4800-smart/    # cache (off the ro root)
 ├── dxp4800-notify/   # outbox, cursor, spool
 ├── dxp4800-boot-gate.jsonl
-└── deploy/tools/bin/sops  # operator binary
+└── deploy/tools/bin/sops  # legacy operator binary (alpha.13 bootstrap;
+    # the image ships /usr/bin/sops since alpha.14, looked up first)
 ```
 
-system-persist is a pure derivative: if lost, the converger regenerates it
-from user-persist. Generation failures keep the old generation
-(last-known-good); boots without a usable generation run on image defaults
-and record the degradation in the gate log + notify.
+system-persist is a pure derivative: if lost, the boot-time converge
+regenerates it from user-persist (scenario 8). Generation failures keep
+the old generation (last-known-good); a boot with a declaration but no
+usable generation runs on image defaults, records the degradation in
+the gate log + notify, and FAILS the gate instead of blessing
+(scenario 9); fresh-install boots with no declaration yet are not
+failures.
 
 ## Identity rule (userdb, no /etc/passwd writes)
 
@@ -151,10 +167,13 @@ the image).
 Plaintext credentials never appear in YAML. `*_ref` fields point at files
 under user-persist; `*.sops.yaml` references additionally require the
 suffix (validator rejects anything else). Decryption uses the
-operator-provisioned `sops` binary (`command -v sops`, else
-`/persist/deploy/tools/bin/sops`, else `$SOPS_BIN` test hook); when
-referenced secrets cannot be decrypted, generation fails closed on the old
-generation and the failure is loud (receipt + notify), never a silent skip.
+image-shipped `sops` binary (`command -v sops`, else the legacy
+`/persist/deploy/tools/bin/sops`, else `$SOPS_BIN` test hook) with the
+fixed operator-placed age key
+`<user-persist>/secrets/age-key.txt` (`SOPS_AGE_KEY_FILE`, never an
+environment hook); when referenced secrets cannot be decrypted,
+generation fails closed on the old generation and the failure is loud
+(receipt + notify), never a silent skip.
 
 ## Bootstrap (alpha.13 one-time)
 
@@ -188,8 +207,8 @@ fetcher. `<user-persist>/fetch.conf` (operator-placed, outside the
 snapshot) wins when present; otherwise the `fetch` section of the live
 `site.yaml` applies; otherwise the image defaults apply and an empty
 repo means "not configured yet" (first boot idles safely). Only data
-files cross the channel (`site.yaml`, `admin.pub`, `datasets.yaml`,
-`snapshot-policy.yaml`, `secrets/*.sops.yaml`); a fetched declaration
+files cross the channel (`site.yaml`, `admin.pub`, `zfs/datasets.yaml`,
+`zfs/snapshot-policy.yaml`, `secrets/*.sops.yaml`); a fetched declaration
 is validated before it replaces the live one, and the install is
 atomic. Staged `site.yaml` lands `0600`.
 
@@ -214,10 +233,14 @@ and the operator reboots inside the window by hand.
 guaranteed in fresh slots by the updater. The data refs are fixed
 names because the fetch allowlist carries exactly those files:
 
-- `storage.datasets_ref` must be `datasets.yaml` when set, consumed
-  by `site-services/zfs/datasets-apply` on the host.
-- `storage.snapshot_policy_ref` must be `snapshot-policy.yaml` when
-  set, consumed by `site-services/snapshot/snapshot`.
+- `storage.datasets_ref` must be `zfs/datasets.yaml` when set (the
+  deprecated `datasets.yaml` root spelling is still accepted for the
+  alpha.13 -> alpha.14 transition), consumed
+  by `site-services/zfs/datasets-apply` on the host (zfs/ preferred,
+  root fallback while either spelling is on disk).
+- `storage.snapshot_policy_ref` must be `zfs/snapshot-policy.yaml` when
+  set (deprecated `snapshot-policy.yaml` still accepted), consumed by
+  `site-services/snapshot/snapshot` (same fallback).
 - An empty `storage.pools: []` disables the pool gate (the gate passes
   with no pools): correct for the single-disk QEMU image, never for
   hardware — production always names its pools.
@@ -228,10 +251,32 @@ names because the fetch allowlist carries exactly those files:
 
 ## Timezone
 
-`system.timezone` is baked into the next base slot (`update.sh`
-`TIMEZONE` links the slot's `/etc/localtime`) and applied live
-best-effort via `timedatectl`. Until declared, the image default
-(UTC) stays in effect.
+`system.timezone` is canonical in the generation (spec, revised
+2026-12-12: the operator rejected image-update-only TZ — a
+declaration-only edit must take effect with no base redeploy). The slot
+file stays the direct zoneinfo symlink: v257 `timedated` resolves
+`/etc/localtime` with a SINGLE readlink and has no content-match
+fallback (proven 2026-12-11: a byte-identical regular file shows
+`timedatectl ''`, so a bind-mounted file can never display). Every
+boot (early-config) and every converge rewrites the symlink to the
+declared zoneinfo through a private top-level btrfs mount
+(`subvolid=5`, update.sh's proven pattern): the slot's ro flag is
+toggled through that rw view, so `/`'s own mount table is never
+touched — there is no rw window on `/` to restore and no
+`remount,ro` that the running system can refuse (a remount-based
+design was proven unworkable in-guest 2026-12-12: persistent EBUSY
+with no attributable holder). The rewrite verifies the flag reads
+back `ro=true` plus the link bytes, fail-closed (refused + notify) on
+any mismatch; a declared zone with no zoneinfo on the host fails
+closed the same way instead of converging green over a stale zone.
+Converge then restarts `systemd-timedated` (load-bearing, not
+a courtesy: the daemon serves a cached zone until restarted — proven
+2026-12-12, when correct link bytes still showed the old zone) and
+restarts the declaration timers to re-evaluate their schedules. The base bake (direct
+link while the slot is writable) is only the initial value for
+diskless boots. QEMU `timedatectl` + `cmp -s /etc/localtime` asserts
+prove the generation-driven zone (readlink display + bytes), and the
+generation carries the `timezone` record as the source of truth.
 
 ## Declared-item consumption matrix
 
@@ -241,7 +286,7 @@ early boot populates `/run` from it, services read `/run` only):
 | Declared item | Consumed by |
 | --- | --- |
 | `system.hostname` | transient hostname at early boot |
-| `system.timezone` | slot `/etc/localtime` + live `timedatectl` (on file change, or whenever the running zone disagrees — bootstrap skew self-heals) |
+| `system.timezone` | generation-canonical symlink (early-config + converge topmount rewrite + flag verify + timedated restart; v257 readlink display, timers re-evaluated) |
 | `system.admin` | userdb drop-ins, `/run/dxp4800/keys` for sshd |
 | `system.network` | `/run/systemd/network` via early boot |
 | `system.zfs_arc_max` | modprobe default |
@@ -263,6 +308,31 @@ ALWAYS re-pointed (a reused directory without the relink would silently
 keep the newer generation). After a base bless, even a quiet no-change
 converge advances `last-good` to the blessed generation, so a later
 fallback lands on the blessed build, not its predecessor.
+
+Degradation kinds (2026-12-12 review mapping — what heals unmanned,
+what stays loud, what is unproven):
+
+- Declaration broken + generation healthy: converge refuses fail-closed
+  (invalid receipt + notify, the swap never happens), so the running
+  host keeps serving the healthy generation and the boot gate is
+  unaffected (its `generation.json` is valid). The next good
+  declaration converges normally. Proven by the unit fail-closed tests
+  (schema-invalid declarations leave no generation behind and change
+  nothing); no repair surgery is ever needed for this kind.
+- `current` broken + `last-good` healthy: early-config and the boot
+  gate both resolve `current` then `last-good`, so the boot applies and
+  passes on the last-good generation. Proven by the early-config
+  fixture (last-good fallback case). A wiped `current` with a broken
+  declaration too (shared-broken) has no valid data to heal from and
+  stays loud instead (QEMU scenarios 9/9b: fail-closed gate, frozen
+  triage, repair surgery).
+- UNPROVEN kind (operator judgment required, stated here instead of
+  silently scoped out): a schema-valid but semantically wrong
+  declaration (e.g. a wrong static network that still parses). It
+  converges green, so `last-good` advances onto the polluted generation
+  and no automatic path can tell it apart from a good one. Recovery is
+  a manual declaration restore (same surgery shape as 9/9b repair).
+  This kind has no QEMU proof and is not claimed as unattended.
 
 ## Devices
 
@@ -292,6 +362,10 @@ touching `site.yaml` (the declaration is the only other trigger).
   trigger (path unit, fetch timer, hand run) waits up to 180s, then
   fails loud (never a fake success). The fetcher shares the same lock
   for its install, so converge never reads a half-installed snapshot.
+  A run may take up to 15min (`TimeoutStartSec`: first boots legitimately
+  fetch + deploy + pull on slow links — the default 90s would kill a
+  healthy heal mid-phase); a truly wedged run fails loud through
+  `OnFailure` like any other failure.
 - Receipts are unique per run (pid-suffixed): same-second runs never
   overwrite each other. Every run leaves one under
   `/persist/dxp4800-converge/receipts/` — including invalid declarations,

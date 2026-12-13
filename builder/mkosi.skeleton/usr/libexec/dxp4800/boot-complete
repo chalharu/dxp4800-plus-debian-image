@@ -11,6 +11,14 @@
 #      fixed in alpha.11. Real prerequisites are handled below/inside.)
 #   2. If /etc/dxp4800/zfs-pools.conf lists POOLS, every pool must be
 #      imported (imported on demand) and healthy.
+#   3. A usable system-persist generation exists whenever a declaration
+#      is present (alpha.14 §1): early-config degraded (no generation)
+#      with site.yaml on disk means no network and no SSH keys — blessing
+#      that state would bless an unmanageable slot. The gate fails so a
+#      counted boot falls back instead. A boot-time converge that healed
+#      the generation already re-pointed the links (this unit orders
+#      After the converge service), so healed boots pass; fresh-install
+#      first boots with no declaration yet are not failures.
 #
 # On success: bless the boot and print DXP4800_BOOT_COMPLETE_OK on the
 # console. On failure: fail WITHOUT blessing, so the bootloader's attempt
@@ -91,16 +99,19 @@
 #   DXP4800_EFIVAR      override for the LoaderBootCountPath efivar path
 set -u
 
-BLESS_BIN="${DXP4800_BLESS_BIN:-/usr/lib/systemd/systemd-bless-boot}"
-EFI_MNT="${DXP4800_EFI_MNT:-/efi}"
-CMDLINE_FILE="${DXP4800_CMDLINE:-/proc/cmdline}"
-# Assigned here (not next to its first informational use below): fail() and
-# the event recorder can run before the POOLS block, and set -u aborts on
-# first use of an unassigned variable.
-PERSIST_MNT="${DXP4800_PERSIST_MNT:-/persist}"
-# Vendor UUID 4a67b082-0a4c-41cf-b6c7-440b29bb8c4f per systemd-bless-boot(8):
-# present only when the boot loader booted a counted entry.
-BOOT_COUNT_EFIVAR="${DXP4800_EFIVAR:-/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f}"
+if [[ "${DXP4800_ALLOW_ENV:-}" == "1" ]]; then
+    BLESS_BIN="${DXP4800_BLESS_BIN:-/usr/lib/systemd/systemd-bless-boot}"
+    EFI_MNT="${DXP4800_EFI_MNT:-/efi}"
+    CMDLINE_FILE="${DXP4800_CMDLINE:-/proc/cmdline}"
+    PERSIST_MNT="${DXP4800_PERSIST_MNT:-/persist}"
+    BOOT_COUNT_EFIVAR="${DXP4800_EFIVAR:-/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f}"
+else
+    BLESS_BIN="/usr/lib/systemd/systemd-bless-boot"
+    EFI_MNT="/efi"
+    CMDLINE_FILE="/proc/cmdline"
+    PERSIST_MNT="/persist"
+    BOOT_COUNT_EFIVAR="/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+fi
 
 log() {
     # stdout -> journal (this unit); /dev/console -> serial log in QEMU.
@@ -128,9 +139,13 @@ fail() {
 #                 fails the gate (5..3600; U-10 owns the production value).
 # Malformed values log loudly and fall back to the defaults (a broken
 # config must never break the gate itself). Test hook (same DXP4800_*
-# family): DXP4800_BOOT_GATE_CONF overrides the path so the static gate
-# proves parsing/validation against fixtures.
-BOOT_GATE_CONF="${DXP4800_BOOT_GATE_CONF:-/etc/dxp4800/boot-gate.conf}"
+# family): DXP4800_BOOT_GATE_CONF overrides the path (ALLOW_ENV-gated)
+# so the static gate proves parsing/validation against fixtures.
+if [[ "${DXP4800_ALLOW_ENV:-}" == "1" ]]; then
+    BOOT_GATE_CONF="${DXP4800_BOOT_GATE_CONF:-/etc/dxp4800/boot-gate.conf}"
+else
+    BOOT_GATE_CONF="/etc/dxp4800/boot-gate.conf"
+fi
 AUTO_REBOOT=1; REBOOT_GRACE=60; EVENT_LOG=1; IMPORT_BUDGET_SECS=60
 if [[ -f "${BOOT_GATE_CONF}" ]]; then
     # Test-overridable path, never a static file.
@@ -425,6 +440,95 @@ if boot_counted_active; then
 fi
 GATE_GRACE="${REBOOT_GRACE}"
 IMPORT_FAIL=""
+
+# Alpha.14 §1: no usable generation with a declaration present means
+# early-config degraded (no network, no keys, no reachable management
+# plane): blessing that state would bless an unmanageable slot. Fail the
+# gate so a counted boot keeps counting down and the loader falls back
+# instead. The test mirrors early-config's own (current then last-good,
+# each resolved to a directory carrying a valid generation.json — a bare
+# directory without the receipt is not a generation, and a persist mount
+# failure must never read as a fresh-install bless); a boot-time converge
+# that just healed the generation (this unit orders
+# After=dxp4800-site-converge.service, see the unit file) already
+# re-pointed the links, so a healed boot passes. Fresh-install first
+# boots (no site.yaml yet: "not configured") are NOT failures — only a
+# present-but-unconvergeable declaration is.
+GEN_OK=0
+SYS_PERSIST_DIR="${PERSIST_MNT}/system-persist"
+# A persist that failed to mount is not a fresh-install — but only when
+# an @persist subvolume PROVABLY exists yet is not mounted (production
+# btrfs layout with a transient mount failure: blessing blind would burn
+# a counted trial on an unverifiable slot). mkosi raw images (ext4 root,
+# QEMU boot/md tests) carry no @persist at all — there a plain /persist
+# dir is the intended layout, never a failure. Fixtures override
+# PERSIST_MNT to a tmp dir and skip the check entirely.
+if [[ "${PERSIST_MNT}" == "/persist" ]] && ! findmnt -n "${PERSIST_MNT}" >/dev/null 2>&1; then
+    # Capture-then-grep (never `btrfs ... | grep -q`: grep -q quitting early
+    # kills the producer with SIGPIPE under pipefail — SC2337).
+    # Fail-closed on unreadable subvolume list (minor): `btrfs subvolume
+    # list` failing (missing binary, IO error) used to fall through to the
+    # dir-persist branch and bless a fresh-install — on a btrfs root with
+    # an unmounted persist that hides a mount failure. Track the exit.
+    _SUBVOLS=""; _BTRFS_RC=0
+    if command -v btrfs >/dev/null 2>&1; then
+        _SUBVOLS="$(btrfs subvolume list / 2>/dev/null || true)"; _BTRFS_RC=$?
+        # `|| true` above masks the code; re-probe cheaply when empty.
+        if [[ -z "${_SUBVOLS}" ]]; then
+            btrfs subvolume list / >/dev/null 2>&1; _BTRFS_RC=$?
+        fi
+    else
+        _BTRFS_RC=127
+    fi
+    _ROOT_FSTYPE="$(findmnt -n -o FSTYPE / 2>/dev/null || echo unknown)"
+    if [[ "${_ROOT_FSTYPE}" == "btrfs" ]]; then
+        if [[ ${_BTRFS_RC} -ne 0 ]]; then
+            # Cannot prove @persist absence on a btrfs root — never bless
+            # blind on a counted boot; stay loud uncounted.
+            if boot_counted_active; then
+                fail "persist ${PERSIST_MNT} is not mounted and subvolume list failed (rc=${_BTRFS_RC}; refusing to bless blind on a counted boot)"
+            else
+                log "persist ${PERSIST_MNT} is not mounted and subvolume list failed (rc=${_BTRFS_RC}; continuing uncounted, no trial consumed)"
+            fi
+        elif grep -qE '(^|[ /])@persist$' <<< "${_SUBVOLS}"; then
+            if boot_counted_active; then
+                fail "persist ${PERSIST_MNT} is not mounted but @persist exists (mount failed; refusing to bless blind on a counted boot)"
+            else
+                log "persist ${PERSIST_MNT} is not mounted but @persist exists (mount failed; continuing uncounted, no trial consumed)"
+            fi
+        else
+            log "persist ${PERSIST_MNT} is not a mount and no @persist subvolume exists (dir-persist image; continuing)"
+        fi
+    else
+        log "persist ${PERSIST_MNT} is not a mount and no @persist subvolume exists (dir-persist image; continuing)"
+    fi
+fi
+if [[ -d "${SYS_PERSIST_DIR}" ]]; then
+    for _link in current last-good; do
+        if [[ -L "${SYS_PERSIST_DIR}/${_link}" ]]; then
+            _target="$(readlink "${SYS_PERSIST_DIR}/${_link}" 2>/dev/null || true)"
+            case "${_target}" in
+                /*) _candidate="${_target}" ;;
+                *) _candidate="${SYS_PERSIST_DIR}/${_target}" ;;
+            esac
+            # Content check (minor): existence alone passes an empty or
+            # corrupt receipt through as "usable". Require non-empty,
+            # JSON-parses-to-object — same bar as early-config.
+            if [[ -f "${_candidate}/generation.json" && -s "${_candidate}/generation.json" ]]; then
+                if command -v python3 >/dev/null 2>&1 \
+                    && python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); assert isinstance(d,dict) and d' "${_candidate}/generation.json" 2>/dev/null; then
+                    GEN_OK=1
+                    break
+                else
+                    log "generation ${_candidate} has unreadable generation.json (skipping link ${_link})"
+                fi
+            fi
+        fi
+    done
+fi
+if [[ "${GEN_OK}" -eq 0 && -f "${PERSIST_MNT}/user-persist/site.yaml" ]]; then
+    fail "no usable system-persist generation with a declaration present (early-config degraded)"
+fi
 
 POOLS=""
 # GitOps order: the converged generation first (/run, written by

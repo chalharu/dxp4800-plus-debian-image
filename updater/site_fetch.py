@@ -51,8 +51,19 @@ if os.environ.get("DXP4800_ALLOW_ENV") != "1" and "DXP4800_GITHUB_API" in os.env
     API = "https://api.github.com"
 
 # Data-only channel: nothing executable or outside these names ever lands
-# in user-persist from the network.
-ALLOW_TOP = {"site.yaml", "admin.pub", "datasets.yaml", "snapshot-policy.yaml"}
+# in user-persist from the network. The zfs/ pair matches the private repo
+# layout (storage.datasets_ref / snapshot_policy_ref). The bare root names
+# are legacy: no current snapshot carries them, but they stay allowlisted
+# so a previously installed root copy is pruned as repo-deleted instead of
+# lingering after the migration (PM-5).
+ALLOW_TOP = {
+    "site.yaml",
+    "admin.pub",
+    "zfs/datasets.yaml",
+    "zfs/snapshot-policy.yaml",
+    "datasets.yaml",
+    "snapshot-policy.yaml",
+}
 ALLOW_SECRETS_SUFFIX = ".sops.yaml"
 
 # Fetch tunables (PM): bounded snapshot size, atomic install.

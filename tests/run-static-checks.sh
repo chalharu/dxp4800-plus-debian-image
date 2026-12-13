@@ -8,6 +8,12 @@ set -euo pipefail
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
+# Review 15, item-4: update.sh now honors TIMEZONE/MOUNTPOINT_DIRS/etc
+# from the environment — neutralize the runner's own values so the
+# "no declaration" dry-run expectations below stay hermetic (the
+# env-honoring path is proven explicitly by the dedicated env test).
+export HOSTNAME="" TIMEZONE="" MOUNTPOINT_DIRS="" NETWORK_DIR="" POOLS=""
+
 PASS=0; FAIL=0
 ok()   { echo "ok   - $*"; PASS=$((PASS+1)); }
 bad()  { echo "FAIL - $*"; FAIL=$((FAIL+1)); }
@@ -21,9 +27,11 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
+            tests/qemu-gitops-9c-test.sh tests/qemu-gitops-9a-test.sh \
+            tests/qemu-gitops-9b-test.sh \
             tests/run-static-checks.sh \
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
-            tests/smart-collect-fixture.sh \
+            tests/smart-collect-fixture.sh tests/gate-watch-fixture.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
             builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot \
@@ -128,12 +136,23 @@ if ./tests/early-config-fixture.sh >/tmp/early-config-fixture.log 2>&1; then
     ok "early-config + generator fixtures pass"
 else
     bad "early-config + generator fixtures fail (see /tmp/early-config-fixture.log)"
+    echo "--- early-config-fixture.log tail (first FAIL context) ---"
+    grep -a -B8 "EARLY-CONFIG-FIXTURE FAIL" /tmp/early-config-fixture.log | head -30 || tail -n 15 /tmp/early-config-fixture.log
 fi
 if ./tests/smart-collect-fixture.sh >/tmp/smart-collect-fixture.log 2>&1; then
     ok "smart-collect fixtures pass (host enum, n1, loud failure, cache kept)"
 else
     bad "smart-collect fixtures fail (see /tmp/smart-collect-fixture.log)"
 fi
+if ./tests/gate-watch-fixture.sh >/tmp/gate-watch-fixture.log 2>&1; then
+    ok "gate-watch fixtures pass (degraded rescue + hold + sender-death)"
+else
+    bad "gate-watch fixtures fail (see /tmp/gate-watch-fixture.log)"
+fi
+# NOTE: no separate py_compile for site-services/notify/gate-watch: the
+# fixture above executes it, so a syntax error fails the fixture. A
+# py_compile here would leave __pycache__ under site-services/ and trip
+# the service-executable gate below.
 
 echo "== installer dry-run plan =="
 PLAN="$(./installer/install.sh \
@@ -343,17 +362,35 @@ if grep -qF "install site network files into @slot-a/etc/systemd/network/: 10-te
 else
     bad "updater dry-run lists the site network file"
 fi
-if grep -qF "set @slot-a/etc/localtime -> ../usr/share/zoneinfo/Asia/Tokyo" <<< "${NET_OUT}"; then
-    ok "updater dry-run lists the timezone link"
+if grep -qF "set @slot-a/etc/localtime -> /usr/share/zoneinfo/Asia/Tokyo" <<< "${NET_OUT}"; then
+    ok "updater dry-run lists the direct timezone link"
 else
-    bad "updater dry-run lists the timezone link"
+    bad "updater dry-run lists the direct timezone link"
 fi
-NET_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
-if grep -qF "no TIMEZONE declared; slot keeps the image default (UTC)" <<< "${NET_OUT}" \
-    && grep -qF "no NETWORK_DIR declared; no site network files installed" <<< "${NET_OUT}"; then
-    ok "updater dry-run reports no network identity without declarations"
+# Review 15, item-4: the same bake/skeleton must happen via environment
+# (converge passes TIMEZONE/MOUNTPOINT_DIRS that way) — no --config.
+ENV_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" TIMEZONE="Asia/Tokyo" MOUNTPOINT_DIRS="/mnt/tank" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
+if grep -qF "set @slot-a/etc/localtime -> /usr/share/zoneinfo/Asia/Tokyo" <<< "${ENV_OUT}" \
+    && grep -qF "create skeleton mountpoint dirs in @slot-a: /mnt/tank" <<< "${ENV_OUT}"; then
+    ok "updater dry-run honors TIMEZONE/MOUNTPOINT_DIRS from the environment (review 15, item-4)"
 else
-    bad "updater dry-run reports no network identity without declarations"
+    bad "updater dry-run honors TIMEZONE/MOUNTPOINT_DIRS from the environment (review 15, item-4)"
+fi
+# An explicit --config wins over the environment when both set it.
+printf 'TIMEZONE="Etc/UTC"\n' > /tmp/site-env-override.conf
+OVR_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" TIMEZONE="Asia/Tokyo" ./updater/update.sh --slot a --image x.tar --config /tmp/site-env-override.conf --dry-run 2>/dev/null || true)"
+if grep -qF "set @slot-a/etc/localtime -> /usr/share/zoneinfo/Etc/UTC" <<< "${OVR_OUT}"; then
+    ok "updater --config overrides the environment TIMEZONE (review 15, item-4)"
+else
+    bad "updater --config overrides the environment TIMEZONE (review 15, item-4)"
+fi
+rm -f /tmp/site-env-override.conf
+NET_OUT="$(PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
+if grep -qF "no TIMEZONE declared; slot keeps the image default" <<< "${NET_OUT}" \
+    && grep -qF "no NETWORK_DIR declared; no site network files installed" <<< "${NET_OUT}"; then
+    ok "updater dry-run reports defaults without declarations"
+else
+    bad "updater dry-run reports defaults without declarations"
 fi
 printf 'TIMEZONE="../../etc"\n' > /tmp/site-net-bad.conf
 if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --config /tmp/site-net-bad.conf --dry-run >/dev/null 2>&1; then
@@ -481,6 +518,377 @@ else
 fi
 rm -rf "${SEED_FIX}"
 
+echo "== deployer topmount umount verify (review 10, item-2; review 11, item-4) =="
+# verify_top_umount retries, lazy-unmounts, then proves the residue
+# gone via the mounts table: residual and unverifiable both fail
+# loud, a clean unmount passes. Stub umount/findmnt/awk via PATH.
+TOP_FIX="$(mktemp -d)"
+sed -n '/^verify_top_umount() {/,/^}/p' updater/update.sh > "${TOP_FIX}/func.sh"
+# shellcheck disable=SC1091
+source "${TOP_FIX}/func.sh"
+mkdir -p "${TOP_FIX}/stubbin"
+cat > "${TOP_FIX}/stubbin/umount" <<'STUBEOF'
+#!/usr/bin/env bash
+exit 0
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/umount"
+PATH_SAVED_STATIC="${PATH}"
+export PATH="${TOP_FIX}/stubbin:${PATH}"
+if verify_top_umount "${TOP_FIX}/mp-clean" >/dev/null 2>&1; then
+    ok "deployer topmount verify passes on a clean unmount"
+else
+    bad "deployer topmount verify passes on a clean unmount"
+fi
+cat > "${TOP_FIX}/stubbin/umount" <<'STUBEOF'
+#!/usr/bin/env bash
+exit 1
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/umount"
+cat > "${TOP_FIX}/stubbin/findmnt" <<'STUBEOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"TARGET"* ]]; then echo "/dev/vda2"; exit 0; fi
+exit 1
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/findmnt"
+if verify_top_umount "${TOP_FIX}/mp-residual" >/dev/null 2>&1; then
+    bad "deployer topmount verify fails loud on a residual mount"
+else
+    ok "deployer topmount verify fails loud on a residual mount"
+fi
+cat > "${TOP_FIX}/stubbin/findmnt" <<'STUBEOF'
+#!/usr/bin/env bash
+exit 1
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/findmnt"
+cat > "${TOP_FIX}/stubbin/awk" <<'STUBEOF'
+#!/usr/bin/env bash
+exit 1
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/awk"
+if verify_top_umount "${TOP_FIX}/mp-unverifiable" >/dev/null 2>&1; then
+    bad "deployer topmount verify fails loud on an unverifiable unmount"
+else
+    ok "deployer topmount verify fails loud on an unverifiable unmount"
+fi
+# Review 11, item-4 + review 12, item-5: an empty (but readable)
+# mounts table proves nothing — "mp not listed" over zero entries used
+# to read as gone. A table with entries but no / root (garbage single
+# line) proves nothing either.
+cat > "${TOP_FIX}/stubbin/findmnt" <<'STUBEOF'
+#!/usr/bin/env bash
+exit 1
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/findmnt"
+cat > "${TOP_FIX}/stubbin/awk" <<'STUBEOF'
+#!/usr/bin/env bash
+exit 0
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/awk"
+if verify_top_umount "${TOP_FIX}/mp-empty" >/dev/null 2>&1; then
+    bad "deployer topmount verify fails loud on an empty mounts table"
+else
+    ok "deployer topmount verify fails loud on an empty mounts table"
+fi
+# Review 12, item-5: entries without a / root entry are unparseable
+# residue, never gone. The awk stub answers per-query: one entry for
+# the NF>=4 count, zero for the /-root probe.
+cat > "${TOP_FIX}/stubbin/awk" <<'STUBEOF'
+#!/usr/bin/env bash
+for _a in "$@"; do
+    case "${_a}" in
+        *'NF>=4'*) echo 1; exit 0 ;;
+        *'$2 == "/"'*) echo 0; exit 0 ;;
+    esac
+done
+exit 0
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/awk"
+if verify_top_umount "${TOP_FIX}/mp-noroot" >/dev/null 2>&1; then
+    bad "deployer topmount verify fails loud on a root-less mounts table"
+else
+    ok "deployer topmount verify fails loud on a root-less mounts table"
+fi
+export PATH="${PATH_SAVED_STATIC}"
+rm -rf "${TOP_FIX}"
+
+echo "== timer inventory gate synthetic BUILDROOT (review 12, items 1+2+5) =="
+# The finalize gate runs against the real built tree in CI; this
+# fixture proves the gate logic itself on synthetic roots (no mkosi,
+# no kernel): baseline passes, monotonic OnCalendar (body or drop-in)
+# fails, dangling fails, and unclassified wall-clock timers fail even
+# when enabled via *.requires, /usr/local/lib, or the systemd
+# generator output. The python block is extracted from the real
+# builder/mkosi.finalize (same code, never a copy) and run with
+# synthetic SRCDIR/BUILDROOT.
+GATE_FIX="$(mktemp -d)"
+sed -n '/^python3 - <<"PYEOF"$/,/^PYEOF$/p' builder/mkosi.finalize | sed '1d;$d' > "${GATE_FIX}/gate.py"
+gate_run() { # $1 = buildroot: SRCDIR is the real builder dir (allow file), BUILDROOT synthetic
+    SRCDIR="${REPO_ROOT}/builder" BUILDROOT="$1" python3 "${GATE_FIX}/gate.py" >/dev/null 2>&1
+}
+gate_make_base() { # $1 = buildroot: classified wall-clock + monotonic wall-clock-free
+    local _br="$1" _t
+    rm -rf "${_br}"
+    mkdir -p "${_br}/etc/systemd/system/timers.target.wants" \
+        "${_br}/usr/lib/systemd/system"
+    # Every static + fetch-default timer must be enabled (the gate
+    # enforces the skeleton set); each carries a wall-clock schedule.
+    for _t in dxp4800-led.timer monthly-report.timer \
+            zfs-snapshot-hourly.timer zfs-snapshot-daily.timer \
+            zfs-snapshot-weekly.timer zfs-snapshot-monthly.timer \
+            dxp4800-site-fetch.timer; do
+        printf '[Unit]\nDescription=%s\n[Timer]\nOnCalendar=daily\n' "${_t}" \
+            > "${_br}/usr/lib/systemd/system/${_t}"
+        touch "${_br}/etc/systemd/system/timers.target.wants/${_t}"
+    done
+    printf '[Unit]\nDescription=tmpfiles\n[Timer]\nOnBootSec=15min\nOnUnitActiveSec=1d\n' > "${_br}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+}
+GATE_BR="$(mktemp -d)"
+gate_make_base "${GATE_BR}"
+if gate_run "${GATE_BR}"; then
+    ok "timer gate passes on a classified synthetic tree"
+else
+    bad "timer gate passes on a classified synthetic tree"
+fi
+# Monotonic body gains a schedule -> fail.
+printf '[Unit]\nDescription=tmpfiles\n[Timer]\nOnBootSec=15min\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a monotonic body with OnCalendar"
+else
+    ok "timer gate fails a monotonic body with OnCalendar"
+fi
+gate_make_base "${GATE_BR}"
+# Monotonic drop-in adds a schedule -> fail.
+mkdir -p "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer.d"
+printf '[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer.d/override.conf"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a monotonic drop-in with OnCalendar"
+else
+    ok "timer gate fails a monotonic drop-in with OnCalendar"
+fi
+gate_make_base "${GATE_BR}"
+# Dangling enablement (no unit file) -> fail, never a warning pass.
+touch "${GATE_BR}/etc/systemd/system/timers.target.wants/ghost-wall.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a dangling enablement"
+else
+    ok "timer gate fails a dangling enablement"
+fi
+gate_make_base "${GATE_BR}"
+# Unclassified wall-clock via *.requires -> fail (proves the suffix scan).
+mkdir -p "${GATE_BR}/etc/systemd/system/sockets.target.requires"
+printf '[Unit]\nDescription=req\n[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/req-wall.timer"
+touch "${GATE_BR}/etc/systemd/system/sockets.target.requires/req-wall.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails an unclassified wall-clock via *.requires"
+else
+    ok "timer gate fails an unclassified wall-clock via *.requires"
+fi
+gate_make_base "${GATE_BR}"
+# Unclassified wall-clock via /usr/local/lib -> fail (proves the root scan).
+mkdir -p "${GATE_BR}/usr/local/lib/systemd/system/timers.target.wants"
+printf '[Unit]\nDescription=local\n[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/local/lib/systemd/system/local-wall.timer"
+touch "${GATE_BR}/usr/local/lib/systemd/system/timers.target.wants/local-wall.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails an unclassified wall-clock under /usr/local/lib"
+else
+    ok "timer gate fails an unclassified wall-clock under /usr/local/lib"
+fi
+gate_make_base "${GATE_BR}"
+# Unclassified wall-clock via the systemd generator output -> fail.
+mkdir -p "${GATE_BR}/run/systemd/generator/timers.target.wants"
+printf '[Unit]\nDescription=gen\n[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/gen-wall.timer"
+touch "${GATE_BR}/run/systemd/generator/timers.target.wants/gen-wall.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails an unclassified wall-clock via generator output"
+else
+    ok "timer gate fails an unclassified wall-clock via generator output"
+fi
+gate_make_base "${GATE_BR}"
+# Review 13, item-1: unclassified wall-clock via generator.early -> fail
+# (proves the early-generator root is scanned).
+mkdir -p "${GATE_BR}/run/systemd/generator.early/timers.target.wants"
+printf '[Unit]\nDescription=early\n[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/early-wall.timer"
+touch "${GATE_BR}/run/systemd/generator.early/timers.target.wants/early-wall.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails an unclassified wall-clock via generator.early"
+else
+    ok "timer gate fails an unclassified wall-clock via generator.early"
+fi
+gate_make_base "${GATE_BR}"
+# Review 13, item-1: unclassified wall-clock via transient -> fail
+# (proves the transient root is scanned).
+mkdir -p "${GATE_BR}/run/systemd/transient/timers.target.wants"
+printf '[Unit]\nDescription=trans\n[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/trans-wall.timer"
+touch "${GATE_BR}/run/systemd/transient/timers.target.wants/trans-wall.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails an unclassified wall-clock via transient"
+else
+    ok "timer gate fails an unclassified wall-clock via transient"
+fi
+gate_make_base "${GATE_BR}"
+# Review 13, item-2: an ENABLED monotonic timer with a real unit file
+# passes (the tmpfiles exclusion is an entity-backed exclusion).
+touch "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    ok "timer gate passes an enabled monotonic timer with a unit file"
+else
+    bad "timer gate passes an enabled monotonic timer with a unit file"
+fi
+# Review 13, item-2: the same enablement with NO unit file fails
+# (dangling monotonic enablement, never a silent pass).
+rm "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails an enabled monotonic timer with no unit file"
+else
+    ok "timer gate fails an enabled monotonic timer with no unit file"
+fi
+gate_make_base "${GATE_BR}"
+# Review 13, item-2: a directory shadowing the monotonic unit name fails.
+rm "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+mkdir -p "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a directory shadowing a monotonic unit"
+else
+    ok "timer gate fails a directory shadowing a monotonic unit"
+fi
+gate_make_base "${GATE_BR}"
+# Review 13, item-2: a wants-alias (monotonic name symlinking at
+# another unit basename) fails — the target schedule would run under
+# the monotonic name with no nudge cover.
+touch "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+rm "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+ln -s "/usr/lib/systemd/system/dxp4800-led.timer" "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a wants-alias monotonic enablement"
+else
+    ok "timer gate fails a wants-alias monotonic enablement"
+fi
+gate_make_base "${GATE_BR}"
+# Review 13, item-3: a regular-file *.wants path fails loudly
+# (never skipped as "not a directory").
+touch "${GATE_BR}/etc/systemd/system/evil.target.wants"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a regular-file enablement path"
+else
+    ok "timer gate fails a regular-file enablement path"
+fi
+gate_make_base "${GATE_BR}"
+# Review 13, item-3: a dangling drop-in symlink fails loudly
+# (never skipped as "absent").
+mkdir -p "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer.d"
+ln -s "/nonexistent-override.conf" "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer.d/override.conf"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a dangling drop-in symlink"
+else
+    ok "timer gate fails a dangling drop-in symlink"
+fi
+gate_make_base "${GATE_BR}"
+# Review 14, item-1: a same-basename wants alias pointing OUTSIDE the
+# search path fails even though the basename matches — the outside
+# file's wall-clock schedule would otherwise run under the monotonic
+# name with no nudge cover.
+mkdir -p "${GATE_BR}/opt/evil" "${GATE_BR}/etc/systemd/system/timers.target.wants"
+printf '[Unit]\nDescription=evil\n[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/opt/evil/systemd-tmpfiles-clean.timer"
+touch "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+rm "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+ln -s "/opt/evil/systemd-tmpfiles-clean.timer" "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a same-basename outside-search-path monotonic alias"
+else
+    ok "timer gate fails a same-basename outside-search-path monotonic alias"
+fi
+gate_make_base "${GATE_BR}"
+# Review 14, item-3: a dangling drop-in-DIR symlink fails loudly
+# (never skipped as "absent").
+rm -rf "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer.d"
+ln -s "/nonexistent-dropin-dir" "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer.d"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a dangling drop-in-dir symlink"
+else
+    ok "timer gate fails a dangling drop-in-dir symlink"
+fi
+gate_make_base "${GATE_BR}"
+# Review 14, item-3: a non-UTF-8 monotonic body fails shaped (no traceback).
+printf '[Unit]\nDescription=tmpfiles\n[Timer]\nOnBootSec=\xff\xfe\n' > "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a non-UTF-8 monotonic body loudly"
+else
+    ok "timer gate fails a non-UTF-8 monotonic body loudly"
+fi
+gate_make_base "${GATE_BR}"
+# Review 14, item-3: a classified static timer with no unit file is
+# dangling, not "classified so safe" — fails loudly.
+rm "${GATE_BR}/usr/lib/systemd/system/dxp4800-led.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a dangling classified static timer"
+else
+    ok "timer gate fails a dangling classified static timer"
+fi
+gate_make_base "${GATE_BR}"
+# Review 15, item-1: a type-wide timer.d drop-in adding OnCalendar to a
+# monotonic timer fails — the schedule would run with no nudge cover.
+mkdir -p "${GATE_BR}/usr/lib/systemd/system/timer.d"
+printf '[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/timer.d/10-wall.conf"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a monotonic timer wall-clock-ified via timer.d"
+else
+    ok "timer gate fails a monotonic timer wall-clock-ified via timer.d"
+fi
+gate_make_base "${GATE_BR}"
+# Review 15, item-1: a dash-prefix drop-in (dxp4800-.timer.d for
+# dxp4800-tempmon.timer) adding OnCalendar fails too.
+mkdir -p "${GATE_BR}/usr/lib/systemd/system/systemd-.timer.d"
+printf '[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/systemd-.timer.d/10-wall.conf"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a monotonic timer wall-clock-ified via prefix drop-in"
+else
+    ok "timer gate fails a monotonic timer wall-clock-ified via prefix drop-in"
+fi
+gate_make_base "${GATE_BR}"
+# Review 15, item-3: a masked static timer (unit symlink to /dev/null)
+# fails — it can never fire, never "classified so safe".
+rm "${GATE_BR}/usr/lib/systemd/system/dxp4800-led.timer"
+ln -s "/dev/null" "${GATE_BR}/usr/lib/systemd/system/dxp4800-led.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a masked static timer"
+else
+    ok "timer gate fails a masked static timer"
+fi
+gate_make_base "${GATE_BR}"
+# Review 15, item-3: a masked static enablement (wants entry to
+# /dev/null) fails too.
+rm "${GATE_BR}/etc/systemd/system/timers.target.wants/dxp4800-led.timer"
+ln -s "/dev/null" "${GATE_BR}/etc/systemd/system/timers.target.wants/dxp4800-led.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a masked static enablement"
+else
+    ok "timer gate fails a masked static enablement"
+fi
+gate_make_base "${GATE_BR}"
+# Review 15, minor (claim correction): enablement is
+# existence-based — a wants entry counts whether symlink or regular
+# file (synthetic fixtures use touch). No loud fail here; the alias
+# and mask checks stay symlink-only.
+touch "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+printf '[Unit]\nDescription=tmpfiles\n[Timer]\nOnBootSec=15min\nOnUnitActiveSec=1d\n' > "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    ok "timer gate treats a regular-file monotonic enablement as enabled (existence-based, review 15 minor)"
+else
+    bad "timer gate treats a regular-file monotonic enablement as enabled (existence-based, review 15 minor)"
+fi
+gate_make_base "${GATE_BR}"
+# Review 15, minor: an ENABLED distro target with no unit file is
+# dangling, not "probe-safe" — fails loudly.
+printf '[Unit]\nDescription=ghost\n[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/fstrim.timer"
+touch "${GATE_BR}/etc/systemd/system/timers.target.wants/fstrim.timer"
+rm "${GATE_BR}/usr/lib/systemd/system/fstrim.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a dangling enabled distro target"
+else
+    ok "timer gate fails a dangling enabled distro target"
+fi
+rm -rf "${GATE_FIX}" "${GATE_BR}"
+
 echo "== firstboot hostid minting (alpha.9 problem 1) =="
 # Generation / keep / short-keep via a stub zgenhostid (writes 4 binary
 # bytes, the canonical form) and a scratch persist dir (DXP4800_PERSIST_DIR
@@ -580,7 +988,7 @@ chmod +x "${BLESS_TDIR}/bless-stub"
 FAKE_EFI="$(mktemp -d)"
 FAKE_EFIVAR="$(mktemp)"; FAKE_CMDLINE="$(mktemp)"
 printf 'root=LABEL=dxp4800-root rootflags=subvol=@slot-a ro' > "${FAKE_CMDLINE}"
-if DXP4800_BLESS_BIN="${BLESS_TDIR}/bless-stub" DXP4800_EFI_MNT="${FAKE_EFI}" \
+if DXP4800_ALLOW_ENV=1 DXP4800_BLESS_BIN="${BLESS_TDIR}/bless-stub" DXP4800_EFI_MNT="${FAKE_EFI}" \
     DXP4800_CMDLINE="${FAKE_CMDLINE}" DXP4800_EFIVAR="${FAKE_EFIVAR}" \
     DXP4800_PERSIST_MNT=/nonexistent-persist-dir \
     ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
@@ -625,7 +1033,7 @@ else
     "${SUDO_G[@]}" cp "${GATE_TDIR}/zfs-pools.conf" /etc/dxp4800/zfs-pools.conf
     "${SUDO_G[@]}" cp "${GATE_TDIR}/boot-gate.conf" /etc/dxp4800/boot-gate.conf
     if PATH="${GATE_TDIR}/bin:${PATH}" \
-        DXP4800_BLESS_BIN="${GATE_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${GATE_TDIR}" \
+        DXP4800_ALLOW_ENV=1 DXP4800_BLESS_BIN="${GATE_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${GATE_TDIR}" \
         DXP4800_CMDLINE="${GATE_TDIR}/cmdline" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
         DXP4800_PERSIST_MNT="${GATE_PERSIST}" \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
@@ -645,7 +1053,7 @@ else
         | "${SUDO_G[@]}" tee /etc/dxp4800/boot-gate.conf >/dev/null
     "${SUDO_G[@]}" rm -f /etc/dxp4800/zfs-pools.conf
     GATE_BAD_OUT="$(PATH="${GATE_TDIR}/bin:${PATH}" \
-        DXP4800_BLESS_BIN="${GATE_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${GATE_TDIR}" \
+        DXP4800_ALLOW_ENV=1 DXP4800_BLESS_BIN="${GATE_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${GATE_TDIR}" \
         DXP4800_CMDLINE="${GATE_TDIR}/cmdline" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
         DXP4800_PERSIST_MNT="${GATE_PERSIST}" \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
@@ -659,21 +1067,21 @@ else
     fi
     # autoreboot decisions: uncounted and disabled stay (exit 0), counted
     # with grace exits 1 fast (the reboot itself is PID1's job, not tested).
-    if DXP4800_EFIVAR=/nonexistent-efivar \
+    if DXP4800_ALLOW_ENV=1 DXP4800_EFIVAR=/nonexistent-efivar \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot >/dev/null 2>&1; then
         ok "autoreboot stays on an uncounted boot (exit 0)"
     else
         bad "autoreboot stays on an uncounted boot (exit 0)"
     fi
     printf 'AUTO_REBOOT=0\nREBOOT_GRACE=1\n' > "${GATE_TDIR}/off-gate.conf"
-    if DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/off-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+    if DXP4800_ALLOW_ENV=1 DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/off-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot >/dev/null 2>&1; then
         ok "autoreboot stays with AUTO_REBOOT=0 (exit 0)"
     else
         bad "autoreboot stays with AUTO_REBOOT=0 (exit 0)"
     fi
     printf 'AUTO_REBOOT=1\nREBOOT_GRACE=1\n' > "${GATE_TDIR}/on-gate.conf"
-    if DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/on-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
+    if DXP4800_ALLOW_ENV=1 DXP4800_BOOT_GATE_CONF="${GATE_TDIR}/on-gate.conf" DXP4800_EFIVAR="${GATE_TDIR}/efivar" \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot >/dev/null 2>&1; then
         bad "autoreboot with grace exits 1 (expected: PID1 would reboot)"
     else
@@ -683,6 +1091,96 @@ else
     trap - EXIT
     rm -rf "${GATE_TDIR}" "${GATE_PERSIST}"
 fi
+
+echo "== boot gate degraded-generation verdict (alpha.14, no sudo needed) =="
+# A boot with a declaration but no usable generation (early-config
+# degraded: no network, no keys) must fail the gate instead of blessing
+# an unmanageable slot. A boot-time converge that healed the generation
+# already re-pointed the links (seen here as a valid current dir), so a
+# healed boot passes; a fresh-install boot with no declaration yet is not
+# a failure. No stubs: POOLS stay empty (no zfs-pools.conf), the boot is
+# uncounted (nonexistent efivar), so the bless path never runs.
+DEG_TDIR="$(mktemp -d)"
+printf 'root=LABEL=dxp4800-root rootflags=subvol=@slot-a ro' > "${DEG_TDIR}/cmdline"
+# Case 1: declaration present, system-persist empty -> gate fails.
+mkdir -p "${DEG_TDIR}/p1/system-persist" "${DEG_TDIR}/p1/user-persist"
+printf 'schema_version: 1\n' > "${DEG_TDIR}/p1/user-persist/site.yaml"
+DEG_OUT="$(DXP4800_ALLOW_ENV=1 DXP4800_PERSIST_MNT="${DEG_TDIR}/p1" DXP4800_EFIVAR=/nonexistent-efivar \
+    DXP4800_CMDLINE="${DEG_TDIR}/cmdline" \
+    ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
+if grep -q "no usable system-persist generation" <<< "${DEG_OUT}"; then
+    ok "degraded boot with a declaration fails the gate (no bless)"
+else
+    bad "degraded boot with a declaration must fail the gate (got: $(head -n 3 <<< "${DEG_OUT}"))"
+fi
+# Case 2: healed (valid current link + generation.json) -> gate passes.
+mkdir -p "${DEG_TDIR}/p1/system-persist/gen-x"
+printf '{"yaml_sha":"aaa"}\n' > "${DEG_TDIR}/p1/system-persist/gen-x/generation.json"
+ln -s gen-x "${DEG_TDIR}/p1/system-persist/current"
+DEG_OUT="$(DXP4800_ALLOW_ENV=1 DXP4800_PERSIST_MNT="${DEG_TDIR}/p1" DXP4800_EFIVAR=/nonexistent-efivar \
+    DXP4800_CMDLINE="${DEG_TDIR}/cmdline" \
+    ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
+if grep -q "^dxp4800-boot-complete: OK" <<< "${DEG_OUT}"; then
+    ok "healed boot (valid generation) passes the gate"
+else
+    bad "healed boot must pass the gate (got: $(head -n 3 <<< "${DEG_OUT}"))"
+fi
+# Case 3: fresh install (no declaration, no generation) -> not a failure.
+rm -rf "${DEG_TDIR}/p1/system-persist" "${DEG_TDIR}/p1/user-persist/site.yaml"
+mkdir -p "${DEG_TDIR}/p1"
+DEG_OUT="$(DXP4800_ALLOW_ENV=1 DXP4800_PERSIST_MNT="${DEG_TDIR}/p1" DXP4800_EFIVAR=/nonexistent-efivar \
+    DXP4800_CMDLINE="${DEG_TDIR}/cmdline" \
+    ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
+if grep -q "^dxp4800-boot-complete: OK" <<< "${DEG_OUT}"; then
+    ok "fresh-install boot without a declaration still passes the gate"
+else
+    bad "fresh-install boot must not fail the gate (got: $(head -n 3 <<< "${DEG_OUT}"))"
+fi
+# Case 4: @persist-exists refinement (production mount failure vs test
+# dir-persist). Stub findmnt (FSTYPE=btrfs for /, unmounted for /persist)
+# and btrfs (lists @persist): a COUNTED boot must refuse to bless blind,
+# an uncounted boot stays up loud. A stubbed `btrfs list` WITHOUT @persist
+# (raw-image shape) must bless either way. No sudo, no mounts: the
+# DXP4800_PERSIST_MNT override is deliberately ABSENT here (production
+# /persist path) and findmnt/btrfs come from the stub bin.
+PERSIST_FIX="${DEG_TDIR}/persist-fix"
+mkdir -p "${PERSIST_FIX}/bin"
+# shellcheck disable=SC2016 # single quotes deliberate: $a must stay literal in the generated stub
+printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = "FSTYPE" ] && has_fmt=1; [ "$a" = "/" ] && has_root=1; done\nif [ "$has_fmt" = 1 ] && [ "$has_root" = 1 ]; then echo btrfs; else exit 1; fi\n' > "${PERSIST_FIX}/bin/findmnt"
+printf '#!/bin/sh\necho "ID 256 gen 1 top level 5 path @persist"\n' > "${PERSIST_FIX}/bin/btrfs"
+chmod +x "${PERSIST_FIX}/bin/"*
+printf 'root=LABEL=dxp4800-root rootflags=subvol=@slot-a ro' > "${DEG_TDIR}/cmdline"
+touch "${DEG_TDIR}/efivar"
+DEG_OUT="$(PATH="${PERSIST_FIX}/bin:${PATH}" DXP4800_ALLOW_ENV=1 \
+    DXP4800_BLESS_BIN="${PERSIST_FIX}/bin/bless-stub" DXP4800_EFI_MNT="${PERSIST_FIX}" \
+    DXP4800_CMDLINE="${DEG_TDIR}/cmdline" DXP4800_EFIVAR="${DEG_TDIR}/efivar" \
+    ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
+if grep -q "refusing to bless blind on a counted boot" <<< "${DEG_OUT}"; then
+    ok "counted boot with unmounted @persist refuses to bless blind"
+else
+    bad "counted boot with unmounted @persist must refuse to bless (got: $(head -n 3 <<< "${DEG_OUT}"))"
+fi
+DEG_OUT="$(PATH="${PERSIST_FIX}/bin:${PATH}" DXP4800_ALLOW_ENV=1 \
+    DXP4800_BLESS_BIN="${PERSIST_FIX}/bin/bless-stub" DXP4800_EFI_MNT="${PERSIST_FIX}" \
+    DXP4800_CMDLINE="${DEG_TDIR}/cmdline" DXP4800_EFIVAR=/nonexistent-efivar \
+    ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
+if grep -q "^dxp4800-boot-complete: OK" <<< "${DEG_OUT}"; then
+    ok "uncounted boot with unmounted @persist stays up loud (no trial consumed)"
+else
+    bad "uncounted boot with unmounted @persist must stay up (got: $(head -n 3 <<< "${DEG_OUT}"))"
+fi
+printf '#!/bin/sh\nexit 0\n' > "${PERSIST_FIX}/bin/btrfs"
+chmod +x "${PERSIST_FIX}/bin/btrfs"
+DEG_OUT="$(PATH="${PERSIST_FIX}/bin:${PATH}" DXP4800_ALLOW_ENV=1 \
+    DXP4800_BLESS_BIN="${PERSIST_FIX}/bin/bless-stub" DXP4800_EFI_MNT="${PERSIST_FIX}" \
+    DXP4800_CMDLINE="${DEG_TDIR}/cmdline" DXP4800_EFIVAR="${DEG_TDIR}/efivar" \
+    ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 2>&1 || true)"
+if grep -q "dir-persist image; continuing" <<< "${DEG_OUT}"; then
+    ok "raw image without @persist keeps dir-persist as the intended layout"
+else
+    bad "raw image without @persist must continue (got: $(head -n 3 <<< "${DEG_OUT}"))"
+fi
+rm -rf "${DEG_TDIR}"
 
 echo "== installer populate handoff =="
 touch /tmp/dxp4800-fake.tar.gz
@@ -743,7 +1241,7 @@ check_grep installer/install.sh 'FAILED=0' "installer arms the trap only on fail
 check_grep installer/install.sh 'mkfs\.btrfs -f' "installer re-formats btrfs without prompting"
 check_grep updater/update.sh 'require btrfs btrfs-progs' "updater pre-checks btrfs with package hint"
 check_grep updater/update.sh 'require objcopy binutils' "updater pre-checks objcopy with package hint"
-check_grep updater/update.sh 'MOUNTPOINT_DIRS=""' "updater declares the skeleton key (empty default)"
+check_grep updater/update.sh 'MOUNTPOINT_DIRS:-\}' "updater declares the skeleton key (env-honoring default, review 15 item-4)"
 check_grep updater/update.sh 'is not an absolute path' "updater rejects relative skeleton dirs"
 check_grep updater/update.sh "contains '\.\.'" "updater rejects '..' in skeleton dirs"
 check_grep updater/update.sh "must not list '/' itself" "updater rejects '/' as a skeleton dir"
@@ -753,17 +1251,382 @@ check_grep config/update.conf.example 'MOUNTPOINT_DIRS=""' "config example docum
 check_grep config/update.conf.example 'NETWORK_DIR=""' "config example documents the site network dir key"
 check_grep config/update.conf.example 'TIMEZONE=""' "config example documents the timezone key"
 check_grep config/update.conf.example 'lexically first match' "config example explains the site-file precedence over 20-igc"
-check_grep updater/update.sh 'NETWORK_DIR=""' "updater declares the network dir key (empty default)"
-check_grep updater/update.sh 'TIMEZONE=""' "updater declares the timezone key (empty default)"
+check_grep updater/update.sh 'NETWORK_DIR:-\}' "updater declares the network dir key (env-honoring default, review 15 item-4)"
+check_grep updater/update.sh 'TIMEZONE:-\}' "updater declares the timezone key (env-honoring default, review 15 item-4)"
 check_grep updater/update.sh 'parse_site_network' "updater validates the site network identity fail-closed"
 check_grep updater/update.sh 'is not a plain zoneinfo name' "updater refuses a non-plain TIMEZONE"
 check_grep updater/update.sh 'holds no .network files' "updater refuses an empty NETWORK_DIR"
 check_grep updater/update.sh 'seed_slot_hostid' "updater seeds @persist/hostid from the running slot"
 check_grep updater/update.sh 'never overwritten' "updater never overwrites @persist/hostid"
 check_grep updater/update.sh 'DXP4800_HOSTID_SRC' "updater seeding is hermetic-testable (test hook)"
-check_grep updater/update.sh 'etc/localtime' "updater links the slot localtime"
+check_grep updater/update.sh 'direct absolute symlink' "updater seeds the slot localtime as a direct symlink (topmount rewrite canonical)"
+check_grep updater/site_converge.py 'fails BEFORE the generation swap' "converger validates the zone before swapping the generation (item-4, typo never pollutes current)"
+check_grep tests/test-site-converge.py 'current stays on the good generation' "invalid-TZ negative test proves current stays on the good generation (item-4)"
+check_grep tests/qemu-gitops-test.sh "timedatectl show -p Timezone" "gitops test proves timedatectl reports the declared zone after boot and heal"
+check_grep updater/update.sh 'content-match fallback' "updater documents why no bind/content-match is used (v257 single-readlink proof)"
+check_grep tests/qemu-deployed-slot-test.sh "cmp -s /etc/localtime" "deployed-slot test proves the timezone file bytes without a generation"
+check_grep tests/qemu-deployed-slot-test.sh "timedatectl show -p Timezone" "deployed-slot test proves timedatectl reports the declared zone"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'FAILED to fix effective timezone' "early-config reports a TZ rewrite failure loudly instead of silently"
+check_grep updater/site_converge.py 'effective timezone fixed' "converger rewrites the effective timezone live (topmount on read-only slots)"
+check_grep updater/site_converge.py '_tz_rewrite_via_topmount' "converger rewrites TZ through a private top-level mount (no / remount, item-1)"
+check_grep updater/site_converge.py 'flag re-asserted after failure' "topmount rewrite re-asserts the flag on failure exits (item-1, finally-equivalent)"
+check_grep updater/site_converge.py 'Item-2 loud direct failure' "non-fixture direct rewrite failure is loud (item-2, no silent success)"
+check_grep updater/site_converge.py 'def _tz_ensure_slot_ro' "converger verifies the ro flag on every run even when the zone is correct (item-1)"
+check_grep updater/site_converge.py 'def _tz_btrfs_root' "converger distinguishes btrfs roots from fixture/non-slot roots (review 5, item-1)"
+check_grep updater/site_converge.py 'not detectable' "undetectable slot on btrfs fails loud before touching anything (review 5, item-1)"
+check_grep updater/site_converge.py 'def _tz_direct_rewrite' "direct rewrite is a shared helper with loud-vs-note decided by hook (review 5)"
+check_grep updater/site_converge.py 'def _tz_nudge_consumers' "quiet TZ repairs nudge timedated/timers exactly like the normal path (review 5)"
+check_grep updater/site_converge.py 'os.readlink\(.*\) != want_link' "already-correct requires the symlink chain, never bytes alone (review 5, item-3)"
+check_grep updater/site_converge.py 'DXP4800_CMDLINE' "cmdline source is a fixture-only hook (production reads /proc/cmdline)"
+check_grep tests/test-site-converge.py 'test_undetectable_slot_on_btrfs_fails_loud' "undetectable-slot negative test proves loud fail with host untouched (review 5, item-1)"
+check_grep tests/test-site-converge.py 'test_slot_flag_cleared_heals_on_nochange' "flag-cleared no-change test proves heal-or-loud (review 5, item-1)"
+check_grep tests/test-site-converge.py 'test_direct_rewrite_helper_loud_and_quiet' "direct-helper unit test proves loud-vs-note (review 5)"
+check_grep tests/test-site-converge.py 'test_regular_file_with_correct_bytes_still_repairs' "regular-file correct-bytes test proves chain repair (review 5, item-3)"
+check_grep tests/test-site-converge.py 'test_quiet_tz_repair_nudges_timedated' "quiet-repair test proves the timedated nudge (review 5)"
+check_grep updater/site_converge.py 'subvolid=5' "top-level rewrite mounts subvolid=5 (flag toggle without touching /)"
+check_grep updater/site_converge.py 'def _tz_slot_subvol' "slot detection parses the UKI rootflags (topmount gate)"
+check_grep updater/site_converge.py 'cached zone until restarted' "converger documents the load-bearing timedated restart (nudge is required)"
+check_grep updater/site_converge.py 'unknown zone' "unknown timezone fails closed with refuse+notify (item-2, no stale-zone success)"
+check_grep tests/test-site-converge.py 'test_unknown_timezone_fails_closed' "invalid-TZ negative test proves fail-closed (item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'toggle healed' "early-config re-asserts the ro flag every boot (power-cut toggle heals, item-1)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'flag re-asserted after failure' "early-config re-asserts the flag on topmount failure exits (item-1, finally-equivalent)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'FAILED to restore slot ro flag' "early-config verifies remount rcs and mount-ro on heal (item-3, no fake restored)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'slot ro flag restore FAILED' "failed heals stay gate-visible as degraded (item-3)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'ALWAYS-ON' "heal runs outside the timezone block on every boot (review 5, item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'treating unknown as loud' "unreadable flag leans loud, never a silent skip (review 5, item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'verify_rc' "heal verifies the flag read-back rc (review 5)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'readlink.*etc_link.*want_link' "early-config already-check requires the symlink chain (review 5, item-3)"
+check_grep tests/early-config-fixture.sh 'ro-heal-unknown' "fixture proves unknown flag leans loud (review 5, item-2)"
+check_grep tests/early-config-fixture.sh 'ro-heal-nogen' "fixture proves heal runs with no generation (review 5, item-2)"
+check_grep tests/early-config-fixture.sh 'ro-heal-regular' "fixture proves regular-file correct-bytes repair (review 5, item-3)"
+check_grep tests/early-config-fixture.sh 'rw_rc=1' "fixture proves remount-rc failure is loud (review 5)"
+check_grep updater/site_converge.py 'def _tz_root_fs' "root detection is tri-state, unknown never reads as not-btrfs (review 6, item-2)"
+check_grep updater/site_converge.py '_tz_proc_mounts_field' "converger falls back to /proc/mounts when findmnt is blind (review 6, item-2)"
+check_grep updater/site_converge.py 'undetectable .findmnt \+ /proc/mounts failed.' "an undetectable root fails loud like an undetectable slot (review 6, item-2)"
+check_grep updater/site_converge.py 'cmdline_src = "/proc/cmdline"' "cmdline hook is gated by ALLOW_ENV, production always reads the real cmdline (review 6, item-7)"
+check_grep updater/site_converge.py 'def _tz_umount_tree' "topmount unmount is verified with retry plus lazy plus residue check (review 6, item-6)"
+check_grep updater/site_converge.py 'residual rw topmount' "a residual rw topmount fails loud, never a noted warning (review 6, item-6)"
+check_grep updater/site_converge.py 'direct rewrite read-back mismatch' "direct rewrite verifies the chain after writing (review 6, item-5)"
+check_grep updater/site_converge.py 'refusing a ' "undetectable/unknown root refuses a possibly-writable success receipt (review 6, item-2)"
+check_grep updater/site_converge.py 'effective zone read-back' "nudge verifies the effective zone through timedatectl, stale-or-empty is loud (review 6, item-4)"
+check_grep updater/site_converge.py 'DXP4800_TIMEDATECTL_BIN' "timedatectl is a test-gated hook like systemctl (review 6, item-4)"
+check_grep tests/test-site-converge.py 'test_root_fs_tristate_findmnt_outage_is_unknown' "unit test proves the tri-state root detector (review 6, item-2)"
+check_grep tests/test-site-converge.py 'test_cmdline_hook_ignored_without_allow_env' "unit test proves the cmdline hook is inert without ALLOW_ENV (review 6, item-7)"
+check_grep tests/test-site-converge.py 'test_garbage_flag_answer_heals_never_trusts' "unit test proves garbage flag answers heal, never ride as already-ro (review 6, item-2)"
+check_grep tests/test-site-converge.py 'test_direct_rewrite_directory_fails_loud' "unit test proves a directory never counts as fixed (review 6, item-5)"
+check_grep tests/test-site-converge.py 'test_nudge_rejects_stale_zone_display' "unit test proves a stale timedated display fails loud (review 6, item-4)"
+check_grep tests/test-site-converge.py 'test_nudge_rejects_failed_restart' "unit test proves an unchecked try-restart rc fails loud (review 6, item-4)"
+check_grep tests/test-site-converge.py 'test_umount_residual_is_loud' "unit test proves a residual topmount is loud (review 6, item-6)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '_tz_root_fstype' "early-config detects the root fs dual-source, unknown leans loud (review 6, item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'unexpected answer' "early-config treats garbage flag answers as unknown loud (review 6, item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '_tz_failed' "early-config TZ failures stay gate-visible, not serial-only (review 6, item-3)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'not the declared symlink chain' "early-config verifies the direct rewrite chain after writing (review 6, item-5)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'topmount residual' "early-config fails the rewrite loud on umount residue (review 6, item-6)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'DXP4800_ALLOW_ENV:.*DXP4800_CMDLINE' "early-config gates the cmdline hook by ALLOW_ENV (review 6, item-7)"
+check_grep tests/early-config-fixture.sh 'tz-dir' "fixture proves a directory never counts as fixed (review 6, item-5)"
+check_grep tests/early-config-fixture.sh 'ro-garbage' "fixture proves garbage flag answers lean loud (review 6, item-2)"
+check_grep tests/early-config-fixture.sh 'tz-invalid' "fixture proves invalid TZ stays gate-visible (review 6, item-3)"
+check_grep tests/early-config-fixture.sh 'root-unknown' "fixture proves an undetectable root fs leans loud (review 6, item-2)"
+check_grep site-services/notify/gate-watch 'degraded_mailed_to' "gate-watch preserves pre-degraded FAILs with a mailed marker (review 6, item-7)"
+check_grep site-services/notify/gate-watch 'def rescue_plan' "gate-watch plans the rescue around pre-degraded FAILs (review 6, item-7)"
+check_grep tests/gate-watch-fixture.sh 'pre-fail' "gate-watch fixture pins pre-degraded FAIL preservation (review 6, item-7)"
+check_grep .github/workflows/ci.yml 'List tarball contents once' "build lists the tarball once for all content proofs (review 6, item-8)"
+check_grep updater/site_converge.py 'hook nudge best-effort' "hook-run nudge stays best-effort, the verified bar is real-host only (review 6, item-4)"
+check_grep tests/qemu-gitops-test.sh 'DXP4800_ETC_LOCALTIME' "host converge never touches the runner clock (hermetic hook)"
+check_grep tests/qemu-gitops-9a-test.sh 'DXP4800_ETC_LOCALTIME' "9a host converge never touches the runner clock (hermetic hook)"
+check_grep tests/qemu-gitops-9b-test.sh 'DXP4800_ETC_LOCALTIME' "9b host converge never touches the runner clock (hermetic hook)"
+check_grep tests/qemu-gitops-9c-test.sh 'DXP4800_ETC_LOCALTIME' "9c host converge never touches the runner clock (hermetic hook)"
+echo "== review 7 (2026-12-12): blocker rmtree, silent cells, per-state bar =="
+# Blocker: the private topmount dir is removed rmdir-only after the
+# umount proof — rmtree on a residual mount would descend into the
+# still-mounted rw topmount and delete live slot data.
+if grep -qE "^[[:space:]]*shutil\.rmtree\(mp" updater/site_converge.py; then
+    bad "converger still rmtree()s a private topmount dir (blocker: residual data loss)"
+else
+    ok "converger never rmtree()s a private topmount dir (rmdir-only blocker fix)"
+fi
+check_grep updater/site_converge.py 'def _tz_cleanup_mp' "cleanup helper removes the mountpoint only when provably unmounted (review 7 blocker)"
+check_grep updater/site_converge.py 'flag clear failed rc=' "flag-clear failure unmounts before returning loud (review 7 blocker)"
+check_grep updater/site_converge.py 'live symlink read-back mismatch' "topmount rewrite verifies the live host clock chain, not just the top view (review 7, item-5)"
+# Remount axis: the slot TZ path must never invoke `mount -o remount`
+# (the / mount table stays untouched — docstring mentions of remount
+# are rationale, not invocations, so this is an AST check on call
+# arguments, not a word grep).
+if python3 -c "
+import ast, sys
+tree = ast.parse(open('updater/site_converge.py').read())
+hits = []
+class V(ast.NodeVisitor):
+    def __init__(self):
+        self.stack = []
+    def visit_FunctionDef(self, node):
+        self.stack.append(node.name)
+        self.generic_visit(node)
+        self.stack.pop()
+    def visit_Call(self, node):
+        if any(n in ('_tz_rewrite_via_topmount', '_tz_ensure_slot_ro') for n in self.stack):
+            for a in node.args:
+                if isinstance(a, ast.Constant) and isinstance(a.value, str) and 'remount' in a.value:
+                    hits.append((self.stack[-1], a.value.strip()[:60]))
+        self.generic_visit(node)
+V().visit(tree)
+if hits:
+    print(hits)
+sys.exit(1 if hits else 0)
+" >/dev/null 2>&1; then
+    ok "topmount rewrite never remounts / (remount axis of the failure-mode table)"
+else
+    bad "topmount rewrite touches a remount (the / mount table must stay untouched)"
+fi
+check_grep updater/site_converge.py 'def _tz_quiet_display_verify' "link-already-correct runs verify the timedated display too (review 7, item-3)"
+check_grep updater/site_converge.py 'stale zone display on quiet path' "a stale display on the quiet path fails loud (review 7, item-3)"
+check_grep updater/site_converge.py 'service probe spawn failed' "a probe that cannot spawn fails loud instead of a no-change success (review 7, item-3)"
+check_grep updater/site_converge.py 'timer probe spawn failed' "a timer probe that cannot spawn fails loud (review 7, item-3)"
+check_grep updater/site_converge.py 'in \(3, 4\)' "only rc 3/4 timer probes skip, any other rc is loud (review 7, item-3)"
+check_grep updater/site_converge.py 'DXP4800_PROC_MOUNTS' "mounts fallback is an ALLOW_ENV-gated hook so stub detectors agree (review 7, item-5)"
+check_grep updater/site_converge.py 'disagreeing detectors are unknown' "disagreeing root detectors read as unknown, never a confident other (review 7, item-5)"
+check_grep tests/test-site-converge.py 'test_root_fs_disagreeing_detectors_is_unknown' "unit test proves detector disagreement is unknown (review 7, item-5)"
+check_grep tests/test-site-converge.py 'test_cleanup_mp_never_descends_into_residual' "unit test proves cleanup never descends into a residual mount (review 7 blocker)"
+check_grep tests/test-site-converge.py 'test_quiet_display_verify_stale_empty_and_spawn' "unit test proves the quiet display bar: stale/empty/spawn-fail loud, hook skips (review 7, item-3)"
+check_grep tests/test-site-converge.py 'test_nudge_timer_probe_unexpected_rc_is_loud' "unit test proves unexpected timer probe rcs fail loud (review 7, item-3)"
+check_grep tests/test-site-converge.py 'test_topmount_flag_clear_failure_unmounts_and_fails_loud' "unit test proves flag-clear failure unmounts and fails loud with the host clock untouched (review 7 blocker)"
+check_grep tests/test-site-converge.py 'test_topmount_mount_failure_fails_loud' "unit test proves a topmount mount failure fails loud with no unmount owed (review 7, item-4)"
+check_grep tests/test-site-converge.py 'test_topmount_link_failure_fails_loud' "unit test proves a topmount link failure heals, unmounts, and fails loud (review 7, item-4)"
+check_grep tests/test-site-converge.py 'test_fast_path_probe_spawn_failure_is_loud' "unit test proves unknown probe state fails loud, never a quiet no-change (review 7, item-3)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'MOUNTS_FILE' "early-config reads the mounts table through the ALLOW_ENV-gated hook (review 7, item-5)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'disagreeing' "early-config treats disagreeing detectors as unknown (review 7, item-5)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'ETC_OVERRIDE' "early-config gates the clock path by ALLOW_ENV, production always repairs /etc/localtime (review 7, item-5)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'btrfs tool missing' "early-config leans loud when the heal tool is missing on btrfs/unknown roots (review 7, item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'timezone record missing' "early-config treats a missing generation timezone record as corruption, gate-visible (review 7, item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'UNVERIFIABLE' "early-config treats an unreadable mounts table as unverifiable loud, never gone (review 7, item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'DXP4800_ALLOW_ENV' "boot-complete gates every test hook by ALLOW_ENV (review 7, item-5)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot 'DXP4800_ALLOW_ENV' "autoreboot gates every test hook by ALLOW_ENV (review 7, item-5)"
+check_grep tests/early-config-fixture.sh 'no-btrfs-tool' "fixture proves a missing heal tool leans loud with the tool axis (review 7, item-2)"
+check_grep tests/early-config-fixture.sh 'tz-missing' "fixture proves a missing timezone record is gate-visible degraded (review 7, item-2)"
+check_grep tests/early-config-fixture.sh 'topmount-residual' "fixture proves an early residual topmount is loud (review 7, item-4)"
+check_grep tests/early-config-fixture.sh 'topmount-unverifiable' "fixture proves an unverifiable early umount is loud (review 7, item-2)"
+check_grep tests/early-config-fixture.sh 'detector-disagree' "fixture proves disagreeing detectors read as unknown loud (review 7, item-5)"
+echo "== review 8 (2026-12-13): normal display, spawn umount, timer state, table truth =="
+check_grep updater/site_converge.py 'stale zone display on normal path' "normal-path link-ok runs verify the timedated display too (review 8, item-1)"
+check_grep updater/site_converge.py 'unmounted after spawn failure' "every post-mount spawn failure unmounts before returning loud (review 8, item-2)"
+check_grep updater/site_converge.py 'TZ_REZONE_PENDING_FILE' "a pending timer re-zone marker forces retry on link-ok runs (review 8, item-3)"
+check_grep updater/site_converge.py 'pending timer re-zone' "link-ok runs retry a pending timer re-zone instead of a quiet success (review 8, item-3)"
+check_grep updater/site_converge.py 'lone' "a lone non-btrfs detector with the other blind is unknown, never other (review 8, item-5)"
+check_grep tests/test-site-converge.py 'test_normal_path_stale_display_fails_loud_real_run' "real run proves the normal-path stale display fails loud, flag first (review 9, item-5)"
+check_grep tests/test-site-converge.py 'test_topmount_spawn_failure_still_unmounts' "unit test proves a post-mount spawn failure still unmounts (review 8, item-2)"
+check_grep tests/test-site-converge.py 'test_pending_rezone_forces_nudge_on_link_ok' "unit test proves a pending re-zone forces the nudge and clears (review 8, item-3)"
+check_grep tests/test-site-converge.py 'test_single_detector_lie_is_unknown' "unit test proves a single-detector lie is unknown loud (review 8, item-5)"
+check_grep tests/test-site-converge.py 'test_timer_probe_rc4_skips' "unit test pins rc-4 skip directly, not via grep only (review 8, minor)"
+check_grep tests/early-config-fixture.sh 'tz-heal-composed' "fixture proves heal+TZ failures compose in one degraded record (review 8, item-4)"
+check_grep tests/early-config-fixture.sh 'lone-other' "fixture proves a lone non-btrfs detector is unknown loud (review 8, item-5)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'refusing to nest' "early-config refuses a directory link path before nesting (review 8, item-5)"
+echo "== review 9 (2026-12-13): nudge targets, pending failure paths, residual scan, root opts, run-level proofs =="
+check_grep updater/site_converge.py 'def _tz_rezone_targets' "re-zone targets are a computed wall-clock set, not a handwritten list (review 9, item-1)"
+check_grep updater/site_converge.py 'zfs-snapshot-hourly.timer' "static wall-clock timers (snapshot/monthly/led) join the re-zone set (review 9, item-1)"
+check_grep updater/site_converge.py 'OnBootSec/OnUnitActiveSec only' "monotonic-only timers are excluded from re-zone by decision with reason (review 9, item-1)"
+check_grep updater/site_converge.py 'def _tz_rezone_pending' "pending read is existence-based: corrupt/null/unreadable still retries (review 9, item-2)"
+check_grep updater/site_converge.py 'pending record unwritable' "an unwritable pending record fails the nudge loud (review 9, item-2)"
+check_grep updater/site_converge.py 'def _tz_residual_topmounts' "success scans for residual private topmounts before the receipt (review 9, item-3)"
+check_grep updater/site_converge.py 'residual private topmount' "a residual topmount fails the success receipt loud (review 9, item-3)"
+check_grep updater/site_converge.py 'unmounted after spawn failure' "ensure-ro keeps the umount verdict on post-mount spawn failure (review 9, item-3)"
+check_grep updater/site_converge.py 'def _tz_root_mount_ro' "the / mount options are read back, not just the btrfs flag (review 9, item-4)"
+check_grep updater/site_converge.py 'root mount / is' "a writable / under ro=true fails loud (EBUSY/lost remount,ro, review 9, item-4)"
+check_grep updater/site_converge.py 'def _tz_live_link_ok' "the live link read-back is a behaviorally pinned helper (review 9, minor-6)"
+check_grep updater/site_converge.py 'refusing to create a nested link' "the direct rewrite refuses a directory link path before nesting (review 9, minor-6)"
+check_grep tests/test-site-converge.py 'test_rezone_targets_match_wants_entities' "unit test pins the nudge set to generated + static OnCalendar + skeleton wants entities (review 9, item-1; review 10, item-1)"
+check_grep tests/test-site-converge.py 'test_rezone_pending_is_existence_based' "unit test proves corrupt/null/unreadable markers retry (review 9, item-2)"
+check_grep tests/test-site-converge.py 'test_rezone_pending_write_failure_is_loud' "unit test proves an unwritable pending record is loud (review 9, item-2)"
+check_grep tests/test-site-converge.py 'test_pending_forces_nudge_quiet_real_run' "real run proves pending forces the quiet nudge incl. static timers (review 9, item-5)"
+check_grep tests/test-site-converge.py 'test_pending_failure_retained_and_retried_real_run' "real run proves nudge failure retains the marker and retry clears it (review 9, item-5)"
+check_grep tests/test-site-converge.py 'test_slot_flag_true_but_root_rw_fails_loud_real_run' "real run proves a writable / under ro=true is loud (review 9, item-4 EBUSY cell)"
+check_grep tests/test-site-converge.py 'test_residual_topmount_blocks_success' "test proves a residual topmount blocks both success paths (review 9, item-3)"
+check_grep tests/test-site-converge.py 'test_ensure_ro_spawn_failure_keeps_umount_verdict' "test proves ensure-ro keeps the umount verdict on spawn failure (review 9, item-3)"
+check_grep tests/test-site-converge.py 'test_root_mount_ro_reads_dual_detectors' "unit test proves the /-opts dual-detector bar incl. unknown (review 9, item-4)"
+check_grep tests/test-site-converge.py 'test_live_symlink_mismatch_is_loud_direct' "live read-back is a behavioral negative, not a source pin (review 9, minor-6)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'to read / mount options' "early-config verifies / mount options on the already-ro path too (review 9, item-4)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'remount,ro lost' "early-config names the lost remount,ro on a writable / (review 9, item-4)"
+check_grep tests/early-config-fixture.sh 'flagtrue-mountrw' "fixture proves flag-true + mount-rw is FAILED degraded (review 9, item-4)"
+check_grep tests/early-config-fixture.sh 'ro-heal-ro-rc' "fixture proves the remount,ro single-failure cell names its rc (review 9, minor-6)"
+check_grep tests/early-config-fixture.sh 'nested link' "fixture asserts no nested link pollutes a directory path (review 9, minor-6)"
+echo "== review 10 (2026-12-13): wants discovery, deployer residue, dual opts, source agreement, minors =="
+check_grep updater/site_converge.py 'def _tz_wants_timer_names' "nudge discovers enabled timers from wants entities across system roots (review 10, item-1; review 11, item-1)"
+check_grep updater/site_converge.py 'wants_extra' "re-zone targets merge the runtime wants discovery (review 10, item-1)"
+check_grep updater/site_converge.py '_TZ_DISTRO_WALLCLOCK_KNOWN' "distro timers are inventoried with carrier reasons (review 10, item-1; review 11, item-1)"
+check_grep updater/site_converge.py 'unrelated basename' "the residual scan matches our named prefixes anywhere but never flags unrelated top-level mounts (review 10, item-2)"
+check_grep updater/site_converge.py 'update-slot-top-' "the deployer topmount joins the residual scan by named prefix (review 10, item-2)"
+check_grep updater/site_converge.py 'empty [(]residue unverifiable' "an empty mounts table never reads as clean (review 10, item-5)"
+check_grep updater/site_converge.py 'def _tz_norm_dev' "device detectors are normalized before agreement (review 10, item-4)"
+check_grep updater/site_converge.py 'detectors name different devices' "converge refuses on disagreeing SOURCE detectors (review 10, item-4)"
+check_grep updater/site_converge.py 'lstat' "the pending marker reads via lstat so a dangling symlink still retries (review 10, item-5)"
+check_grep updater/site_converge.py 'marker removal failed' "a pending-marker removal failure is loud (review 10, item-5)"
+check_grep updater/site_converge.py 'pending record unwritable' "the pending write fsyncs loudly, data and dir (review 10, item-5)"
+check_grep updater/site_converge.py 'self-healed' "a directory marker is self-healed (review 10, item-5)"
+check_grep updater/update.sh 'update-slot-top-' "the deployer topmount is named for the residual scan (review 10, item-2)"
+check_grep updater/update.sh 'verify_top_umount' "the deployer verifies its topmount umount loudly (review 10, item-2)"
+check_grep updater/update.sh 'still mounted after umount' "a residual deployer topmount fails the deploy (review 10, item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'mount detectors disagree' "early-config dual-sources / mount options, mismatch is degraded (review 10, item-3)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'root device detectors disagree' "early-config refuses on disagreeing SOURCE detectors (review 10, item-4)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'detectors-disagree' "early-config heal verify treats opts disagreement as unknown (review 10, item-3)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'LAST' "stacked mounts read the last / entry as effective (review 10, item-5)"
+check_grep tests/test-site-converge.py 'test_wants_discovery_lists_enabled_timers' "unit test proves wants discovery lists enabled timers, missing dirs read empty (review 10, item-1)"
+check_grep tests/test-site-converge.py 'test_slot_source_mismatch_is_unknown' "unit test proves a SOURCE disagreement is unknown with normalization (review 10, item-4)"
+check_grep tests/test-site-converge.py 'test_proc_mounts_last_match_wins' "unit test proves stacked mounts read last-match (review 10, item-5)"
+check_grep tests/test-site-converge.py 'test_residual_scan_generalized' "unit test proves deployer-prefix, unrelated-basename and empty-table scan bars (review 10, items 2+5)"
+check_grep tests/test-site-converge.py 'test_rezone_pending_lstat_dangling' "unit test proves a dangling marker still retries (review 10, item-5)"
+check_grep tests/test-site-converge.py 'test_rezone_pending_clear_removal_failure_is_loud' "unit test proves marker removal failure is loud (review 10, item-5)"
+check_grep tests/test-site-converge.py 'test_rezone_pending_clear_dir_self_heal' "unit test proves a directory marker self-heals (review 10, item-5)"
+check_grep tests/test-site-converge.py 'test_rezone_pending_write_fsync_failure_is_loud' "unit test proves pending-write fsync failure is loud (review 10, item-5)"
+check_grep tests/test-site-converge.py 'test_wants_discovery_merges_into_nudge_real_run' "real run proves wants discovery merges an unlisted timer into the nudge (review 10, item-1)"
+check_grep tests/early-config-fixture.sh 'opts-disagree' "fixture proves mount-opts disagreement is FAILED degraded (review 10, item-3)"
+check_grep tests/early-config-fixture.sh 'source-disagree' "fixture proves root-device disagreement refuses loudly (review 10, item-4)"
+check_grep tests/early-config-fixture.sh 'heal-verify-disagree' "fixture proves heal-verify opts disagreement is FAILED degraded (review 10, item-3)"
+check_grep tests/early-config-fixture.sh 'agree-dev' "fixture proves agreeing detectors mount with one device (review 11, item-2)"
+check_grep tests/early-config-fixture.sh 'empty-table-umount' "fixture proves an empty mounts table makes umount UNVERIFIABLE (review 11, item-4)"
+check_grep tests/early-config-fixture.sh 'noroot-table-umount' "fixture proves a root-less mounts table makes umount UNVERIFIABLE (review 12, item-5)"
+check_grep tests/early-config-fixture.sh 'ro_rc=0' "remount,rw failure is a single cell (ro restore succeeds, review 11 minor-5)"
+echo "== review 13 (2026-12-13): full unit-path roots, monotonic entity proof, early-specific assert =="
+check_grep updater/site_converge.py 'generator.early' "system roots cover generator.early (review 13, item-1)"
+check_grep updater/site_converge.py 'system.control' "system roots cover system.control (review 13, item-1)"
+check_grep updater/site_converge.py 'transient' "system roots cover transient (review 13, item-1)"
+check_grep updater/site_converge.py 'system.attached' "system roots cover attached (review 13, item-1)"
+check_grep updater/site_converge.py 'generator.late' "system roots cover generator.late (review 13, item-1)"
+check_grep updater/site_converge.py 'out of scope by design' "code states the unit-directive scope limit (review 13, item-1)"
+check_grep builder/mkosi.conf 'out of scope' "mkosi.conf states the unit-directive scope limit (review 13, item-1)"
+check_grep builder/mkosi.finalize 'generator.early' "the build gate scans generator.early (review 13, item-1)"
+check_grep builder/mkosi.finalize 'system.control' "the build gate scans system.control (review 13, item-1)"
+check_grep builder/mkosi.finalize 'generator.late' "the build gate scans generator.late (review 13, item-1)"
+check_grep builder/mkosi.finalize 'is not a directory' "the build gate fails a regular-file enablement path loudly (review 13, item-3)"
+check_grep builder/mkosi.finalize 'dangling symlink' "the build gate fails dangling drop-in symlinks loudly (review 13, item-3)"
+check_grep builder/mkosi.finalize 'is enabled but has no unit file' "the build gate fails an enabled monotonic timer with no unit file (review 13, item-2)"
+check_grep builder/mkosi.finalize 'is a directory at' "the build gate fails a directory shadowing a monotonic unit (review 13, item-2)"
+check_grep builder/mkosi.finalize 'enabled as an alias' "the build gate fails a wants-alias monotonic enablement (review 13, item-2)"
+check_grep tests/qemu-gitops-test.sh 'dxp4800-early-config: fixed effective timezone to Asia/Tokyo via topmount' "gitops boot asserts the early-specific topmount line (review 13, item-3)"
+check_grep tests/test-site-converge.py 'generator.late' "unit test pins the full unit-path roots (review 13, item-1)"
+echo "== review 14 (2026-12-13): outside-path alias, pending-before-scan, gate hardening =="
+check_grep builder/mkosi.finalize 'outside-search-path alias' "the build gate fails a same-basename outside-search-path monotonic alias (review 14, item-1)"
+check_grep updater/site_converge.py 'BEFORE the enablement scan' "the nudge writes pending before scanning enablement (review 14, item-2)"
+check_grep updater/site_converge.py 'scan failure stays' "hook branch is decided before the scan (review 14, item-2)"
+check_grep tests/test-site-converge.py 'test_nudge_wants_unreadable_leaves_pending_for_retry' "unit test proves a failed scan leaves pending for retry (review 14, item-2)"
+check_grep builder/mkosi.finalize 'dangling symlink [(]or unreadable[)]' "the build gate fails a dangling drop-in-dir symlink loudly (review 14, item-3)"
+check_grep builder/mkosi.finalize 'never a traceback' "the build gate shapes non-UTF-8 failures (review 14, item-3)"
+check_grep builder/mkosi.finalize 'dangling enablement' "the build gate fails a dangling classified static timer (review 14, item-3)"
+check_grep updater/site_converge.py '"/lib/systemd/system"' "system roots list the /lib compat alias explicitly (review 14, item-3)"
+echo "== review 15 (2026-12-13): type-wide/prefix drop-ins, pending-before-rewrite, static supervision, env deploy =="
+check_grep builder/mkosi.finalize 'dropin_dirs_for' "the build gate scans type-wide and prefix drop-ins (review 15, item-1)"
+check_grep builder/mkosi.finalize 'timer.d' "the build gate covers the type-wide timer.d drop-ins (review 15, item-1)"
+check_grep updater/site_converge.py '_tz_dropin_dirs_for' "the runtime expands drop-in dirs beyond unit.d (review 15, item-1)"
+check_grep updater/site_converge.py '_tz_wallclockified_monotonic' "the runtime re-arms wall-clock-ified monotonic timers (review 15, item-1)"
+check_grep tests/test-site-converge.py 'test_wallclockified_monotonic_via_typewide_and_prefix' "unit test proves type-wide and prefix drop-in re-inclusion (review 15, item-1)"
+check_grep updater/site_converge.py 'recorded before TZ repair' "pending is recorded before the link rewrite (review 15, item-2)"
+check_grep tests/test-site-converge.py 'test_pending_write_failure_keeps_retry_real_run' "real-run test proves a failed pending write keeps the retry (review 15, item-2)"
+check_grep updater/site_converge.py 'expected_timers.extend' "drift guard probes static timers (review 15, item-3)"
+check_grep updater/site_converge.py 'static timer.*not active' "the nudge fails loud on inactive static timers (review 15, item-3)"
+check_grep updater/site_converge.py 'is masked' "masked timers fail loud instead of riding silently (review 15, item-3)"
+check_grep builder/mkosi.finalize 'is masked at' "the build gate fails masked static timers (review 15, item-3)"
+check_grep tests/test-site-converge.py 'test_static_inactive_and_masked_are_loud' "unit test proves inactive/masked static timers fail loud (review 15, item-3)"
+check_grep updater/update.sh 'POOLS:-' "the deployer respects environment variables (review 15, item-4)"
+check_grep updater/update.sh 'seal read-back mismatch' "the deployer reads the seal back (review 15, minor)"
+check_grep updater/update.sh 'bake read-back mismatch' "the deployer reads the timezone bake back (review 15, minor)"
+check_grep updater/site_converge.py '"TIMEZONE": data' "converge passes TIMEZONE to the deployer (review 15, item-4)"
+check_grep updater/site_converge.py 'no realpath dedupe' "runtime documents the set-merge dedupe (review 15, minor)"
+check_grep updater/site_converge.py 'refusing to rmtree through it' "pending dir heal refuses mounts (review 15, minor)"
+check_grep updater/site_converge.py 'runtime unit sync failed' "a failed runtime unit sync fails loud (review 15, minor)"
+echo "== review 12 (2026-12-13): monotonic schedule proof, enablement roots, topmount success, root-entry bar =="
+check_grep updater/site_converge.py '_WANTS_SUFFIXES' "enablement scan covers .wants and .requires (review 12, item-2)"
+check_grep updater/site_converge.py '/run/systemd/generator' "system roots cover the systemd generator output (review 12, item-2)"
+check_grep updater/site_converge.py '/usr/local/lib/systemd/system' "system roots cover the local vendor path (review 12, item-2)"
+check_grep updater/site_converge.py 'generator links into /run/systemd/system' "code describes the site generator path accurately (review 12, item-2)"
+check_grep updater/site_converge.py 'has no / entry' "umount and residual proofs require the / root entry (review 12, item-5)"
+check_grep builder/mkosi.finalize 'dropin_has_oncalendar' "the build gate verifies monotonic drop-ins carry no schedule (review 12, item-1)"
+check_grep builder/mkosi.finalize 'monotonic-classified.*OnCalendar' "the build gate fails monotonic units that gain a wall-clock schedule (review 12, item-1)"
+check_grep builder/mkosi.finalize 'run/systemd/generator' "the build gate scans the generator output (review 12, item-2)"
+check_grep builder/mkosi.finalize 'usr/local/lib/systemd/system' "the build gate scans the local vendor path (review 12, item-2)"
+check_grep builder/mkosi.finalize '".requires"' "the build gate scans .requires enablement (review 12, item-2)"
+check_grep builder/mkosi.finalize 'without a unit file in the image' "the build gate fails dangling enablement loudly (review 12, item-5)"
+check_grep builder/mkosi.finalize 'monotonic timer[(]s[)] enabled in the image without a' "the build gate fails unclassified monotonic loudly (review 12, item-5)"
+check_grep builder/mkosi.conf 'preset-all' "mkosi.conf documents the preset-all + skeleton dual source (review 12, item-5)"
+check_grep tests/test-site-converge.py 'test_umount_tree_garbage_without_root_is_unverifiable' "unit test proves a root-less table is unverifiable (review 12, item-5)"
+check_grep tests/test-site-converge.py 'sockets.target.requires' "unit test proves .requires discovery (review 12, item-2)"
+check_grep tests/test-site-converge.py 'body must stay monotonic' "unit test verifies the monotonic body carries no schedule (review 12, item-1)"
+check_grep tests/qemu-gitops-test.sh 'via topmount' "gitops boot proves the early topmount success branch on a bake mismatch (review 12, item-3)"
+check_grep tests/qemu-gitops-test.sh 'canonical absolute symlink' "gitops boot proves the live link is the canonical chain (review 12, item-3)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'has no / entry' "early umount requires the / root entry (review 12, item-5)"
+check_grep updater/update.sh 'has no / entry' "the deployer requires the / root entry (review 12, item-5)"
+echo "== review 11 (2026-12-13): nudge inventory, early dev concat, dir-marker write heal, empty-table umount =="
+check_grep updater/site_converge.py '_TZ_DISTRO_WALLCLOCK_TARGETS' "distro wall-clock timers are re-zone targets (review 11, item-1)"
+check_grep updater/site_converge.py '_TZ_TIMER_CARRIERS' "every inventoried timer maps to its carrier package (review 11, item-1)"
+check_grep updater/site_converge.py '_TZ_SKELETON_FETCH_DEFAULT' "the skeleton fetch default is classified (review 11, item-1)"
+check_grep updater/site_converge.py '_WANTS_SYSTEM_ROOTS' "wants discovery scans every .wants dir under the system roots (review 11, item-1)"
+check_grep updater/site_converge.py 'mdmonitor.service.wants' "the scan covers non-timers targets like mdmonitor.service.wants (review 11, item-1)"
+check_grep updater/site_converge.py 'def _tz_scan_wants_dir' "wants-dir reads fail loud except ENOENT (review 11, minor-5)"
+check_grep updater/site_converge.py 'enablement root .* unreadable' "enablement-root reads fail loud except ENOENT (review 11, minor-5)"
+check_grep updater/site_converge.py 'preset-all' "preset-all runs at build and the inventory accounts for it (review 11, item-1)"
+check_grep updater/site_converge.py 'dir marker unremovable' "a directory marker self-heals on the pending-write side (review 11, item-3)"
+check_grep updater/site_converge.py 'no entries parsed' "an empty mounts table never reads as clean (review 11, item-4)"
+check_grep builder/mkosi.finalize 'image-timers.allow' "the build gate pins the allow file (review 11, item-1)"
+check_grep builder/image-timers.allow 'fstrim.timer: distro-target' "the allow file classifies distro targets (review 11, item-1)"
+check_grep builder/mkosi.finalize 'unclassified' "the build gate fails on unclassified enabled wall-clock timers (review 11, item-1)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '_dev_find:-' "early topmount picks one detector side, never concatenates (review 11, item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'mounts table empty' "early umount treats an empty mounts table as UNVERIFIABLE (review 11, item-4)"
+check_grep updater/update.sh 'no entries parsed' "the deployer treats an empty mounts table as UNVERIFIABLE (review 11, item-4)"
+check_grep tests/test-site-converge.py 'test_wants_discovery_unreadable_is_loud' "unit test proves unreadable wants reads are loud (review 11, minor-5)"
+check_grep tests/test-site-converge.py 'test_rezone_pending_write_dir_self_heal' "unit test proves the pending write heals a directory marker (review 11, item-3)"
+check_grep tests/test-site-converge.py 'test_umount_tree_empty_table_is_unverifiable' "unit test proves umount over an empty table is unverifiable (review 11, item-4)"
+check_grep tests/test-site-converge.py 'test_dir_marker_self_heals_real_run' "real run proves a planted directory marker heals to nudge success (review 11, item-3)"
+check_grep tests/test-site-converge.py 'mdcheck_start.timer' "unit test pins the mdadm check timers as nudge targets (review 11, item-1)"
+check_grep tests/test-site-converge.py 'zfs-scrub-weekly@tank.timer' "unit test proves per-pool template instances ride the discovery (review 11, item-1)"
+check_grep site-services/notify/gate-watch 'rescue_degraded' "gate-watch mails the degraded story without advancing past pending fails (9a PB-6 structural)"
+check_grep site-services/notify/gate-watch 'advance is True .to end.' "rescue advances the cursor past degraded records only (rollback mail preserved)"
+check_grep tests/gate-watch-fixture.sh 'GATE-WATCH-FIXTURE FAIL' "gate-watch fixture pins rescue + hold + sender-death contract"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'boot slot state' "early-config records the boot mount+flag baseline (TZ mount-state evidence)"
+check_grep tests/early-config-fixture.sh 'ro-heal' "early-config fixture proves ro self-heal on the already path (item-1)"
+check_grep tests/qemu-gitops-test.sh 'btrfs ro flag still cleared' "gitops TZ round-trip asserts verified ro restore (mount + btrfs flag, item-1)"
+check_grep updater/site_converge.py 'Boot-completeness replay' "converger replays early-config into /run after swapping the generation (healed boots are reachable)"
+check_grep updater/site_converge.py 'DXP4800_EARLY_CONFIG_BIN' "early-config replay target is a test-only hook (production path fixed)"
+check_grep updater/site_schema.py 'deprecated' "schema accepts deprecated root refs for the B-1 transition (no merge-order window)"
+check_grep updater/site_converge.py '_resolve_data_ref' "converger falls back between zfs/ and root data refs (B-1)"
+check_grep site-services/zfs/datasets-apply 'fall back to root' "datasets-apply falls back to root when zfs/ is absent (B-1)"
+check_grep site-services/snapshot/snapshot 'fall back' "snapshot falls back to root when zfs/ is absent (B-1)"
+check_grep updater/site_converge.py 'phase 0: runtime materialization FIRST' "converge materializes the generation before base/pull (M-1 recovery order)"
+check_grep updater/site_converge.py 'restart networkd' "converge restarts networkd before any fetch (M-1)"
+check_grep tests/qemu-gitops-test.sh 'network-required pull' "gitops scenario 8 proves a network-required pull (M-1, no state shortcut)"
+check_grep tests/qemu-gitops-test.sh 'path unit is STOPPED' "gitops scenario 8 stops the path unit before staging (no pre-reboot pull route)"
+check_grep tests/qemu-gitops-test.sh 'podman.log baselined' "gitops scenario 8 baselines podman.log (no cumulative-grep false pass)"
+check_grep tests/qemu-gitops-test.sh 'stub-pull refused' "gitops stub pull is order-conditional (fails pre-network, M-1 order proof)"
+check_grep tests/test-site-converge.py 'phase_zero_order_network_before' "converge order unit proves swap+replay+networkd before base/pull (M-1 fetch half)"
+check_grep tests/test-site-converge.py 'networkd restart must precede base fetch' "converge order unit asserts the fetch position too (fetch-before-phase-0 regresses loud, item-3)"
+check_grep tests/qemu-gitops-9c-test.sh 'slot-specific trial panic' "gitops-9c shard proves slot-specific panic falls back with no hand repair (M-2 unattended)"
+check_grep tests/qemu-gitops-9c-test.sh 'trial counter exhausted on the ESP' "gitops-9c shard proves the trial counter exhausted on the ESP (item-4)"
+check_grep tests/qemu-gitops-9c-test.sh 'rejected-base.json' "gitops-9c shard proves the consumed trial recorded rejected, not pending (item-4)"
+check_grep tests/qemu-gitops-9c-test.sh 'GATE-9C-NEW' "gitops-9c shard proves fallback gate-OK beyond the baseline (item-4)"
+check_grep updater/site_converge.py 'timezone canonical is the generation' "TZ canonical is the generation via topmount rewrite (M-3 revised, no base redeploy)"
+check_grep docs/site-yaml.md 'canonical in the generation' "docs state the generation-canonical TZ spec (M-3 revised)"
+check_grep docs/site-yaml.md 'UNPROVEN kind' "docs states the semantically-wrong-but-valid kind as unproven (item-5, operator judgment)"
+check_grep tests/qemu-gitops-9a-test.sh 'cannot break the declaration in-guest' "9a shard break steps are guarded with FAIL lines (M-4)"
+check_grep tests/qemu-gitops-9b-test.sh 'cannot break the declaration in-guest' "9b shard break steps are guarded with FAIL lines (M-4)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'generation.json' "gate proves a real generation via generation.json (not a bare dir)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'no @persist subvolume exists' "gate tells dir-persist images apart from a failed persist mount (@persist existence)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'refusing to bless blind on a counted boot' "gate refuses to bless blind on a counted boot whose @persist mount failed"
+check_grep tests/qemu-gitops-9a-test.sh 'FROZEN-OUTBOX' "9a shard dumps frozen outbox subjects (format-visible, no silent grep)"
+check_grep tests/qemu-gitops-9a-test.sh 'frozen invalid receipt proves the boot-4 converge failure was notified' "9a shard proves converge-notify arrival on the frozen disk (no flush race)"
+check_grep tests/qemu-gitops-9a-test.sh 'INVALID-RECEIPT-NEW' "9a shard proves the invalid receipt is new beyond baseline (unflushable record)"
+check_grep tests/qemu-gitops-9b-test.sh 'FROZEN-GATE-OK' "9b shard frozen gate proves counted fails + degraded passes (corroboration)"
+check_grep tests/qemu-gitops-9b-test.sh 'slot-b' "9b shard stages the trial on slot-b via a real base deploy"
+check_grep tests/qemu-gitops-9b-test.sh 'trial counter exhausted' "9b shard proves tries consumed via the frozen exhausted counter"
+check_grep tests/qemu-gitops-9b-test.sh 'INVALID-RECEIPT-NEW' "9b shard proves arrivals by receipt baseline diff (never flushed)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'generation.json' "early-config resolves only generations carrying generation.json"
+check_grep updater/site_converge.py 'fresh-install idle' "converge idles quietly with no declaration and no generation (fresh-install)"
+check_grep updater/site_converge.py 'declaration changed during converge' "converge re-checks the declaration SHA at the end (no missed change)"
+check_grep updater/site_generate.py 'SOPS_AGE_KEY", None' "sops decryptor never inherits a parent SOPS_AGE_KEY"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'env -u SOPS_AGE_KEY' "degraded decrypt strips the parent SOPS_AGE_KEY (fixed file only)"
+check_grep updater/site_generate.py 'bundled' "sops lookup prefers the bundled binary (supply chain)"
+check_grep updater/site_converge.py 'timer started:' "converge starts timers loudly (no silent half-dark site)"
+check_grep updater/site_converge.py 'timer drift repair' "no-change converge repairs inactive timers (no quiet drift)"
+check_grep updater/site_converge.py 'stopping prune' "prune stops when usage is unreadable (never drains everything)"
+check_grep docs/app-image-contract.md 'does not fail closed when the target exists' "docs correct the secrets_ref binding rationale (decrypt succeeds cross-envelope)"
+check_grep tests/test-site-converge.py 'ref_transition_root_to_zfs' "transition test proves root->zfs/ migration in one flow (B-1)"
 check_grep updater/update.sh 'etc/systemd/network' "updater installs site network files into the slot"
-check_grep updater/update.sh 'HOSTNAME=""' "updater declares the hostname key (empty default)"
+check_grep updater/update.sh 'HOSTNAME:-\}' "updater declares the hostname key (env-honoring default)"
 check_grep updater/update.sh 'is not a valid hostname' "updater refuses a malformed HOSTNAME"
 check_grep updater/update.sh 'etc/hostname' "updater writes the slot hostname"
 check_grep updater/update.sh 'aligning image-default reference' "updater aligns /etc/hosts only when it references the image default"
@@ -793,7 +1656,7 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'strips only
 check_grep tests/qemu-rollback-test.sh 'counter exhausted on the ESP' "rollback test proves the counter chain on the ESP"
 check_grep tests/qemu-rollback-test.sh 'never blessed \(no plain name\)' "rollback test proves the bad slot was never blessed"
 check_grep tests/qemu-gitops-test.sh 'REAL converge/generate/early-boot code' "gitops test drives production code paths (no stubs in the boot path)"
-check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops test proves all seven scenarios"
+check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops test proves all nine scenarios"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop test"
 check_grep .github/workflows/ci.yml 'needs: \[build\]' "gitops test job gates on the OS build"
 check_grep installer/install.sh 'generation-ordered UKI' "installer describes the generation-ordered boot selection"
@@ -878,7 +1741,7 @@ check_grep .github/workflows/ci.yml 'usr/sbin/zgenhostid' "ci proves zgenhostid 
 check_grep .github/workflows/ci.yml 'dxp4800-ro-root.conf' "ci proves the logind drop-in ships in the tarball"
 check_grep .github/workflows/ci.yml 'zfs-import-cache.service' "ci proves the zfs-import mask ships in the tarball"
 check_grep .github/workflows/ci.yml 'site-network' "ci slot-apply stages the site network fixture"
-check_grep .github/workflows/ci.yml 'localtime links' "ci slot-apply proves the timezone link on the deployed bytes"
+check_grep .github/workflows/ci.yml 'localtime Asia/Tokyo' "ci slot-apply proves the timezone file on the deployed bytes"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'boot_id' "firstboot trace records the boot id"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot 'persist synced after provisioning' "firstboot syncs after minting (mint survives unclean shutdown)"
 check_grep tests/qemu-hostid-ab-test.sh 'sudo sync' "hostid harness flushes the guest before SIGTERM (mint reaches stable storage)"
@@ -989,6 +1852,28 @@ else
     ok "ci toolchain ban no longer names binutils"
 fi
 check_grep .github/workflows/ci.yml 'no compiler binaries' "ci proves no compiler binaries ship in the tarball"
+# Pinned sops decryptor (alpha.14 §2): upstream release binary (Debian
+# ships no sops package), hash-verified at fetch and at stage, executed
+# in CI from the tarball bytes. Same pin-file shape discipline as it87.
+check_grep builder/sops-bin.conf '^SOPS_UPSTREAM_URL=https://github\.com/getsops/sops/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/sops-v[0-9]+\.[0-9]+\.[0-9]+\.linux\.amd64$' "sops pin: URL is the pinned release binary"
+check_grep builder/sops-bin.conf '^SOPS_TAG=v[0-9]+\.[0-9]+\.[0-9]+$' "sops pin: TAG is vX.Y.Z"
+check_grep builder/sops-bin.conf '^SOPS_SHA256=[0-9a-f]{64}$' "sops pin: SHA256 is 64-hex"
+if TAG="$(grep -E '^SOPS_TAG=' builder/sops-bin.conf | cut -d= -f2)" \
+    && grep -qF "releases/download/${TAG}/sops-${TAG}.linux.amd64" builder/sops-bin.conf; then
+    ok "sops pin: URL embeds the pinned TAG (${TAG})"
+else
+    bad "sops pin: URL embeds the pinned TAG"
+fi
+check_grep builder/build.sh 'sops-bin\.conf' "build.sh reads the sops pin file"
+check_grep builder/build.sh 'SOPS_SHA256.*SOPS_STAGING.*sha256sum -c' "build.sh verifies the sops binary hash"
+check_grep builder/build.sh 'SOPS_STAGING.*--version' "build.sh proves the staged sops executes"
+check_grep builder/mkosi.build 'sops-bin\.conf' "mkosi.build re-verifies the sops pin"
+check_grep builder/mkosi.build 'usr/bin/sops' "mkosi.build stages usr/bin/sops"
+check_grep builder/mkosi.finalize 'usr/bin/sops' "finalize refuses images without sops"
+check_grep .github/workflows/ci.yml 'usr/bin/sops' "ci proves sops ships in the tarball"
+check_grep .github/workflows/ci.yml 'shipped sops executes' "ci executes the shipped sops bytes (--version)"
+check_grep updater/site_generate.py 'SOPS_AGE_KEY_FILE' "converger passes the fixed age-key path to sops"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'SOPS_AGE_KEY_FILE=.*secrets/age-key.txt' "early-config decrypts the degraded notify env with the fixed age-key path"
 check_grep .github/workflows/ci.yml 'check-image-prereqs' "ci proves every updater require ships in the image manifest"
 check_grep .github/workflows/ci.yml 'usr/bin/objcopy' "ci proves objcopy ships in the tarball"
 check_grep .github/workflows/ci.yml 'usr/sbin/zed' "ci proves zed ships in the tarball"
@@ -1074,9 +1959,9 @@ check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile
 # Split handoff: the raw disk goes only to the boot/bless job, the
 # tarball release set to the other QEMU jobs; publish pulls both
 # halves with a pattern download. Nobody downloads what it never uses.
-if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 7 \
+if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 10 \
     && "$(grep -c 'name: dxp4800-host-raw' .github/workflows/ci.yml)" -eq 2 ]]; then
-    ok "split handoff: raw -> boot job, release set -> 6 QEMU jobs, both -> publish"
+    ok "split handoff: raw -> boot job, release set -> 9 QEMU jobs, both -> publish"
 else
     bad "artifact handoff must be split (raw -> boot-md, release -> rest)"
 fi
@@ -1166,7 +2051,17 @@ if grep -qE '^After=.*multi-user\.target' builder/mkosi.skeleton/usr/lib/systemd
 else
     ok "boot-complete carries no After=multi-user.target (no ordering cycle)"
 fi
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'no usable system-persist generation with a declaration present' "boot-complete fails the gate on a degraded boot with a declaration (never bless unmanageable)"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'After=dxp4800-site-converge.service' "boot-complete orders after the converge service (healed boots pass)"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'WantedBy=multi-user\.target' "boot-complete is still pulled in by multi-user.target"
+if [[ -L builder/mkosi.skeleton/etc/systemd/system/multi-user.target.wants/dxp4800-site-converge.service ]]; then
+    ok "skeleton enables the converge service at boot (declaration converges without a change event)"
+else
+    bad "skeleton enables the converge service at boot (declaration converges without a change event)"
+fi
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.service 'WantedBy=multi-user\.target' "converge service carries the multi-user boot drive"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.service 'TimeoutStartSec=15min' "converge survives slow first-boot heals (no 90s kill mid-phase)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/converge-onfailure 'never-empty receipt' "onfailure never leaves an empty receipt (0-byte JSON breaks every consumer)"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'NO After=multi-user\.target' "boot-complete unit documents the no-After contract"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-boot-complete.service 'After=dxp4800-boot-complete\.service' "boot-complete unit documents the site After= contract"
 check_grep docs/update-rollback.md 'Unit ordering contract' "rollback docs carry the unit ordering contract"
@@ -1746,7 +2641,11 @@ echo "== GitOps loop (converge, generate, early boot, fetch) =="
 # network modes only (no netavark, no /dev passthrough, no --privileged),
 # no localhost tool refs survive outside tests, no site values leak into
 # public code, and every generated timer has a unit to trigger.
-check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops QEMU test covers all seven scenarios"
+check_grep tests/qemu-gitops-test.sh 'ALL GITOPS QEMU SCENARIOS PASSED' "gitops QEMU test covers all nine scenarios"
+check_grep tests/qemu-gitops-test.sh 'stale slot-b UKI removed' "gitops test returns to slot-a before the replay asserts (fake slot-b scaffolding removed)"
+check_grep tests/qemu-gitops-9b-test.sh 'counted degraded boot must autoreboot' "9b shard proves counted autoreboot + fallback (M-2 shared-broken, last resort)"
+check_grep tests/qemu-gitops-9b-test.sh 'beyond baseline' "9b shard asserts by baseline diff (M-2, not re-counted leftovers)"
+check_grep tests/qemu-rollback-test.sh 'races SSH readiness' "rollback tests poll the bless line boundedly (no single-shot journal grep)"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the gitops QEMU test"
 check_grep .github/workflows/ci.yml 'Probe acceleration' "ci records the KVM/TCG measurement (timeout rationale)"
 if grep -q 'qemu-mechanism' .github/workflows/ci.yml \

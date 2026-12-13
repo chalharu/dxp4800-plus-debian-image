@@ -104,6 +104,21 @@ param VALUES (e.g. `share_host_path: /mnt/tank/share`), never as raw
 `Volume=` strings — the generator renders `Volume=` from the
 declaration template + the validated path.
 
+`secrets_ref` binding (alpha.14 decision — NOT restricted per app):
+any app may reference any `secrets/*.sops.yaml`; the validator enforces
+only shape (`secrets/` top level, `.sops.yaml` suffix, no `..`) and the
+fetch allowlist delivers only those files. Rationale: the envelope
+content is opaque to validation either way (sops-encrypted), so a
+per-app filename binding would stop only operator typos, not a hostile
+snapshot — while a shared envelope (one file referenced by two apps)
+stays expressible. The boundary is the fetch allowlist + shape, NOT a decrypt failure:
+pointing at a different existing envelope decrypts successfully (same
+age key) and injects THAT envelope's plaintext into this app's env
+file — a wrong reference does not fail closed when the target exists.
+Typo resistance therefore comes from the `<app>.sops.yaml` naming
+convention (review-visible) plus treating cross-app references as
+operator error in review, not from the decryptor.
+
 Per-app params (alpha.13):
 
 - `smart` (job): NO site params (devices, network, caps are fixed;

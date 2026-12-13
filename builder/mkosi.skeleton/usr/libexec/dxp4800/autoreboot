@@ -19,11 +19,16 @@
 # Cancellation (standard mechanism): `systemctl stop dxp4800-autoreboot`
 # during the grace — the TERM trap exits 0 and no reboot happens.
 #
-# Test hooks (same DXP4800_* family as boot-complete, never set on hardware):
+# Test hooks (same DXP4800_* family as boot-complete, never set on
+# hardware; ALLOW_ENV-gated like the rest — review 7, item-5):
 #   DXP4800_EFIVAR      override for the LoaderBootCountPath efivar path
 set -u
 
-BOOT_COUNT_EFIVAR="${DXP4800_EFIVAR:-/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f}"
+if [[ "${DXP4800_ALLOW_ENV:-}" == "1" ]]; then
+    BOOT_COUNT_EFIVAR="${DXP4800_EFIVAR:-/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f}"
+else
+    BOOT_COUNT_EFIVAR="/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+fi
 
 log() {
     echo "dxp4800-autoreboot: $*"
@@ -38,8 +43,13 @@ boot_counted_active() {
 
 # Gate behavior config (same file and validation as boot-complete; the
 # harness writes short values into test slots, production runs defaults).
-# Test hook: DXP4800_BOOT_GATE_CONF overrides the path for fixture tests.
-BOOT_GATE_CONF="${DXP4800_BOOT_GATE_CONF:-/etc/dxp4800/boot-gate.conf}"
+# Test hook: DXP4800_BOOT_GATE_CONF overrides the path for fixture tests
+# (ALLOW_ENV-gated).
+if [[ "${DXP4800_ALLOW_ENV:-}" == "1" ]]; then
+    BOOT_GATE_CONF="${DXP4800_BOOT_GATE_CONF:-/etc/dxp4800/boot-gate.conf}"
+else
+    BOOT_GATE_CONF="/etc/dxp4800/boot-gate.conf"
+fi
 AUTO_REBOOT=1; REBOOT_GRACE=60
 if [[ -f "${BOOT_GATE_CONF}" ]]; then
     # Test-overridable path, never a static file.
