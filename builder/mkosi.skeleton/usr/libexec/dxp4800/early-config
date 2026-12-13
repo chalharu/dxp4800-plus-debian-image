@@ -813,7 +813,12 @@ if [[ "$(_tz_root_fstype)" == "btrfs" ]]; then
         if [[ "${_mirror_rc}" -ne 0 || -z "${_mirror_show}" ]]; then
             _mirror_limping=1
             _mirror_detail="btrfs filesystem show failed (rc=${_mirror_rc}); root mirror state unknown"
-        elif grep -q "Some devices missing" <<< "${_mirror_show}"; then
+        # Canonical missing-member signals, either format: current
+        # btrfs-progs prints `path MISSING` device rows (proven on the
+        # QEMU limping mirror), older releases print the `Some devices
+        # missing` banner. Either one proves a lost member; the mount's
+        # `degraded` option never does (always present on our cmdline).
+        elif grep -qE "MISSING|Some devices missing" <<< "${_mirror_show}"; then
             _mirror_limping=1
             _mirror_detail="root btrfs mirror missing member(s) (single-lung boot)"
         fi

@@ -2,7 +2,7 @@
 # QEMU single-lung root test (alpha.15 item-1, T2/T3 acceptance harness).
 #
 # Usage: qemu-degraded-root-test.sh --tar out/dxp4800-host_<ver>.tar.gz
-#        [--sha256 <file|hex>] [--side a|b|both|emergency] [--timeout 1500]
+#        [--sha256 <file|hex>] [--side a|b|both|emergency|debug] [--timeout 1500]
 #        [--ssh-port 2225]
 #
 # This is the regression test for the 2026-12-13 hardware T2 finding: with
@@ -40,8 +40,20 @@
 #      disk is also being probed — the exact condition that wedged hw).
 #   b: boot diskB with the same zeroed disk as vdb (mirror case, T3).
 #   both: control boot with diskA+diskB (proves the pair is healthy),
-#      then side a, then side b, then the emergency side (proves
-#      unmanned recovery from an unmountable root).
+#      then the ESP counted entry is re-armed (the control bless
+#      disarms diskA's entry by renaming +N away; without the re-arm
+#      lung-a would boot uncounted and prove nothing about counted
+#      degraded boots), then side a, then side b, then the emergency
+#      side (proves unmanned recovery from an unmountable root), then
+#      the debug side (isolates initrd drop-in loading from the
+#      device-timeout path — see below).
+#   debug: boot diskA with systemd.unit=emergency.target appended (a
+#      gen-99 UKI built from the tarball kernel + repacked initrd):
+#      enters initrd emergency immediately on a HEALTHY disk, so the
+#      drop-in echo on serial proves the initrd unit loaded the
+#      drop-in, and the QEMU exit proves the client-side reboot fired.
+#      When the timeout-path emergency hangs, this tells loading apart
+#      from timeout-path specifics.
 #
 # The emergency side (unattended-recovery proof): diskE is diskA with
 # the root member's superblocks destroyed. The boot must time out on
@@ -57,22 +69,32 @@
 #   2. NO "Timed out waiting for device" and no emergency/sulogin text;
 #   3. admin SSH key login works (network reached = device is serving);
 #   4. booted slot is @slot-a with root mounted degraded (findmnt OPTIONS);
-#   5. btrfs reports the limping mirror ("Some devices missing", 1 of 2);
+#   5. btrfs reports the limping mirror (a missing-member row: the
+#      shipped btrfs-progs prints `path MISSING` device rows, older
+#      releases print the `Some devices missing` banner);
 #   6. /persist is mounted and the gate log carries a pass record;
-#   7. lung boots record degraded=true and gate-watch decides to mail
-#      the degraded story (--dry-run: decision proof; delivery is
-#      real-hardware acceptance); control records non-degraded;
-#   8. the tank pool imports and reads/writes on every boot
-#      (control creates it, lungs import it) — the OS lung must not
-#      break the data pool.
+#   7. the gate verdict discriminates by the MIRROR probe's signature
+#      ("root mirror limping"): lungs record degraded=true WITH the
+#      signature (the bit alone would pass for the wrong reason) and
+#      gate-watch --dry-run (isolated cursor: the in-guest service
+#      advances the real cursor on every boot) decides to mail the
+#      degraded story; control records non-degraded and the probe
+#      stays quiet. A staged system-persist generation makes this
+#      comparison meaningful: without one early-config exits before
+#      the probe, so every boot would read degraded for the
+#      no-generation reason instead of the mirror state;
+#   8. the unmanned-reboot drop-in is present in the image and
+#      emergency.service verifies (parse proof on the booted system);
+#   9. the tank pool imports and reads/writes on every boot
+#      (control creates it with -m /mnt/tank — the slot root is
+#      read-only so the default /tank can never be created — lungs
+#      import it) — the OS lung must not break the data pool.
 # ESP md-mirror assembly and SLOG ride real-hardware acceptance (no md
 # in this harness by design); degraded-root proof must not depend on
 # them. QEMU device names (vda/vdb) stand in for the OS SSDs; the udev
 # gate lifted here is name-independent (it keys on ID_FS_LABEL).
-# The degraded-mail path (gate-watch) is asserted separately once the
-# limping-mirror probe lands in early-config; this harness proves the
-# boot + reachability half. QEMU cannot prove SMTP delivery (no
-# credentials) — that stays a hardware acceptance item, stated in the PR.
+# QEMU cannot prove SMTP delivery (no credentials) — that stays a
+# hardware acceptance item, stated in the PR.
 #
 # Test-only intrusions (never shipped: they live in this writable copy):
 #   - etc/systemd/network/10-qemu-test.network (DHCP for the virtio NIC).
@@ -93,6 +115,10 @@ EMERGENCY_NEEDLE="Welcome to emergency mode"
 # evidence (it is what proves the root was unmountable).
 ROOT_TIMEOUT_NEEDLE="Timed out waiting for device"
 SULOGIN_NEEDLE="Give root password"
+# The drop-in's own console audit line: the only proof the initrd unit
+# actually executed the helper (serial shows it even when the reboot
+# that follows kills every other channel).
+UNMANNED_NEEDLE="dxp4800: unmanned emergency reboot"
 POLL_INTERVAL=5
 
 TAR=""; SHA256=""; SIDE="both"; TIMEOUT=600; SSHPORT=2225
@@ -110,7 +136,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "${TAR}" && -f "${TAR}" ]] || { echo "error: --tar <slot tarball> is required" >&2; exit 2; }
-[[ "${SIDE}" == a || "${SIDE}" == b || "${SIDE}" == both || "${SIDE}" == emergency ]] \
+[[ "${SIDE}" == a || "${SIDE}" == b || "${SIDE}" == both || "${SIDE}" == emergency || "${SIDE}" == debug ]] \
     || { echo "error: --side must be a, b, both, or emergency" >&2; exit 2; }
 command -v qemu-system-x86_64 >/dev/null || { echo "error: qemu-system-x86_64 missing" >&2; exit 1; }
 command -v sfdisk >/dev/null || { echo "error: sfdisk missing" >&2; exit 1; }
@@ -255,6 +281,21 @@ APA="${LOOPA}p1"; APB="${LOOPA}p2"; BPA="${LOOPB}p1"; BPB="${LOOPB}p2"
 "${SUDO[@]}" mkdir -p "${WORK}/mnt"
 "${SUDO[@]}" mount -o degraded "${APB}" "${WORK}/mnt"
 "${SUDO[@]}" btrfs subvolume create "${WORK}/mnt/@persist" >/dev/null
+# Test generation (alpha.15 item-1): early-config only evaluates the
+# limping-mirror probe (and records a verdict) when a system-persist
+# generation exists — without one it exits after the no-generation
+# record, so the control-vs-lung gate comparison would be vacuous (a
+# lung would read degraded for the wrong reason, a control could never
+# read clean). Stage the converged-host shape the probe is designed
+# for: gen dir + valid generation.json + timezone matching the slot's
+# /etc/localtime (update.sh set Asia/Tokyo from the site config, so
+# the zone check passes and only the mirror state discriminates).
+"${SUDO[@]}" mkdir -p "${WORK}/mnt/@persist/system-persist/gen-qemut2"
+"${SUDO[@]}" tee "${WORK}/mnt/@persist/system-persist/gen-qemut2/generation.json" >/dev/null <<'GENEOF'
+{"schema": 1, "timezone": "Asia/Tokyo", "note": "qemu-degraded-root test generation (converged host loses a member)"}
+GENEOF
+"${SUDO[@]}" tee "${WORK}/mnt/@persist/system-persist/gen-qemut2/timezone" >/dev/null <<< "Asia/Tokyo"
+"${SUDO[@]}" ln -sfn gen-qemut2 "${WORK}/mnt/@persist/system-persist/current"
 "${SUDO[@]}" umount "${WORK}/mnt"
 
 # --- 3. deploy the tarball with the real updater -----------------------------
@@ -447,6 +488,32 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
         fail "${label}: booted slot is not @slot-a (source: '${SLOT:-<none>}')"
     fi
 
+    # --- alpha.15 item-1 emergency-drop-in proof (image carries it) ---------
+    # The main filesystem must ship the unmanned-reboot drop-in (the
+    # initrd copy is repacked from this same skeleton file by CI). A
+    # missing or unparsable drop-in here means the emergency reboot can
+    # never fire anywhere — fail fast instead of debugging serial.
+    local DROPIN
+    DROPIN="$(ssh_guest "cat /usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf 2>/dev/null" || true)"
+    if grep -q 'reboot --force --force' <<< "${DROPIN}"; then
+        pass "${label}: unmanned-reboot drop-in present in the image (initrd repack source)"
+    else
+        fail "${label}: unmanned-reboot drop-in missing or stale in the image"
+    fi
+    # Parse proof on the booted system (diagnostic, never fatal by
+    # itself: verify reports ambient warnings; only a verdict line
+    # naming emergency.service fails the run). The output below is the
+    # audit trail either way.
+    local VERIFY
+    VERIFY="$(ssh_guest "sudo systemd-analyze verify emergency.service 2>&1 || true")"
+    echo "--- systemd-analyze verify emergency.service (${label}) ---"
+    echo "${VERIFY:-<empty>}"
+    if grep -qiE "emergency\.service[^:]*:.*(fail|error|invalid|unknown|not found)" <<< "${VERIFY}"; then
+        fail "${label}: emergency.service fails verify (see output above)"
+    else
+        pass "${label}: emergency.service verifies (drop-in parses)"
+    fi
+
     local OPTS
     OPTS="$(ssh_guest "findmnt -n -o OPTIONS /")"
     if grep -q "degraded" <<< "${OPTS}"; then
@@ -457,8 +524,13 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
 
     local BTRFS_SHOW
     BTRFS_SHOW="$(ssh_guest "sudo btrfs filesystem show / 2>&1")"
-    if grep -q "Some devices missing" <<< "${BTRFS_SHOW}"; then
-        pass "${label}: btrfs reports the limping mirror (some devices missing)"
+    # Either missing-member row format proves the limping mirror: the
+    # shipped btrfs-progs prints `path MISSING` device rows (proven on
+    # the QEMU lung), older releases print the `Some devices missing`
+    # banner. Scoped to the root fs (the probe's subject), never the
+    # mount's `degraded` option (always on our cmdline).
+    if grep -qE "MISSING|Some devices missing" <<< "${BTRFS_SHOW}"; then
+        pass "${label}: btrfs reports the limping mirror (missing member row)"
     else
         if [[ "${label}" == "control" ]]; then
             pass "${label}: control pair fully assembled (no missing devices)"
@@ -493,9 +565,14 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
     # so the assert greps the window, not just the last line.
     if [[ "${label}" == "control" ]]; then
         if grep -q '"degraded": true' <<< "${GATE}"; then
-            fail "${label}: gate log degraded on the assembled mirror (early-config probe misfired?)"
+            fail "${label}: gate log degraded on the assembled mirror (expected clean with a generation present)"
         else
             pass "${label}: gate log non-degraded on the assembled mirror"
+        fi
+        if grep -q 'root mirror limping' <<< "${GATE}"; then
+            fail "${label}: mirror probe fired on the assembled mirror (false positive?)"
+        else
+            pass "${label}: mirror probe quiet on the assembled mirror"
         fi
     else
         if grep -q '"degraded": true' <<< "${GATE}"; then
@@ -503,8 +580,22 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
         else
             fail "${label}: gate log not degraded on a single-lung boot (notify would never fire)"
         fi
+        # The degraded bit alone is not the proof (any degraded reason
+        # sets it): the record must carry the MIRROR probe's signature,
+        # or the assert would pass for the wrong reason.
+        if grep -q 'root mirror limping' <<< "${GATE}"; then
+            pass "${label}: degraded record names the limping mirror (probe fired)"
+        else
+            fail "${label}: degraded record lacks the mirror signature (probe silent?)"
+        fi
         local DRYRUN
-        DRYRUN="$(ssh_guest "sudo /usr/libexec/dxp4800/gate-watch --dry-run 2>&1 || true")"
+        # Isolated cursor: the in-guest gate-watch.service runs on every
+        # boot and advances the real cursor to end, so a default
+        # --dry-run would report "no new gate records" (nothing new
+        # since the service ran — correct service behavior, wrong test
+        # viewport). A nonexistent cursor path forces evaluation of the
+        # whole window without persisting anything.
+        DRYRUN="$(ssh_guest "sudo /usr/libexec/dxp4800/gate-watch --dry-run --cursor /tmp/qemut2-dryrun-cursor 2>&1 || true")"
         if grep -q "would send subject=.*degraded boot" <<< "${DRYRUN}"; then
             pass "${label}: gate-watch decides to mail the degraded story"
         else
@@ -520,8 +611,12 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
     # /mnt/tank skeleton (MOUNTPOINT_DIRS at deploy). cachefile=none:
     # the slot root is read-only, no import cache may be written.
     if [[ "${label}" == "control" ]]; then
+        # Converge the pool mountpoint at creation: the slot root is
+        # read-only, so the default /tank mountpoint can never be
+        # created (create fails ro; import tolerates it but leaves the
+        # pool unmounted). The skeleton /mnt/tank exists in the slot.
         local TANK
-        TANK="$(ssh_guest "sudo zpool create -f -o cachefile=none -o ashift=12 tank /dev/vdc 2>&1 && sudo zfs set mountpoint=/mnt/tank tank && sudo zfs create tank/qemuds && echo TANK_OK" || true)"
+        TANK="$(ssh_guest "sudo zpool create -f -m /mnt/tank -o cachefile=none -o ashift=12 tank /dev/vdc 2>&1 && sudo zfs create tank/qemuds && echo TANK_OK" || true)"
         if grep -qx 'TANK_OK' <<< "${TANK}"; then
             pass "${label}: tank pool created, mountpoint converged, dataset created"
         else
@@ -562,7 +657,7 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
         if grep -qx 'tank' <<< "${IMPORT_LIST}"; then
             IMPORT="IMPORT_OK"
         else
-            IMPORT="$(ssh_guest "sudo zpool import -o cachefile=none -f tank 2>/dev/null && echo IMPORT_OK || { sudo zpool create -f -o cachefile=none -o ashift=12 tank /dev/vdc 2>/dev/null && echo IMPORT_OK || echo IMPORT_FAIL; }" || true)"
+            IMPORT="$(ssh_guest "sudo zpool import -o cachefile=none -f tank 2>/dev/null && echo IMPORT_OK || { sudo zpool create -f -m /mnt/tank -o cachefile=none -o ashift=12 tank /dev/vdc 2>/dev/null && echo IMPORT_OK || echo IMPORT_FAIL; }" || true)"
         fi
         if grep -qx 'IMPORT_OK' <<< "${IMPORT}"; then
             pass "${label}: tank pool available on the lung boot (imported)"
@@ -596,6 +691,37 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
 }
 
 # --- emergency verdicts (unmountable root must reboot unmanned) ------------
+rearm_counted() { # $1 = disk file; restore the counted slot-a UKI on its ESP p1
+    # A successful control boot blesses via systemd-bless-boot, which
+    # renames the counted entry (+N) to the plain name on THAT ESP
+    # member — lung-a boots the same member file, so without a re-arm
+    # it would boot uncounted ("no active boot counting", no bless
+    # line) and prove nothing about counted degraded boots. Restoring
+    # the staged counted bytes models a fresh deploy that loses a
+    # member before its first boot: every scenario starts counted.
+    local disk="$1" counted_file base plain loop part
+    counted_file="$(ls "${ESPDIR}"/EFI/Linux/*slot-a+*.efi 2>/dev/null | head -n 1)"
+    [[ -n "${counted_file}" ]] \
+        || { echo "FAIL: re-arm: no counted slot-a UKI in staging ESP" >&2; FAILURES=$((FAILURES + 1)); return 0; }
+    base="$(basename "${counted_file}")"
+    loop="$("${SUDO[@]}" losetup --show -fP "${disk}")"
+    wait_for_part "${loop}p1"
+    part="${loop}p1"
+    "${SUDO[@]}" mkdir -p "${WORK}/esp-rearm"
+    "${SUDO[@]}" mount "${part}" "${WORK}/esp-rearm"
+    # The blessed rename drops the +N suffix; remove the plain file so
+    # exactly one entry (the counted one) remains — two entries would
+    # make the booted file ambiguous under version-sort.
+    plain="${WORK}/esp-rearm/EFI/Linux/${base%%+*}.efi"
+    if "${SUDO[@]}" test -e "${plain}"; then
+        echo "re-arm: control blessed ${plain} (uncounted); restoring counted ${base}"
+        "${SUDO[@]}" rm -f "${plain}"
+    fi
+    "${SUDO[@]}" cp "${counted_file}" "${WORK}/esp-rearm/EFI/Linux/${base}"
+    "${SUDO[@]}" umount "${WORK}/esp-rearm"
+    "${SUDO[@]}" losetup -d "${loop}"
+    echo "re-arm: ${disk} ESP carries counted ${base} again"
+}
 boot_emergency() { # $1 = label; $2 = broken disk; $3 = witness disk
     local label="$1" disk1="$2" disk2="$3"
     SERIAL_LOG="${WORK}/serial-${label}.log"
@@ -648,14 +774,126 @@ boot_emergency() { # $1 = label; $2 = broken disk; $3 = witness disk
     stop_qemu "${label}"
 }
 
+# --- debug: forced initrd emergency (drop-in loading isolation) -----------
+boot_debug_initrd_emergency() { # $1 = healthy disk (root intact)
+    # When the timeout-path emergency hangs, this isolates drop-in
+    # LOADING from the timeout path: a healthy disk booted with
+    # systemd.unit=emergency.target enters initrd emergency immediately
+    # (no 90s device wait, no destroyed disk involved). The drop-in
+    # echo on serial proves the initrd unit loaded the drop-in; the
+    # QEMU exit proves the client-side reboot fired. Either half can
+    # fail independently, so each is its own verdict.
+    local label="debug-initrd-emergency" disk1="$1"
+    echo "=== ${label}: forced initrd emergency on healthy $(basename "${disk1}") ==="
+    local TAR_LIST KERNEL_M INITRD_M
+    TAR_LIST="$(tar -tzf "${TAR}" 2>/dev/null || true)"
+    KERNEL_M="$(grep -E '(^|\./)boot/vmlinuz-' <<< "${TAR_LIST}" | sort -V | tail -n 1 || true)"
+    INITRD_M="$(grep -E '(^|\./)boot/initrd\.img-' <<< "${TAR_LIST}" | sort -V | tail -n 1 || true)"
+    if [[ -z "${KERNEL_M}" || -z "${INITRD_M}" ]]; then
+        fail "${label}: no kernel/initrd in ${TAR}"
+        return 0
+    fi
+    tar -xzf "${TAR}" -C "${WORK}" "${KERNEL_M}" "${INITRD_M}" 2>/dev/null \
+    || tar -xf "${TAR}" -C "${WORK}" "${KERNEL_M}" "${INITRD_M}" \
+        || { fail "${label}: cannot extract kernel/initrd from tarball"; return 0; }
+    local KERNEL="${WORK}/${KERNEL_M#./}" INITRD="${WORK}/${INITRD_M#./}"
+    # os-release from the staged counted UKI (same technique as the
+    # rollback scenario B: PE section dump, NUL-strip, ukify-version
+    # independent) so the debug entry keeps the image version sort.
+    local STAGED
+    STAGED="$(ls "${ESPDIR}"/EFI/Linux/*slot-a+*.efi 2>/dev/null | head -n 1)"
+    [[ -n "${STAGED}" ]] || { fail "${label}: no staged counted UKI"; return 0; }
+    "${SUDO[@]}" objcopy --dump-section ".osrel=${WORK}/debug.osrel" \
+        "${STAGED}" "${WORK}/debug-objcopy.tmp" \
+        || { fail "${label}: cannot read .osrel from the staged UKI"; return 0; }
+    rm -f "${WORK}/debug-objcopy.tmp"
+    "${SUDO[@]}" chmod 644 "${WORK}/debug.osrel"
+    tr -d '\0' < "${WORK}/debug.osrel" > "${WORK}/debug.osrel.clean"
+    mv "${WORK}/debug.osrel.clean" "${WORK}/debug.osrel"
+    [[ -s "${WORK}/debug.osrel" ]] || { fail "${label}: extracted os-release is empty"; return 0; }
+    # Canonical slot-a cmdline is update.sh slot_cmdline() (single
+    # source); the debug knob appends the forced emergency target
+    # (last value wins nowhere here — a second unit= would conflict,
+    # and the base carries none).
+    local CMDLINE_DEBUG="root=LABEL=dxp4800-root rootflags=subvol=@slot-a,degraded ro console=tty0 console=ttyS0,115200n8 panic=60 systemd.unit=emergency.target"
+    "${SUDO[@]}" ukify build --linux="${KERNEL}" --initrd="${INITRD}" --cmdline="${CMDLINE_DEBUG}" \
+        --os-release="@${WORK}/debug.osrel" \
+        --output="${WORK}/debug-initrd-emergency.efi" \
+        || { fail "${label}: ukify rebuild failed"; return 0; }
+    [[ -s "${WORK}/debug-initrd-emergency.efi" ]] \
+        || { fail "${label}: rebuilt debug UKI is empty"; return 0; }
+    # Gen-99 counted name wins version-sort over the deployed g1 entry
+    # on the same ESP; the slot os-release keeps the image version.
+    local DEBUG_NAME="dxp4800-g99-slot-a+3.efi"
+    local loop part
+    loop="$("${SUDO[@]}" losetup --show -fP "${disk1}")"
+    wait_for_part "${loop}p1"
+    part="${loop}p1"
+    "${SUDO[@]}" mkdir -p "${WORK}/esp-debug"
+    "${SUDO[@]}" mount "${part}" "${WORK}/esp-debug"
+    "${SUDO[@]}" cp "${WORK}/debug-initrd-emergency.efi" "${WORK}/esp-debug/EFI/Linux/${DEBUG_NAME}"
+    "${SUDO[@]}" umount "${WORK}/esp-debug"
+    "${SUDO[@]}" losetup -d "${loop}"
+    echo "${label}: debug UKI installed as ${DEBUG_NAME} (forced initrd emergency)"
+
+    SERIAL_LOG="${WORK}/serial-${label}.log"
+    echo "booting ${label}: vda=$(basename "${disk1}") (deadline 180s)"
+    rm -f "${WORK}/OVMF_VARS-${label}.fd"
+    cp "${WORK}/OVMF_VARS.fd" "${WORK}/OVMF_VARS-${label}.fd"
+    # shellcheck disable=SC2086
+    qemu-system-x86_64 \
+        -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
+        -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
+        -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS-${label}.fd" \
+        -drive "file=${disk1},format=raw,if=virtio" \
+        -drive "file=${WIPED},format=raw,if=virtio" \
+        -drive "file=${TANKDISK},format=raw,if=virtio" \
+        -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22" \
+        -device virtio-net-pci,netdev=net0 \
+        -nographic -serial "file:${SERIAL_LOG}" \
+        -no-reboot &
+    QEMU_PID=$!
+    local START="${SECONDS}"
+    while true; do
+        if grep -qF "${UNMANNED_NEEDLE}" "${SERIAL_LOG}" 2>/dev/null; then
+            echo "unmanned echo observed after $((SECONDS - START))s"
+            break
+        fi
+        if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+            echo "qemu exited before the echo (guest rebooted early? check serial)"
+            break
+        fi
+        if (( SECONDS - START >= 180 )); then
+            echo "deadline reached without the unmanned echo"
+            break
+        fi
+        sleep "${POLL_INTERVAL}"
+    done
+    if grep -qF "${UNMANNED_NEEDLE}" "${SERIAL_LOG}" 2>/dev/null; then
+        pass "${label}: drop-in echo on serial (initrd loaded the drop-in)"
+    else
+        fail "${label}: no drop-in echo on serial (initrd did not run the drop-in?)"
+    fi
+    sleep 10
+    if kill -0 "${QEMU_PID}" 2>/dev/null; then
+        fail "${label}: guest still runs (echo without reboot, or total hang)"
+    else
+        pass "${label}: guest rebooted from initrd emergency (unmanned recovery)"
+    fi
+    stop_qemu "${label}"
+}
+
 case "${SIDE}" in
     both) boot_side control "${DISKA}" "${DISKB}"
+          rearm_counted "${DISKA}"
           boot_side lung-a "${DISKA}" "${WIPED}"
           boot_side lung-b "${DISKB}" "${WIPED}"
-          boot_emergency emergency "${EMERGENCY_DISK}" "${WIPED}" ;;
+          boot_emergency emergency "${EMERGENCY_DISK}" "${WIPED}"
+          boot_debug_initrd_emergency "${DISKA}" ;;
     a) boot_side lung-a "${DISKA}" "${WIPED}" ;;
     b) boot_side lung-b "${DISKB}" "${WIPED}" ;;
     emergency) boot_emergency emergency "${EMERGENCY_DISK}" "${WIPED}" ;;
+    debug) boot_debug_initrd_emergency "${DISKA}" ;;
 esac
 
 if (( FAILURES > 0 )); then

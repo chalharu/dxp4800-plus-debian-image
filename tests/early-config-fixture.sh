@@ -1174,6 +1174,29 @@ grep -q 'single-lung' <<< "${_last_gate}" \
 grep -q '"generation": "gen-limp"' <<< "${_last_gate}" \
     || fail "mirror-limping: degraded record keeps the applied generation"
 
+# 34b. limping mirror, current btrfs-progs row format (alpha.15 item-1):
+# the QEMU single-lung boot prints NO `Some devices missing` banner —
+# the lost member is a `path MISSING` device row. The probe must match
+# the shipped reality, not just the old banner.
+cat > "${TMP}/btrfs-show" <<SHOWEOF
+Label: 'dxp4800-root'  uuid: 11111111-2222-3333-4444-555555555555
+        Total devices 2 FS bytes used 1.97GiB
+        devid    1 size 5.50GiB used 4.26GiB path /dev/vda2
+        devid    2 size 0 used 0 path  MISSING
+SHOWEOF
+seed_generation gen-limprow
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out34b" 2>&1 || fail "mirror-limping-row: boot must not fail"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "mirror-limping-row: MISSING row must record degraded"
+grep -q 'single-lung' <<< "${_last_gate}" \
+    || fail "mirror-limping-row: gate reason must name the single-lung mirror"
+grep -q '"generation": "gen-limprow"' <<< "${_last_gate}" \
+    || fail "mirror-limping-row: degraded record keeps the applied generation"
+
 # 35. unreadable mirror state leans loud (alpha.15 item-1): `btrfs
 # filesystem show` failing on a btrfs root is UNKNOWN, never a quiet
 # non-degraded over an unchecked mirror.

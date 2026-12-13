@@ -149,7 +149,8 @@ def decide(records):
     """Return (story|None, advance_to_end:bool).
 
     story is a dict for mail_text when a fail run is followed by a pass,
-    or when a boot ran degraded (image defaults: no usable generation).
+    or when a boot ran degraded (image defaults: no usable generation,
+    or a limping OS mirror on a converged host — alpha.15 item-1).
     advance_to_end tells the caller whether the cursor may move past all
     examined records (True) or must hold for pending fails (False).
     """
@@ -194,8 +195,17 @@ def decide(records):
 
 def degraded_story(last):
     """The PB-6 degraded-boot story for one degraded-pass record."""
+    # Alpha.15 item-1: a limping OS mirror on a converged host is a
+    # different story than image defaults (the subject must say so —
+    # the operator's response differs: replace the member vs converge
+    # the site). The reason text carries the probe's signature.
+    reason = last.get("reason", "")
+    if "root mirror limping" in reason:
+        kind = "degraded boot (root mirror limping, single-lung boot)"
+    else:
+        kind = "degraded boot (image defaults, no usable generation)"
     return {
-        "kind": "degraded boot (image defaults, no usable generation)",
+        "kind": kind,
         "pool": "-",
         "first_ts": last.get("ts", "?"),
         "pass_ts": last.get("ts", "?"),

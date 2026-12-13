@@ -144,4 +144,17 @@ done
 [[ "$(ls "${OUTBOX}"/*.json 2>/dev/null | wc -l)" == "5" ]] \
     || fail "enqueue-collision: rapid enqueues collapsed (want 5 records, got $(ls "${OUTBOX}" | wc -l))"
 
+# 8. limping-mirror degraded record mails the mirror subject
+# (alpha.15 item-1): on a converged host the degraded story is the
+# lost member, not image defaults — the subject must say so.
+: > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
+rec pass "early-config: applied generation gen-42 (root mirror limping: root btrfs mirror missing member(s) (single-lung boot))" true early-config
+rec pass "blessed via systemd-bless-boot" false boot-complete
+printf '{"index": 0, "pending": false}' > "${CURSOR}"
+run_watch
+grep -q "degraded boot (root mirror limping" "${CALLS}" \
+    || fail "mirror-story: limping mirror must mail the mirror subject"
+[[ "$(cursor_index)" == "2" ]] \
+    || fail "mirror-story: cursor must advance (got $(cursor_index))"
+
 echo "gate-watch fixture: ALL OK"
