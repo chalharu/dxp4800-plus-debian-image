@@ -361,8 +361,9 @@ jobs:
         # util-linux disk tools plus zpool: all of them must ship in the
         # host image (physical-layer storage work is the host's job, not a
         # container's). Package sources: hdparm (hdparm), sgdisk (gdisk),
-        # partprobe (parted), zpool (zfsutils-linux), lsblk/blkid/blockdev
-        # (util-linux, via the systemd dependency chain).
+        # fdisk/sfdisk (fdisk; alpha.15 item-3 — disk exchange must complete
+        # on the host), partprobe (parted), zpool (zfsutils-linux),
+        # lsblk/blkid/blockdev (util-linux, via the systemd dependency chain).
         # objcopy (binutils) is the updater's main-path .initrd extraction
         # (alpha.7: the image lacked it while the deploying host had it, so
         # nothing failed until the next deploy ran FROM the new host); zed
@@ -383,7 +384,8 @@ jobs:
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
           # Shared listing (review 6, item-8) — see "List tarball contents once".
-          for f in usr/sbin/hdparm usr/sbin/sgdisk usr/sbin/partprobe \
+          for f in usr/sbin/hdparm usr/sbin/sgdisk usr/sbin/fdisk usr/sbin/sfdisk \
+                   usr/sbin/partprobe \
                    usr/sbin/zpool usr/bin/lsblk usr/sbin/blkid usr/sbin/blockdev \
                    usr/bin/objcopy usr/sbin/zed usr/lib/systemd/systemd-logind \
                    usr/sbin/zgenhostid usr/bin/openssl usr/bin/python3 \
@@ -397,7 +399,7 @@ jobs:
             else
               echo "error: ${f} missing from ${TARBALL}" >&2
               echo "--- storage-tool entries actually in the tarball: ---" >&2
-              TOOL_RE='hdparm|sgdisk|partprobe|zpool|lsblk|blkid|blockdev|objcopy|/zed$|systemd-logind|zgenhostid|zfs-import'
+              TOOL_RE='hdparm|sgdisk|fdisk|sfdisk|partprobe|zpool|lsblk|blkid|blockdev|objcopy|/zed$|systemd-logind|zgenhostid|zfs-import'
               grep -E "${TOOL_RE}" /tmp/tar-list.txt >&2 || echo "(none)" >&2
               exit 1
             fi
