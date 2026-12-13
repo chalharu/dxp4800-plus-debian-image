@@ -972,11 +972,14 @@ echo "initrd: ${INITRD##*/}"
 # per-deploy generation filename. No ukify, no objcopy, no rebuild on
 # the host — the bytes QEMU verified are the bytes that boot.
 PREBUILT_TMP="$(mktemp -d)"
-if ! tar "${TAR_DECOMPRESS[@]}" -xOf "${IMAGE}" "./boot/EFI/Linux/dxp4800-slot-${SLOT}.efi" > "${PREBUILT_TMP}/dxp4800-slot-${SLOT}.efi" 2>/dev/null; then
-    echo "error: tarball has no CI-built slot UKI boot/EFI/Linux/dxp4800-slot-${SLOT}.efi (emit it with update.sh --emit-slot-ukis; the host never builds UKIs)" >&2
-    exit 1
-fi
-[[ -s "${PREBUILT_TMP}/dxp4800-slot-${SLOT}.efi" ]] \
+PREBUILT_LIST="$(tar "${TAR_DECOMPRESS[@]}" -tf "${IMAGE}" 2>/dev/null || true)"
+PREBUILT_MEMBER="$(grep -E '(^|\./)boot/EFI/Linux/dxp4800-slot-'"${SLOT}"'\.efi$' <<< "${PREBUILT_LIST}" | head -n 1 || true)"
+[[ -n "${PREBUILT_MEMBER}" ]] \
+    || { echo "error: tarball has no CI-built slot UKI boot/EFI/Linux/dxp4800-slot-${SLOT}.efi (emit it with update.sh --emit-slot-ukis; the host never builds UKIs)" >&2; exit 1; }
+tar "${TAR_DECOMPRESS[@]}" -xf "${IMAGE}" -C "${PREBUILT_TMP}" "${PREBUILT_MEMBER}" \
+    || { echo "error: cannot extract CI-built slot UKI for slot ${SLOT}" >&2; exit 1; }
+PREBUILT_FILE="${PREBUILT_TMP}/${PREBUILT_MEMBER#./}"
+[[ -s "${PREBUILT_FILE}" ]] \
     || { echo "error: CI-built slot UKI is empty" >&2; exit 1; }
 
 echo "==> installing CI-built slot UKI as ${NEW_UKI} (generation ${DEPLOY_GEN})"
@@ -1002,7 +1005,7 @@ rm -f "${ESP}/EFI/Linux/dxp4800-slot-${SLOT}.efi"
 rm -f "${ESP}"/EFI/Linux/dxp4800-slot-"${SLOT}"+*.efi
 rm -f "${ESP}"/EFI/Linux/dxp4800-*-slot-"${SLOT}".efi
 rm -f "${ESP}"/EFI/Linux/dxp4800-*-slot-"${SLOT}"+*.efi
-cp "${PREBUILT_TMP}/dxp4800-slot-${SLOT}.efi" "${ESP}/EFI/Linux/${NEW_UKI}"
+cp "${PREBUILT_FILE}" "${ESP}/EFI/Linux/${NEW_UKI}"
 rm -rf "${PREBUILT_TMP}"
 
 # First-boot steering (alpha.11, belt-and-braces beside the version-sort):
