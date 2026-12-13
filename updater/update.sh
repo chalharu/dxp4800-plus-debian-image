@@ -294,7 +294,7 @@ if [[ -n "${EMIT_UKIS}" ]]; then
         || { echo "error: initrd injection failed" >&2; exit 1; }
     EMIT_INITRD_PATH="${EMIT_REPACKED}"
     for EMIT_SLOT in a b; do
-        EMIT_OSREL="$(mktemp)"
+        EMIT_OSREL="${EMIT_WORK}/osrel-${EMIT_SLOT}"
         printf '%s\n' "NAME=DXP4800" "ID=dxp4800" \
             "VERSION=${IMAGE_VERSION} slot ${EMIT_SLOT}" "VERSION_ID=${IMAGE_VERSION}" \
             "PRETTY_NAME=\"DXP4800 slot-${EMIT_SLOT} (${IMAGE_VERSION})\"" > "${EMIT_OSREL}"
@@ -303,7 +303,6 @@ if [[ -n "${EMIT_UKIS}" ]]; then
             --cmdline="$(slot_cmdline "${EMIT_SLOT}")" --os-release="@${EMIT_OSREL}" \
             ${EMIT_SIGN[@]+"${EMIT_SIGN[@]}"} --output="${EMIT_UKIS}/dxp4800-slot-${EMIT_SLOT}.efi" \
             || { echo "error: ukify build failed for slot ${EMIT_SLOT}" >&2; exit 1; }
-        rm -f "${EMIT_OSREL}"
         [[ -s "${EMIT_UKIS}/dxp4800-slot-${EMIT_SLOT}.efi" ]] \
             || { echo "error: emitted slot UKI is empty" >&2; exit 1; }
         echo "emitted slot UKI: ${EMIT_UKIS}/dxp4800-slot-${EMIT_SLOT}.efi"
