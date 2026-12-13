@@ -845,6 +845,46 @@ else
     ok "timer gate fails a monotonic timer wall-clock-ified via prefix drop-in"
 fi
 gate_make_base "${GATE_BR}"
+# Addendum16, item-2: a backslash-continued OnCalendar in the body is
+# a live schedule (systemd folds it) — the gate must fail it.
+printf '[Unit]\nDescription=tmpfiles\n[Timer]\nOnBootSec=15min\nOnCalendar\\\n=daily\n' > "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a monotonic body with a continued OnCalendar"
+else
+    ok "timer gate fails a monotonic body with a continued OnCalendar"
+fi
+gate_make_base "${GATE_BR}"
+# Addendum16, item-2: the same continuation inside a drop-in fails too.
+mkdir -p "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer.d"
+printf '[Timer]\nOnCalendar\\\n   =daily\n' > "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer.d/override.conf"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a monotonic drop-in with a continued OnCalendar"
+else
+    ok "timer gate fails a monotonic drop-in with a continued OnCalendar"
+fi
+gate_make_base "${GATE_BR}"
+# Addendum16, item-5: a relative symlink mask (resolving to /dev/null)
+# fails the same as an absolute one — the check is resolution-based.
+# The target is computed (not hardcoded): TMPDIR depth varies.
+rm "${GATE_BR}/usr/lib/systemd/system/dxp4800-led.timer"
+_rel="$(realpath --relative-to="${GATE_BR}/usr/lib/systemd/system" /dev/null)"
+ln -s "${_rel}" "${GATE_BR}/usr/lib/systemd/system/dxp4800-led.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a relatively-masked static timer"
+else
+    ok "timer gate fails a relatively-masked static timer"
+fi
+gate_make_base "${GATE_BR}"
+# Addendum16, item-5: a mask chain (link -> link -> /dev/null) fails too.
+rm "${GATE_BR}/etc/systemd/system/timers.target.wants/dxp4800-led.timer"
+ln -s "/dev/null" "${GATE_BR}/etc/systemd/system/mask-target-real"
+ln -s "../mask-target-real" "${GATE_BR}/etc/systemd/system/timers.target.wants/dxp4800-led.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a chain-masked static enablement"
+else
+    ok "timer gate fails a chain-masked static enablement"
+fi
+gate_make_base "${GATE_BR}"
 # Review 15, item-3: a masked static timer (unit symlink to /dev/null)
 # fails — it can never fire, never "classified so safe".
 rm "${GATE_BR}/usr/lib/systemd/system/dxp4800-led.timer"

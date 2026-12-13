@@ -2160,10 +2160,12 @@ class ConvergeCase(unittest.TestCase):
             os.chmod(os.path.join(self.bin, "timedatectl"), 0o755)
 
     def test_wallclockified_monotonic_via_typewide_and_prefix(self):
-        # Review 15, item-1: a post-deploy drop-in under timer.d
-        # (type-wide) or a dash-prefix dir wall-clock-ifies a
-        # monotonic-excluded timer — the runtime must re-arm it
-        # instead of stranding it by name.
+        # Review 15, item-1 + addendum16, item-1: a post-deploy drop-in
+        # under timer.d (type-wide) or a dash-prefix dir
+        # wall-clock-ifies a monotonic-excluded timer — the runtime
+        # must re-arm it instead of stranding it by name, with NO
+        # discovery shortcut (undiscovered + per-unit/prefix drop-ins
+        # re-include too).
         import site_converge as _sc
 
         roots = os.path.join(self.tmp, "unit-roots")
@@ -2173,7 +2175,7 @@ class ConvergeCase(unittest.TestCase):
             fh.write("[Unit]\nDescription=t\n[Timer]\nOnBootSec=5min\n")
         r = (os.path.join(roots, "usr/lib/systemd/system"),)
         self.assertFalse(_sc._tz_unit_has_oncalendar(mono, r))
-        self.assertEqual(_sc._tz_wallclockified_monotonic({mono}, r), set())
+        self.assertEqual(_sc._tz_wallclockified_monotonic(r), set())
         # Type-wide timer.d drop-in hits every timer.
         os.makedirs(
             os.path.join(roots, "usr/lib/systemd/system", "timer.d"),
@@ -2185,7 +2187,7 @@ class ConvergeCase(unittest.TestCase):
         ) as fh:
             fh.write("[Timer]\nOnCalendar=daily\n")
         self.assertTrue(_sc._tz_unit_has_oncalendar(mono, r))
-        self.assertIn(mono, _sc._tz_wallclockified_monotonic({mono}, r))
+        self.assertIn(mono, _sc._tz_wallclockified_monotonic(r))
         # Prefix form (dxp4800-.timer.d for dxp4800-tempmon.timer)
         # counts too — remove the type-wide hit first.
         os.remove(
@@ -2207,7 +2209,51 @@ class ConvergeCase(unittest.TestCase):
         ) as fh:
             fh.write("[Timer]\nOnCalendar=hourly\n")
         self.assertTrue(_sc._tz_unit_has_oncalendar(mono, r))
-        self.assertIn(mono, _sc._tz_wallclockified_monotonic({mono}, r))
+        self.assertIn(mono, _sc._tz_wallclockified_monotonic(r))
+        # Addendum16, item-1: undiscovered (wants-link-gone) with a
+        # per-unit drop-in still re-includes — the discovery shortcut
+        # is gone, only the filesystem decides.
+        os.remove(
+            os.path.join(
+                roots,
+                "usr/lib/systemd/system",
+                "dxp4800-.timer.d",
+                "10-wall.conf",
+            )
+        )
+        os.makedirs(
+            os.path.join(roots, "usr/lib/systemd/system", f"{mono}.d"),
+            exist_ok=True,
+        )
+        with open(
+            os.path.join(roots, "usr/lib/systemd/system", f"{mono}.d", "10-wall.conf"),
+            "w",
+        ) as fh:
+            fh.write("[Timer]\nOnCalendar=daily\n")
+        self.assertTrue(_sc._tz_unit_has_oncalendar(mono, r))
+        self.assertIn(mono, _sc._tz_wallclockified_monotonic(r))
+        # Addendum16, item-2: a backslash-continued OnCalendar is a
+        # live schedule (systemd folds it) — detected in the body and
+        # in a drop-in alike.
+        with open(os.path.join(roots, "usr/lib/systemd/system", mono), "w") as fh:
+            fh.write("[Unit]\nDescription=t\n[Timer]\nOnBootSec=5min\n")
+        os.remove(
+            os.path.join(roots, "usr/lib/systemd/system", f"{mono}.d", "10-wall.conf")
+        )
+        with open(
+            os.path.join(roots, "usr/lib/systemd/system", f"{mono}.d", "10-wall.conf"),
+            "w",
+        ) as fh:
+            fh.write("[Timer]\nOnCalendar\\\n=daily\n")
+        self.assertTrue(_sc._tz_unit_has_oncalendar(mono, r))
+        self.assertIn(mono, _sc._tz_wallclockified_monotonic(r))
+        os.remove(
+            os.path.join(roots, "usr/lib/systemd/system", f"{mono}.d", "10-wall.conf")
+        )
+        with open(os.path.join(roots, "usr/lib/systemd/system", mono), "w") as fh:
+            fh.write("[Timer]\nOnCalendar\\\n   =weekly\nOnBootSec=5min\n")
+        self.assertTrue(_sc._tz_unit_has_oncalendar(mono, r))
+        self.assertIn(mono, _sc._tz_wallclockified_monotonic(r))
 
     def test_static_inactive_and_masked_are_loud(self):
         # Review 15, item-3: a static timer that is inactive (rc 3) or

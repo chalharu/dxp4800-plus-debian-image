@@ -486,6 +486,21 @@ def _tz_dropin_dirs_for(name: str) -> list[str]:
     return dirs
 
 
+def _tz_fold_continuations(text: str) -> str:
+    """Fold systemd backslash-newline continuations (addendum16, item-2).
+
+    systemd joins a line ending in "\\" with the next line (dropping the
+    backslash, the newline, and the next line's leading whitespace), so
+    `OnCalendar\\` + newline + `=daily` parses as a live daily schedule.
+    A regex scan over the raw text misses it. Folding first keeps the
+    gate and the runtime detection exact; the direction is fail-closed
+    (a folded false positive only re-arms or fails loud, never hides).
+    """
+    import re as _re
+
+    return _re.sub(r"\\\r?\n[ \t]*", "", text)
+
+
 def _tz_unit_has_oncalendar(
     name: str, roots: tuple[str, ...] | None = None
 ) -> bool | None:
@@ -493,7 +508,9 @@ def _tz_unit_has_oncalendar(
 
     Checks the unit body plus every applicable drop-in dir
     (_tz_dropin_dirs_for: <unit>.d, dash-prefix, template, type-wide
-    timer.d) across the unit search path. Returns None when no unit
+    timer.d) across the unit search path. Body and drop-in text is
+    continuation-folded first (addendum16, item-2: `OnCalendar\\` +
+    newline + `=daily` is a live schedule). Returns None when no unit
     file exists under the name (dangling), True on any unreadable
     content (fail-safe: an unverifiable schedule must ride the nudge,
     never hide behind the monotonic exclusion).
@@ -519,7 +536,7 @@ def _tz_unit_has_oncalendar(
             seen_file = True
             try:
                 with open(path, encoding="utf-8") as fh:
-                    if _oncal.search(fh.read()) is not None:
+                    if _oncal.search(_tz_fold_continuations(fh.read())) is not None:
                         return True
             except (OSError, UnicodeError):
                 return True
@@ -544,7 +561,7 @@ def _tz_unit_has_oncalendar(
                 path = os.path.join(ddir, child)
                 try:
                     with open(path, encoding="utf-8") as fh:
-                        if _oncal.search(fh.read()) is not None:
+                        if _oncal.search(_tz_fold_continuations(fh.read())) is not None:
                             return True
                 except (OSError, UnicodeError):
                     return True
@@ -554,38 +571,24 @@ def _tz_unit_has_oncalendar(
 
 
 def _tz_wallclockified_monotonic(
-    discovered: set[str] | None = None,
     roots: tuple[str, ...] | None = None,
 ) -> set[str]:
-    """Monotonic-excluded timers that must still ride the nudge (review 15, item-1).
+    """Monotonic-excluded timers that must still ride the nudge.
 
     A post-deploy drop-in (<unit>.d, dash-prefix, or type-wide
     timer.d) can attach an OnCalendar to a monotonic-classified timer;
     the name-only exclusion would then strand the wall-clock schedule.
     Every excluded timer with a detectable (or unverifiable) schedule
     is returned so the caller re-arms it instead of skipping it.
+    Addendum16, item-1: no discovery shortcut — the old code skipped
+    timers outside the enablement discovery unless a type-wide
+    timer.d drop-in existed, so an undiscovered (wants-link-gone) yet
+    still-active timer with a per-unit/prefix drop-in schedule rode
+    the old schedule with a success receipt. Every monotonic timer
+    is now inspected unconditionally.
     """
     out: set[str] = set()
     for name in _TZ_MONOTONIC_ONLY_TIMERS:
-        if discovered is not None and name not in discovered:
-            # A type-wide timer.d drop-in hits even undiscovered
-            # timers: check it regardless of enablement state.
-            check = False
-            _roots = roots if roots is not None else _WANTS_SYSTEM_ROOTS
-            for _r in _roots:
-                _td = os.path.join(_r, "timer.d")
-                try:
-                    _kids = os.listdir(_td)
-                except OSError:
-                    continue
-                for _k in _kids:
-                    if _k.endswith(".conf"):
-                        check = True
-                        break
-                if check:
-                    break
-            if not check:
-                continue
         try:
             has = _tz_unit_has_oncalendar(name, roots)
         except (OSError, RuntimeError):
@@ -3609,11 +3612,12 @@ def _tz_nudge_consumers(
         try:
             _discovered_hook = _tz_wants_timer_names()
             targets = _tz_rezone_targets(want_enabled, _discovered_hook)
-            # Review 15, item-1 (best-effort here): a post-deploy
+            # Addendum16, item-1 (best-effort here): a post-deploy
             # drop-in that wall-clock-ifies a monotonic timer must
-            # still ride even the hook nudge.
+            # still ride even the hook nudge (no discovery shortcut:
+            # every monotonic timer is inspected unconditionally).
             with contextlib.suppress(RuntimeError, OSError):
-                for _m in sorted(_tz_wallclockified_monotonic(_discovered_hook)):
+                for _m in sorted(_tz_wallclockified_monotonic()):
                     if _m not in targets:
                         targets.append(_m)
         except (RuntimeError, OSError):
@@ -3651,10 +3655,11 @@ def _tz_nudge_consumers(
     _tz_rezone_pending_write(want_tz)
     _discovered = _tz_wants_timer_names()
     targets = _tz_rezone_targets(want_enabled, _discovered)
-    # Review 15, item-1: a post-deploy drop-in (<unit>.d,
+    # Addendum16, item-1: a post-deploy drop-in (<unit>.d,
     # dash-prefix, type-wide timer.d) can wall-clock-ify a
-    # monotonic-excluded timer — re-arm it instead of stranding it.
-    for _m in sorted(_tz_wallclockified_monotonic(_discovered)):
+    # monotonic-excluded timer — re-arm it instead of stranding it
+    # (inspected unconditionally: no discovery shortcut).
+    for _m in sorted(_tz_wallclockified_monotonic()):
         if _m not in targets:
             targets.append(_m)
             receipt["notes"].append(
