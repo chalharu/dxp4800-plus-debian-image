@@ -116,8 +116,11 @@ echo "finalize: usr/bin/sops present and executable"
 # unknowns only warn (they need no re-arm). The pinned sets are read
 # by AST (stdlib only — the build host may lack the converger's yaml
 # dep), never by import.
-SCRIPT_DIR_TIMER_GATE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-export TIMER_GATE_REPO="${SCRIPT_DIR_TIMER_GATE}/.."
+# mkosi runs this script with cwd=/work and a bare $0, so the
+# script path cannot locate the repo — $SRCDIR (the builder/ dir,
+# same mechanism mkosi.build uses) is the anchor instead.
+: "${SRCDIR:?mkosi.finalize must run under mkosi (SRCDIR unset)}"
+export TIMER_GATE_REPO="${SRCDIR}/.."
 python3 - <<"PYEOF"
 import ast
 import os
