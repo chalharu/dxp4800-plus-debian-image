@@ -11,6 +11,9 @@
 #   gen/userdb/*.user          -> /run/userdb/ (nss-systemd merges /run)
 #   gen/keys/<user> (0600)     -> /run/dxp4800/keys/ (sshd AuthorizedKeysFile)
 #   gen/gate/zfs-pools.conf    -> /run/dxp4800/zfs-pools.conf (boot gate)
+#   gen/mountpoints            -> /run/dxp4800/mountpoints (boot gate: a
+#     declared point that is not a mountpoint fails the gate, never a
+#     silent success; absent means no declaration, gate skips)
 #   gen/defaults/dxp4800-zram  -> /run/dxp4800/dxp4800-zram (zram EnvironmentFile)
 #   gen/modprobe/*.conf        -> /run/modprobe.d/ (modprobe native path)
 #   gen/services/*.env         -> /run/dxp4800/services/ (service params)
@@ -717,6 +720,15 @@ fi
 
 if [[ -f "${GEN_DIR}/gate/zfs-pools.conf" ]]; then
     cp_track -f "${GEN_DIR}/gate/zfs-pools.conf" "${RUN}/dxp4800/zfs-pools.conf"
+fi
+
+# Alpha.15 item-2: the generation's declared site mountpoints ride to
+# /run with the pools list — the boot gate reads the effective state
+# back from here (a declared point that is not a mountpoint fails the
+# gate, never a silent success). A missing file means no declaration
+# (the gate skips, never fails).
+if [[ -f "${GEN_DIR}/mountpoints" ]]; then
+    cp_track -f "${GEN_DIR}/mountpoints" "${RUN}/dxp4800/mountpoints"
 fi
 
 if [[ -f "${GEN_DIR}/defaults/dxp4800-zram" ]]; then

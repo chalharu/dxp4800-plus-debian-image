@@ -556,6 +556,40 @@ else
     log "no POOLS configured, skipping ZFS gate"
 fi
 
+# Declared site mountpoints (alpha.15 item-2): the converged generation
+# replays storage.mountpoints to /run/dxp4800/mountpoints (early-config).
+# A declared point that is not a mountpoint NOW fails the gate — the
+# alpha.14 incident (slot without /mnt/tank skeleton, all datasets
+# unmounted while zfs-mount "succeeded") must never read as success.
+# The verdict comes from the effective state (findmnt read-back), never
+# from the declaration alone. Scope guard: with no pools on the host at
+# all the absence is the pool gate's business (QEMU slots and
+# pre-pool machines carry declarations but no pools) — the check only
+# runs when at least one pool exists, i.e. exactly when datasets could
+# and should be mounted. A missing mountpoints file means no
+# declaration: skip, never fail.
+if [[ -f /run/dxp4800/mountpoints ]]; then
+    if command -v zpool >/dev/null 2>&1 \
+        && zpool list -H -o name 2>/dev/null | grep -q .; then
+        unmounted=""
+        while read -r mp || [[ -n "${mp:-}" ]]; do
+            [[ -z "${mp:-}" || "${mp}" == \#* ]] && continue
+            [[ "${mp:-}" == /* ]] || continue
+            if ! findmnt -n "${mp}" >/dev/null 2>&1; then
+                unmounted="${unmounted}${unmounted:+ }${mp}"
+            fi
+        done < /run/dxp4800/mountpoints
+        if [[ -n "${unmounted}" ]]; then
+            fail "declared mountpoint(s) not mounted: ${unmounted} (datasets not mounted — refusing silent success)"
+        fi
+        log "declared mountpoints all mounted"
+    else
+        log "no ZFS pools present, skipping declared-mountpoint verification"
+    fi
+else
+    log "no declared mountpoints, skipping mountpoint verification"
+fi
+
 # Persist state is informational (never a gate: the single-disk QEMU image
 # legitimately has no @persist subvolume). The deployed-slot QEMU test
 # asserts this line reads "mounted" — hardware must never need a manual

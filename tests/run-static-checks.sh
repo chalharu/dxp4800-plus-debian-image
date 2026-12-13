@@ -1168,6 +1168,77 @@ else
     rm -rf "${GATE_TDIR}" "${GATE_PERSIST}"
 fi
 
+echo "== boot gate declared-mountpoint verification (alpha.15 item-2) =="
+# The gate reads the effective state back: a declared mountpoint that
+# is not a mountpoint fails (never a silent success); a mounted one
+# passes; with no pools on the host at all the absence is the pool
+# gate's business (skip). /run/dxp4800 is shadowed via sudo (same
+# privilege the pool-gate test needs); skipped without sudo.
+if [[ "$(id -u)" -ne 0 ]] && ! command -v sudo >/dev/null 2>&1; then
+    echo "skip - no sudo (mountpoint gate test needs a /run shadow)"
+else
+    MP_SUDO=()
+    if [[ "$(id -u)" -ne 0 ]]; then MP_SUDO=(sudo); fi
+    MP_TDIR="$(mktemp -d)"; MP_PERSIST="$(mktemp -d)"
+    mp_shadow_cleanup() { "${MP_SUDO[@]}" rm -f /run/dxp4800/mountpoints; "${MP_SUDO[@]}" rmdir /run/dxp4800 2>/dev/null || true; }
+    trap mp_shadow_cleanup EXIT
+    mkdir -p "${MP_TDIR}/bin"
+    printf '#!/bin/sh\nif [ "$1" = "list" ]; then echo "tank"; exit 0; fi\nexit 1\n' > "${MP_TDIR}/bin/zpool"
+    printf '#!/bin/sh\ncase "$*" in */mnt/tank*) exit 1;; *) exit 0;; esac\n' > "${MP_TDIR}/bin/findmnt"
+    printf '#!/bin/sh\nexit 0\n' > "${MP_TDIR}/bin/bless-stub"
+    chmod +x "${MP_TDIR}/bin/"*
+    printf 'root=LABEL=dxp4800-root rootflags=subvol=@slot-a ro' > "${MP_TDIR}/cmdline"
+    touch "${MP_TDIR}/efivar"
+    "${MP_SUDO[@]}" mkdir -p /run/dxp4800
+    printf '/mnt/tank\n' | "${MP_SUDO[@]}" tee /run/dxp4800/mountpoints >/dev/null
+    if PATH="${MP_TDIR}/bin:${PATH}" \
+        DXP4800_ALLOW_ENV=1 DXP4800_BLESS_BIN="${MP_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${MP_TDIR}" \
+        DXP4800_CMDLINE="${MP_TDIR}/cmdline" DXP4800_EFIVAR="${MP_TDIR}/efivar" \
+        DXP4800_PERSIST_MNT="${MP_PERSIST}" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
+        bad "gate with an unmounted declared mountpoint succeeded (expected fail, exit 1)"
+    else
+        ok "gate with an unmounted declared mountpoint fails (exit 1)"
+    fi
+    if python3 -c "import json; r=json.load(open('${MP_PERSIST}/dxp4800-boot-gate.jsonl')); assert r['result']=='fail', r" 2>/dev/null; then
+        ok "unmounted-mountpoint failure is recorded as a gate fail"
+    else
+        bad "unmounted-mountpoint failure record missing or wrong"
+    fi
+    printf '#!/bin/sh\nexit 0\n' > "${MP_TDIR}/bin/findmnt"
+    chmod +x "${MP_TDIR}/bin/findmnt"
+    rm -rf "${MP_PERSIST}"; MP_PERSIST="$(mktemp -d)"
+    if PATH="${MP_TDIR}/bin:${PATH}" \
+        DXP4800_ALLOW_ENV=1 DXP4800_BLESS_BIN="${MP_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${MP_TDIR}" \
+        DXP4800_CMDLINE="${MP_TDIR}/cmdline" DXP4800_EFIVAR="${MP_TDIR}/efivar" \
+        DXP4800_PERSIST_MNT="${MP_PERSIST}" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
+        ok "gate with a mounted declared mountpoint passes"
+    else
+        bad "gate with a mounted declared mountpoint failed (expected pass)"
+    fi
+    printf '#!/bin/sh\nexit 0\n' > "${MP_TDIR}/bin/zpool"
+    chmod +x "${MP_TDIR}/bin/zpool"
+    rm -rf "${MP_PERSIST}"; MP_PERSIST="$(mktemp -d)"
+    if PATH="${MP_TDIR}/bin:${PATH}" \
+        DXP4800_ALLOW_ENV=1 DXP4800_BLESS_BIN="${MP_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${MP_TDIR}" \
+        DXP4800_CMDLINE="${MP_TDIR}/cmdline" DXP4800_EFIVAR="${MP_TDIR}/efivar" \
+        DXP4800_PERSIST_MNT="${MP_PERSIST}" \
+        ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
+        ok "gate with no pools present skips mountpoint verification (pass)"
+    else
+        bad "gate with no pools present failed (expected skip-pass)"
+    fi
+    mp_shadow_cleanup
+    trap - EXIT
+    rm -rf "${MP_TDIR}" "${MP_PERSIST}"
+fi
+
+echo "== boot gate declared-mountpoint pins (alpha.15 item-2) =="
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'declared mountpoint(s) not mounted' "gate fails unmounted declared mountpoints (alpha.15 item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'no ZFS pools present, skipping' "gate skips mountpoint verification with no pools (alpha.15 item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'GEN_DIR}/mountpoints' "early-config replays declared mountpoints (alpha.15 item-2)"
+
 echo "== boot gate degraded-generation verdict (alpha.14, no sudo needed) =="
 # A boot with a declaration but no usable generation (early-config
 # degraded: no network, no keys) must fail the gate instead of blessing
