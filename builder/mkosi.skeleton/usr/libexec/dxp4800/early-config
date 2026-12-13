@@ -766,6 +766,39 @@ fi
 # the zone still stale. A single record composes BOTH reasons when
 # both fail (heal never masks the TZ reason): the order is flag
 # first (the heal block runs before the TZ block needs it), then TZ.
+#
+# alpha.15 item-1: limping-mirror probe. A single-lung boot applies
+# the generation fine (heal + TZ both pass), yet the OS mirror lost a
+# member — that IS degraded and gate-watch must mail it. The mount's
+# `degraded` OPTION is not evidence either way (the UKI cmdline always
+# carries degraded, even on a fully assembled mirror); only the
+# missing-devices line is. Detection is dual-source in spirit: root
+# must read btrfs from the agreed detectors (reuse _tz_root_fstype —
+# a findmnt outage never reads as non-btrfs), then `btrfs filesystem
+# show` must succeed with non-empty output. Anything else on a btrfs
+# root is UNKNOWN and leans loud (degraded), never a quiet
+# non-degraded over an unchecked mirror. Non-btrfs roots skip (dev /
+# fixture ext4 roots carry no mirror to limp).
+_mirror_limping=0
+_mirror_detail=""
+if [[ "$(_tz_root_fstype)" == "btrfs" ]]; then
+    if ! command -v btrfs >/dev/null 2>&1; then
+        _mirror_limping=1
+        _mirror_detail="btrfs tool missing; root mirror state unprovable"
+    else
+        # Capture-then-grep (never `btrfs ... | grep -q`: grep -q
+        # quitting early kills the producer with SIGPIPE — SC2337).
+        _mirror_show="$(btrfs filesystem show / 2>&1)"
+        _mirror_rc=$?
+        if [[ "${_mirror_rc}" -ne 0 || -z "${_mirror_show}" ]]; then
+            _mirror_limping=1
+            _mirror_detail="btrfs filesystem show failed (rc=${_mirror_rc}); root mirror state unknown"
+        elif grep -q "Some devices missing" <<< "${_mirror_show}"; then
+            _mirror_limping=1
+            _mirror_detail="root btrfs mirror missing member(s) (single-lung boot)"
+        fi
+    fi
+fi
 if [[ "${_heal_failed}" == "1" ]]; then
     _degraded_reason="slot ro flag restore FAILED — ${_heal_detail:-root left writable}"
     if [[ "${_tz_failed}" == "1" ]]; then
@@ -774,6 +807,8 @@ if [[ "${_heal_failed}" == "1" ]]; then
     record_event true "applied generation ${GEN_NAME} (${_degraded_reason})" "\"${GEN_NAME:-unknown}\""
 elif [[ "${_tz_failed}" == "1" ]]; then
     record_event true "applied generation ${GEN_NAME} (${_tz_fail_detail})" "\"${GEN_NAME:-unknown}\""
+elif [[ "${_mirror_limping}" == "1" ]]; then
+    record_event true "applied generation ${GEN_NAME} (root mirror limping: ${_mirror_detail})" "\"${GEN_NAME:-unknown}\""
 else
     record_event false "applied generation ${GEN_NAME}"
 fi

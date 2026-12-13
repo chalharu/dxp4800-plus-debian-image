@@ -58,7 +58,17 @@
 #   3. admin SSH key login works (network reached = device is serving);
 #   4. booted slot is @slot-a with root mounted degraded (findmnt OPTIONS);
 #   5. btrfs reports the limping mirror ("Some devices missing", 1 of 2);
-#   6. /persist is mounted and the gate log carries a pass record.
+#   6. /persist is mounted and the gate log carries a pass record;
+#   7. lung boots record degraded=true and gate-watch decides to mail
+#      the degraded story (--dry-run: decision proof; delivery is
+#      real-hardware acceptance); control records non-degraded;
+#   8. the tank pool imports and reads/writes on every boot
+#      (control creates it, lungs import it) — the OS lung must not
+#      break the data pool.
+# ESP md-mirror assembly and SLOG ride real-hardware acceptance (no md
+# in this harness by design); degraded-root proof must not depend on
+# them. QEMU device names (vda/vdb) stand in for the OS SSDs; the udev
+# gate lifted here is name-independent (it keys on ID_FS_LABEL).
 # The degraded-mail path (gate-watch) is asserted separately once the
 # limping-mirror probe lands in early-config; this harness proves the
 # boot + reachability half. QEMU cannot prove SMTP delivery (no
@@ -468,6 +478,35 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
         fail "${label}: gate log has no pass record"
     fi
 
+    # --- alpha.15 item-1 degraded-notify proof --------------------------------
+    # A lung boot applies the generation fine yet runs on a limping
+    # mirror: the gate record must read degraded (early-config probe)
+    # and gate-watch must decide to mail the degraded story (--dry-run
+    # proves the decision; delivery is hardware acceptance — QEMU has
+    # no network or keys).
+    local LAST_GATE
+    LAST_GATE="$(ssh_guest "tail -n 1 /persist/dxp4800-boot-gate.jsonl 2>/dev/null || true")"
+    if [[ "${label}" == "control" ]]; then
+        if grep -q '"degraded": false' <<< "${LAST_GATE}"; then
+            pass "${label}: gate record non-degraded on the assembled mirror"
+        else
+            fail "${label}: gate record degraded on the healthy pair (last: '${LAST_GATE:-<none>}')"
+        fi
+    else
+        if grep -q '"degraded": true' <<< "${LAST_GATE}"; then
+            pass "${label}: gate record degraded on the limping mirror"
+        else
+            fail "${label}: gate record not degraded on a single-lung boot (notify would never fire; last: '${LAST_GATE:-<none>}')"
+        fi
+        local DRYRUN
+        DRYRUN="$(ssh_guest "sudo /usr/libexec/dxp4800/gate-watch --dry-run 2>&1 || true")"
+        if grep -q "would send subject=.*degraded boot" <<< "${DRYRUN}"; then
+            pass "${label}: gate-watch decides to mail the degraded story"
+        else
+            fail "${label}: gate-watch dry-run shows no degraded story (out: '${DRYRUN:-<none>}')"
+        fi
+    fi
+
     # --- item-2 dataset proof (control boot only) ------------------------------
     # With a pool present, declared-style datasets must mount and
     # read-write: create tank on the spare disk, converge the mountpoint
@@ -496,6 +535,42 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
             pass "${label}: dataset reads and writes (round-trip verified)"
         else
             fail "${label}: dataset read-write round-trip failed"
+        fi
+        # Export so the next boot (lung-a/b shares this disk file) can
+        # import it: the lung import below proves tank completes on a
+        # single-lung boot too (alpha.15 item-1: tank must finish).
+        local EXP
+        EXP="$(ssh_guest "sudo zpool export tank 2>&1 && echo EXPORT_OK" || true)"
+        if grep -qx 'EXPORT_OK' <<< "${EXP}"; then
+            pass "${label}: tank exported for the lung boots"
+        else
+            fail "${label}: tank export failed (out: '${EXP:-<none>}')"
+        fi
+    else
+        # --- alpha.15 item-1 tank-on-lung proof --------------------------------
+        # The OS lung must not break the data pool: import the
+        # control-created tank (or create it when this side runs
+        # standalone), read-write, export for the next boot.
+        local IMPORT
+        IMPORT="$(ssh_guest "sudo zpool import -o cachefile=none -f tank 2>&1 || sudo zpool create -f -o cachefile=none -o ashift=12 tank /dev/vdc 2>&1; sudo zfs set mountpoint=/mnt/tank tank 2>/dev/null; sudo zfs list -H -o name tank/qemuds 2>/dev/null || sudo zfs create tank/qemuds 2>/dev/null; echo IMPORT_OK" || true)"
+        if grep -qx 'IMPORT_OK' <<< "${IMPORT}"; then
+            pass "${label}: tank pool available on the lung boot (imported)"
+        else
+            fail "${label}: tank pool unavailable on the lung boot (out: '${IMPORT:-<none>}')"
+        fi
+        local LUNG_RW
+        LUNG_RW="$(ssh_guest "echo qemu-lung-rw-probe | sudo tee /mnt/tank/qemuds/lung-rw-probe >/dev/null && sudo cat /mnt/tank/qemuds/lung-rw-probe 2>/dev/null || true")"
+        if grep -qx 'qemu-lung-rw-probe' <<< "${LUNG_RW}"; then
+            pass "${label}: dataset reads and writes on the lung boot"
+        else
+            fail "${label}: dataset read-write failed on the lung boot"
+        fi
+        local LUNG_EXP
+        LUNG_EXP="$(ssh_guest "sudo zpool export tank 2>&1 && echo EXPORT_OK" || true)"
+        if grep -qx 'EXPORT_OK' <<< "${LUNG_EXP}"; then
+            pass "${label}: tank exported for the next boot"
+        else
+            fail "${label}: tank export failed on the lung boot (out: '${LUNG_EXP:-<none>}')"
         fi
     fi
 

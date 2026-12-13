@@ -157,6 +157,21 @@ it extracts `.initrd` from the bundled UKI with
 deploying host) and fails loudly when neither source exists — including
 in `--dry-run`, which reports the detected source.
 
+### Why root stays by-label (alpha.15 item-1 decision)
+
+The T2 failure looked like a label-resolution problem but was not:
+the udev readiness gate (`64-btrfs.rules`: `ID_BTRFS_READY==0` →
+`SYSTEMD_READY=0`) kills the device unit for ANY name form — by-label,
+by-uuid, or raw `/dev/vdXn` — because the gate keys on the btrfs
+filesystem (same FSID either way), never on the name. Switching to
+`root=UUID=` would move the same timeout to
+`dev-disk-by\x2duuid-....device` and fix nothing, while costing the
+label's readability and the installer contract (`LABEL=dxp4800-root`
+is stamped by install.sh and matched by the gate-lift rule). So the
+fix lifts the gate for our label
+(`usr/lib/udev/rules.d/65-dxp4800-btrfs-degraded.rules`) and keeps
+`root=LABEL=`. QEMU T2/T3 (both lungs) is the proof.
+
 ## Image contents (thin host)
 
 Kernel (`linux-image-amd64`), systemd + networkd/resolved, systemd-boot
