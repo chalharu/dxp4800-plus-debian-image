@@ -2,7 +2,7 @@
 # QEMU single-lung root test (alpha.15 item-1, T2/T3 acceptance harness).
 #
 # Usage: qemu-degraded-root-test.sh --tar out/dxp4800-host_<ver>.tar.gz
-#        [--sha256 <file|hex>] [--side a|b|both] [--timeout 1500]
+#        [--sha256 <file|hex>] [--side a|b|both|emergency] [--timeout 1500]
 #        [--ssh-port 2225]
 #
 # This is the regression test for the 2026-12-13 hardware T2 finding: with
@@ -40,7 +40,14 @@
 #      disk is also being probed — the exact condition that wedged hw).
 #   b: boot diskB with the same zeroed disk as vdb (mirror case, T3).
 #   both: control boot with diskA+diskB (proves the pair is healthy),
-#      then side a, then side b.
+#      then side a, then side b, then the emergency side (proves
+#      unmanned recovery from an unmountable root).
+#
+# The emergency side (unattended-recovery proof): diskE is diskA with
+# the root member's superblocks destroyed. The boot must reach
+# emergency mode and REBOOT on its own (systemd.emergency_action) —
+# never hang at the root-locked prompt the old rd.emergency left
+# behind (dracut-only, proven ignored by the T2 serial).
 #
 # Passes per side iff ALL hold:
 #   1. boot-complete marker on serial (unmanned completion, no emergency);
@@ -85,8 +92,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "${TAR}" && -f "${TAR}" ]] || { echo "error: --tar <slot tarball> is required" >&2; exit 2; }
-[[ "${SIDE}" == a || "${SIDE}" == b || "${SIDE}" == both ]] \
-    || { echo "error: --side must be a, b, or both" >&2; exit 2; }
+[[ "${SIDE}" == a || "${SIDE}" == b || "${SIDE}" == both || "${SIDE}" == emergency ]] \
+    || { echo "error: --side must be a, b, both, or emergency" >&2; exit 2; }
 command -v qemu-system-x86_64 >/dev/null || { echo "error: qemu-system-x86_64 missing" >&2; exit 1; }
 command -v sfdisk >/dev/null || { echo "error: sfdisk missing" >&2; exit 1; }
 command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing (package btrfs-progs)" >&2; exit 1; }
@@ -309,6 +316,18 @@ done
 "${SUDO[@]}" losetup -d "${LOOPA}"; LOOPA=""
 "${SUDO[@]}" losetup -d "${LOOPB}"; LOOPB=""
 
+# Emergency-recovery disk (alpha.15 item-1, unattended-recovery proof):
+# a copy of diskA with the root member's superblocks destroyed (first
+# 128M of p2: primary at 64K plus the 64M mirror; GPT + ESP p1 are
+# untouched so the UKI still loads). Root is unmountable -> the boot
+# must reach emergency and REBOOT on its own (systemd.emergency_action)
+# instead of hanging at a locked-root prompt (the old rd.emergency is
+# dracut-only and proven ignored). p2 starts at 513M (512M ESP after
+# the 1M alignment gap + 2048-sector alignment).
+EMERGENCY_DISK="${WORK}/diskE.raw"
+cp --reflink=auto "${DISKA}" "${EMERGENCY_DISK}"
+dd if=/dev/zero of="${EMERGENCY_DISK}" bs=1M seek=513 count=128 conv=notrunc status=none
+
 FAILURES=0
 fail() { echo "FAIL: $*"; FAILURES=$((FAILURES+1)); }
 pass() { echo "PASS: $*"; }
@@ -472,12 +491,67 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
     stop_qemu "${label}"
 }
 
+# --- emergency verdicts (unmountable root must reboot unmanned) ------------
+boot_emergency() { # $1 = label; $2 = broken disk; $3 = witness disk
+    local label="$1" disk1="$2" disk2="$3"
+    SERIAL_LOG="${WORK}/serial-${label}.log"
+    echo "booting ${label}: vda=$(basename "${disk1}") vdb=$(basename "${disk2}") vdc=tankdisk (deadline ${TIMEOUT}s)"
+    rm -f "${WORK}/OVMF_VARS-${label}.fd"
+    cp "${WORK}/OVMF_VARS.fd" "${WORK}/OVMF_VARS-${label}.fd"
+    # shellcheck disable=SC2086
+    qemu-system-x86_64 \
+        -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
+        -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
+        -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS-${label}.fd" \
+        -drive "file=${disk1},format=raw,if=virtio" \
+        -drive "file=${disk2},format=raw,if=virtio" \
+        -drive "file=${TANKDISK},format=raw,if=virtio" \
+        -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22" \
+        -device virtio-net-pci,netdev=net0 \
+        -nographic -serial "file:${SERIAL_LOG}" \
+        -no-reboot &
+    QEMU_PID=$!
+
+    local START="${SECONDS}"
+    while true; do
+        if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+            echo "qemu exited on its own after $((SECONDS - START))s (guest rebooted)"
+            break
+        fi
+        if (( SECONDS - START >= TIMEOUT )); then
+            echo "deadline reached with the guest still running (hung prompt?)"
+            break
+        fi
+        sleep "${POLL_INTERVAL}"
+    done
+
+    if grep -qF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
+        fail "${label}: boot-complete marker present on an unmountable root (impossible?)"
+    else
+        pass "${label}: no boot-complete marker on the broken root (expected)"
+    fi
+    if grep -qF "${EMERGENCY_NEEDLE}" "${SERIAL_LOG}" 2>/dev/null; then
+        pass "${label}: emergency mode reached (unmountable root detected)"
+    else
+        fail "${label}: emergency mode never reached (see serial)"
+    fi
+    if kill -0 "${QEMU_PID}" 2>/dev/null; then
+        fail "${label}: guest still runs at the deadline (locked prompt hung instead of rebooting)"
+    else
+        pass "${label}: guest rebooted on its own (unmanned recovery, no locked prompt)"
+    fi
+
+    stop_qemu "${label}"
+}
+
 case "${SIDE}" in
     both) boot_side control "${DISKA}" "${DISKB}"
           boot_side lung-a "${DISKA}" "${WIPED}"
-          boot_side lung-b "${DISKB}" "${WIPED}" ;;
+          boot_side lung-b "${DISKB}" "${WIPED}"
+          boot_emergency emergency "${EMERGENCY_DISK}" "${WIPED}" ;;
     a) boot_side lung-a "${DISKA}" "${WIPED}" ;;
     b) boot_side lung-b "${DISKB}" "${WIPED}" ;;
+    emergency) boot_emergency emergency "${EMERGENCY_DISK}" "${WIPED}" ;;
 esac
 
 if (( FAILURES > 0 )); then
