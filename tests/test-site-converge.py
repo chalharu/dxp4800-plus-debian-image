@@ -1735,18 +1735,36 @@ class ConvergeCase(unittest.TestCase):
                             fh.read(),
                             f"{name} body must stay monotonic (build gate re-verifies)",
                         )
-        # Review 12, item-2: the production roots cover the generator
-        # output and vendor paths — a regression to a timers.target-
+        # Review 12, item-2 + review 13, item-1: the production roots
+        # cover the FULL system unit search path (control/transient/
+        # generator.early/system/attached/generator//usr/local/lib/
+        # /usr/lib/generator.late) — a regression to a timers.target-
         # only scan fails here.
-        self.assertIn("/run/systemd/generator", _sc._WANTS_SYSTEM_ROOTS)
-        self.assertIn("/usr/local/lib/systemd/system", _sc._WANTS_SYSTEM_ROOTS)
+        for _root in (
+            "/etc/systemd/system.control",
+            "/run/systemd/system.control",
+            "/run/systemd/transient",
+            "/run/systemd/generator.early",
+            "/etc/systemd/system",
+            "/etc/systemd/system.attached",
+            "/run/systemd/system",
+            "/run/systemd/system.attached",
+            "/run/systemd/generator",
+            "/usr/local/lib/systemd/system",
+            "/usr/lib/systemd/system",
+            "/run/systemd/generator.late",
+        ):
+            self.assertIn(_root, _sc._WANTS_SYSTEM_ROOTS)
         self.assertEqual(tuple(_sc._WANTS_SUFFIXES), (".wants", ".requires"))
 
     def test_wants_discovery_lists_enabled_timers(self):
-        # Review 11, item-1 + review 12, item-2: the enablement truth
-        # is mechanical — every *.timer entry under any *.wants or
-        # *.requires dir is discovered, nothing else is, and a missing
-        # dir reads as empty (never loud).
+        # Review 11, item-1 + review 12, item-2 + review 13, item-1:
+        # the enablement truth is mechanical — every *.timer entry
+        # under any *.wants or *.requires dir is discovered, nothing
+        # else is, and a missing dir reads as empty (never loud).
+        # Scope: enablement ENTITIES only — `[Unit] Wants=`/
+        # `Requires=` directives with no on-disk entity are out of
+        # scope by design (documented, not claimed).
         import site_converge as _sc
 
         wants = os.path.join(self.tmp, "timers.target.wants")

@@ -679,6 +679,85 @@ if gate_run "${GATE_BR}"; then
 else
     ok "timer gate fails an unclassified wall-clock via generator output"
 fi
+gate_make_base "${GATE_BR}"
+# Review 13, item-1: unclassified wall-clock via generator.early -> fail
+# (proves the early-generator root is scanned).
+mkdir -p "${GATE_BR}/run/systemd/generator.early/timers.target.wants"
+printf '[Unit]\nDescription=early\n[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/early-wall.timer"
+touch "${GATE_BR}/run/systemd/generator.early/timers.target.wants/early-wall.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails an unclassified wall-clock via generator.early"
+else
+    ok "timer gate fails an unclassified wall-clock via generator.early"
+fi
+gate_make_base "${GATE_BR}"
+# Review 13, item-1: unclassified wall-clock via transient -> fail
+# (proves the transient root is scanned).
+mkdir -p "${GATE_BR}/run/systemd/transient/timers.target.wants"
+printf '[Unit]\nDescription=trans\n[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/trans-wall.timer"
+touch "${GATE_BR}/run/systemd/transient/timers.target.wants/trans-wall.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails an unclassified wall-clock via transient"
+else
+    ok "timer gate fails an unclassified wall-clock via transient"
+fi
+gate_make_base "${GATE_BR}"
+# Review 13, item-2: an ENABLED monotonic timer with a real unit file
+# passes (the tmpfiles exclusion is an entity-backed exclusion).
+touch "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    ok "timer gate passes an enabled monotonic timer with a unit file"
+else
+    bad "timer gate passes an enabled monotonic timer with a unit file"
+fi
+# Review 13, item-2: the same enablement with NO unit file fails
+# (dangling monotonic enablement, never a silent pass).
+rm "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails an enabled monotonic timer with no unit file"
+else
+    ok "timer gate fails an enabled monotonic timer with no unit file"
+fi
+gate_make_base "${GATE_BR}"
+# Review 13, item-2: a directory shadowing the monotonic unit name fails.
+rm "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+mkdir -p "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a directory shadowing a monotonic unit"
+else
+    ok "timer gate fails a directory shadowing a monotonic unit"
+fi
+gate_make_base "${GATE_BR}"
+# Review 13, item-2: a wants-alias (monotonic name symlinking at
+# another unit basename) fails — the target schedule would run under
+# the monotonic name with no nudge cover.
+touch "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+rm "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+ln -s "/usr/lib/systemd/system/dxp4800-led.timer" "${GATE_BR}/etc/systemd/system/timers.target.wants/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a wants-alias monotonic enablement"
+else
+    ok "timer gate fails a wants-alias monotonic enablement"
+fi
+gate_make_base "${GATE_BR}"
+# Review 13, item-3: a regular-file *.wants path fails loudly
+# (never skipped as "not a directory").
+touch "${GATE_BR}/etc/systemd/system/evil.target.wants"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a regular-file enablement path"
+else
+    ok "timer gate fails a regular-file enablement path"
+fi
+gate_make_base "${GATE_BR}"
+# Review 13, item-3: a dangling drop-in symlink fails loudly
+# (never skipped as "absent").
+mkdir -p "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer.d"
+ln -s "/nonexistent-override.conf" "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer.d/override.conf"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a dangling drop-in symlink"
+else
+    ok "timer gate fails a dangling drop-in symlink"
+fi
 rm -rf "${GATE_FIX}" "${GATE_BR}"
 
 echo "== firstboot hostid minting (alpha.9 problem 1) =="
@@ -1276,6 +1355,24 @@ check_grep tests/early-config-fixture.sh 'agree-dev' "fixture proves agreeing de
 check_grep tests/early-config-fixture.sh 'empty-table-umount' "fixture proves an empty mounts table makes umount UNVERIFIABLE (review 11, item-4)"
 check_grep tests/early-config-fixture.sh 'noroot-table-umount' "fixture proves a root-less mounts table makes umount UNVERIFIABLE (review 12, item-5)"
 check_grep tests/early-config-fixture.sh 'ro_rc=0' "remount,rw failure is a single cell (ro restore succeeds, review 11 minor-5)"
+echo "== review 13 (2026-12-13): full unit-path roots, monotonic entity proof, early-specific assert =="
+check_grep updater/site_converge.py 'generator.early' "system roots cover generator.early (review 13, item-1)"
+check_grep updater/site_converge.py 'system.control' "system roots cover system.control (review 13, item-1)"
+check_grep updater/site_converge.py 'transient' "system roots cover transient (review 13, item-1)"
+check_grep updater/site_converge.py 'system.attached' "system roots cover attached (review 13, item-1)"
+check_grep updater/site_converge.py 'generator.late' "system roots cover generator.late (review 13, item-1)"
+check_grep updater/site_converge.py 'out of scope by design' "code states the unit-directive scope limit (review 13, item-1)"
+check_grep builder/mkosi.conf 'out of scope' "mkosi.conf states the unit-directive scope limit (review 13, item-1)"
+check_grep builder/mkosi.finalize 'generator.early' "the build gate scans generator.early (review 13, item-1)"
+check_grep builder/mkosi.finalize 'system.control' "the build gate scans system.control (review 13, item-1)"
+check_grep builder/mkosi.finalize 'generator.late' "the build gate scans generator.late (review 13, item-1)"
+check_grep builder/mkosi.finalize 'is not a directory' "the build gate fails a regular-file enablement path loudly (review 13, item-3)"
+check_grep builder/mkosi.finalize 'dangling symlink' "the build gate fails dangling drop-in symlinks loudly (review 13, item-3)"
+check_grep builder/mkosi.finalize 'is enabled but has no unit file' "the build gate fails an enabled monotonic timer with no unit file (review 13, item-2)"
+check_grep builder/mkosi.finalize 'is a directory at' "the build gate fails a directory shadowing a monotonic unit (review 13, item-2)"
+check_grep builder/mkosi.finalize 'enabled as an alias' "the build gate fails a wants-alias monotonic enablement (review 13, item-2)"
+check_grep tests/qemu-gitops-test.sh 'dxp4800-early-config: fixed effective timezone to Asia/Tokyo via topmount' "gitops boot asserts the early-specific topmount line (review 13, item-3)"
+check_grep tests/test-site-converge.py 'generator.late' "unit test pins the full unit-path roots (review 13, item-1)"
 echo "== review 12 (2026-12-13): monotonic schedule proof, enablement roots, topmount success, root-entry bar =="
 check_grep updater/site_converge.py '_WANTS_SUFFIXES' "enablement scan covers .wants and .requires (review 12, item-2)"
 check_grep updater/site_converge.py '/run/systemd/generator' "system roots cover the systemd generator output (review 12, item-2)"

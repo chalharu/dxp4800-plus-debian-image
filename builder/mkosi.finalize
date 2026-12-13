@@ -101,7 +101,8 @@ if [[ ! -x "${BUILDROOT}/usr/bin/sops" ]]; then
 fi
 echo "finalize: usr/bin/sops present and executable"
 
-# Timer inventory gate (review 11, item-1; review 12, items 1+2+5):
+# Timer inventory gate (review 11, item-1; review 12, items 1+2+5;
+# review 13, items 1+2):
 # runs AFTER `systemctl preset-all` (mkosi Execution Flow, after
 # postinst — see builder/mkosi.conf header), so the scan below sees
 # the REAL enablement the image will boot with — skeleton symlinks
@@ -115,9 +116,22 @@ echo "finalize: usr/bin/sops present and executable"
 # units are verified to carry no OnCalendar in the body or any drop-in
 # (review 12, item-1): a package update or drop-in adding a schedule
 # to a monotonic name fails here instead of stranding a wall-clock
-# timer behind the nudge exclusion. A full inventory dump goes to the
-# build log as the real-image evidence. Only builder/ is visible in
-# the mkosi sandbox, hence the in-builder allow file ($SRCDIR).
+# timer behind the nudge exclusion. Review 13, item-2: an ENABLED
+# monotonic timer must resolve to a real unit file — a dangling
+# enablement (no unit file), a directory shadowing the unit name, a
+# dangling unit symlink, or a wants-alias pointing at another unit
+# fails here instead of passing silently behind the nudge exclusion.
+# Review 13, item-1: both the enablement scan and the unit-file
+# lookup cover the FULL system unit search path (control/transient/
+# generator.early/system/attached/generator//usr/local/lib//usr/lib/
+# generator.late + the /lib compat alias); a *.wants/*.requires path
+# that exists but is not a directory, and a dangling drop-in symlink,
+# fail instead of passing silently. Scope: enablement ENTITIES only —
+# `[Unit] Wants=`/`Requires=` directives with no on-disk entity are
+# not discovered here (stated, not claimed). A full inventory dump
+# goes to the build log as the real-image evidence. Only builder/ is
+# visible in the mkosi sandbox, hence the in-builder allow file
+# ($SRCDIR).
 : "${SRCDIR:?mkosi.finalize must run under mkosi (SRCDIR unset)}"
 python3 - <<"PYEOF"
 import os
@@ -165,15 +179,26 @@ template_bases = {name for name in known if "@." in name}
 
 unit_dirs = []
 for sub in (
+    "etc/systemd/system.control",
+    "run/systemd/system.control",
+    "run/systemd/transient",
+    "run/systemd/generator.early",
     "etc/systemd/system",
+    "etc/systemd/system.attached",
     "run/systemd/system",
+    "run/systemd/system.attached",
     "run/systemd/generator",
     "usr/local/lib/systemd/system",
     "usr/lib/systemd/system",
     "lib/systemd/system",
+    "run/systemd/generator.late",
 ):
     full = os.path.join(buildroot, sub)
-    if os.path.isdir(full) and os.path.realpath(full) not in [
+    try:
+        is_dir = os.path.isdir(full)
+    except OSError as exc:
+        fail(f"cannot stat unit dir {full}: {exc}")
+    if is_dir and os.path.realpath(full) not in [
         os.path.realpath(d) for d in unit_dirs
     ]:
         unit_dirs.append(full)
@@ -190,11 +215,19 @@ for unit_dir in unit_dirs:
             continue
         wants = os.path.join(unit_dir, child)
         try:
-            is_dir = os.path.isdir(wants)
+            st = os.lstat(wants)
+        except FileNotFoundError:
+            continue
         except OSError as exc:
             fail(f"cannot stat enablement dir {wants}: {exc}")
-        if not is_dir:
-            continue
+        import stat as _stat
+
+        if not _stat.S_ISDIR(st.st_mode):
+            fail(
+                f"enablement path {wants} exists but is not a directory "
+                "(a regular-file *.wants/*.requires silently shadows systemd "
+                "enablement — remove it or replace it with a directory first)"
+            )
         try:
             names = sorted(os.listdir(wants))
         except FileNotFoundError:
@@ -231,8 +264,15 @@ def dropin_has_oncalendar(name):
             try:
                 with open(path, encoding="utf-8") as fh:
                     body = fh.read()
-            except FileNotFoundError:
-                continue
+            except FileNotFoundError as exc:
+                # Review 13, item-2/3: listdir just saw this entry —
+                # a dangling drop-in symlink (or a mid-scan deletion)
+                # must fail, never pass silently as "no schedule".
+                try:
+                    os.lstat(path)
+                except OSError:
+                    pass
+                fail(f"drop-in {path} unreadable (dangling symlink?): {exc}")
             except OSError as exc:
                 fail(f"cannot read drop-in {path}: {exc}")
             if oncal_re.search(body) is not None:
@@ -280,11 +320,22 @@ for name in sorted(enabled):
         unclassified_wallclock.append(name)
     else:
         unclassified_monotonic.append(name)
-# Review 12, item-1: a monotonic-classified unit (body or any drop-in
-# across the unit dirs) carrying an OnCalendar is a wall-clock timer
-# hiding behind the nudge exclusion — fail, never pass it through.
-# Drop-ins are checked even for timers not currently enabled: the
-# classification itself must be wall-clock-free.
+# Review 12, item-1 + review 13, item-2: a monotonic-classified
+# unit (body or any drop-in across the unit dirs) carrying an
+# OnCalendar is a wall-clock timer hiding behind the nudge exclusion
+# — fail, never pass it through. Drop-ins are checked even for
+# timers not currently enabled: the classification itself must be
+# wall-clock-free. An ENABLED monotonic timer must additionally
+# resolve to a real unit file: a dangling enablement (no unit file
+# under the monotonic name), a directory shadowing the unit name, a
+# dangling unit symlink, or a wants-alias (`monotonic.timer`
+# symlinking to another unit basename, whose wall-clock schedule
+# would run under the monotonic name with no nudge cover) all fail.
+# A monotonic name with no unit file that is NOT enabled passes with
+# a note (generated timers such as dxp4800-tempmon.timer exist only
+# at runtime, never in the built tree).
+import stat as _stat2
+
 for name in sorted(monotonic):
     cands = [name]
     checked_any = False
@@ -292,17 +343,61 @@ for name in sorted(monotonic):
         for unit_dir in unit_dirs:
             path = os.path.join(unit_dir, cand)
             try:
+                lst = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                fail(f"cannot stat monotonic unit {path}: {exc}")
+            if _stat2.S_ISDIR(lst.st_mode):
+                fail(
+                    f"monotonic-classified {name} is a directory at {path} "
+                    "(unit entity unresolvable — remove the directory or "
+                    "reclassify first)"
+                )
+            try:
                 is_file = os.path.isfile(path)
             except OSError as exc:
                 fail(f"cannot stat monotonic unit {path}: {exc}")
-            if is_file:
-                checked_any = True
-                if unit_file_has_oncalendar(path):
-                    fail(
-                        f"monotonic-classified {name} carries OnCalendar in {path} "
-                        "(reclassify as a nudge target in site_converge.py _TZ_* "
-                        "tables and re-sync the allow file first)"
-                    )
+            if not is_file:
+                # lstat succeeded but the target is not a file:
+                # dangling symlink or special — unverifiable, fail.
+                fail(
+                    f"monotonic-classified {name} has no resolvable unit file "
+                    f"at {path} (dangling symlink?)"
+                )
+            checked_any = True
+            if unit_file_has_oncalendar(path):
+                fail(
+                    f"monotonic-classified {name} carries OnCalendar in {path} "
+                    "(reclassify as a nudge target in site_converge.py _TZ_* "
+                    "tables and re-sync the allow file first)"
+                )
+    # Wants-alias check for enabled monotonic timers: the enablement
+    # entry itself must not point at another unit basename.
+    if name in enabled:
+        for wants_dir in enabled[name]:
+            entry = os.path.join(wants_dir, name)
+            try:
+                if os.path.islink(entry):
+                    target = os.readlink(entry)
+                    if os.path.basename(target.rstrip("/")) not in (name,):
+                        # Template-instance form (name@tank.timer) keeps
+                        # its own basename, so any other basename is an
+                        # alias hiding the target's schedule.
+                        if not (
+                            "@" in name
+                            and os.path.basename(target.rstrip("/")).startswith(
+                                f"{name.partition('@')[0]}@"
+                            )
+                        ):
+                            fail(
+                                f"monotonic-classified {name} enabled as an alias "
+                                f"({entry} -> {target}): the target's schedule would "
+                                "run under the monotonic name with no nudge cover "
+                                "(reclassify as a nudge target or drop the alias first)"
+                            )
+            except OSError as exc:
+                fail(f"cannot read enablement link {entry}: {exc}")
     hits = dropin_has_oncalendar(name)
     if hits:
         fail(
@@ -312,8 +407,14 @@ for name in sorted(monotonic):
         )
     if checked_any:
         print(f"finalize:   monotonic {name} verified wall-clock-free")
+    elif name in enabled:
+        fail(
+            f"monotonic-classified {name} is enabled but has no unit file in "
+            "the image (dangling enablement — classify the real schedule in "
+            "site_converge.py _TZ_* tables or drop the enablement first)"
+        )
     else:
-        print(f"finalize:   monotonic {name} has no unit file in the image (nothing to verify)")
+        print(f"finalize:   monotonic {name} not enabled, nothing to verify")
 print("finalize: image timer inventory (post preset-all):")
 print(f"finalize:   enabled wall-clock (classified): {sorted(wallclock_ok)}")
 print(f"finalize:   enabled monotonic (classified): {sorted(monotonic_ok)}")

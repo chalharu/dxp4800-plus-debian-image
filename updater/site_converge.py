@@ -120,16 +120,18 @@ REJECTED_BASE_FILE = "rejected-base.json"
 # pending entry force the nudge instead of skipping it.
 TZ_REZONE_PENDING_FILE = "tz-rezone-pending.json"
 
-# Review 9, item-1 + review 11, item-1 + review 12, item-2: TZ re-zone
-# targets = every wall-clock (OnCalendar) timer the host can run.
+# Review 9, item-1 + review 11, item-1 + review 12, item-2 +
+# review 13, item-1: TZ re-zone targets = every wall-clock
+# (OnCalendar) timer the host can run via an enablement entity.
 # Declaration-generated timers come from site_generate.gen_timers();
 # image-bundled static timers ship in site-services/units/*.timer AND
 # are enabled through the skeleton enablement links
 # (builder/mkosi.skeleton/etc/systemd/system/timers.target.wants/ —
 # our site generator's /run/systemd/system/timers.target.wants links
 # carry the generated ones at runtime; the runtime scan covers every
-# *.wants/*.requires dir under the system roots, not timers.target
-# alone). Distro-bundled (Debian package) wall-clock timers are listed
+# *.wants/*.requires dir under the full unit search path roots, not
+# timers.target alone; `[Unit] Wants=`/`Requires=` directives with no
+# enablement entity are out of scope by design). Distro-bundled (Debian package) wall-clock timers are listed
 # in _TZ_DISTRO_WALLCLOCK_TARGETS below. The list below is pinned by
 # the nudge-correspondence unit test (generated set + static OnCalendar
 # set + skeleton wants entities + distro targets, minus the monotonic
@@ -339,23 +341,43 @@ def _tz_scan_wants_dir(wants: str, found: set[str]) -> None:
 
 
 # System enablement roots: every *.wants/*.requires dir under these is
-# scanned (review 11, item-1; review 12, item-2). Timers are not always
+# scanned (review 11, item-1; review 12, item-2; review 13, item-1).
+# The roots are the full systemd system unit search path
+# (`systemd-analyze unit-paths`: system.control, transient,
+# generator.early, system, system.attached, generator,
+# /usr/local/lib, /usr/lib, generator.late — plus the /lib compat
+# alias, deduped by realpath at the scan site). Timers are not always
 # wanted by timers.target (mdadm's mdcheck pair is
 # WantedBy=mdmonitor.service, so a timers.target.wants-only scan would
 # miss them); systemd's own generators emit into
-# /run/systemd/generator, vendor units may live under
-# /usr/local/lib/systemd/system, and a timer pulled via Requires=
-# lives under *.requires — all of these are scanned. Our site
-# generator links into /run/systemd/system/timers.target.wants (see
-# builder/mkosi.skeleton/usr/lib/systemd/system-generators/
+# /run/systemd/generator (.early/.late flank the system/generator
+# dirs), transient/system.control carry ephemeral and masked-hook
+# state, attached dirs carry portable attachments, vendor units may
+# live under /usr/local/lib/systemd/system, and a timer pulled via
+# Requires= lives under *.requires — all of these are scanned. Our
+# site generator links into /run/systemd/system/timers.target.wants
+# (see builder/mkosi.skeleton/usr/lib/systemd/system-generators/
 # dxp4800-site-generator), which is the /run/systemd/system entry
 # below — not an unlisted generator path.
+# Scope note (review 13, item-1): this scan covers ENABLEMENT
+# ENTITIES (*.wants/*.requires entries) across the path above. A
+# timer pulled only via a `[Unit] Wants=`/`Requires=` directive inside
+# another unit (no enablement entity on disk) is NOT discovered here
+# and NOT fail-closed by the build gate — the "mechanical" claim below
+# is strictly about enablement entities, never about unit directives.
 _WANTS_SYSTEM_ROOTS = (
+    "/etc/systemd/system.control",
+    "/run/systemd/system.control",
+    "/run/systemd/transient",
+    "/run/systemd/generator.early",
     "/etc/systemd/system",
+    "/etc/systemd/system.attached",
     "/run/systemd/system",
+    "/run/systemd/system.attached",
     "/run/systemd/generator",
     "/usr/local/lib/systemd/system",
     "/usr/lib/systemd/system",
+    "/run/systemd/generator.late",
 )
 _WANTS_SUFFIXES = (".wants", ".requires")
 
@@ -363,17 +385,18 @@ _WANTS_SUFFIXES = (".wants", ".requires")
 def _tz_wants_timer_names(
     wants_dirs: list[str] | tuple[str, ...] | None = None,
 ) -> set[str]:
-    """Enabled timer names from systemd enablement entities (review 11+12).
+    """Enabled timer names from systemd enablement entities (review 11-13).
 
     The mechanical enablement truth: every *.timer entry under any
-    *.wants/*.requires dir in the system roots (/etc for skeleton +
-    preset + admin enablement, /run/systemd/system for our site
-    generator + runtime, /run/systemd/generator for systemd's own
-    generators, /usr/local/lib + /usr/lib for vendor static links)
-    names an enabled timer — regardless of WHICH target or service
-    pulls it. A new timer enabled through any of these paths is
-    discovered here — the re-zone set can never drift behind the
-    enablement.
+    *.wants/*.requires dir in the system roots (the full unit search
+    path: /etc + /run control/transient/generator.early/system/
+    attached/generator + /usr/local/lib + /usr/lib +
+    generator.late) names an enabled timer — regardless of WHICH
+    target or service pulls it. A new timer enabled through any of
+    these paths is discovered here — the re-zone set tracks the
+    enablement entities (it cannot see timers pulled only via
+    `[Unit] Wants=`/`Requires=` directives with no on-disk
+    enablement entity; see the _WANTS_SYSTEM_ROOTS scope note).
     wants_dirs is a test seam: each entry is scanned for *.timer
     files directly AND for *.wants/*.requires children (so both a
     fixture wants dir and a system root work). Production (None)

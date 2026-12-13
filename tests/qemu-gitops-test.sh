@@ -220,7 +220,8 @@ P1="${LOOP}p1"; P2="${LOOP}p2"
 # mismatch (review 12, item-3): the harness declaration uses
 # Asia/Tokyo while the slot bakes Europe/London, so the first boot
 # must repair the effective zone through the top-level rewrite — the
-# early-config success branch (_rc=0, "via topmount") is proven on a
+# early-config success branch (_rc=0, "dxp4800-early-config: fixed
+# effective timezone to Asia/Tokyo via topmount") is proven on a
 # real boot with real readlink/cmp (no stubs), not just the degraded
 # paths the fixtures cover. The canonical zone always comes from the
 # generation; the seed is only the initial value for diskless boots.
@@ -570,12 +571,15 @@ wait_boot_count 1 "${TIMEOUT}" || exit 1
 grep -qF "${EARLY_APPLIED}" "${SERIAL_LOG}" \
     || { echo "FAIL: early-config did not apply the generation on boot 1" >&2; exit 1; }
 echo "PASS: early-config applied the converged generation"
-# Review 12, item-3: the bake (Europe/London) deliberately mismatches
-# the generation (Asia/Tokyo), so boot 1 must take the topmount
-# success branch — proven on serial with real readlink/cmp (no
-# stubs), plus the live read-back below. A bake-matching boot would
-# ride the already-correct path and prove nothing.
-grep -qF "via topmount" "${SERIAL_LOG}" \
+# Review 12, item-3 + review 13, item-3: the bake (Europe/London)
+# deliberately mismatches the generation (Asia/Tokyo), so boot 1 must
+# take the topmount success branch — proven on serial with real
+# readlink/cmp (no stubs), plus the live read-back below. The assert
+# names the early-config-specific line (not a bare "via topmount"
+# substring: converge's own topmount message could otherwise satisfy
+# it over a future journal-forwarding serial). A bake-matching boot
+# would ride the already-correct path and prove nothing.
+grep -qF "dxp4800-early-config: fixed effective timezone to Asia/Tokyo via topmount" "${SERIAL_LOG}" \
     || { echo "FAIL: early-config topmount success not proven on boot 1 (bake Europe/London -> generation Asia/Tokyo must rewrite via topmount)" >&2; exit 1; }
 echo "PASS: early-config topmount success proven on boot 1 (bake mismatch healed via topmount)"
 if grep -qF "rdering cycle" "${SERIAL_LOG}"; then
