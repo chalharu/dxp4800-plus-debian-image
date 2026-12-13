@@ -702,7 +702,7 @@ command -v ukify >/dev/null 2>&1 || { echo "FAIL: scenario 9c — ukify missing 
 tr -d '\0' < "${WORK}/slot9c.osrel" > "${WORK}/slot9c.osrel.clean"
 mv "${WORK}/slot9c.osrel.clean" "${WORK}/slot9c.osrel"
 [[ -s "${WORK}/slot9c.osrel" ]] || { echo "FAIL: scenario 9c — extracted os-release is empty" >&2; exit 1; }
-_PANIC_CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=tty0 console=ttyS0,115200n8 rd.emergency=reboot panic=5 rdinit=/does-not-exist"
+_PANIC_CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=tty0 console=ttyS0,115200n8 systemd.emergency_action=reboot panic=5 rdinit=/does-not-exist"
 "${SUDO[@]}" ukify build --linux="${_PANIC_KERNEL}" --initrd="${_PANIC_INITRD}" --cmdline="${_PANIC_CMDLINE}" \
     --os-release="@${WORK}/slot9c.osrel" --output="${WORK}/slot9c-panic.efi" \
     || { echo "FAIL: scenario 9c — ukify panic rebuild failed" >&2; exit 1; }

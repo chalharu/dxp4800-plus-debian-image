@@ -390,13 +390,20 @@ else
 fi
 # Pre-userspace failure coverage (rollback scenario B): the UKI embeds the
 # initrd, so a broken slot root (or initrd) fails in initrd emergency or a
-# kernel panic — both before boot-complete can run. rd.emergency=reboot
-# turns an initrd emergency shell into a reboot (otherwise it prompts
-# forever on serial), and panic=60 reboots 60s after a panic; either way
+# kernel panic — both before boot-complete can run.
+# systemd.emergency_action=reboot turns ANY emergency shell (initrd or
+# main system) into a reboot (otherwise it prompts forever on a console
+# nobody can use — root is locked by design, so a prompt is a wedge, not
+# a rescue). panic=60 reboots 60s after a panic; either way
 # systemd-boot's attempt counter advances and the loader falls back.
 # (An oops is deliberately NOT escalated: oops=panic would reboot-loop a
 # blessed slot on a flaky driver with no counter to stop it.)
-CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=${TARGET_SUBVOL},degraded ro console=tty0 console=ttyS0,115200n8 rd.emergency=reboot panic=60"
+# NOTE on rd.emergency=reboot (dracut-only): our initrd is mkosi's
+# systemd-native initrd, which ignores rd.emergency — proven by the
+# alpha.15 T2 QEMU boot (emergency.service started and prompted despite
+# rd.emergency=reboot on the cmdline). systemd.emergency_action is the
+# systemd-native equivalent both initrd and main-system systemd honor.
+CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=${TARGET_SUBVOL},degraded ro console=tty0 console=ttyS0,115200n8 systemd.emergency_action=reboot panic=60"
 # Site/test hook for extra kernel parameters (appended verbatim). The image
 # default stays untouched; e.g. QEMU harnesses blacklist the virtual
 # CD-ROM here (its empty-media probes stall udev coldplug past the device
