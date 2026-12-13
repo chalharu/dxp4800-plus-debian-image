@@ -569,8 +569,13 @@ fi
 # and should be mounted. A missing mountpoints file means no
 # declaration: skip, never fail.
 if [[ -f /run/dxp4800/mountpoints ]]; then
-    if command -v zpool >/dev/null 2>&1 \
-        && zpool list -H -o name 2>/dev/null | grep -q .; then
+    _pool_names=""
+    if command -v zpool >/dev/null 2>&1; then
+        # Capture-then-test (never a live pipe into grep -q: SIGPIPE
+        # under pipefail reads as failure, cf. the SC2337 ban).
+        _pool_names="$(zpool list -H -o name 2>/dev/null || true)"
+    fi
+    if [[ -n "${_pool_names}" ]]; then
         unmounted=""
         while read -r mp || [[ -n "${mp:-}" ]]; do
             [[ -z "${mp:-}" || "${mp}" == \#* ]] && continue

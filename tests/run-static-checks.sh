@@ -1719,7 +1719,7 @@ check_grep updater/site_converge.py 'skipped in fixture' "the fixture generator 
 check_grep updater/site_converge.py '"HOSTNAME": data' "converge passes the declared hostname explicitly (addendum16, item-6)"
 check_grep updater/update.sh 'HOSTNAME=""' "the deployer never inherits an ambient HOSTNAME (addendum16, item-6)"
 echo "== boot gate declared-mountpoint pins (alpha.15 item-2) =="
-check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'declared mountpoint(s) not mounted' "gate fails unmounted declared mountpoints (alpha.15 item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'declared mountpoint\(s\) not mounted' "gate fails unmounted declared mountpoints (alpha.15 item-2)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'no ZFS pools present, skipping' "gate skips mountpoint verification with no pools (alpha.15 item-2)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'GEN_DIR}/mountpoints' "early-config replays declared mountpoints (alpha.15 item-2)"
 check_grep tests/qemu-degraded-root-test.sh 'qemu-dataset-rw-probe' "degraded-root test proves datasets mount and read-write (alpha.15 item-2)"
