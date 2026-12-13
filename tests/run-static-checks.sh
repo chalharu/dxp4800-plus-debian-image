@@ -1235,11 +1235,6 @@ else
     rm -rf "${MP_TDIR}" "${MP_PERSIST}"
 fi
 
-echo "== boot gate declared-mountpoint pins (alpha.15 item-2) =="
-check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'declared mountpoint(s) not mounted' "gate fails unmounted declared mountpoints (alpha.15 item-2)"
-check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'no ZFS pools present, skipping' "gate skips mountpoint verification with no pools (alpha.15 item-2)"
-check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'GEN_DIR}/mountpoints' "early-config replays declared mountpoints (alpha.15 item-2)"
-
 echo "== LED controller instantiate (alpha.15 item-4, no sudo needed) =="
 # Fixture sysfs: the I801 adapter is found by name and the client is
 # instantiated; without one the script skips quietly (QEMU); with LEDs
@@ -1723,6 +1718,10 @@ check_grep updater/site_converge.py 'runtime unit sync unavailable' "a missing g
 check_grep updater/site_converge.py 'skipped in fixture' "the fixture generator skip is visible (addendum16, minor)"
 check_grep updater/site_converge.py '"HOSTNAME": data' "converge passes the declared hostname explicitly (addendum16, item-6)"
 check_grep updater/update.sh 'HOSTNAME=""' "the deployer never inherits an ambient HOSTNAME (addendum16, item-6)"
+echo "== boot gate declared-mountpoint pins (alpha.15 item-2) =="
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'declared mountpoint(s) not mounted' "gate fails unmounted declared mountpoints (alpha.15 item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'no ZFS pools present, skipping' "gate skips mountpoint verification with no pools (alpha.15 item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'GEN_DIR}/mountpoints' "early-config replays declared mountpoints (alpha.15 item-2)"
 check_grep builder/mkosi.finalize 'fold_continuations' "the gate folds continued OnCalendar lines (addendum16, item-2)"
 check_grep updater/site_converge.py '_tz_fold_continuations' "the runtime folds continued OnCalendar lines (addendum16, item-2)"
 check_grep builder/mkosi.finalize 'realpath\(p\) == "/dev/null"' "the gate resolves masks instead of string-matching (addendum16, item-5)"
