@@ -2176,8 +2176,8 @@ else
     ok "autoreboot unit has no [Install] section (OnFailure activation only)"
 fi
 check_grep updater/update.sh 'rd.emergency=reboot panic=60' "updater bakes the pre-userspace reboot path into slot cmdlines"
-check_grep updater/update.sh 'console=ttyS0,115200n8 console=tty0' "slot cmdlines keep serial AND screen consoles (alpha.15 item-1)"
-check_grep builder/mkosi.conf 'console=ttyS0,115200n8 console=tty0' "raw image cmdline keeps serial AND screen consoles (alpha.15 item-1)"
+check_grep updater/update.sh 'console=tty0 console=ttyS0,115200n8' "slot cmdlines keep serial AND screen consoles (alpha.15 item-1)"
+check_grep builder/mkosi.conf 'console=tty0 console=ttyS0,115200n8' "raw image cmdline keeps serial AND screen consoles (alpha.15 item-1)"
 check_grep docs/boot-gate-events.md 'auto_reboot_scheduled' "event record documents the scheduled-reboot flag"
 check_grep docs/boot-gate-events.md 'tries_remaining' "event record documents remaining tries"
 check_grep docs/update-rollback.md 'Which mechanism covers which failure phase' "rollback docs carry the failure-phase coverage table"

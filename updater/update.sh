@@ -396,7 +396,7 @@ fi
 # systemd-boot's attempt counter advances and the loader falls back.
 # (An oops is deliberately NOT escalated: oops=panic would reboot-loop a
 # blessed slot on a flaky driver with no counter to stop it.)
-CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=${TARGET_SUBVOL},degraded ro console=ttyS0,115200n8 console=tty0 rd.emergency=reboot panic=60"
+CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=${TARGET_SUBVOL},degraded ro console=tty0 console=ttyS0,115200n8 rd.emergency=reboot panic=60"
 # Site/test hook for extra kernel parameters (appended verbatim). The image
 # default stays untouched; e.g. QEMU harnesses blacklist the virtual
 # CD-ROM here (its empty-media probes stall udev coldplug past the device
