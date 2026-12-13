@@ -91,7 +91,8 @@ names and the generation-ordered names — so a stale file can neither match
 the loader glob nor sort as a good entry (a stale plain-name file would
 match the loader default glob and boot an old kernel — or bypass boot
 counting), builds `/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi` with ukify
-(`... rootflags=subvol=@slot-<x>,degraded ro`, `<gen>` is the per-deploy
+(`... rootflags=subvol=@slot-<x>,degraded ro console=ttyS0,115200n8
+console=tty0 ...`, `<gen>` is the per-deploy
 generation: max generation on the ESP + 1; the UKI version is
 `<image-ver>.g<gen>` so the loader version-sort orders every deploy strictly
 newer, including same-version redeploys — see Rollback below), sets

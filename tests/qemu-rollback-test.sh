@@ -604,7 +604,7 @@ scenario_b() {
     mv "${WORK}/slot-b.osrel.clean" "${WORK}/slot-b.osrel"
     [[ -s "${WORK}/slot-b.osrel" ]] \
         || { fail "scenario B: extracted os-release is empty"; return 0; }
-    CMDLINE_B="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=ttyS0,115200n8 rd.emergency=reboot panic=5 rdinit=/does-not-exist"
+    CMDLINE_B="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=ttyS0,115200n8 console=tty0 rd.emergency=reboot panic=5 rdinit=/does-not-exist"
     "${SUDO[@]}" ukify build --linux="${KERNEL}" --initrd="${INITRD}" --cmdline="${CMDLINE_B}" \
         --os-release="@${WORK}/slot-b.osrel" \
         --output="${WORK}/slot-b-panic.efi" \
