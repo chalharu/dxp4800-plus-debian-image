@@ -1100,6 +1100,24 @@ STUBEOF
     _last_gate="$(tail -n 1 "${GATE_LOG}")"
     grep -q '"degraded": true' <<< "${_last_gate}" \
         || fail "empty-table-umount: gate log must stay degraded-visible"
+    # 33. same reachability, but the mounts table has entries and no /
+    # root (review 12, item-5: garbage single line, truncated read):
+    # "mp not listed" proves nothing over it — UNVERIFIABLE loud.
+    printf 'garbage line without a root entry here\n' > "${TMP}/proc-mounts-noroot"
+    export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts-noroot"
+    : > "${TMP}/stub-calls"
+    rm -rf "${RUN}"
+    mkdir -p "${RUN}"
+    "${EARLY}" > "${TMP}/out33" 2>&1 || fail "noroot-table-umount: boot must not fail"
+    grep -q "UNVERIFIABLE" "${TMP}/out33" \
+        || fail "noroot-table-umount: no loud unverifiable note over the root-less table"
+    grep -q "no / entry" "${TMP}/out33" \
+        || fail "noroot-table-umount: note must name the missing root entry"
+    grep -q "FAILED to fix effective timezone Asia/Tokyo" "${TMP}/out33" \
+        || fail "noroot-table-umount: repair must read FAILED"
+    _last_gate="$(tail -n 1 "${GATE_LOG}")"
+    grep -q '"degraded": true' <<< "${_last_gate}" \
+        || fail "noroot-table-umount: gate log must stay degraded-visible"
     export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts"
     export DXP4800_ETC_LOCALTIME="${TMP}/etc-localtime"
     unset DXP4800_CMDLINE

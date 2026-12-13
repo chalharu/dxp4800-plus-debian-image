@@ -572,7 +572,7 @@ OSREL_TMP=""
 # possibly still-mounted topmount).
 verify_top_umount() { # $1 = mountpoint: retry, lazy, prove gone
     local mp="$1" um_err="" ok=0
-    local _try listed awk_out awk_rc table_lines
+    local _try listed awk_out awk_rc table_lines has_root
     for _try in 1 2; do
         if um_err="$(umount "${mp}" 2>&1)"; then
             ok=1
@@ -587,6 +587,7 @@ verify_top_umount() { # $1 = mountpoint: retry, lazy, prove gone
     awk_out="$(awk -v mp="${mp}" '$2 == mp {hit=$2} END {print hit}' /proc/mounts 2>/dev/null)"
     awk_rc=$?
     table_lines="$(awk 'NF>=4 {count++} END {print count+0}' /proc/mounts 2>/dev/null)"
+    has_root="$(awk '$2 == "/" {found=1} END {print found+0}' /proc/mounts 2>/dev/null)"
     if [[ -n "${listed}" || -n "${awk_out}" ]]; then
         echo "error: top-level mount at ${mp} still mounted after umount (slot left writable via ${mp}; last: ${um_err:0:160})" >&2
         return 1
@@ -595,13 +596,17 @@ verify_top_umount() { # $1 = mountpoint: retry, lazy, prove gone
         echo "error: top-level umount at ${mp} UNVERIFIABLE (/proc/mounts unreadable; last: ${um_err:0:160})" >&2
         return 1
     fi
-    # Review 11, item-4: the gone-proof ("mp not listed") needs a
-    # readable table WITH entries as its premise — an empty table
-    # proves nothing (a failed umount over an empty table used to
-    # read as "gone"). Unverifiable fails the deploy, never rides
-    # silently into a sealed slot.
+    # Review 11, item-4 + review 12, item-5: the gone-proof needs a
+    # readable table WITH entries AND the / root entry — an empty
+    # table, or a table with no / (garbage single line, truncated
+    # read), proves nothing. Unverifiable fails the deploy, never
+    # rides silently into a sealed slot.
     if [[ -z "${listed}" && "${table_lines:-0}" == "0" ]]; then
         echo "error: top-level umount at ${mp} UNVERIFIABLE (/proc/mounts empty — no entries parsed; last: ${um_err:0:160})" >&2
+        return 1
+    fi
+    if [[ -z "${listed}" && "${has_root:-0}" != "1" ]]; then
+        echo "error: top-level umount at ${mp} UNVERIFIABLE (/proc/mounts has no / entry — table unparseable; last: ${um_err:0:160})" >&2
         return 1
     fi
     return 0

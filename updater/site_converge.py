@@ -120,16 +120,18 @@ REJECTED_BASE_FILE = "rejected-base.json"
 # pending entry force the nudge instead of skipping it.
 TZ_REZONE_PENDING_FILE = "tz-rezone-pending.json"
 
-# Review 9, item-1 + review 11, item-1: TZ re-zone targets = every
-# wall-clock (OnCalendar) timer the host can run. Declaration-generated
-# timers come from site_generate.gen_timers(); image-bundled static
-# timers ship in site-services/units/*.timer AND are enabled through
-# the skeleton wants links (builder/mkosi.skeleton/etc/systemd/system/
-# timers.target.wants/ — the generator's /run timers.target.wants
-# carries the generated ones at runtime). Distro-bundled (Debian
-# package) wall-clock timers are listed in
-# _TZ_DISTRO_WALLCLOCK_TARGETS below. The list below is pinned by the
-# nudge-correspondence unit test (generated set + static OnCalendar
+# Review 9, item-1 + review 11, item-1 + review 12, item-2: TZ re-zone
+# targets = every wall-clock (OnCalendar) timer the host can run.
+# Declaration-generated timers come from site_generate.gen_timers();
+# image-bundled static timers ship in site-services/units/*.timer AND
+# are enabled through the skeleton enablement links
+# (builder/mkosi.skeleton/etc/systemd/system/timers.target.wants/ —
+# our site generator's /run/systemd/system/timers.target.wants links
+# carry the generated ones at runtime; the runtime scan covers every
+# *.wants/*.requires dir under the system roots, not timers.target
+# alone). Distro-bundled (Debian package) wall-clock timers are listed
+# in _TZ_DISTRO_WALLCLOCK_TARGETS below. The list below is pinned by
+# the nudge-correspondence unit test (generated set + static OnCalendar
 # set + skeleton wants entities + distro targets, minus the monotonic
 # exclusions), so a new timer file without a classification fails the
 # suite instead of drifting silently.
@@ -162,24 +164,27 @@ _TZ_MONOTONIC_ONLY_TIMERS = {
     ),
 }
 
-# Review 11, item-1: distro-bundled (Debian package) wall-clock
-# timers as re-zone TARGETS. mkosi runs `systemctl preset-all` at
-# build time (mkosi Execution Flow step 22, after postinst), and
-# Debian's implied preset policy is enable-everything ("i.e. in Debian
-# style", systemd PRESSET.md — no catchall disable), so package
-# timers carrying [Install] come up ENABLED in the image unless a
-# preset rule disables them (observed on Debian: mdcheck timers report
-# `preset: enabled`; fresh trixie installs enable them). Whether a
-# given one is enabled or absent in a particular build does not
-# matter for correctness: the nudge probes each target and restarts
-# only active timers (rc 0; rc 3/4 inactive-or-absent skips, anything
-# else is loud), so over-listing a disabled or absent timer is a
-# harmless probe, while under-listing an enabled wall-clock timer
-# would strand its old schedule. Fail-safe direction: list every
-# wall-clock candidate. The build gate (builder/mkosi.finalize, runs
-# after preset-all) fails the image build if a wall-clock timer is
-# enabled in the built tree without a classification here or in
-# _TZ_MONOTONIC_ONLY_TIMERS / _TZ_DISTRO_WALLCLOCK_KNOWN.
+# Review 11, item-1 + review 12, item-2: distro-bundled (Debian package) wall-clock
+# timers as re-zone TARGETS. mkosi runs `systemctl preset-all` at build
+# time (see builder/mkosi.conf header + builder/mkosi.finalize gate —
+# the gate enforces this file against the real built tree post
+# preset-all and dumps the inventory to the build log), and Debian's
+# implied preset policy is enable-everything ("i.e. in Debian style",
+# systemd PRESSET.md — no catchall disable), so package timers carrying
+# [Install] come up ENABLED in the image unless a preset rule disables
+# them (observed on Debian: mdcheck timers report `preset: enabled`;
+# fresh trixie installs enable them). Whether a given one is enabled or
+# absent in a particular build does not matter for correctness: the
+# nudge probes each target and restarts only active timers (rc 0; rc
+# 3/4 inactive-or-absent skips, anything else is loud), so over-listing
+# a disabled or absent timer is a harmless probe, while under-listing
+# an enabled wall-clock timer would strand its old schedule.
+# Fail-safe direction: list every wall-clock candidate. The build gate
+# (builder/mkosi.finalize, runs after preset-all) fails the image build
+# if a wall-clock timer is enabled in the built tree without a
+# classification here or in _TZ_MONOTONIC_ONLY_TIMERS /
+# _TZ_DISTRO_WALLCLOCK_KNOWN — including a monotonic-classified unit
+# that gained an OnCalendar (body or drop-in).
 _TZ_DISTRO_WALLCLOCK_TARGETS = (
     # util-linux (image package): weekly unused-block discard.
     "fstrim.timer",
@@ -313,52 +318,67 @@ _TZ_SKELETON_FETCH_DEFAULT = "dxp4800-site-fetch.timer"
 
 
 def _tz_scan_wants_dir(wants: str, found: set[str]) -> None:
-    """Collect *.timer names from one *.wants dir (review 11, item-1).
+    """Collect *.timer names from one enablement dir (review 11+12).
 
-    Only FileNotFoundError reads as empty (an absent wants dir enables
-    nothing). Any other read failure (EACCES, ENOTDIR, I/O) raises
-    RuntimeError — review 11, minor-5: an unreadable table must fail
-    loud at the nudge call site, never read as "no timers enabled".
+    Both *.wants and *.requires children are scanned — a timer pulled
+    in via Requires= is as enabled as one via Wants=. Only
+    FileNotFoundError reads as empty (an absent dir enables nothing).
+    Any other read failure (EACCES, ENOTDIR, I/O) raises RuntimeError
+    — review 11, minor-5: an unreadable table must fail loud at the
+    nudge call site, never read as "no timers enabled".
     """
     try:
         names = os.listdir(wants)
     except FileNotFoundError:
         return
     except OSError as exc:
-        raise RuntimeError(f"wants dir {wants} unreadable: {exc}")
+        raise RuntimeError(f"enablement dir {wants} unreadable: {exc}")
     for name in names:
         if name.endswith(".timer"):
             found.add(name)
 
 
-# System enablement roots: every *.wants dir under these is scanned
-# (review 11, item-1). Timers are not always wanted by timers.target
-# (mdadm's mdcheck pair is WantedBy=mdmonitor.service), so a
-# timers.target.wants-only scan would miss them.
+# System enablement roots: every *.wants/*.requires dir under these is
+# scanned (review 11, item-1; review 12, item-2). Timers are not always
+# wanted by timers.target (mdadm's mdcheck pair is
+# WantedBy=mdmonitor.service, so a timers.target.wants-only scan would
+# miss them); systemd's own generators emit into
+# /run/systemd/generator, vendor units may live under
+# /usr/local/lib/systemd/system, and a timer pulled via Requires=
+# lives under *.requires — all of these are scanned. Our site
+# generator links into /run/systemd/system/timers.target.wants (see
+# builder/mkosi.skeleton/usr/lib/systemd/system-generators/
+# dxp4800-site-generator), which is the /run/systemd/system entry
+# below — not an unlisted generator path.
 _WANTS_SYSTEM_ROOTS = (
-    "/run/systemd/system",
     "/etc/systemd/system",
+    "/run/systemd/system",
+    "/run/systemd/generator",
+    "/usr/local/lib/systemd/system",
     "/usr/lib/systemd/system",
 )
+_WANTS_SUFFIXES = (".wants", ".requires")
 
 
 def _tz_wants_timer_names(
     wants_dirs: list[str] | tuple[str, ...] | None = None,
 ) -> set[str]:
-    """Enabled timer names from systemd enablement entities (review 11, item-1).
+    """Enabled timer names from systemd enablement entities (review 11+12).
 
-    The mechanical wants truth: every *.timer entry under any *.wants
-    dir in the system roots (/run for the generator's runtime links,
-    /etc for skeleton + preset + admin enablement, /usr/lib for vendor
-    static links) names an enabled timer — regardless of WHICH target
-    or service wants it. A new timer enabled through any of these
-    paths is discovered here — the re-zone set can never drift behind
-    the enablement.
+    The mechanical enablement truth: every *.timer entry under any
+    *.wants/*.requires dir in the system roots (/etc for skeleton +
+    preset + admin enablement, /run/systemd/system for our site
+    generator + runtime, /run/systemd/generator for systemd's own
+    generators, /usr/local/lib + /usr/lib for vendor static links)
+    names an enabled timer — regardless of WHICH target or service
+    pulls it. A new timer enabled through any of these paths is
+    discovered here — the re-zone set can never drift behind the
+    enablement.
     wants_dirs is a test seam: each entry is scanned for *.timer
-    files directly AND for *.wants children (so both a fixture wants
-    dir and a system root work). Production (None) scans the real
-    roots, optionally redirected by DXP4800_WANTS_DIRS with
-    DXP4800_ALLOW_ENV=1.
+    files directly AND for *.wants/*.requires children (so both a
+    fixture wants dir and a system root work). Production (None)
+    scans the real roots, optionally redirected by DXP4800_WANTS_DIRS
+    with DXP4800_ALLOW_ENV=1.
     """
     if wants_dirs is None:
         if os.environ.get("DXP4800_ALLOW_ENV") == "1":
@@ -380,25 +400,25 @@ def _tz_wants_timer_names(
         except FileNotFoundError:
             continue
         except OSError as exc:
-            raise RuntimeError(f"wants root {root} unreadable: {exc}")
+            raise RuntimeError(f"enablement root {root} unreadable: {exc}")
         for child in sorted(children):
-            if child.endswith(".wants"):
+            if child.endswith(_WANTS_SUFFIXES):
                 _tz_scan_wants_dir(os.path.join(root, child), found)
     for entry in wants_dirs:
         # Explicit entries keep the legacy shape (the dir itself is
         # scanned for *.timer files, so a fixture wants dir works) and
-        # gain the root shape (*.wants children are scanned too, so a
-        # system root works). A missing entry reads as empty; any other
-        # read failure is loud (review 11, minor-5).
+        # gain the root shape (*.wants/*.requires children are scanned
+        # too, so a system root works). A missing entry reads as empty;
+        # any other read failure is loud (review 11, minor-5).
         _tz_scan_wants_dir(entry, found)
         try:
             children = os.listdir(entry)
         except FileNotFoundError:
             continue
         except OSError as exc:
-            raise RuntimeError(f"wants root {entry} unreadable: {exc}")
+            raise RuntimeError(f"enablement root {entry} unreadable: {exc}")
         for child in sorted(children):
-            if child.endswith(".wants"):
+            if child.endswith(_WANTS_SUFFIXES):
                 _tz_scan_wants_dir(os.path.join(entry, child), found)
     return found
 
@@ -412,9 +432,10 @@ def _tz_rezone_targets(want_enabled, wants_extra: set[str] | None = None) -> lis
     whether or not enabled — the probe restarts only active timers,
     so over-listing is safe while under-listing would strand a
     schedule), minus the documented monotonic-only exclusions.
-    wants_extra merges the runtime wants discovery (timers enabled
-    through any *.wants entity — generator /run links, skeleton /etc
-    links, vendor /usr/lib links, mdmonitor.service.wants and friends)
+    wants_extra merges the runtime enablement discovery (timers enabled
+    through any *.wants/*.requires entity — site-generator /run links,
+    skeleton /etc links, vendor /usr/lib + /usr/local/lib links,
+    systemd-generator output, mdmonitor.service.wants and friends)
     so an enabled timer is nudged even when no hardcoded list names
     it; monotonic-only exclusions still apply. want_enabled is the
     declaration's enabled-app names (None = all declaration timers,
@@ -2814,6 +2835,7 @@ def _tz_residual_topmounts(
             mounts_path = "/proc/mounts"
     found: list[str] = []
     entries = 0
+    has_root = False
     try:
         with open(mounts_path, encoding="utf-8") as fh:
             for line in fh:
@@ -2821,6 +2843,8 @@ def _tz_residual_topmounts(
                 if len(parts) < 4:
                     continue
                 entries += 1
+                if parts[1] == "/":
+                    has_root = True
                 mp = parts[1]
                 # Review 10, item-2: the named private topmounts match
                 # by basename anywhere — converge/early-config mount
@@ -2838,6 +2862,13 @@ def _tz_residual_topmounts(
         # proves nothing (a failed umount over an empty table used to
         # read as "gone"). Unverifiable is loud, never success.
         return [f"{mounts_path} empty (residue unverifiable: no entries parsed)"]
+    if not has_root:
+        # Review 12, item-5: a table with entries but no / (garbage
+        # single line, truncated read) is unparseable — residue
+        # unverifiable, never success.
+        return [
+            f"{mounts_path} has no / entry (residue unverifiable: table unparseable)"
+        ]
     return sorted(set(found))
 
 
@@ -3050,6 +3081,7 @@ def _tz_umount_tree(mp: str, mounts_path: str = "/proc/mounts") -> tuple[bool, s
 
     last = ""
     entries = 0
+    has_root = False
     for attempt in (1, 2):
         try:
             um = subprocess.run(
@@ -3075,6 +3107,8 @@ def _tz_umount_tree(mp: str, mounts_path: str = "/proc/mounts") -> tuple[bool, s
                 if len(parts) < 2:
                     continue
                 entries += 1
+                if parts[1] == "/":
+                    has_root = True
                 if len(parts) >= 2 and parts[1] == mp:
                     return (
                         False,
@@ -3084,14 +3118,21 @@ def _tz_umount_tree(mp: str, mounts_path: str = "/proc/mounts") -> tuple[bool, s
         # The residue cannot be proven gone — without the mounts table
         # the unmount is unverifiable, which is loud, not success.
         return (False, f"umount unverifiable ({mounts_path} unreadable; last: {last})")
-    # Review 11, item-4: the gone-proof ("mp not listed") needs a
-    # readable table WITH entries as its premise — an empty table
-    # proves nothing (a failed umount over an empty table used to
-    # read as "gone"). Unverifiable is loud, never success.
+    # Review 11, item-4 + review 12, item-5: the gone-proof ("mp not
+    # listed") needs a readable table WITH entries AND the / root
+    # entry as its premise — an empty table, or a table with no /
+    # (garbage single line, truncated read), proves nothing. A failed
+    # umount over such a table used to read as "gone". Unverifiable is
+    # loud, never success.
     if entries == 0:
         return (
             False,
             f"umount unverifiable ({mounts_path} empty — no entries parsed; last: {last})",
+        )
+    if not has_root:
+        return (
+            False,
+            f"umount unverifiable ({mounts_path} has no / entry — table unparseable; last: {last})",
         )
     if last:
         return (True, f"umount needed lazy fallback ({last})")

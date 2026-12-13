@@ -216,13 +216,15 @@ P1="${LOOP}p1"; P2="${LOOP}p2"
 "${SUDO[@]}" umount "${WORK}/mnt"
 
 # --- 2. pristine slot deploy (the slot carries NO site config) ---------------
-# TIMEZONE rides along (alpha.14 M-3 revised): the harness declaration
-# uses Asia/Tokyo, so the slot bakes the matching direct symlink —
-# exactly what a GitOps base deploy does. The canonical zone comes from
-# the generation via topmount rewrite every boot/run, so even a seed
-# mismatch would heal live with no redeploy; the seed is only the
-# initial value for diskless boots.
-printf 'TIMEZONE="Asia/Tokyo"\n' > "${WORK}/site-tz.conf"
+# TIMEZONE rides along (alpha.14 M-3 revised) with a DELIBERATE bake
+# mismatch (review 12, item-3): the harness declaration uses
+# Asia/Tokyo while the slot bakes Europe/London, so the first boot
+# must repair the effective zone through the top-level rewrite — the
+# early-config success branch (_rc=0, "via topmount") is proven on a
+# real boot with real readlink/cmp (no stubs), not just the degraded
+# paths the fixtures cover. The canonical zone always comes from the
+# generation; the seed is only the initial value for diskless boots.
+printf 'TIMEZONE="Europe/London"\n' > "${WORK}/site-tz.conf"
 mkdir -p "${ESPDIR}/EFI"
 SHA_ARGS=()
 if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
@@ -568,6 +570,14 @@ wait_boot_count 1 "${TIMEOUT}" || exit 1
 grep -qF "${EARLY_APPLIED}" "${SERIAL_LOG}" \
     || { echo "FAIL: early-config did not apply the generation on boot 1" >&2; exit 1; }
 echo "PASS: early-config applied the converged generation"
+# Review 12, item-3: the bake (Europe/London) deliberately mismatches
+# the generation (Asia/Tokyo), so boot 1 must take the topmount
+# success branch — proven on serial with real readlink/cmp (no
+# stubs), plus the live read-back below. A bake-matching boot would
+# ride the already-correct path and prove nothing.
+grep -qF "via topmount" "${SERIAL_LOG}" \
+    || { echo "FAIL: early-config topmount success not proven on boot 1 (bake Europe/London -> generation Asia/Tokyo must rewrite via topmount)" >&2; exit 1; }
+echo "PASS: early-config topmount success proven on boot 1 (bake mismatch healed via topmount)"
 if grep -qF "rdering cycle" "${SERIAL_LOG}"; then
     echo "FAIL: ordering cycle on serial" >&2; exit 1
 fi
@@ -616,6 +626,14 @@ TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
 [[ "${TZ_NOW}" == "Asia/Tokyo" ]] \
     || { echo "FAIL: timedatectl reports '${TZ_NOW}', want Asia/Tokyo" >&2; exit 1; }
 echo "PASS: timedatectl reports the declared zone (Asia/Tokyo)"
+# The live link is the generation-canonical absolute chain (topmount
+# rewrite), not the bake's relative seed — read live with real
+# readlink/cmp, never stubbed.
+[[ "$(ssh_root "readlink /etc/localtime" || true)" == "/usr/share/zoneinfo/Asia/Tokyo" ]] \
+    || { echo "FAIL: /etc/localtime is not the canonical absolute symlink" >&2; exit 1; }
+ssh_root "cmp -s /etc/localtime /usr/share/zoneinfo/Asia/Tokyo" \
+    || { echo "FAIL: /etc/localtime bytes are not Asia/Tokyo after the topmount heal" >&2; exit 1; }
+echo "PASS: live /etc/localtime is the canonical Asia/Tokyo chain (topmount bytes verified)"
 # Boot-want execution (not just the link): the declaration-enabled
 # oneshot must have RUN this boot. The journal is the execution proof
 # (a wants symlink alone also passes when nothing ever started).

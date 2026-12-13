@@ -979,6 +979,9 @@ class ConvergeCase(unittest.TestCase):
         os.makedirs(mp, exist_ok=True)
         mounts = os.path.join(self.tmp, "mounts")
         with open(mounts, "w") as fh:
+            # Review 12, item-5: the gone-proof needs the / root entry
+            # as well as entries — every umount fixture carries it.
+            fh.write("/dev/vda2 / btrfs ro,relatime 0 0\n")
             fh.write(f"/dev/vda2 {mp} btrfs rw,relatime 0 0\n")
         old_path = os.environ.get("PATH")
         try:
@@ -1486,10 +1489,11 @@ class ConvergeCase(unittest.TestCase):
                     fh.read(),
                     f"skeleton wants timer {name} must be wall-clock",
                 )
-        # Review 11, item-1: the scan is *.wants-wide, so EVERY
-        # skeleton *.wants dir is enumerated — a timer enabled through
-        # any non-timers target (mdmonitor.service.wants style) must
-        # be classified too. The skeleton carries no such timer today;
+        # Review 11, item-1 + review 12, item-2: the scan is
+        # *.wants/*.requires-wide, so EVERY skeleton enablement dir is
+        # enumerated — a timer enabled through any non-timers target
+        # (mdmonitor.service.wants style) or via Requires= must be
+        # classified too. The skeleton carries no such timer today;
         # the enumeration (not the count) is what pins the closure.
         skel_system = os.path.join(
             os.path.dirname(__file__),
@@ -1502,7 +1506,9 @@ class ConvergeCase(unittest.TestCase):
         )
         skel_other_timers = set()
         for child in sorted(os.listdir(skel_system)):
-            if not child.endswith(".wants") or child == "timers.target.wants":
+            if not child.endswith((".wants", ".requires")) or child in (
+                "timers.target.wants",
+            ):
                 continue
             for name in os.listdir(os.path.join(skel_system, child)):
                 if name.endswith(".timer"):
@@ -1697,7 +1703,11 @@ class ConvergeCase(unittest.TestCase):
             _sc._tz_rezone_targets({"smart", "borg"}, {"systemd-tmpfiles-clean.timer"})
         )
         self.assertNotIn("systemd-tmpfiles-clean.timer", merged_tmpfiles)
-        # Monotonic-only timers carry no OnCalendar anywhere.
+        # Monotonic-only timers carry no OnCalendar anywhere (review
+        # 12, item-1: body verified here, drop-ins verified by the
+        # build gate against the real tree — a package update adding
+        # a schedule must fail the build, never hide behind the
+        # exclusion).
         for name in _sc._TZ_MONOTONIC_ONLY_TIMERS:
             if name in static_oncal:
                 self.fail(f"{name} is wall-clock but excluded as monotonic")
@@ -1706,11 +1716,37 @@ class ConvergeCase(unittest.TestCase):
                     "OnCalendar=",
                     _sg.gen_timers(doc)["timers/dxp4800-tempmon.timer"][0].decode(),
                 )
+            if name == "systemd-tmpfiles-clean.timer":
+                skel_unit = os.path.join(
+                    os.path.dirname(__file__),
+                    "..",
+                    "builder",
+                    "mkosi.skeleton",
+                    "usr",
+                    "lib",
+                    "systemd",
+                    "system",
+                    name,
+                )
+                if os.path.isfile(skel_unit):
+                    with open(skel_unit, encoding="utf-8") as fh:
+                        self.assertNotIn(
+                            "OnCalendar=",
+                            fh.read(),
+                            f"{name} body must stay monotonic (build gate re-verifies)",
+                        )
+        # Review 12, item-2: the production roots cover the generator
+        # output and vendor paths — a regression to a timers.target-
+        # only scan fails here.
+        self.assertIn("/run/systemd/generator", _sc._WANTS_SYSTEM_ROOTS)
+        self.assertIn("/usr/local/lib/systemd/system", _sc._WANTS_SYSTEM_ROOTS)
+        self.assertEqual(tuple(_sc._WANTS_SUFFIXES), (".wants", ".requires"))
 
     def test_wants_discovery_lists_enabled_timers(self):
-        # Review 11, item-1: the wants truth is mechanical — every
-        # *.timer entry under any *.wants dir is discovered, nothing
-        # else is, and a missing dir reads as empty (never loud).
+        # Review 11, item-1 + review 12, item-2: the enablement truth
+        # is mechanical — every *.timer entry under any *.wants or
+        # *.requires dir is discovered, nothing else is, and a missing
+        # dir reads as empty (never loud).
         import site_converge as _sc
 
         wants = os.path.join(self.tmp, "timers.target.wants")
@@ -1727,11 +1763,14 @@ class ConvergeCase(unittest.TestCase):
         )
         # A sibling target's wants (mdadm's mdcheck pair is
         # WantedBy=mdmonitor.service, not timers.target) is covered
-        # by the same scan through a system root.
+        # by the same scan through a system root. Review 12, item-2:
+        # *.requires children, systemd-generator output, and
+        # /usr/local vendor roots are covered too.
         root = os.path.join(self.tmp, "sysroot")
         os.makedirs(os.path.join(root, "timers.target.wants"))
         os.makedirs(os.path.join(root, "mdmonitor.service.wants"))
         os.makedirs(os.path.join(root, "multi-user.target.wants"))
+        os.makedirs(os.path.join(root, "sockets.target.requires"))
         os.makedirs(os.path.join(root, "plain-dir"))
         with open(os.path.join(root, "timers.target.wants", "a.timer"), "w") as fh:
             fh.write("[Timer]\n")
@@ -1745,11 +1784,13 @@ class ConvergeCase(unittest.TestCase):
             os.path.join(root, "multi-user.target.wants", "y.service"), "w"
         ) as fh:
             fh.write("[Service]\n")
+        with open(os.path.join(root, "sockets.target.requires", "r.timer"), "w") as fh:
+            fh.write("[Timer]\n")
         with open(os.path.join(root, "plain-dir", "z.timer"), "w") as fh:
             fh.write("[Timer]\n")
         self.assertEqual(
             _sc._tz_wants_timer_names([root]),
-            {"a.timer", "mdcheck_start.timer", "x.timer"},
+            {"a.timer", "mdcheck_start.timer", "x.timer", "r.timer"},
         )
         self.assertEqual(
             _sc._tz_wants_timer_names([os.path.join(root, "mdmonitor.service.wants")]),
@@ -1862,6 +1903,13 @@ class ConvergeCase(unittest.TestCase):
         found = _sc._tz_residual_topmounts(run_dir=self.run, mounts_path=mounts)
         self.assertEqual(len(found), 1, "an empty table must not read as clean")
         self.assertIn("empty", found[0])
+        # Review 12, item-5: entries without a / root (garbage line)
+        # are unparseable residue, never clean.
+        with open(mounts, "w") as fh:
+            fh.write("garbage line without a root entry here\n")
+        found = _sc._tz_residual_topmounts(run_dir=self.run, mounts_path=mounts)
+        self.assertEqual(len(found), 1, "a root-less table must not read as clean")
+        self.assertIn("no / entry", found[0])
 
     def test_rezone_pending_lstat_dangling(self):
         # Review 10, item-5: a dangling symlink marker is still a
@@ -2064,6 +2112,35 @@ class ConvergeCase(unittest.TestCase):
         self.assertFalse(ok, "empty table must not read as gone")
         self.assertIn("unverifiable", detail)
         self.assertIn("empty", detail)
+
+    def test_umount_tree_garbage_without_root_is_unverifiable(self):
+        # Review 12, item-5: a table with entries but no / root entry
+        # (garbage single line, truncated read) proves nothing — "mp
+        # not listed" over it is unverifiable loud, never gone.
+        import site_converge as _sc
+
+        stubbin = os.path.join(self.tmp, "garbageumountstub")
+        os.makedirs(stubbin, exist_ok=True)
+        with open(os.path.join(stubbin, "umount"), "w") as fh:
+            fh.write("#!/usr/bin/env bash\nexit 1\n")
+        os.chmod(os.path.join(stubbin, "umount"), 0o755)
+        mp = os.path.join(self.tmp, "tzswap-garbage")
+        os.makedirs(mp, exist_ok=True)
+        mounts = os.path.join(self.tmp, "garbage-mounts")
+        with open(mounts, "w") as fh:
+            fh.write("garbage line without a root entry here\n")
+        old_path = os.environ.get("PATH")
+        try:
+            os.environ["PATH"] = stubbin + os.pathsep + (old_path or "")
+            ok, detail = _sc._tz_umount_tree(mp, mounts_path=mounts)
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        self.assertFalse(ok, "garbage table without / must not read as gone")
+        self.assertIn("unverifiable", detail)
+        self.assertIn("no / entry", detail)
 
     def test_dir_marker_self_heals_real_run(self):
         # Review 11, item-3: a directory planted at the pending marker

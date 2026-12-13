@@ -546,8 +546,10 @@ if verify_top_umount "${TOP_FIX}/mp-unverifiable" >/dev/null 2>&1; then
 else
     ok "deployer topmount verify fails loud on an unverifiable unmount"
 fi
-# Review 11, item-4: an empty (but readable) mounts table proves
-# nothing — "mp not listed" over zero entries used to read as gone.
+# Review 11, item-4 + review 12, item-5: an empty (but readable)
+# mounts table proves nothing — "mp not listed" over zero entries used
+# to read as gone. A table with entries but no / root (garbage single
+# line) proves nothing either.
 cat > "${TOP_FIX}/stubbin/findmnt" <<'STUBEOF'
 #!/usr/bin/env bash
 exit 1
@@ -563,8 +565,121 @@ if verify_top_umount "${TOP_FIX}/mp-empty" >/dev/null 2>&1; then
 else
     ok "deployer topmount verify fails loud on an empty mounts table"
 fi
+# Review 12, item-5: entries without a / root entry are unparseable
+# residue, never gone. The awk stub answers per-query: one entry for
+# the NF>=4 count, zero for the /-root probe.
+cat > "${TOP_FIX}/stubbin/awk" <<'STUBEOF'
+#!/usr/bin/env bash
+for _a in "$@"; do
+    case "${_a}" in
+        *'NF>=4'*) echo 1; exit 0 ;;
+        *'$2 == "/"'*) echo 0; exit 0 ;;
+    esac
+done
+exit 0
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/awk"
+if verify_top_umount "${TOP_FIX}/mp-noroot" >/dev/null 2>&1; then
+    bad "deployer topmount verify fails loud on a root-less mounts table"
+else
+    ok "deployer topmount verify fails loud on a root-less mounts table"
+fi
 export PATH="${PATH_SAVED_STATIC}"
 rm -rf "${TOP_FIX}"
+
+echo "== timer inventory gate synthetic BUILDROOT (review 12, items 1+2+5) =="
+# The finalize gate runs against the real built tree in CI; this
+# fixture proves the gate logic itself on synthetic roots (no mkosi,
+# no kernel): baseline passes, monotonic OnCalendar (body or drop-in)
+# fails, dangling fails, and unclassified wall-clock timers fail even
+# when enabled via *.requires, /usr/local/lib, or the systemd
+# generator output. The python block is extracted from the real
+# builder/mkosi.finalize (same code, never a copy) and run with
+# synthetic SRCDIR/BUILDROOT.
+GATE_FIX="$(mktemp -d)"
+sed -n '/^python3 - <<"PYEOF"$/,/^PYEOF$/p' builder/mkosi.finalize | sed '1d;$d' > "${GATE_FIX}/gate.py"
+gate_run() { # $1 = buildroot: SRCDIR is the real builder dir (allow file), BUILDROOT synthetic
+    SRCDIR="${REPO_ROOT}/builder" BUILDROOT="$1" python3 "${GATE_FIX}/gate.py" >/dev/null 2>&1
+}
+gate_make_base() { # $1 = buildroot: classified wall-clock + monotonic wall-clock-free
+    local _br="$1" _t
+    rm -rf "${_br}"
+    mkdir -p "${_br}/etc/systemd/system/timers.target.wants" \
+        "${_br}/usr/lib/systemd/system"
+    # Every static + fetch-default timer must be enabled (the gate
+    # enforces the skeleton set); each carries a wall-clock schedule.
+    for _t in dxp4800-led.timer monthly-report.timer \
+            zfs-snapshot-hourly.timer zfs-snapshot-daily.timer \
+            zfs-snapshot-weekly.timer zfs-snapshot-monthly.timer \
+            dxp4800-site-fetch.timer; do
+        printf '[Unit]\nDescription=%s\n[Timer]\nOnCalendar=daily\n' "${_t}" \
+            > "${_br}/usr/lib/systemd/system/${_t}"
+        touch "${_br}/etc/systemd/system/timers.target.wants/${_t}"
+    done
+    printf '[Unit]\nDescription=tmpfiles\n[Timer]\nOnBootSec=15min\nOnUnitActiveSec=1d\n' > "${_br}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+}
+GATE_BR="$(mktemp -d)"
+gate_make_base "${GATE_BR}"
+if gate_run "${GATE_BR}"; then
+    ok "timer gate passes on a classified synthetic tree"
+else
+    bad "timer gate passes on a classified synthetic tree"
+fi
+# Monotonic body gains a schedule -> fail.
+printf '[Unit]\nDescription=tmpfiles\n[Timer]\nOnBootSec=15min\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a monotonic body with OnCalendar"
+else
+    ok "timer gate fails a monotonic body with OnCalendar"
+fi
+gate_make_base "${GATE_BR}"
+# Monotonic drop-in adds a schedule -> fail.
+mkdir -p "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer.d"
+printf '[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/systemd-tmpfiles-clean.timer.d/override.conf"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a monotonic drop-in with OnCalendar"
+else
+    ok "timer gate fails a monotonic drop-in with OnCalendar"
+fi
+gate_make_base "${GATE_BR}"
+# Dangling enablement (no unit file) -> fail, never a warning pass.
+touch "${GATE_BR}/etc/systemd/system/timers.target.wants/ghost-wall.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails a dangling enablement"
+else
+    ok "timer gate fails a dangling enablement"
+fi
+gate_make_base "${GATE_BR}"
+# Unclassified wall-clock via *.requires -> fail (proves the suffix scan).
+mkdir -p "${GATE_BR}/etc/systemd/system/sockets.target.requires"
+printf '[Unit]\nDescription=req\n[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/req-wall.timer"
+touch "${GATE_BR}/etc/systemd/system/sockets.target.requires/req-wall.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails an unclassified wall-clock via *.requires"
+else
+    ok "timer gate fails an unclassified wall-clock via *.requires"
+fi
+gate_make_base "${GATE_BR}"
+# Unclassified wall-clock via /usr/local/lib -> fail (proves the root scan).
+mkdir -p "${GATE_BR}/usr/local/lib/systemd/system/timers.target.wants"
+printf '[Unit]\nDescription=local\n[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/local/lib/systemd/system/local-wall.timer"
+touch "${GATE_BR}/usr/local/lib/systemd/system/timers.target.wants/local-wall.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails an unclassified wall-clock under /usr/local/lib"
+else
+    ok "timer gate fails an unclassified wall-clock under /usr/local/lib"
+fi
+gate_make_base "${GATE_BR}"
+# Unclassified wall-clock via the systemd generator output -> fail.
+mkdir -p "${GATE_BR}/run/systemd/generator/timers.target.wants"
+printf '[Unit]\nDescription=gen\n[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/gen-wall.timer"
+touch "${GATE_BR}/run/systemd/generator/timers.target.wants/gen-wall.timer"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails an unclassified wall-clock via generator output"
+else
+    ok "timer gate fails an unclassified wall-clock via generator output"
+fi
+rm -rf "${GATE_FIX}" "${GATE_BR}"
 
 echo "== firstboot hostid minting (alpha.9 problem 1) =="
 # Generation / keep / short-keep via a stub zgenhostid (writes 4 binary
@@ -1159,7 +1274,29 @@ check_grep tests/early-config-fixture.sh 'source-disagree' "fixture proves root-
 check_grep tests/early-config-fixture.sh 'heal-verify-disagree' "fixture proves heal-verify opts disagreement is FAILED degraded (review 10, item-3)"
 check_grep tests/early-config-fixture.sh 'agree-dev' "fixture proves agreeing detectors mount with one device (review 11, item-2)"
 check_grep tests/early-config-fixture.sh 'empty-table-umount' "fixture proves an empty mounts table makes umount UNVERIFIABLE (review 11, item-4)"
+check_grep tests/early-config-fixture.sh 'noroot-table-umount' "fixture proves a root-less mounts table makes umount UNVERIFIABLE (review 12, item-5)"
 check_grep tests/early-config-fixture.sh 'ro_rc=0' "remount,rw failure is a single cell (ro restore succeeds, review 11 minor-5)"
+echo "== review 12 (2026-12-13): monotonic schedule proof, enablement roots, topmount success, root-entry bar =="
+check_grep updater/site_converge.py '_WANTS_SUFFIXES' "enablement scan covers .wants and .requires (review 12, item-2)"
+check_grep updater/site_converge.py '/run/systemd/generator' "system roots cover the systemd generator output (review 12, item-2)"
+check_grep updater/site_converge.py '/usr/local/lib/systemd/system' "system roots cover the local vendor path (review 12, item-2)"
+check_grep updater/site_converge.py 'generator links into /run/systemd/system' "code describes the site generator path accurately (review 12, item-2)"
+check_grep updater/site_converge.py 'has no / entry' "umount and residual proofs require the / root entry (review 12, item-5)"
+check_grep builder/mkosi.finalize 'dropin_has_oncalendar' "the build gate verifies monotonic drop-ins carry no schedule (review 12, item-1)"
+check_grep builder/mkosi.finalize 'monotonic-classified.*OnCalendar' "the build gate fails monotonic units that gain a wall-clock schedule (review 12, item-1)"
+check_grep builder/mkosi.finalize 'run/systemd/generator' "the build gate scans the generator output (review 12, item-2)"
+check_grep builder/mkosi.finalize 'usr/local/lib/systemd/system' "the build gate scans the local vendor path (review 12, item-2)"
+check_grep builder/mkosi.finalize '".requires"' "the build gate scans .requires enablement (review 12, item-2)"
+check_grep builder/mkosi.finalize 'without a unit file in the image' "the build gate fails dangling enablement loudly (review 12, item-5)"
+check_grep builder/mkosi.finalize 'monotonic timer[(]s[)] enabled in the image without a' "the build gate fails unclassified monotonic loudly (review 12, item-5)"
+check_grep builder/mkosi.conf 'preset-all' "mkosi.conf documents the preset-all + skeleton dual source (review 12, item-5)"
+check_grep tests/test-site-converge.py 'test_umount_tree_garbage_without_root_is_unverifiable' "unit test proves a root-less table is unverifiable (review 12, item-5)"
+check_grep tests/test-site-converge.py 'sockets.target.requires' "unit test proves .requires discovery (review 12, item-2)"
+check_grep tests/test-site-converge.py 'body must stay monotonic' "unit test verifies the monotonic body carries no schedule (review 12, item-1)"
+check_grep tests/qemu-gitops-test.sh 'via topmount' "gitops boot proves the early topmount success branch on a bake mismatch (review 12, item-3)"
+check_grep tests/qemu-gitops-test.sh 'canonical absolute symlink' "gitops boot proves the live link is the canonical chain (review 12, item-3)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'has no / entry' "early umount requires the / root entry (review 12, item-5)"
+check_grep updater/update.sh 'has no / entry' "the deployer requires the / root entry (review 12, item-5)"
 echo "== review 11 (2026-12-13): nudge inventory, early dev concat, dir-marker write heal, empty-table umount =="
 check_grep updater/site_converge.py '_TZ_DISTRO_WALLCLOCK_TARGETS' "distro wall-clock timers are re-zone targets (review 11, item-1)"
 check_grep updater/site_converge.py '_TZ_TIMER_CARRIERS' "every inventoried timer maps to its carrier package (review 11, item-1)"
@@ -1167,7 +1304,7 @@ check_grep updater/site_converge.py '_TZ_SKELETON_FETCH_DEFAULT' "the skeleton f
 check_grep updater/site_converge.py '_WANTS_SYSTEM_ROOTS' "wants discovery scans every .wants dir under the system roots (review 11, item-1)"
 check_grep updater/site_converge.py 'mdmonitor.service.wants' "the scan covers non-timers targets like mdmonitor.service.wants (review 11, item-1)"
 check_grep updater/site_converge.py 'def _tz_scan_wants_dir' "wants-dir reads fail loud except ENOENT (review 11, minor-5)"
-check_grep updater/site_converge.py 'wants root .* unreadable' "wants-root reads fail loud except ENOENT (review 11, minor-5)"
+check_grep updater/site_converge.py 'enablement root .* unreadable' "enablement-root reads fail loud except ENOENT (review 11, minor-5)"
 check_grep updater/site_converge.py 'preset-all' "preset-all runs at build and the inventory accounts for it (review 11, item-1)"
 check_grep updater/site_converge.py 'dir marker unremovable' "a directory marker self-heals on the pending-write side (review 11, item-3)"
 check_grep updater/site_converge.py 'no entries parsed' "an empty mounts table never reads as clean (review 11, item-4)"

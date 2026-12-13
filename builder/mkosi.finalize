@@ -101,8 +101,9 @@ if [[ ! -x "${BUILDROOT}/usr/bin/sops" ]]; then
 fi
 echo "finalize: usr/bin/sops present and executable"
 
-# Timer inventory gate (review 11, item-1): runs AFTER `systemctl
-# preset-all` (mkosi Execution Flow step 22), so the scan below sees
+# Timer inventory gate (review 11, item-1; review 12, items 1+2+5):
+# runs AFTER `systemctl preset-all` (mkosi Execution Flow, after
+# postinst — see builder/mkosi.conf header), so the scan below sees
 # the REAL enablement the image will boot with — skeleton symlinks
 # plus everything the Debian enable-everything preset policy turned
 # on. Fails the build if a wall-clock (OnCalendar) timer is enabled in
@@ -110,10 +111,13 @@ echo "finalize: usr/bin/sops present and executable"
 # (build-visible copy of the updater/site_converge.py _TZ_* tables;
 # the unit test asserts exact equality, so the copy cannot drift) —
 # an unclassified enabled wall-clock timer would keep its old schedule
-# after a TZ repair with no nudge covering it. A full inventory dump
-# goes to the build log as the real-image evidence. Monotonic
-# unknowns only warn (they need no re-arm). Only builder/ is visible
-# in the mkosi sandbox, hence the in-builder allow file ($SRCDIR).
+# after a TZ repair with no nudge covering it. Monotonic-classified
+# units are verified to carry no OnCalendar in the body or any drop-in
+# (review 12, item-1): a package update or drop-in adding a schedule
+# to a monotonic name fails here instead of stranding a wall-clock
+# timer behind the nudge exclusion. A full inventory dump goes to the
+# build log as the real-image evidence. Only builder/ is visible in
+# the mkosi sandbox, hence the in-builder allow file ($SRCDIR).
 : "${SRCDIR:?mkosi.finalize must run under mkosi (SRCDIR unset)}"
 python3 - <<"PYEOF"
 import os
@@ -162,9 +166,11 @@ template_bases = {name for name in known if "@." in name}
 unit_dirs = []
 for sub in (
     "etc/systemd/system",
+    "run/systemd/system",
+    "run/systemd/generator",
+    "usr/local/lib/systemd/system",
     "usr/lib/systemd/system",
     "lib/systemd/system",
-    "run/systemd/system",
 ):
     full = os.path.join(buildroot, sub)
     if os.path.isdir(full) and os.path.realpath(full) not in [
@@ -175,37 +181,85 @@ enabled = {}
 for unit_dir in unit_dirs:
     try:
         children = sorted(os.listdir(unit_dir))
-    except OSError:
+    except FileNotFoundError:
         continue
+    except OSError as exc:
+        fail(f"cannot list unit dir {unit_dir}: {exc}")
     for child in children:
-        if not child.endswith(".wants"):
+        if not (child.endswith(".wants") or child.endswith(".requires")):
             continue
         wants = os.path.join(unit_dir, child)
-        if not os.path.isdir(wants):
+        try:
+            is_dir = os.path.isdir(wants)
+        except OSError as exc:
+            fail(f"cannot stat enablement dir {wants}: {exc}")
+        if not is_dir:
             continue
         try:
             names = sorted(os.listdir(wants))
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            fail(f"cannot list enablement dir {wants}: {exc}")
         for name in names:
             if name.endswith(".timer"):
                 enabled.setdefault(name, []).append(wants)
+
+
+def unit_file_has_oncalendar(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return oncal_re.search(fh.read()) is not None
+    except OSError as exc:
+        fail(f"cannot read unit file {path}: {exc}")
+
+
+def dropin_has_oncalendar(name):
+    hits = []
+    for unit_dir in unit_dirs:
+        ddir = os.path.join(unit_dir, f"{name}.d")
+        try:
+            children = sorted(os.listdir(ddir))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            fail(f"cannot list drop-in dir {ddir}: {exc}")
+        for child in children:
+            if not child.endswith(".conf"):
+                continue
+            path = os.path.join(ddir, child)
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    body = fh.read()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                fail(f"cannot read drop-in {path}: {exc}")
+            if oncal_re.search(body) is not None:
+                hits.append(path)
+    return hits
 
 
 def has_oncalendar(name):
     cands = [name]
     if "@" in name:
         cands.append(f"{name.partition('@')[0]}@.timer")
+    seen_file = False
     for cand in cands:
         for unit_dir in unit_dirs:
             path = os.path.join(unit_dir, cand)
-            if os.path.isfile(path):
-                try:
-                    with open(path, encoding="utf-8") as fh:
-                        return oncal_re.search(fh.read()) is not None
-                except OSError:
-                    return None
-    return None
+            try:
+                is_file = os.path.isfile(path)
+            except OSError as exc:
+                fail(f"cannot stat unit file {path}: {exc}")
+            if is_file:
+                seen_file = True
+                val = unit_file_has_oncalendar(path)
+                if val is not None:
+                    return val
+    if not seen_file:
+        return None
+    return False
 
 
 wallclock_ok, monotonic_ok, dangling = [], [], []
@@ -226,15 +280,53 @@ for name in sorted(enabled):
         unclassified_wallclock.append(name)
     else:
         unclassified_monotonic.append(name)
+# Review 12, item-1: a monotonic-classified unit (body or any drop-in
+# across the unit dirs) carrying an OnCalendar is a wall-clock timer
+# hiding behind the nudge exclusion — fail, never pass it through.
+# Drop-ins are checked even for timers not currently enabled: the
+# classification itself must be wall-clock-free.
+for name in sorted(monotonic):
+    cands = [name]
+    checked_any = False
+    for cand in cands:
+        for unit_dir in unit_dirs:
+            path = os.path.join(unit_dir, cand)
+            try:
+                is_file = os.path.isfile(path)
+            except OSError as exc:
+                fail(f"cannot stat monotonic unit {path}: {exc}")
+            if is_file:
+                checked_any = True
+                if unit_file_has_oncalendar(path):
+                    fail(
+                        f"monotonic-classified {name} carries OnCalendar in {path} "
+                        "(reclassify as a nudge target in site_converge.py _TZ_* "
+                        "tables and re-sync the allow file first)"
+                    )
+    hits = dropin_has_oncalendar(name)
+    if hits:
+        fail(
+            f"monotonic-classified {name} gains OnCalendar via drop-in {sorted(hits)} "
+            "(reclassify as a nudge target in site_converge.py _TZ_* "
+            "tables and re-sync the allow file first)"
+        )
+    if checked_any:
+        print(f"finalize:   monotonic {name} verified wall-clock-free")
+    else:
+        print(f"finalize:   monotonic {name} has no unit file in the image (nothing to verify)")
 print("finalize: image timer inventory (post preset-all):")
 print(f"finalize:   enabled wall-clock (classified): {sorted(wallclock_ok)}")
 print(f"finalize:   enabled monotonic (classified): {sorted(monotonic_ok)}")
 if dangling:
-    print(f"finalize:   WARNING enabled but unit file not found: {sorted(dangling)}")
+    fail(
+        "enabled timer(s) without a unit file in the image (unverifiable schedule): "
+        f"{sorted(dangling)} (classify in site_converge.py _TZ_* tables or drop the enablement first)"
+    )
 if unclassified_monotonic:
-    print(
-        "finalize:   WARNING enabled monotonic without classification "
-        f"(no re-arm needed, logged): {sorted(unclassified_monotonic)}"
+    fail(
+        "monotonic timer(s) enabled in the image without a "
+        f"builder/image-timers.allow classification: {sorted(unclassified_monotonic)} "
+        "(classify in site_converge.py _TZ_* tables and re-sync the allow file first)"
     )
 for name in sorted(static | {fetch_default}):
     if name not in enabled:
