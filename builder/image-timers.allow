@@ -19,6 +19,7 @@ e2scrub_all.timer: distro-target
 fstrim.timer: distro-target
 mdcheck_continue.timer: distro-target
 mdcheck_start.timer: distro-target
+mdmonitor-oneshot.timer: distro-target
 podman-auto-update.timer: distro-target
 dxp4800-tempmon.timer: monotonic
 systemd-tmpfiles-clean.timer: monotonic
@@ -29,7 +30,6 @@ btrfs-trim.timer: known
 logrotate.timer: known
 man-db.timer: known
 mdadm-last-resort@.timer: known
-mdmonitor-oneshot.timer: known
 zfs-scrub-monthly@.timer: known
 zfs-scrub-weekly@.timer: known
 zfs-trim-monthly@.timer: known

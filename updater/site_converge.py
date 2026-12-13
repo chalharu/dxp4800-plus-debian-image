@@ -199,6 +199,11 @@ _TZ_DISTRO_WALLCLOCK_TARGETS = (
     # would miss.
     "mdcheck_start.timer",
     "mdcheck_continue.timer",
+    # mdadm boot companion: one-shot monitor refresh, enabled in the
+    # image (Debian preset) with an OnCalendar schedule — verified
+    # enabled + wall-clock by the build gate (run 49050263836), so it
+    # rides the nudge like the check pair.
+    "mdmonitor-oneshot.timer",
     # podman (image package): daily auto-update check.
     "podman-auto-update.timer",
 )
@@ -231,16 +236,13 @@ _TZ_DISTRO_WALLCLOCK_KNOWN = {
         "template (zfsutils-linux): per-pool instances only, none enabled "
         "by default; an enabled instance is nudged via runtime discovery"
     ),
-    # mdadm boot companions: no OnCalendar pinned in upstream
-    # packaging (boot-relative companions of the check pair); if one
-    # is ever enabled, the runtime discovery re-arms it — the
-    # inventory names them so the omission is visibly decided.
-    "mdmonitor-oneshot.timer": (
-        "mdadm companion: no wall-clock schedule pinned; nudged via "
-        "runtime discovery when enabled"
-    ),
+    # mdadm last-resort companion (template, no instance enabled by
+    # default): an enabled instance is nudged via runtime discovery.
+    # (The one-shot companion mdmonitor-oneshot.timer graduated to a
+    # nudge target above: the build gate verified it enabled +
+    # wall-clock in the real image.)
     "mdadm-last-resort@.timer": (
-        "mdadm companion template: no wall-clock schedule pinned; an "
+        "mdadm companion template: no instance enabled by default; an "
         "enabled instance is nudged via runtime discovery"
     ),
     # User-instance twin (podman also ships podman-auto-update.timer
