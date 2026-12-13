@@ -459,9 +459,11 @@ def _tz_dropin_dirs_for(name: str) -> list[str]:
 
     Beyond <unit>.d: dash-prefix truncation (a-.timer.d, a-b-.timer.d
     for a-b-c.timer), the template form (base@.timer.d for
-    base@inst.timer), and the type-wide timer.d that hits every timer.
-    The build gate enforces the same expansion, so runtime and build
-    agree on what "wall-clock-free" means.
+    base@inst.timer), the template prefix form (addendum16, minor:
+    foo-@.timer.d for foo-bar@inst.timer — the same truncation
+    systemd applies to the template name), and the type-wide timer.d
+    that hits every timer. The build gate enforces the same expansion,
+    so runtime and build agree on what "wall-clock-free" means.
     """
     dirs = [f"{name}.d"]
     if "@" in name:
@@ -469,6 +471,10 @@ def _tz_dropin_dirs_for(name: str) -> list[str]:
         tmpl = f"{base}@.timer"
         if tmpl not in dirs:
             dirs.append(f"{tmpl}.d")
+        for i in range(1, len(base.split("-"))):
+            cand = "-".join(base.split("-")[:i]) + "-@.timer.d"
+            if cand not in dirs:
+                dirs.append(cand)
         stem = name[: -len(".timer")]
         parts = stem.split("-")
         for i in range(1, len(parts)):
@@ -598,6 +604,27 @@ def _tz_wallclockified_monotonic(
     return out
 
 
+def _tz_expected_declaration_timers(want_enabled) -> list[str]:
+    """Declaration timers the drift guard probes and the normal path starts.
+
+    Addendum16, minor: single source of truth — the guard and the
+    startup list cannot drift apart (a timer probed in one but not
+    started in the other would ride quietly). Static wall-clock
+    timers are appended by the callers (both paths always cover
+    them: addendum16, item-4).
+    """
+    timers = [
+        "dxp4800-site-fetch.timer",
+        "dxp4800-scrub.timer",
+        "dxp4800-tempmon.timer",
+    ]
+    if "smart" in want_enabled:
+        timers.append("dxp4800-smart-collect.timer")
+    if "borg" in want_enabled:
+        timers.append("dxp4800-borg-backup.timer")
+    return timers
+
+
 def _tz_rezone_targets(want_enabled, wants_extra: set[str] | None = None) -> list[str]:
     """Every wall-clock timer a re-zone must re-arm after a TZ repair.
 
@@ -686,29 +713,32 @@ def _tz_rezone_pending_write(want_tz: str) -> None:
                     os.remove(tmp)
                 raise RuntimeError(f"timer re-zone pending record unreadable: {exc}")
 
-        # Review 11, item-3: a directory at the marker path (hand
+        # Addendum16, item-3: a directory at the marker path (hand
         # mkdir, stray) would make os.replace fail with EISDIR on
         # EVERY nudge entry — the clear-side self-heal would never be
         # reached and every converge would fail until someone removes
-        # it by hand. Self-heal here (rmtree) so the entry write
+        # it by hand. Evacuate (rename aside) so the entry write
         # succeeds and the normal clear path removes the file
-        # afterwards. A TOCTOU dir (appearing between the check and
-        # the replace) retries once through the same heal. Review 15,
-        # minor: never rmtree a mount — a mount at the marker path
-        # (or a non-empty dir holding one) fails loud instead of
-        # deleting through the mount.
-        def _heal_dir(p: str) -> None:
+        # afterwards. The evac is deleted only AFTER the replace
+        # lands; a failed replace restores it first — deleting before
+        # a verified replace would destroy the marker state and let
+        # the next run see link-ok + display-ok + pending-absent and
+        # bless old schedules with a success receipt. A TOCTOU dir
+        # (appearing between the check and the replace) retries once
+        # through the same evacuate. Never evacuate through a mount:
+        # a mount at the marker path fails loud instead of moving or
+        # deleting through it.
+        def _evacuate_dir(p: str) -> str | None:
+            if not _dir_at(p):
+                return None
             try:
                 if os.path.ismount(p):
                     with contextlib.suppress(OSError):
                         os.remove(tmp)
                     raise RuntimeError(
                         "timer re-zone pending dir marker is a mount "
-                        f"({p} is mounted — refusing to rmtree through it)"
+                        f"({p} is mounted — refusing to move through it)"
                     )
-                # Non-empty check: list first so a mount hiding under
-                # the dir (or unexpected content) is visible; rmtree
-                # only a plain stray dir.
             except RuntimeError:
                 raise
             except OSError as exc:
@@ -717,34 +747,95 @@ def _tz_rezone_pending_write(want_tz: str) -> None:
                 raise RuntimeError(
                     f"timer re-zone pending dir marker unreadable: {exc}"
                 )
+            evac = f"{p}.evac.{os.getpid()}"
             try:
-                shutil.rmtree(p)
+                os.rename(p, evac)
             except OSError as exc:
                 with contextlib.suppress(OSError):
                     os.remove(tmp)
                 raise RuntimeError(
-                    f"timer re-zone pending dir marker unremovable: {exc}"
+                    f"timer re-zone pending dir marker unevacuable: {exc}"
                 )
+            return evac
 
-        if _dir_at(path):
-            _heal_dir(path)
+        def _restore_evacs(evacs: list[str]) -> str | None:
+            # Best-effort restore after a failed replace; returns a
+            # detail string when the marker state could not be put
+            # back (loud at the caller — the retry state is unknown).
+            problems: list[str] = []
+            for evac in reversed(evacs):
+                if os.path.lexists(path):
+                    problems.append(f"{evac}: marker path occupied, cannot restore")
+                    continue
+                try:
+                    os.rename(evac, path)
+                except OSError as exc:
+                    problems.append(f"{evac}: restore failed: {exc}")
+            if problems:
+                return "evac restore failed (" + "; ".join(problems) + ")"
+            return None
+
+        def _drop_evacs(evacs: list[str]) -> None:
+            # Post-success cleanup only (the marker write landed, so a
+            # leftover evac is litter, never a lost retry): never
+            # delete through a mount, never fail the converge over
+            # cleanup — warn loudly to the log instead.
+            for evac in evacs:
+                try:
+                    if os.path.ismount(evac):
+                        log(
+                            "timer re-zone pending evac is a mount, "
+                            f"leaving it in place: {evac}"
+                        )
+                        continue
+                    os.listdir(evac)
+                except OSError as exc:
+                    log(f"timer re-zone pending evac cleanup skipped ({evac}): {exc}")
+                    continue
+                try:
+                    shutil.rmtree(evac)
+                except OSError as exc:
+                    log(f"timer re-zone pending evac removal failed ({evac}): {exc}")
+
+        evacs: list[str] = []
+        ev = _evacuate_dir(path)
+        if ev is not None:
+            evacs.append(ev)
         try:
             os.replace(tmp, path)
         except OSError as exc:
-            if exc.errno in (_errno.EISDIR, _errno.ENOTDIR) and _dir_at(path):
-                _heal_dir(path)
+            if exc.errno in (_errno.EISDIR, _errno.ENOTDIR):
+                try:
+                    ev2 = _evacuate_dir(path)
+                except RuntimeError as exc2:
+                    restore_note = _restore_evacs(evacs)
+                    with contextlib.suppress(OSError):
+                        os.remove(tmp)
+                    msg = f"timer re-zone pending record unwritable: {exc2}"
+                    if restore_note is not None:
+                        msg += f"; {restore_note}"
+                    raise RuntimeError(msg)
+                if ev2 is not None:
+                    evacs.append(ev2)
                 try:
                     os.replace(tmp, path)
                 except OSError as exc3:
+                    restore_note = _restore_evacs(evacs)
                     with contextlib.suppress(OSError):
                         os.remove(tmp)
-                    raise RuntimeError(
-                        f"timer re-zone pending record unwritable: {exc3}"
-                    )
+                    msg = f"timer re-zone pending record unwritable: {exc3}"
+                    if restore_note is not None:
+                        msg += f"; {restore_note}"
+                    raise RuntimeError(msg)
             else:
+                restore_note = _restore_evacs(evacs)
                 with contextlib.suppress(OSError):
                     os.remove(tmp)
-                raise RuntimeError(f"timer re-zone pending record unwritable: {exc}")
+                msg = f"timer re-zone pending record unwritable: {exc}"
+                if restore_note is not None:
+                    msg += f"; {restore_note}"
+                raise RuntimeError(msg)
+        _drop_evacs(evacs)
         dirfd = os.open(STATE_DIR, os.O_DIRECTORY)
         try:
             os.fsync(dirfd)
@@ -762,9 +853,13 @@ def _tz_rezone_pending_clear() -> str | None:
     A removal failure raises (a silent drop would strand the retry:
     every later link-ok run would re-nudge forever with no signal).
     A directory at the marker path (hand edit, stray mkdir) is
-    self-healed with rmtree — the marker must be a file, and a dir
-    can never be "cleared" by os.remove. Returns a note when a
-    self-heal happened, else None.
+    self-healed only when it is provably stray: a mount fails loud
+    (never delete through a mount), an unreadable listing fails
+    loud, and a non-empty dir is refused loud (unknown content on
+    the success path must never be rmtree'd away) — only an empty
+    dir is removed with rmdir. Returns a note when a self-heal
+    happened, else None. Addendum16, minor: mount-table confirmation
+    and the empty check apply here on the clear side too.
     """
     path = os.path.join(STATE_DIR, TZ_REZONE_PENDING_FILE)
     try:
@@ -777,10 +872,30 @@ def _tz_rezone_pending_clear() -> str | None:
 
     if _stat.S_ISDIR(st.st_mode):
         try:
-            shutil.rmtree(path)
+            if os.path.ismount(path):
+                raise RuntimeError(
+                    "timer re-zone pending dir marker is a mount "
+                    f"({path} is mounted — refusing to clear through it)"
+                )
+        except RuntimeError:
+            raise
+        except OSError as exc:
+            raise RuntimeError(f"timer re-zone pending dir marker unreadable: {exc}")
+        try:
+            kids = os.listdir(path)
+        except OSError as exc:
+            raise RuntimeError(f"timer re-zone pending dir marker unreadable: {exc}")
+        if kids:
+            raise RuntimeError(
+                "timer re-zone pending dir marker is not empty "
+                f"({len(kids)} entries — refusing to delete unknown "
+                "content on the clear path)"
+            )
+        try:
+            os.rmdir(path)
         except OSError as exc:
             raise RuntimeError(f"timer re-zone pending marker removal failed: {exc}")
-        return "pending marker was a directory (self-healed)"
+        return "pending marker was an empty directory (self-healed)"
     try:
         os.remove(path)
     except OSError as exc:
@@ -1950,15 +2065,7 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         # the same repair, which then fails loud on the masked entity.
         timer_drifted: list[str] = []
         try:
-            expected_timers = [
-                "dxp4800-site-fetch.timer",
-                "dxp4800-scrub.timer",
-                "dxp4800-tempmon.timer",
-            ]
-            if "smart" in want_enabled:
-                expected_timers.append("dxp4800-smart-collect.timer")
-            if "borg" in want_enabled:
-                expected_timers.append("dxp4800-borg-backup.timer")
+            expected_timers = _tz_expected_declaration_timers(want_enabled)
             expected_timers.extend(sorted(_TZ_STATIC_WALLCLOCK_TIMERS))
             for unit in expected_timers:
                 try:
@@ -1968,6 +2075,20 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                         check=False,
                     )
                     if tprobe.returncode != 0:
+                        timer_drifted.append(unit)
+                        continue
+                    # Addendum16, item-4: masked-active / disabled-active
+                    # ride is-active rc 0 quietly — an enablement check
+                    # trips the same repair (the normal path then fails
+                    # loud on a mask, or starts a drifted disablement).
+                    enprobe = subprocess.run(
+                        [SYSTEMCTL, "is-enabled", unit],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    enout = (enprobe.stdout or "") + (enprobe.stderr or "")
+                    if enprobe.returncode != 0 or "masked" in enout:
                         timer_drifted.append(unit)
                 except OSError as exc:
                     # Review 7, item-3: same loud rule as the app
@@ -2421,6 +2542,11 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 deploy_env = {
                     "TIMEZONE": data["system"]["timezone"],
                     "MOUNTPOINT_DIRS": " ".join(data["storage"]["mountpoints"]),
+                    # Addendum16, item-6: the declared hostname rides the
+                    # environment explicitly (update.sh never inherits an
+                    # ambient HOSTNAME — bash auto-sets it — so the slot
+                    # gets the declaration, never the converge host).
+                    "HOSTNAME": data["system"]["hostname"],
                 }
                 run_cmd(
                     [
@@ -2489,8 +2615,32 @@ def _converge(args, receipt: dict, stamp: str) -> int:
         # Without this, enable/restart of a first-converged quadlet fails
         # (unit unknown until the next reboot).
         gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator"
+        _gen_changed = any(
+            p.startswith(("quadlets/", "timers/", "services/")) for p in changed
+        )
+        if _gen_changed and not (
+            os.path.isfile(gen_script) and os.access(gen_script, os.X_OK)
+        ):
+            # Addendum16, minor: a missing generator with changed
+            # generated units fails loud — silently skipping the sync
+            # would operate (start/restart) on stale units and bless a
+            # half-dark site as converged. Fixtures (ALLOW_ENV) record
+            # the skip visibly instead: the test host carries no
+            # generator, and a silent skip there would hide the same
+            # staleness the production loud-fail exists to catch.
+            if os.environ.get("DXP4800_ALLOW_ENV") == "1":
+                receipt["notes"].append(
+                    "runtime unit sync skipped in fixture "
+                    f"(no {gen_script}; production fails loud)"
+                )
+            else:
+                return _fail(
+                    f"runtime unit sync unavailable ({gen_script} missing "
+                    "or not executable) while generated units changed",
+                    "dxp4800 converge failed (services)",
+                )
         if (
-            any(p.startswith(("quadlets/", "timers/", "services/")) for p in changed)
+            _gen_changed
             and os.path.isfile(gen_script)
             and os.access(gen_script, os.X_OK)
         ):
@@ -2714,20 +2864,17 @@ def _converge(args, receipt: dict, stamp: str) -> int:
                 _timer_units.append(os.path.basename(path))
         if not changed:
             # Drift repair path (fast-path saw inactive timers): start the
-            # same expected set the fast-path probed, including the
-            # static wall-clock timers (review 15, item-3).
-            if "smart" in want_enabled:
-                _timer_units.append("dxp4800-smart-collect.timer")
-            if "borg" in want_enabled:
-                _timer_units.append("dxp4800-borg-backup.timer")
-            _timer_units.extend(
-                [
-                    "dxp4800-site-fetch.timer",
-                    "dxp4800-scrub.timer",
-                    "dxp4800-tempmon.timer",
-                ]
-            )
-            _timer_units.extend(sorted(_TZ_STATIC_WALLCLOCK_TIMERS))
+            # same expected set the fast-path probed (single source of
+            # truth: _tz_expected_declaration_timers — the guard and the
+            # startup list cannot drift apart). Static timers are
+            # appended below on BOTH paths.
+            _timer_units.extend(_tz_expected_declaration_timers(want_enabled))
+        # Addendum16, item-4: static wall-clock timers ride the
+        # probe/start loop on the changed path too — a masked or
+        # inactive static timer must never slip through a generation
+        # change quietly (the fast-path-only cover left them
+        # unprobed whenever `changed` was non-empty).
+        _timer_units.extend(sorted(_TZ_STATIC_WALLCLOCK_TIMERS))
         for unit in sorted(set(_timer_units)):
             # Disabled-app timers must never be started: a drift probe
             # only lists enabled apps, but a `changed`-driven unit could

@@ -272,7 +272,9 @@ def dropin_dirs_for(name):
     # the dash-prefix truncation (foo-.timer.d, foo-bar-.timer.d for
     # foo-bar-baz.timer) and the template form (foo@.timer.d for
     # foo@inst.timer), plus the type-wide timer.d/*.conf that hits
-    # every timer. All of them can inject OnCalendar into a
+    # every timer. Addendum16, minor: the template prefix form
+    # (foo-@.timer.d for foo-bar@inst.timer) too — same truncation
+    # on the template name. All of them can inject OnCalendar into a
     # monotonic-classified timer, so all are scanned.
     dirs = [f"{name}.d"]
     if "@" in name:
@@ -280,6 +282,10 @@ def dropin_dirs_for(name):
         tmpl = f"{base}@.timer"
         if tmpl not in dirs:
             dirs.append(f"{tmpl}.d")
+        for i in range(1, len(base.split("-"))):
+            cand = "-".join(base.split("-")[:i]) + "-@.timer.d"
+            if cand not in dirs:
+                dirs.append(cand)
         stem = name[: -len(".timer")]
         # Instance-prefix truncation on the full stem as well.
         parts = stem.split("-")

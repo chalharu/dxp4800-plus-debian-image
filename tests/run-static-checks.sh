@@ -12,7 +12,10 @@ cd "${REPO_ROOT}"
 # from the environment — neutralize the runner's own values so the
 # "no declaration" dry-run expectations below stay hermetic (the
 # env-honoring path is proven explicitly by the dedicated env test).
-export HOSTNAME="" TIMEZONE="" MOUNTPOINT_DIRS="" NETWORK_DIR="" POOLS=""
+# Addendum16, item-6: HOSTNAME is deliberately NOT neutralized here —
+# bash auto-sets it, and the proof below requires the ambient value
+# to be present and IGNORED (never baked without a declaration).
+export TIMEZONE="" MOUNTPOINT_DIRS="" NETWORK_DIR="" POOLS=""
 
 PASS=0; FAIL=0
 ok()   { echo "ok   - $*"; PASS=$((PASS+1)); }
@@ -460,6 +463,24 @@ if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --co
 else
     ok "updater refuses an overlong HOSTNAME (must fail closed)"
 fi
+# Addendum16, item-6: bash auto-sets HOSTNAME (the runner's own name is
+# ambient here — deliberately NOT neutralized at the top), and the
+# deployer must ignore it: no declaration bakes no ambient name, and
+# even a hostile ambient value cannot leak into the slot or break the
+# deploy. An explicit --config still wins over the ambient value.
+HN_AMB="$(PATH="${UPD_STUBBIN}:${PATH}" HOSTNAME="rescue01" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
+if grep -qF "no HOSTNAME declared; slot keeps the image default (dxp4800)" <<< "${HN_AMB}" \
+    && ! grep -qF "rescue01" <<< "${HN_AMB}"; then
+    ok "updater ignores an ambient HOSTNAME without a declaration (addendum16 item-6)"
+else
+    bad "updater ignores an ambient HOSTNAME without a declaration (addendum16 item-6)"
+fi
+HN_OVR="$(PATH="${UPD_STUBBIN}:${PATH}" HOSTNAME="rescue01" ./updater/update.sh --slot a --image x.tar --config /tmp/site-hn.conf --dry-run 2>/dev/null || true)"
+if grep -qF "set @slot-a/etc/hostname to 'nas102'" <<< "${HN_OVR}"; then
+    ok "updater --config HOSTNAME wins over the ambient HOSTNAME (addendum16 item-6)"
+else
+    bad "updater --config HOSTNAME wins over the ambient HOSTNAME (addendum16 item-6)"
+fi
 # Running-release marker (GitOps): update.sh stamps the deployed tarball
 # version into the slot's /etc/dxp4800-version; the converger reads that
 # file first and never Debian's /etc/os-release VERSION_ID (distro "13"
@@ -861,6 +882,21 @@ if gate_run "${GATE_BR}"; then
     bad "timer gate fails a monotonic drop-in with a continued OnCalendar"
 else
     ok "timer gate fails a monotonic drop-in with a continued OnCalendar"
+fi
+gate_make_base "${GATE_BR}"
+# Addendum16, minor: the template prefix form (foo-@.timer.d for a
+# foo-bar@inst.timer instance) is scanned too — an unclassified
+# instance wall-clock-ified through it fails like any other schedule
+# (fail-closed on the classification; the expansion itself is proved
+# by the runtime template-prefix unit test).
+printf '[Unit]\nDescription=inst\n[Timer]\nOnBootSec=5min\n' > "${GATE_BR}/usr/lib/systemd/system/dxp4800-foo@bar.timer"
+touch "${GATE_BR}/etc/systemd/system/timers.target.wants/dxp4800-foo@bar.timer"
+mkdir -p "${GATE_BR}/usr/lib/systemd/system/dxp4800-@.timer.d"
+printf '[Timer]\nOnCalendar=daily\n' > "${GATE_BR}/usr/lib/systemd/system/dxp4800-@.timer.d/10-wall.conf"
+if gate_run "${GATE_BR}"; then
+    bad "timer gate fails an instance wall-clock-ified via template-prefix drop-in"
+else
+    ok "timer gate fails an instance wall-clock-ified via template-prefix drop-in"
 fi
 gate_make_base "${GATE_BR}"
 # Addendum16, item-5: a relative symlink mask (resolving to /dev/null)
@@ -1558,7 +1594,7 @@ check_grep updater/site_converge.py '_tz_dropin_dirs_for' "the runtime expands d
 check_grep updater/site_converge.py '_tz_wallclockified_monotonic' "the runtime re-arms wall-clock-ified monotonic timers (review 15, item-1)"
 check_grep tests/test-site-converge.py 'test_wallclockified_monotonic_via_typewide_and_prefix' "unit test proves type-wide and prefix drop-in re-inclusion (review 15, item-1)"
 check_grep updater/site_converge.py 'recorded before TZ repair' "pending is recorded before the link rewrite (review 15, item-2)"
-check_grep tests/test-site-converge.py 'test_pending_write_failure_keeps_retry_real_run' "real-run test proves a failed pending write keeps the retry (review 15, item-2)"
+check_grep tests/test-site-converge.py 'test_pending_write_failure_from_stale_link_real_run' "real-run test proves pending-before-rewrite from a stale link (addendum16, item-3)"
 check_grep updater/site_converge.py 'expected_timers.extend' "drift guard probes static timers (review 15, item-3)"
 check_grep updater/site_converge.py 'static timer.*not active' "the nudge fails loud on inactive static timers (review 15, item-3)"
 check_grep updater/site_converge.py 'is masked' "masked timers fail loud instead of riding silently (review 15, item-3)"
@@ -1569,8 +1605,26 @@ check_grep updater/update.sh 'seal read-back mismatch' "the deployer reads the s
 check_grep updater/update.sh 'bake read-back mismatch' "the deployer reads the timezone bake back (review 15, minor)"
 check_grep updater/site_converge.py '"TIMEZONE": data' "converge passes TIMEZONE to the deployer (review 15, item-4)"
 check_grep updater/site_converge.py 'no realpath dedupe' "runtime documents the set-merge dedupe (review 15, minor)"
-check_grep updater/site_converge.py 'refusing to rmtree through it' "pending dir heal refuses mounts (review 15, minor)"
+check_grep updater/site_converge.py 'refusing to move through it' "pending dir heal refuses mounts (addendum16, item-3)"
+check_grep updater/site_converge.py 'refusing to clear through it' "pending clear refuses mounts (addendum16, minor)"
 check_grep updater/site_converge.py 'runtime unit sync failed' "a failed runtime unit sync fails loud (review 15, minor)"
+echo "== addendum16 (2026-12-13): no discovery shortcut, continuations, evac heal, static normal path, mask resolution, HOSTNAME =="
+check_grep updater/site_converge.py '_tz_expected_declaration_timers' "guard and startup share one timer list (addendum16, minor)"
+check_grep updater/site_converge.py 'refusing to delete unknown' "clear path refuses non-empty marker dirs (addendum16, minor)"
+check_grep updater/site_converge.py 'unevacuable' "dir heal evacuates before replacing (addendum16, item-3)"
+check_grep updater/site_converge.py 'evac restore failed' "a failed replace restores the evacuated dir (addendum16, item-3)"
+check_grep updater/site_converge.py 'runtime unit sync unavailable' "a missing generator fails loud (addendum16, minor)"
+check_grep updater/site_converge.py 'skipped in fixture' "the fixture generator skip is visible (addendum16, minor)"
+check_grep updater/site_converge.py '"HOSTNAME": data' "converge passes the declared hostname explicitly (addendum16, item-6)"
+check_grep updater/update.sh 'HOSTNAME=""' "the deployer never inherits an ambient HOSTNAME (addendum16, item-6)"
+check_grep builder/mkosi.finalize 'fold_continuations' "the gate folds continued OnCalendar lines (addendum16, item-2)"
+check_grep updater/site_converge.py '_tz_fold_continuations' "the runtime folds continued OnCalendar lines (addendum16, item-2)"
+check_grep builder/mkosi.finalize 'realpath\(p\) == "/dev/null"' "the gate resolves masks instead of string-matching (addendum16, item-5)"
+check_grep tests/test-site-converge.py 'test_dropin_dirs_template_prefix' "unit test proves template-prefix drop-in coverage (addendum16, minor)"
+check_grep tests/test-site-converge.py 'test_changed_path_masked_static_fails_loud_real_run' "real run proves a changed-path masked static fails loud (addendum16, item-4)"
+check_grep tests/test-site-converge.py 'test_fast_path_masked_active_timer_drifts_loud_real_run' "real run proves masked-active trips repair then fails loud (addendum16, item-4)"
+check_grep tests/test-site-converge.py 'test_rezone_pending_write_replace_failure_restores_dir' "failure injection proves the evac restore (addendum16, item-3)"
+check_grep tests/test-site-converge.py 'test_base_deploy_passes_declared_env_to_updater' "unit test proves the converge-to-updater env (addendum16, item-6)"
 echo "== review 12 (2026-12-13): monotonic schedule proof, enablement roots, topmount success, root-entry bar =="
 check_grep updater/site_converge.py '_WANTS_SUFFIXES' "enablement scan covers .wants and .requires (review 12, item-2)"
 check_grep updater/site_converge.py '/run/systemd/generator' "system roots cover the systemd generator output (review 12, item-2)"
@@ -1601,7 +1655,7 @@ check_grep updater/site_converge.py 'mdmonitor.service.wants' "the scan covers n
 check_grep updater/site_converge.py 'def _tz_scan_wants_dir' "wants-dir reads fail loud except ENOENT (review 11, minor-5)"
 check_grep updater/site_converge.py 'enablement root .* unreadable' "enablement-root reads fail loud except ENOENT (review 11, minor-5)"
 check_grep updater/site_converge.py 'preset-all' "preset-all runs at build and the inventory accounts for it (review 11, item-1)"
-check_grep updater/site_converge.py 'dir marker unremovable' "a directory marker self-heals on the pending-write side (review 11, item-3)"
+check_grep updater/site_converge.py 'dir marker unevacuable' "a directory marker self-heals on the pending-write side (review 11, item-3)"
 check_grep updater/site_converge.py 'no entries parsed' "an empty mounts table never reads as clean (review 11, item-4)"
 check_grep builder/mkosi.finalize 'image-timers.allow' "the build gate pins the allow file (review 11, item-1)"
 check_grep builder/image-timers.allow 'fstrim.timer: distro-target' "the allow file classifies distro targets (review 11, item-1)"
@@ -1666,7 +1720,7 @@ check_grep updater/site_converge.py 'stopping prune' "prune stops when usage is 
 check_grep docs/app-image-contract.md 'does not fail closed when the target exists' "docs correct the secrets_ref binding rationale (decrypt succeeds cross-envelope)"
 check_grep tests/test-site-converge.py 'ref_transition_root_to_zfs' "transition test proves root->zfs/ migration in one flow (B-1)"
 check_grep updater/update.sh 'etc/systemd/network' "updater installs site network files into the slot"
-check_grep updater/update.sh 'HOSTNAME:-\}' "updater declares the hostname key (env-honoring default)"
+check_grep updater/update.sh '^HOSTNAME=""$' "updater never inherits an ambient HOSTNAME (addendum16, item-6)"
 check_grep updater/update.sh 'is not a valid hostname' "updater refuses a malformed HOSTNAME"
 check_grep updater/update.sh 'etc/hostname' "updater writes the slot hostname"
 check_grep updater/update.sh 'aligning image-default reference' "updater aligns /etc/hosts only when it references the image default"
@@ -2001,9 +2055,9 @@ check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile
 # Split handoff: the raw disk goes only to the boot/bless job, the
 # tarball release set to the other QEMU jobs; publish pulls both
 # halves with a pattern download. Nobody downloads what it never uses.
-if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 10 \
+if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 11 \
     && "$(grep -c 'name: dxp4800-host-raw' .github/workflows/ci.yml)" -eq 2 ]]; then
-    ok "split handoff: raw -> boot job, release set -> 9 QEMU jobs, both -> publish"
+    ok "split handoff: raw -> boot job, release set -> 10 QEMU jobs, both -> publish"
 else
     bad "artifact handoff must be split (raw -> boot-md, release -> rest)"
 fi

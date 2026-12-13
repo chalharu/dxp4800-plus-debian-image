@@ -1996,10 +1996,12 @@ class ConvergeCase(unittest.TestCase):
             _sc.STATE_DIR = old_state
 
     def test_rezone_pending_clear_dir_self_heal(self):
-        # Review 10, item-5: a directory at the marker path is
-        # self-healed (rmtree) — a dir can never be "cleared" by
-        # os.remove, so without the heal every later run would
-        # re-nudge forever with no signal.
+        # Review 10, item-5 + addendum16, minor: an EMPTY directory
+        # at the marker path self-heals with rmdir — a dir can never
+        # be "cleared" by os.remove. A NON-empty dir is refused loud
+        # (unknown content on the success path must never be
+        # rmtree'd away). Mounts are refused loud too (code path,
+        # pinned by the static ismount cell — no mount fixture here).
         import site_converge as _sc
 
         old_state = _sc.STATE_DIR
@@ -2007,12 +2009,21 @@ class ConvergeCase(unittest.TestCase):
         try:
             marker = os.path.join(self.state, _sc.TZ_REZONE_PENDING_FILE)
             os.makedirs(marker)
-            with open(os.path.join(marker, "stray.txt"), "w") as fh:
-                fh.write("stray\n")
             note = _sc._tz_rezone_pending_clear()
             self.assertIn("self-healed", note or "")
             self.assertFalse(os.path.exists(marker))
             self.assertFalse(_sc._tz_rezone_pending())
+            os.makedirs(marker)
+            with open(os.path.join(marker, "stray.txt"), "w") as fh:
+                fh.write("stray\n")
+            with self.assertRaises(RuntimeError) as ctx:
+                _sc._tz_rezone_pending_clear()
+            self.assertIn("not empty", str(ctx.exception))
+            self.assertTrue(os.path.isdir(marker), "refused dir is left alone")
+            self.assertTrue(
+                os.path.isfile(os.path.join(marker, "stray.txt")),
+                "refused dir keeps its content",
+            )
         finally:
             _sc.STATE_DIR = old_state
 
@@ -2255,6 +2266,45 @@ class ConvergeCase(unittest.TestCase):
         self.assertTrue(_sc._tz_unit_has_oncalendar(mono, r))
         self.assertIn(mono, _sc._tz_wallclockified_monotonic(r))
 
+    def test_dropin_dirs_template_prefix(self):
+        # Addendum16, minor: the template prefix form
+        # (foo-@.timer.d for foo-bar@inst.timer) is scanned like the
+        # template form — same truncation systemd applies to the
+        # template name. The gate and the runtime share the expansion.
+        import site_converge as _sc
+
+        dirs = _sc._tz_dropin_dirs_for("dxp4800-foo@bar.timer")
+        self.assertIn("dxp4800-foo@bar.timer.d", dirs)
+        self.assertIn("dxp4800-foo@.timer.d", dirs)
+        self.assertIn("dxp4800-@.timer.d", dirs)
+        self.assertIn("timer.d", dirs)
+        # No @: no template forms at all.
+        plain = _sc._tz_dropin_dirs_for("dxp4800-foo-bar.timer")
+        self.assertNotIn("dxp4800-@.timer.d", plain)
+        self.assertIn("dxp4800-.timer.d", plain)
+        self.assertIn("dxp4800-foo-.timer.d", plain)
+        # Detection: a schedule in the template-prefix dir reaches
+        # the instance.
+        roots = os.path.join(self.tmp, "unit-roots-tmpl")
+        os.makedirs(os.path.join(roots, "usr/lib/systemd/system"), exist_ok=True)
+        inst = "dxp4800-foo@bar.timer"
+        with open(os.path.join(roots, "usr/lib/systemd/system", inst), "w") as fh:
+            fh.write("[Unit]\nDescription=t\n[Timer]\nOnBootSec=5min\n")
+        r = (os.path.join(roots, "usr/lib/systemd/system"),)
+        self.assertFalse(_sc._tz_unit_has_oncalendar(inst, r))
+        os.makedirs(
+            os.path.join(roots, "usr/lib/systemd/system", "dxp4800-@.timer.d"),
+            exist_ok=True,
+        )
+        with open(
+            os.path.join(
+                roots, "usr/lib/systemd/system", "dxp4800-@.timer.d", "10-wall.conf"
+            ),
+            "w",
+        ) as fh:
+            fh.write("[Timer]\nOnCalendar=daily\n")
+        self.assertTrue(_sc._tz_unit_has_oncalendar(inst, r))
+
     def test_static_inactive_and_masked_are_loud(self):
         # Review 15, item-3: a static timer that is inactive (rc 3) or
         # masked fails the nudge loud — never a silent skip.
@@ -2305,41 +2355,116 @@ class ConvergeCase(unittest.TestCase):
             else:
                 os.environ["PATH"] = old_path
 
-    def test_pending_write_failure_keeps_retry_real_run(self):
-        # Review 15, item-2: when the pending write fails, the retry
-        # marker equivalent must survive and the next run must retry.
-        # Real converge: plant a pending marker, make the state dir
-        # read-only so the nudge-entry write fails loud, prove the old
-        # marker is still there, then restore and prove retry clears.
+    def test_changed_path_masked_static_fails_loud_real_run(self):
+        # Addendum16, item-4 (real run): a masked static timer fails
+        # loud on the changed path too — the fast-path-only cover
+        # used to leave static timers unprobed whenever `changed`
+        # was non-empty. First full converge (everything changed)
+        # with monthly-report masked must fail on the mask.
         zone = self._host_zone()
+        self._stub_timedatectl(zone)
+        with open(os.path.join(self.bin, "systemctl"), "w") as fh:
+            fh.write("#!/usr/bin/env bash\n")
+            fh.write(
+                'if [[ "$1" == "is-enabled" && "$*" == *"monthly-report.timer"* ]]; then echo "masked"; exit 1; fi\n'
+            )
+            fh.write("exit 0\n")
+        os.chmod(os.path.join(self.bin, "systemctl"), 0o755)
+        config = self.write_config(self._tz_doc(zone))
+        proc = self.run_converge(config)
+        combined = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, combined)
+        self.assertIn("monthly-report.timer", combined)
+        self.assertIn("masked", combined)
+
+    def test_fast_path_masked_active_timer_drifts_loud_real_run(self):
+        # Addendum16, item-4 (real run): a masked-but-active
+        # declaration timer rides is-active rc 0 quietly — the quiet
+        # guard's is-enabled check must trip repair, and the normal
+        # path then fails loud on the mask. Two baseline converges
+        # (fast path quiet), then mask the still-active site-fetch
+        # timer and prove the third converge fails loud.
+        zone = self._host_zone()
+        self._stub_timedatectl(zone)
+        config = self.write_config(self._tz_doc(zone))
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        with open(os.path.join(self.bin, "systemctl"), "w") as fh:
+            fh.write("#!/usr/bin/env bash\n")
+            fh.write(
+                'if [[ "$1" == "is-enabled" && "$*" == *"dxp4800-site-fetch.timer"* ]]; then echo "masked"; exit 1; fi\n'
+            )
+            fh.write("exit 0\n")
+        os.chmod(os.path.join(self.bin, "systemctl"), 0o755)
+        proc = self.run_converge(config)
+        combined = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, combined)
+        self.assertIn("dxp4800-site-fetch.timer", combined)
+        self.assertIn("masked", combined)
+
+    def test_pending_write_failure_from_stale_link_real_run(self):
+        # Addendum16, item-3 (replaces the review-15 link-ok order
+        # test): the order proof must start from a STALE link — a
+        # link-ok start has no rewrite to order against. Real
+        # converge, non-hook: want != host zone so the effective link
+        # is stale, state dir read-only. The pending write must fail
+        # loud BEFORE the link rewrite: the real host link stays
+        # stale (itself the retry signal — no marker file is
+        # half-created). Restoring the dir and re-running with the
+        # host zone converges clean with no marker (no wedge).
+        # The host clock is never rewritten: the failing run dies
+        # before any rewrite, and the retry run already reads link-ok.
+        host_zone = self._host_zone()
+        zone = "Asia/Tokyo" if host_zone != "Asia/Tokyo" else "America/New_York"
         self._stub_timedatectl(zone)
         env, _flag = self._stub_slot_detection(
             "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n"
         )
-        config = self.write_config(self._tz_doc(zone))
-        self.assertEqual(self.run_converge(config).returncode, 0)
         env_nh = dict(env)
         env_nh.pop("DXP4800_ETC_LOCALTIME", None)
-        self.assertEqual(self.run_converge(config, env=env_nh).returncode, 0)
-        import json as _json
-
-        with open(os.path.join(self.state, "tz-rezone-pending.json"), "w") as fh:
-            _json.dump({"want_tz": zone}, fh)
+        real_link = "/etc/localtime"
+        before = os.readlink(real_link)
+        config = self.write_config(self._tz_doc(zone))
+        marker = os.path.join(self.state, "tz-rezone-pending.json")
+        # Read-only state must fail at the pending write, not at the
+        # lock: pre-create the lock file (opening an existing file
+        # for writing needs no directory write) so the run reaches
+        # the pending-before-rewrite order point.
+        with open(os.path.join(self.state, "converge.lock"), "w") as fh:
+            fh.write("")
         os.chmod(self.state, 0o555)
         try:
             proc = self.run_converge(config, env=env_nh)
-            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            self.assertTrue(
-                os.path.isfile(os.path.join(self.state, "tz-rezone-pending.json")),
-                "a failed pending write must keep the retry marker",
+            combined = proc.stdout + proc.stderr
+            self.assertNotEqual(proc.returncode, 0, combined)
+            self.assertIn("pending timer re-zone record unwritable", combined)
+            self.assertEqual(
+                os.readlink(real_link),
+                before,
+                "a failed pending write must not touch the stale link",
+            )
+            self.assertFalse(
+                os.path.lexists(marker),
+                "a failed pending write must not half-create a marker",
             )
         finally:
             os.chmod(self.state, 0o755)
-        proc = self.run_converge(config, env=env_nh)
+        # Retry with the host zone through the hook (scratch) link: the
+        # failing run wrote no marker (pending died first) and swapped
+        # no link, so the retry must converge clean with no marker —
+        # no wedge. Hook mode keeps the retry off the real host clock
+        # (the stubbed slot mount cannot complete a non-hook rewrite;
+        # the production topmount path rides QEMU + hardware proof).
+        self._stub_timedatectl(host_zone)
+        config_ok = self.write_config(self._tz_doc(host_zone))
+        proc = self.run_converge(config_ok, env=env)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertFalse(
-            os.path.exists(os.path.join(self.state, "tz-rezone-pending.json")),
-            "retry clears the marker on full success",
+            os.path.lexists(marker),
+            "retry converges clean with no marker",
+        )
+        self.assertEqual(
+            os.readlink(real_link), before, "the host clock was never rewritten"
         )
 
     def test_rezone_pending_write_dir_self_heal(self):
@@ -2347,6 +2472,9 @@ class ConvergeCase(unittest.TestCase):
         # self-heal on the WRITE side — otherwise every nudge entry
         # fails loud with EISDIR and the clear-side heal is never
         # reached, so all converges fail until manual removal.
+        # Addendum16, item-3: the heal evacuates (rename aside) and
+        # deletes only after the replace lands — and no evac litter
+        # may remain after a successful heal.
         import site_converge as _sc
 
         old_state = _sc.STATE_DIR
@@ -2363,9 +2491,62 @@ class ConvergeCase(unittest.TestCase):
                 import json as _json
 
                 self.assertEqual(_json.load(fh)["want_tz"], "Asia/Tokyo")
+            leftovers = [
+                n
+                for n in os.listdir(self.state)
+                if n.startswith(_sc.TZ_REZONE_PENDING_FILE + ".evac.")
+            ]
+            self.assertEqual(leftovers, [], "successful heal leaves no evac litter")
             note = _sc._tz_rezone_pending_clear()
             self.assertIsNone(note, "a healed file clears quietly")
             self.assertFalse(os.path.lexists(marker))
+        finally:
+            _sc.STATE_DIR = old_state
+
+    def test_rezone_pending_write_replace_failure_restores_dir(self):
+        # Addendum16, item-3 (failure injection): when the link
+        # rewrite fails AFTER the dir heal, the evacuated dir must be
+        # restored — a destroyed marker would let the next run see
+        # link-ok + display-ok + pending-absent and bless old
+        # schedules with a success receipt. The write fails loud and
+        # the dir (with its content) is back afterwards; a later
+        # successful write still heals it into a file.
+        from unittest import mock as _mock
+
+        import site_converge as _sc
+
+        old_state = _sc.STATE_DIR
+        _sc.STATE_DIR = self.state
+        try:
+            marker = os.path.join(self.state, _sc.TZ_REZONE_PENDING_FILE)
+            os.makedirs(marker)
+            with open(os.path.join(marker, "stray.txt"), "w") as fh:
+                fh.write("stray\n")
+            with (
+                _mock.patch.object(
+                    _sc.os, "replace", side_effect=OSError("simulated replace failure")
+                ),
+                self.assertRaises(RuntimeError) as ctx,
+            ):
+                _sc._tz_rezone_pending_write("Asia/Tokyo")
+            self.assertIn("pending record unwritable", str(ctx.exception))
+            self.assertTrue(os.path.isdir(marker), "evacuated dir is restored")
+            self.assertTrue(
+                os.path.isfile(os.path.join(marker, "stray.txt")),
+                "restored dir keeps its content",
+            )
+            self.assertTrue(
+                _sc._tz_rezone_pending(),
+                "restored dir marker still forces a retry (nothing lost)",
+            )
+            leftovers = [
+                n
+                for n in os.listdir(self.state)
+                if n.startswith(_sc.TZ_REZONE_PENDING_FILE + ".evac.")
+            ]
+            self.assertEqual(leftovers, [], "failed write leaves no evac litter")
+            _sc._tz_rezone_pending_write("Asia/Tokyo")
+            self.assertTrue(os.path.isfile(marker), "later write still heals")
         finally:
             _sc.STATE_DIR = old_state
 
@@ -3084,6 +3265,71 @@ class ConvergeCase(unittest.TestCase):
         self.assertLess(fetch_pos, slot_pos, "base fetch must precede slot deploy")
         self.assertLess(net_pos, slot_pos, "networkd restart must precede base deploy")
         self.assertLess(net_pos, pull_pos, "networkd restart must precede app pull")
+
+    def test_base_deploy_passes_declared_env_to_updater(self):
+        # Addendum16, item-6 + minor (converge→update.sh env proof):
+        # the base deploy passes the declared timezone, mountpoints
+        # and hostname to update.sh via the environment EXPLICITLY —
+        # never inherited. A hostile ambient HOSTNAME must not leak
+        # through (update.sh ignores ambient HOSTNAME; the declaration
+        # is the only source).
+        import hashlib as _hashlib
+        import tarfile as _tarfile
+
+        env = dict(self.env)
+        config = self.write_config(base_doc())
+        proc = subprocess.run(
+            [sys.executable, CONVERGE, "--config", config],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        open(self.calls, "w").close()
+        with open(os.path.join(self.bin, "update-slot"), "w") as fh:
+            fh.write("#!/usr/bin/env bash\n")
+            fh.write(f'echo "update-slot $@" >> "{self.calls}"\n')
+            fh.write(
+                'echo "DEPLOY_ENV TIMEZONE=${TIMEZONE-unset} '
+                "MOUNTPOINT_DIRS=${MOUNTPOINT_DIRS-unset} "
+                f'HOSTNAME=${{HOSTNAME-unset}}" >> "{self.calls}"\n'
+            )
+            fh.write("exit 0\n")
+        os.chmod(os.path.join(self.bin, "update-slot"), 0o755)
+        self.env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"
+        env["DXP4800_RUNNING_RELEASE"] = "v0.1.0-alpha.12"
+        release_dir = os.path.join(self.tmp, "rel", "v0.1.0-alpha.99")
+        os.makedirs(release_dir, exist_ok=True)
+        tarball = os.path.join(release_dir, "dxp4800-host_0.1.0-alpha.99.tar.gz")
+        with _tarfile.open(tarball, "w:gz"):
+            pass
+        with open(tarball, "rb") as fh:
+            hexsum = _hashlib.sha256(fh.read()).hexdigest()
+        with open(os.path.join(release_dir, "SHA256SUMS"), "w") as fh:
+            fh.write(f"{hexsum}  dxp4800-host_0.1.0-alpha.99.tar.gz\n")
+        env["DXP4800_RELEASE_BASE_URL"] = "file://" + os.path.join(self.tmp, "rel")
+        env["HOSTNAME"] = "attacker000"
+        doc = base_doc()
+        doc["base_image"]["release"] = "v0.1.0-alpha.99"
+        config2 = self.write_config(doc)
+        proc = subprocess.run(
+            [sys.executable, CONVERGE, "--config", config2],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        with open(self.calls, encoding="utf-8") as fh:
+            calls = fh.read()
+        self.assertIn("update-slot --slot auto --image", calls)
+        self.assertIn(
+            "DEPLOY_ENV TIMEZONE=Asia/Tokyo MOUNTPOINT_DIRS=/mnt/tank HOSTNAME=nas102",
+            calls,
+            "deploy env must carry the declaration (never the ambient HOSTNAME)",
+        )
+        self.assertNotIn("attacker000", calls)
 
     def test_boot_completeness_replay(self):
         # Alpha.14 §1: a converge that swaps the generation replays

@@ -217,11 +217,19 @@ check_root_btrfs() {
 # environment (converge passes TIMEZONE/MOUNTPOINT_DIRS that way) — an
 # explicit --config file wins when it sets a value (sourced after, so a
 # set value overwrites the environment; an unset value keeps it).
+# Addendum16, item-6: HOSTNAME is EXCLUDED from environment honoring —
+# bash auto-sets HOSTNAME to the current host name at startup, so an
+# inherited value would bake the running host's name (converge host)
+# or the rescue machine's name (manual deploy) into the new slot, and
+# an uppercase/underscore value would fail the deploy loud for no
+# declared reason. Converge passes the declared hostname explicitly
+# (deploy_env); manual deploys set HOSTNAME in --config. An ambient
+# HOSTNAME is ignored, never baked.
 POOLS="${POOLS:-}"
 MOUNTPOINT_DIRS="${MOUNTPOINT_DIRS:-}"
 NETWORK_DIR="${NETWORK_DIR:-}"
 TIMEZONE="${TIMEZONE:-}"
-HOSTNAME="${HOSTNAME:-}"
+HOSTNAME=""
 SIGN_ARGS=()
 if [[ -n "${CONFIG}" ]]; then
     [[ -f "${CONFIG}" ]] || { echo "error: config file not found: ${CONFIG}" >&2; exit 2; }
