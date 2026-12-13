@@ -290,6 +290,7 @@ if [[ -n "${EMIT_UKIS}" ]]; then
         --section "${EMIT_INITRD_PATH}" --out "${EMIT_REPACKED}" \
         --add "usr/lib/udev/rules.d/65-dxp4800-btrfs-degraded.rules=${EMIT_SKEL}/usr/lib/udev/rules.d/65-dxp4800-btrfs-degraded.rules" \
         --add "usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf=${EMIT_SKEL}/usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf" \
+        --add "usr/lib/systemd/system/dev-disk-by\x2dlabel-dxp4800\x2droot.device.d/10-dxp4800-timeout-reboot.conf=${EMIT_SKEL}/usr/lib/systemd/system/dev-disk-by\x2dlabel-dxp4800\x2droot.device.d/10-dxp4800-timeout-reboot.conf" \
         --add "usr/lib/modprobe.d/dxp4800-no-sr.conf=${EMIT_SKEL}/usr/lib/modprobe.d/dxp4800-no-sr.conf" \
         || { echo "error: initrd injection failed" >&2; exit 1; }
     EMIT_INITRD_PATH="${EMIT_REPACKED}"

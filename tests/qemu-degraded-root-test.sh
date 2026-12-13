@@ -58,12 +58,21 @@
 #
 # The emergency side (unattended-recovery proof): diskE is diskA with
 # the root member's superblocks destroyed. The boot must time out on
-# the root device and REBOOT on its own (the image's emergency.service
-# drop-in queues a reboot before sulogin starts) — never hang at the
+# the root device and REBOOT on its own — never hang at the
 # root-locked prompt the old rd.emergency left behind (dracut-only,
 # proven ignored by the T2 serial; and the tempting
 # systemd.emergency_action=reboot does not exist at all — no such
-# option in systemd v257).
+# option in systemd v257, verified against the shipped binary).
+# Two layers provide the reboot: (a) the image's emergency.service
+# drop-in queues a client-side reboot before sulogin starts (covers
+# every emergency shell, including host-side ones), and (b) the root
+# device unit's JobTimeoutAction=reboot-force fires the instant the
+# device start job times out (covers the timeout path itself, which
+# T2 proved can reach emergency.service without executing layer (a):
+# same initrd bytes echo+reboot under systemd.unit=emergency.target
+# yet reach sulogin with neither on the timeout isolation). Layer (b)
+# preempts the shell entirely, so the timeout side asserts the QEMU
+# exit plus the absence of sulogin text rather than the echo.
 #
 # Passes per side iff ALL hold:
 #   1. boot-complete marker on serial (unmanned completion, no emergency);
@@ -520,6 +529,17 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
     else
         pass "${label}: emergency.service verifies (drop-in parses)"
     fi
+    # --- alpha.15 item-1b timeout-action proof (image carries it) ---------
+    # Same fail-fast rule for the device-unit timeout reboot: the initrd
+    # copy is repacked from this same skeleton file, so a missing or
+    # stale file here means the timeout path can never reboot.
+    local TDEV
+    TDEV="$(ssh_guest "cat '/usr/lib/systemd/system/dev-disk-by\\x2dlabel-dxp4800\\x2droot.device.d/10-dxp4800-timeout-reboot.conf' 2>/dev/null" || true)"
+    if grep -q 'JobTimeoutAction=reboot-force' <<< "${TDEV}"; then
+        pass "${label}: timeout-reboot drop-in present in the image (initrd repack source)"
+    else
+        fail "${label}: timeout-reboot drop-in missing or stale in the image"
+    fi
 
     local OPTS
     OPTS="$(ssh_guest "findmnt -n -o OPTIONS /")"
@@ -925,14 +945,23 @@ boot_debug_initrd_emergency() { # $1 = healthy disk (root intact)
     stop_qemu "${label}"
 }
 
-# --- debug: timeout-path emergency with initrd debug logging -------------
+# --- debug: timeout-path recovery with initrd debug logging -------------
 boot_debug_timeout_path() { # $1 = broken disk (unmountable root)
-    # The timeout path hangs where the forced path reboots, with the
-    # same initrd bytes. systemd.log_level=debug on a broken-root boot
-    # records exactly what the initrd manager does with emergency.service:
-    # drop-in load lines, ExecStartPre execution, or the skip reason.
+    # The timeout path used to hang where the forced path rebooted, with
+    # the same initrd bytes: emergency.service started WITHOUT executing
+    # the unmanned-reboot drop-in's ExecStartPre (no echo, no reboot, yet
+    # sulogin still forked — so the drop-in never took effect on that
+    # path; the manager-internal reason is journal-only and unreachable
+    # from serial, which is why this scenario no longer greps for
+    # drop-in load lines). The structural fix is the device-unit
+    # JobTimeoutAction (dev-disk-by\x2dlabel-dxp4800\x2droot.device.d):
+    # the timeout IS that unit's start-job timeout, so the action
+    # reboots the instant it fires — before any emergency shell exists.
     # The timeout needle proves the broken-root path was reached; the
-    # drop-in evidence lines are the regression pin for the hang.
+    # guest EXIT (not the echo) is the regression pin for the hang, and
+    # the absence of sulogin text proves the wedge is gone rather than
+    # moved. systemd.log_level=debug is kept so manual artifact reads
+    # still carry the manager's journal-independent console lines.
     local label="debug-timeout-path" disk1="$1"
     echo "=== ${label}: broken-root boot with initrd debug logging ==="
     debug_extract \
@@ -985,15 +1014,30 @@ boot_debug_timeout_path() { # $1 = broken disk (unmountable root)
         stop_qemu "${label}"
         return 0
     fi
-    if grep -qF "10-dxp4800-unmanned-reboot" "${SERIAL_LOG}" 2>/dev/null; then
-        pass "${label}: initrd manager read the drop-in on the timeout path"
+    # The device-unit timeout action must reboot the guest on its own:
+    # wait past the timeout for the QEMU exit (reboot with -no-reboot).
+    local RSTART="${SECONDS}"
+    while true; do
+        if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+            echo "qemu exited after the timeout (guest rebooted, unmanned recovery)"
+            break
+        fi
+        if (( SECONDS - RSTART >= 120 )); then
+            echo "guest still runs 120s after the device timeout (timeout action did not fire?)"
+            break
+        fi
+        sleep "${POLL_INTERVAL}"
+    done
+    if kill -0 "${QEMU_PID}" 2>/dev/null; then
+        fail "${label}: guest still runs after the device timeout (timeout reboot missing — hang root cause?)"
     else
-        fail "${label}: initrd manager never mentions the drop-in (not loaded?)"
+        pass "${label}: guest rebooted after the device timeout (unmanned timeout recovery)"
     fi
-    if grep -qF "${UNMANNED_NEEDLE}" "${SERIAL_LOG}" 2>/dev/null; then
-        pass "${label}: drop-in echo on the timeout path"
+    if grep -qF "${EMERGENCY_NEEDLE}" "${SERIAL_LOG}" 2>/dev/null \
+        || grep -qF "${SULOGIN_NEEDLE}" "${SERIAL_LOG}" 2>/dev/null; then
+        fail "${label}: emergency/sulogin text on the timeout path (locked prompt instead of reboot)"
     else
-        fail "${label}: no drop-in echo on the timeout path (hang root cause?)"
+        pass "${label}: no emergency/sulogin text on the timeout path (wedge gone)"
     fi
     stop_qemu "${label}"
 }
