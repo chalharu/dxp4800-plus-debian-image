@@ -20,6 +20,10 @@
 # devices, btrfs and mounts — same privilege level as a real deploy):
 #   diskA (GPT): p1 512M ESP + p2 btrfs member 1 of 2
 #   diskB (GPT): p1 512M ESP + p2 btrfs member 2 of 2
+#   wiped (no GPT): the T2-faithful witness disk for the lung boots
+#   tankdisk (no GPT): spare disk for the item-2 dataset proof — the
+#     control boot creates a tank pool on it and proves datasets
+#     mount and read-write (the lung boots leave it alone)
 #   btrfs RAID1 (-d raid1 -m raid1, LABEL=dxp4800-root) across Ap2+Bp2 —
 #   the installer/install.sh layout exactly (minus the md ESP mirror and
 #   the slog reservation, which are orthogonal to the root-mount stage:
@@ -119,6 +123,7 @@ WORK="$(mktemp -d)"
 DISKA="${WORK}/diskA.raw"
 DISKB="${WORK}/diskB.raw"
 WIPED="${WORK}/wiped.raw"
+TANKDISK="${WORK}/tank.raw"
 ESPDIR="${WORK}/esp"
 echo "work dir: ${WORK}"
 
@@ -207,6 +212,10 @@ done
 # the kernel sees after sgdisk --zap-all (partition-area bytes become
 # unaddressable without the table).
 truncate -s 6G "${WIPED}"
+# A spare disk for the item-2 dataset proof (control boot creates a tank
+# pool on it and proves datasets mount and read-write; the single-lung
+# boots leave it alone).
+truncate -s 2G "${TANKDISK}"
 
 LOOPA="$("${SUDO[@]}" losetup --show -fP "${DISKA}")"
 LOOPB="$("${SUDO[@]}" losetup --show -fP "${DISKB}")"
@@ -307,7 +316,7 @@ pass() { echo "PASS: $*"; }
 boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second disk
     local label="$1" disk1="$2" disk2="$3"
     SERIAL_LOG="${WORK}/serial-${label}.log"
-    echo "booting ${label}: vda=$(basename "${disk1}") vdb=$(basename "${disk2}") (deadline ${TIMEOUT}s)"
+    echo "booting ${label}: vda=$(basename "${disk1}") vdb=$(basename "${disk2}") vdc=tankdisk (deadline ${TIMEOUT}s)"
     rm -f "${WORK}/OVMF_VARS-${label}.fd"
     cp "${WORK}/OVMF_VARS.fd" "${WORK}/OVMF_VARS-${label}.fd"
     # shellcheck disable=SC2086
@@ -317,6 +326,7 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
         -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS-${label}.fd" \
         -drive "file=${disk1},format=raw,if=virtio" \
         -drive "file=${disk2},format=raw,if=virtio" \
+        -drive "file=${TANKDISK},format=raw,if=virtio" \
         -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22" \
         -device virtio-net-pci,netdev=net0 \
         -nographic -serial "file:${SERIAL_LOG}" \
@@ -426,6 +436,37 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
         pass "${label}: gate log carries a pass record"
     else
         fail "${label}: gate log has no pass record"
+    fi
+
+    # --- item-2 dataset proof (control boot only) ------------------------------
+    # With a pool present, declared-style datasets must mount and
+    # read-write: create tank on the spare disk, converge the mountpoint
+    # by hand (datasets-apply's contract: mountpoint=/mnt/tank, dataset
+    # mounted), write and read back. The slot already carries the
+    # /mnt/tank skeleton (MOUNTPOINT_DIRS at deploy). cachefile=none:
+    # the slot root is read-only, no import cache may be written.
+    if [[ "${label}" == "control" ]]; then
+        local TANK
+        TANK="$(ssh_guest "sudo zpool create -f -o cachefile=none -o ashift=12 tank /dev/vdc 2>&1 && sudo zfs set mountpoint=/mnt/tank tank && sudo zfs create tank/qemuds && echo TANK_OK" || true)"
+        if grep -qx 'TANK_OK' <<< "${TANK}"; then
+            pass "${label}: tank pool created, mountpoint converged, dataset created"
+        else
+            fail "${label}: tank pool/dataset setup failed (out: '${TANK:-<none>}')"
+        fi
+        local DSMOUNT
+        DSMOUNT="$(ssh_guest "findmnt -n -o SOURCE /mnt/tank/qemuds 2>/dev/null || true")"
+        if [[ "${DSMOUNT}" == "tank/qemuds" ]]; then
+            pass "${label}: dataset tank/qemuds is mounted (source read back)"
+        else
+            fail "${label}: dataset tank/qemuds is not mounted (source: '${DSMOUNT:-<none>}')"
+        fi
+        local RW
+        RW="$(ssh_guest "echo qemu-dataset-rw-probe | sudo tee /mnt/tank/qemuds/rw-probe >/dev/null && sudo cat /mnt/tank/qemuds/rw-probe 2>/dev/null || true")"
+        if grep -qx 'qemu-dataset-rw-probe' <<< "${RW}"; then
+            pass "${label}: dataset reads and writes (round-trip verified)"
+        else
+            fail "${label}: dataset read-write round-trip failed"
+        fi
     fi
 
     stop_qemu "${label}"
