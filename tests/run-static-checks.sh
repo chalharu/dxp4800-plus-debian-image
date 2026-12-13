@@ -1184,7 +1184,11 @@ else
     mp_shadow_cleanup() { "${MP_SUDO[@]}" rm -f /run/dxp4800/mountpoints; "${MP_SUDO[@]}" rmdir /run/dxp4800 2>/dev/null || true; }
     trap mp_shadow_cleanup EXIT
     mkdir -p "${MP_TDIR}/bin"
+    # Single quotes are deliberate: these write stub scripts, so the
+    # stubs' $1/$* stay literal until the stubs themselves run.
+    # shellcheck disable=SC2016
     printf '#!/bin/sh\nif [ "$1" = "list" ]; then echo "tank"; exit 0; fi\nexit 1\n' > "${MP_TDIR}/bin/zpool"
+    # shellcheck disable=SC2016
     printf '#!/bin/sh\ncase "$*" in */mnt/tank*) exit 1;; *) exit 0;; esac\n' > "${MP_TDIR}/bin/findmnt"
     printf '#!/bin/sh\nexit 0\n' > "${MP_TDIR}/bin/bless-stub"
     chmod +x "${MP_TDIR}/bin/"*

@@ -150,7 +150,8 @@ The tarball guarantees under `boot/`:
 
 The updater always builds the slot UKI from a loose kernel+initrd pair
 with the slot command line (`root=LABEL=dxp4800-root
-rootflags=subvol=@slot-<x>,degraded ro console=tty0 console=ttyS0,115200n8 ...`): when no loose initrd ships,
+rootflags=subvol=@slot-<x>,degraded ro console=tty0
+console=ttyS0,115200n8 ...`): when no loose initrd ships,
 it extracts `.initrd` from the bundled UKI with
 `objcopy -O binary --only-section=.initrd` (needs `binutils` on the
 deploying host) and fails loudly when neither source exists — including
