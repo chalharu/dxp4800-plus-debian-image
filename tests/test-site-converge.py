@@ -1404,12 +1404,14 @@ class ConvergeCase(unittest.TestCase):
         )
 
     def test_rezone_targets_match_wants_entities(self):
-        # Review 9, item-1 + review 10, item-1: the nudge set is not a
+        # Review 9, item-1 + review 11, item-1: the nudge set is not a
         # handwritten list — it must equal (generated timers + static
-        # OnCalendar timers + skeleton timers.target.wants entities)
-        # minus the documented exclusions, and every wants entity is
-        # classified exactly once. A new timer file or wants link
-        # without a classification fails here instead of drifting.
+        # OnCalendar timers + skeleton fetch default + distro wall-clock
+        # targets + skeleton timers.target.wants entities + distro
+        # template bases, none double-counted) minus the documented
+        # exclusions, and every wants entity is classified exactly
+        # once. A new timer file or wants link without a
+        # classification fails here instead of drifting.
         import site_converge as _sc
         import site_generate as _sg
 
@@ -1484,6 +1486,32 @@ class ConvergeCase(unittest.TestCase):
                     fh.read(),
                     f"skeleton wants timer {name} must be wall-clock",
                 )
+        # Review 11, item-1: the scan is *.wants-wide, so EVERY
+        # skeleton *.wants dir is enumerated — a timer enabled through
+        # any non-timers target (mdmonitor.service.wants style) must
+        # be classified too. The skeleton carries no such timer today;
+        # the enumeration (not the count) is what pins the closure.
+        skel_system = os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "builder",
+            "mkosi.skeleton",
+            "etc",
+            "systemd",
+            "system",
+        )
+        skel_other_timers = set()
+        for child in sorted(os.listdir(skel_system)):
+            if not child.endswith(".wants") or child == "timers.target.wants":
+                continue
+            for name in os.listdir(os.path.join(skel_system, child)):
+                if name.endswith(".timer"):
+                    skel_other_timers.add(name)
+        self.assertEqual(
+            skel_other_timers,
+            set(),
+            "a skeleton timer outside timers.target.wants needs a classification",
+        )
         # The generator maps every generated timer into
         # timers.target.wants (the /run side of the same truth).
         gen_script = os.path.join(
@@ -1504,18 +1532,112 @@ class ConvergeCase(unittest.TestCase):
         targets = set(_sc._tz_rezone_targets({"smart", "borg"}))
         self.assertEqual(
             targets,
-            (gen_names | static_oncal | skel_names)
+            (
+                gen_names
+                | static_oncal
+                | skel_names
+                | set(_sc._TZ_DISTRO_WALLCLOCK_TARGETS)
+            )
             - set(_sc._TZ_MONOTONIC_ONLY_TIMERS),
         )
         # Every timer file under site-services/units is classified
         # exactly once: wall-clock timers are nudged, the rest are
         # documented exclusions.
         self.assertEqual(set(_sc._TZ_STATIC_WALLCLOCK_TIMERS), static_oncal)
-        self.assertEqual(skel_names - {"dxp4800-site-fetch.timer"}, static_oncal)
+        self.assertEqual(skel_names - {_sc._TZ_SKELETON_FETCH_DEFAULT}, static_oncal)
         self.assertEqual(
             set(_sc._TZ_MONOTONIC_ONLY_TIMERS),
-            static_offcal | {"dxp4800-tempmon.timer"},
+            static_offcal | {"dxp4800-tempmon.timer", "systemd-tmpfiles-clean.timer"},
         )
+        # Distro inventory closure (review 11, item-1): every
+        # inventoried timer has a carrier entry; absent-claimed
+        # carriers are truly outside the image set (explicit Packages
+        # plus the installer-retained/Essential implicit set — the
+        # build sets no RemovePackages=, pinned below); every carrier
+        # entry carries a non-empty reason. A new package timer
+        # without a classification fails here.
+        distro_all = (
+            set(_sc._TZ_DISTRO_WALLCLOCK_TARGETS)
+            | set(_sc._TZ_MONOTONIC_ONLY_TIMERS)
+            | set(_sc._TZ_DISTRO_WALLCLOCK_KNOWN)
+        ) - {"dxp4800-tempmon.timer"}
+        self.assertEqual(
+            set(_sc._TZ_TIMER_CARRIERS),
+            distro_all,
+            "every inventoried distro timer needs a carrier entry",
+        )
+        for name, carrier in _sc._TZ_TIMER_CARRIERS.items():
+            self.assertTrue(name.endswith(".timer"), name)
+            self.assertTrue(carrier.strip(), f"{name} needs its carrier")
+        mkosi_conf = os.path.join(
+            os.path.dirname(__file__), "..", "builder", "mkosi.conf"
+        )
+        with open(mkosi_conf, encoding="utf-8") as fh:
+            conf_body = fh.read()
+        self.assertNotIn(
+            "RemovePackages=",
+            conf_body,
+            "nothing is stripped post preset-all (implicit set stays)",
+        )
+        in_packages: set[str] = set()
+        conf_lines = conf_body.splitlines()
+        for i, line in enumerate(conf_lines):
+            if line.startswith("Packages="):
+                chunk = []
+                rest = line.split("=", 1)[1].strip()
+                if rest:
+                    chunk.append(rest)
+                j = i
+                while j + 1 < len(conf_lines):
+                    nxt = conf_lines[j + 1]
+                    if not nxt.strip() or not nxt[:1].isspace():
+                        break
+                    j += 1
+                    chunk.append(nxt)
+                for part in chunk:
+                    for token in part.split():
+                        token = token.strip().rstrip(",")
+                        if token and "=" not in token:
+                            in_packages.add(token)
+                break
+        self.assertIn("zfsutils-linux", in_packages, "parser must see image packages")
+        implicit = {"apt", "dpkg", "e2fsprogs"}
+        absent_claimed = {
+            name
+            for name, reason in _sc._TZ_DISTRO_WALLCLOCK_KNOWN.items()
+            if "not in the image package set" in reason
+        }
+        self.assertTrue(absent_claimed, "absent carriers must be named")
+        for name in absent_claimed:
+            carrier = _sc._TZ_TIMER_CARRIERS[name]
+            self.assertNotIn(
+                carrier,
+                in_packages,
+                f"{name}: carrier {carrier} claimed absent but listed in Packages",
+            )
+            self.assertNotIn(
+                carrier,
+                implicit,
+                f"{name}: carrier {carrier} claimed absent but implicitly retained",
+            )
+        # The build gate enforces the same closure against the REAL
+        # built tree (post preset-all): it exists, is executable, and
+        # pins the same tables.
+        finalize = os.path.join(
+            os.path.dirname(__file__), "..", "builder", "mkosi.finalize"
+        )
+        self.assertTrue(os.path.isfile(finalize), "mkosi.finalize must exist")
+        self.assertTrue(os.access(finalize, os.X_OK), "mkosi.finalize must run")
+        with open(finalize, encoding="utf-8") as fh:
+            fin_body = fh.read()
+        for pinned in (
+            "_TZ_STATIC_WALLCLOCK_TIMERS",
+            "_TZ_DISTRO_WALLCLOCK_TARGETS",
+            "_TZ_MONOTONIC_ONLY_TIMERS",
+            "_TZ_DISTRO_WALLCLOCK_KNOWN",
+            "_TZ_SKELETON_FETCH_DEFAULT",
+        ):
+            self.assertIn(pinned, fin_body, f"finalize must pin {pinned}")
         # Distro inventory: every entry carries its reason — an
         # exclusion by image fact, never a silent omission.
         self.assertTrue(_sc._TZ_DISTRO_WALLCLOCK_KNOWN)
@@ -1528,10 +1650,19 @@ class ConvergeCase(unittest.TestCase):
         merged = set(_sc._tz_rezone_targets({"smart", "borg"}, discovered))
         self.assertIn("fstrim.timer", merged)
         self.assertIn("custom-wall.timer", merged)
+        # A template instance enabled per-pool rides the discovery too.
+        merged_tpl = set(
+            _sc._tz_rezone_targets({"smart", "borg"}, {"zfs-scrub-weekly@tank.timer"})
+        )
+        self.assertIn("zfs-scrub-weekly@tank.timer", merged_tpl)
         merged_mono = set(
             _sc._tz_rezone_targets({"smart", "borg"}, {"dxp4800-tempmon.timer"})
         )
         self.assertNotIn("dxp4800-tempmon.timer", merged_mono)
+        merged_tmpfiles = set(
+            _sc._tz_rezone_targets({"smart", "borg"}, {"systemd-tmpfiles-clean.timer"})
+        )
+        self.assertNotIn("systemd-tmpfiles-clean.timer", merged_tmpfiles)
         # Monotonic-only timers carry no OnCalendar anywhere.
         for name in _sc._TZ_MONOTONIC_ONLY_TIMERS:
             if name in static_oncal:
@@ -1543,8 +1674,8 @@ class ConvergeCase(unittest.TestCase):
                 )
 
     def test_wants_discovery_lists_enabled_timers(self):
-        # Review 10, item-1: the wants truth is mechanical — every
-        # timers.target.wants *.timer entry is discovered, nothing
+        # Review 11, item-1: the wants truth is mechanical — every
+        # *.timer entry under any *.wants dir is discovered, nothing
         # else is, and a missing dir reads as empty (never loud).
         import site_converge as _sc
 
@@ -1560,6 +1691,61 @@ class ConvergeCase(unittest.TestCase):
             _sc._tz_wants_timer_names([os.path.join(self.tmp, "no-such-dir")]),
             set(),
         )
+        # A sibling target's wants (mdadm's mdcheck pair is
+        # WantedBy=mdmonitor.service, not timers.target) is covered
+        # by the same scan through a system root.
+        root = os.path.join(self.tmp, "sysroot")
+        os.makedirs(os.path.join(root, "timers.target.wants"))
+        os.makedirs(os.path.join(root, "mdmonitor.service.wants"))
+        os.makedirs(os.path.join(root, "multi-user.target.wants"))
+        os.makedirs(os.path.join(root, "plain-dir"))
+        with open(os.path.join(root, "timers.target.wants", "a.timer"), "w") as fh:
+            fh.write("[Timer]\n")
+        with open(
+            os.path.join(root, "mdmonitor.service.wants", "mdcheck_start.timer"), "w"
+        ) as fh:
+            fh.write("[Timer]\n")
+        with open(os.path.join(root, "multi-user.target.wants", "x.timer"), "w") as fh:
+            fh.write("[Timer]\n")
+        with open(
+            os.path.join(root, "multi-user.target.wants", "y.service"), "w"
+        ) as fh:
+            fh.write("[Service]\n")
+        with open(os.path.join(root, "plain-dir", "z.timer"), "w") as fh:
+            fh.write("[Timer]\n")
+        self.assertEqual(
+            _sc._tz_wants_timer_names([root]),
+            {"a.timer", "mdcheck_start.timer", "x.timer"},
+        )
+        self.assertEqual(
+            _sc._tz_wants_timer_names([os.path.join(root, "mdmonitor.service.wants")]),
+            {"mdcheck_start.timer"},
+        )
+
+    def test_wants_discovery_unreadable_is_loud(self):
+        # Review 11, minor-5: only ENOENT reads as empty — any other
+        # read failure (EACCES, ENOTDIR) raises loud at the nudge call
+        # site, never a silent "no timers enabled".
+        from unittest import mock as _mock
+
+        import site_converge as _sc
+
+        with _mock.patch.object(
+            _sc.os, "listdir", side_effect=PermissionError("denied")
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                _sc._tz_wants_timer_names(
+                    [os.path.join(self.tmp, "no-such-dir-denied")]
+                )
+            self.assertIn("unreadable", str(ctx.exception))
+        with _mock.patch.object(
+            _sc.os,
+            "listdir",
+            side_effect=lambda p: (_ for _ in ()).throw(FileNotFoundError("gone")),
+        ):
+            self.assertEqual(
+                _sc._tz_wants_timer_names([os.path.join(self.tmp, "gone")]), set()
+            )
 
     def test_slot_source_mismatch_is_unknown(self):
         # Review 10, item-4: a findmnt SOURCE naming another btrfs
@@ -1788,6 +1974,95 @@ class ConvergeCase(unittest.TestCase):
                 os.environ.pop("PATH", None)
             else:
                 os.environ["PATH"] = old_path
+
+    def test_rezone_pending_write_dir_self_heal(self):
+        # Review 11, item-3: a directory at the marker path must
+        # self-heal on the WRITE side — otherwise every nudge entry
+        # fails loud with EISDIR and the clear-side heal is never
+        # reached, so all converges fail until manual removal.
+        import site_converge as _sc
+
+        old_state = _sc.STATE_DIR
+        _sc.STATE_DIR = self.state
+        try:
+            marker = os.path.join(self.state, _sc.TZ_REZONE_PENDING_FILE)
+            os.makedirs(marker)
+            with open(os.path.join(marker, "stray.txt"), "w") as fh:
+                fh.write("stray\n")
+            _sc._tz_rezone_pending_write("Asia/Tokyo")
+            self.assertTrue(os.path.isfile(marker), "dir marker heals into a file")
+            self.assertTrue(_sc._tz_rezone_pending(), "written marker retries")
+            with open(marker, encoding="utf-8") as fh:
+                import json as _json
+
+                self.assertEqual(_json.load(fh)["want_tz"], "Asia/Tokyo")
+            note = _sc._tz_rezone_pending_clear()
+            self.assertIsNone(note, "a healed file clears quietly")
+            self.assertFalse(os.path.lexists(marker))
+        finally:
+            _sc.STATE_DIR = old_state
+
+    def test_umount_tree_empty_table_is_unverifiable(self):
+        # Review 11, item-4: the gone-proof ("mp not listed") needs a
+        # readable table WITH entries — an empty table proves nothing,
+        # so a failed umount over it is unverifiable loud, never gone.
+        import site_converge as _sc
+
+        stubbin = os.path.join(self.tmp, "emptyumountstub")
+        os.makedirs(stubbin, exist_ok=True)
+        with open(os.path.join(stubbin, "umount"), "w") as fh:
+            fh.write("#!/usr/bin/env bash\nexit 1\n")
+        os.chmod(os.path.join(stubbin, "umount"), 0o755)
+        mp = os.path.join(self.tmp, "tzswap-empty")
+        os.makedirs(mp, exist_ok=True)
+        mounts = os.path.join(self.tmp, "empty-mounts")
+        with open(mounts, "w") as fh:
+            fh.write("")
+        old_path = os.environ.get("PATH")
+        try:
+            os.environ["PATH"] = stubbin + os.pathsep + (old_path or "")
+            ok, detail = _sc._tz_umount_tree(mp, mounts_path=mounts)
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        self.assertFalse(ok, "empty table must not read as gone")
+        self.assertIn("unverifiable", detail)
+        self.assertIn("empty", detail)
+
+    def test_dir_marker_self_heals_real_run(self):
+        # Review 11, item-3: a directory planted at the pending marker
+        # path (hand mkdir, stray) must self-heal on the next nudge
+        # and converge to success with the marker gone — never a
+        # permanent EISDIR failure.
+        zone = self._host_zone()
+        self._stub_timedatectl(zone)
+        env, _flag = self._stub_slot_detection(
+            "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n"
+        )
+        config = self.write_config(self._tz_doc(zone))
+        self.assertEqual(self.run_converge(config).returncode, 0)
+        env_nh = dict(env)
+        env_nh.pop("DXP4800_ETC_LOCALTIME", None)
+        self.assertEqual(self.run_converge(config, env=env_nh).returncode, 0)
+        marker = os.path.join(self.state, "tz-rezone-pending.json")
+        if os.path.lexists(marker):
+            os.remove(marker)
+        os.makedirs(marker)
+        with open(os.path.join(marker, "stray.txt"), "w") as fh:
+            fh.write("stray\n")
+        with open(self.calls, "w"):
+            pass
+        proc = self.run_converge(config, env=env_nh)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("pending record unwritable", proc.stdout + proc.stderr)
+        self.assertFalse(
+            os.path.lexists(marker), "dir marker heals and clears on success"
+        )
+        with open(self.calls) as fh:
+            calls = fh.read()
+        self.assertIn("restart", calls, "the healed nudge still re-arms timers")
 
     def test_pending_forces_nudge_quiet_real_run(self):
         # Review 9, item-5: a planted pending marker forces the nudge

@@ -572,7 +572,7 @@ OSREL_TMP=""
 # possibly still-mounted topmount).
 verify_top_umount() { # $1 = mountpoint: retry, lazy, prove gone
     local mp="$1" um_err="" ok=0
-    local _try listed awk_out awk_rc
+    local _try listed awk_out awk_rc table_lines
     for _try in 1 2; do
         if um_err="$(umount "${mp}" 2>&1)"; then
             ok=1
@@ -586,12 +586,22 @@ verify_top_umount() { # $1 = mountpoint: retry, lazy, prove gone
     listed="$(findmnt -n -o TARGET "${mp}" 2>/dev/null || true)"
     awk_out="$(awk -v mp="${mp}" '$2 == mp {hit=$2} END {print hit}' /proc/mounts 2>/dev/null)"
     awk_rc=$?
+    table_lines="$(awk 'NF>=4 {count++} END {print count+0}' /proc/mounts 2>/dev/null)"
     if [[ -n "${listed}" || -n "${awk_out}" ]]; then
         echo "error: top-level mount at ${mp} still mounted after umount (slot left writable via ${mp}; last: ${um_err:0:160})" >&2
         return 1
     fi
     if [[ "${awk_rc}" -ne 0 && -z "${listed}" ]]; then
         echo "error: top-level umount at ${mp} UNVERIFIABLE (/proc/mounts unreadable; last: ${um_err:0:160})" >&2
+        return 1
+    fi
+    # Review 11, item-4: the gone-proof ("mp not listed") needs a
+    # readable table WITH entries as its premise — an empty table
+    # proves nothing (a failed umount over an empty table used to
+    # read as "gone"). Unverifiable fails the deploy, never rides
+    # silently into a sealed slot.
+    if [[ -z "${listed}" && "${table_lines:-0}" == "0" ]]; then
+        echo "error: top-level umount at ${mp} UNVERIFIABLE (/proc/mounts empty — no entries parsed; last: ${um_err:0:160})" >&2
         return 1
     fi
     return 0

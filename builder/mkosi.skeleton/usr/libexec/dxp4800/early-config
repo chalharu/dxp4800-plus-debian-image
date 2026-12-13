@@ -450,7 +450,11 @@ _tz_topmount_rewrite() { # $1 = want_link (absolute zoneinfo path)
         _top_detail="root device detectors disagree ([${_dev_find}] vs [${_dev_awk}]); refusing"
         return 1
     fi
-    _dev="${_dev_find}${_dev_awk}"
+    # Review 11, item-2: one side wins — the detectors agree (or one
+    # side is blind), so either non-empty side names the device.
+    # Concatenating both (find+awk) used to build /dev/vda2/dev/vda2
+    # on the normal agree path and broke every topmount TZ repair.
+    _dev="${_dev_find:-${_dev_awk}}"
     if [[ -z "${_dev}" ]]; then
         _top_detail="root device unknown"
         return 1
@@ -532,6 +536,7 @@ _tz_topmount_rewrite() { # $1 = want_link (absolute zoneinfo path)
         _um_find="$(findmnt -n -o TARGET "${_mp}" 2>/dev/null || true)"
         _um_awk_out="$(awk -v mp="${_mp}" '$2 == mp {hit=$2} END {print hit}' "${MOUNTS_FILE}" 2>/dev/null)"
         _um_awk_rc=$?
+        _um_table_lines="$(awk 'NF>=4 {count++} END {print count+0}' "${MOUNTS_FILE}" 2>/dev/null)"
         if [[ -n "${_um_find}" || -n "${_um_awk_out}" ]]; then
             _top_detail="${_top_detail}(umount FAILED — topmount residual at ${_mp}, slot writable via ${_mp}/${_slot}; last: ${_um_err:0:120}); "
             echo "dxp4800-early-config: FAILED tzswap umount (residual topmount at ${_mp} — slot writable until reboot)"
@@ -541,6 +546,15 @@ _tz_topmount_rewrite() { # $1 = want_link (absolute zoneinfo path)
             _top_detail="${_top_detail}(umount UNVERIFIABLE — mounts table unreadable at ${_mp}; last: ${_um_err:0:120}); "
             echo "dxp4800-early-config: FAILED tzswap umount (UNVERIFIABLE — mounts table unreadable at ${_mp})"
             echo "dxp4800-early-config: FAILED tzswap umount (UNVERIFIABLE — mounts table unreadable at ${_mp})" > /dev/console 2>/dev/null || true
+            _rc=1
+        elif [[ -z "${_um_find}" && "${_um_table_lines:-0}" == "0" ]]; then
+            # Review 11, item-4: the gone-proof ("mp not listed") needs
+            # a readable table WITH entries as its premise — an empty
+            # table proves nothing (a failed umount over an empty table
+            # used to read as "gone"). Unverifiable is loud.
+            _top_detail="${_top_detail}(umount UNVERIFIABLE — mounts table empty at ${_mp} (no entries parsed); last: ${_um_err:0:120}); "
+            echo "dxp4800-early-config: FAILED tzswap umount (UNVERIFIABLE — mounts table empty at ${_mp})"
+            echo "dxp4800-early-config: FAILED tzswap umount (UNVERIFIABLE — mounts table empty at ${_mp})" > /dev/console 2>/dev/null || true
             _rc=1
         fi
     else

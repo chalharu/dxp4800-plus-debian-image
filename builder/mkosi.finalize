@@ -100,3 +100,160 @@ if [[ ! -x "${BUILDROOT}/usr/bin/sops" ]]; then
     exit 1
 fi
 echo "finalize: usr/bin/sops present and executable"
+
+# Timer inventory gate (review 11, item-1): runs AFTER `systemctl
+# preset-all` (mkosi Execution Flow step 22), so the scan below sees
+# the REAL enablement the image will boot with — skeleton symlinks
+# plus everything the Debian enable-everything preset policy turned
+# on. Fails the build if a wall-clock (OnCalendar) timer is enabled in
+# the built tree without a classification in
+# updater/site_converge.py (_TZ_STATIC_WALLCLOCK_TIMERS,
+# _TZ_DISTRO_WALLCLOCK_TARGETS, _TZ_MONOTONIC_ONLY_TIMERS,
+# _TZ_DISTRO_WALLCLOCK_KNOWN, _TZ_SKELETON_FETCH_DEFAULT) — an
+# unclassified enabled wall-clock timer would keep its old schedule
+# after a TZ repair with no nudge covering it. A full inventory dump
+# goes to the build log as the real-image evidence. Monotonic
+# unknowns only warn (they need no re-arm). The pinned sets are read
+# by AST (stdlib only — the build host may lack the converger's yaml
+# dep), never by import.
+SCRIPT_DIR_TIMER_GATE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+export TIMER_GATE_REPO="${SCRIPT_DIR_TIMER_GATE}/.."
+python3 - <<"PYEOF"
+import ast
+import os
+import re
+import sys
+
+repo = os.environ["TIMER_GATE_REPO"]
+buildroot = os.environ.get("BUILDROOT", "")
+conv_src = os.path.join(repo, "updater", "site_converge.py")
+oncal_re = re.compile(r"(?m)^\s*OnCalendar\s*=")
+
+
+def fail(msg):
+    print(f"finalize: timer gate FAILED: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+try:
+    with open(conv_src, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+except OSError as exc:
+    fail(f"cannot read {conv_src}: {exc}")
+found = {}
+for node in tree.body:
+    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        target = node.targets[0]
+        if isinstance(target, ast.Name) and target.id in (
+            "_TZ_STATIC_WALLCLOCK_TIMERS",
+            "_TZ_DISTRO_WALLCLOCK_TARGETS",
+            "_TZ_MONOTONIC_ONLY_TIMERS",
+            "_TZ_DISTRO_WALLCLOCK_KNOWN",
+            "_TZ_SKELETON_FETCH_DEFAULT",
+        ):
+            try:
+                found[target.id] = ast.literal_eval(node.value)
+            except (ValueError, SyntaxError) as exc:
+                fail(f"cannot evaluate {target.id}: {exc}")
+if len(found) != 5:
+    fail("pinned sets missing in site_converge.py")
+static = set(found["_TZ_STATIC_WALLCLOCK_TIMERS"])
+targets = set(found["_TZ_DISTRO_WALLCLOCK_TARGETS"])
+monotonic = set(found["_TZ_MONOTONIC_ONLY_TIMERS"])
+known = set(found["_TZ_DISTRO_WALLCLOCK_KNOWN"])
+fetch_default = found["_TZ_SKELETON_FETCH_DEFAULT"]
+allowed_wallclock = static | targets | {fetch_default}
+template_bases = {name for name in known if "@." in name}
+
+unit_dirs = []
+for sub in (
+    "etc/systemd/system",
+    "usr/lib/systemd/system",
+    "lib/systemd/system",
+    "run/systemd/system",
+):
+    full = os.path.join(buildroot, sub)
+    if os.path.isdir(full) and os.path.realpath(full) not in [
+        os.path.realpath(d) for d in unit_dirs
+    ]:
+        unit_dirs.append(full)
+enabled = {}
+for unit_dir in unit_dirs:
+    try:
+        children = sorted(os.listdir(unit_dir))
+    except OSError:
+        continue
+    for child in children:
+        if not child.endswith(".wants"):
+            continue
+        wants = os.path.join(unit_dir, child)
+        if not os.path.isdir(wants):
+            continue
+        try:
+            names = sorted(os.listdir(wants))
+        except OSError:
+            continue
+        for name in names:
+            if name.endswith(".timer"):
+                enabled.setdefault(name, []).append(wants)
+
+
+def has_oncalendar(name):
+    cands = [name]
+    if "@" in name:
+        cands.append(f"{name.partition('@')[0]}@.timer")
+    for cand in cands:
+        for unit_dir in unit_dirs:
+            path = os.path.join(unit_dir, cand)
+            if os.path.isfile(path):
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        return oncal_re.search(fh.read()) is not None
+                except OSError:
+                    return None
+    return None
+
+
+wallclock_ok, monotonic_ok, dangling = [], [], []
+unclassified_wallclock, unclassified_monotonic = [], []
+for name in sorted(enabled):
+    if name in allowed_wallclock or (
+        "@" in name and f"{name.partition('@')[0]}@.timer" in template_bases
+    ):
+        wallclock_ok.append(name)
+        continue
+    if name in monotonic:
+        monotonic_ok.append(name)
+        continue
+    oncal = has_oncalendar(name)
+    if oncal is None:
+        dangling.append(name)
+    elif oncal:
+        unclassified_wallclock.append(name)
+    else:
+        unclassified_monotonic.append(name)
+print("finalize: image timer inventory (post preset-all):")
+print(f"finalize:   enabled wall-clock (classified): {sorted(wallclock_ok)}")
+print(f"finalize:   enabled monotonic (classified): {sorted(monotonic_ok)}")
+if dangling:
+    print(f"finalize:   WARNING enabled but unit file not found: {sorted(dangling)}")
+if unclassified_monotonic:
+    print(
+        "finalize:   WARNING enabled monotonic without classification "
+        f"(no re-arm needed, logged): {sorted(unclassified_monotonic)}"
+    )
+for name in sorted(static | {fetch_default}):
+    if name not in enabled:
+        fail(f"skeleton timer {name} NOT enabled in the image")
+for name in sorted(targets):
+    if name not in enabled:
+        print(f"finalize:   distro target not enabled (probe-safe): {name}")
+if unclassified_wallclock:
+    fail(
+        "wall-clock timer(s) enabled in the image without a "
+        f"site_converge.py classification: {sorted(unclassified_wallclock)} "
+        "(classify in _TZ_DISTRO_WALLCLOCK_TARGETS / "
+        "_TZ_MONOTONIC_ONLY_TIMERS / _TZ_DISTRO_WALLCLOCK_KNOWN first)"
+    )
+print("finalize: timer gate OK (no unclassified enabled wall-clock timer)")
+PYEOF

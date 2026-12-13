@@ -494,7 +494,7 @@ else
 fi
 rm -rf "${SEED_FIX}"
 
-echo "== deployer topmount umount verify (review 10, item-2) =="
+echo "== deployer topmount umount verify (review 10, item-2; review 11, item-4) =="
 # verify_top_umount retries, lazy-unmounts, then proves the residue
 # gone via the mounts table: residual and unverifiable both fail
 # loud, a clean unmount passes. Stub umount/findmnt/awk via PATH.
@@ -545,6 +545,23 @@ if verify_top_umount "${TOP_FIX}/mp-unverifiable" >/dev/null 2>&1; then
     bad "deployer topmount verify fails loud on an unverifiable unmount"
 else
     ok "deployer topmount verify fails loud on an unverifiable unmount"
+fi
+# Review 11, item-4: an empty (but readable) mounts table proves
+# nothing — "mp not listed" over zero entries used to read as gone.
+cat > "${TOP_FIX}/stubbin/findmnt" <<'STUBEOF'
+#!/usr/bin/env bash
+exit 1
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/findmnt"
+cat > "${TOP_FIX}/stubbin/awk" <<'STUBEOF'
+#!/usr/bin/env bash
+exit 0
+STUBEOF
+chmod +x "${TOP_FIX}/stubbin/awk"
+if verify_top_umount "${TOP_FIX}/mp-empty" >/dev/null 2>&1; then
+    bad "deployer topmount verify fails loud on an empty mounts table"
+else
+    ok "deployer topmount verify fails loud on an empty mounts table"
 fi
 export PATH="${PATH_SAVED_STATIC}"
 rm -rf "${TOP_FIX}"
@@ -1109,9 +1126,9 @@ check_grep tests/early-config-fixture.sh 'flagtrue-mountrw' "fixture proves flag
 check_grep tests/early-config-fixture.sh 'ro-heal-ro-rc' "fixture proves the remount,ro single-failure cell names its rc (review 9, minor-6)"
 check_grep tests/early-config-fixture.sh 'nested link' "fixture asserts no nested link pollutes a directory path (review 9, minor-6)"
 echo "== review 10 (2026-12-13): wants discovery, deployer residue, dual opts, source agreement, minors =="
-check_grep updater/site_converge.py 'def _tz_wants_timer_names' "nudge discovers enabled timers from timers.target.wants entities (review 10, item-1)"
+check_grep updater/site_converge.py 'def _tz_wants_timer_names' "nudge discovers enabled timers from wants entities across system roots (review 10, item-1; review 11, item-1)"
 check_grep updater/site_converge.py 'wants_extra' "re-zone targets merge the runtime wants discovery (review 10, item-1)"
-check_grep updater/site_converge.py '_TZ_DISTRO_WALLCLOCK_KNOWN' "distro wall-clock timers are inventoried with exclusion reasons (review 10, item-1)"
+check_grep updater/site_converge.py '_TZ_DISTRO_WALLCLOCK_KNOWN' "distro timers are inventoried with carrier reasons (review 10, item-1; review 11, item-1)"
 check_grep updater/site_converge.py 'unrelated basename' "the residual scan matches our named prefixes anywhere but never flags unrelated top-level mounts (review 10, item-2)"
 check_grep updater/site_converge.py 'update-slot-top-' "the deployer topmount joins the residual scan by named prefix (review 10, item-2)"
 check_grep updater/site_converge.py 'empty [(]residue unverifiable' "an empty mounts table never reads as clean (review 10, item-5)"
@@ -1131,7 +1148,7 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'LAST' "stack
 check_grep tests/test-site-converge.py 'test_wants_discovery_lists_enabled_timers' "unit test proves wants discovery lists enabled timers, missing dirs read empty (review 10, item-1)"
 check_grep tests/test-site-converge.py 'test_slot_source_mismatch_is_unknown' "unit test proves a SOURCE disagreement is unknown with normalization (review 10, item-4)"
 check_grep tests/test-site-converge.py 'test_proc_mounts_last_match_wins' "unit test proves stacked mounts read last-match (review 10, item-5)"
-check_grep tests/test-site-converge.py 'test_residual_scan_generalized' "unit test proves deployer-prefix, subvolid-5 and empty-table scan bars (review 10, items 2+5)"
+check_grep tests/test-site-converge.py 'test_residual_scan_generalized' "unit test proves deployer-prefix, unrelated-basename and empty-table scan bars (review 10, items 2+5)"
 check_grep tests/test-site-converge.py 'test_rezone_pending_lstat_dangling' "unit test proves a dangling marker still retries (review 10, item-5)"
 check_grep tests/test-site-converge.py 'test_rezone_pending_clear_removal_failure_is_loud' "unit test proves marker removal failure is loud (review 10, item-5)"
 check_grep tests/test-site-converge.py 'test_rezone_pending_clear_dir_self_heal' "unit test proves a directory marker self-heals (review 10, item-5)"
@@ -1140,6 +1157,31 @@ check_grep tests/test-site-converge.py 'test_wants_discovery_merges_into_nudge_r
 check_grep tests/early-config-fixture.sh 'opts-disagree' "fixture proves mount-opts disagreement is FAILED degraded (review 10, item-3)"
 check_grep tests/early-config-fixture.sh 'source-disagree' "fixture proves root-device disagreement refuses loudly (review 10, item-4)"
 check_grep tests/early-config-fixture.sh 'heal-verify-disagree' "fixture proves heal-verify opts disagreement is FAILED degraded (review 10, item-3)"
+check_grep tests/early-config-fixture.sh 'agree-dev' "fixture proves agreeing detectors mount with one device (review 11, item-2)"
+check_grep tests/early-config-fixture.sh 'empty-table-umount' "fixture proves an empty mounts table makes umount UNVERIFIABLE (review 11, item-4)"
+check_grep tests/early-config-fixture.sh 'ro_rc=0' "remount,rw failure is a single cell (ro restore succeeds, review 11 minor-5)"
+echo "== review 11 (2026-12-13): nudge inventory, early dev concat, dir-marker write heal, empty-table umount =="
+check_grep updater/site_converge.py '_TZ_DISTRO_WALLCLOCK_TARGETS' "distro wall-clock timers are re-zone targets (review 11, item-1)"
+check_grep updater/site_converge.py '_TZ_TIMER_CARRIERS' "every inventoried timer maps to its carrier package (review 11, item-1)"
+check_grep updater/site_converge.py '_TZ_SKELETON_FETCH_DEFAULT' "the skeleton fetch default is classified (review 11, item-1)"
+check_grep updater/site_converge.py '_WANTS_SYSTEM_ROOTS' "wants discovery scans every .wants dir under the system roots (review 11, item-1)"
+check_grep updater/site_converge.py 'mdmonitor.service.wants' "the scan covers non-timers targets like mdmonitor.service.wants (review 11, item-1)"
+check_grep updater/site_converge.py 'def _tz_scan_wants_dir' "wants-dir reads fail loud except ENOENT (review 11, minor-5)"
+check_grep updater/site_converge.py 'wants root .* unreadable' "wants-root reads fail loud except ENOENT (review 11, minor-5)"
+check_grep updater/site_converge.py 'preset-all' "preset-all runs at build and the inventory accounts for it (review 11, item-1)"
+check_grep updater/site_converge.py 'dir marker unremovable' "a directory marker self-heals on the pending-write side (review 11, item-3)"
+check_grep updater/site_converge.py 'no entries parsed' "an empty mounts table never reads as clean (review 11, item-4)"
+check_grep builder/mkosi.finalize 'site_converge.py' "the build gate pins the converge timer tables (review 11, item-1)"
+check_grep builder/mkosi.finalize 'unclassified' "the build gate fails on unclassified enabled wall-clock timers (review 11, item-1)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '_dev_find:-' "early topmount picks one detector side, never concatenates (review 11, item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'mounts table empty' "early umount treats an empty mounts table as UNVERIFIABLE (review 11, item-4)"
+check_grep updater/update.sh 'no entries parsed' "the deployer treats an empty mounts table as UNVERIFIABLE (review 11, item-4)"
+check_grep tests/test-site-converge.py 'test_wants_discovery_unreadable_is_loud' "unit test proves unreadable wants reads are loud (review 11, minor-5)"
+check_grep tests/test-site-converge.py 'test_rezone_pending_write_dir_self_heal' "unit test proves the pending write heals a directory marker (review 11, item-3)"
+check_grep tests/test-site-converge.py 'test_umount_tree_empty_table_is_unverifiable' "unit test proves umount over an empty table is unverifiable (review 11, item-4)"
+check_grep tests/test-site-converge.py 'test_dir_marker_self_heals_real_run' "real run proves a planted directory marker heals to nudge success (review 11, item-3)"
+check_grep tests/test-site-converge.py 'mdcheck_start.timer' "unit test pins the mdadm check timers as nudge targets (review 11, item-1)"
+check_grep tests/test-site-converge.py 'zfs-scrub-weekly@tank.timer' "unit test proves per-pool template instances ride the discovery (review 11, item-1)"
 check_grep site-services/notify/gate-watch 'rescue_degraded' "gate-watch mails the degraded story without advancing past pending fails (9a PB-6 structural)"
 check_grep site-services/notify/gate-watch 'advance is True .to end.' "rescue advances the cursor past degraded records only (rollback mail preserved)"
 check_grep tests/gate-watch-fixture.sh 'GATE-WATCH-FIXTURE FAIL' "gate-watch fixture pins rescue + hold + sender-death contract"

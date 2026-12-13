@@ -299,13 +299,15 @@ grep -q 'restore FAILED' <<< "${_last_gate}" \
     || fail "ro-heal-fail: gate reason must name the restore failure"
 grep -q '"generation": "gen-heal"' <<< "${_last_gate}" \
     || fail "ro-heal-fail: degraded record keeps the applied generation"
-# 11. remount-rc failure (minor, review 5): the remount,rw itself fails
-# (rc != 0), so the set that follows cannot be trusted — FAILED plus
-# degraded gate, never "restored".
+# 11. remount,rw single failure (review 9, minor-6; review 11,
+# minor-5 single-cell): ONLY the rw step fails (rc 1) while the ro
+# restore succeeds — the cell names the rw rc alone, never a
+# combined rw+ro failure.
 cat > "${TMP}/stubbin/mount" <<STUBEOF
 #!/usr/bin/env bash
 echo "mount \$*" >> "${TMP}/stub-calls"
-exit 1
+if [[ "\$*" == *"remount,rw"* ]]; then echo "mount: /: target is busy" >&2; exit 1; fi
+exit 0
 STUBEOF
 cat > "${TMP}/stubbin/btrfs" <<STUBEOF
 #!/usr/bin/env bash
@@ -324,6 +326,8 @@ grep -q "FAILED to restore slot ro flag" "${TMP}/out11" \
     || fail "ro-heal-remount: no FAILED note"
 grep -q "rw_rc=1" "${TMP}/out11" \
     || fail "ro-heal-remount: FAILED must name the remount rc"
+grep -q "ro_rc=0" "${TMP}/out11" \
+    || fail "ro-heal-remount: single cell must let the ro restore succeed"
 grep -q "slot ro flag restored" "${TMP}/out11" \
     && fail "ro-heal-remount: must not print a fake restored note"
 _last_gate="$(tail -n 1 "${GATE_LOG}")"
@@ -1011,6 +1015,92 @@ STUBEOF
     _last_gate="$(tail -n 1 "${GATE_LOG}")"
     grep -q '"degraded": true' <<< "${_last_gate}" \
         || fail "source-disagree: gate log must stay degraded-visible"
+    export DXP4800_ETC_LOCALTIME="${TMP}/etc-localtime"
+    unset DXP4800_CMDLINE
+fi
+
+# 31. agreeing detectors mount with ONE device (review 11, item-2):
+# both detectors naming /dev/vda2 used to concatenate into
+# /dev/vda2/dev/vda2 and break every topmount TZ repair. Reached via
+# the real /etc/localtime path: the mount stub asserts the single
+# device (fails loudly on a doubled dev) and fakes the slot tree so
+# the rewrite proceeds to the live-link verify.
+# 32. empty mounts table at umount is UNVERIFIABLE (review 11,
+# item-4): "mp not listed" proves nothing over an empty table (a
+# failed umount over it used to read as "gone").
+if [[ "$(id -u)" -eq 0 ]]; then
+    echo "agree-dev + empty-table-umount: skipped (needs an unprivileged runner)"
+elif [[ "$(readlink /etc/localtime 2>/dev/null || true)" == *Asia/Tokyo* ]]; then
+    echo "agree-dev + empty-table-umount: skipped (host already on the declared zone)"
+else
+    seed_generation gen-agreedev
+    printf 'root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n' > "${TMP}/agree-cmdline"
+    export DXP4800_CMDLINE="${TMP}/agree-cmdline"
+    export DXP4800_ETC_LOCALTIME="/etc/localtime"
+    cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then printf 'ro=true\n'; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then exit 0; fi
+exit 0
+STUBEOF
+    cat > "${TMP}/stubbin/mount" <<STUBEOF
+#!/usr/bin/env bash
+echo "mount \$*" >> "${TMP}/stub-calls"
+if [[ "\$3" != "/dev/vda2" ]]; then echo "agree-dev stub: doubled device [\$3]" >&2; exit 1; fi
+mkdir -p "\$4/@slot-a/etc"
+exit 0
+STUBEOF
+    cat > "${TMP}/stubbin/umount" <<STUBEOF
+#!/usr/bin/env bash
+echo "umount \$*" >> "${TMP}/stub-calls"
+exit 0
+STUBEOF
+    cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; exit 0; fi
+if [[ "\$*" == *"SOURCE"* ]]; then echo "/dev/vda2"; exit 0; fi
+exit 1
+STUBEOF
+    chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/mount" "${TMP}/stubbin/umount" "${TMP}/stubbin/findmnt"
+    printf '/dev/vda2 / btrfs ro,relatime 0 0\n' > "${TMP}/proc-mounts"
+    export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts"
+    : > "${TMP}/stub-calls"
+    rm -rf "${RUN}"
+    mkdir -p "${RUN}"
+    "${EARLY}" > "${TMP}/out31" 2>&1 || fail "agree-dev: boot must not fail"
+    grep -q "dev=/dev/vda2 slot=@slot-a" "${TMP}/out31" \
+        || fail "agree-dev: no single-device topmount attempt"
+    grep -q "topmount failed" "${TMP}/out31" \
+        && fail "agree-dev: topmount must not fail on the agree path"
+    grep -q "mount -o subvolid=5 /dev/vda2 " "${TMP}/stub-calls" \
+        || fail "agree-dev: mount never called with the single device"
+    grep -q "vda2/dev" "${TMP}/stub-calls" \
+        && fail "agree-dev: device got concatenated again"
+    grep -q "FAILED to fix effective timezone Asia/Tokyo" "${TMP}/out31" \
+        || fail "agree-dev: fake-mount repair must still read FAILED (live link untouched)"
+    _last_gate="$(tail -n 1 "${GATE_LOG}")"
+    grep -q '"degraded": true' <<< "${_last_gate}" \
+        || fail "agree-dev: gate log must stay degraded-visible"
+    # 32. same reachability, but the mounts table is empty (readable,
+    # zero entries): the umount proof is UNVERIFIABLE, never "gone".
+    printf '' > "${TMP}/proc-mounts-empty2"
+    export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts-empty2"
+    : > "${TMP}/stub-calls"
+    rm -rf "${RUN}"
+    mkdir -p "${RUN}"
+    "${EARLY}" > "${TMP}/out32" 2>&1 || fail "empty-table-umount: boot must not fail"
+    grep -q "UNVERIFIABLE" "${TMP}/out32" \
+        || fail "empty-table-umount: no loud unverifiable note over the empty table"
+    grep -q "mounts table empty" "${TMP}/out32" \
+        || fail "empty-table-umount: note must name the empty table"
+    grep -q "FAILED to fix effective timezone Asia/Tokyo" "${TMP}/out32" \
+        || fail "empty-table-umount: repair must read FAILED"
+    _last_gate="$(tail -n 1 "${GATE_LOG}")"
+    grep -q '"degraded": true' <<< "${_last_gate}" \
+        || fail "empty-table-umount: gate log must stay degraded-visible"
+    export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts"
     export DXP4800_ETC_LOCALTIME="${TMP}/etc-localtime"
     unset DXP4800_CMDLINE
 fi

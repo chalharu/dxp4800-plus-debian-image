@@ -120,17 +120,19 @@ REJECTED_BASE_FILE = "rejected-base.json"
 # pending entry force the nudge instead of skipping it.
 TZ_REZONE_PENDING_FILE = "tz-rezone-pending.json"
 
-# Review 9, item-1: TZ re-zone targets = every wall-clock (OnCalendar)
-# timer the host can run. Declaration-generated timers come from
-# site_generate.gen_timers(); image-bundled static timers ship in
-# site-services/units/*.timer AND are enabled through the skeleton
-# wants links (builder/mkosi.skeleton/etc/systemd/system/
+# Review 9, item-1 + review 11, item-1: TZ re-zone targets = every
+# wall-clock (OnCalendar) timer the host can run. Declaration-generated
+# timers come from site_generate.gen_timers(); image-bundled static
+# timers ship in site-services/units/*.timer AND are enabled through
+# the skeleton wants links (builder/mkosi.skeleton/etc/systemd/system/
 # timers.target.wants/ — the generator's /run timers.target.wants
-# carries the generated ones at runtime). The list below is pinned
-# by the nudge-correspondence unit test (generated set + static
-# OnCalendar set + skeleton wants entities, minus the monotonic
-# exclusions), so a new timer file without a classification fails
-# the suite instead of drifting silently.
+# carries the generated ones at runtime). Distro-bundled (Debian
+# package) wall-clock timers are listed in
+# _TZ_DISTRO_WALLCLOCK_TARGETS below. The list below is pinned by the
+# nudge-correspondence unit test (generated set + static OnCalendar
+# set + skeleton wants entities + distro targets, minus the monotonic
+# exclusions), so a new timer file without a classification fails the
+# suite instead of drifting silently.
 _TZ_STATIC_WALLCLOCK_TIMERS = (
     "zfs-snapshot-hourly.timer",
     "zfs-snapshot-daily.timer",
@@ -142,60 +144,219 @@ _TZ_STATIC_WALLCLOCK_TIMERS = (
 # Monotonic-only timers carry no wall-clock schedule: a TZ repair
 # changes nothing for them, so the re-zone skips them. Documented
 # here with the reason — an exclusion by decision, not by omission.
+# systemd-tmpfiles-clean.timer is monotonic AND statically enabled in
+# the image (vendor static link
+# /usr/lib/systemd/system/timers.target.wants/ in the systemd
+# package, Debian trixie filelist): OnBootSec=15min +
+# OnUnitActiveSec=1d with no OnCalendar — re-arming it after a TZ
+# repair is meaningless, so it stays excluded even though the
+# runtime wants discovery sees its link.
 _TZ_MONOTONIC_ONLY_TIMERS = {
     "dxp4800-tempmon.timer": (
         "OnBootSec/OnUnitActiveSec only, no OnCalendar: monotonic clock, TZ-independent"
     ),
+    "systemd-tmpfiles-clean.timer": (
+        "OnBootSec=15min + OnUnitActiveSec=1d, no OnCalendar: monotonic, "
+        "TZ-independent (statically enabled via the vendor /usr/lib wants "
+        "link, needs no re-arm)"
+    ),
 }
 
-# Review 10, item-1: distro-bundled (Debian package) wall-clock
-# timers. The image is thin (builder/mkosi.conf: WithRecommends=no,
-# explicit Packages list; unit states are explicit skeleton symlinks
-# instead of presets, and no preset-all runs at boot), so package
-# timers ship WITHOUT any timers.target.wants enablement: nothing
-# enables them, so they never fire and keep no schedule to re-arm.
-# Documented here with that reason — an exclusion by image fact,
-# not by omission. If one is ever enabled (a wants link appears),
-# the runtime wants discovery below picks it up automatically, so
-# the exclusion can never silently strand a live schedule.
+# Review 11, item-1: distro-bundled (Debian package) wall-clock
+# timers as re-zone TARGETS. mkosi runs `systemctl preset-all` at
+# build time (mkosi Execution Flow step 22, after postinst), and
+# Debian's implied preset policy is enable-everything ("i.e. in Debian
+# style", systemd PRESSET.md — no catchall disable), so package
+# timers carrying [Install] come up ENABLED in the image unless a
+# preset rule disables them (observed on Debian: mdcheck timers report
+# `preset: enabled`; fresh trixie installs enable them). Whether a
+# given one is enabled or absent in a particular build does not
+# matter for correctness: the nudge probes each target and restarts
+# only active timers (rc 0; rc 3/4 inactive-or-absent skips, anything
+# else is loud), so over-listing a disabled or absent timer is a
+# harmless probe, while under-listing an enabled wall-clock timer
+# would strand its old schedule. Fail-safe direction: list every
+# wall-clock candidate. The build gate (builder/mkosi.finalize, runs
+# after preset-all) fails the image build if a wall-clock timer is
+# enabled in the built tree without a classification here or in
+# _TZ_MONOTONIC_ONLY_TIMERS / _TZ_DISTRO_WALLCLOCK_KNOWN.
+_TZ_DISTRO_WALLCLOCK_TARGETS = (
+    # util-linux (image package): weekly unused-block discard.
+    "fstrim.timer",
+    # dpkg (Essential, always in a debootstrap image): daily DB backup.
+    "dpkg-db-backup.timer",
+    # e2fsprogs (Essential): monthly scrub-all.
+    "e2scrub_all.timer",
+    # apt (installer-retained: the build sets no RemovePackages=, so
+    # the package manager stays in the image): daily update check +
+    # upgrade. Enabled by the Debian enable-everything preset.
+    "apt-daily.timer",
+    "apt-daily-upgrade.timer",
+    # mdadm (image package): monthly array scrub + daily continuation.
+    # Installed WantedBy=mdmonitor.service (NOT timers.target) with
+    # Also=mdcheck_continue.timer — the *.wants-wide scan covers the
+    # mdmonitor.service.wants path that a timers.target-only scan
+    # would miss.
+    "mdcheck_start.timer",
+    "mdcheck_continue.timer",
+    # podman (image package): daily auto-update check.
+    "podman-auto-update.timer",
+)
+
+# Review 11, item-1: inventoried but NOT re-zone targets, each with
+# the reason. Templates need a per-pool instance (no instance is
+# enabled by default; an enabled instance such as
+# zfs-scrub-weekly@tank.timer is discovered at runtime by the
+# *.wants-wide scan and re-armed). Unconfirmed-schedule companions
+# are covered by the same runtime discovery when enabled. Absent
+# carriers are proven absent by the unit test parsing mkosi.conf
+# Packages (WithRecommends=no stays thin). The Debian cron fallback
+# (/etc/cron.d/zfsutils-linux second-Sunday scrub) is outside systemd
+# scope: cron spawns fresh and reads the current zone per run.
 _TZ_DISTRO_WALLCLOCK_KNOWN = {
-    # util-linux (Essential/required: blkid+mount are hard deps).
-    "fstrim.timer": "weekly OnCalendar; not enabled in the image (no wants link)",
-    # systemd package itself.
-    "systemd-tmpfiles-clean.timer": (
-        "daily OnCalendar; not enabled in the image (no wants link)"
+    # zfsutils-linux (image package): per-pool template instances.
+    "zfs-scrub-weekly@.timer": (
+        "template (zfsutils-linux): per-pool instances only, none enabled "
+        "by default; an enabled instance is nudged via runtime discovery"
     ),
-    # dpkg (Essential): ships dpkg-db-backup.timer since 1.22.
-    "dpkg-db-backup.timer": (
-        "daily OnCalendar; not enabled in the image (no wants link)"
+    "zfs-scrub-monthly@.timer": (
+        "template (zfsutils-linux): per-pool instances only, none enabled "
+        "by default; an enabled instance is nudged via runtime discovery"
     ),
-    # e2fsprogs (pulled via dependencies): monthly scrub timer.
-    "e2scrub_all.timer": (
-        "monthly OnCalendar; not enabled in the image (no wants link)"
+    "zfs-trim-weekly@.timer": (
+        "template (zfsutils-linux): per-pool instances only, none enabled "
+        "by default; an enabled instance is nudged via runtime discovery"
     ),
-    # Packages NOT in the image at all (alpha.14 package list has no
-    # apt-daily/logrotate/man-db carriers): absent, nothing to nudge.
-    # Listed so the inventory visibly accounts for the usual
-    # suspects instead of omitting them.
-    "apt-daily.timer": "carrier (apt) not in the image package list: absent",
-    "apt-daily-upgrade.timer": "carrier (apt) not in the image package list: absent",
-    "logrotate.timer": "carrier (logrotate) not in the image package list: absent",
-    "man-db.timer": "carrier (man-db) not in the image package list: absent",
+    "zfs-trim-monthly@.timer": (
+        "template (zfsutils-linux): per-pool instances only, none enabled "
+        "by default; an enabled instance is nudged via runtime discovery"
+    ),
+    # mdadm boot companions: no OnCalendar pinned in upstream
+    # packaging (boot-relative companions of the check pair); if one
+    # is ever enabled, the runtime discovery re-arms it — the
+    # inventory names them so the omission is visibly decided.
+    "mdmonitor-oneshot.timer": (
+        "mdadm companion: no wall-clock schedule pinned; nudged via "
+        "runtime discovery when enabled"
+    ),
+    "mdadm-last-resort@.timer": (
+        "mdadm companion template: no wall-clock schedule pinned; an "
+        "enabled instance is nudged via runtime discovery"
+    ),
+    # User-instance twin (podman also ships podman-auto-update.timer
+    # under /usr/lib/systemd/user/): the system nudge manages system
+    # timers only — no user sessions run on the host, so only the
+    # system instance above is targeted.
+    # Packages NOT in the image (absent from mkosi.conf Packages and
+    # not Essential/retained): absent, nothing to nudge. Listed so the
+    # inventory visibly accounts for the usual suspects instead of
+    # omitting them.
+    "logrotate.timer": "carrier (logrotate) not in the image package set: absent",
+    "man-db.timer": "carrier (man-db) not in the image package set: absent",
+    # btrfs periodic scrub timers live in btrfsmaintenance (balance /
+    # defrag / scrub / trim), not in btrfs-progs: the carrier is not
+    # in the image package set, so none of them can fire.
+    "btrfs-scrub.timer": (
+        "carrier (btrfsmaintenance) not in the image package set: absent"
+    ),
+    "btrfs-balance.timer": (
+        "carrier (btrfsmaintenance) not in the image package set: absent"
+    ),
+    "btrfs-defrag.timer": (
+        "carrier (btrfsmaintenance) not in the image package set: absent"
+    ),
+    "btrfs-trim.timer": (
+        "carrier (btrfsmaintenance) not in the image package set: absent"
+    ),
 }
+
+# Review 11, item-1: distro timer -> Debian source package, the
+# mechanical link between the inventory above and mkosi.conf Packages.
+# The unit test parses Packages and asserts every absent-claimed
+# carrier is truly outside the image set (explicit Packages plus the
+# installer-retained/Essential implicit set: apt, dpkg, e2fsprogs —
+# the build sets no RemovePackages=, pinned by test).
+_TZ_TIMER_CARRIERS = {
+    "fstrim.timer": "util-linux",
+    "dpkg-db-backup.timer": "dpkg",
+    "e2scrub_all.timer": "e2fsprogs",
+    "apt-daily.timer": "apt",
+    "apt-daily-upgrade.timer": "apt",
+    "mdcheck_start.timer": "mdadm",
+    "mdcheck_continue.timer": "mdadm",
+    "mdmonitor-oneshot.timer": "mdadm",
+    "mdadm-last-resort@.timer": "mdadm",
+    "podman-auto-update.timer": "podman",
+    "zfs-scrub-weekly@.timer": "zfsutils-linux",
+    "zfs-scrub-monthly@.timer": "zfsutils-linux",
+    "zfs-trim-weekly@.timer": "zfsutils-linux",
+    "zfs-trim-monthly@.timer": "zfsutils-linux",
+    "systemd-tmpfiles-clean.timer": "systemd",
+    "logrotate.timer": "logrotate",
+    "man-db.timer": "man-db",
+    "btrfs-scrub.timer": "btrfsmaintenance",
+    "btrfs-balance.timer": "btrfsmaintenance",
+    "btrfs-defrag.timer": "btrfsmaintenance",
+    "btrfs-trim.timer": "btrfsmaintenance",
+}  # fmt: skip
+
+# The skeleton's generated-shadowed fetch default (image unit
+# builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-fetch.timer,
+# OnCalendar=hourly, enabled via the skeleton timers.target.wants):
+# wall-clock and enabled in the image, but owned by the generator at
+# runtime (/run shadows it), so it is neither a static target nor a
+# distro one. Named here so the build gate and the correspondence
+# test account for it instead of flagging it as unknown.
+_TZ_SKELETON_FETCH_DEFAULT = "dxp4800-site-fetch.timer"
+
+
+def _tz_scan_wants_dir(wants: str, found: set[str]) -> None:
+    """Collect *.timer names from one *.wants dir (review 11, item-1).
+
+    Only FileNotFoundError reads as empty (an absent wants dir enables
+    nothing). Any other read failure (EACCES, ENOTDIR, I/O) raises
+    RuntimeError — review 11, minor-5: an unreadable table must fail
+    loud at the nudge call site, never read as "no timers enabled".
+    """
+    try:
+        names = os.listdir(wants)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RuntimeError(f"wants dir {wants} unreadable: {exc}")
+    for name in names:
+        if name.endswith(".timer"):
+            found.add(name)
+
+
+# System enablement roots: every *.wants dir under these is scanned
+# (review 11, item-1). Timers are not always wanted by timers.target
+# (mdadm's mdcheck pair is WantedBy=mdmonitor.service), so a
+# timers.target.wants-only scan would miss them.
+_WANTS_SYSTEM_ROOTS = (
+    "/run/systemd/system",
+    "/etc/systemd/system",
+    "/usr/lib/systemd/system",
+)
 
 
 def _tz_wants_timer_names(
     wants_dirs: list[str] | tuple[str, ...] | None = None,
 ) -> set[str]:
-    """Enabled timer names from timers.target.wants entities (review 10, item-1).
+    """Enabled timer names from systemd enablement entities (review 11, item-1).
 
-    The mechanical wants truth: every timers.target.wants symlink or
-    unit file across /run, /etc and /usr/lib names an enabled timer
-    (generator /run links for generated timers, skeleton /etc links
-    for static ones, package /usr/lib links for distro ones). A new
-    timer enabled by any of these paths is discovered here — the
-    re-zone set can never drift behind the enablement.
-    wants_dirs is a test seam (production scans the real dirs).
+    The mechanical wants truth: every *.timer entry under any *.wants
+    dir in the system roots (/run for the generator's runtime links,
+    /etc for skeleton + preset + admin enablement, /usr/lib for vendor
+    static links) names an enabled timer — regardless of WHICH target
+    or service wants it. A new timer enabled through any of these
+    paths is discovered here — the re-zone set can never drift behind
+    the enablement.
+    wants_dirs is a test seam: each entry is scanned for *.timer
+    files directly AND for *.wants children (so both a fixture wants
+    dir and a system root work). Production (None) scans the real
+    roots, optionally redirected by DXP4800_WANTS_DIRS with
+    DXP4800_ALLOW_ENV=1.
     """
     if wants_dirs is None:
         if os.environ.get("DXP4800_ALLOW_ENV") == "1":
@@ -203,26 +364,40 @@ def _tz_wants_timer_names(
             if hook:
                 wants_dirs = hook.split(os.pathsep)
             else:
-                wants_dirs = (
-                    "/run/systemd/system/timers.target.wants",
-                    "/etc/systemd/system/timers.target.wants",
-                    "/usr/lib/systemd/system/timers.target.wants",
-                )
+                wants_dirs = ()
         else:
-            wants_dirs = (
-                "/run/systemd/system/timers.target.wants",
-                "/etc/systemd/system/timers.target.wants",
-                "/usr/lib/systemd/system/timers.target.wants",
-            )
+            wants_dirs = ()
     found: set[str] = set()
-    for wants in wants_dirs:
+    if not wants_dirs:
+        roots = _WANTS_SYSTEM_ROOTS
+    else:
+        roots = ()
+    for root in roots:
         try:
-            names = os.listdir(wants)
-        except OSError:
+            children = os.listdir(root)
+        except FileNotFoundError:
             continue
-        for name in names:
-            if name.endswith(".timer"):
-                found.add(name)
+        except OSError as exc:
+            raise RuntimeError(f"wants root {root} unreadable: {exc}")
+        for child in sorted(children):
+            if child.endswith(".wants"):
+                _tz_scan_wants_dir(os.path.join(root, child), found)
+    for entry in wants_dirs:
+        # Explicit entries keep the legacy shape (the dir itself is
+        # scanned for *.timer files, so a fixture wants dir works) and
+        # gain the root shape (*.wants children are scanned too, so a
+        # system root works). A missing entry reads as empty; any other
+        # read failure is loud (review 11, minor-5).
+        _tz_scan_wants_dir(entry, found)
+        try:
+            children = os.listdir(entry)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise RuntimeError(f"wants root {entry} unreadable: {exc}")
+        for child in sorted(children):
+            if child.endswith(".wants"):
+                _tz_scan_wants_dir(os.path.join(entry, child), found)
     return found
 
 
@@ -230,15 +405,18 @@ def _tz_rezone_targets(want_enabled, wants_extra: set[str] | None = None) -> lis
     """Every wall-clock timer a re-zone must re-arm after a TZ repair.
 
     Declaration timers (fetch always, smart/borg when enabled, scrub
-    always) plus the image-bundled static wall-clock timers, minus
-    the documented monotonic-only exclusions. Review 10, item-1:
+    always) plus the image-bundled static wall-clock timers plus the
+    distro-bundled wall-clock targets (review 11, item-1: listed
+    whether or not enabled — the probe restarts only active timers,
+    so over-listing is safe while under-listing would strand a
+    schedule), minus the documented monotonic-only exclusions.
     wants_extra merges the runtime wants discovery (timers enabled
-    through any timers.target.wants entity — generator /run links,
-    skeleton /etc links, package /usr/lib links) so an enabled timer
-    is nudged even when no hardcoded list names it; monotonic-only
-    exclusions still apply. want_enabled is the declaration's
-    enabled-app names (None = all declaration timers, the direct
-    helper-test shape).
+    through any *.wants entity — generator /run links, skeleton /etc
+    links, vendor /usr/lib links, mdmonitor.service.wants and friends)
+    so an enabled timer is nudged even when no hardcoded list names
+    it; monotonic-only exclusions still apply. want_enabled is the
+    declaration's enabled-app names (None = all declaration timers,
+    the direct helper-test shape).
     """
     enabled = {"smart", "borg"} if want_enabled is None else set(want_enabled)
     targets = ["dxp4800-site-fetch.timer", "dxp4800-scrub.timer"]
@@ -247,6 +425,7 @@ def _tz_rezone_targets(want_enabled, wants_extra: set[str] | None = None) -> lis
     if "borg" in enabled:
         targets.append("dxp4800-borg-backup.timer")
     targets.extend(_TZ_STATIC_WALLCLOCK_TIMERS)
+    targets.extend(_TZ_DISTRO_WALLCLOCK_TARGETS)
     if wants_extra:
         targets.extend(sorted(wants_extra))
     return sorted({t for t in targets if t not in _TZ_MONOTONIC_ONLY_TIMERS})
@@ -291,7 +470,60 @@ def _tz_rezone_pending_write(want_tz: str) -> None:
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        import errno as _errno
+        import stat as _stat
+
+        def _dir_at(p: str) -> bool:
+            try:
+                return _stat.S_ISDIR(os.lstat(p).st_mode)
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                with contextlib.suppress(OSError):
+                    os.remove(tmp)
+                raise RuntimeError(f"timer re-zone pending record unreadable: {exc}")
+
+        # Review 11, item-3: a directory at the marker path (hand
+        # mkdir, stray) would make os.replace fail with EISDIR on
+        # EVERY nudge entry — the clear-side self-heal would never be
+        # reached and every converge would fail until someone removes
+        # it by hand. Self-heal here (rmtree) so the entry write
+        # succeeds and the normal clear path removes the file
+        # afterwards. A TOCTOU dir (appearing between the check and
+        # the replace) retries once through the same heal.
+        if _dir_at(path):
+            try:
+                shutil.rmtree(path)
+            except OSError as exc:
+                with contextlib.suppress(OSError):
+                    os.remove(tmp)
+                raise RuntimeError(
+                    f"timer re-zone pending dir marker unremovable: {exc}"
+                )
+        try:
+            os.replace(tmp, path)
+        except OSError as exc:
+            if exc.errno in (_errno.EISDIR, _errno.ENOTDIR) and _dir_at(path):
+                try:
+                    shutil.rmtree(path)
+                except OSError as exc2:
+                    with contextlib.suppress(OSError):
+                        os.remove(tmp)
+                    raise RuntimeError(
+                        f"timer re-zone pending dir marker unremovable: {exc2}"
+                    )
+                try:
+                    os.replace(tmp, path)
+                except OSError as exc3:
+                    with contextlib.suppress(OSError):
+                        os.remove(tmp)
+                    raise RuntimeError(
+                        f"timer re-zone pending record unwritable: {exc3}"
+                    )
+            else:
+                with contextlib.suppress(OSError):
+                    os.remove(tmp)
+                raise RuntimeError(f"timer re-zone pending record unwritable: {exc}")
         dirfd = os.open(STATE_DIR, os.O_DIRECTORY)
         try:
             os.fsync(dirfd)
@@ -2599,6 +2831,10 @@ def _tz_residual_topmounts(
     except OSError as exc:
         return [f"{mounts_path} unreadable (residue unverifiable: {exc})"]
     if entries == 0:
+        # Review 11, item-4: the gone-proof ("no listed mp") needs a
+        # readable table WITH entries as its premise — an empty table
+        # proves nothing (a failed umount over an empty table used to
+        # read as "gone"). Unverifiable is loud, never success.
         return [f"{mounts_path} empty (residue unverifiable: no entries parsed)"]
     return sorted(set(found))
 
@@ -2811,6 +3047,7 @@ def _tz_umount_tree(mp: str, mounts_path: str = "/proc/mounts") -> tuple[bool, s
     import time as _time
 
     last = ""
+    entries = 0
     for attempt in (1, 2):
         try:
             um = subprocess.run(
@@ -2833,6 +3070,9 @@ def _tz_umount_tree(mp: str, mounts_path: str = "/proc/mounts") -> tuple[bool, s
         with open(mounts_path, encoding="utf-8") as fh:
             for line in fh:
                 parts = line.split()
+                if len(parts) < 2:
+                    continue
+                entries += 1
                 if len(parts) >= 2 and parts[1] == mp:
                     return (
                         False,
@@ -2842,6 +3082,15 @@ def _tz_umount_tree(mp: str, mounts_path: str = "/proc/mounts") -> tuple[bool, s
         # The residue cannot be proven gone — without the mounts table
         # the unmount is unverifiable, which is loud, not success.
         return (False, f"umount unverifiable ({mounts_path} unreadable; last: {last})")
+    # Review 11, item-4: the gone-proof ("mp not listed") needs a
+    # readable table WITH entries as its premise — an empty table
+    # proves nothing (a failed umount over an empty table used to
+    # read as "gone"). Unverifiable is loud, never success.
+    if entries == 0:
+        return (
+            False,
+            f"umount unverifiable ({mounts_path} empty — no entries parsed; last: {last})",
+        )
     if last:
         return (True, f"umount needed lazy fallback ({last})")
     return (True, "")
@@ -2994,17 +3243,21 @@ def _tz_nudge_consumers(
     that fail are loud. Every failure raises RuntimeError (never
     OSError: spawn failures are wrapped) — the caller fails loud.
 
-    Re-zone targets (review 9, item-1; review 10, item-1) are every
+    Re-zone targets (review 9, item-1; review 11, item-1) are every
     wall-clock timer from _tz_rezone_targets() — declaration timers
     for the enabled apps plus the image-bundled static wall-clock
-    timers (zfs-snapshot-*, monthly-report, led) — merged with the
-    runtime timers.target.wants discovery, so a timer enabled
-    through any wants entity is re-armed even when no hardcoded
-    list names it. want_enabled carries the
+    timers (zfs-snapshot-*, monthly-report, led) plus the
+    distro-bundled wall-clock targets (fstrim, dpkg-db-backup,
+    e2scrub_all, apt-daily*, mdcheck_*, podman-auto-update: listed
+    whether enabled or not, the probe makes over-listing safe) —
+    merged with the runtime *.wants-wide discovery, so a timer
+    enabled through any wants entity (timers.target.wants,
+    mdmonitor.service.wants, vendor /usr/lib links, ...) is re-armed
+    even when no hardcoded list names it. want_enabled carries the
     declaration's enabled apps (None = all declaration timers, the
     direct-helper-test shape). Monotonic-only timers
-    (tempmon: no OnCalendar) are excluded by decision, documented in
-    _TZ_MONOTONIC_ONLY_TIMERS.
+    (tempmon, tmpfiles-clean: no OnCalendar) are excluded by decision,
+    documented in _TZ_MONOTONIC_ONLY_TIMERS.
 
     On a HOOK run (fixtures/seeded persists) the repaired link is a
     scratch file the host's timedated never reads, so a host zone
