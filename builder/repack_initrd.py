@@ -166,6 +166,16 @@ def find_head_end(section: bytes) -> int:
 def repack(section_path: str, out_path: str, adds: list, mtime: int) -> list:
     with open(section_path, "rb") as fh:
         section = fh.read()
+    # objcopy --only-section pads to PE file alignment with NULs, and
+    # zstd refuses to decompress trailing garbage (proven: a padded
+    # section fails with "no verifiable head cpio" while the identical
+    # unpadded bytes split fine). A cpio archive must end with TRAILER,
+    # so trailing NULs are alignment padding by definition — strip them
+    # before splitting (the output is recompressed without padding;
+    # ukify re-aligns when it builds the UKI).
+    section = section.rstrip(b"\0")
+    if not section:
+        raise ValueError("initrd section is empty after stripping NUL padding")
     head_end = find_head_end(section)
     head_plain = decompress(section[:head_end])
     records = list(parse_cpio(head_plain))

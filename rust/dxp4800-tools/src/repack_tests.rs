@@ -168,3 +168,25 @@ fn multi_archive_head_preserved() {
     assert!(names.contains(&"n.txt".to_string()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn padded_section_repacks() {
+    // objcopy --only-section pads to PE file alignment with NULs;
+    // zstd refuses trailing garbage, so the repack strips padding
+    // before splitting.
+    if !has_zstd() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("repack-pad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut section = section(&[("a.txt", b"aaa")], &[("fw.bin", b"FW")]);
+    section.extend_from_slice(&[0u8; 511]);
+    let src = src_file(&dir, "N\n");
+    let (result, added) = repack(&section, &[("n.txt".to_string(), src)], 0).unwrap();
+    assert_eq!(added, vec!["n.txt".to_string()]);
+    let head_end = find_head_end(&result).unwrap();
+    let names = list_names(&decompress(&result[..head_end]).unwrap()).unwrap();
+    assert!(names.contains(&"n.txt".to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

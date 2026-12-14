@@ -191,6 +191,19 @@ pub fn inject_mode(source: &Path) -> Result<u32, String> {
 /// cpio, recompress, re-attach the tail, verify by re-splitting.
 /// Returns the injected target list. `mtime` mirrors SOURCE_DATE_EPOCH-or-0.
 pub fn repack(section: &[u8], adds: &[(String, std::path::PathBuf)], mtime: u32) -> Result<(Vec<u8>, Vec<String>), String> {
+    // objcopy --only-section pads to PE file alignment with NULs, and
+    // zstd refuses to decompress trailing garbage. A cpio archive must
+    // end with TRAILER, so trailing NULs are alignment padding by
+    // definition — strip them before splitting (the output is
+    // recompressed without padding; ukify re-aligns when it builds).
+    let mut end = section.len();
+    while end > 0 && section[end - 1] == 0 {
+        end -= 1;
+    }
+    if end == 0 {
+        return Err("initrd section is empty after stripping NUL padding".to_string());
+    }
+    let section = &section[..end];
     let head_end = find_head_end(section)?;
     let head_plain = decompress(&section[..head_end])?;
     let records = parse_cpio(&head_plain)?;

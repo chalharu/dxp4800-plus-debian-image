@@ -167,6 +167,22 @@ class RepackCase(unittest.TestCase):
         self.assertIn("second.txt", names)
         self.assertIn("n.txt", names)
 
+    def test_padded_section_repacks(self):
+        # objcopy --only-section pads to PE file alignment with NULs;
+        # zstd refuses trailing garbage, so the repack strips padding
+        # before splitting (proven: padded bytes fail with "no
+        # verifiable head cpio" while identical unpadded bytes work).
+        if not ZSTD:
+            self.skipTest("zstd CLI unavailable")
+        section = os.path.join(self.tmp, "padded.img")
+        with open(section, "wb") as fh:
+            fh.write(self._section([("a.txt", b"aaa")], [("fw.bin", b"FW")]) + b"\0" * 511)
+        out = os.path.join(self.tmp, "padded-out.img")
+        added = repack_initrd.repack(
+            section, out, [("n.txt", self._src("N\n"))], 0)
+        self.assertEqual(added, ["n.txt"])
+
 if __name__ == "__main__":
     unittest.main()
+
 
