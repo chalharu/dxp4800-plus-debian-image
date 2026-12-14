@@ -1,16 +1,18 @@
 //! Splice files into a UKI `.initrd` section.
 //!
-//! Faithful port of `builder/repack_initrd.py`: the section concatenates
-//! a main cpio (zstd frame) with firmware cpio(s); split at the first
-//! verified frame boundary, inject into the head cpio, recompress the
-//! head, re-attach the tail bit-identically. Compression runs through
-//! the `zstd` CLI (same as the Python tool, same level 19).
+//! Faithful port of `builder/repack_initrd.py`: the section mixes a head
+//! cpio (zstd frame) with non-frame bytes and further frame(s)
+//! (observed real layout: [main frame][2 NUL pad bytes][firmware
+//! frame]); split at the exact head frame end (tolerant decode +
+//! binary search + clean-decode forward scan), inject into the head
+//! cpio, recompress the head, re-attach the tail bit-identically.
+//! Compression runs through the `zstd` CLI (same as the Python tool,
+//! same level 19).
 
 use std::path::Path;
 use std::process::Command;
 
 pub const MAGIC: &[u8; 6] = b"070701";
-pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 pub const TRAILER: &str = "TRAILER!!!";
 const ZSTD_LEVEL: &str = "-19";
 
@@ -33,6 +35,19 @@ pub fn parse_cpio(data: &[u8]) -> Result<Vec<CpioRecord>, String> {
     let total = data.len();
     let mut found_trailer = false;
     while pos + 110 <= total {
+        // A complete archive may carry trailing NUL padding after its
+        // final TRAILER (observed: 188 zero bytes after the last record
+        // of a real UKI head cpio). Zeros are only legal THERE — after
+        // a complete archive, at the very end. Anything else (zeros
+        // mid-archive, or zeros with no TRAILER yet) is corruption.
+        if found_trailer && data[pos..pos + 110] == [0u8; 110] {
+            if data[pos..].iter().any(|&b| b != 0) {
+                return Err(format!(
+                    "non-zero bytes after TRAILER padding at offset {pos}"
+                ));
+            }
+            break;
+        }
         let head = &data[pos..pos + 110];
         if &head[..6] != MAGIC {
             return Err(format!("not a newc archive at offset {pos}"));
@@ -54,7 +69,11 @@ pub fn parse_cpio(data: &[u8]) -> Result<Vec<CpioRecord>, String> {
             return Err(format!("truncated body for {name:?}"));
         }
         let is_trailer = name == TRAILER;
-        out.push(CpioRecord { name, start: pos, total_len: end - pos });
+        out.push(CpioRecord {
+            name,
+            start: pos,
+            total_len: end - pos,
+        });
         pos = end;
         if is_trailer {
             // Do NOT stop at the first TRAILER: a head may concatenate
@@ -80,14 +99,17 @@ pub fn format_record(name: &str, body: &[u8], mode: u32, mtime: u32) -> Vec<u8> 
     let name_b = format!("{name}\0");
     let mut head = MAGIC.to_vec();
     let fields: [u32; 13] = [
-        0,           // ino
-        mode,        // mode
-        0,           // uid
-        0,           // gid
-        1,           // nlink
-        mtime,       // mtime
+        0,     // ino
+        mode,  // mode
+        0,     // uid
+        0,     // gid
+        1,     // nlink
+        mtime, // mtime
         body.len() as u32,
-        0, 0, 0, 0, // devmajor/devminor/rdevmajor/rdevminor
+        0,
+        0,
+        0,
+        0, // devmajor/devminor/rdevmajor/rdevminor
         name_b.len() as u32,
         0, // check
     ];
@@ -96,35 +118,52 @@ pub fn format_record(name: &str, body: &[u8], mode: u32, mtime: u32) -> Vec<u8> 
     }
     let mut out = head;
     out.extend_from_slice(name_b.as_bytes());
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
     out.extend_from_slice(body);
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
     out
 }
 
-fn zstd_run(args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
-    let proc = Command::new("zstd")
+fn zstd_invoke(args: &[&str], input: &[u8]) -> Result<std::process::Output, String> {
+    // The stdin write runs on a side thread: with 100MB+ inputs AND
+    // 100MB+ outputs both pipe buffers fill and a single-threaded
+    // write-all-then-wait deadlocks (parent blocked writing stdin while
+    // the child is blocked writing stdout). The thread is deliberately
+    // detached (std::thread::spawn, not thread::scope: a scoped writer
+    // provably wedges wait_with_output on this toolchain — writer
+    // completes, stdin stays open, waiter polls forever), so the input
+    // is an owned copy. Write errors are ignored — a child that exits
+    // early (bad input) breaks the pipe, and the exit status below is
+    // what governs success, not the write.
+    let mut child = Command::new("zstd")
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("zstd not runnable: {e}"))?;
-    use std::io::Write;
-    let mut child = proc;
-    child
+    let mut stdin = child
         .stdin
-        .as_mut()
-        .ok_or_else(|| "zstd stdin unavailable".to_string())?
-        .write_all(input)
-        .map_err(|e| format!("zstd write failed: {e}"))?;
+        .take()
+        .ok_or_else(|| "zstd stdin unavailable".to_string())?;
+    let owned: Vec<u8> = input.to_vec();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = stdin.write_all(&owned);
+    });
     let out = child
         .wait_with_output()
         .map_err(|e| format!("zstd wait failed: {e}"))?;
+    let _ = writer.join();
+    Ok(out)
+}
+
+fn zstd_run(args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    let out = zstd_invoke(args, input)?;
     if !out.status.success() {
         let detail = String::from_utf8_lossy(&out.stderr);
         let short: String = detail.chars().take(200).collect();
@@ -137,39 +176,84 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     zstd_run(&["-dc"], data).map_err(|e| format!("zstd decompress failed: {e}"))
 }
 
+/// `zstd -dc` keeping stdout even when trailing bytes fail the decode.
+///
+/// A UKI `.initrd` section mixes zstd frames with non-frame bytes
+/// (observed: 2 NUL pad bytes between the main frame and the firmware
+/// frame — the streaming decoder stops at the first non-frame byte and
+/// exits nonzero, discarding nothing it already decoded). The caller
+/// MUST verify the returned bytes (complete TRAILER-terminated cpio);
+/// unverified partial output is never trusted. Empty output is failure.
+pub fn decode_tolerant(data: &[u8]) -> Result<Vec<u8>, String> {
+    let out = zstd_invoke(&["-dc"], data)?;
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    if out.stdout.is_empty() {
+        let detail = String::from_utf8_lossy(&out.stderr);
+        let short: String = detail.chars().take(200).collect();
+        return Err(format!("zstd decompress failed (no output): {short}"));
+    }
+    Ok(out.stdout)
+}
+
+fn decoded_size(prefix: &[u8]) -> usize {
+    // NOTE: a prefix missing only the 4-byte frame checksum already
+    // yields the FULL plain with rc 1 — size alone cannot prove a clean
+    // frame end (find_head_end scans forward for rc 0 after the search).
+    decode_tolerant(prefix).map(|v| v.len()).unwrap_or(0)
+}
+
 pub fn compress(data: &[u8]) -> Result<Vec<u8>, String> {
     zstd_run(&["-c", ZSTD_LEVEL], data).map_err(|e| format!("zstd compress failed: {e}"))
 }
 
-/// End offset of the first complete zstd frame holding a full cpio.
+/// End offset of the head: the first complete zstd frame(s) holding a full cpio.
+///
+/// The whole section may decode as one stream (pure zstd: dep-based
+/// stub, multi-frame main — then the head is everything). Otherwise the
+/// section mixes frames with non-frame bytes (proven: a real UKI
+/// section is [main frame][2 NUL pad bytes][firmware frame...], so the
+/// head end sits 2 bytes BEFORE a zstd magic — no magic-offset scan can
+/// ever find it). Decode tolerantly to get the verified head plain,
+/// then binary-search the smallest prefix decoding to exactly those
+/// bytes, then scan forward for the exact frame end: a prefix missing
+/// only the 4-byte frame checksum already yields the FULL plain (rc 1,
+/// "premature end"), so size alone undershoots by up to 4 bytes — the
+/// first prefix with a CLEAN (rc 0) full decode is the true frame end.
+/// Output size is monotone in prefix length (streaming decode), so the
+/// search converges; the forward scan is bounded (16 bytes) and fails
+/// loud if no clean boundary exists.
 pub fn find_head_end(section: &[u8]) -> Result<usize, String> {
     if let Ok(plain) = decompress(section)
         && list_names(&plain).is_ok()
     {
         return Ok(section.len());
     }
-    let mut offsets = Vec::new();
-    let mut i = 0;
-    while i < section.len() {
-        match section[i..].windows(4).position(|w| w == ZSTD_MAGIC) {
-            Some(j) => {
-                let at = i + j;
-                if at > 0 {
-                    offsets.push(at);
-                }
-                i = at + 1;
-            }
-            None => break,
+    let plain = decode_tolerant(section)?;
+    list_names(&plain)?;
+    let want = plain.len();
+    let (mut lo, mut hi) = (0usize, section.len());
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if decoded_size(&section[..mid]) >= want {
+            hi = mid;
+        } else {
+            lo = mid;
         }
     }
-    for off in offsets {
-        if let Ok(plain) = decompress(&section[..off])
-            && list_names(&plain).is_ok()
-        {
-            return Ok(off);
+    for end in hi..=(hi + 16).min(section.len()) {
+        let Ok(head) = decompress(&section[..end]) else {
+            continue;
+        };
+        if head.len() != want {
+            continue;
+        }
+        if list_names(&head).is_ok() {
+            return Ok(end);
         }
     }
-    Err("no verifiable head cpio in section".to_string())
+    Err("no clean frame boundary at the decoded head end".to_string())
 }
 
 /// File mode for an injected regular file (mirrors `0o100000 | st_mode & 0o777`).
@@ -190,7 +274,11 @@ pub fn inject_mode(source: &Path) -> Result<u32, String> {
 /// Repack: inject `adds` (`(cpio target, source file)`) into the head
 /// cpio, recompress, re-attach the tail, verify by re-splitting.
 /// Returns the injected target list. `mtime` mirrors SOURCE_DATE_EPOCH-or-0.
-pub fn repack(section: &[u8], adds: &[(String, std::path::PathBuf)], mtime: u32) -> Result<(Vec<u8>, Vec<String>), String> {
+pub fn repack(
+    section: &[u8],
+    adds: &[(String, std::path::PathBuf)],
+    mtime: u32,
+) -> Result<(Vec<u8>, Vec<String>), String> {
     // objcopy --only-section pads to PE file alignment with NULs, and
     // zstd refuses to decompress trailing garbage. A cpio archive must
     // end with TRAILER, so trailing NULs are alignment padding by
@@ -227,9 +315,16 @@ pub fn repack(section: &[u8], adds: &[(String, std::path::PathBuf)], mtime: u32)
     result.extend_from_slice(&section[head_end..]);
     let verify_end = find_head_end(&result)?;
     let names = list_names(&decompress(&result[..verify_end])?)?;
-    let missing: Vec<&str> = added.iter().map(String::as_str).filter(|t| !names.iter().any(|n| n == t)).collect();
+    let missing: Vec<&str> = added
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !names.iter().any(|n| n == t))
+        .collect();
     if !missing.is_empty() {
-        return Err(format!("repack verification failed, missing: {}", missing.join(", ")));
+        return Err(format!(
+            "repack verification failed, missing: {}",
+            missing.join(", ")
+        ));
     }
     Ok((result, added))
 }

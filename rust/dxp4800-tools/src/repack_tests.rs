@@ -67,12 +67,7 @@ fn inject_head_preserve_tail() {
     std::fs::create_dir_all(&dir).unwrap();
     let original = section(&[("a.txt", b"aaa")], &[("fw.bin", b"FW")]);
     let src = src_file(&dir, "RULE\n");
-    let (result, added) = repack(
-        &original,
-        &[("usr/lib/x.rules".to_string(), src)],
-        0,
-    )
-    .unwrap();
+    let (result, added) = repack(&original, &[("usr/lib/x.rules".to_string(), src)], 0).unwrap();
     assert_eq!(added, vec!["usr/lib/x.rules".to_string()]);
     let head_end = find_head_end(&result).unwrap();
     let names = list_names(&decompress(&result[..head_end]).unwrap()).unwrap();
@@ -126,9 +121,7 @@ fn bad_target_rejected() {
     std::fs::create_dir_all(&dir).unwrap();
     let src = src_file(&dir, "x");
     let plain = make_cpio(&[("a", b"a")]);
-    assert!(
-        repack(&plain, &[("/abs".to_string(), src)], 0).is_err()
-    );
+    assert!(repack(&plain, &[("/abs".to_string(), src)], 0).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -188,5 +181,59 @@ fn padded_section_repacks() {
     let head_end = find_head_end(&result).unwrap();
     let names = list_names(&decompress(&result[..head_end]).unwrap()).unwrap();
     assert!(names.contains(&"n.txt".to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inter_frame_pad_repacks() {
+    // Real UKI layout (proven on a shipped host UKI: the .initrd
+    // section is [main zstd frame][2 NUL pad bytes][firmware zstd
+    // frame...]): the streaming decoder stops at the pad bytes, so
+    // the head end sits OFF any zstd magic and no magic-offset scan
+    // can ever find it. The repack must split exactly at the first
+    // frame end and preserve pad + firmware frames bit-identically.
+    if !has_zstd() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("repack-interpad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let head = zstd_compress(&make_cpio(&[("a.txt", b"aaa")]));
+    let mut tail = vec![0u8, 0u8];
+    tail.extend_from_slice(&zstd_compress(&make_cpio(&[("fw.bin", b"FW")])));
+    let section: Vec<u8> = head.iter().chain(tail.iter()).copied().collect();
+    // Sanity: whole-stream strict decode really does fail here.
+    assert!(decompress(&section).is_err());
+    let src = src_file(&dir, "N\n");
+    let (result, added) = repack(&section, &[("n.txt".to_string(), src)], 0).unwrap();
+    assert_eq!(added, vec!["n.txt".to_string()]);
+    let head_end = find_head_end(&result).unwrap();
+    let names = list_names(&decompress(&result[..head_end]).unwrap()).unwrap();
+    assert!(names.contains(&"n.txt".to_string()));
+    assert!(names.contains(&"a.txt".to_string()));
+    assert_eq!(&result[head_end..], &tail[..]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trailing_zero_plain_repacks() {
+    // A head cpio may end with NUL padding after its final TRAILER
+    // record (observed: 188 zero bytes after the last record of a
+    // real UKI head cpio). The parse must accept zeros only there.
+    if !has_zstd() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("repack-zeroplain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut plain = make_cpio(&[("a.txt", b"aaa")]);
+    plain.extend_from_slice(&[0u8; 188]);
+    let section = zstd_compress(&plain);
+    let src = src_file(&dir, "N\n");
+    let (result, added) = repack(&section, &[("n.txt".to_string(), src)], 0).unwrap();
+    assert_eq!(added, vec!["n.txt".to_string()]);
+    let names = list_names(&decompress(&result).unwrap()).unwrap();
+    assert!(names.contains(&"n.txt".to_string()));
+    assert!(names.contains(&"a.txt".to_string()));
     let _ = std::fs::remove_dir_all(&dir);
 }
