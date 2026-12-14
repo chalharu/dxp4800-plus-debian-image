@@ -237,3 +237,31 @@ fn trailing_zero_plain_repacks() {
     assert!(names.contains(&"a.txt".to_string()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn inter_archive_zero_padding_repacks() {
+    // Concatenated archives are block-padded with NULs BETWEEN archives
+    // too (real CI UKI: a NUL run between the main archive's TRAILER and
+    // the next archive's first record). The parser must skip such runs
+    // and keep every record; the strict "EOF-only padding" rule failed
+    // the whole emit with "non-zero bytes after TRAILER padding".
+    if !has_zstd() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("repack-interarch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut plain = make_cpio(&[("main.txt", b"m")]);
+    plain.extend_from_slice(&[0u8; 380]); // block pad between archives
+    plain.extend_from_slice(&make_cpio(&[("fw.bin", b"FW")]));
+    plain.extend_from_slice(&[0u8; 188]); // trailing pad after last TRAILER
+    let section = zstd_compress(&plain);
+    let src = src_file(&dir, "N\n");
+    let (result, added) = repack(&section, &[("n.txt".to_string(), src)], 0).unwrap();
+    assert_eq!(added, vec!["n.txt".to_string()]);
+    let names = list_names(&decompress(&result).unwrap()).unwrap();
+    assert!(names.contains(&"main.txt".to_string()), "{names:?}");
+    assert!(names.contains(&"fw.bin".to_string()), "{names:?}");
+    assert!(names.contains(&"n.txt".to_string()), "{names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -34,19 +34,27 @@ pub fn parse_cpio(data: &[u8]) -> Result<Vec<CpioRecord>, String> {
     let mut pos = 0usize;
     let total = data.len();
     let mut found_trailer = false;
-    while pos + 110 <= total {
-        // A complete archive may carry trailing NUL padding after its
-        // final TRAILER (observed: 188 zero bytes after the last record
-        // of a real UKI head cpio). Zeros are only legal THERE — after
-        // a complete archive, at the very end. Anything else (zeros
-        // mid-archive, or zeros with no TRAILER yet) is corruption.
-        if found_trailer && data[pos..pos + 110] == [0u8; 110] {
-            if data[pos..].iter().any(|&b| b != 0) {
-                return Err(format!(
-                    "non-zero bytes after TRAILER padding at offset {pos}"
-                ));
+    while pos < total {
+        if data.len() - pos < 6 || &data[pos..pos + 6] != MAGIC {
+            // Zero padding: concatenated archives (microcode, modules,
+            // main, firmware) are block-padded with NULs — BETWEEN
+            // archives as well as after the last one (observed on a real
+            // UKI head: a NUL run between the main archive's TRAILER and
+            // the next archive's first record). Skip a NUL run only when
+            // it leads to EOF or to another 070701 record; a zero run
+            // that ends anywhere else is corruption.
+            let next = data[pos..].iter().position(|&b| b != 0).map(|i| pos + i);
+            match next {
+                None => break, // trailing padding to EOF
+                Some(k) if k > pos => {
+                    pos = k;
+                    continue;
+                }
+                _ => return Err(format!("not a newc archive at offset {pos}")),
             }
-            break;
+        }
+        if pos + 110 > total {
+            return Err(format!("truncated record header at offset {pos}"));
         }
         let head = &data[pos..pos + 110];
         if &head[..6] != MAGIC {
