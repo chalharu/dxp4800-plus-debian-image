@@ -141,7 +141,7 @@ receipt_count() {
 }
 
 guest_receipts() { # stream converge receipts to the runner ('== path' + JSON); the image has no python3
-    ssh_root 'for f in /persist/dxp4800-converge/receipts/*.json; do [ -f "$f" ] || continue; printf "== %s\n" "$f"; cat "$f"; done' 2>/dev/null
+    ssh_root "sh -c 'for f in /persist/dxp4800-converge/receipts/*.json; do [ -f \"\$f\" ] || continue; printf \"== %s\\n\" \"\$f\"; cat \"\$f\"; done'" 2>/dev/null
 }
 
 # --- keypairs (admin only; root stays locked, like production) -----------

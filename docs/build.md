@@ -5,9 +5,14 @@ Prerequisites: Linux x86-64, `mkosi` at the pinned git commit (see
 releases — install it from the pinned git tag),
 root or user-namespace support, `zstd`, `gcc` + `make` (the it87 sensor
 module is compiled on the build host against the image kernel headers),
-~10 GiB free space.
+Rust (`cargo`) with the workspace built once so
+`rust/target/release/dxp4800-*` exists — the image ships the compiled
+converger/fetcher/notify tools and carries no Python interpreter
+(`cargo build --release --locked`; see CI's "Build Rust updater/tool
+binaries"), ~10 GiB free space.
 
 ```sh
+cargo build --release --locked --manifest-path rust/Cargo.toml
 ./builder/build.sh --format all
 ./tools/build-tool-images.sh --dry-run   # plan first
 sudo ./tools/build-tool-images.sh
