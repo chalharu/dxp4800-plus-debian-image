@@ -438,7 +438,7 @@ EOF
     samba --foreground --no-process-group --debug-stdout >/tmp/smoke-samba.log 2>&1 &
     samba_pid=$!
     for _ in $(seq 1 30); do
-        if ss -ltn 2>/dev/null | grep -q ':445 '; then
+        if grep -q ':445 ' <<<"$(ss -ltn 2>/dev/null)"; then
             break
         fi
         kill -0 "${samba_pid}" 2>/dev/null || break
@@ -446,11 +446,13 @@ EOF
     done
     kill -0 "${samba_pid}" 2>/dev/null \
         || { cat /tmp/smoke-samba.log >&2; die "smoke: samba exited before serving"; }
-    ss -ltn 2>/dev/null | grep -q ':445 ' || die "smoke: smbd/KDC did not start (see /tmp/smoke-samba.log)"
+    grep -q ':445 ' <<<"$(ss -ltn 2>/dev/null)" \
+        || die "smoke: smbd/KDC did not start (see /tmp/smoke-samba.log)"
     # Kerberos-only admin session.
     printf '%s\n' "${pass}" | kinit "administrator@${realm}" >/dev/null 2>&1 \
         || die "smoke: kinit administrator failed (KDC not answering)"
-    klist 2>/dev/null | grep -q "krbtgt/${realm}@${realm}" || die "smoke: no TGT after kinit"
+    grep -q "krbtgt/${realm}@${realm}" <<<"$(klist 2>/dev/null)" \
+        || die "smoke: no TGT after kinit"
     smbclient -k "//${server_fqdn}/sysvol" -c 'ls' >/tmp/smoke-sysvol.out 2>&1 \
         || { cat /tmp/smoke-sysvol.out >&2; die "smoke: Kerberos SMB session to sysvol failed"; }
     # A real share with an AD account and a private-group uid.
@@ -469,9 +471,9 @@ EOF
     # separate app).
     start_discovery
     sleep 2
-    ss -lun 2>/dev/null | grep -q ':5353 ' \
+    grep -q ':5353 ' <<<"$(ss -lun 2>/dev/null)" \
         || die "smoke: avahi-daemon did not bind mDNS 5353"
-    ss -lun 2>/dev/null | grep -q ':3702 ' \
+    grep -q ':3702 ' <<<"$(ss -lun 2>/dev/null)" \
         || die "smoke: wsdd2 did not bind WS-Discovery 3702"
     log "provisioned ${realm}; kinit + Kerberos SMB + NTLM refusal proven"
     log "discovery bound: avahi 5353, wsdd2 3702"

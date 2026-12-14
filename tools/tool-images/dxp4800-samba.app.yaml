@@ -140,10 +140,14 @@ privileges:
   - grant: capability NET_ADMIN
     reason: wsdd2 needs WSD/LLMNR multicast on the host network; no raw packet use beyond that
   - grant: capability SYS_ADMIN
-    reason: Samba stores sysvol NT ACLs in security.NTACL xattrs; the kernel
-      gates those on CAP_SYS_ADMIN (capsh --drop=cap_sys_admin reproduces
-      provision's ACCESS_DENIED, Docker's default set omits it; iscsi grants
-      SYS_ADMIN for configfs on the same reasoning)
+    reason: sysvol NT ACLs need security.NTACL xattrs, gated on CAP_SYS_ADMIN (capsh repro; iscsi precedent)
   - grant: the state volume holds the KDC keys and AD database
     reason: the domain itself; 0700 on the host, never rendered by site-converge, backed up like CA material
-scan_waivers: []
+# The DC must run as root inside the container (Samba's own model: KDC
+# keys, AD port binding, sysvol NT ACLs; the Debian samba-ad-dc unit has
+# no User= either). This is the ONE waiver: it is rendered into this
+# repo's trivy config gate, and the Containerfile carries the same
+# anomaly as an inline annotation for the shared linter service.
+scan_waivers:
+  - rule: AVD-DS-0002
+    reason: Samba AD DC requires root in the container; no non-root DC is supported upstream

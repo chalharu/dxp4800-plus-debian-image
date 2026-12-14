@@ -2662,7 +2662,8 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # images run non-root with least privilege and carry no scanner
 # exemptions — a repo-wide .trivyignore (or trivy.yaml/yml) is forbidden,
 # it would narrow the security gate outside review (operator decision
-# 2026-12-09), and with zero waivers none is needed. This block proves:
+# 2026-12-09). The one declared waiver (samba's root USER) is the
+# canonical exception and is rendered below. This block proves:
 # declarations complete + consistent with the build script, base pin and
 # Containerfiles (USER + HEALTHCHECK), version/ref agreement, the
 # renderer deterministic and traced 1:1 to the declarations, the full
@@ -2748,7 +2749,7 @@ if grep -qE '^version: 4\.2[0-9]+\.[0-9]+-p[0-9]+$' "${SAMBA_DECL}" \
     && grep -qE '^HEALTHCHECK NONE$' "${SAMBA_CF}" \
     && grep -qF 'samba-ad-dc=2:4.25.3' "${SAMBA_CF}" \
     && grep -qF 'capabilities_max: [NET_BIND_SERVICE, NET_ADMIN, SYS_ADMIN]' "${SAMBA_DECL}" \
-    && grep -qF '--cap-add SYS_ADMIN' tools/build-tool-images.sh \
+    && grep -qF -- '--cap-add SYS_ADMIN' tools/build-tool-images.sh \
     && grep -qF 'DXP4800_SAMBA_SMOKE=1' tools/build-tool-images.sh \
     && grep -qF '*SMOKE-OK*)' tools/build-tool-images.sh; then
     ok "samba is a built AD DC (forky base, root by model, smoke proven)"
@@ -2826,7 +2827,8 @@ fi
 # Waivers usable AND gated: every scan_waivers entry must carry a rule +
 # a reason (shape-checked here), the renderer stays deterministic, and
 # every rendered rule line traces to a declared waiver (no side-channel
-# exemptions). Today the declarations waive nothing, so the scan runs
+# exemptions). The declarations carry one declared waiver (samba root),
+# rendered into the scan input, so the scan runs
 # clean — but the mechanism accepts a reasoned waiver without a gate
 # change (previously the gate forced `scan_waivers: []`, which made the
 # whole mechanism unusable).
@@ -2868,7 +2870,7 @@ else
 fi
 # Every rendered rule line traces to a declared waiver (count equality:
 # the renderer is the ONLY path from declaration to ignore input).
-RENDERED_RULES="$(grep -cE '^[A-Z]+-[0-9]+ ' /tmp/dxp4800-render-a.ignore || true)"
+RENDERED_RULES="$(grep -cE '^([A-Z]+-)?[A-Z]+-[0-9]+ ' /tmp/dxp4800-render-a.ignore || true)"
 DECLARED_WAIVERS="$(python3 -c "
 import glob
 import yaml
@@ -2889,7 +2891,7 @@ if command -v trivy >/dev/null 2>&1; then
     if trivy config --skip-check-update --skip-version-check --disable-telemetry \
             --quiet --format table --exit-code 1 \
             --ignorefile /tmp/dxp4800-render-a.ignore tools/tool-images/ >/tmp/dxp4800-trivy-apps.txt 2>&1; then
-        ok "trivy green on tool images with zero waivers"
+        ok "trivy green on tool images with the declared waivers"
     else
         bad "trivy flags tool images (see /tmp/dxp4800-trivy-apps.txt)"
     fi

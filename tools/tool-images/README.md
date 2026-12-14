@@ -27,11 +27,18 @@ proof, privileges, and scan waivers:
 ## Waiver review rule
 
 **There is no hand-maintained `.trivyignore` in this repo, and the
-current declarations waive nothing (`scan_waivers: []` on all four
-apps).** The images pass clean by construction — non-root users,
-least-privilege runtimes, HEALTHCHECK on every image (genuine probes
-where long-lived, explicit `NONE` for run-to-completion oneshots with
-no listener to probe) — instead of by exemption. A repo-wide scanner
+declarations waive exactly one finding:** samba's `AVD-DS-0002` (last
+USER is root). A Samba AD DC is root-only upstream (the Debian
+`samba-ad-dc` unit has no `User=`; the DC owns the KDC keys, binds the
+AD ports and writes sysvol NT ACLs), so no non-root image exists for
+this workload. The exception is recorded twice, both reviewable: the
+declaration's `scan_waivers` entry (rendered into this repo's trivy
+gate) and an inline `#trivy:ignore`/`# hadolint ignore` at the `USER 0`
+line for the shared linter service, which cannot read declarations.
+Everything else passes by construction — least-privilege capabilities,
+HEALTHCHECK on every image (genuine probes where long-lived, explicit
+`NONE` for run-to-completion oneshots and for the authenticated-only
+DC) — instead of by exemption. A repo-wide scanner
 exemption would narrow the security gate outside review (operator
 decision 2026-12-09). If a waiver ever becomes necessary, it lives ONLY
 in the app declaration (rule + reason, reviewed as a diff);
