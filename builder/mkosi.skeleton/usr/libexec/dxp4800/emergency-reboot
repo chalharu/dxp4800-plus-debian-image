@@ -55,13 +55,17 @@ counted() {
         return
     fi
     local efivar="/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
-    [[ -s "${efivar}" ]] && [[ "$(stat -c %s "${efivar}" 2>/dev/null || echo 0)" -gt 4 ]]
+    # Non-empty is the counted marker. (No `stat`: the initrd is a minimal
+    # systemd image and need not carry coreutils.)
+    [[ -s "${efivar}" ]]
 }
 
 is_mounted() { # <path>
     local path="$1" info="${DXP4800_EMERGENCY_MOUNTINFO:-/proc/self/mountinfo}"
     [[ -r "${info}" ]] || return 1
-    awk -v want="${path}" '$5 == want { found = 1 } END { exit found ? 0 : 1 }' "${info}"
+    # grep (not awk) is present in the minimal initrd; field 5 is the
+    # mount point and the surrounding spaces delimit the field.
+    grep -q " ${path} " "${info}"
 }
 
 state_dir() {
