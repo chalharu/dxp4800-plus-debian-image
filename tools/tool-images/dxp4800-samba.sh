@@ -385,7 +385,10 @@ EOF
     cp -p "${KDC_KEYTAB}" "${KEYTAB}"
     chmod 600 "${KEYTAB}"
     cmp -s "${KDC_KEYTAB}" "${KEYTAB}" || die "smoke: distributed keytab differs from KDC export"
-    klist -k "${KEYTAB}" 2>/dev/null | grep -q "cifs/${fqdn}@${realm}" \
+    # Capture-then-grep (never `klist | grep -q`: grep -q quitting early
+    # kills the producer with SIGPIPE under pipefail — see SC2337).
+    keytab_list="$(klist -k "${KEYTAB}" 2>/dev/null || true)"
+    grep -q "cifs/${fqdn}@${realm}" <<<"${keytab_list}" \
         || die "smoke: distributed keytab lacks cifs/${fqdn}"
 
     printf '127.0.0.1 %s %s\n' "${fqdn}" "${fqdn%%.*}" >>/etc/hosts
@@ -454,7 +457,8 @@ EOF
         cp -p "${tmp}/nas.keytab.good" "${KEYTAB}"
         die "smoke: Kerberos SMB SUCCEEDED with a wrong-service keytab (path mismatch must fail)"
     fi
-    if klist -k "${KEYTAB}" 2>/dev/null | grep -q "cifs/${fqdn}@${realm}"; then
+    bad_keytab_list="$(klist -k "${KEYTAB}" 2>/dev/null || true)"
+    if grep -q "cifs/${fqdn}@${realm}" <<<"${bad_keytab_list}"; then
         cp -p "${tmp}/nas.keytab.good" "${KEYTAB}"
         die "smoke: wrong-service keytab still lists cifs/${fqdn}"
     fi
