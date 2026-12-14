@@ -143,7 +143,7 @@ privileges:
   - grant: capability SETGID
     reason: smbd switches to each share user's gid (measured with SETUID)
   - grant: capability CHOWN
-    reason: groupadd/useradd reconcile dynamic accounts at startup (measured: /etc/gshadow fails without it)
+    reason: groupadd/useradd reconcile dynamic accounts at startup (measured - /etc/gshadow fails without it)
   - grant: capability NET_ADMIN
     reason: wsdd2 multicast discovery only; SMB/Kerberos work without it
   - grant: the state volume holds passdb/tdbsam
