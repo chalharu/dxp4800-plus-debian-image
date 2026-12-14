@@ -125,11 +125,12 @@ fn mixed_window_mails_degraded_and_holds_fail() {
         true,
         "early-config",
     );
-    h.rec(
+    h.rec_counted(
         "fail",
         "no usable system-persist generation with a declaration present",
         false,
         "boot-complete",
+        true,
     );
     h.set_cursor(1, false);
     let (rc, _out) = h.run(None);
@@ -162,11 +163,12 @@ fn pending_fail_recovers_on_later_pass() {
         true,
         "early-config",
     );
-    h.rec(
+    h.rec_counted(
         "fail",
         "no usable system-persist generation with a declaration present",
         false,
         "boot-complete",
+        true,
     );
     h.set_cursor(1, false);
     h.run(None);
@@ -206,13 +208,15 @@ fn degraded_alone_mails() {
 
 #[test]
 fn fail_only_holds_quietly() {
+    // Counted-only fails hold for the rollback matcher (no reboot yet).
     let h = Harness::fresh("failonly");
     clear(&h);
-    h.rec(
+    h.rec_counted(
         "fail",
         "cannot import ZFS pool 'tank'",
         false,
         "boot-complete",
+        true,
     );
     h.set_cursor(0, false);
     h.run(None);
@@ -221,6 +225,74 @@ fn fail_only_holds_quietly() {
         "fail-only: must not mail while holding"
     );
     assert_eq!(h.cursor_index(), 0);
+}
+
+#[test]
+fn uncounted_helper_and_pool_failures_mail_immediately() {
+    // Review3 item-5: the prefix check must not hide helper-missing and
+    // pool-import failures on uncounted boots (no reboot will ever
+    // produce the pass the matcher waits for).
+    for (name, reason) in [
+        ("helper", "dxp4800-boot-complete: helper dxp4800-dataset-gate missing (not executable)"),
+        ("pool", "cannot import ZFS pool 'tank' (I/O error)"),
+    ] {
+        let h = Harness::fresh(&format!("uncounted-{name}"));
+        clear(&h);
+        h.rec("fail", reason, false, "boot-complete");
+        h.set_cursor(0, false);
+        let (rc, _out) = h.run(None);
+        assert_eq!(rc, 0);
+        let calls = h.calls();
+        assert!(
+            calls.contains("uncounted boot failure (no reboot to wait for)"),
+            "{name}: uncounted story not mailed: {calls}"
+        );
+        assert!(
+            calls.contains(reason),
+            "{name}: mail body lacks the fail reason: {calls}"
+        );
+        assert!(
+            calls.contains("send --subject"),
+            "{name}: no send verb (enqueue reality not proven): {calls}"
+        );
+        assert!(
+            calls.contains("--tag gate-watch"),
+            "{name}: sender missing gate-watch tag: {calls}"
+        );
+        assert_eq!(h.cursor_index(), 1);
+    }
+}
+
+#[test]
+fn counted_and_uncounted_same_failure_mails_uncounted_and_holds() {
+    // Review3 item-5: the same dataset-gate failure on a counted boot
+    // (rollback path) and an uncounted boot (no reboot) in one window:
+    // mail the uncounted story now, hold the cursor for the counted
+    // rollback (exactly-once via mount_mailed_to).
+    let h = Harness::fresh("same-failure-both");
+    clear(&h);
+    h.rec_counted("fail", MOUNT_NOT, false, "boot-complete", true);
+    h.rec("fail", MOUNT_NOT, false, "boot-complete");
+    h.set_cursor(0, false);
+    h.run(None);
+    let calls = h.calls();
+    assert!(
+        calls.contains("storage mount failure (uncounted boot"),
+        "same-failure: uncounted story not mailed: {calls}"
+    );
+    assert!(
+        calls.contains(MOUNT_NOT),
+        "same-failure: mail body lacks the fail reason: {calls}"
+    );
+    assert_eq!(h.cursor_index(), 0, "same-failure: cursor must hold");
+    h.run(None);
+    assert_eq!(
+        h.calls()
+            .matches("--subject DXP4800 gate: storage mount failure")
+            .count(),
+        1,
+        "same-failure: re-mailed"
+    );
 }
 
 #[test]
@@ -257,11 +329,12 @@ fn sender_death_holds_everything() {
 fn pre_fail_degraded_mails_once_and_counts_both() {
     let h = Harness::fresh("prefail");
     clear(&h);
-    h.rec(
+    h.rec_counted(
         "fail",
         "cannot import ZFS pool 'tank'",
         false,
         "boot-complete",
+        true,
     );
     h.rec(
         "pass",
@@ -269,11 +342,12 @@ fn pre_fail_degraded_mails_once_and_counts_both() {
         true,
         "early-config",
     );
-    h.rec(
+    h.rec_counted(
         "fail",
         "no usable system-persist generation with a declaration present",
         false,
         "boot-complete",
+        true,
     );
     h.set_cursor(0, false);
     h.run(None);

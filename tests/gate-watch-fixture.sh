@@ -48,10 +48,11 @@ cursor_index() { python3 -c "import json; print(json.load(open('${CURSOR}'))['in
 
 # 1. mixed window [applied, degraded, FAIL] with cursor past applied:
 # the degraded story is mailed, the cursor stops before the FAIL.
+# (Counted FAIL: the rollback matcher owns it.)
 : > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
 rec pass "early-config: applied generation gen-1" false early-config
 rec pass "early-config: no usable system-persist generation" true early-config
-rec fail "no usable system-persist generation with a declaration present" false boot-complete
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:00Z", "slot": "a", "counted": true, "tries_remaining": 2, "result": "fail", "reason": "no usable system-persist generation with a declaration present", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": true, "grace_secs": 60}' >> "${LOG}"
 printf '{"index": 1, "pending": false}' > "${CURSOR}"
 run_watch
 grep -q "degraded boot (image defaults" "${CALLS}" \
@@ -79,14 +80,53 @@ grep -q "degraded boot (image defaults" "${CALLS}" \
 [[ "$(cursor_index)" == "1" ]] \
     || fail "degraded-alone: cursor must advance (got $(cursor_index))"
 
-# 4. fails alone still hold with no mail (pre-existing behavior preserved).
+# 4. counted fails alone still hold with no mail (the rollback matcher
+# owns them; uncounted boots have no reboot to wait for and mail below).
 : > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
-rec fail "cannot import ZFS pool 'tank'" false boot-complete
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:00Z", "slot": "a", "counted": true, "tries_remaining": 2, "result": "fail", "reason": "cannot import ZFS pool '"'"'tank'"'"'", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": true, "grace_secs": 60}' >> "${LOG}"
 printf '{"index": 0, "pending": false}' > "${CURSOR}"
 run_watch
 [[ ! -s "${CALLS}" ]] || fail "fail-only: must not mail while holding"
 [[ "$(cursor_index)" == "0" ]] \
     || fail "fail-only: cursor must hold (got $(cursor_index))"
+
+# 4a. Review3 item-5: uncounted helper-missing and pool-import failures
+# mail immediately (no reboot to wait for), with the fail reason in the
+# body and the normal send/tag contract.
+for _reason in "dxp4800-boot-complete: helper dxp4800-dataset-gate missing (not executable)" "cannot import ZFS pool 'tank' (I/O error)"; do
+  : > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
+  python3 - "${_reason}" >> "${LOG}" <<'PYEOF'
+import json, sys
+print(json.dumps({"schema": 1, "ts": "2026-12-12T00:00:00Z", "slot": "a", "counted": False, "tries_remaining": None, "result": "fail", "reason": sys.argv[1], "source": "boot-complete", "degraded": False, "generation": None, "pools": {}, "auto_reboot_scheduled": False, "grace_secs": 60}))
+PYEOF
+  printf '{"index": 0, "pending": false}' > "${CURSOR}"
+  run_watch
+  grep -q "uncounted boot failure (no reboot to wait for)" "${CALLS}" \
+      || fail "uncounted-other: story not mailed for ${_reason}"
+  grep -qF "${_reason}" "${CALLS}" \
+      || fail "uncounted-other: mail body lacks the fail reason"
+  grep -q "send --subject" "${CALLS}" || fail "uncounted-other: no send verb (enqueue reality)"
+  grep -q -- "--tag gate-watch" "${CALLS}" || fail "uncounted-other: missing gate-watch tag"
+  [[ "$(cursor_index)" == "1" ]] \
+      || fail "uncounted-other: cursor must advance (got $(cursor_index))"
+done
+
+# 4a2. Counted + uncounted SAME dataset-gate failure: mail the uncounted
+# story now, hold for the counted rollback (exactly-once).
+: > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:01Z", "slot": "a", "counted": true, "tries_remaining": 2, "result": "fail", "reason": "dxp4800-dataset-gate: declared dataset/mountpoint failure: dataset tank/share at /mnt/tank/share (effective source: not mounted)", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": true, "grace_secs": 60}' >> "${LOG}"
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:02Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "dxp4800-dataset-gate: declared dataset/mountpoint failure: dataset tank/share at /mnt/tank/share (effective source: not mounted)", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
+printf '{"index": 0, "pending": false}' > "${CURSOR}"
+run_watch
+grep -q "storage mount failure (uncounted boot" "${CALLS}" \
+    || fail "same-failure: uncounted story not mailed"
+[[ "$(cursor_index)" == "0" ]] \
+    || fail "same-failure: cursor must hold (got $(cursor_index))"
+python3 -c "import json; assert json.load(open('${CURSOR}')).get('mount_mailed_to') == 0" \
+    || fail "same-failure: mailed marker must record the window"
+run_watch
+[[ "$(grep -c -- "--subject DXP4800 gate: storage mount failure" "${CALLS}")" == "1" ]] \
+    || fail "same-failure: mount story mailed twice"
 
 # 4b. Review-1 item-3 / review2 item-4: an UNCOUNTED dataset-gate
 # failure is mailed immediately (no reboot will ever produce the pass
@@ -168,10 +208,11 @@ grep -q "cursor held\|died before enqueue\|cursor held for retry" "${TMP}/out" \
 # 6. a FAIL before the degraded record is NOT consumed (review 6,
 # item-7): the cursor stays (mailed marker), the degraded story goes
 # out exactly once, and the later rollback counts every FAIL.
+# (Counted boots: the rollback matcher owns them.)
 : > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
-rec fail "cannot import ZFS pool 'tank'" false boot-complete
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:00Z", "slot": "a", "counted": true, "tries_remaining": 2, "result": "fail", "reason": "cannot import ZFS pool '"'"'tank'"'"'", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": true, "grace_secs": 60}' >> "${LOG}"
 rec pass "early-config: no usable system-persist generation" true early-config
-rec fail "no usable system-persist generation with a declaration present" false boot-complete
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:00Z", "slot": "a", "counted": true, "tries_remaining": 2, "result": "fail", "reason": "no usable system-persist generation with a declaration present", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": true, "grace_secs": 60}' >> "${LOG}"
 printf '{"index": 0, "pending": false}' > "${CURSOR}"
 run_watch
 grep -q "degraded boot (image defaults" "${CALLS}" \

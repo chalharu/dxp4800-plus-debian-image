@@ -206,20 +206,30 @@ pub fn decide(records: &[Value]) -> (Option<Story>, bool) {
         // (`dataset <src> at <point> (effective source: <actual>)`) plus
         // the legacy mountpoint shape. Substring matching missed the
         // wrong-SOURCE case and held the cursor forever on uncounted boots.
-        let uncounted_mount: Vec<&Value> = fails
+        // Review3 item-5: an uncounted boot has no reboot to wait for, so
+        // ANY uncounted fail must reach the operator, not just the mount
+        // prefix (helper missing, pool import failures, ...). Mount keeps
+        // its specific kind; other uncounted failures mail a generic
+        // uncounted story. Mixed counted+uncounted windows mail the
+        // uncounted story but HOLD for the counted rollback.
+        let uncounted: Vec<&Value> = fails
+            .iter()
+            .filter(|r| r.get("counted") == Some(&Value::Bool(false)))
+            .copied()
+            .collect();
+        let uncounted_mount: Vec<&Value> = uncounted
             .iter()
             .filter(|r| {
-                r.get("counted") == Some(&Value::Bool(false))
-                    && r.get("reason")
-                        .and_then(Value::as_str)
-                        .map(|reason| reason.starts_with("dxp4800-dataset-gate:"))
-                        .unwrap_or(false)
+                r.get("reason")
+                    .and_then(Value::as_str)
+                    .map(|reason| reason.starts_with("dxp4800-dataset-gate:"))
+                    .unwrap_or(false)
             })
             .copied()
             .collect();
-        if !uncounted_mount.is_empty() && uncounted_mount.len() == fails.len() {
-            let last = uncounted_mount[uncounted_mount.len() - 1];
-            let mut pools: Vec<String> = uncounted_mount
+        let mk_story = |records: &[&Value], kind: &str| -> Story {
+            let last = records[records.len() - 1];
+            let mut pools: Vec<String> = records
                 .iter()
                 .flat_map(|r| match r.get("pools") {
                     Some(Value::Object(map)) => map.keys().cloned().collect::<Vec<_>>(),
@@ -228,60 +238,73 @@ pub fn decide(records: &[Value]) -> (Option<Story>, bool) {
                 .collect();
             pools.sort();
             pools.dedup();
+            Story {
+                kind: kind.to_string(),
+                pool: if pools.is_empty() {
+                    "-".to_string()
+                } else {
+                    pools.join(",")
+                },
+                first_ts: str_field(records[0], "ts"),
+                pass_ts: str_field(last, "ts"),
+                fail_count: records.len(),
+                from_slot: opt_str_field(records[0], "slot"),
+                to_slot: opt_str_field(last, "slot"),
+                auto_reboot: "not scheduled (uncounted)".to_string(),
+                reason: str_field(last, "reason"),
+            }
+        };
+        if !uncounted.is_empty() && uncounted.len() == fails.len() {
+            // All fails are uncounted: no reboot will ever produce the
+            // pass the rollback matcher waits for, so mail now.
+            if !uncounted_mount.is_empty() && uncounted_mount.len() == fails.len() {
+                return (
+                    Some(mk_story(
+                        &uncounted_mount,
+                        "storage mount failure (uncounted boot; no reboot to wait for)",
+                    )),
+                    true,
+                );
+            }
+            if !uncounted_mount.is_empty() {
+                // Mount shares the window with another uncounted fail:
+                // mail the mount story but HOLD for the other failure's
+                // own story (same mail+hold shape as counted mixing).
+                return (
+                    Some(mk_story(
+                        &uncounted_mount,
+                        "storage mount failure (uncounted boot; no reboot to wait for)",
+                    )),
+                    false,
+                );
+            }
             return (
-                Some(Story {
-                    kind: "storage mount failure (uncounted boot; no reboot to wait for)"
-                        .to_string(),
-                    pool: if pools.is_empty() {
-                        "-".to_string()
-                    } else {
-                        pools.join(",")
-                    },
-                    first_ts: str_field(uncounted_mount[0], "ts"),
-                    pass_ts: str_field(last, "ts"),
-                    fail_count: uncounted_mount.len(),
-                    from_slot: opt_str_field(uncounted_mount[0], "slot"),
-                    to_slot: opt_str_field(last, "slot"),
-                    auto_reboot: "not scheduled (uncounted)".to_string(),
-                    reason: str_field(last, "reason"),
-                }),
+                Some(mk_story(
+                    &uncounted,
+                    "uncounted boot failure (no reboot to wait for)",
+                )),
                 true,
             );
         }
-        // Mixed window: an uncounted dataset-gate failure shares the window
-        // with an ordinary fail. The old code held everything silently, so
-        // the mount failure never reached the operator. Mail the mount
-        // story now but HOLD the cursor (mail+hold, like the degraded
-        // rescue): the ordinary fail keeps its rollback story. The caller
-        // distinguishes this by advance=false with a story present.
-        if !uncounted_mount.is_empty() {
-            let last = uncounted_mount[uncounted_mount.len() - 1];
-            let mut pools: Vec<String> = uncounted_mount
-                .iter()
-                .flat_map(|r| match r.get("pools") {
-                    Some(Value::Object(map)) => map.keys().cloned().collect::<Vec<_>>(),
-                    _ => Vec::new(),
-                })
-                .collect();
-            pools.sort();
-            pools.dedup();
+        // Mixed window: an uncounted failure shares the window with a
+        // counted fail. Mail the uncounted story now but HOLD the cursor
+        // (mail+hold, like the degraded rescue): the counted fail keeps
+        // its rollback story. Exactly-once via mount_mailed_to.
+        if !uncounted.is_empty() {
+            if !uncounted_mount.is_empty() {
+                return (
+                    Some(mk_story(
+                        &uncounted_mount,
+                        "storage mount failure (uncounted boot; no reboot to wait for)",
+                    )),
+                    false,
+                );
+            }
             return (
-                Some(Story {
-                    kind: "storage mount failure (uncounted boot; no reboot to wait for)"
-                        .to_string(),
-                    pool: if pools.is_empty() {
-                        "-".to_string()
-                    } else {
-                        pools.join(",")
-                    },
-                    first_ts: str_field(uncounted_mount[0], "ts"),
-                    pass_ts: str_field(last, "ts"),
-                    fail_count: uncounted_mount.len(),
-                    from_slot: opt_str_field(uncounted_mount[0], "slot"),
-                    to_slot: opt_str_field(last, "slot"),
-                    auto_reboot: "not scheduled (uncounted)".to_string(),
-                    reason: str_field(last, "reason"),
-                }),
+                Some(mk_story(
+                    &uncounted,
+                    "uncounted boot failure (no reboot to wait for)",
+                )),
                 false,
             );
         }

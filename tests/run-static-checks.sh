@@ -516,6 +516,23 @@ if [[ -n "${DECL_HN}" ]] && grep -qF "set @slot-a/etc/hostname to '${DECL_HN}'" 
 else
     bad "declared HOSTNAME did not bind into the slot hostname (got: ${DECL_HN:-<none>})"
 fi
+# Review3 item-5 HOSTNAME read-back: run the REAL hostname block from
+# updater/update.sh against a fake slot and read back the slot file
+# (dry-run only prints the plan; this proves the bytes land).
+HN_SLOT="$(mktemp -d)"
+mkdir -p "${HN_SLOT}/@slot-a/etc"
+printf 'dxp4800\n' > "${HN_SLOT}/@slot-a/etc/hostname"
+printf '127.0.1.1 dxp4800\n' > "${HN_SLOT}/@slot-a/etc/hosts"
+sed -n '945,954p' updater/update.sh > "${HN_SLOT}/hn-block.sh"
+MNT="${HN_SLOT}" TARGET_SUBVOL="@slot-a" HOSTNAME="nas102" bash "${HN_SLOT}/hn-block.sh" >/dev/null
+if [[ "$(cat "${HN_SLOT}/@slot-a/etc/hostname")" == "nas102" ]] \
+    && grep -qw "nas102" "${HN_SLOT}/@slot-a/etc/hosts" \
+    && ! grep -qw "dxp4800" "${HN_SLOT}/@slot-a/etc/hosts"; then
+    ok "real update.sh hostname block writes slot /etc/hostname with read-back (nas102)"
+else
+    bad "real update.sh hostname block did not write slot /etc/hostname (got: $(cat "${HN_SLOT}/@slot-a/etc/hostname" 2>/dev/null))"
+fi
+rm -rf "${HN_SLOT}"
 printf 'HOSTNAME="BAD_NAME"
 ' > /tmp/site-hn-bad5.conf
 if PATH="${UPD_STUBBIN}:${PATH}" DXP4800_SITE_HOSTNAME="okname" ./updater/update.sh --slot a --image x.tar --config /tmp/site-hn-bad5.conf --dry-run >/dev/null 2>&1; then
@@ -1481,6 +1498,7 @@ check_grep() { # <file> <pattern> <label>
 check_grep rust/dxp4800-site/src/generate.rs 'DropCapability=ALL' "quadlets drop the default capability set (review2 item-2)"
 check_grep site-services/smart/smart-collect 'cap-drop ALL' "smart-collect drops defaults before adding declared caps (review2 item-2)"
 check_grep site-services/borg/borg-backup 'cap-drop ALL' "borg-backup drops defaults (review2 item-2)"
+check_grep site-services/smart/smart-collect 'CAPS="${CAPS-SYS_RAWIO SYS_ADMIN}"' "smart-collect fallback never resurrects an empty declaration (review3 item-5)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '\\"boot_id\\": ' "early-config gate records carry boot_id for per-boot degraded attribution (review2 item-6)"
 check_grep installer/install.sh 'DEV1.*!=.*DEV2' "installer compares resolved devices (alias rejection)"
 check_grep installer/install.sh 'dxp4800-slog' "installer creates reserved p3 (dxp4800-slog)"
@@ -2901,6 +2919,9 @@ if grep -qE '^[[:space:]]+python3-samba([=[:space:]]|$)' tools/tool-images/dxp48
 else
     ok "samba image has no python3-samba (member server uses no samba-tool)"
 fi
+check_grep builder/build.sh 'zfsutils-linux.*\+dxp4800.1' "build repackages zfsutils without python3 (review3 item-2)"
+check_grep builder/build.sh 'arc_summary' "repack inventory covers the python stats helpers (review3 item-2)"
+check_grep builder/mkosi.conf 'repackaged deb' "mkosi declares the interpreter-free host (review3 item-2)"
 check_grep tools/tool-images/dxp4800-samba.sh 'GROUPS_' "entrypoint parses the GROUPS_ contract (dashed usernames included)"
 check_grep rust/dxp4800-outbox/src/lib.rs 'CORRUPT record' "outbox reports corrupt records loudly (minor)"
 check_grep rust/dxp4800-site/src/fetch.rs '\.site-sha write failed' "fetch fails loud when the SHA marker cannot be written (minor)"
@@ -3289,17 +3310,36 @@ fi
 # re-checked here.
 
 echo "== disk geometry: disk-replace matches pool-create (2 GiB margin) =="
-# Review2 item 5: the handbook arithmetic must equal pool-create's
-# MARGIN_MIB*2048 + ALIGN layout. Assert the doc uses the 2 GiB margin
-# (2048*2048 sectors) and the stale 1 GiB form (2048*1024) is gone.
-if grep -q 'MARGIN_SECTORS' docs/disk-replace.md && grep -q '2048\*2048' docs/disk-replace.md \
-    && ! grep -q '2048\*1024' docs/disk-replace.md; then
-    FAKE_TOTAL=7814037168
-    EXPECT_END=$(( FAKE_TOTAL - 2048*2048 - 2048 ))
-    EXPECT_SIZE=$(( EXPECT_END - 2048 + 1 ))
-    ok "disk-replace END/SIZE equal pool-create 2 GiB margin (TOTAL=$FAKE_TOTAL END=$EXPECT_END SIZE=$EXPECT_SIZE)"
+# Review3 item-5: extract the handbook arithmetic and the pool-create
+# constants separately, evaluate both on a fake TOTAL, and compare.
+# (A hardcoded EXPECT_END would be a tautology: it could pass while both
+# files drift together.)
+DOC_MARGIN_EXPR="$(grep -oE 'MARGIN_SECTORS=\$\(\(\s*[0-9*]+\s*\)\)' docs/disk-replace.md | head -n 1 | grep -oE '[0-9*]+' | head -n 1)"
+DOC_START="$(grep -E '^START=[0-9]+' docs/disk-replace.md | head -n 1 | cut -d= -f2)"
+POOL_MARGIN_MIB="$(grep -E 'MARGIN_MIB=[0-9]+' site-services/zfs/pool-create | head -n 1 | grep -oE '[0-9]+' | head -n 1)"
+POOL_ALIGN="$(grep -E '^ALIGN_SECTORS=[0-9]+' site-services/zfs/pool-create | head -n 1 | cut -d= -f2)"
+POOL_START="$(grep -E '^START_SECTOR=[0-9]+' site-services/zfs/pool-create | head -n 1 | cut -d= -f2)"
+if [[ -z "${DOC_MARGIN_EXPR}" || -z "${DOC_START}" || -z "${POOL_MARGIN_MIB}" || -z "${POOL_ALIGN}" || -z "${POOL_START}" ]]; then
+    bad "disk-replace/pool-create geometry extraction failed (doc=${DOC_MARGIN_EXPR}/${DOC_START} pool=${POOL_MARGIN_MIB}/${POOL_ALIGN}/${POOL_START})"
 else
-    bad "disk-replace margin drift: expected 2048*2048 MARGIN_SECTORS, no 2048*1024"
+    DOC_MARGIN_SECTORS=$(( DOC_MARGIN_EXPR ))
+    POOL_MARGIN_SECTORS=$(( POOL_MARGIN_MIB * 2048 ))
+    if [[ "${DOC_MARGIN_SECTORS}" != "${POOL_MARGIN_SECTORS}" ]]; then
+        bad "disk-replace margin ${DOC_MARGIN_SECTORS} != pool-create margin ${POOL_MARGIN_SECTORS}"
+    elif [[ "${DOC_MARGIN_SECTORS}" != "4194304" ]]; then
+        bad "margin is not 2 GiB (want 4194304 sectors, got ${DOC_MARGIN_SECTORS})"
+    else
+        FAKE_TOTAL=7814037168
+        DOC_END=$(( FAKE_TOTAL - DOC_MARGIN_SECTORS - 2048 ))
+        DOC_SIZE=$(( DOC_END - DOC_START + 1 ))
+        POOL_END=$(( FAKE_TOTAL - POOL_MARGIN_SECTORS - POOL_ALIGN ))
+        POOL_SIZE=$(( POOL_END - POOL_START + 1 ))
+        if [[ "${DOC_END}" == "${POOL_END}" && "${DOC_SIZE}" == "${POOL_SIZE}" && "${DOC_START}" == "${POOL_START}" ]]; then
+            ok "disk-replace END/SIZE equal pool-create 2 GiB margin (TOTAL=$FAKE_TOTAL END=$DOC_END SIZE=$DOC_SIZE)"
+        else
+            bad "disk-replace (END=$DOC_END SIZE=$DOC_SIZE START=$DOC_START) != pool-create (END=$POOL_END SIZE=$POOL_SIZE START=$POOL_START)"
+        fi
+    fi
 fi
 
 echo "== sbom generator self-test =="

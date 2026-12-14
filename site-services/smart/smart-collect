@@ -36,7 +36,11 @@ ENV_FILE="${DXP4800_RUN_ENV:-/run/dxp4800/services/dxp4800-smart-collect.env}"
 IMAGE="${IMAGE:-}"
 NETWORK="${NETWORK:-none}"
 DEV_GLOBS="${DEV_GLOBS:-}"
-CAPS="${CAPS:-SYS_RAWIO SYS_ADMIN}"
+# Review3 item-5: no resurrection. The generated env always sets CAPS
+# (possibly empty when the declaration is empty); only an UNSET CAPS
+# (manual run without the env file) falls back to the smart default.
+# `${CAPS-...}` (no colon) keeps an explicit empty declaration empty.
+CAPS="${CAPS-SYS_RAWIO SYS_ADMIN}"
 STATE_DIR="${STATE_DIR:-/persist/dxp4800-smart}"
 WARN_PENDING="${WARN_PENDING:-1}"
 WARN_REALLOCATED="${WARN_REALLOCATED:-1}"
