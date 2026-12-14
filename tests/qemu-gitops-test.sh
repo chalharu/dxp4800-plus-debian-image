@@ -864,7 +864,7 @@ doc = yaml.safe_load(sys.stdin)
 doc['apps'].append({'name': 'iscsi', 'image': 'ghcr.io/chalharu/dxp4800-iscsi@sha256:' + 'e' * 64, 'enabled': True, 'secrets_ref': 'secrets/iscsi.sops.yaml'})
 sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
     || { echo "FAIL: scenario 2b — cannot enable iscsi" >&2; exit 1; }
-printf '%s\n' "${EDITED_YAML}" | ssh_root "cat > /persist/user-persist/site.yaml" \
+printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >/dev/null" \
     || { echo "FAIL: scenario 2b — cannot enable iscsi" >&2; exit 1; }
 wait_receipt_count "${RC_BEFORE}" 180 || exit 1
 ssh_root "grep -q 'Network=host' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
@@ -941,7 +941,7 @@ for a in doc['apps']:
         a['enabled'] = False
 sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
     || { echo "FAIL: scenario 2b — cannot disable iscsi" >&2; exit 1; }
-printf '%s\n' "${EDITED_YAML}" | ssh_root "cat > /persist/user-persist/site.yaml" \
+printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >/dev/null" \
     || { echo "FAIL: scenario 2b — cannot disable iscsi" >&2; exit 1; }
 wait_receipt_count "${RC_BEFORE}" 180 || exit 1
 if ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" 2>/dev/null; then
@@ -1189,7 +1189,7 @@ for a in doc['apps']:
         a['enabled'] = True
 sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
     || { echo "FAIL: scenario 4 — cannot re-enable iscsi" >&2; exit 1; }
-printf '%s\n' "${EDITED_YAML}" | ssh_root "cat > /persist/user-persist/site.yaml" \
+printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >/dev/null" \
     || { echo "FAIL: scenario 4 — cannot re-enable iscsi" >&2; exit 1; }
 ssh_root "/usr/libexec/dxp4800/site-converge" \
     || { echo "FAIL: scenario 4 — re-enable converge failed" >&2; exit 1; }
@@ -1374,7 +1374,7 @@ for a in doc['apps']:
         a['image'] = 'ghcr.io/chalharu/dxp4800-smart@sha256:' + 'd' * 64
 sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
     || { echo "FAIL: scenario 8 — cannot stage the pull-required digest" >&2; exit 1; }
-printf '%s\n' "${EDITED_YAML}" | ssh_root "cat > /persist/user-persist/site.yaml" \
+printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >/dev/null" \
     || { echo "FAIL: scenario 8 — cannot stage the pull-required digest" >&2; exit 1; }
 ssh_root "rm -f /persist/dxp4800-converge/apps.json /persist/dxp4800-converge/declaration.sha" \
     || { echo "FAIL: scenario 8 — cannot wipe converge state (stateless heal proof)" >&2; exit 1; }
