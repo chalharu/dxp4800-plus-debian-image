@@ -145,8 +145,10 @@ for _ in 1 2 3 4 5; do
         "${NOTIFY}" --outbox "${OUTBOX}" queue --subject "collision probe" --tag t >/dev/null \
         || fail "enqueue-collision: queue command failed"
 done
-[[ "$(ls "${OUTBOX}"/*.json 2>/dev/null | wc -l)" == "5" ]] \
-    || fail "enqueue-collision: rapid enqueues collapsed (want 5 records, got $(ls "${OUTBOX}" | wc -l))"
+mapfile -t _outbox_json < <(find "${OUTBOX}" -maxdepth 1 -name '*.json' -print 2>/dev/null)
+mapfile -t _outbox_all < <(find "${OUTBOX}" -maxdepth 1 -mindepth 1 -print 2>/dev/null)
+[[ "${#_outbox_json[@]}" == "5" ]] \
+    || fail "enqueue-collision: rapid enqueues collapsed (want 5 records, got ${#_outbox_all[@]})"
 
 # 8. limping-mirror degraded record mails the mirror subject
 # (alpha.15 item-1): on a converged host the degraded story is the

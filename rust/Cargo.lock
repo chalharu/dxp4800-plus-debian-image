@@ -202,7 +202,6 @@ name = "dxp4800-gate"
 version = "0.1.0"
 dependencies = [
  "dxp4800-core",
- "serde",
  "serde_json",
 ]
 
@@ -242,7 +241,6 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "tar",
- "time",
  "ureq",
 ]
 
@@ -252,7 +250,6 @@ version = "0.1.0"
 dependencies = [
  "dxp4800-core",
  "regex",
- "serde",
  "serde_json",
 ]
 

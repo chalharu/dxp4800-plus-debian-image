@@ -8,6 +8,7 @@
 //!   defaults, or a limping mirror on a converged host — alpha.15
 //!   item-1), advance (with the degraded rescue holding pending fails);
 //! - only healthy passes → advance silently; only fails → hold.
+//!
 //! Exit-code contract with the sender mirrors the Python tool
 //! (0/1 advance, anything else holds). First run initializes the
 //! cursor at the end (no backlog spam).

@@ -24,6 +24,9 @@ fn if_escape_re() -> Regex {
 fn unsafe_quadlet_re() -> Regex {
     Regex::new(r"[\n\r]").unwrap()
 }
+fn dev_path_re() -> Regex {
+    Regex::new(r"^/dev/[A-Za-z0-9_.\-/]+$").unwrap()
+}
 fn safe_timer_re() -> Regex {
     Regex::new(r"^[A-Za-z0-9 _\-:/.,*~]+$").unwrap()
 }
@@ -596,8 +599,8 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
     if let Some(patterns) = decl.pointer("/devices/patterns").and_then(Value::as_array) {
         for d in patterns {
             let ds = d.as_str().unwrap_or("");
-            let dev_re = Regex::new(r"^/dev/[A-Za-z0-9_.\-/]+$").unwrap();
-            if unsafe_quadlet_re().is_match(ds) || !(dev_re.is_match(ds) || ds.contains('*')) {
+            if unsafe_quadlet_re().is_match(ds) || !(dev_path_re().is_match(ds) || ds.contains('*'))
+            {
                 return Err(format!("apps[{name}]: unsafe declaration device {ds:?}"));
             }
             if ds.trim() == "*" || ds.contains("..") {

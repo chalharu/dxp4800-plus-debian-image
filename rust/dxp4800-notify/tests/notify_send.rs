@@ -13,9 +13,12 @@ fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_notify-send"))
 }
 
+/// Every request the stub saw: (path, body).
+type Received = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
 struct Stub {
     base: String,
-    received: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    received: Received,
     mode: Arc<Mutex<StubMode>>,
 }
 
@@ -70,11 +73,7 @@ fn received(stub: &Stub) -> Vec<(String, Vec<u8>)> {
     stub.received.lock().unwrap().clone()
 }
 
-fn handle(
-    mut stream: std::net::TcpStream,
-    received: &Arc<Mutex<Vec<(String, Vec<u8>)>>>,
-    mode: StubMode,
-) {
+fn handle(mut stream: std::net::TcpStream, received: &Received, mode: StubMode) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).is_err() {
@@ -274,6 +273,38 @@ fn refused_token_keeps_record_with_attempt() {
     let files = env.queued_files();
     assert_eq!(files.len(), 1);
     assert_eq!(read_record(&files[0])["attempts"], serde_json::json!(1));
+}
+
+#[test]
+fn token_http_error_keeps_record_with_attempt() {
+    // A 500 from the token endpoint is NOT a refused grant: the record must
+    // stay queued with its attempt count bumped, exactly like a refusal.
+    let stub = Stub::start();
+    stub.set(StubMode::TokenError);
+    let env = Env::fresh("tokenerr", &stub);
+    let (rc, out) = env.run(&stub, &["send", "--subject", "S", "--body", "B"]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(out.contains("will retry"), "{out}");
+    let files = env.queued_files();
+    assert_eq!(files.len(), 1);
+    assert_eq!(read_record(&files[0])["attempts"], serde_json::json!(1));
+}
+
+#[test]
+fn gmail_http_error_keeps_record_with_attempt() {
+    // Mail 500 but LINE succeeds: a partial send must NOT drop the record
+    // (and the LINE side must have delivered the same story).
+    let stub = Stub::start();
+    stub.set(StubMode::GmailError);
+    let env = Env::fresh("gmailerr", &stub);
+    let (rc, out) = env.run(&stub, &["send", "--subject", "S", "--body", "B"]);
+    assert_eq!(rc, 1, "{out}");
+    assert!(out.contains("mail FAILED"), "{out}");
+    assert!(out.contains("will retry"), "{out}");
+    let files = env.queued_files();
+    assert_eq!(files.len(), 1);
+    assert_eq!(read_record(&files[0])["attempts"], serde_json::json!(1));
+    assert_eq!(stub.bodies("/line").len(), 1);
 }
 
 #[test]

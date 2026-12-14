@@ -770,7 +770,11 @@ rearm_counted() { # $@ = disk files; restore the counted slot-a UKI on each ESP 
     # guest is a LABEL race (both members share ESP_DXP4800), so the
     # re-arm covers every member instead of guessing.
     local disk counted_file base loop part
-    counted_file="$(ls "${ESPDIR}"/EFI/Linux/*slot-a+*.efi 2>/dev/null | head -n 1)"
+    local slot_a_ukis=()
+    shopt -s nullglob
+    slot_a_ukis=("${ESPDIR}"/EFI/Linux/*slot-a+*.efi)
+    shopt -u nullglob
+    counted_file="${slot_a_ukis[0]:-}"
     [[ -n "${counted_file}" ]] \
         || { echo "FAIL: re-arm: no counted slot-a UKI in staging ESP" >&2; FAILURES=$((FAILURES + 1)); return 0; }
     base="$(basename "${counted_file}")"
@@ -866,7 +870,12 @@ debug_extract() {
     cp "${WORK}/${KERNEL_M#./}" "${WORK}/debug-kernel"
     cp "${WORK}/${INITRD_M#./}" "${WORK}/debug-initrd"
     local STAGED
-    STAGED="$(ls "${ESPDIR}"/EFI/Linux/*slot-a+*.efi 2>/dev/null | head -n 1)"
+    STAGED=""
+    local staged_ukis=()
+    shopt -s nullglob
+    staged_ukis=("${ESPDIR}"/EFI/Linux/*slot-a+*.efi)
+    shopt -u nullglob
+    STAGED="${staged_ukis[0]:-}"
     [[ -n "${STAGED}" ]] || { echo "debug-extract: no staged counted UKI" >&2; return 1; }
     "${SUDO[@]}" objcopy --dump-section ".osrel=${WORK}/debug.osrel" \
         "${STAGED}" "${WORK}/objcopy.tmp" || return 1

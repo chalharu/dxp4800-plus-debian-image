@@ -313,12 +313,6 @@ impl Fixture {
         path
     }
 
-    fn write_raw(&self, name: &str, text: &str) -> PathBuf {
-        let path = self.tmp.join(name);
-        std::fs::write(&path, text).unwrap();
-        path
-    }
-
     fn run_converge(&self, config: &Path, extra: &[&str]) -> (i32, String, String) {
         let out = Command::new(bin())
             .arg("--config")
@@ -337,12 +331,6 @@ impl Fixture {
 
     fn calls(&self) -> String {
         std::fs::read_to_string(&self.calls).unwrap_or_default()
-    }
-
-    fn with_env(&self, key: &str, val: &str) -> HashMap<String, String> {
-        let mut env = self.env.clone();
-        env.insert(key.to_string(), val.to_string());
-        env
     }
 
     fn run_converge_env(

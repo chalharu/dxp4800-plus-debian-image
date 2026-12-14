@@ -1,0 +1,1374 @@
+//! converge/base (split out of the parent module: identical code, same order).
+
+use super::*;
+
+pub fn running_release(paths: &Paths) -> Option<String> {
+    if let Some(o) = paths.running_override.clone() {
+        return norm_release(Some(&o));
+    }
+    let text = std::fs::read_to_string(&paths.version_file).ok()?;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("IMAGE_VERSION=") {
+            return norm_release(Some(rest.trim().trim_matches(|c| c == '\'' || c == '"')));
+        }
+        if line.starts_with('v') {
+            return norm_release(Some(line));
+        }
+    }
+    None
+}
+
+pub fn current_generation(paths: &Paths) -> Option<PathBuf> {
+    let link = paths.system_persist.join("current");
+    let target = std::fs::read_link(&link).ok()?;
+    let full = if target.is_absolute() {
+        target
+    } else {
+        paths.system_persist.join(target)
+    };
+    if full.is_dir() { Some(full) } else { None }
+}
+
+pub fn snapshot_generation(gen_dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut snap = BTreeMap::new();
+    let mut stack = vec![gen_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let full = entry.path();
+                if full.is_dir() {
+                    stack.push(full);
+                } else if let Ok(rel) = full.strip_prefix(gen_dir) {
+                    if rel.to_string_lossy() == "generation.json" {
+                        continue;
+                    }
+                    if let Ok(bytes) = std::fs::read(&full) {
+                        snap.insert(rel.to_string_lossy().into_owned(), bytes);
+                    }
+                }
+            }
+        }
+    }
+    snap
+}
+
+pub fn write_generation(
+    paths: &Paths,
+    files: &crate::generate::GenFiles,
+    meta: &Map<String, Value>,
+) -> Result<PathBuf, String> {
+    let fingerprint = meta
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::generate::generation_fingerprint(files));
+    let yaml_sha = meta
+        .get("yaml_sha")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let gen_name = format!(
+        "gen-{}-{}",
+        &yaml_sha[..yaml_sha.len().min(12)],
+        &fingerprint[..fingerprint.len().min(12)]
+    );
+    let staging = paths
+        .system_persist
+        .join(format!(".staging-{}", std::process::id()));
+    if staging.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    std::fs::create_dir_all(&staging).map_err(|e| format!("generation staging failed: {e}"))?;
+    let result: Result<(), String> = (|| {
+        for (rel, (content, mode)) in files {
+            let dest = staging.join(rel);
+            if let Some(dir) = dest.parent() {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("generation staging failed: {e}"))?;
+            }
+            std::fs::write(&dest, content)
+                .map_err(|e| format!("generation staging failed: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(*mode));
+            }
+            for (app_name, uid) in crate::generate::APP_SECRET_UID {
+                if rel == &format!("secrets/{app_name}.env") {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::chown;
+                        let _ = chown(&dest, Some(*uid), Some(*uid));
+                    }
+                }
+            }
+            if rel.starts_with("keys/") {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt as _;
+                    let path_c = std::ffi::CString::new(dest.as_os_str().as_bytes()).unwrap();
+                    let uid = crate::generate::SITE_ADMIN_UID;
+                    unsafe { libc::chown(path_c.as_ptr(), uid, uid) };
+                }
+            }
+        }
+        let mut meta_obj = Map::new();
+        for (k, v) in meta {
+            meta_obj.insert(k.clone(), v.clone());
+        }
+        let meta_blob = dxp4800_core::json_sorted_string(&Value::Object(meta_obj));
+        std::fs::write(staging.join("generation.json"), meta_blob.as_bytes())
+            .map_err(|e| format!("generation staging failed: {e}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return result.map(|_| PathBuf::new());
+    }
+
+    result.map(|_| {
+        let final_dir = paths.system_persist.join(&gen_name);
+        if final_dir.is_dir() {
+            let same = std::fs::read_to_string(final_dir.join("generation.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|m| {
+                    m.get("fingerprint")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                == meta
+                    .get("fingerprint")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            if !same {
+                let backup = paths
+                    .system_persist
+                    .join(format!(".old-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&backup);
+                if std::fs::rename(&final_dir, &backup).is_ok() {
+                    let _ = std::fs::rename(&staging, &final_dir);
+                    let _ = std::fs::remove_dir_all(&backup);
+                }
+            }
+        } else {
+            let _ = std::fs::rename(&staging, &final_dir);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        // current always flips; last-good follows only when no base reboot is pending.
+        let current = paths.system_persist.join("current");
+        let tmp_link = paths
+            .system_persist
+            .join(format!(".current-{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp_link);
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&gen_name, &tmp_link);
+        #[cfg(not(unix))]
+        let _ = std::fs::write(&tmp_link, gen_name.as_bytes());
+        let _ = std::fs::rename(&tmp_link, &current);
+        let mark_last_good = meta
+            .get("mark_last_good")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if mark_last_good {
+            let last_good = paths.system_persist.join("last-good");
+            let tmp_good = paths
+                .system_persist
+                .join(format!(".last-good-{}", std::process::id()));
+            let _ = std::fs::remove_file(&tmp_good);
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(&gen_name, &tmp_good);
+            #[cfg(not(unix))]
+            let _ = std::fs::write(&tmp_good, gen_name.as_bytes());
+            let _ = std::fs::rename(&tmp_good, last_good);
+        }
+        prune_generations(paths, 5);
+        final_dir
+    })
+}
+
+pub fn prune_generations(paths: &Paths, keep: usize) {
+    let entries: Vec<String> = std::fs::read_dir(&paths.system_persist)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name().to_string_lossy().starts_with("gen-") && e.path().is_dir()
+                })
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    if entries.len() <= keep {
+        return;
+    }
+    let mut pinned = std::collections::HashSet::new();
+    for link in ["current", "last-good"] {
+        if let Ok(target) = std::fs::read_link(paths.system_persist.join(link))
+            && let Some(name) = target.file_name().and_then(|n| n.to_str())
+        {
+            pinned.insert(name.to_string());
+        }
+    }
+    let mut with_mtime: Vec<(std::time::SystemTime, String)> = entries
+        .into_iter()
+        .map(|n| {
+            let mtime = std::fs::metadata(paths.system_persist.join(&n))
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (mtime, n)
+        })
+        .collect();
+    with_mtime.sort();
+    let drop_count = with_mtime.len().saturating_sub(keep);
+    for (_, name) in with_mtime.into_iter().take(drop_count) {
+        if pinned.contains(&name) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(paths.system_persist.join(name));
+    }
+}
+
+/// Run a command; on failure return the Python `run_cmd` shaped error.
+pub fn run_cmd(
+    argv: &[&str],
+    what: &str,
+    env: Option<&BTreeMap<String, String>>,
+) -> Result<std::process::Output, String> {
+    let (prog, args) = argv.split_first().expect("run_cmd needs argv[0]");
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args);
+    if let Some(extra) = env {
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("{what} spawn failed: {e}"))?;
+    if out.status.success() {
+        return Ok(out);
+    }
+    let rc = out
+        .status
+        .code()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "signal".to_string());
+    let text = if out.stderr.is_empty() {
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    } else {
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let tail: String = text.trim().chars().take(500).collect();
+    Err(format!("{what} failed (exit {rc}): {tail}"))
+}
+
+pub fn fetch_url(_paths: &Paths, url: &str, dest: &Path) -> Result<(), String> {
+    // urllib (Python) serves file:// natively; the fixture release
+    // base is a file:// tree, so mirror that here with a plain copy.
+    if let Some(local) = url.strip_prefix("file://") {
+        std::fs::copy(local, dest).map_err(|e| format!("fetch failed for {url}: {e}"))?;
+        return Ok(());
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder().build().into();
+    let resp = agent
+        .get(url)
+        .header("User-Agent", "dxp4800-converge/1.0")
+        .call()
+        .map_err(|e| format!("fetch failed for {url}: {e:?}"))?;
+    let mut fh = std::fs::File::create(dest).map_err(|e| format!("fetch failed for {url}: {e}"))?;
+    let mut buf = [0u8; 65536];
+    use std::io::Read as _;
+    let mut reader = resp.into_body().into_reader();
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("fetch failed for {url}: {e:?}"))?;
+        if n == 0 {
+            break;
+        }
+        use std::io::Write as _;
+        fh.write_all(&buf[..n])
+            .map_err(|e| format!("fetch failed for {url}: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn fetch_base_release(
+    paths: &Paths,
+    release: &str,
+    workdir: &Path,
+    pin_sha256: Option<&str>,
+) -> Result<(PathBuf, String), String> {
+    if allow_env()
+        && let Ok(flog) = std::env::var("DXP4800_FETCH_LOG")
+        && !flog.is_empty()
+        && let Ok(mut fh) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&flog)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(fh, "fetch {release}");
+    }
+    let version = release.strip_prefix('v').unwrap_or(release);
+    let tarball = format!("dxp4800-host_{version}.tar.gz");
+    let tarball_path = workdir.join(&tarball);
+    let sums_path = workdir.join("SHA256SUMS");
+    let base = &paths.release_base;
+    fetch_url(paths, &format!("{base}/{release}/{tarball}"), &tarball_path)?;
+    fetch_url(paths, &format!("{base}/{release}/SHA256SUMS"), &sums_path)?;
+    let sums =
+        std::fs::read_to_string(&sums_path).map_err(|e| format!("SHA256SUMS unreadable: {e}"))?;
+    let mut expected: Option<String> = None;
+    for line in sums.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() == 2 && parts[1].trim_start_matches('*') == tarball {
+            expected = Some(parts[0].to_string());
+            break;
+        }
+    }
+    let Some(expected) = expected else {
+        return Err(format!("SHA256SUMS has no entry for {tarball}"));
+    };
+    let actual = dxp4800_core::sha256_hex_file(&tarball_path).unwrap_or_default();
+    if actual.to_lowercase() != expected.to_lowercase() {
+        return Err(format!("base tarball checksum mismatch for {tarball}"));
+    }
+    if let Some(pin) = pin_sha256
+        && actual.to_lowercase() != pin.to_lowercase()
+    {
+        return Err(format!(
+            "base tarball does not match base_image.sha256 pin for {tarball}"
+        ));
+    }
+    Ok((tarball_path, actual))
+}
+
+pub fn write_back_base_pin(
+    config_path: &Path,
+    release: &str,
+    hexsum: &str,
+) -> Result<Option<String>, String> {
+    let text = std::fs::read_to_string(config_path)
+        .map_err(|e| format!("cannot read declaration for pin write-back: {e}"))?;
+    let mut out: Vec<String> = Vec::new();
+    let mut in_base = false;
+    let mut base_indent: Option<usize> = None;
+    let mut release_idx: Option<usize> = None;
+    for line in text.split_inclusive('\n') {
+        let stripped = line.trim();
+        if stripped.is_empty() || stripped.starts_with('#') {
+            out.push(line.to_string());
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent == 0 && line.contains(':') {
+            in_base = line.split(':').next().unwrap_or("").trim() == "base_image";
+            base_indent = None;
+            out.push(line.to_string());
+            continue;
+        }
+        if in_base {
+            if base_indent.is_none() {
+                base_indent = Some(indent);
+            }
+            if indent < base_indent.unwrap() {
+                in_base = false;
+                out.push(line.to_string());
+                continue;
+            }
+            let key = stripped.split(':').next().unwrap_or("").trim();
+            if key == "release" {
+                let mut val = stripped
+                    .split_once(':')
+                    .map(|(_, v)| v.trim().to_string())
+                    .unwrap_or_default();
+                val = val.trim_matches(|c| c == '"' || c == '\'').to_string();
+                val = val.split('#').next().unwrap_or("").trim().to_string();
+                val = val.trim_matches(|c| c == '"' || c == '\'').to_string();
+                if val != release {
+                    return Err(format!(
+                        "declaration release moved during fetch (want {release}, file says {val}); refusing pin write-back"
+                    ));
+                }
+                release_idx = Some(out.len());
+            } else if key == "sha256" {
+                let mut val = stripped
+                    .split_once(':')
+                    .map(|(_, v)| v.trim().to_string())
+                    .unwrap_or_default();
+                val = val.trim_matches(|c| c == '"' || c == '\'').to_string();
+                val = val.split('#').next().unwrap_or("").trim().to_string();
+                val = val.trim_matches(|c| c == '"' || c == '\'').to_string();
+                if val.to_lowercase() == hexsum.to_lowercase() {
+                    return Ok(None);
+                }
+                return Err("base_image.sha256 present but differs from the fetched tarball; refusing pin write-back".to_string());
+            }
+        }
+        out.push(line.to_string());
+    }
+    let Some(ridx) = release_idx else {
+        return Err("no base_image.release line for pin write-back".to_string());
+    };
+    let pad = " ".repeat(base_indent.unwrap_or(2));
+    out.insert(ridx + 1, format!("{pad}sha256: {hexsum}\n"));
+    std::fs::write(config_path, out.concat())
+        .map_err(|e| format!("cannot write declaration for pin write-back: {e}"))?;
+    Ok(Some(format!(
+        "base_image.sha256 pinned to {hexsum} (verified fetch)"
+    )))
+}
+
+pub fn restrict_persist_dirs(paths: &Paths) -> Vec<String> {
+    let mut failures = Vec::new();
+    for dir in [&paths.user_persist, &paths.system_persist] {
+        if !dir.is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+                failures.push(format!("cannot restrict {} to 0700 ({e})", dir.display()));
+            }
+        }
+    }
+    failures
+}
+
+pub fn store_usage_percent(path: &str) -> Option<u64> {
+    // Mirrors shutil.disk_usage(path): 100*used/total, None when unreadable.
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    let c = CString::new(path).ok()?;
+    let mut buf = MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(c.as_ptr(), buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let st = unsafe { buf.assume_init() };
+    // f_blocks/f_bavail in fragments of f_frsize; guard zero total.
+    let total = (st.f_blocks as u128).checked_mul(st.f_frsize as u128)?;
+    if total == 0 {
+        return None;
+    }
+    let avail = (st.f_bavail as u128).checked_mul(st.f_frsize as u128)?;
+    let used = total.saturating_sub(avail);
+    u64::try_from(used * 100 / total).ok()
+}
+
+/// Runner that executes a podman argv and returns stdout.
+pub(super) type Runner<'a> = &'a dyn Fn(&[&str], &str) -> Result<String, String>;
+/// Probe returning the pool usage percentage, when measurable.
+pub(super) type UsageProbe<'a> = &'a dyn Fn() -> Option<u64>;
+
+pub fn prune_oldest_first(
+    run: Runner<'_>,
+    usage_pct: UsageProbe<'_>,
+    threshold: u64,
+    receipt_notes: &mut Vec<String>,
+) -> Option<String> {
+    let listed = match run(
+        &[
+            "images",
+            "--filter",
+            "dangling=true",
+            "--format",
+            "{{.ID}} {{.CreatedAt}}",
+        ],
+        "list dangling",
+    ) {
+        Ok(s) => s,
+        Err(e) => return Some(format!("prune: cannot list dangling images ({e})")),
+    };
+    let mut rows: Vec<Vec<String>> = listed
+        .lines()
+        .filter_map(|l| {
+            let parts: Vec<String> = l.split_whitespace().map(str::to_string).collect();
+            if parts.is_empty() { None } else { Some(parts) }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        a.get(1)
+            .unwrap_or(&String::new())
+            .cmp(b.get(1).unwrap_or(&String::new()))
+    });
+    receipt_notes.push(format!(
+        "dangling images (oldest first): {}",
+        rows.iter()
+            .map(|p| p.join(" "))
+            .collect::<Vec<_>>()
+            .join("; ")
+    ));
+    for parts in &rows {
+        let image_id = &parts[0];
+        if let Err(e) = run(&["rmi", image_id], &format!("prune {image_id}")) {
+            return Some(format!("prune: image prune failed ({e})"));
+        }
+        receipt_notes.push(format!("pruned oldest-unused: {image_id}"));
+        match usage_pct() {
+            None => {
+                receipt_notes.push("store usage unreadable during prune; stopping".to_string());
+                break;
+            }
+            Some(pct) if pct < threshold => {
+                receipt_notes.push(format!(
+                    "store recovered to {pct}% < {threshold}%; stopping prune"
+                ));
+                break;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn phase_zero(
+    paths: &Paths,
+    config: &Path,
+    data: &Value,
+    receipt: &mut Map<String, Value>,
+    stamp: &str,
+    yaml_sha: &str,
+    want_release: &str,
+    pin_sha256: Option<&str>,
+    base_action: &str,
+    stopped: &[String],
+    apps_start_long: &[String],
+    pull_set: &[String],
+    changed: &[String],
+    want_enabled: &[String],
+    want_images: &BTreeMap<String, String>,
+    _running: &Option<String>,
+    pending_cleared: bool,
+    this_boot: &str,
+    files: &crate::generate::GenFiles,
+    fingerprint: &str,
+) -> i32 {
+    macro_rules! fail {
+        ($note:expr, $subject:expr) => {{
+            err($note);
+            if let Some(Value::Array(r)) = receipt.get_mut("refused") {
+                r.push(Value::String($note.to_string()));
+            }
+            let body = dxp4800_core::json_sorted_compact(&Value::Object(receipt.clone()));
+            receipt.insert(
+                "notify".to_string(),
+                Value::String(notify_summary(paths, $subject, &body)),
+            );
+            write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
+            return 1;
+        }};
+    }
+    let want_tz = data
+        .pointer("/system/timezone")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let want_link = format!("/usr/share/zoneinfo/{want_tz}");
+    let want_target = want_link.clone();
+    let tz_etc_link: PathBuf = if allow_env() {
+        std::env::var("DXP4800_ETC_LOCALTIME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/etc/localtime"))
+    } else {
+        PathBuf::from("/etc/localtime")
+    };
+    let hook = allow_env() && tz_etc_link != Path::new("/etc/localtime");
+    let _long_running: std::collections::HashSet<&str> =
+        crate::generate::LONG_RUNNING_APPS.iter().cloned().collect();
+
+    // --- phase 0: runtime materialization FIRST ---
+    // (files/fingerprint already rendered by the caller; the generation
+    // swap below is what materializes them.)
+    let mut meta = Map::new();
+    meta.insert("yaml_sha".to_string(), Value::String(yaml_sha.to_string()));
+    meta.insert(
+        "source".to_string(),
+        Value::String(config.to_string_lossy().into_owned()),
+    );
+    let sha_file = paths.user_persist.join(".site-sha");
+    let source_sha = std::fs::read_to_string(&sha_file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(|s| s.to_lowercase());
+    meta.insert(
+        "source_sha".to_string(),
+        source_sha.map(Value::String).unwrap_or(Value::Null),
+    );
+    meta.insert(
+        "fingerprint".to_string(),
+        Value::String(fingerprint.to_string()),
+    );
+    // Our own pin write-back re-hashes (mirrors Python): the end-of-run
+    // re-check must not misread it as an external change.
+    let mut effective_sha = yaml_sha.to_string();
+    let mark_last_good = base_action == "none" || pending_cleared;
+    meta.insert("mark_last_good".to_string(), Value::Bool(mark_last_good));
+    let gen_dir = match write_generation(paths, files, &meta) {
+        Ok(d) => d,
+        Err(e) => {
+            fail!(
+                &format!("generation swap failed ({e})"),
+                "dxp4800 converge failed (generation)"
+            );
+        }
+    };
+    let _ = gen_dir;
+    // Declared mountpoints exist (best effort on a read-only root).
+    if let Some(points) = data
+        .pointer("/storage/mountpoints")
+        .and_then(Value::as_array)
+    {
+        for point in points.iter().filter_map(Value::as_str) {
+            if Path::new(point).is_dir() {
+                continue;
+            }
+            match std::fs::create_dir_all(point) {
+                Ok(()) => note(receipt, &format!("mountpoint created live: {point}")),
+                Err(e) => {
+                    let n = format!(
+                        "mountpoint {point}: not present and root is read-only ({e}); baked at next base deploy (update.sh skeleton)"
+                    );
+                    log(&n);
+                    note(receipt, &n);
+                }
+            }
+        }
+    }
+    // Boot-completeness replay: early-config into /run (gate recording suppressed).
+    if !changed.is_empty() {
+        let env_clear = false;
+        let _ = &env_clear;
+        let out = std::process::Command::new(&paths.early_config)
+            .env("DXP4800_GATE_LOG", "/dev/null")
+            .output();
+        match out {
+            Ok(o) => {
+                let tail = String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .last()
+                    .unwrap_or("")
+                    .chars()
+                    .take(160)
+                    .collect::<String>();
+                if tail.is_empty() {
+                    note(receipt, "early-config replayed into /run");
+                } else {
+                    note(receipt, &format!("early-config replayed into /run: {tail}"));
+                }
+            }
+            Err(e) => {
+                note(receipt, &format!("early-config replay skipped: {e}"));
+            }
+        }
+    }
+    // Early network: restart networkd when network files changed, then wait.
+    if changed.iter().any(|p| p.starts_with("network/")) {
+        if let Err(e) = run_cmd(
+            &[&paths.systemctl, "restart", "systemd-networkd.service"],
+            "restart networkd",
+            None,
+        ) {
+            fail!(
+                &format!("service: {e} (generation swapped; service state needs attention)"),
+                "dxp4800 converge failed (services)"
+            );
+        }
+        if let Err(e) = wait_for_network_ready(60) {
+            fail!(
+                &format!("service: {e} (generation swapped; service state needs attention)"),
+                "dxp4800 converge failed (services)"
+            );
+        }
+        note(receipt, "declared network ready (global address assigned)");
+    }
+    // --- phase 1: base image ---
+    let mut reboot_pending = false;
+    if base_action == "deploy" {
+        let workdir = match tempfile_in(&paths.state_dir, "site-converge-base-") {
+            Some(d) => d,
+            None => {
+                fail!(
+                    "base staging dir creation failed",
+                    "dxp4800 converge failed (base fetch)"
+                );
+            }
+        };
+        let fetched: Result<(PathBuf, String), String> =
+            fetch_base_release(paths, want_release, &workdir, pin_sha256);
+        let (tarball_path, tarball_hex) = match fetched {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&workdir);
+                fail!(
+                    &format!("base {want_release}: fetch failed ({e})"),
+                    "dxp4800 converge failed (base fetch)"
+                );
+            }
+        };
+        if paths.update_sh.is_empty() || !Path::new(&paths.update_sh).is_file() {
+            let _ = std::fs::remove_dir_all(&workdir);
+            fail!(
+                &format!("base: updater missing ({})", paths.update_sh),
+                "dxp4800 converge failed (base deploy)"
+            );
+        }
+        let mut deploy_env = BTreeMap::new();
+        deploy_env.insert(
+            "TIMEZONE".to_string(),
+            data.pointer("/system/timezone")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        );
+        deploy_env.insert(
+            "MOUNTPOINT_DIRS".to_string(),
+            data.pointer("/storage/mountpoints")
+                .and_then(Value::as_array)
+                .map(|l| {
+                    l.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default(),
+        );
+        deploy_env.insert(
+            "HOSTNAME".to_string(),
+            data.pointer("/system/hostname")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        );
+        let deploy_args = [
+            paths.update_sh.as_str(),
+            "--slot",
+            "auto",
+            "--image",
+            &tarball_path.to_string_lossy(),
+            "--sha256",
+            &tarball_hex,
+            "--yes",
+        ];
+        let deploy_res = run_cmd(&deploy_args, "slot deploy", Some(&deploy_env));
+        if let Err(e) = deploy_res {
+            let _ = std::fs::remove_dir_all(&workdir);
+            fail!(
+                &format!("base {want_release}: slot failed ({e})"),
+                "dxp4800 converge failed (base deploy)"
+            );
+        }
+        let mut pending = Map::new();
+        pending.insert(
+            "release".to_string(),
+            Value::String(want_release.to_string()),
+        );
+        pending.insert(
+            "declaration_sha".to_string(),
+            Value::String(yaml_sha.to_string()),
+        );
+        pending.insert("boot_id".to_string(), Value::String(this_boot.to_string()));
+        pending.insert(
+            "timezone".to_string(),
+            Value::String(
+                data.pointer("/system/timezone")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+        );
+        let mut mps: Vec<Value> = data
+            .pointer("/storage/mountpoints")
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| Value::String(s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        mps.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        pending.insert("mountpoints".to_string(), Value::Array(mps));
+        write_state(paths, PENDING_BASE_FILE, &Value::Object(pending));
+        if pin_sha256.is_none() {
+            match write_back_base_pin(config, want_release, &tarball_hex) {
+                Err(e) => {
+                    let n =
+                        format!("base_image.sha256 pin write-back failed ({e}); pin stays unset");
+                    log(&n);
+                    note(receipt, &n);
+                }
+                Ok(None) => {
+                    note(receipt, "base_image.sha256 already pinned (unchanged)");
+                }
+                Ok(Some(note_text)) => {
+                    match std::fs::read(config) {
+                        Ok(raw2) => {
+                            effective_sha = dxp4800_core::sha256_hex_bytes(&raw2);
+                            receipt.insert(
+                                "declaration_sha".to_string(),
+                                Value::String(effective_sha.clone()),
+                            );
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_dir_all(&workdir);
+                            fail!(
+                                &format!("declaration re-read failed after pin write-back ({e})"),
+                                "dxp4800 converge failed (pin write-back)"
+                            );
+                        }
+                    }
+                    log(&note_text);
+                    note(receipt, &note_text);
+                }
+            }
+        }
+        let policy = data
+            .get("reboot_policy")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if policy == "immediate" && !paths.no_reboot {
+            log(&format!("rebooting into {want_release} (policy immediate)"));
+            let _ = std::process::Command::new(&paths.systemctl)
+                .arg("reboot")
+                .status();
+        } else {
+            reboot_pending = true;
+            let n = format!("base {want_release} staged; reboot pending (policy {policy})");
+            log(&n);
+            note(receipt, &n);
+        }
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+    receipt.insert("reboot_pending".to_string(), Value::Bool(reboot_pending));
+    // --- phase 2: apps pull ---
+    let mut pulled: Vec<String> = Vec::new();
+    for name in pull_set {
+        let image = want_images.get(name).cloned().unwrap_or_default();
+        match run_cmd(
+            &[&paths.podman, "pull", &image],
+            &format!("pull {name}"),
+            None,
+        ) {
+            Ok(_) => pulled.push(name.clone()),
+            Err(e) => {
+                fail!(
+                    &format!("app {name}: pull failed ({e})"),
+                    "dxp4800 converge failed (app pull)"
+                );
+            }
+        }
+    }
+    receipt.insert(
+        "apps_pulled".to_string(),
+        Value::Array(pulled.into_iter().map(Value::String).collect()),
+    );
+    // --- phase 3: runtime services ---
+    if let Err(e) = phase_three(
+        paths,
+        receipt,
+        data,
+        changed,
+        want_enabled,
+        stopped,
+        apps_start_long,
+        &want_tz,
+        &want_link,
+        &want_target,
+        &tz_etc_link,
+        hook,
+    ) {
+        fail!(&e, "dxp4800 converge failed (services)");
+    }
+    // --- prune under disk pressure ---
+    {
+        let threshold = data
+            .pointer("/prune/disk_pressure_threshold_percent")
+            .and_then(Value::as_u64)
+            .unwrap_or(85);
+        let pct = store_usage_percent("/var/lib/containers");
+        let mut do_prune = false;
+        match pct {
+            None => {
+                note(receipt, "prune skipped (store unreadable)");
+            }
+            Some(p) if p >= threshold => {
+                let n = format!("container store at {p}% >= {threshold}%; pruning oldest first");
+                log(&n);
+                note(receipt, &n);
+                do_prune = true;
+            }
+            _ => {}
+        }
+        if do_prune {
+            let run = |argv: &[&str], what: &str| -> Result<String, String> {
+                let mut full = vec![paths.podman.as_str()];
+                full.extend_from_slice(argv);
+                Ok(String::from_utf8_lossy(&run_cmd(&full, what, None)?.stdout).into_owned())
+            };
+            let mut prune_notes: Vec<String> = Vec::new();
+            let problem = prune_oldest_first(
+                &run,
+                &|| store_usage_percent("/var/lib/containers"),
+                threshold,
+                &mut prune_notes,
+            );
+            for n in prune_notes {
+                note(receipt, &n);
+            }
+            if let Some(p) = problem {
+                fail!(&p, "dxp4800 converge failed (image prune)");
+            }
+        }
+    }
+    // Declaration re-check.
+    let live_raw = match std::fs::read(config) {
+        Ok(b) => b,
+        Err(e) => {
+            fail!(
+                &format!("declaration re-read failed after converge ({e})"),
+                "dxp4800 converge failed (declaration changed)"
+            );
+        }
+    };
+    let live_sha = dxp4800_core::sha256_hex_bytes(&live_raw);
+    if live_sha != effective_sha {
+        let n = "declaration changed during converge; not marking converged (re-run converges the latest)";
+        log(n);
+        note(receipt, n);
+        if let Some(Value::Array(r)) = receipt.get_mut("refused") {
+            r.push(Value::String(n.to_string()));
+        }
+        receipt.insert(
+            "notify".to_string(),
+            Value::String(notify_summary(
+                paths,
+                "dxp4800 converge needs re-run (declaration changed)",
+                &dxp4800_core::json_sorted_compact(&Value::Object(receipt.clone())),
+            )),
+        );
+        write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
+        return 1;
+    }
+    let resid_final = tz_residual_topmounts(&paths.run_dir, None);
+    if !resid_final.is_empty() {
+        fail!(
+            &format!(
+                "residual private topmount(s) still mounted: {resid_final:?} (refusing success over a writable view)"
+            ),
+            "dxp4800 converge failed (stale mount)"
+        );
+    }
+    write_state(
+        paths,
+        DECLARATION_FILE,
+        &json_obj_owned(&[("sha".to_string(), Value::String(yaml_sha.to_string()))]),
+    );
+    {
+        let mut apps_state = Map::new();
+        apps_state.insert(
+            "enabled".to_string(),
+            Value::Array(
+                want_enabled
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        let mut images = Map::new();
+        for (k, v) in want_images {
+            images.insert(k.clone(), Value::String(v.clone()));
+        }
+        apps_state.insert("images".to_string(), Value::Object(images));
+        write_state(paths, APPS_FILE, &Value::Object(apps_state));
+    }
+    receipt.insert(
+        "notify".to_string(),
+        Value::String(notify_summary(
+            paths,
+            &format!("dxp4800 converge {stamp}"),
+            &dxp4800_core::json_sorted_compact(&Value::Object(receipt.clone())),
+        )),
+    );
+    let path = write_receipt(paths, &format!("converge-{stamp}.json"), receipt);
+    log(&format!("converged (receipt {})", path.display()));
+    0
+}
+
+pub(super) fn wait_for_network_ready(timeout_secs: u64) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    loop {
+        let probe = std::process::Command::new("ip")
+            .args(["-4", "addr", "show", "scope", "global"])
+            .output();
+        if let Ok(o) = probe
+            && String::from_utf8_lossy(&o.stdout).contains("inet ")
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "declared network not ready: no global IPv4 address within {timeout_secs}s after networkd restart"
+            ));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+pub(super) fn json_obj(pairs: &[(&str, &str)]) -> Value {
+    let mut m = Map::new();
+    for (k, v) in pairs {
+        m.insert(k.to_string(), Value::String(v.to_string()));
+    }
+    Value::Object(m)
+}
+
+pub(super) fn json_obj_owned(pairs: &[(String, Value)]) -> Value {
+    let mut m = Map::new();
+    for (k, v) in pairs {
+        m.insert(k.clone(), v.clone());
+    }
+    Value::Object(m)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn phase_three(
+    paths: &Paths,
+    receipt: &mut Map<String, Value>,
+    _data: &Value,
+    changed: &[String],
+    want_enabled: &[String],
+    stopped: &[String],
+    apps_start_long: &[String],
+    want_tz: &str,
+    want_link: &str,
+    want_target: &str,
+    tz_etc_link: &Path,
+    hook: bool,
+) -> Result<(), String> {
+    let gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator";
+    let gen_changed = changed.iter().any(|p| {
+        p.starts_with("quadlets/") || p.starts_with("timers/") || p.starts_with("services/")
+    });
+    if gen_changed {
+        let present = Path::new(gen_script).is_file()
+            && std::process::Command::new("test")
+                .arg("-x")
+                .arg(gen_script)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        if !present {
+            if allow_env() {
+                note(
+                    receipt,
+                    &format!(
+                        "runtime unit sync skipped in fixture (no {gen_script}; production fails loud)"
+                    ),
+                );
+            } else {
+                return Err(format!(
+                    "runtime unit sync unavailable ({gen_script} missing or not executable) while generated units changed"
+                ));
+            }
+        }
+    }
+    if gen_changed
+        && Path::new(gen_script).is_file()
+        && std::process::Command::new("test")
+            .arg("-x")
+            .arg(gen_script)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    {
+        run_cmd(
+            &[gen_script, "/run/systemd/system"],
+            "runtime unit sync",
+            None,
+        )?;
+    }
+    // PB-2: generated units are enabled BY the generator (its
+    // default.target.wants symlink IS the enablement; `systemctl
+    // enable` refuses generated units with "transient or generated").
+    // So: stop removed/disabled apps while their units are still
+    // loaded, THEN reload, then restart starters. `enable/disable
+    // --runtime` must never touch generated units.
+    for name in stopped {
+        match run_cmd(
+            &[
+                &paths.systemctl,
+                "stop",
+                &format!("dxp4800-app-{name}.service"),
+            ],
+            &format!("stop disabled {name}"),
+            None,
+        ) {
+            Ok(_) => {}
+            Err(e) => {
+                let probe = std::process::Command::new(&paths.systemctl)
+                    .args([
+                        "is-active",
+                        "--quiet",
+                        &format!("dxp4800-app-{name}.service"),
+                    ])
+                    .output();
+                match probe {
+                    Ok(o) if o.status.success() => {
+                        return Err(format!("stop disabled {name} failed ({e})"));
+                    }
+                    _ => {
+                        note(receipt, &format!("already stopped: {name}"));
+                    }
+                }
+            }
+        }
+    }
+    if changed.iter().any(|p| {
+        p.starts_with("quadlets/") || p.starts_with("timers/") || p.starts_with("services/")
+    }) {
+        run_cmd(&[&paths.systemctl, "daemon-reload"], "daemon-reload", None)?;
+    }
+    for name in apps_start_long {
+        run_cmd(
+            &[
+                &paths.systemctl,
+                "restart",
+                &format!("dxp4800-app-{name}.service"),
+            ],
+            &format!("start {name}"),
+            None,
+        )?;
+    }
+    // Timezone canonical is the generation.
+    let tz_link_ok = || -> bool {
+        let Ok(actual) = std::fs::read_link(tz_etc_link) else {
+            return false;
+        };
+        if actual.to_string_lossy() != want_link {
+            return false;
+        }
+        let (Ok(current), Ok(want)) = (std::fs::read(tz_etc_link), std::fs::read(want_target))
+        else {
+            return false;
+        };
+        current == want
+    };
+    let mut tz_rebound = false;
+    if changed.iter().any(|p| p == "timezone") || !tz_link_ok() {
+        if !Path::new(&want_target).is_file() {
+            return Err(format!(
+                "system.timezone: unknown zone {want_tz} ({want_target} absent on this host)"
+            ));
+        }
+        let slot_mount = if hook { None } else { tz_slot_topmount() };
+        let root_fs_n = tz_root_fs();
+        if slot_mount.is_none() && !hook && root_fs_n != "other" {
+            return Err(format!(
+                "{} (flag state unknown); refusing a possibly-writable success receipt",
+                if root_fs_n == "btrfs" {
+                    "btrfs root but booted slot not detectable"
+                } else {
+                    "root filesystem undetectable (findmnt + /proc/mounts failed)"
+                }
+            ));
+        }
+        if !hook {
+            tz_rezone_pending_write(paths, want_tz).map_err(|e| {
+                format!("pending timer re-zone record unwritable before TZ repair: {e}")
+            })?;
+            note(receipt, "pending timer re-zone recorded before TZ repair");
+        }
+        if let Some((dev, slot)) = slot_mount {
+            match tz_rewrite_via_topmount(
+                &dev,
+                &slot,
+                want_link,
+                &PathBuf::from(&want_target),
+                want_tz,
+                tz_etc_link,
+                hook,
+            ) {
+                Ok(detail) => {
+                    note(
+                        receipt,
+                        &format!(
+                            "effective timezone fixed via topmount (no / remount): {want_tz} ({detail})"
+                        ),
+                    );
+                    tz_rebound = true;
+                }
+                Err(detail) => {
+                    return Err(format!(
+                        "effective timezone fix failed: {detail} (want {want_tz})"
+                    ));
+                }
+            }
+        } else {
+            let (ok, dnote, rbound) = tz_direct_rewrite(
+                tz_etc_link,
+                want_link,
+                Path::new(&want_target),
+                want_tz,
+                hook,
+                "",
+            );
+            if !ok {
+                return Err(format!(
+                    "effective timezone fix failed: {dnote} (want {want_tz})"
+                ));
+            }
+            note(receipt, &dnote);
+            tz_rebound = rbound;
+        }
+    } else {
+        let hook_n = hook;
+        let slot_mount_n = tz_slot_topmount();
+        if let Some((dev, slot)) = slot_mount_n {
+            match tz_ensure_slot_ro(&dev, &slot) {
+                (true, detail) => {
+                    if detail.contains("re-asserted") {
+                        note(receipt, &format!("slot ro flag {detail}"));
+                    }
+                }
+                (false, detail) => return Err(format!("slot ro flag check failed: {detail}")),
+            }
+        } else if !hook_n && tz_root_fs() != "other" {
+            return Err("btrfs root but booted slot not detectable (flag state unknown); refusing a possibly-writable success receipt".to_string());
+        }
+        if !hook_n {
+            tz_quiet_display_verify(
+                paths,
+                receipt,
+                want_tz,
+                false,
+                Some(want_enabled.iter().cloned().collect()),
+            )
+            .map_err(|e| format!("stale zone display on normal path: {e}"))?;
+            if tz_rezone_pending(paths) {
+                tz_nudge_consumers(
+                    paths,
+                    receipt,
+                    want_tz,
+                    false,
+                    Some(want_enabled.iter().cloned().collect()),
+                )
+                .map_err(|e| format!("pending timer re-zone on normal path: {e}"))?;
+                note(receipt, "pending timer re-zone completed on normal path");
+            }
+        }
+    }
+    if tz_rebound {
+        let want_set: BTreeSet<String> = want_enabled.iter().cloned().collect();
+        tz_nudge_consumers(paths, receipt, want_tz, hook, Some(want_set))?;
+    }
+    // Changed timers take effect without a reboot: start the ones not active.
+    let mut timer_units: Vec<String> = Vec::new();
+    for path in changed {
+        if path.starts_with("timers/")
+            && path.ends_with(".timer")
+            && let Some(base) = Path::new(path).file_name().and_then(|n| n.to_str())
+        {
+            timer_units.push(base.to_string());
+        }
+    }
+    if changed.is_empty() {
+        timer_units.extend(tz_expected_declaration_timers(want_enabled));
+    }
+    timer_units.extend(TZ_STATIC_WALLCLOCK_TIMERS.iter().map(|s| s.to_string()));
+    let mut seen = std::collections::HashSet::new();
+    timer_units.retain(|u| seen.insert(u.clone()));
+    timer_units.sort();
+    for unit in &timer_units {
+        if unit == "dxp4800-borg-backup.timer" && !want_enabled.iter().any(|n| n == "borg") {
+            continue;
+        }
+        if unit == "dxp4800-smart-collect.timer" && !want_enabled.iter().any(|n| n == "smart") {
+            continue;
+        }
+        let en = std::process::Command::new(&paths.systemctl)
+            .args(["is-enabled", "--quiet", unit])
+            .output()
+            .map_err(|e| format!("timer probe spawn failed ({e}); timer state unknown"))?;
+        if en.status.code() == Some(1) {
+            let en_txt = std::process::Command::new(&paths.systemctl)
+                .args(["is-enabled", unit])
+                .output()
+                .map_err(|e| format!("timer probe spawn failed ({e}); timer state unknown"))?;
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&en_txt.stdout),
+                String::from_utf8_lossy(&en_txt.stderr)
+            );
+            if text.contains("masked") {
+                return Err(format!("timer {unit} is masked (would never fire)"));
+            }
+        }
+        let probe = std::process::Command::new(&paths.systemctl)
+            .args(["is-active", "--quiet", unit])
+            .output()
+            .map_err(|e| format!("timer probe spawn failed ({e}); timer state unknown"))?;
+        if !probe.status.success() {
+            run_cmd(
+                &[&paths.systemctl, "start", unit],
+                &format!("start {unit}"),
+                None,
+            )?;
+            note(receipt, &format!("timer started: {unit}"));
+        }
+    }
+    // Boot-want services start on this boot (no reboot needed).
+    for path in changed {
+        if path.starts_with("services/")
+            && path.ends_with(".boot-want")
+            && let Some(base) = Path::new(path).file_name().and_then(|n| n.to_str())
+        {
+            let unit = format!("{}.service", base.trim_end_matches(".boot-want"));
+            let probe = std::process::Command::new(&paths.systemctl)
+                .args(["is-active", "--quiet", &unit])
+                .output();
+            let inactive = match probe {
+                Ok(o) => !o.status.success(),
+                Err(_) => true,
+            };
+            if inactive {
+                let _ = run_cmd(
+                    &[&paths.systemctl, "start", "--no-block", &unit],
+                    &format!("start {unit}"),
+                    None,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn heal_slot_flag(mp: &Path, slot: &str) -> bool {
+    let heal = std::process::Command::new("btrfs")
+        .args([
+            "property",
+            "set",
+            "-ts",
+            &format!("{}/{}", mp.display(), slot),
+            "ro",
+            "true",
+        ])
+        .output();
+    let Ok(heal) = heal else { return false };
+    if !heal.status.success() {
+        return false;
+    }
+    let get = std::process::Command::new("btrfs")
+        .args([
+            "property",
+            "get",
+            "-ts",
+            &format!("{}/{}", mp.display(), slot),
+            "ro",
+        ])
+        .output();
+    matches!(get, Ok(g) if g.status.success() && String::from_utf8_lossy(&g.stdout).trim() == "ro=true")
+}

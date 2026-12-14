@@ -191,10 +191,10 @@ fn validate_network(interfaces: &Value, errors: &mut Vec<String>) {
                     "system.network.interfaces.{name}.address: bad CIDR {addr:?}"
                 ));
             }
-        } else if address.is_some() {
+        } else if let Some(other) = address {
             errors.push(format!(
                 "system.network.interfaces.{name}.address: bad CIDR {}",
-                py_repr(address.unwrap())
+                py_repr(other)
             ));
         }
         if let Some(gateway) = cfgmap.get("gateway") {

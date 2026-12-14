@@ -24,6 +24,5 @@ path = "src/bin/json.rs"
 
 [dependencies]
 dxp4800-core = { path = "../dxp4800-core" }
-serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 regex = "=1.13.2"

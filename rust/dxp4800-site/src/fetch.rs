@@ -599,9 +599,12 @@ pub fn prune_snapshot_gone(user_persist: &Path, manifest_file: &Path, placed: &B
 fn acquire_converge_lock(state_dir: &Path) -> Option<std::fs::File> {
     use std::os::unix::io::AsRawFd;
     let _ = std::fs::create_dir_all(state_dir);
+    // Lock file: never written, so truncation is irrelevant; state it
+    // explicitly instead of leaving the mode implicit.
     let fh = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(false)
         .open(state_dir.join("converge.lock"))
         .ok()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
