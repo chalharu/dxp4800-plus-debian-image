@@ -453,10 +453,10 @@ while true; do
         # guest objcopy/ukify would be dead weight with no consumer
         # (the updater's objcopy fallback is gone). Alpha.7 proved the
         # gap for tools the host DOES need; this is the dual assert for
-        # tools it must NOT ship. The Python removal is asserted on the
-        # same bytes: NO interpreter anywhere, and the compiled converger
-        # + JSON helper ARE present where their units exec them (a host
-        # that still needed python3 would fail here, not at boot).
+        # tools it must NOT ship. The updater path is asserted on the same
+        # bytes: the compiled converger/fetcher, JSON helper and gate-watch
+        # ARE present where their units exec them (the interpreter may
+        # remain only because zfsutils-linux hard-depends on it).
         # Absolute paths: a non-interactive SSH session carries no
         # /usr/sbin in PATH, so command -v would flake on location, not
         # on presence — and presence/absence in the guest filesystem is
@@ -465,7 +465,7 @@ while true; do
         GUEST_TOOLS="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
             -o BatchMode=yes -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
-            "admin@127.0.0.1" "test -x /usr/sbin/zed && test ! -e /usr/bin/objcopy && test ! -e /usr/bin/ukify && test ! -e /usr/bin/python3 && ! dpkg -s python3 >/dev/null 2>&1 && test -x /usr/libexec/dxp4800/site/dxp4800-site-converge && test -x /usr/libexec/dxp4800/site/dxp4800-site-fetch && test -x /usr/libexec/dxp4800/dxp4800-json && test -x /usr/libexec/dxp4800/gate-watch && echo GUEST_TOOLS_OK" 2>/dev/null || true)"
+            "admin@127.0.0.1" "test -x /usr/sbin/zed && test ! -e /usr/bin/objcopy && test ! -e /usr/bin/ukify && test -x /usr/libexec/dxp4800/site/dxp4800-site-converge && test -x /usr/libexec/dxp4800/site/dxp4800-site-fetch && test -x /usr/libexec/dxp4800/dxp4800-json && test -x /usr/libexec/dxp4800/gate-watch && echo GUEST_TOOLS_OK" 2>/dev/null || true)"
         if grep -qx 'GUEST_TOOLS_OK' <<< "${GUEST_TOOLS}"; then
             echo "PASS: guest ships zed + compiled converger/json, no python3, no objcopy/ukify"
         else

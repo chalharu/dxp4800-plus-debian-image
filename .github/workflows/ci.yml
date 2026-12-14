@@ -489,21 +489,18 @@ jobs:
             fi
           done
           echo "host operational tool set complete in ${TARBALL}"
-          # Alpha.15 item-5 + interpreter-free image: the host never
-          # rebuilds UKIs — ukify and objcopy must NOT ship (the CI
-          # runner keeps its own for --emit-slot-ukis; the updater has no
-          # objcopy fallback anymore) — and NO interpreter may ship: the
-          # converger/fetcher/notify/gate tools are compiled Rust and the
-          # shell entrypoints use dxp4800-json. Presence is a thin-host
-          # violation.
-          for f in usr/bin/ukify usr/bin/objcopy usr/bin/python3 \
-                   usr/bin/python3.13 usr/bin/python; do
+          # Alpha.15 item-5: the host never rebuilds UKIs — ukify and
+          # objcopy must NOT ship (the CI runner keeps its own for
+          # --emit-slot-ukis; the updater has no objcopy fallback). The
+          # interpreter may remain only because zfsutils-linux hard-depends
+          # on it; the updater path itself is compiled Rust.
+          for f in usr/bin/ukify usr/bin/objcopy; do
             if grep -qE "(^|\./)${f}$" /tmp/tar-list.txt; then
               echo "error: ${f} ships in ${TARBALL} (must not: item-5 thin host)" >&2
               exit 1
             fi
           done
-          echo "interpreter-free thin host verified: no python/ukify/objcopy in ${TARBALL}"
+          echo "thin host verified: no ukify, no objcopy in ${TARBALL}"
           # Alpha.15 item-5 /boot contract: the tarball carries the
           # CI-built per-slot UKIs and the loose initrd the deploy
           # installs verbatim (verified by the tarball checksum).
@@ -695,8 +692,7 @@ jobs:
           [[ -f "${MANIFEST}" ]] || { echo "error: no per-format package manifest in out/" >&2; exit 1; }
           echo "manifest: ${MANIFEST}"
           dxp4800-check-image-prereqs --manifest "${MANIFEST}" \
-            --expect zfs-zed --expect locales --expect openssl \
-            --expect dxp4800-python3-stub updater/update.sh
+            --expect zfs-zed --expect locales --expect openssl updater/update.sh
       - name: Generate SPDX SBOM
         run: |
           MANIFEST="out/manifest-disk.json"
