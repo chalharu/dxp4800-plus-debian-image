@@ -175,18 +175,19 @@ echo "zfs-modules stub: $(ls "${STUB_PKGDIR}"/dxp4800-zfs-modules_*.deb) (Provid
 # Packages.gz is the source of truth for the Filename, so a snapshot bump
 # cannot silently fetch a stale pool path. mkosi.packages/ is
 # auto-consumed by mkosi; everything is removed on exit like the stub.
-echo "==> repackaging zfsutils-linux without python3 (${SNAPSHOT_ID})"
+echo "==> repackaging zfsutils-linux without python3 (${SNAPSHOT_DATE}T${SNAPSHOT_TIME}Z)"
+ZFS_SNAP="${SNAPSHOT_DATE}T${SNAPSHOT_TIME}Z"
 ZFS_PACKAGES_GZ="$(mktemp)"
 ZFS_REPACK_WORK="$(mktemp -d)"
 trap 'rm -f "${ZFS_PACKAGES_GZ}"; rm -rf "${ZFS_REPACK_WORK}"' RETURN
 curl -fsSL -o "${ZFS_PACKAGES_GZ}" \
-  "https://snapshot.debian.org/archive/debian/${SNAPSHOT_ID}/dists/trixie/contrib/binary-amd64/Packages.gz"
+  "https://snapshot.debian.org/archive/debian/${ZFS_SNAP}/dists/trixie/contrib/binary-amd64/Packages.gz"
 ZFS_FILENAME="$(gzip -dc "${ZFS_PACKAGES_GZ}" | awk '/^Package: zfsutils-linux$/{found=1} found && /^Filename: /{print $2; exit}')"
 [[ -n "${ZFS_FILENAME}" ]] \
   || { echo "error: zfsutils-linux Filename not in snapshot Packages.gz" >&2; exit 1; }
 echo "zfsutils snapshot deb: ${ZFS_FILENAME}"
 curl -fsSL -o "${ZFS_REPACK_WORK}/orig.deb" \
-  "https://snapshot.debian.org/archive/debian/${SNAPSHOT_ID}/${ZFS_FILENAME}"
+  "https://snapshot.debian.org/archive/debian/${ZFS_SNAP}/${ZFS_FILENAME}"
 dpkg-deb -R "${ZFS_REPACK_WORK}/orig.deb" "${ZFS_REPACK_WORK}/repack"
 ORIG_VER="$(awk '$1 == "Version:" {print $2; exit}' "${ZFS_REPACK_WORK}/repack/DEBIAN/control")"
 [[ -n "${ORIG_VER}" ]] || { echo "error: cannot read zfsutils Version" >&2; exit 1; }
@@ -194,12 +195,19 @@ ORIG_VER="$(awk '$1 == "Version:" {print $2; exit}' "${ZFS_REPACK_WORK}/repack/D
 echo "--- zfsutils python inventory (snapshot ${ORIG_VER}) ---"
 grep -rIl "python3" "${ZFS_REPACK_WORK}/repack/usr" 2>/dev/null || echo "(no python refs)"
 # Core tools must not need the interpreter (link + strings proof).
+# Capture-then-grep (never `ldd | grep -q`: SIGPIPE under pipefail).
 for _b in zfs zpool zdb zhack zgenhostid mount.zfs; do
   if [[ -e "${ZFS_REPACK_WORK}/repack/usr/sbin/${_b}" ]]; then
-    ldd "${ZFS_REPACK_WORK}/repack/usr/sbin/${_b}" 2>/dev/null | grep -qi python \
-      && { echo "error: ${_b} links python" >&2; exit 1; }
-    strings "${ZFS_REPACK_WORK}/repack/usr/sbin/${_b}" 2>/dev/null | grep -qi python \
-      && { echo "error: ${_b} embeds python" >&2; exit 1; }
+    _ldd_out="$(ldd "${ZFS_REPACK_WORK}/repack/usr/sbin/${_b}" 2>/dev/null || true)"
+    if grep -qi python <<<"${_ldd_out}"; then
+      echo "error: ${_b} links python" >&2
+      exit 1
+    fi
+    _str_out="$(strings "${ZFS_REPACK_WORK}/repack/usr/sbin/${_b}" 2>/dev/null || true)"
+    if grep -qi python <<<"${_str_out}"; then
+      echo "error: ${_b} embeds python" >&2
+      exit 1
+    fi
   fi
 done
 echo "core zfs/zpool/zdb/zhack/zgenhostid/mount.zfs: no python linkage/strings"
