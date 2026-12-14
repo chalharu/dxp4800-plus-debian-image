@@ -169,7 +169,7 @@ mkdir -p "${SITE_PAYLOAD}/updater" "${SITE_PAYLOAD}/site-services" \
 cp -a "${SCRIPT_DIR}/../updater/update.sh" \
    "${SCRIPT_DIR}/../updater/provision-admin.sh" \
    "${SITE_PAYLOAD}/updater/"
-# Rust updater binaries (alpha.15: the image is Python-free — the site
+# Rust updater binaries (alpha.15: the updater path is Python-free — the site
 # converger/fetcher ship as compiled binaries, not .py). Built on the
 # CI runner before build.sh runs (ci.yml "Build Rust updater/tool
 # binaries"); the file names below are the deployment names.
@@ -180,7 +180,7 @@ for bin in dxp4800-site-converge dxp4800-site-fetch; do
     cp -a "${SITE_BINS}/${bin}" "${SITE_PAYLOAD}/updater/${bin}"
 done
 # Image JSON helper (boot-complete / early-config / converge-onfailure
-# call it at /usr/libexec/dxp4800/dxp4800-json — the image has no python3).
+# call it at /usr/libexec/dxp4800/dxp4800-json, never python3).
 [[ -x "${SITE_BINS}/dxp4800-json" ]] \
     || { echo "error: missing Rust bin ${SITE_BINS}/dxp4800-json (build the workspace first)" >&2; exit 1; }
 cp -a "${SITE_BINS}/dxp4800-json" "${SITE_PAYLOAD}/updater/dxp4800-json"

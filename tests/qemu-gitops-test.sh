@@ -165,7 +165,7 @@ receipt_count() {
     ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true
 }
 
-guest_receipts() { # stream converge receipts to the runner ('== path' + JSON); the image has no python3
+guest_receipts() { # stream converge receipts to the runner ('== path' + JSON); no python3 on the guest path
     ssh_root "sh -c 'for f in /persist/dxp4800-converge/receipts/*.json; do [ -f \"\$f\" ] || continue; printf \"== %s\\n\" \"\$f\"; cat \"\$f\"; done'" 2>/dev/null
 }
 
