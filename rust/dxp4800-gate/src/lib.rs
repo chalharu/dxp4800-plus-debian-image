@@ -93,6 +93,9 @@ pub struct Story {
     pub from_slot: Option<String>,
     pub to_slot: Option<String>,
     pub auto_reboot: String,
+    /// Gate reason carried into the mail body (review-1 item-3: an
+    /// uncounted mount failure must say what failed, not only that it did).
+    pub reason: String,
 }
 
 fn str_field(v: &Value, key: &str) -> String {
@@ -109,7 +112,7 @@ fn opt_str_field(v: &Value, key: &str) -> Option<String> {
 pub fn mail_text(story: &Story) -> String {
     let host = hostname();
     format!(
-        "host: {host}\nevent: {}\npool: {}\nfirst failure: {}\nrecovered: {}\nfailed boots: {}\nauto reboot: {}\nfrom slot: {} -> slot: {}\n",
+        "host: {host}\nevent: {}\npool: {}\nfirst failure: {}\nrecovered: {}\nfailed boots: {}\nauto reboot: {}\nfrom slot: {} -> slot: {}\nreason: {}\n",
         story.kind,
         story.pool,
         story.first_ts,
@@ -118,6 +121,11 @@ pub fn mail_text(story: &Story) -> String {
         story.auto_reboot,
         story.from_slot.as_deref().unwrap_or("?"),
         story.to_slot.as_deref().unwrap_or("?"),
+        if story.reason.is_empty() {
+            "-"
+        } else {
+            story.reason.as_str()
+        },
     )
 }
 
@@ -185,11 +193,63 @@ pub fn decide(records: &[Value]) -> (Option<Story>, bool) {
                 } else {
                     "not scheduled".to_string()
                 },
+                reason: str_field(last_pass, "reason"),
             }),
             true,
         );
     }
     if !fails.is_empty() {
+        // Review-1 item-3: on an UNCCOUNTED boot nothing reboots and no
+        // later pass is guaranteed, so an unmounted-dataset failure would
+        // otherwise hold the cursor forever and never reach the operator.
+        // Mail that story immediately (the sender still enqueues through
+        // the outbox), but only when every fail in the window is the same
+        // storage-mount class and all are uncounted — a mixed window keeps
+        // the rollback matcher intact.
+        let uncounted_mount: Vec<&Value> = fails
+            .iter()
+            .filter(|r| {
+                r.get("counted") == Some(&Value::Bool(false))
+                    && r.get("reason")
+                        .and_then(Value::as_str)
+                        .map(|reason| {
+                            reason.contains("not mounted") || reason.contains("unmounted")
+                        })
+                        .unwrap_or(false)
+            })
+            .copied()
+            .collect();
+        if !uncounted_mount.is_empty() && uncounted_mount.len() == fails.len() {
+            let last = uncounted_mount[uncounted_mount.len() - 1];
+            let mut pools: Vec<String> = uncounted_mount
+                .iter()
+                .flat_map(|r| match r.get("pools") {
+                    Some(Value::Object(map)) => map.keys().cloned().collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            pools.sort();
+            pools.dedup();
+            return (
+                Some(Story {
+                    kind: "storage mount failure (uncounted boot; no reboot to wait for)"
+                        .to_string(),
+                    pool: if pools.is_empty() {
+                        "-".to_string()
+                    } else {
+                        pools.join(",")
+                    },
+                    first_ts: str_field(uncounted_mount[0], "ts"),
+                    pass_ts: str_field(last, "ts"),
+                    fail_count: uncounted_mount.len(),
+                    from_slot: opt_str_field(uncounted_mount[0], "slot"),
+                    to_slot: opt_str_field(last, "slot"),
+                    auto_reboot: "not scheduled (uncounted)".to_string(),
+                    reason: str_field(last, "reason"),
+                }),
+                true,
+            );
+        }
         return (None, false);
     }
     let degraded: Vec<&Value> = records
@@ -221,6 +281,7 @@ pub fn degraded_story(last: &Value) -> Story {
         from_slot: opt_str_field(last, "slot"),
         to_slot: opt_str_field(last, "slot"),
         auto_reboot: "not scheduled".to_string(),
+        reason: reason.to_string(),
     }
 }
 

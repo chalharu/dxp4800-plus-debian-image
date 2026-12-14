@@ -1,21 +1,17 @@
-# App declaration for the Samba 4 AD DC (the site's Local KDC) + file
-# server, built in this repo from a pinned Debian forky base.
+# App declaration for the standalone Samba member server + file shares.
 #
-# Why a DC and not the old ServerContainers mirror: that image is a
-# standalone server (`server role = standalone`), so every SMB login is
-# NTLMv2 and there is no KDC. The site wants a Local KDC: the NAS runs the
-# AD domain (Kerberos KDC, LDAP, DNS for the realm) and serves its shares
-# from the same DC, so macOS/Windows clients that hold a TGT authenticate
-# with Kerberos. NTLM is DISABLED by default (`ntlm_auth: disabled`); the
-# site can opt into `ntlmv2-only` for clients that cannot do Kerberos
-# (iOS Files.app, non-joined Windows). NTLMv1 is never available.
+# Authentication (review-1 item-9): the site's MIT KDC is an independent
+# app (dxp4800-kdc). This Samba server is a standalone member: it trusts
+# the KDC's cifs/<fqdn> service ticket via a dedicated keytab, and does
+# NOT provide LDAP, an AD DNS zone, SYSVOL or GPO. NTLM is disabled by
+# default (`ntlm auth = disabled`); the site may opt into `ntlmv2-only`
+# for clients that cannot hold a TGT (iOS Files.app, non-joined Windows).
+# NTLMv1 is never available.
 #
-# Realm/domain/FQDN are baked into the domain database at provision and
-# cannot change without wiping the state volume: they are site params.
-# Accounts stay in the decrypted samba.env (ACCOUNT_/UID_/GROUP_/
-# GROUPS_ + SAMBA_ADMIN_PASS), parsed by the entrypoint because usernames
-# such as `tm-user` contain a dash that systemd's EnvironmentFile cannot
-# export; the file is mounted read-only instead.
+# Realm/domain/FQDN are site params and must match the KDC declaration.
+# The keytab directory is produced by the KDC app; Samba mounts it
+# read-only and refuses to start if the keytab is missing (start/enable
+# the KDC first).
 #
 # Discovery (avahi mDNS/Finder + wsdd2 WS-Discovery/Windows) is part of
 # this image; Time Machine rides the same SMB shares with the fruit VFS.
@@ -24,58 +20,57 @@ version: 4.25.3-p0
 image: ghcr.io/chalharu/dxp4800-samba:4.25.3-p0
 containerfile: dxp4800-samba.Containerfile
 base_pin: base-forky.pin
-# Service: the AD DC is the long-running process holding dxp4800-app-samba.service.
+# Service: smbd is the long-running process holding
+# dxp4800-app-samba.service.
 model: service
-# Samba's own privilege model: the DC owns the KDC keys and binds the AD
-# ports, so it runs as root inside the container. No other privilege is
-# granted beyond the two capabilities below.
+# Root is required by Samba's own model: smbd starts as root and switches
+# to each share user's uid/gid. A non-root start exits 1 even with
+# SETUID/SETGID (measured); the DS-0002 waiver is path-scoped to this
+# Containerfile in .trivyignore.yaml.
 user: 0
-capabilities_max: [NET_BIND_SERVICE, NET_ADMIN, SYS_ADMIN]
+# Measured minimal runtime set (review-1 item-9): NET_BIND_SERVICE for
+# 139/445+mDNS, SETUID/SETGID for per-user smbd, NET_ADMIN for wsdd2
+# multicast. SYS_ADMIN/NET_RAW/DAC_OVERRIDE/CHOWN/FOWNER were dropped and
+# Kerberos login + fruit/streams_xattr read-write still passed.
+capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, NET_ADMIN]
 network:
   allow: [host]
   default: host
 devices:
   patterns: []
 volumes:
-  # AD database, KDC keys and sysvol. This is the domain: back it up, and
-  # never delete it while clients are joined (the domain cannot be
-  # re-created under the same realm by accident -- the entrypoint refuses
-  # to re-provision a mismatching state volume).
+  # Passdb/tdbsam, lock/cache and the generated smb.conf. Not a domain:
+  # the KDC owns the realm. Snapshots are still useful for account data.
   - "{{state_host_path}}:/var/lib/samba:z"
+  # The KDC-exported service keytab (read-only here).
+  - "{{keytab_host_dir}}:/etc/samba/keytab:ro"
   - "{{share_host_path}}:{{share_guest_path}}:z"
   - "{{tm_host_path}}:{{tm_guest_path}}:z"
-  # Shares rendered by site-converge from site.yaml (no AD internals).
+  # Shares rendered by site-converge from site.yaml.
   - /run/dxp4800/samba/dxp4800-shares.conf:/etc/samba/dxp4800-shares.conf:ro
   # Decrypted account material; parsed by the entrypoint (usernames may
   # contain '-', which EnvironmentFile would reject).
   - /run/dxp4800/secrets/samba.env:/run/secrets/samba.env:ro
-# Host networking carries the AD ports; PublishPort would be discarded, so
-# the fixed set is documented here and asserted by the smoke/acceptance:
-#   53 DNS (Samba internal, LAN IP only), 88 Kerberos, 135 RPC,
-#   139/445 SMB, 389 LDAP, 464 kpasswd, 636 LDAPS,
-#   3268/3269 Global Catalog. 5353 mDNS (avahi) and 3702/5355 (wsdd2).
+# Host networking carries SMB + discovery; PublishPort would be discarded.
+# Ports: 139/445 SMB, 5353 mDNS (avahi), 3702/5355 (wsdd2). No KDC/LDAP
+# ports here — 88 belongs to the separate KDC app.
 ports: []
 params:
   - name: realm
     type: string
     default: HOME.ARPA
     pattern: "^[A-Z0-9][A-Z0-9-]*(\\.[A-Z0-9-]+)+$"
-    description: "Kerberos realm / DNS zone of the AD domain (immutable once provisioned)"
+    description: "Kerberos realm served by the KDC app (must match it)"
   - name: domain
     type: string
     default: HOME
     pattern: "^[A-Z0-9]{1,15}$"
-    description: "NetBIOS domain (immutable once provisioned)"
+    description: "NetBIOS workgroup (must match the KDC declaration)"
   - name: server_fqdn
     type: string
     default: nas.home.arpa
     pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
-    description: "DC FQDN inside the realm (first label is the NetBIOS name; immutable once provisioned)"
-  - name: dns_forwarder
-    type: string
-    default: 192.168.1.1
-    pattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}$"
-    description: "upstream resolver for non-AD queries (Samba internal DNS forwards to it)"
+    description: "SMB service FQDN (cifs/<fqdn> in the keytab; first label is NetBIOS)"
   - name: ntlm_auth
     type: string
     default: disabled
@@ -85,7 +80,12 @@ params:
     type: string
     default: /mnt/tank/appdata/samba
     pattern: "^/mnt/[A-Za-z0-9_./-]+$"
-    description: "host path of the AD state volume (ZFS dataset with snapshots; holds KDC keys)"
+    description: "host path of the passdb/state volume (ZFS dataset with snapshots)"
+  - name: keytab_host_dir
+    type: string
+    default: /mnt/tank/appdata/krb5
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host directory shared with the KDC app (contains nas.keytab)"
   - name: share_host_path
     type: string
     default: /mnt/tank/share
@@ -100,7 +100,7 @@ params:
     type: string
     default: "@share-users"
     pattern: "^@[A-Za-z0-9_.-]+$"
-    description: "AD group (or user) allowed on the general share"
+    description: "Unix/Kerberos group (or user) allowed on the general share"
   - name: tm_host_path
     type: string
     default: /mnt/tank/timemachine
@@ -115,39 +115,34 @@ params:
     type: string
     default: tm-user
     pattern: "^[a-z_][a-z0-9_-]{0,31}$"
-    description: "AD account allowed on the Time Machine share (created from ACCOUNT_tm-user)"
+    description: "Kerberos/Unix account allowed on the Time Machine share (ACCOUNT_tm-user)"
   - name: tm_max_size
     type: string
     default: 1024G
     pattern: "^[0-9]+[GMKT]$"
     description: "fruit:time machine max size"
-# Build-time proof: provisions a throwaway domain INSIDE the throwaway
-# build container and proves kinit + a Kerberos-only SMB session + NTLM
-# refusal. Destructive by design, so the entrypoint requires
-# DXP4800_SAMBA_SMOKE=1 (the build script sets it).
+# Build-time proof: provisions a throwaway MIT KDC + keytab INSIDE the
+# build container and proves kinit + Kerberos-only SMB + NTLM refusal +
+# a fruit/streams_xattr read/write + discovery binds. Destructive, so
+# the entrypoint requires DXP4800_SAMBA_SMOKE=1.
 smoke:
   run: "--smoke"
   expect: "SMOKE-OK"
 # No in-container probe is possible: every observable is authenticated
-# (LDAP/Kerberos/SMB), so a TCP/pid probe would assert nothing. Liveness is the Quadlet unit (Restart=always) plus the
+# (Kerberos/SMB). Liveness is the Quadlet unit (Restart=always) plus the
 # build-time smoke; the site's monthly SMB checks cover a running host.
 healthcheck: none
 privileges:
-  - grant: host network (AD ports 53/88/135/139/389/445/464/636/3268/3269 + mDNS/WSD)
-    reason: LAN clients reach the KDC/LDAP/DNS without port translation; no other mode fits a DC
+  - grant: host network (139/445 SMB, 5353 mDNS, 3702/5355 WSD)
+    reason: LAN clients and discovery reach the server without port translation
   - grant: capability NET_BIND_SERVICE
-    reason: bind the AD ports below 1024 (root-in-container still needs the capability in the userns)
+    reason: bind 139/445 and mDNS 5353 below 1024 (measured - without it smbd aborts)
+  - grant: capability SETUID
+    reason: smbd switches to each share user's uid (measured - non-root start fails)
+  - grant: capability SETGID
+    reason: smbd switches to each share user's gid (measured with SETUID)
   - grant: capability NET_ADMIN
-    reason: wsdd2 needs WSD/LLMNR multicast on the host network; no raw packet use beyond that
-  - grant: capability SYS_ADMIN
-    reason: sysvol NT ACLs need security.NTACL xattrs, gated on CAP_SYS_ADMIN (capsh repro; iscsi precedent)
-  - grant: the state volume holds the KDC keys and AD database
-    reason: the domain itself; 0700 on the host, never rendered by site-converge, backed up like CA material
-# The DC must run as root inside the container (Samba's own model: KDC
-# keys, AD port binding, sysvol NT ACLs; the Debian samba-ad-dc unit has
-# no User= either). The matching DS-0002 misconfiguration is waived, for
-# this Containerfile only, in the repository .trivyignore.yaml; the
-# Containerfile also carries it inline for the shared linter service.
-# scan_waivers stays empty: it covers image CVE waivers (rendered into
-# the image scan by the app-images workflow), not config checks.
+    reason: wsdd2 multicast discovery only; SMB/Kerberos work without it
+  - grant: the state volume holds passdb/tdbsam
+    reason: account data; 0700 on the host, backed up like other app data
 scan_waivers: []

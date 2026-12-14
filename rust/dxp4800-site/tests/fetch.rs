@@ -457,6 +457,119 @@ fn end_to_end_and_idempotent() {
     let _ = std::fs::remove_dir_all(&env.dir);
 }
 
+#[test]
+fn sha_match_with_a_missing_file_repairs_the_snapshot() {
+    let env = Env::fresh("repair");
+    let members = [
+        ("site.yaml", staged_doc()),
+        ("admin.pub", "ssh-ed25519 AAA repair\n"),
+    ];
+    let tarball = make_tarball(&members);
+    let mut hasher = Sha1::default();
+    hasher.update(&tarball);
+    let sha = hex20(&hasher.finalize());
+    let api = Stub::start(tarball, &sha);
+    let site_yaml = env.write_site_yaml("o/r", "main");
+    assert_eq!(env.run(Some(&api), &site_yaml).0, 0);
+    std::fs::remove_file(env.user.join("admin.pub")).unwrap();
+    let hits_before = api.hits().len();
+    let (rc, out) = env.run(Some(&api), &site_yaml);
+    assert_eq!(rc, 0, "{out}");
+    assert!(
+        env.user.join("admin.pub").is_file(),
+        "missing file repaired"
+    );
+    assert!(
+        out.contains("SHA matches but local files need repair"),
+        "repair path not taken: {out}"
+    );
+    assert!(
+        api.hits()[hits_before..]
+            .iter()
+            .any(|h| h.contains("/tarball/")),
+        "repair must re-download the snapshot"
+    );
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn repo_deleted_file_is_pruned_from_user_persist() {
+    let env = Env::fresh("prune");
+    let first = make_tarball(&[
+        ("site.yaml", staged_doc()),
+        ("zfs/datasets.yaml", "pool: tank\n"),
+    ]);
+    let mut hasher = Sha1::default();
+    hasher.update(&first);
+    let sha1 = hex20(&hasher.finalize());
+    let api1 = Stub::start(first, &sha1);
+    let site_yaml = env.write_site_yaml("o/r", "main");
+    assert_eq!(env.run(Some(&api1), &site_yaml).0, 0);
+    assert!(env.user.join("zfs/datasets.yaml").is_file());
+    // The next commit deletes the dataset file.
+    let second = make_tarball(&[("site.yaml", staged_doc())]);
+    let mut hasher = Sha1::default();
+    hasher.update(&second);
+    let sha2 = hex20(&hasher.finalize());
+    let api2 = Stub::start(second, &sha2);
+    let (rc, out) = env.run(Some(&api2), &site_yaml);
+    assert_eq!(rc, 0, "{out}");
+    assert!(
+        !env.user.join("zfs/datasets.yaml").exists(),
+        "repo-deleted allowlisted file must be pruned: {out}"
+    );
+    assert!(
+        out.contains("removed repo-deleted file: zfs/datasets.yaml"),
+        "prune must be logged loudly: {out}"
+    );
+    assert!(
+        env.user.join("site.yaml").is_file(),
+        "site.yaml is never pruned"
+    );
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn unparseable_snapshot_is_refused_and_live_declaration_kept() {
+    let env = Env::fresh("bad-yaml");
+    let good = make_tarball(&[("site.yaml", staged_doc())]);
+    let mut hasher = Sha1::default();
+    hasher.update(&good);
+    let sha_good = hex20(&hasher.finalize());
+    let api1 = Stub::start(good, &sha_good);
+    let site_yaml = env.write_site_yaml("o/r", "main");
+    assert_eq!(env.run(Some(&api1), &site_yaml).0, 0);
+    let live = std::fs::read(env.user.join("site.yaml")).unwrap();
+    // Duplicate key: the snapshot must be rejected before any install.
+    let bad = make_tarball(&[(
+        "site.yaml",
+        "schema_version: 1\nschema_version: 2\npause: false\n",
+    )]);
+    let mut hasher = Sha1::default();
+    hasher.update(&bad);
+    let sha_bad = hex20(&hasher.finalize());
+    let api2 = Stub::start(bad, &sha_bad);
+    let (rc, out) = env.run(Some(&api2), &site_yaml);
+    assert_ne!(rc, 0, "unparseable snapshot must fail: {out}");
+    assert!(
+        out.contains("duplicate key") && out.contains("keeping live declaration"),
+        "rejection must be loud and keep the live file: {out}"
+    );
+    assert_eq!(
+        std::fs::read(env.user.join("site.yaml")).unwrap(),
+        live,
+        "the live declaration must not be replaced by a broken snapshot"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.user.join(".site-sha"))
+            .unwrap()
+            .trim(),
+        sha_good,
+        "a rejected snapshot must not advance the SHA marker"
+    );
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
 // Minimal SHA-1 (test-only helper; production uses SHA-256).
 struct Sha1 {
     h: [u32; 5],

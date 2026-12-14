@@ -2889,6 +2889,46 @@ fn pending_write_failure_from_stale_link_real_run() {
 }
 
 #[test]
+fn rezone_pending_write_failure_keeps_the_existing_marker() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let paths = state_paths(&fx);
+    let marker = fx.state.join(conv::TZ_REZONE_PENDING_FILE);
+    std::fs::write(&marker, "{\"want_tz\":\"Old/Zone\"}\n").unwrap();
+    let old_inject = std::env::var("DXP4800_INJECT_PENDING_REPLACE_FAILURE").ok();
+    let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    set_env("DXP4800_ALLOW_ENV", "1");
+    set_env("DXP4800_INJECT_PENDING_REPLACE_FAILURE", "1");
+    let err = conv::tz_rezone_pending_write(&paths, "Asia/Tokyo")
+        .expect_err("injected replace failure must be loud");
+    assert!(err.contains("pending record unwritable"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        "{\"want_tz\":\"Old/Zone\"}\n",
+        "a failed replacement must leave the previous marker intact"
+    );
+    assert!(
+        conv::tz_rezone_pending(&paths),
+        "the previous marker still forces a retry"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(&fx.state)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&format!(".{}.", conv::TZ_REZONE_PENDING_FILE)))
+        .collect();
+    assert!(leftovers.is_empty(), "no tmp litter: {leftovers:?}");
+    match old_inject {
+        Some(v) => set_env("DXP4800_INJECT_PENDING_REPLACE_FAILURE", v.as_str()),
+        None => unset_env("DXP4800_INJECT_PENDING_REPLACE_FAILURE"),
+    }
+    match old_allow {
+        Some(v) => set_env("DXP4800_ALLOW_ENV", v.as_str()),
+        None => unset_env("DXP4800_ALLOW_ENV"),
+    }
+}
+
+#[test]
 fn rezone_pending_write_dir_self_heal() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
@@ -3767,7 +3807,7 @@ fn base_deploy_passes_declared_env_to_updater() {
     write_stub(
         &fx.bin.join("update-slot"),
         &format!(
-            "echo \"update-slot $@\" >> \"{}\"\necho \"DEPLOY_ENV TIMEZONE=${{TIMEZONE-unset}} MOUNTPOINT_DIRS=${{MOUNTPOINT_DIRS-unset}} HOSTNAME=${{HOSTNAME-unset}}\" >> \"{}\"\nexit 0\n",
+            "echo \"update-slot $@\" >> \"{}\"\necho \"DEPLOY_ENV TIMEZONE=${{TIMEZONE-unset}} MOUNTPOINT_DIRS=${{MOUNTPOINT_DIRS-unset}} DXP4800_SITE_HOSTNAME=${{DXP4800_SITE_HOSTNAME-unset}} HOSTNAME=${{HOSTNAME-unset}}\" >> \"{}\"\nexit 0\n",
             fx.calls.to_string_lossy(),
             fx.calls.to_string_lossy()
         ),
@@ -3783,8 +3823,228 @@ fn base_deploy_passes_declared_env_to_updater() {
     let calls = fx.calls();
     assert!(calls.contains("update-slot --slot auto --image"), "{calls}");
     assert!(
-        calls.contains("DEPLOY_ENV TIMEZONE=Asia/Tokyo MOUNTPOINT_DIRS=/mnt/tank HOSTNAME=nas102"),
-        "deploy env must carry the declaration (never the ambient HOSTNAME): {calls}"
+        calls.contains(
+            "DEPLOY_ENV TIMEZONE=Asia/Tokyo MOUNTPOINT_DIRS=/mnt/tank DXP4800_SITE_HOSTNAME=nas102"
+        ),
+        "deploy env must carry the declaration under DXP4800_SITE_HOSTNAME (never the ambient HOSTNAME): {calls}"
+    );
+}
+
+fn notify_stub(fx: &Fixture) -> PathBuf {
+    let path = fx.bin.join("notify-send");
+    let calls = fx.calls.to_string_lossy().into_owned();
+    write_stub(
+        &path,
+        &format!(
+            "echo \"notify-send $@\" >> \"{calls}\"\ncat >> \"{calls}\"\necho '---' >> \"{calls}\"\nexit 0\n"
+        ),
+    );
+    path
+}
+
+#[test]
+fn success_convergence_sends_no_notification() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let config = fx.write_config(&base_doc());
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        !calls.contains("notify-send send"),
+        "success convergence must not notify (review-1 item-6): {calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert!(
+        rec.get("notify").is_none(),
+        "success receipt must not claim a notification: {rec}"
+    );
+}
+
+#[test]
+fn deploy_stage_notifies_once_with_the_release_change() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    std::fs::write(&fx.calls, "").unwrap();
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.99");
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.13".into());
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.99");
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    let n = calls.matches("notify-send send").count();
+    assert_eq!(n, 1, "deploy stage must notify exactly once: {calls}");
+    assert!(
+        calls.contains("deploy staged: v0.1.0-alpha.99 (reboot pending)"),
+        "stage subject must name the release: {calls}"
+    );
+    assert!(
+        calls.contains("release: 0.1.0-alpha.13 -> v0.1.0-alpha.99"),
+        "stage body must carry the release change: {calls}"
+    );
+    assert!(
+        calls.contains("timezone: Asia/Tokyo") && calls.contains("mountpoints: /mnt/tank"),
+        "stage body must carry the changed slot values: {calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(
+        rec.get("deploy_notify").and_then(Value::as_str),
+        Some("notify sent"),
+        "{rec}"
+    );
+}
+
+#[test]
+fn immediate_reboot_failure_is_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.99");
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.13".into());
+    env.remove("DXP4800_NO_REBOOT");
+    fx.stub(
+        "systemctl",
+        "if [[ \"${1:-}\" == reboot ]]; then exit 7; fi\nexit 0\n",
+    );
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.99");
+    doc["reboot_policy"] = json!("immediate");
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_ne!(
+        code, 0,
+        "immediate reboot failure must fail loud: {stdout}{stderr}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("immediate reboot failed")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn mountpoints_only_change_forces_a_same_release_redeploy_and_verifies_the_skeleton() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mp1 = fx.tmp.join("mnt/site1");
+    std::fs::create_dir_all(&mp1).unwrap();
+    let mp2 = fx.tmp.join("mnt/site2");
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.13");
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_VERIFY_MOUNTPOINTS".into(), "1".into());
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    let mut doc = base_doc();
+    doc["storage"]["mountpoints"] = json!([mp1.to_string_lossy()]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !fx.calls().contains("update-slot --slot auto"),
+        "unchanged first converge must not deploy"
+    );
+    let applied_after_first = std::fs::read_to_string(fx.state.join("mountpoints-applied.json"))
+        .unwrap_or_else(|e| panic!("missing applied state after first converge: {e}"));
+    assert!(
+        applied_after_first.contains(&mp1.to_string_lossy().to_string()),
+        "applied state must record the first mountpoint: {applied_after_first}"
+    );
+
+    // Only the mountpoint list changes; the release stays identical.
+    doc["storage"]["mountpoints"] = json!([mp1.to_string_lossy(), mp2.to_string_lossy()]);
+    std::fs::remove_dir_all(&mp2).ok();
+    std::fs::remove_dir_all(&mp1).unwrap();
+    write_stub(
+        &fx.bin.join("update-slot"),
+        &format!(
+            "echo \"update-slot $@\" >> \"{calls}\"\nfor d in ${{MOUNTPOINT_DIRS}}; do mkdir -p \"$d\" || exit 1; done\necho \"DXP4800_SKELETON_VERIFIED=${{MOUNTPOINT_DIRS}}\"\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        calls.contains("update-slot --slot auto --image"),
+        "a mountpoints-only change must force the slot redeploy: {calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(
+        rec.get("base_action").and_then(Value::as_str),
+        Some("deploy"),
+        "{rec}"
+    );
+    assert_eq!(
+        rec.get("skeleton_verified")
+            .and_then(Value::as_array)
+            .map(|a| a.len()),
+        Some(2),
+        "receipt must carry the read-back skeleton list: {rec}"
+    );
+    let state: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.state.join("mountpoints-applied.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["mountpoints"].as_array().unwrap().len(), 2);
+
+    // Next run: same declaration, directories present -> no redeploy.
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !fx.calls().contains("update-slot --slot auto"),
+        "a converged mountpoint set must not redeploy again"
+    );
+}
+
+#[test]
+fn missing_skeleton_without_updater_readback_fails_closed() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mp = fx.tmp.join("mnt/missing");
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.13");
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_VERIFY_MOUNTPOINTS".into(), "1".into());
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    let mut doc = base_doc();
+    doc["storage"]["mountpoints"] = json!([mp.to_string_lossy()]);
+    // Updater says success but never prints the verified marker (the old
+    // note-only path). Converge must refuse the success receipt.
+    write_stub(&fx.bin.join("update-slot"), "exit 0\n");
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = format!(
+        "{:?}",
+        rec.get("refused")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    );
+    assert!(
+        refused.contains("did not report a verified slot skeleton"),
+        "missing skeleton read-back must fail closed: {refused}"
     );
 }
 
@@ -4151,7 +4411,7 @@ fn samba_renders_smb_conf() {
             "realm": "HOME.ARPA",
             "domain": "HOME",
             "server_fqdn": "nas.home.arpa",
-            "dns_forwarder": "192.168.1.1",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
             "ntlm_auth": "disabled",
             "state_host_path": "/mnt/tank/appdata/samba",
             "share_host_path": "/mnt/tank/share",
@@ -4387,6 +4647,51 @@ fn ref_transition_root_to_zfs_in_one_flow() {
     std::fs::write(fx.user.join("datasets.yaml"), "pool: tank\n").unwrap();
     let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
     assert_eq!(code, 0, "{stdout}{stderr}");
+}
+
+#[test]
+fn datasets_map_is_rendered_for_the_boot_gate() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["storage"]["datasets_ref"] = json!("zfs/datasets.yaml");
+    std::fs::create_dir_all(fx.user.join("zfs")).unwrap();
+    std::fs::write(
+        fx.user.join("zfs/datasets.yaml"),
+        "pool: tank\ndefaults:\n  compression: lz4\ndatasets:\n  - name: tank/share\n    type: filesystem\n    mountpoint: /mnt/tank/share\n  - name: tank/k8s\n    type: zvol\n    volsize: 500G\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen_dir = fx.system.join(read_link(&fx.system));
+    let got = std::fs::read_to_string(gen_dir.join("datasets")).unwrap();
+    assert_eq!(got, "tank\t/mnt/tank\ntank/share\t/mnt/tank/share\n");
+    assert!(
+        !got.contains("tank/k8s"),
+        "zvol has no mountpoint and must not enter the mount gate: {got}"
+    );
+}
+
+#[test]
+fn declared_datasets_file_missing_fails_closed() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["storage"]["datasets_ref"] = json!("zfs/datasets.yaml");
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = format!(
+        "{:?}",
+        rec.get("refused")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    );
+    assert!(
+        refused.contains("no datasets file exists"),
+        "missing declared datasets file must fail closed: {refused}"
+    );
 }
 
 fn prune_fake<'a>(

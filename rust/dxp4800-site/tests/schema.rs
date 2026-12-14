@@ -297,6 +297,44 @@ fn duplicate_keys_rejected() {
 }
 
 #[test]
+fn nested_duplicate_keys_rejected() {
+    let text = "system:\n  hostname: a\n  hostname: b\n";
+    let err = load_yaml_no_dup(text).expect_err("nested duplicate must fail");
+    assert!(err.contains("duplicate key"), "unexpected: {err}");
+}
+
+#[test]
+fn alias_cannot_bypass_unknown_key_rejection() {
+    let text = "schema_version: 1\nsystem: &sys\n  hostname: a\nalso: *sys\n";
+    let doc = load_yaml_no_dup(text).expect("alias resolves");
+    assert_eq!(
+        doc["also"]["hostname"], "a",
+        "alias must resolve to the anchor"
+    );
+    assert_invalid(&doc, "unknown key");
+}
+
+#[test]
+fn merge_key_cannot_bypass_duplicate_key_rejection() {
+    let text = "system: &base\n  hostname: a\nsystem:\n  <<: *base\n  hostname: b\n";
+    let err = load_yaml_no_dup(text).expect_err("merge-generated duplicate must fail");
+    assert!(err.contains("duplicate key"), "unexpected: {err}");
+}
+
+#[test]
+fn scalar_type_coercion_is_rejected() {
+    let mut doc = valid_doc();
+    doc["system"]["zfs_arc_max"] = json!("8589934592");
+    assert_invalid(&doc, "zfs_arc_max");
+    let mut doc = valid_doc();
+    doc["system"]["zram_size_mb"] = json!(true);
+    assert_invalid(&doc, "zram_size_mb");
+    let mut doc = valid_doc();
+    doc["base_image"]["release"] = json!(13);
+    assert_invalid(&doc, "release");
+}
+
+#[test]
 fn example_file_is_shape_valid_with_placeholder_digests_only() {
     // Ports the static-gate example check (was: python yaml.safe_load +
     // site_schema.validate on config/site.yaml.example): the shipped

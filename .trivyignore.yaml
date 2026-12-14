@@ -1,12 +1,22 @@
-# Path-scoped Trivy suppressions for this repository.
+# Path-scoped Trivy suppressions for this repository (review-1 item-9).
 #
-# Trivy's YAML ignore format is experimental and is NOT auto-loaded: the
-# static gate passes this file with --ignorefile, and the Containerfile
-# keeps the same exception as an inline `#trivy:ignore` annotation for
-# the shared linter service (which cannot read this file). Paths are
-# relative to the scan target (tools/tool-images/).
+# Every entry MUST carry id + paths (or purls), a statement, and an
+# expiry. A repo-wide exemption is forbidden: paths are relative to the
+# scan target (tools/tool-images/). The canonical file is this one; it is
+# referenced by trivy.yaml (`ignorefile: .trivyignore.yaml`) so both the
+# local static gate and the shared linter service read the same rules.
 misconfigurations:
   - id: AVD-DS-0002
     paths:
       - "dxp4800-samba.Containerfile"
-    statement: "Samba AD DC needs root (KDC keys, AD ports, sysvol ACLs); no non-root DC exists"
+    statement: >-
+      smbd must start as root to switch to each share user's uid; a
+      non-root start exits 1 even with SETUID/SETGID (measured 2026-12-14)
+    expired_at: "2027-06-30T00:00:00Z"
+  - id: AVD-DS-0002
+    paths:
+      - "dxp4800-kdc.Containerfile"
+    statement: >-
+      Debian's krb5-kdc unit has no User= (kdb5_util/kadmin.local write
+      the realm DB/stash as root); only the KDC port is privileged
+    expired_at: "2027-06-30T00:00:00Z"

@@ -301,6 +301,7 @@ record_gate_event() { # $1 = pass|fail. Best-effort: never affects the verdict.
     # (shellcheck sees no direct use — that is the channel, not dead
     # code). Best-effort: any failure skips the record, never the verdict.
     GATE_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+    GATE_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)" \
     GATE_TS="${GATE_TS}" GATE_SLOT="${GATE_SLOT}" GATE_COUNTED="${GATE_COUNTED}" \
     GATE_TRIES="${GATE_TRIES}" GATE_RESULT="${result}" GATE_REASON="${GATE_REASON}" \
     GATE_POOLS="${POOL_RESULTS}" GATE_SCHEDULED="${scheduled}" GATE_GRACE="${GATE_GRACE}" \
@@ -524,43 +525,26 @@ else
     log "no POOLS configured, skipping ZFS gate"
 fi
 
-# Declared site mountpoints (alpha.15 item-2): the converged generation
-# replays storage.mountpoints to /run/dxp4800/mountpoints (early-config).
-# A declared point that is not a mountpoint NOW fails the gate — the
-# alpha.14 incident (slot without /mnt/tank skeleton, all datasets
-# unmounted while zfs-mount "succeeded") must never read as success.
-# The verdict comes from the effective state (findmnt read-back), never
-# from the declaration alone. Scope guard: with no pools on the host at
-# all the absence is the pool gate's business (QEMU slots and
-# pre-pool machines carry declarations but no pools) — the check only
-# runs when at least one pool exists, i.e. exactly when datasets could
-# and should be mounted. A missing mountpoints file means no
-# declaration: skip, never fail.
-if [[ -f /run/dxp4800/mountpoints ]]; then
-    _pool_names=""
-    if command -v zpool >/dev/null 2>&1; then
-        # Capture-then-test (never a live pipe into grep -q: SIGPIPE
-        # under pipefail reads as failure, cf. the SC2337 ban).
-        _pool_names="$(zpool list -H -o name 2>/dev/null || true)"
-    fi
-    if [[ -n "${_pool_names}" ]]; then
-        unmounted=""
-        while read -r mp || [[ -n "${mp:-}" ]]; do
-            [[ -z "${mp:-}" || "${mp}" == \#* ]] && continue
-            [[ "${mp:-}" == /* ]] || continue
-            if ! findmnt -n "${mp}" >/dev/null 2>&1; then
-                unmounted="${unmounted}${unmounted:+ }${mp}"
-            fi
-        done < /run/dxp4800/mountpoints
-        if [[ -n "${unmounted}" ]]; then
-            fail "declared mountpoint(s) not mounted: ${unmounted} (datasets not mounted — refusing silent success)"
-        fi
-        log "declared mountpoints all mounted"
+# Declared datasets and site mountpoints (alpha.15 review-1 item-2): the
+# converged generation replays zfs/datasets.yaml as
+# /run/dxp4800/datasets (<source>\t<mountpoint>) and storage.mountpoints
+# as /run/dxp4800/mountpoints. Every declared dataset must be mounted
+# with its declared ZFS SOURCE (findmnt read-back), and every remaining
+# mountpoint must be a real mount — a bare directory is the alpha.14
+# incident. There is NO "no pools present" skip: a declared dataset with
+# no pool is precisely a failure. The check is a separate helper so the
+# host fixture can exercise synthetic cells directly.
+if [[ -f /run/dxp4800/datasets || -f /run/dxp4800/mountpoints ]]; then
+    DATASET_GATE="${DXP4800_DATASET_GATE_BIN:-/usr/libexec/dxp4800/dataset-gate}"
+    [[ -x "${DATASET_GATE}" ]] \
+        || fail "dataset gate helper missing while declarations exist (${DATASET_GATE})"
+    if gate_out="$("${DATASET_GATE}" 2>&1)"; then
+        log "${gate_out}"
     else
-        log "no ZFS pools present, skipping declared-mountpoint verification"
+        fail "${gate_out:-declared dataset/mountpoint verification failed}"
     fi
 else
-    log "no declared mountpoints, skipping mountpoint verification"
+    log "no declared datasets/mountpoints, skipping dataset verification"
 fi
 
 # Persist state is informational (never a gate: the single-disk QEMU image
@@ -601,6 +585,11 @@ if boot_counted_active; then
 else
     log "no active boot counting (expected outside A/B boot)"
 fi
+
+# Review-1 item-1: this healthy boot ends any emergency-reboot episode,
+# so a later unrelated emergency starts with a fresh cap.
+rm -f "${PERSIST_MNT}/dxp4800/emergency-reboot-count" \
+      "${EFI_MNT}/dxp4800/emergency-reboot-count" 2>/dev/null || true
 
 record_gate_event pass
 log "OK"

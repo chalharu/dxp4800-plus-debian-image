@@ -175,6 +175,17 @@ fn cmd_record_gate(log: &PathBuf) -> i32 {
         json!(env("GATE_SCHEDULED") == "1"),
     );
     rec.insert("grace_secs".to_string(), json!(grace));
+    // Review-1 item-5: scope a verdict to the boot that wrote it, so a
+    // harness can never accept a stale pass record from an earlier boot.
+    let boot_id = env("GATE_BOOT_ID");
+    rec.insert(
+        "boot_id".to_string(),
+        if boot_id.is_empty() {
+            serde_json::Value::Null
+        } else {
+            json!(boot_id)
+        },
+    );
     let line = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".to_string());
 
     // Mirror Python splitlines() for \n-terminated logs: drop only

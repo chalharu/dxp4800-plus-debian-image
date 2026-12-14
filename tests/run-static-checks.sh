@@ -27,7 +27,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
             tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh \
-            tools/tool-images/dxp4800-samba-dc.sh \
+            tools/tool-images/dxp4800-samba.sh tools/tool-images/dxp4800-kdc.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
@@ -36,6 +36,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/run-static-checks.sh \
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
             tests/smart-collect-fixture.sh tests/gate-watch-fixture.sh \
+            tests/dataset-gate-fixture.sh tests/emergency-reboot-fixture.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
             builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot \
@@ -148,9 +149,21 @@ else
     bad "smart-collect fixtures fail (see /tmp/smart-collect-fixture.log)"
 fi
 if ./tests/gate-watch-fixture.sh >/tmp/gate-watch-fixture.log 2>&1; then
-    ok "gate-watch fixtures pass (degraded rescue + hold + sender-death)"
+    ok "gate-watch fixtures pass (degraded rescue + hold + uncounted mount mail)"
 else
     bad "gate-watch fixtures fail (see /tmp/gate-watch-fixture.log)"
+fi
+if ./tests/dataset-gate-fixture.sh >/tmp/dataset-gate-fixture.log 2>&1; then
+    ok "declared-dataset gate fixtures pass (child-only unmounted, source mismatch, no-pool)"
+else
+    bad "declared-dataset gate fixtures fail (see /tmp/dataset-gate-fixture.log)"
+    tail -n 10 /tmp/dataset-gate-fixture.log || true
+fi
+if ./tests/emergency-reboot-fixture.sh >/tmp/emergency-reboot-fixture.log 2>&1; then
+    ok "emergency reboot terminal fixtures pass (uncounted hold, counted cap, stateless)"
+else
+    bad "emergency reboot terminal fixtures fail (see /tmp/emergency-reboot-fixture.log)"
+    tail -n 10 /tmp/emergency-reboot-fixture.log || true
 fi
 # NOTE: no separate check for the service binaries: the fixture above
 # executes the built gate-watch/notify-send, so a broken binary fails
@@ -465,11 +478,11 @@ if PATH="${UPD_STUBBIN}:${PATH}" ./updater/update.sh --slot a --image x.tar --co
 else
     ok "updater refuses an overlong HOSTNAME (must fail closed)"
 fi
-# Addendum16, item-6: bash auto-sets HOSTNAME (the runner's own name is
-# ambient here — deliberately NOT neutralized at the top), and the
-# deployer must ignore it: no declaration bakes no ambient name, and
-# even a hostile ambient value cannot leak into the slot or break the
-# deploy. An explicit --config still wins over the ambient value.
+# Addendum16, item-6 / review-1 item-10: ambient HOSTNAME is still
+# ignored, while converge's dedicated DXP4800_SITE_HOSTNAME carries the
+# declared name through the same updater. Prove both directions: an
+# ambient value alone bakes nothing, and the declared variable wins over
+# it (the --config path stays an explicit override too).
 HN_AMB="$(PATH="${UPD_STUBBIN}:${PATH}" HOSTNAME="rescue01" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
 if grep -qF "no HOSTNAME declared; slot keeps the image default (dxp4800)" <<< "${HN_AMB}" \
     && ! grep -qF "rescue01" <<< "${HN_AMB}"; then
@@ -483,6 +496,21 @@ if grep -qF "set @slot-a/etc/hostname to 'nas102'" <<< "${HN_OVR}"; then
 else
     bad "updater --config HOSTNAME wins over the ambient HOSTNAME (addendum16 item-6)"
 fi
+HN_DECL="$(PATH="${UPD_STUBBIN}:${PATH}" HOSTNAME="rescue01" DXP4800_SITE_HOSTNAME="nas102" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
+if grep -qF "set @slot-a/etc/hostname to 'nas102'" <<< "${HN_DECL}" \
+    && ! grep -qF "rescue01" <<< "${HN_DECL}"; then
+    ok "updater adopts converge's declared DXP4800_SITE_HOSTNAME, ignoring ambient HOSTNAME (review-1 item-10)"
+else
+    bad "updater does not adopt DXP4800_SITE_HOSTNAME (review-1 item-10)"
+fi
+printf 'HOSTNAME="BAD_NAME"
+' > /tmp/site-hn-bad5.conf
+if PATH="${UPD_STUBBIN}:${PATH}" DXP4800_SITE_HOSTNAME="okname" ./updater/update.sh --slot a --image x.tar --config /tmp/site-hn-bad5.conf --dry-run >/dev/null 2>&1; then
+    bad "updater --config invalid HOSTNAME still fails closed despite DXP4800_SITE_HOSTNAME"
+else
+    ok "updater --config invalid HOSTNAME still fails closed despite DXP4800_SITE_HOSTNAME"
+fi
+rm -f /tmp/site-hn-bad5.conf
 # Running-release marker (GitOps): update.sh stamps the deployed tarball
 # version into the slot's /etc/dxp4800-version; the converger reads that
 # file first and never Debian's /etc/os-release VERSION_ID (distro "13"
@@ -1172,10 +1200,10 @@ fi
 
 echo "== boot gate declared-mountpoint verification (alpha.15 item-2) =="
 # The gate reads the effective state back: a declared mountpoint that
-# is not a mountpoint fails (never a silent success); a mounted one
-# passes; with no pools on the host at all the absence is the pool
-# gate's business (skip). /run/dxp4800 is shadowed via sudo (same
-# privilege the pool-gate test needs); skipped without sudo.
+# is not a mountpoint fails (never a silent success), a mounted one
+# passes, and there is NO "no pools" skip — a declared dataset with no
+# pool is exactly the alpha.14 incident. /run/dxp4800 is shadowed via
+# sudo (same privilege the pool-gate test needs); skipped without sudo.
 if [[ "$(id -u)" -ne 0 ]] && ! command -v sudo >/dev/null 2>&1; then
     echo "skip - no sudo (mountpoint gate test needs a /run shadow)"
 else
@@ -1200,6 +1228,7 @@ else
     if PATH="${MP_TDIR}/bin:${PATH}" \
         DXP4800_ALLOW_ENV=1 DXP4800_BLESS_BIN="${MP_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${MP_TDIR}" \
         DXP4800_CMDLINE="${MP_TDIR}/cmdline" DXP4800_EFIVAR="${MP_TDIR}/efivar" \
+        DXP4800_DATASET_GATE_BIN="${PWD}/site-services/zfs/dataset-gate" \
         DXP4800_PERSIST_MNT="${MP_PERSIST}" \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
         bad "gate with an unmounted declared mountpoint succeeded (expected fail, exit 1)"
@@ -1217,23 +1246,29 @@ else
     if PATH="${MP_TDIR}/bin:${PATH}" \
         DXP4800_ALLOW_ENV=1 DXP4800_BLESS_BIN="${MP_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${MP_TDIR}" \
         DXP4800_CMDLINE="${MP_TDIR}/cmdline" DXP4800_EFIVAR="${MP_TDIR}/efivar" \
+        DXP4800_DATASET_GATE_BIN="${PWD}/site-services/zfs/dataset-gate" \
         DXP4800_PERSIST_MNT="${MP_PERSIST}" \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
         ok "gate with a mounted declared mountpoint passes"
     else
         bad "gate with a mounted declared mountpoint failed (expected pass)"
     fi
+    # No ZFS pools at all: a declared mountpoint that is not mounted must
+    # still fail (the old "no pools -> skip" was the silent-success hole).
+    printf '#!/bin/sh\nexit 1\n' > "${MP_TDIR}/bin/findmnt"
+    chmod +x "${MP_TDIR}/bin/findmnt"
     printf '#!/bin/sh\nexit 0\n' > "${MP_TDIR}/bin/zpool"
     chmod +x "${MP_TDIR}/bin/zpool"
     rm -rf "${MP_PERSIST}"; MP_PERSIST="$(mktemp -d)"
     if PATH="${MP_TDIR}/bin:${PATH}" \
         DXP4800_ALLOW_ENV=1 DXP4800_BLESS_BIN="${MP_TDIR}/bin/bless-stub" DXP4800_EFI_MNT="${MP_TDIR}" \
         DXP4800_CMDLINE="${MP_TDIR}/cmdline" DXP4800_EFIVAR="${MP_TDIR}/efivar" \
+        DXP4800_DATASET_GATE_BIN="${PWD}/site-services/zfs/dataset-gate" \
         DXP4800_PERSIST_MNT="${MP_PERSIST}" \
         ./builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete >/dev/null 2>&1; then
-        ok "gate with no pools present skips mountpoint verification (pass)"
+        bad "gate with no pools skipped a declared mountpoint (silent-success hole reopened)"
     else
-        bad "gate with no pools present failed (expected skip-pass)"
+        ok "gate with no pools still fails an unmounted declared mountpoint (no skip)"
     fi
     mp_shadow_cleanup
     trap - EXIT
@@ -1243,7 +1278,8 @@ fi
 echo "== LED controller instantiate (alpha.15 item-4, no sudo needed) =="
 # Fixture sysfs: the I801 adapter is found by name and the client is
 # instantiated; without one the script skips quietly (QEMU); with LEDs
-# already present it does nothing. Best-effort everywhere (exit 0).
+# already present it does nothing. A PRESENT adapter whose bind fails is
+# loud (review-1 item-12): exit 1, never a silent stuck display.
 LED_TDIR="$(mktemp -d)"
 mkdir -p "${LED_TDIR}/sys/bus/i2c/devices/i2c-1" "${LED_TDIR}/sys/class/leds"
 printf 'SMBus I801 adapter at efa0\n' > "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/name"
@@ -1254,6 +1290,17 @@ if DXP4800_SYSFS="${LED_TDIR}/sys" ./site-services/led/led-instantiate >/dev/nul
 else
     bad "led-instantiate missed the I801 adapter (got: $(cat "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device" 2>/dev/null))"
 fi
+# A present adapter with an unwritable new_device (a directory, so the
+# write fails) must exit non-zero: the boot display being stuck is loud.
+LED_FAIL_TDIR="$(mktemp -d)"
+mkdir -p "${LED_FAIL_TDIR}/sys/bus/i2c/devices/i2c-1/new_device" "${LED_FAIL_TDIR}/sys/class/leds"
+printf 'SMBus I801 adapter at efa0\n' > "${LED_FAIL_TDIR}/sys/bus/i2c/devices/i2c-1/name"
+if DXP4800_SYSFS="${LED_FAIL_TDIR}/sys" ./site-services/led/led-instantiate >/tmp/led-fail.log 2>&1; then
+    bad "led-instantiate bind failure exited 0 (review-1 item-12 requires loud)"
+else
+    ok "led-instantiate bind failure is loud (exit non-zero, review-1 item-12)"
+fi
+rm -rf "${LED_FAIL_TDIR}"
 rm -rf "${LED_TDIR:?}/sys"
 mkdir -p "${LED_TDIR}/sys/bus/i2c/devices/i2c-0" "${LED_TDIR}/sys/class/leds"
 printf 'Synopsys DesignWare I2C adapter\n' > "${LED_TDIR}/sys/bus/i2c/devices/i2c-0/name"
@@ -1720,11 +1767,16 @@ check_grep rust/dxp4800-site/src/converge/tz.rs 'unevacuable' "dir heal evacuate
 check_grep rust/dxp4800-site/src/converge/tz.rs 'evac restore failed' "a failed replace restores the evacuated dir (addendum16, item-3)"
 check_grep rust/dxp4800-site/src/converge/base.rs 'runtime unit sync unavailable' "a missing generator fails loud (addendum16, minor)"
 check_grep rust/dxp4800-site/src/converge/base.rs 'skipped in fixture' "the fixture generator skip is visible (addendum16, minor)"
-check_grep rust/dxp4800-site/src/converge/base.rs '"HOSTNAME"\.to_string' "converge passes the declared hostname explicitly (addendum16, item-6)"
-check_grep updater/update.sh 'HOSTNAME=""' "the deployer never inherits an ambient HOSTNAME (addendum16, item-6)"
+check_grep rust/dxp4800-site/src/converge/base.rs 'DXP4800_SITE_HOSTNAME' "converge passes the declared hostname explicitly (review-1 item-10)"
+check_grep updater/update.sh 'HOSTNAME="\$\{DXP4800_SITE_HOSTNAME:-\}"' "the deployer adopts the declared hostname, never ambient HOSTNAME (review-1 item-10)"
 echo "== boot gate declared-mountpoint pins (alpha.15 item-2) =="
-check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'declared mountpoint\(s\) not mounted' "gate fails unmounted declared mountpoints (alpha.15 item-2)"
-check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'no ZFS pools present, skipping' "gate skips mountpoint verification with no pools (alpha.15 item-2)"
+check_grep site-services/zfs/dataset-gate 'declared dataset/mountpoint failure' "gate fails unmounted declared datasets/mountpoints (review-1 item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'dataset-gate' "boot-complete delegates to the declared-dataset gate (review-1 item-2)"
+if grep -q 'no ZFS pools present, skipping' builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete; then
+    bad "boot gate still skips declared mountpoints when no pool is present"
+else
+    ok "no pool-present mountpoint skip remains (alpha.14 hole closed)"
+fi
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'GEN_DIR}/mountpoints' "early-config replays declared mountpoints (alpha.15 item-2)"
 check_grep tests/qemu-degraded-root-test.sh 'qemu-dataset-rw-probe' "degraded-root test proves datasets mount and read-write (alpha.15 item-2)"
 check_grep tests/qemu-degraded-root-test.sh 'boot_emergency' "degraded-root test proves unmanned emergency reboot (alpha.15 item-1)"
@@ -1846,7 +1898,7 @@ check_grep rust/dxp4800-site/src/converge/base.rs 'stopping prune' "prune stops 
 check_grep docs/app-image-contract.md 'does not fail closed when the target exists' "docs correct the secrets_ref binding rationale (decrypt succeeds cross-envelope)"
 check_grep rust/dxp4800-site/tests/converge.rs 'ref_transition_root_to_zfs' "transition test proves root->zfs/ migration in one flow (B-1)"
 check_grep updater/update.sh 'etc/systemd/network' "updater installs site network files into the slot"
-check_grep updater/update.sh '^HOSTNAME=""$' "updater never inherits an ambient HOSTNAME (addendum16, item-6)"
+check_grep updater/update.sh '^HOSTNAME="\$\{DXP4800_SITE_HOSTNAME:-\}"$' "updater adopts only the dedicated declared-hostname variable (review-1 item-10)"
 check_grep updater/update.sh 'is not a valid hostname' "updater refuses a malformed HOSTNAME"
 check_grep updater/update.sh 'etc/hostname' "updater writes the slot hostname"
 check_grep updater/update.sh 'aligning image-default reference' "updater aligns /etc/hosts only when it references the image default"
@@ -2309,15 +2361,18 @@ fi
 check_grep updater/update.sh 'panic=60' "updater bakes the pre-userspace reboot path into slot cmdlines (alpha.15 item-1)"
 check_grep updater/update.sh 'systemd-native initrd' "updater documents why rd.emergency is not used (alpha.15 item-1)"
 check_grep builder/mkosi.skeleton/usr/lib/udev/rules.d/65-dxp4800-btrfs-degraded.rules 'ENV{SYSTEMD_READY}="1"' "the readiness-gate lift ships in the image initrd path (alpha.15 item-1)"
-check_grep builder/mkosi.skeleton/usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf 'reboot --force --force' "the unmanned emergency reboot ships in the image initrd path (alpha.15 item-1)"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf 'emergency-reboot emergency' "the unmanned emergency reboot ships in the image initrd path (alpha.15 item-1, terminal helper)"
 check_grep 'builder/mkosi.skeleton/usr/lib/systemd/system/initrd-root-device.target.d/10-dxp4800-timeout-reboot.conf' 'OnFailure=dxp4800-timeout-reboot.service' "the target-layer timeout reboot ships in the image initrd path (alpha.15 item-1b)"
-check_grep 'builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-timeout-reboot.service' 'reboot --force --force' "the timeout-reboot service ships in the image initrd path (alpha.15 item-1b)"
+check_grep 'builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-timeout-reboot.service' 'emergency-reboot timeout' "the timeout-reboot service ships in the image initrd path (alpha.15 item-1b)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/emergency-reboot 'reboot --force --force' "the terminal helper is the single client-side rebooter (review-1 item-1)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/emergency-reboot 'uncounted/blessed boot' "the helper refuses to loop an uncounted boot (review-1 item-1)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/emergency-reboot 'emergency reboot cap' "the helper caps counted emergency reboots (review-1 item-1)"
 check_grep updater/update.sh 'initrd-root-device.target.d/10-dxp4800-timeout-reboot.conf' "updater injects the target-layer timeout reboot into the booted initrd (alpha.15 item-1b)"
 check_grep updater/update.sh 'dxp4800-timeout-reboot.service=' "updater injects the timeout-reboot service into the booted initrd (alpha.15 item-1b)"
 check_grep tests/qemu-degraded-root-test.sh 'guest rebooted after the device timeout' "T2 pins the timeout-path reboot instead of the unprovable journal grep (alpha.15 item-1b)"
 check_grep tests/qemu-degraded-root-test.sh 'target-layer timeout reboot present' "T2 proves the target-layer drop-in ships in the image (alpha.15 item-1b)"
 check_grep tests/qemu-degraded-root-test.sh 'timeout-reboot service present' "T2 proves the timeout-reboot service ships in the image (alpha.15 item-1b)"
-check_grep tests/qemu-degraded-root-test.sh 'unmanned timeout reboot' "T2 pins the OnFailure reboot by its serial audit line (alpha.15 item-1b)"
+check_grep tests/qemu-degraded-root-test.sh 'timeout emergency on a counted boot: reboot' "T2 pins the OnFailure reboot by its serial audit line (review-1 item-1)"
 check_grep updater/update.sh 'deterministic full initrd' "updater prefers the UKI-embedded initrd over the nondeterministic loose file (alpha.15 item-5)"
 check_grep updater/update.sh '50MB floor' "updater fails fast on a module-less dep-based initrd instead of shipping broken UKIs (alpha.15 item-5)"
 check_grep updater/update.sh 'console=tty0 console=ttyS0,115200n8' "slot cmdlines keep serial AND screen consoles (alpha.15 item-1)"
@@ -2629,13 +2684,18 @@ check_grep .github/workflows/app-images.yml 'matrix:' "app-images workflow build
 check_grep .github/workflows/app-images.yml 'packages: write' "app-images workflow can push to GHCR"
 check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
-check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba\]' "app-images builds samba as a normal app image (the mirror job is gone)"
+check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba, kdc\]' "app-images builds samba+kdc as normal app images (the mirror job is gone)"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.3)"
-check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba-ad-dc=2:4.25.3' "samba Containerfile pins the AD DC suite exactly"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.3\+dfsg-1' "samba Containerfile pins the member suite exactly"
+check_grep tools/tool-images/dxp4800-kdc.Containerfile 'krb5-kdc=1.22.3-1' "kdc Containerfile pins the MIT krb5 suite exactly"
 check_grep tools/tool-images/base-forky.pin 'forky-slim@sha256:' "forky base pin is digest-anchored"
-check_grep tools/tool-images/dxp4800-samba-dc.sh 'ntlm auth' "entrypoint manages the NTLM policy explicitly"
-check_grep tools/tool-images/dxp4800-samba-dc.sh 'samba-tool domain provision' "entrypoint provisions the AD domain"
-check_grep tools/tool-images/dxp4800-samba.app.yaml 'expect: "SMOKE-OK"' "samba declares the provision/kinit/Kerberos smoke"
+check_grep tools/tool-images/dxp4800-samba.sh 'ntlm auth' "entrypoint manages the NTLM policy explicitly"
+check_grep tools/tool-images/dxp4800-samba.sh 'security = user' "samba is a standalone member (no AD DC)"
+check_grep tools/tool-images/dxp4800-samba.sh 'kerberos method = dedicated keytab' "samba trusts the KDC keytab (dedicated keytab method)"
+check_grep tools/tool-images/dxp4800-kdc.sh 'kdb5_util create' "kdc provisions a realm with MIT kdb5_util"
+check_grep tools/tool-images/dxp4800-kdc.sh 'ktadd' "kdc exports the cifs/host service keytab"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'expect: "SMOKE-OK"' "samba declares the Kerberos smoke"
+check_grep tools/tool-images/dxp4800-kdc.app.yaml 'expect: "SMOKE-OK"' "kdc declares the realm/kinit smoke"
 check_grep .github/workflows/app-images.yml 'ignore-unfixed' "app vuln gate blocks fixable HIGH/CRITICAL"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop"
 check_grep .github/workflows/ci.yml 'qemu-gitops' "publish waits for the GitOps loop"
@@ -2659,12 +2719,10 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # waivers. Distribution moved to GHCR at the app's own version, so the
 # declaration pins image == ghcr.io/chalharu/dxp4800-<job>:<version> with
 # version == <upstream>-p<N>. Hardened and waiver-free (alpha.12 remand):
-# images run non-root with least privilege and carry no scanner
-# exemptions — an unscoped ignore (or trivy.yaml/yml) is forbidden; the
-# one waiver is path-scoped in .trivyignore.yaml and mirrored in the plain
-# .trivyignore only as the linter-service fallback (gated below), so it
-# stays reviewable (operator decision 2026-12-09). The one waiver is the
-# canonical exception and is rendered below. This block proves:
+# images run with least privilege; samba/kdc run as root because their
+# upstream processes require it, with path-scoped YAML waivers and explicit
+# measured reasons. There is no plain .trivyignore, and trivy.yaml is the
+# single operator-visible pointer to .trivyignore.yaml. This block proves:
 # declarations complete + consistent with the build script, base pin and
 # Containerfiles (USER + HEALTHCHECK), version/ref agreement, the
 # renderer deterministic and traced 1:1 to the declarations, the full
@@ -2672,7 +2730,7 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # (alpha.13): declarations also carry model/capabilities_max/network/
 # devices/volumes/params — the declaration-fixed boundary the site
 # cannot override (docs/app-image-contract.md).
-BUILT_JOBS="smart iscsi borg"
+BUILT_JOBS="smart iscsi borg samba kdc"
 for tool_job in ${BUILT_JOBS}; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     decl_version="$(grep -E '^version: ' "${decl}" | head -n 1 | sed 's/^version: //')"
@@ -2681,7 +2739,8 @@ for tool_job in ${BUILT_JOBS}; do
         && grep -qE "^version: [0-9]+(\.[0-9]+)+-p[0-9]+$" "${decl}" \
         && grep -qE "^image: ghcr\\.io/chalharu/dxp4800-${tool_job}:${decl_version}$" "${decl}" \
         && grep -qE "^containerfile: dxp4800-${tool_job}.Containerfile$" "${decl}" \
-        && grep -qE "^base_pin: base.pin$" "${decl}" \
+        && { grep -qE "^base_pin: base.pin$" "${decl}" \
+             || grep -qE "^base_pin: base-forky.pin$" "${decl}"; } \
         && grep -qE "^smoke:$" "${decl}" && grep -qE "^  run: .+$" "${decl}" \
         && grep -qE "^  expect: .+$" "${decl}" \
         && grep -qE "^user: .+$" "${decl}" \
@@ -2698,20 +2757,31 @@ for tool_job in ${BUILT_JOBS}; do
     else
         bad "app declaration incomplete or malformed: ${tool_job}"
     fi
-    # The declared runtime user is a non-root USER in the Containerfile
-    # (DS-0002 passes genuinely, not via exemption).
+    # The declared runtime user must match the Containerfile USER. Root
+    # is allowed only where the declaration states the measured reason
+    # (samba smbd, kdc realm DB); those carry a path-scoped DS-0002 YAML
+    # waiver. Everything else still runs non-root.
     decl_user="$(grep -E '^user: ' "${decl}" | head -n 1 | sed 's/^user: //')"
-    if [[ -n "${decl_user}" && "${decl_user}" != root && "${decl_user}" != 0 ]] \
+    if [[ -n "${decl_user}" ]] \
         && grep -qE "^USER ${decl_user}$" "tools/tool-images/dxp4800-${tool_job}.Containerfile"; then
-        ok "image runs as non-root user: ${tool_job} (uid ${decl_user})"
+        ok "image USER matches the declaration: ${tool_job} (uid ${decl_user})"
     else
-        bad "image lacks a non-root USER matching the declaration: ${tool_job}"
+        bad "image USER does not match the declaration: ${tool_job}"
     fi
-    # The image creates exactly that uid (no dangling USER).
-    if grep -qE "useradd [^\\]* -u ${decl_user}( |$)" "tools/tool-images/dxp4800-${tool_job}.Containerfile"; then
-        ok "image creates uid ${decl_user}: ${tool_job}"
+    if [[ "${decl_user}" != root && "${decl_user}" != 0 ]]; then
+        # The image creates exactly that uid (no dangling USER).
+        if grep -qE "useradd [^\\]* -u ${decl_user}( |$)" "tools/tool-images/dxp4800-${tool_job}.Containerfile"; then
+            ok "image creates uid ${decl_user}: ${tool_job}"
+        else
+            bad "image does not create uid ${decl_user}: ${tool_job}"
+        fi
     else
-        bad "image does not create uid ${decl_user}: ${tool_job}"
+        if grep -qiE 'root' "${decl}" \
+            && grep -qE '^[[:space:]]*- grant: .*capabilit' "${decl}"; then
+            ok "root image states its measured reason and capability set: ${tool_job}"
+        else
+            bad "root image lacks a measured reason/capability declaration: ${tool_job}"
+        fi
     fi
     # Every image carries a HEALTHCHECK instruction (DS-0026 passes with
     # no exemption): genuine probes where long-lived, explicit NONE for
@@ -2722,49 +2792,76 @@ for tool_job in ${BUILT_JOBS}; do
         bad "image lacks a HEALTHCHECK: ${tool_job}"
     fi
     # The declared smoke expectation is what the build script probes.
-    smoke_expect="$(grep -E '^  expect: ' "${decl}" | head -n 1 | sed 's/^  expect: //')"
+    smoke_expect="$(grep -E '^  expect: ' "${decl}" | head -n 1 | sed 's/^  expect: //; s/"//g')"
     if [[ -n "${smoke_expect}" ]] && grep -qF "*${smoke_expect}*)" tools/build-tool-images.sh; then
         ok "declared smoke is the built probe: ${tool_job} (${smoke_expect})"
     else
         bad "declared smoke not found in build probes: ${tool_job}"
     fi
 done
-# Declaration <-> Containerfile relation: four built images (bijection)
+# Declaration <-> Containerfile relation: five built images (bijection)
 # plus one declared-only app (versitygw stub).
-if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 4 \
-    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 5 ]]; then
-    ok "four Containerfiles, five declarations (4 built + versitygw)"
+if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 5 \
+    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 6 ]]; then
+    ok "five Containerfiles, six declarations (5 built + versitygw)"
 else
-    bad "Containerfile/declaration count broke (want 4 Containerfiles + 5 declarations)"
+    bad "Containerfile/declaration count broke (want 5 Containerfiles + 6 declarations)"
 fi
-# samba is a built AD DC, not a mirror: root-in-container by Samba's own
-# model, explicit NONE probe, exact suite pin, and the destructive smoke
-# wired into the build script.
+# Samba is a standalone member (not an AD DC): root by upstream's smbd
+# model, a measured capability set (SYS_ADMIN removed), an explicit NONE
+# probe, exact suite pin, and the destructive Kerberos smoke wired into
+# the build script. The KDC is a separate member-safe app.
 SAMBA_DECL="tools/tool-images/dxp4800-samba.app.yaml"
 SAMBA_CF="tools/tool-images/dxp4800-samba.Containerfile"
+KDC_DECL="tools/tool-images/dxp4800-kdc.app.yaml"
+KDC_CF="tools/tool-images/dxp4800-kdc.Containerfile"
 if grep -qE '^version: 4\.2[0-9]+\.[0-9]+-p[0-9]+$' "${SAMBA_DECL}" \
     && grep -qE '^containerfile: dxp4800-samba\.Containerfile$' "${SAMBA_DECL}" \
     && grep -qE '^base_pin: base-forky\.pin$' "${SAMBA_DECL}" \
     && grep -qE '^user: 0$' "${SAMBA_DECL}" \
     && grep -qE '^USER 0$' "${SAMBA_CF}" \
     && grep -qE '^HEALTHCHECK NONE$' "${SAMBA_CF}" \
-    && grep -qF 'samba-ad-dc=2:4.25.3' "${SAMBA_CF}" \
-    && grep -qF 'capabilities_max: [NET_BIND_SERVICE, NET_ADMIN, SYS_ADMIN]' "${SAMBA_DECL}" \
-    && grep -qF -- '--cap-add SYS_ADMIN' tools/build-tool-images.sh \
+    && grep -qF 'samba=2:4.25.3+dfsg-1' "${SAMBA_CF}" \
+    && grep -qF 'capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, NET_ADMIN]' "${SAMBA_DECL}" \
+    && ! grep -qE '^capabilities_max:.*SYS_ADMIN' "${SAMBA_DECL}" \
     && grep -qF 'DXP4800_SAMBA_SMOKE=1' tools/build-tool-images.sh \
     && grep -qF '*SMOKE-OK*)' tools/build-tool-images.sh; then
-    ok "samba is a built AD DC (forky base, root by model, smoke proven)"
+    ok "samba is a standalone member (forky base, measured caps, smoke proven)"
 else
     bad "samba declaration/Containerfile/build wiring is incomplete"
 fi
-if [[ "$(grep -E '^FROM ' tools/tool-images/dxp4800-samba.Containerfile)" \
-    == "FROM $(grep -E '^DEBIAN_FORKY_IMAGE=' tools/tool-images/base-forky.pin | cut -d= -f2)" ]]; then
-    ok "samba Containerfile FROM equals the forky base pin"
+if grep -qE '^version: 1\.2[0-9]+\.[0-9]+-p[0-9]+$' "${KDC_DECL}" \
+    && grep -qE '^containerfile: dxp4800-kdc\.Containerfile$' "${KDC_DECL}" \
+    && grep -qE '^base_pin: base-forky\.pin$' "${KDC_DECL}" \
+    && grep -qE '^user: 0$' "${KDC_DECL}" \
+    && grep -qE '^USER 0$' "${KDC_CF}" \
+    && grep -qE '^HEALTHCHECK NONE$' "${KDC_CF}" \
+    && grep -qE '^capabilities_max: \[NET_BIND_SERVICE\]$' "${KDC_DECL}" \
+    && grep -qF 'krb5-kdc=1.22.3-1' "${KDC_CF}" \
+    && grep -qF 'DXP4800_KDC_SMOKE=1' tools/build-tool-images.sh \
+    && grep -qF '*SMOKE-OK*)' tools/build-tool-images.sh; then
+    ok "kdc is an independent app (forky base, NET_BIND_SERVICE only, smoke proven)"
 else
-    bad "samba Containerfile FROM does not equal base-forky.pin"
+    bad "kdc declaration/Containerfile/build wiring is incomplete"
+fi
+if [[ "$(grep -E '^FROM ' "${SAMBA_CF}")" \
+    == "FROM $(grep -E '^DEBIAN_FORKY_IMAGE=' tools/tool-images/base-forky.pin | cut -d= -f2)" \
+    && "$(grep -E '^FROM ' "${KDC_CF}")" \
+    == "FROM $(grep -E '^DEBIAN_FORKY_IMAGE=' tools/tool-images/base-forky.pin | cut -d= -f2)" ]]; then
+    ok "samba+kdc Containerfiles FROM equal the forky base pin"
+else
+    bad "samba/kdc Containerfile FROM does not equal base-forky.pin"
 fi
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'sha256sum -c' "wsdd2 deb is hash-verified before install"
-check_grep tools/tool-images/dxp4800-samba-dc.sh 'GROUPS_' "entrypoint parses the GROUPS_ contract (dashed usernames included)"
+if grep -qE '^[[:space:]]+python3-samba([=[:space:]]|$)' tools/tool-images/dxp4800-samba.Containerfile; then
+    bad "samba image installs python3-samba (member server must stay interpreter-free)"
+else
+    ok "samba image has no python3-samba (member server uses no samba-tool)"
+fi
+check_grep tools/tool-images/dxp4800-samba.sh 'GROUPS_' "entrypoint parses the GROUPS_ contract (dashed usernames included)"
+check_grep rust/dxp4800-outbox/src/lib.rs 'CORRUPT record' "outbox reports corrupt records loudly (minor)"
+check_grep rust/dxp4800-site/src/fetch.rs '\.site-sha write failed' "fetch fails loud when the SHA marker cannot be written (minor)"
+check_grep updater/update.sh 'UKI read-back hash verified' "updater verifies installed UKI bytes by hash (minor)"
 # Declared-only apps carry the contract without a local build.
 DECLARED_ONLY_JOBS="versitygw"
 for tool_job in ${DECLARED_ONLY_JOBS}; do
@@ -2818,19 +2915,25 @@ check_grep rust/dxp4800-site/tests/schema.rs 'placeholder digest' "example-in-ra
 check_grep tools/tool-images/dxp4800-iscsi.Containerfile 'targetcli", "/iscsi", "ls"' "iscsi HEALTHCHECK probes the LIO plane"
 check_grep tools/tool-images/dxp4800-smart.Containerfile 'HEALTHCHECK NONE' "smart HEALTHCHECK explicitly opts out (oneshot)"
 check_grep tools/tool-images/dxp4800-borg.Containerfile 'HEALTHCHECK NONE' "borg HEALTHCHECK explicitly opts out (oneshot)"
-# No repo-wide scanner exemption may exist. The canonical config waiver
-# is the path-scoped .trivyignore.yaml (DS-0002 for the samba
-# Containerfile); the plain .trivyignore exists only because the shared
-# linter service copies but cannot pass the YAML form. Enforce that every
-# rule in the plain file is path-scoped and reasoned in the YAML, so it
-# can never widen the waiver. trivy.yaml/yml stays refused.
-if [[ -f trivy.yaml ]] || [[ -f trivy.yml ]]; then
-    bad "trivy.yaml present (scan settings belong to the linter service)"
+# Scanner waivers are YAML-only (review-1 item-9): a plain /.trivyignore
+# is forbidden, and trivy.yaml MUST point at .trivyignore.yaml so the
+# shared linter service (which copies trivy.yaml + the YAML ignore into
+# its workspace) reads the same rules. Every entry carries id, a
+# paths/purls scope, a statement, and an expiry.
+if [[ -f .trivyignore ]]; then
+    bad "plain .trivyignore present (waivers must be YAML + trivy.yaml)"
 else
-    ok "no trivy.yaml override"
+    ok "no plain .trivyignore (YAML waiver is canonical)"
+fi
+if [[ -f trivy.yaml ]] \
+    && grep -qE '^ignorefile: \.trivyignore\.yaml$' trivy.yaml; then
+    ok "trivy.yaml points at the path-scoped .trivyignore.yaml"
+else
+    bad "trivy.yaml missing or not pointing at .trivyignore.yaml"
 fi
 if python3 - <<'PYEOF'
 import sys
+from datetime import datetime, timezone
 import yaml
 path = ".trivyignore.yaml"
 try:
@@ -2840,43 +2943,40 @@ except FileNotFoundError:
     print(f"missing {path}")
     sys.exit(1)
 entries = (doc.get("misconfigurations") or []) + (doc.get("vulnerabilities") or [])
+if not entries:
+    print(f"{path}: no entries")
+    sys.exit(1)
 for entry in entries:
-    if not entry.get("id") or not entry.get("paths") or not entry.get("statement"):
-        print(f"{path}: entry without id+paths+statement: {entry}")
+    if not entry.get("id") or not entry.get("statement"):
+        print(f"{path}: entry without id+statement: {entry}")
+        sys.exit(1)
+    if not entry.get("paths") and not entry.get("purls"):
+        print(f"{path}: entry without a paths/purls scope: {entry}")
+        sys.exit(1)
+    stamp = entry.get("expired_at")
+    if not stamp:
+        print(f"{path}: entry without expired_at: {entry}")
+        sys.exit(1)
+    try:
+        expiry = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        print(f"{path}: expired_at is not RFC3339: {stamp!r}")
+        sys.exit(1)
+    if expiry <= datetime.now(timezone.utc):
+        print(f"{path}: waiver expired at {stamp}: {entry.get('id')}")
         sys.exit(1)
 print(f"scoped waiver entries: {len(entries)}")
 PYEOF
 then
-    ok "path-scoped .trivyignore.yaml entries carry id+paths+statement"
+    ok "path-scoped YAML waivers carry id+scope+statement+future expiry"
 else
-    bad ".trivyignore.yaml is missing or has an unscoped/unreasoned entry"
+    bad ".trivyignore.yaml is missing or has an unscoped/unreasoned/expired entry"
 fi
-if python3 - <<'PYEOF'
-import sys
-import yaml
-with open(".trivyignore.yaml") as fh:
-    doc = yaml.safe_load(fh) or {}
-scoped = {e.get("id") for e in (doc.get("misconfigurations") or []) if e.get("paths") and e.get("statement")}
-try:
-    plain = open(".trivyignore").read().splitlines()
-except FileNotFoundError:
-    print("missing .trivyignore (linter-service fallback)")
-    sys.exit(1)
-rules = [line.strip() for line in plain if line.strip() and not line.lstrip().startswith("#")]
-if not rules:
-    print(".trivyignore has no rules")
-    sys.exit(1)
-for rule in rules:
-    if rule not in scoped:
-        print(f".trivyignore rule {rule} is not path-scoped in .trivyignore.yaml")
-        sys.exit(1)
-print(f"plain fallback rules: {rules} (all path-scoped)")
-PYEOF
-then
-    ok "plain .trivyignore is only a fallback for path-scoped YAML waivers"
-else
-    bad ".trivyignore widens a waiver beyond the path-scoped YAML"
-fi
+# Waivers usable AND gated: every scan_waivers entry must carry a rule +
+# a reason (shape-checked here). `scan_waivers` remains the mechanism for
+# image-CVE waivers rendered by the app-images workflow; config
+# misconfigurations use the YAML above. The two are not interchangeable
+# and the declarations carry no image-CVE waivers today.
 # Waivers usable AND gated: every scan_waivers entry must carry a rule +
 # a reason (shape-checked here), the renderer stays deterministic, and
 # every rendered rule line traces to a declared waiver (no side-channel
@@ -2944,10 +3044,22 @@ fi
 if command -v trivy >/dev/null 2>&1; then
     if trivy config --skip-check-update --skip-version-check --disable-telemetry \
             --quiet --format table --exit-code 1 \
-            --ignorefile "${REPO_ROOT}/.trivyignore.yaml" tools/tool-images/ >/tmp/dxp4800-trivy-apps.txt 2>&1; then
-        ok "trivy green on tool images with the path-scoped ignorefile"
+            tools/tool-images/ >/tmp/dxp4800-trivy-apps.txt 2>&1; then
+        ok "trivy green on tool images via trivy.yaml -> .trivyignore.yaml"
     else
         bad "trivy flags tool images (see /tmp/dxp4800-trivy-apps.txt)"
+    fi
+    # Scope control: from a directory without trivy.yaml the same scan
+    # MUST report the waived findings, so the YAML waiver cannot silently
+    # widen to a repo-wide exemption.
+    if ( cd /tmp && trivy config --skip-check-update --skip-version-check \
+            --disable-telemetry --quiet --format table --exit-code 1 \
+            "${REPO_ROOT}/tools/tool-images/" >/tmp/dxp4800-trivy-scope.txt 2>&1 ); then
+        bad "trivy scope control passed (waiver is not path-scoped)"
+    elif grep -q 'DS-0002' /tmp/dxp4800-trivy-scope.txt; then
+        ok "trivy scope control still flags DS-0002 without the config (path scope proven)"
+    else
+        bad "trivy scope control failed for the wrong reason (see /tmp/dxp4800-trivy-scope.txt)"
     fi
     if trivy config --skip-check-update --skip-version-check --disable-telemetry \
             --quiet --format table --exit-code 1 \

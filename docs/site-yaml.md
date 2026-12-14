@@ -86,45 +86,49 @@ that looks like a plaintext secret (fail-closed: nothing changes).
 | smart | job | none (devices/network/caps fixed; thresholds under `maintenance.smart`) |
 | iscsi | service | none (zvol path, user, exec, network fixed; IQN/ACL/CHAP via `secrets_ref`) |
 | borg | job | `source_dirs` (string-list under `/mnt/`) |
-| samba | service | `realm`, `domain`, `server_fqdn`, `dns_forwarder`, `ntlm_auth`, `state_host_path`, `share_host_path`, `share_guest_path`, `share_users`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size` |
+| samba | service | `realm`, `domain`, `server_fqdn`, `ntlm_auth`, `state_host_path`, `keytab_host_dir`, `share_host_path`, `share_guest_path`, `share_users`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size` |
+| kdc | service | `realm`, `server_fqdn`, `state_host_path`, `keytab_host_dir` |
 
 Real host paths enter as param VALUES (e.g. `share_host_path:
 /mnt/tank/share`), never as raw `Volume=` strings — the generator
 renders `Volume=` from the declaration template + the validated path.
-Guest paths, the AD listen surface (host network: 53/88/135/139/389/
-445/464/636/3268/3269), the user (root inside the DC's container) and
-the share template are fixed in the declaration.
+Guest paths, the SMB/discovery listen surface (host network: 139/445,
+mDNS 5353, WSD 3702/5355), the user and the share template are fixed in
+the declaration. The KDC owns port 88 in its own declaration.
 
 App-specific rendering (fail-closed when the app is enabled):
 
 - samba renders `samba/dxp4800-shares.conf` from
   `site-services/samba/shares.conf.tmpl` with the validated share
-  params; any leftover `@SMB_*@` aborts. The AD `smb.conf` itself is
-  generated once inside the DC state volume (the entrypoint includes
-  the rendered shares file), so YAML never carries authentication or
-  AD internals. Accounts come from the decrypted `samba.env`
-  (`ACCOUNT_`/`UID_`/`GROUP_`/`GROUPS_` + `SAMBA_ADMIN_PASS`); the file
-  is mounted read-only because usernames such as `tm-user` contain a
-  dash that systemd's `EnvironmentFile` cannot export.
+  params; any leftover `@SMB_*@` aborts. The member `smb.conf` itself
+  is written inside the state volume by the entrypoint (it includes the
+  rendered shares file), so YAML never carries authentication
+  internals. Accounts come from the decrypted `samba.env`
+  (`ACCOUNT_`/`UID_`/`GROUP_`/`GROUPS_`); the file is mounted read-only
+  because usernames such as `tm-user` contain a dash that systemd's
+  `EnvironmentFile` cannot export.
 
-### Samba AD DC (Local KDC) — operational prerequisites
+### KDC + standalone Samba member — operational prerequisites
 
-`samba` is a Samba 4 AD DC, not a standalone file server: the NAS is the
-KDC/LDAP/DNS for the realm and serves the shares from the same DC.
+`samba` is a standalone member server, not an AD DC. The independent
+`kdc` app is the realm authority; there is no LDAP, AD DNS zone, SYSVOL
+or GPO.
 
-- `realm` / `domain` / `server_fqdn` are baked into the domain database
-  at the one-time provision and cannot change without wiping
-  `state_host_path`. The entrypoint refuses a mismatching state volume.
+- `realm` / `server_fqdn` must match in both declarations. The KDC
+  records them in `state_host_path` at the one-time realm creation and
+  refuses a mismatch; `domain` is the Samba workgroup.
+- Start/enable the KDC first: it exports `nas.keytab` into
+  `keytab_host_dir`; Samba mounts that directory read-only and refuses
+  to start while the keytab is missing.
 - Kerberos is the only SMB authentication by default
-  (`ntlm_auth: disabled`). Domain clients must obtain a TGT (macOS: bind
-  to the AD, or `kinit`) — password-only clients such as iOS
-  Files.app need `ntlm_auth: ntlmv2-only`, which the site can set
-  explicitly. NTLMv1 is never accepted.
-- Clients must use the NAS as their DNS (DHCP or manual) so the AD SRV
-  records resolve; Samba's internal DNS answers the realm on the LAN
-  address (systemd-resolved keeps 127.0.0.53).
-- `state_host_path` is the domain: ZFS snapshots + `samba-tool domain
-  backup` are the backup plan. Losing it loses every joined client.
+  (`ntlm_auth: disabled`). Clients need the realm in `/etc/krb5.conf`
+  and a TGT (`kinit`); macOS must be AD-bound or kinit'd. iOS Files.app
+  and non-joined Windows need `ntlm_auth: ntlmv2-only` explicitly.
+  NTLMv1 is never accepted.
+- Back up BOTH `state_host_path` volumes (realm DB/master key and Samba
+  passdb) plus `keytab_host_dir`. Losing the realm DB loses every
+  client's tickets; losing the keytab breaks SMB until the KDC exports
+  it again.
 - avahi (Finder) and wsdd2 (Windows) advertise the share automatically;
   Time Machine uses the `TimeMachine` share with the fruit VFS.
 - iscsi mounts the in-image `/usr/libexec/dxp4800/iscsi-apply` as

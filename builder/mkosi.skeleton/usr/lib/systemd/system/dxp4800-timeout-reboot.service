@@ -9,11 +9,13 @@
 # process itself, no manager job involved): with no root mounted
 # there is nothing to shut down, and an orderly reboot.target
 # transition inside a rootless initrd is exactly the kind of queued
-# job already proven losable. The console echo is the audit trail.
+# job already proven losable. The shared helper applies the review-1
+# item-1 terminal condition (counted boots only, capped, sync first) and
+# writes the audit trail to the console.
 [Unit]
 Description=DXP4800 Plus unmanned reboot on unmountable root
 DefaultDependencies=no
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/sh -c 'echo "dxp4800: unmanned timeout reboot (root never appeared)" > /dev/console; exec /usr/bin/systemctl reboot --force --force'
+ExecStart=/usr/libexec/dxp4800/emergency-reboot timeout

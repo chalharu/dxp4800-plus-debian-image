@@ -24,6 +24,7 @@ pub const DECLARATION_FILE: &str = "declaration.sha";
 pub const APPS_FILE: &str = "apps.json";
 pub const PENDING_BASE_FILE: &str = "pending-base.json";
 pub const REJECTED_BASE_FILE: &str = "rejected-base.json";
+pub const MOUNTPOINTS_APPLIED_FILE: &str = "mountpoints-applied.json";
 pub const TZ_REZONE_PENDING_FILE: &str = "tz-rezone-pending.json";
 
 pub const TZ_STATIC_WALLCLOCK_TIMERS: &[&str] = &[
@@ -914,6 +915,43 @@ fn converge(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    // Review-1 item-4: changing only storage.mountpoints must still get the
+    // skeleton baked into the slot. A sealed slot cannot grow directories at
+    // runtime, so compare the declaration with the last VERIFIED bake and
+    // force a same-release redeploy when it differs or a declared directory
+    // is absent. (Production is always strict; the explicit hook lets the
+    // fixture exercise the same path without root.)
+    let verify_mountpoints =
+        !allow_env() || std::env::var("DXP4800_VERIFY_MOUNTPOINTS").as_deref() == Ok("1");
+    let applied_mountpoints: Vec<String> = read_state(paths, MOUNTPOINTS_APPLIED_FILE)
+        .and_then(|v| {
+            v.get("mountpoints").and_then(Value::as_array).map(|l| {
+                let mut found: Vec<String> = l
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                found.sort();
+                found
+            })
+        })
+        .unwrap_or_default();
+    let mountpoints_changed = verify_mountpoints
+        && !slot_mountpoints.is_empty()
+        && !applied_mountpoints.is_empty()
+        && applied_mountpoints != slot_mountpoints;
+    let mountpoints_missing = verify_mountpoints
+        && slot_mountpoints
+            .iter()
+            .any(|p| !std::path::Path::new(p).is_dir());
+    if verify_mountpoints && (mountpoints_changed || mountpoints_missing) {
+        let n = format!(
+            "storage.mountpoints need a slot bake (applied {:?}, want {:?}, missing={mountpoints_missing}); forcing a same-release redeploy of {want_release}",
+            applied_mountpoints, slot_mountpoints
+        );
+        log(&n);
+        note(receipt, &n);
+    }
     if pending_action == Some("waiting")
         && norm_release(Some(&want_release)) == norm_release(Some(&pending_release))
         && pending_tz.as_deref() == data.pointer("/system/timezone").and_then(Value::as_str)
@@ -946,6 +984,9 @@ fn converge(
         } else {
             base_action = "deploy";
         }
+    }
+    if base_action == "none" && verify_mountpoints && (mountpoints_changed || mountpoints_missing) {
+        base_action = "deploy";
     }
     receipt.insert(
         "base_action".to_string(),

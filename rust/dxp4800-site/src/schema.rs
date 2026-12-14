@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 pub const SCHEMA_VERSION: u64 = 1;
 
-pub const KNOWN_APPS: &[&str] = &["smart", "iscsi", "borg", "samba", "versitygw"];
+pub const KNOWN_APPS: &[&str] = &["smart", "iscsi", "borg", "samba", "kdc", "versitygw"];
 pub const KNOWN_NETWORKS: &[&str] = &["none", "host", "pasta"];
 pub const ZERO_DIGEST: &str =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";

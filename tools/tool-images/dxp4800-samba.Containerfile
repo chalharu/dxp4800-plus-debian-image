@@ -1,72 +1,72 @@
-# Samba 4 AD DC (the site's Local KDC) + file server, on Debian forky-slim.
+# Standalone Samba member server + file shares, on Debian forky-slim.
 #
-# Replaces the alpha.13/alpha.15 ServerContainers mirror: that image is a
-# standalone server (`server role = standalone`), so SMB authentication is
-# NTLMv2 and there is no KDC at all. This image provisions an Active
-# Directory domain and serves its shares from the same DC, so domain
-# clients authenticate with Kerberos (NTLM is disabled by default) and
-# Time Machine/macOS flows ride the RFC 2307 uid/gid mapping.
+# Authentication (review-1 item-9): the site's MIT KDC is a separate app.
+# This image is NOT an AD DC: `security = user`, `server role =
+# standalone server`, `kerberos method = dedicated keytab`. It validates
+# cifs/<fqdn> service tickets from the mounted keytab; there is no LDAP,
+# AD DNS zone, SYSVOL or GPO. NTLM is disabled by default.
 #
-# Version: Debian forky packages Samba 4.25.3 (the newest stable series;
-# trixie still has 4.22.11). The Samba suite (samba*, smbclient) is
-# pinned exactly so a forky point-release cannot float the DC's version
-# in; the surrounding tools (avahi/dbus/iproute2/krb5) intentionally
-# float with the pinned base digest -- they are unrelated to the DC and
-# forky moves too often for exact pins to be maintainable.
+# Version: Debian forky packages Samba 4.25.3 (trixie has 4.22.11). The
+# Samba suite is pinned exactly. python3-samba is deliberately NOT
+# installed (it is only a Recommends): the member server does not use
+# samba-tool, so this image carries no Python interpreter.
 #
-# Least privilege: the DC needs the AD ports (53/88/135/139/389/445/464/
-# 636/3268/3269), so it runs with host networking, root inside the
-# container (Samba's own privilege model) and only NET_BIND_SERVICE +
-# NET_ADMIN (WSD/LLMNR multicast for wsdd2) + SYS_ADMIN (Samba stores
-# sysvol NT ACLs in security.NTACL xattrs, which the kernel gates on
-# CAP_SYS_ADMIN; documented in the app declaration). No --privileged, no host devices, no host mounts beyond
-# the declared volumes.
+# Test-only KDC: krb5-kdc/krb5-admin-server are installed so the
+# build-time `--smoke` can provision a throwaway MIT realm and prove a
+# real Kerberos SMB session against this image's smbd. The production
+# entrypoint never starts a KDC; the production KDC is
+# dxp4800-kdc.Containerfile. (This is why the packages are in the final
+# layer rather than hidden in a build stage: the published image is the
+# image that was smoke-tested.)
 #
-# wsdd2 is not in forky anymore (forky ships the Python `wsdd` instead);
-# the Debian trixie package is a leaf C binary (Depends: ksmbd-tools |
-# samba, libc6), so it is fetched by hash and installed explicitly. The
-# SHA256 is pinned here; a new trixie package requires a reviewed bump.
+# Least privilege (measured, review-1 item-9):
+#   - NET_BIND_SERVICE: 139/445 and mDNS 5353 are privileged ports.
+#   - SETUID/SETGID: smbd switches to each share user's uid/gid. Without
+#     them smbd aborts at startup (proved with capsh --drop).
+#   - NET_ADMIN: wsdd2's multicast discovery (Windows browsing). SMB and
+#     Kerberos themselves do not need it.
+#   SYS_ADMIN/NET_RAW/DAC_OVERRIDE/CHOWN/FOWNER are NOT granted: dropping
+#   them still passed Kerberos login + share read/write with fruit and
+#   streams_xattr (capsh reproduction). The image runs as root because
+#   smbd exits 1 when started as a non-root uid even with
+#   SETUID/SETGID (measured); the DS-0002 waiver is path-scoped to this
+#   file in .trivyignore.yaml.
 FROM docker.io/library/debian:forky-slim@sha256:d337dc50fa1d5493005d8356c64244e64ec221f72204033e93a62845f2358b05
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
         samba=2:4.25.3+dfsg-1 \
-        samba-ad-dc=2:4.25.3+dfsg-1 \
-        samba-ad-provision=2:4.25.3+dfsg-1 \
         samba-common-bin=2:4.25.3+dfsg-1 \
-        python3-samba=2:4.25.3+dfsg-1 \
         smbclient=2:4.25.3+dfsg-1 \
-        krb5-user \
+        krb5-user=1.22.3-1 \
+        krb5-kdc=1.22.3-1 \
+        krb5-admin-server=1.22.3-1 \
         avahi-daemon \
         avahi-utils \
         dbus \
         iproute2 \
         procps \
+        acl \
+        attr \
+        curl \
         ca-certificates \
-    && python3 -c 'import urllib.request; urllib.request.urlretrieve("https://deb.debian.org/debian/pool/main/w/wsdd2/wsdd2_1.8.7+dfsg-1.2_amd64.deb", "/tmp/wsdd2.deb")' \
+    && curl -fsSL -o /tmp/wsdd2.deb "https://deb.debian.org/debian/pool/main/w/wsdd2/wsdd2_1.8.7+dfsg-1.2_amd64.deb" \
     && echo "409bb6849587b4aac4fe3ad7873ebebb79472f4d0a90cca451d115adfd0dbaa6  /tmp/wsdd2.deb" | sha256sum -c - \
     && apt-get install -y --no-install-recommends /tmp/wsdd2.deb \
     && rm -f /tmp/wsdd2.deb \
     && rm -rf /var/lib/apt/lists/*
-COPY dxp4800-samba-dc.sh /usr/local/sbin/dxp4800-samba-dc
-RUN chmod 0755 /usr/local/sbin/dxp4800-samba-dc \
+COPY dxp4800-samba.sh /usr/local/sbin/dxp4800-samba
+RUN chmod 0755 /usr/local/sbin/dxp4800-samba \
     && mkdir -p /var/lib/samba /etc/samba \
     && chmod 0700 /var/lib/samba
-# Samba's own privilege model: the DC runs as root inside the container
-# (the Debian samba-ad-dc unit has no User= either: the DC owns the KDC
-# keys, binds the AD ports and sets sysvol NT ACLs). This is an inherent
-# property of the workload: the DS-0002 waiver lives in the repository
-# .trivyignore.yaml (path-scoped to this file; passed to the static gate
-# with --ignorefile), and the plain .trivyignore carries it to the shared
-# linter service, which cannot pass the YAML form. hadolint's own DL3002
-# exception is inline below.
+# Samba's own privilege model: smbd must start as root to switch to each
+# share user's uid (a non-root start exits 1 even with SETUID/SETGID).
 # hadolint ignore=DL3002
 USER 0
-EXPOSE 53 88 135 139 389 445 464 636 3268 3269
-# No in-container probe: every observable is authenticated (LDAP/Kerberos/
-# SMB), so a fake liveness check would assert nothing. Liveness is the
-# Quadlet unit (Restart=always) plus the build-time `--smoke` proof, which
-# provisions a throwaway domain and proves kinit + Kerberos SMB + NTLM
-# refusal. The site's monthly SMB checks cover the running host.
+EXPOSE 139 445
+# No in-container liveness probe: every observable is an authenticated
+# SMB exchange. Liveness is the Quadlet unit (Restart=always) plus the
+# build-time smoke (kinit + Kerberos SMB + NTLM refusal + discovery).
 HEALTHCHECK NONE
-ENTRYPOINT ["/usr/local/sbin/dxp4800-samba-dc"]
+ENTRYPOINT ["/usr/local/sbin/dxp4800-samba"]

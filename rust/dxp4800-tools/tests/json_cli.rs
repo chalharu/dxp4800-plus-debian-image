@@ -139,6 +139,7 @@ fn record_gate_appends_sorted_capped_records() {
     );
     envs.insert("GATE_SCHEDULED", "1");
     envs.insert("GATE_GRACE", "30");
+    envs.insert("GATE_BOOT_ID", "boot-abc");
     assert_eq!(
         run(&["record-gate", &log.to_string_lossy()], &envs, None).0,
         0
@@ -168,6 +169,7 @@ fn record_gate_appends_sorted_capped_records() {
     assert!(first["pools"].get("badline").is_none());
     assert_eq!(first["auto_reboot_scheduled"], true);
     assert_eq!(first["grace_secs"], 30);
+    assert_eq!(first["boot_id"], "boot-abc");
     let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
     assert!(second["slot"].is_null());
     assert!(second["tries_remaining"].is_null());

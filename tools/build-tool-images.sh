@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Build, smoke-test and save the tool images (smart/iscsi/borg/samba).
+# Build, smoke-test and save the tool images (smart/iscsi/borg/samba/kdc).
 #
 # Usage:
 #   tools/build-tool-images.sh [--version X.Y.Z[-suffix]] [--output-dir DIR]
 #                              [--builder podman|docker] [--roundtrip] [--dry-run]
-#                              [--only smart|iscsi|borg|samba] [--push]
+#                              [--only smart|iscsi|borg|samba|kdc] [--push]
 #
 # The Containerfiles live next to this script (tools/tool-images/); the
 # shared base pin (base.pin) is the digest anchor, except samba, which
@@ -94,11 +94,11 @@ case "${BUILDER}" in
     *) echo "error: --builder must be podman or docker" >&2; exit 2 ;;
 esac
 
-JOBS="smart iscsi borg samba"
+JOBS="smart iscsi borg samba kdc"
 if [[ -n "${ONLY}" ]]; then
     case "${ONLY}" in
-        smart|iscsi|borg|samba) JOBS="${ONLY}" ;;
-        *) echo "error: --only must be smart, iscsi, borg or samba" >&2; exit 2 ;;
+        smart|iscsi|borg|samba|kdc) JOBS="${ONLY}" ;;
+        *) echo "error: --only must be smart, iscsi, borg, samba or kdc" >&2; exit 2 ;;
     esac
 fi
 
@@ -122,16 +122,24 @@ smoke_probe() {
     # SYS_ADMIN for security.NTACL xattrs, exactly as the Quadlet grants
     # them. The state dir is a tmpfs so the run does not depend on the
     # image layer's xattr support (production mounts a real volume there).
-    [[ "${job}" == "samba" ]] && cap_args=(--cap-add NET_ADMIN --cap-add SYS_ADMIN --tmpfs /var/lib/samba)
+    # samba (review-1 item-9): prove the measured minimal set, not the
+    # host's default capability bundle. SYS_ADMIN is deliberately gone.
+    [[ "${job}" == "samba" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add NET_ADMIN)
+    # kdc: only port 88 is privileged.
+    [[ "${job}" == "kdc" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE)
     case "${job}" in
         smart) out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" || rc=$? ;;
         borg)  out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" || rc=$? ;;
         iscsi) out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" targetcli --version 2>&1)" || rc=$? ;;
         samba)
-            # Provisions a throwaway AD domain inside this throwaway
-            # container and proves kinit + Kerberos-only SMB + NTLM
-            # refusal; the guard env keeps it off a live DC.
+            # Throwaway MIT KDC + keytab + Kerberos-only SMB + NTLM
+            # refusal + fruit read/write + discovery; the guard keeps it
+            # off a live server.
             out="$("${BUILDER}" run --rm "${cap_args[@]}" -e DXP4800_SAMBA_SMOKE=1 "${img}" --smoke 2>&1)" || rc=$?
+            ;;
+        kdc)
+            # Throwaway realm + kinit + TGT + service keytab read-back.
+            out="$("${BUILDER}" run --rm "${cap_args[@]}" -e DXP4800_KDC_SMOKE=1 "${img}" --smoke 2>&1)" || rc=$?
             ;;
     esac
     printf '%s\n' "${out}"
@@ -144,6 +152,7 @@ smoke_probe() {
         borg:*borg*) : ;;
         iscsi:*targetcli*) : ;;
         samba:*SMOKE-OK*) : ;;
+        kdc:*SMOKE-OK*) : ;;
         *) echo "error: smoke probe failed for ${img} (unexpected output above)" >&2; return 1 ;;
     esac
     echo "smoke OK: ${img}"
@@ -159,7 +168,7 @@ healthcheck_kept() {
     local job="$1" img="$2" inspect=""
     inspect="$("${BUILDER}" image inspect "${img}" 2>/dev/null || echo "")"
     case "${job}" in
-        smart|borg|samba)
+        smart|borg|samba|kdc)
             # explicit NONE: nothing to preserve
             echo "healthcheck: ${img} -> NONE by design (oneshot)"
             ;;
@@ -190,7 +199,8 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
             smart) echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect smartctl)" ;;
             borg)  echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect borg)" ;;
             iscsi) echo "  [dry-run] ${BUILDER} run --rm --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN localhost/dxp4800-${job}:1 targetcli --version (expect targetcli; production caps for the lockfile)" ;;
-            samba) echo "  [dry-run] ${BUILDER} run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN --tmpfs /var/lib/samba -e DXP4800_SAMBA_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (provision + kinit + Kerberos SMB + NTLM refusal + discovery; expect SMOKE-OK)" ;;
+            samba) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add NET_ADMIN -e DXP4800_SAMBA_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (throwaway KDC + kinit + Kerberos SMB + NTLM refusal + discovery; expect SMOKE-OK)" ;;
+            kdc) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE -e DXP4800_KDC_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (throwaway realm + kinit + keytab; expect SMOKE-OK)" ;;
         esac
     done
     if [[ "${PUSH}" -eq 1 ]]; then
@@ -221,7 +231,7 @@ source "${IMG_DIR}/base-forky.pin"
 : "${DEBIAN_FORKY_IMAGE:?DEBIAN_FORKY_IMAGE missing in tools/tool-images/base-forky.pin}"
 expected_base() {
     case "$1" in
-        samba) printf '%s' "${DEBIAN_FORKY_IMAGE}" ;;
+        samba|kdc) printf '%s' "${DEBIAN_FORKY_IMAGE}" ;;
         *) printf '%s' "${DEBIAN_IMAGE}" ;;
     esac
 }

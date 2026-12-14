@@ -19,16 +19,16 @@ Two models, declared per app in `dxp4800-<name>.app.yaml` (`model:`):
 - `service` — long-running daemon holding a Quadlet unit.
   Declares its listen surface (`ports:`) and probe (`healthcheck:`).
   Examples: `iscsi` (kernel LIO, host network, no published ports),
-  `samba` (AD DC + SMB, host network so the KDC/LDAP/DNS ports are
-  reachable untranslated; no `PublishPort=`).
+  `samba` (standalone SMB member, host network for SMB + discovery; no
+  `PublishPort=`), `kdc` (MIT Kerberos KDC, host network for port 88).
 
 A `job` MUST NOT gain ports or a listener; a `service` MUST declare
 every listen port and a genuine probe (or `none` with a reason when the
 kernel, not the process, is the data plane — iscsi documents this —
-or when every observable is authenticated (LDAP/Kerberos/SMB) so a
-TCP/pid probe would assert nothing — samba documents this, and proves
-the stack with a build-time `--smoke` that provisions a throwaway
-domain and runs kinit + a Kerberos-only SMB session).
+or when every observable is authenticated (Kerberos/SMB) so a TCP/pid
+probe would assert nothing — samba and kdc document this, and prove the
+stack with build-time `--smoke` runs (throwaway realm + kinit + a
+Kerberos-only SMB session / keytab read-back).
 
 ## 2. Declaration (`*.app.yaml`) — what the app side owns
 
@@ -38,16 +38,16 @@ Each `tools/tool-images/dxp4800-<name>.app.yaml` declares:
 | --- | --- |
 | `app` / `version` / `image` / `containerfile` / `base_pin` | identity (GHCR ref `<upstream>-p<patch>`) |
 | `model` | `job` or `service` |
-| `user` | numeric uid the image runs as (`USER <uid>` in the Containerfile, verified by CI; non-root except where the app’s own model requires root inside the container — samba’s AD DC owns the KDC keys and binds the AD ports) |
+| `user` | numeric uid the image runs as (`USER <uid>` in the Containerfile, verified by CI; non-root except where the app’s own model requires root inside the container — the Samba member’s smbd switches users and exits 1 as non-root even with SETUID/SETGID, and the KDC’s Debian unit has no `User=`) |
 | `capabilities_max` | closed upper bound; the runtime grants a subset, never more; `ALL` forbidden |
 | `network` | `{ allow: [...], default: ... }` — fixed set (e.g. smart `[none]`, borg/iscsi/samba `[host]`); the site does NOT choose |
 | `devices` | `{ patterns: [...] }` — fixed host-enumerated globs (smart by-id); the site does NOT list devices |
 | `volumes` | fixed mount templates with `{{param}}` holes (paths come from site params, never raw volume strings) |
-| `ports` | (service only) fixed `PublishPort=` lines; empty for host-network services (samba: the AD ports are documented in `privileges`) |
+| `ports` | (service only) fixed `PublishPort=` lines; empty for host-network services (samba: SMB/discovery ports; kdc: port 88 — documented in `privileges`) |
 | `params` | changeable parameters (see §3) — the ONLY site-overridable surface |
 | `healthcheck` | `none` (job) or exec probe (service) |
 | `smoke` | `{ run, expect }` harmless in-image probe + optional `smoke_caps`; CI executes it on build AND on the reloaded tarball |
-| `privileges` / `scan_waivers` | grants with reasons; waivers live ONLY here (no repo-wide `.trivyignore`) |
+| `privileges` / `scan_waivers` | grants with reasons; `scan_waivers` covers image CVEs rendered by the app-images workflow. Config misconfigurations use the path-scoped `/.trivyignore.yaml` (referenced by `trivy.yaml`), never a repo-wide plain ignore. |
 
 Fixed means fixed: network, devices, capabilities, user, volumes,
 ports and exec entrypoints version with the app (declaration + image),
@@ -130,16 +130,19 @@ Per-app params (alpha.13):
   are fixed by contract; IQN/ACL/CHAP arrive via `secrets_ref`).
 - `borg` (job): `source_dirs` (string-list, each `^/mnt/[A-Za-z0-9_./-]+$`,
   default `[/mnt/tank/backup-src /mnt/tank/containers-data]`).
-- `samba` (service): `realm` / `domain` / `server_fqdn` (immutable AD
-  identity), `dns_forwarder`, `ntlm_auth` (`disabled`|`ntlmv2-only`),
-  `state_host_path` (the AD state volume; holds the KDC keys),
+- `samba` (service): `realm` / `domain` / `server_fqdn` (must match the
+  KDC), `ntlm_auth` (`disabled`|`ntlmv2-only`), `state_host_path`
+  (passdb/tdbsam state), `keytab_host_dir` (shared with the KDC),
   `share_host_path` + `tm_host_path` (each `^/mnt/[A-Za-z0-9_./-]+$`),
   `share_users` (pattern), `tm_user`, `tm_max_size`
-  (pattern `^[0-9]+[GMKT]$`). Guest paths, the AD listen surface, the
-  user and the share template are fixed. Accounts and
-  `SAMBA_ADMIN_PASS` arrive via `secrets_ref`; the decrypted file is
-  mounted read-only and parsed by the entrypoint (dashed usernames
-  cannot be exported by `EnvironmentFile`).
+  (pattern `^[0-9]+[GMKT]$`). Guest paths, the SMB listen surface, the
+  user and the share template are fixed. Accounts arrive via
+  `secrets_ref`; the decrypted file is mounted read-only and parsed by
+  the entrypoint (dashed usernames cannot be exported by
+  `EnvironmentFile`).
+- `kdc` (service): `realm`, `server_fqdn`, `state_host_path` (realm DB +
+  master-key stash), `keytab_host_dir` (shared with Samba). The same
+  account secrets file feeds principals; keytab export is local.
 
 ## 5. Generation (Quadlet / oneshot env)
 
@@ -157,8 +160,9 @@ The converger renders ONLY from declaration + validated site params:
   fixed, plus validated params.
 - samba additionally renders `samba/dxp4800-shares.conf` from the
   template with the validated share params (leftover placeholder =
-  fail-closed); the AD `smb.conf` is provisioned into the state volume
-  by the image entrypoint and includes that file.
+  fail-closed); the member `smb.conf` is written by the image
+  entrypoint and includes that file. The KDC app has no rendered
+  shares; it exports `nas.keytab` into the declared keytab directory.
 
 ## 6. CI enforcement
 
@@ -166,10 +170,12 @@ The converger renders ONLY from declaration + validated site params:
   built image `USER` equals the declaration `user`, the smoke probe
   passes (with `smoke_caps` when declared), and the healthcheck
   metadata survived the build (docker format). samba’s smoke is the
-  destructive `--smoke`: provision a throwaway AD domain inside the
-  build container, then prove kinit, a Kerberos-only SMB session and
-  NTLM refusal (`SMOKE-OK`). Trivy scans the saved tarball before it
-  is pushed, with the declaration waivers.
+  destructive `--smoke`: provision a throwaway MIT KDC + keytab, prove
+  kinit, a Kerberos-only SMB session, NTLM refusal and a fruit read/write
+  (`SMOKE-OK`); kdc’s smoke proves realm + kinit + keytab read-back.
+  Trivy scans the saved tarball before it is pushed, with the
+  declarations’ image-CVE waivers; config waivers are the path-scoped
+  YAML file, not `scan_waivers`.
 - Example in-range: the static gate validates
   `config/site.yaml.example` `apps[].params` against the declarations
   (unknown key / out-of-range / secret-like = FAIL).

@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Unmanned emergency reboot with a terminal condition (alpha.15 review-1
+# item-1).
+#
+# The alpha.15 drop-in rebooted unconditionally on every emergency. That
+# recovers a counted boot (the loader consumes an attempt and falls back),
+# but it loops forever on a blessed/uncounted slot that is permanently
+# broken, and it ignores the case where both slots are bad. This helper
+# only reboots when recovery is possible and stops with a loud console
+# message otherwise:
+#
+#   * counted boot (systemd-boot LoaderBootCountPath efivar present):
+#     reboot, at most DXP4800_EMERGENCY_MAX_REBOOTS times per failure
+#     episode. The counter lives on /persist (or /efi) when either is
+#     mounted, so it survives the reboot; boot-complete clears it after a
+#     healthy boot.
+#   * uncounted (blessed) boot, or the cap reached: DO NOT reboot. Print a
+#     terminal message to the console and exit 0, leaving the emergency
+#     shell (root is locked by design; the serial log is the actionable
+#     trace). This ends both the permanently-broken blessed slot loop and
+#     the both-slots-broken loop (after each slot's counter is exhausted
+#     the loader lands here).
+#
+# Before rebooting it syncs (the counter write is the durable fact; a
+# best-effort sync is honest, unlike the previous "nothing worth syncing"
+# comment).
+#
+# Modes: emergency (emergency.service ExecStartPre), timeout
+# (dxp4800-timeout-reboot.service).
+#
+# Test hooks (host fixtures only): DXP4800_EMERGENCY_COUNTED=0|1,
+# DXP4800_EMERGENCY_STATE_DIR, DXP4800_EMERGENCY_MOUNTINFO,
+# DXP4800_EMERGENCY_SYSTEMCTL, DXP4800_EMERGENCY_CONSOLE,
+# DXP4800_EMERGENCY_MAX_REBOOTS.
+set -u
+
+MODE="${1:-emergency}"
+MAX="${DXP4800_EMERGENCY_MAX_REBOOTS:-5}"
+case "${MAX}" in
+    ''|*[!0-9]*) MAX=5 ;;
+esac
+
+console() {
+    echo "dxp4800: $*" >"${DXP4800_EMERGENCY_CONSOLE:-/dev/console}" 2>/dev/null || true
+}
+
+log() {
+    echo "dxp4800-emergency-reboot: $*"
+    console "$*"
+}
+
+counted() {
+    if [[ -n "${DXP4800_EMERGENCY_COUNTED:-}" ]]; then
+        [[ "${DXP4800_EMERGENCY_COUNTED}" == "1" ]]
+        return
+    fi
+    local efivar="/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+    [[ -s "${efivar}" ]] && [[ "$(stat -c %s "${efivar}" 2>/dev/null || echo 0)" -gt 4 ]]
+}
+
+is_mounted() { # <path>
+    local path="$1" info="${DXP4800_EMERGENCY_MOUNTINFO:-/proc/self/mountinfo}"
+    [[ -r "${info}" ]] || return 1
+    awk -v want="${path}" '$5 == want { found = 1 } END { exit found ? 0 : 1 }' "${info}"
+}
+
+state_dir() {
+    if [[ -n "${DXP4800_EMERGENCY_STATE_DIR:-}" ]]; then
+        printf '%s' "${DXP4800_EMERGENCY_STATE_DIR}"
+        return 0
+    fi
+    if is_mounted /persist; then
+        printf '%s' /persist/dxp4800
+    elif is_mounted /efi; then
+        printf '%s' /efi/dxp4800
+    else
+        return 1
+    fi
+}
+
+terminal() {
+    log "TERMINAL: ${1} — no reboot (prevents an infinite loop); manual recovery is required"
+    exit 0
+}
+
+if ! counted; then
+    terminal "uncounted/blessed boot in ${MODE} emergency (no loader fallback to advance)"
+fi
+
+dir="$(state_dir)" || dir=""
+if [[ -z "${dir}" ]]; then
+    # A counted boot with no persistent state: the loader counter still
+    # bounds the number of attempts, so one reboot is safe; the cap cannot
+    # be tracked across boots, and the loader fallback ends the loop.
+    log "counted boot in ${MODE} emergency; no writable /persist or /efi for the reboot cap (loader counter still bounds fallback)"
+    sync 2>/dev/null || log "warning: sync before reboot failed (continuing)"
+    exec "${DXP4800_EMERGENCY_SYSTEMCTL:-/usr/bin/systemctl}" reboot --force --force
+fi
+
+mkdir -p "${dir}" 2>/dev/null || true
+count_file="${dir}/emergency-reboot-count"
+count=0
+if [[ -r "${count_file}" ]]; then
+    raw="$(cat "${count_file}" 2>/dev/null || echo 0)"
+    case "${raw}" in
+        ''|*[!0-9]*) count=0 ;;
+        *) count="${raw}" ;;
+    esac
+fi
+if (( count >= MAX )); then
+    terminal "emergency reboot cap ${MAX} reached on a counted boot (${count_file})"
+fi
+count=$((count + 1))
+tmp="${count_file}.$$"
+if ! printf '%s\n' "${count}" >"${tmp}" 2>/dev/null || ! mv -f "${tmp}" "${count_file}" 2>/dev/null; then
+    rm -f "${tmp}" 2>/dev/null || true
+    log "warning: cannot persist the reboot counter at ${count_file}"
+fi
+log "${MODE} emergency on a counted boot: reboot ${count}/${MAX} (loader fallback advances)"
+sync 2>/dev/null || log "warning: sync before reboot failed (continuing)"
+exec "${DXP4800_EMERGENCY_SYSTEMCTL:-/usr/bin/systemctl}" reboot --force --force

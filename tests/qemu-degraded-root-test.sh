@@ -140,7 +140,7 @@ SULOGIN_NEEDLE="Give root password"
 # The drop-in's own console audit line: the only proof the initrd unit
 # actually executed the helper (serial shows it even when the reboot
 # that follows kills every other channel).
-UNMANNED_NEEDLE="dxp4800: unmanned emergency reboot"
+UNMANNED_NEEDLE="dxp4800: emergency emergency on a counted boot: reboot"
 POLL_INTERVAL=5
 
 TAR=""; SHA256=""; SIDE="both"; TIMEOUT=600; SSHPORT=2225
@@ -342,6 +342,11 @@ BOOTX64_SRC="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 "${SUDO[@]}" cp "${BOOTX64_SRC}" "${ESPDIR}/EFI/BOOT/BOOTX64.EFI"
 
 # --- 4. test-only intrusions (writable copy only) ------------------------------
+# INTRUSION (review-1 item-5): the deployed fstab's device timeout is
+# rewritten from the production 10s to 90s so the TCG guest does not race
+# device discovery. This changes the production value under test: the
+# submitted 10s is exercised only by the hardware acceptance run, never
+# by this QEMU harness. Everything else is the real updater payload.
 "${SUDO[@]}" mount -o degraded "${APB}" "${WORK}/mnt"
 "${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro false
 "${SUDO[@]}" sed -i 's/x-systemd\.device-timeout=10/x-systemd.device-timeout=90/' \
@@ -491,6 +496,16 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
         stop_qemu "${label}"
         return 0
     fi
+    # Bless read-back (review-1 item-5): after the gate passes, the ESP
+    # must carry the plain (uncounted) slot-a UKI and no counted variant.
+    local ESP_LIST
+    ESP_LIST="$(ssh_guest "ls /efi/EFI/Linux/ 2>/dev/null" || true)"
+    if grep -q 'slot-a' <<< "${ESP_LIST}" \
+        && ! grep -q 'slot-a+\|slot-a-.*+' <<< "${ESP_LIST}"; then
+        pass "${label}: bless read-back (plain slot-a UKI, no counted variant)"
+    else
+        fail "${label}: bless read-back failed (ESP list: '${ESP_LIST:-<none>}')"
+    fi
 
     # --- SSH verdicts (network reached = device is serving) --------------------
     local SSH_START="${SECONDS}"
@@ -522,7 +537,7 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
     # never fire anywhere — fail fast instead of debugging serial.
     local DROPIN
     DROPIN="$(ssh_guest "cat /usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf 2>/dev/null" || true)"
-    if grep -q 'reboot --force --force' <<< "${DROPIN}"; then
+    if grep -q 'emergency-reboot emergency' <<< "${DROPIN}"; then
         pass "${label}: unmanned-reboot drop-in present in the image (initrd repack source)"
     else
         fail "${label}: unmanned-reboot drop-in missing or stale in the image"
@@ -560,7 +575,7 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
     fi
     local TSVC
     TSVC="$(ssh_guest "cat /usr/lib/systemd/system/dxp4800-timeout-reboot.service 2>/dev/null" || true)"
-    if grep -q 'reboot --force --force' <<< "${TSVC}"; then
+    if grep -q 'emergency-reboot timeout' <<< "${TSVC}"; then
         pass "${label}: timeout-reboot service present in the image (initrd repack source)"
     else
         fail "${label}: timeout-reboot service missing or stale in the image"
@@ -599,12 +614,32 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
         fail "${label}: /persist not mounted"
     fi
 
-    local GATE
-    GATE="$(ssh_guest "cat /persist/dxp4800-boot-gate.jsonl 2>/dev/null | tail -n 5")"
-    if grep -q '"result": "pass"' <<< "${GATE}"; then
-        pass "${label}: gate log carries a pass record"
+    # Review-1 item-5: the verdict must belong to THIS boot. A stale pass
+    # from an earlier boot (or the control boot) must never satisfy it.
+    local GATE BOOT_ID
+    BOOT_ID="$(ssh_guest "cat /proc/sys/kernel/random/boot_id 2>/dev/null" || true)"
+    GATE="$(ssh_guest "cat /persist/dxp4800-boot-gate.jsonl 2>/dev/null | tail -n 20")"
+    printf '%s\n' "${GATE}" > "${WORK}/gate-tail-${label}.jsonl"
+    if [[ -n "${BOOT_ID}" ]] && python3 - "${BOOT_ID}" "${WORK}/gate-tail-${label}.jsonl" <<'PYGATE'
+import json, sys
+boot, path = sys.argv[1], sys.argv[2]
+with open(path) as fh:
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if rec.get("boot_id") == boot and rec.get("result") == "pass":
+            raise SystemExit(0)
+raise SystemExit(1)
+PYGATE
+    then
+        pass "${label}: gate log carries a pass record for THIS boot (${BOOT_ID})"
     else
-        fail "${label}: gate log has no pass record"
+        fail "${label}: no per-boot pass record (boot_id '${BOOT_ID:-<none>}')"
     fi
 
     # --- alpha.15 item-1 degraded-notify proof --------------------------------
@@ -709,7 +744,10 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
         if grep -qx 'tank' <<< "${IMPORT_LIST}"; then
             IMPORT="IMPORT_OK"
         else
-            IMPORT="$(ssh_guest "sudo zpool import -o cachefile=none -f tank 2>/dev/null && echo IMPORT_OK || { sudo zpool create -f -m /mnt/tank -o cachefile=none -o ashift=12 tank /dev/vdc 2>/dev/null && echo IMPORT_OK || echo IMPORT_FAIL; }" || true)"
+            # Review-1 item-5: no create fallback here. A lung that cannot
+            # import the control's pool is a failure; creating a fresh pool
+            # would mask exactly the regression this side exists to catch.
+            IMPORT="$(ssh_guest "sudo zpool import -o cachefile=none -f tank 2>/dev/null && echo IMPORT_OK || echo IMPORT_FAIL" || true)"
         fi
         if grep -qx 'IMPORT_OK' <<< "${IMPORT}"; then
             pass "${label}: tank pool available on the lung boot (imported)"
@@ -717,11 +755,23 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
             fail "${label}: tank pool unavailable on the lung boot (out: '${IMPORT:-<none>}')"
         fi
         local LUNG_DS
-        LUNG_DS="$(ssh_guest "sudo zfs set mountpoint=/mnt/tank tank 2>/dev/null; sudo zfs list -H -o name tank/qemuds 2>/dev/null || sudo zfs create tank/qemuds 2>/dev/null; sudo zfs list -H -o name tank/qemuds 2>/dev/null || true" || true)"
+        # The dataset must arrive with the imported pool; creating it here
+        # would hide a pool/import regression (review-1 item-5).
+        LUNG_DS="$(ssh_guest "sudo zfs list -H -o name tank/qemuds 2>/dev/null || true" || true)"
         if grep -qx 'tank/qemuds' <<< "${LUNG_DS}"; then
-            pass "${label}: lung dataset present (imported or created)"
+            pass "${label}: lung dataset present after pool import"
         else
-            fail "${label}: lung dataset missing (out: '${LUNG_DS:-<none>}')"
+            fail "${label}: lung dataset missing after import (out: '${LUNG_DS:-<none>}')"
+        fi
+        # Effective-state read-back on the lung side (review-1 item-5):
+        # the declared source must be what findmnt reports, not merely a
+        # successful import.
+        local LUNG_SRC
+        LUNG_SRC="$(ssh_guest "findmnt -n -o SOURCE /mnt/tank/qemuds 2>/dev/null || true")"
+        if [[ "${LUNG_SRC}" == "tank/qemuds" ]]; then
+            pass "${label}: lung dataset source read back (tank/qemuds)"
+        else
+            fail "${label}: lung dataset source mismatch (got '${LUNG_SRC:-<none>}')"
         fi
         local LUNG_RW
         LUNG_RW="$(ssh_guest "echo qemu-lung-rw-probe | sudo tee /mnt/tank/qemuds/lung-rw-probe >/dev/null && sudo cat /mnt/tank/qemuds/lung-rw-probe 2>/dev/null || true")"
@@ -844,6 +894,95 @@ boot_emergency() { # $1 = label; $2 = broken disk; $3 = witness disk
     fi
 
     stop_qemu "${label}"
+}
+
+# --- emergency terminal: blessed/uncounted permanent corruption -----------
+# Review-1 item-1: after the counted emergency test, replace the ESP's
+# counted slot-a UKI with its plain (blessed) name. A plain entry is
+# uncounted, so the helper must NOT reboot: the old unconditional drop-in
+# would loop this disk forever. The guest must stay in emergency with the
+# TERMINAL line on serial, at the deadline, on two consecutive boots
+# (the second boot proves the terminal condition, not a one-off).
+make_uncounted_emergency_disk() { # $1 = disk (modified in place)
+    local disk="$1" loop part f base plain count=0
+    loop="$("${SUDO[@]}" losetup --show -fP "${disk}")"
+    wait_for_part "${loop}p1"
+    part="${loop}p1"
+    "${SUDO[@]}" mkdir -p "${WORK}/esp-uncounted"
+    "${SUDO[@]}" mount "${part}" "${WORK}/esp-uncounted"
+    shopt -s nullglob
+    for f in "${WORK}/esp-uncounted"/EFI/Linux/dxp4800-*-slot-a+*.efi; do
+        base="$(basename "${f}")"
+        plain="${WORK}/esp-uncounted/EFI/Linux/${base%%+*}.efi"
+        "${SUDO[@]}" mv "${f}" "${plain}"
+        count=$((count + 1))
+    done
+    shopt -u nullglob
+    "${SUDO[@]}" umount "${WORK}/esp-uncounted"
+    "${SUDO[@]}" losetup -d "${loop}"
+    (( count > 0 )) || return 1
+    echo "uncounted emergency disk: ${count} counted slot-a UKI(s) renamed to plain (blessed shape)"
+}
+
+boot_emergency_uncounted() { # $1 = label; $2 = broken disk; $3 = witness
+    local label="$1" disk1="$2" disk2="$3" attempt
+    for attempt in 1 2; do
+        SERIAL_LOG="${WORK}/serial-${label}-${attempt}.log"
+        echo "booting ${label} #${attempt}: vda=$(basename "${disk1}") (deadline 240s; must NOT reboot)"
+        rm -f "${WORK}/OVMF_VARS-${label}-${attempt}.fd"
+        cp "${WORK}/OVMF_VARS.fd" "${WORK}/OVMF_VARS-${label}-${attempt}.fd"
+        # shellcheck disable=SC2086
+        qemu-system-x86_64 \
+            -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
+            -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
+            -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS-${label}-${attempt}.fd" \
+            -drive "file=${disk1},format=raw,if=virtio" \
+            -drive "file=${disk2},format=raw,if=virtio" \
+            -drive "file=${TANKDISK},format=raw,if=virtio" \
+            -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22" \
+            -device virtio-net-pci,netdev=net0 \
+            -nographic -serial "file:${SERIAL_LOG}" \
+            -no-reboot &
+        QEMU_PID=$!
+        local START="${SECONDS}" seen=0
+        while true; do
+            if grep -qF "TERMINAL: uncounted/blessed boot" "${SERIAL_LOG}" 2>/dev/null; then
+                seen=1
+                break
+            fi
+            if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+                break
+            fi
+            if (( SECONDS - START >= 240 )); then
+                break
+            fi
+            sleep "${POLL_INTERVAL}"
+        done
+        if (( seen == 1 )); then
+            pass "${label} #${attempt}: terminal condition printed (no reboot)"
+        else
+            fail "${label} #${attempt}: no TERMINAL line on serial (rebooted or wedged silently?)"
+        fi
+        if grep -qF "${ROOT_TIMEOUT_NEEDLE}" "${SERIAL_LOG}" 2>/dev/null; then
+            pass "${label} #${attempt}: device timeout recorded"
+        else
+            fail "${label} #${attempt}: no device timeout on the uncounted path"
+        fi
+        # Give the helper time to (wrongly) reboot if the guard is broken;
+        # then require the guest to still be alive.
+        sleep 15
+        if kill -0 "${QEMU_PID}" 2>/dev/null; then
+            pass "${label} #${attempt}: guest still runs (no reboot loop)"
+        else
+            fail "${label} #${attempt}: guest rebooted although the boot is uncounted"
+        fi
+        if grep -qF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
+            fail "${label} #${attempt}: boot-complete marker on a broken root (impossible?)"
+        else
+            pass "${label} #${attempt}: no boot-complete marker on the broken root"
+        fi
+        stop_qemu "${label}-${attempt}"
+    done
 }
 
 # --- debug: forced initrd emergency (drop-in loading isolation) -----------
@@ -1080,7 +1219,7 @@ boot_debug_timeout_path() { # $1 = broken disk (unmountable root)
     # Mechanism proof: the OnFailure oneshot echoes before it reboots.
     # An exit without this line would mean something else rebooted the
     # guest (or the serial lost it) — the layer is unproven either way.
-    if grep -qF "dxp4800: unmanned timeout reboot" "${SERIAL_LOG}" 2>/dev/null; then
+    if grep -qF "timeout emergency on a counted boot: reboot" "${SERIAL_LOG}" 2>/dev/null; then
         pass "${label}: timeout-reboot service fired (audit trail on serial)"
     else
         fail "${label}: no timeout-reboot audit line on serial (rebooted, but not by the OnFailure service?)"
@@ -1102,6 +1241,9 @@ case "${SIDE}" in
           boot_side lung-a "${DISKA}" "${WIPED}"
           boot_side lung-b "${DISKB}" "${WIPED}"
           boot_emergency emergency "${EMERGENCY_DISK}" "${WIPED}"
+          make_uncounted_emergency_disk "${EMERGENCY_DISK}" \
+              || fail "could not build the uncounted emergency disk"
+          boot_emergency_uncounted emergency-terminal "${EMERGENCY_DISK}" "${WIPED}"
           boot_debug_initrd_emergency "${DISKA}"
           ls_esp debug "${DISKA}"
           boot_debug_timeout_path "${EMERGENCY_DISK}"

@@ -10,10 +10,13 @@
 #   echo led-ugreen 0x3a > /sys/bus/i2c/devices/i2c-N/new_device
 # where i2c-N is the adapter whose name contains "SMBus I801".
 #
-# Best-effort, never fatal: without an I801 adapter (QEMU) or without
-# the driver this logs and exits 0 — the led-policy stays a quiet
-# no-op and the boot is never blocked. With the device present the
-# policy drives the degraded display (per-bay red on degraded vdevs).
+# Missing hardware is a legitimate skip (QEMU has no I801 adapter) and
+# stays exit 0. A PRESENT adapter whose new_device write fails is NOT:
+# that is a real bind failure (driver missing, I2C fault, permission) and
+# must be loud (review-1 item-12): exit 1 so the unit shows failed in the
+# journal and `systemctl --failed`, instead of silently leaving the boot
+# display stuck as before. With the device present the policy drives the
+# degraded display (per-bay red on degraded vdevs).
 #
 # Test hooks (same shape as led-policy): DXP4800_SYSFS (default /sys)
 # and DXP4800_I2C_ADAPTER_MATCH (default "SMBus I801") redirect the
@@ -54,13 +57,19 @@ if [[ -z "${adapter}" ]]; then
     log "no '${ADAPTER_MATCH}' I2C adapter (QEMU?); skipping instantiate"
     exit 0
 fi
-if [[ -e "${adapter}/new_device" ]]; then
-    if echo "${DRIVER} ${ADDR}" > "${adapter}/new_device" 2>/dev/null; then
-        log "instantiated ${DRIVER} at ${ADDR} on $(basename "${adapter}")"
-    else
-        log "instantiate on $(basename "${adapter}") failed (already present?)"
-    fi
-else
-    log "adapter $(basename "${adapter}") has no new_device; skipping"
+if [[ ! -e "${adapter}/new_device" ]]; then
+    log "ERROR: adapter $(basename "${adapter}") has no new_device (cannot bind ${DRIVER}); LED display unavailable"
+    exit 1
 fi
-exit 0
+if echo "${DRIVER} ${ADDR}" > "${adapter}/new_device" 2>/dev/null; then
+    log "instantiated ${DRIVER} at ${ADDR} on $(basename "${adapter}")"
+    exit 0
+fi
+# An already-bound device is success only when the LED class appeared;
+# otherwise this is a genuine bind failure and must not be silent.
+if [[ -n "$({ ls "${SYSFS}/class/leds" 2>/dev/null || true; } | grep . || true)" ]]; then
+    log "LED device already bound on $(basename "${adapter}") (no rebind needed)"
+    exit 0
+fi
+log "ERROR: instantiate ${DRIVER} at ${ADDR} on $(basename "${adapter}") failed (driver missing or I2C fault); LED display unavailable"
+exit 1

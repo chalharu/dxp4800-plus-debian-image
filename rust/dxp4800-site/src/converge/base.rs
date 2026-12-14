@@ -617,27 +617,6 @@ pub(super) fn phase_zero(
         }
     };
     let _ = gen_dir;
-    // Declared mountpoints exist (best effort on a read-only root).
-    if let Some(points) = data
-        .pointer("/storage/mountpoints")
-        .and_then(Value::as_array)
-    {
-        for point in points.iter().filter_map(Value::as_str) {
-            if Path::new(point).is_dir() {
-                continue;
-            }
-            match std::fs::create_dir_all(point) {
-                Ok(()) => note(receipt, &format!("mountpoint created live: {point}")),
-                Err(e) => {
-                    let n = format!(
-                        "mountpoint {point}: not present and root is read-only ({e}); baked at next base deploy (update.sh skeleton)"
-                    );
-                    log(&n);
-                    note(receipt, &n);
-                }
-            }
-        }
-    }
     // Boot-completeness replay: early-config into /run (gate recording suppressed).
     if !changed.is_empty() {
         let env_clear = false;
@@ -687,6 +666,7 @@ pub(super) fn phase_zero(
     }
     // --- phase 1: base image ---
     let mut reboot_pending = false;
+    let mut skeleton_verified_this_run = false;
     if base_action == "deploy" {
         let workdir = match tempfile_in(&paths.state_dir, "site-converge-base-") {
             Some(d) => d,
@@ -737,7 +717,10 @@ pub(super) fn phase_zero(
                 .unwrap_or_default(),
         );
         deploy_env.insert(
-            "HOSTNAME".to_string(),
+            // Ambient HOSTNAME is ignored by update.sh (bash sets it to the
+            // running host's name); the declared value travels under this
+            // dedicated name. Review-1 item-10.
+            "DXP4800_SITE_HOSTNAME".to_string(),
             data.pointer("/system/hostname")
                 .and_then(Value::as_str)
                 .unwrap_or("")
@@ -753,14 +736,69 @@ pub(super) fn phase_zero(
             &tarball_hex,
             "--yes",
         ];
-        let deploy_res = run_cmd(&deploy_args, "slot deploy", Some(&deploy_env));
-        if let Err(e) = deploy_res {
-            let _ = std::fs::remove_dir_all(&workdir);
-            fail!(
-                &format!("base {want_release}: slot failed ({e})"),
-                "dxp4800 converge failed (base deploy)"
+        let deploy_out = match run_cmd(&deploy_args, "slot deploy", Some(&deploy_env)) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&workdir);
+                fail!(
+                    &format!("base {want_release}: slot failed ({e})"),
+                    "dxp4800 converge failed (base deploy)"
+                );
+            }
+        };
+        let deploy_stdout = String::from_utf8_lossy(&deploy_out.stdout).into_owned();
+        let verify_mountpoints =
+            !allow_env() || std::env::var("DXP4800_VERIFY_MOUNTPOINTS").as_deref() == Ok("1");
+        let want_mps: Vec<String> = data
+            .pointer("/storage/mountpoints")
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut skeleton_verified: Vec<String> = deploy_stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("DXP4800_SKELETON_VERIFIED="))
+            .map(|rest| {
+                rest.split_whitespace()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        skeleton_verified.sort();
+        if verify_mountpoints && !want_mps.is_empty() {
+            let mut sorted = want_mps.clone();
+            sorted.sort();
+            if skeleton_verified != sorted {
+                let _ = std::fs::remove_dir_all(&workdir);
+                fail!(
+                    &format!(
+                        "base {want_release}: updater did not report a verified slot skeleton for {want_mps:?} (got {skeleton_verified:?}); refusing a success receipt over an unbaked mountpoint"
+                    ),
+                    "dxp4800 converge failed (skeleton)"
+                );
+            }
+            note(
+                receipt,
+                &format!("slot skeleton verified by the updater: {want_mps:?}"),
             );
         }
+        receipt.insert(
+            "skeleton_verified".to_string(),
+            Value::Array(
+                skeleton_verified
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        // The deploy staged the slot; the directories are verified in the
+        // target subvolume now and become visible after the reboot.
+        skeleton_verified_this_run = verify_mountpoints && !want_mps.is_empty();
         let mut pending = Map::new();
         pending.insert(
             "release".to_string(),
@@ -830,11 +868,77 @@ pub(super) fn phase_zero(
             .get("reboot_policy")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let stage_subject = if policy == "immediate" && !paths.no_reboot {
+            format!("dxp4800 deploy staged: {want_release} (rebooting now)")
+        } else {
+            format!("dxp4800 deploy staged: {want_release} (reboot pending)")
+        };
+        let stage_body = format!(
+            "host: {host}\nevent: base deploy stage complete\nrelease: {from} -> {to}\ndeclaration_sha: {sha}\ntimezone: {tz}\nhostname: {hn}\nmountpoints: {mps}\nboot_id: {boot}\npolicy: {policy}\n",
+            host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string()),
+            from = _running.as_deref().unwrap_or("unknown"),
+            to = want_release,
+            sha = yaml_sha,
+            tz = data
+                .pointer("/system/timezone")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            hn = data
+                .pointer("/system/hostname")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            mps = data
+                .pointer("/storage/mountpoints")
+                .and_then(Value::as_array)
+                .map(|l| {
+                    l.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default(),
+            boot = this_boot,
+            policy = policy,
+        );
+        // Review-1 item-6: success convergence is silent, but a completed
+        // deploy stage (reboot pending / about to reboot) is its own
+        // notification and carries what changed. One mail, recorded.
+        let stage_notify = notify_summary(paths, &stage_subject, &stage_body);
+        receipt.insert(
+            "deploy_notify".to_string(),
+            Value::String(stage_notify.clone()),
+        );
         if policy == "immediate" && !paths.no_reboot {
             log(&format!("rebooting into {want_release} (policy immediate)"));
-            let _ = std::process::Command::new(&paths.systemctl)
+            let status = std::process::Command::new(&paths.systemctl)
                 .arg("reboot")
                 .status();
+            match status {
+                Ok(s) if s.success() => {}
+                Ok(s) => {
+                    fail!(
+                        &format!(
+                            "immediate reboot failed (exit {}); slot {want_release} is staged but the host will not switch",
+                            s.code()
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "signal".to_string())
+                        ),
+                        "dxp4800 converge failed (immediate reboot)"
+                    );
+                }
+                Err(e) => {
+                    fail!(
+                        &format!(
+                            "immediate reboot could not run ({e}); slot {want_release} is staged but the host will not switch"
+                        ),
+                        "dxp4800 converge failed (immediate reboot)"
+                    );
+                }
+            }
         } else {
             reboot_pending = true;
             let n = format!("base {want_release} staged; reboot pending (policy {policy})");
@@ -924,6 +1028,51 @@ pub(super) fn phase_zero(
             }
         }
     }
+    // Review-1 item-4: a success receipt requires the skeleton to be
+    // present. After a redeploy this run, the updater's verified marker is
+    // the read-back; otherwise the directories must exist NOW (a sealed
+    // slot that lost them must fail, never note-and-succeed).
+    let verify_mountpoints =
+        !allow_env() || std::env::var("DXP4800_VERIFY_MOUNTPOINTS").as_deref() == Ok("1");
+    let mountpoints: Vec<String> = data
+        .pointer("/storage/mountpoints")
+        .and_then(Value::as_array)
+        .map(|l| {
+            let mut v: Vec<String> = l
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            v.sort();
+            v
+        })
+        .unwrap_or_default();
+    if verify_mountpoints && !mountpoints.is_empty() && !skeleton_verified_this_run {
+        let missing: Vec<&String> = mountpoints
+            .iter()
+            .filter(|p| !Path::new(p.as_str()).is_dir())
+            .collect();
+        if !missing.is_empty() {
+            fail!(
+                &format!(
+                    "declared mountpoint(s) absent from the running slot: {missing:?}; a sealed slot cannot create them (skeleton bake required)"
+                ),
+                "dxp4800 converge failed (mountpoint skeleton)"
+            );
+        }
+        note(
+            receipt,
+            "declared mountpoints exist in the running slot (skeleton read-back)",
+        );
+    }
+    {
+        let mut state = Map::new();
+        state.insert(
+            "mountpoints".to_string(),
+            Value::Array(mountpoints.iter().cloned().map(Value::String).collect()),
+        );
+        write_state(paths, MOUNTPOINTS_APPLIED_FILE, &Value::Object(state));
+    }
     // Declaration re-check.
     let live_raw = match std::fs::read(config) {
         Ok(b) => b,
@@ -985,14 +1134,8 @@ pub(super) fn phase_zero(
         apps_state.insert("images".to_string(), Value::Object(images));
         write_state(paths, APPS_FILE, &Value::Object(apps_state));
     }
-    receipt.insert(
-        "notify".to_string(),
-        Value::String(notify_summary(
-            paths,
-            &format!("dxp4800 converge {stamp}"),
-            &dxp4800_core::json_sorted_compact(&Value::Object(receipt.clone())),
-        )),
-    );
+    // Review-1 item-6: a successful convergence is silent. Only failures,
+    // degraded results and the deploy-stage completion above notify.
     let path = write_receipt(paths, &format!("converge-{stamp}.json"), receipt);
     log(&format!("converged (receipt {})", path.display()));
     0

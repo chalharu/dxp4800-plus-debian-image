@@ -1,0 +1,9 @@
+# Trivy configuration (review-1 item-9).
+#
+# The YAML ignore file is the single source of scanner waivers. Trivy
+# does not auto-load .trivyignore.yaml by itself, so this config points
+# at it explicitly; the shared linter service copies this file together
+# with the ignore file into its workspace (its roots-copy list includes
+# trivy.yaml, .trivyignore and .trivyignore.yaml), so both scanners read
+# the same canonical rules. There is no plain /.trivyignore.
+ignorefile: .trivyignore.yaml

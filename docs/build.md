@@ -101,18 +101,19 @@ procedure in [docs/release.md](release.md).
 
 ## Tool images (CI-built release assets)
 
-`tools/tool-images/` carries the four tool Containerfiles (smartmontools,
-LIO targetcli, borg, Samba 4 AD DC) plus the shared base pin (`base.pin`,
-the digest anchor every `FROM` line must equal). Samba is the exception:
-it tracks the newest stable Samba (4.25.3), which Debian trixie does not
-carry, so it pins `base-forky.pin` (Debian forky) and a exact
-`samba=2:4.25.3+dfsg-1` apt version instead — one app image, one base
-pin; the OS image stays on trixie. `tools/build-tool-images.sh`
-builds them with podman, smoke-tests each image with an in-image probe
-(`smartctl --version`, `borg --version`, `targetcli --version`, and for
-samba a destructive `--smoke` that provisions a throwaway AD domain and
-proves kinit + Kerberos-only SMB + NTLM refusal — no network peer beyond
-the container's own loopback), and saves deterministic
+`tools/tool-images/` carries the five tool Containerfiles (smartmontools,
+LIO targetcli, borg, the standalone Samba member, and the MIT KDC) plus
+the shared base pin (`base.pin`, the digest anchor every `FROM` line must
+equal). Samba and the KDC are the exceptions: they track Samba 4.25.3 /
+MIT krb5 1.22.3, which Debian trixie does not carry, so they pin
+`base-forky.pin` (Debian forky) and exact apt versions instead — the OS
+image stays on trixie. `tools/build-tool-images.sh` builds them with
+podman, smoke-tests each image with an in-image probe (`smartctl
+--version`, `borg --version`, `targetcli --version`; samba's destructive
+`--smoke` provisions a throwaway MIT KDC + keytab and proves kinit +
+Kerberos-only SMB + NTLM refusal + fruit read/write; kdc's `--smoke`
+proves realm provisioning + kinit + keytab read-back — no network peer
+beyond loopback), and saves deterministic
 (`gzip -9 -n`) `podman load`-ready tarballs
 `dxp4800-tool-<job>_<version>.tar.gz` with a `SHA256SUMS.tools` covering
 exactly those images.
@@ -124,28 +125,22 @@ verified tarballs into the Release and folds their checksums into the
 same `SHA256SUMS` as the host payload — the site deploy verifies the
 tool tarballs against those entries.
 
-Hardened, waiver-free (alpha.12 remand): the images run as non-root
-users (`smartmon`, `iscsi`, `borg`) with least-privilege runtimes (caps
-instead of `--privileged`) and carry a HEALTHCHECK each (genuine probes
-where long-lived, explicit `NONE` for the run-to-completion oneshots).
-Samba's AD DC is the one root-in-container image (Samba's own privilege
-model: it owns the KDC keys and binds the AD ports); it declares only
-NET_BIND_SERVICE + NET_ADMIN + SYS_ADMIN (Samba stores sysvol NT ACLs
-in security.NTACL xattrs, which the kernel gates on CAP_SYS_ADMIN —
-reproduced with `capsh --drop=cap_sys_admin`), no devices, and
-`HEALTHCHECK NONE`
-because every observable is authenticated — its proof is the build-time
-smoke plus the Quadlet unit state.
-There is exactly one scanner exemption, path-scoped in
-`/.trivyignore.yaml`: samba's `AVD-DS-0002` (root USER), because a
-Samba AD DC cannot run non-root upstream. The static gate passes the
-YAML ignore file explicitly (Trivy does not auto-load it); a plain
-`/.trivyignore` carries the same rule to the shared linter service,
-which cannot pass the YAML form, and the gate refuses any plain rule
-that is not path-scoped and reasoned in the YAML. hadolint's DL3002
-exception is inline in the Containerfile. Otherwise the trivy posture
-scan passes clean by construction, and the same CI job additionally
-scans the
+Hardened with measured capabilities (review-1 item-9): the jobs run as
+non-root; the Samba member and the KDC run as root because their
+upstream processes require it. The member declares only
+NET_BIND_SERVICE + SETUID + SETGID + NET_ADMIN; SYS_ADMIN (the AD
+sysvol NTACL requirement) is GONE — Kerberos login and
+fruit/streams_xattr read/write pass with `capsh --drop` of
+SYS_ADMIN/NET_RAW/DAC_OVERRIDE/CHOWN/FOWNER. The KDC declares only
+NET_BIND_SERVICE. Both carry `HEALTHCHECK NONE` with the authenticated-
+only reason and the build-time smoke as proof.
+The only scanner exemptions are two path-scoped YAML entries
+(`/.trivyignore.yaml`) for DS-0002, one per root image; `trivy.yaml`
+sets `ignorefile: .trivyignore.yaml` so the shared linter service reads
+the same rules (no plain `/.trivyignore`). Each entry carries id,
+paths, statement and expiry. hadolint's DL3002 exception stays inline.
+Otherwise the trivy posture scan passes clean by construction, and the
+same CI job additionally scans the
 published tarballs for fixable HIGH/CRITICAL CVEs
 (`trivy image --input`, fail closed — bump `base.pin` or the apt pins
 and rebuild on red).

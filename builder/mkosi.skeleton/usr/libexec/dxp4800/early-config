@@ -14,6 +14,8 @@ JSON_BIN="${DXP4800_JSON_BIN:-/usr/libexec/dxp4800/dxp4800-json}"
 #   gen/userdb/*.user          -> /run/userdb/ (nss-systemd merges /run)
 #   gen/keys/<user> (0600)     -> /run/dxp4800/keys/ (sshd AuthorizedKeysFile)
 #   gen/gate/zfs-pools.conf    -> /run/dxp4800/zfs-pools.conf (boot gate)
+#   gen/datasets               -> /run/dxp4800/datasets (boot gate: every
+#     declared dataset's findmnt SOURCE must match, review-1 item-2)
 #   gen/mountpoints            -> /run/dxp4800/mountpoints (boot gate: a
 #     declared point that is not a mountpoint fails the gate, never a
 #     silent success; absent means no declaration, gate skips)
@@ -750,6 +752,9 @@ fi
 # back from here (a declared point that is not a mountpoint fails the
 # gate, never a silent success). A missing file means no declaration
 # (the gate skips, never fails).
+if [[ -f "${GEN_DIR}/datasets" ]]; then
+    cp_track -f "${GEN_DIR}/datasets" "${RUN}/dxp4800/datasets"
+fi
 if [[ -f "${GEN_DIR}/mountpoints" ]]; then
     cp_track -f "${GEN_DIR}/mountpoints" "${RUN}/dxp4800/mountpoints"
 fi

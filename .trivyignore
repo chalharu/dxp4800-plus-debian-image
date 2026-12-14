@@ -1,8 +1,0 @@
-# Fallback for the shared linter service.
-#
-# The service copies ignore files into its workspace but does not pass the
-# YAML form (Trivy only auto-loads the plain form). The canonical, path-
-# scoped suppression is .trivyignore.yaml; the static gate requires every
-# rule listed here to be path-scoped and reasoned there, so this file can
-# never widen a waiver beyond its documented target.
-AVD-DS-0002

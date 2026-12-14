@@ -65,6 +65,21 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      # Review-1 item-15: warm the Rust build between runs without
+      # weakening the gate. Tag builds skip it (release artifacts must
+      # never consume a cache another ref could have poisoned), exactly
+      # like the apt/mkosi caches below.
+      - name: Restore cargo cache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-lint-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-lint-${{ runner.os }}-
       - name: Verify actions lockfile is current
         env:
           # gh-actions-lock resolves tags via the API; authenticate with the
@@ -144,6 +159,17 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      - name: Restore cargo cache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-build-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-build-${{ runner.os }}-
       # Tag builds only: the tag name is the single source of truth for the
       # version. Overwrite IMAGE_VERSION in the workspace so build.sh, the
       # SBOM step and every artifact name pick it up untouched. Non-tag
@@ -344,6 +370,22 @@ jobs:
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
           tar tzf "${TARBALL}" > /tmp/tar-list.txt
           echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
+      - name: Assert the Python residual is explicit (zfsutils only)
+        # Review-1 item-8: Debian's zfsutils-linux hard-depends on python3,
+        # so the image still carries /usr/bin/python3 even though nothing on
+        # the updater/site path runs it. Assert the residual explicitly and
+        # refuse any staged .py service (a silent interpreter dependency
+        # would otherwise hide behind the zfsutils package).
+        run: |
+          set -euo pipefail
+          grep -qx './usr/bin/python3' /tmp/tar-list.txt \
+            || { echo "error: expected the zfsutils python3 residual in the image" \
+                 "(package contract changed?)" >&2; exit 1; }
+          if grep -E '^\./usr/(libexec/dxp4800|share/dxp4800)/.*\.py$' /tmp/tar-list.txt; then
+            echo "error: staged .py service in the image (Rust binaries only)" >&2
+            exit 1
+          fi
+          echo "python3 residual present (/usr/bin/python3, zfsutils-linux hard dependency); no staged .py services"
       - name: Verify it87 sensor module in tarball
         # The tarball is the deployment payload: prove the image kernel
         # carries the pinned sensor module with depmod metadata, in exactly

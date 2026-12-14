@@ -327,6 +327,7 @@ if [[ -n "${EMIT_UKIS}" ]]; then
         --add "usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf=${EMIT_SKEL}/usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf" \
         --add "usr/lib/systemd/system/initrd-root-device.target.d/10-dxp4800-timeout-reboot.conf=${EMIT_SKEL}/usr/lib/systemd/system/initrd-root-device.target.d/10-dxp4800-timeout-reboot.conf" \
         --add "usr/lib/systemd/system/dxp4800-timeout-reboot.service=${EMIT_SKEL}/usr/lib/systemd/system/dxp4800-timeout-reboot.service" \
+        --add "usr/libexec/dxp4800/emergency-reboot=${EMIT_SKEL}/usr/libexec/dxp4800/emergency-reboot" \
         --add "usr/lib/modprobe.d/dxp4800-no-sr.conf=${EMIT_SKEL}/usr/lib/modprobe.d/dxp4800-no-sr.conf" \
         || { echo "error: initrd injection failed" >&2; exit 1; }
     EMIT_INITRD_PATH="${EMIT_REPACKED}"
@@ -414,19 +415,19 @@ check_root_btrfs() {
 # environment (converge passes TIMEZONE/MOUNTPOINT_DIRS that way) — an
 # explicit --config file wins when it sets a value (sourced after, so a
 # set value overwrites the environment; an unset value keeps it).
-# Addendum16, item-6: HOSTNAME is EXCLUDED from environment honoring —
-# bash auto-sets HOSTNAME to the current host name at startup, so an
-# inherited value would bake the running host's name (converge host)
-# or the rescue machine's name (manual deploy) into the new slot, and
-# an uppercase/underscore value would fail the deploy loud for no
-# declared reason. Converge passes the declared hostname explicitly
-# (deploy_env); manual deploys set HOSTNAME in --config. An ambient
-# HOSTNAME is ignored, never baked.
+# Addendum16, item-6 / alpha.15 review-1 item-10: ambient HOSTNAME is
+# still EXCLUDED — bash auto-sets HOSTNAME to the current host name at
+# startup, so an inherited value would bake the running host's name
+# (converge host) or the rescue machine's name (manual deploy) into the
+# new slot. Converge therefore passes the declared name under the
+# dedicated DXP4800_SITE_HOSTNAME variable, which this script adopts;
+# manual deploys may still set HOSTNAME in --config (sourced below and
+# wins). An ambient HOSTNAME is ignored, never baked.
 POOLS="${POOLS:-}"
 MOUNTPOINT_DIRS="${MOUNTPOINT_DIRS:-}"
 NETWORK_DIR="${NETWORK_DIR:-}"
 TIMEZONE="${TIMEZONE:-}"
-HOSTNAME=""
+HOSTNAME="${DXP4800_SITE_HOSTNAME:-}"
 SIGN_ARGS=()
 if [[ -n "${CONFIG}" ]]; then
     [[ -f "${CONFIG}" ]] || { echo "error: config file not found: ${CONFIG}" >&2; exit 2; }
@@ -854,7 +855,12 @@ ensure_skeleton_dirs() { # $1 = slot root
 }
 if (( ${#SKELETON_DIRS[@]} > 0 )); then
     echo "==> ensuring skeleton mountpoint dirs exist in slot (${SKELETON_DIRS[*]})"
-    ensure_skeleton_dirs "${MNT}/${TARGET_SUBVOL}"
+    ensure_skeleton_dirs "${MNT}/${TARGET_SUBVOL}" || exit 1
+    # Machine-readable read-back for site-converge (review-1 item-4): only
+    # the verified list is printed, and only after every dir was checked in
+    # the target subvolume. The converger refuses a success receipt without
+    # this exact set.
+    printf 'DXP4800_SKELETON_VERIFIED=%s\n' "${SKELETON_DIRS[*]}"
 fi
 
 # hostid seeding (alpha.9): @persist carries the machine's ZFS identity
@@ -1043,6 +1049,13 @@ rm -f "${ESP}"/EFI/Linux/dxp4800-slot-"${SLOT}"+*.efi
 rm -f "${ESP}"/EFI/Linux/dxp4800-*-slot-"${SLOT}".efi
 rm -f "${ESP}"/EFI/Linux/dxp4800-*-slot-"${SLOT}"+*.efi
 cp "${PREBUILT_FILE}" "${ESP}/EFI/Linux/${NEW_UKI}"
+# Read-back hash (review-1 minor): the installed bytes must equal the
+# verified tarball bytes, not merely exist.
+SRC_UKI_SHA="$(sha256sum "${PREBUILT_FILE}" | awk '{print $1}')"
+DST_UKI_SHA="$(sha256sum "${ESP}/EFI/Linux/${NEW_UKI}" | awk '{print $1}')"
+[[ "${SRC_UKI_SHA}" == "${DST_UKI_SHA}" ]] \
+    || { echo "error: installed UKI hash mismatch (${DST_UKI_SHA} != ${SRC_UKI_SHA})" >&2; exit 1; }
+echo "==> UKI read-back hash verified (${DST_UKI_SHA})"
 rm -rf "${PREBUILT_TMP}"
 
 # First-boot steering (alpha.11, belt-and-braces beside the version-sort):

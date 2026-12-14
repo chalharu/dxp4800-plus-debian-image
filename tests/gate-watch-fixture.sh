@@ -29,6 +29,8 @@ CALLS="${TMP}/sender-calls"
 cat > "${TMP}/sender" <<STUBEOF
 #!/usr/bin/env bash
 echo "sender \$*" >> "${CALLS}"
+cat >> "${CALLS}"
+echo "---" >> "${CALLS}"
 exit "\${STUB_RC:-0}"
 STUBEOF
 chmod +x "${TMP}/sender"
@@ -85,6 +87,41 @@ run_watch
 [[ ! -s "${CALLS}" ]] || fail "fail-only: must not mail while holding"
 [[ "$(cursor_index)" == "0" ]] \
     || fail "fail-only: cursor must hold (got $(cursor_index))"
+
+# 4b. Review-1 item-3: an UNCCOUNTED unmounted-dataset failure is mailed
+# immediately (no reboot will ever produce the pass the matcher waits
+# for), and the body carries the fail reason.
+: > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:01Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "declared dataset(s) not mounted: tank/share at /mnt/tank/share", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
+printf '{"index": 0, "pending": false}' > "${CURSOR}"
+run_watch
+grep -q "storage mount failure (uncounted boot" "${CALLS}" \
+    || fail "uncounted-mount: story not mailed"
+grep -q "reason: declared dataset(s) not mounted: tank/share" "${CALLS}" \
+    || fail "uncounted-mount: mail body lacks the fail reason"
+[[ "$(cursor_index)" == "1" ]] \
+    || fail "uncounted-mount: cursor must advance after the mail (got $(cursor_index))"
+
+# 4c. The same failure on a COUNTED boot still holds (the rollback path
+# owns it; two mails for one story would double-notify).
+: > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:02Z", "slot": "a", "counted": true, "tries_remaining": 2, "result": "fail", "reason": "declared dataset(s) not mounted: tank/share at /mnt/tank/share", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": true, "grace_secs": 60}' >> "${LOG}"
+printf '{"index": 0, "pending": false}' > "${CURSOR}"
+run_watch
+[[ ! -s "${CALLS}" ]] || fail "counted-mount: must hold for the rollback matcher"
+[[ "$(cursor_index)" == "0" ]] \
+    || fail "counted-mount: cursor must hold (got $(cursor_index))"
+
+# 4d. A mixed window (mount failure + ordinary gate fail) keeps the old
+# hold semantics: never swallow a rollback story.
+: > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:03Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "declared dataset(s) not mounted: tank/share at /mnt/tank/share", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:04Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "bless failed during an uncounted boot", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
+printf '{"index": 0, "pending": false}' > "${CURSOR}"
+run_watch
+[[ ! -s "${CALLS}" ]] || fail "mixed-mount: must hold (would swallow the rollback story)"
+[[ "$(cursor_index)" == "0" ]] \
+    || fail "mixed-mount: cursor must hold (got $(cursor_index))"
 
 # 5. sender death before enqueue holds everything (contract preserved,
 # including the rescue path).

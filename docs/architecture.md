@@ -199,4 +199,11 @@ What the OS can see, and who owns control:
   `builder/mkosi.build`, autoloaded via `etc/modules-load.d/it87.conf`
   alongside the sensor). The image only ships the device — blink/color
   policy (pool health → bay LEDs) lives in the private site overlay and
-  is a no-op where the device is absent (QEMU). See [docs/build.md](build.md).
+  is a no-op where the device is absent (QEMU). A present I801 adapter
+  whose bind fails is loud (led-instantiate exits non-zero), never a
+  silently stuck display (review-1 item-12). See [docs/build.md](build.md).
+- IEEE i915 is present only as firmware/basic display support (GuC/DMC/
+  HuC firmware). **QSV/VA-API is NOT supported**: no
+  intel-media-driver/libva userland is shipped. Using QSV would require
+  adding that userland and a hardware acceptance item; until then the
+  feature is explicitly unsupported.

@@ -837,11 +837,20 @@ pub fn fetch_main(
             let _ = dir.sync_all();
         }
         let tmp_sha = user_persist.join(".site-sha.tmp");
-        if std::fs::write(&tmp_sha, format!("{sha}\n")).is_ok() {
-            if let Ok(fh) = std::fs::File::open(&tmp_sha) {
-                let _ = fh.sync_all();
-            }
-            let _ = std::fs::rename(&tmp_sha, &sha_file);
+        if let Err(e) = std::fs::write(&tmp_sha, format!("{sha}\n")) {
+            err(&format!(
+                ".site-sha write failed: {e} (snapshot installed, marker not advanced; next fetch re-verifies)"
+            ));
+            return 1;
+        }
+        if let Ok(fh) = std::fs::File::open(&tmp_sha) {
+            let _ = fh.sync_all();
+        }
+        if let Err(e) = std::fs::rename(&tmp_sha, &sha_file) {
+            err(&format!(
+                ".site-sha rename failed: {e} (snapshot installed, marker not advanced)"
+            ));
+            return 1;
         }
         log(&format!(
             "{repo}@{git_ref} -> {} ({} data files)",

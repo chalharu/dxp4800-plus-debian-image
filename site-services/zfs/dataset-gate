@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Boot gate: verify every DECLARED dataset is mounted at its declared
+# mountpoint with the declared ZFS source (alpha.15 review-1 item-2).
+#
+# The generation renders `datasets` from zfs/datasets.yaml as
+#   <zfs source>\t<mountpoint>
+# (pool root first, then every filesystem dataset; zvols have no
+# mountpoint). `mountpoints` is the legacy storage.mountpoints skeleton
+# list. Both ride to /run via early-config.
+#
+# The verdict is the EFFECTIVE state: findmnt SOURCE must equal the
+# declared source, and a point that is only a directory fails. There is
+# no "no pools -> skip": a declared dataset that is absent means the
+# pool/dataset was not mounted, which is exactly the alpha.14 incident
+# that must never read as success. A missing declaration file skips (no
+# declaration, nothing to check); a missing DECLARED mountpoint fails.
+#
+# Test hooks (host fixture, never set on hardware):
+#   DXP4800_DATASETS_FILE      default /run/dxp4800/datasets
+#   DXP4800_MOUNTPOINTS_FILE   default /run/dxp4800/mountpoints
+#   DXP4800_FINDMNT_BIN        default findmnt
+set -u
+
+DATASETS="${DXP4800_DATASETS_FILE:-/run/dxp4800/datasets}"
+MOUNTPOINTS="${DXP4800_MOUNTPOINTS_FILE:-/run/dxp4800/mountpoints}"
+FINDMNT="${DXP4800_FINDMNT_BIN:-findmnt}"
+
+fail=0
+unmounted=""
+
+add_failure() { # <description>
+    unmounted="${unmounted}${unmounted:+; }$1"
+    fail=1
+}
+
+# Declared dataset sources: exact findmnt SOURCE comparison.
+declared_points=" "
+if [[ -f "${DATASETS}" ]]; then
+    while IFS=$'\t' read -r source point || [[ -n "${source:-}" ]]; do
+        [[ -z "${source:-}" || "${source}" == \#* ]] && continue
+        [[ "${point:-}" == /* ]] || continue
+        declared_points="${declared_points}${point} "
+        actual="$("${FINDMNT}" -n -o SOURCE "${point}" 2>/dev/null || true)"
+        if [[ "${actual}" != "${source}" ]]; then
+            add_failure "dataset ${source} at ${point} (effective source: ${actual:-not mounted})"
+        fi
+    done <"${DATASETS}"
+else
+    echo "dxp4800-dataset-gate: no dataset declarations (nothing to verify)"
+fi
+
+# Legacy storage.mountpoints entries not already covered by the dataset
+# map: still require a real mount (any source), never a bare directory.
+if [[ -f "${MOUNTPOINTS}" ]]; then
+    while read -r point || [[ -n "${point:-}" ]]; do
+        [[ -z "${point:-}" || "${point}" == \#* ]] && continue
+        [[ "${point}" == /* ]] || continue
+        case "${declared_points}" in
+            *" ${point} "*) continue ;;
+        esac
+        if ! "${FINDMNT}" -n "${point}" >/dev/null 2>&1; then
+            add_failure "mountpoint ${point} is not a mount (datasets not mounted)"
+        fi
+    done <"${MOUNTPOINTS}"
+fi
+
+if (( fail != 0 )); then
+    echo "dxp4800-dataset-gate: declared dataset/mountpoint failure: ${unmounted}"
+    exit 1
+fi
+echo "dxp4800-dataset-gate: all declared datasets mounted with their sources"
+exit 0

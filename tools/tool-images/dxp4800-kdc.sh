@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# dxp4800-kdc -- the site's MIT Kerberos KDC (independent app).
+#
+# The site's Samba server is a STANDALONE member (`security = user`,
+# `kerberos method = dedicated keytab`), not an AD DC: this KDC issues
+# realm tickets and the Samba service keytab; there is no LDAP, no AD
+# DNS zone, no SYSVOL and no GPO. The KDC owns nothing but the realm
+# database and the exported service keytab:
+#   /var/lib/krb5kdc           principal DB + stash (state volume, 0700)
+#   <keytab dir>/nas.keytab    cifs/<fqdn> + host/<fqdn> (shared volume)
+#
+# Accounts come from the decrypted samba.env (ACCOUNT_/UID_/GROUP_/
+# GROUPS_), parsed here because usernames such as `tm-user` are not valid
+# EnvironmentFile identifiers. Passwords are the single source of truth:
+# a changed ACCOUNT_<user> updates the principal (`cpw`).
+#
+# One-shot realm creation: realm/FQDN are recorded in the state volume;
+# a mismatch refuses to start instead of serving a half-migrated realm.
+# The master key is generated once and kept in the state volume (0600);
+# KDC_MASTER_PASS overrides it for restore drills only.
+#
+# Modes:
+#   (none)      provision if needed, sync accounts, export keytab, run
+#   --smoke     destructive self-test in a throwaway temp dir (KDC only:
+#               kinit + klist + keytab read-back); requires
+#               DXP4800_KDC_SMOKE=1
+#   --version   print the MIT krb5 version
+set -euo pipefail
+
+STATE_DIR="${DXP4800_KDC_STATE_DIR:-/var/lib/krb5kdc}"
+CONF_DIR="${DXP4800_KDC_CONF_DIR:-/etc/krb5kdc}"
+KRB5_CONF="${DXP4800_KRB5_CONF:-/etc/krb5.conf}"
+KEYTAB="${DXP4800_KDC_KEYTAB:-/keytab/nas.keytab}"
+SECRETS_FILE="${DXP4800_KDC_SECRETS_FILE:-/run/secrets/samba.env}"
+META="${STATE_DIR}/dxp4800-realm.env"
+MASTER_FILE="${STATE_DIR}/master.pass"
+KDC_PORT="${DXP4800_KDC_PORT:-88}"
+TEST_PORT="${DXP4800_KDC_TEST_PORT:-10088}"
+
+log() { printf 'dxp4800-kdc: %s\n' "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+need() { local n="$1" why="$2"; [ -n "${!n:-}" ] || die "${n} is required (${why})"; }
+
+flush_state() { sync 2>/dev/null || true; }
+
+write_conf() { # $1 = state dir, $2 = port, $3 = realm
+    local state="$1" port="$2" realm="$3"
+    mkdir -p "${CONF_DIR}"
+    cat >"${KRB5_CONF}" <<EOF
+[libdefaults]
+	default_realm = ${realm}
+	dns_lookup_realm = false
+	dns_lookup_kdc = false
+	rdns = false
+	forwardable = true
+[realms]
+	${realm} = {
+		kdc = 127.0.0.1:${port}
+		admin_server = 127.0.0.1:$((port + 1661))
+	}
+[domain_realm]
+	.${realm,,} = ${realm}
+EOF
+    cat >"${CONF_DIR}/kdc.conf" <<EOF
+[kdcdefaults]
+	kdc_ports = ${port}
+	kdc_tcp_ports = ${port}
+[realms]
+	${realm} = {
+		database_name = ${state}/principal
+		key_stash_file = ${state}/.k5.${realm}
+		acl_file = ${CONF_DIR}/kadm5.acl
+		max_life = 12h
+		max_renewable_life = 7d
+		supported_enctypes = aes256-cts:normal aes128-cts:normal
+	}
+EOF
+    printf '*/admin@%s *\n' "${realm}" >"${CONF_DIR}/kadm5.acl"
+    export KRB5_CONFIG="${KRB5_CONF}"
+    export KRB5_KDC_PROFILE="${CONF_DIR}/kdc.conf"
+}
+
+master_pass() {
+    if [[ -n "${KDC_MASTER_PASS:-}" ]]; then
+        printf '%s' "${KDC_MASTER_PASS}"
+        return 0
+    fi
+    if [[ ! -s "${MASTER_FILE}" ]]; then
+        umask 077
+        openssl rand -hex 24 >"${MASTER_FILE}"
+        chmod 600 "${MASTER_FILE}"
+    fi
+    cat "${MASTER_FILE}"
+}
+
+provision() { # $1 = realm
+    local realm="$1" master
+    master="$(master_pass)"
+    rm -f "${STATE_DIR}/principal" "${STATE_DIR}/principal."* "${STATE_DIR}/.k5.${realm}"
+    kdb5_util create -s -r "${realm}" -P "${master}" >/dev/null \
+        || die "kdb5_util create failed (state ${STATE_DIR})"
+    [[ -s "${STATE_DIR}/principal" ]] || die "kdb5_util reported success but the principal DB is missing"
+    {
+        printf 'realm=%s\n' "${realm}"
+        printf 'fqdn=%s\n' "${WANT_FQDN}"
+        printf 'provisioned_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } >"${META}"
+    chmod 600 "${META}"
+    log "realm ${realm} provisioned (realm/FQDN are immutable)"
+}
+
+verify() { # $1 = realm
+    local realm="$1"
+    [[ -f "${META}" ]] || die "principal DB exists but ${META} is missing (refusing to guess the realm)"
+    # shellcheck disable=SC1090
+    . "${META}"
+    [[ "${realm:-}" == "$1" && "${fqdn:-}" == "${WANT_FQDN}" ]] \
+        || die "state volume is realm=${realm:-?} fqdn=${fqdn:-?}, site declares ${1}/${WANT_FQDN}; restore the matching state volume or wipe it deliberately"
+}
+
+parse_secrets() {
+    local line key value
+    declare -gA ACCOUNTS=() UIDS=()
+    [[ -r "${SECRETS_FILE}" ]] || return 0
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        case "${line}" in ''|'#'*|';'*) continue ;; esac
+        [[ "${line}" == *=* ]] || continue
+        key="${line%%=*}"
+        value="${line#*=}"
+        case "${value}" in
+            \"*\") value="${value:1:${#value}-2}" ;;
+            \'*\') value="${value:1:${#value}-2}" ;;
+        esac
+        case "${key}" in
+            ACCOUNT_*) ACCOUNTS["${key#ACCOUNT_}"]="${value}" ;;
+            UID_*) UIDS["${key#UID_}"]="${value}" ;;
+        esac
+    done <"${SECRETS_FILE}"
+}
+
+principal_exists() { # $1 = principal
+    # kadmin.local exits 0 even for a missing principal on some MIT
+    # releases; judge the output, not just the status.
+    local out
+    out="$(kadmin.local -q "getprinc $1" 2>&1)" || return 1
+    ! grep -qiE "does not exist|not found" <<<"${out}"
+}
+
+sync_principals() {
+    local realm="$1" user pass
+    for user in $(printf '%s\n' "${!ACCOUNTS[@]}" | sort); do
+        pass="${ACCOUNTS[$user]}"
+        [[ "${user}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] \
+            || die "ACCOUNT name '${user}' is not a safe Kerberos principal name"
+        # kadmin.local parses its command string; a password containing
+        # whitespace/quotes cannot be quoted reliably. Fail closed instead
+        # of silently provisioning a different password.
+        [[ "${pass}" =~ ^[^[:space:]\"\']+$ ]] \
+            || die "ACCOUNT_${user} password contains whitespace/quotes (unsupported by kadmin.local; use a shell-safe password)"
+        [[ -n "${UIDS[$user]:-}" ]] || die "UID_${user} is required (POSIX identity for share ownership)"
+        if principal_exists "${user}@${realm}"; then
+            kadmin.local -q "cpw -pw ${pass} ${user}" >/dev/null || die "cpw ${user} failed"
+        else
+            kadmin.local -q "addprinc -pw ${pass} ${user}" >/dev/null || die "addprinc ${user} failed"
+        fi
+    done
+}
+
+export_keytab() { # $1 = fqdn, $2 = keytab
+    local fqdn="$1" keytab="$2" tmp dir
+    dir="$(dirname "${keytab}")"
+    mkdir -p "${dir}"
+    tmp="${dir}/.nas.keytab.$$"
+    rm -f "${tmp}"
+    # Service principals must exist before the keytab is exported; -norandkey
+    # keeps the keys stable across restarts (clients' tickets stay valid).
+    for spn in "cifs/${fqdn}" "host/${fqdn}"; do
+        # Never re-key an existing service principal: the exported keytab
+        # must stay valid across KDC/container restarts.
+        principal_exists "${spn}" \
+            || kadmin.local -q "addprinc -randkey ${spn}" >/dev/null \
+            || die "addprinc ${spn} failed"
+    done
+    kadmin.local -q "ktadd -k ${tmp} -norandkey cifs/${fqdn} host/${fqdn}" >/dev/null \
+        || { rm -f "${tmp}"; die "ktadd failed"; }
+    [[ -s "${tmp}" ]] || die "ktadd produced an empty keytab"
+    chmod 600 "${tmp}"
+    mv -f "${tmp}" "${keytab}"
+    flush_state
+    log "service keytab exported: ${keytab} (cifs/host ${fqdn})"
+}
+
+require_site() {
+    need realm "apps[kdc].params.realm"
+    need server_fqdn "apps[kdc].params.server_fqdn"
+    [[ "${realm}" =~ ^[A-Z0-9][A-Z0-9.-]*$ ]] || die "realm must be uppercase DNS"
+    [[ "${server_fqdn}" == *.* ]] || die "server_fqdn must be an FQDN"
+    [[ "${server_fqdn,,}" == *.${realm,,} ]] || die "server_fqdn must sit inside realm ${realm}"
+}
+
+run_kdc() {
+    require_site
+    WANT_FQDN="${server_fqdn}"
+    mkdir -p "${STATE_DIR}" "${CONF_DIR}"
+    chmod 700 "${STATE_DIR}"
+    write_conf "${STATE_DIR}" "${KDC_PORT}" "${realm}"
+    if [[ ! -s "${STATE_DIR}/principal" ]]; then
+        provision "${realm}"
+    else
+        verify "${realm}"
+    fi
+    parse_secrets
+    sync_principals "${realm}"
+    export_keytab "${server_fqdn}" "${KEYTAB}"
+    log "starting KDC for ${realm} on :${KDC_PORT}"
+    exec krb5kdc -n
+}
+
+smoke() {
+    [[ "${DXP4800_KDC_SMOKE:-}" == "1" ]] \
+        || die "--smoke is destructive (throwaway realm); set DXP4800_KDC_SMOKE=1"
+    local tmp realm="SMOKE.TEST" fqdn="kdc.smoke.test" pass="Smoke-Kdc-Pass-9"
+    tmp="$(mktemp -d)"
+    # shellcheck disable=SC2064
+    trap "rm -rf '${tmp}'; pkill -f 'krb5kdc -n' 2>/dev/null || true" EXIT
+    STATE_DIR="${tmp}/state"
+    CONF_DIR="${tmp}/etc"
+    KRB5_CONF="${tmp}/krb5.conf"
+    KEYTAB="${tmp}/keytab/nas.keytab"
+    SECRETS_FILE="${tmp}/secrets.env"
+    mkdir -p "${STATE_DIR}" "${CONF_DIR}" "${tmp}/keytab"
+    printf 'ACCOUNT_smokeuser=%s\nUID_smokeuser=3999\n' "${pass}" >"${SECRETS_FILE}"
+    realm="${realm}" server_fqdn="${fqdn}"
+    WANT_FQDN="${fqdn}"
+    printf '%s\n' "${pass}" >"${tmp}/master"
+    MASTER_FILE="${tmp}/master"
+    write_conf "${STATE_DIR}" "${TEST_PORT}" "${realm}"
+    provision "${realm}"
+    parse_secrets
+    sync_principals "${realm}"
+    export_keytab "${fqdn}" "${KEYTAB}"
+    KRB5_CONFIG="${KRB5_CONF}" krb5kdc -n -P "${tmp}/kdc.pid" >"${tmp}/kdc.log" 2>&1 &
+    local pid=$!
+    local ok=0
+    for _ in $(seq 1 30); do
+        if printf '%s\n' "${pass}" | KRB5_CONFIG="${KRB5_CONF}" kinit "smokeuser@${realm}" >/dev/null 2>&1; then
+            ok=1
+            break
+        fi
+        sleep 1
+    done
+    (( ok == 1 )) || { cat "${tmp}/kdc.log" >&2; die "smoke: kinit failed against the throwaway KDC"; }
+    KRB5_CONFIG="${KRB5_CONF}" klist | grep -q "krbtgt/${realm}@${realm}" \
+        || die "smoke: no TGT after kinit"
+    KRB5_CONFIG="${KRB5_CONF}" klist -k "${KEYTAB}" | grep -q "cifs/${fqdn}@${realm}" \
+        || die "smoke: service keytab lacks cifs/${fqdn}"
+    kill "${pid}" 2>/dev/null || true
+    wait "${pid}" 2>/dev/null || true
+    log "kinit + TGT + service keytab read-back proven"
+    printf 'SMOKE-OK kdc %s\n' "$(dpkg-query -W -f='${Version}' krb5-kdc 2>/dev/null || echo unknown)"
+}
+
+case "${1:-}" in
+    --version|-V) krb5kdc --version 2>&1 | head -n 1 ;;
+    --smoke) smoke ;;
+    --help|-h) sed -n '2,40p' "$0" ;;
+    "") run_kdc ;;
+    *) die "unknown argument: $1 (try --help)" ;;
+esac

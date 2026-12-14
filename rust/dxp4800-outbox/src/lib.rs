@@ -127,9 +127,25 @@ pub fn list_queued(dir: &Path) -> Vec<(PathBuf, Record)> {
     names.sort();
     let mut out = Vec::new();
     for path in names {
-        let Ok(data) = fs::read(&path) else { continue };
-        let Ok(record) = serde_json::from_slice::<Record>(&data) else {
-            continue;
+        let data = match fs::read(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!(
+                    "outbox: unreadable record {}: {e}; leaving it queued",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        let record = match serde_json::from_slice::<Record>(&data) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!(
+                    "outbox: CORRUPT record {}: {e}; skipping it (queue continues, operator action required)",
+                    path.display()
+                );
+                continue;
+            }
         };
         out.push((path, record));
     }
