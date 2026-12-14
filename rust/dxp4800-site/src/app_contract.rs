@@ -175,19 +175,17 @@ pub fn validate_param_value(decl_name: &str, entry: &Value, value: &Value) -> Op
             let Some(n) = n else {
                 return Some(format!("param {ename:?}: must be an integer"));
             };
-            if let Some(Value::Number(min)) = entry_map.get("min") {
-                if let Some(m) = min.as_i64().or(min.as_u64().map(|v| v as i64)) {
-                    if n < m {
-                        return Some(format!("param {ename:?}: below minimum {m}"));
-                    }
-                }
+            if let Some(Value::Number(min)) = entry_map.get("min")
+                && let Some(m) = min.as_i64().or(min.as_u64().map(|v| v as i64))
+                && n < m
+            {
+                return Some(format!("param {ename:?}: below minimum {m}"));
             }
-            if let Some(Value::Number(max)) = entry_map.get("max") {
-                if let Some(m) = max.as_i64().or(max.as_u64().map(|v| v as i64)) {
-                    if n > m {
-                        return Some(format!("param {ename:?}: above maximum {m}"));
-                    }
-                }
+            if let Some(Value::Number(max)) = entry_map.get("max")
+                && let Some(m) = max.as_i64().or(max.as_u64().map(|v| v as i64))
+                && n > m
+            {
+                return Some(format!("param {ename:?}: above maximum {m}"));
             }
         }
         "boolean" => {
@@ -220,10 +218,10 @@ pub fn validate_param_value(decl_name: &str, entry: &Value, value: &Value) -> Op
         }
     }
     if ptype == "string" {
-        if let (Some(Value::Array(enums)), Value::String(s)) = (entry_map.get("enum"), value) {
-            if !enums.iter().any(|e| e.as_str() == Some(s)) {
-                return Some(format!("param {ename:?}: must be one of {enums:?}"));
-            }
+        if let (Some(Value::Array(enums)), Value::String(s)) = (entry_map.get("enum"), value)
+            && !enums.iter().any(|e| e.as_str() == Some(s))
+        {
+            return Some(format!("param {ename:?}: must be one of {enums:?}"));
         }
         if let (Some(Value::String(pat)), Value::String(s)) = (entry_map.get("pattern"), value) {
             let anchored = format!("(?:{pat})");
@@ -237,28 +235,28 @@ pub fn validate_param_value(decl_name: &str, entry: &Value, value: &Value) -> Op
             }
         }
     }
-    if ptype == "string-list" {
-        if let (Some(Value::Array(enums)), Value::Array(list)) = (entry_map.get("enum"), value) {
-            let bad: Vec<&Value> = list
-                .iter()
-                .filter(|v| !enums.iter().any(|e| e == *v))
-                .collect();
-            if !bad.is_empty() {
-                return Some(format!("param {ename:?}: {bad:?} not in {enums:?}"));
-            }
+    if ptype == "string-list"
+        && let (Some(Value::Array(enums)), Value::Array(list)) = (entry_map.get("enum"), value)
+    {
+        let bad: Vec<&Value> = list
+            .iter()
+            .filter(|v| !enums.iter().any(|e| e == *v))
+            .collect();
+        if !bad.is_empty() {
+            return Some(format!("param {ename:?}: {bad:?} not in {enums:?}"));
         }
     }
-    if let Value::String(s) = value {
-        if let Some(hit) = looks_like_secret(ename, s) {
-            return Some(hit);
-        }
+    if let Value::String(s) = value
+        && let Some(hit) = looks_like_secret(ename, s)
+    {
+        return Some(hit);
     }
     if let Value::Array(list) = value {
         for item in list {
-            if let Value::String(s) = item {
-                if let Some(hit) = looks_like_secret(ename, s) {
-                    return Some(hit);
-                }
+            if let Value::String(s) = item
+                && let Some(hit) = looks_like_secret(ename, s)
+            {
+                return Some(hit);
             }
         }
     }

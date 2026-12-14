@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# JSON helper path (the image ships dxp4800-json; the env override
+# lets host-side fixtures run the built binary without root-owned /usr).
+JSON_BIN="${DXP4800_JSON_BIN:-/usr/libexec/dxp4800/dxp4800-json}"
 # Boot health gate for A/B slots.
 #
 # Success criteria for blessing a freshly booted slot:
@@ -290,52 +293,18 @@ record_gate_event() { # $1 = pass|fail. Best-effort: never affects the verdict.
     local result="$1" scheduled=0
     [[ "${EVENT_LOG:-1}" == "1" ]] || return 0
     findmnt -n "${PERSIST_MNT}" >/dev/null 2>&1 || return 0
-    command -v python3 >/dev/null 2>&1 || return 0
+    [[ -x "${JSON_BIN}" ]] || return 0
     if [[ "${result}" == "fail" && "${GATE_COUNTED}" -eq 1 && "${AUTO_REBOOT:-1}" == "1" ]]; then
         scheduled=1
     fi
-    # The GATE_* values below travel to python3 via environment (shellcheck
-    # sees no direct use — that is the channel, not dead code).
+    # The GATE_* values below travel to dxp4800-json via environment
+    # (shellcheck sees no direct use — that is the channel, not dead
+    # code). Best-effort: any failure skips the record, never the verdict.
     GATE_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
     GATE_TS="${GATE_TS}" GATE_SLOT="${GATE_SLOT}" GATE_COUNTED="${GATE_COUNTED}" \
     GATE_TRIES="${GATE_TRIES}" GATE_RESULT="${result}" GATE_REASON="${GATE_REASON}" \
     GATE_POOLS="${POOL_RESULTS}" GATE_SCHEDULED="${scheduled}" GATE_GRACE="${GATE_GRACE}" \
-        python3 - "${PERSIST_MNT}/dxp4800-boot-gate.jsonl" <<'PYEOF' 2>/dev/null || return 0
-import json, os, sys
-path = sys.argv[1]
-pools = {}
-for line in os.environ.get("GATE_POOLS", "").splitlines():
-    parts = line.split("|")
-    if len(parts) == 3 and parts[0]:
-        pools[parts[0]] = {"result": parts[1], "health": parts[2]}
-tries = os.environ.get("GATE_TRIES", "")
-rec = {
-    "schema": 1,
-    "ts": os.environ.get("GATE_TS", "unknown"),
-    "slot": os.environ.get("GATE_SLOT", "") or None,
-    "counted": os.environ.get("GATE_COUNTED", "0") == "1",
-    "tries_remaining": int(tries) if tries.isdigit() else None,
-    "result": os.environ.get("GATE_RESULT", "unknown"),
-    "reason": os.environ.get("GATE_REASON", "") or None,
-    "pools": pools,
-    "auto_reboot_scheduled": os.environ.get("GATE_SCHEDULED", "0") == "1",
-    "grace_secs": int(os.environ.get("GATE_GRACE", "60")),
-}
-try:
-    try:
-        with open(path, encoding="utf-8") as fh:
-            lines = fh.read().splitlines()
-    except OSError:
-        lines = []
-    lines.append(json.dumps(rec, sort_keys=True))
-    lines = lines[-200:]
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines) + "\n")
-    os.replace(tmp, path)
-except OSError:
-    pass
-PYEOF
+        "${JSON_BIN}" record-gate "${PERSIST_MNT}/dxp4800-boot-gate.jsonl" 2>/dev/null || return 0
     return 0
 }
 
@@ -515,8 +484,7 @@ if [[ -d "${SYS_PERSIST_DIR}" ]]; then
             # corrupt receipt through as "usable". Require non-empty,
             # JSON-parses-to-object — same bar as early-config.
             if [[ -f "${_candidate}/generation.json" && -s "${_candidate}/generation.json" ]]; then
-                if command -v python3 >/dev/null 2>&1 \
-                    && python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); assert isinstance(d,dict) and d' "${_candidate}/generation.json" 2>/dev/null; then
+                if "${JSON_BIN}" validate-object "${_candidate}/generation.json" 2>/dev/null; then
                     GEN_OK=1
                     break
                 else

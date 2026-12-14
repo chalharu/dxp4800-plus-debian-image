@@ -2,6 +2,7 @@
 name = "dxp4800-site"
 version = "0.1.0"
 edition = "2024"
+publish = false
 description = "Site YAML schema, app contracts, generation renderer, snapshot fetcher and converger (Rust port of updater/site_*.py)"
 license = "Apache-2.0"
 

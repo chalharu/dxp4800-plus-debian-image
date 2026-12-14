@@ -165,6 +165,10 @@ receipt_count() {
     ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true
 }
 
+guest_receipts() { # stream converge receipts to the runner ('== path' + JSON); the image has no python3
+    ssh_root 'for f in /persist/dxp4800-converge/receipts/*.json; do [ -f "$f" ] || continue; printf "== %s\n" "$f"; cat "$f"; done' 2>/dev/null
+}
+
 # --- keypairs (admin only; root stays locked, like production) -----------
 ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q
 ssh-keygen -lf "${WORK}/admin.pub" || true
@@ -500,6 +504,8 @@ VERSION_FILE_BASENAME="$(basename "${VERSION_FILE}")"
 
 # --- 5. host-side converge (proves the generation boots correctly) -----------
 echo "==> host converge into the seeded persist"
+CONVERGE_BIN="${DXP4800_SITE_CONVERGE_BIN:-${REPO_ROOT}/rust/target/debug/dxp4800-site-converge}"
+[[ -x "${CONVERGE_BIN}" ]] || { echo "FAIL: missing host converge bin ${CONVERGE_BIN} (cargo build -p dxp4800-site)" >&2; exit 1; }
 DXP4800_USER_PERSIST="${PPERSIST}/user-persist" \
 DXP4800_SYSTEM_PERSIST="${PPERSIST}/system-persist" \
 DXP4800_STATE_DIR="${PPERSIST}/dxp4800-converge" \
@@ -512,7 +518,7 @@ DXP4800_SYSTEMCTL_BIN="${WORK}/stubs/systemctl" \
 DXP4800_NO_REBOOT=1 SOPS_BIN="${PPERSIST}/deploy/tools/bin/sops" \
 DXP4800_ETC_LOCALTIME="${WORK}/etc-localtime" \
 DXP4800_NOTIFY_SEND="" DXP4800_ALLOW_ENV=1 \
-python3 "${REPO_ROOT}/updater/site_converge.py" \
+"${CONVERGE_BIN}" \
     --config "${PPERSIST}/user-persist/site.yaml" \
     || { echo "FAIL: host converge failed" >&2; exit 1; }
 [[ -L "${PPERSIST}/system-persist/current" ]] \
@@ -666,7 +672,22 @@ echo "PASS: contract stubs bound (guest pulls/decrypts go through the stubs)"
 # ============ scenario 1 (config-only change, no reboot) ======================
 echo "==> scenario 1: threshold edit must converge without reboot"
 diag_last_receipt() { # ground truth for converge outcome (all scenarios use this)
-    ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); print('LAST-RECEIPT', fs[-1]); print(' refused:', d.get('refused')); print(' notes:', d.get('notes')); print(' base_action:', d.get('base_action'), 'changed:', d.get('changed'))\"" || true
+    guest_receipts | python3 -c "import sys, json
+objs = {}
+cur = None
+for line in sys.stdin:
+    if line.startswith(\"== \"):
+        cur = line[3:].strip()
+        objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
+fs = sorted(objs)
+d = objs[fs[-1]]
+print('LAST-RECEIPT', fs[-1])
+print(' refused:', d.get('refused'))
+print(' notes:', d.get('notes'))
+print(' base_action:', d.get('base_action'), 'changed:', d.get('changed'))" || true
 }
 UPTIME_BEFORE="$(ssh_root "cut -d. -f1 /proc/uptime" || true)"
 RC_BEFORE="$(receipt_count)"
@@ -732,7 +753,24 @@ TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
          echo "--- M-3 triage:" >&2;
          ssh_root "readlink /etc/localtime && cmp -s /etc/localtime /usr/share/zoneinfo/Europe/London && echo BYTES-LONDON || echo BYTES-NOT-LONDON" >&2 || true;
          ssh_root "findmnt -n -o OPTIONS /; btrfs property get -ts / ro 2>&1 || echo NO-BTRFS-GET" >&2 || true;
-         ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); conv=[f for f in fs if 'unit-failed' not in f]; d=json.load(open(conv[-1])); print('LAST-CONVERGE-RECEIPT', conv[-1]); print(' changed:', d.get('changed')); print(' refused:', d.get('refused')); print(' notes:', d.get('notes')); print(' notify:', d.get('notify'))\"" >&2 || true;
+         guest_receipts | python3 -c "import sys, json
+objs = {}
+cur = None
+for line in sys.stdin:
+    if line.startswith(\"== \"):
+        cur = line[3:].strip()
+        objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
+fs = sorted(objs)
+conv = [f for f in fs if 'unit-failed' not in f]
+d = objs[conv[-1]]
+print('LAST-CONVERGE-RECEIPT', conv[-1])
+print(' changed:', d.get('changed'))
+print(' refused:', d.get('refused'))
+print(' notes:', d.get('notes'))
+print(' notify:', d.get('notify'))" >&2 || true;
          ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 40" >&2 || true;
          exit 1; }
 ssh_root "cmp -s /etc/localtime /usr/share/zoneinfo/Europe/London" \
@@ -758,7 +796,23 @@ case ",${MNT_OPTS}," in
     *,ro,*) echo "PASS: scenario 1 (M-3) — slot root remounted ro after TZ round-trip" ;;
     *) echo "FAIL: scenario 1 (M-3) — slot root not remounted ro after TZ round-trip (options: ${MNT_OPTS}; rw window left open)" >&2;
        echo "--- M-3 ro-restore triage (last receipt carries the blocker scan):" >&2;
-       ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); conv=[f for f in fs if 'unit-failed' not in f]; fs=conv or fs; d=json.load(open(fs[-1])); print('LAST-RECEIPT', fs[-1]); print(' refused:', d.get('refused')); print(' notes:', d.get('notes'))\"" >&2 || true;
+       guest_receipts | python3 -c "import sys, json
+objs = {}
+cur = None
+for line in sys.stdin:
+    if line.startswith(\"== \"):
+        cur = line[3:].strip()
+        objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
+fs = sorted(objs)
+conv = [f for f in fs if 'unit-failed' not in f]
+fs = conv or fs
+d = objs[fs[-1]]
+print('LAST-RECEIPT', fs[-1])
+print(' refused:', d.get('refused'))
+print(' notes:', d.get('notes'))" >&2 || true;
        ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 25" >&2 || true;
        exit 1 ;;
 esac
@@ -805,25 +859,37 @@ ssh_root "chmod 600 /persist/user-persist/secrets/iscsi.sops.yaml"
 # first-converge shape (PM-6 discovery finds nothing running yet).
 RC_BEFORE="$(receipt_count)"
 ssh_root "rm -f /persist/dxp4800-converge/apps.json"
-ssh_root "python3 - <<'PYEOF'
-import yaml
-p = '/persist/user-persist/site.yaml'
-doc = yaml.safe_load(open(p))
-doc['apps'].append({
-    'name': 'iscsi',
-    'image': 'ghcr.io/chalharu/dxp4800-iscsi@sha256:' + 'e' * 64,
-    'enabled': True,
-    'secrets_ref': 'secrets/iscsi.sops.yaml',
-})
-open(p, 'w').write(yaml.safe_dump(doc, sort_keys=False))
-PYEOF" \
+EDITED_YAML="$(ssh_root "cat /persist/user-persist/site.yaml" | python3 -c "import sys, yaml
+doc = yaml.safe_load(sys.stdin)
+doc['apps'].append({'name': 'iscsi', 'image': 'ghcr.io/chalharu/dxp4800-iscsi@sha256:' + 'e' * 64, 'enabled': True, 'secrets_ref': 'secrets/iscsi.sops.yaml'})
+sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
+    || { echo "FAIL: scenario 2b — cannot enable iscsi" >&2; exit 1; }
+printf '%s\n' "${EDITED_YAML}" | ssh_root "cat > /persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 2b — cannot enable iscsi" >&2; exit 1; }
 wait_receipt_count "${RC_BEFORE}" 180 || exit 1
 ssh_root "grep -q 'Network=host' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
     || { echo "FAIL: scenario 2b — iscsi quadlet not rendered (declaration-fixed Network)" >&2;
          echo "--- 2b triage:" >&2;
          ssh_root "ls /persist/system-persist/current/ 2>&1" >&2 || true;
-         ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); print('ALL-RECEIPTS', [f.split('/')[-1] for f in fs[-4:]]); conv=[f for f in fs if 'unit-failed' not in f]; d=json.load(open(conv[-1])); print('LAST-CONVERGE-RECEIPT', conv[-1]); print(' changed:', d.get('changed')); print(' refused:', d.get('refused')); print(' notes:', d.get('notes')); print(' pulled:', d.get('apps_pulled'), 'start:', d.get('apps_start'))\"" >&2 || true;
+         guest_receipts | python3 -c "import sys, json
+objs = {}
+cur = None
+for line in sys.stdin:
+    if line.startswith(\"== \"):
+        cur = line[3:].strip()
+        objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
+fs = sorted(objs)
+print('ALL-RECEIPTS', [f.split('/')[-1] for f in fs[-4:]])
+conv = [f for f in fs if 'unit-failed' not in f]
+d = objs[conv[-1]]
+print('LAST-CONVERGE-RECEIPT', conv[-1])
+print(' changed:', d.get('changed'))
+print(' refused:', d.get('refused'))
+print(' notes:', d.get('notes'))
+print(' pulled:', d.get('apps_pulled'), 'start:', d.get('apps_start'))" >&2 || true;
          ssh_root "tail -n 4 /persist/test-stubs/sops.log" >&2 || true;
          ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 25" >&2 || true;
          exit 1; }
@@ -840,7 +906,18 @@ ssh_root "grep -q 'AddCapability=DAC_OVERRIDE' /persist/system-persist/current/q
 [[ "$(ssh_root "systemctl is-enabled dxp4800-app-iscsi.service" || true)" == *"generated"* ]] \
     || { echo "FAIL: scenario 2b — iscsi not enabled (generator wants) on real systemd" >&2;
          echo "--- last receipts:" >&2;
-         ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); [print('==', f) or print(open(f).read()) for f in fs[-3:]]\"" >&2 || true;
+         guest_receipts | python3 -c "import sys, json
+objs = {}
+cur = None
+for line in sys.stdin:
+    if line.startswith(\"== \"):
+        cur = line[3:].strip()
+        objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
+fs = sorted(objs)
+[print('==', f) or print(json.dumps(objs[f])) for f in fs[-3:]]" >&2 || true;
          echo "--- is-enabled raw:" >&2;
          ssh_root "systemctl is-enabled dxp4800-app-iscsi.service; echo rc=\$?" >&2 || true;
          echo "--- unit show:" >&2;
@@ -857,15 +934,14 @@ echo "PASS: scenario 2b — iscsi enabled + active via real systemd (apps.json a
 # (rm before the edit, as above: no rm/startup race.)
 RC_BEFORE="$(receipt_count)"
 ssh_root "rm -f /persist/dxp4800-converge/apps.json"
-ssh_root "python3 - <<'PYEOF'
-import yaml
-p = '/persist/user-persist/site.yaml'
-doc = yaml.safe_load(open(p))
+EDITED_YAML="$(ssh_root "cat /persist/user-persist/site.yaml" | python3 -c "import sys, yaml
+doc = yaml.safe_load(sys.stdin)
 for a in doc['apps']:
     if a.get('name') == 'iscsi':
         a['enabled'] = False
-open(p, 'w').write(yaml.safe_dump(doc, sort_keys=False))
-PYEOF" \
+sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
+    || { echo "FAIL: scenario 2b — cannot disable iscsi" >&2; exit 1; }
+printf '%s\n' "${EDITED_YAML}" | ssh_root "cat > /persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 2b — cannot disable iscsi" >&2; exit 1; }
 wait_receipt_count "${RC_BEFORE}" 180 || exit 1
 if ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" 2>/dev/null; then
@@ -937,7 +1013,19 @@ ssh_root "sed -i 's/release: .*/release: ${SITE_RELEASE}/' /persist/user-persist
 wait_receipt_count "${RC_RESTORE}" 120 || exit 1
 echo "PASS: scenario 7 — release restored, success path converges"
 ssh_root "grep -E '^  release:' /persist/user-persist/site.yaml" || true
-ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); print('LAST-RECEIPT base_action:', d.get('base_action'), 'refused:', d.get('refused'))\"" || true
+guest_receipts | python3 -c "import sys, json
+objs = {}
+cur = None
+for line in sys.stdin:
+    if line.startswith(\"== \"):
+        cur = line[3:].strip()
+        objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
+fs = sorted(objs)
+d = objs[fs[-1]]
+print('LAST-RECEIPT base_action:', d.get('base_action'), 'refused:', d.get('refused'))" || true
 RC_BEFORE="$(receipt_count)"
 # Flap until the limiter refuses (bounded): each converge takes seconds,
 # so triggers coalesce and a fixed write count cannot guarantee Burst+1
@@ -988,7 +1076,25 @@ while true; do
     fi
     sleep 5
 done
-ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/converge-*-unit-failed.json')); d=json.load(open(fs[-1])); n=str(d.get('notify','')); assert d.get('kind')=='unit-failure', d; assert n in ('notify sent', 'notify queued (outbox owns redelivery)'), n; print('ONFAILURE-WIRED:', n)\"" \
+guest_receipts | python3 -c "import sys, json
+objs = {}
+cur = None
+for line in sys.stdin:
+    if line.startswith(\"== \"):
+        cur = line[3:].strip()
+        objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
+fs = sorted(objs)
+import os
+fs = [f for f in fs if os.path.basename(f).startswith('converge-') and f.endswith('-unit-failed.json')]
+d = objs[fs[-1]]
+n = str(d.get('notify', ''))
+assert d.get('kind') == 'unit-failure', d
+assert n in ('notify sent', 'notify queued (outbox owns redelivery)'), n
+print('ONFAILURE-WIRED:', n)"
+(( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
     || { echo "FAIL: scenario 7 (PB-6) — unit-failed receipt lacks the notify arrival record" >&2; exit 1; }
 # Arrival, not wiring: the onfailure mail must sit in the notify outbox
 # (exit 1 = queued, outbox owns redelivery). A receipt string alone also
@@ -1017,7 +1123,22 @@ echo "PASS: scenario 7 — limiter reset, path unit fires again"
 # mail). Prove the arrival: the receipt must record sent-or-queued (a bare
 # 'notify ' prefix also passes on skipped/FAILED) and the outbox must hold
 # a converge record.
-ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); n=str(d.get('notify','')); assert n in ('notify sent', 'notify queued (outbox owns redelivery)'), n; print('NOTIFY-ARRIVED:', n)\"" \
+guest_receipts | python3 -c "import sys, json
+objs = {}
+cur = None
+for line in sys.stdin:
+    if line.startswith(\"== \"):
+        cur = line[3:].strip()
+        objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
+fs = sorted(objs)
+d = objs[fs[-1]]
+n = str(d.get('notify', ''))
+assert n in ('notify sent', 'notify queued (outbox owns redelivery)'), n
+print('NOTIFY-ARRIVED:', n)"
+(( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
     || { echo "FAIL: scenario 7 (PB-6) — converge notify never arrived (skipped or failed)" >&2; exit 1; }
 ssh_root "grep -rlF 'dxp4800 converge ' /persist/dxp4800-notify/outbox/ || true" > /tmp/scen7-outbox.log 2>/dev/null || true
 grep -q . /tmp/scen7-outbox.log \
@@ -1039,14 +1160,7 @@ echo "PASS: scenario 4 — broken YAML rejected, old generation kept"
 # restore a valid declaration (drop the appended lines + flap comments);
 # the path unit reconverges the repair (receipt-count wait, not sleep).
 RC_BEFORE="$(receipt_count)"
-ssh_root "python3 - <<'PYEOF'
-p = '/persist/user-persist/site.yaml'
-lines = open(p).read().splitlines(keepends=True)
-lines = [l for l in lines
-         if not l.startswith('# flap') and 'BAD INDENT' not in l
-         and 'unclosed' not in l]
-open(p, 'w').write(''.join(lines))
-PYEOF" \
+ssh_root "sed -i -e '/^# flap/d' -e '/BAD INDENT/d' -e '/unclosed/d' /persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 4 — cannot repair the declaration" >&2; exit 1; }
 wait_receipt_count "${RC_BEFORE}" 180 || exit 1
 GEN_FIXED="$(ssh_root "readlink /persist/system-persist/current" || true)"
@@ -1068,15 +1182,14 @@ echo "PASS: scenario 4 — repaired declaration converged again"
 RC_BEFORE="$(receipt_count)"
 ssh_root "systemctl stop dxp4800-site-converge.path" \
     || { echo "FAIL: scenario 4 — cannot stop the path unit" >&2; exit 1; }
-ssh_root "python3 - <<'PYEOF'
-import yaml
-p = '/persist/user-persist/site.yaml'
-doc = yaml.safe_load(open(p))
+EDITED_YAML="$(ssh_root "cat /persist/user-persist/site.yaml" | python3 -c "import sys, yaml
+doc = yaml.safe_load(sys.stdin)
 for a in doc['apps']:
     if a.get('name') == 'iscsi':
         a['enabled'] = True
-open(p, 'w').write(yaml.safe_dump(doc, sort_keys=False))
-PYEOF" \
+sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
+    || { echo "FAIL: scenario 4 — cannot re-enable iscsi" >&2; exit 1; }
+printf '%s\n' "${EDITED_YAML}" | ssh_root "cat > /persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 4 — cannot re-enable iscsi" >&2; exit 1; }
 ssh_root "/usr/libexec/dxp4800/site-converge" \
     || { echo "FAIL: scenario 4 — re-enable converge failed" >&2; exit 1; }
@@ -1085,7 +1198,22 @@ ssh_root "systemctl start dxp4800-site-converge.path" \
 wait_receipt_count "${RC_BEFORE}" 180 || exit 1
 ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
     || { echo "FAIL: scenario 4 — iscsi not active before the reboot (triage:)" >&2;
-         ssh_root "python3 -c \"import json,glob; fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json')); d=json.load(open(fs[-1])); print('LAST-RECEIPT', fs[-1]); print(' refused:', d.get('refused')); print(' notes:', d.get('notes')); print(' base_action:', d.get('base_action'), 'changed:', d.get('changed'), 'pull:', d.get('apps_pulled'), 'start:', d.get('apps_start'))\"" >&2 || true;
+         guest_receipts | python3 -c "import sys, json
+objs = {}
+cur = None
+for line in sys.stdin:
+    if line.startswith(\"== \"):
+        cur = line[3:].strip()
+        objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
+fs = sorted(objs)
+d = objs[fs[-1]]
+print('LAST-RECEIPT', fs[-1])
+print(' refused:', d.get('refused'))
+print(' notes:', d.get('notes'))
+print(' base_action:', d.get('base_action'), 'changed:', d.get('changed'), 'pull:', d.get('apps_pulled'), 'start:', d.get('apps_start'))" >&2 || true;
          ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true;
          ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 30" >&2 || true;
          ssh_root "ls -la /persist/system-persist/current/quadlets/ 2>&1" >&2 || true;
@@ -1175,15 +1303,26 @@ scp -i "${WORK}/admin" -P "${SSHPORT}" -o StrictHostKeyChecking=no \
 # Any receipts that appeared across the reboot must be quiet (no-change):
 # a mutating converge post-boot would mean the timers were (re)started by
 # converge, not replayed by early-config.
-ssh_root "python3 - <<'PYEOF'
-import glob, os
-before = set(l.strip().split('/')[-1] for l in open('/tmp/scen4-before.txt'))
-after = set(os.path.basename(p) for p in glob.glob('/persist/dxp4800-converge/receipts/*.json'))
+BEFORE_SCEN4="$(ssh_root "cat /tmp/scen4-before.txt" || true)"
+guest_receipts | BEFORE_SCEN4="${BEFORE_SCEN4}" python3 -c "import os
+import sys, json
+objs = {}
+cur = None
+for line in sys.stdin:
+    if line.startswith(\"== \"):
+        cur = line[3:].strip()
+        objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
+fs = sorted(objs)
+before = set(l.strip().split('/')[-1] for l in os.environ.get('BEFORE_SCEN4', '').splitlines() if l.strip())
+after = set(f.split('/')[-1] for f in fs)
 new = sorted(after - before)
 bad = [n for n in new if not n.endswith('-nochange.json')]
 assert not bad, bad
-print('post-boot receipts all quiet:', new)
-PYEOF" \
+print('post-boot receipts all quiet:', new)"
+(( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
     || { echo "FAIL: scenario 4 (PB-1) — mutating converge ran across the reboot" >&2; exit 1; }
 echo "PASS: scenario 4 (PB-1) — timers live after reboot with no mutating converge"
 # PB-1 broadened (post-reboot): every declaration timer live from /run.
@@ -1228,15 +1367,14 @@ PODMAN_BEFORE="$(cat /tmp/scen8-podman-before.log 2>/dev/null || echo 0)"
 [[ "${PODMAN_BEFORE}" =~ ^[0-9]+$ ]] || { echo "FAIL: scenario 8 — podman baseline unreadable (${PODMAN_BEFORE})" >&2; exit 1; }
 [[ -s /tmp/scen8-podman-before.log ]] || { echo "FAIL: scenario 8 — podman baseline empty (capture failed)" >&2; exit 1; }
 echo "PASS: scenario 8 — podman.log baselined at ${PODMAN_BEFORE} lines"
-ssh_root "python3 - <<'PYEOF8'
-import yaml
-p = '/persist/user-persist/site.yaml'
-doc = yaml.safe_load(open(p))
+EDITED_YAML="$(ssh_root "cat /persist/user-persist/site.yaml" | python3 -c "import sys, yaml
+doc = yaml.safe_load(sys.stdin)
 for a in doc['apps']:
     if a.get('name') == 'smart':
         a['image'] = 'ghcr.io/chalharu/dxp4800-smart@sha256:' + 'd' * 64
-open(p, 'w').write(yaml.safe_dump(doc, sort_keys=False))
-PYEOF8" \
+sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
+    || { echo "FAIL: scenario 8 — cannot stage the pull-required digest" >&2; exit 1; }
+printf '%s\n' "${EDITED_YAML}" | ssh_root "cat > /persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 8 — cannot stage the pull-required digest" >&2; exit 1; }
 ssh_root "rm -f /persist/dxp4800-converge/apps.json /persist/dxp4800-converge/declaration.sha" \
     || { echo "FAIL: scenario 8 — cannot wipe converge state (stateless heal proof)" >&2; exit 1; }
@@ -1281,16 +1419,24 @@ echo "PASS: scenario 8 — network reachable after boot-time converge (SSH up)"
 # On failure, dump the receipt set (names + changed/refused/notify) plus
 # the converge service state and journal, so the run is diagnosable
 # from the job log, not just the serial.
-ssh_root "python3 - <<'PYEOF'
-import json,glob
-fs=sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json'))
+guest_receipts | python3 -c "import sys, json
+objs = {}
+cur = None
+for line in sys.stdin:
+    if line.startswith(\"== \"):
+        cur = line[3:].strip()
+        objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
+fs = sorted(objs)
 for f in fs[-4:]:
-    d=json.load(open(f))
+    d = objs[f]
     print('RECEIPT', f.split('/')[-1], 'changed:', d.get('changed'), 'refused:', d.get('refused'), 'notify:', d.get('notify'), 'kind:', d.get('kind', 'converge'))
-d=json.load(open(fs[-1]))
+d = objs[fs[-1]]
 assert d.get('changed'), d.get('changed')
-print('HEALED-BY-CONVERGE changed:', len(d['changed']))
-PYEOF" \
+print('HEALED-BY-CONVERGE changed:', len(d['changed']))"
+(( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
     || { echo "FAIL: scenario 8 — no mutating converge receipt for the heal (guest triage:)" >&2;
          ssh_root "systemctl status dxp4800-site-converge.service --no-pager -n 5" >&2 || true;
          ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 30" >&2 || true;

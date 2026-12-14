@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# JSON helper path (the image ships dxp4800-json; the env override
+# lets host-side fixtures run the built binary without root-owned /usr).
+JSON_BIN="${DXP4800_JSON_BIN:-/usr/libexec/dxp4800/dxp4800-json}"
 # dxp4800 early boot: populate /run from the converged system-persist
 # generation. Pure consumer: no YAML parsing, no conversion, no network.
 #
@@ -127,8 +130,7 @@ GEN_DIR=""
 gen_json_valid() { # $1 = candidate dir: generation.json exists, non-empty, parses as JSON object
     local _gf="$1/generation.json"
     [[ -f "${_gf}" && -s "${_gf}" ]] || return 1
-    command -v python3 >/dev/null 2>&1 || return 1
-    python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); assert isinstance(d,dict) and d, "empty/non-object"' "${_gf}" 2>/dev/null
+    "${JSON_BIN}" validate-object "${_gf}" 2>/dev/null
 }
 for link in current last-good; do
     if [[ -L "${SYS_PERSIST}/${link}" ]]; then

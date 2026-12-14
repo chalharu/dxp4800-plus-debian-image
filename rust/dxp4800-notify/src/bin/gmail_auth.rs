@@ -11,7 +11,9 @@ use dxp4800_notify::gmail::{cmd_auth_url, cmd_exchange, default_state_file};
 
 fn usage() -> ! {
     eprintln!("usage: gmail-auth auth-url --client-id ID [--redirect-uri URI] [--state-file PATH]");
-    eprintln!("       gmail-auth exchange CODE --client-id ID [--client-secret SECRET] [--redirect-uri URI] [--state STATE] [--state-file PATH] [--token-url URL]");
+    eprintln!(
+        "       gmail-auth exchange CODE --client-id ID [--client-secret SECRET] [--redirect-uri URI] [--state STATE] [--state-file PATH] [--token-url URL]"
+    );
     std::process::exit(2);
 }
 
@@ -46,7 +48,9 @@ fn main() {
             }
             cmd_auth_url(
                 client_id.as_deref(),
-                redirect_uri.as_deref().unwrap_or(dxp4800_notify::gmail::REDIRECT_DEFAULT),
+                redirect_uri
+                    .as_deref()
+                    .unwrap_or(dxp4800_notify::gmail::REDIRECT_DEFAULT),
                 &state_file,
             )
         }

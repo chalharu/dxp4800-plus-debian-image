@@ -9,7 +9,7 @@ Documentation=file:/etc/dxp4800/README
 # quiet no-change receipt (cheap); a boot-time FAILURE is loud (receipt
 # + notify + failed unit) and never blocks the boot (oneshot, no
 # Requires). Hand runs use the same entry:
-#   /usr/libexec/dxp4800/site-converge [--dry-run via python directly]
+#   /usr/libexec/dxp4800/site-converge [--dry-run via the binary directly]
 # Start frequency is bounded here, not in custom code: hitting the burst
 # limit means "converge is flapping". Refused runs never execute the
 # converger (no per-run receipt), so they are reported through

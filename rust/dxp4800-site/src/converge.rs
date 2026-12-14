@@ -40,12 +40,20 @@ pub const TZ_MONOTONIC_ONLY_TIMERS: &[(&str, &str)] = &[
     ),
 ];
 
+// Distro-bundled (Debian package) wall-clock timers as re-zone TARGETS.
+// mkosi runs `systemctl preset-all` at build time, and the build gate
+// enforces this list against the real built tree post preset-all.
 pub const TZ_DISTRO_WALLCLOCK_TARGETS: &[&str] = &[
     "fstrim.timer",
     "dpkg-db-backup.timer",
     "e2scrub_all.timer",
     "apt-daily.timer",
     "apt-daily-upgrade.timer",
+    // mdadm (image package): monthly array scrub + daily continuation.
+    // Installed WantedBy=mdmonitor.service (NOT timers.target) with
+    // Also=mdcheck_continue.timer — the *.wants-wide scan covers the
+    // mdmonitor.service.wants path that a timers.target-only scan
+    // would miss.
     "mdcheck_start.timer",
     "mdcheck_continue.timer",
     "mdmonitor-oneshot.timer",
@@ -125,6 +133,13 @@ pub const TZ_TIMER_CARRIERS: &[(&str, &str)] = &[
 
 pub const TZ_SKELETON_FETCH_DEFAULT: &str = "dxp4800-site-fetch.timer";
 
+// System enablement roots: every *.wants/*.requires dir under these is
+// scanned. On Debian /lib is a symlink to /usr/lib, so the scan visits
+// the same tree twice, which is harmless because names merge into a
+// set — no realpath dedupe happens here, the set merge is the dedupe.
+// [Unit] Wants=/Requires= directives with no on-disk entity are out of scope by design (there is nothing to scan for them). Our site
+// generator links into /run/systemd/system/timers.target.wants, which
+// is the /run/systemd/system entry below — not an unlisted path.
 pub const WANTS_SYSTEM_ROOTS: &[&str] = &[
     "/etc/systemd/system.control",
     "/run/systemd/system.control",
@@ -470,7 +485,8 @@ pub fn write_generation(
         let _ = std::fs::remove_dir_all(&staging);
         return result.map(|_| PathBuf::new());
     }
-    let r = result.map(|_| {
+
+    result.map(|_| {
         let final_dir = paths.system_persist.join(&gen_name);
         if final_dir.is_dir() {
             let same = std::fs::read_to_string(final_dir.join("generation.json"))
@@ -528,8 +544,7 @@ pub fn write_generation(
         }
         prune_generations(paths, 5);
         final_dir
-    });
-    r.map_err(|e| e)
+    })
 }
 
 pub fn prune_generations(paths: &Paths, keep: usize) {
@@ -548,10 +563,10 @@ pub fn prune_generations(paths: &Paths, keep: usize) {
     }
     let mut pinned = std::collections::HashSet::new();
     for link in ["current", "last-good"] {
-        if let Ok(target) = std::fs::read_link(paths.system_persist.join(link)) {
-            if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
-                pinned.insert(name.to_string());
-            }
+        if let Ok(target) = std::fs::read_link(paths.system_persist.join(link))
+            && let Some(name) = target.file_name().and_then(|n| n.to_str())
+        {
+            pinned.insert(name.to_string());
         }
     }
     let mut with_mtime: Vec<(std::time::SystemTime, String)> = entries
@@ -615,7 +630,7 @@ pub fn fetch_url(_paths: &Paths, url: &str, dest: &Path) -> Result<(), String> {
         return Ok(());
     }
     let agent: ureq::Agent = ureq::Agent::config_builder().build().into();
-    let mut resp = agent
+    let resp = agent
         .get(url)
         .header("User-Agent", "dxp4800-converge/1.0")
         .call()
@@ -644,19 +659,16 @@ pub fn fetch_base_release(
     workdir: &Path,
     pin_sha256: Option<&str>,
 ) -> Result<(PathBuf, String), String> {
-    if allow_env() {
-        if let Ok(flog) = std::env::var("DXP4800_FETCH_LOG") {
-            if !flog.is_empty() {
-                if let Ok(mut fh) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&flog)
-                {
-                    use std::io::Write as _;
-                    let _ = writeln!(fh, "fetch {release}");
-                }
-            }
-        }
+    if allow_env()
+        && let Ok(flog) = std::env::var("DXP4800_FETCH_LOG")
+        && !flog.is_empty()
+        && let Ok(mut fh) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&flog)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(fh, "fetch {release}");
     }
     let version = release.strip_prefix('v').unwrap_or(release);
     let tarball = format!("dxp4800-host_{version}.tar.gz");
@@ -682,12 +694,12 @@ pub fn fetch_base_release(
     if actual.to_lowercase() != expected.to_lowercase() {
         return Err(format!("base tarball checksum mismatch for {tarball}"));
     }
-    if let Some(pin) = pin_sha256 {
-        if actual.to_lowercase() != pin.to_lowercase() {
-            return Err(format!(
-                "base tarball does not match base_image.sha256 pin for {tarball}"
-            ));
-        }
+    if let Some(pin) = pin_sha256
+        && actual.to_lowercase() != pin.to_lowercase()
+    {
+        return Err(format!(
+            "base tarball does not match base_image.sha256 pin for {tarball}"
+        ));
     }
     Ok((tarball_path, actual))
 }
@@ -891,14 +903,14 @@ fn stamp_now() -> String {
     let minute = secs / 60;
     let sec = secs % 60;
     // Howard Hinnant's civil_from_days.
-    let mut z = days + 719468;
+    let z = days + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = (z - era * 146097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u64;
+    let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}{m:02}{d:02}T{hour:02}{minute:02}{sec:02}Z")
@@ -1094,6 +1106,7 @@ fn converge(
     if !tz_declared.is_empty()
         && !Path::new(&format!("/usr/share/zoneinfo/{tz_declared}")).is_file()
     {
+        // A declared zone with no zoneinfo on this host fails BEFORE the generation swap (a typo never pollutes current/last-good).
         let msg = format!(
             "system.timezone: unknown zone {tz_declared} (/usr/share/zoneinfo/{tz_declared} absent on this host)"
         );
@@ -1162,45 +1175,45 @@ fn converge(
     let this_boot = current_boot_id();
     let mut pending_cleared = false;
     let mut pending_action: Option<&str> = None;
-    if let Some(Value::Object(pmap)) = pending.as_ref() {
-        if pmap.get("release").and_then(Value::as_str).is_some() {
-            let prelease = pmap
-                .get("release")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if norm_release(Some(&prelease)) == norm_release(running.as_deref()) {
-                pending_action = Some("cleared");
-            } else if pmap
-                .get("boot_id")
-                .and_then(Value::as_str)
-                .filter(|b| !b.is_empty())
-                .is_some()
-                && !this_boot.is_empty()
-                && pmap.get("boot_id").and_then(Value::as_str) != Some(this_boot.as_str())
+    if let Some(Value::Object(pmap)) = pending.as_ref()
+        && pmap.get("release").and_then(Value::as_str).is_some()
+    {
+        let prelease = pmap
+            .get("release")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if norm_release(Some(&prelease)) == norm_release(running.as_deref()) {
+            pending_action = Some("cleared");
+        } else if pmap
+            .get("boot_id")
+            .and_then(Value::as_str)
+            .filter(|b| !b.is_empty())
+            .is_some()
+            && !this_boot.is_empty()
+            && pmap.get("boot_id").and_then(Value::as_str) != Some(this_boot.as_str())
+        {
+            pending_action = Some("rejected");
+        } else {
+            if this_boot.is_empty()
+                || pmap
+                    .get("boot_id")
+                    .and_then(Value::as_str)
+                    .map(str::is_empty)
+                    .unwrap_or(true)
             {
-                pending_action = Some("rejected");
-            } else {
-                if this_boot.is_empty()
-                    || pmap
-                        .get("boot_id")
-                        .and_then(Value::as_str)
-                        .map(str::is_empty)
-                        .unwrap_or(true)
-                {
-                    log("boot_id unavailable; cannot prove a rollback (keeping pending)");
-                }
-                let n = format!(
-                    "base {prelease} staged, awaiting reboot (running {}; policy {})",
-                    running.as_deref().unwrap_or("unknown"),
-                    data.get("reboot_policy")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                );
-                log(&n);
-                note(receipt, &n);
-                pending_action = Some("waiting");
+                log("boot_id unavailable; cannot prove a rollback (keeping pending)");
             }
+            let n = format!(
+                "base {prelease} staged, awaiting reboot (running {}; policy {})",
+                running.as_deref().unwrap_or("unknown"),
+                data.get("reboot_policy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            );
+            log(&n);
+            note(receipt, &n);
+            pending_action = Some("waiting");
         }
     }
     if pending_action == Some("cleared") {
@@ -1252,7 +1265,7 @@ fn converge(
             let _ = std::fs::remove_file(paths.state_dir.join(PENDING_BASE_FILE));
         }
     }
-    let last_decl_sha = read_state(paths, DECLARATION_FILE)
+    let _last_decl_sha = read_state(paths, DECLARATION_FILE)
         .and_then(|v| v.get("sha").and_then(Value::as_str).map(str::to_string));
     let rejected = read_state(paths, REJECTED_BASE_FILE);
     let want_release = data
@@ -1284,8 +1297,8 @@ fn converge(
     }
     // --- base decision ---
     let mut base_action = "none";
-    let mut tarball_path: Option<PathBuf> = None;
-    let mut tarball_hex: Option<String> = None;
+    let _tarball_path: Option<PathBuf> = None;
+    let _tarball_hex: Option<String> = None;
     let pending_tz: Option<String> = pending
         .as_ref()
         .and_then(|p| p.get("timezone"))
@@ -1335,13 +1348,12 @@ fn converge(
         note(receipt, &n);
     } else if norm_release(Some(&want_release)) != norm_release(running.as_deref()) {
         let mut rejected_same = false;
-        if let Some(Value::Object(rmap)) = rejected.as_ref() {
-            if norm_release(rmap.get("release").and_then(Value::as_str))
+        if let Some(Value::Object(rmap)) = rejected.as_ref()
+            && norm_release(rmap.get("release").and_then(Value::as_str))
                 == norm_release(Some(&want_release))
-                && rmap.get("declaration_sha").and_then(Value::as_str) == Some(yaml_sha.as_str())
-            {
-                rejected_same = true;
-            }
+            && rmap.get("declaration_sha").and_then(Value::as_str) == Some(yaml_sha.as_str())
+        {
+            rejected_same = true;
         }
         if rejected_same {
             let n = format!(
@@ -1823,6 +1835,7 @@ fn converge_apply(
                             rebound = r;
                         }
                         (false, dnote, _) if !hook => {
+                            // Item-2 loud direct failure (non-fixture).
                             return fail!(
                                 &format!(
                                     "effective timezone fix failed on quiet path: {dnote} (want {want_tz})"
@@ -1868,19 +1881,19 @@ fn converge_apply(
                         }
                     }
                 }
-                if rebound {
-                    if let Err(e) = tz_nudge_consumers(
+                if rebound
+                    && let Err(e) = tz_nudge_consumers(
                         paths,
                         receipt,
                         &want_tz,
                         hook,
                         Some(want_enabled.iter().cloned().collect()),
-                    ) {
-                        return fail!(
-                            &format!("re-zone after quiet TZ repair failed: {e}"),
-                            "dxp4800 converge failed (services)"
-                        );
-                    }
+                    )
+                {
+                    return fail!(
+                        &format!("re-zone after quiet TZ repair failed: {e}"),
+                        "dxp4800 converge failed (services)"
+                    );
                 }
             } else {
                 let slot_mount = tz_slot_topmount();
@@ -1944,29 +1957,27 @@ fn converge_apply(
                 );
             }
             log("no-change converge (declaration already applied)");
-            if pending_cleared {
-                if let Some(cur_gen) = current_generation(paths) {
-                    let base = cur_gen
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let last_good = paths.system_persist.join("last-good");
-                    let tmp_good = paths
-                        .system_persist
-                        .join(format!(".last-good-{}", std::process::id()));
-                    let _ = std::fs::remove_file(&tmp_good);
-                    #[cfg(unix)]
-                    let link_ok = std::os::unix::fs::symlink(&base, &tmp_good).is_ok();
-                    #[cfg(not(unix))]
-                    let link_ok = std::fs::write(&tmp_good, base.as_bytes()).is_ok();
-                    if link_ok && std::fs::rename(&tmp_good, &last_good).is_ok() {
-                        note(
-                            receipt,
-                            "last-good advanced to the blessed generation (no-change fast path)",
-                        );
-                    } else {
-                        note(receipt, "last-good advance skipped: link failed");
-                    }
+            if pending_cleared && let Some(cur_gen) = current_generation(paths) {
+                let base = cur_gen
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let last_good = paths.system_persist.join("last-good");
+                let tmp_good = paths
+                    .system_persist
+                    .join(format!(".last-good-{}", std::process::id()));
+                let _ = std::fs::remove_file(&tmp_good);
+                #[cfg(unix)]
+                let link_ok = std::os::unix::fs::symlink(&base, &tmp_good).is_ok();
+                #[cfg(not(unix))]
+                let link_ok = std::fs::write(&tmp_good, base.as_bytes()).is_ok();
+                if link_ok && std::fs::rename(&tmp_good, &last_good).is_ok() {
+                    note(
+                        receipt,
+                        "last-good advanced to the blessed generation (no-change fast path)",
+                    );
+                } else {
+                    note(receipt, "last-good advance skipped: link failed");
                 }
             }
             write_receipt(paths, &format!("converge-{stamp}-nochange.json"), receipt);
@@ -1998,7 +2009,7 @@ fn converge_apply(
             "dxp4800 converge failed (storage refs)",
         );
     }
-    return phase_zero(
+    phase_zero(
         paths,
         config,
         data,
@@ -2006,7 +2017,7 @@ fn converge_apply(
         stamp,
         yaml_sha,
         want_release,
-        pin_sha256.as_deref(),
+        pin_sha256,
         base_action,
         stopped,
         apps_start_long,
@@ -2017,9 +2028,9 @@ fn converge_apply(
         running,
         pending_cleared,
         &this_boot,
-        &files,
-        &fingerprint,
-    );
+        files,
+        fingerprint,
+    )
 }
 
 fn _resolve_data_refs(
@@ -2076,10 +2087,10 @@ pub fn tz_scan_wants_dir(wants: &Path, found: &mut BTreeSet<String>) -> Result<(
         }
     };
     for entry in entries.flatten() {
-        if let Some(name) = entry.file_name().to_str() {
-            if name.ends_with(".timer") {
-                found.insert(name.to_string());
-            }
+        if let Some(name) = entry.file_name().to_str()
+            && name.ends_with(".timer")
+        {
+            found.insert(name.to_string());
         }
     }
     Ok(())
@@ -2292,11 +2303,8 @@ pub fn tz_wallclockified_monotonic(roots: Option<&[&str]>) -> BTreeSet<String> {
     let roots: &[&str] = roots.unwrap_or(WANTS_SYSTEM_ROOTS);
     let mut out = BTreeSet::new();
     for (name, _) in TZ_MONOTONIC_ONLY_TIMERS {
-        match tz_unit_has_oncalendar(name, roots) {
-            Some(true) => {
-                out.insert(name.to_string());
-            }
-            _ => {}
+        if let Some(true) = tz_unit_has_oncalendar(name, roots) {
+            out.insert(name.to_string());
         }
     }
     out
@@ -2344,7 +2352,7 @@ pub fn tz_rezone_targets(
         targets.extend(v);
     }
     let mono: BTreeSet<&str> = TZ_MONOTONIC_ONLY_TIMERS.iter().map(|(n, _)| *n).collect();
-    let mut out: BTreeSet<String> = targets
+    let out: BTreeSet<String> = targets
         .into_iter()
         .filter(|t| !mono.contains(t.as_str()))
         .collect();
@@ -2442,15 +2450,12 @@ pub fn tz_rezone_pending_write(paths: &Paths, want_tz: &str) -> Result<(), Strin
                 ));
                 continue;
             }
-            match std::fs::read_dir(evac) {
-                Err(e) => {
-                    log(&format!(
-                        "timer rezone pending evac cleanup skipped ({}): {e}",
-                        evac.display()
-                    ));
-                    continue;
-                }
-                Ok(_) => {}
+            if let Err(e) = std::fs::read_dir(evac) {
+                log(&format!(
+                    "timer rezone pending evac cleanup skipped ({}): {e}",
+                    evac.display()
+                ));
+                continue;
             }
             if let Err(e) = std::fs::remove_dir_all(evac) {
                 log(&format!(
@@ -2472,8 +2477,7 @@ pub fn tz_rezone_pending_write(paths: &Paths, want_tz: &str) -> Result<(), Strin
         && std::env::var("DXP4800_INJECT_PENDING_REPLACE_FAILURE").as_deref() == Ok("1");
     let do_replace = || -> std::io::Result<()> {
         if injected_failure {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            return Err(std::io::Error::other(
                 "injected replace failure (DXP4800_INJECT_PENDING_REPLACE_FAILURE)",
             ));
         }
@@ -2598,12 +2602,11 @@ pub fn tz_slot_subvol(cmdline_path: &str) -> Option<String> {
     while let Some(pos) = search.find("subvol=@slot-") {
         let rest = &search[pos + "subvol=@slot-".len()..];
         let mut chars = rest.chars();
-        match chars.next() {
-            Some(c @ ('a' | 'b')) => match chars.next() {
+        if let Some(c @ ('a' | 'b')) = chars.next() {
+            match chars.next() {
                 Some(n) if n.is_ascii_lowercase() => {}
                 _ => return Some(format!("@slot-{c}")),
-            },
-            _ => {}
+            }
         }
         search = &search[pos + 1..];
     }
@@ -3015,13 +3018,14 @@ pub fn tz_ensure_slot_ro(dev: &str, slot: &str) -> (bool, String) {
                 result = Some((false, format!("{d} (unmounted after spawn failure)")));
             }
         }
-    } else if mounted && post_mount_spawn_failed {
-        if let Some((ok, d)) = result.take() {
-            if !ok {
-                result = Some((false, format!("{d} (unmounted after spawn failure)")));
-            } else {
-                result = Some((true, d));
-            }
+    } else if mounted
+        && post_mount_spawn_failed
+        && let Some((ok, d)) = result.take()
+    {
+        if !ok {
+            result = Some((false, format!("{d} (unmounted after spawn failure)")));
+        } else {
+            result = Some((true, d));
         }
     }
     tz_cleanup_mp(&mp, None);
@@ -3187,18 +3191,19 @@ pub fn tz_direct_rewrite(
         };
         current == want
     };
-    if let Ok(md) = std::fs::symlink_metadata(link) {
-        if md.file_type().is_dir() && !md.file_type().is_symlink() {
-            let note = "link path is a directory (refusing to create a nested link)".to_string();
-            if !hook {
-                return (false, note, false);
-            }
-            return (
-                true,
-                format!("effective timezone fix failed{w}: {note}"),
-                false,
-            );
+    if let Ok(md) = std::fs::symlink_metadata(link)
+        && md.file_type().is_dir()
+        && !md.file_type().is_symlink()
+    {
+        let note = "link path is a directory (refusing to create a nested link)".to_string();
+        if !hook {
+            return (false, note, false);
         }
+        return (
+            true,
+            format!("effective timezone fix failed{w}: {note}"),
+            false,
+        );
     }
     let remove_ok = if std::fs::symlink_metadata(link).is_ok() {
         std::fs::remove_file(link).is_ok()
@@ -3265,7 +3270,7 @@ pub fn tz_direct_rewrite(
         false,
         format!(
             "direct rewrite failed: {}",
-            remove_ok.then_some("link").unwrap_or("remove")
+            if remove_ok { "link" } else { "remove" }
         ),
         false,
     )
@@ -3294,6 +3299,11 @@ pub fn tz_quiet_display_verify(
 }
 
 /// Restart timedated + re-arm active wall-clock timers after a TZ repair.
+///
+/// timedated serves a cached zone until restarted, so the restart is
+/// load-bearing, not a courtesy — the quiet path needs it exactly like
+/// the normal path, or a repaired link keeps displaying the old zone
+/// with no signal.
 pub fn tz_nudge_consumers(
     paths: &Paths,
     receipt: &mut Map<String, Value>,
@@ -3303,6 +3313,9 @@ pub fn tz_nudge_consumers(
 ) -> Result<(), String> {
     let want: Option<BTreeSet<String>> = want_enabled;
     if hook {
+        // The hook branch is decided BEFORE the scan so a scan failure stays
+        // best-effort here (suppressed, never loud): hook nudges ride
+        // discovery opportunistically, they never gate on it.
         let discovered = tz_wants_timer_names(None).unwrap_or_default();
         let mut targets = tz_rezone_targets(want.clone(), Some(discovered));
         for m in tz_wallclockified_monotonic(None).into_iter() {
@@ -3317,12 +3330,12 @@ pub fn tz_nudge_consumers(
             let probe = std::process::Command::new(&paths.systemctl)
                 .args(["is-active", "--quiet", unit])
                 .output();
-            if let Ok(o) = probe {
-                if o.status.success() {
-                    let _ = std::process::Command::new(&paths.systemctl)
-                        .args(["restart", unit])
-                        .output();
-                }
+            if let Ok(o) = probe
+                && o.status.success()
+            {
+                let _ = std::process::Command::new(&paths.systemctl)
+                    .args(["restart", unit])
+                    .output();
             }
         }
         note(receipt, "hook nudge best-effort (host zone not read back)");
@@ -3330,6 +3343,9 @@ pub fn tz_nudge_consumers(
         return Ok(());
     }
     tz_rezone_pending_write(paths, want_tz)?;
+    // Real-host entry owns the pending record from here on: the write
+    // lands BEFORE the enablement scan, so a scan failure cannot strand
+    // an unwritten pending (the next run retries on the marker).
     let discovered = tz_wants_timer_names(None)?;
     let mut targets = tz_rezone_targets(want, Some(discovered));
     for m in tz_wallclockified_monotonic(None) {
@@ -3530,7 +3546,7 @@ fn phase_zero(
     changed: &[String],
     want_enabled: &[String],
     want_images: &BTreeMap<String, String>,
-    running: &Option<String>,
+    _running: &Option<String>,
     pending_cleared: bool,
     this_boot: &str,
     files: &crate::generate::GenFiles,
@@ -3566,7 +3582,7 @@ fn phase_zero(
         PathBuf::from("/etc/localtime")
     };
     let hook = allow_env() && tz_etc_link != Path::new("/etc/localtime");
-    let long_running: std::collections::HashSet<&str> =
+    let _long_running: std::collections::HashSet<&str> =
         crate::generate::LONG_RUNNING_APPS.iter().cloned().collect();
 
     // --- phase 0: runtime materialization FIRST ---
@@ -3597,7 +3613,7 @@ fn phase_zero(
     let mut effective_sha = yaml_sha.to_string();
     let mark_last_good = base_action == "none" || pending_cleared;
     meta.insert("mark_last_good".to_string(), Value::Bool(mark_last_good));
-    let gen_dir = match write_generation(paths, &files, &meta) {
+    let gen_dir = match write_generation(paths, files, &meta) {
         Ok(d) => d,
         Err(e) => {
             fail!(
@@ -3630,7 +3646,7 @@ fn phase_zero(
     }
     // Boot-completeness replay: early-config into /run (gate recording suppressed).
     if !changed.is_empty() {
-        let mut env_clear = false;
+        let env_clear = false;
         let _ = &env_clear;
         let out = std::process::Command::new(&paths.early_config)
             .env("DXP4800_GATE_LOG", "/dev/null")
@@ -3994,10 +4010,10 @@ fn wait_for_network_ready(timeout_secs: u64) -> Result<(), String> {
         let probe = std::process::Command::new("ip")
             .args(["-4", "addr", "show", "scope", "global"])
             .output();
-        if let Ok(o) = probe {
-            if String::from_utf8_lossy(&o.stdout).contains("inet ") {
-                return Ok(());
-            }
+        if let Ok(o) = probe
+            && String::from_utf8_lossy(&o.stdout).contains("inet ")
+        {
+            return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(format!(
@@ -4028,7 +4044,7 @@ fn json_obj_owned(pairs: &[(String, Value)]) -> Value {
 fn phase_three(
     paths: &Paths,
     receipt: &mut Map<String, Value>,
-    data: &Value,
+    _data: &Value,
     changed: &[String],
     want_enabled: &[String],
     stopped: &[String],
@@ -4081,6 +4097,12 @@ fn phase_three(
             None,
         )?;
     }
+    // PB-2: generated units are enabled BY the generator (its
+    // default.target.wants symlink IS the enablement; `systemctl
+    // enable` refuses generated units with "transient or generated").
+    // So: stop removed/disabled apps while their units are still
+    // loaded, THEN reload, then restart starters. `enable/disable
+    // --runtime` must never touch generated units.
     for name in stopped {
         match run_cmd(
             &[
@@ -4170,10 +4192,10 @@ fn phase_three(
             match tz_rewrite_via_topmount(
                 &dev,
                 &slot,
-                &want_link,
+                want_link,
                 &PathBuf::from(&want_target),
-                &want_tz,
-                &tz_etc_link,
+                want_tz,
+                tz_etc_link,
                 hook,
             ) {
                 Ok(detail) => {
@@ -4193,10 +4215,10 @@ fn phase_three(
             }
         } else {
             let (ok, dnote, rbound) = tz_direct_rewrite(
-                &tz_etc_link,
-                &want_link,
+                tz_etc_link,
+                want_link,
                 Path::new(&want_target),
-                &want_tz,
+                want_tz,
                 hook,
                 "",
             );
@@ -4252,14 +4274,15 @@ fn phase_three(
     // Changed timers take effect without a reboot: start the ones not active.
     let mut timer_units: Vec<String> = Vec::new();
     for path in changed {
-        if path.starts_with("timers/") && path.ends_with(".timer") {
-            if let Some(base) = Path::new(path).file_name().and_then(|n| n.to_str()) {
-                timer_units.push(base.to_string());
-            }
+        if path.starts_with("timers/")
+            && path.ends_with(".timer")
+            && let Some(base) = Path::new(path).file_name().and_then(|n| n.to_str())
+        {
+            timer_units.push(base.to_string());
         }
     }
     if changed.is_empty() {
-        timer_units.extend(tz_expected_declaration_timers(want_enabled).into_iter());
+        timer_units.extend(tz_expected_declaration_timers(want_enabled));
     }
     timer_units.extend(TZ_STATIC_WALLCLOCK_TIMERS.iter().map(|s| s.to_string()));
     let mut seen = std::collections::HashSet::new();
@@ -4305,23 +4328,24 @@ fn phase_three(
     }
     // Boot-want services start on this boot (no reboot needed).
     for path in changed {
-        if path.starts_with("services/") && path.ends_with(".boot-want") {
-            if let Some(base) = Path::new(path).file_name().and_then(|n| n.to_str()) {
-                let unit = format!("{}.service", base.trim_end_matches(".boot-want"));
-                let probe = std::process::Command::new(&paths.systemctl)
-                    .args(["is-active", "--quiet", &unit])
-                    .output();
-                let inactive = match probe {
-                    Ok(o) => !o.status.success(),
-                    Err(_) => true,
-                };
-                if inactive {
-                    let _ = run_cmd(
-                        &[&paths.systemctl, "start", "--no-block", &unit],
-                        &format!("start {unit}"),
-                        None,
-                    );
-                }
+        if path.starts_with("services/")
+            && path.ends_with(".boot-want")
+            && let Some(base) = Path::new(path).file_name().and_then(|n| n.to_str())
+        {
+            let unit = format!("{}.service", base.trim_end_matches(".boot-want"));
+            let probe = std::process::Command::new(&paths.systemctl)
+                .args(["is-active", "--quiet", &unit])
+                .output();
+            let inactive = match probe {
+                Ok(o) => !o.status.success(),
+                Err(_) => true,
+            };
+            if inactive {
+                let _ = run_cmd(
+                    &[&paths.systemctl, "start", "--no-block", &unit],
+                    &format!("start {unit}"),
+                    None,
+                );
             }
         }
     }
@@ -4336,7 +4360,7 @@ pub fn tz_rewrite_via_topmount(
     slot: &str,
     want_link: &str,
     want_target: &Path,
-    want_tz: &str,
+    _want_tz: &str,
     tz_etc_link: &Path,
     hook: bool,
 ) -> Result<String, String> {
@@ -4419,8 +4443,8 @@ pub fn tz_rewrite_via_topmount(
     let _ = clear;
     // From here the flag is cleared: every failure path re-asserts it.
     let mut note = String::new();
-    let mut ok = false;
-    let finish = |ok: bool, note: String, mp: &Path| -> (bool, String) {
+    let ok = false;
+    let _finish = |ok: bool, note: String, mp: &Path| -> (bool, String) {
         let (uok, udetail) = tz_umount_tree(mp, None);
         let mut note = note;
         if !uok {

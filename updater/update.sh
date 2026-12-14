@@ -129,7 +129,7 @@ require() { # <command> <package>
         || { echo "error: $1 missing (install package '$2' on the deploying host)" >&2; exit 1; }
 }
 # require_ci: same gate for CI-runner-only tools (--emit-slot-ukis).
-# tools/check-image-prereqs.py parses require lines to prove the IMAGE
+# dxp4800-check-image-prereqs parses require lines to prove the IMAGE
 # ships them; require_ci lines are deliberately invisible to that check
 # (the deploying host must never need them — alpha.15 item-5 thin host).
 require_ci() { # <command> <package>
@@ -146,7 +146,6 @@ if [[ -n "${EMIT_UKIS}" ]]; then
     require_ci ukify systemd-ukify
     require_ci objcopy binutils
     require_ci zstd zstd
-    require_ci python3 python3
 else
     require btrfs btrfs-progs
     require tar tar
@@ -310,12 +309,19 @@ if [[ -n "${EMIT_UKIS}" ]]; then
     # carries the udev lift + emergency drop-in, the initrd has
     # neither). The root mount happens IN the initrd, so the gate lift
     # and the unmanned reboot MUST be in these bytes. The .initrd
-    # section is multi-part (main cpio + firmware cpio); the repack
-    # tool splits at the first verified frame boundary, injects into
-    # the head cpio, and preserves the tail bit-identically.
+    # section mixes a head cpio (zstd frame) with non-frame bytes and
+    # further frames (proven real layout: [main frame][2 NUL pad
+    # bytes][firmware frame]); the repack tool decodes tolerantly,
+    # binary-searches the exact head frame end, injects into the head
+    # cpio, and preserves the tail bit-identically.
     EMIT_SKEL="${SCRIPT_DIR}/../builder/mkosi.skeleton"
     EMIT_REPACKED="${EMIT_WORK}/initrd-injected.img"
-    "${EMIT_PYTHON:-python3}" "${SCRIPT_DIR}/../builder/repack_initrd.py" \
+    # Rust repack (alpha.15: the updater path is Python-free so the OS
+    # image drops python3 — dxp4800-repack-initrd is the same algorithm,
+    # same CLI, same verification; EMIT_REPACK_BIN overrides for hand runs).
+    EMIT_REPACK_BIN="${EMIT_REPACK_BIN:-dxp4800-repack-initrd}"
+    require_ci "${EMIT_REPACK_BIN}" "dxp4800-tools (cargo build --release on the CI runner)"
+    "${EMIT_REPACK_BIN}" \
         --section "${EMIT_INITRD_PATH}" --out "${EMIT_REPACKED}" \
         --add "usr/lib/udev/rules.d/65-dxp4800-btrfs-degraded.rules=${EMIT_SKEL}/usr/lib/udev/rules.d/65-dxp4800-btrfs-degraded.rules" \
         --add "usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf=${EMIT_SKEL}/usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf" \

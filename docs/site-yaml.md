@@ -3,7 +3,7 @@
 One YAML file is the whole site declaration. The updater converges the host
 toward it; nothing else feeds site values.
 
-- Schema: `updater/site_schema.py` (`validate()`; fail-closed, unknown keys
+- Schema: `rust/dxp4800-site/src/schema.rs` (`validate()`; fail-closed, unknown keys
   rejected). Shape example: `config/site.yaml.example` (dummy values only).
 - Entry: `updater --config <path>` (only the config location; `--dry-run`
   shows the diff without changes). Manual runs use the same entry as the

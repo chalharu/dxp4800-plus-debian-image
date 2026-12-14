@@ -2,6 +2,7 @@
 name = "dxp4800-notify"
 version = "0.1.0"
 edition = "2024"
+publish = false
 description = "Single notify sender + Gmail OAuth helper (Rust port of site-services/notify/notify-send and gmail-auth.py)"
 license = "Apache-2.0"
 

@@ -70,18 +70,29 @@ fn main() {
         &version,
         Some(&checksum),
     )];
-    let mut relationships: Vec<Value> = vec![rel_object("SPDXRef-DOCUMENT", "SPDXRef-Image", "DESCRIBES")];
+    let mut relationships: Vec<Value> =
+        vec![rel_object("SPDXRef-DOCUMENT", "SPDXRef-Image", "DESCRIBES")];
     for pkg in packages {
         let (name, ver) = match pkg {
             Value::Object(map) => (
-                map.get("name").and_then(Value::as_str).unwrap_or("unknown").to_string(),
-                map.get("version").map(stringify_value).unwrap_or_else(|| "unknown".to_string()),
+                map.get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string(),
+                map.get("version")
+                    .map(stringify_value)
+                    .unwrap_or_else(|| "unknown".to_string()),
             ),
             Value::String(s) => (s.clone(), "unknown".to_string()),
             other => (other.to_string(), "unknown".to_string()),
         };
         let reference = format!("SPDXRef-Package-{name}");
-        spdx_packages.push(pkg_object(&reference, &format!("debian:{name}"), &ver, None));
+        spdx_packages.push(pkg_object(
+            &reference,
+            &format!("debian:{name}"),
+            &ver,
+            None,
+        ));
         relationships.push(rel_object("SPDXRef-Image", &reference, "CONTAINS"));
     }
 
@@ -89,16 +100,36 @@ fn main() {
     // tarball checksum; package entries carry NOASSERTION like the Python
     // tool (only the Image has a verificationCode).
     let mut document = Map::new();
-    document.insert("spdxVersion".to_string(), Value::String("SPDX-2.3".to_string()));
-    document.insert("dataLicense".to_string(), Value::String("CC0-1.0".to_string()));
-    document.insert("SPDXID".to_string(), Value::String("SPDXRef-DOCUMENT".to_string()));
-    document.insert("name".to_string(), Value::String(format!("dxp4800-host-{version}")));
-    document.insert("documentNamespace".to_string(), Value::String(doc_namespace));
+    document.insert(
+        "spdxVersion".to_string(),
+        Value::String("SPDX-2.3".to_string()),
+    );
+    document.insert(
+        "dataLicense".to_string(),
+        Value::String("CC0-1.0".to_string()),
+    );
+    document.insert(
+        "SPDXID".to_string(),
+        Value::String("SPDXRef-DOCUMENT".to_string()),
+    );
+    document.insert(
+        "name".to_string(),
+        Value::String(format!("dxp4800-host-{version}")),
+    );
+    document.insert(
+        "documentNamespace".to_string(),
+        Value::String(doc_namespace),
+    );
     let mut creation = Map::new();
-    creation.insert("created".to_string(), Value::String("1970-01-01T00:00:00Z".to_string()));
+    creation.insert(
+        "created".to_string(),
+        Value::String("1970-01-01T00:00:00Z".to_string()),
+    );
     creation.insert(
         "creators".to_string(),
-        Value::Array(vec![Value::String("Tool: dxp4800-sbom-generate".to_string())]),
+        Value::Array(vec![Value::String(
+            "Tool: dxp4800-sbom-generate".to_string(),
+        )]),
     );
     document.insert("creationInfo".to_string(), Value::Object(creation));
     document.insert("packages".to_string(), Value::Array(spdx_packages));
@@ -126,9 +157,18 @@ fn pkg_object(spdx_id: &str, name: &str, version: &str, checksum: Option<&str>) 
     let mut m = Map::new();
     m.insert("SPDXID".to_string(), Value::String(spdx_id.to_string()));
     m.insert("name".to_string(), Value::String(name.to_string()));
-    m.insert("versionInfo".to_string(), Value::String(version.to_string()));
-    m.insert("supplier".to_string(), Value::String("NOASSERTION".to_string()));
-    m.insert("downloadLocation".to_string(), Value::String("NOASSERTION".to_string()));
+    m.insert(
+        "versionInfo".to_string(),
+        Value::String(version.to_string()),
+    );
+    m.insert(
+        "supplier".to_string(),
+        Value::String("NOASSERTION".to_string()),
+    );
+    m.insert(
+        "downloadLocation".to_string(),
+        Value::String("NOASSERTION".to_string()),
+    );
     m.insert("filesAnalyzed".to_string(), Value::Bool(false));
     // Only the Image entry carries a verificationCode (the tarball
     // checksum); package entries carry NOASSERTION licensing only.
@@ -140,16 +180,31 @@ fn pkg_object(spdx_id: &str, name: &str, version: &str, checksum: Option<&str>) 
         );
         m.insert("verificationCode".to_string(), Value::Object(vc));
     }
-    m.insert("licenseConcluded".to_string(), Value::String("NOASSERTION".to_string()));
-    m.insert("licenseDeclared".to_string(), Value::String("NOASSERTION".to_string()));
-    m.insert("copyrightText".to_string(), Value::String("NOASSERTION".to_string()));
+    m.insert(
+        "licenseConcluded".to_string(),
+        Value::String("NOASSERTION".to_string()),
+    );
+    m.insert(
+        "licenseDeclared".to_string(),
+        Value::String("NOASSERTION".to_string()),
+    );
+    m.insert(
+        "copyrightText".to_string(),
+        Value::String("NOASSERTION".to_string()),
+    );
     Value::Object(m)
 }
 
 fn rel_object(a: &str, b: &str, kind: &str) -> Value {
     let mut m = Map::new();
     m.insert("spdxElementId".to_string(), Value::String(a.to_string()));
-    m.insert("relatedSpdxElement".to_string(), Value::String(b.to_string()));
-    m.insert("relationshipType".to_string(), Value::String(kind.to_string()));
+    m.insert(
+        "relatedSpdxElement".to_string(),
+        Value::String(b.to_string()),
+    );
+    m.insert(
+        "relationshipType".to_string(),
+        Value::String(kind.to_string()),
+    );
     Value::Object(m)
 }

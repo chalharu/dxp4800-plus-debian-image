@@ -8,4 +8,4 @@
 pub mod gmail;
 pub mod sender;
 
-pub use sender::{cmd_flush, cmd_queue, cmd_send, check_config, load_config, Config, RunConfig};
+pub use sender::{Config, RunConfig, check_config, cmd_flush, cmd_queue, cmd_send, load_config};

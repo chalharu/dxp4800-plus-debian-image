@@ -14,9 +14,7 @@ use regex::Regex;
 use serde_json::Value;
 
 fn usage() -> ! {
-    eprintln!(
-        "usage: dxp4800-check-image-prereqs --manifest FILE [--expect PKG]... scripts..."
-    );
+    eprintln!("usage: dxp4800-check-image-prereqs --manifest FILE [--expect PKG]... scripts...");
     std::process::exit(2);
 }
 
@@ -107,7 +105,10 @@ fn main() {
         std::process::exit(2);
     });
     for extra in expects {
-        required.entry(extra).or_default().push("--expect".to_string());
+        required
+            .entry(extra)
+            .or_default()
+            .push("--expect".to_string());
     }
     if required.is_empty() {
         eprintln!("error: no require lines found in the given scripts");

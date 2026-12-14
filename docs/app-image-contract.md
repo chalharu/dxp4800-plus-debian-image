@@ -163,7 +163,7 @@ The converger renders ONLY from declaration + validated site params:
 - Example in-range: the static gate validates
   `config/site.yaml.example` `apps[].params` against the declarations
   (unknown key / out-of-range / secret-like = FAIL).
-- Negative tests (`tests/test-app-contract.py`): `volume: /:/host:rw`
+- Negative tests (`rust/dxp4800-site/tests/app_contract.rs`): `volume: /:/host:rw`
   equivalent (raw `Volume=` string), capabilities over max, devices
   glob bypass (`"*"` alone, `/dev/../etc/passwd`), unknown param key,
   plaintext secret, `..` path traversal (borg `source_dirs`, samba

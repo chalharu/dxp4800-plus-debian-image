@@ -104,11 +104,7 @@ pub fn enqueue(dir: &Path, subject: &str, body: &str, tag: &str) -> std::io::Res
 }
 
 fn tag_or_manual(tag: &str) -> &str {
-    if tag.is_empty() {
-        "manual"
-    } else {
-        tag
-    }
+    if tag.is_empty() { "manual" } else { tag }
 }
 
 /// List queued records in filename order, skipping `*.tmp` leftovers and
@@ -174,7 +170,8 @@ mod tests {
     use std::collections::HashSet;
 
     fn tmpdir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("dxp4800-outbox-test-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("dxp4800-outbox-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

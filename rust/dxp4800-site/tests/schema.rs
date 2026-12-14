@@ -295,3 +295,24 @@ fn duplicate_keys_rejected() {
     let err = load_yaml_no_dup(text).expect_err("duplicate keys must fail");
     assert!(err.contains("duplicate key"), "unexpected: {err}");
 }
+
+#[test]
+fn example_file_is_shape_valid_with_placeholder_digests_only() {
+    // Ports the static-gate example check (was: python yaml.safe_load +
+    // site_schema.validate on config/site.yaml.example): the shipped
+    // example must validate except for its by-design placeholder
+    // digests, and must carry at least one (the gate asserts both
+    // directions so the example can neither rot nor silently deploy).
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../config/site.yaml.example"
+    );
+    let text = std::fs::read_to_string(path).expect("example file readable");
+    let doc = load_yaml_no_dup(&text).expect("example parses without duplicate keys");
+    let errs = schema::validate(&doc);
+    assert!(!errs.is_empty(), "example must carry placeholder digests");
+    assert!(
+        errs.iter().all(|e| e.contains("placeholder digest")),
+        "example has non-placeholder errors: {errs:?}"
+    );
+}

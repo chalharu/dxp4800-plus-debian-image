@@ -20,6 +20,12 @@ GATE_LOG="${PERSIST}/dxp4800-boot-gate.jsonl"
 mkdir -p "${PERSIST}" "${RUN}"
 
 export DXP4800_ALLOW_ENV=1
+# JSON helper: the image path needs root-owned /usr; point at the built
+# binary (cargo build runs before this fixture in the static gate).
+DXP4800_JSON_BIN="${DXP4800_JSON_BIN:-${REPO_ROOT}/rust/target/debug/dxp4800-json}"
+[[ -x "${DXP4800_JSON_BIN}" ]] \
+    || { echo "early-config fixture: missing ${DXP4800_JSON_BIN} (cargo build -p dxp4800-tools)" >&2; exit 1; }
+export DXP4800_JSON_BIN
 export DXP4800_SYS_PERSIST="${SYS_PERSIST}" DXP4800_PERSIST="${PERSIST}"
 export DXP4800_RUN_ROOT="${RUN}" DXP4800_GATE_LOG="${GATE_LOG}"
 export DXP4800_HOSTNAME_BIN="${TMP}/fake-hostname"

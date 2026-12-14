@@ -2,6 +2,7 @@
 name = "dxp4800-outbox"
 version = "0.1.0"
 edition = "2024"
+publish = false
 description = "At-least-once notify outbox (alpha.15 item-6; mirrors site-services/notify/notify-send outbox discipline)"
 license = "Apache-2.0"
 

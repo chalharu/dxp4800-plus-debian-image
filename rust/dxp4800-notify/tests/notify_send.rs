@@ -4,7 +4,6 @@
 //! The stub answers the token exchange, the Gmail send endpoint and the
 //! LINE push endpoint; behavior toggles via shared flags.
 
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -31,7 +30,10 @@ enum StubMode {
 impl Stub {
     fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+        let base = format!(
+            "http://127.0.0.1:{}/",
+            listener.local_addr().unwrap().port()
+        );
         let received = Arc::new(Mutex::new(Vec::new()));
         let mode = Arc::new(Mutex::new(StubMode::Ok));
         let received2 = received.clone();
@@ -44,7 +46,11 @@ impl Stub {
                 std::thread::spawn(move || handle(stream, &received, *mode.lock().unwrap()));
             }
         });
-        Self { base, received, mode }
+        Self {
+            base,
+            received,
+            mode,
+        }
     }
 
     fn set(&self, mode: StubMode) {
@@ -64,20 +70,31 @@ fn received(stub: &Stub) -> Vec<(String, Vec<u8>)> {
     stub.received.lock().unwrap().clone()
 }
 
-fn handle(mut stream: std::net::TcpStream, received: &Arc<Mutex<Vec<(String, Vec<u8>)>>>, mode: StubMode) {
+fn handle(
+    mut stream: std::net::TcpStream,
+    received: &Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    mode: StubMode,
+) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).is_err() {
         return;
     }
-    let path = request_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .to_string();
     let mut content_length = 0usize;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
             break;
         }
-        if let Some(v) = line.strip_prefix("Content-Length:").or_else(|| line.strip_prefix("content-length:")) {
+        if let Some(v) = line
+            .strip_prefix("Content-Length:")
+            .or_else(|| line.strip_prefix("content-length:"))
+        {
             content_length = v.trim().parse().unwrap_or(0);
         }
     }
@@ -87,7 +104,14 @@ fn handle(mut stream: std::net::TcpStream, received: &Arc<Mutex<Vec<(String, Vec
     let (status, payload): (u16, Vec<u8>) = match (path.as_str(), mode) {
         ("/token", StubMode::TokenRefused) => (400, br#"{"error": "invalid_grant"}"#.to_vec()),
         ("/token", StubMode::TokenError) => (500, br#"{"error": "boom"}"#.to_vec()),
-        ("/token", _) => (200, format!(r#"{{"access_token": "tok-{}", "token_type": "Bearer"}}"#, path.len()).into_bytes()),
+        ("/token", _) => (
+            200,
+            format!(
+                r#"{{"access_token": "tok-{}", "token_type": "Bearer"}}"#,
+                path.len()
+            )
+            .into_bytes(),
+        ),
         ("/gmail", StubMode::GmailError) => (500, br#"{"error": {"code": 500}}"#.to_vec()),
         ("/gmail", _) => (200, br#"{"id": "m1"}"#.to_vec()),
         ("/line", _) => (200, b"{}".to_vec()),
@@ -108,7 +132,7 @@ struct Env {
 }
 
 impl Env {
-    fn fresh(name: &str, stub: &Stub) -> Self {
+    fn fresh(name: &str, _stub: &Stub) -> Self {
         let dir = std::env::temp_dir().join(format!("notify-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -118,12 +142,19 @@ impl Env {
             "REPORT_EMAIL_FROM=a@example.invalid\nREPORT_EMAIL_TO=b@example.invalid\nGMAIL_CLIENT_ID=cid\nGMAIL_CLIENT_SECRET=sec\nGMAIL_REFRESH_TOKEN=tok\nLINE_CHANNEL_TOKEN=line\nLINE_NOTIFY_ID=nid\n",
         )
         .unwrap();
-        Self { outbox: dir.join("outbox"), secrets, dir }
+        Self {
+            outbox: dir.join("outbox"),
+            secrets,
+            dir,
+        }
     }
 
     fn run(&self, stub: &Stub, args: &[&str]) -> (i32, String) {
         let mut cmd = std::process::Command::new(bin());
-        cmd.arg("--secrets").arg(&self.secrets).arg("--outbox").arg(&self.outbox);
+        cmd.arg("--secrets")
+            .arg(&self.secrets)
+            .arg("--outbox")
+            .arg(&self.outbox);
         cmd.args(args);
         cmd.env("GMAIL_TOKEN_URL", format!("{}token", stub.base));
         cmd.env("GMAIL_API_URL", format!("{}gmail", stub.base));
@@ -154,7 +185,10 @@ fn read_record(path: &Path) -> serde_json::Value {
 fn queue_writes_sorted_record() {
     let stub = Stub::start();
     let env = Env::fresh("queue", &stub);
-    let (rc, out) = env.run(&stub, &["queue", "--subject", "S", "--body", "B", "--tag", "t"]);
+    let (rc, out) = env.run(
+        &stub,
+        &["queue", "--subject", "S", "--body", "B", "--tag", "t"],
+    );
     assert_eq!(rc, 0, "{out}");
     assert!(out.contains("notify: queued"));
     let files = env.queued_files();
@@ -164,10 +198,17 @@ fn queue_writes_sorted_record() {
     assert_eq!(rec["attempts"], serde_json::json!(0));
     // Sorted keys, Python parity: attempts body id schema subject tag.
     let text = std::fs::read_to_string(&files[0]).unwrap();
-    let order: Vec<&str> = ["\"attempts\"", "\"body\"", "\"id\"", "\"schema\"", "\"subject\"", "\"tag\""]
-        .into_iter()
-        .filter(|k| text.contains(k))
-        .collect();
+    let order: Vec<&str> = [
+        "\"attempts\"",
+        "\"body\"",
+        "\"id\"",
+        "\"schema\"",
+        "\"subject\"",
+        "\"tag\"",
+    ]
+    .into_iter()
+    .filter(|k| text.contains(k))
+    .collect();
     let mut sorted = order.clone();
     sorted.sort_by_key(|k| text.find(k).unwrap());
     assert_eq!(order, sorted);
@@ -178,7 +219,18 @@ fn queue_writes_sorted_record() {
 fn send_drains_both_channels() {
     let stub = Stub::start();
     let env = Env::fresh("send", &stub);
-    let (rc, out) = env.run(&stub, &["send", "--subject", "Hello", "--body", "World", "--tag", "gate"]);
+    let (rc, out) = env.run(
+        &stub,
+        &[
+            "send",
+            "--subject",
+            "Hello",
+            "--body",
+            "World",
+            "--tag",
+            "gate",
+        ],
+    );
     assert_eq!(rc, 0, "{out}");
     assert!(out.contains("flush done (1/1 sent"));
     assert!(env.queued_files().is_empty());
@@ -188,7 +240,12 @@ fn send_drains_both_channels() {
     let payload: serde_json::Value = serde_json::from_slice(&gmail[0]).unwrap();
     let raw = payload["raw"].as_str().unwrap();
     use base64::Engine as _;
-    let mime = String::from_utf8(base64::engine::general_purpose::URL_SAFE.decode(raw).unwrap()).unwrap();
+    let mime = String::from_utf8(
+        base64::engine::general_purpose::URL_SAFE
+            .decode(raw)
+            .unwrap(),
+    )
+    .unwrap();
     assert!(mime.contains("From: a@example.invalid"));
     assert!(mime.contains("To: b@example.invalid"));
     assert!(mime.contains("Subject: Hello"));
@@ -198,7 +255,12 @@ fn send_drains_both_channels() {
     assert_eq!(line.len(), 1);
     let payload: serde_json::Value = serde_json::from_slice(&line[0]).unwrap();
     assert_eq!(payload["to"], serde_json::json!("nid"));
-    assert!(payload["messages"][0]["text"].as_str().unwrap().contains("Hello"));
+    assert!(
+        payload["messages"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Hello")
+    );
 }
 
 #[test]
@@ -218,7 +280,10 @@ fn refused_token_keeps_record_with_attempt() {
 fn dry_run_changes_nothing() {
     let stub = Stub::start();
     let env = Env::fresh("dry", &stub);
-    let (rc, out) = env.run(&stub, &["--dry-run", "send", "--subject", "S", "--body", "B"]);
+    let (rc, out) = env.run(
+        &stub,
+        &["--dry-run", "send", "--subject", "S", "--body", "B"],
+    );
     assert_eq!(rc, 0, "{out}");
     assert!(out.contains("no network, no outbox change"));
     assert!(env.queued_files().is_empty());
@@ -233,7 +298,11 @@ fn missing_config_is_exit_2() {
     // config exists here; break it by pointing at nothing is covered
     // below — this run must succeed (exit 0, drained).
     assert_eq!(rc, 0, "{out}");
-    let missing = Env { dir: env.dir.clone(), secrets: env.dir.join("nope.env"), outbox: env.dir.join("o2") };
+    let missing = Env {
+        dir: env.dir.clone(),
+        secrets: env.dir.join("nope.env"),
+        outbox: env.dir.join("o2"),
+    };
     let (rc, out) = missing.run(&stub, &["queue", "--subject", "S"]);
     assert_eq!(rc, 2, "{out}");
     assert!(out.contains("cannot read secrets file"));

@@ -312,19 +312,15 @@ fn validate_apps(apps: &Value, errors: &mut Vec<String>) {
                     if map.get("enabled") == Some(&Value::Bool(true)) {
                         errors.push(format!("{wh}.image: placeholder digest is not deployable"));
                     }
-                } else if let Some(n) = name {
-                    if KNOWN_APPS.contains(&n) {
-                        match super::app_contract::expected_image_repo(n) {
-                            Ok(want) => {
-                                let have = image.split('@').next().unwrap_or("");
-                                if have != want {
-                                    errors.push(format!(
-                                        "{wh}.image: repo must be {want} (declaration-fixed; only the digest is site-settable)"
-                                    ));
-                                }
-                            }
-                            Err(_) => {}
-                        }
+                } else if let Some(n) = name
+                    && KNOWN_APPS.contains(&n)
+                    && let Ok(want) = super::app_contract::expected_image_repo(n)
+                {
+                    let have = image.split('@').next().unwrap_or("");
+                    if have != want {
+                        errors.push(format!(
+                                    "{wh}.image: repo must be {want} (declaration-fixed; only the digest is site-settable)"
+                                ));
                     }
                 }
             }
@@ -336,33 +332,25 @@ fn validate_apps(apps: &Value, errors: &mut Vec<String>) {
             Some(Value::Bool(_)) => {}
             _ => errors.push(format!("{wh}.enabled: must be a boolean")),
         }
-        if map.get("enabled") == Some(&Value::Bool(true)) {
-            if let Some(n) = name {
-                if KNOWN_APPS.contains(&n) {
-                    match super::app_contract::load_declaration(n) {
-                        Ok(decl) => {
-                            if decl.get("enableable") == Some(&Value::Bool(false)) {
-                                errors.push(format!(
-                                    "{wh}.enabled: {n} is a stub and cannot be enabled"
-                                ));
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
+        if map.get("enabled") == Some(&Value::Bool(true))
+            && let Some(n) = name
+            && KNOWN_APPS.contains(&n)
+            && let Ok(decl) = super::app_contract::load_declaration(n)
+            && decl.get("enableable") == Some(&Value::Bool(false))
+        {
+            errors.push(format!("{wh}.enabled: {n} is a stub and cannot be enabled"));
         }
-        if let Some(n) = name {
-            if KNOWN_APPS.contains(&n) {
-                // `params = app.get("params", {}) or {}`: falsy values
-                // (null/false/0/""/[]/{}) all mean "no params".
-                let params = match map.get("params") {
-                    Some(v) if !is_falsy(v) => v.clone(),
-                    _ => Value::Object(Default::default()),
-                };
-                for problem in super::app_contract::validate_site_params(n, &params) {
-                    errors.push(format!("{wh}.{problem}"));
-                }
+        if let Some(n) = name
+            && KNOWN_APPS.contains(&n)
+        {
+            // `params = app.get("params", {}) or {}`: falsy values
+            // (null/false/0/""/[]/{}) all mean "no params".
+            let params = match map.get("params") {
+                Some(v) if !is_falsy(v) => v.clone(),
+                _ => Value::Object(Default::default()),
+            };
+            for problem in super::app_contract::validate_site_params(n, &params) {
+                errors.push(format!("{wh}.{problem}"));
             }
         }
         if let Some(secrets_ref) = map.get("secrets_ref") {
@@ -643,10 +631,10 @@ fn validate_fetch(fetch: &Value, errors: &mut Vec<String>) {
         errors,
     );
     for key in ["app_id", "installation_id"] {
-        if let Some(v) = map.get(key) {
-            if !is_positive_int(v) {
-                errors.push(format!("fetch.{key}: must be a positive integer"));
-            }
+        if let Some(v) = map.get(key)
+            && !is_positive_int(v)
+        {
+            errors.push(format!("fetch.{key}: must be a positive integer"));
         }
     }
     if let Some(client_id) = map.get("client_id") {
@@ -824,10 +812,5 @@ pub fn load_yaml_no_dup(text: &str) -> Result<Value, String> {
     use serde_saphyr::Options;
     let mut opts = Options::default();
     opts.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::Error;
-    serde_saphyr::from_str_with_options::<Value>(text, opts)
-        .map_err(|e| format!("{e}"))
-        .and_then(|v| {
-            // Normalize duplicate-key errors to the `duplicate key: 'k'` shape.
-            Ok(v)
-        })
+    serde_saphyr::from_str_with_options::<Value>(text, opts).map_err(|e| format!("{e}"))
 }

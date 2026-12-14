@@ -29,7 +29,8 @@ pub fn token_urlsafe(nbytes: usize) -> Result<String, String> {
     use std::io::Read as _;
     let mut fh = std::fs::File::open("/dev/urandom").map_err(|e| format!("no randomness: {e}"))?;
     let mut buf = vec![0u8; nbytes];
-    fh.read_exact(&mut buf).map_err(|e| format!("short randomness read: {e}"))?;
+    fh.read_exact(&mut buf)
+        .map_err(|e| format!("short randomness read: {e}"))?;
     use base64::Engine as _;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&buf))
 }
@@ -48,22 +49,43 @@ pub fn token_url(token_url_arg: Option<&str>) -> String {
 
 pub fn save_state(path: &Path, payload: &Value) -> Result<(), String> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot write state file {}: {e}", path.display()))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot write state file {}: {e}", path.display()))?;
     }
     dxp4800_core::fsync_write(path, json_sorted_string(payload).as_bytes(), 0o600)
         .map_err(|e| format!("cannot write state file {}: {e}", path.display()))
 }
 
 pub fn load_state(path: &Path) -> Result<Value, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read state file {} (run auth-url first): {e}", path.display()))?;
-    let data: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("cannot read state file {} (run auth-url first): {e}", path.display()))?;
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "cannot read state file {} (run auth-url first): {e}",
+            path.display()
+        )
+    })?;
+    let data: Value = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "cannot read state file {} (run auth-url first): {e}",
+            path.display()
+        )
+    })?;
     match &data {
         Value::Object(map)
-            if map.get("verifier").and_then(Value::as_str).is_some_and(|v| !v.is_empty())
-                && map.get("state").and_then(Value::as_str).is_some_and(|v| !v.is_empty()) => Ok(data),
-        _ => Err(format!("state file {} is incomplete (run auth-url first)", path.display())),
+            if map
+                .get("verifier")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty())
+                && map
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| !v.is_empty()) =>
+        {
+            Ok(data)
+        }
+        _ => Err(format!(
+            "state file {} is incomplete (run auth-url first)",
+            path.display()
+        )),
     }
 }
 
@@ -71,7 +93,11 @@ pub fn cmd_auth_url(client_id: Option<&str>, redirect_uri: &str, state_file: &Pa
     let client_id = client_id
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| std::env::var("GMAIL_CLIENT_ID").ok().filter(|v| !v.is_empty()));
+        .or_else(|| {
+            std::env::var("GMAIL_CLIENT_ID")
+                .ok()
+                .filter(|v| !v.is_empty())
+        });
     let Some(client_id) = client_id else {
         eprintln!("error: missing --client-id (or $GMAIL_CLIENT_ID)");
         return 2;
@@ -99,7 +125,10 @@ pub fn cmd_auth_url(client_id: Option<&str>, redirect_uri: &str, state_file: &Pa
     };
     let mut payload = Map::new();
     payload.insert("client_id".to_string(), Value::String(client_id.clone()));
-    payload.insert("redirect_uri".to_string(), Value::String(redirect_uri.to_string()));
+    payload.insert(
+        "redirect_uri".to_string(),
+        Value::String(redirect_uri.to_string()),
+    );
     payload.insert("verifier".to_string(), Value::String(verifier));
     payload.insert("state".to_string(), Value::String(state.clone()));
     if let Err(e) = save_state(state_file, &Value::Object(payload)) {
@@ -136,11 +165,19 @@ pub fn cmd_exchange(
     let client_id = client_id
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| std::env::var("GMAIL_CLIENT_ID").ok().filter(|v| !v.is_empty()));
+        .or_else(|| {
+            std::env::var("GMAIL_CLIENT_ID")
+                .ok()
+                .filter(|v| !v.is_empty())
+        });
     let client_secret = client_secret
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| std::env::var("GMAIL_CLIENT_SECRET").ok().filter(|v| !v.is_empty()));
+        .or_else(|| {
+            std::env::var("GMAIL_CLIENT_SECRET")
+                .ok()
+                .filter(|v| !v.is_empty())
+        });
     let Some(client_id) = client_id else {
         eprintln!("error: missing --client-id (or $GMAIL_CLIENT_ID)");
         return 2;
@@ -169,7 +206,12 @@ pub fn cmd_exchange(
     let redirect = redirect_uri
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| saved.get("redirect_uri").and_then(Value::as_str).map(str::to_string))
+        .or_else(|| {
+            saved
+                .get("redirect_uri")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| REDIRECT_DEFAULT.to_string());
     let form = form_encode(&[
         ("client_id", &client_id),
@@ -177,7 +219,10 @@ pub fn cmd_exchange(
         ("code", code),
         ("grant_type", "authorization_code"),
         ("redirect_uri", &redirect),
-        ("code_verifier", saved.get("verifier").and_then(Value::as_str).unwrap_or("")),
+        (
+            "code_verifier",
+            saved.get("verifier").and_then(Value::as_str).unwrap_or(""),
+        ),
     ]);
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(NET_TIMEOUT_SECS)))
@@ -200,15 +245,24 @@ pub fn cmd_exchange(
             return 1;
         }
     };
-    match data.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+    match data
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+    {
         Some(token) => {
             println!("{token}");
             let _ = std::fs::remove_file(state_file);
             0
         }
         None => {
-            let err = data.get("error").and_then(Value::as_str).unwrap_or("unknown error");
-            eprintln!("error: no refresh_token issued ({err}): re-run auth-url (prompt=consent is required)");
+            let err = data
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            eprintln!(
+                "error: no refresh_token issued ({err}): re-run auth-url (prompt=consent is required)"
+            );
             1
         }
     }

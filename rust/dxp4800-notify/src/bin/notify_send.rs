@@ -8,10 +8,12 @@
 
 use std::path::PathBuf;
 
-use dxp4800_notify::{cmd_flush, cmd_queue, cmd_send, check_config, load_config, RunConfig};
+use dxp4800_notify::{RunConfig, check_config, cmd_flush, cmd_queue, cmd_send, load_config};
 
 fn usage() -> ! {
-    eprintln!("usage: notify-send [--secrets FILE] [--outbox DIR] [--dry-run] (send|queue|flush) [--subject S] [--body T|--body-file F] [--tag T]");
+    eprintln!(
+        "usage: notify-send [--secrets FILE] [--outbox DIR] [--dry-run] (send|queue|flush) [--subject S] [--body T|--body-file F] [--tag T]"
+    );
     std::process::exit(2);
 }
 
@@ -86,8 +88,22 @@ fn main() {
     let body_text = read_body(&body, &body_file);
     let cfg = RunConfig { dry_run };
     let rc = match command.as_str() {
-        "send" => cmd_send(&conf, &outbox_dir, &subject.unwrap_or_default(), &body_text, &tag, &cfg),
-        "queue" => cmd_queue(&conf, &outbox_dir, &subject.unwrap_or_default(), &body_text, &tag, &cfg),
+        "send" => cmd_send(
+            &conf,
+            &outbox_dir,
+            &subject.unwrap_or_default(),
+            &body_text,
+            &tag,
+            &cfg,
+        ),
+        "queue" => cmd_queue(
+            &conf,
+            &outbox_dir,
+            &subject.unwrap_or_default(),
+            &body_text,
+            &tag,
+            &cfg,
+        ),
         _ => cmd_flush(&conf, &outbox_dir, &cfg),
     };
     std::process::exit(rc);

@@ -10,7 +10,10 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-WATCH="${REPO_ROOT}/site-services/notify/gate-watch"
+# Rust binaries (the image ships no python3): debug build is enough for
+# fixtures (same CLI/behavior; release ships in the image).
+WATCH="${DXP4800_GATE_WATCH_BIN:-${REPO_ROOT}/rust/target/debug/gate-watch}"
+[[ -x "${WATCH}" ]] || { echo "GATE-WATCH-FIXTURE FAIL: missing ${WATCH} (cargo build -p dxp4800-gate)" >&2; exit 1; }
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
@@ -133,7 +136,8 @@ grep -q "failed boots: 2" "${CALLS}" \
 # {time}-{pid}-{tag} id shape let the second os.replace silently
 # overwrite the first — an at-least-once hole in both implementations
 # (the Rust outbox crate carries the same per-process sequence).
-NOTIFY="${REPO_ROOT}/site-services/notify/notify-send"
+NOTIFY="${DXP4800_NOTIFY_SEND_BIN:-${REPO_ROOT}/rust/target/debug/notify-send}"
+[[ -x "${NOTIFY}" ]] || { echo "GATE-WATCH-FIXTURE FAIL: missing ${NOTIFY} (cargo build -p dxp4800-notify)" >&2; exit 1; }
 OUTBOX="${TMP}/outbox"
 : > "${TMP}/empty-notify.env"
 for _ in 1 2 3 4 5; do

@@ -16,7 +16,8 @@ pub const SCHEMA: u32 = 1;
 pub const LINE_PUSH_URL: &str = "https://api.line.me/v2/bot/message/push";
 pub const LINE_BODY_LIMIT: usize = 4000;
 pub const GMAIL_TOKEN_URL_DEFAULT: &str = "https://oauth2.googleapis.com/token";
-pub const GMAIL_API_URL_DEFAULT: &str = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send";
+pub const GMAIL_API_URL_DEFAULT: &str =
+    "https://gmail.googleapis.com/gmail/v1/users/me/messages/send";
 pub const NET_TIMEOUT_SECS: u64 = 30;
 
 pub const DEFAULT_SECRETS: &str = "/run/dxp4800/secrets/notify.env";
@@ -58,7 +59,7 @@ pub fn load_config(secrets_path: &Path) -> Result<Config, String> {
         }
     }
     for key in SECRET_KEYS {
-        if let Some(override_value) = std::env::var(format!("NOTIFY_{key}")).ok() {
+        if let Ok(override_value) = std::env::var(format!("NOTIFY_{key}")) {
             conf.insert(key.to_string(), override_value);
         }
     }
@@ -132,14 +133,20 @@ pub fn form_encode(pairs: &[(&str, &str)]) -> String {
         let mut out = String::new();
         for b in s.bytes() {
             match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(b as char)
+                }
                 b' ' => out.push('+'),
                 _ => out.push_str(&format!("%{b:02X}")),
             }
         }
         out
     }
-    pairs.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&")
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn http_client() -> ureq::Agent {
@@ -153,9 +160,24 @@ fn http_client() -> ureq::Agent {
 /// The token lives in process memory only (never persisted, never logged).
 pub fn get_access_token(conf: &Config) -> Result<String, String> {
     let form = form_encode(&[
-        ("client_id", conf.get("GMAIL_CLIENT_ID").map(String::as_str).unwrap_or("")),
-        ("client_secret", conf.get("GMAIL_CLIENT_SECRET").map(String::as_str).unwrap_or("")),
-        ("refresh_token", conf.get("GMAIL_REFRESH_TOKEN").map(String::as_str).unwrap_or("")),
+        (
+            "client_id",
+            conf.get("GMAIL_CLIENT_ID")
+                .map(String::as_str)
+                .unwrap_or(""),
+        ),
+        (
+            "client_secret",
+            conf.get("GMAIL_CLIENT_SECRET")
+                .map(String::as_str)
+                .unwrap_or(""),
+        ),
+        (
+            "refresh_token",
+            conf.get("GMAIL_REFRESH_TOKEN")
+                .map(String::as_str)
+                .unwrap_or(""),
+        ),
         ("grant_type", "refresh_token"),
     ]);
     let resp = http_client()
@@ -163,11 +185,21 @@ pub fn get_access_token(conf: &Config) -> Result<String, String> {
         .header("Content-Type", "application/x-www-form-urlencoded")
         .send(form.as_str())
         .map_err(|e| format!("token exchange failed ({})", short_error(&e)))?;
-    let data: Value = resp.into_body().read_json().map_err(|e| format!("token exchange failed ({e:?})"))?;
-    match data.get("access_token").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+    let data: Value = resp
+        .into_body()
+        .read_json()
+        .map_err(|e| format!("token exchange failed ({e:?})"))?;
+    match data
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+    {
         Some(token) => Ok(token.to_string()),
         None => {
-            let err = data.get("error").and_then(Value::as_str).unwrap_or("no access_token");
+            let err = data
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("no access_token");
             Err(format!("token exchange refused ({err})"))
         }
     }
@@ -216,8 +248,12 @@ fn mime_header_value(value: &str) -> String {
 /// Send one mail via the Gmail API. Raises on failure; never logs secrets.
 pub fn send_mail(conf: &Config, subject: &str, body: &str) -> Result<(), String> {
     let msg = mime_bytes(
-        conf.get("REPORT_EMAIL_FROM").map(String::as_str).unwrap_or(""),
-        conf.get("REPORT_EMAIL_TO").map(String::as_str).unwrap_or(""),
+        conf.get("REPORT_EMAIL_FROM")
+            .map(String::as_str)
+            .unwrap_or(""),
+        conf.get("REPORT_EMAIL_TO")
+            .map(String::as_str)
+            .unwrap_or(""),
         subject,
         body,
     );
@@ -245,7 +281,12 @@ pub fn send_line(conf: &Config, body: &str) -> Result<(), String> {
         .post(line_url())
         .header(
             "Authorization",
-            format!("Bearer {}", conf.get("LINE_CHANNEL_TOKEN").map(String::as_str).unwrap_or("")),
+            format!(
+                "Bearer {}",
+                conf.get("LINE_CHANNEL_TOKEN")
+                    .map(String::as_str)
+                    .unwrap_or("")
+            ),
         )
         .header("Content-Type", "application/json")
         .send_json(payload)
@@ -256,7 +297,10 @@ pub fn send_line(conf: &Config, body: &str) -> Result<(), String> {
 /// Attempt both channels for one queued record; delete only on full
 /// success. Returns true when delivered.
 pub fn try_send_one(conf: &Config, path: &Path, record: &Value) -> bool {
-    let subject = record.get("subject").and_then(Value::as_str).unwrap_or("(no subject)");
+    let subject = record
+        .get("subject")
+        .and_then(Value::as_str)
+        .unwrap_or("(no subject)");
     let body = record.get("body").and_then(Value::as_str).unwrap_or("");
     let mut ok_mail = false;
     let mut ok_line = false;
@@ -264,7 +308,11 @@ pub fn try_send_one(conf: &Config, path: &Path, record: &Value) -> bool {
         Ok(()) => ok_mail = true,
         Err(e) => println!("notify: mail FAILED (gmail-api: {e})"),
     }
-    let line_body = format!("{}\n{}", record.get("subject").and_then(Value::as_str).unwrap_or(""), body);
+    let line_body = format!(
+        "{}\n{}",
+        record.get("subject").and_then(Value::as_str).unwrap_or(""),
+        body
+    );
     match send_line(conf, &line_body) {
         Ok(()) => ok_line = true,
         Err(e) => println!("notify: LINE FAILED ({e})"),
@@ -272,7 +320,10 @@ pub fn try_send_one(conf: &Config, path: &Path, record: &Value) -> bool {
     let id = record.get("id").and_then(Value::as_str).unwrap_or("?");
     if ok_mail && ok_line {
         if let Err(e) = std::fs::remove_file(path) {
-            println!("notify: sent but cannot drop outbox {}: {e}", path.display());
+            println!(
+                "notify: sent but cannot drop outbox {}: {e}",
+                path.display()
+            );
             return false;
         }
         return true;
@@ -283,7 +334,13 @@ pub fn try_send_one(conf: &Config, path: &Path, record: &Value) -> bool {
         map.insert("attempts".to_string(), Value::from(attempts + 1));
     }
     let tmp = path.with_extension("json.tmp");
-    if dxp4800_core::fsync_write(&tmp, dxp4800_core::json_sorted_string(&updated).as_bytes(), 0o644).is_err() {
+    if dxp4800_core::fsync_write(
+        &tmp,
+        dxp4800_core::json_sorted_string(&updated).as_bytes(),
+        0o644,
+    )
+    .is_err()
+    {
         println!("notify: cannot update outbox {}", path.display());
     } else if let Err(e) = std::fs::rename(&tmp, path) {
         println!("notify: cannot update outbox {}: {e}", path.display());
@@ -292,7 +349,14 @@ pub fn try_send_one(conf: &Config, path: &Path, record: &Value) -> bool {
     false
 }
 
-pub fn cmd_send(conf: &Config, outbox_dir: &Path, subject: &str, body: &str, tag: &str, cfg: &RunConfig) -> i32 {
+pub fn cmd_send(
+    conf: &Config,
+    outbox_dir: &Path,
+    subject: &str,
+    body: &str,
+    tag: &str,
+    cfg: &RunConfig,
+) -> i32 {
     if cfg.dry_run {
         let queued = dxp4800_outbox::list_queued(outbox_dir);
         println!(
@@ -314,7 +378,14 @@ pub fn cmd_send(conf: &Config, outbox_dir: &Path, subject: &str, body: &str, tag
     cmd_flush(conf, outbox_dir, cfg)
 }
 
-pub fn cmd_queue(_conf: &Config, outbox_dir: &Path, subject: &str, body: &str, tag: &str, cfg: &RunConfig) -> i32 {
+pub fn cmd_queue(
+    _conf: &Config,
+    outbox_dir: &Path,
+    subject: &str,
+    body: &str,
+    tag: &str,
+    cfg: &RunConfig,
+) -> i32 {
     if cfg.dry_run {
         println!(
             "[dry-run] would queue subject={}; no outbox change",
@@ -359,6 +430,9 @@ pub fn cmd_flush(conf: &Config, outbox_dir: &Path, cfg: &RunConfig) -> i32 {
             println!("notify: kept {} (will retry next flush)", record.id);
         }
     }
-    println!("notify: flush done ({sent}/{total} sent, {} remain queued)", total - sent);
+    println!(
+        "notify: flush done ({sent}/{total} sent, {} remain queued)",
+        total - sent
+    );
     if sent == total { 0 } else { 1 }
 }

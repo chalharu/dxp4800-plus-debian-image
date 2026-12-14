@@ -62,7 +62,11 @@ pub fn save_cursor(path: &Path, cursor: &BTreeMap<String, Value>) {
 /// pass record on every boot (degraded or applied) which must not
 /// satisfy the fail→pass recovery matcher.
 pub fn is_gate_verdict(record: &Value) -> bool {
-    record.get("source").and_then(Value::as_str).unwrap_or("boot-complete") == "boot-complete"
+    record
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("boot-complete")
+        == "boot-complete"
 }
 
 pub fn parse_records(lines: &[String]) -> Vec<Value> {
@@ -91,7 +95,10 @@ pub struct Story {
 }
 
 fn str_field(v: &Value, key: &str) -> String {
-    v.get(key).and_then(Value::as_str).unwrap_or("?").to_string()
+    v.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("?")
+        .to_string()
 }
 
 fn opt_str_field(v: &Value, key: &str) -> Option<String> {
@@ -149,7 +156,9 @@ pub fn decide(records: &[Value]) -> (Option<Story>, bool) {
             .collect();
         pools.sort();
         pools.dedup();
-        let scheduled = fails.iter().all(|r| r.get("auto_reboot_scheduled").is_some());
+        let scheduled = fails
+            .iter()
+            .all(|r| r.get("auto_reboot_scheduled").is_some());
         let last_slot = opt_str_field(last_pass, "slot");
         let first_slot = opt_str_field(first_fail, "slot");
         let kind = if last_slot != first_slot {
@@ -160,13 +169,21 @@ pub fn decide(records: &[Value]) -> (Option<Story>, bool) {
         return (
             Some(Story {
                 kind,
-                pool: if pools.is_empty() { "-".to_string() } else { pools.join(",") },
+                pool: if pools.is_empty() {
+                    "-".to_string()
+                } else {
+                    pools.join(",")
+                },
                 first_ts: str_field(first_fail, "ts"),
                 pass_ts: str_field(last_pass, "ts"),
                 fail_count: fails.len(),
                 from_slot: first_slot,
                 to_slot: last_slot,
-                auto_reboot: if scheduled { "scheduled".to_string() } else { "not scheduled".to_string() },
+                auto_reboot: if scheduled {
+                    "scheduled".to_string()
+                } else {
+                    "not scheduled".to_string()
+                },
             }),
             true,
         );
@@ -177,7 +194,8 @@ pub fn decide(records: &[Value]) -> (Option<Story>, bool) {
     let degraded: Vec<&Value> = records
         .iter()
         .filter(|r| {
-            r.get("result").and_then(Value::as_str) == Some("pass") && r.get("degraded") == Some(&Value::Bool(true))
+            r.get("result").and_then(Value::as_str) == Some("pass")
+                && r.get("degraded") == Some(&Value::Bool(true))
         })
         .collect();
     if let Some(last) = degraded.last() {
@@ -290,7 +308,10 @@ pub fn cmd_summary(log_path: &Path) -> i32 {
     if !fail_pools.is_empty() {
         println!("pools seen failing: {}", fail_pools.join(","));
     }
-    let degraded_boots = recs.iter().filter(|r| r.get("degraded") == Some(&Value::Bool(true))).count();
+    let degraded_boots = recs
+        .iter()
+        .filter(|r| r.get("degraded") == Some(&Value::Bool(true)))
+        .count();
     if degraded_boots > 0 {
         println!("degraded boots (image defaults): {degraded_boots}");
     }
@@ -342,7 +363,10 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
         println!(
             "gate-watch: WARNING log shrank/rotated under the cursor; resuming at end (unexamined tail is mailed as new)"
         );
-        let pending = cursor.get("pending").and_then(Value::as_bool).unwrap_or(false);
+        let pending = cursor
+            .get("pending")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         index = if pending { 0 } else { lines.len() };
         cursor.remove("degraded_mailed_to");
     }
@@ -363,7 +387,10 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
             if pre_fails == 0 {
                 story = Some(degraded_story(&rec));
                 advance_to = Some(index + rpos + 1);
-            } else if cursor.get("degraded_mailed_to").and_then(Value::as_u64).map(|v| v as usize)
+            } else if cursor
+                .get("degraded_mailed_to")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
                 != Some(index + rpos)
             {
                 story = Some(degraded_story(&rec));
@@ -410,7 +437,15 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
     println!("gate-watch: determined {}; sending one mail", story.kind);
     console_echo(&format!("dxp4800-gate-watch: determined {}", story.kind));
     let proc = Command::new(&args.sender)
-        .args(["send", "--subject", &subject, "--body", &body, "--tag", "gate-watch"])
+        .args([
+            "send",
+            "--subject",
+            &subject,
+            "--body",
+            &body,
+            "--tag",
+            "gate-watch",
+        ])
         .output();
     let out = match proc {
         Err(e) => {
@@ -421,10 +456,13 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
     };
     print!("{}", String::from_utf8_lossy(&out.stdout));
     print!("{}", String::from_utf8_lossy(&out.stderr));
-    let mailed;
-    if out.status.code() == Some(0) {
+
+    let mailed = if out.status.code() == Some(0) {
         if !transient {
-            cursor.insert("index".to_string(), Value::from(advance_to.unwrap_or(lines.len()) as u64));
+            cursor.insert(
+                "index".to_string(),
+                Value::from(advance_to.unwrap_or(lines.len()) as u64),
+            );
             cursor.insert("pending".to_string(), Value::Bool(false));
             cursor.remove("degraded_mailed_to");
             if let Some(marker) = rescue_marker {
@@ -434,10 +472,13 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
             save_cursor(&args.cursor, &cursor);
         }
         println!("gate-watch: sender delivered (cursor advanced)");
-        mailed = true;
+        true
     } else if out.status.code() == Some(1) {
         if !transient {
-            cursor.insert("index".to_string(), Value::from(advance_to.unwrap_or(lines.len()) as u64));
+            cursor.insert(
+                "index".to_string(),
+                Value::from(advance_to.unwrap_or(lines.len()) as u64),
+            );
             cursor.insert("pending".to_string(), Value::Bool(false));
             cursor.remove("degraded_mailed_to");
             if let Some(marker) = rescue_marker {
@@ -447,18 +488,32 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
             save_cursor(&args.cursor, &cursor);
         }
         println!("gate-watch: sender queued (flush incomplete, outbox owns it; cursor advanced)");
-        mailed = true;
+        true
     } else {
         println!(
             "gate-watch: sender died before enqueue (exit {}); cursor held — fix credentials and the same story resends",
-            out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string())
+            out.status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string())
         );
-        mailed = false;
-    }
+        false
+    };
     if mailed {
         console_echo(&format!("dxp4800-gate-watch: mailed {}", story.kind));
-        let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        let tails: Vec<&str> = combined.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let tails: Vec<&str> = combined
+            .lines()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         for tail in tails {
             console_echo(&format!("dxp4800-gate-watch-sender: {tail}"));
         }

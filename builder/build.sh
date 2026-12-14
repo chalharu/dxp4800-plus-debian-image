@@ -163,20 +163,48 @@ echo "==> staging site updater payload (updater + site-services)"
 rm -rf "${SITE_PAYLOAD}"
 mkdir -p "${SITE_PAYLOAD}/updater" "${SITE_PAYLOAD}/site-services" \
     "${SITE_PAYLOAD}/tools/tool-images"
-cp -a "${SCRIPT_DIR}/../updater/site_schema.py" \
-   "${SCRIPT_DIR}/../updater/site_generate.py" \
-   "${SCRIPT_DIR}/../updater/site_converge.py" \
-   "${SCRIPT_DIR}/../updater/site_fetch.py" \
-   "${SCRIPT_DIR}/../updater/app_contract.py" \
-   "${SCRIPT_DIR}/../updater/update.sh" \
+cp -a "${SCRIPT_DIR}/../updater/update.sh" \
    "${SCRIPT_DIR}/../updater/provision-admin.sh" \
    "${SITE_PAYLOAD}/updater/"
+# Rust updater binaries (alpha.15: the image is Python-free — the site
+# converger/fetcher ship as compiled binaries, not .py). Built on the
+# CI runner before build.sh runs (ci.yml "Build Rust updater/tool
+# binaries"); the file names below are the deployment names.
+SITE_BINS="${SCRIPT_DIR}/../rust/target/release"
+for bin in dxp4800-site-converge dxp4800-site-fetch; do
+    [[ -x "${SITE_BINS}/${bin}" ]] \
+        || { echo "error: missing Rust bin ${SITE_BINS}/${bin} (build the workspace first)" >&2; exit 1; }
+    cp -a "${SITE_BINS}/${bin}" "${SITE_PAYLOAD}/updater/${bin}"
+done
+# Image JSON helper (boot-complete / early-config / converge-onfailure
+# call it at /usr/libexec/dxp4800/dxp4800-json — the image has no python3).
+[[ -x "${SITE_BINS}/dxp4800-json" ]] \
+    || { echo "error: missing Rust bin ${SITE_BINS}/dxp4800-json (build the workspace first)" >&2; exit 1; }
+cp -a "${SITE_BINS}/dxp4800-json" "${SITE_PAYLOAD}/updater/dxp4800-json"
 cp -a "${SCRIPT_DIR}/../tools/tool-images"/dxp4800-*.app.yaml \
    "${SITE_PAYLOAD}/tools/tool-images/"
 # cp -a (not cp -r): defined metadata behavior across implementations.
+# The tree copy runs BEFORE the Rust bin copies below: the payload's
+# notify-send/gate-watch/gmail-auth ARE the compiled binaries, never a
+# tree copy of a script that happens to share the name.
 cp -a "${SCRIPT_DIR}/../site-services/." "${SITE_PAYLOAD}/site-services/"
-python3 -m py_compile "${SITE_PAYLOAD}"/updater/site_*.py \
-    || { echo "error: staged updater payload does not compile" >&2; exit 1; }
+# Service binaries ride the same payload under their unit ExecStart
+# names (extensionless, matching the deployed /usr/libexec paths).
+for svc_bin in "notify/notify-send:notify-send" "notify/gate-watch:gate-watch" "notify/gmail-auth:gmail-auth"; do
+    svc="${svc_bin%%:*}"
+    bin="${svc_bin##*:}"
+    [[ -x "${SITE_BINS}/${bin}" ]] \
+        || { echo "error: missing Rust bin ${SITE_BINS}/${bin} (build the workspace first)" >&2; exit 1; }
+    cp -a "${SITE_BINS}/${bin}" "${SITE_PAYLOAD}/site-services/${svc}"
+done
+# The staged updater payload is binaries + shell now (no python on
+# the image): prove every staged binary is an executable ELF with the
+# expected name instead of compiling anything.
+for staged in "${SITE_PAYLOAD}"/updater/dx* "${SITE_PAYLOAD}"/site-services/notify/notify-send "${SITE_PAYLOAD}"/site-services/notify/gate-watch "${SITE_PAYLOAD}"/site-services/notify/gmail-auth; do
+    [[ -x "${staged}" ]] || { echo "error: staged updater payload not executable: ${staged}" >&2; exit 1; }
+    [[ "$(head -c 4 "${staged}")" == "$(printf '\177ELF')" ]] \
+        || { echo "error: staged updater payload not an ELF binary: ${staged}" >&2; exit 1; }
+done
 echo "site payload staged: $(find "${SITE_PAYLOAD}" -type f | wc -l) files"
 
 if ! [[ "${SNAPSHOT_DATE}" =~ ^[0-9]{8}$ ]]; then

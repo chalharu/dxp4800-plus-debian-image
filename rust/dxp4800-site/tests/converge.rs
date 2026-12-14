@@ -2266,7 +2266,7 @@ fn wants_discovery_lists_enabled_timers() {
     std::os::unix::fs::symlink("/usr/lib/systemd/system/a.timer", wants.join("a.timer")).unwrap();
     std::fs::write(wants.join("b.timer"), "[Timer]\n").unwrap();
     std::fs::write(wants.join("not-a-timer.service"), "[Service]\n").unwrap();
-    let found = conv::tz_wants_timer_names(Some(&[wants.clone()])).expect("discovery");
+    let found = conv::tz_wants_timer_names(Some(std::slice::from_ref(&wants))).expect("discovery");
     assert_eq!(
         found,
         ["a.timer".to_string(), "b.timer".to_string()]
@@ -2301,7 +2301,7 @@ fn wants_discovery_lists_enabled_timers() {
     .unwrap();
     std::fs::write(root.join("sockets.target.requires/r.timer"), "[Timer]\n").unwrap();
     std::fs::write(root.join("plain-dir/z.timer"), "[Timer]\n").unwrap();
-    let found = conv::tz_wants_timer_names(Some(&[root.clone()])).expect("wide scan");
+    let found = conv::tz_wants_timer_names(Some(std::slice::from_ref(&root))).expect("wide scan");
     assert_eq!(
         found,
         ["a.timer", "mdcheck_start.timer", "x.timer", "r.timer"]
@@ -2326,8 +2326,8 @@ fn wants_discovery_unreadable_is_loud() {
     // ENOTDIR reads loud (only ENOENT reads as empty).
     let notdir = fx.tmp.join("not-a-dir");
     std::fs::write(&notdir, "x").unwrap();
-    let err =
-        conv::tz_wants_timer_names(Some(&[notdir.clone()])).expect_err("ENOTDIR must be loud");
+    let err = conv::tz_wants_timer_names(Some(std::slice::from_ref(&notdir)))
+        .expect_err("ENOTDIR must be loud");
     assert!(err.contains("unreadable"), "{err}");
     let err = conv::tz_wants_timer_names(Some(&[fx.tmp.join("no-such-dir-denied")]))
         .expect("ENOENT reads empty");
@@ -2338,8 +2338,8 @@ fn wants_discovery_unreadable_is_loud() {
         std::fs::create_dir_all(&denied).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let err =
-            conv::tz_wants_timer_names(Some(&[denied.clone()])).expect_err("EACCES must be loud");
+        let err = conv::tz_wants_timer_names(Some(std::slice::from_ref(&denied)))
+            .expect_err("EACCES must be loud");
         assert!(err.contains("unreadable"), "{err}");
         std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -2853,7 +2853,7 @@ fn pending_write_failure_from_stale_link_real_run() {
     } else {
         "America/New_York"
     };
-    stub_timedatectl(&fx, &zone);
+    stub_timedatectl(&fx, zone);
     let (env, _) = fx.stub_slot_detection(
         "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
         false,
@@ -2865,7 +2865,7 @@ fn pending_write_failure_from_stale_link_real_run() {
     env_nh.remove("DXP4800_ETC_LOCALTIME");
     let real_link = Path::new("/etc/localtime");
     let before = std::fs::read_link(real_link).unwrap();
-    let config = fx.write_config(&tz_doc(&zone));
+    let config = fx.write_config(&tz_doc(zone));
     let marker = fx.state.join("tz-rezone-pending.json");
     std::fs::write(fx.state.join("converge.lock"), "").unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -4088,7 +4088,7 @@ fn base_pin_written_back_on_deploy() {
     let text = std::fs::read_to_string(&config).unwrap();
     assert!(text.contains(&format!("sha256: {hexsum}")), "{text}");
     assert!(text.contains("# operator comment survives"), "{text}");
-    assert!(format!("{stdout}").contains("pinned to"), "{stdout}");
+    assert!(stdout.to_string().contains("pinned to"), "{stdout}");
 }
 
 #[test]
@@ -4396,10 +4396,10 @@ fn prune_fake<'a>(
         if argv[0] == "images" {
             return Ok(listing.clone());
         }
-        if let Some(fail) = fail_on.as_deref() {
-            if argv.get(1) == Some(&fail) {
-                return Err("rmi boom".to_string());
-            }
+        if let Some(fail) = fail_on.as_deref()
+            && argv.get(1) == Some(&fail)
+        {
+            return Err("rmi boom".to_string());
         }
         Ok(String::new())
     }

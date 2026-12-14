@@ -86,10 +86,10 @@ fn handle(mut stream: std::net::TcpStream, hits: &Mutex<Vec<String>>, tarball: &
         if let Some(v) = tl.strip_prefix("content-length:") {
             content_length = v.trim().parse().unwrap_or(0);
         }
-        if tl.starts_with("authorization:") {
-            if let Some(v) = t.split_once(':') {
-                auth = v.1.trim().to_string();
-            }
+        if tl.starts_with("authorization:")
+            && let Some(v) = t.split_once(':')
+        {
+            auth = v.1.trim().to_string();
         }
     }
     if content_length > 0 {
@@ -410,7 +410,7 @@ fn defaults_empty_repo_idle() {
 #[test]
 fn end_to_end_and_idempotent() {
     let env = Env::fresh("e2e");
-    let members = vec![
+    let members = [
         ("site.yaml", staged_doc().to_string()),
         ("admin.pub", "ssh-ed25519 AAA test\n".to_string()),
         ("deploy.sh", "evil-sh\n".to_string()),
@@ -502,7 +502,7 @@ impl Sha1 {
     }
     fn compress(h: &mut [u32; 5], b: &[u8]) {
         let mut w = [0u32; 80];
-        for (i, c) in b.chunks_exact(4).enumerate().take(16) {
+        for (i, c) in b.as_chunks::<4>().0.iter().enumerate().take(16) {
             w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
         }
         for i in 16..80 {

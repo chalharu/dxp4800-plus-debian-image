@@ -44,13 +44,21 @@ SITE_STAGED="${SRCDIR}/.site-payload"
     || { echo "mkosi.build(site): missing ${SITE_STAGED} (build via builder/build.sh)" >&2; exit 1; }
 SITE_LIB="${DESTDIR}/usr/libexec/dxp4800/site"
 mkdir -p "${SITE_LIB}" "${DESTDIR}/etc/dxp4800"
-for py in site_schema site_generate site_converge site_fetch app_contract; do
-    SRC="${SITE_STAGED}/updater/${py}.py"
-    [[ -f "${SRC}" ]] || { echo "mkosi.build(site): missing ${SRC}" >&2; exit 1; }
-    cp "${SRC}" "${SITE_LIB}/${py}.py"
+# Rust updater binaries (alpha.15: the image carries no python3 — the
+# converger/fetcher ship compiled). Staged by builder/build.sh into
+# ${SRCDIR}/.site-payload/updater/ under their dxp4800- names.
+for bin in dxp4800-site-converge dxp4800-site-fetch; do
+    SRC="${SITE_STAGED}/updater/${bin}"
+    [[ -x "${SRC}" ]] || { echo "mkosi.build(site): missing ${SRC}" >&2; exit 1; }
+    cp "${SRC}" "${SITE_LIB}/${bin}"
 done
-python3 -m py_compile "${SITE_LIB}"/site_*.py \
-    || { echo "mkosi.build(site): updater payload does not compile" >&2; exit 1; }
+# Image JSON helper for the shell entrypoints (boot-complete,
+# early-config, converge-onfailure call it at this path).
+SRC="${SITE_STAGED}/updater/dxp4800-json"
+[[ -x "${SRC}" ]] || { echo "mkosi.build(site): missing ${SRC}" >&2; exit 1; }
+mkdir -p "${DESTDIR}/usr/libexec/dxp4800"
+cp "${SRC}" "${DESTDIR}/usr/libexec/dxp4800/dxp4800-json"
+chmod +x "${DESTDIR}/usr/libexec/dxp4800/dxp4800-json"
 cp "${SITE_STAGED}/updater/update.sh" "${SITE_LIB}/update-slot"
 chmod +x "${SITE_LIB}/update-slot"
 # provision-admin.sh is NOT staged: alpha.12 wrote a name-based sudoers line
@@ -83,19 +91,25 @@ for script in \
     smart/smart-collect borg/borg-backup iscsi/iscsi-apply \
     scrub/scrub-run snapshot/snapshot maint/tempmon led/led-policy \
     led/led-instantiate \
-    notify/notify-send notify/gate-watch notify/gmail-auth.py \
+    notify/notify-send notify/gate-watch notify/gmail-auth \
     notify/send-monthly-report notify/zed-spool-replay \
     zfs/pool-create zfs/datasets-apply zfs/slog-add; do
     SRC="${SITE_SVC_SRC}/${script}"
     [[ -f "${SRC}" ]] || { echo "mkosi.build(site-services): missing ${SRC}" >&2; exit 1; }
     name="$(basename "${script}")"
-    # Extensionless repo names stay extensionless in the image; gmail-auth
-    # keeps .py (operator-run tool, not a unit ExecStart).
+    # Extensionless repo names stay extensionless in the image.
     cp "${SRC}" "${SITE_BIN}/${name}"
     chmod +x "${SITE_BIN}/${name}"
-    bash -n "${SITE_BIN}/${name}" 2>/dev/null \
-        || python3 -m py_compile "${SITE_BIN}/${name}" \
-        || { echo "mkosi.build(site-services): neither bash nor python: ${name}" >&2; exit 1; }
+    if [[ "$(head -c 4 "${SITE_BIN}/${name}")" == "$(printf '\177ELF')" ]]; then
+        # Compiled service binary (notify-send, gate-watch, gmail-auth):
+        # an ELF that staged executable is the proof — shell-checking a
+        # binary is meaningless and byte-compiling it is impossible.
+        [[ -x "${SITE_BIN}/${name}" ]] \
+            || { echo "mkosi.build(site-services): not executable: ${name}" >&2; exit 1; }
+    else
+        bash -n "${SITE_BIN}/${name}" \
+            || { echo "mkosi.build(site-services): bash syntax: ${name}" >&2; exit 1; }
+    fi
 done
 for unit in "${SITE_SVC_SRC}"/units/*.service "${SITE_SVC_SRC}"/units/*.timer; do
     [[ -f "${unit}" ]] || { echo "mkosi.build(site-services): missing ${unit}" >&2; exit 1; }

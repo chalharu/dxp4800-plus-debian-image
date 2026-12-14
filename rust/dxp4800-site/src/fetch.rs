@@ -146,9 +146,9 @@ pub fn load_fetch_params(site_yaml: Option<&Path>, defaults: &Path) -> Result<Fe
                     let r = s(get("ref"));
                     if r.is_empty() { "main".to_string() } else { r }
                 },
-                app_id: get("app_id").map(|v| json_scalar_string(v)),
-                client_id: get("client_id").map(|v| json_scalar_string(v)),
-                installation_id: get("installation_id").map(|v| json_scalar_string(v)),
+                app_id: get("app_id").map(json_scalar_string),
+                client_id: get("client_id").map(json_scalar_string),
+                installation_id: get("installation_id").map(json_scalar_string),
                 source: "site.yaml".to_string(),
             });
         }
@@ -345,7 +345,7 @@ pub fn resolve_sha(repo: &str, git_ref: &str, token: &str) -> Result<String, Str
 
 pub fn download_tarball(repo: &str, sha: &str, token: &str, dest: &Path) -> Result<(), String> {
     let agent = http_agent(DOWNLOAD_TIMEOUT_SECS);
-    let mut resp = agent
+    let resp = agent
         .get(format!("{}/repos/{repo}/tarball/{sha}", api_base()))
         .header("Authorization", format!("Bearer {token}"))
         .header("Accept", "application/vnd.github.raw")
@@ -388,10 +388,12 @@ pub fn allowed_member(name: &str) -> Option<String> {
     if ALLOW_TOP.contains(&rel) {
         return Some(rel.to_string());
     }
-    if let Some(rest) = rel.strip_prefix("secrets/") {
-        if rest.ends_with(ALLOW_SECRETS_SUFFIX) && !rest.contains('/') && !rest.is_empty() {
-            return Some(rel.to_string());
-        }
+    if let Some(rest) = rel.strip_prefix("secrets/")
+        && rest.ends_with(ALLOW_SECRETS_SUFFIX)
+        && !rest.contains('/')
+        && !rest.is_empty()
+    {
+        return Some(rel.to_string());
     }
     None
 }

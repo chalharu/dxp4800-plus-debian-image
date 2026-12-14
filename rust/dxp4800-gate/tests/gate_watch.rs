@@ -6,7 +6,7 @@
 //! harnesses report it the same way).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 fn bin() -> PathBuf {
@@ -22,10 +22,8 @@ struct Harness {
 
 impl Harness {
     fn fresh(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "gate-watch-test-{name}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("gate-watch-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let sender = dir.join("sender");
@@ -51,9 +49,9 @@ impl Harness {
     fn rec(&self, result: &str, reason: &str, degraded: bool, source: &str) {
         use std::fmt::Write as _;
         let mut line = String::new();
-        write!(
+        writeln!(
             line,
-            "{{\"schema\": 1, \"ts\": \"2026-12-12T00:00:00Z\", \"slot\": \"a\", \"counted\": false, \"tries_remaining\": null, \"result\": \"{result}\", \"reason\": \"{reason}\", \"source\": \"{source}\", \"degraded\": {degraded}, \"generation\": null, \"pools\": {{}}, \"auto_reboot_scheduled\": false, \"grace_secs\": 60}}\n"
+            "{{\"schema\": 1, \"ts\": \"2026-12-12T00:00:00Z\", \"slot\": \"a\", \"counted\": false, \"tries_remaining\": null, \"result\": \"{result}\", \"reason\": \"{reason}\", \"source\": \"{source}\", \"degraded\": {degraded}, \"generation\": null, \"pools\": {{}}, \"auto_reboot_scheduled\": false, \"grace_secs\": 60}}"
         )
         .unwrap();
         let mut fh = fs::OpenOptions::new()
@@ -111,9 +109,24 @@ fn clear(h: &Harness) {
 fn mixed_window_mails_degraded_and_holds_fail() {
     let h = Harness::fresh("mixed");
     clear(&h);
-    h.rec("pass", "early-config: applied generation gen-1", false, "early-config");
-    h.rec("pass", "early-config: no usable system-persist generation", true, "early-config");
-    h.rec("fail", "no usable system-persist generation with a declaration present", false, "boot-complete");
+    h.rec(
+        "pass",
+        "early-config: applied generation gen-1",
+        false,
+        "early-config",
+    );
+    h.rec(
+        "pass",
+        "early-config: no usable system-persist generation",
+        true,
+        "early-config",
+    );
+    h.rec(
+        "fail",
+        "no usable system-persist generation with a declaration present",
+        false,
+        "boot-complete",
+    );
     h.set_cursor(1, false);
     let (rc, _out) = h.run(None);
     assert_eq!(rc, 0);
@@ -122,22 +135,49 @@ fn mixed_window_mails_degraded_and_holds_fail() {
         "degraded story not mailed from mixed window: {}",
         h.calls()
     );
-    assert_eq!(h.cursor_index(), 2, "cursor must stop before the pending FAIL");
+    assert_eq!(
+        h.cursor_index(),
+        2,
+        "cursor must stop before the pending FAIL"
+    );
 }
 
 #[test]
 fn pending_fail_recovers_on_later_pass() {
     let h = Harness::fresh("recover");
     clear(&h);
-    h.rec("pass", "early-config: applied generation gen-1", false, "early-config");
-    h.rec("pass", "early-config: no usable system-persist generation", true, "early-config");
-    h.rec("fail", "no usable system-persist generation with a declaration present", false, "boot-complete");
+    h.rec(
+        "pass",
+        "early-config: applied generation gen-1",
+        false,
+        "early-config",
+    );
+    h.rec(
+        "pass",
+        "early-config: no usable system-persist generation",
+        true,
+        "early-config",
+    );
+    h.rec(
+        "fail",
+        "no usable system-persist generation with a declaration present",
+        false,
+        "boot-complete",
+    );
     h.set_cursor(1, false);
     h.run(None);
-    h.rec("pass", "blessed via systemd-bless-boot", false, "boot-complete");
+    h.rec(
+        "pass",
+        "blessed via systemd-bless-boot",
+        false,
+        "boot-complete",
+    );
     let (rc, _out) = h.run(None);
     assert_eq!(rc, 0);
-    assert!(h.calls().contains("recovered on slot a"), "pending FAIL lost its rollback mail");
+    assert!(
+        h.calls().contains("recovered on slot a"),
+        "pending FAIL lost its rollback mail"
+    );
     assert_eq!(h.cursor_index(), 4);
 }
 
@@ -145,10 +185,18 @@ fn pending_fail_recovers_on_later_pass() {
 fn degraded_alone_mails() {
     let h = Harness::fresh("alone");
     clear(&h);
-    h.rec("pass", "early-config: no usable system-persist generation", true, "early-config");
+    h.rec(
+        "pass",
+        "early-config: no usable system-persist generation",
+        true,
+        "early-config",
+    );
     h.set_cursor(0, false);
     h.run(None);
-    assert!(h.calls().contains("degraded boot (image defaults"), "degraded-alone: story not mailed");
+    assert!(
+        h.calls().contains("degraded boot (image defaults"),
+        "degraded-alone: story not mailed"
+    );
     assert_eq!(h.cursor_index(), 1);
 }
 
@@ -156,10 +204,18 @@ fn degraded_alone_mails() {
 fn fail_only_holds_quietly() {
     let h = Harness::fresh("failonly");
     clear(&h);
-    h.rec("fail", "cannot import ZFS pool 'tank'", false, "boot-complete");
+    h.rec(
+        "fail",
+        "cannot import ZFS pool 'tank'",
+        false,
+        "boot-complete",
+    );
     h.set_cursor(0, false);
     h.run(None);
-    assert!(h.calls().is_empty(), "fail-only: must not mail while holding");
+    assert!(
+        h.calls().is_empty(),
+        "fail-only: must not mail while holding"
+    );
     assert_eq!(h.cursor_index(), 0);
 }
 
@@ -167,12 +223,25 @@ fn fail_only_holds_quietly() {
 fn sender_death_holds_everything() {
     let h = Harness::fresh("senderdeath");
     clear(&h);
-    h.rec("pass", "early-config: no usable system-persist generation", true, "early-config");
-    h.rec("fail", "no usable system-persist generation with a declaration present", false, "boot-complete");
+    h.rec(
+        "pass",
+        "early-config: no usable system-persist generation",
+        true,
+        "early-config",
+    );
+    h.rec(
+        "fail",
+        "no usable system-persist generation with a declaration present",
+        false,
+        "boot-complete",
+    );
     h.set_cursor(0, false);
     let (rc, out) = h.run(Some("2"));
     assert_eq!(rc, 0);
-    assert!(!h.calls().is_empty(), "sender-death: stub must record the attempt");
+    assert!(
+        !h.calls().is_empty(),
+        "sender-death: stub must record the attempt"
+    );
     assert_eq!(h.cursor_index(), 0);
     assert!(
         out.contains("cursor held") || out.contains("died before enqueue"),
@@ -184,26 +253,59 @@ fn sender_death_holds_everything() {
 fn pre_fail_degraded_mails_once_and_counts_both() {
     let h = Harness::fresh("prefail");
     clear(&h);
-    h.rec("fail", "cannot import ZFS pool 'tank'", false, "boot-complete");
-    h.rec("pass", "early-config: no usable system-persist generation", true, "early-config");
-    h.rec("fail", "no usable system-persist generation with a declaration present", false, "boot-complete");
+    h.rec(
+        "fail",
+        "cannot import ZFS pool 'tank'",
+        false,
+        "boot-complete",
+    );
+    h.rec(
+        "pass",
+        "early-config: no usable system-persist generation",
+        true,
+        "early-config",
+    );
+    h.rec(
+        "fail",
+        "no usable system-persist generation with a declaration present",
+        false,
+        "boot-complete",
+    );
     h.set_cursor(0, false);
     h.run(None);
     assert!(
         h.calls().contains("degraded boot (image defaults"),
         "pre-fail: degraded story not mailed from mixed window"
     );
-    assert_eq!(h.cursor_index(), 0, "pre-fail: cursor must hold for the pending fails");
+    assert_eq!(
+        h.cursor_index(),
+        0,
+        "pre-fail: cursor must hold for the pending fails"
+    );
     // Second run with no new records must not re-mail.
     h.run(None);
-    let subjects = h.calls().matches("--subject DXP4800 gate: degraded").count();
+    let subjects = h
+        .calls()
+        .matches("--subject DXP4800 gate: degraded")
+        .count();
     assert_eq!(subjects, 1, "pre-fail: degraded story mailed twice");
     assert_eq!(h.cursor_index(), 0);
     // The later pass recovers with BOTH fails counted.
-    h.rec("pass", "blessed via systemd-bless-boot", false, "boot-complete");
+    h.rec(
+        "pass",
+        "blessed via systemd-bless-boot",
+        false,
+        "boot-complete",
+    );
     h.run(None);
-    assert!(h.calls().contains("recovered on slot a"), "pre-fail: pending fails lost their rollback mail");
-    assert!(h.calls().contains("failed boots: 2"), "pre-fail: rollback must count both fails");
+    assert!(
+        h.calls().contains("recovered on slot a"),
+        "pre-fail: pending fails lost their rollback mail"
+    );
+    assert!(
+        h.calls().contains("failed boots: 2"),
+        "pre-fail: rollback must count both fails"
+    );
     assert_eq!(h.cursor_index(), 4);
 }
 
@@ -217,7 +319,12 @@ fn limping_mirror_mails_mirror_subject() {
         true,
         "early-config",
     );
-    h.rec("pass", "blessed via systemd-bless-boot", false, "boot-complete");
+    h.rec(
+        "pass",
+        "blessed via systemd-bless-boot",
+        false,
+        "boot-complete",
+    );
     h.set_cursor(0, false);
     let (rc, _out) = h.run(None);
     assert_eq!(rc, 0);
@@ -233,7 +340,12 @@ fn limping_mirror_mails_mirror_subject() {
 fn dry_run_evaluates_without_persisting() {
     let h = Harness::fresh("dryrun");
     clear(&h);
-    h.rec("pass", "early-config: no usable system-persist generation", true, "early-config");
+    h.rec(
+        "pass",
+        "early-config: no usable system-persist generation",
+        true,
+        "early-config",
+    );
     let out = Command::new(bin())
         .arg("--log")
         .arg(&h.log)
@@ -245,7 +357,16 @@ fn dry_run_evaluates_without_persisting() {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(text.contains("no cursor yet (dry-run: evaluating without persisting)"), "{text}");
-    assert!(text.contains("would send subject=") && text.contains("degraded boot"), "{text}");
-    assert!(!h.dir.join("no-such-cursor.json").exists(), "dry-run must not persist a cursor");
+    assert!(
+        text.contains("no cursor yet (dry-run: evaluating without persisting)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("would send subject=") && text.contains("degraded boot"),
+        "{text}"
+    );
+    assert!(
+        !h.dir.join("no-such-cursor.json").exists(),
+        "dry-run must not persist a cursor"
+    );
 }

@@ -2,6 +2,7 @@
 name = "dxp4800-tools"
 version = "0.1.0"
 edition = "2024"
+publish = false
 description = "Host/CI tools (Rust port of builder/repack_initrd.py, tools/check-image-prereqs.py, tools/sbom-generate.py)"
 license = "Apache-2.0"
 
@@ -16,6 +17,10 @@ path = "src/bin/check_image_prereqs.rs"
 [[bin]]
 name = "dxp4800-sbom-generate"
 path = "src/bin/sbom_generate.rs"
+
+[[bin]]
+name = "dxp4800-json"
+path = "src/bin/json.rs"
 
 [dependencies]
 dxp4800-core = { path = "../dxp4800-core" }

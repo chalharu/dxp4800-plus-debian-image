@@ -143,6 +143,10 @@ receipt_count() {
     ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true
 }
 
+guest_receipts() { # stream converge receipts to the runner ('== path' + JSON); the image has no python3
+    ssh_root 'for f in /persist/dxp4800-converge/receipts/*.json; do [ -f "$f" ] || continue; printf "== %s\n" "$f"; cat "$f"; done' 2>/dev/null
+}
+
 # --- keypairs (admin only; root stays locked, like production) -----------
 ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q
 ssh-keygen -lf "${WORK}/admin.pub" || true
@@ -475,6 +479,8 @@ VERSION_FILE_BASENAME="$(basename "${VERSION_FILE}")"
 
 # --- 5. host-side converge (proves the generation boots correctly) -----------
 echo "==> host converge into the seeded persist"
+CONVERGE_BIN="${DXP4800_SITE_CONVERGE_BIN:-${REPO_ROOT}/rust/target/debug/dxp4800-site-converge}"
+[[ -x "${CONVERGE_BIN}" ]] || { echo "FAIL: missing host converge bin ${CONVERGE_BIN} (cargo build -p dxp4800-site)" >&2; exit 1; }
 DXP4800_USER_PERSIST="${PPERSIST}/user-persist" \
 DXP4800_SYSTEM_PERSIST="${PPERSIST}/system-persist" \
 DXP4800_STATE_DIR="${PPERSIST}/dxp4800-converge" \
@@ -487,7 +493,7 @@ DXP4800_SYSTEMCTL_BIN="${WORK}/stubs/systemctl" \
 DXP4800_NO_REBOOT=1 SOPS_BIN="${PPERSIST}/deploy/tools/bin/sops" \
 DXP4800_ETC_LOCALTIME="${WORK}/etc-localtime" \
 DXP4800_NOTIFY_SEND="" DXP4800_ALLOW_ENV=1 \
-python3 "${REPO_ROOT}/updater/site_converge.py" \
+"${CONVERGE_BIN}" \
     --config "${PPERSIST}/user-persist/site.yaml" \
     || { echo "FAIL: host converge failed" >&2; exit 1; }
 [[ -L "${PPERSIST}/system-persist/current" ]] \
@@ -801,7 +807,7 @@ while true; do
     (( SECONDS >= REJ9C_BY )) && { echo "FAIL: scenario 9c — consumed trial never recorded rejected (pending left forever?)" >&2; exit 1; }
     sleep "${POLL}"
 done
-REJ9C_REL="$(ssh_root "python3 -c \"import json; print(json.load(open('/persist/dxp4800-converge/rejected-base.json')).get('release',''))\"")"
+REJ9C_REL="$(ssh_root "cat /persist/dxp4800-converge/rejected-base.json" | python3 -c "import sys, json; print(json.load(sys.stdin).get('release',''))")"
 [[ "${REJ9C_REL}" == "${FAKE9C_RELEASE}" ]] \
     || { echo "FAIL: scenario 9c — rejected release is '${REJ9C_REL}', want ${FAKE9C_RELEASE}" >&2; exit 1; }
 ssh_root "test ! -f /persist/dxp4800-converge/pending-base.json" \
@@ -818,10 +824,9 @@ GATE9C_BEFORE="$(cat /tmp/scen9c-gatelines-before.log 2>/dev/null || echo 0)"
 [[ "${GATE9C_BEFORE}" =~ ^[0-9]+$ ]] || { echo "FAIL: scenario 9c — gate baseline unreadable (${GATE9C_BEFORE})" >&2; exit 1; }
 [[ "${GATE9C_AFTER}" -gt "${GATE9C_BEFORE}" ]] \
     || { echo "FAIL: scenario 9c — gate log did not grow beyond baseline (${GATE9C_BEFORE} -> ${GATE9C_AFTER})" >&2; exit 1; }
-ssh_root "python3 - <<PYEOF9C
-import json
+ssh_root "cat /persist/dxp4800-boot-gate.jsonl" | python3 -c "import json, sys
 base = ${GATE9C_BEFORE}
-lines = open('/persist/dxp4800-boot-gate.jsonl').read().splitlines()
+lines = sys.stdin.read().splitlines()
 new = [json.loads(l) for l in lines[base:] if l.strip()]
 passes = [r for r in new if r.get('result') == 'pass']
 ok = [r for r in passes if r.get('slot') == 'a' and not r.get('counted')]
@@ -829,8 +834,8 @@ fails = [r for r in new if r.get('result') == 'fail']
 print('GATE-9C-NEW total:', len(new), 'passes:', len(passes), 'slot-a-uncounted-pass:', len(ok), 'fails:', len(fails))
 assert new, 'no gate records beyond baseline'
 assert ok, 'no slot-a uncounted pass beyond baseline (fallback gate OK unproven)'
-assert not fails, 'gate FAIL after fallback: %s' % (fails,)
-PYEOF9C" \
+assert not fails, 'gate FAIL after fallback: %s' % (fails,)"
+(( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
     || { echo "FAIL: scenario 9c — no slot-a gate-OK pass beyond baseline (fallback health unproven)" >&2; exit 1; }
 echo "PASS: scenario 9c — gate log grew with a slot-a uncounted pass beyond baseline (fallback gate OK)"
 # Teardown (test hygiene, NOT recovery — recovery already proven above

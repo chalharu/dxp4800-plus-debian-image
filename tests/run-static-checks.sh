@@ -106,40 +106,29 @@ else
     echo "skip - yamllint not installed"
 fi
 
-echo "== python syntax + site unit tests =="
-PY_OK=1
-for py in updater/site_schema.py updater/site_generate.py updater/site_converge.py updater/site_fetch.py; do
-    python3 -m py_compile "${py}" || { PY_OK=0; echo "compile error: ${py}"; }
-done
-if [[ "${PY_OK}" -eq 1 ]]; then
-    ok "updater python compiles"
+echo "== rust workspace tests (replaces the former python suites) =="
+if command -v cargo >/dev/null 2>&1; then
+    if cargo test --locked --manifest-path rust/Cargo.toml >/tmp/cargo-test.log 2>&1; then
+        ok "cargo workspace tests pass ($(grep -c 'test result: ok' /tmp/cargo-test.log 2>/dev/null || echo ? ) suites)"
+    else
+        bad "cargo workspace tests fail (see /tmp/cargo-test.log)"
+        grep -a -B2 -A8 "FAILED\|panicked\|error\[|^error" /tmp/cargo-test.log | head -40 || tail -n 15 /tmp/cargo-test.log
+    fi
+    # Fixture shells below execute the built binaries directly
+    # (gate-watch/notify-send/prereqs/sbom/json helper): build every bin
+    # so the fixtures never depend on test-harness side effects.
+    if cargo build --locked --manifest-path rust/Cargo.toml >/tmp/cargo-build.log 2>&1; then
+        ok "cargo workspace bins build"
+        export PATH="${REPO_ROOT}/rust/target/debug:${PATH}"
+        # Shell entrypoints resolve the JSON helper from this path
+        # (the image path needs root-owned /usr; fixtures run as a user).
+        export DXP4800_JSON_BIN="${REPO_ROOT}/rust/target/debug/dxp4800-json"
+    else
+        bad "cargo workspace bins fail to build (see /tmp/cargo-build.log)"
+        tail -n 15 /tmp/cargo-build.log
+    fi
 else
-    bad "updater python does not compile"
-fi
-if python3 tests/test-site-schema.py >/tmp/site-schema-test.log 2>&1; then
-    ok "site schema unit tests pass ($(grep -c 'ok$' /tmp/site-schema-test.log 2>/dev/null || echo ? ) cases)"
-else
-    bad "site schema unit tests fail (see /tmp/site-schema-test.log)"
-fi
-if python3 tests/test-site-converge.py >/tmp/site-converge-test.log 2>&1; then
-    ok "site converge fixture tests pass"
-else
-    bad "site converge fixture tests fail (see /tmp/site-converge-test.log)"
-fi
-if python3 tests/test-site-fetch.py >/tmp/site-fetch-test.log 2>&1; then
-    ok "site fetch fixture tests pass"
-else
-    bad "site fetch fixture tests fail (see /tmp/site-fetch-test.log)"
-fi
-if python3 tests/test-app-contract.py >/tmp/app-contract-test.log 2>&1; then
-    ok "app contract negative tests pass ($(grep -c 'ok$' /tmp/app-contract-test.log 2>/dev/null || echo ? ) cases)"
-else
-    bad "app contract negative tests fail (see /tmp/app-contract-test.log)"
-fi
-if python3 tests/test-repack-initrd.py >/tmp/repack-initrd-test.log 2>&1; then
-    ok "initrd repack fixture tests pass"
-else
-    bad "initrd repack fixture tests fail (see /tmp/repack-initrd-test.log)"
+    bad "cargo not installed"
 fi
 if ./tests/early-config-fixture.sh >/tmp/early-config-fixture.log 2>&1; then
     ok "early-config + generator fixtures pass"
@@ -158,9 +147,9 @@ if ./tests/gate-watch-fixture.sh >/tmp/gate-watch-fixture.log 2>&1; then
 else
     bad "gate-watch fixtures fail (see /tmp/gate-watch-fixture.log)"
 fi
-# NOTE: no separate py_compile for site-services/notify/gate-watch: the
-# fixture above executes it, so a syntax error fails the fixture. A
-# py_compile here would leave __pycache__ under site-services/ and trip
+# NOTE: no separate check for the service binaries: the fixture above
+# executes the built gate-watch/notify-send, so a broken binary fails
+# the fixture. A stray non-executable under site-services/ still trips
 # the service-executable gate below.
 
 echo "== installer dry-run plan =="
@@ -498,7 +487,7 @@ if grep -q 'etc/dxp4800-version' updater/update.sh; then
 else
     bad "updater stamps the slot release marker for running-release detection"
 fi
-if grep -q 'etc/os-release' updater/site_converge.py; then
+if grep -q 'etc/os-release' rust/dxp4800-site/src/converge.rs; then
     bad "converger reads distro os-release (must read only the slot marker /etc/dxp4800-version)"
 else
     ok "converger never reads distro os-release (slot marker only)"
@@ -1433,7 +1422,7 @@ check_grep installer/install.sh 'mkfs\.btrfs -f' "installer re-formats btrfs wit
 check_grep updater/update.sh 'require btrfs btrfs-progs' "updater pre-checks btrfs with package hint"
 check_grep updater/update.sh 'require_ci ukify systemd-ukify' "updater gates CI-only ukify behind require_ci (never an image prerequisite)"
 check_grep updater/update.sh 'require_ci objcopy binutils' "updater gates CI-only objcopy behind require_ci (never an image prerequisite)"
-check_grep tools/check-image-prereqs.py 'require_ci' "prereq checker documents the CI-only require exemption"
+check_grep rust/dxp4800-tools/src/bin/check_image_prereqs.rs 'require_ci' "prereq checker documents the CI-only require exemption"
 check_grep updater/update.sh 'emit-slot-ukis' "updater offers the CI slot-UKI emission mode (alpha.15 item-5)"
 check_grep updater/update.sh 'MOUNTPOINT_DIRS:-\}' "updater declares the skeleton key (env-honoring default, review 15 item-4)"
 check_grep updater/update.sh 'is not an absolute path' "updater rejects relative skeleton dirs"
@@ -1454,11 +1443,11 @@ check_grep updater/update.sh 'seed_slot_hostid' "updater seeds @persist/hostid f
 check_grep updater/update.sh 'never overwritten' "updater never overwrites @persist/hostid"
 check_grep updater/update.sh 'DXP4800_HOSTID_SRC' "updater seeding is hermetic-testable (test hook)"
 check_grep updater/update.sh 'direct absolute symlink' "updater seeds the slot localtime as a direct symlink (topmount rewrite canonical)"
-check_grep updater/site_converge.py 'fails BEFORE the generation swap' "converger validates the zone before swapping the generation (item-4, typo never pollutes current)"
-check_grep tests/test-site-converge.py 'current stays on the good generation' "invalid-TZ negative test proves current stays on the good generation (item-4)"
-check_grep tests/test-site-converge.py 'test_write_back_base_pin_surgery' "pin write-back test proves comment-preserving idempotent surgery (alpha.15 item-7)"
-check_grep tests/test-site-converge.py 'test_base_pin_written_back_on_deploy' "deploy test proves the verified pin is written back (alpha.15 item-7)"
-check_grep tests/test-site-converge.py 'test_persist_dirs_clamped_invisible' "converge test proves persist roots clamp to 0700 (alpha.15 item-7)"
+check_grep rust/dxp4800-site/src/converge.rs 'fails BEFORE the generation swap' "converger validates the zone before swapping the generation (item-4, typo never pollutes current)"
+check_grep rust/dxp4800-site/tests/converge.rs 'current must stay on the good generation' "invalid-TZ negative test proves current stays on the good generation (item-4)"
+check_grep rust/dxp4800-site/tests/converge.rs 'write_back_base_pin_surgery' "pin write-back test proves comment-preserving idempotent surgery (alpha.15 item-7)"
+check_grep rust/dxp4800-site/tests/converge.rs 'base_pin_written_back_on_deploy' "deploy test proves the verified pin is written back (alpha.15 item-7)"
+check_grep rust/dxp4800-site/tests/converge.rs 'persist_dirs_clamped_invisible' "converge test proves persist roots clamp to 0700 (alpha.15 item-7)"
 check_grep tests/gate-watch-fixture.sh 'enqueue-collision' "fixture proves rapid enqueues never collide (alpha.15 item-6)"
 check_grep tests/early-config-fixture.sh 'persist-perms' "fixture proves persist roots clamp to 0700 on boot (alpha.15 item-7)"
 check_grep tests/qemu-gitops-test.sh "timedatectl show -p Timezone" "gitops test proves timedatectl reports the declared zone after boot and heal"
@@ -1466,27 +1455,27 @@ check_grep updater/update.sh 'content-match fallback' "updater documents why no 
 check_grep tests/qemu-deployed-slot-test.sh "cmp -s /etc/localtime" "deployed-slot test proves the timezone file bytes without a generation"
 check_grep tests/qemu-deployed-slot-test.sh "timedatectl show -p Timezone" "deployed-slot test proves timedatectl reports the declared zone"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'FAILED to fix effective timezone' "early-config reports a TZ rewrite failure loudly instead of silently"
-check_grep updater/site_converge.py 'effective timezone fixed' "converger rewrites the effective timezone live (topmount on read-only slots)"
-check_grep updater/site_converge.py '_tz_rewrite_via_topmount' "converger rewrites TZ through a private top-level mount (no / remount, item-1)"
-check_grep updater/site_converge.py 'flag re-asserted after failure' "topmount rewrite re-asserts the flag on failure exits (item-1, finally-equivalent)"
-check_grep updater/site_converge.py 'Item-2 loud direct failure' "non-fixture direct rewrite failure is loud (item-2, no silent success)"
-check_grep updater/site_converge.py 'def _tz_ensure_slot_ro' "converger verifies the ro flag on every run even when the zone is correct (item-1)"
-check_grep updater/site_converge.py 'def _tz_btrfs_root' "converger distinguishes btrfs roots from fixture/non-slot roots (review 5, item-1)"
-check_grep updater/site_converge.py 'not detectable' "undetectable slot on btrfs fails loud before touching anything (review 5, item-1)"
-check_grep updater/site_converge.py 'def _tz_direct_rewrite' "direct rewrite is a shared helper with loud-vs-note decided by hook (review 5)"
-check_grep updater/site_converge.py 'def _tz_nudge_consumers' "quiet TZ repairs nudge timedated/timers exactly like the normal path (review 5)"
-check_grep updater/site_converge.py 'os.readlink\(.*\) != want_link' "already-correct requires the symlink chain, never bytes alone (review 5, item-3)"
-check_grep updater/site_converge.py 'DXP4800_CMDLINE' "cmdline source is a fixture-only hook (production reads /proc/cmdline)"
-check_grep tests/test-site-converge.py 'test_undetectable_slot_on_btrfs_fails_loud' "undetectable-slot negative test proves loud fail with host untouched (review 5, item-1)"
-check_grep tests/test-site-converge.py 'test_slot_flag_cleared_heals_on_nochange' "flag-cleared no-change test proves heal-or-loud (review 5, item-1)"
-check_grep tests/test-site-converge.py 'test_direct_rewrite_helper_loud_and_quiet' "direct-helper unit test proves loud-vs-note (review 5)"
-check_grep tests/test-site-converge.py 'test_regular_file_with_correct_bytes_still_repairs' "regular-file correct-bytes test proves chain repair (review 5, item-3)"
-check_grep tests/test-site-converge.py 'test_quiet_tz_repair_nudges_timedated' "quiet-repair test proves the timedated nudge (review 5)"
-check_grep updater/site_converge.py 'subvolid=5' "top-level rewrite mounts subvolid=5 (flag toggle without touching /)"
-check_grep updater/site_converge.py 'def _tz_slot_subvol' "slot detection parses the UKI rootflags (topmount gate)"
-check_grep updater/site_converge.py 'cached zone until restarted' "converger documents the load-bearing timedated restart (nudge is required)"
-check_grep updater/site_converge.py 'unknown zone' "unknown timezone fails closed with refuse+notify (item-2, no stale-zone success)"
-check_grep tests/test-site-converge.py 'test_unknown_timezone_fails_closed' "invalid-TZ negative test proves fail-closed (item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'effective timezone fixed' "converger rewrites the effective timezone live (topmount on read-only slots)"
+check_grep rust/dxp4800-site/src/converge.rs 'tz_rewrite_via_topmount' "converger rewrites TZ through a private top-level mount (no / remount, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'flag re-asserted' "topmount rewrite re-asserts the flag on failure exits (item-1, finally-equivalent)"
+check_grep rust/dxp4800-site/src/converge.rs 'Item-2 loud direct failure' "non-fixture direct rewrite failure is loud (item-2, no silent success)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_ensure_slot_ro' "converger verifies the ro flag on every run even when the zone is correct (item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_btrfs_root' "converger distinguishes btrfs roots from fixture/non-slot roots (review 5, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'not detectable' "undetectable slot on btrfs fails loud before touching anything (review 5, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_direct_rewrite' "direct rewrite is a shared helper with loud-vs-note decided by hook (review 5)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_nudge_consumers' "quiet TZ repairs nudge timedated/timers exactly like the normal path (review 5)"
+check_grep rust/dxp4800-site/src/converge.rs 'to_string_lossy\(\) != want_link' "already-correct requires the symlink chain, never bytes alone (review 5, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'DXP4800_CMDLINE' "cmdline source is a fixture-only hook (production reads /proc/cmdline)"
+check_grep rust/dxp4800-site/tests/converge.rs 'undetectable_slot_on_btrfs_fails_loud' "undetectable-slot negative test proves loud fail with host untouched (review 5, item-1)"
+check_grep rust/dxp4800-site/tests/converge.rs 'slot_flag_cleared_heals_on_nochange' "flag-cleared no-change test proves heal-or-loud (review 5, item-1)"
+check_grep rust/dxp4800-site/tests/converge.rs 'direct_rewrite_helper_loud_and_quiet' "direct-helper unit test proves loud-vs-note (review 5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'regular_file_with_correct_bytes_still_repairs' "regular-file correct-bytes test proves chain repair (review 5, item-3)"
+check_grep rust/dxp4800-site/tests/converge.rs 'quiet_tz_repair_nudges_timedated' "quiet-repair test proves the timedated nudge (review 5)"
+check_grep rust/dxp4800-site/src/converge.rs 'subvolid=5' "top-level rewrite mounts subvolid=5 (flag toggle without touching /)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_slot_subvol' "slot detection parses the UKI rootflags (topmount gate)"
+check_grep rust/dxp4800-site/src/converge.rs 'cached zone until restarted' "converger documents the load-bearing timedated restart (nudge is required)"
+check_grep rust/dxp4800-site/src/converge.rs 'unknown zone' "unknown timezone fails closed with refuse+notify (item-2, no stale-zone success)"
+check_grep rust/dxp4800-site/tests/converge.rs 'unknown_timezone_fails_closed' "invalid-TZ negative test proves fail-closed (item-2)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'toggle healed' "early-config re-asserts the ro flag every boot (power-cut toggle heals, item-1)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'flag re-asserted after failure' "early-config re-asserts the flag on topmount failure exits (item-1, finally-equivalent)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'FAILED to restore slot ro flag' "early-config verifies remount rcs and mount-ro on heal (item-3, no fake restored)"
@@ -1502,28 +1491,28 @@ check_grep tests/early-config-fixture.sh 'mirror-healthy' "fixture proves an ass
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'Some devices missing' "early-config probes the limping mirror (alpha.15 item-1)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'MISSING|Some devices missing' "early-config matches the shipped MISSING-row format too (alpha.15 item-1)"
 check_grep tests/early-config-fixture.sh 'mirror-limping-row' "fixture proves the MISSING-row format records degraded (alpha.15 item-1)"
-check_grep site-services/notify/gate-watch 'root mirror limping' "gate-watch names the limping-mirror story (alpha.15 item-1)"
+check_grep rust/dxp4800-gate/src/lib.rs 'root mirror limping' "gate-watch names the limping-mirror story (alpha.15 item-1)"
 check_grep tests/gate-watch-fixture.sh 'mirror-story' "fixture proves the mirror story mails the mirror subject (alpha.15 item-1)"
 check_grep tests/early-config-fixture.sh 'ro-heal-nogen' "fixture proves heal runs with no generation (review 5, item-2)"
 check_grep tests/early-config-fixture.sh 'ro-heal-regular' "fixture proves regular-file correct-bytes repair (review 5, item-3)"
 check_grep tests/early-config-fixture.sh 'rw_rc=1' "fixture proves remount-rc failure is loud (review 5)"
-check_grep updater/site_converge.py 'def _tz_root_fs' "root detection is tri-state, unknown never reads as not-btrfs (review 6, item-2)"
-check_grep updater/site_converge.py '_tz_proc_mounts_field' "converger falls back to /proc/mounts when findmnt is blind (review 6, item-2)"
-check_grep updater/site_converge.py 'undetectable .findmnt \+ /proc/mounts failed.' "an undetectable root fails loud like an undetectable slot (review 6, item-2)"
-check_grep updater/site_converge.py 'cmdline_src = "/proc/cmdline"' "cmdline hook is gated by ALLOW_ENV, production always reads the real cmdline (review 6, item-7)"
-check_grep updater/site_converge.py 'def _tz_umount_tree' "topmount unmount is verified with retry plus lazy plus residue check (review 6, item-6)"
-check_grep updater/site_converge.py 'residual rw topmount' "a residual rw topmount fails loud, never a noted warning (review 6, item-6)"
-check_grep updater/site_converge.py 'direct rewrite read-back mismatch' "direct rewrite verifies the chain after writing (review 6, item-5)"
-check_grep updater/site_converge.py 'refusing a ' "undetectable/unknown root refuses a possibly-writable success receipt (review 6, item-2)"
-check_grep updater/site_converge.py 'effective zone read-back' "nudge verifies the effective zone through timedatectl, stale-or-empty is loud (review 6, item-4)"
-check_grep updater/site_converge.py 'DXP4800_TIMEDATECTL_BIN' "timedatectl is a test-gated hook like systemctl (review 6, item-4)"
-check_grep tests/test-site-converge.py 'test_root_fs_tristate_findmnt_outage_is_unknown' "unit test proves the tri-state root detector (review 6, item-2)"
-check_grep tests/test-site-converge.py 'test_cmdline_hook_ignored_without_allow_env' "unit test proves the cmdline hook is inert without ALLOW_ENV (review 6, item-7)"
-check_grep tests/test-site-converge.py 'test_garbage_flag_answer_heals_never_trusts' "unit test proves garbage flag answers heal, never ride as already-ro (review 6, item-2)"
-check_grep tests/test-site-converge.py 'test_direct_rewrite_directory_fails_loud' "unit test proves a directory never counts as fixed (review 6, item-5)"
-check_grep tests/test-site-converge.py 'test_nudge_rejects_stale_zone_display' "unit test proves a stale timedated display fails loud (review 6, item-4)"
-check_grep tests/test-site-converge.py 'test_nudge_rejects_failed_restart' "unit test proves an unchecked try-restart rc fails loud (review 6, item-4)"
-check_grep tests/test-site-converge.py 'test_umount_residual_is_loud' "unit test proves a residual topmount is loud (review 6, item-6)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_root_fs' "root detection is tri-state, unknown never reads as not-btrfs (review 6, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'tz_proc_mounts_field' "converger falls back to /proc/mounts when findmnt is blind (review 6, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'undetectable .findmnt \+ /proc/mounts failed.' "an undetectable root fails loud like an undetectable slot (review 6, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'PathBuf::from\("/proc/cmdline"\)' "cmdline hook is gated by ALLOW_ENV, production always reads the real cmdline (review 6, item-7)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_umount_tree' "topmount unmount is verified with retry plus lazy plus residue check (review 6, item-6)"
+check_grep rust/dxp4800-site/src/converge.rs 'residual rw topmount' "a residual rw topmount fails loud, never a noted warning (review 6, item-6)"
+check_grep rust/dxp4800-site/src/converge.rs 'direct rewrite read-back mismatch' "direct rewrite verifies the chain after writing (review 6, item-5)"
+check_grep rust/dxp4800-site/src/converge.rs 'refusing a ' "undetectable/unknown root refuses a possibly-writable success receipt (review 6, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'effective zone read-back' "nudge verifies the effective zone through timedatectl, stale-or-empty is loud (review 6, item-4)"
+check_grep rust/dxp4800-site/src/converge.rs 'DXP4800_TIMEDATECTL_BIN' "timedatectl is a test-gated hook like systemctl (review 6, item-4)"
+check_grep rust/dxp4800-site/tests/converge.rs 'root_fs_tristate_findmnt_outage_is_unknown' "unit test proves the tri-state root detector (review 6, item-2)"
+check_grep rust/dxp4800-site/tests/converge.rs 'cmdline_hook_ignored_without_allow_env' "unit test proves the cmdline hook is inert without ALLOW_ENV (review 6, item-7)"
+check_grep rust/dxp4800-site/tests/converge.rs 'garbage_flag_answer_heals_never_trusts' "unit test proves garbage flag answers heal, never ride as already-ro (review 6, item-2)"
+check_grep rust/dxp4800-site/tests/converge.rs 'direct_rewrite_directory_fails_loud' "unit test proves a directory never counts as fixed (review 6, item-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'nudge_rejects_stale_zone_display' "unit test proves a stale timedated display fails loud (review 6, item-4)"
+check_grep rust/dxp4800-site/tests/converge.rs 'nudge_rejects_failed_restart' "unit test proves an unchecked try-restart rc fails loud (review 6, item-4)"
+check_grep rust/dxp4800-site/tests/converge.rs 'umount_residual_is_loud' "unit test proves a residual topmount is loud (review 6, item-6)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '_tz_root_fstype' "early-config detects the root fs dual-source, unknown leans loud (review 6, item-2)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'unexpected answer' "early-config treats garbage flag answers as unknown loud (review 6, item-2)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '_tz_failed' "early-config TZ failures stay gate-visible, not serial-only (review 6, item-3)"
@@ -1534,72 +1523,52 @@ check_grep tests/early-config-fixture.sh 'tz-dir' "fixture proves a directory ne
 check_grep tests/early-config-fixture.sh 'ro-garbage' "fixture proves garbage flag answers lean loud (review 6, item-2)"
 check_grep tests/early-config-fixture.sh 'tz-invalid' "fixture proves invalid TZ stays gate-visible (review 6, item-3)"
 check_grep tests/early-config-fixture.sh 'root-unknown' "fixture proves an undetectable root fs leans loud (review 6, item-2)"
-check_grep site-services/notify/gate-watch 'degraded_mailed_to' "gate-watch preserves pre-degraded FAILs with a mailed marker (review 6, item-7)"
-check_grep site-services/notify/gate-watch 'def rescue_plan' "gate-watch plans the rescue around pre-degraded FAILs (review 6, item-7)"
+check_grep rust/dxp4800-gate/src/lib.rs 'degraded_mailed_to' "gate-watch preserves pre-degraded FAILs with a mailed marker (review 6, item-7)"
+check_grep rust/dxp4800-gate/src/lib.rs 'fn rescue_plan' "gate-watch plans the rescue around pre-degraded FAILs (review 6, item-7)"
 check_grep tests/gate-watch-fixture.sh 'pre-fail' "gate-watch fixture pins pre-degraded FAIL preservation (review 6, item-7)"
 check_grep .github/workflows/ci.yml 'List tarball contents once' "build lists the tarball once for all content proofs (review 6, item-8)"
-check_grep updater/site_converge.py 'hook nudge best-effort' "hook-run nudge stays best-effort, the verified bar is real-host only (review 6, item-4)"
+check_grep rust/dxp4800-site/src/converge.rs 'hook nudge best-effort' "hook-run nudge stays best-effort, the verified bar is real-host only (review 6, item-4)"
 check_grep tests/qemu-gitops-test.sh 'DXP4800_ETC_LOCALTIME' "host converge never touches the runner clock (hermetic hook)"
 check_grep tests/qemu-gitops-9a-test.sh 'DXP4800_ETC_LOCALTIME' "9a host converge never touches the runner clock (hermetic hook)"
 check_grep tests/qemu-gitops-9b-test.sh 'DXP4800_ETC_LOCALTIME' "9b host converge never touches the runner clock (hermetic hook)"
 check_grep tests/qemu-gitops-9c-test.sh 'DXP4800_ETC_LOCALTIME' "9c host converge never touches the runner clock (hermetic hook)"
 echo "== review 7 (2026-12-12): blocker rmtree, silent cells, per-state bar =="
 # Blocker: the private topmount dir is removed rmdir-only after the
-# umount proof — rmtree on a residual mount would descend into the
-# still-mounted rw topmount and delete live slot data.
-if grep -qE "^[[:space:]]*shutil\.rmtree\(mp" updater/site_converge.py; then
+# umount proof — recursive removal on a residual mount would descend
+# into the still-mounted rw topmount and delete live slot data.
+if CLEANUP_BODY="$(sed -n '/pub fn tz_cleanup_mp/,/^}/p' rust/dxp4800-site/src/converge.rs)" \
+    && grep -q "remove_dir_all" <<< "${CLEANUP_BODY}"; then
     bad "converger still rmtree()s a private topmount dir (blocker: residual data loss)"
 else
     ok "converger never rmtree()s a private topmount dir (rmdir-only blocker fix)"
 fi
-check_grep updater/site_converge.py 'def _tz_cleanup_mp' "cleanup helper removes the mountpoint only when provably unmounted (review 7 blocker)"
-check_grep updater/site_converge.py 'flag clear failed rc=' "flag-clear failure unmounts before returning loud (review 7 blocker)"
-check_grep updater/site_converge.py 'live symlink read-back mismatch' "topmount rewrite verifies the live host clock chain, not just the top view (review 7, item-5)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_cleanup_mp' "cleanup helper removes the mountpoint only when provably unmounted (review 7 blocker)"
+check_grep rust/dxp4800-site/src/converge.rs 'flag clear failed rc=' "flag-clear failure unmounts before returning loud (review 7 blocker)"
+check_grep rust/dxp4800-site/src/converge.rs 'live symlink read-back mismatch' "topmount rewrite verifies the live host clock chain, not just the top view (review 7, item-5)"
 # Remount axis: the slot TZ path must never invoke `mount -o remount`
-# (the / mount table stays untouched — docstring mentions of remount
-# are rationale, not invocations, so this is an AST check on call
-# arguments, not a word grep).
-if python3 -c "
-import ast, sys
-tree = ast.parse(open('updater/site_converge.py').read())
-hits = []
-class V(ast.NodeVisitor):
-    def __init__(self):
-        self.stack = []
-    def visit_FunctionDef(self, node):
-        self.stack.append(node.name)
-        self.generic_visit(node)
-        self.stack.pop()
-    def visit_Call(self, node):
-        if any(n in ('_tz_rewrite_via_topmount', '_tz_ensure_slot_ro') for n in self.stack):
-            for a in node.args:
-                if isinstance(a, ast.Constant) and isinstance(a.value, str) and 'remount' in a.value:
-                    hits.append((self.stack[-1], a.value.strip()[:60]))
-        self.generic_visit(node)
-V().visit(tree)
-if hits:
-    print(hits)
-sys.exit(1 if hits else 0)
-" >/dev/null 2>&1; then
-    ok "topmount rewrite never remounts / (remount axis of the failure-mode table)"
-else
+# (the / mount table stays untouched — the only "remount" strings in the
+# port are receipt/note prose about the lost ro flag, never a mount
+# argument, so this is a literal grep for a remount argv).
+if grep -q '"remount"' rust/dxp4800-site/src/converge.rs; then
     bad "topmount rewrite touches a remount (the / mount table must stay untouched)"
+else
+    ok "topmount rewrite never remounts / (remount axis of the failure-mode table)"
 fi
-check_grep updater/site_converge.py 'def _tz_quiet_display_verify' "link-already-correct runs verify the timedated display too (review 7, item-3)"
-check_grep updater/site_converge.py 'stale zone display on quiet path' "a stale display on the quiet path fails loud (review 7, item-3)"
-check_grep updater/site_converge.py 'service probe spawn failed' "a probe that cannot spawn fails loud instead of a no-change success (review 7, item-3)"
-check_grep updater/site_converge.py 'timer probe spawn failed' "a timer probe that cannot spawn fails loud (review 7, item-3)"
-check_grep updater/site_converge.py 'in \(3, 4\)' "only rc 3/4 timer probes skip, any other rc is loud (review 7, item-3)"
-check_grep updater/site_converge.py 'DXP4800_PROC_MOUNTS' "mounts fallback is an ALLOW_ENV-gated hook so stub detectors agree (review 7, item-5)"
-check_grep updater/site_converge.py 'disagreeing detectors are unknown' "disagreeing root detectors read as unknown, never a confident other (review 7, item-5)"
-check_grep tests/test-site-converge.py 'test_root_fs_disagreeing_detectors_is_unknown' "unit test proves detector disagreement is unknown (review 7, item-5)"
-check_grep tests/test-site-converge.py 'test_cleanup_mp_never_descends_into_residual' "unit test proves cleanup never descends into a residual mount (review 7 blocker)"
-check_grep tests/test-site-converge.py 'test_quiet_display_verify_stale_empty_and_spawn' "unit test proves the quiet display bar: stale/empty/spawn-fail loud, hook skips (review 7, item-3)"
-check_grep tests/test-site-converge.py 'test_nudge_timer_probe_unexpected_rc_is_loud' "unit test proves unexpected timer probe rcs fail loud (review 7, item-3)"
-check_grep tests/test-site-converge.py 'test_topmount_flag_clear_failure_unmounts_and_fails_loud' "unit test proves flag-clear failure unmounts and fails loud with the host clock untouched (review 7 blocker)"
-check_grep tests/test-site-converge.py 'test_topmount_mount_failure_fails_loud' "unit test proves a topmount mount failure fails loud with no unmount owed (review 7, item-4)"
-check_grep tests/test-site-converge.py 'test_topmount_link_failure_fails_loud' "unit test proves a topmount link failure heals, unmounts, and fails loud (review 7, item-4)"
-check_grep tests/test-site-converge.py 'test_fast_path_probe_spawn_failure_is_loud' "unit test proves unknown probe state fails loud, never a quiet no-change (review 7, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_quiet_display_verify' "link-already-correct runs verify the timedated display too (review 7, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'stale zone display on quiet path' "a stale display on the quiet path fails loud (review 7, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'service probe spawn failed' "a probe that cannot spawn fails loud instead of a no-change success (review 7, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'timer probe spawn failed' "a timer probe that cannot spawn fails loud (review 7, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'Some\(3\) \| Some\(4\)' "only rc 3/4 timer probes skip, any other rc is loud (review 7, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'DXP4800_PROC_MOUNTS' "mounts fallback is an ALLOW_ENV-gated hook so stub detectors agree (review 7, item-5)"
+check_grep rust/dxp4800-site/src/converge.rs 'if primary != fallback' "disagreeing root detectors read as unknown, never a confident other (review 7, item-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'root_fs_disagreeing_detectors_is_unknown' "unit test proves detector disagreement is unknown (review 7, item-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'cleanup_mp_never_descends_into_residual' "unit test proves cleanup never descends into a residual mount (review 7 blocker)"
+check_grep rust/dxp4800-site/tests/converge.rs 'quiet_display_verify_stale_empty_and_spawn' "unit test proves the quiet display bar: stale/empty/spawn-fail loud, hook skips (review 7, item-3)"
+check_grep rust/dxp4800-site/tests/converge.rs 'nudge_timer_probe_unexpected_rc_is_loud' "unit test proves unexpected timer probe rcs fail loud (review 7, item-3)"
+check_grep rust/dxp4800-site/tests/converge.rs 'topmount_flag_clear_failure_unmounts_and_fails_loud' "unit test proves flag-clear failure unmounts and fails loud with the host clock untouched (review 7 blocker)"
+check_grep rust/dxp4800-site/tests/converge.rs 'topmount_mount_failure_fails_loud' "unit test proves a topmount mount failure fails loud with no unmount owed (review 7, item-4)"
+check_grep rust/dxp4800-site/tests/converge.rs 'topmount_link_failure_fails_loud' "unit test proves a topmount link failure heals, unmounts, and fails loud (review 7, item-4)"
+check_grep rust/dxp4800-site/tests/converge.rs 'fast_path_probe_spawn_failure_is_loud' "unit test proves unknown probe state fails loud, never a quiet no-change (review 7, item-3)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'MOUNTS_FILE' "early-config reads the mounts table through the ALLOW_ENV-gated hook (review 7, item-5)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'disagreeing' "early-config treats disagreeing detectors as unknown (review 7, item-5)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'ETC_OVERRIDE' "early-config gates the clock path by ALLOW_ENV, production always repairs /etc/localtime (review 7, item-5)"
@@ -1614,60 +1583,60 @@ check_grep tests/early-config-fixture.sh 'topmount-residual' "fixture proves an 
 check_grep tests/early-config-fixture.sh 'topmount-unverifiable' "fixture proves an unverifiable early umount is loud (review 7, item-2)"
 check_grep tests/early-config-fixture.sh 'detector-disagree' "fixture proves disagreeing detectors read as unknown loud (review 7, item-5)"
 echo "== review 8 (2026-12-13): normal display, spawn umount, timer state, table truth =="
-check_grep updater/site_converge.py 'stale zone display on normal path' "normal-path link-ok runs verify the timedated display too (review 8, item-1)"
-check_grep updater/site_converge.py 'unmounted after spawn failure' "every post-mount spawn failure unmounts before returning loud (review 8, item-2)"
-check_grep updater/site_converge.py 'TZ_REZONE_PENDING_FILE' "a pending timer re-zone marker forces retry on link-ok runs (review 8, item-3)"
-check_grep updater/site_converge.py 'pending timer re-zone' "link-ok runs retry a pending timer re-zone instead of a quiet success (review 8, item-3)"
-check_grep updater/site_converge.py 'lone' "a lone non-btrfs detector with the other blind is unknown, never other (review 8, item-5)"
-check_grep tests/test-site-converge.py 'test_normal_path_stale_display_fails_loud_real_run' "real run proves the normal-path stale display fails loud, flag first (review 9, item-5)"
-check_grep tests/test-site-converge.py 'test_topmount_spawn_failure_still_unmounts' "unit test proves a post-mount spawn failure still unmounts (review 8, item-2)"
-check_grep tests/test-site-converge.py 'test_pending_rezone_forces_nudge_on_link_ok' "unit test proves a pending re-zone forces the nudge and clears (review 8, item-3)"
-check_grep tests/test-site-converge.py 'test_single_detector_lie_is_unknown' "unit test proves a single-detector lie is unknown loud (review 8, item-5)"
-check_grep tests/test-site-converge.py 'test_timer_probe_rc4_skips' "unit test pins rc-4 skip directly, not via grep only (review 8, minor)"
+check_grep rust/dxp4800-site/src/converge.rs 'stale zone display on normal path' "normal-path link-ok runs verify the timedated display too (review 8, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'unmounted after spawn failure' "every post-mount spawn failure unmounts before returning loud (review 8, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'TZ_REZONE_PENDING_FILE' "a pending timer re-zone marker forces retry on link-ok runs (review 8, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'pending timer re-zone' "link-ok runs retry a pending timer re-zone instead of a quiet success (review 8, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'let lone = if' "a lone non-btrfs detector with the other blind is unknown, never other (review 8, item-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'normal_path_stale_display_fails_loud_real_run' "real run proves the normal-path stale display fails loud, flag first (review 9, item-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'topmount_spawn_failure_still_unmounts' "unit test proves a post-mount spawn failure still unmounts (review 8, item-2)"
+check_grep rust/dxp4800-site/tests/converge.rs 'pending_rezone_forces_nudge_on_link_ok' "unit test proves a pending re-zone forces the nudge and clears (review 8, item-3)"
+check_grep rust/dxp4800-site/tests/converge.rs 'single_detector_lie_is_unknown' "unit test proves a single-detector lie is unknown loud (review 8, item-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'timer_probe_rc4_skips' "unit test pins rc-4 skip directly, not via grep only (review 8, minor)"
 check_grep tests/early-config-fixture.sh 'tz-heal-composed' "fixture proves heal+TZ failures compose in one degraded record (review 8, item-4)"
 check_grep tests/early-config-fixture.sh 'lone-other' "fixture proves a lone non-btrfs detector is unknown loud (review 8, item-5)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'refusing to nest' "early-config refuses a directory link path before nesting (review 8, item-5)"
 echo "== review 9 (2026-12-13): nudge targets, pending failure paths, residual scan, root opts, run-level proofs =="
-check_grep updater/site_converge.py 'def _tz_rezone_targets' "re-zone targets are a computed wall-clock set, not a handwritten list (review 9, item-1)"
-check_grep updater/site_converge.py 'zfs-snapshot-hourly.timer' "static wall-clock timers (snapshot/monthly/led) join the re-zone set (review 9, item-1)"
-check_grep updater/site_converge.py 'OnBootSec/OnUnitActiveSec only' "monotonic-only timers are excluded from re-zone by decision with reason (review 9, item-1)"
-check_grep updater/site_converge.py 'def _tz_rezone_pending' "pending read is existence-based: corrupt/null/unreadable still retries (review 9, item-2)"
-check_grep updater/site_converge.py 'pending record unwritable' "an unwritable pending record fails the nudge loud (review 9, item-2)"
-check_grep updater/site_converge.py 'def _tz_residual_topmounts' "success scans for residual private topmounts before the receipt (review 9, item-3)"
-check_grep updater/site_converge.py 'residual private topmount' "a residual topmount fails the success receipt loud (review 9, item-3)"
-check_grep updater/site_converge.py 'unmounted after spawn failure' "ensure-ro keeps the umount verdict on post-mount spawn failure (review 9, item-3)"
-check_grep updater/site_converge.py 'def _tz_root_mount_ro' "the / mount options are read back, not just the btrfs flag (review 9, item-4)"
-check_grep updater/site_converge.py 'root mount / is' "a writable / under ro=true fails loud (EBUSY/lost remount,ro, review 9, item-4)"
-check_grep updater/site_converge.py 'def _tz_live_link_ok' "the live link read-back is a behaviorally pinned helper (review 9, minor-6)"
-check_grep updater/site_converge.py 'refusing to create a nested link' "the direct rewrite refuses a directory link path before nesting (review 9, minor-6)"
-check_grep tests/test-site-converge.py 'test_rezone_targets_match_wants_entities' "unit test pins the nudge set to generated + static OnCalendar + skeleton wants entities (review 9, item-1; review 10, item-1)"
-check_grep tests/test-site-converge.py 'test_rezone_pending_is_existence_based' "unit test proves corrupt/null/unreadable markers retry (review 9, item-2)"
-check_grep tests/test-site-converge.py 'test_rezone_pending_write_failure_is_loud' "unit test proves an unwritable pending record is loud (review 9, item-2)"
-check_grep tests/test-site-converge.py 'test_pending_forces_nudge_quiet_real_run' "real run proves pending forces the quiet nudge incl. static timers (review 9, item-5)"
-check_grep tests/test-site-converge.py 'test_pending_failure_retained_and_retried_real_run' "real run proves nudge failure retains the marker and retry clears it (review 9, item-5)"
-check_grep tests/test-site-converge.py 'test_slot_flag_true_but_root_rw_fails_loud_real_run' "real run proves a writable / under ro=true is loud (review 9, item-4 EBUSY cell)"
-check_grep tests/test-site-converge.py 'test_residual_topmount_blocks_success' "test proves a residual topmount blocks both success paths (review 9, item-3)"
-check_grep tests/test-site-converge.py 'test_ensure_ro_spawn_failure_keeps_umount_verdict' "test proves ensure-ro keeps the umount verdict on spawn failure (review 9, item-3)"
-check_grep tests/test-site-converge.py 'test_root_mount_ro_reads_dual_detectors' "unit test proves the /-opts dual-detector bar incl. unknown (review 9, item-4)"
-check_grep tests/test-site-converge.py 'test_live_symlink_mismatch_is_loud_direct' "live read-back is a behavioral negative, not a source pin (review 9, minor-6)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_rezone_targets' "re-zone targets are a computed wall-clock set, not a handwritten list (review 9, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'zfs-snapshot-hourly.timer' "static wall-clock timers (snapshot/monthly/led) join the re-zone set (review 9, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'OnBootSec/OnUnitActiveSec only' "monotonic-only timers are excluded from re-zone by decision with reason (review 9, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_rezone_pending' "pending read is existence-based: corrupt/null/unreadable still retries (review 9, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'pending record unwritable' "an unwritable pending record fails the nudge loud (review 9, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_residual_topmounts' "success scans for residual private topmounts before the receipt (review 9, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'residual private topmount' "a residual topmount fails the success receipt loud (review 9, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'unmounted after spawn failure' "ensure-ro keeps the umount verdict on post-mount spawn failure (review 9, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_root_mount_ro' "the / mount options are read back, not just the btrfs flag (review 9, item-4)"
+check_grep rust/dxp4800-site/src/converge.rs 'root mount / is' "a writable / under ro=true fails loud (EBUSY/lost remount,ro, review 9, item-4)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_live_link_ok' "the live link read-back is a behaviorally pinned helper (review 9, minor-6)"
+check_grep rust/dxp4800-site/src/converge.rs 'refusing to create a nested link' "the direct rewrite refuses a directory link path before nesting (review 9, minor-6)"
+check_grep rust/dxp4800-site/tests/converge.rs 'rezone_targets_match_wants_entities' "unit test pins the nudge set to generated + static OnCalendar + skeleton wants entities (review 9, item-1; review 10, item-1)"
+check_grep rust/dxp4800-site/tests/converge.rs 'rezone_pending_is_existence_based' "unit test proves corrupt/null/unreadable markers retry (review 9, item-2)"
+check_grep rust/dxp4800-site/tests/converge.rs 'rezone_pending_write_failure_is_loud' "unit test proves an unwritable pending record is loud (review 9, item-2)"
+check_grep rust/dxp4800-site/tests/converge.rs 'pending_forces_nudge_quiet_real_run' "real run proves pending forces the quiet nudge incl. static timers (review 9, item-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'pending_failure_retained_and_retried_real_run' "real run proves nudge failure retains the marker and retry clears it (review 9, item-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'slot_flag_true_but_root_rw_fails_loud_real_run' "real run proves a writable / under ro=true is loud (review 9, item-4 EBUSY cell)"
+check_grep rust/dxp4800-site/tests/converge.rs 'residual_topmount_blocks_success' "test proves a residual topmount blocks both success paths (review 9, item-3)"
+check_grep rust/dxp4800-site/tests/converge.rs 'ensure_ro_spawn_failure_keeps_umount_verdict' "test proves ensure-ro keeps the umount verdict on spawn failure (review 9, item-3)"
+check_grep rust/dxp4800-site/tests/converge.rs 'root_mount_ro_reads_dual_detectors' "unit test proves the /-opts dual-detector bar incl. unknown (review 9, item-4)"
+check_grep rust/dxp4800-site/tests/converge.rs 'live_symlink_mismatch_is_loud_direct' "live read-back is a behavioral negative, not a source pin (review 9, minor-6)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'to read / mount options' "early-config verifies / mount options on the already-ro path too (review 9, item-4)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'remount,ro lost' "early-config names the lost remount,ro on a writable / (review 9, item-4)"
 check_grep tests/early-config-fixture.sh 'flagtrue-mountrw' "fixture proves flag-true + mount-rw is FAILED degraded (review 9, item-4)"
 check_grep tests/early-config-fixture.sh 'ro-heal-ro-rc' "fixture proves the remount,ro single-failure cell names its rc (review 9, minor-6)"
 check_grep tests/early-config-fixture.sh 'nested link' "fixture asserts no nested link pollutes a directory path (review 9, minor-6)"
 echo "== review 10 (2026-12-13): wants discovery, deployer residue, dual opts, source agreement, minors =="
-check_grep updater/site_converge.py 'def _tz_wants_timer_names' "nudge discovers enabled timers from wants entities across system roots (review 10, item-1; review 11, item-1)"
-check_grep updater/site_converge.py 'wants_extra' "re-zone targets merge the runtime wants discovery (review 10, item-1)"
-check_grep updater/site_converge.py '_TZ_DISTRO_WALLCLOCK_KNOWN' "distro timers are inventoried with carrier reasons (review 10, item-1; review 11, item-1)"
-check_grep updater/site_converge.py 'unrelated basename' "the residual scan matches our named prefixes anywhere but never flags unrelated top-level mounts (review 10, item-2)"
-check_grep updater/site_converge.py 'update-slot-top-' "the deployer topmount joins the residual scan by named prefix (review 10, item-2)"
-check_grep updater/site_converge.py 'empty [(]residue unverifiable' "an empty mounts table never reads as clean (review 10, item-5)"
-check_grep updater/site_converge.py 'def _tz_norm_dev' "device detectors are normalized before agreement (review 10, item-4)"
-check_grep updater/site_converge.py 'detectors name different devices' "converge refuses on disagreeing SOURCE detectors (review 10, item-4)"
-check_grep updater/site_converge.py 'lstat' "the pending marker reads via lstat so a dangling symlink still retries (review 10, item-5)"
-check_grep updater/site_converge.py 'marker removal failed' "a pending-marker removal failure is loud (review 10, item-5)"
-check_grep updater/site_converge.py 'pending record unwritable' "the pending write fsyncs loudly, data and dir (review 10, item-5)"
-check_grep updater/site_converge.py 'self-healed' "a directory marker is self-healed (review 10, item-5)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_wants_timer_names' "nudge discovers enabled timers from wants entities across system roots (review 10, item-1; review 11, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'wants_extra' "re-zone targets merge the runtime wants discovery (review 10, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'TZ_DISTRO_WALLCLOCK_KNOWN' "distro timers are inventoried with carrier reasons (review 10, item-1; review 11, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'base\.starts_with\(p\)' "the residual scan matches our named prefixes anywhere but never flags unrelated top-level mounts (review 10, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'update-slot-top-' "the deployer topmount joins the residual scan by named prefix (review 10, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'empty [(]residue unverifiable' "an empty mounts table never reads as clean (review 10, item-5)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_norm_dev' "device detectors are normalized before agreement (review 10, item-4)"
+check_grep rust/dxp4800-site/src/converge.rs 'dev_find != dev_proc' "converge refuses on disagreeing SOURCE detectors (review 10, item-4)"
+check_grep rust/dxp4800-site/src/converge.rs 'symlink_metadata\(&path\)' "the pending marker reads via lstat so a dangling symlink still retries (review 10, item-5)"
+check_grep rust/dxp4800-site/src/converge.rs 'marker removal failed' "a pending-marker removal failure is loud (review 10, item-5)"
+check_grep rust/dxp4800-site/src/converge.rs 'pending record unwritable' "the pending write fsyncs loudly, data and dir (review 10, item-5)"
+check_grep rust/dxp4800-site/src/converge.rs 'self-healed' "a directory marker is self-healed (review 10, item-5)"
 check_grep updater/update.sh 'update-slot-top-' "the deployer topmount is named for the residual scan (review 10, item-2)"
 check_grep updater/update.sh 'verify_top_umount' "the deployer verifies its topmount umount loudly (review 10, item-2)"
 check_grep updater/update.sh 'still mounted after umount' "a residual deployer topmount fails the deploy (review 10, item-2)"
@@ -1675,15 +1644,15 @@ check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'mount detect
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'root device detectors disagree' "early-config refuses on disagreeing SOURCE detectors (review 10, item-4)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'detectors-disagree' "early-config heal verify treats opts disagreement as unknown (review 10, item-3)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'LAST' "stacked mounts read the last / entry as effective (review 10, item-5)"
-check_grep tests/test-site-converge.py 'test_wants_discovery_lists_enabled_timers' "unit test proves wants discovery lists enabled timers, missing dirs read empty (review 10, item-1)"
-check_grep tests/test-site-converge.py 'test_slot_source_mismatch_is_unknown' "unit test proves a SOURCE disagreement is unknown with normalization (review 10, item-4)"
-check_grep tests/test-site-converge.py 'test_proc_mounts_last_match_wins' "unit test proves stacked mounts read last-match (review 10, item-5)"
-check_grep tests/test-site-converge.py 'test_residual_scan_generalized' "unit test proves deployer-prefix, unrelated-basename and empty-table scan bars (review 10, items 2+5)"
-check_grep tests/test-site-converge.py 'test_rezone_pending_lstat_dangling' "unit test proves a dangling marker still retries (review 10, item-5)"
-check_grep tests/test-site-converge.py 'test_rezone_pending_clear_removal_failure_is_loud' "unit test proves marker removal failure is loud (review 10, item-5)"
-check_grep tests/test-site-converge.py 'test_rezone_pending_clear_dir_self_heal' "unit test proves a directory marker self-heals (review 10, item-5)"
-check_grep tests/test-site-converge.py 'test_rezone_pending_write_fsync_failure_is_loud' "unit test proves pending-write fsync failure is loud (review 10, item-5)"
-check_grep tests/test-site-converge.py 'test_wants_discovery_merges_into_nudge_real_run' "real run proves wants discovery merges an unlisted timer into the nudge (review 10, item-1)"
+check_grep rust/dxp4800-site/tests/converge.rs 'wants_discovery_lists_enabled_timers' "unit test proves wants discovery lists enabled timers, missing dirs read empty (review 10, item-1)"
+check_grep rust/dxp4800-site/tests/converge.rs 'slot_source_mismatch_is_unknown' "unit test proves a SOURCE disagreement is unknown with normalization (review 10, item-4)"
+check_grep rust/dxp4800-site/tests/converge.rs 'proc_mounts_last_match_wins' "unit test proves stacked mounts read last-match (review 10, item-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'residual_scan_generalized' "unit test proves deployer-prefix, unrelated-basename and empty-table scan bars (review 10, items 2+5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'rezone_pending_lstat_dangling' "unit test proves a dangling marker still retries (review 10, item-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'rezone_pending_clear_removal_failure_is_loud' "unit test proves marker removal failure is loud (review 10, item-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'rezone_pending_clear_dir_self_heal' "unit test proves a directory marker self-heals (review 10, item-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'rezone_pending_write_fsync_failure_is_loud' "unit test proves pending-write fsync failure is loud (review 10, item-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'wants_discovery_merges_into_nudge_real_run' "real run proves wants discovery merges an unlisted timer into the nudge (review 10, item-1)"
 check_grep tests/early-config-fixture.sh 'opts-disagree' "fixture proves mount-opts disagreement is FAILED degraded (review 10, item-3)"
 check_grep tests/early-config-fixture.sh 'source-disagree' "fixture proves root-device disagreement refuses loudly (review 10, item-4)"
 check_grep tests/early-config-fixture.sh 'heal-verify-disagree' "fixture proves heal-verify opts disagreement is FAILED degraded (review 10, item-3)"
@@ -1692,12 +1661,12 @@ check_grep tests/early-config-fixture.sh 'empty-table-umount' "fixture proves an
 check_grep tests/early-config-fixture.sh 'noroot-table-umount' "fixture proves a root-less mounts table makes umount UNVERIFIABLE (review 12, item-5)"
 check_grep tests/early-config-fixture.sh 'ro_rc=0' "remount,rw failure is a single cell (ro restore succeeds, review 11 minor-5)"
 echo "== review 13 (2026-12-13): full unit-path roots, monotonic entity proof, early-specific assert =="
-check_grep updater/site_converge.py 'generator.early' "system roots cover generator.early (review 13, item-1)"
-check_grep updater/site_converge.py 'system.control' "system roots cover system.control (review 13, item-1)"
-check_grep updater/site_converge.py 'transient' "system roots cover transient (review 13, item-1)"
-check_grep updater/site_converge.py 'system.attached' "system roots cover attached (review 13, item-1)"
-check_grep updater/site_converge.py 'generator.late' "system roots cover generator.late (review 13, item-1)"
-check_grep updater/site_converge.py 'out of scope by design' "code states the unit-directive scope limit (review 13, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'generator.early' "system roots cover generator.early (review 13, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'system.control' "system roots cover system.control (review 13, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'transient' "system roots cover transient (review 13, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'system.attached' "system roots cover attached (review 13, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'generator.late' "system roots cover generator.late (review 13, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'out of scope by design' "code states the unit-directive scope limit (review 13, item-1)"
 check_grep builder/mkosi.conf 'out of scope' "mkosi.conf states the unit-directive scope limit (review 13, item-1)"
 check_grep builder/mkosi.finalize 'generator.early' "the build gate scans generator.early (review 13, item-1)"
 check_grep builder/mkosi.finalize 'system.control' "the build gate scans system.control (review 13, item-1)"
@@ -1708,45 +1677,45 @@ check_grep builder/mkosi.finalize 'is enabled but has no unit file' "the build g
 check_grep builder/mkosi.finalize 'is a directory at' "the build gate fails a directory shadowing a monotonic unit (review 13, item-2)"
 check_grep builder/mkosi.finalize 'enabled as an alias' "the build gate fails a wants-alias monotonic enablement (review 13, item-2)"
 check_grep tests/qemu-gitops-test.sh 'dxp4800-early-config: fixed effective timezone to Asia/Tokyo via topmount' "gitops boot asserts the early-specific topmount line (review 13, item-3)"
-check_grep tests/test-site-converge.py 'generator.late' "unit test pins the full unit-path roots (review 13, item-1)"
+check_grep rust/dxp4800-site/tests/converge.rs 'generator.late' "unit test pins the full unit-path roots (review 13, item-1)"
 echo "== review 14 (2026-12-13): outside-path alias, pending-before-scan, gate hardening =="
 check_grep builder/mkosi.finalize 'outside-search-path alias' "the build gate fails a same-basename outside-search-path monotonic alias (review 14, item-1)"
-check_grep updater/site_converge.py 'BEFORE the enablement scan' "the nudge writes pending before scanning enablement (review 14, item-2)"
-check_grep updater/site_converge.py 'scan failure stays' "hook branch is decided before the scan (review 14, item-2)"
-check_grep tests/test-site-converge.py 'test_nudge_wants_unreadable_leaves_pending_for_retry' "unit test proves a failed scan leaves pending for retry (review 14, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'BEFORE the enablement scan' "the nudge writes pending before scanning enablement (review 14, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'scan failure stays' "hook branch is decided before the scan (review 14, item-2)"
+check_grep rust/dxp4800-site/tests/converge.rs 'nudge_wants_unreadable_leaves_pending_for_retry' "unit test proves a failed scan leaves pending for retry (review 14, item-2)"
 check_grep builder/mkosi.finalize 'dangling symlink [(]or unreadable[)]' "the build gate fails a dangling drop-in-dir symlink loudly (review 14, item-3)"
 check_grep builder/mkosi.finalize 'never a traceback' "the build gate shapes non-UTF-8 failures (review 14, item-3)"
 check_grep builder/mkosi.finalize 'dangling enablement' "the build gate fails a dangling classified static timer (review 14, item-3)"
-check_grep updater/site_converge.py '"/lib/systemd/system"' "system roots list the /lib compat alias explicitly (review 14, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs '"/lib/systemd/system"' "system roots list the /lib compat alias explicitly (review 14, item-3)"
 echo "== review 15 (2026-12-13): type-wide/prefix drop-ins, pending-before-rewrite, static supervision, env deploy =="
 check_grep builder/mkosi.finalize 'dropin_dirs_for' "the build gate scans type-wide and prefix drop-ins (review 15, item-1)"
 check_grep builder/mkosi.finalize 'timer.d' "the build gate covers the type-wide timer.d drop-ins (review 15, item-1)"
-check_grep updater/site_converge.py '_tz_dropin_dirs_for' "the runtime expands drop-in dirs beyond unit.d (review 15, item-1)"
-check_grep updater/site_converge.py '_tz_wallclockified_monotonic' "the runtime re-arms wall-clock-ified monotonic timers (review 15, item-1)"
-check_grep tests/test-site-converge.py 'test_wallclockified_monotonic_via_typewide_and_prefix' "unit test proves type-wide and prefix drop-in re-inclusion (review 15, item-1)"
-check_grep updater/site_converge.py 'recorded before TZ repair' "pending is recorded before the link rewrite (review 15, item-2)"
-check_grep tests/test-site-converge.py 'test_pending_write_failure_from_stale_link_real_run' "real-run test proves pending-before-rewrite from a stale link (addendum16, item-3)"
-check_grep updater/site_converge.py 'expected_timers.extend' "drift guard probes static timers (review 15, item-3)"
-check_grep updater/site_converge.py 'static timer.*not active' "the nudge fails loud on inactive static timers (review 15, item-3)"
-check_grep updater/site_converge.py 'is masked' "masked timers fail loud instead of riding silently (review 15, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'tz_dropin_dirs_for' "the runtime expands drop-in dirs beyond unit.d (review 15, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'tz_wallclockified_monotonic' "the runtime re-arms wall-clock-ified monotonic timers (review 15, item-1)"
+check_grep rust/dxp4800-site/tests/converge.rs 'wallclockified_monotonic_via_typewide_and_prefix' "unit test proves type-wide and prefix drop-in re-inclusion (review 15, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'recorded before TZ repair' "pending is recorded before the link rewrite (review 15, item-2)"
+check_grep rust/dxp4800-site/tests/converge.rs 'pending_write_failure_from_stale_link_real_run' "real-run test proves pending-before-rewrite from a stale link (addendum16, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'expected\.extend\(TZ_STATIC_WALLCLOCK_TIMERS' "drift guard probes static timers (review 15, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'static timer.*not active' "the nudge fails loud on inactive static timers (review 15, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'is masked' "masked timers fail loud instead of riding silently (review 15, item-3)"
 check_grep builder/mkosi.finalize 'is masked at' "the build gate fails masked static timers (review 15, item-3)"
-check_grep tests/test-site-converge.py 'test_static_inactive_and_masked_are_loud' "unit test proves inactive/masked static timers fail loud (review 15, item-3)"
+check_grep rust/dxp4800-site/tests/converge.rs 'static_inactive_and_masked_are_loud' "unit test proves inactive/masked static timers fail loud (review 15, item-3)"
 check_grep updater/update.sh 'POOLS:-' "the deployer respects environment variables (review 15, item-4)"
 check_grep updater/update.sh 'seal read-back mismatch' "the deployer reads the seal back (review 15, minor)"
 check_grep updater/update.sh 'bake read-back mismatch' "the deployer reads the timezone bake back (review 15, minor)"
-check_grep updater/site_converge.py '"TIMEZONE": data' "converge passes TIMEZONE to the deployer (review 15, item-4)"
-check_grep updater/site_converge.py 'no realpath dedupe' "runtime documents the set-merge dedupe (review 15, minor)"
-check_grep updater/site_converge.py 'refusing to move through it' "pending dir heal refuses mounts (addendum16, item-3)"
-check_grep updater/site_converge.py 'refusing to clear through it' "pending clear refuses mounts (addendum16, minor)"
-check_grep updater/site_converge.py 'runtime unit sync failed' "a failed runtime unit sync fails loud (review 15, minor)"
+check_grep rust/dxp4800-site/src/converge.rs '"TIMEZONE"\.to_string' "converge passes TIMEZONE to the deployer (review 15, item-4)"
+check_grep rust/dxp4800-site/src/converge.rs 'no realpath dedupe' "runtime documents the set-merge dedupe (review 15, minor)"
+check_grep rust/dxp4800-site/src/converge.rs 'refusing to move through it' "pending dir heal refuses mounts (addendum16, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'refusing to clear through it' "pending clear refuses mounts (addendum16, minor)"
+check_grep rust/dxp4800-site/src/converge.rs '"runtime unit sync"' "a failed runtime unit sync fails loud (review 15, minor)"
 echo "== addendum16 (2026-12-13): no discovery shortcut, continuations, evac heal, static normal path, mask resolution, HOSTNAME =="
-check_grep updater/site_converge.py '_tz_expected_declaration_timers' "guard and startup share one timer list (addendum16, minor)"
-check_grep updater/site_converge.py 'refusing to delete unknown' "clear path refuses non-empty marker dirs (addendum16, minor)"
-check_grep updater/site_converge.py 'unevacuable' "dir heal evacuates before replacing (addendum16, item-3)"
-check_grep updater/site_converge.py 'evac restore failed' "a failed replace restores the evacuated dir (addendum16, item-3)"
-check_grep updater/site_converge.py 'runtime unit sync unavailable' "a missing generator fails loud (addendum16, minor)"
-check_grep updater/site_converge.py 'skipped in fixture' "the fixture generator skip is visible (addendum16, minor)"
-check_grep updater/site_converge.py '"HOSTNAME": data' "converge passes the declared hostname explicitly (addendum16, item-6)"
+check_grep rust/dxp4800-site/src/converge.rs 'tz_expected_declaration_timers' "guard and startup share one timer list (addendum16, minor)"
+check_grep rust/dxp4800-site/src/converge.rs 'refusing to delete unknown' "clear path refuses non-empty marker dirs (addendum16, minor)"
+check_grep rust/dxp4800-site/src/converge.rs 'unevacuable' "dir heal evacuates before replacing (addendum16, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'evac restore failed' "a failed replace restores the evacuated dir (addendum16, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'runtime unit sync unavailable' "a missing generator fails loud (addendum16, minor)"
+check_grep rust/dxp4800-site/src/converge.rs 'skipped in fixture' "the fixture generator skip is visible (addendum16, minor)"
+check_grep rust/dxp4800-site/src/converge.rs '"HOSTNAME"\.to_string' "converge passes the declared hostname explicitly (addendum16, item-6)"
 check_grep updater/update.sh 'HOSTNAME=""' "the deployer never inherits an ambient HOSTNAME (addendum16, item-6)"
 echo "== boot gate declared-mountpoint pins (alpha.15 item-2) =="
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete 'declared mountpoint\(s\) not mounted' "gate fails unmounted declared mountpoints (alpha.15 item-2)"
@@ -1770,19 +1739,19 @@ check_grep tests/qemu-degraded-root-test.sh 'debug-timeout-path' "degraded-root 
 check_grep tests/qemu-degraded-root-test.sh 'systemd.log_level=debug' "degraded-root timeout debug records manager drop-in handling"
 check_grep tests/qemu-degraded-root-test.sh 'SLOT_A_BASE' "debug UKIs share one cmdline base (update.sh slot_cmdline stays canonical)"
 check_grep builder/mkosi.finalize 'fold_continuations' "the gate folds continued OnCalendar lines (addendum16, item-2)"
-check_grep updater/site_converge.py '_tz_fold_continuations' "the runtime folds continued OnCalendar lines (addendum16, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'tz_fold_continuations' "the runtime folds continued OnCalendar lines (addendum16, item-2)"
 check_grep builder/mkosi.finalize 'realpath\(p\) == "/dev/null"' "the gate resolves masks instead of string-matching (addendum16, item-5)"
-check_grep tests/test-site-converge.py 'test_dropin_dirs_template_prefix' "unit test proves template-prefix drop-in coverage (addendum16, minor)"
-check_grep tests/test-site-converge.py 'test_changed_path_masked_static_fails_loud_real_run' "real run proves a changed-path masked static fails loud (addendum16, item-4)"
-check_grep tests/test-site-converge.py 'test_fast_path_masked_active_timer_drifts_loud_real_run' "real run proves masked-active trips repair then fails loud (addendum16, item-4)"
-check_grep tests/test-site-converge.py 'test_rezone_pending_write_replace_failure_restores_dir' "failure injection proves the evac restore (addendum16, item-3)"
-check_grep tests/test-site-converge.py 'test_base_deploy_passes_declared_env_to_updater' "unit test proves the converge-to-updater env (addendum16, item-6)"
+check_grep rust/dxp4800-site/tests/converge.rs 'dropin_dirs_template_prefix' "unit test proves template-prefix drop-in coverage (addendum16, minor)"
+check_grep rust/dxp4800-site/tests/converge.rs 'changed_path_masked_static_fails_loud_real_run' "real run proves a changed-path masked static fails loud (addendum16, item-4)"
+check_grep rust/dxp4800-site/tests/converge.rs 'fast_path_masked_active_timer_drifts_loud_real_run' "real run proves masked-active trips repair then fails loud (addendum16, item-4)"
+check_grep rust/dxp4800-site/tests/converge.rs 'rezone_pending_write_replace_failure_restores_dir' "failure injection proves the evac restore (addendum16, item-3)"
+check_grep rust/dxp4800-site/tests/converge.rs 'base_deploy_passes_declared_env_to_updater' "unit test proves the converge-to-updater env (addendum16, item-6)"
 echo "== review 12 (2026-12-13): monotonic schedule proof, enablement roots, topmount success, root-entry bar =="
-check_grep updater/site_converge.py '_WANTS_SUFFIXES' "enablement scan covers .wants and .requires (review 12, item-2)"
-check_grep updater/site_converge.py '/run/systemd/generator' "system roots cover the systemd generator output (review 12, item-2)"
-check_grep updater/site_converge.py '/usr/local/lib/systemd/system' "system roots cover the local vendor path (review 12, item-2)"
-check_grep updater/site_converge.py 'generator links into /run/systemd/system' "code describes the site generator path accurately (review 12, item-2)"
-check_grep updater/site_converge.py 'has no / entry' "umount and residual proofs require the / root entry (review 12, item-5)"
+check_grep rust/dxp4800-site/src/converge.rs 'WANTS_SUFFIXES' "enablement scan covers .wants and .requires (review 12, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs '/run/systemd/generator' "system roots cover the systemd generator output (review 12, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs '/usr/local/lib/systemd/system' "system roots cover the local vendor path (review 12, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'generator links into /run/systemd/system' "code describes the site generator path accurately (review 12, item-2)"
+check_grep rust/dxp4800-site/src/converge.rs 'has no / entry' "umount and residual proofs require the / root entry (review 12, item-5)"
 check_grep builder/mkosi.finalize 'dropin_has_oncalendar' "the build gate verifies monotonic drop-ins carry no schedule (review 12, item-1)"
 check_grep builder/mkosi.finalize 'monotonic-classified.*OnCalendar' "the build gate fails monotonic units that gain a wall-clock schedule (review 12, item-1)"
 check_grep builder/mkosi.finalize 'run/systemd/generator' "the build gate scans the generator output (review 12, item-2)"
@@ -1791,61 +1760,61 @@ check_grep builder/mkosi.finalize '".requires"' "the build gate scans .requires 
 check_grep builder/mkosi.finalize 'without a unit file in the image' "the build gate fails dangling enablement loudly (review 12, item-5)"
 check_grep builder/mkosi.finalize 'monotonic timer[(]s[)] enabled in the image without a' "the build gate fails unclassified monotonic loudly (review 12, item-5)"
 check_grep builder/mkosi.conf 'preset-all' "mkosi.conf documents the preset-all + skeleton dual source (review 12, item-5)"
-check_grep tests/test-site-converge.py 'test_umount_tree_garbage_without_root_is_unverifiable' "unit test proves a root-less table is unverifiable (review 12, item-5)"
-check_grep tests/test-site-converge.py 'sockets.target.requires' "unit test proves .requires discovery (review 12, item-2)"
-check_grep tests/test-site-converge.py 'body must stay monotonic' "unit test verifies the monotonic body carries no schedule (review 12, item-1)"
+check_grep rust/dxp4800-site/tests/converge.rs 'umount_tree_garbage_without_root_is_unverifiable' "unit test proves a root-less table is unverifiable (review 12, item-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'sockets.target.requires' "unit test proves .requires discovery (review 12, item-2)"
+check_grep rust/dxp4800-site/tests/converge.rs 'body must stay monotonic' "unit test verifies the monotonic body carries no schedule (review 12, item-1)"
 check_grep tests/qemu-gitops-test.sh 'via topmount' "gitops boot proves the early topmount success branch on a bake mismatch (review 12, item-3)"
 check_grep tests/qemu-gitops-test.sh 'canonical absolute symlink' "gitops boot proves the live link is the canonical chain (review 12, item-3)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'has no / entry' "early umount requires the / root entry (review 12, item-5)"
 check_grep updater/update.sh 'has no / entry' "the deployer requires the / root entry (review 12, item-5)"
 echo "== review 11 (2026-12-13): nudge inventory, early dev concat, dir-marker write heal, empty-table umount =="
-check_grep updater/site_converge.py '_TZ_DISTRO_WALLCLOCK_TARGETS' "distro wall-clock timers are re-zone targets (review 11, item-1)"
-check_grep updater/site_converge.py '_TZ_TIMER_CARRIERS' "every inventoried timer maps to its carrier package (review 11, item-1)"
-check_grep updater/site_converge.py '_TZ_SKELETON_FETCH_DEFAULT' "the skeleton fetch default is classified (review 11, item-1)"
-check_grep updater/site_converge.py '_WANTS_SYSTEM_ROOTS' "wants discovery scans every .wants dir under the system roots (review 11, item-1)"
-check_grep updater/site_converge.py 'mdmonitor.service.wants' "the scan covers non-timers targets like mdmonitor.service.wants (review 11, item-1)"
-check_grep updater/site_converge.py 'def _tz_scan_wants_dir' "wants-dir reads fail loud except ENOENT (review 11, minor-5)"
-check_grep updater/site_converge.py 'enablement root .* unreadable' "enablement-root reads fail loud except ENOENT (review 11, minor-5)"
-check_grep updater/site_converge.py 'preset-all' "preset-all runs at build and the inventory accounts for it (review 11, item-1)"
-check_grep updater/site_converge.py 'dir marker unevacuable' "a directory marker self-heals on the pending-write side (review 11, item-3)"
-check_grep updater/site_converge.py 'no entries parsed' "an empty mounts table never reads as clean (review 11, item-4)"
+check_grep rust/dxp4800-site/src/converge.rs 'TZ_DISTRO_WALLCLOCK_TARGETS' "distro wall-clock timers are re-zone targets (review 11, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'TZ_TIMER_CARRIERS' "every inventoried timer maps to its carrier package (review 11, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'TZ_SKELETON_FETCH_DEFAULT' "the skeleton fetch default is classified (review 11, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'WANTS_SYSTEM_ROOTS' "wants discovery scans every .wants dir under the system roots (review 11, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'mdmonitor.service.wants' "the scan covers non-timers targets like mdmonitor.service.wants (review 11, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'fn tz_scan_wants_dir' "wants-dir reads fail loud except ENOENT (review 11, minor-5)"
+check_grep rust/dxp4800-site/src/converge.rs 'enablement root .* unreadable' "enablement-root reads fail loud except ENOENT (review 11, minor-5)"
+check_grep rust/dxp4800-site/src/converge.rs 'preset-all' "preset-all runs at build and the inventory accounts for it (review 11, item-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'dir marker unevacuable' "a directory marker self-heals on the pending-write side (review 11, item-3)"
+check_grep rust/dxp4800-site/src/converge.rs 'no entries parsed' "an empty mounts table never reads as clean (review 11, item-4)"
 check_grep builder/mkosi.finalize 'image-timers.allow' "the build gate pins the allow file (review 11, item-1)"
 check_grep builder/image-timers.allow 'fstrim.timer: distro-target' "the allow file classifies distro targets (review 11, item-1)"
 check_grep builder/mkosi.finalize 'unclassified' "the build gate fails on unclassified enabled wall-clock timers (review 11, item-1)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '_dev_find:-' "early topmount picks one detector side, never concatenates (review 11, item-2)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'mounts table empty' "early umount treats an empty mounts table as UNVERIFIABLE (review 11, item-4)"
 check_grep updater/update.sh 'no entries parsed' "the deployer treats an empty mounts table as UNVERIFIABLE (review 11, item-4)"
-check_grep tests/test-site-converge.py 'test_wants_discovery_unreadable_is_loud' "unit test proves unreadable wants reads are loud (review 11, minor-5)"
-check_grep tests/test-site-converge.py 'test_rezone_pending_write_dir_self_heal' "unit test proves the pending write heals a directory marker (review 11, item-3)"
-check_grep tests/test-site-converge.py 'test_umount_tree_empty_table_is_unverifiable' "unit test proves umount over an empty table is unverifiable (review 11, item-4)"
-check_grep tests/test-site-converge.py 'test_dir_marker_self_heals_real_run' "real run proves a planted directory marker heals to nudge success (review 11, item-3)"
-check_grep tests/test-site-converge.py 'mdcheck_start.timer' "unit test pins the mdadm check timers as nudge targets (review 11, item-1)"
-check_grep tests/test-site-converge.py 'zfs-scrub-weekly@tank.timer' "unit test proves per-pool template instances ride the discovery (review 11, item-1)"
-check_grep site-services/notify/gate-watch 'rescue_degraded' "gate-watch mails the degraded story without advancing past pending fails (9a PB-6 structural)"
-check_grep site-services/notify/gate-watch 'advance is True .to end.' "rescue advances the cursor past degraded records only (rollback mail preserved)"
+check_grep rust/dxp4800-site/tests/converge.rs 'wants_discovery_unreadable_is_loud' "unit test proves unreadable wants reads are loud (review 11, minor-5)"
+check_grep rust/dxp4800-site/tests/converge.rs 'rezone_pending_write_dir_self_heal' "unit test proves the pending write heals a directory marker (review 11, item-3)"
+check_grep rust/dxp4800-site/tests/converge.rs 'umount_tree_empty_table_is_unverifiable' "unit test proves umount over an empty table is unverifiable (review 11, item-4)"
+check_grep rust/dxp4800-site/tests/converge.rs 'dir_marker_self_heals_real_run' "real run proves a planted directory marker heals to nudge success (review 11, item-3)"
+check_grep rust/dxp4800-site/tests/converge.rs 'mdcheck_start.timer' "unit test pins the mdadm check timers as nudge targets (review 11, item-1)"
+check_grep rust/dxp4800-site/tests/converge.rs 'zfs-scrub-weekly@tank.timer' "unit test proves per-pool template instances ride the discovery (review 11, item-1)"
+check_grep rust/dxp4800-gate/src/lib.rs 'rescue_degraded' "gate-watch mails the degraded story without advancing past pending fails (9a PB-6 structural)"
+check_grep rust/dxp4800-gate/src/lib.rs 'advance=true moves the cursor to the end' "rescue advances the cursor past degraded records only (rollback mail preserved)"
 check_grep tests/gate-watch-fixture.sh 'GATE-WATCH-FIXTURE FAIL' "gate-watch fixture pins rescue + hold + sender-death contract"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'boot slot state' "early-config records the boot mount+flag baseline (TZ mount-state evidence)"
 check_grep tests/early-config-fixture.sh 'ro-heal' "early-config fixture proves ro self-heal on the already path (item-1)"
 check_grep tests/qemu-gitops-test.sh 'btrfs ro flag still cleared' "gitops TZ round-trip asserts verified ro restore (mount + btrfs flag, item-1)"
-check_grep updater/site_converge.py 'Boot-completeness replay' "converger replays early-config into /run after swapping the generation (healed boots are reachable)"
-check_grep updater/site_converge.py 'DXP4800_EARLY_CONFIG_BIN' "early-config replay target is a test-only hook (production path fixed)"
-check_grep updater/site_schema.py 'deprecated' "schema accepts deprecated root refs for the B-1 transition (no merge-order window)"
-check_grep updater/site_converge.py '_resolve_data_ref' "converger falls back between zfs/ and root data refs (B-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'Boot-completeness replay' "converger replays early-config into /run after swapping the generation (healed boots are reachable)"
+check_grep rust/dxp4800-site/src/converge.rs 'DXP4800_EARLY_CONFIG_BIN' "early-config replay target is a test-only hook (production path fixed)"
+check_grep rust/dxp4800-site/src/schema.rs 'deprecated' "schema accepts deprecated root refs for the B-1 transition (no merge-order window)"
+check_grep rust/dxp4800-site/src/converge.rs '_resolve_data_ref' "converger falls back between zfs/ and root data refs (B-1)"
 check_grep site-services/zfs/datasets-apply 'fall back to root' "datasets-apply falls back to root when zfs/ is absent (B-1)"
 check_grep site-services/snapshot/snapshot 'fall back' "snapshot falls back to root when zfs/ is absent (B-1)"
-check_grep updater/site_converge.py 'phase 0: runtime materialization FIRST' "converge materializes the generation before base/pull (M-1 recovery order)"
-check_grep updater/site_converge.py 'restart networkd' "converge restarts networkd before any fetch (M-1)"
+check_grep rust/dxp4800-site/src/converge.rs 'phase 0: runtime materialization FIRST' "converge materializes the generation before base/pull (M-1 recovery order)"
+check_grep rust/dxp4800-site/src/converge.rs 'restart networkd' "converge restarts networkd before any fetch (M-1)"
 check_grep tests/qemu-gitops-test.sh 'network-required pull' "gitops scenario 8 proves a network-required pull (M-1, no state shortcut)"
 check_grep tests/qemu-gitops-test.sh 'path unit is STOPPED' "gitops scenario 8 stops the path unit before staging (no pre-reboot pull route)"
 check_grep tests/qemu-gitops-test.sh 'podman.log baselined' "gitops scenario 8 baselines podman.log (no cumulative-grep false pass)"
 check_grep tests/qemu-gitops-test.sh 'stub-pull refused' "gitops stub pull is order-conditional (fails pre-network, M-1 order proof)"
-check_grep tests/test-site-converge.py 'phase_zero_order_network_before' "converge order unit proves swap+replay+networkd before base/pull (M-1 fetch half)"
-check_grep tests/test-site-converge.py 'networkd restart must precede base fetch' "converge order unit asserts the fetch position too (fetch-before-phase-0 regresses loud, item-3)"
+check_grep rust/dxp4800-site/tests/converge.rs 'phase_zero_order_network_before' "converge order unit proves swap+replay+networkd before base/pull (M-1 fetch half)"
+check_grep rust/dxp4800-site/tests/converge.rs 'networkd restart must precede base fetch' "converge order unit asserts the fetch position too (fetch-before-phase-0 regresses loud, item-3)"
 check_grep tests/qemu-gitops-9c-test.sh 'slot-specific trial panic' "gitops-9c shard proves slot-specific panic falls back with no hand repair (M-2 unattended)"
 check_grep tests/qemu-gitops-9c-test.sh 'trial counter exhausted on the ESP' "gitops-9c shard proves the trial counter exhausted on the ESP (item-4)"
 check_grep tests/qemu-gitops-9c-test.sh 'rejected-base.json' "gitops-9c shard proves the consumed trial recorded rejected, not pending (item-4)"
 check_grep tests/qemu-gitops-9c-test.sh 'GATE-9C-NEW' "gitops-9c shard proves fallback gate-OK beyond the baseline (item-4)"
-check_grep updater/site_converge.py 'timezone canonical is the generation' "TZ canonical is the generation via topmount rewrite (M-3 revised, no base redeploy)"
+check_grep rust/dxp4800-site/src/converge.rs 'canonical is the generation' "TZ canonical is the generation via topmount rewrite (M-3 revised, no base redeploy)"
 check_grep docs/site-yaml.md 'canonical in the generation' "docs state the generation-canonical TZ spec (M-3 revised)"
 check_grep docs/site-yaml.md 'UNPROVEN kind' "docs states the semantically-wrong-but-valid kind as unproven (item-5, operator judgment)"
 check_grep tests/qemu-gitops-9a-test.sh 'cannot break the declaration in-guest' "9a shard break steps are guarded with FAIL lines (M-4)"
@@ -1861,16 +1830,16 @@ check_grep tests/qemu-gitops-9b-test.sh 'slot-b' "9b shard stages the trial on s
 check_grep tests/qemu-gitops-9b-test.sh 'trial counter exhausted' "9b shard proves tries consumed via the frozen exhausted counter"
 check_grep tests/qemu-gitops-9b-test.sh 'INVALID-RECEIPT-NEW' "9b shard proves arrivals by receipt baseline diff (never flushed)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'generation.json' "early-config resolves only generations carrying generation.json"
-check_grep updater/site_converge.py 'fresh-install idle' "converge idles quietly with no declaration and no generation (fresh-install)"
-check_grep updater/site_converge.py 'declaration changed during converge' "converge re-checks the declaration SHA at the end (no missed change)"
-check_grep updater/site_generate.py 'SOPS_AGE_KEY", None' "sops decryptor never inherits a parent SOPS_AGE_KEY"
+check_grep rust/dxp4800-site/src/converge.rs 'fresh-install idle' "converge idles quietly with no declaration and no generation (fresh-install)"
+check_grep rust/dxp4800-site/src/converge.rs 'declaration changed during converge' "converge re-checks the declaration SHA at the end (no missed change)"
+check_grep rust/dxp4800-site/src/generate.rs 'env_remove\("SOPS_AGE_KEY"\)' "sops decryptor never inherits a parent SOPS_AGE_KEY"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'env -u SOPS_AGE_KEY' "degraded decrypt strips the parent SOPS_AGE_KEY (fixed file only)"
-check_grep updater/site_generate.py 'bundled' "sops lookup prefers the bundled binary (supply chain)"
-check_grep updater/site_converge.py 'timer started:' "converge starts timers loudly (no silent half-dark site)"
-check_grep updater/site_converge.py 'timer drift repair' "no-change converge repairs inactive timers (no quiet drift)"
-check_grep updater/site_converge.py 'stopping prune' "prune stops when usage is unreadable (never drains everything)"
+check_grep rust/dxp4800-site/src/generate.rs 'bundled' "sops lookup prefers the bundled binary (supply chain)"
+check_grep rust/dxp4800-site/src/converge.rs 'timer started:' "converge starts timers loudly (no silent half-dark site)"
+check_grep rust/dxp4800-site/src/converge.rs 'timer drift repair' "no-change converge repairs inactive timers (no quiet drift)"
+check_grep rust/dxp4800-site/src/converge.rs 'stopping prune' "prune stops when usage is unreadable (never drains everything)"
 check_grep docs/app-image-contract.md 'does not fail closed when the target exists' "docs correct the secrets_ref binding rationale (decrypt succeeds cross-envelope)"
-check_grep tests/test-site-converge.py 'ref_transition_root_to_zfs' "transition test proves root->zfs/ migration in one flow (B-1)"
+check_grep rust/dxp4800-site/tests/converge.rs 'ref_transition_root_to_zfs' "transition test proves root->zfs/ migration in one flow (B-1)"
 check_grep updater/update.sh 'etc/systemd/network' "updater installs site network files into the slot"
 check_grep updater/update.sh '^HOSTNAME=""$' "updater never inherits an ambient HOSTNAME (addendum16, item-6)"
 check_grep updater/update.sh 'is not a valid hostname' "updater refuses a malformed HOSTNAME"
@@ -2114,7 +2083,7 @@ check_grep builder/mkosi.build 'usr/bin/sops' "mkosi.build stages usr/bin/sops"
 check_grep builder/mkosi.finalize 'usr/bin/sops' "finalize refuses images without sops"
 check_grep .github/workflows/ci.yml 'usr/bin/sops' "ci proves sops ships in the tarball"
 check_grep .github/workflows/ci.yml 'shipped sops executes' "ci executes the shipped sops bytes (--version)"
-check_grep updater/site_generate.py 'SOPS_AGE_KEY_FILE' "converger passes the fixed age-key path to sops"
+check_grep rust/dxp4800-site/src/generate.rs 'SOPS_AGE_KEY_FILE' "converger passes the fixed age-key path to sops"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'SOPS_AGE_KEY_FILE=.*secrets/age-key.txt' "early-config decrypts the degraded notify env with the fixed age-key path"
 check_grep .github/workflows/ci.yml 'check-image-prereqs' "ci proves every updater require ships in the image manifest"
 check_grep .github/workflows/ci.yml 'usr/bin/objcopy' "ci proves objcopy stays out of the tarball (thin host, item-5)"
@@ -2134,7 +2103,7 @@ FULL_JSON="$(python3 -c \
     'import json,sys; pkgs=json.loads(sys.argv[1]); pkgs.append({"name":"zfs-zed","version":"1"}); pkgs.append({"name":"locales","version":"1"}); pkgs.append({"name":"openssl","version":"1"}); print(json.dumps(pkgs))' \
     "${REQ_JSON}")"
 echo "${FULL_JSON}" > /tmp/prereq-full.json
-if python3 tools/check-image-prereqs.py --manifest /tmp/prereq-full.json \
+if dxp4800-check-image-prereqs --manifest /tmp/prereq-full.json \
         --expect zfs-zed --expect locales --expect openssl updater/update.sh >/dev/null 2>&1; then
     ok "prereq checker passes on the full require set (+ zfs-zed, locales, openssl)"
 else
@@ -2143,7 +2112,7 @@ fi
 python3 -c \
     'import json,sys; pkgs=[p for p in json.load(open(sys.argv[1])) if p["name"] != "tar"]; print(json.dumps(pkgs))' \
     /tmp/prereq-full.json > /tmp/prereq-notar.json
-if python3 tools/check-image-prereqs.py --manifest /tmp/prereq-notar.json \
+if dxp4800-check-image-prereqs --manifest /tmp/prereq-notar.json \
         --expect zfs-zed updater/update.sh >/dev/null 2>&1; then
     bad "prereq checker fails when tar is missing from the manifest (negative control)"
 else
@@ -2242,7 +2211,7 @@ check_grep installer/install.sh 'verifying slot-a fstab mountpoints' "installer 
 check_grep builder/mkosi.postinst 'fstab mountpoints ensured' "postinst ships fstab mountpoints in the image"
 check_grep builder/mkosi.postinst 'BUILDROOT.\$\{mp\}' "postinst derives mountpoints from the image fstab"
 check_grep updater/update.sh 'os-release' "updater embeds a slot os-release in the UKI"
-check_grep builder/repack_initrd.py 'TRAILER!!!' "initrd repack preserves the cpio trailer contract (alpha.15 item-1)"
+check_grep rust/dxp4800-tools/src/repack.rs 'TRAILER!!!' "initrd repack preserves the cpio trailer contract (alpha.15 item-1)"
 check_grep builder/mkosi.skeleton/usr/lib/modprobe.d/dxp4800-no-sr.conf 'blacklist sr_mod' "image denylists sr_mod for udev coldplug (alpha.15 item-1/item-5)"
 check_grep .github/workflows/ci.yml 'emit-slot-ukis' "CI emits per-slot UKIs into the tarball (alpha.15 item-5)"
 check_grep .github/workflows/ci.yml 'dxp4800-slot-a.efi' "CI inserts both slot UKIs into the tarball (alpha.15 item-5)"
@@ -2340,6 +2309,7 @@ check_grep updater/update.sh 'dxp4800-timeout-reboot.service=' "updater injects 
 check_grep tests/qemu-degraded-root-test.sh 'guest rebooted after the device timeout' "T2 pins the timeout-path reboot instead of the unprovable journal grep (alpha.15 item-1b)"
 check_grep tests/qemu-degraded-root-test.sh 'target-layer timeout reboot present' "T2 proves the target-layer drop-in ships in the image (alpha.15 item-1b)"
 check_grep tests/qemu-degraded-root-test.sh 'timeout-reboot service present' "T2 proves the timeout-reboot service ships in the image (alpha.15 item-1b)"
+check_grep tests/qemu-degraded-root-test.sh 'unmanned timeout reboot' "T2 pins the OnFailure reboot by its serial audit line (alpha.15 item-1b)"
 check_grep updater/update.sh 'deterministic full initrd' "updater prefers the UKI-embedded initrd over the nondeterministic loose file (alpha.15 item-5)"
 check_grep updater/update.sh '50MB floor' "updater fails fast on a module-less dep-based initrd instead of shipping broken UKIs (alpha.15 item-5)"
 check_grep updater/update.sh 'console=tty0 console=ttyS0,115200n8' "slot cmdlines keep serial AND screen consoles (alpha.15 item-1)"
@@ -2792,20 +2762,12 @@ else
     ok "example carries no declaration-fixed keys (network/devices/capabilities)"
 fi
 # The public example stays within declaration bounds (params only,
-# in-range, no secrets): validate it, ignoring the placeholder digests.
-if python3 -c "
-import sys
-sys.path.insert(0, 'updater')
-import yaml, site_schema
-doc = yaml.safe_load(open('config/site.yaml.example'))
-errs = site_schema.validate(doc)
-bad = [e for e in errs if 'placeholder digest' not in e]
-sys.exit(1 if bad else 0)
-"; then
-    ok "example params are within declaration bounds (contract in-range)"
-else
-    bad "example params break the contract (unknown/out-of-range/secret)"
-fi
+# in-range, no secrets), ignoring the placeholder digests. Proven by the
+# cargo schema suite (example_file_is_shape_valid_with_placeholder_digests_only,
+# run by the workspace test step above) — assert the proof still exists
+# here so deleting the test cannot silently drop the gate.
+check_grep rust/dxp4800-site/tests/schema.rs 'example_file_is_shape_valid_with_placeholder_digests_only' "example params stay within declaration bounds (contract in-range, Rust suite)"
+check_grep rust/dxp4800-site/tests/schema.rs 'placeholder digest' "example-in-range test keeps the placeholder-only exemption explicit"
 # HEALTHCHECK shape matches the declaration: genuine probe where
 # long-lived (iscsi exercises the LIO plane), explicit NONE for the
 # run-to-completion oneshots (no listener to probe).
@@ -2960,47 +2922,39 @@ fi
 # each invariant below is a "real-hardware breaks" class the QEMU/stub
 # fixtures used to wave through.
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator 'CONTAINERS_DIR' "generator targets podman quadlet dirs (never /run/systemd/system for .container)"
-check_grep updater/site_converge.py 'transient or generated' "converge never enables generated units (generator owns the wants symlinks)"
-check_grep updater/site_converge.py 'boot_id' "pending/rejected reconciles on boot_id (no premature rejected before reboot)"
-check_grep updater/site_converge.py 'converge.lock' "converge serializes on a state lock (no concurrent runs)"
-check_grep updater/site_fetch.py 'schema_errors' "fetcher validates the snapshot before install (last-known-good kept)"
-check_grep updater/site_fetch.py 'fetch.conf' "fetch source is bootstrap data outside the declaration (no self-reference)"
-check_grep updater/site_generate.py '_require_safe_' "generation re-validates timer/env/device values (injection defense in depth)"
-check_grep updater/site_schema.py 'load_yaml_no_dup' "duplicate YAML keys are rejected (silent-override guard)"
-check_grep updater/site_generate.py 'ALL is forbidden' "capabilities ALL is forbidden (least privilege)"
-check_grep updater/site_fetch.py 'site.yaml is 0600' "fetcher places site.yaml 0600 (not world-readable)"
+check_grep rust/dxp4800-site/src/converge.rs 'transient or generated' "converge never enables generated units (generator owns the wants symlinks)"
+check_grep rust/dxp4800-site/src/converge.rs 'boot_id' "pending/rejected reconciles on boot_id (no premature rejected before reboot)"
+check_grep rust/dxp4800-site/src/converge.rs 'converge.lock' "converge serializes on a state lock (no concurrent runs)"
+check_grep rust/dxp4800-site/src/fetch.rs 'schema_errors' "fetcher validates the snapshot before install (last-known-good kept)"
+check_grep rust/dxp4800-site/src/fetch.rs 'fetch.conf' "fetch source is bootstrap data outside the declaration (no self-reference)"
+check_grep rust/dxp4800-site/src/generate.rs 'require_safe' "generation re-validates timer/env/device values (injection defense in depth)"
+check_grep rust/dxp4800-site/src/schema.rs 'load_yaml_no_dup' "duplicate YAML keys are rejected (silent-override guard)"
+check_grep rust/dxp4800-site/src/generate.rs 'ALL is forbidden' "capabilities ALL is forbidden (least privilege)"
+check_grep rust/dxp4800-site/src/fetch.rs 'dest_rel == "site\.yaml"' "fetcher places site.yaml 0600 (not world-readable)"
 check_grep builder/mkosi.build 'NOT staged' "provision-admin stays out of the image (baked uid sudoers replaces it)"
 check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.path 'admin.pub' "path unit watches the admin key (rotation converges without YAML edit)"
 # Updater payload completeness: every updater-internal module imported by
-# the staged site_*.py files must be staged into the image, or the guest
-# converger dies with ModuleNotFoundError (seen in QEMU: app_contract
-# validated fine on the host but crashed every guest converge). The
-# declarations ride along in app-declarations/ (same versioning).
-check_grep builder/mkosi.build 'app_contract' "image stages the contract loader (guest validation needs it)"
+# the staged site binaries must be staged into the image, or the guest
+# converger dies at boot (seen in QEMU: missing inputs failed the image
+# build loudly — never a silent guest). The declarations ride along in
+# app-declarations/ (same versioning).
+check_grep builder/mkosi.build 'dxp4800-site-converge' "image stages the site binaries (guest converge runs compiled code)"
 check_grep builder/mkosi.build 'app-declarations' "image stages the app declarations (guest generation needs them)"
-# Payload-list parity: builder/build.sh assembles .site-payload from an
-# explicit file list while builder/mkosi.build consumes it — a new updater
-# module or declaration added to one list but not the other breaks the
-# image build (or the guest) despite every unit test passing. Pin both.
-check_grep builder/build.sh 'app_contract.py' "build payload carries the contract loader"
+# Payload-list parity: builder/build.sh stages the Rust bins into
+# .site-payload while builder/mkosi.build installs them — the site-bin
+# loops name the same set on both sides (a bin missing from either
+# breaks the image build loudly via the fail-loud gates below, never a
+# silent guest gap). The service binaries ride the same payload under
+# their unit ExecStart names; the QEMU guest suites prove every unit
+# starts.
+check_grep builder/build.sh 'for bin in dxp4800-site-converge dxp4800-site-fetch' "build payload stages the site binaries"
+check_grep builder/mkosi.build 'for bin in dxp4800-site-converge dxp4800-site-fetch' "image installs the site binaries"
+check_grep builder/build.sh 'dxp4800-json' "build payload stages the JSON helper"
+check_grep builder/mkosi.build 'dxp4800-json' "image installs the JSON helper"
 check_grep builder/build.sh 'dxp4800-\*.app.yaml' "build payload carries the app declarations"
-if grep -rhoE '^\s*import (site_[a-z_]+|app_contract)' updater/site_*.py 2>/dev/null | awk '{print $2}' | sort -u > /tmp/dxp4800-updater-imports.txt; then
-    MISSING_MOD=""
-    while read -r mod; do
-        if ! grep -q "${mod}" builder/mkosi.build; then
-            MISSING_MOD="${MISSING_MOD} ${mod}"
-        fi
-    done < /tmp/dxp4800-updater-imports.txt
-    rm -f /tmp/dxp4800-updater-imports.txt
-    if [[ -n "${MISSING_MOD}" ]]; then
-        bad "updater-internal import not staged into the image (guest ModuleNotFoundError):${MISSING_MOD}"
-    else
-        ok "every updater-internal import is staged into the image"
-    fi
-else
-    bad "cannot enumerate updater-internal imports"
-fi
-if grep -nE 'import git|from git|subprocess.*git |os\.system.*git|\bgit clone|\bgit fetch' updater/site_fetch.py; then
+check_grep builder/build.sh 'missing Rust bin' "build payload fails loud on a missing Rust bin (no silent guest gap)"
+check_grep builder/mkosi.build 'mkosi\.build\(site[a-z-]*\): missing' "image staging fails loud on a missing payload input (no silent guest gap)"
+if grep -nE 'Command::new\("git"\)|git clone|git fetch' rust/dxp4800-site/src/fetch.rs; then
     bad "fetcher shells out to git (tarball snapshot only, no git on the host)"
 else
     ok "fetcher is git-free (tarball + stdlib + openssl)"
@@ -3015,7 +2969,7 @@ else
 fi
 check_grep site-services/smart/smart-collect 'NETWORK="\$\{NETWORK:-none\}"' "smart oneshot defaults to the declared none network"
 check_grep site-services/borg/borg-backup 'NETWORK:-host' "borg oneshot uses the declared host network default"
-check_grep updater/site_schema.py 'KNOWN_NETWORKS = ' "network modes are schema-enumerated (no implicit default)"
+check_grep rust/dxp4800-site/src/schema.rs 'KNOWN_NETWORKS' "network modes are schema-enumerated (no implicit default)"
 PRIV_LEFT="$(grep -rn -- '--privileged' site-services updater builder/mkosi.skeleton/usr/libexec 2>/dev/null | grep -v 'no --privileged' || true)"
 if [[ -n "${PRIV_LEFT}" ]]; then
     bad "--privileged present outside a 'no --privileged' note: ${PRIV_LEFT}"
@@ -3061,7 +3015,7 @@ fi
 # for image services like site-fetch). A repo-tree-only .service (the old
 # smart-collect location) passes a naive find but leaves the guest timer
 # refusing to start ("unit to trigger not loaded").
-GEN_TIMERS="$(grep -rhoE 'timers/dx[a-z0-9-]+\.timer' updater/site_generate.py | sed 's#timers/##; s#\.timer##' | sort -u)"
+GEN_TIMERS="$(grep -rhoE 'timers/dx[a-z0-9-]+\.timer' rust/dxp4800-site/src/generate.rs | sed 's#timers/##; s#\.timer##' | sort -u)"
 TIMER_OK=1
 for t in ${GEN_TIMERS}; do
     FOUND_UNIT="$(find site-services/units builder/mkosi.skeleton -name "${t}.service" -print -quit 2>/dev/null || true)"
@@ -3077,25 +3031,15 @@ else
     bad "generated timer without a static service (see above)"
 fi
 # The site.yaml example stays shape-valid (placeholder digests only).
-if python3 -c "
-import sys
-sys.path.insert(0, 'updater')
-import yaml, site_schema
-doc = yaml.safe_load(open('config/site.yaml.example'))
-errs = site_schema.validate(doc)
-bad = [e for e in errs if 'placeholder digest' not in e]
-sys.exit(1 if bad or not errs else 0)
-"; then
-    ok "site.yaml example is shape-valid (placeholder digests only, by design)"
-else
-    bad "site.yaml example broke shape (must validate except placeholder digests)"
-fi
+# Proven by the cargo schema suite
+# (example_file_is_shape_valid_with_placeholder_digests_only), not
+# re-checked here.
 
 echo "== sbom generator self-test =="
 cat > /tmp/manifest-test.json <<'JSON'
 {"packages": [{"name": "systemd", "version": "257.7-1"}, {"name": "podman", "version": "5.0.0-1"}]}
 JSON
-if python3 tools/sbom-generate.py --manifest /tmp/manifest-test.json \
+if dxp4800-sbom-generate --manifest /tmp/manifest-test.json \
         --image-version 0.1.0-test --image-checksum deadbeef \
         --output /tmp/sbom-test.spdx.json \
     && grep -q "SPDXRef-Package-systemd" /tmp/sbom-test.spdx.json \

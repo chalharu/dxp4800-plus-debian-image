@@ -31,7 +31,9 @@ fn main() {
                     std::process::exit(2);
                 });
                 match item.split_once('=') {
-                    Some((target, source)) => adds.push((target.to_string(), PathBuf::from(source))),
+                    Some((target, source)) => {
+                        adds.push((target.to_string(), PathBuf::from(source)))
+                    }
                     None => {
                         eprintln!("error: --add wants TARGET=SOURCE, got {item:?}");
                         std::process::exit(2);
@@ -75,7 +77,10 @@ fn main() {
             .unwrap_or(0)
     });
     let section_bytes = std::fs::read(&section).unwrap_or_else(|e| {
-        eprintln!("error: repack failed: cannot read {}: {e}", section.display());
+        eprintln!(
+            "error: repack failed: cannot read {}: {e}",
+            section.display()
+        );
         std::process::exit(1);
     });
     match repack::repack(&section_bytes, &adds, mtime) {

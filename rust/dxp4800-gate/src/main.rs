@@ -7,10 +7,14 @@
 
 use std::path::PathBuf;
 
-use dxp4800_gate::{cmd_summary, cmd_watch, WatchArgs, DEFAULT_CURSOR, DEFAULT_LOG, DEFAULT_SENDER};
+use dxp4800_gate::{
+    DEFAULT_CURSOR, DEFAULT_LOG, DEFAULT_SENDER, WatchArgs, cmd_summary, cmd_watch,
+};
 
 fn usage() -> ! {
-    eprintln!("usage: gate-watch [--log FILE] [--cursor FILE] [--sender CMD] [--dry-run] [--summary]");
+    eprintln!(
+        "usage: gate-watch [--log FILE] [--cursor FILE] [--sender CMD] [--dry-run] [--summary]"
+    );
     std::process::exit(2);
 }
 
@@ -63,7 +67,12 @@ fn main() {
     let code = if summary {
         cmd_summary(&log)
     } else {
-        cmd_watch(&WatchArgs { log, cursor, sender, dry_run })
+        cmd_watch(&WatchArgs {
+            log,
+            cursor,
+            sender,
+            dry_run,
+        })
     };
     std::process::exit(code);
 }

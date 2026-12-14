@@ -8,9 +8,10 @@ notify side tells rollback stories apart without trusting the volatile
 journal.
 
 Writes are best-effort and rotation-capped, and never affect the verdict:
-a missing/unwritable `@persist`, a missing python3, or a full disk only
-skips the record (logged to the console). At most 200 records are kept;
-older ones are dropped on append (same-filesystem atomic replace).
+a missing/unwritable `@persist`, a missing `dxp4800-json` helper, or a
+full disk only skips the record (logged to the console). At most 200
+records are kept; older ones are dropped on append (same-filesystem
+atomic replace).
 
 ## Record schema (schema: 1)
 

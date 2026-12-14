@@ -264,9 +264,11 @@ jobs:
           [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] \
             || { echo "error: bad mirror digest '${DIGEST}'" >&2; exit 1; }
           echo "mirror source: ${UPSTREAM}:${TAG}@${DIGEST}"
-          echo "SAMBA_VERSION=${VERSION}" >> "${GITHUB_ENV}"
-          echo "SAMBA_IMAGE=${IMAGE}" >> "${GITHUB_ENV}"
-          echo "SAMBA_SOURCE=${UPSTREAM}@${DIGEST}" >> "${GITHUB_ENV}"
+          {
+            echo "SAMBA_VERSION=${VERSION}"
+            echo "SAMBA_IMAGE=${IMAGE}"
+            echo "SAMBA_SOURCE=${UPSTREAM}@${DIGEST}"
+          } >> "${GITHUB_ENV}"
       - name: Pull the pinned upstream bytes (immutable)
         if: env.SKIP_SAMBA != '1'
         run: |
