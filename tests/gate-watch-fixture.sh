@@ -178,6 +178,13 @@ printf '{"index": 0, "pending": false}' > "${CURSOR}"
 run_watch
 grep -q "storage mount failure (uncounted boot" "${CALLS}" \
     || fail "mixed-mount: mount story not mailed (operator never notified)"
+# Review4 item-2: every reason in the shared window must reach the mail
+# (the non-mount story must not be swallowed), and the cursor must not
+# stall forever (it holds once, then recovers on the later pass).
+grep -q "effective source: tank/other" "${CALLS}" \
+    || fail "mixed-mount: mount reason missing from the mail"
+grep -q "bless failed during an uncounted boot" "${CALLS}" \
+    || fail "mixed-mount: non-mount reason missing from the mail (swallowed story)"
 [[ "$(cursor_index)" == "0" ]] \
     || fail "mixed-mount: cursor must hold for the pending rollback (got $(cursor_index))"
 python3 -c "import json; assert json.load(open('${CURSOR}')).get('mount_mailed_to') == 0" \

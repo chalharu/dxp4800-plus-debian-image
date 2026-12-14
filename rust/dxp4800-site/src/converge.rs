@@ -755,6 +755,10 @@ fn converge(
     let this_boot = current_boot_id();
     let mut pending_cleared = false;
     let mut pending_action: Option<&str> = None;
+    // Review4 item-1: "staged in THIS boot" is identified by the pending
+    // boot_id matching the live boot. A same release staged on an earlier
+    // boot that never blessed becomes rejected, never a silent hold.
+    let mut cleared_hold = false;
     if let Some(Value::Object(pmap)) = pending.as_ref()
         && pmap.get("release").and_then(Value::as_str).is_some()
     {
@@ -825,7 +829,11 @@ fn converge(
             );
             log(&n);
             note(receipt, &n);
+            // Review4 item-1: post-reboot missing dirs mean the bake did
+            // not survive sealing — never mask it with a same-release
+            // re-stage here; the running-slot read-back below fails loud.
             pending_action = Some("waiting");
+            cleared_hold = true;
         } else {
             note(
                 receipt,
@@ -976,13 +984,25 @@ fn converge(
     // only after the reboot). When the same release is already staged with
     // the same mountpoints, the missing-on-running-fs check must not force
     // a re-stage: the pending record itself is the verified bake.
+    // Review4 item-1: "already staged" is strictly this-boot: the pending
+    // boot_id must equal the live boot. A post-reboot cleared_hold is
+    // never an already-staged hold (it fails loud below, never redeploys).
+    let pending_boot_matches = !this_boot.is_empty()
+        && pending
+            .as_ref()
+            .and_then(|p| p.get("boot_id"))
+            .and_then(Value::as_str)
+            == Some(this_boot.as_str());
     let already_staged = pending_action == Some("waiting")
+        && !cleared_hold
+        && pending_boot_matches
         && norm_release(Some(&want_release)) == norm_release(Some(&pending_release))
         && pending_tz.as_deref() == data.pointer("/system/timezone").and_then(Value::as_str)
         && pending_mp == slot_mountpoints
         && norm_release(Some(&want_release)) != norm_release(running.as_deref());
     let mountpoints_missing = verify_mountpoints
         && !already_staged
+        && !cleared_hold
         && slot_mountpoints
             .iter()
             .any(|p| !std::path::Path::new(p).is_dir());
@@ -990,6 +1010,13 @@ fn converge(
         let n = format!(
             "storage.mountpoints need a slot bake (applied {:?}, want {:?}, missing={mountpoints_missing}); forcing a same-release redeploy of {want_release}",
             applied_mountpoints, slot_mountpoints
+        );
+        log(&n);
+        note(receipt, &n);
+    }
+    if cleared_hold {
+        let n = format!(
+            "base {want_release} arrived but the mountpoint bake is absent from the running slot; refusing a masking re-stage (bake failure is loud)"
         );
         log(&n);
         note(receipt, &n);

@@ -32,8 +32,11 @@ RUN chmod 0755 /usr/local/sbin/dxp4800-kdc \
 # Measured (review3 item-5, Ubuntu krb5-kdc host trial):
 #   root-owned 0700 state + `kdb5_util create` as nobody -> "Permission
 #   denied while creating database" (rc=1); as root -> success.
-# The container runs as root with DropCapability=ALL + NET_BIND_SERVICE
-# only (Quadlet), matching this measurement.
+# Measured (review4 item-5, capsh isolation): root binds :88 OK, but
+#   `capsh --drop=cap_net_bind_service` -> bind :88 `Permission denied`.
+# Hence root (DAC for the DB/stash) + NET_BIND_SERVICE (for :88) and
+# nothing else. The container runs as root with DropCapability=ALL +
+# NET_BIND_SERVICE only (Quadlet), matching both measurements.
 # hadolint ignore=DL3002
 USER 0
 EXPOSE 88

@@ -238,6 +238,23 @@ pub fn decide(records: &[Value]) -> (Option<Story>, bool) {
                 .collect();
             pools.sort();
             pools.dedup();
+            // Review4 item-2: every fail reason in the mailed window must
+            // reach the operator in one mail (mount + non-mount sharing a
+            // window previously lost the non-mount story). Join the
+            // distinct reasons across ALL fails in the window, not just
+            // the mailed subset's last line.
+            let mut seen: Vec<String> = Vec::new();
+            for r in fails.iter() {
+                let s = str_field(r, "reason");
+                if !seen.contains(&s) {
+                    seen.push(s);
+                }
+            }
+            let joined = if seen.is_empty() {
+                str_field(last, "reason")
+            } else {
+                seen.join(" // ")
+            };
             Story {
                 kind: kind.to_string(),
                 pool: if pools.is_empty() {
@@ -251,7 +268,7 @@ pub fn decide(records: &[Value]) -> (Option<Story>, bool) {
                 from_slot: opt_str_field(records[0], "slot"),
                 to_slot: opt_str_field(last, "slot"),
                 auto_reboot: "not scheduled (uncounted)".to_string(),
-                reason: str_field(last, "reason"),
+                reason: joined,
             }
         };
         if !uncounted.is_empty() && uncounted.len() == fails.len() {

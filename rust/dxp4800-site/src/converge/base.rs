@@ -1213,9 +1213,14 @@ pub(super) fn phase_zero(
     // Review3 item-4: an app-param-only switch to ntlmv2-only (base_action
     // none, so no deploy-stage mail) must still reach the normal notify
     // route as an explicit exception to the silent-success policy.
+    // Review4 item-5: suppress resends (notify only when the samba
+    // generation changed this run), never notify when disabled, and
+    // record the sender outcome honestly (a FAILED send is a loud note,
+    // never a false "sent").
     if samba_ntlm_final != "disabled"
         && base_action == "none"
         && receipt.get("deploy_notify").is_none()
+        && changed.iter().any(|p| p.contains("samba"))
     {
         let ntlm_subject = "dxp4800 NTLM enabled (opt-in; Kerberos remains primary)";
         let ntlm_body = format!(
@@ -1232,10 +1237,20 @@ pub(super) fn phase_zero(
             "ntlm_notify".to_string(),
             Value::String(ntlm_notify.clone()),
         );
-        note(
-            receipt,
-            &format!("NTLM opt-in notification sent ({ntlm_notify})"),
-        );
+        if ntlm_notify.starts_with("notify sent")
+            || ntlm_notify.starts_with("notify queued")
+            || ntlm_notify.starts_with("notify skipped")
+        {
+            note(
+                receipt,
+                &format!("NTLM opt-in notification ({ntlm_notify})"),
+            );
+        } else {
+            note(
+                receipt,
+                &format!("NTLM opt-in notification FAILED to send ({ntlm_notify}); posture stays ntlmv2-only in the receipt"),
+            );
+        }
     }
     // Review-1 item-6: a successful convergence is silent. Only failures,
     // degraded results, the deploy-stage completion above, and the NTLM

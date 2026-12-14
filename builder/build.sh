@@ -188,6 +188,26 @@ ZFS_FILENAME="$(gzip -dc "${ZFS_PACKAGES_GZ}" | awk '/^Package: zfsutils-linux$/
 echo "zfsutils snapshot deb: ${ZFS_FILENAME}"
 curl -fsSL -o "${ZFS_REPACK_WORK}/orig.deb" \
   "https://snapshot.debian.org/archive/debian/${ZFS_SNAP}/${ZFS_FILENAME}"
+# Supply-chain verification (review4 item-4): the stanza's SHA256/MD5sum
+# and size must match the downloaded bytes before the deb enters
+# mkosi.packages. A snapshot pool mismatch fails closed here, never as
+# a silent wrong-version install.
+ZFS_STANZA="$(gzip -dc "${ZFS_PACKAGES_GZ}" | awk '/^Package: zfsutils-linux$/{found=1} found{print} found && /^$/{exit}')"
+ZFS_SHA256="$(printf '%s\n' "${ZFS_STANZA}" | awk '$1 == "SHA256:" {print $2; exit}')"
+ZFS_MD5="$(printf '%s\n' "${ZFS_STANZA}" | awk '$1 == "MD5sum:" {print $2; exit}')"
+ZFS_SIZE="$(printf '%s\n' "${ZFS_STANZA}" | awk '$1 == "Size:" {print $2; exit}')"
+[[ -n "${ZFS_SHA256}" && -n "${ZFS_SIZE}" ]] \
+  || { echo "error: zfsutils stanza lacks SHA256/Size (${ZFS_FILENAME})" >&2; exit 1; }
+echo "${ZFS_SHA256}  ${ZFS_REPACK_WORK}/orig.deb" | sha256sum -c - \
+  || { echo "error: zfsutils deb SHA256 mismatch (${ZFS_FILENAME})" >&2; exit 1; }
+if [[ -n "${ZFS_MD5}" ]]; then
+  echo "${ZFS_MD5}  ${ZFS_REPACK_WORK}/orig.deb" | md5sum -c - \
+    || { echo "error: zfsutils deb MD5 mismatch (${ZFS_FILENAME})" >&2; exit 1; }
+fi
+_actual_size="$(stat -c %s "${ZFS_REPACK_WORK}/orig.deb")"
+[[ "${_actual_size}" == "${ZFS_SIZE}" ]] \
+  || { echo "error: zfsutils deb size ${_actual_size} != stanza ${ZFS_SIZE}" >&2; exit 1; }
+echo "zfsutils supply chain verified (SHA256+MD5+size match the snapshot stanza)"
 dpkg-deb -R "${ZFS_REPACK_WORK}/orig.deb" "${ZFS_REPACK_WORK}/repack"
 ORIG_VER="$(awk '$1 == "Version:" {print $2; exit}' "${ZFS_REPACK_WORK}/repack/DEBIAN/control")"
 [[ -n "${ORIG_VER}" ]] || { echo "error: cannot read zfsutils Version" >&2; exit 1; }
@@ -221,6 +241,11 @@ rm -f "${ZFS_REPACK_WORK}/repack/usr/sbin/arcstat" \
   "${ZFS_REPACK_WORK}/repack/usr/bin/zilstat"
 grep -rIl "python3" "${ZFS_REPACK_WORK}/repack/usr" 2>/dev/null \
   && { echo "error: python refs remain after repack" >&2; exit 1; }
+# Regenerate md5sums for the edited tree (review4 item-4): the extracted
+# stanza lists the four removed helpers, so a stale md5sums would fail
+# the install. Rebuild it from the actual files.
+( cd "${ZFS_REPACK_WORK}/repack" && find usr -type f -exec md5sum {} + | sort -k2 > DEBIAN/md5sums )
+echo "zfsutils md5sums regenerated ($(wc -l < "${ZFS_REPACK_WORK}/repack/DEBIAN/md5sums") files)"
 dpkg-deb --root-owner-group -b "${ZFS_REPACK_WORK}/repack" \
   "${STUB_PKGDIR}/zfsutils-linux_${ORIG_VER}+dxp4800.1_amd64.deb" >/dev/null
 echo "zfsutils repack: $(ls "${STUB_PKGDIR}"/zfsutils-linux_*+dxp4800.1_*.deb) (no python3 Depends, stats helpers removed)"

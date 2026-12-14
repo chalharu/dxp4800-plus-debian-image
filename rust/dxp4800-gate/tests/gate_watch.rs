@@ -512,6 +512,14 @@ fn mixed_mount_mails_but_holds_rollback() {
         calls.contains("storage mount failure (uncounted boot"),
         "mixed: mount story not mailed: {calls}"
     );
+    assert!(
+        calls.contains(MOUNT_WRONG),
+        "mixed: mount reason missing: {calls}"
+    );
+    assert!(
+        calls.contains("bless failed during an uncounted boot"),
+        "mixed: non-mount reason swallowed (must reach the same mail): {calls}"
+    );
     assert_eq!(h.cursor_index(), 0, "mixed: cursor must hold for rollback");
     // No re-mail on re-run (exactly-once marker; one subject per mail).
     h.run(None);

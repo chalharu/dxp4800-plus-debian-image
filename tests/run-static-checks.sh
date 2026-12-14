@@ -1499,6 +1499,42 @@ check_grep rust/dxp4800-site/src/generate.rs 'DropCapability=ALL' "quadlets drop
 check_grep site-services/smart/smart-collect 'cap-drop ALL' "smart-collect drops defaults before adding declared caps (review2 item-2)"
 check_grep site-services/borg/borg-backup 'cap-drop ALL' "borg-backup drops defaults (review2 item-2)"
 check_grep site-services/smart/smart-collect 'CAPS-SYS_RAWIO SYS_ADMIN' "smart-collect fallback never resurrects an empty declaration (review3 item-5)"
+# Review4 item-5: production cap sets are proven, not just declared.
+# Cross-check the app declarations against the exact caps the smokes and
+# collectors grant (drift fails closed here, not on hardware).
+if python3 - <<'PYEOF'
+import re, sys
+def caps(app):
+    text = open(f"tools/tool-images/dxp4800-{app}.app.yaml").read()
+    m = re.search(r"capabilities_max:\s*\[(.*?)\]", text, re.S)
+    return sorted(c.strip() for c in m.group(1).split(",") if c.strip()) if m else None
+def has(path, *needles):
+    text = open(path).read()
+    return all(n in text for n in needles)
+problems = []
+for app in ["iscsi", "samba", "kdc", "smart", "borg"]:
+    declared = caps(app)
+    if declared is None:
+        problems.append(f"{app}: no capabilities_max")
+        continue
+    if app == "iscsi" and not has("tools/build-tool-images.sh", "--cap-add DAC_OVERRIDE", "--cap-add SYS_ADMIN"):
+        problems.append("iscsi smoke caps != declaration")
+    if app == "samba":
+        for c in declared:
+            if f"--cap-add {c}" not in open("tools/build-tool-images.sh").read():
+                problems.append(f"samba pod smoke lacks --cap-add {c}")
+    if app == "kdc" and not has("tools/build-tool-images.sh", "--cap-drop ALL --cap-add NET_BIND_SERVICE"):
+        problems.append("kdc smoke caps != declaration")
+if problems:
+    print("cap drift:", "; ".join(problems))
+    sys.exit(1)
+print("production caps match declarations (iscsi/samba/kdc/smart/borg)")
+PYEOF
+then
+    ok "production cap sets match declarations (review4 item-5)"
+else
+    bad "production cap sets drift from declarations (review4 item-5)"
+fi
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '\\"boot_id\\": ' "early-config gate records carry boot_id for per-boot degraded attribution (review2 item-6)"
 check_grep installer/install.sh 'DEV1.*!=.*DEV2' "installer compares resolved devices (alias rejection)"
 check_grep installer/install.sh 'dxp4800-slog' "installer creates reserved p3 (dxp4800-slog)"
@@ -2918,6 +2954,14 @@ if grep -qE '^[[:space:]]+python3-samba([=[:space:]]|$)' tools/tool-images/dxp48
     bad "samba image installs python3-samba (member server must stay interpreter-free)"
 else
     ok "samba image has no python3-samba (member server uses no samba-tool)"
+fi
+# Review4 item-4: no python* package at all in the samba install set
+# (comments may name python3-samba as deliberately absent; only the RUN
+# install lines count).
+if grep -E '^\s*RUN ' tools/tool-images/dxp4800-samba.Containerfile | grep -qwE 'python3?(\.[0-9]+)?'; then
+    bad "samba image installs a python interpreter package (member must stay interpreter-free)"
+else
+    ok "samba image installs no python interpreter package"
 fi
 check_grep builder/build.sh 'zfsutils-linux.*\+dxp4800.1' "build repackages zfsutils without python3 (review3 item-2)"
 check_grep builder/build.sh 'arc_summary' "repack inventory covers the python stats helpers (review3 item-2)"

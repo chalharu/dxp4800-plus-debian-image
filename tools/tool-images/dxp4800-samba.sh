@@ -291,13 +291,16 @@ smoke_cleanup() {
 }
 
 smoke() {
-    # Consume-only smoke (review3 item-3): the production distribution path
-    # is KDC export -> shared keytab_host_dir -> :ro mount at KEYTAB ->
-    # run_member startup. This image carries NO KDC binaries, so it never
-    # provisions a realm and never copies a keytab: the keytab arrives via
-    # the read-only mount, and the KDC is reached via KRB5_CONFIG. The
-    # two-container pod smoke in tools/build-tool-images.sh wires exactly
-    # that route (kdc container exports, samba container mounts :ro).
+    # Consume-only smoke (review3 item-3, review4 item-3): the production
+    # distribution path is KDC export -> shared keytab_host_dir ->
+    # :ro mount at KEYTAB -> run_member startup. This image carries NO
+    # KDC binaries, so it never provisions a realm and never copies a
+    # keytab: the keytab arrives via the read-only mount, and the KDC is
+    # reached via KRB5_CONFIG. The two-container pod smoke in
+    # tools/build-tool-images.sh wires exactly that route (kdc container
+    # exports, samba container mounts :ro). Samba starts through the
+    # run_member正経路 (backgrounded; it execs smbd), never a duplicated
+    # inline startup sequence.
     [[ "${DXP4800_SAMBA_SMOKE:-}" == "1" ]] \
         || die "--smoke is destructive; set DXP4800_SAMBA_SMOKE=1 to allow it"
     [[ "$(id -u)" == "0" ]] || die "--smoke must run as root (the image user)"
@@ -329,34 +332,34 @@ smoke() {
     BAD_KEYTAB="${DXP4800_SAMBA_BAD_KEYTAB:-}"
     [[ -n "${KRB5_CONFIG:-}" ]] || die "smoke: KRB5_CONFIG is required (must point at the KDC)"
     [[ -f "${KRB5_CONFIG}" ]] || die "smoke: KRB5_CONFIG ${KRB5_CONFIG} is missing"
+    [[ -n "${BAD_KEYTAB}" ]] || die "smoke: DXP4800_SAMBA_BAD_KEYTAB is required (wrong-service cell, exported by the KDC side)"
+    [[ -s "${BAD_KEYTAB}" ]] || die "smoke: wrong-service keytab ${BAD_KEYTAB} is empty"
     export KRB5_CONFIG
     # Production keytab path: the file must already be mounted :ro from the
-    # shared keytab_host_dir. No staging, no cp simulation.
-    [[ -f "${KEYTAB}" ]] || die "smoke: service keytab ${KEYTAB} is missing (the KDC must export it first)"
-    [[ -s "${KEYTAB}" ]] || die "smoke: service keytab ${KEYTAB} is empty"
-    # Capture-then-grep (never `mount | grep -q`: SIGPIPE under pipefail).
-    _mounts="$(mount 2>/dev/null || true)"
-    if grep -qE " on ${KEYTAB} .*\\(ro" <<<"${_mounts}"; then
-        log "smoke: keytab is mounted read-only (production :ro mount proven)"
-    else
-        log "smoke: WARN: keytab ${KEYTAB} is not a read-only mount here (pod wires :ro; local runs may bind it)"
-    fi
+    # shared keytab_host_dir. No staging, no cp simulation (dead code
+    # removed: the image never copies keytabs).
+    assert_keytab_ro "${KEYTAB}"
     keytab_list="$(klist -k "${KEYTAB}" 2>/dev/null || true)"
     grep -q "cifs/${fqdn}@${realm}" <<<"${keytab_list}" \
         || die "smoke: distributed keytab lacks cifs/${fqdn} (KDC export did not arrive via the mount)"
     export realm domain="${domain:-SMOKE}" server_fqdn="${fqdn}" ntlm_auth="${ntlm_auth:-disabled}"
-    # Share + secrets for the throwaway session (same shape as production,
-    # but under the smoke port and tmp secrets file).
-    mkdir -p "${STATE_DIR}" "${STATE_DIR}/private" "${STATE_DIR}/lock" "${STATE_DIR}/cache" /srv/smoke-share
-    chmod 700 "${STATE_DIR}"
+    # Share for the throwaway session (same shape as production, but under
+    # the smoke port and tmp secrets file).
+    mkdir -p /srv/smoke-share
     chmod 755 /srv/smoke-share
-    require_site
-    load_secrets
-    detect_network
-    ensure_unix_accounts
-    chown smokeuser:smoke /srv/smoke-share
-    write_smb_conf
-    reconcile_passdb
+    export DXP4800_SAMBA_INTERFACES="${DXP4800_SAMBA_INTERFACES:-lo}"
+    export DXP4800_SAMBA_HOST_IP="${DXP4800_SAMBA_HOST_IP:-127.0.0.1}"
+    # Start Samba through the run_member正経路 (backgrounded subshell; it
+    # execs smbd). A duplicated inline startup would hide entrypoint drift.
+    ( run_member ) >"${tmp}/smbd.log" 2>&1 &
+    local smbd_pid=$!
+    local ok=0
+    for _ in $(seq 1 30); do
+        if grep -q ":${SMB_PORT} " <<<"$(ss -ltn 2>/dev/null)"; then ok=1; break; fi
+        kill -0 "${smbd_pid}" 2>/dev/null || break
+        sleep 1
+    done
+    (( ok == 1 )) || { cat "${tmp}/smbd.log" >&2; die "smoke: smbd did not bind :${SMB_PORT} via run_member"; }
 
     local ok=0
     for _ in $(seq 1 30); do
@@ -369,16 +372,6 @@ smoke() {
     (( ok == 1 )) || die "smoke: kinit failed (KDC not answering via ${KRB5_CONFIG})"
     tgt_list="$(klist)"
     grep -q "krbtgt/${realm}@${realm}" <<<"${tgt_list}" || die "smoke: no TGT after kinit"
-
-    smbd -s "${SMB_CONF}" --foreground --no-process-group --debug-stdout >"${tmp}/smbd.log" 2>&1 &
-    local smbd_pid=$!
-    ok=0
-    for _ in $(seq 1 30); do
-        if grep -q ":${SMB_PORT} " <<<"$(ss -ltn 2>/dev/null)"; then ok=1; break; fi
-        kill -0 "${smbd_pid}" 2>/dev/null || break
-        sleep 1
-    done
-    (( ok == 1 )) || { cat "${tmp}/smbd.log" >&2; die "smoke: smbd did not bind :${SMB_PORT}"; }
 
     smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb.out" 2>&1 \
         || { cat "${tmp}/smb.out" >&2; die "smoke: Kerberos SMB session failed"; }
@@ -395,10 +388,8 @@ smoke() {
         || { cat "${tmp}/ntlm.out" >&2; die "smoke: NTLM was refused for an unexpected reason"; }
 
     # Negative proofs on the production keytab path (loud failures, no
-    # silent success): missing, empty, and wrong-service keytabs. The
-    # wrong-service keytab is exported by the KDC side of the pod (this
-    # image has no ktadd); the pod passes it via BAD_KEYTAB.
-    cp -p "${KEYTAB}" "${tmp}/nas.keytab.good"
+    # silent success): missing and empty keytabs refuse loud through the
+    # run_member正経路.
     if (KEYTAB=/nonexistent/nas.keytab run_member) >/dev/null 2>&1; then
         die "smoke: run_member SUCCEEDED with a missing keytab (must be loud)"
     fi
@@ -408,25 +399,48 @@ smoke() {
         die "smoke: run_member SUCCEEDED with an empty keytab (must be loud)"
     fi
     log "smoke: empty keytab refused (loud failure proven)"
-    if [[ -n "${BAD_KEYTAB}" && -s "${BAD_KEYTAB}" ]]; then
-        cp -p "${BAD_KEYTAB}" "${KEYTAB}.badtest" 2>/dev/null || cp -p "${BAD_KEYTAB}" "${tmp}/bad.kt"
-        local bad_src="${BAD_KEYTAB}"
-        # Swap the mounted keytab content for the wrong-service test by
-        # overwriting through the mount source is impossible :ro, so prove
-        # the negative on a copy: the bad keytab must NOT list our service.
-        bad_list="$(klist -k "${bad_src}" 2>/dev/null || true)"
-        if grep -q "cifs/${fqdn}@${realm}" <<<"${bad_list}"; then
-            die "smoke: wrong-service keytab still lists cifs/${fqdn}"
-        fi
-        log "smoke: wrong-service keytab refused (lists no cifs/${fqdn})"
-    else
-        log "smoke: WARN: BAD_KEYTAB not provided; wrong-service cell skipped (pod always provides it)"
+
+    # Wrong-service cell: AUTHENTICATION failure proof (not a klist
+    # listing check). Restart the run_member正経路 against the
+    # KDC-exported wrong-service keytab and prove the Kerberos session
+    # FAILS; then restore the good keytab and prove it re-authenticates.
+    # No WARN skip: BAD_KEYTAB is required above.
+    kill "${smbd_pid}" 2>/dev/null || true
+    wait "${smbd_pid}" 2>/dev/null || true
+    GOOD_KEYTAB="${KEYTAB}"
+    GOOD_DXP_KEYTAB="${DXP4800_SAMBA_KEYTAB:-${KEYTAB}}"
+    KEYTAB="${BAD_KEYTAB}"
+    DXP4800_SAMBA_KEYTAB="${BAD_KEYTAB}"
+    ( run_member ) >"${tmp}/smbd-bad.log" 2>&1 &
+    smbd_pid=$!
+    ok=0
+    for _ in $(seq 1 30); do
+        if grep -q ":${SMB_PORT} " <<<"$(ss -ltn 2>/dev/null)"; then ok=1; break; fi
+        kill -0 "${smbd_pid}" 2>/dev/null || break
+        sleep 1
+    done
+    (( ok == 1 )) || { cat "${tmp}/smbd-bad.log" >&2; die "smoke: smbd did not bind :${SMB_PORT} with the wrong-service keytab"; }
+    if smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/badkt.out" 2>&1; then
+        die "smoke: Kerberos SMB SUCCEEDED with a wrong-service keytab (must fail authentication)"
     fi
-    # Restore proof: the good keytab still authenticates after the negatives.
-    cmp -s "${tmp}/nas.keytab.good" "${KEYTAB}" || die "smoke: keytab changed during negative proofs"
+    log "smoke: wrong-service keytab fails Kerberos authentication (proven, not listed)"
+    kill "${smbd_pid}" 2>/dev/null || true
+    wait "${smbd_pid}" 2>/dev/null || true
+    KEYTAB="${GOOD_KEYTAB}"
+    DXP4800_SAMBA_KEYTAB="${GOOD_DXP_KEYTAB}"
+    # Restore through the正経路 and prove re-authentication.
+    ( run_member ) >"${tmp}/smbd-restored.log" 2>&1 &
+    smbd_pid=$!
+    ok=0
+    for _ in $(seq 1 30); do
+        if grep -q ":${SMB_PORT} " <<<"$(ss -ltn 2>/dev/null)"; then ok=1; break; fi
+        kill -0 "${smbd_pid}" 2>/dev/null || break
+        sleep 1
+    done
+    (( ok == 1 )) || { cat "${tmp}/smbd-restored.log" >&2; die "smoke: smbd did not re-bind :${SMB_PORT} after keytab restore"; }
     smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb-restored.out" 2>&1 \
-        || { cat "${tmp}/smb-restored.out" >&2; die "smoke: Kerberos SMB failed after keytab negative proofs"; }
-    log "smoke: wrong-service keytab refused, good keytab re-authenticated"
+        || { cat "${tmp}/smb-restored.out" >&2; die "smoke: Kerberos SMB failed after keytab restore"; }
+    log "smoke: good keytab re-authenticated after the wrong-service failure"
 
     start_discovery
     sleep 2
@@ -437,6 +451,22 @@ smoke() {
     printf 'SMOKE-OK samba %s\n' "$(samba_version)"
 }
 
+# The :ro mount assertion (directory unit: mounts are directories, never
+# files). Dies loud when the keytab directory is not mounted read-only;
+# the negative test (mount removed) therefore fails the smoke instead of
+# silently passing. Capture-then-grep, never `mount | grep -q`.
+assert_keytab_ro() { # $1 = keytab path
+    local kt="$1" dir mounts
+    [[ -f "${kt}" ]] || die "smoke: service keytab ${kt} is missing (the KDC must export it first)"
+    [[ -s "${kt}" ]] || die "smoke: service keytab ${kt} is empty"
+    dir="$(dirname "${kt}")"
+    mounts="$(mount 2>/dev/null || true)"
+    if grep -qE " on ${dir} .*\\(ro[,)]" <<<"${mounts}"; then
+        log "smoke: keytab dir ${dir} is mounted read-only (production :ro mount proven)"
+    else
+        die "smoke: keytab dir ${dir} is not a read-only mount (production requires :ro; got: $(grep -E " on ${dir} " <<<"${mounts}" | head -n 1))"
+    fi
+}
 
 case "${1:-}" in
     --version|-V) samba_version ;;

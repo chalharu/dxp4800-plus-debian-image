@@ -184,6 +184,8 @@ EOF
         || { echo "error: KDC failed to export the wrong-service keytab" >&2; return 1; }
     [[ -s "${shared}/nas.bad" ]] || { echo "error: wrong-service keytab missing" >&2; return 1; }
     # Samba side: consume via the :ro production mount, KDC via KRB5_CONFIG.
+    # The entrypoint runs through run_member正経路 (backgrounded; execs
+    # smbd) — no duplicated inline startup.
     out="$("${BUILDER}" run --rm --pod "${pod}" \
         --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add NET_ADMIN \
         -v "${shared}:/etc/samba/keytab:ro" \
@@ -203,17 +205,74 @@ EOF
         -e DXP4800_SAMBA_BAD_KEYTAB=/etc/samba/keytab/nas.bad \
         "${samba_img}" --smoke 2>&1)" || rc=$?
     printf '%s\n' "${out}"
-    "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
-    rm -rf "${work}"
-    trap - RETURN
     if [[ "${rc}" -ne 0 ]]; then
         echo "error: samba pod smoke container exited ${rc} (output above)" >&2
+        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+        rm -rf "${work}"
+        trap - RETURN
         return 1
     fi
     case "${out}" in
-        *SMOKE-OK*) echo "smoke OK: ${samba_img} (production mount path via kdc pod)" ;;
-        *) echo "error: samba pod smoke failed (unexpected output above)" >&2; return 1 ;;
+        *SMOKE-OK*) : ;;
+        *) echo "error: samba pod smoke failed (unexpected output above)" >&2
+            "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+            rm -rf "${work}"
+            trap - RETURN
+            return 1 ;;
     esac
+    # Negative: the :ro assertion is effective (directory-unit search).
+    # The same smoke with the keytab on a writable (non-:ro) mount must
+    # FAIL loud instead of silently passing.
+    local neg_out="" neg_rc=0
+    neg_out="$("${BUILDER}" run --rm --pod "${pod}" \
+        --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add NET_ADMIN \
+        -v "${shared}:/tmp/keytab-rw" \
+        -v "${work}/krb5.conf:/tmp/samba-krb5.conf:ro" \
+        -v "${work}/samba.env:/run/secrets/samba.env:ro" \
+        -v "${work}/shares.conf:/etc/samba/smoke-shares.conf:ro" \
+        -e DXP4800_SAMBA_SMOKE=1 \
+        -e KRB5_CONFIG=/tmp/samba-krb5.conf \
+        -e realm="${realm}" -e domain=SMOKE -e server_fqdn="${fqdn}" \
+        -e ntlm_auth=disabled -e SMOKE_PASS="${pass}" \
+        -e DXP4800_SAMBA_CONF=/etc/samba/smb.conf \
+        -e DXP4800_SAMBA_KEYTAB=/tmp/keytab-rw/nas.keytab \
+        -e DXP4800_SAMBA_SHARES_CONF=/etc/samba/smoke-shares.conf \
+        -e DXP4800_SAMBA_SECRETS_FILE=/run/secrets/samba.env \
+        -e DXP4800_SAMBA_PORT=10445 \
+        -e DXP4800_SAMBA_INTERFACES=lo -e DXP4800_SAMBA_HOST_IP=127.0.0.1 \
+        -e DXP4800_SAMBA_BAD_KEYTAB=/tmp/keytab-rw/nas.bad \
+        "${samba_img}" --smoke 2>&1)" || neg_rc=$?
+    if [[ "${neg_rc}" -eq 0 ]]; then
+        printf '%s\n' "${neg_out}" >&2
+        echo "error: :ro assertion ineffective (writable keytab mount passed the smoke)" >&2
+        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+        rm -rf "${work}"
+        trap - RETURN
+        return 1
+    fi
+    if ! grep -q "not a read-only mount" <<<"${neg_out}"; then
+        printf '%s\n' "${neg_out}" >&2
+        echo "error: writable-mount negative failed for the wrong reason (want the :ro assertion)" >&2
+        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+        rm -rf "${work}"
+        trap - RETURN
+        return 1
+    fi
+    echo "negative OK: writable keytab mount refused by the :ro assertion"
+    # Review4 item-4: the samba image carries no Python interpreter
+    # (member needs no samba-tool). Prove it on the proven bytes.
+    if ! "${BUILDER}" run --rm --entrypoint sh "${samba_img}" -c 'test ! -e /usr/bin/python3 && test ! -e /usr/bin/python3.11 && test -z "$(ls /usr/bin/python* 2>/dev/null)"'; then
+        echo "error: python interpreter present in ${samba_img} (member must stay interpreter-free)" >&2
+        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+        rm -rf "${work}"
+        trap - RETURN
+        return 1
+    fi
+    echo "python OK: no interpreter in ${samba_img}"
+    "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+    rm -rf "${work}"
+    trap - RETURN
+    echo "smoke OK: ${samba_img} (production mount path via kdc pod + :ro negative)"
 }
 
 smoke_probe() {

@@ -263,10 +263,9 @@ jobs:
           # mdadm assembles the RAID1 ESP mirror in the md-bless QEMU test;
           # openssh-client drives the SSH login in the deployed-slot test.
           # python3 is HOST-only for the build steps below (mkosi.finalize
-          # runs on the host, not in the image). The image itself still
-          # carries /usr/bin/python3 only via Debian zfsutils-linux's
-          # hard dependency (removal needs a zfsutils repackage; open
-          # operator item, see mkosi.conf).
+          # runs on the host, not in the image). The image itself carries
+          # no python3 (zfsutils-linux is repackaged locally without the
+          # Depends; see builder/build.sh and mkosi.conf).
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y debian-archive-keyring systemd-ukify \
@@ -375,18 +374,29 @@ jobs:
           tar tzf "${TARBALL}" > /tmp/tar-list.txt
           echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
       - name: Assert no Python interpreter in the image (repackaged zfsutils)
-        # Review3 item-2: zfsutils-linux is repackaged locally (builder/
-        # build.sh) without the `python3` Depends and without the four
-        # optional stats helpers (arcstat/dbufstat/arc_summary/zilstat).
+        # Review3 item-2, review4 item-4: zfsutils-linux is repackaged
+        # locally (builder/build.sh, stanza SHA256/MD5/size-verified)
+        # without the `python3` Depends and without the four optional
+        # stats helpers (arcstat/dbufstat/arc_summary/zilstat).
         # Core zfs/zpool/zdb need no python (link + strings proof at repack
-        # time). Assert the interpreter is absent and refuse any staged .py
-        # service; prove the core ZFS tools are still present.
+        # time). Assert no python3* interpreter file anywhere, no stats
+        # helpers, and no staged .py service; prove core ZFS tools stay.
         run: |
           set -euo pipefail
-          if grep -qx './usr/bin/python3' /tmp/tar-list.txt; then
-            echo "error: /usr/bin/python3 present in the image (repack failed?)" >&2
+          if grep -E '^\./usr/bin/python3(\.[0-9]+)?$' /tmp/tar-list.txt; then
+            echo "error: python3* interpreter present in the image (repack failed?)" >&2
             exit 1
           fi
+          if grep -E '^\./usr/lib/python3' /tmp/tar-list.txt; then
+            echo "error: python3 lib tree present in the image (repack failed?)" >&2
+            exit 1
+          fi
+          for helper in ./usr/sbin/arcstat ./usr/sbin/dbufstat ./usr/bin/arc_summary ./usr/bin/zilstat; do
+            if grep -qx "${helper}" /tmp/tar-list.txt; then
+              echo "error: python stats helper ${helper} present after repack" >&2
+              exit 1
+            fi
+          done
           if grep -E '^\./usr/(libexec/dxp4800|share/dxp4800)/.*\.py$' /tmp/tar-list.txt; then
             echo "error: staged .py service in the image (Rust binaries only)" >&2
             exit 1
@@ -395,7 +405,7 @@ jobs:
             grep -qx "${tool}" /tmp/tar-list.txt \
               || { echo "error: missing core ZFS tool ${tool} after repack" >&2; exit 1; }
           done
-          echo "no /usr/bin/python3; no staged .py services; core zfs/zpool/zdb present"
+          echo "no python3*, no stats helpers, no staged .py; core zfs/zpool/zdb present"
       - name: Verify it87 sensor module in tarball
         # The tarball is the deployment payload: prove the image kernel
         # carries the pinned sensor module with depmod metadata, in exactly

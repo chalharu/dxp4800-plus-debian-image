@@ -4344,9 +4344,10 @@ fn pending_base_fallback_recorded() {
 
 #[test]
 fn pending_cleared_holds_until_mountpoints_effective() {
-    // Review3 item-1: release==running alone must not delete pending. The
-    // mountpoints-validated bake must be effective on the running slot
-    // first; before that the pending record is held.
+    // Review4 item-1: release==running alone must not delete pending, and
+    // a post-reboot missing bake must fail LOUD (never a masking
+    // re-stage). The mountpoints-validated bake must be effective on the
+    // running slot first.
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
     let mp = fx.tmp.join("mnt/not-yet-effective");
@@ -4371,14 +4372,27 @@ fn pending_cleared_holds_until_mountpoints_effective() {
     doc["base_image"]["release"] = json!("v0.1.0-alpha.12");
     doc["storage"]["mountpoints"] = json!([mp.to_string_lossy()]);
     let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
-    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert_ne!(code, 0, "post-reboot missing bake must fail loud: {stdout}{stderr}");
     assert!(
-        fx.state.join("pending-base.json").is_file(),
-        "pending must be held until the bake is effective on the running slot"
+        !fx.calls().contains("update-slot --slot auto"),
+        "a post-reboot missing bake must not be masked by a re-stage: {}",
+        fx.calls()
     );
     assert!(
-        stdout.contains("holding pending"),
-        "hold must be explicit: {stdout}"
+        fx.state.join("pending-base.json").is_file(),
+        "pending must be held (not cleared, not redeployed) on a loud bake failure"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = format!(
+        "{:?}",
+        rec.get("refused")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    );
+    assert!(
+        refused.contains("mountpoint"),
+        "loud failure must name the mountpoint bake: {refused}"
     );
 }
 
@@ -4730,6 +4744,63 @@ fn ntlm_opt_in_reaches_the_normal_notify_route() {
         rec.get("ntlm_notify").and_then(Value::as_str),
         Some("notify sent"),
         "opt-in receipt must record the dedicated notification: {rec}"
+    );
+}
+
+#[test]
+fn ntlm_opt_in_does_not_resend_on_no_change() {
+    // Review4 item-5: the dedicated NTLM mail fires on the opt-in switch
+    // only (samba generation changed), never on every no-change converge.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "ntlmv2-only",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.calls().contains("notify-send send"),
+        "opt-in switch must notify once: {}",
+        fx.calls()
+    );
+    // Second run: identical declaration, nothing changed -> silent.
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    assert!(
+        !fx.calls().contains("notify-send send"),
+        "no-change rerun must not resend the NTLM mail: {}",
+        fx.calls()
+    );
+    let rec2 = latest_receipt(&fx.state, "converge-*.json");
+    assert!(
+        rec2.get("ntlm_notify").is_none(),
+        "resent suppression must leave no ntlm_notify on a quiet rerun: {rec2}"
     );
 }
 
