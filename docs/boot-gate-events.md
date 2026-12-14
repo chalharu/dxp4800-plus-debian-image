@@ -29,7 +29,7 @@ One JSON object per line, keys sorted:
 | `pools` | object | Per configured pool: `{result, health}`. `result` is `already_imported`, `imported`, or `import_failed`; `health` is the `zpool list` health or `UNKNOWN`. `{}` when no POOLS are configured. |
 | `auto_reboot_scheduled` | bool | True when this failure arms the PID1 reboot (counted boot and AUTO_REBOOT=1). "Scheduled", not "done": an operator `systemctl stop` during the grace cancels the reboot after the record is written. |
 | `grace_secs` | int | The REBOOT_GRACE value in effect for this evaluation. |
-| `boot_id` | string\|null | `/proc/sys/kernel/random/boot_id` of the boot that wrote the record (null when unreadable). A consumer must match this to the live boot before treating a record as *this* boot's verdict; a pass from an earlier boot is stale. |
+| `boot_id` | string\|null | `/proc/sys/kernel/random/boot_id` of the boot that wrote the record (null when unreadable). A consumer must match this to the live boot before treating a record as *this* boot's verdict; a pass from an earlier boot is stale. `early-config` degraded/applied records (review2 item-6) carry the same field so the degraded signature is per-boot attributable. |
 
 Example (failing counted boot, pool missing; one line on the wire,
 wrapped here for readability):

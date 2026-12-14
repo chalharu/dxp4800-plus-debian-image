@@ -71,6 +71,12 @@ else
 fi
 
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+# Review2 item-6: per-boot attribution. boot-complete records carry
+# boot_id (dxp4800-json record-gate); early-config records historically
+# did not, so a boot_id-scoped consumer could never match the degraded
+# record to the live boot. Read it once here (null when unreadable, same
+# contract as the schema table).
+BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
 COPY_FAILS=0
 # Alpha.15 item-7: persist invisibility. user-persist holds the age key
 # plus secrets references, system-persist holds generations with
@@ -119,7 +125,9 @@ record_event() { # $1 = true|false (degraded), $2 = detail; $3 = generation over
     if [[ -z "${gen}" ]]; then
         [[ "${degraded}" == "true" ]] && gen="null" || gen="\"${GEN_NAME:-unknown}\""
     fi
-    local rec="{\"schema\": 1, \"ts\": \"${TS}\", \"result\": \"pass\", \"reason\": \"early-config: ${detail}\", \"source\": \"early-config\", \"degraded\": ${degraded}, \"generation\": ${gen}, \"pools\": {}}"
+    local boot_json="null"
+    [[ -n "${BOOT_ID:-}" ]] && boot_json="\"${BOOT_ID}\""
+    local rec="{\"schema\": 1, \"ts\": \"${TS}\", \"result\": \"pass\", \"reason\": \"early-config: ${detail}\", \"source\": \"early-config\", \"degraded\": ${degraded}, \"generation\": ${gen}, \"pools\": {}, \"boot_id\": ${boot_json}}"
     if [[ -d "${PERSIST}" ]]; then
         printf '%s\n' "${rec}" >> "${GATE_LOG}" 2>/dev/null || true
     fi

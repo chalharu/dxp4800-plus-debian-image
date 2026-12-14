@@ -87,6 +87,15 @@ grep -q "IMAGE=x" "${RUN}/dxp4800/services/dxp4800-smart-collect.env" || fail "h
 [[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify.env")" == "600" ]] || fail "happy: secret env mode"
 grep -q '"degraded": false' "${GATE_LOG}" || fail "happy: gate log flag"
 grep -q '"generation": "gen-aaa"' "${GATE_LOG}" || fail "happy: gate log gen"
+# Review2 item-6: the gate record is per-boot attributable (a boot_id-scoped
+# consumer must match it to the live boot, never to a stale boot's record).
+LIVE_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+if [[ -n "${LIVE_BOOT_ID}" ]]; then
+    grep -q "\"boot_id\": \"${LIVE_BOOT_ID}\"" "${GATE_LOG}" \
+        || fail "happy: gate log lacks this boot's boot_id"
+else
+    grep -q '"boot_id": null' "${GATE_LOG}" || fail "happy: gate log lacks null boot_id"
+fi
 
 # 2. generator links
 NORMAL="${TMP}/normal"

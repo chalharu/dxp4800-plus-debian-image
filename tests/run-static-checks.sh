@@ -1481,6 +1481,7 @@ check_grep() { # <file> <pattern> <label>
 check_grep rust/dxp4800-site/src/generate.rs 'DropCapability=ALL' "quadlets drop the default capability set (review2 item-2)"
 check_grep site-services/smart/smart-collect 'cap-drop ALL' "smart-collect drops defaults before adding declared caps (review2 item-2)"
 check_grep site-services/borg/borg-backup 'cap-drop ALL' "borg-backup drops defaults (review2 item-2)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '"boot_id": ' "early-config gate records carry boot_id for per-boot degraded attribution (review2 item-6)"
 check_grep installer/install.sh 'DEV1.*!=.*DEV2' "installer compares resolved devices (alias rejection)"
 check_grep installer/install.sh 'dxp4800-slog' "installer creates reserved p3 (dxp4800-slog)"
 check_grep installer/install.sh 'systemd-bootx64\.efi' "installer stages the bootloader binary path"
