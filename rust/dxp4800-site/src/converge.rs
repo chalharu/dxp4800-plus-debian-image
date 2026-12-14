@@ -797,17 +797,48 @@ fn converge(
         }
     }
     if pending_action == Some("cleared") {
-        note(
-            receipt,
-            &format!(
-                "base {} arrived (pending cleared)",
-                running.as_deref().unwrap_or("?")
-            ),
-        );
-        if !dry_run {
-            let _ = std::fs::remove_file(paths.state_dir.join(PENDING_BASE_FILE));
+        // Review3 item-1: pending is held until the mountpoints-validated
+        // bake is effective on the running slot. release==running alone must
+        // not delete it: before the reboot the running fs lacks the baked
+        // directories, and after the reboot they must be present.
+        let verify_cleared =
+            !allow_env() || std::env::var("DXP4800_VERIFY_MOUNTPOINTS").as_deref() == Ok("1");
+        let want_mps_cleared: Vec<String> = data
+            .pointer("/storage/mountpoints")
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let effective = !verify_cleared
+            || want_mps_cleared.is_empty()
+            || want_mps_cleared
+                .iter()
+                .all(|p| std::path::Path::new(p).is_dir());
+        if !effective {
+            let n = format!(
+                "base {} arrived but mountpoints not yet effective on the running slot (want {want_mps_cleared:?}); holding pending until the bake is effective",
+                running.as_deref().unwrap_or("?"),
+            );
+            log(&n);
+            note(receipt, &n);
+            pending_action = Some("waiting");
+        } else {
+            note(
+                receipt,
+                &format!(
+                    "base {} arrived (pending cleared)",
+                    running.as_deref().unwrap_or("?")
+                ),
+            );
+            if !dry_run {
+                let _ = std::fs::remove_file(paths.state_dir.join(PENDING_BASE_FILE));
+            }
+            pending_cleared = true;
         }
-        pending_cleared = true;
     } else if pending_action == Some("rejected") {
         let prelease = pending
             .as_ref()
@@ -940,7 +971,18 @@ fn converge(
         && !slot_mountpoints.is_empty()
         && !applied_mountpoints.is_empty()
         && applied_mountpoints != slot_mountpoints;
+    // Review3 item-1: before the reboot the running fs cannot have the
+    // baked directories (they live in the staged slot and become visible
+    // only after the reboot). When the same release is already staged with
+    // the same mountpoints, the missing-on-running-fs check must not force
+    // a re-stage: the pending record itself is the verified bake.
+    let already_staged = pending_action == Some("waiting")
+        && norm_release(Some(&want_release)) == norm_release(Some(&pending_release))
+        && pending_tz.as_deref() == data.pointer("/system/timezone").and_then(Value::as_str)
+        && pending_mp == slot_mountpoints
+        && norm_release(Some(&want_release)) != norm_release(running.as_deref());
     let mountpoints_missing = verify_mountpoints
+        && !already_staged
         && slot_mountpoints
             .iter()
             .any(|p| !std::path::Path::new(p).is_dir());
@@ -952,12 +994,7 @@ fn converge(
         log(&n);
         note(receipt, &n);
     }
-    if pending_action == Some("waiting")
-        && norm_release(Some(&want_release)) == norm_release(Some(&pending_release))
-        && pending_tz.as_deref() == data.pointer("/system/timezone").and_then(Value::as_str)
-        && pending_mp == slot_mountpoints
-        && norm_release(Some(&want_release)) != norm_release(running.as_deref())
-    {
+    if already_staged {
         let n = format!(
             "base {want_release} already staged (slot values unchanged; awaiting reboot; not re-fetching)"
         );
@@ -1241,6 +1278,7 @@ fn converge(
         &want_images,
         &running,
         pending_cleared,
+        already_staged,
         this_boot,
         &files,
         &fingerprint,
@@ -1277,6 +1315,7 @@ fn converge_apply(
     want_images: &BTreeMap<String, String>,
     running: &Option<String>,
     pending_cleared: bool,
+    mountpoints_hold: bool,
     this_boot: String,
     files: &crate::generate::GenFiles,
     fingerprint: &str,
@@ -1658,6 +1697,7 @@ fn converge_apply(
         want_images,
         running,
         pending_cleared,
+        mountpoints_hold,
         &this_boot,
         files,
         fingerprint,

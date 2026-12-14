@@ -4019,6 +4019,86 @@ fn mountpoints_only_change_forces_a_same_release_redeploy_and_verifies_the_skele
 }
 
 #[test]
+fn same_release_restage_before_reboot_does_not_redeploy_or_renotify() {
+    // Review3 item-1: after a stage, reboot comes later. The running fs
+    // still lacks the baked directories (they live in the staged slot).
+    // A second converge with the identical release must hold pending with
+    // base_action=none and no deploy_notify — never re-deploy/re-notify.
+    // The stub proves the production shape: it reports the skeleton
+    // verified WITHOUT creating the directory on the running fs (a stub
+    // that mkdirs the live fs would hide the regression).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mp = fx.tmp.join("mnt/staged-vol");
+    std::fs::remove_dir_all(&mp).ok();
+    assert!(!mp.is_dir());
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.99");
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_VERIFY_MOUNTPOINTS".into(), "1".into());
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    env.insert(
+        "DXP4800_RUNNING_RELEASE".into(),
+        "v0.1.0-alpha.13".into(),
+    );
+    write_stub(
+        &fx.bin.join("update-slot"),
+        &format!(
+            "echo \"update-slot $@\" >> \"{calls}\"\necho \"DXP4800_SKELETON_VERIFIED=${{MOUNTPOINT_DIRS}}\"\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.99");
+    doc["storage"]["mountpoints"] = json!([mp.to_string_lossy()]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.calls().contains("update-slot --slot auto --image"),
+        "first converge must stage the slot: {}",
+        fx.calls()
+    );
+    assert!(
+        fx.state.join("pending-base.json").is_file(),
+        "first converge must hold pending until the reboot"
+    );
+    assert!(
+        !mp.is_dir(),
+        "fixture must not create the running-fs directory (slot bake only)"
+    );
+    // Second converge: identical declaration, still before the reboot.
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    assert!(
+        stdout2.contains("already staged"),
+        "second converge must recognise the staged slot: {stdout2}"
+    );
+    assert!(
+        !fx.calls().contains("update-slot"),
+        "second converge must not re-stage the same release: {}",
+        fx.calls()
+    );
+    assert!(
+        fx.state.join("pending-base.json").is_file(),
+        "pending must be held until the mountpoints bake is effective"
+    );
+    let mut receipts: Vec<_> = std::fs::read_dir(fx.state.join("receipts"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    receipts.sort();
+    let body = std::fs::read_to_string(receipts.last().expect("receipt")).unwrap();
+    let rec: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rec["base_action"], json!("none"), "{body}");
+    assert!(
+        rec.get("deploy_notify").is_none(),
+        "already-staged must not re-notify: {body}"
+    );
+}
+
+#[test]
 fn missing_skeleton_without_updater_readback_fails_closed() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
@@ -4263,6 +4343,46 @@ fn pending_base_fallback_recorded() {
 }
 
 #[test]
+fn pending_cleared_holds_until_mountpoints_effective() {
+    // Review3 item-1: release==running alone must not delete pending. The
+    // mountpoints-validated bake must be effective on the running slot
+    // first; before that the pending record is held.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mp = fx.tmp.join("mnt/not-yet-effective");
+    std::fs::remove_dir_all(&mp).ok();
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_VERIFY_MOUNTPOINTS".into(), "1".into());
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    write_stub(
+        &fx.bin.join("update-slot"),
+        &format!(
+            "echo \"update-slot $@\" >> \"{calls}\"\necho \"DXP4800_SKELETON_VERIFIED=${{MOUNTPOINT_DIRS}}\"\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    let this_boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    std::fs::write(
+        fx.state.join("pending-base.json"),
+        json!({"release": "v0.1.0-alpha.12", "declaration_sha": "x".repeat(64), "boot_id": this_boot.trim(), "timezone": "Asia/Tokyo", "mountpoints": [mp.to_string_lossy()]}).to_string(),
+    )
+    .unwrap();
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.12");
+    doc["storage"]["mountpoints"] = json!([mp.to_string_lossy()]);
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.state.join("pending-base.json").is_file(),
+        "pending must be held until the bake is effective on the running slot"
+    );
+    assert!(
+        stdout.contains("holding pending"),
+        "hold must be explicit: {stdout}"
+    );
+}
+
+#[test]
 fn base_deploy_reboot_pending() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
@@ -4405,6 +4525,18 @@ fn long_running_app_renders_quadlet() {
             "{denied} must not be added:\n{body}"
         );
     }
+    // Review3 item-5: exact Add set (no more, no less).
+    let adds: Vec<&str> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("AddCapability="))
+        .collect();
+    let mut adds_sorted = adds.clone();
+    adds_sorted.sort_unstable();
+    assert_eq!(
+        adds_sorted,
+        vec!["DAC_OVERRIDE", "SYS_ADMIN"],
+        "iscsi Add set must equal capabilities_max exactly:\n{body}"
+    );
     assert!(
         fx.system
             .join(&gen_name)
@@ -4480,6 +4612,19 @@ fn samba_renders_smb_conf() {
             "{denied} must not be added to samba:\n{quad}"
         );
     }
+    // Review3 item-5: the Add set must equal the declaration exactly
+    // (no more, no less) — count the lines, not just substrings.
+    let adds: Vec<&str> = quad
+        .lines()
+        .filter_map(|l| l.strip_prefix("AddCapability="))
+        .collect();
+    let mut adds_sorted = adds.clone();
+    adds_sorted.sort_unstable();
+    assert_eq!(
+        adds_sorted,
+        vec!["CHOWN", "NET_ADMIN", "NET_BIND_SERVICE", "SETGID", "SETUID"],
+        "samba Add set must equal capabilities_max exactly:\n{quad}"
+    );
     assert!(!quad.contains("EnvironmentFile="), "{quad}");
     // out-of-range samba param fails loud.
     doc["apps"][2]["params"]["tm_user"] = json!("BAD USER!");
@@ -4530,6 +4675,61 @@ fn ntlm_opt_in_is_explicit_in_receipt() {
             .iter()
             .any(|n| n.as_str().unwrap_or("").contains("NTLM enabled")),
         "opt-in must be explicit in receipt notes: {body}"
+    );
+}
+
+#[test]
+fn ntlm_opt_in_reaches_the_normal_notify_route() {
+    // Review3 item-4: an app-param-only switch to ntlmv2-only (no slot
+    // redeploy) must still put "NTLM enabled" in a notification body via
+    // the normal route, as an explicit exception to silent success.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "ntlmv2-only",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        calls.contains("notify-send send"),
+        "NTLM opt-in must notify via the normal route: {calls}"
+    );
+    assert!(
+        calls.contains("NTLM enabled"),
+        "NTLM opt-in notification body must name the opt-in: {calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(rec["base_action"], json!("none"), "{rec}");
+    assert_eq!(
+        rec.get("ntlm_notify").and_then(Value::as_str),
+        Some("notify sent"),
+        "opt-in receipt must record the dedicated notification: {rec}"
     );
 }
 

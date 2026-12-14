@@ -542,6 +542,7 @@ pub(super) fn phase_zero(
     want_images: &BTreeMap<String, String>,
     _running: &Option<String>,
     pending_cleared: bool,
+    mountpoints_hold: bool,
     this_boot: &str,
     files: &crate::generate::GenFiles,
     fingerprint: &str,
@@ -1080,17 +1081,30 @@ pub(super) fn phase_zero(
             .filter(|p| !Path::new(p.as_str()).is_dir())
             .collect();
         if !missing.is_empty() {
-            fail!(
-                &format!(
-                    "declared mountpoint(s) absent from the running slot: {missing:?}; a sealed slot cannot create them (skeleton bake required)"
-                ),
-                "dxp4800 converge failed (mountpoint skeleton)"
+            if mountpoints_hold {
+                // Review3 item-1: the same release is already staged with
+                // the same verified mountpoints; the running fs cannot have
+                // them before the reboot. Hold, do not fail, do not redeploy.
+                note(
+                    receipt,
+                    &format!(
+                        "declared mountpoints {mountpoints:?} not yet effective on the running slot (staged bake pending reboot; holding)"
+                    ),
+                );
+            } else {
+                fail!(
+                    &format!(
+                        "declared mountpoint(s) absent from the running slot: {missing:?}; a sealed slot cannot create them (skeleton bake required)"
+                    ),
+                    "dxp4800 converge failed (mountpoint skeleton)"
+                );
+            }
+        } else {
+            note(
+                receipt,
+                "declared mountpoints exist in the running slot (skeleton read-back)",
             );
         }
-        note(
-            receipt,
-            "declared mountpoints exist in the running slot (skeleton read-back)",
-        );
     }
     {
         let mut state = Map::new();
@@ -1196,8 +1210,36 @@ pub(super) fn phase_zero(
             ),
         );
     }
+    // Review3 item-4: an app-param-only switch to ntlmv2-only (base_action
+    // none, so no deploy-stage mail) must still reach the normal notify
+    // route as an explicit exception to the silent-success policy.
+    if samba_ntlm_final != "disabled"
+        && base_action == "none"
+        && receipt.get("deploy_notify").is_none()
+    {
+        let ntlm_subject = "dxp4800 NTLM enabled (opt-in; Kerberos remains primary)";
+        let ntlm_body = format!(
+            "host: {host}\nevent: NTLM opt-in active\nsamba_ntlm_auth: {ntlm} (NTLM enabled opt-in; Kerberos remains primary)\nbase_action: none (app-param-only switch; no slot redeploy)\n",
+            host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string()),
+            ntlm = samba_ntlm_final,
+        );
+        let ntlm_notify = notify_summary(paths, ntlm_subject, &ntlm_body);
+        receipt.insert(
+            "ntlm_notify".to_string(),
+            Value::String(ntlm_notify.clone()),
+        );
+        note(
+            receipt,
+            &format!("NTLM opt-in notification sent ({ntlm_notify})"),
+        );
+    }
     // Review-1 item-6: a successful convergence is silent. Only failures,
-    // degraded results and the deploy-stage completion above notify.
+    // degraded results, the deploy-stage completion above, and the NTLM
+    // opt-in exception just above notify.
     let path = write_receipt(paths, &format!("converge-{stamp}.json"), receipt);
     log(&format!("converged (receipt {})", path.display()));
     0
