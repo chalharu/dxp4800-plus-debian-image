@@ -66,19 +66,21 @@
 # Two layers provide the reboot: (a) the image's emergency.service
 # drop-in queues a client-side reboot before sulogin starts (covers
 # every emergency shell, including host-side ones); (b) the
-# initrd-root-device.target FailureAction=reboot-force fires when the
-# target enters failed state — PID1 itself reboots with no exec to
-# skip and no job to lose, under a static name with no escaping. T2
-# proved the timeout isolation can reach emergency.service without
-# executing layer (a) (same initrd bytes echo+reboot under
+# initrd-root-device.target OnFailure=dxp4800-timeout-reboot.service
+# fires when the device wait expires — the debug serial proves
+# OnFailure triggers on the dependency result, where a FailureAction
+# would need a failed state that never comes — and the oneshot
+# reboots client-side with no manager job to lose. T2 proved the
+# timeout isolation can reach emergency.service without executing
+# layer (a) (same initrd bytes echo+reboot under
 # systemd.unit=emergency.target yet reach sulogin with neither on the
-# timeout path). A device-unit JobTimeoutAction was tried and
+# timeout path, because that boot pivots to the host before any
+# initrd emergency). A device-unit JobTimeoutAction was tried and
 # deliberately removed: the by-label device is legitimately absent on
 # raw/uncounted boots (nofail mounts), so a device-level action
-# reboots healthy machines — the target layer only fires when the
-# initrd root target itself fails. Layer (b) preempts the shell
-# entirely, so the timeout side asserts the QEMU exit plus the
-# absence of sulogin text rather than the echo.
+# reboots healthy machines. Layer (b) preempts the shell entirely,
+# so the timeout side asserts the QEMU exit plus the absence of
+# sulogin text rather than the echo.
 # The debug-timeout UKI adds systemd.log_target=console so the
 # manager's own drop-in/job/action lines reach serial (its debug is
 # journal-only by default and could never tell "not loaded" from
@@ -541,18 +543,27 @@ boot_side() { # $1 = label (control|lung-a|lung-b); $2 = first disk; $3 = second
     fi
     # --- alpha.15 item-1b target-layer proof (image carries it) ----------
     # Same fail-fast rule for the target-layer reboot: it fires on the
-    # failed initrd-root-device.target with no escaping involved, and
-    # the initrd copy is repacked from this same skeleton file. The
-    # device-unit layer was deliberately removed: the by-label device
-    # is legitimately absent on raw/uncounted boots (nofail mounts),
-    # so a device-level action overreaches — the target layer only
-    # fires when the initrd root target itself fails.
+    # failed initrd-root-device.target (OnFailure, which the debug
+    # serial proves triggers on the dependency result) with no escaping
+    # involved, and the initrd copies are repacked from these same
+    # skeleton files. The device-unit layer was deliberately removed:
+    # the by-label device is legitimately absent on raw/uncounted boots
+    # (nofail mounts), so a device-level action overreaches; a
+    # FailureAction was tried second and removed because the dependency
+    # result never enters the failed state it requires.
     local TTGT
     TTGT="$(ssh_guest "cat /usr/lib/systemd/system/initrd-root-device.target.d/10-dxp4800-timeout-reboot.conf 2>/dev/null" || true)"
-    if grep -q 'FailureAction=reboot-force' <<< "${TTGT}"; then
+    if grep -q 'OnFailure=dxp4800-timeout-reboot.service' <<< "${TTGT}"; then
         pass "${label}: target-layer timeout reboot present in the image (initrd repack source)"
     else
         fail "${label}: target-layer timeout reboot missing or stale in the image"
+    fi
+    local TSVC
+    TSVC="$(ssh_guest "cat /usr/lib/systemd/system/dxp4800-timeout-reboot.service 2>/dev/null" || true)"
+    if grep -q 'reboot --force --force' <<< "${TSVC}"; then
+        pass "${label}: timeout-reboot service present in the image (initrd repack source)"
+    else
+        fail "${label}: timeout-reboot service missing or stale in the image"
     fi
 
     local OPTS
@@ -967,14 +978,16 @@ boot_debug_timeout_path() { # $1 = broken disk (unmountable root)
     # sulogin still forked — so the drop-in never took effect on that
     # path; the manager-internal reason is journal-only and unreachable
     # from serial, which is why this scenario no longer greps for
-    # The structural fix is the initrd-root-device.target FailureAction
-    # (initrd-root-device.target.d): when the device wait expires the
-    # target enters failed state and PID1 itself reboots — no exec to
-    # skip, no manager job to lose, before any emergency shell exists.
-    # (A device-unit JobTimeoutAction was tried first and deliberately
-    # removed: the by-label device is legitimately absent on
-    # raw/uncounted boots, so a device-level action reboots healthy
-    # machines — the target layer only fires on initrd root failure.)
+    # The structural fix is the initrd-root-device.target OnFailure
+    # (initrd-root-device.target.d): the debug serial proves OnFailure
+    # triggers when the device wait expires (result 'dependency'),
+    # where a FailureAction would need a failed state that never comes.
+    # The OnFailure service reboots client-side with no manager job —
+    # before any emergency shell exists. (A device-unit JobTimeoutAction
+    # was tried first and deliberately removed: the by-label device is
+    # legitimately absent on raw/uncounted boots, so a device-level
+    # action reboots healthy machines. A FailureAction was tried second
+    # and removed for the dependency-state reason above.)
     # The timeout needle proves the broken-root path was reached; the
     # guest EXIT (not the echo) is the regression pin for the hang, and
     # the absence of sulogin text proves the wedge is gone rather than
