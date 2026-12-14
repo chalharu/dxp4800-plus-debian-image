@@ -1068,6 +1068,14 @@ boot_debug_timeout_path() { # $1 = broken disk (unmountable root)
     else
         pass "${label}: guest rebooted after the device timeout (unmanned timeout recovery)"
     fi
+    # Mechanism proof: the OnFailure oneshot echoes before it reboots.
+    # An exit without this line would mean something else rebooted the
+    # guest (or the serial lost it) — the layer is unproven either way.
+    if grep -qF "dxp4800: unmanned timeout reboot" "${SERIAL_LOG}" 2>/dev/null; then
+        pass "${label}: timeout-reboot service fired (audit trail on serial)"
+    else
+        fail "${label}: no timeout-reboot audit line on serial (rebooted, but not by the OnFailure service?)"
+    fi
     if grep -qF "${EMERGENCY_NEEDLE}" "${SERIAL_LOG}" 2>/dev/null \
         || grep -qF "${SULOGIN_NEEDLE}" "${SERIAL_LOG}" 2>/dev/null; then
         fail "${label}: emergency/sulogin text on the timeout path (locked prompt instead of reboot)"
