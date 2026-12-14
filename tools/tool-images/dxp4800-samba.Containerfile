@@ -11,13 +11,13 @@
 # installed (it is only a Recommends): the member server does not use
 # samba-tool, so this image carries no Python interpreter.
 #
-# Test-only KDC: krb5-kdc/krb5-admin-server are installed so the
-# build-time `--smoke` can provision a throwaway MIT realm and prove a
-# real Kerberos SMB session against this image's smbd. The production
-# entrypoint never starts a KDC; the production KDC is
-# dxp4800-kdc.Containerfile. (This is why the packages are in the final
-# layer rather than hidden in a build stage: the published image is the
-# image that was smoke-tested.)
+# No KDC binaries here (review3 item-3): krb5-kdc/krb5-admin-server live
+# only in dxp4800-kdc.Containerfile. This image consumes the KDC-exported
+# keytab via the read-only mount /etc/samba/keytab/nas.keytab and never
+# provisions a realm itself. The production distribution path
+# (KDC export -> shared keytab_host_dir -> :ro mount -> run_member) is
+# proven by the two-container pod smoke in tools/build-tool-images.sh,
+# not by an in-image ktadd.
 #
 # Least privilege (measured, review-1 item-9):
 #   - NET_BIND_SERVICE: 139/445 and mDNS 5353 are privileged ports.
@@ -42,8 +42,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         samba-common-bin=2:4.25.3+dfsg-1 \
         smbclient=2:4.25.3+dfsg-1 \
         krb5-user=1.22.3-1 \
-        krb5-kdc=1.22.3-1 \
-        krb5-admin-server=1.22.3-1 \
         avahi-daemon \
         avahi-utils \
         dbus \

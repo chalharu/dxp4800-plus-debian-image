@@ -113,6 +113,109 @@ ghcr_ref() {
 # The iscsi probe runs with the two production caps (the Quadlet grants
 # the same): targetcli takes its lockfile under /var/run, which needs
 # DAC_OVERRIDE for a non-root uid.
+# smoke_samba_via_kdc <samba-img>: production distribution path proof.
+# KDC container exports <shared>/nas.keytab (+ a wrong-service nas.bad),
+# samba container consumes it via the :ro mount at /etc/samba/keytab and
+# starts through run_member-equivalent steps, proving Kerberos success.
+# No ktadd/cp ever runs inside the samba image (it has no KDC binaries).
+smoke_samba_via_kdc() {
+    local samba_img="$1" kdc_img="localhost/dxp4800-kdc:1"
+    local out="" rc=0
+    # The matrix builds samba alone; build the kdc image on demand for the
+    # pod (same base pin, same builder flags as the normal path).
+    if ! "${BUILDER}" image exists "${kdc_img}" >/dev/null 2>&1; then
+        echo "==> building on-demand ${kdc_img} for the samba pod smoke"
+        "${BUILDER}" build --format docker -t "${kdc_img}" \
+            -f "${IMG_DIR}/dxp4800-kdc.Containerfile" "${IMG_DIR}"
+    fi
+    local work shared kdcstate pod kdc_name
+    work="$(mktemp -d)"
+    shared="${work}/shared"
+    kdcstate="${work}/kdcstate"
+    mkdir -p "${shared}" "${kdcstate}"
+    chmod 700 "${kdcstate}"
+    local realm="SMOKE.TEST" fqdn="nas.smoke.test" pass="Smoke-Test-Pass-9"
+    printf 'ACCOUNT_smokeuser=%s\nUID_smokeuser=3999\nGROUP_smoke=3998\nGROUPS_smokeuser=smoke\n' \
+        "${pass}" >"${work}/samba.env"
+    chmod 600 "${work}/samba.env"
+    cat >"${work}/krb5.conf" <<EOF
+[libdefaults]
+	default_realm = ${realm}
+	dns_lookup_realm = false
+	dns_lookup_kdc = false
+	rdns = false
+	forwardable = true
+[realms]
+	${realm} = {
+		kdc = 127.0.0.1:10088
+	}
+EOF
+    cat >"${work}/shares.conf" <<EOF
+[smoke]
+	path = /srv/smoke-share
+	read only = No
+	valid users = @smoke
+	vfs objects = fruit streams_xattr
+EOF
+    pod="$("${BUILDER}" pod create 2>&1)" || { echo "error: pod create failed (${pod})" >&2; rm -rf "${work}"; return 1; }
+    # shellcheck disable=SC2064
+    trap "rm -rf '${work}'; '${BUILDER}' pod rm -f '${pod}' >/dev/null 2>&1 || true" RETURN
+    kdc_name="kdc-${$}"
+    # KDC side of the production route: provision + export to the shared
+    # dir, then serve on the test port inside the pod network.
+    "${BUILDER}" run -d --pod "${pod}" --name "${kdc_name}" \
+        -v "${shared}:/keytab" -v "${kdcstate}:/var/lib/krb5kdc" \
+        -v "${work}/samba.env:/run/secrets/samba.env:ro" \
+        -e realm="${realm}" -e server_fqdn="${fqdn}" \
+        -e DXP4800_KDC_PORT=10088 \
+        --cap-drop ALL --cap-add NET_BIND_SERVICE \
+        "${kdc_img}" >/dev/null \
+        || { echo "error: kdc container failed to start" >&2; return 1; }
+    for _ in $(seq 1 30); do
+        if [[ -s "${shared}/nas.keytab" ]]; then break; fi
+        sleep 1
+    done
+    [[ -s "${shared}/nas.keytab" ]] \
+        || { echo "error: KDC did not export ${shared}/nas.keytab" >&2; "${BUILDER}" logs "${kdc_name}" 2>&1 | tail -20 >&2; return 1; }
+    # Wrong-service keytab for the negative cell, exported by the KDC side
+    # (the samba image has no ktadd to make one itself).
+    "${BUILDER}" exec "${kdc_name}" kadmin.local -q "addprinc -randkey cifs/wrong.smoke.test" >/dev/null 2>&1 || true
+    "${BUILDER}" exec "${kdc_name}" kadmin.local -q "ktadd -k /keytab/nas.bad -norandkey cifs/wrong.smoke.test" >/dev/null 2>&1 \
+        || { echo "error: KDC failed to export the wrong-service keytab" >&2; return 1; }
+    [[ -s "${shared}/nas.bad" ]] || { echo "error: wrong-service keytab missing" >&2; return 1; }
+    # Samba side: consume via the :ro production mount, KDC via KRB5_CONFIG.
+    out="$("${BUILDER}" run --rm --pod "${pod}" \
+        --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add NET_ADMIN \
+        -v "${shared}:/etc/samba/keytab:ro" \
+        -v "${work}/krb5.conf:/tmp/samba-krb5.conf:ro" \
+        -v "${work}/samba.env:/run/secrets/samba.env:ro" \
+        -v "${work}/shares.conf:/etc/samba/smoke-shares.conf:ro" \
+        -e DXP4800_SAMBA_SMOKE=1 \
+        -e KRB5_CONFIG=/tmp/samba-krb5.conf \
+        -e realm="${realm}" -e domain=SMOKE -e server_fqdn="${fqdn}" \
+        -e ntlm_auth=disabled -e SMOKE_PASS="${pass}" \
+        -e DXP4800_SAMBA_CONF=/etc/samba/smb.conf \
+        -e DXP4800_SAMBA_KEYTAB=/etc/samba/keytab/nas.keytab \
+        -e DXP4800_SAMBA_SHARES_CONF=/etc/samba/smoke-shares.conf \
+        -e DXP4800_SAMBA_SECRETS_FILE=/run/secrets/samba.env \
+        -e DXP4800_SAMBA_PORT=10445 \
+        -e DXP4800_SAMBA_INTERFACES=lo -e DXP4800_SAMBA_HOST_IP=127.0.0.1 \
+        -e DXP4800_SAMBA_BAD_KEYTAB=/etc/samba/keytab/nas.bad \
+        "${samba_img}" --smoke 2>&1)" || rc=$?
+    printf '%s\n' "${out}"
+    "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+    rm -rf "${work}"
+    trap - RETURN
+    if [[ "${rc}" -ne 0 ]]; then
+        echo "error: samba pod smoke container exited ${rc} (output above)" >&2
+        return 1
+    fi
+    case "${out}" in
+        *SMOKE-OK*) echo "smoke OK: ${samba_img} (production mount path via kdc pod)" ;;
+        *) echo "error: samba pod smoke failed (unexpected output above)" >&2; return 1 ;;
+    esac
+}
+
 smoke_probe() {
     local job="$1" img="$2" out="" rc=0
     local -a cap_args=()
@@ -132,10 +235,11 @@ smoke_probe() {
         borg)  out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" || rc=$? ;;
         iscsi) out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" targetcli --version 2>&1)" || rc=$? ;;
         samba)
-            # Throwaway MIT KDC + keytab + Kerberos-only SMB + NTLM
-            # refusal + fruit read/write + discovery; the guard keeps it
-            # off a live server.
-            out="$("${BUILDER}" run --rm "${cap_args[@]}" -e DXP4800_SAMBA_SMOKE=1 "${img}" --smoke 2>&1)" || rc=$?
+            # Production distribution path via the KDC pod (review3
+            # item-3): KDC export -> shared dir -> :ro mount -> run_member
+            # startup with Kerberos success; no in-image ktadd/cp.
+            smoke_samba_via_kdc "${img}"
+            return $?
             ;;
         kdc)
             # Throwaway realm + kinit + TGT + service keytab read-back.
@@ -199,7 +303,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
             smart) echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect smartctl)" ;;
             borg)  echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect borg)" ;;
             iscsi) echo "  [dry-run] ${BUILDER} run --rm --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN localhost/dxp4800-${job}:1 targetcli --version (expect targetcli; production caps for the lockfile)" ;;
-            samba) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add NET_ADMIN -e DXP4800_SAMBA_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (throwaway KDC + kinit + Kerberos SMB + NTLM refusal + discovery; expect SMOKE-OK)" ;;
+            samba) echo "  [dry-run] pod smoke: kdc container exports to shared dir, samba container consumes via :ro mount + KDC at 127.0.0.1:10088 (production distribution path; expect SMOKE-OK)" ;;
             kdc) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE -e DXP4800_KDC_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (throwaway realm + kinit + keytab; expect SMOKE-OK)" ;;
         esac
     done
