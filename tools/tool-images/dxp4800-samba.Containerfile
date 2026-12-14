@@ -55,11 +55,11 @@ RUN chmod 0755 /usr/local/sbin/dxp4800-samba-dc \
 # Samba's own privilege model: the DC runs as root inside the container
 # (the Debian samba-ad-dc unit has no User= either: the DC owns the KDC
 # keys, binds the AD ports and sets sysvol NT ACLs). This is an inherent
-# property of the workload, so the exception is recorded twice, both
-# reviewable: the app declaration's scan_waivers (canonical, rendered
-# into this repo's trivy gate) and the inline annotations below (for
-# scanners that cannot read the declarations).
-#trivy:ignore:AVD-DS-0002
+# property of the workload: the DS-0002 waiver lives in the repository
+# .trivyignore.yaml (path-scoped to this file; passed to the static gate
+# with --ignorefile), and the plain .trivyignore carries it to the shared
+# linter service, which cannot pass the YAML form. hadolint's own DL3002
+# exception is inline below.
 # hadolint ignore=DL3002
 USER 0
 EXPOSE 53 88 135 139 389 445 464 636 3268 3269

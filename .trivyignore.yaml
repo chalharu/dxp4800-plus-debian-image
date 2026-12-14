@@ -1,0 +1,12 @@
+# Path-scoped Trivy suppressions for this repository.
+#
+# Trivy's YAML ignore format is experimental and is NOT auto-loaded: the
+# static gate passes this file with --ignorefile, and the Containerfile
+# keeps the same exception as an inline `#trivy:ignore` annotation for
+# the shared linter service (which cannot read this file). Paths are
+# relative to the scan target (tools/tool-images/).
+misconfigurations:
+  - id: AVD-DS-0002
+    paths:
+      - "dxp4800-samba.Containerfile"
+    statement: "Samba AD DC needs root (KDC keys, AD ports, sysvol ACLs); no non-root DC exists"

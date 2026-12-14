@@ -136,8 +136,8 @@ jobs:
       # PM-13: the waiver mechanism lives in the declarations and IS used
       # here — the renderer output feeds the scan, so a future waiver takes
       # effect through review of the declaration diff, never a side file.
-      # (One declared waiver today: samba's root USER; the ignorefile
-      # carries it with the app + reason)
+      # (No image-CVE waivers today; the samba DS-0002 config waiver is
+      # path-scoped in the repo .trivyignore.yaml, not here)
       # and the scan runs clean by construction.)
       - name: Render waiver ignorefile from declarations (PM-13)
         if: env.SKIP_APP != '1'

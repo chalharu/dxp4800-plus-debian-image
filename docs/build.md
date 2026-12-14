@@ -136,12 +136,16 @@ reproduced with `capsh --drop=cap_sys_admin`), no devices, and
 `HEALTHCHECK NONE`
 because every observable is authenticated — its proof is the build-time
 smoke plus the Quadlet unit state.
-There is exactly one scanner exemption, and it is reviewed in the
-declaration: samba's `AVD-DS-0002` (root USER), because a Samba AD DC
-cannot run non-root upstream. The same exception is repeated as an
-inline annotation at the `USER 0` line for the shared linter service,
-which cannot read declarations. Otherwise the trivy posture scan passes
-clean by construction, and the same CI job additionally scans the
+There is exactly one scanner exemption, path-scoped in
+`/.trivyignore.yaml`: samba's `AVD-DS-0002` (root USER), because a
+Samba AD DC cannot run non-root upstream. The static gate passes the
+YAML ignore file explicitly (Trivy does not auto-load it); a plain
+`/.trivyignore` carries the same rule to the shared linter service,
+which cannot pass the YAML form, and the gate refuses any plain rule
+that is not path-scoped and reasoned in the YAML. hadolint's DL3002
+exception is inline in the Containerfile. Otherwise the trivy posture
+scan passes clean by construction, and the same CI job additionally
+scans the
 published tarballs for fixable HIGH/CRITICAL CVEs
 (`trivy image --input`, fail closed — bump `base.pin` or the apt pins
 and rebuild on red).

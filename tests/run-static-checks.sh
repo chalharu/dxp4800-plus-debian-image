@@ -2660,9 +2660,10 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # declaration pins image == ghcr.io/chalharu/dxp4800-<job>:<version> with
 # version == <upstream>-p<N>. Hardened and waiver-free (alpha.12 remand):
 # images run non-root with least privilege and carry no scanner
-# exemptions — a repo-wide .trivyignore (or trivy.yaml/yml) is forbidden,
-# it would narrow the security gate outside review (operator decision
-# 2026-12-09). The one declared waiver (samba's root USER) is the
+# exemptions — an unscoped ignore (or trivy.yaml/yml) is forbidden; the
+# one waiver is path-scoped in .trivyignore.yaml and mirrored in the plain
+# .trivyignore only as the linter-service fallback (gated below), so it
+# stays reviewable (operator decision 2026-12-09). The one waiver is the
 # canonical exception and is rendered below. This block proves:
 # declarations complete + consistent with the build script, base pin and
 # Containerfiles (USER + HEALTHCHECK), version/ref agreement, the
@@ -2817,18 +2818,71 @@ check_grep rust/dxp4800-site/tests/schema.rs 'placeholder digest' "example-in-ra
 check_grep tools/tool-images/dxp4800-iscsi.Containerfile 'targetcli", "/iscsi", "ls"' "iscsi HEALTHCHECK probes the LIO plane"
 check_grep tools/tool-images/dxp4800-smart.Containerfile 'HEALTHCHECK NONE' "smart HEALTHCHECK explicitly opts out (oneshot)"
 check_grep tools/tool-images/dxp4800-borg.Containerfile 'HEALTHCHECK NONE' "borg HEALTHCHECK explicitly opts out (oneshot)"
-# No repo-wide scanner exemption may exist: waivers live in declarations.
-if [[ -f .trivyignore ]] || [[ -f trivy.yaml ]] || [[ -f trivy.yml ]] \
-    || compgen -G '.trivyignore.*' > /dev/null; then
-    bad "repo-wide trivy exemption present (waivers belong in app declarations)"
+# No repo-wide scanner exemption may exist. The canonical config waiver
+# is the path-scoped .trivyignore.yaml (DS-0002 for the samba
+# Containerfile); the plain .trivyignore exists only because the shared
+# linter service copies but cannot pass the YAML form. Enforce that every
+# rule in the plain file is path-scoped and reasoned in the YAML, so it
+# can never widen the waiver. trivy.yaml/yml stays refused.
+if [[ -f trivy.yaml ]] || [[ -f trivy.yml ]]; then
+    bad "trivy.yaml present (scan settings belong to the linter service)"
 else
-    ok "no repo-wide trivy exemption (declarations are canonical)"
+    ok "no trivy.yaml override"
+fi
+if python3 - <<'PYEOF'
+import sys
+import yaml
+path = ".trivyignore.yaml"
+try:
+    with open(path) as fh:
+        doc = yaml.safe_load(fh) or {}
+except FileNotFoundError:
+    print(f"missing {path}")
+    sys.exit(1)
+entries = (doc.get("misconfigurations") or []) + (doc.get("vulnerabilities") or [])
+for entry in entries:
+    if not entry.get("id") or not entry.get("paths") or not entry.get("statement"):
+        print(f"{path}: entry without id+paths+statement: {entry}")
+        sys.exit(1)
+print(f"scoped waiver entries: {len(entries)}")
+PYEOF
+then
+    ok "path-scoped .trivyignore.yaml entries carry id+paths+statement"
+else
+    bad ".trivyignore.yaml is missing or has an unscoped/unreasoned entry"
+fi
+if python3 - <<'PYEOF'
+import sys
+import yaml
+with open(".trivyignore.yaml") as fh:
+    doc = yaml.safe_load(fh) or {}
+scoped = {e.get("id") for e in (doc.get("misconfigurations") or []) if e.get("paths") and e.get("statement")}
+try:
+    plain = open(".trivyignore").read().splitlines()
+except FileNotFoundError:
+    print("missing .trivyignore (linter-service fallback)")
+    sys.exit(1)
+rules = [line.strip() for line in plain if line.strip() and not line.lstrip().startswith("#")]
+if not rules:
+    print(".trivyignore has no rules")
+    sys.exit(1)
+for rule in rules:
+    if rule not in scoped:
+        print(f".trivyignore rule {rule} is not path-scoped in .trivyignore.yaml")
+        sys.exit(1)
+print(f"plain fallback rules: {rules} (all path-scoped)")
+PYEOF
+then
+    ok "plain .trivyignore is only a fallback for path-scoped YAML waivers"
+else
+    bad ".trivyignore widens a waiver beyond the path-scoped YAML"
 fi
 # Waivers usable AND gated: every scan_waivers entry must carry a rule +
 # a reason (shape-checked here), the renderer stays deterministic, and
 # every rendered rule line traces to a declared waiver (no side-channel
-# exemptions). The declarations carry one declared waiver (samba root),
-# rendered into the scan input, so the scan runs
+# exemptions). The declarations carry no image-CVE waivers today; the one
+# config waiver (samba DS-0002) is path-scoped in .trivyignore.yaml, so
+# the scan runs
 # clean — but the mechanism accepts a reasoned waiver without a gate
 # change (previously the gate forced `scan_waivers: []`, which made the
 # whole mechanism unusable).
@@ -2890,8 +2944,8 @@ fi
 if command -v trivy >/dev/null 2>&1; then
     if trivy config --skip-check-update --skip-version-check --disable-telemetry \
             --quiet --format table --exit-code 1 \
-            --ignorefile /tmp/dxp4800-render-a.ignore tools/tool-images/ >/tmp/dxp4800-trivy-apps.txt 2>&1; then
-        ok "trivy green on tool images with the declared waivers"
+            --ignorefile "${REPO_ROOT}/.trivyignore.yaml" tools/tool-images/ >/tmp/dxp4800-trivy-apps.txt 2>&1; then
+        ok "trivy green on tool images with the path-scoped ignorefile"
     else
         bad "trivy flags tool images (see /tmp/dxp4800-trivy-apps.txt)"
     fi

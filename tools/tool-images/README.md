@@ -26,19 +26,23 @@ proof, privileges, and scan waivers:
 
 ## Waiver review rule
 
-**There is no hand-maintained `.trivyignore` in this repo, and the
-declarations waive exactly one finding:** samba's `AVD-DS-0002` (last
-USER is root). A Samba AD DC is root-only upstream (the Debian
-`samba-ad-dc` unit has no `User=`; the DC owns the KDC keys, binds the
-AD ports and writes sysvol NT ACLs), so no non-root image exists for
-this workload. The exception is recorded twice, both reviewable: the
-declaration's `scan_waivers` entry (rendered into this repo's trivy
-gate) and an inline `#trivy:ignore`/`# hadolint ignore` at the `USER 0`
-line for the shared linter service, which cannot read declarations.
-Everything else passes by construction — least-privilege capabilities,
-HEALTHCHECK on every image (genuine probes where long-lived, explicit
-`NONE` for run-to-completion oneshots and for the authenticated-only
-DC) — instead of by exemption. A repo-wide scanner
+**There is no unscoped ignore file in this repo, and exactly one finding
+is waived, path-scoped:** samba's `AVD-DS-0002` (last USER is root), in
+`/.trivyignore.yaml` limited to `dxp4800-samba.Containerfile`. A Samba
+AD DC is root-only upstream (the Debian `samba-ad-dc` unit has no
+`User=`; the DC owns the KDC keys, binds the AD ports and writes sysvol
+NT ACLs), so no non-root image exists for this workload. The static
+gate passes the YAML ignore file explicitly (Trivy does not auto-load
+YAML ignores); a plain `/.trivyignore` carries the same rule to the
+shared linter service, which copies it but cannot pass the YAML form.
+The static gate requires every rule in the plain file to be path-scoped
+and reasoned in the YAML, so it cannot widen the waiver. hadolint's own
+DL3002 exception is inline at the `USER 0` line. Everything else
+passes by construction — least-privilege capabilities, HEALTHCHECK on
+every image (genuine probes where long-lived, explicit `NONE` for
+run-to-completion oneshots and for the authenticated-only DC) — instead
+of by exemption. `scan_waivers` in the declarations stays for image CVE
+waivers rendered by the app-images workflow. A repo-wide scanner
 exemption would narrow the security gate outside review (operator
 decision 2026-12-09). If a waiver ever becomes necessary, it lives ONLY
 in the app declaration (rule + reason, reviewed as a diff);

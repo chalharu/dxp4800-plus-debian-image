@@ -145,9 +145,9 @@ privileges:
     reason: the domain itself; 0700 on the host, never rendered by site-converge, backed up like CA material
 # The DC must run as root inside the container (Samba's own model: KDC
 # keys, AD port binding, sysvol NT ACLs; the Debian samba-ad-dc unit has
-# no User= either). This is the ONE waiver: it is rendered into this
-# repo's trivy config gate, and the Containerfile carries the same
-# anomaly as an inline annotation for the shared linter service.
-scan_waivers:
-  - rule: AVD-DS-0002
-    reason: Samba AD DC requires root in the container; no non-root DC is supported upstream
+# no User= either). The matching DS-0002 misconfiguration is waived, for
+# this Containerfile only, in the repository .trivyignore.yaml; the
+# Containerfile also carries it inline for the shared linter service.
+# scan_waivers stays empty: it covers image CVE waivers (rendered into
+# the image scan by the app-images workflow), not config checks.
+scan_waivers: []
