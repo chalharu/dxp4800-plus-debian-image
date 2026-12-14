@@ -86,18 +86,47 @@ that looks like a plaintext secret (fail-closed: nothing changes).
 | smart | job | none (devices/network/caps fixed; thresholds under `maintenance.smart`) |
 | iscsi | service | none (zvol path, user, exec, network fixed; IQN/ACL/CHAP via `secrets_ref`) |
 | borg | job | `source_dirs` (string-list under `/mnt/`) |
-| samba | service (example) | `workgroup`, `server_string`, `share_host_path`, `share_guest_path`, `share_users`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size` |
+| samba | service | `realm`, `domain`, `server_fqdn`, `dns_forwarder`, `ntlm_auth`, `state_host_path`, `share_host_path`, `share_guest_path`, `share_users`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size` |
 
 Real host paths enter as param VALUES (e.g. `share_host_path:
 /mnt/tank/share`), never as raw `Volume=` strings — the generator
 renders `Volume=` from the declaration template + the validated path.
-Guest paths, ports (`445:445 139:139`), user and the smb.conf template
-are fixed in the declaration.
+Guest paths, the AD listen surface (host network: 53/88/135/139/389/
+445/464/636/3268/3269), the user (root inside the DC's container) and
+the share template are fixed in the declaration.
 
 App-specific rendering (fail-closed when the app is enabled):
 
-- samba renders `samba/smb.conf` from `site-services/samba/smb.conf.tmpl`
-  with the validated params; any leftover `@SMB_*@` aborts.
+- samba renders `samba/dxp4800-shares.conf` from
+  `site-services/samba/shares.conf.tmpl` with the validated share
+  params; any leftover `@SMB_*@` aborts. The AD `smb.conf` itself is
+  generated once inside the DC state volume (the entrypoint includes
+  the rendered shares file), so YAML never carries authentication or
+  AD internals. Accounts come from the decrypted `samba.env`
+  (`ACCOUNT_`/`UID_`/`GROUP_`/`GROUPS_` + `SAMBA_ADMIN_PASS`); the file
+  is mounted read-only because usernames such as `tm-user` contain a
+  dash that systemd's `EnvironmentFile` cannot export.
+
+### Samba AD DC (Local KDC) — operational prerequisites
+
+`samba` is a Samba 4 AD DC, not a standalone file server: the NAS is the
+KDC/LDAP/DNS for the realm and serves the shares from the same DC.
+
+- `realm` / `domain` / `server_fqdn` are baked into the domain database
+  at the one-time provision and cannot change without wiping
+  `state_host_path`. The entrypoint refuses a mismatching state volume.
+- Kerberos is the only SMB authentication by default
+  (`ntlm_auth: disabled`). Domain clients must obtain a TGT (macOS: bind
+  to the AD, or `kinit`) — password-only clients such as iOS
+  Files.app need `ntlm_auth: ntlmv2-only`, which the site can set
+  explicitly. NTLMv1 is never accepted.
+- Clients must use the NAS as their DNS (DHCP or manual) so the AD SRV
+  records resolve; Samba's internal DNS answers the realm on the LAN
+  address (systemd-resolved keeps 127.0.0.53).
+- `state_host_path` is the domain: ZFS snapshots + `samba-tool domain
+  backup` are the backup plan. Losing it loses every joined client.
+- avahi (Finder) and wsdd2 (Windows) advertise the share automatically;
+  Time Machine uses the `TimeMachine` share with the fruit VFS.
 - iscsi mounts the in-image `/usr/libexec/dxp4800/iscsi-apply` as
   `/apply.sh` (entrypoint versions with the OS release, not the tool
   image); LIO secrets come from the decrypted `iscsi.env`.

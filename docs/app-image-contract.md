@@ -19,13 +19,16 @@ Two models, declared per app in `dxp4800-<name>.app.yaml` (`model:`):
 - `service` — long-running daemon holding a Quadlet unit.
   Declares its listen surface (`ports:`) and probe (`healthcheck:`).
   Examples: `iscsi` (kernel LIO, host network, no published ports),
-  `samba` (SMB, publishes 445/139).
+  `samba` (AD DC + SMB, host network so the KDC/LDAP/DNS ports are
+  reachable untranslated; no `PublishPort=`).
 
 A `job` MUST NOT gain ports or a listener; a `service` MUST declare
 every listen port and a genuine probe (or `none` with a reason when the
 kernel, not the process, is the data plane — iscsi documents this —
-or when no in-container probe endpoint exists — samba documents this
-in its declaration).
+or when every observable is authenticated (LDAP/Kerberos/SMB) so a
+TCP/pid probe would assert nothing — samba documents this, and proves
+the stack with a build-time `--smoke` that provisions a throwaway
+domain and runs kinit + a Kerberos-only SMB session).
 
 ## 2. Declaration (`*.app.yaml`) — what the app side owns
 
@@ -35,12 +38,12 @@ Each `tools/tool-images/dxp4800-<name>.app.yaml` declares:
 | --- | --- |
 | `app` / `version` / `image` / `containerfile` / `base_pin` | identity (GHCR ref `<upstream>-p<patch>`) |
 | `model` | `job` or `service` |
-| `user` | numeric uid the image runs as (non-root; `USER <uid>` in the Containerfile, verified by CI) |
+| `user` | numeric uid the image runs as (`USER <uid>` in the Containerfile, verified by CI; non-root except where the app’s own model requires root inside the container — samba’s AD DC owns the KDC keys and binds the AD ports) |
 | `capabilities_max` | closed upper bound; the runtime grants a subset, never more; `ALL` forbidden |
 | `network` | `{ allow: [...], default: ... }` — fixed set (e.g. smart `[none]`, borg/iscsi/samba `[host]`); the site does NOT choose |
 | `devices` | `{ patterns: [...] }` — fixed host-enumerated globs (smart by-id); the site does NOT list devices |
 | `volumes` | fixed mount templates with `{{param}}` holes (paths come from site params, never raw volume strings) |
-| `ports` | (service only) fixed `PublishPort=` lines |
+| `ports` | (service only) fixed `PublishPort=` lines; empty for host-network services (samba: the AD ports are documented in `privileges`) |
 | `params` | changeable parameters (see §3) — the ONLY site-overridable surface |
 | `healthcheck` | `none` (job) or exec probe (service) |
 | `smoke` | `{ run, expect }` harmless in-image probe + optional `smoke_caps`; CI executes it on build AND on the reloaded tarball |
@@ -127,11 +130,16 @@ Per-app params (alpha.13):
   are fixed by contract; IQN/ACL/CHAP arrive via `secrets_ref`).
 - `borg` (job): `source_dirs` (string-list, each `^/mnt/[A-Za-z0-9_./-]+$`,
   default `[/mnt/tank/backup-src /mnt/tank/containers-data]`).
-- `samba` (service, example): `workgroup` (pattern `^[A-Z0-9_.-]{1,15}$`),
-  `server_string` (hostname-ish), `share_host_path` + `tm_host_path`
-  (each `^/mnt/[A-Za-z0-9_./-]+$`), `share_users` (pattern),
-  `tm_user`, `tm_max_size` (pattern `^[0-9]+[GMKT]$`).
-  Guest paths, ports, user and smb.conf template are fixed.
+- `samba` (service): `realm` / `domain` / `server_fqdn` (immutable AD
+  identity), `dns_forwarder`, `ntlm_auth` (`disabled`|`ntlmv2-only`),
+  `state_host_path` (the AD state volume; holds the KDC keys),
+  `share_host_path` + `tm_host_path` (each `^/mnt/[A-Za-z0-9_./-]+$`),
+  `share_users` (pattern), `tm_user`, `tm_max_size`
+  (pattern `^[0-9]+[GMKT]$`). Guest paths, the AD listen surface, the
+  user and the share template are fixed. Accounts and
+  `SAMBA_ADMIN_PASS` arrive via `secrets_ref`; the decrypted file is
+  mounted read-only and parsed by the entrypoint (dashed usernames
+  cannot be exported by `EnvironmentFile`).
 
 ## 5. Generation (Quadlet / oneshot env)
 
@@ -147,19 +155,21 @@ The converger renders ONLY from declaration + validated site params:
 - job: `services/<svc>.env` — `IMAGE`, `NETWORK`/`DEV_GLOBS`/`CAPS`
   from the declaration, thresholds from `maintenance.*`, `STATE_DIR`
   fixed, plus validated params.
-- samba additionally renders `samba/smb.conf` from the template with
-  the validated params (leftover placeholder = fail-closed).
+- samba additionally renders `samba/dxp4800-shares.conf` from the
+  template with the validated share params (leftover placeholder =
+  fail-closed); the AD `smb.conf` is provisioned into the state volume
+  by the image entrypoint and includes that file.
 
 ## 6. CI enforcement
 
 - Declaration↔image consistency: the app-images workflow asserts the
   built image `USER` equals the declaration `user`, the smoke probe
   passes (with `smoke_caps` when declared), and the healthcheck
-  metadata survived the build (docker format). Mirrored images
-  (samba) are asserted the same way by the mirror job: pull by the
-  pinned digest (a tag float can never slip in), image `USER` equals
-  the declaration `user`, the version probe answers, and trivy scans
-  the pulled bytes with the declaration waivers.
+  metadata survived the build (docker format). samba’s smoke is the
+  destructive `--smoke`: provision a throwaway AD domain inside the
+  build container, then prove kinit, a Kerberos-only SMB session and
+  NTLM refusal (`SMOKE-OK`). Trivy scans the saved tarball before it
+  is pushed, with the declaration waivers.
 - Example in-range: the static gate validates
   `config/site.yaml.example` `apps[].params` against the declarations
   (unknown key / out-of-range / secret-like = FAIL).
@@ -174,17 +184,16 @@ The converger renders ONLY from declaration + validated site params:
 ## 7. Naming, distribution, logs, metadata
 
 - Naming: the image repo is `ghcr.io/chalharu/dxp4800-<app>` for every
-  app (built, mirrored, or stub); tags are `<upstream>-p<patch>` for
+  app (built or stub); tags are `<upstream>-p<patch>` for
   built images (`smart 7.4-p0`, `iscsi 2.1.53-p0`, `borg 1.4.0-p0`),
-  `<upstream-version>-p<patch>` for mirrors (`samba 4.23.8-p0` tracks
-  the mirrored Samba), and `0.0.0-p0` for declared-only placeholders
+  `<upstream-version>-p<patch>` (samba `4.25.3-p0` tracks the Samba
+  release), and `0.0.0-p0` for declared-only placeholders
   (versitygw stub). A rename needs a declaration change (which the
   schema gate pins), never a site edit.
 - Distribution: built images publish to public GHCR via the
-  app-images workflow (tag + digest; the site pins the digest).
-  Mirrored images (samba) publish through the same workflow's mirror
-  job: pull the pinned upstream digest, scan, push the exact bytes,
-  record the digest — the site pins that digest before enabling.
+  app-images workflow (tag + digest; the site pins the digest). samba
+  is a normal built image (Debian forky base, `base-forky.pin`); there
+  are no mirrored images anymore, so the old mirror job is gone.
 - Logs: every converge decision lands in
   `/persist/dxp4800-converge/receipts/` (ok / failed / invalid /
   paused / quiet no-change / unit-failed). The monthly report

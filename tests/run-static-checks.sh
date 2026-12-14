@@ -27,6 +27,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
             tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh \
+            tools/tool-images/dxp4800-samba-dc.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
@@ -2628,8 +2629,13 @@ check_grep .github/workflows/app-images.yml 'matrix:' "app-images workflow build
 check_grep .github/workflows/app-images.yml 'packages: write' "app-images workflow can push to GHCR"
 check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
-check_grep .github/workflows/app-images.yml 'mirror-samba' "app-images workflow mirrors samba by pinned digest (alpha.15 item-7)"
-check_grep tools/tool-images/dxp4800-samba.app.yaml 'digest: sha256:' "samba declaration pins the upstream digest (alpha.15 item-7)"
+check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba\]' "app-images builds samba as a normal app image (the mirror job is gone)"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.3)"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba-ad-dc=2:4.25.3' "samba Containerfile pins the AD DC suite exactly"
+check_grep tools/tool-images/base-forky.pin 'forky-slim@sha256:' "forky base pin is digest-anchored"
+check_grep tools/tool-images/dxp4800-samba-dc.sh 'ntlm auth' "entrypoint manages the NTLM policy explicitly"
+check_grep tools/tool-images/dxp4800-samba-dc.sh 'samba-tool domain provision' "entrypoint provisions the AD domain"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'expect: "SMOKE-OK"' "samba declares the provision/kinit/Kerberos smoke"
 check_grep .github/workflows/app-images.yml 'ignore-unfixed' "app vuln gate blocks fixable HIGH/CRITICAL"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop"
 check_grep .github/workflows/ci.yml 'qemu-gitops' "publish waits for the GitOps loop"
@@ -2721,16 +2727,43 @@ for tool_job in ${BUILT_JOBS}; do
         bad "declared smoke not found in build probes: ${tool_job}"
     fi
 done
-# Declaration <-> Containerfile relation: three built images (bijection)
-# plus two declared-only apps (samba example, versitygw stub).
-if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 3 \
+# Declaration <-> Containerfile relation: four built images (bijection)
+# plus one declared-only app (versitygw stub).
+if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 4 \
     && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 5 ]]; then
-    ok "three Containerfiles, five declarations (3 built + samba + versitygw)"
+    ok "four Containerfiles, five declarations (4 built + versitygw)"
 else
-    bad "Containerfile/declaration count broke (want 3 Containerfiles + 5 declarations)"
+    bad "Containerfile/declaration count broke (want 4 Containerfiles + 5 declarations)"
 fi
+# samba is a built AD DC, not a mirror: root-in-container by Samba's own
+# model, explicit NONE probe, exact suite pin, and the destructive smoke
+# wired into the build script.
+SAMBA_DECL="tools/tool-images/dxp4800-samba.app.yaml"
+SAMBA_CF="tools/tool-images/dxp4800-samba.Containerfile"
+if grep -qE '^version: 4\.2[0-9]+\.[0-9]+-p[0-9]+$' "${SAMBA_DECL}" \
+    && grep -qE '^containerfile: dxp4800-samba\.Containerfile$' "${SAMBA_DECL}" \
+    && grep -qE '^base_pin: base-forky\.pin$' "${SAMBA_DECL}" \
+    && grep -qE '^user: 0$' "${SAMBA_DECL}" \
+    && grep -qE '^USER 0$' "${SAMBA_CF}" \
+    && grep -qE '^HEALTHCHECK NONE$' "${SAMBA_CF}" \
+    && grep -qF 'samba-ad-dc=2:4.25.3' "${SAMBA_CF}" \
+    && grep -qF 'DXP4800_SAMBA_SMOKE=1' tools/build-tool-images.sh \
+    && grep -qF '*SMOKE-OK*)' tools/build-tool-images.sh; then
+    ok "samba is a built AD DC (forky base, root by model, smoke proven)"
+else
+    bad "samba declaration/Containerfile/build wiring is incomplete"
+fi
+if [[ "$(grep -E '^FROM ' tools/tool-images/dxp4800-samba.Containerfile)" \
+    == "FROM $(grep -E '^DEBIAN_FORKY_IMAGE=' tools/tool-images/base-forky.pin | cut -d= -f2)" ]]; then
+    ok "samba Containerfile FROM equals the forky base pin"
+else
+    bad "samba Containerfile FROM does not equal base-forky.pin"
+fi
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'sha256sum -c' "wsdd2 deb is hash-verified before install"
+check_grep tools/tool-images/dxp4800-samba-dc.sh 'GROUPS_' "entrypoint parses the GROUPS_ contract (dashed usernames included)"
 # Declared-only apps carry the contract without a local build.
-for tool_job in samba versitygw; do
+DECLARED_ONLY_JOBS="versitygw"
+for tool_job in ${DECLARED_ONLY_JOBS}; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     if [[ -f "${decl}" ]] \
         && grep -qE "^app: ${tool_job}$" "${decl}" \
@@ -2752,7 +2785,7 @@ else
     bad "versitygw stub lacks the disable pin (enableable: false)"
 fi
 if grep -qE "^healthcheck: none$" tools/tool-images/dxp4800-samba.app.yaml \
-    && grep -q "no-container-probe\|no in-container.*probe\|deliberate" \
+    && grep -qiE "no-container-probe|no in-container.*probe|deliberate" \
         tools/tool-images/dxp4800-samba.app.yaml; then
     ok "samba healthcheck:none carries its reason"
 else

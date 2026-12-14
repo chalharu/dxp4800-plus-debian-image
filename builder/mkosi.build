@@ -86,7 +86,7 @@ for decl in "${SITE_STAGED}"/tools/tool-images/dxp4800-*.app.yaml; do
     [[ -f "${decl}" ]] || { echo "mkosi.build(site): missing ${decl}" >&2; exit 1; }
     cp "${decl}" "${SITE_LIB}/app-declarations/"
 done
-cp "${SITE_STAGED}/site-services/samba/smb.conf.tmpl" "${SITE_LIB}/smb.conf.tmpl"
+cp "${SITE_STAGED}/site-services/samba/shares.conf.tmpl" "${SITE_LIB}/shares.conf.tmpl"
 for script in \
     smart/smart-collect borg/borg-backup iscsi/iscsi-apply \
     scrub/scrub-run snapshot/snapshot maint/tempmon led/led-policy \

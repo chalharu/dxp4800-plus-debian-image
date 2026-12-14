@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# Build, smoke-test and save the tool images (smart/iscsi/borg).
+# Build, smoke-test and save the tool images (smart/iscsi/borg/samba).
 #
 # Usage:
 #   tools/build-tool-images.sh [--version X.Y.Z[-suffix]] [--output-dir DIR]
 #                              [--builder podman|docker] [--roundtrip] [--dry-run]
-#                              [--only smart|iscsi|borg] [--push]
+#                              [--only smart|iscsi|borg|samba] [--push]
 #
-# The three Containerfiles live next to this script (tools/tool-images/);
-# their shared base pin (base.pin) is the digest anchor. Tags stay the
+# The Containerfiles live next to this script (tools/tool-images/); the
+# shared base pin (base.pin) is the digest anchor, except samba, which
+# tracks Samba 4.25.3 from Debian forky and therefore pins base-forky.pin. Tags stay the
 # consumer contract (localhost/dxp4800-<job>:1). Each image is smoke-tested
 # by running a harmless probe INSIDE the image (smartctl/borg --version,
-# targetcli --version — never a daemon, never a network peer), then saved
+# targetcli --version, samba's provisioned-domain self-test — never a
+# network peer beyond the image's own loopback), then saved
 # with `podman save` + deterministic gzip to
 #   <output-dir>/dxp4800-tool-<job>_<version>.tar.gz
-# plus a SHA256SUMS.tools covering exactly those three tarballs. Images
+# plus a SHA256SUMS.tools covering exactly those tarballs. Images
 # build in docker format (podman drops HEALTHCHECK silently for OCI,
 # which would void the genuine iscsi probe); healthcheck_kept proves the
 # metadata survived, and the smoke runs as the image USER (a probe that
@@ -92,11 +94,11 @@ case "${BUILDER}" in
     *) echo "error: --builder must be podman or docker" >&2; exit 2 ;;
 esac
 
-JOBS="smart iscsi borg"
+JOBS="smart iscsi borg samba"
 if [[ -n "${ONLY}" ]]; then
     case "${ONLY}" in
-        smart|iscsi|borg) JOBS="${ONLY}" ;;
-        *) echo "error: --only must be smart, iscsi or borg" >&2; exit 2 ;;
+        smart|iscsi|borg|samba) JOBS="${ONLY}" ;;
+        *) echo "error: --only must be smart, iscsi, borg or samba" >&2; exit 2 ;;
     esac
 fi
 
@@ -119,6 +121,12 @@ smoke_probe() {
         smart) out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" || rc=$? ;;
         borg)  out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" || rc=$? ;;
         iscsi) out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" targetcli --version 2>&1)" || rc=$? ;;
+        samba)
+            # Provisions a throwaway AD domain inside this throwaway
+            # container and proves kinit + Kerberos-only SMB + NTLM
+            # refusal; the guard env keeps it off a live DC.
+            out="$("${BUILDER}" run --rm -e DXP4800_SAMBA_SMOKE=1 "${img}" --smoke 2>&1)" || rc=$?
+            ;;
     esac
     printf '%s\n' "${out}"
     if [[ "${rc}" -ne 0 ]]; then
@@ -129,6 +137,7 @@ smoke_probe() {
         smart:*smartctl*) : ;;
         borg:*borg*) : ;;
         iscsi:*targetcli*) : ;;
+        samba:*SMOKE-OK*) : ;;
         *) echo "error: smoke probe failed for ${img} (unexpected output above)" >&2; return 1 ;;
     esac
     echo "smoke OK: ${img}"
@@ -144,7 +153,7 @@ healthcheck_kept() {
     local job="$1" img="$2" inspect=""
     inspect="$("${BUILDER}" image inspect "${img}" 2>/dev/null || echo "")"
     case "${job}" in
-        smart|borg)
+        smart|borg|samba)
             # explicit NONE: nothing to preserve
             echo "healthcheck: ${img} -> NONE by design (oneshot)"
             ;;
@@ -175,6 +184,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
             smart) echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect smartctl)" ;;
             borg)  echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect borg)" ;;
             iscsi) echo "  [dry-run] ${BUILDER} run --rm --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN localhost/dxp4800-${job}:1 targetcli --version (expect targetcli; production caps for the lockfile)" ;;
+            samba) echo "  [dry-run] ${BUILDER} run --rm -e DXP4800_SAMBA_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (provision + kinit + Kerberos SMB + NTLM refusal; expect SMOKE-OK)" ;;
         esac
     done
     if [[ "${PUSH}" -eq 1 ]]; then
@@ -199,13 +209,23 @@ fi
 # (one digest in base.pin, every Containerfile carries exactly it).
 # shellcheck disable=SC1091
 source "${IMG_DIR}/base.pin"
+# shellcheck disable=SC1091
+source "${IMG_DIR}/base-forky.pin"
 : "${DEBIAN_IMAGE:?DEBIAN_IMAGE missing in tools/tool-images/base.pin}"
+: "${DEBIAN_FORKY_IMAGE:?DEBIAN_FORKY_IMAGE missing in tools/tool-images/base-forky.pin}"
+expected_base() {
+    case "$1" in
+        samba) printf '%s' "${DEBIAN_FORKY_IMAGE}" ;;
+        *) printf '%s' "${DEBIAN_IMAGE}" ;;
+    esac
+}
 for job in ${JOBS}; do
     cf="${IMG_DIR}/dxp4800-${job}.Containerfile"
     [[ -f "${cf}" ]] || { echo "error: missing Containerfile: ${cf}" >&2; exit 1; }
     from_line="$(grep -E '^FROM ' "${cf}" | head -n 1)"
-    [[ "${from_line}" == "FROM ${DEBIAN_IMAGE}" ]] \
-        || { echo "error: ${cf} FROM does not match base.pin DEBIAN_IMAGE" >&2; exit 1; }
+    want="$(expected_base "${job}")"
+    [[ "${from_line}" == "FROM ${want}" ]] \
+        || { echo "error: ${cf} FROM does not match the ${job} base pin (${want})" >&2; exit 1; }
     echo "base pin OK: ${job} (${from_line#FROM })"
 done
 

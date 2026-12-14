@@ -1,6 +1,6 @@
 # Tool images (apps of the NAS OS)
 
-Each tool image (smart/iscsi/borg) is an **app** with a declaration:
+Each tool image (smart/iscsi/borg/samba) is an **app** with a declaration:
 `dxp4800-<job>.app.yaml` next to its Containerfile. The declaration is
 the canonical source for everything about the app — identity, smoke
 proof, privileges, and scan waivers:
@@ -8,11 +8,14 @@ proof, privileges, and scan waivers:
 - `app` / `version` / `image` / `containerfile` / `base_pin` — identity
   (the GHCR ref `ghcr.io/chalharu/dxp4800-<job>:<version>` at the app's
   own version `<upstream>-p<patch>`; the shared `base.pin` digest anchor
-  pins every `FROM` line). The site pins the published digest in
+  pins every `FROM` line — except samba, which pins `base-forky.pin`
+  because its newest stable Samba (4.25.3) is packaged in Debian forky,
+  not trixie). The site pins the published digest in
   site.yaml; the converger pulls it (no auth needed, public package).
-- `smoke.run` / `smoke.expect` — the harmless in-image probe
+- `smoke.run` / `smoke.expect` — the in-image probe
   (`podman run --rm <image> <run>`, output must contain `<expect>`,
-  e.g. `smartctl`); `tools/build-tool-images.sh` runs it on the built
+  e.g. `smartctl`; samba's `--smoke` provisions a throwaway AD domain
+  inside the build container and proves Kerberos-only SMB); the build
   image AND (`--roundtrip`, set by CI) on the re-loaded published
   tarball, so what is published is byte-for-byte what was proven.
 - `privileges` — each grant with its reason (e.g. smart: host `/dev`
@@ -24,7 +27,7 @@ proof, privileges, and scan waivers:
 ## Waiver review rule
 
 **There is no hand-maintained `.trivyignore` in this repo, and the
-current declarations waive nothing (`scan_waivers: []` on all three
+current declarations waive nothing (`scan_waivers: []` on all four
 apps).** The images pass clean by construction — non-root users,
 least-privilege runtimes, HEALTHCHECK on every image (genuine probes
 where long-lived, explicit `NONE` for run-to-completion oneshots with

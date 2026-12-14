@@ -101,15 +101,21 @@ procedure in [docs/release.md](release.md).
 
 ## Tool images (CI-built release assets)
 
-`tools/tool-images/` carries the three tool Containerfiles (smartmontools,
-LIO targetcli, borg) plus the shared base pin (`base.pin`, the single
-digest anchor every `FROM` line must equal). `tools/build-tool-images.sh`
-builds them with podman, smoke-tests each image with a harmless in-image
-probe (`smartctl --version`, `borg --version`, `targetcli --version` —
-never a daemon, never a network peer), and saves deterministic
+`tools/tool-images/` carries the four tool Containerfiles (smartmontools,
+LIO targetcli, borg, Samba 4 AD DC) plus the shared base pin (`base.pin`,
+the digest anchor every `FROM` line must equal). Samba is the exception:
+it tracks the newest stable Samba (4.25.3), which Debian trixie does not
+carry, so it pins `base-forky.pin` (Debian forky) and a exact
+`samba=2:4.25.3+dfsg-1` apt version instead — one app image, one base
+pin; the OS image stays on trixie. `tools/build-tool-images.sh`
+builds them with podman, smoke-tests each image with an in-image probe
+(`smartctl --version`, `borg --version`, `targetcli --version`, and for
+samba a destructive `--smoke` that provisions a throwaway AD domain and
+proves kinit + Kerberos-only SMB + NTLM refusal — no network peer beyond
+the container's own loopback), and saves deterministic
 (`gzip -9 -n`) `podman load`-ready tarballs
 `dxp4800-tool-<job>_<version>.tar.gz` with a `SHA256SUMS.tools` covering
-exactly the three.
+exactly those images.
 
 The bar is "the published tarball loads and runs": CI passes `--roundtrip`
 (save, drop the images, `podman load`, re-smoke the reloaded images), so
@@ -122,6 +128,11 @@ Hardened, waiver-free (alpha.12 remand): the images run as non-root
 users (`smartmon`, `iscsi`, `borg`) with least-privilege runtimes (caps
 instead of `--privileged`) and carry a HEALTHCHECK each (genuine probes
 where long-lived, explicit `NONE` for the run-to-completion oneshots).
+Samba's AD DC is the one root-in-container image (Samba's own privilege
+model: it owns the KDC keys and binds the AD ports); it declares only
+NET_BIND_SERVICE + NET_ADMIN, no devices, and `HEALTHCHECK NONE`
+because every observable is authenticated — its proof is the build-time
+smoke plus the Quadlet unit state.
 No scanner exemptions exist anywhere: the trivy posture scan passes
 clean by construction, and the same CI job additionally scans the
 published tarballs for fixable HIGH/CRITICAL CVEs

@@ -21,7 +21,8 @@ JSON_BIN="${DXP4800_JSON_BIN:-/usr/libexec/dxp4800/dxp4800-json}"
 #   gen/modprobe/*.conf        -> /run/modprobe.d/ (modprobe native path)
 #   gen/services/*.env         -> /run/dxp4800/services/ (service params)
 #   gen/secrets/*.env (0600)   -> /run/dxp4800/secrets/ (service secrets)
-#   gen/samba/smb.conf         -> /run/dxp4800/samba/ (container mount)
+#   gen/samba/*.conf           -> /run/dxp4800/samba/ (share include; the AD
+#     smb.conf itself is provisioned into the DC state volume, not here)
 #   gen/timers/*, gen/quadlets/*, gen/services/*.boot-want -> linked by the
 #     dxp4800-site-generator (runs before units load), not here.
 #

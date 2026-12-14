@@ -88,15 +88,23 @@ apps:
     params:
       source_dirs: [/mnt/tank/backup-src, /mnt/tank/containers-data]
     secrets_ref: secrets/borg.sops.yaml
-  # Long-running example (disabled): samba params are validated against
-  # tools/tool-images/dxp4800-samba.app.yaml; guest paths, ports, user
-  # and the smb.conf template are fixed there.
+  # Long-running example (disabled): samba is a Samba AD DC (the site's
+  # Local KDC) and serves the shares. Params are validated against
+  # tools/tool-images/dxp4800-samba.app.yaml; the AD listen surface, the
+  # user and the share template are fixed there. realm/domain/server_fqdn
+  # are immutable once the state volume is provisioned. Kerberos is the
+  # only SMB auth unless ntlm_auth is explicitly relaxed for clients
+  # without a TGT (iOS Files.app, non-joined Windows).
   - name: samba
     image: ghcr.io/chalharu/dxp4800-samba@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: false
     params:
-      workgroup: WORKGROUP
-      server_string: sitehost01
+      realm: HOME.ARPA
+      domain: HOME
+      server_fqdn: nas.home.arpa
+      dns_forwarder: 192.168.1.1
+      ntlm_auth: disabled
+      state_host_path: /mnt/tank/appdata/samba
       share_host_path: /mnt/tank/share
       share_guest_path: /mnt/share
       share_users: "@share-users"

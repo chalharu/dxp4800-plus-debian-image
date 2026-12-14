@@ -4148,8 +4148,12 @@ fn samba_renders_smb_conf() {
         "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
         "enabled": true,
         "params": {
-            "workgroup": "WORKGROUP",
-            "server_string": "nas-test",
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "dns_forwarder": "192.168.1.1",
+            "ntlm_auth": "disabled",
+            "state_host_path": "/mnt/tank/appdata/samba",
             "share_host_path": "/mnt/tank/share",
             "share_guest_path": "/mnt/share",
             "share_users": "@share-users",
@@ -4162,9 +4166,12 @@ fn samba_renders_smb_conf() {
     let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
     assert_eq!(code, 0, "{stdout}{stderr}");
     let gen_name = read_link(&fx.system);
-    let body = std::fs::read_to_string(fx.system.join(&gen_name).join("samba/smb.conf")).unwrap();
-    assert!(body.contains("workgroup = WORKGROUP"), "{body}");
-    assert!(body.contains("server string = nas-test"), "{body}");
+    let body = std::fs::read_to_string(fx.system.join(&gen_name).join("samba/dxp4800-shares.conf"))
+        .unwrap();
+    assert!(body.contains("[share]"), "{body}");
+    assert!(body.contains("path = /mnt/share"), "{body}");
+    assert!(body.contains("valid users = @share-users"), "{body}");
+    assert!(body.contains("fruit:time machine = yes"), "{body}");
     assert!(!body.contains("@SMB_"), "{body}");
     let quad = std::fs::read_to_string(
         fx.system
@@ -4172,11 +4179,24 @@ fn samba_renders_smb_conf() {
             .join("quadlets/dxp4800-app-samba.container"),
     )
     .unwrap();
-    assert!(quad.contains("PublishPort=445:445"), "{quad}");
+    assert!(quad.contains("Network=host"), "{quad}");
+    assert!(quad.contains("HostName=nas\n"), "{quad}");
     assert!(
-        quad.contains("/run/dxp4800/samba/smb.conf:/etc/samba/smb.conf:ro"),
+        quad.contains("Volume=/mnt/tank/appdata/samba:/var/lib/samba:z"),
         "{quad}"
     );
+    assert!(
+        quad.contains(
+            "Volume=/run/dxp4800/samba/dxp4800-shares.conf:/etc/samba/dxp4800-shares.conf:ro"
+        ),
+        "{quad}"
+    );
+    assert!(
+        quad.contains("Volume=/run/dxp4800/secrets/samba.env:/run/secrets/samba.env:ro"),
+        "{quad}"
+    );
+    assert!(quad.contains("AddCapability=NET_ADMIN"), "{quad}");
+    assert!(!quad.contains("EnvironmentFile="), "{quad}");
     // out-of-range samba param fails loud.
     doc["apps"][2]["params"]["tm_user"] = json!("BAD USER!");
     let (code, _, _) = fx.run_converge(&fx.write_config(&doc), &[]);
