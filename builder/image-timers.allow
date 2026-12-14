@@ -1,5 +1,5 @@
 # Pinned image-timer inventory (review 11, item-1).
-# Build-visible copy of the updater/site_converge.py _TZ_* tables:
+# Build-visible copy of the rust/dxp4800-site converge _TZ_* tables:
 # the unit test test_rezone_targets_match_wants_entities asserts
 # exact equality, so drift fails the suite. builder/mkosi.finalize
 # enforces this file against the built tree post preset-all.

@@ -335,7 +335,7 @@ if [[ -z "${GEN_DIR}" ]]; then
     # never even be queued (the sender dies pre-enqueue with exit 2 and
     # the gate cursor never advances). Secrets land 0600 in tmpfs /run,
     # same handling as the generated path.
-    # sops lookup mirrors updater/site_generate.py (bundled-first supply
+    # sops lookup mirrors rust/dxp4800-site generate.rs (bundled-first supply
     # chain, alpha.14 §2): the image ships /usr/bin/sops (pinned upstream
     # bytes, hash-verified); PATH operator tooling second; the deploy
     # fallback last. The age key is the fixed operator-placed file both

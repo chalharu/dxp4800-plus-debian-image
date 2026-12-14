@@ -109,7 +109,7 @@ echo "finalize: usr/bin/sops present and executable"
 # plus everything the Debian enable-everything preset policy turned
 # on. Fails the build if a wall-clock (OnCalendar) timer is enabled in
 # the built tree without a classification in builder/image-timers.allow
-# (build-visible copy of the updater/site_converge.py _TZ_* tables;
+# (build-visible copy of the rust/dxp4800-site converge _TZ_* tables;
 # the unit test asserts exact equality, so the copy cannot drift) —
 # an unclassified enabled wall-clock timer would keep its old schedule
 # after a TZ repair with no nudge covering it. Monotonic-classified
@@ -460,7 +460,7 @@ for name in sorted(monotonic):
             if unit_file_has_oncalendar(path):
                 fail(
                     f"monotonic-classified {name} carries OnCalendar in {path} "
-                    "(reclassify as a nudge target in site_converge.py _TZ_* "
+                    "(reclassify as a nudge target in rust converge.rs _TZ_* "
                     "tables and re-sync the allow file first)"
                 )
     # Wants-alias check for enabled monotonic timers: the enablement
@@ -562,7 +562,7 @@ for name in sorted(monotonic):
     if hits:
         fail(
             f"monotonic-classified {name} gains OnCalendar via drop-in {sorted(hits)} "
-            "(reclassify as a nudge target in site_converge.py _TZ_* "
+            "(reclassify as a nudge target in rust converge.rs _TZ_* "
             "tables and re-sync the allow file first)"
         )
     if checked_any:
@@ -571,7 +571,7 @@ for name in sorted(monotonic):
         fail(
             f"monotonic-classified {name} is enabled but has no unit file in "
             "the image (dangling enablement — classify the real schedule in "
-            "site_converge.py _TZ_* tables or drop the enablement first)"
+            "rust converge.rs _TZ_* tables or drop the enablement first)"
         )
     else:
         print(f"finalize:   monotonic {name} not enabled, nothing to verify")
@@ -581,13 +581,13 @@ print(f"finalize:   enabled monotonic (classified): {sorted(monotonic_ok)}")
 if dangling:
     fail(
         "enabled timer(s) without a unit file in the image (unverifiable schedule): "
-        f"{sorted(dangling)} (classify in site_converge.py _TZ_* tables or drop the enablement first)"
+        f"{sorted(dangling)} (classify in rust converge.rs _TZ_* tables or drop the enablement first)"
     )
 if unclassified_monotonic:
     fail(
         "monotonic timer(s) enabled in the image without a "
         f"builder/image-timers.allow classification: {sorted(unclassified_monotonic)} "
-        "(classify in site_converge.py _TZ_* tables and re-sync the allow file first)"
+        "(classify in rust converge.rs _TZ_* tables and re-sync the allow file first)"
     )
 for name in sorted(static | {fetch_default}):
     if name not in enabled:
@@ -663,7 +663,7 @@ if unclassified_wallclock:
     fail(
         "wall-clock timer(s) enabled in the image without a "
         f"builder/image-timers.allow classification: {sorted(unclassified_wallclock)} "
-        "(classify in site_converge.py _TZ_* tables and re-sync the allow file first)"
+        "(classify in rust converge.rs _TZ_* tables and re-sync the allow file first)"
     )
 print("finalize: timer gate OK (no unclassified enabled wall-clock timer)")
 PYEOF

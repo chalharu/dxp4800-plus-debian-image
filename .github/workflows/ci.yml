@@ -255,8 +255,14 @@ jobs:
           cargo --version
           cargo build --release --locked --manifest-path rust/Cargo.toml
           echo "${GITHUB_WORKSPACE}/rust/target/release" >> "${GITHUB_PATH}"
-          for built in rust/target/release/dxp4800-*; do
-            [[ -x "${built}" ]] && echo "built: ${built##*/}"
+          # Assert the exact set the image/build stages need, fail loud
+          # on any missing one (a silent gap only surfaces inside mkosi).
+          for bin in dxp4800-site-converge dxp4800-site-fetch dxp4800-json \
+                     dxp4800-repack-initrd dxp4800-check-image-prereqs \
+                     dxp4800-sbom-generate gate-watch notify-send gmail-auth; do
+            [[ -x "rust/target/release/${bin}" ]] \
+              || { echo "error: missing release bin ${bin}" >&2; exit 1; }
+            echo "built: ${bin}"
           done
       - name: Build disk + tar artifacts
         env:
@@ -671,7 +677,7 @@ jobs:
         # Alpha.11: openssl rides along too (private GitHub-App helper signs
         # JWT with the openssl CLI; the helper lives in the site repo, the
         # crypto CLI is the host's job).
-        # tools/check-image-prereqs.py is also run
+        # dxp4800-check-image-prereqs (the Rust port) is also run
         # with fixture manifests in the static gate (positive + negative).
         run: |
           set -euo pipefail
