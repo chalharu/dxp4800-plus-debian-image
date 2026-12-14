@@ -230,7 +230,7 @@ smoke() {
     SECRETS_FILE="${tmp}/secrets.env"
     mkdir -p "${STATE_DIR}" "${CONF_DIR}" "${tmp}/keytab"
     printf 'ACCOUNT_smokeuser=%s\nUID_smokeuser=3999\n' "${pass}" >"${SECRETS_FILE}"
-    realm="${realm}" server_fqdn="${fqdn}"
+    server_fqdn="${fqdn}"
     WANT_FQDN="${fqdn}"
     printf '%s\n' "${pass}" >"${tmp}/master"
     MASTER_FILE="${tmp}/master"
@@ -250,9 +250,11 @@ smoke() {
         sleep 1
     done
     (( ok == 1 )) || { cat "${tmp}/kdc.log" >&2; die "smoke: kinit failed against the throwaway KDC"; }
-    KRB5_CONFIG="${KRB5_CONF}" klist | grep -q "krbtgt/${realm}@${realm}" \
+    tgt_list="$(KRB5_CONFIG="${KRB5_CONF}" klist)"
+    grep -q "krbtgt/${realm}@${realm}" <<<"${tgt_list}" \
         || die "smoke: no TGT after kinit"
-    KRB5_CONFIG="${KRB5_CONF}" klist -k "${KEYTAB}" | grep -q "cifs/${fqdn}@${realm}" \
+    keytab_list="$(KRB5_CONFIG="${KRB5_CONF}" klist -k "${KEYTAB}")"
+    grep -q "cifs/${fqdn}@${realm}" <<<"${keytab_list}" \
         || die "smoke: service keytab lacks cifs/${fqdn}"
     kill "${pid}" 2>/dev/null || true
     wait "${pid}" 2>/dev/null || true

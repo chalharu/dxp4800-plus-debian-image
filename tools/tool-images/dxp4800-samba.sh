@@ -213,7 +213,8 @@ reconcile_passdb() {
         printf '%s\n%s\n' "${ACCOUNTS[$uname]}" "${ACCOUNTS[$uname]}" \
             | smbpasswd -c "${SMB_CONF}" -a -s "${uname}" >/dev/null 2>&1 \
             || die "smbpasswd -a ${uname} failed"
-        pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 | grep -qx "${uname}" \
+        passdb_list="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1)"
+        grep -qx "${uname}" <<<"${passdb_list}" \
             || die "smbpasswd reported success but ${uname} is absent from the passdb"
         log "Samba passdb reconciled for ${uname}"
     done
@@ -226,6 +227,8 @@ reconcile_passdb() {
 start_discovery() {
     mkdir -p /run/dbus /run/avahi-daemon
     if ! pgrep -x dbus-daemon >/dev/null 2>&1; then
+        # A stale pid from a previous container life blocks startup.
+        rm -f /run/dbus/pid 2>/dev/null || true
         dbus-daemon --system --fork 2>/dev/null || log "ERROR: dbus-daemon failed to start"
     fi
     cat >/etc/avahi/services/dxp4800-samba.service 2>/dev/null <<EOF
@@ -242,7 +245,10 @@ start_discovery() {
 </service-group>
 EOF
     if ! pgrep -x avahi-daemon >/dev/null 2>&1; then
-        if avahi-daemon --no-drop-root --no-chroot --daemonize >/dev/null 2>&1; then
+        # Drop to the avahi user (SETUID/SETGID/CHOWN are declared): the
+        # service then owns its runtime/pid files and survives restarts
+        # without needing DAC_OVERRIDE.
+        if avahi-daemon --no-chroot --daemonize >/dev/null 2>&1; then
             log "avahi advertising _smb._tcp (model Xserve)"
         else
             log "ERROR: avahi-daemon failed; mDNS discovery unavailable (SMB continues)"
@@ -382,7 +388,8 @@ EOF
         sleep 1
     done
     (( ok == 1 )) || { cat "${tmp}/kdc.log" >&2; die "smoke: kinit failed (KDC not answering)"; }
-    klist | grep -q "krbtgt/${realm}@${realm}" || die "smoke: no TGT after kinit"
+    tgt_list="$(klist)"
+    grep -q "krbtgt/${realm}@${realm}" <<<"${tgt_list}" || die "smoke: no TGT after kinit"
 
     smbd -s "${SMB_CONF}" --foreground --no-process-group --debug-stdout >"${tmp}/smbd.log" 2>&1 &
     local smbd_pid=$!

@@ -9,14 +9,12 @@ misconfigurations:
   - id: AVD-DS-0002
     paths:
       - "dxp4800-samba.Containerfile"
-    statement: >-
-      smbd must start as root to switch to each share user's uid; a
-      non-root start exits 1 even with SETUID/SETGID (measured 2026-12-14)
+      - "tools/tool-images/dxp4800-samba.Containerfile"
+    statement: "smbd needs root to switch to each share user's uid; non-root exits 1 (measured)"
     expired_at: "2027-06-30T00:00:00Z"
   - id: AVD-DS-0002
     paths:
       - "dxp4800-kdc.Containerfile"
-    statement: >-
-      Debian's krb5-kdc unit has no User= (kdb5_util/kadmin.local write
-      the realm DB/stash as root); only the KDC port is privileged
+      - "tools/tool-images/dxp4800-kdc.Containerfile"
+    statement: "Debian krb5-kdc has no User=; kdb5_util writes the realm DB as root"
     expired_at: "2027-06-30T00:00:00Z"

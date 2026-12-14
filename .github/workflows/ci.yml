@@ -77,6 +77,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/target
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           key: cargo-lint-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
             cargo-lint-${{ runner.os }}-
@@ -167,6 +168,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/target
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           key: cargo-build-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
             cargo-build-${{ runner.os }}-

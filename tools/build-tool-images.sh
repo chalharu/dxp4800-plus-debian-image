@@ -124,7 +124,7 @@ smoke_probe() {
     # image layer's xattr support (production mounts a real volume there).
     # samba (review-1 item-9): prove the measured minimal set, not the
     # host's default capability bundle. SYS_ADMIN is deliberately gone.
-    [[ "${job}" == "samba" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add NET_ADMIN)
+    [[ "${job}" == "samba" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add NET_ADMIN)
     # kdc: only port 88 is privileged.
     [[ "${job}" == "kdc" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE)
     case "${job}" in
@@ -199,7 +199,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
             smart) echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect smartctl)" ;;
             borg)  echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect borg)" ;;
             iscsi) echo "  [dry-run] ${BUILDER} run --rm --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN localhost/dxp4800-${job}:1 targetcli --version (expect targetcli; production caps for the lockfile)" ;;
-            samba) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add NET_ADMIN -e DXP4800_SAMBA_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (throwaway KDC + kinit + Kerberos SMB + NTLM refusal + discovery; expect SMOKE-OK)" ;;
+            samba) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add NET_ADMIN -e DXP4800_SAMBA_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (throwaway KDC + kinit + Kerberos SMB + NTLM refusal + discovery; expect SMOKE-OK)" ;;
             kdc) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE -e DXP4800_KDC_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (throwaway realm + kinit + keytab; expect SMOKE-OK)" ;;
         esac
     done

@@ -23,10 +23,12 @@
 #   - NET_BIND_SERVICE: 139/445 and mDNS 5353 are privileged ports.
 #   - SETUID/SETGID: smbd switches to each share user's uid/gid. Without
 #     them smbd aborts at startup (proved with capsh --drop).
+#   - CHOWN: groupadd/useradd write /etc/gshadow (measured: without it
+#     account reconciliation fails with "failure while writing changes").
 #   - NET_ADMIN: wsdd2's multicast discovery (Windows browsing). SMB and
 #     Kerberos themselves do not need it.
-#   SYS_ADMIN/NET_RAW/DAC_OVERRIDE/CHOWN/FOWNER are NOT granted: dropping
-#   them still passed Kerberos login + share read/write with fruit and
+#   SYS_ADMIN/NET_RAW/DAC_OVERRIDE/FOWNER are NOT granted: dropping them
+#   still passed Kerberos login + share read/write with fruit and
 #   streams_xattr (capsh reproduction). The image runs as root because
 #   smbd exits 1 when started as a non-root uid even with
 #   SETUID/SETGID (measured); the DS-0002 waiver is path-scoped to this

@@ -128,10 +128,11 @@ tool tarballs against those entries.
 Hardened with measured capabilities (review-1 item-9): the jobs run as
 non-root; the Samba member and the KDC run as root because their
 upstream processes require it. The member declares only
-NET_BIND_SERVICE + SETUID + SETGID + NET_ADMIN; SYS_ADMIN (the AD
-sysvol NTACL requirement) is GONE — Kerberos login and
+NET_BIND_SERVICE + SETUID + SETGID + CHOWN + NET_ADMIN; SYS_ADMIN (the
+AD sysvol NTACL requirement) is GONE — Kerberos login and
 fruit/streams_xattr read/write pass with `capsh --drop` of
-SYS_ADMIN/NET_RAW/DAC_OVERRIDE/CHOWN/FOWNER. The KDC declares only
+SYS_ADMIN/NET_RAW/DAC_OVERRIDE/FOWNER. CHOWN is required by
+groupadd/useradd (/etc/gshadow), and NET_ADMIN only by wsdd2. The KDC declares only
 NET_BIND_SERVICE. Both carry `HEALTHCHECK NONE` with the authenticated-
 only reason and the build-time smoke as proof.
 The only scanner exemptions are two path-scoped YAML entries
