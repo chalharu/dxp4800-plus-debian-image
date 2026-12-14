@@ -1118,12 +1118,10 @@ wait_receipt_count "${RC_RECOVER}" 180 || {
     exit 1
 }
 echo "PASS: scenario 7 — limiter reset, path unit fires again"
-# PB-6: the notification path is wired AND arriving (converge reports
-# through notify-send by default; exit 0/1 both mean the outbox owns the
-# mail). Prove the arrival: the receipt must record sent-or-queued (a bare
-# 'notify ' prefix also passes on skipped/FAILED) and the outbox must hold
-# a converge record.
-guest_receipts | python3 -c "import sys, json
+# Review-1 item-6: a SUCCESSFUL convergence is silent. The OnFailure mail
+# above already proved failure notification arrival; this negative assert
+# proves the recovery itself enqueued no success mail.
+SUCCESS_STAMP="$(guest_receipts | python3 -c "import sys, json
 objs = {}
 cur = None
 for line in sys.stdin:
@@ -1135,15 +1133,16 @@ for line in sys.stdin:
 objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
 fs = sorted(objs)
 d = objs[fs[-1]]
-n = str(d.get('notify', ''))
-assert n in ('notify sent', 'notify queued (outbox owns redelivery)'), n
-print('NOTIFY-ARRIVED:', n)"
-(( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
-    || { echo "FAIL: scenario 7 (PB-6) — converge notify never arrived (skipped or failed)" >&2; exit 1; }
-ssh_root "grep -rlF 'dxp4800 converge ' /persist/dxp4800-notify/outbox/ || true" > /tmp/scen7-outbox.log 2>/dev/null || true
-grep -q . /tmp/scen7-outbox.log \
-    || { echo "FAIL: scenario 7 (PB-6) — no converge mail in the outbox" >&2; exit 1; }
-echo "PASS: scenario 7 — notify arrival proven (receipt + outbox)"
+assert d.get('notify') is None, 'success convergence must not notify: ' + repr(d.get('notify'))
+print(fs[-1])")" || {
+    echo "FAIL: scenario 7 (item-6) — success convergence still records a notify" >&2; exit 1; }
+SUCCESS_STAMP="$(basename "${SUCCESS_STAMP}" .json)"; SUCCESS_STAMP="${SUCCESS_STAMP#converge-}"
+if ssh_root "grep -rlF 'dxp4800 converge ${SUCCESS_STAMP}' /persist/dxp4800-notify/outbox/ 2>/dev/null" >/tmp/scen7-success-outbox.log 2>/dev/null; then
+    echo "FAIL: scenario 7 (item-6) — success convergence enqueued a mail" >&2
+    cat /tmp/scen7-success-outbox.log >&2 || true
+    exit 1
+fi
+echo "PASS: scenario 7 — success convergence stayed silent (no success mail)"
 
 # ============ scenario 4 (broken YAML keeps old generation + boot) ============
 echo "==> scenario 4: broken YAML must keep the old generation"

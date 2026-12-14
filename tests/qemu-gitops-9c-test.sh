@@ -841,12 +841,14 @@ echo "PASS: scenario 9c — gate log grew with a slot-a uncounted pass beyond ba
 # Teardown (test hygiene, NOT recovery — recovery already proven above
 # by SSH-up with zero surgery): restore SITE_RELEASE, clean the panic
 # trial UKI + seed, converge healthy.
+# Baseline BEFORE the edit: the path unit can fire immediately when the
+# release line is restored, so a post-start baseline races the receipt.
+RC9C_BEFORE="$(receipt_count)"
 ssh_root "sed -i 's/release: .*/release: ${SITE_RELEASE}/' /persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 9c — cannot restore SITE_RELEASE" >&2; exit 1; }
 ssh_root "rm -rf /persist/test-base9c" 2>/dev/null || true
 ssh_root "rm -f /efi/EFI/Linux/*slot-b*.efi" 2>/dev/null || true
 ssh_root "systemctl start dxp4800-site-converge.path" 2>/dev/null || true
-RC9C_BEFORE="$(receipt_count)"
 wait_receipt_count "${RC9C_BEFORE}" 180 || exit 1
 echo "PASS: scenario 9c — teardown converged healthy (trial cleaned, SITE_RELEASE restored)"
 

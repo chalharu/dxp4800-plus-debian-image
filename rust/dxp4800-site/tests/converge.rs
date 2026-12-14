@@ -4174,6 +4174,11 @@ fn pending_other_boot_is_rejected() {
     )
     .unwrap();
     assert_eq!(rejected["release"], "v0.1.0-alpha.13");
+    assert!(
+        !fx.calls().contains("update-slot"),
+        "a just-rejected trial must not be re-fetched in the same run: {}",
+        fx.calls()
+    );
 }
 
 #[test]

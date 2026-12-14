@@ -972,6 +972,17 @@ fn converge(
         {
             rejected_same = true;
         }
+        // A trial rejected on THIS boot (pending -> rejected above) must not
+        // be re-fetched in the same run: a pin write-back can change the
+        // declaration hash after the pending record was written, which made
+        // the old hash-only comparison retry a release the gate had just
+        // rejected (QEMU 9c: fetch 404 for the consumed trial).
+        if !rejected_same
+            && pending_action == Some("rejected")
+            && norm_release(Some(&want_release)) == norm_release(Some(&pending_release))
+        {
+            rejected_same = true;
+        }
         if rejected_same {
             let n = format!(
                 "base {want_release} was rejected by the gate and the declaration is unchanged; not retrying"
