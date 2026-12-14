@@ -162,6 +162,65 @@ chmod -R g-s "${STUB_SRC}" 2>/dev/null || true
 dpkg-deb --root-owner-group -b "${STUB_SRC}" "${STUB_PKGDIR}/dxp4800-zfs-modules_${STUB_VER}_${STUB_ARCH}.deb" >/dev/null
 echo "zfs-modules stub: $(ls "${STUB_PKGDIR}"/dxp4800-zfs-modules_*.deb) (Provides: zfs-modules for zfs-zed)"
 
+# Repackaged zfsutils-linux without the python3 hard-dependency (review3
+# item-2): Debian's zfsutils-linux Depends: python3 unconditionally, but on
+# this host the only python consumers are the optional stats helpers
+# (usr/sbin/arcstat, usr/sbin/dbufstat, usr/bin/arc_summary,
+# usr/bin/zilstat — verified by grep on the snapshot deb; core zfs/zpool/
+# zdb/zhack/zgenhostid/mount.zfs link no python and print no python
+# strings). The repack drops `python3` from Depends, deletes those four
+# helpers, and bumps the version with +dxp4800.1 so apt prefers it over
+# the snapshot original. Fetch + repack run here on the host (same
+# fetch-verify-stage shape as the driver tarballs): the snapshot
+# Packages.gz is the source of truth for the Filename, so a snapshot bump
+# cannot silently fetch a stale pool path. mkosi.packages/ is
+# auto-consumed by mkosi; everything is removed on exit like the stub.
+echo "==> repackaging zfsutils-linux without python3 (${SNAPSHOT_ID})"
+ZFS_PACKAGES_GZ="$(mktemp)"
+ZFS_REPACK_WORK="$(mktemp -d)"
+trap 'rm -f "${ZFS_PACKAGES_GZ}"; rm -rf "${ZFS_REPACK_WORK}"' RETURN
+curl -fsSL -o "${ZFS_PACKAGES_GZ}" \
+  "https://snapshot.debian.org/archive/debian/${SNAPSHOT_ID}/dists/trixie/contrib/binary-amd64/Packages.gz"
+ZFS_FILENAME="$(gzip -dc "${ZFS_PACKAGES_GZ}" | awk '/^Package: zfsutils-linux$/{found=1} found && /^Filename: /{print $2; exit}')"
+[[ -n "${ZFS_FILENAME}" ]] \
+  || { echo "error: zfsutils-linux Filename not in snapshot Packages.gz" >&2; exit 1; }
+echo "zfsutils snapshot deb: ${ZFS_FILENAME}"
+curl -fsSL -o "${ZFS_REPACK_WORK}/orig.deb" \
+  "https://snapshot.debian.org/archive/debian/${SNAPSHOT_ID}/${ZFS_FILENAME}"
+dpkg-deb -R "${ZFS_REPACK_WORK}/orig.deb" "${ZFS_REPACK_WORK}/repack"
+ORIG_VER="$(awk '$1 == "Version:" {print $2; exit}' "${ZFS_REPACK_WORK}/repack/DEBIAN/control")"
+[[ -n "${ORIG_VER}" ]] || { echo "error: cannot read zfsutils Version" >&2; exit 1; }
+# Inventory proof (recorded for the PR body): only the stats helpers use python.
+echo "--- zfsutils python inventory (snapshot ${ORIG_VER}) ---"
+grep -rIl "python3" "${ZFS_REPACK_WORK}/repack/usr" 2>/dev/null || echo "(no python refs)"
+# Core tools must not need the interpreter (link + strings proof).
+for _b in zfs zpool zdb zhack zgenhostid mount.zfs; do
+  if [[ -e "${ZFS_REPACK_WORK}/repack/usr/sbin/${_b}" ]]; then
+    ldd "${ZFS_REPACK_WORK}/repack/usr/sbin/${_b}" 2>/dev/null | grep -qi python \
+      && { echo "error: ${_b} links python" >&2; exit 1; }
+    strings "${ZFS_REPACK_WORK}/repack/usr/sbin/${_b}" 2>/dev/null | grep -qi python \
+      && { echo "error: ${_b} embeds python" >&2; exit 1; }
+  fi
+done
+echo "core zfs/zpool/zdb/zhack/zgenhostid/mount.zfs: no python linkage/strings"
+sed -i "s/^Version: .*/Version: ${ORIG_VER}+dxp4800.1/" "${ZFS_REPACK_WORK}/repack/DEBIAN/control"
+sed -i "s/, python3,/,/" "${ZFS_REPACK_WORK}/repack/DEBIAN/control"
+grep -q ", python3" "${ZFS_REPACK_WORK}/repack/DEBIAN/control" \
+  && { echo "error: python3 Depends removal failed" >&2; exit 1; }
+rm -f "${ZFS_REPACK_WORK}/repack/usr/sbin/arcstat" \
+  "${ZFS_REPACK_WORK}/repack/usr/sbin/dbufstat" \
+  "${ZFS_REPACK_WORK}/repack/usr/bin/arc_summary" \
+  "${ZFS_REPACK_WORK}/repack/usr/bin/zilstat"
+grep -rIl "python3" "${ZFS_REPACK_WORK}/repack/usr" 2>/dev/null \
+  && { echo "error: python refs remain after repack" >&2; exit 1; }
+dpkg-deb --root-owner-group -b "${ZFS_REPACK_WORK}/repack" \
+  "${STUB_PKGDIR}/zfsutils-linux_${ORIG_VER}+dxp4800.1_amd64.deb" >/dev/null
+echo "zfsutils repack: $(ls "${STUB_PKGDIR}"/zfsutils-linux_*+dxp4800.1_*.deb) (no python3 Depends, stats helpers removed)"
+rm -f "${ZFS_PACKAGES_GZ}"
+rm -rf "${ZFS_REPACK_WORK}"
+trap - RETURN
+trap 'cleanup_it87_staging; cleanup_ugreen_leds_staging; cleanup_stub_pkg; cleanup_site_payload; cleanup_sops_staging' EXIT
+
 echo "==> staging site updater payload (updater + site-services)"
 rm -rf "${SITE_PAYLOAD}"
 mkdir -p "${SITE_PAYLOAD}/updater" "${SITE_PAYLOAD}/site-services" \

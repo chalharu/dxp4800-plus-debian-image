@@ -374,25 +374,28 @@ jobs:
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
           tar tzf "${TARBALL}" > /tmp/tar-list.txt
           echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
-      - name: Assert the Python residual is explicit (zfsutils only)
-        # Review2 item-6: Debian's zfsutils-linux hard-depends on python3
-        # (apt-cache: Depends python3, unconditional), so the image still
-        # carries /usr/bin/python3 even though nothing on the updater/site
-        # path runs it. Removal needs a zfsutils repackage (dpkg-deb edit
-        # of the Depends line + rebuild + full ZFS regression); that is an
-        # open operator item, recorded here instead of claimed. Assert the
-        # residual explicitly and refuse any staged .py service (a silent
-        # interpreter dependency would otherwise hide behind zfsutils).
+      - name: Assert no Python interpreter in the image (repackaged zfsutils)
+        # Review3 item-2: zfsutils-linux is repackaged locally (builder/
+        # build.sh) without the `python3` Depends and without the four
+        # optional stats helpers (arcstat/dbufstat/arc_summary/zilstat).
+        # Core zfs/zpool/zdb need no python (link + strings proof at repack
+        # time). Assert the interpreter is absent and refuse any staged .py
+        # service; prove the core ZFS tools are still present.
         run: |
           set -euo pipefail
-          grep -qx './usr/bin/python3' /tmp/tar-list.txt \
-            || { echo "error: expected the zfsutils python3 residual in the image" \
-                 "(package contract changed?)" >&2; exit 1; }
+          if grep -qx './usr/bin/python3' /tmp/tar-list.txt; then
+            echo "error: /usr/bin/python3 present in the image (repack failed?)" >&2
+            exit 1
+          fi
           if grep -E '^\./usr/(libexec/dxp4800|share/dxp4800)/.*\.py$' /tmp/tar-list.txt; then
             echo "error: staged .py service in the image (Rust binaries only)" >&2
             exit 1
           fi
-          echo "python3 residual present (/usr/bin/python3, zfsutils-linux hard dependency); no staged .py services"
+          for tool in ./usr/sbin/zfs ./usr/sbin/zpool ./usr/sbin/zdb; do
+            grep -qx "${tool}" /tmp/tar-list.txt \
+              || { echo "error: missing core ZFS tool ${tool} after repack" >&2; exit 1; }
+          done
+          echo "no /usr/bin/python3; no staged .py services; core zfs/zpool/zdb present"
       - name: Verify it87 sensor module in tarball
         # The tarball is the deployment payload: prove the image kernel
         # carries the pinned sensor module with depmod metadata, in exactly

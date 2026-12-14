@@ -7,10 +7,10 @@ root or user-namespace support, `zstd`, `gcc` + `make` (the it87 sensor
 module is compiled on the build host against the image kernel headers),
 Rust (`cargo`) with the workspace built once so
 `rust/target/release/dxp4800-*` exists — the image ships the compiled
-converger/fetcher/notify tools and runs no Python services (review2
-item-6: `/usr/bin/python3` remains only as Debian zfsutils-linux's
-unconditional hard dependency; removal needs a zfsutils repackage and
-is an open operator item, never claimed done)
+converger/fetcher/notify tools and runs no Python services and no Python
+interpreter (review3 item-2: zfsutils-linux is repackaged locally without
+the `python3` Depends and without the four stats helpers; core ZFS tools
+need no python)
 (`cargo build --release --locked`; see CI's "Build Rust updater/tool
 binaries"), ~10 GiB free space.
 
