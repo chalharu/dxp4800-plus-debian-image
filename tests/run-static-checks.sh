@@ -117,7 +117,11 @@ if command -v cargo >/dev/null 2>&1; then
     # Fixture shells below execute the built binaries directly
     # (gate-watch/notify-send/prereqs/sbom/json helper): build every bin
     # so the fixtures never depend on test-harness side effects.
-    if cargo build --locked --manifest-path rust/Cargo.toml >/tmp/cargo-build.log 2>&1; then
+    # Cargo.lock must be COMMITTED (never ignored): --locked is the
+    # reproducibility contract, and an untracked lock fails CI loudly.
+    if ! git ls-files --error-unmatch rust/Cargo.lock >/dev/null 2>&1; then
+        bad "rust/Cargo.lock is not committed (--locked builds need it)"
+    elif cargo build --locked --manifest-path rust/Cargo.toml >/tmp/cargo-build.log 2>&1; then
         ok "cargo workspace bins build"
         export PATH="${REPO_ROOT}/rust/target/debug:${PATH}"
         # Shell entrypoints resolve the JSON helper from this path
