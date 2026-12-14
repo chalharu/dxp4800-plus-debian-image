@@ -365,7 +365,7 @@ system:
   zram_size_mb: 4096
 storage:
   pools: []
-  mountpoints: [/mnt/tank]
+  mountpoints: [/persist]
 base_image:
   release: {release}
 reboot_policy: manual
