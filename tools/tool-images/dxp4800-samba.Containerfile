@@ -17,8 +17,9 @@
 # Least privilege: the DC needs the AD ports (53/88/135/139/389/445/464/
 # 636/3268/3269), so it runs with host networking, root inside the
 # container (Samba's own privilege model) and only NET_BIND_SERVICE +
-# NET_ADMIN (WSD/LLMNR multicast for wsdd2; documented in the app
-# declaration). No --privileged, no host devices, no host mounts beyond
+# NET_ADMIN (WSD/LLMNR multicast for wsdd2) + SYS_ADMIN (Samba stores
+# sysvol NT ACLs in security.NTACL xattrs, which the kernel gates on
+# CAP_SYS_ADMIN; documented in the app declaration). No --privileged, no host devices, no host mounts beyond
 # the declared volumes.
 #
 # wsdd2 is not in forky anymore (forky ships the Python `wsdd` instead);

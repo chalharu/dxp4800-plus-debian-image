@@ -30,7 +30,7 @@ model: service
 # ports, so it runs as root inside the container. No other privilege is
 # granted beyond the two capabilities below.
 user: 0
-capabilities_max: [NET_BIND_SERVICE, NET_ADMIN]
+capabilities_max: [NET_BIND_SERVICE, NET_ADMIN, SYS_ADMIN]
 network:
   allow: [host]
   default: host
@@ -139,6 +139,11 @@ privileges:
     reason: bind the AD ports below 1024 (root-in-container still needs the capability in the userns)
   - grant: capability NET_ADMIN
     reason: wsdd2 needs WSD/LLMNR multicast on the host network; no raw packet use beyond that
+  - grant: capability SYS_ADMIN
+    reason: Samba stores sysvol NT ACLs in security.NTACL xattrs; the kernel
+      gates those on CAP_SYS_ADMIN (capsh --drop=cap_sys_admin reproduces
+      provision's ACCESS_DENIED, Docker's default set omits it; iscsi grants
+      SYS_ADMIN for configfs on the same reasoning)
   - grant: the state volume holds the KDC keys and AD database
     reason: the domain itself; 0700 on the host, never rendered by site-converge, backed up like CA material
 scan_waivers: []

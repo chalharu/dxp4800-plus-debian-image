@@ -130,7 +130,10 @@ instead of `--privileged`) and carry a HEALTHCHECK each (genuine probes
 where long-lived, explicit `NONE` for the run-to-completion oneshots).
 Samba's AD DC is the one root-in-container image (Samba's own privilege
 model: it owns the KDC keys and binds the AD ports); it declares only
-NET_BIND_SERVICE + NET_ADMIN, no devices, and `HEALTHCHECK NONE`
+NET_BIND_SERVICE + NET_ADMIN + SYS_ADMIN (Samba stores sysvol NT ACLs
+in security.NTACL xattrs, which the kernel gates on CAP_SYS_ADMIN —
+reproduced with `capsh --drop=cap_sys_admin`), no devices, and
+`HEALTHCHECK NONE`
 because every observable is authenticated — its proof is the build-time
 smoke plus the Quadlet unit state.
 No scanner exemptions exist anywhere: the trivy posture scan passes

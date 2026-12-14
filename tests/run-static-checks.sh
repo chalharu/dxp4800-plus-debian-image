@@ -2747,6 +2747,8 @@ if grep -qE '^version: 4\.2[0-9]+\.[0-9]+-p[0-9]+$' "${SAMBA_DECL}" \
     && grep -qE '^USER 0$' "${SAMBA_CF}" \
     && grep -qE '^HEALTHCHECK NONE$' "${SAMBA_CF}" \
     && grep -qF 'samba-ad-dc=2:4.25.3' "${SAMBA_CF}" \
+    && grep -qF 'capabilities_max: [NET_BIND_SERVICE, NET_ADMIN, SYS_ADMIN]' "${SAMBA_DECL}" \
+    && grep -qF '--cap-add SYS_ADMIN' tools/build-tool-images.sh \
     && grep -qF 'DXP4800_SAMBA_SMOKE=1' tools/build-tool-images.sh \
     && grep -qF '*SMOKE-OK*)' tools/build-tool-images.sh; then
     ok "samba is a built AD DC (forky base, root by model, smoke proven)"
