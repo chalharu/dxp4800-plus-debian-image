@@ -267,8 +267,8 @@ if [[ -n "${EMIT_UKIS}" ]]; then
     # deterministically complete (136MB in every build — it is the
     # exact bytes the verified host UKI boots), so extracting it with
     # objcopy cannot silently substitute a dep-based initrd. The loose
-    # file remains a fallback for old tarballs without bundled UKIs,
-    # but only after a modules-presence check — never blind.
+    # file remains a fallback for old tarballs without bundled UKIs
+    # (size-checked below like every other source).
     EMIT_BUNDLED="$(grep -E '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' <<< "${EMIT_LIST}" | sort -V | tail -n 1 || true)"
     if [[ -n "${EMIT_BUNDLED}" ]]; then
         tar "${TAR_DECOMPRESS[@]}" -xf "${IMAGE}" -C "${EMIT_WORK}" "${EMIT_BUNDLED}" || exit 1

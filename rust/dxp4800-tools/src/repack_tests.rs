@@ -138,3 +138,33 @@ fn truncated_archive_rejected() {
     bad.extend_from_slice(b"00000000000000000000");
     assert!(parse_cpio(&bad).is_err());
 }
+
+#[test]
+fn multi_archive_head_preserved() {
+    // The repack must preserve every archive in a multi-part head,
+    // not just the first: UKI .initrd sections concatenate
+    // microcode/modules/main cpios, each TRAILER-terminated, and
+    // dropping any of them would ship a broken initrd that still
+    // verifies (the old parse stopped at the first TRAILER).
+    if !has_zstd() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("repack-multi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = make_cpio(&[("first.txt", b"1st")]);
+    let second = make_cpio(&[("second.txt", b"2nd")]);
+    let mut head_plain = first;
+    head_plain.extend_from_slice(&second);
+    let tail = make_cpio(&[("fw.bin", b"FW")]);
+    let section = [zstd_compress(&head_plain), zstd_compress(&tail)].concat();
+    let src = src_file(&dir, "N\n");
+    let (result, added) = repack(&section, &[("n.txt".to_string(), src)], 0).unwrap();
+    assert_eq!(added, vec!["n.txt".to_string()]);
+    let head_end = find_head_end(&result).unwrap();
+    let names = list_names(&decompress(&result[..head_end]).unwrap()).unwrap();
+    assert!(names.contains(&"first.txt".to_string()));
+    assert!(names.contains(&"second.txt".to_string()));
+    assert!(names.contains(&"n.txt".to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

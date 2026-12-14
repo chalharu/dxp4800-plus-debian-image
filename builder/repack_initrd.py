@@ -71,8 +71,13 @@ def parse_cpio(data: bytes):
         yield name, pos, end - pos
         pos = end
         if name == TRAILER:
+            # Do NOT stop at the first TRAILER: a head may concatenate
+            # several complete cpio archives (microcode, modules, main),
+            # and everything must be preserved — the repack copies all
+            # non-TRAILER records and terminates with a single TRAILER.
+            # The archive is complete only if it ENDS with one, checked
+            # after the loop.
             found_trailer = True
-            return
     if not found_trailer:
         raise ValueError("no TRAILER!!! record (not a complete newc archive)")
 

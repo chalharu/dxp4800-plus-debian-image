@@ -31,6 +31,7 @@ pub fn parse_cpio(data: &[u8]) -> Result<Vec<CpioRecord>, String> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     let total = data.len();
+    let mut found_trailer = false;
     while pos + 110 <= total {
         let head = &data[pos..pos + 110];
         if &head[..6] != MAGIC {
@@ -56,10 +57,18 @@ pub fn parse_cpio(data: &[u8]) -> Result<Vec<CpioRecord>, String> {
         out.push(CpioRecord { name, start: pos, total_len: end - pos });
         pos = end;
         if is_trailer {
-            return Ok(out);
+            // Do NOT stop at the first TRAILER: a head may concatenate
+            // several complete cpio archives (microcode, modules, main),
+            // and everything must be preserved — the repack copies all
+            // non-TRAILER records and terminates with a single TRAILER.
+            // Completeness (at least one TRAILER) is checked after the loop.
+            found_trailer = true;
         }
     }
-    Err("no TRAILER!!! record (not a complete newc archive)".to_string())
+    if !found_trailer {
+        return Err("no TRAILER!!! record (not a complete newc archive)".to_string());
+    }
+    Ok(out)
 }
 
 pub fn list_names(data: &[u8]) -> Result<Vec<String>, String> {

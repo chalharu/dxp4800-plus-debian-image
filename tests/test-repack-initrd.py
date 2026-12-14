@@ -140,5 +140,33 @@ class RepackCase(unittest.TestCase):
                 [("n", self._src("x"))], 0)
 
 
+    def test_multi_archive_head_preserved(self):
+        # The repack must preserve every archive in a multi-part head,
+        # not just the first: UKI .initrd sections concatenate
+        # microcode/modules/main cpios, each TRAILER-terminated, and
+        # dropping any of them would ship a broken initrd that still
+        # verifies (the old parse stopped at the first TRAILER).
+        if not ZSTD:
+            self.skipTest("zstd CLI unavailable")
+        first = make_cpio([("first.txt", b"1st")])
+        second = make_cpio([("second.txt", b"2nd")])
+        head_plain = first + second
+        tail = make_cpio([("fw.bin", b"FW")])
+        section = os.path.join(self.tmp, "multi.img")
+        with open(section, "wb") as fh:
+            fh.write(zstd_compress(head_plain) + zstd_compress(tail))
+        out = os.path.join(self.tmp, "multi-out.img")
+        added = repack_initrd.repack(
+            section, out, [("n.txt", self._src("N\n"))], 0)
+        self.assertEqual(added, ["n.txt"])
+        with open(out, "rb") as fh:
+            result = fh.read()
+        head_end = repack_initrd.find_head_end(result)
+        names = repack_initrd.list_names(repack_initrd.decompress(result[:head_end]))
+        self.assertIn("first.txt", names)
+        self.assertIn("second.txt", names)
+        self.assertIn("n.txt", names)
+
 if __name__ == "__main__":
     unittest.main()
+
