@@ -23,6 +23,10 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# A failed converge must be diagnosable from the serial log alone (the
+# QEMU harness has no post-mortem journal): route its output to both.
+StandardOutput=journal+console
+StandardError=journal+console
 ExecStart=/usr/libexec/dxp4800/site-converge
 RemainAfterExit=no
 # A first boot can legitimately converge long (base fetch + slot deploy +
