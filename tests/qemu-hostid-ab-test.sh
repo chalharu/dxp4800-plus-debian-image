@@ -253,7 +253,7 @@ boot_phase() { # $1 = phase label (a|b|c)
                     # Review-1 item-5: prove the slot actually executed its
                     # own cmdline (phase c redeploys/boots slot-b).
                     local want_slot="${phase}" guest_cmdline guest_root
-                    [[ "${phase}" == "c" ]] && want_slot="b"
+                    if [[ "${phase}" == "c" ]]; then want_slot="b"; fi
                     guest_cmdline="$(ssh_guest "cat /proc/cmdline" || true)"
                     guest_root="$(ssh_guest "findmnt -n -o SOURCE /" || true)"
                     if grep -q "subvol=@slot-${want_slot}" <<< "${guest_cmdline}" \
