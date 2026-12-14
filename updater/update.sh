@@ -257,24 +257,53 @@ if [[ -n "${EMIT_UKIS}" ]]; then
     trap 'rm -rf "${EMIT_WORK}"' EXIT
     EMIT_KVER="${EMIT_KERNEL##*/vmlinuz-}"
     tar "${TAR_DECOMPRESS[@]}" -xf "${IMAGE}" -C "${EMIT_WORK}" "${EMIT_KERNEL}" || exit 1
-    if [[ -n "${EMIT_INITRD}" ]]; then
-        tar "${TAR_DECOMPRESS[@]}" -xf "${IMAGE}" -C "${EMIT_WORK}" "${EMIT_INITRD}" || exit 1
-        EMIT_INITRD_PATH="${EMIT_WORK}/${EMIT_INITRD#./}"
-    else
-        # No loose initrd in this tarball: extract .initrd from the
-        # bundled UKI (same fallback the old deploy path used; new
-        # tarballs always carry the loose files, so this branch only
-        # serves old ones).
-        EMIT_BUNDLED="$(grep -E '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' <<< "${EMIT_LIST}" | sort -V | tail -n 1 || true)"
-        [[ -n "${EMIT_BUNDLED}" ]] || { echo "error: no initrd source in ${IMAGE} (neither boot/initrd.img-* nor a bundled UKI)" >&2; exit 1; }
+    # Initrd source (alpha.15 item-1b fix): the UKI-embedded .initrd
+    # section is PRIMARY. Rationale, proven by CI run 49182671417:
+    # the loose boot/initrd.img-* is produced by the distro
+    # kernel-install path and varies run to run (observed 129MB full
+    # vs 25MB module-less dep-based); a module-less initrd boots
+    # systemd+udev yet never detects any disk, so every deployed boot
+    # times out identically. The bundled host UKI's .initrd section is
+    # deterministically complete (136MB in every build — it is the
+    # exact bytes the verified host UKI boots), so extracting it with
+    # objcopy cannot silently substitute a dep-based initrd. The loose
+    # file remains a fallback for old tarballs without bundled UKIs,
+    # but only after a modules-presence check — never blind.
+    EMIT_BUNDLED="$(grep -E '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' <<< "${EMIT_LIST}" | sort -V | tail -n 1 || true)"
+    if [[ -n "${EMIT_BUNDLED}" ]]; then
         tar "${TAR_DECOMPRESS[@]}" -xf "${IMAGE}" -C "${EMIT_WORK}" "${EMIT_BUNDLED}" || exit 1
         EMIT_INITRD_PATH="${EMIT_WORK}/boot/initrd.img-${EMIT_KVER}"
         mkdir -p "${EMIT_WORK}/boot"
         objcopy -O binary --only-section=.initrd "${EMIT_WORK}/${EMIT_BUNDLED#./}" "${EMIT_INITRD_PATH}" \
             || { echo "error: cannot extract .initrd from ${EMIT_BUNDLED}" >&2; exit 1; }
         [[ -s "${EMIT_INITRD_PATH}" ]] || { echo "error: extracted initrd is empty" >&2; exit 1; }
+        echo "initrd source: .initrd section of ${EMIT_BUNDLED} (deterministic full initrd)"
+    elif [[ -n "${EMIT_INITRD}" ]]; then
+        # Old tarballs without bundled UKIs: the loose file is the only
+        # source. It is verified by the size tripwire below like every
+        # other source (a module-less dep-based initrd boots systemd yet
+        # detects no disks, failing every deployed boot at the timeout).
+        tar "${TAR_DECOMPRESS[@]}" -xf "${IMAGE}" -C "${EMIT_WORK}" "${EMIT_INITRD}" || exit 1
+        EMIT_INITRD_PATH="${EMIT_WORK}/${EMIT_INITRD#./}"
+        echo "initrd source: loose ${EMIT_INITRD} (old tarball, no bundled UKI; size-checked below)"
+    else
+        echo "error: no initrd source in ${IMAGE} (neither a bundled UKI nor boot/initrd.img-*)" >&2
+        exit 1
     fi
     EMIT_KERNEL_PATH="${EMIT_WORK}/${EMIT_KERNEL#./}"
+    # Tripwire (alpha.15 item-5): the chosen initrd must be a plausible
+    # FULL initrd, never a module-less dep-based stub (observed 25MB
+    # vs 129MB+ full; a stub boots systemd yet detects no disks, so
+    # every deployed boot times out identically — CI run 49182671417
+    # proved it across six QEMU jobs). Floor has 2x margin either way;
+    # the QEMU boots remain the real gate, this just fails fast here
+    # with attribution instead of 30 minutes later without it.
+    EMIT_INITRD_BYTES="$(stat -c %s "${EMIT_INITRD_PATH}")"
+    if [[ "${EMIT_INITRD_BYTES}" -lt 52428800 ]]; then
+        echo "error: chosen initrd is only ${EMIT_INITRD_BYTES} bytes (< 50MB floor): looks like a module-less dep-based stub, refusing to build slot UKIs from it" >&2
+        exit 1
+    fi
+    echo "initrd source size ok: ${EMIT_INITRD_BYTES} bytes"
     # Initrd injection (alpha.15 item-1): the mkosi default-initrd is a
     # separate sub-image — the main image's skeleton trees (scope=local)
     # never reach it (proven by extracting the shipped UKI: the image

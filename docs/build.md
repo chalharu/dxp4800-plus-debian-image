@@ -153,6 +153,14 @@ The tarball guarantees under `boot/`:
   os-release — plus the initrd-only files the mkosi default-initrd
   cannot inherit (btrfs gate lift, unmanned emergency reboot, sr
   blacklist), injected by the emit step and verified by re-listing.
+  The repack source is the bundled host UKI's `.initrd` section
+  (deterministic full initrd), never the loose file: the loose
+  `boot/initrd.img-*` is produced by the distro kernel-install path
+  and varies run to run (observed 129MB full vs 25MB module-less
+  dep-based, which boots systemd yet detects no disks), while the
+  UKI section is the exact bytes the verified host UKI boots. A
+  50MB size floor fails the emit fast on a dep-based stub instead
+  of shipping broken slot UKIs.
   The bundled `boot/EFI/Linux/dxp4800-host-<kver>.efi` remains as the
   raw-image console UKI (its `.cmdline` is the console default, never
   slot boot params).

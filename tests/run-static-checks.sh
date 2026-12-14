@@ -2340,6 +2340,8 @@ check_grep updater/update.sh 'dxp4800-timeout-reboot.service=' "updater injects 
 check_grep tests/qemu-degraded-root-test.sh 'guest rebooted after the device timeout' "T2 pins the timeout-path reboot instead of the unprovable journal grep (alpha.15 item-1b)"
 check_grep tests/qemu-degraded-root-test.sh 'target-layer timeout reboot present' "T2 proves the target-layer drop-in ships in the image (alpha.15 item-1b)"
 check_grep tests/qemu-degraded-root-test.sh 'timeout-reboot service present' "T2 proves the timeout-reboot service ships in the image (alpha.15 item-1b)"
+check_grep updater/update.sh 'deterministic full initrd' "updater prefers the UKI-embedded initrd over the nondeterministic loose file (alpha.15 item-5)"
+check_grep updater/update.sh '50MB floor' "updater fails fast on a module-less dep-based initrd instead of shipping broken UKIs (alpha.15 item-5)"
 check_grep updater/update.sh 'console=tty0 console=ttyS0,115200n8' "slot cmdlines keep serial AND screen consoles (alpha.15 item-1)"
 check_grep builder/mkosi.conf 'console=tty0 console=ttyS0,115200n8' "raw image cmdline keeps serial AND screen consoles (alpha.15 item-1)"
 check_grep builder/mkosi.conf '^[[:space:]]+fdisk,$' "mkosi ships fdisk for on-host disk exchange (alpha.15 item-3)"
