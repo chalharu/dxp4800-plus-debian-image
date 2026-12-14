@@ -52,7 +52,11 @@ jobs:
   lint:
     name: lint and static checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Was 15: the gate now runs `cargo test --locked` (the Rust suites
+    # replaced the Python ones) and builds the debug bins its fixtures
+    # execute, on top of shellcheck/yamllint. Runners ship a stable
+    # toolchain; the gate fails loud if cargo is absent.
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -80,6 +84,12 @@ jobs:
             gdisk parted mdadm dosfstools btrfs-progs efibootmgr \
             systemd-ukify binutils
           pip install --disable-pip-version-check yamllint
+          # The gate runs the Rust suites and builds the debug bins its
+          # fixtures execute (the Python suites and scripts are gone).
+          # Runners ship a stable toolchain; fail loud if it is missing
+          # instead of silently skipping the coverage.
+          cargo --version
+          rustc --version
       - name: Secret scan (gitleaks, checksum-verified)
         run: |
           cd /tmp
@@ -224,11 +234,14 @@ jobs:
           # kmod provides the host depmod that indexes it (mkosi.finalize).
           # mdadm assembles the RAID1 ESP mirror in the md-bless QEMU test;
           # openssh-client drives the SSH login in the deployed-slot test.
+          # python3 is HOST-only: mkosi.finalize (the timer gate) runs on
+          # the host, not in the image — the built image itself carries no
+          # interpreter (see mkosi.conf Packages).
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y debian-archive-keyring systemd-ukify \
             systemd-boot systemd-boot-efi mtools qemu-system-x86 ovmf zstd \
-            gcc make kmod mdadm openssh-client
+            gcc make kmod mdadm openssh-client python3
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: Build Rust updater/tool binaries
         # The updater path is Python-free (the OS image drops python3):
