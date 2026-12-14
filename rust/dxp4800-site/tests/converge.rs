@@ -4386,7 +4386,9 @@ fn long_running_app_renders_quadlet() {
     .unwrap();
     for needle in [
         "Network=host",
+        "DropCapability=ALL",
         "AddCapability=DAC_OVERRIDE",
+        "AddCapability=SYS_ADMIN",
         "Volume=/dev/zvol:/dev/zvol",
         "Volume=/usr/libexec/dxp4800/iscsi-apply:/apply.sh:ro",
         "User=1731",
@@ -4394,6 +4396,14 @@ fn long_running_app_renders_quadlet() {
         "EnvironmentFile=/run/dxp4800/secrets/iscsi.env",
     ] {
         assert!(body.contains(needle), "{needle} missing in:\n{body}");
+    }
+    // Production-effect proof: only the declared maximum may be added;
+    // podman/quadlet defaults must not survive the drop.
+    for denied in ["NET_ADMIN", "NET_RAW", "SYS_PTRACE", "DAC_READ_SEARCH"] {
+        assert!(
+            !body.contains(&format!("AddCapability={denied}")),
+            "{denied} must not be added:\n{body}"
+        );
     }
     assert!(
         fx.system
@@ -4461,11 +4471,66 @@ fn samba_renders_smb_conf() {
         "{quad}"
     );
     assert!(quad.contains("AddCapability=NET_ADMIN"), "{quad}");
+    // Least privilege is production-effective: every service quadlet drops
+    // the whole default set first and re-adds only the declared maximum.
+    assert!(quad.contains("DropCapability=ALL"), "{quad}");
+    for denied in ["NET_RAW", "SYS_ADMIN", "DAC_OVERRIDE", "SYS_PTRACE"] {
+        assert!(
+            !quad.contains(&format!("AddCapability={denied}")),
+            "{denied} must not be added to samba:\n{quad}"
+        );
+    }
     assert!(!quad.contains("EnvironmentFile="), "{quad}");
     // out-of-range samba param fails loud.
     doc["apps"][2]["params"]["tm_user"] = json!("BAD USER!");
     let (code, _, _) = fx.run_converge(&fx.write_config(&doc), &[]);
     assert_eq!(code, 2);
+}
+
+#[test]
+fn ntlm_opt_in_is_explicit_in_receipt() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "ntlmv2-only",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let mut receipts: Vec<_> = std::fs::read_dir(fx.state.join("receipts"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    receipts.sort();
+    let last = receipts.last().expect("no converge receipt");
+    let body = std::fs::read_to_string(last).unwrap();
+    let rec: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rec["samba_ntlm_auth"], json!("ntlmv2-only"), "{body}");
+    let notes = rec["notes"].as_array().cloned().unwrap_or_default();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").contains("NTLM enabled")),
+        "opt-in must be explicit in receipt notes: {body}"
+    );
 }
 
 #[test]
@@ -4500,11 +4565,29 @@ fn pending_waiting_suppresses_redispatch() {
     let sha = dxp4800_core::sha256_hex_bytes(&raw);
     std::fs::write(fx.state.join("pending-base.json"), json!({"release": "v0.1.0-alpha.99", "declaration_sha": sha, "boot_id": this_boot.trim(), "timezone": "Asia/Tokyo", "mountpoints": ["/mnt/tank"]}).to_string()).unwrap();
     std::fs::write(&fx.calls, "").unwrap();
+    // Hermetic by construction: no stub directory is created on the live
+    // filesystem (the mountpoint check is env-gated off in fixtures, as in
+    // production the pending record itself gates the re-stage).
     let (code, stdout, _stderr) = fx.run_converge_env(&config, &[], &env);
     assert_eq!(code, 0, "{stdout}");
     assert!(stdout.contains("already staged"), "{stdout}");
     assert!(!fx.calls().contains("update-slot"), "{}", fx.calls());
     assert!(fx.state.join("pending-base.json").is_file());
+    // No re-stage means no re-notify: the success receipt carries no
+    // deploy notification.
+    let mut receipts: Vec<_> = std::fs::read_dir(fx.state.join("receipts"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    receipts.sort();
+    let body = std::fs::read_to_string(receipts.last().expect("receipt")).unwrap();
+    let rec: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rec["base_action"], json!("none"), "{body}");
+    assert!(
+        rec.get("deploy_notify").is_none(),
+        "already-staged must not re-notify: {body}"
+    );
 }
 
 #[test]

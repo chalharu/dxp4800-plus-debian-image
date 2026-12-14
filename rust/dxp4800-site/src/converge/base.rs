@@ -868,13 +868,34 @@ pub(super) fn phase_zero(
             .get("reboot_policy")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let samba_ntlm = data
+            .get("apps")
+            .and_then(Value::as_array)
+            .iter()
+            .flat_map(|l| l.iter())
+            .find(|a| a.get("name").and_then(Value::as_str) == Some("samba"))
+            .and_then(|a| a.get("params"))
+            .and_then(|p| p.get("ntlm_auth"))
+            .and_then(Value::as_str)
+            .unwrap_or("disabled")
+            .to_string();
+        receipt.insert(
+            "samba_ntlm_auth".to_string(),
+            Value::String(samba_ntlm.clone()),
+        );
+        if samba_ntlm != "disabled" {
+            let n =
+                format!("NTLM enabled (ntlm_auth={samba_ntlm} opt-in; Kerberos remains primary)");
+            log(&n);
+            note(receipt, &n);
+        }
         let stage_subject = if policy == "immediate" && !paths.no_reboot {
             format!("dxp4800 deploy staged: {want_release} (rebooting now)")
         } else {
             format!("dxp4800 deploy staged: {want_release} (reboot pending)")
         };
         let stage_body = format!(
-            "host: {host}\nevent: base deploy stage complete\nrelease: {from} -> {to}\ndeclaration_sha: {sha}\ntimezone: {tz}\nhostname: {hn}\nmountpoints: {mps}\nboot_id: {boot}\npolicy: {policy}\n",
+            "host: {host}\nevent: base deploy stage complete\nrelease: {from} -> {to}\ndeclaration_sha: {sha}\ntimezone: {tz}\nhostname: {hn}\nmountpoints: {mps}\nsamba_ntlm_auth: {ntlm}{ntlm_warn}\nboot_id: {boot}\npolicy: {policy}\n",
             host = std::fs::read_to_string("/proc/sys/kernel/hostname")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -901,6 +922,12 @@ pub(super) fn phase_zero(
                         .join(" ")
                 })
                 .unwrap_or_default(),
+            ntlm = samba_ntlm,
+            ntlm_warn = if samba_ntlm != "disabled" {
+                " (NTLM enabled opt-in)"
+            } else {
+                ""
+            },
             boot = this_boot,
             policy = policy,
         );
@@ -1133,6 +1160,41 @@ pub(super) fn phase_zero(
         }
         apps_state.insert("images".to_string(), Value::Object(images));
         write_state(paths, APPS_FILE, &Value::Object(apps_state));
+    }
+    // Review2 item 3: every success receipt names the NTLM posture; the
+    // deploy-stage mail above already warns on opt-in. A silent opt-in is
+    // forbidden: ntlmv2-only must read as an explicit note.
+    let samba_ntlm_final = data
+        .get("apps")
+        .and_then(Value::as_array)
+        .iter()
+        .flat_map(|l| l.iter())
+        .find(|a| a.get("name").and_then(Value::as_str) == Some("samba"))
+        .and_then(|a| a.get("params"))
+        .and_then(|p| p.get("ntlm_auth"))
+        .and_then(Value::as_str)
+        .unwrap_or("disabled")
+        .to_string();
+    receipt.insert(
+        "samba_ntlm_auth".to_string(),
+        Value::String(samba_ntlm_final.clone()),
+    );
+    if samba_ntlm_final != "disabled"
+        && !receipt
+            .get("notes")
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .any(|n| n.as_str().unwrap_or("").contains("NTLM enabled"))
+            })
+            .unwrap_or(false)
+    {
+        note(
+            receipt,
+            &format!(
+                "NTLM enabled (ntlm_auth={samba_ntlm_final} opt-in; Kerberos remains primary)"
+            ),
+        );
     }
     // Review-1 item-6: a successful convergence is silent. Only failures,
     // degraded results and the deploy-stage completion above notify.

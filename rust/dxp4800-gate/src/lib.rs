@@ -193,28 +193,26 @@ pub fn decide(records: &[Value]) -> (Option<Story>, bool) {
                 } else {
                     "not scheduled".to_string()
                 },
-                reason: str_field(last_pass, "reason"),
+                reason: str_field(first_fail, "reason"),
             }),
             true,
         );
     }
     if !fails.is_empty() {
-        // Review-1 item-3: on an UNCCOUNTED boot nothing reboots and no
-        // later pass is guaranteed, so an unmounted-dataset failure would
-        // otherwise hold the cursor forever and never reach the operator.
-        // Mail that story immediately (the sender still enqueues through
-        // the outbox), but only when every fail in the window is the same
-        // storage-mount class and all are uncounted — a mixed window keeps
-        // the rollback matcher intact.
+        // Review2 item-4: the mount-failure signal is the producer-stable
+        // prefix `dxp4800-dataset-gate:` owned by site-services/zfs/
+        // dataset-gate, not an English substring. It covers both the
+        // not-mounted and the wrong-SOURCE cases
+        // (`dataset <src> at <point> (effective source: <actual>)`) plus
+        // the legacy mountpoint shape. Substring matching missed the
+        // wrong-SOURCE case and held the cursor forever on uncounted boots.
         let uncounted_mount: Vec<&Value> = fails
             .iter()
             .filter(|r| {
                 r.get("counted") == Some(&Value::Bool(false))
                     && r.get("reason")
                         .and_then(Value::as_str)
-                        .map(|reason| {
-                            reason.contains("not mounted") || reason.contains("unmounted")
-                        })
+                        .map(|reason| reason.starts_with("dxp4800-dataset-gate:"))
                         .unwrap_or(false)
             })
             .copied()
@@ -248,6 +246,43 @@ pub fn decide(records: &[Value]) -> (Option<Story>, bool) {
                     reason: str_field(last, "reason"),
                 }),
                 true,
+            );
+        }
+        // Mixed window: an uncounted dataset-gate failure shares the window
+        // with an ordinary fail. The old code held everything silently, so
+        // the mount failure never reached the operator. Mail the mount
+        // story now but HOLD the cursor (mail+hold, like the degraded
+        // rescue): the ordinary fail keeps its rollback story. The caller
+        // distinguishes this by advance=false with a story present.
+        if !uncounted_mount.is_empty() {
+            let last = uncounted_mount[uncounted_mount.len() - 1];
+            let mut pools: Vec<String> = uncounted_mount
+                .iter()
+                .flat_map(|r| match r.get("pools") {
+                    Some(Value::Object(map)) => map.keys().cloned().collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            pools.sort();
+            pools.dedup();
+            return (
+                Some(Story {
+                    kind: "storage mount failure (uncounted boot; no reboot to wait for)"
+                        .to_string(),
+                    pool: if pools.is_empty() {
+                        "-".to_string()
+                    } else {
+                        pools.join(",")
+                    },
+                    first_ts: str_field(uncounted_mount[0], "ts"),
+                    pass_ts: str_field(last, "ts"),
+                    fail_count: uncounted_mount.len(),
+                    from_slot: opt_str_field(uncounted_mount[0], "slot"),
+                    to_slot: opt_str_field(last, "slot"),
+                    auto_reboot: "not scheduled (uncounted)".to_string(),
+                    reason: str_field(last, "reason"),
+                }),
+                false,
             );
         }
         return (None, false);
@@ -431,6 +466,7 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
             .unwrap_or(false);
         index = if pending { 0 } else { lines.len() };
         cursor.remove("degraded_mailed_to");
+        cursor.remove("mount_mailed_to");
     }
     let new_lines: Vec<String> = lines.get(index..).unwrap_or(&[]).to_vec();
     if new_lines.is_empty() {
@@ -443,6 +479,25 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
     // cursor index; False means hold).
     let mut advance_to: Option<usize> = if advance_end { Some(lines.len()) } else { None };
     let mut rescue_marker: Option<usize> = None;
+    let mut mount_marker: Option<usize> = None;
+    // Review2 item-4 mixed window: decide returns a mount story with
+    // advance=false (mail the mount failure now, hold the window for the
+    // ordinary fail's rollback). Suppress re-mail with a mailed marker,
+    // mirroring the degraded rescue exactly-once guard.
+    if story.is_some() && !advance_end {
+        if cursor
+            .get("mount_mailed_to")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            == Some(index)
+        {
+            story = None;
+            advance_to = None;
+        } else {
+            advance_to = Some(index);
+            mount_marker = Some(index);
+        }
+    }
     if story.is_none() && advance_to.is_none() && !args.dry_run {
         let (rescued, rescued_pos, pre_fails) = rescue_plan(&new_lines);
         if let (Some(rec), Some(rpos)) = (rescued, rescued_pos) {
@@ -476,6 +531,7 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
                 cursor.insert("index".to_string(), Value::from(lines.len() as u64));
                 cursor.insert("pending".to_string(), Value::Bool(false));
                 cursor.remove("degraded_mailed_to");
+                cursor.remove("mount_mailed_to");
                 save_cursor(&args.cursor, &cursor);
             }
             println!("gate-watch: only passes, nothing to report");
@@ -527,9 +583,14 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
             );
             cursor.insert("pending".to_string(), Value::Bool(false));
             cursor.remove("degraded_mailed_to");
+            cursor.remove("mount_mailed_to");
             if let Some(marker) = rescue_marker {
                 cursor.insert("pending".to_string(), Value::Bool(true));
                 cursor.insert("degraded_mailed_to".to_string(), Value::from(marker as u64));
+            }
+            if let Some(marker) = mount_marker {
+                cursor.insert("pending".to_string(), Value::Bool(true));
+                cursor.insert("mount_mailed_to".to_string(), Value::from(marker as u64));
             }
             save_cursor(&args.cursor, &cursor);
         }
@@ -543,9 +604,14 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
             );
             cursor.insert("pending".to_string(), Value::Bool(false));
             cursor.remove("degraded_mailed_to");
+            cursor.remove("mount_mailed_to");
             if let Some(marker) = rescue_marker {
                 cursor.insert("pending".to_string(), Value::Bool(true));
                 cursor.insert("degraded_mailed_to".to_string(), Value::from(marker as u64));
+            }
+            if let Some(marker) = mount_marker {
+                cursor.insert("pending".to_string(), Value::Bool(true));
+                cursor.insert("mount_mailed_to".to_string(), Value::from(marker as u64));
             }
             save_cursor(&args.cursor, &cursor);
         }

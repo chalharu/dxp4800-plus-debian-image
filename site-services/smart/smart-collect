@@ -48,7 +48,7 @@ CACHE_FILE="${STATE_DIR}/smart-summary.txt"
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "[dry-run] enumerate host devices from DEV_GLOBS='${DEV_GLOBS}' (NVMe -> n1 nodes, by-id -> kernel names)"
-    echo "[dry-run] podman run --rm --network=${NETWORK} ${IMAGE} -H -A -i <each disk> (--device, caps ${CAPS})"
+    echo "[dry-run] podman run --rm --cap-drop ALL --network=${NETWORK} ${IMAGE} -H -A -i <each disk> (--device, caps ${CAPS})"
     echo "[dry-run] write ${CACHE_FILE} atomically (timestamp + devices + thresholds + one line per disk)"
     exit 0
 fi
@@ -119,7 +119,7 @@ done
     || { echo "error: tool image missing: ${IMAGE} (converge pulls it; see receipts)" >&2; exit 2; }
 mkdir -p "${STATE_DIR}"
 
-CAP_ARGS=()
+CAP_ARGS=(--cap-drop ALL)
 for cap in ${CAPS}; do CAP_ARGS+=(--cap-add "${cap}"); done
 
 smart_run() { # $1 = device; rest = smartctl args

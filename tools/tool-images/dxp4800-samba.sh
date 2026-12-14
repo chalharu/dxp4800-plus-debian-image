@@ -16,8 +16,9 @@
 # The passdb entry is what maps a Kerberos principal to a local account;
 # NTLM is never used while `ntlm auth = disabled`.
 #
-# The keytab is produced by the KDC app and mounted read-only. A missing
-# keytab is a loud startup failure: Samba cannot validate service tickets
+# The keytab is produced by the KDC app and mounted read-only at
+# /etc/samba/keytab/nas.keytab (the shared keytab_host_dir; KDC writes
+# /keytab/nas.keytab). A missing keytab is a loud startup failure: Samba cannot validate service tickets
 # without it. Start/enable the KDC first (site procedure).
 #
 # Modes:
@@ -31,7 +32,7 @@ set -euo pipefail
 
 STATE_DIR="${DXP4800_SAMBA_STATE_DIR:-/var/lib/samba}"
 SMB_CONF="${DXP4800_SAMBA_CONF:-/etc/samba/smb.conf}"
-KEYTAB="${DXP4800_SAMBA_KEYTAB:-/etc/samba/samba.keytab}"
+KEYTAB="${DXP4800_SAMBA_KEYTAB:-/etc/samba/keytab/nas.keytab}"
 SHARES_CONF="${DXP4800_SAMBA_SHARES_CONF:-/etc/samba/dxp4800-shares.conf}"
 SECRETS_FILE="${DXP4800_SAMBA_SECRETS_FILE:-/run/secrets/samba.env}"
 SECRETS_HASH="${STATE_DIR}/dxp4800-secrets.sha256"
@@ -307,7 +308,14 @@ smoke() {
     chmod 700 "${STATE_DIR}"
     chmod 755 /srv/smoke-share
     SMB_CONF="/etc/samba/smb.conf"
-    KEYTAB="/etc/samba/samba.keytab"
+    # Production distribution path: the KDC exports <sharedir>/nas.keytab
+    # (container path /keytab/nas.keytab) and Samba consumes the same file
+    # via the read-only mount /etc/samba/keytab/nas.keytab. The smoke
+    # reproduces exactly that route (stage, then distribute, then start),
+    # never a shortcut ktadd straight into the consumer path.
+    STAGE_DIR="${tmp}/shared"
+    KDC_KEYTAB="${STAGE_DIR}/nas.keytab"
+    KEYTAB="/etc/samba/keytab/nas.keytab"
     SHARES_CONF="/etc/samba/smoke-shares.conf"
     SECRETS_FILE="${tmp}/samba.env"
     SMB_PORT=10445
@@ -329,8 +337,10 @@ smoke() {
 	vfs objects = fruit streams_xattr
 EOF
 
-    # Throwaway MIT KDC (the production KDC is a separate app; this copies
-    # only the minimal provisioning needed for the integration proof).
+    # Throwaway MIT KDC (the production KDC is a separate app; this reuses
+    # the same export semantics as dxp4800-kdc.sh export_keytab: stable
+    # service principals, ktadd -norandkey into a staging file, then an
+    # atomic move into the shared directory).
     cat >"${tmp}/krb5.conf" <<EOF
 [libdefaults]
 	default_realm = ${realm}
@@ -362,12 +372,21 @@ EOF
         || die "smoke: kdb5_util create failed"
     kadmin.local -q "addprinc -pw ${pass} smokeuser" >/dev/null 2>&1 \
         || die "smoke: addprinc smokeuser failed"
+    mkdir -p "${STAGE_DIR}" /etc/samba/keytab
     kadmin.local -q "addprinc -randkey cifs/${fqdn}" >/dev/null 2>&1
     kadmin.local -q "addprinc -randkey host/${fqdn}" >/dev/null 2>&1
-    rm -f "${KEYTAB}"
-    kadmin.local -q "ktadd -k ${KEYTAB} -norandkey cifs/${fqdn} host/${fqdn}" >/dev/null 2>&1 \
+    rm -f "${STAGE_DIR}/.nas.keytab.$$" "${KDC_KEYTAB}"
+    kadmin.local -q "ktadd -k ${STAGE_DIR}/.nas.keytab.$$ -norandkey cifs/${fqdn} host/${fqdn}" >/dev/null 2>&1 \
         || die "smoke: ktadd failed"
+    chmod 600 "${STAGE_DIR}/.nas.keytab.$$"
+    mv -f "${STAGE_DIR}/.nas.keytab.$$" "${KDC_KEYTAB}"
+    # Simulate the production :ro mount (shared keytab_host_dir).
+    rm -f "${KEYTAB}"
+    cp -p "${KDC_KEYTAB}" "${KEYTAB}"
     chmod 600 "${KEYTAB}"
+    cmp -s "${KDC_KEYTAB}" "${KEYTAB}" || die "smoke: distributed keytab differs from KDC export"
+    klist -k "${KEYTAB}" 2>/dev/null | grep -q "cifs/${fqdn}@${realm}" \
+        || die "smoke: distributed keytab lacks cifs/${fqdn}"
 
     printf '127.0.0.1 %s %s\n' "${fqdn}" "${fqdn%%.*}" >>/etc/hosts
     require_site
@@ -414,6 +433,36 @@ EOF
     fi
     grep -q 'NT_STATUS_NTLM_BLOCKED' "${tmp}/ntlm.out" \
         || { cat "${tmp}/ntlm.out" >&2; die "smoke: NTLM was refused for an unexpected reason"; }
+
+    # Negative proofs on the production keytab path (loud failures, no
+    # silent success): missing, empty, and wrong-service keytabs.
+    cp -p "${KEYTAB}" "${tmp}/nas.keytab.good"
+    if (KEYTAB=/nonexistent/nas.keytab run_member) >/dev/null 2>&1; then
+        die "smoke: run_member SUCCEEDED with a missing keytab (must be loud)"
+    fi
+    log "smoke: missing keytab refused (loud failure proven)"
+    : >"${tmp}/nas.keytab.empty"
+    if (KEYTAB="${tmp}/nas.keytab.empty" run_member) >/dev/null 2>&1; then
+        die "smoke: run_member SUCCEEDED with an empty keytab (must be loud)"
+    fi
+    log "smoke: empty keytab refused (loud failure proven)"
+    kadmin.local -q "addprinc -randkey cifs/wrong.smoke.test" >/dev/null 2>&1 || true
+    kadmin.local -q "ktadd -k ${tmp}/nas.keytab.bad -norandkey cifs/wrong.smoke.test" >/dev/null 2>&1 \
+        || die "smoke: bad-keytab ktadd failed"
+    cp -p "${tmp}/nas.keytab.bad" "${KEYTAB}"
+    if smbclient -k -p "${DXP4800_SAMBA_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/badkt.out" 2>&1; then
+        cp -p "${tmp}/nas.keytab.good" "${KEYTAB}"
+        die "smoke: Kerberos SMB SUCCEEDED with a wrong-service keytab (path mismatch must fail)"
+    fi
+    if klist -k "${KEYTAB}" 2>/dev/null | grep -q "cifs/${fqdn}@${realm}"; then
+        cp -p "${tmp}/nas.keytab.good" "${KEYTAB}"
+        die "smoke: wrong-service keytab still lists cifs/${fqdn}"
+    fi
+    cp -p "${tmp}/nas.keytab.good" "${KEYTAB}"
+    cmp -s "${tmp}/nas.keytab.good" "${KEYTAB}" || die "smoke: keytab restore differs"
+    smbclient -k -p "${DXP4800_SAMBA_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb-restored.out" 2>&1 \
+        || { cat "${tmp}/smb-restored.out" >&2; die "smoke: Kerberos SMB failed after keytab restore"; }
+    log "smoke: wrong-service keytab refused, restore re-authenticated"
 
     start_discovery
     sleep 2

@@ -120,6 +120,8 @@
 #
 # Test-only intrusions (never shipped: they live in this writable copy):
 #   - etc/systemd/network/10-qemu-test.network (DHCP for the virtio NIC).
+#   - etc/fstab x-systemd.device-timeout 10s -> 90s (TCG discovery race;
+#     production 10s is hardware acceptance only, never this harness).
 #   - a udev-state probe unit (by-label/by-uuid/blkid dump before
 #     boot-complete, so a red run shows whether the symlink never existed
 #     or just arrived too late).
@@ -649,29 +651,49 @@ PYGATE
     # proves the decision; delivery is hardware acceptance — QEMU has
     # no network or keys). The log holds both the early-config record
     # (carries "degraded") and the boot-complete record (no such key),
-    # so the assert greps the window, not just the last line.
+    # so the assert greps the window, not just the last line. Every
+    # signature grep below is scoped to THIS boot_id (review2 item-6):
+    # a stale record from an earlier boot must never satisfy it.
+    boot_scoped() { # <needle> — fixed-string match on THIS boot only
+        python3 - "${BOOT_ID}" "${WORK}/gate-tail-${label}.jsonl" "$1" <<'PYSCOPED'
+import json, sys
+boot, path, needle = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path) as fh:
+    for line in fh:
+        line = line.strip()
+        if not line or needle not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if rec.get("boot_id") == boot:
+            raise SystemExit(0)
+raise SystemExit(1)
+PYSCOPED
+    }
     if [[ "${label}" == "control" ]]; then
-        if grep -q '"degraded": true' <<< "${GATE}"; then
+        if boot_scoped '"degraded": true'; then
             fail "${label}: gate log degraded on the assembled mirror (expected clean with a generation present)"
         else
             pass "${label}: gate log non-degraded on the assembled mirror"
         fi
-        if grep -q 'root mirror limping' <<< "${GATE}"; then
+        if boot_scoped 'root mirror limping'; then
             fail "${label}: mirror probe fired on the assembled mirror (false positive?)"
         else
             pass "${label}: mirror probe quiet on the assembled mirror"
         fi
     else
-        if grep -q '"degraded": true' <<< "${GATE}"; then
-            pass "${label}: gate log degraded on the limping mirror"
+        if boot_scoped '"degraded": true'; then
+            pass "${label}: gate log degraded on the limping mirror (this boot)"
         else
             fail "${label}: gate log not degraded on a single-lung boot (notify would never fire)"
         fi
         # The degraded bit alone is not the proof (any degraded reason
         # sets it): the record must carry the MIRROR probe's signature,
         # or the assert would pass for the wrong reason.
-        if grep -q 'root mirror limping' <<< "${GATE}"; then
-            pass "${label}: degraded record names the limping mirror (probe fired)"
+        if boot_scoped 'root mirror limping'; then
+            pass "${label}: degraded record names the limping mirror (probe fired, this boot)"
         else
             fail "${label}: degraded record lacks the mirror signature (probe silent?)"
         fi

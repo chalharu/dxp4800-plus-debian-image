@@ -43,7 +43,8 @@ layout (the margin absorbs same-nominal-size sector differences):
 DISK=/dev/disk/by-id/ata-...        # whole disk, not -part1
 TOTAL=$(blockdev --getsz "$DISK")   # 512-byte sectors
 START=2048
-END=$(( TOTAL - 2048*1024 - 2048 )) # 2048 MiB margin + 1 MiB GPT tail
+MARGIN_SECTORS=$(( 2048*2048 ))     # 2048 MiB margin, pool-create MARGIN_MIB*2048
+END=$(( TOTAL - MARGIN_SECTORS - 2048 )) # margin + 1 MiB GPT tail
 SIZE=$(( END - START + 1 ))
 
 sgdisk --zap-all "$DISK"

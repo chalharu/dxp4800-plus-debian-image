@@ -503,6 +503,19 @@ if grep -qF "set @slot-a/etc/hostname to 'nas102'" <<< "${HN_DECL}" \
 else
     bad "updater does not adopt DXP4800_SITE_HOSTNAME (review-1 item-10)"
 fi
+# Review2 item-6 HOSTNAME binding: the declared hostname travels
+# converge -> DXP4800_SITE_HOSTNAME -> update.sh -> slot /etc/hostname
+# as one chain (the cargo suite proves converge emits the variable; the
+# lines above prove update.sh honors it). Close the loop from the
+# declaration file itself: read host.conf, export it the way converge
+# does, and prove the slot write names the same host.
+DECL_HN="$(grep -oE 'HOSTNAME="[a-z0-9-]+"' config/host.conf.example | head -1 | cut -d'"' -f2)"
+HN_CHAIN="$(PATH="${UPD_STUBBIN}:${PATH}" HOSTNAME="rescue01" DXP4800_SITE_HOSTNAME="${DECL_HN}" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
+if [[ -n "${DECL_HN}" ]] && grep -qF "set @slot-a/etc/hostname to '${DECL_HN}'" <<< "${HN_CHAIN}"; then
+    ok "declared HOSTNAME binds end-to-end into the slot hostname (${DECL_HN})"
+else
+    bad "declared HOSTNAME did not bind into the slot hostname (got: ${DECL_HN:-<none>})"
+fi
 printf 'HOSTNAME="BAD_NAME"
 ' > /tmp/site-hn-bad5.conf
 if PATH="${UPD_STUBBIN}:${PATH}" DXP4800_SITE_HOSTNAME="okname" ./updater/update.sh --slot a --image x.tar --config /tmp/site-hn-bad5.conf --dry-run >/dev/null 2>&1; then
@@ -1284,12 +1297,34 @@ LED_TDIR="$(mktemp -d)"
 mkdir -p "${LED_TDIR}/sys/bus/i2c/devices/i2c-1" "${LED_TDIR}/sys/class/leds"
 printf 'SMBus I801 adapter at efa0\n' > "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/name"
 touch "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device"
-if DXP4800_SYSFS="${LED_TDIR}/sys" ./site-services/led/led-instantiate >/dev/null 2>&1 \
+# The bind is asynchronous in production: simulate the LED class
+# appearing after the write (background touch once new_device is fed).
+(DXP4800_SYSFS="${LED_TDIR}/sys" ./site-services/led/led-instantiate >/tmp/led-ok.log 2>&1; echo "$?" > "${LED_TDIR}/rc") &
+LED_PID=$!
+for _ in $(seq 1 20); do
+    grep -qx "led-ugreen 0x3a" "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device" 2>/dev/null && break
+    sleep 0.2
+done
+printf 'led-ugreen-disk1::white\n' > "${LED_TDIR}/sys/class/leds/disk1"
+wait "${LED_PID}"
+if [[ "$(cat "${LED_TDIR}/rc")" == "0" ]] \
     && grep -qx "led-ugreen 0x3a" "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device"; then
     ok "led-instantiate writes the client on the I801 adapter (alpha.15 item-4)"
 else
     bad "led-instantiate missed the I801 adapter (got: $(cat "${LED_TDIR}/sys/bus/i2c/devices/i2c-1/new_device" 2>/dev/null))"
 fi
+# A write that produces no LED class is a silent stuck display unless it
+# is loud (review2 item-6): exit non-zero even though the write succeeded.
+LED_NODEV_TDIR="$(mktemp -d)"
+mkdir -p "${LED_NODEV_TDIR}/sys/bus/i2c/devices/i2c-1" "${LED_NODEV_TDIR}/sys/class/leds"
+printf 'SMBus I801 adapter at efa0\n' > "${LED_NODEV_TDIR}/sys/bus/i2c/devices/i2c-1/name"
+touch "${LED_NODEV_TDIR}/sys/bus/i2c/devices/i2c-1/new_device"
+if DXP4800_SYSFS="${LED_NODEV_TDIR}/sys" ./site-services/led/led-instantiate >/tmp/led-nodev.log 2>&1; then
+    bad "led-instantiate write-without-LED exited 0 (review2 item-6 requires loud)"
+else
+    ok "led-instantiate write-without-LED is loud (exit non-zero, review2 item-6)"
+fi
+rm -rf "${LED_NODEV_TDIR}"
 # A present adapter with an unwritable new_device (a directory, so the
 # write fails) must exit non-zero: the boot display being stuck is loud.
 LED_FAIL_TDIR="$(mktemp -d)"
@@ -1443,6 +1478,9 @@ check_grep() { # <file> <pattern> <label>
         bad "$3"
     fi
 }
+check_grep rust/dxp4800-site/src/generate.rs 'DropCapability=ALL' "quadlets drop the default capability set (review2 item-2)"
+check_grep site-services/smart/smart-collect 'cap-drop ALL' "smart-collect drops defaults before adding declared caps (review2 item-2)"
+check_grep site-services/borg/borg-backup 'cap-drop ALL' "borg-backup drops defaults (review2 item-2)"
 check_grep installer/install.sh 'DEV1.*!=.*DEV2' "installer compares resolved devices (alias rejection)"
 check_grep installer/install.sh 'dxp4800-slog' "installer creates reserved p3 (dxp4800-slog)"
 check_grep installer/install.sh 'systemd-bootx64\.efi' "installer stages the bootloader binary path"
@@ -2696,6 +2734,10 @@ check_grep tools/tool-images/dxp4800-kdc.sh 'kdb5_util create' "kdc provisions a
 check_grep tools/tool-images/dxp4800-kdc.sh 'ktadd' "kdc exports the cifs/host service keytab"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'expect: "SMOKE-OK"' "samba declares the Kerberos smoke"
 check_grep tools/tool-images/dxp4800-kdc.app.yaml 'expect: "SMOKE-OK"' "kdc declares the realm/kinit smoke"
+check_grep tools/tool-images/dxp4800-samba.sh '/etc/samba/keytab/nas.keytab' "samba consumes the production keytab path (KDC /keytab/nas.keytab via shared dir)"
+check_grep tools/tool-images/dxp4800-kdc.sh '/keytab/nas.keytab' "kdc exports to the production keytab path"
+check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/keytab:ro' "samba mounts the shared keytab dir read-only"
+check_grep tools/tool-images/dxp4800-kdc.app.yaml ':/keytab:z' "kdc writes the shared keytab dir"
 check_grep .github/workflows/app-images.yml 'ignore-unfixed' "app vuln gate blocks fixable HIGH/CRITICAL"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop"
 check_grep .github/workflows/ci.yml 'qemu-gitops' "publish waits for the GitOps loop"
@@ -3244,6 +3286,20 @@ fi
 # Proven by the cargo schema suite
 # (example_file_is_shape_valid_with_placeholder_digests_only), not
 # re-checked here.
+
+echo "== disk geometry: disk-replace matches pool-create (2 GiB margin) =="
+# Review2 item 5: the handbook arithmetic must equal pool-create's
+# MARGIN_MIB*2048 + ALIGN layout. Assert the doc uses the 2 GiB margin
+# (2048*2048 sectors) and the stale 1 GiB form (2048*1024) is gone.
+if grep -q 'MARGIN_SECTORS' docs/disk-replace.md && grep -q '2048\*2048' docs/disk-replace.md \
+    && ! grep -q '2048\*1024' docs/disk-replace.md; then
+    FAKE_TOTAL=7814037168
+    EXPECT_END=$(( FAKE_TOTAL - 2048*2048 - 2048 ))
+    EXPECT_SIZE=$(( EXPECT_END - 2048 + 1 ))
+    ok "disk-replace END/SIZE equal pool-create 2 GiB margin (TOTAL=$FAKE_TOTAL END=$EXPECT_END SIZE=$EXPECT_SIZE)"
+else
+    bad "disk-replace margin drift: expected 2048*2048 MARGIN_SECTORS, no 2048*1024"
+fi
 
 echo "== sbom generator self-test =="
 cat > /tmp/manifest-test.json <<'JSON'

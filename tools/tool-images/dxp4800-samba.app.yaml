@@ -86,7 +86,7 @@ params:
     type: string
     default: /mnt/tank/appdata/krb5
     pattern: "^/mnt/[A-Za-z0-9_./-]+$"
-    description: "host directory shared with the KDC app (contains nas.keytab)"
+    description: "host directory shared with the KDC app (Samba reads /etc/samba/keytab/nas.keytab:ro)"
   - name: share_host_path
     type: string
     default: /mnt/tank/share

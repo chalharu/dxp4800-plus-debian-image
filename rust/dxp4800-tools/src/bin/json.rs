@@ -1,6 +1,6 @@
 //! `dxp4800-json`: tiny JSON/file operations for shell scripts.
 //!
-//! The OS image carries no Python interpreter, but several shell
+//! The OS image runs no Python services, but several shell
 //! entrypoints need exact JSON handling the shell cannot do faithfully
 //! by hand (quoting/backslash/control-char escaping, strict object
 //! validation, atomic JSONL appends):

@@ -316,8 +316,8 @@ if [[ -n "${EMIT_UKIS}" ]]; then
     # cpio, and preserves the tail bit-identically.
     EMIT_SKEL="${SCRIPT_DIR}/../builder/mkosi.skeleton"
     EMIT_REPACKED="${EMIT_WORK}/initrd-injected.img"
-    # Rust repack (alpha.15: the updater path is Python-free so the OS
-    # image drops python3 — dxp4800-repack-initrd is the same algorithm,
+    # Rust repack (alpha.15: the updater path runs no Python services —
+    # dxp4800-repack-initrd is the same algorithm,
     # same CLI, same verification; EMIT_REPACK_BIN overrides for hand runs).
     EMIT_REPACK_BIN="${EMIT_REPACK_BIN:-dxp4800-repack-initrd}"
     require_ci "${EMIT_REPACK_BIN}" "dxp4800-tools (cargo build --release on the CI runner)"

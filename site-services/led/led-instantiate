@@ -62,8 +62,19 @@ if [[ ! -e "${adapter}/new_device" ]]; then
     exit 1
 fi
 if echo "${DRIVER} ${ADDR}" > "${adapter}/new_device" 2>/dev/null; then
-    log "instantiated ${DRIVER} at ${ADDR} on $(basename "${adapter}")"
-    exit 0
+    # A successful write is not yet success: a wrong address, I2C NAK or
+    # driver mismatch swallows the write and no LED class appears (the
+    # display would stay stuck with a green unit). Poll briefly, then
+    # fail loud like any other bind failure (review2 item-6).
+    for _ in $(seq 1 10); do
+        if [[ -n "$({ ls "${SYSFS}/class/leds" 2>/dev/null || true; } | grep . || true)" ]]; then
+            log "instantiated ${DRIVER} at ${ADDR} on $(basename "${adapter}")"
+            exit 0
+        fi
+        sleep 0.5
+    done
+    log "ERROR: instantiated ${DRIVER} at ${ADDR} on $(basename "${adapter}") but no LED class appeared (wrong address or I2C NAK); LED display unavailable"
+    exit 1
 fi
 # An already-bound device is success only when the LED class appeared;
 # otherwise this is a genuine bind failure and must not be silent.

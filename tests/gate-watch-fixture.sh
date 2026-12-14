@@ -10,7 +10,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-# Rust binaries (the image ships no python3): debug build is enough for
+# Rust binaries (the image runs no python3 services): debug build is enough for
 # fixtures (same CLI/behavior; release ships in the image).
 WATCH="${DXP4800_GATE_WATCH_BIN:-${REPO_ROOT}/rust/target/debug/gate-watch}"
 [[ -x "${WATCH}" ]] || { echo "GATE-WATCH-FIXTURE FAIL: missing ${WATCH} (cargo build -p dxp4800-gate)" >&2; exit 1; }
@@ -88,40 +88,69 @@ run_watch
 [[ "$(cursor_index)" == "0" ]] \
     || fail "fail-only: cursor must hold (got $(cursor_index))"
 
-# 4b. Review-1 item-3: an UNCCOUNTED unmounted-dataset failure is mailed
-# immediately (no reboot will ever produce the pass the matcher waits
-# for), and the body carries the fail reason.
+# 4b. Review-1 item-3 / review2 item-4: an UNCOUNTED dataset-gate
+# failure is mailed immediately (no reboot will ever produce the pass
+# the matcher waits for), and the body carries the fail reason. The
+# reason is the verbatim production format of site-services/zfs/
+# dataset-gate (declared dataset ... (effective source: ...)).
 : > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
-printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:01Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "declared dataset(s) not mounted: tank/share at /mnt/tank/share", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:01Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "dxp4800-dataset-gate: declared dataset/mountpoint failure: dataset tank/share at /mnt/tank/share (effective source: not mounted)", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
 printf '{"index": 0, "pending": false}' > "${CURSOR}"
 run_watch
 grep -q "storage mount failure (uncounted boot" "${CALLS}" \
     || fail "uncounted-mount: story not mailed"
-grep -q "reason: declared dataset(s) not mounted: tank/share" "${CALLS}" \
+grep -q "reason: dxp4800-dataset-gate: declared dataset/mountpoint failure: dataset tank/share" "${CALLS}" \
     || fail "uncounted-mount: mail body lacks the fail reason"
+grep -q "send --subject" "${CALLS}" || fail "uncounted-mount: sender not invoked with send verb"
+grep -q -- "--tag gate-watch" "${CALLS}" || fail "uncounted-mount: sender missing gate-watch tag"
 [[ "$(cursor_index)" == "1" ]] \
     || fail "uncounted-mount: cursor must advance after the mail (got $(cursor_index))"
+
+# 4b2. Wrong-SOURCE (not just not-mounted) is the same producer prefix
+# and must also mail: the old substring matcher held this forever.
+: > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:01Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "dxp4800-dataset-gate: declared dataset/mountpoint failure: dataset tank/share at /mnt/tank/share (effective source: tank/other)", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
+printf '{"index": 0, "pending": false}' > "${CURSOR}"
+run_watch
+grep -q "storage mount failure (uncounted boot" "${CALLS}" \
+    || fail "wrong-source: story not mailed (prefix check missing?)"
+grep -q "effective source: tank/other" "${CALLS}" \
+    || fail "wrong-source: mail body lacks the SOURCE mismatch"
 
 # 4c. The same failure on a COUNTED boot still holds (the rollback path
 # owns it; two mails for one story would double-notify).
 : > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
-printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:02Z", "slot": "a", "counted": true, "tries_remaining": 2, "result": "fail", "reason": "declared dataset(s) not mounted: tank/share at /mnt/tank/share", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": true, "grace_secs": 60}' >> "${LOG}"
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:02Z", "slot": "a", "counted": true, "tries_remaining": 2, "result": "fail", "reason": "dxp4800-dataset-gate: declared dataset/mountpoint failure: dataset tank/share at /mnt/tank/share (effective source: not mounted)", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": true, "grace_secs": 60}' >> "${LOG}"
 printf '{"index": 0, "pending": false}' > "${CURSOR}"
 run_watch
 [[ ! -s "${CALLS}" ]] || fail "counted-mount: must hold for the rollback matcher"
 [[ "$(cursor_index)" == "0" ]] \
     || fail "counted-mount: cursor must hold (got $(cursor_index))"
 
-# 4d. A mixed window (mount failure + ordinary gate fail) keeps the old
-# hold semantics: never swallow a rollback story.
+# 4d. A mixed window (uncounted mount failure + ordinary gate fail)
+# mails the mount story WITHOUT swallowing the rollback: the cursor
+# holds at the window start with a mailed marker, a re-run does not
+# re-mail, and a later pass recovers the held fail.
 : > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
-printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:03Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "declared dataset(s) not mounted: tank/share at /mnt/tank/share", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:03Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "dxp4800-dataset-gate: declared dataset/mountpoint failure: dataset tank/share at /mnt/tank/share (effective source: tank/other)", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
 printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:04Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "bless failed during an uncounted boot", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
 printf '{"index": 0, "pending": false}' > "${CURSOR}"
 run_watch
-[[ ! -s "${CALLS}" ]] || fail "mixed-mount: must hold (would swallow the rollback story)"
+grep -q "storage mount failure (uncounted boot" "${CALLS}" \
+    || fail "mixed-mount: mount story not mailed (operator never notified)"
 [[ "$(cursor_index)" == "0" ]] \
-    || fail "mixed-mount: cursor must hold (got $(cursor_index))"
+    || fail "mixed-mount: cursor must hold for the pending rollback (got $(cursor_index))"
+python3 -c "import json; assert json.load(open('${CURSOR}')).get('mount_mailed_to') == 0" \
+    || fail "mixed-mount: mailed marker must record the window"
+run_watch
+[[ "$(grep -c -- "--subject DXP4800 gate: storage mount failure" "${CALLS}")" == "1" ]] \
+    || fail "mixed-mount: mount story mailed twice"
+rec pass "blessed via systemd-bless-boot" false boot-complete
+run_watch
+grep -q "recovered on slot a" "${CALLS}" \
+    || fail "mixed-mount: pending fail lost its rollback mail"
+[[ "$(cursor_index)" == "3" ]] \
+    || fail "mixed-mount: cursor must reach end after rollback (got $(cursor_index))"
 
 # 5. sender death before enqueue holds everything (contract preserved,
 # including the rescue path).

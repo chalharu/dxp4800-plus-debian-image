@@ -455,8 +455,10 @@ while true; do
         # gap for tools the host DOES need; this is the dual assert for
         # tools it must NOT ship. The updater path is asserted on the same
         # bytes: the compiled converger/fetcher, JSON helper and gate-watch
-        # ARE present where their units exec them (the interpreter may
-        # remain only because zfsutils-linux hard-depends on it).
+        # ARE present where their units exec them. /usr/bin/python3 remains
+        # only via Debian zfsutils-linux's hard dependency (review2 item-6
+        # residual: removal needs a zfsutils repackage, operator item), so
+        # the guest asserts the residual explicitly plus no site .py files.
         # Absolute paths: a non-interactive SSH session carries no
         # /usr/sbin in PATH, so command -v would flake on location, not
         # on presence — and presence/absence in the guest filesystem is
@@ -465,11 +467,11 @@ while true; do
         GUEST_TOOLS="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
             -o BatchMode=yes -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
-            "admin@127.0.0.1" "test -x /usr/sbin/zed && test ! -e /usr/bin/objcopy && test ! -e /usr/bin/ukify && test -x /usr/libexec/dxp4800/site/dxp4800-site-converge && test -x /usr/libexec/dxp4800/site/dxp4800-site-fetch && test -x /usr/libexec/dxp4800/dxp4800-json && test -x /usr/libexec/dxp4800/gate-watch && echo GUEST_TOOLS_OK" 2>/dev/null || true)"
+            "admin@127.0.0.1" "test -x /usr/sbin/zed && test -e /usr/bin/python3 && test ! -e /usr/bin/objcopy && test ! -e /usr/bin/ukify && test -x /usr/libexec/dxp4800/site/dxp4800-site-converge && test -x /usr/libexec/dxp4800/site/dxp4800-site-fetch && test -x /usr/libexec/dxp4800/dxp4800-json && test -x /usr/libexec/dxp4800/gate-watch && test -z \"\$(ls /usr/libexec/dxp4800/*.py /usr/libexec/dxp4800/site/*.py 2>/dev/null)\" && echo GUEST_TOOLS_OK" 2>/dev/null || true)"
         if grep -qx 'GUEST_TOOLS_OK' <<< "${GUEST_TOOLS}"; then
-            echo "PASS: guest ships zed + compiled converger/json, no python3, no objcopy/ukify"
+            echo "PASS: guest ships zed + compiled converger/json (python3 residual via zfsutils only, no site .py, no objcopy/ukify)"
         else
-            echo "FAIL: guest tool contract broken (want +x zed/converger/json/gate-watch, absent python3/objcopy/ukify; probe: '${GUEST_TOOLS}')" >&2
+            echo "FAIL: guest tool contract broken (want +x zed/converger/json/gate-watch, python3 residual present, no site .py, absent objcopy/ukify; probe: '${GUEST_TOOLS}')" >&2
             break
         fi
         # Skeleton proof on the booted system: the pool mountpoint skeleton

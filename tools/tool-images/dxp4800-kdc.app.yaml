@@ -59,7 +59,7 @@ params:
     type: string
     default: /mnt/tank/appdata/krb5
     pattern: "^/mnt/[A-Za-z0-9_./-]+$"
-    description: "host directory shared with the Samba app (nas.keytab)"
+    description: "host directory shared with the Samba app (KDC writes /keytab/nas.keytab)"
 # Build-time proof: throwaway realm + kinit + TGT + service keytab
 # read-back. Destructive, so the entrypoint requires DXP4800_KDC_SMOKE=1.
 smoke:

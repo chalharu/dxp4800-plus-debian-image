@@ -617,7 +617,7 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
             "apps[{name}]: declaration capabilities ALL is forbidden"
         ));
     }
-    let mut cap_lines = String::new();
+    let mut cap_lines = String::from("DropCapability=ALL\n");
     for c in &caps {
         if let Some(s) = c.as_str() {
             cap_lines.push_str(&format!("AddCapability={s}\n"));

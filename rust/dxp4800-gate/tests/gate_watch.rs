@@ -47,11 +47,15 @@ impl Harness {
     }
 
     fn rec(&self, result: &str, reason: &str, degraded: bool, source: &str) {
+        self.rec_counted(result, reason, degraded, source, false);
+    }
+
+    fn rec_counted(&self, result: &str, reason: &str, degraded: bool, source: &str, counted: bool) {
         use std::fmt::Write as _;
         let mut line = String::new();
         writeln!(
             line,
-            "{{\"schema\": 1, \"ts\": \"2026-12-12T00:00:00Z\", \"slot\": \"a\", \"counted\": false, \"tries_remaining\": null, \"result\": \"{result}\", \"reason\": \"{reason}\", \"source\": \"{source}\", \"degraded\": {degraded}, \"generation\": null, \"pools\": {{}}, \"auto_reboot_scheduled\": false, \"grace_secs\": 60}}"
+            "{{\"schema\": 1, \"ts\": \"2026-12-12T00:00:00Z\", \"slot\": \"a\", \"counted\": {counted}, \"tries_remaining\": null, \"result\": \"{result}\", \"reason\": \"{reason}\", \"source\": \"{source}\", \"degraded\": {degraded}, \"generation\": null, \"pools\": {{}}, \"auto_reboot_scheduled\": false, \"grace_secs\": 60}}"
         )
         .unwrap();
         let mut fh = fs::OpenOptions::new()
@@ -368,5 +372,114 @@ fn dry_run_evaluates_without_persisting() {
     assert!(
         !h.dir.join("no-such-cursor.json").exists(),
         "dry-run must not persist a cursor"
+    );
+}
+
+const GATE_PREFIX: &str = "dxp4800-dataset-gate: declared dataset/mountpoint failure: ";
+const MOUNT_NOT: &str = "dxp4800-dataset-gate: declared dataset/mountpoint failure: dataset tank/share at /mnt/tank/share (effective source: not mounted)";
+const MOUNT_WRONG: &str = "dxp4800-dataset-gate: declared dataset/mountpoint failure: dataset tank/share at /mnt/tank/share (effective source: tank/other)";
+
+#[test]
+fn uncounted_mount_mails_with_production_format() {
+    for (name, reason) in [("notmounted", MOUNT_NOT), ("wrongsource", MOUNT_WRONG)] {
+        let h = Harness::fresh(&format!("uncounted-{name}"));
+        clear(&h);
+        h.rec("fail", reason, false, "boot-complete");
+        h.set_cursor(0, false);
+        let (rc, _out) = h.run(None);
+        assert_eq!(rc, 0);
+        let calls = h.calls();
+        assert!(
+            calls.contains("storage mount failure (uncounted boot"),
+            "{name}: mount story not mailed: {calls}"
+        );
+        assert!(
+            calls.contains(reason),
+            "{name}: mail body lacks the fail reason: {calls}"
+        );
+        assert!(
+            calls.contains("send --subject"),
+            "{name}: no send verb: {calls}"
+        );
+        assert!(
+            calls.contains("--tag gate-watch"),
+            "{name}: no tag: {calls}"
+        );
+        assert_eq!(h.cursor_index(), 1);
+    }
+}
+
+#[test]
+fn counted_mount_holds_for_rollback() {
+    let h = Harness::fresh("counted-mount");
+    clear(&h);
+    h.rec_counted("fail", MOUNT_NOT, false, "boot-complete", true);
+    h.set_cursor(0, false);
+    h.run(None);
+    assert!(h.calls().is_empty(), "counted mount must hold");
+    assert_eq!(h.cursor_index(), 0);
+}
+
+#[test]
+fn mixed_mount_mails_but_holds_rollback() {
+    let h = Harness::fresh("mixed-mount");
+    clear(&h);
+    h.rec("fail", MOUNT_WRONG, false, "boot-complete");
+    h.rec(
+        "fail",
+        "bless failed during an uncounted boot",
+        false,
+        "boot-complete",
+    );
+    h.set_cursor(0, false);
+    h.run(None);
+    let calls = h.calls();
+    assert!(
+        calls.contains("storage mount failure (uncounted boot"),
+        "mixed: mount story not mailed: {calls}"
+    );
+    assert_eq!(h.cursor_index(), 0, "mixed: cursor must hold for rollback");
+    // No re-mail on re-run (exactly-once marker; one subject per mail).
+    h.run(None);
+    assert_eq!(
+        h.calls()
+            .matches("--subject DXP4800 gate: storage mount failure")
+            .count(),
+        1,
+        "mixed: re-mailed"
+    );
+    h.rec(
+        "pass",
+        "blessed via systemd-bless-boot",
+        false,
+        "boot-complete",
+    );
+    h.run(None);
+    assert!(
+        h.calls().contains("recovered on slot a"),
+        "mixed: rollback lost"
+    );
+    assert_eq!(h.cursor_index(), 3);
+}
+
+#[test]
+fn rollback_body_carries_fail_reason() {
+    let h = Harness::fresh("rollback-reason");
+    clear(&h);
+    h.rec_counted("fail", MOUNT_NOT, false, "boot-complete", true);
+    h.set_cursor(0, false);
+    h.run(None);
+    h.rec(
+        "pass",
+        "blessed via systemd-bless-boot",
+        false,
+        "boot-complete",
+    );
+    h.run(None);
+    let calls = h.calls();
+    assert!(calls.contains("recovered on slot a"), "{calls}");
+    assert!(
+        calls.contains(GATE_PREFIX),
+        "rollback body must carry the FAIL reason, not the pass reason: {calls}"
     );
 }

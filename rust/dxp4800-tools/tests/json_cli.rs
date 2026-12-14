@@ -1,5 +1,5 @@
 //! Fixture tests for the `dxp4800-json` helper (shell JSON operations
-//! for the Python-free image): validate-object, escape, fsync,
+//! for the image's Python-free service path): validate-object, escape,
 //! record-gate. Hermetic: temp files, env-driven, binary under test is
 //! the built `dxp4800-json`.
 
