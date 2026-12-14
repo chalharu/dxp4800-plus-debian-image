@@ -96,7 +96,7 @@ if [[ -z "${dir}" ]]; then
     # A counted boot with no persistent state: the loader counter still
     # bounds the number of attempts, so one reboot is safe; the cap cannot
     # be tracked across boots, and the loader fallback ends the loop.
-    log "counted boot in ${MODE} emergency; no writable /persist or /efi for the reboot cap (loader counter still bounds fallback)"
+    log "${MODE} emergency on a counted boot: reboot (no writable /persist or /efi; loader counter still bounds fallback)"
     sync 2>/dev/null || log "warning: sync before reboot failed (continuing)"
     exec "${DXP4800_EMERGENCY_SYSTEMCTL:-/usr/bin/systemctl}" reboot --force --force
 fi
