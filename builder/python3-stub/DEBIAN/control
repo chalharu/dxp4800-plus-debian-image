@@ -1,0 +1,14 @@
+Package: dxp4800-python3-stub
+Version: 3.13.5
+Architecture: all
+Maintainer: DXP4800 Plus (local build stub)
+Provides: python3 (= 3.13.5)
+Description: Local metadata-only python3 provider (the image ships no interpreter).
+ Debian's zfsutils-linux declares "Depends: python3" although the package
+ ships no Python files at all (verified against the trixie package list:
+ zero *.py entries; zfs/zpool/zed are C). Nothing else in the image
+ needs an interpreter: the site converger/fetcher/notify/gate tools are
+ compiled Rust binaries and the shell entrypoints call dxp4800-json.
+ This empty package satisfies the dependency so APT never pulls the
+ interpreter, and a build-time pin (removed before the image is sealed)
+ makes APT choose this provider over the real python3.

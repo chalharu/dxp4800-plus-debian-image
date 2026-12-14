@@ -101,6 +101,25 @@ if [[ ! -x "${BUILDROOT}/usr/bin/sops" ]]; then
 fi
 echo "finalize: usr/bin/sops present and executable"
 
+# Interpreter-free gate (alpha.15): the image must carry no python3
+# PACKAGE. zfsutils-linux's "Depends: python3" is satisfied by the
+# metadata-only dxp4800-python3-stub (builder/python3-stub); the
+# build-time apt pin that selects it is removed here so an operator can
+# deliberately install python3 on the shipped host later. Fails loud if
+# the real interpreter slipped back in (a new dependency needing it must
+# surface here, never silently re-add Python).
+rm -f "${BUILDROOT}/etc/apt/preferences.d/90-dxp4800-no-python3.conf"
+if dpkg --root="${BUILDROOT}" -s python3 >/dev/null 2>&1; then
+    echo "finalize: ERROR: python3 package installed in the image" \
+        "(the image must stay interpreter-free; see builder/python3-stub)" >&2
+    exit 1
+fi
+if [[ -e "${BUILDROOT}/usr/bin/python3" ]]; then
+    echo "finalize: ERROR: usr/bin/python3 present without the package" >&2
+    exit 1
+fi
+echo "finalize: no python3 package or /usr/bin/python3 in the image"
+
 # Timer inventory gate (review 11, item-1; review 12, items 1+2+5;
 # review 13, items 1+2; review 14, items 1+3; review 15, items 1+3):
 # runs AFTER `systemctl preset-all` (mkosi Execution Flow, after

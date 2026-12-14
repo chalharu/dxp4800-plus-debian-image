@@ -156,8 +156,25 @@ STUB_VER="$(awk '$1 == "Version:" {print $2; exit}' "${STUB_SRC}/DEBIAN/control"
 STUB_ARCH="$(awk '$1 == "Architecture:" {print $2; exit}' "${STUB_SRC}/DEBIAN/control")"
 [[ -n "${STUB_VER}" && -n "${STUB_ARCH}" ]] \
     || { echo "error: cannot read Version/Architecture from stub control" >&2; exit 1; }
-dpkg-deb -b "${STUB_SRC}" "${STUB_PKGDIR}/dxp4800-zfs-modules_${STUB_VER}_${STUB_ARCH}.deb" >/dev/null
+# dpkg-deb refuses a setgid control dir (a repo checkout under a setgid
+# parent inherits 2775): normalize to 0755 before packaging.
+chmod -R g-s "${STUB_SRC}" 2>/dev/null || true
+dpkg-deb --root-owner-group -b "${STUB_SRC}" "${STUB_PKGDIR}/dxp4800-zfs-modules_${STUB_VER}_${STUB_ARCH}.deb" >/dev/null
 echo "zfs-modules stub: $(ls "${STUB_PKGDIR}"/dxp4800-zfs-modules_*.deb) (Provides: zfs-modules for zfs-zed)"
+# python3 provider stub (alpha.15: the image ships NO interpreter). The
+# only puller is zfsutils-linux's "Depends: python3" (its package list has
+# zero *.py files — zfs/zpool/zed are C). This empty package provides the
+# name; the skeleton apt pin makes APT prefer it over the real python3,
+# and mkosi.finalize removes the pin before the image is sealed.
+PY3_SRC="${SCRIPT_DIR}/python3-stub"
+[[ -f "${PY3_SRC}/DEBIAN/control" ]] \
+    || { echo "error: python3 stub control missing: ${PY3_SRC}/DEBIAN/control" >&2; exit 1; }
+rm -f "${STUB_PKGDIR}"/dxp4800-python3-stub_*.deb
+PY3_VER="$(awk '$1 == "Version:" {print $2; exit}' "${PY3_SRC}/DEBIAN/control")"
+[[ -n "${PY3_VER}" ]] || { echo "error: cannot read Version from python3 stub control" >&2; exit 1; }
+chmod -R g-s "${PY3_SRC}" 2>/dev/null || true
+dpkg-deb --root-owner-group -b "${PY3_SRC}" "${STUB_PKGDIR}/dxp4800-python3-stub_${PY3_VER}_all.deb" >/dev/null
+echo "python3 stub: $(ls "${STUB_PKGDIR}"/dxp4800-python3-stub_*.deb) (Provides: python3; image stays interpreter-free)"
 
 echo "==> staging site updater payload (updater + site-services)"
 rm -rf "${SITE_PAYLOAD}"

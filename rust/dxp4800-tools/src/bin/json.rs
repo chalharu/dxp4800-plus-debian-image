@@ -198,13 +198,29 @@ fn cmd_record_gate(log: &PathBuf) -> i32 {
         lines = lines[lines.len() - 200..].to_vec();
     }
     let tmp = log.with_extension("tmp");
-    if std::fs::write(&tmp, lines.join("\n") + "\n").is_err() {
+    // fsync the data before rename: a hard kill must never leave a
+    // 0-byte gate log (the notify side reads it after reboot).
+    let write_ok = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut fh = std::fs::File::create(&tmp)?;
+        fh.write_all(lines.join("\n").as_bytes())?;
+        fh.write_all(b"\n")?;
+        fh.sync_all()?;
+        Ok(())
+    })()
+    .is_ok();
+    if !write_ok {
         eprintln!("error: cannot write {}", tmp.display());
         return 1;
     }
     if std::fs::rename(&tmp, log).is_err() {
         eprintln!("error: cannot replace {}", log.display());
         return 1;
+    }
+    if let Some(dir) = log.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
     }
     0
 }

@@ -265,3 +265,36 @@ fn inter_archive_zero_padding_repacks() {
     assert!(names.contains(&"n.txt".to_string()), "{names:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn inject_creates_missing_parent_directories() {
+    // The kernel cpio unpacker does not create missing parents: a file
+    // under a directory absent from the initrd is silently skipped
+    // (proven: an injected unit drop-in in a brand-new .d directory never
+    // loaded, while files under existing dirs did). The repack must emit
+    // dir records for every missing ancestor.
+    if !has_zstd() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("repack-mkdir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let section = zstd_compress(&make_cpio(&[("usr/lib/existing.txt", b"x")]));
+    let src = src_file(&dir, "R\n");
+    let target = "usr/lib/systemd/system/initrd-root-device.target.d/10-x.conf".to_string();
+    let (result, _added) = repack(&section, &[(target.clone(), src)], 0).unwrap();
+    let names = list_names(&decompress(&result).unwrap()).unwrap();
+    for want in [
+        "usr",
+        "usr/lib",
+        "usr/lib/systemd",
+        "usr/lib/systemd/system",
+        "usr/lib/systemd/system/initrd-root-device.target.d",
+        target.as_str(),
+    ] {
+        assert!(names.iter().any(|n| n == want), "missing {want}: {names:?}");
+    }
+    // Existing dirs are not duplicated (usr/lib already present).
+    assert_eq!(names.iter().filter(|n| n.as_str() == "usr/lib").count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

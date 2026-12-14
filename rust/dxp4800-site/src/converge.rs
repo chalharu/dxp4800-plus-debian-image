@@ -853,12 +853,20 @@ pub fn write_receipt(paths: &Paths, name: &str, receipt: &Map<String, Value>) ->
     };
     let path = receipts.join(unique);
     let tmp = path.with_extension("tmp");
-    if std::fs::write(
-        &tmp,
-        dxp4800_core::json_sorted_string(&Value::Object(receipt.clone())).as_bytes(),
-    )
-    .is_ok()
-    {
+    // Atomic AND durable: write + fsync the tmp, rename, fsync the dir.
+    // Without the data fsync a hard kill can persist the rename while the
+    // data blocks are lost, leaving a 0-byte receipt (observed: QEMU 9a
+    // frozen-disk check read an empty converge-*-invalid.json). Every
+    // JSON consumer (monthly report, gate, QEMU asserts) breaks on that.
+    let write_ok = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut fh = std::fs::File::create(&tmp)?;
+        fh.write_all(dxp4800_core::json_sorted_string(&Value::Object(receipt.clone())).as_bytes())?;
+        fh.sync_all()?;
+        Ok(())
+    })()
+    .is_ok();
+    if write_ok {
         let _ = std::fs::rename(&tmp, &path);
         if let Ok(dir) = std::fs::File::open(&receipts) {
             let _ = dir.sync_all();

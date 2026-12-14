@@ -467,9 +467,14 @@ jobs:
                    usr/sbin/partprobe \
                    usr/sbin/zpool usr/bin/lsblk usr/sbin/blkid usr/sbin/blockdev \
                    usr/sbin/zed usr/lib/systemd/systemd-logind \
-                   usr/sbin/zgenhostid usr/bin/openssl usr/bin/python3 \
+                   usr/sbin/zgenhostid usr/bin/openssl \
                    usr/bin/sops \
                    usr/bin/tar \
+                   usr/libexec/dxp4800/site/dxp4800-site-converge \
+                   usr/libexec/dxp4800/site/dxp4800-site-fetch \
+                   usr/libexec/dxp4800/dxp4800-json \
+                   usr/libexec/dxp4800/gate-watch \
+                   usr/libexec/dxp4800/notify-send \
                    etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf \
                    etc/systemd/system/zfs-import-cache.service \
                    etc/systemd/system/zfs-import-scan.service; do
@@ -484,17 +489,21 @@ jobs:
             fi
           done
           echo "host operational tool set complete in ${TARBALL}"
-          # Alpha.15 item-5: the host never rebuilds UKIs — ukify and
-          # objcopy must NOT ship in the image (CI runner keeps its own
-          # for --emit-slot-ukis; the updater has no objcopy fallback
-          # anymore). Their presence is a thin-host violation.
-          for f in usr/bin/ukify usr/bin/objcopy; do
+          # Alpha.15 item-5 + interpreter-free image: the host never
+          # rebuilds UKIs — ukify and objcopy must NOT ship (the CI
+          # runner keeps its own for --emit-slot-ukis; the updater has no
+          # objcopy fallback anymore) — and NO interpreter may ship: the
+          # converger/fetcher/notify/gate tools are compiled Rust and the
+          # shell entrypoints use dxp4800-json. Presence is a thin-host
+          # violation.
+          for f in usr/bin/ukify usr/bin/objcopy usr/bin/python3 \
+                   usr/bin/python3.13 usr/bin/python; do
             if grep -qE "(^|\./)${f}$" /tmp/tar-list.txt; then
               echo "error: ${f} ships in ${TARBALL} (must not: item-5 thin host)" >&2
               exit 1
             fi
           done
-          echo "thin host verified: no ukify, no objcopy in ${TARBALL}"
+          echo "interpreter-free thin host verified: no python/ukify/objcopy in ${TARBALL}"
           # Alpha.15 item-5 /boot contract: the tarball carries the
           # CI-built per-slot UKIs and the loose initrd the deploy
           # installs verbatim (verified by the tarball checksum).
@@ -686,7 +695,8 @@ jobs:
           [[ -f "${MANIFEST}" ]] || { echo "error: no per-format package manifest in out/" >&2; exit 1; }
           echo "manifest: ${MANIFEST}"
           dxp4800-check-image-prereqs --manifest "${MANIFEST}" \
-            --expect zfs-zed --expect locales --expect openssl updater/update.sh
+            --expect zfs-zed --expect locales --expect openssl \
+            --expect dxp4800-python3-stub updater/update.sh
       - name: Generate SPDX SBOM
         run: |
           MANIFEST="out/manifest-disk.json"
@@ -1647,14 +1657,15 @@ jobs:
       - name: Install QEMU test dependencies
         # GitOps loop harness: boot + partition + btrfs/vfat setup + SSH/SCP
         # probes, update.sh slot deploy (systemd-ukify + bootloader
-        # binaries), plus python3 for runner-side receipt parsing (the
-        # host/guest converger itself is the compiled Rust binary).
+        # binaries), plus python3 + python3-yaml for RUNNER-side receipt
+        # parsing and YAML fixture mutation (the host/guest converger is
+        # the compiled Rust binary and the guest image carries no python).
         # No mdadm (plain-partition disk).
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y qemu-system-x86 ovmf fdisk btrfs-progs \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi python3
+            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: Enable KVM for the runner user
         # amd64 runners CAN do KVM, but the runner user is outside the kvm
@@ -1753,7 +1764,7 @@ jobs:
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y qemu-system-x86 ovmf fdisk btrfs-progs \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi python3 \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml \
             binutils
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: Enable KVM for the runner user
@@ -1839,7 +1850,7 @@ jobs:
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y qemu-system-x86 ovmf fdisk btrfs-progs \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi python3 \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml \
             binutils
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: Enable KVM for the runner user
@@ -1924,7 +1935,7 @@ jobs:
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y qemu-system-x86 ovmf fdisk btrfs-progs \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi python3 \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml \
             binutils
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: Enable KVM for the runner user

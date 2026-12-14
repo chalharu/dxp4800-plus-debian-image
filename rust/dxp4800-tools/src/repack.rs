@@ -311,7 +311,29 @@ pub fn repack(
         out.extend_from_slice(&head_plain[rec.start..rec.start + rec.total_len]);
     }
     let mut added = Vec::new();
+    // Directory records: the kernel cpio unpacker does NOT create missing
+    // parent directories, it silently skips a file whose parent is absent
+    // (proven: the injected initrd-root-device.target.d drop-in never
+    // loaded because that dir does not exist in the mkosi initrd, while
+    // files under existing dirs did). Emit a newc dir record for every
+    // ancestor that the archive does not already describe.
+    let mut dirs: std::collections::BTreeSet<String> = records
+        .iter()
+        .filter(|r| r.name != TRAILER)
+        .map(|r| r.name.trim_end_matches('/').to_string())
+        .collect();
     for (target, source) in adds {
+        let mut prefix = String::new();
+        let parts: Vec<&str> = target.split('/').collect();
+        for part in &parts[..parts.len() - 1] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if dirs.insert(prefix.clone()) {
+                out.extend_from_slice(&format_record(&prefix, &[], 0o040755, mtime));
+            }
+        }
         let body = std::fs::read(source).map_err(|e| format!("source missing: {source:?}: {e}"))?;
         let mode = inject_mode(source)?;
         out.extend_from_slice(&format_record(target, &body, mode, mtime));
