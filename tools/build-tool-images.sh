@@ -117,6 +117,9 @@ smoke_probe() {
     local job="$1" img="$2" out="" rc=0
     local -a cap_args=()
     [[ "${job}" == "iscsi" ]] && cap_args=(--cap-add DAC_OVERRIDE --cap-add SYS_ADMIN)
+    # samba's smoke runs with the production capability set: wsdd2 needs
+    # NET_ADMIN for its multicast socket, exactly as the Quadlet grants it.
+    [[ "${job}" == "samba" ]] && cap_args=(--cap-add NET_ADMIN)
     case "${job}" in
         smart) out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" || rc=$? ;;
         borg)  out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" || rc=$? ;;
@@ -125,7 +128,7 @@ smoke_probe() {
             # Provisions a throwaway AD domain inside this throwaway
             # container and proves kinit + Kerberos-only SMB + NTLM
             # refusal; the guard env keeps it off a live DC.
-            out="$("${BUILDER}" run --rm -e DXP4800_SAMBA_SMOKE=1 "${img}" --smoke 2>&1)" || rc=$?
+            out="$("${BUILDER}" run --rm "${cap_args[@]}" -e DXP4800_SAMBA_SMOKE=1 "${img}" --smoke 2>&1)" || rc=$?
             ;;
     esac
     printf '%s\n' "${out}"
@@ -184,7 +187,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
             smart) echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect smartctl)" ;;
             borg)  echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect borg)" ;;
             iscsi) echo "  [dry-run] ${BUILDER} run --rm --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN localhost/dxp4800-${job}:1 targetcli --version (expect targetcli; production caps for the lockfile)" ;;
-            samba) echo "  [dry-run] ${BUILDER} run --rm -e DXP4800_SAMBA_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (provision + kinit + Kerberos SMB + NTLM refusal; expect SMOKE-OK)" ;;
+            samba) echo "  [dry-run] ${BUILDER} run --rm --cap-add NET_ADMIN -e DXP4800_SAMBA_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (provision + kinit + Kerberos SMB + NTLM refusal + discovery; expect SMOKE-OK)" ;;
         esac
     done
     if [[ "${PUSH}" -eq 1 ]]; then
