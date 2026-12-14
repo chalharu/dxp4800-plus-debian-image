@@ -1,0 +1,203 @@
+//! Negative tests for the app-image contract, ported from
+//! `tests/test-app-contract.py`.
+//!
+//! Each case MUST be rejected by validation: unknown params,
+//! out-of-range values, declaration-fixed structural keys, device glob
+//! bypass, path traversal, repo swaps, plaintext secrets, stubs.
+
+use serde_json::{Value, json};
+
+use dxp4800_site::schema;
+
+const DIGEST_SMART: &str = "ghcr.io/chalharu/dxp4800-smart@sha256:aa7a62603e687200382cf023f2e29e2e41d0acf89125c5adef123f2a916c42f9";
+const DIGEST_SAMBA: &str = "ghcr.io/chalharu/dxp4800-samba@sha256:bb7a62603e687200382cf023f2e29e2e41d0acf89125c5adef123f2a916c42f9";
+
+fn digest_borg() -> String {
+    DIGEST_SMART.replace("smart", "borg")
+}
+
+fn base_apps() -> Vec<Value> {
+    vec![
+        json!({"name": "smart", "image": DIGEST_SMART, "enabled": true}),
+        json!({
+            "name": "borg",
+            "image": digest_borg(),
+            "enabled": true,
+            "params": {"source_dirs": ["/mnt/tank/backup-src", "/mnt/tank/containers-data"]},
+        }),
+    ]
+}
+
+fn doc_with(apps: Vec<Value>) -> Value {
+    let apps_json: Vec<Value> = apps;
+    serde_json::from_str(&format!(r#"{{
+        "schema_version": 1,
+        "pause": false,
+        "system": {{
+            "hostname": "nas102",
+            "timezone": "Asia/Tokyo",
+            "admin": {{"user": "siteadmin", "ssh_key_ref": "admin.pub"}},
+            "network": {{"interfaces": {{"enp6s0": {{"address": "203.0.113.12/24", "gateway": "203.0.113.1", "dns": ["203.0.113.1"]}}}}}},
+            "zfs_arc_max": 8589934592,
+            "zram_size_mb": 8192
+        }},
+        "storage": {{"pools": ["tank"], "mountpoints": ["/mnt/tank"]}},
+        "base_image": {{"release": "v0.1.0-alpha.13"}},
+        "reboot_policy": "manual",
+        "fetch": {{"repo": "example/dxp4800-plus-homelab", "ref": "main", "on_calendar": "hourly", "installation_id": 12345678}},
+        "apps": {apps},
+        "maintenance": {{
+            "smart": {{"on_calendar": "daily", "on_boot": true, "warn_pending": 16, "warn_reallocated": 8, "warn_uncorrectable": 1}},
+            "scrub": {{"on_calendar": "Sun *-*-1..7 02:00:00"}},
+            "backup": {{"on_calendar": "daily"}},
+            "tempmon": {{"interval": "5min", "drive_warn_c": 50, "cpu_warn_c": 85}},
+            "fan_min_rpm": 0
+        }},
+        "notify": {{"secrets_ref": "secrets/notify.sops.yaml"}},
+        "prune": {{"disk_pressure_threshold_percent": 85}}
+    }}"#, apps = serde_json::to_string(&apps_json).unwrap())).unwrap()
+}
+
+fn assert_rejected(apps: Vec<Value>, needle: &str) {
+    let errors = schema::validate(&doc_with(apps));
+    assert!(
+        !errors.is_empty(),
+        "expected rejection with {needle:?}, got clean"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains(needle)),
+        "expected {needle:?} in {errors:?}"
+    );
+}
+
+#[test]
+fn raw_volume_string_rejected() {
+    let mut apps = base_apps();
+    apps[0]["config"] = json!({"volume": "/:/host:rw"});
+    assert_rejected(apps, "declaration-fixed");
+}
+
+#[test]
+fn capabilities_over_max_rejected() {
+    let mut apps = base_apps();
+    apps[0]["capabilities"] = json!(["SYS_RAWIO", "SYS_ADMIN", "NET_ADMIN"]);
+    assert_rejected(apps, "declaration-fixed");
+}
+
+#[test]
+fn devices_glob_bypass_rejected() {
+    for evil in ["*", "/dev/../etc/passwd"] {
+        let mut apps = base_apps();
+        apps[0]["devices"] = json!([evil]);
+        assert_rejected(apps, "declaration-fixed");
+    }
+}
+
+#[test]
+fn unknown_param_rejected() {
+    let mut apps = base_apps();
+    apps[1]["params"] = json!({"exec": "/bin/sh"});
+    assert_rejected(apps, "unknown param");
+}
+
+#[test]
+fn out_of_range_param_rejected() {
+    let mut apps = base_apps();
+    apps[1]["params"] = json!({"source_dirs": ["/etc/passwd"]});
+    assert_rejected(apps, "outside");
+}
+
+#[test]
+fn plaintext_secret_rejected() {
+    let mut apps = base_apps();
+    apps[1]["params"] = json!({
+        "source_dirs": ["/mnt/tank/backup-src"],
+        "repokey": "-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----",
+    });
+    assert_rejected(apps, "unknown param");
+}
+
+#[test]
+fn secret_sounding_param_name_rejected() {
+    let apps = vec![
+        json!({"name": "smart", "image": DIGEST_SMART, "enabled": true}),
+        json!({
+            "name": "samba",
+            "image": DIGEST_SAMBA,
+            "enabled": true,
+            "params": {
+                "workgroup": "WORKGROUP",
+                "server_string": "nas-test",
+                "share_host_path": "/mnt/tank/share",
+                "share_guest_path": "/mnt/share",
+                "share_users": format!("@ghp_{}", "A".repeat(30)),
+                "tm_host_path": "/mnt/tank/timemachine",
+                "tm_guest_path": "/mnt/timemachine",
+                "tm_user": "tm-user",
+                "tm_max_size": "1024G",
+            },
+        }),
+    ];
+    assert_rejected(apps, "key material");
+}
+
+#[test]
+fn valid_contract_passes() {
+    assert_eq!(
+        schema::validate(&doc_with(base_apps())),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn path_traversal_rejected() {
+    for evil in [
+        "/mnt/../etc",
+        "/mnt/tank/../../persist/secrets",
+        "/mnt/tank/backup-src/../..",
+    ] {
+        let mut apps = base_apps();
+        apps[1]["params"] = json!({"source_dirs": [evil]});
+        assert_rejected(apps, "must not contain '..'");
+    }
+    let apps = vec![
+        json!({"name": "smart", "image": DIGEST_SMART, "enabled": true}),
+        json!({
+            "name": "samba",
+            "image": DIGEST_SAMBA,
+            "enabled": true,
+            "params": {
+                "workgroup": "WORKGROUP",
+                "server_string": "nas-test",
+                "share_host_path": "/mnt/tank/../../etc",
+                "share_guest_path": "/mnt/share",
+                "share_users": "@share-users",
+                "tm_host_path": "/mnt/tank/timemachine",
+                "tm_guest_path": "/mnt/timemachine",
+                "tm_user": "tm-user",
+                "tm_max_size": "1024G",
+            },
+        }),
+    ];
+    assert_rejected(apps, "must not contain '..'");
+}
+
+#[test]
+fn image_repo_swap_rejected() {
+    let mut apps = base_apps();
+    apps[0]["image"] = json!(digest_borg());
+    assert_rejected(apps, "repo must be");
+    let mut apps = base_apps();
+    apps[0]["image"] = json!(format!(
+        "ghcr.io/attacker/dxp4800-smart@sha256:{}",
+        "aa7a62603e687200382cf023f2e29e2e41d0acf89125c5adef123f2a916c42f9"
+    ));
+    assert_rejected(apps, "repo must be");
+}
+
+#[test]
+fn stub_app_cannot_be_enabled() {
+    let mut apps = base_apps();
+    apps.push(json!({"name": "versitygw", "image": DIGEST_SMART.replace("smart", "versitygw"), "enabled": true}));
+    assert_rejected(apps, "cannot be enabled");
+}

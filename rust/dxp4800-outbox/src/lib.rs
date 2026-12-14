@@ -20,6 +20,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dxp4800_core::json_sorted_string;
 use serde::{Deserialize, Serialize};
 
 /// On-disk record schema version (matches notify-send `SCHEMA`).
@@ -28,7 +29,8 @@ pub const SCHEMA: u32 = 1;
 /// Per-process enqueue sequence: two enqueues in the same second with the
 /// same tag must never share an id (mirrors the notify-send hardening —
 /// the old {time}-{pid}-{tag} shape let the second write silently
-/// overwrite the first).
+/// overwrite the first). Pre-increment like the Python module global,
+/// so the first id in a process ends in -0001.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One queued notification.
@@ -69,7 +71,7 @@ pub fn enqueue(dir: &Path, subject: &str, body: &str, tag: &str) -> std::io::Res
         now.unix_timestamp(),
         std::process::id(),
         tag_or_manual(tag),
-        SEQ.fetch_add(1, Ordering::Relaxed) % 10000
+        SEQ.fetch_add(1, Ordering::Relaxed) + 1
     );
     let record = Record {
         schema: SCHEMA,
@@ -88,9 +90,9 @@ pub fn enqueue(dir: &Path, subject: &str, body: &str, tag: &str) -> std::io::Res
             .create_new(true)
             .mode(0o644)
             .open(&tmp_path)?;
-        let mut buf = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
-        buf.push(b'\n');
-        fh.write_all(&buf)?;
+        let value = serde_json::to_value(&record).map_err(std::io::Error::other)?;
+        let buf = json_sorted_string(&value);
+        fh.write_all(buf.as_bytes())?;
         fh.flush()?;
         let _ = fh.sync_all();
     }
@@ -151,9 +153,9 @@ pub fn mark_attempted(path: &Path) -> std::io::Result<()> {
             .create_new(true)
             .mode(0o644)
             .open(&tmp_path)?;
-        let mut buf = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
-        buf.push(b'\n');
-        fh.write_all(&buf)?;
+        let value = serde_json::to_value(&record).map_err(std::io::Error::other)?;
+        let buf = json_sorted_string(&value);
+        fh.write_all(buf.as_bytes())?;
         fh.flush()?;
         let _ = fh.sync_all();
     }

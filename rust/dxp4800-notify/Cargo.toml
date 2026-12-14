@@ -19,5 +19,5 @@ dxp4800-outbox = { path = "../dxp4800-outbox" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 time = { version = "=0.3.55", features = ["formatting"] }
-ureq = "=3.6.0"
+ureq = { version = "=3.6.0", features = ["json"] }
 base64 = "=0.23.1"

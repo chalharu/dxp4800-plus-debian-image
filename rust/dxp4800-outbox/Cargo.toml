@@ -6,6 +6,7 @@ description = "At-least-once notify outbox (alpha.15 item-6; mirrors site-servic
 license = "Apache-2.0"
 
 [dependencies]
+dxp4800-core = { path = "../dxp4800-core" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 time = { version = "=0.3.55", features = ["formatting"] }

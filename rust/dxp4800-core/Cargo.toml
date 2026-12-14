@@ -6,6 +6,5 @@ description = "Shared primitives for the DXP4800 Rust updater (fsync file writes
 license = "Apache-2.0"
 
 [dependencies]
-serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 regex = "=1.13.2"
