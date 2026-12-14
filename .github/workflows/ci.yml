@@ -1641,13 +1641,14 @@ jobs:
       - name: Install QEMU test dependencies
         # GitOps loop harness: boot + partition + btrfs/vfat setup + SSH/SCP
         # probes, update.sh slot deploy (systemd-ukify + bootloader
-        # binaries), plus python3-yaml for the host-side converge runs.
+        # binaries), plus python3 for runner-side receipt parsing (the
+        # host/guest converger itself is the compiled Rust binary).
         # No mdadm (plain-partition disk).
         run: |
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y qemu-system-x86 ovmf fdisk btrfs-progs \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml
+            dosfstools openssh-client systemd-ukify systemd-boot-efi python3
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: Enable KVM for the runner user
         # amd64 runners CAN do KVM, but the runner user is outside the kvm
@@ -1672,6 +1673,13 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Build Rust host converge binary
+        # The harnesses run the REAL converger on the host (the image
+        # ships the same code as /usr/libexec/dxp4800/site/*); it is a
+        # Rust binary now, so the job builds it before booting QEMU.
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          test -x rust/target/debug/dxp4800-site-converge
       - name: QEMU GitOps loop acceptance test
         # Alpha.14 acceptance: the REAL converge/generate/early-boot code
         # (no stubs in the boot path) through scenarios 1..9 —
@@ -1739,7 +1747,7 @@ jobs:
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y qemu-system-x86 ovmf fdisk btrfs-progs \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi python3 \
             binutils
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: Enable KVM for the runner user
@@ -1755,6 +1763,13 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Build Rust host converge binary
+        # The harnesses run the REAL converger on the host (the image
+        # ships the same code as /usr/libexec/dxp4800/site/*); it is a
+        # Rust binary now, so the job builds it before booting QEMU.
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          test -x rust/target/debug/dxp4800-site-converge
       - name: QEMU GitOps recovery scenario 9a (gate fail + repair) test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9a
@@ -1818,7 +1833,7 @@ jobs:
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y qemu-system-x86 ovmf fdisk btrfs-progs \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi python3 \
             binutils
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: Enable KVM for the runner user
@@ -1834,6 +1849,13 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Build Rust host converge binary
+        # The harnesses run the REAL converger on the host (the image
+        # ships the same code as /usr/libexec/dxp4800/site/*); it is a
+        # Rust binary now, so the job builds it before booting QEMU.
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          test -x rust/target/debug/dxp4800-site-converge
       - name: QEMU GitOps recovery scenario 9b (counted fallback) test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9b
@@ -1896,7 +1918,7 @@ jobs:
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y qemu-system-x86 ovmf fdisk btrfs-progs \
-            dosfstools openssh-client systemd-ukify systemd-boot-efi python3-yaml \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi python3 \
             binutils
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
       - name: Enable KVM for the runner user
@@ -1912,6 +1934,13 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Build Rust host converge binary
+        # The harnesses run the REAL converger on the host (the image
+        # ships the same code as /usr/libexec/dxp4800/site/*); it is a
+        # Rust binary now, so the job builds it before booting QEMU.
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          test -x rust/target/debug/dxp4800-site-converge
       - name: QEMU GitOps 9c unattended fallback test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9c
