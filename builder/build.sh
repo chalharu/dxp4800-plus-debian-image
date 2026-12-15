@@ -198,7 +198,8 @@ curl -fsSL -o "${ZFS_INRELEASE}" \
 grep -q "BEGIN PGP SIGNATURE" "${ZFS_INRELEASE}" \
   || { echo "error: snapshot InRelease lacks a PGP signature block" >&2; exit 1; }
 if command -v gpgv >/dev/null 2>&1 && [[ -f /usr/share/keyrings/debian-archive-keyring.gpg ]]; then
-  gpgv --keyring /usr/share/keyrings/debian-archive-keyring.gpg "${ZFS_INRELEASE}" /dev/null \
+  # InRelease is clearsigned (not detached): verify the single file.
+  gpgv --keyring /usr/share/keyrings/debian-archive-keyring.gpg "${ZFS_INRELEASE}" \
     || { echo "error: snapshot InRelease PGP verification failed" >&2; exit 1; }
   echo "snapshot InRelease PGP signature verified (debian-archive-keyring)"
 else

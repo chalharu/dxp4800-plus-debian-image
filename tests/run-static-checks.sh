@@ -3575,7 +3575,7 @@ else
     ok "no smoke-only keytab chmod (production perms travel)"
 fi
 # KDC: :88 bind proof inside the container.
-check_grep tools/tool-images/dxp4800-kdc.sh 'inside the container .bind proven' "KDC proves :88 bind inside the container"
+check_grep tools/tool-images/dxp4800-kdc.sh 'inside the container .bind proven' "KDC proves :88 bind inside the container (TCP+UDP via ss -ln)"
 # Production caps on every probe (smart/borg/iscsi).
 check_grep tools/build-tool-images.sh 'SYS_RAWIO --cap-add SYS_ADMIN' "smart probe runs with production caps"
 check_grep tools/build-tool-images.sh 'borg. cap_args=' "borg probe runs with production caps"
