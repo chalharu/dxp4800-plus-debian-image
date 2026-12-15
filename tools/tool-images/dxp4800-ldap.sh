@@ -98,6 +98,11 @@ write_krb5_conf() {
 [libdefaults]
 	default_realm = ${realm}
 [kdc]
+	# Top-level mkey_file: smbk5pwd's server-side init reads the key
+	# ONLY here (never inside database{}), while kadmin/kdc also honor
+	# the database stanza. Both point at the same file; a mismatch would
+	# seal with one key and unseal with another (loud decrypt failure).
+	mkey_file = ${MKEY_FILE}
 	database = {
 		dbname = ldap:${suffix}
 		realm = ${realm}
@@ -419,19 +424,6 @@ smoke() {
     server_fqdn="${fqdn}"
     ADMIN_DN="cn=admin,${suffix}"
     LDAP_ADMIN_PASS="${pass}"
-    export KRB5_CONFIG="${tmp}/krb5.conf"
-    cat >"${KRB5_CONFIG}" <<EOF
-[libdefaults]
-	default_realm = ${realm}
-[kdc]
-	database = {
-		dbname = ldap:${suffix}
-		realm = ${realm}
-		mkey_file = ${MKEY_FILE}
-	}
-[kadmin]
-	default_keys = aes256-cts-hmac-sha384-192:pw-salt aes256-cts-hmac-sha1-96:pw-salt aes128-cts-hmac-sha1-96:pw-salt arcfour-hmac-md5:pw-salt
-EOF
     provision
     [[ -s "${CA_PUB_FILE}" ]] || die "smoke: CA publish missing"
     cmp -s "${TLS_DIR}/ca-cert.pem" "${CA_PUB_FILE}" || die "smoke: CA publish differs"

@@ -129,6 +129,11 @@ write_profiles() { # $1 = structural object
 		kdc = 127.0.0.1:${KDC_PORT}
 	}
 [kdc]
+	# Top-level mkey_file: smbk5pwd's server-side init reads the key
+	# ONLY here (never inside database{}), while kadmin/kdc also honor
+	# the database stanza. Both point at the same file; a mismatch would
+	# seal with one key and unseal with another (loud decrypt failure).
+	mkey_file = ${MKEY_FILE}
 	database = {
 		dbname = ldap:${suffix}
 		realm = ${realm}
