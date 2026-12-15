@@ -403,9 +403,11 @@ sync_all_passwords() {
 }
 
 keytab_ok() {
+    # Heimdal klist has no -k (that is MIT syntax): read keytabs with
+    # ktutil (Vno/Type/Principal table, same greppable shape).
     [[ -s "${KEYTAB}" ]] || return 1
-    klist -k "${KEYTAB}" 2>/dev/null | grep -q "cifs/${server_fqdn}@${realm}" || return 1
-    klist -k "${KEYTAB}" 2>/dev/null | grep -q "host/${server_fqdn}@${realm}" || return 1
+    ktutil.heimdal -k "${KEYTAB}" list 2>/dev/null | grep -q "cifs/${server_fqdn}@${realm}" || return 1
+    ktutil.heimdal -k "${KEYTAB}" list 2>/dev/null | grep -q "host/${server_fqdn}@${realm}" || return 1
     return 0
 }
 
@@ -433,7 +435,7 @@ export_keytab() {
     fi
     [[ -s "${tmp}" ]] || die "keytab extraction produced an empty keytab"
     local klist_out
-    klist_out="$(klist -k "${tmp}" 2>&1 || true)"
+    klist_out="$(ktutil.heimdal -k "${tmp}" list 2>&1 || true)"
     if ! grep -q "cifs/${server_fqdn}@${realm}" <<<"${klist_out}"; then
         printf '%s\n' "${klist_out}" >&2
         ls -l "${tmp}" >&2
