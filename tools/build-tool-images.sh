@@ -189,7 +189,7 @@ smoke_heimdal_via_ldap() {
         "${pass}" "${pass}" >"${work}/heimdal.env"
     chown 1735:1735 "${work}/heimdal.env" || { echo "error: chown heimdal.env failed" >&2; rm -rf "${work}"; return 1; }
     chmod 600 "${work}/heimdal.env" || { echo "error: chmod heimdal.env failed" >&2; rm -rf "${work}"; return 1; }
-    pod="$("${BUILDER}" pod create 2>&1)" || { echo "error: pod create failed (${pod})" >&2; rm -rf "${work}"; return 1; }
+    pod="$("${BUILDER}" pod create --add-host "${fqdn}:127.0.0.1" 2>&1)" || { echo "error: pod create failed (${pod})" >&2; rm -rf "${work}"; return 1; }
     # shellcheck disable=SC2064
     trap "rm -rf '${work}'; '${BUILDER}' pod rm -f '${pod}' >/dev/null 2>&1 || true" RETURN
     ldap_name="ldap-${$}"
@@ -214,7 +214,6 @@ smoke_heimdal_via_ldap() {
         -v "${work}/heimdalstate:/var/lib/heimdal" \
         -v "${work}/castate:/etc/ldap-ca:ro" \
         -v "${work}/heimdal.env:/run/secrets/heimdal.env:ro" \
-        --add-host "${fqdn}:127.0.0.1" \
         -e DXP4800_HEIMDAL_SMOKE=1 \
         -e realm="${realm}" -e suffix="${suffix}" -e server_fqdn="${fqdn}" \
         -e DXP4800_HEIMDAL_CA_FILE=/etc/ldap-ca/ca-cert.pem \
@@ -327,7 +326,7 @@ EOF
 	guest ok = no
 	vfs objects = fruit streams_xattr
 EOF
-    pod="$("${BUILDER}" pod create 2>&1)" || { echo "error: pod create failed (${pod})" >&2; rm -rf "${work}"; return 1; }
+    pod="$("${BUILDER}" pod create --add-host "${fqdn}:127.0.0.1" 2>&1)" || { echo "error: pod create failed (${pod})" >&2; rm -rf "${work}"; return 1; }
     # shellcheck disable=SC2064
     trap "rm -rf '${work}'; '${BUILDER}' pod rm -f '${pod}' >/dev/null 2>&1 || true" RETURN
     ldap_name="ldap-${$}"
@@ -370,7 +369,6 @@ EOF
         -v "${shared}:/keytab" \
         -v "${castate}:/etc/ldap-ca:ro" \
         -v "${work}/heimdal.env:/run/secrets/heimdal.env:ro" \
-        --add-host "${fqdn}:127.0.0.1" \
         -e realm="${realm}" -e suffix="${suffix}" -e server_fqdn="${fqdn}" \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
         "${heimdal_img}" >/dev/null \
