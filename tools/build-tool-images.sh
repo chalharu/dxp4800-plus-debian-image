@@ -221,6 +221,22 @@ smoke_heimdal_via_ldap() {
     [[ -s "${work}/castate/ca-cert.pem" ]] \
         || { echo "error: LDAP did not publish the CA" >&2; "${BUILDER}" logs "${ldap_name}" 2>&1 | tail -10 >&2; return 1; }
     echo "LDAP up + CA published (pod)"
+    # Readiness is the seeded tree, not just the CA: the Heimdal init
+    # writes into ou=people (create-base) and fails closed when it is
+    # missing. Poll the directory itself (admin bind from the pod).
+    _ldap_ready=0
+    for _ in $(seq 1 30); do
+        if "${BUILDER}" exec "${ldap_name}" ldapsearch -x \
+                -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ \
+                -b "ou=people,${suffix}" -s base dn >/dev/null 2>&1; then
+            _ldap_ready=1
+            break
+        fi
+        sleep 1
+    done
+    (( _ldap_ready == 1 )) \
+        || { echo "error: LDAP did not seed ou=people" >&2; "${BUILDER}" logs "${ldap_name}" 2>&1 | tail -10 >&2; return 1; }
+    echo "LDAP seeded (ou=people present)"
     out="$("${BUILDER}" run --rm --pod "${pod}" \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
         -v "${work}/heimdalstate:/var/lib/heimdal" \
@@ -374,6 +390,22 @@ EOF
     [[ -s "${castate}/ca-cert.pem" ]] \
         || { echo "error: LDAP did not publish the CA" >&2; "${BUILDER}" logs "${ldap_name}" 2>&1 | tail -10 >&2; return 1; }
     echo "LDAP up + CA published (pod)"
+    # Readiness is the seeded tree, not just the CA: the Heimdal init
+    # writes into ou=people (create-base) and fails closed when it is
+    # missing. Poll the directory itself (admin bind from the pod).
+    _ldap_ready=0
+    for _ in $(seq 1 30); do
+        if "${BUILDER}" exec "${ldap_name}" ldapsearch -x \
+                -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ \
+                -b "ou=people,${suffix}" -s base dn >/dev/null 2>&1; then
+            _ldap_ready=1
+            break
+        fi
+        sleep 1
+    done
+    (( _ldap_ready == 1 )) \
+        || { echo "error: LDAP did not seed ou=people" >&2; "${BUILDER}" logs "${ldap_name}" 2>&1 | tail -10 >&2; return 1; }
+    echo "LDAP seeded (ou=people present)"
     # Heimdal next: realm init + identity sync + password sync + keytab
     # export, then serve on :88 inside the pod network.
     "${BUILDER}" run -d --pod "${pod}" --name "${heimdal_name}" \
