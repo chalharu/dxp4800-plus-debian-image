@@ -142,7 +142,9 @@ smoke_ldap() {
     out="$("${BUILDER}" run --rm \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
         -v "${work}/heimdal-state:/heimdal-state:ro" \
+        -v "${work}/heimdal-state/m-key:/mkey:ro" \
         -e DXP4800_LDAP_SMOKE=1 \
+        -e DXP4800_LDAP_MKEY_FILE=/mkey \
         "${ldap_img}" --smoke 2>&1)" || rc=$?
     printf '%s\n' "${out}"
     if [[ "${rc}" -ne 0 ]]; then
