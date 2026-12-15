@@ -499,6 +499,10 @@ fn counted_mount_holds_for_rollback() {
 
 #[test]
 fn mixed_mount_mails_but_holds_rollback() {
+    // Review5 item-2: an all-uncounted mixed window (mount + ordinary
+    // fail) mails BOTH reasons at once and ADVANCES with no pass ever
+    // coming. No hold, no marker, no suppression: an identical re-run
+    // mails nothing new, an appended novel reason mails again.
     let h = Harness::fresh("mixed-mount");
     clear(&h);
     h.rec("fail", MOUNT_WRONG, false, "boot-complete");
@@ -523,8 +527,8 @@ fn mixed_mount_mails_but_holds_rollback() {
         calls.contains("bless failed during an uncounted boot"),
         "mixed: non-mount reason swallowed (must reach the same mail): {calls}"
     );
-    assert_eq!(h.cursor_index(), 0, "mixed: cursor must hold for rollback");
-    // No re-mail on re-run (exactly-once marker; one subject per mail).
+    assert_eq!(h.cursor_index(), 2, "mixed: all-uncounted must advance (no pass to wait for)");
+    // No re-mail on re-run (identical window mails once).
     h.run(None);
     assert_eq!(
         h.calls()
@@ -533,16 +537,12 @@ fn mixed_mount_mails_but_holds_rollback() {
         1,
         "mixed: re-mailed"
     );
-    h.rec(
-        "pass",
-        "blessed via systemd-bless-boot",
-        false,
-        "boot-complete",
-    );
+    // Growth without a pass: a novel reason must still arrive.
+    h.rec("fail", "cannot import ZFS pool 'tank' (I/O error)", false, "boot-complete");
     h.run(None);
     assert!(
-        h.calls().contains("recovered on slot a"),
-        "mixed: rollback lost"
+        h.calls().contains("cannot import ZFS pool"),
+        "mixed growth: novel reason suppressed"
     );
     assert_eq!(h.cursor_index(), 3);
 }
@@ -567,4 +567,41 @@ fn rollback_body_carries_fail_reason() {
         calls.contains(GATE_PREFIX),
         "rollback body must carry the FAIL reason, not the pass reason: {calls}"
     );
+}
+
+#[test]
+fn rollback_joins_all_fail_reasons() {
+    // Review5 item-2: a counted fail run followed by a pass mails the
+    // rollback with EVERY fail reason joined, not just the first.
+    let h = Harness::fresh("rollback-join");
+    clear(&h);
+    h.rec_counted("fail", MOUNT_NOT, false, "boot-complete", true);
+    h.rec_counted(
+        "fail",
+        "cannot import ZFS pool 'tank' (I/O error)",
+        false,
+        "boot-complete",
+        true,
+    );
+    h.set_cursor(0, false);
+    h.run(None);
+    assert!(h.calls().is_empty(), "counted fails must hold for the pass");
+    h.rec(
+        "pass",
+        "blessed via systemd-bless-boot",
+        false,
+        "boot-complete",
+    );
+    h.run(None);
+    let calls = h.calls();
+    assert!(calls.contains("recovered on slot a"), "{calls}");
+    assert!(
+        calls.contains(MOUNT_NOT),
+        "rollback must carry the first fail reason: {calls}"
+    );
+    assert!(
+        calls.contains("cannot import ZFS pool"),
+        "rollback must carry the second fail reason (first-only rollback): {calls}"
+    );
+    assert_eq!(h.cursor_index(), 3);
 }

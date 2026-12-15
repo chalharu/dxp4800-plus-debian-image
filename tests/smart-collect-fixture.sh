@@ -85,6 +85,44 @@ grep -q -- "--device /dev/sda" "${CALLS_LOG}" || fail "happy: --device sda"
 grep -q -- "--device /dev/nvme0n1" "${CALLS_LOG}" || fail "happy: --device n1"
 grep -q -- "-v /dev" "${CALLS_LOG}" && fail "happy: /dev passthrough must be gone"
 grep -q -- "--privileged" "${CALLS_LOG}" && fail "happy: privileged must be gone"
+# Review5 item-4: the happy run must use the production caps (drop-all +
+# the declared upper bound), and the display must match the declaration.
+grep -q -- "--cap-drop ALL" "${CALLS_LOG}" || fail "happy: missing --cap-drop ALL (production caps)"
+grep -q -- "--cap-add SYS_RAWIO" "${CALLS_LOG}" || fail "happy: missing --cap-add SYS_RAWIO (declaration)"
+grep -q -- "--cap-add SYS_ADMIN" "${CALLS_LOG}" || fail "happy: missing --cap-add SYS_ADMIN (declaration)"
+
+# 1b. CAPS unset (no env line, no export) falls back to the smart default
+# (manual run without the env file); an explicit empty CAPS stays empty
+# (never resurrected). Both run the production --cap-drop ALL shape.
+cat > "${DXP4800_RUN_ENV}" <<EOF
+IMAGE=ghcr.io/chalharu/dxp4800-smart@sha256:aaaa
+NETWORK=none
+DEV_GLOBS='${TMP}/dev/sda'
+STATE_DIR=${TMP}/state
+WARN_PENDING=16
+WARN_REALLOCATED=8
+WARN_UNCORRECTABLE=1
+EOF
+unset CAPS || true
+: > "${CALLS_LOG}"
+"${COLLECT}" > "${TMP}/out1b" 2>&1 || fail "unset-CAPS run must exit 0"
+grep -q -- "--cap-drop ALL" "${CALLS_LOG}" || fail "unset-CAPS: missing --cap-drop ALL"
+grep -q -- "--cap-add SYS_RAWIO" "${CALLS_LOG}" || fail "unset-CAPS: default SYS_RAWIO missing"
+grep -q -- "--cap-add SYS_ADMIN" "${CALLS_LOG}" || fail "unset-CAPS: default SYS_ADMIN missing"
+cat > "${DXP4800_RUN_ENV}" <<EOF
+IMAGE=ghcr.io/chalharu/dxp4800-smart@sha256:aaaa
+NETWORK=none
+DEV_GLOBS='${TMP}/dev/sda'
+CAPS=''
+STATE_DIR=${TMP}/state
+WARN_PENDING=16
+WARN_REALLOCATED=8
+WARN_UNCORRECTABLE=1
+EOF
+: > "${CALLS_LOG}"
+"${COLLECT}" > "${TMP}/out1c" 2>&1 || fail "empty-CAPS run must exit 0"
+grep -q -- "--cap-drop ALL" "${CALLS_LOG}" || fail "empty-CAPS: missing --cap-drop ALL"
+grep -q -- "--cap-add" "${CALLS_LOG}" && fail "empty-CAPS: explicit empty must grant no caps (resurrection)"
 
 # 2. zero devices: exit 3, old cache preserved
 cp "${CACHE}" "${TMP}/cache-before"

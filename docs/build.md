@@ -128,9 +128,13 @@ verified tarballs into the Release and folds their checksums into the
 same `SHA256SUMS` as the host payload — the site deploy verifies the
 tool tarballs against those entries.
 
-Hardened with measured capabilities (review-1 item-9): the jobs run as
-non-root; the Samba member and the KDC run as root because their
-upstream processes require it. The member declares only
+Hardened with measured capabilities (review-1 item-9, review5 item-4):
+the jobs run as non-root; the Samba member runs as root because smbd
+switches to each share user's uid (non-root exits 1 even with
+SETUID/SETGID, measured), while the KDC runs as the dedicated uid 1733
+(non-root): its realm DB/stash and exported keytab are owned by that uid
+and port 88 is bound via NET_BIND_SERVICE (capsh isolation proven in CI).
+The member declares only
 NET_BIND_SERVICE + SETUID + SETGID + CHOWN + NET_ADMIN; SYS_ADMIN (the
 AD sysvol NTACL requirement) is GONE — Kerberos login and
 fruit/streams_xattr read/write pass with `capsh --drop` of
@@ -138,8 +142,8 @@ SYS_ADMIN/NET_RAW/DAC_OVERRIDE/FOWNER. CHOWN is required by
 groupadd/useradd (/etc/gshadow), and NET_ADMIN only by wsdd2. The KDC declares only
 NET_BIND_SERVICE. Both carry `HEALTHCHECK NONE` with the authenticated-
 only reason and the build-time smoke as proof.
-The only scanner exemptions are two path-scoped YAML entries
-(`/.trivyignore.yaml`) for DS-0002, one per root image; `trivy.yaml`
+The only scanner exemption is one path-scoped YAML entry
+(`/.trivyignore.yaml`) for DS-0002 for the root Samba image; `trivy.yaml`
 sets `ignorefile: .trivyignore.yaml` so the shared linter service reads
 the same rules (no plain `/.trivyignore`). Each entry carries id,
 paths, statement and expiry. hadolint's DL3002 exception stays inline.

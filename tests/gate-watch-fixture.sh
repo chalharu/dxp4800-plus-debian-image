@@ -112,7 +112,9 @@ PYEOF
 done
 
 # 4a2. Counted + uncounted SAME dataset-gate failure: mail the uncounted
-# story now, hold for the counted rollback (exactly-once).
+# story now, hold for the counted rollback (exactly-once). The mailed
+# marker records the window END so an appended window re-mails with the
+# new reasons instead of suppressing them.
 : > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
 printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:01Z", "slot": "a", "counted": true, "tries_remaining": 2, "result": "fail", "reason": "dxp4800-dataset-gate: declared dataset/mountpoint failure: dataset tank/share at /mnt/tank/share (effective source: not mounted)", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": true, "grace_secs": 60}' >> "${LOG}"
 printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:02Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "dxp4800-dataset-gate: declared dataset/mountpoint failure: dataset tank/share at /mnt/tank/share (effective source: not mounted)", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
@@ -122,11 +124,21 @@ grep -q "storage mount failure (uncounted boot" "${CALLS}" \
     || fail "same-failure: uncounted story not mailed"
 [[ "$(cursor_index)" == "0" ]] \
     || fail "same-failure: cursor must hold (got $(cursor_index))"
-python3 -c "import json; assert json.load(open('${CURSOR}')).get('mount_mailed_to') == 0" \
-    || fail "same-failure: mailed marker must record the window"
+python3 -c "import json; assert json.load(open('${CURSOR}')).get('mount_mailed_to') == 2" \
+    || fail "same-failure: mailed marker must record the window end"
 run_watch
 [[ "$(grep -c -- "--subject DXP4800 gate: storage mount failure" "${CALLS}")" == "1" ]] \
     || fail "same-failure: mount story mailed twice"
+# Growth: a novel uncounted reason appended to the held window must still
+# reach the operator (no suppression), with the marker advancing.
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:03Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "cannot import ZFS pool '"'"'tank'"'"' (I/O error)", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
+run_watch
+grep -q "cannot import ZFS pool" "${CALLS}" \
+    || fail "same-failure-growth: novel reason suppressed on a held cursor"
+[[ "$(grep -c -- "--subject DXP4800 gate: storage mount failure" "${CALLS}")" == "2" ]] \
+    || fail "same-failure-growth: grown window must re-mail once (got $(grep -c -- "--subject DXP4800 gate: storage mount failure" "${CALLS}"))"
+[[ "$(cursor_index)" == "0" ]] \
+    || fail "same-failure-growth: cursor must still hold for the counted rollback (got $(cursor_index))"
 
 # 4b. Review-1 item-3 / review2 item-4: an UNCOUNTED dataset-gate
 # failure is mailed immediately (no reboot will ever produce the pass
@@ -167,10 +179,11 @@ run_watch
 [[ "$(cursor_index)" == "0" ]] \
     || fail "counted-mount: cursor must hold (got $(cursor_index))"
 
-# 4d. A mixed window (uncounted mount failure + ordinary gate fail)
-# mails the mount story WITHOUT swallowing the rollback: the cursor
-# holds at the window start with a mailed marker, a re-run does not
-# re-mail, and a later pass recovers the held fail.
+# 4d. Review5 item-2 pass-less stagnation cell: an all-uncounted mixed
+# window (mount + ordinary gate fail) mails BOTH reasons at once and
+# ADVANCES the cursor with no pass ever coming. No hold, no marker, no
+# suppression: a second run mails nothing new, an appended novel reason
+# mails again and advances.
 : > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
 printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:03Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "dxp4800-dataset-gate: declared dataset/mountpoint failure: dataset tank/share at /mnt/tank/share (effective source: tank/other)", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
 printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:04Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "bless failed during an uncounted boot", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
@@ -179,25 +192,42 @@ run_watch
 grep -q "storage mount failure (uncounted boot" "${CALLS}" \
     || fail "mixed-mount: mount story not mailed (operator never notified)"
 # Review4 item-2: every reason in the shared window must reach the mail
-# (the non-mount story must not be swallowed), and the cursor must not
-# stall forever (it holds once, then recovers on the later pass).
+# (the non-mount story must not be swallowed).
 grep -q "effective source: tank/other" "${CALLS}" \
     || fail "mixed-mount: mount reason missing from the mail"
 grep -q "bless failed during an uncounted boot" "${CALLS}" \
     || fail "mixed-mount: non-mount reason missing from the mail (swallowed story)"
-[[ "$(cursor_index)" == "0" ]] \
-    || fail "mixed-mount: cursor must hold for the pending rollback (got $(cursor_index))"
-python3 -c "import json; assert json.load(open('${CURSOR}')).get('mount_mailed_to') == 0" \
-    || fail "mixed-mount: mailed marker must record the window"
+[[ "$(cursor_index)" == "2" ]] \
+    || fail "mixed-mount: cursor must advance with no pass to wait for (got $(cursor_index))"
 run_watch
 [[ "$(grep -c -- "--subject DXP4800 gate: storage mount failure" "${CALLS}")" == "1" ]] \
-    || fail "mixed-mount: mount story mailed twice"
+    || fail "mixed-mount: identical window mailed twice"
+# Growth without a pass: a novel fail reason must still arrive.
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:05Z", "slot": "a", "counted": false, "tries_remaining": null, "result": "fail", "reason": "cannot import ZFS pool '"'"'tank'"'"' (I/O error)", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": false, "grace_secs": 60}' >> "${LOG}"
+run_watch
+grep -q "cannot import ZFS pool" "${CALLS}" \
+    || fail "mixed-mount-growth: novel reason suppressed (cursor stalled)"
+[[ "$(cursor_index)" == "3" ]] \
+    || fail "mixed-mount-growth: cursor must advance past the novel fail (got $(cursor_index))"
+
+# 4d2. Review5 item-2 rollback cell: a counted fail run followed by a pass
+# mails the rollback with EVERY fail reason joined, not just the first.
+: > "${LOG}"; rm -f "${CURSOR}"; : > "${CALLS}"
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:06Z", "slot": "a", "counted": true, "tries_remaining": 2, "result": "fail", "reason": "dxp4800-dataset-gate: declared dataset/mountpoint failure: dataset tank/share at /mnt/tank/share (effective source: not mounted)", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": true, "grace_secs": 60}' >> "${LOG}"
+printf '%s\n' '{"schema": 1, "ts": "2026-12-12T00:00:07Z", "slot": "a", "counted": true, "tries_remaining": 1, "result": "fail", "reason": "cannot import ZFS pool '"'"'tank'"'"' (I/O error)", "source": "boot-complete", "degraded": false, "generation": null, "pools": {}, "auto_reboot_scheduled": true, "grace_secs": 60}' >> "${LOG}"
+printf '{"index": 0, "pending": false}' > "${CURSOR}"
+run_watch
+[[ ! -s "${CALLS}" ]] || fail "rollback-reasons: counted fails must hold for the pass"
 rec pass "blessed via systemd-bless-boot" false boot-complete
 run_watch
 grep -q "recovered on slot a" "${CALLS}" \
-    || fail "mixed-mount: pending fail lost its rollback mail"
+    || fail "rollback-reasons: pending fails lost their rollback mail"
+grep -q "effective source: not mounted" "${CALLS}" \
+    || fail "rollback-reasons: first fail reason missing from the rollback mail"
+grep -q "cannot import ZFS pool" "${CALLS}" \
+    || fail "rollback-reasons: second fail reason missing from the rollback mail (first-only rollback)"
 [[ "$(cursor_index)" == "3" ]] \
-    || fail "mixed-mount: cursor must reach end after rollback (got $(cursor_index))"
+    || fail "rollback-reasons: cursor must reach end after rollback (got $(cursor_index))"
 
 # 5. sender death before enqueue holds everything (contract preserved,
 # including the rescue path).

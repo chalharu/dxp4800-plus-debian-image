@@ -178,10 +178,26 @@ echo "zfs-modules stub: $(ls "${STUB_PKGDIR}"/dxp4800-zfs-modules_*.deb) (Provid
 echo "==> repackaging zfsutils-linux without python3 (${SNAPSHOT_DATE}T${SNAPSHOT_TIME}Z)"
 ZFS_SNAP="${SNAPSHOT_DATE}T${SNAPSHOT_TIME}Z"
 ZFS_PACKAGES_GZ="$(mktemp)"
+ZFS_INRELEASE="$(mktemp)"
 ZFS_REPACK_WORK="$(mktemp -d)"
-trap 'rm -f "${ZFS_PACKAGES_GZ}"; rm -rf "${ZFS_REPACK_WORK}"' RETURN
+trap 'rm -f "${ZFS_PACKAGES_GZ}" "${ZFS_INRELEASE}"; rm -rf "${ZFS_REPACK_WORK}"' RETURN
 curl -fsSL -o "${ZFS_PACKAGES_GZ}" \
   "https://snapshot.debian.org/archive/debian/${ZFS_SNAP}/dists/trixie/contrib/binary-amd64/Packages.gz"
+# Review5 item-5: verify Packages.gz itself against the snapshot InRelease
+# index (same snapshot, same dist). A Packages.gz that does not match the
+# index fails closed before any stanza is trusted.
+curl -fsSL -o "${ZFS_INRELEASE}" \
+  "https://snapshot.debian.org/archive/debian/${ZFS_SNAP}/dists/trixie/InRelease"
+ZFS_PKG_ENTRY="$(grep -E '^[[:space:]]*[0-9a-f]{64}[[:space:]]+[0-9]+[[:space:]]+contrib/binary-amd64/Packages\.gz$' "${ZFS_INRELEASE}" | head -n 1)"
+[[ -n "${ZFS_PKG_ENTRY}" ]] \
+  || { echo "error: Packages.gz entry missing from snapshot InRelease" >&2; exit 1; }
+ZFS_PKG_HASH="$(printf '%s\n' "${ZFS_PKG_ENTRY}" | awk '{print $1}')"
+ZFS_PKG_SIZE="$(printf '%s\n' "${ZFS_PKG_ENTRY}" | awk '{print $2}')"
+echo "${ZFS_PKG_HASH}  ${ZFS_PACKAGES_GZ}" | sha256sum -c - \
+  || { echo "error: snapshot Packages.gz SHA256 mismatch (index)" >&2; exit 1; }
+[[ "$(stat -c %s "${ZFS_PACKAGES_GZ}")" == "${ZFS_PKG_SIZE}" ]] \
+  || { echo "error: snapshot Packages.gz size $(stat -c %s "${ZFS_PACKAGES_GZ}") != index ${ZFS_PKG_SIZE}" >&2; exit 1; }
+echo "snapshot Packages.gz verified against InRelease (SHA256+size)"
 ZFS_FILENAME="$(gzip -dc "${ZFS_PACKAGES_GZ}" | awk '/^Package: zfsutils-linux$/{found=1} found && /^Filename: /{print $2; exit}')"
 [[ -n "${ZFS_FILENAME}" ]] \
   || { echo "error: zfsutils-linux Filename not in snapshot Packages.gz" >&2; exit 1; }
@@ -235,12 +251,32 @@ sed -i "s/^Version: .*/Version: ${ORIG_VER}+dxp4800.1/" "${ZFS_REPACK_WORK}/repa
 sed -i "s/, python3,/,/" "${ZFS_REPACK_WORK}/repack/DEBIAN/control"
 grep -q ", python3" "${ZFS_REPACK_WORK}/repack/DEBIAN/control" \
   && { echo "error: python3 Depends removal failed" >&2; exit 1; }
+grep -qiE '(^|[, ])python3($|[, ])' "${ZFS_REPACK_WORK}/repack/DEBIAN/control" \
+  && { echo "error: python3 remains in Depends (word match)" >&2; exit 1; }
 rm -f "${ZFS_REPACK_WORK}/repack/usr/sbin/arcstat" \
   "${ZFS_REPACK_WORK}/repack/usr/sbin/dbufstat" \
   "${ZFS_REPACK_WORK}/repack/usr/bin/arc_summary" \
   "${ZFS_REPACK_WORK}/repack/usr/bin/zilstat"
-grep -rIl "python3" "${ZFS_REPACK_WORK}/repack/usr" 2>/dev/null \
-  && { echo "error: python refs remain after repack" >&2; exit 1; }
+# Review5 item-5 widened absence: any interpreter, any lib tree, any
+# helper basename, any staged script/bytecode — not just the four exact
+# tar paths CI used to check.
+if grep -rIl "python3" "${ZFS_REPACK_WORK}/repack/usr" 2>/dev/null; then
+  echo "error: python refs remain after repack" >&2
+  exit 1
+fi
+_ZFS_PY_LEFT="$(find "${ZFS_REPACK_WORK}/repack/usr" \( -name 'python*' -o -name '*.py' -o -name '*.pyc' \) 2>/dev/null || true)"
+if [[ -n "${_ZFS_PY_LEFT}" ]]; then
+  echo "error: python-named files remain after repack:" >&2
+  printf '%s\n' "${_ZFS_PY_LEFT}" >&2
+  exit 1
+fi
+for _helper in arcstat dbufstat arc_summary zilstat; do
+  _helper_hit="$(find "${ZFS_REPACK_WORK}/repack/usr" -name "${_helper}" -print -quit 2>/dev/null || true)"
+  if [[ -n "${_helper_hit}" ]]; then
+    echo "error: stats helper ${_helper} remains after repack" >&2
+    exit 1
+  fi
+done
 # Regenerate md5sums for the edited tree (review4 item-4): the extracted
 # stanza lists the four removed helpers, so a stale md5sums would fail
 # the install. Rebuild it from the actual files.
@@ -249,7 +285,7 @@ echo "zfsutils md5sums regenerated ($(wc -l < "${ZFS_REPACK_WORK}/repack/DEBIAN/
 dpkg-deb --root-owner-group -b "${ZFS_REPACK_WORK}/repack" \
   "${STUB_PKGDIR}/zfsutils-linux_${ORIG_VER}+dxp4800.1_amd64.deb" >/dev/null
 echo "zfsutils repack: $(ls "${STUB_PKGDIR}"/zfsutils-linux_*+dxp4800.1_*.deb) (no python3 Depends, stats helpers removed)"
-rm -f "${ZFS_PACKAGES_GZ}"
+rm -f "${ZFS_PACKAGES_GZ}" "${ZFS_INRELEASE}"
 rm -rf "${ZFS_REPACK_WORK}"
 trap - RETURN
 trap 'cleanup_it87_staging; cleanup_ugreen_leds_staging; cleanup_stub_pkg; cleanup_site_payload; cleanup_sops_staging' EXIT

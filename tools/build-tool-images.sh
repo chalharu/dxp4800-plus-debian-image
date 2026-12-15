@@ -279,7 +279,10 @@ EOF
 smoke_probe() {
     local job="$1" img="$2" out="" rc=0
     local -a cap_args=()
-    [[ "${job}" == "iscsi" ]] && cap_args=(--cap-add DAC_OVERRIDE --cap-add SYS_ADMIN)
+    # Review5 item-4: iscsi runs with the production set (DropCapability=ALL
+    # + declared adds only); targetcli takes its lockfile under /var/run,
+    # which needs DAC_OVERRIDE for a non-root uid.
+    [[ "${job}" == "iscsi" ]] && cap_args=(--cap-drop ALL --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN)
     # samba's smoke runs with the production capability set: wsdd2 needs
     # NET_ADMIN for its multicast socket and Samba's sysvol NT ACLs need
     # SYS_ADMIN for security.NTACL xattrs, exactly as the Quadlet grants
@@ -362,7 +365,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         case "${job}" in
             smart) echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect smartctl)" ;;
             borg)  echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect borg)" ;;
-            iscsi) echo "  [dry-run] ${BUILDER} run --rm --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN localhost/dxp4800-${job}:1 targetcli --version (expect targetcli; production caps for the lockfile)" ;;
+            iscsi) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN localhost/dxp4800-${job}:1 targetcli --version (expect targetcli; production caps for the lockfile)" ;;
             samba) echo "  [dry-run] pod smoke: kdc container exports to shared dir, samba container consumes via :ro mount + KDC at 127.0.0.1:10088 (production distribution path; expect SMOKE-OK)" ;;
             kdc) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE -e DXP4800_KDC_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (throwaway realm + kinit + keytab; expect SMOKE-OK)" ;;
         esac

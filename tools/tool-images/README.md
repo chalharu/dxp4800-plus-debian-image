@@ -31,12 +31,12 @@ proof, privileges, and scan waivers:
 path-scoped in `/.trivyignore.yaml`, and `trivy.yaml` points at it
 (`ignorefile: .trivyignore.yaml`) so the static gate and the shared
 linter service read the same rules. Every entry carries `id`, a
-`paths`/`purls` scope, a `statement`, and `expired_at`. Two findings are
-waived, both root USER (DS-0002): the standalone Samba member
-(`dxp4800-samba.Containerfile`) and the KDC
-(`dxp4800-kdc.Containerfile`) because their upstream processes require
-root (smbd exits 1 as non-root even with SETUID/SETGID; Debian's
-krb5-kdc unit has no `User=`). Everything else passes by construction —
+`paths`/`purls` scope, a `statement`, and `expired_at`. One finding is
+waived, root USER (DS-0002): the standalone Samba member
+(`dxp4800-samba.Containerfile`) because smbd exits 1 as non-root even
+with SETUID/SETGID (measured). The KDC runs as the dedicated uid 1733
+(non-root) with NET_BIND_SERVICE for :88 (capsh isolation proven in CI),
+so it carries no waiver. Everything else passes by construction —
 measured least-privilege capabilities, HEALTHCHECK on every image
 (genuine probes where long-lived, explicit `NONE` for run-to-completion
 oneshots and for authenticated-only services) — instead of by

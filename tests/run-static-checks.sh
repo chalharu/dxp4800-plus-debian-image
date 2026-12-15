@@ -557,6 +557,46 @@ else
 fi
 rm -f /tmp/site-hn.conf /tmp/site-hn-bad.conf /tmp/site-hn-bad2.conf /tmp/site-hn-bad3.conf /tmp/site-hn-bad4.conf
 
+echo "== HOSTNAME single chain (review5 item-4) =="
+# One hermetic chain (no scattered cells): declaration value ->
+# DXP4800_SITE_HOSTNAME (converge's dedicated var, ambient ignored) ->
+# updater dry-run plan -> real slot bytes read back. A mutation of the
+# declared value must change every link (no hardcoded nas102 tautology).
+HN_DECL_ONE="$(grep -oE 'HOSTNAME="[a-z0-9-]+"' config/host.conf.example | head -1 | cut -d'"' -f2)"
+if [[ -z "${HN_DECL_ONE}" ]]; then
+    bad "HOSTNAME single chain: no declaration value in config/host.conf.example"
+else
+    HN_ONE_SLOT="$(mktemp -d)"
+    mkdir -p "${HN_ONE_SLOT}/@slot-a/etc"
+    printf 'dxp4800\n' > "${HN_ONE_SLOT}/@slot-a/etc/hostname"
+    printf '127.0.1.1 dxp4800\n' > "${HN_ONE_SLOT}/@slot-a/etc/hosts"
+    sed -n '945,954p' updater/update.sh > "${HN_ONE_SLOT}/hn-block.sh"
+    HN_ONE_PLAN="$(PATH="${UPD_STUBBIN}:${PATH}" HOSTNAME="rescue01" DXP4800_SITE_HOSTNAME="${HN_DECL_ONE}" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
+    if grep -qF "set @slot-a/etc/hostname to '${HN_DECL_ONE}'" <<< "${HN_ONE_PLAN}" \
+        && ! grep -qF "rescue01" <<< "${HN_ONE_PLAN}"; then
+        MNT="${HN_ONE_SLOT}" TARGET_SUBVOL="@slot-a" HOSTNAME="${HN_DECL_ONE}" bash "${HN_ONE_SLOT}/hn-block.sh" >/dev/null
+        if [[ "$(cat "${HN_ONE_SLOT}/@slot-a/etc/hostname")" == "${HN_DECL_ONE}" ]] \
+            && grep -qw "${HN_DECL_ONE}" "${HN_ONE_SLOT}/@slot-a/etc/hosts" \
+            && ! grep -qw "dxp4800" "${HN_ONE_SLOT}/@slot-a/etc/hosts"; then
+            ok "HOSTNAME single chain binds declaration to slot bytes (${HN_DECL_ONE})"
+        else
+            bad "HOSTNAME single chain: slot bytes do not read back ${HN_DECL_ONE}"
+        fi
+    else
+        bad "HOSTNAME single chain: plan does not carry ${HN_DECL_ONE} without rescue01"
+    fi
+    # Mutation: a different declared value must land as a different slot
+    # name (the chain forwards the value, it does not hardcode it).
+    HN_MUT="mut-$(echo "${HN_DECL_ONE}" | cut -c1-8)"
+    MNT="${HN_ONE_SLOT}" TARGET_SUBVOL="@slot-a" HOSTNAME="${HN_MUT}" bash "${HN_ONE_SLOT}/hn-block.sh" >/dev/null
+    if [[ "$(cat "${HN_ONE_SLOT}/@slot-a/etc/hostname")" == "${HN_MUT}" ]]; then
+        ok "HOSTNAME single chain forwards a mutated value (${HN_MUT})"
+    else
+        bad "HOSTNAME single chain ignored the mutated value (want ${HN_MUT})"
+    fi
+    rm -rf "${HN_ONE_SLOT}"
+fi
+
 echo "== updater hostid seeding (alpha.9 problem 1) =="
 # Deploy-time third of the identity chain: dry-run must name it, and the
 # seed function (extracted and run against fixture dirs) must plant /
@@ -1502,6 +1542,8 @@ check_grep site-services/smart/smart-collect 'CAPS-SYS_RAWIO SYS_ADMIN' "smart-c
 # Review4 item-5: production cap sets are proven, not just declared.
 # Cross-check the app declarations against the exact caps the smokes and
 # collectors grant (drift fails closed here, not on hardware).
+# Review5 item-4: all five apps are pinned (iscsi drop-all added; smart and
+# borg collectors are compared to their declarations, not just listed).
 if python3 - <<'PYEOF'
 import re, sys
 def caps(app):
@@ -1517,14 +1559,31 @@ for app in ["iscsi", "samba", "kdc", "smart", "borg"]:
     if declared is None:
         problems.append(f"{app}: no capabilities_max")
         continue
-    if app == "iscsi" and not has("tools/build-tool-images.sh", "--cap-add DAC_OVERRIDE", "--cap-add SYS_ADMIN"):
-        problems.append("iscsi smoke caps != declaration")
+    if app == "iscsi":
+        if not has("tools/build-tool-images.sh", "--cap-drop ALL --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN"):
+            problems.append("iscsi smoke caps != declaration (want drop-all + DAC_OVERRIDE SYS_ADMIN)")
+        if declared != ["DAC_OVERRIDE", "SYS_ADMIN"]:
+            problems.append(f"iscsi declaration drift: {declared}")
     if app == "samba":
         for c in declared:
             if f"--cap-add {c}" not in open("tools/build-tool-images.sh").read():
                 problems.append(f"samba pod smoke lacks --cap-add {c}")
+        if "--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add NET_ADMIN" not in open("tools/build-tool-images.sh").read():
+            problems.append("samba smoke lacks the production drop-all set")
     if app == "kdc" and not has("tools/build-tool-images.sh", "--cap-drop ALL --cap-add NET_BIND_SERVICE"):
         problems.append("kdc smoke caps != declaration")
+    if app == "smart":
+        if declared != ["SYS_ADMIN", "SYS_RAWIO"]:
+            problems.append(f"smart declaration drift: {declared}")
+        if not has("site-services/smart/smart-collect", "cap-drop ALL", "CAPS-SYS_RAWIO SYS_ADMIN"):
+            problems.append("smart-collect caps != declaration (want drop-all + SYS_RAWIO SYS_ADMIN fallback)")
+    if app == "borg":
+        if declared != []:
+            problems.append(f"borg declaration drift (want empty, got {declared})")
+        if not has("site-services/borg/borg-backup", "cap-drop ALL"):
+            problems.append("borg-backup lacks drop-all")
+        if "--cap-add" in open("site-services/borg/borg-backup").read():
+            problems.append("borg-backup grants caps despite an empty declaration")
 if problems:
     print("cap drift:", "; ".join(problems))
     sys.exit(1)
@@ -1534,6 +1593,76 @@ then
     ok "production cap sets match declarations (review4 item-5)"
 else
     bad "production cap sets drift from declarations (review4 item-5)"
+fi
+echo "== kdc dedicated uid + capsh isolation (review5 item-4) =="
+# The KDC runs as the dedicated uid 1733 (non-root) with NET_BIND_SERVICE
+# only. Pin the declaration, the image USER, and the exact cap set, then
+# execute the capsh isolation: the same privileged bind is denied without
+# the cap and allowed with it (never a comment-only claim).
+if grep -qE '^user: 1733$' tools/tool-images/dxp4800-kdc.app.yaml; then
+    ok "kdc declaration runs as the dedicated uid 1733 (non-root)"
+else
+    bad "kdc declaration user is not the dedicated 1733"
+fi
+if grep -qE '^\s*\[NET_BIND_SERVICE\]\s*$|capabilities_max: \[NET_BIND_SERVICE\]' tools/tool-images/dxp4800-kdc.app.yaml; then
+    ok "kdc declaration grants only NET_BIND_SERVICE"
+else
+    bad "kdc declaration capabilities_max drift (want [NET_BIND_SERVICE] only)"
+fi
+if grep -qE '^USER 1733$' tools/tool-images/dxp4800-kdc.Containerfile; then
+    ok "kdc image runs as USER 1733 (non-root)"
+else
+    bad "kdc Containerfile USER is not 1733"
+fi
+if grep -qE 'useradd.*-u 1733' tools/tool-images/dxp4800-kdc.Containerfile; then
+    ok "kdc image creates the dedicated uid 1733"
+else
+    bad "kdc Containerfile does not create uid 1733"
+fi
+if command -v capsh >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    BIND_PY='import socket,sys; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 88)); print("bound"); s.close()'
+    if python3 -c "${BIND_PY}" >/dev/null 2>&1; then
+        bad "unprivileged bind :88 unexpectedly succeeded (test env already privileged?)"
+    else
+        _bind_err="$(python3 -c "${BIND_PY}" 2>&1 || true)"
+        if grep -qi "permission denied" <<<"${_bind_err}"; then
+            ok "non-root without NET_BIND_SERVICE is denied :88 (isolation, need side)"
+        else
+            bad "bind :88 failed for an unexpected reason (want Permission denied)"
+        fi
+    fi
+    if [[ "$(id -u)" == "0" ]]; then
+        if capsh --drop=cap_net_bind_service --keep=0 -- -c "python3 -c '${BIND_PY}'" >/dev/null 2>&1; then
+            bad "root without NET_BIND_SERVICE bound :88 (cap is not the gate?)"
+        else
+            _drop_err="$(capsh --drop=cap_net_bind_service --keep=0 -- -c "python3 -c '${BIND_PY}'" 2>&1 || true)"
+            if grep -qi "permission denied" <<<"${_drop_err}"; then
+                ok "root without NET_BIND_SERVICE is denied :88 (capsh isolation, cap is the gate)"
+            else
+                bad "root-without-cap bind failed unexpectedly (want Permission denied)"
+            fi
+        fi
+    elif sudo -n true >/dev/null 2>&1; then
+        if sudo capsh --drop=cap_net_bind_service --keep=0 -- -c "python3 -c '${BIND_PY}'" >/dev/null 2>&1; then
+            bad "root without NET_BIND_SERVICE bound :88 (cap is not the gate?)"
+        else
+            _drop_err="$(sudo capsh --drop=cap_net_bind_service --keep=0 -- -c "python3 -c '${BIND_PY}'" 2>&1 || true)"
+            if grep -qi "permission denied" <<<"${_drop_err}"; then
+                ok "root without NET_BIND_SERVICE is denied :88 (capsh isolation, cap is the gate)"
+            else
+                bad "root-without-cap bind failed unexpectedly (want Permission denied)"
+            fi
+        fi
+        if sudo capsh --user="$(id -un)" --addamb=cap_net_bind_service --keep=0 -- -c "python3 -c '${BIND_PY}'" >/dev/null 2>&1; then
+            ok "non-root with NET_BIND_SERVICE binds :88 (isolation, sufficiency side)"
+        else
+            bad "non-root with NET_BIND_SERVICE could not bind :88"
+        fi
+    else
+        bad "capsh isolation needs root/sudo for the grant/drop sides (no silent skip)"
+    fi
+else
+    bad "capsh or python3 missing (kdc isolation must execute, not skip)"
 fi
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '\\"boot_id\\": ' "early-config gate records carry boot_id for per-boot degraded attribution (review2 item-6)"
 check_grep installer/install.sh 'DEV1.*!=.*DEV2' "installer compares resolved devices (alias rejection)"
@@ -2856,8 +2985,8 @@ for tool_job in ${BUILT_JOBS}; do
     fi
     # The declared runtime user must match the Containerfile USER. Root
     # is allowed only where the declaration states the measured reason
-    # (samba smbd, kdc realm DB); those carry a path-scoped DS-0002 YAML
-    # waiver. Everything else still runs non-root.
+    # (samba smbd user-switching); it carries a path-scoped DS-0002 YAML
+    # waiver. Everything else runs non-root (kdc: dedicated uid 1733).
     decl_user="$(grep -E '^user: ' "${decl}" | head -n 1 | sed 's/^user: //')"
     if [[ -n "${decl_user}" ]] \
         && grep -qE "^USER ${decl_user}$" "tools/tool-images/dxp4800-${tool_job}.Containerfile"; then
@@ -2930,14 +3059,14 @@ fi
 if grep -qE '^version: 1\.2[0-9]+\.[0-9]+-p[0-9]+$' "${KDC_DECL}" \
     && grep -qE '^containerfile: dxp4800-kdc\.Containerfile$' "${KDC_DECL}" \
     && grep -qE '^base_pin: base-forky\.pin$' "${KDC_DECL}" \
-    && grep -qE '^user: 0$' "${KDC_DECL}" \
-    && grep -qE '^USER 0$' "${KDC_CF}" \
+    && grep -qE '^user: 1733$' "${KDC_DECL}" \
+    && grep -qE '^USER 1733$' "${KDC_CF}" \
     && grep -qE '^HEALTHCHECK NONE$' "${KDC_CF}" \
     && grep -qE '^capabilities_max: \[NET_BIND_SERVICE\]$' "${KDC_DECL}" \
     && grep -qF 'krb5-kdc=1.22.3-1' "${KDC_CF}" \
     && grep -qF 'DXP4800_KDC_SMOKE=1' tools/build-tool-images.sh \
     && grep -qF '*SMOKE-OK*)' tools/build-tool-images.sh; then
-    ok "kdc is an independent app (forky base, NET_BIND_SERVICE only, smoke proven)"
+    ok "kdc is an independent app (forky base, dedicated uid 1733, NET_BIND_SERVICE only, smoke proven)"
 else
     bad "kdc declaration/Containerfile/build wiring is incomplete"
 fi
@@ -3383,6 +3512,16 @@ else
             ok "disk-replace END/SIZE equal pool-create 2 GiB margin (TOTAL=$FAKE_TOTAL END=$DOC_END SIZE=$DOC_SIZE)"
         else
             bad "disk-replace (END=$DOC_END SIZE=$DOC_SIZE START=$DOC_START) != pool-create (END=$POOL_END SIZE=$POOL_SIZE START=$POOL_START)"
+        fi
+        # Review5 item-4 mutation negative: the removed stale 1 GiB form
+        # (2048*1024) must NOT equal the production margin — otherwise the
+        # gate above would be blind to a margin regression.
+        STALE_MARGIN=$(( 2048*1024 ))
+        STALE_END=$(( FAKE_TOTAL - STALE_MARGIN - 2048 ))
+        if [[ "${STALE_MARGIN}" != "${POOL_MARGIN_SECTORS}" && "${STALE_END}" != "${POOL_END}" ]]; then
+            ok "stale 1 GiB margin would fail the geometry gate (mutation caught: stale END=$STALE_END != $POOL_END)"
+        else
+            bad "geometry gate blind to a 1 GiB margin regression (stale END=$STALE_END == $POOL_END)"
         fi
     fi
 fi

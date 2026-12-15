@@ -1217,10 +1217,17 @@ pub(super) fn phase_zero(
     // generation changed this run), never notify when disabled, and
     // record the sender outcome honestly (a FAILED send is a loud note,
     // never a false "sent").
+    // Review5 item-4: a FAILED send must be retried on the next run even
+    // with no changes (the failed marker owns the resend); success or a
+    // disabled posture clears it. Disabled never notifies, never marks.
+    let ntlm_failed_pending = read_state(paths, crate::converge::NTLM_NOTIFY_FAILED_FILE)
+        .and_then(|v| v.get("failed").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let ntlm_switch_changed = changed.iter().any(|p| p.contains("samba"));
     if samba_ntlm_final != "disabled"
         && base_action == "none"
         && receipt.get("deploy_notify").is_none()
-        && changed.iter().any(|p| p.contains("samba"))
+        && (ntlm_switch_changed || ntlm_failed_pending)
     {
         let ntlm_subject = "dxp4800 NTLM enabled (opt-in; Kerberos remains primary)";
         let ntlm_body = format!(
@@ -1245,6 +1252,7 @@ pub(super) fn phase_zero(
                 receipt,
                 &format!("NTLM opt-in notification ({ntlm_notify})"),
             );
+            let _ = std::fs::remove_file(paths.state_dir.join(crate::converge::NTLM_NOTIFY_FAILED_FILE));
         } else {
             note(
                 receipt,
@@ -1252,7 +1260,18 @@ pub(super) fn phase_zero(
                     "NTLM opt-in notification FAILED to send ({ntlm_notify}); posture stays ntlmv2-only in the receipt"
                 ),
             );
+            write_state(
+                paths,
+                crate::converge::NTLM_NOTIFY_FAILED_FILE,
+                &Value::Object({
+                    let mut m = Map::new();
+                    m.insert("failed".to_string(), Value::Bool(true));
+                    m
+                }),
+            );
         }
+    } else if samba_ntlm_final == "disabled" {
+        let _ = std::fs::remove_file(paths.state_dir.join(crate::converge::NTLM_NOTIFY_FAILED_FILE));
     }
     // Review-1 item-6: a successful convergence is silent. Only failures,
     // degraded results, the deploy-stage completion above, and the NTLM

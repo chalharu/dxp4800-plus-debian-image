@@ -12,9 +12,3 @@ misconfigurations:
       - "tools/tool-images/dxp4800-samba.Containerfile"
     statement: "smbd needs root to switch to each share user's uid; non-root exits 1 (measured)"
     expired_at: "2027-06-30T00:00:00Z"
-  - id: AVD-DS-0002
-    paths:
-      - "dxp4800-kdc.Containerfile"
-      - "tools/tool-images/dxp4800-kdc.Containerfile"
-    statement: "Debian krb5-kdc has no User=; kdb5_util writes the realm DB as root"
-    expired_at: "2027-06-30T00:00:00Z"

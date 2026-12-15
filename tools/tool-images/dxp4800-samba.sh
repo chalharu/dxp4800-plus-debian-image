@@ -111,6 +111,11 @@ write_smb_conf() {
 	interfaces = ${INTERFACES}
 	smb ports = ${SMB_PORT}
 	log level = 1
+	private dir = ${STATE_DIR}/private
+	lock directory = ${STATE_DIR}/lock
+	state directory = ${STATE_DIR}
+	cache directory = ${STATE_DIR}/cache
+	pid directory = ${STATE_DIR}
 ${include_line}
 EOF
     chmod 600 "${SMB_CONF}"
@@ -278,7 +283,7 @@ run_member() {
     reconcile_passdb
     start_discovery
     log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth})"
-    exec smbd --foreground --no-process-group --debug-stdout
+    exec smbd -s "${SMB_CONF}" --foreground --no-process-group --debug-stdout
 }
 
 # ------------------------------------------------------------- self-test --
@@ -410,29 +415,87 @@ smoke() {
     # listing check). Start the run_member正経路 a second time on a
     # throwaway port with the KDC-exported wrong-service keytab: a
     # fail-closed server refuses to serve it. Either it exits non-zero
-    # at startup (refusal proven) or it binds and the Kerberos session
-    # must then fail. Hanging (neither bound nor exited) fails loud.
-    # The good run_member instance on SMB_PORT is never touched and
+    # at startup (refusal proven by log evidence) or it binds and the
+    # Kerberos session must then fail with NT_STATUS auth evidence plus
+    # server-side log evidence. Hanging (neither bound nor exited) fails
+    # loud. The good run_member instance on SMB_PORT is never touched and
     # never killed. No WARN skip: BAD_KEYTAB is required above.
+    # Review5 item-3: the bad conf is actually passed to smbd (-s), the
+    # state/lock/pid dirs are isolated, the port is bind-polled, and the
+    # verdict requires NT_STATUS + log evidence (never any non-zero exit
+    # or any smbclient failure).
     BAD_PORT=$(( SMB_PORT + 1 ))
     BAD_CONF="${tmp}/smb-bad.conf"
+    BAD_STATE="${tmp}/bad-state"
+    mkdir -p "${BAD_STATE}"
+    # Derive the bad conf from the PROVEN good conf (same shares, only the
+    # keytab file, the port and the isolated state dirs differ).
+    sed -e "s|^\\(\\s*dedicated keytab file\\s*=\\).*|\\1 ${BAD_KEYTAB}|" \
+        -e "s|^\\(\\s*smb ports\\s*=\\).*|\\1 ${BAD_PORT}|" \
+        -e "s|^\\(\\s*private dir\\s*=\\).*|\\1 ${BAD_STATE}/private|" \
+        -e "s|^\\(\\s*lock directory\\s*=\\).*|\\1 ${BAD_STATE}/lock|" \
+        -e "s|^\\(\\s*state directory\\s*=\\).*|\\1 ${BAD_STATE}|" \
+        -e "s|^\\(\\s*cache directory\\s*=\\).*|\\1 ${BAD_STATE}/cache|" \
+        -e "s|^\\(\\s*pid directory\\s*=\\).*|\\1 ${BAD_STATE}|" \
+        "${SMB_CONF}" >"${BAD_CONF}"
+    grep -q "dedicated keytab file = ${BAD_KEYTAB}" "${BAD_CONF}" \
+        || die "smoke: bad conf does not point at the wrong-service keytab"
+    grep -q "smb ports = ${BAD_PORT}" "${BAD_CONF}" \
+        || die "smoke: bad conf does not use the throwaway port"
+    grep -q "state directory = ${BAD_STATE}" "${BAD_CONF}" \
+        || die "smoke: bad conf does not isolate the state directory"
+    testparm -s "${BAD_CONF}" >/dev/null 2>&1 \
+        || die "smoke: bad conf failed testparm"
     ( SMB_CONF="${BAD_CONF}" SMB_PORT="${BAD_PORT}" \
+        STATE_DIR="${BAD_STATE}" DXP4800_SAMBA_STATE_DIR="${BAD_STATE}" \
         KEYTAB="${BAD_KEYTAB}" DXP4800_SAMBA_KEYTAB="${BAD_KEYTAB}" \
         run_member ) >"${tmp}/smbd-bad.log" 2>&1 &
     bad_pid=$!
-    sleep 12
-    if grep -q ":${BAD_PORT} " <<<"$(ss -ltn 2>/dev/null)"; then
-        # Bound despite the wrong keytab: the session itself must fail.
+    # Bind poll (no fixed sleep): bound, refused (exited), or hang.
+    bad_bound=0
+    for _ in $(seq 1 30); do
+        if grep -q ":${BAD_PORT} " <<<"$(ss -ltn 2>/dev/null)"; then bad_bound=1; break; fi
+        kill -0 "${bad_pid}" 2>/dev/null || break
+        sleep 1
+    done
+    if [[ "${bad_bound}" == "1" ]]; then
+        # Prove the bad conf actually reached smbd (not the good default).
+        if tr '\0' ' ' <"/proc/${bad_pid}/cmdline" 2>/dev/null | grep -qF -- "-s ${BAD_CONF}"; then
+            log "smoke: bad smbd runs with -s ${BAD_CONF} (conf path proven)"
+        else
+            kill -KILL "${bad_pid}" 2>/dev/null || true
+            wait "${bad_pid}" 2>/dev/null || true
+            die "smoke: bad smbd cmdline lacks '-s ${BAD_CONF}' (bad conf never reached smbd)"
+        fi
+        # Bound despite the wrong keytab: the session itself must fail
+        # with Kerberos auth evidence (never any transport failure).
         if smbclient -k -p "${BAD_PORT}" -s "${BAD_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/badkt.out" 2>&1; then
             kill -KILL "${bad_pid}" 2>/dev/null || true
             wait "${bad_pid}" 2>/dev/null || true
             die "smoke: Kerberos SMB SUCCEEDED with a wrong-service keytab (must fail authentication)"
         fi
-        log "smoke: wrong-service keytab fails Kerberos authentication (proven, not listed)"
+        bad_out="$(cat "${tmp}/badkt.out" 2>/dev/null || true)"
+        if ! grep -qE 'NT_STATUS_(LOGON_FAILURE|ACCESS_DENIED|WRONG_PASSWORD|NO_SUCH_USER|UNSUCCESSFUL|NETWORK_SESSION_EXPIRED|NOT_SUPPORTED|INVALID_PARAMETER|ACCOUNT_(DISABLED|LOCKED_OUT|EXPIRED))' <<<"${bad_out}"; then
+            kill -KILL "${bad_pid}" 2>/dev/null || true
+            wait "${bad_pid}" 2>/dev/null || true
+            die "smoke: wrong-service smbclient failed without Kerberos auth evidence (want NT_STATUS auth failure, got: ${bad_out:0:300})"
+        fi
+        if grep -qiE 'NT_STATUS_(CONNECTION_REFUSED|CONNECTION_RESET|HOST_UNREACHABLE|NETWORK_UNREACHABLE|IO_TIMEOUT|TIMEDOUT)' <<<"${bad_out}"; then
+            kill -KILL "${bad_pid}" 2>/dev/null || true
+            wait "${bad_pid}" 2>/dev/null || true
+            die "smoke: wrong-service smbclient hit a transport error, not an auth refusal (got: ${bad_out:0:300})"
+        fi
+        bad_log="$(cat "${tmp}/smbd-bad.log" 2>/dev/null || true)"
+        if ! grep -qiE 'fail|denied|error|NT_STATUS|kerberos|keytab|spnego|session|auth' <<<"${bad_log}"; then
+            kill -KILL "${bad_pid}" 2>/dev/null || true
+            wait "${bad_pid}" 2>/dev/null || true
+            die "smoke: bad smbd log carries no server-side auth-failure evidence"
+        fi
+        log "smoke: wrong-service keytab fails Kerberos authentication (NT_STATUS + server log proven, not listed)"
         kill -KILL "${bad_pid}" 2>/dev/null || true
         wait "${bad_pid}" 2>/dev/null || true
     else
-        # Never bound: refusal (exited non-zero) or hang (still alive).
+        # Never bound: refusal (exited non-zero with log evidence) or hang.
         if kill -0 "${bad_pid}" 2>/dev/null; then
             kill -KILL "${bad_pid}" 2>/dev/null || true
             wait "${bad_pid}" 2>/dev/null || true
@@ -441,7 +504,11 @@ smoke() {
         bad_rc=0; wait "${bad_pid}" 2>/dev/null || bad_rc=$?
         [[ "${bad_rc}" -ne 0 ]] \
             || die "smoke: wrong-service run_member exited 0 without binding (must fail loud)"
-        log "smoke: wrong-service keytab refused at startup (rc=${bad_rc}, fail-closed proven)"
+        bad_log="$(cat "${tmp}/smbd-bad.log" 2>/dev/null || true)"
+        if ! grep -qiE 'fail|denied|error|keytab|kerberos|NT_STATUS|smb\.conf|bind|port|cannot|refus' <<<"${bad_log}"; then
+            die "smoke: wrong-service refusal has no log evidence (arbitrary exit ${bad_rc} is not a proof)"
+        fi
+        log "smoke: wrong-service keytab refused at startup (rc=${bad_rc}, log evidence proven)"
     fi
     # Restore proof: the untouched good run_member instance still
     # authenticates after the wrong-service failure.

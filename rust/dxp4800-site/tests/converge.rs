@@ -4341,10 +4341,10 @@ fn pending_base_fallback_recorded() {
 
 #[test]
 fn pending_cleared_holds_until_mountpoints_effective() {
-    // Review4 item-1: release==running alone must not delete pending, and
-    // a post-reboot missing bake must fail LOUD (never a masking
-    // re-stage). The mountpoints-validated bake must be effective on the
-    // running slot first.
+    // Review5 item-1: post-reboot missing bake (pending boot_id != live
+    // boot, same declaration) must fail LOUD, never a masking re-stage.
+    // The mountpoints-validated bake must be effective on the running
+    // slot first. A stale boot_id simulates the reboot hermetically.
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
     let mp = fx.tmp.join("mnt/not-yet-effective");
@@ -4359,10 +4359,9 @@ fn pending_cleared_holds_until_mountpoints_effective() {
             calls = fx.calls.to_string_lossy()
         ),
     );
-    let this_boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
     std::fs::write(
         fx.state.join("pending-base.json"),
-        json!({"release": "v0.1.0-alpha.12", "declaration_sha": "x".repeat(64), "boot_id": this_boot.trim(), "timezone": "Asia/Tokyo", "mountpoints": [mp.to_string_lossy()]}).to_string(),
+        json!({"release": "v0.1.0-alpha.12", "declaration_sha": "x".repeat(64), "boot_id": "00000000-0000-0000-0000-000000000000", "timezone": "Asia/Tokyo", "mountpoints": [mp.to_string_lossy()]}).to_string(),
     )
     .unwrap();
     let mut doc = base_doc();
@@ -4393,6 +4392,88 @@ fn pending_cleared_holds_until_mountpoints_effective() {
     assert!(
         refused.contains("mountpoint"),
         "loud failure must name the mountpoint bake: {refused}"
+    );
+}
+
+#[test]
+fn same_release_staged_this_boot_holds_without_renotify() {
+    // Review5 item-1: same-release cell (running == want). A skeleton
+    // redeploy staged THIS boot must hold on the second converge with
+    // base_action=none and no failure/deploy notification (fast path is
+    // off because the running fs lacks the bake; the hold notes but never
+    // fails). A post-reboot missing bake with the identical declaration
+    // is loud (proven by pending_cleared_holds_until_mountpoints_effective).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mp = fx.tmp.join("mnt/same-release-vol");
+    std::fs::remove_dir_all(&mp).ok();
+    assert!(!mp.is_dir());
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.12");
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_VERIFY_MOUNTPOINTS".into(), "1".into());
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    // running == want: only the missing skeleton forces the redeploy.
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    write_stub(
+        &fx.bin.join("update-slot"),
+        &format!(
+            "echo \"update-slot $@\" >> \"{calls}\"\necho \"DXP4800_SKELETON_VERIFIED=${{MOUNTPOINT_DIRS}}\"\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.12");
+    doc["storage"]["mountpoints"] = json!([mp.to_string_lossy()]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.calls().contains("update-slot --slot auto --image"),
+        "first converge must stage the same-release skeleton: {}",
+        fx.calls()
+    );
+    assert!(
+        fx.state.join("pending-base.json").is_file(),
+        "first converge must hold pending until the reboot"
+    );
+    assert!(
+        !mp.is_dir(),
+        "fixture must not create the running-fs directory (slot bake only)"
+    );
+    // Second converge: identical declaration, still before the reboot.
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    assert!(
+        !fx.calls().contains("update-slot"),
+        "second converge must not re-stage the same release: {}",
+        fx.calls()
+    );
+    assert!(
+        fx.state.join("pending-base.json").is_file(),
+        "pending must be held (this-boot stage, not cleared) until the reboot"
+    );
+    let mut receipts: Vec<_> = std::fs::read_dir(fx.state.join("receipts"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    receipts.sort();
+    let body = std::fs::read_to_string(receipts.last().expect("receipt")).unwrap();
+    let rec: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rec["base_action"], json!("none"), "{body}");
+    assert!(
+        rec.get("deploy_notify").is_none(),
+        "already-staged hold must not re-notify: {body}"
+    );
+    assert!(
+        rec.get("notify").is_none(),
+        "hold outside the fast path must not send a failure notification: {body}"
+    );
+    assert!(
+        format!("{stdout2}{stderr2}").contains("already staged")
+            || format!("{stdout2}{stderr2}").contains("staged this boot"),
+        "second converge must recognise the this-boot stage: {stdout2}{stderr2}"
     );
 }
 
@@ -4801,6 +4882,142 @@ fn ntlm_opt_in_does_not_resend_on_no_change() {
     assert!(
         rec2.get("ntlm_notify").is_none(),
         "resent suppression must leave no ntlm_notify on a quiet rerun: {rec2}"
+    );
+}
+
+#[test]
+fn ntlm_disabled_sends_no_opt_in_mail() {
+    // Review5 item-4: disabled is the default posture and must never send
+    // the dedicated opt-in mail (enabled judgement, no mail when disabled).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "disabled",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        !calls.contains("NTLM enabled") && !calls.contains("NTLM opt-in"),
+        "disabled posture must not send the opt-in mail: {calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(rec["samba_ntlm_auth"], json!("disabled"), "{rec}");
+    assert!(
+        rec.get("ntlm_notify").is_none(),
+        "disabled posture must record no ntlm_notify: {rec}"
+    );
+}
+
+#[test]
+fn ntlm_failed_send_resends_on_next_run() {
+    // Review5 item-4: a FAILED dedicated send must be retried on the next
+    // run even with no changes; success clears the retry marker.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = fx.bin.join("notify-send");
+    let calls = fx.calls.to_string_lossy().into_owned();
+    let rc_file = fx.tmp.join("notify-rc");
+    std::fs::write(&rc_file, "2").unwrap();
+    write_stub(
+        &sender,
+        &format!(
+            "echo \"notify-send $@\" >> \"{calls}\"\ncat >> \"{calls}\"\necho '---' >> \"{calls}\"\nexit \"$(cat \"{}\")\"\n",
+            rc_file.to_string_lossy(),
+        ),
+    );
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "ntlmv2-only",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    let first_notify = rec.get("ntlm_notify").and_then(Value::as_str).unwrap_or("").to_string();
+    assert!(
+        first_notify.starts_with("notify FAILED"),
+        "failing sender must record FAILED honestly: {rec}"
+    );
+    assert!(
+        fx.state.join("ntlm-notify-failed.json").is_file(),
+        "failed send must arm the resend marker"
+    );
+    // Next run: identical declaration, nothing changed, but the failed
+    // marker forces a resend. Flip the stub to success first.
+    std::fs::write(&rc_file, "0").unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    assert!(
+        fx.calls().contains("notify-send send"),
+        "failed send must be retried on the next run: {}",
+        fx.calls()
+    );
+    let rec2 = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(
+        rec2.get("ntlm_notify").and_then(Value::as_str),
+        Some("notify sent"),
+        "resend must record success: {rec2}"
+    );
+    assert!(
+        !fx.state.join("ntlm-notify-failed.json").is_file(),
+        "success must clear the resend marker"
+    );
+    // Third run: quiet again, no further resend.
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code3, stdout3, stderr3) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code3, 0, "{stdout3}{stderr3}");
+    assert!(
+        !fx.calls().contains("notify-send send"),
+        "success must not resend again: {}",
+        fx.calls()
     );
 }
 

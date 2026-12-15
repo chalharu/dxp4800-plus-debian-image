@@ -175,6 +175,17 @@ pub fn decide(records: &[Value]) -> (Option<Story>, bool) {
         } else {
             format!("recovered on slot {}", last_slot.as_deref().unwrap_or("?"))
         };
+        // Review5 item-2: the rollback mail must carry every fail reason
+        // in the window, not just the first line (an uncounted mount plus
+        // a helper-missing fail previously reported only the first).
+        let mut seen: Vec<String> = Vec::new();
+        for r in fails.iter() {
+            let s = str_field(r, "reason");
+            if !seen.contains(&s) {
+                seen.push(s);
+            }
+        }
+        let joined = seen.join(" // ");
         return (
             Some(Story {
                 kind,
@@ -193,7 +204,7 @@ pub fn decide(records: &[Value]) -> (Option<Story>, bool) {
                 } else {
                     "not scheduled".to_string()
                 },
-                reason: str_field(first_fail, "reason"),
+                reason: joined,
             }),
             true,
         );
@@ -272,27 +283,18 @@ pub fn decide(records: &[Value]) -> (Option<Story>, bool) {
             }
         };
         if !uncounted.is_empty() && uncounted.len() == fails.len() {
-            // All fails are uncounted: no reboot will ever produce the
-            // pass the rollback matcher waits for, so mail now.
-            if !uncounted_mount.is_empty() && uncounted_mount.len() == fails.len() {
+            // Review5 item-2: every all-uncounted window mails and advances.
+            // Holding a mount+non-mount mix forever suppresses the new
+            // fail reason and stalls the cursor with no pass ever coming.
+            // The joined reason already carries all window fails; the kind
+            // stays mount-specific when any mount fail is present.
+            if !uncounted_mount.is_empty() {
                 return (
                     Some(mk_story(
                         &uncounted_mount,
                         "storage mount failure (uncounted boot; no reboot to wait for)",
                     )),
                     true,
-                );
-            }
-            if !uncounted_mount.is_empty() {
-                // Mount shares the window with another uncounted fail:
-                // mail the mount story but HOLD for the other failure's
-                // own story (same mail+hold shape as counted mixing).
-                return (
-                    Some(mk_story(
-                        &uncounted_mount,
-                        "storage mount failure (uncounted boot; no reboot to wait for)",
-                    )),
-                    false,
                 );
             }
             return (
@@ -524,18 +526,22 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
     // advance=false (mail the mount failure now, hold the window for the
     // ordinary fail's rollback). Suppress re-mail with a mailed marker,
     // mirroring the degraded rescue exactly-once guard.
+    // Review5 item-2: the marker records the mailed window END
+    // (lines.len()), not the start. An identical window suppresses;
+    // an appended window re-mails with the new reasons joined, so a
+    // stalled cursor never suppresses a novel failure.
     if story.is_some() && !advance_end {
         if cursor
             .get("mount_mailed_to")
             .and_then(Value::as_u64)
             .map(|v| v as usize)
-            == Some(index)
+            == Some(lines.len())
         {
             story = None;
             advance_to = None;
         } else {
             advance_to = Some(index);
-            mount_marker = Some(index);
+            mount_marker = Some(lines.len());
         }
     }
     if story.is_none() && advance_to.is_none() && !args.dry_run {

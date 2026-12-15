@@ -26,6 +26,7 @@ pub const PENDING_BASE_FILE: &str = "pending-base.json";
 pub const REJECTED_BASE_FILE: &str = "rejected-base.json";
 pub const MOUNTPOINTS_APPLIED_FILE: &str = "mountpoints-applied.json";
 pub const TZ_REZONE_PENDING_FILE: &str = "tz-rezone-pending.json";
+pub const NTLM_NOTIFY_FAILED_FILE: &str = "ntlm-notify-failed.json";
 
 pub const TZ_STATIC_WALLCLOCK_TIMERS: &[&str] = &[
     "zfs-snapshot-hourly.timer",
@@ -759,6 +760,19 @@ fn converge(
     // boot_id matching the live boot. A same release staged on an earlier
     // boot that never blessed becomes rejected, never a silent hold.
     let mut cleared_hold = false;
+    // Review5 item-1: boot_id gates hold vs loud. A pending record staged
+    // in THIS boot (boot_id == live boot) is a hold even when
+    // release==running (same-release skeleton redeploy): the running fs
+    // cannot have the baked dirs before the reboot. Only a post-reboot
+    // pending (boot_id != live boot) with release==running may clear, and
+    // a missing bake there is loud, never a masking re-stage.
+    let pending_boot_id: Option<String> = pending
+        .as_ref()
+        .and_then(|p| p.get("boot_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let pending_boot_matches =
+        !this_boot.is_empty() && pending_boot_id.as_deref() == Some(this_boot.as_str());
     if let Some(Value::Object(pmap)) = pending.as_ref()
         && pmap.get("release").and_then(Value::as_str).is_some()
     {
@@ -767,7 +781,18 @@ fn converge(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if norm_release(Some(&prelease)) == norm_release(running.as_deref()) {
+        if pending_boot_matches {
+            let n = format!(
+                "base {prelease} staged this boot, awaiting reboot (running {}; policy {})",
+                running.as_deref().unwrap_or("unknown"),
+                data.get("reboot_policy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            );
+            log(&n);
+            note(receipt, &n);
+            pending_action = Some("waiting");
+        } else if norm_release(Some(&prelease)) == norm_release(running.as_deref()) {
             pending_action = Some("cleared");
         } else if pmap
             .get("boot_id")
@@ -987,6 +1012,10 @@ fn converge(
     // Review4 item-1: "already staged" is strictly this-boot: the pending
     // boot_id must equal the live boot. A post-reboot cleared_hold is
     // never an already-staged hold (it fails loud below, never redeploys).
+    // Review5 item-1: hold vs loud is boot_id-gated and release-agnostic.
+    // The stale `want != running` residue is removed: a same-release
+    // skeleton redeploy staged this boot (release==running==want) must
+    // hold, not redeploy; only a post-reboot missing bake is loud.
     let pending_boot_matches = !this_boot.is_empty()
         && pending
             .as_ref()
@@ -998,8 +1027,7 @@ fn converge(
         && pending_boot_matches
         && norm_release(Some(&want_release)) == norm_release(Some(&pending_release))
         && pending_tz.as_deref() == data.pointer("/system/timezone").and_then(Value::as_str)
-        && pending_mp == slot_mountpoints
-        && norm_release(Some(&want_release)) != norm_release(running.as_deref());
+        && pending_mp == slot_mountpoints;
     let mountpoints_missing = verify_mountpoints
         && !already_staged
         && !cleared_hold
@@ -1399,12 +1427,28 @@ fn converge_apply(
     // Fast path.
     let last_decl_sha = read_state(paths, DECLARATION_FILE)
         .and_then(|v| v.get("sha").and_then(Value::as_str).map(str::to_string));
+    // Review5 item-4: a failed NTLM opt-in notification must be retried
+    // even with no changes, so the fast path stays off while the retry
+    // marker is armed (disabled posture never arms it).
+    let ntlm_resend_due = data
+        .get("apps")
+        .and_then(Value::as_array)
+        .iter()
+        .flat_map(|l| l.iter())
+        .find(|a| a.get("name").and_then(Value::as_str) == Some("samba"))
+        .and_then(|a| a.get("params"))
+        .and_then(|p| p.get("ntlm_auth"))
+        .and_then(Value::as_str)
+        .unwrap_or("disabled")
+        != "disabled"
+        && paths.state_dir.join(NTLM_NOTIFY_FAILED_FILE).is_file();
     if last_decl_sha.as_deref() == Some(yaml_sha)
         && changed.is_empty()
         && base_action == "none"
         && stopped.is_empty()
         && apps_start_long.is_empty()
         && pull_set.is_empty()
+        && !ntlm_resend_due
     {
         let mut drifted: Vec<String> = Vec::new();
         for name in want_enabled {

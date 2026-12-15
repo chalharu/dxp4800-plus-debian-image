@@ -374,38 +374,47 @@ jobs:
           tar tzf "${TARBALL}" > /tmp/tar-list.txt
           echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
       - name: Assert no Python interpreter in the image (repackaged zfsutils)
-        # Review3 item-2, review4 item-4: zfsutils-linux is repackaged
-        # locally (builder/build.sh, stanza SHA256/MD5/size-verified)
-        # without the `python3` Depends and without the four optional
-        # stats helpers (arcstat/dbufstat/arc_summary/zilstat).
-        # Core zfs/zpool/zdb need no python (link + strings proof at repack
-        # time). Assert no python3* interpreter file anywhere, no stats
-        # helpers, and no staged .py service; prove core ZFS tools stay.
+        # Review3 item-2, review4 item-4, review5 item-5: zfsutils-linux is
+        # repackaged locally (builder/build.sh, Packages.gz InRelease-checked,
+        # stanza SHA256/MD5/size-verified) without the `python3` Depends and
+        # without the four optional stats helpers
+        # (arcstat/dbufstat/arc_summary/zilstat). Core zfs/zpool/zdb need no
+        # python (link + strings proof at repack time). Assert no python*
+        # interpreter file anywhere, no python lib tree, no helper basenames,
+        # no staged .py/.pyc service; prove core ZFS tools stay.
         run: |
           set -euo pipefail
-          if grep -E '^\./usr/bin/python3(\.[0-9]+)?$' /tmp/tar-list.txt; then
-            echo "error: python3* interpreter present in the image (repack failed?)" >&2
+          if grep -E '^\./usr/bin/python3?(\.[0-9]+)?$|^\./usr/bin/python$' /tmp/tar-list.txt; then
+            echo "error: python* interpreter present in the image (repack failed?)" >&2
             exit 1
           fi
-          if grep -E '^\./usr/lib/python3' /tmp/tar-list.txt; then
-            echo "error: python3 lib tree present in the image (repack failed?)" >&2
+          if grep -E '^\./usr/lib/python3?|^\./usr/lib/python' /tmp/tar-list.txt; then
+            echo "error: python lib tree present in the image (repack failed?)" >&2
             exit 1
           fi
-          for helper in ./usr/sbin/arcstat ./usr/sbin/dbufstat ./usr/bin/arc_summary ./usr/bin/zilstat; do
-            if grep -qx "${helper}" /tmp/tar-list.txt; then
+          if grep -E '(^|/)python[0-9.]*$' /tmp/tar-list.txt; then
+            echo "error: python-named file present in the image (repack failed?)" >&2
+            exit 1
+          fi
+          for helper in arcstat dbufstat arc_summary zilstat; do
+            if grep -E "(^|/)${helper}$" /tmp/tar-list.txt; then
               echo "error: python stats helper ${helper} present after repack" >&2
               exit 1
             fi
           done
-          if grep -E '^\./usr/(libexec/dxp4800|share/dxp4800)/.*\.py$' /tmp/tar-list.txt; then
-            echo "error: staged .py service in the image (Rust binaries only)" >&2
+          if grep -E '^\./usr/(libexec/dxp4800|share/dxp4800)/.*\.py[c]?$' /tmp/tar-list.txt; then
+            echo "error: staged .py/.pyc service in the image (Rust binaries only)" >&2
+            exit 1
+          fi
+          if grep -E '\.pyc$' /tmp/tar-list.txt | grep -E '^\./usr/'; then
+            echo "error: staged .pyc bytecode in /usr (repack failed?)" >&2
             exit 1
           fi
           for tool in ./usr/sbin/zfs ./usr/sbin/zpool ./usr/sbin/zdb; do
             grep -qx "${tool}" /tmp/tar-list.txt \
               || { echo "error: missing core ZFS tool ${tool} after repack" >&2; exit 1; }
           done
-          echo "no python3*, no stats helpers, no staged .py; core zfs/zpool/zdb present"
+          echo "no python*, no stats helpers, no staged .py/.pyc; core zfs/zpool/zdb present"
       - name: Verify it87 sensor module in tarball
         # The tarball is the deployment payload: prove the image kernel
         # carries the pinned sensor module with depmod metadata, in exactly

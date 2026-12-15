@@ -17,10 +17,12 @@ containerfile: dxp4800-kdc.Containerfile
 base_pin: base-forky.pin
 # Service: krb5kdc is the long-running process holding dxp4800-app-kdc.service.
 model: service
-# The Debian krb5-kdc unit has no User= (root writes the realm DB/stash).
-# Root is inherent to the workload; the DS-0002 waiver is path-scoped to
-# this Containerfile in .trivyignore.yaml.
-user: 0
+# Dedicated non-root uid (Review5 item-4): the realm DB/stash and the
+# exported keytab are owned by this uid on the state/keytab volumes, so
+# kdb5_util/kadmin.local/krb5kdc never need uid 0. Port 88 is bound via
+# NET_BIND_SERVICE, not via root (capsh isolation is proven in CI:
+# non-root without the cap is denied, with the cap it binds).
+user: 1733
 # Only the KDC port is privileged; no NET_ADMIN/SYS_ADMIN.
 capabilities_max: [NET_BIND_SERVICE]
 network:
@@ -30,9 +32,11 @@ devices:
   patterns: []
 volumes:
   # Realm database + master-key stash. This is the Kerberos identity:
-  # 0700 on the host, snapshotted, and restored with the Samba state.
+  # 0700 on the host OWNED BY uid 1733 (chown 1733:1733 the dataset),
+  # snapshotted, and restored with the Samba state.
   - "{{state_host_path}}:/var/lib/krb5kdc:z"
   # Shared keytab directory (Samba mounts the same host path read-only).
+  # Owned by uid 1733 (the KDC writes nas.keytab there).
   - "{{keytab_host_dir}}:/keytab:z"
   # Account material (ACCOUNT_/UID_/...); the entrypoint creates principals.
   - /run/dxp4800/secrets/samba.env:/run/secrets/samba.env:ro
