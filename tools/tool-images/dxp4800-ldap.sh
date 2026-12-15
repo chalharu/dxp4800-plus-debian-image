@@ -211,7 +211,7 @@ provision() {
         # master key is unreadable or the Heimdal schema is missing —
         # never a silent no-sync directory.
         slaptest -f "${tmpconf}" -F "${CONF_DIR}" >"${STATE_DIR}/slaptest.log" 2>&1 \
-            || { tail -20 "${STATE_DIR}/slaptest.log" >&2; ls -l "${MKEY_FILE}" "$(dirname "${MKEY_FILE}")" >&2; die "slaptest conversion failed (smbk5pwd krb5 enable refused? check the master-key mount and hdb.schema)"; }
+            || { tail -60 "${STATE_DIR}/slaptest.log" >&2; ls -ld "${DATA_DIR}" >&2; ls -l "${MKEY_FILE}" "$(dirname "${MKEY_FILE}")" >&2; die "slaptest conversion failed (smbk5pwd krb5 enable refused? check the master-key mount and hdb.schema)"; }
         rm -f "${tmpconf}"
         {
             printf 'realm=%s\n' "${realm}"
