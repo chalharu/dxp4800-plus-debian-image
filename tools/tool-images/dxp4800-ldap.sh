@@ -288,13 +288,14 @@ o: $(printf '%s' "${suffix}" | sed -n 's/^dc=\([^,]*\).*/\1/p')
 EOF
                     ;;
                 *)
-                    local ou="${dn%%,*}"
+                    local ouval="${dn%%,*}"
+                    ouval="${ouval#*=}"
                     ldapadd -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "${uri}" <<EOF >/dev/null \
                         || die "seed of ${dn} failed"
 dn: ${dn}
 objectClass: top
 objectClass: organizationalUnit
-${ou}
+ou: ${ouval}
 EOF
                     ;;
             esac
