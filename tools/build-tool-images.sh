@@ -484,7 +484,7 @@ WRONGEOF" >/dev/null 2>&1 \
     # must carry the service principal BEFORE the samba container
     # starts, so a provisioning regression points at Heimdal, not the
     # mount. Capture-then-grep, never `producer | grep -q` (SC2337).
-    _kdc_klist="$("${BUILDER}" exec "${heimdal_name}" klist.heimdal -k /keytab/nas.keytab 2>&1 || true)"
+    _kdc_klist="$("${BUILDER}" exec "${heimdal_name}" ktutil.heimdal -k /keytab/nas.keytab list 2>&1 || true)"
     if ! grep -q "cifs/${fqdn}@${realm}" <<<"${_kdc_klist}"; then
         echo "error: Heimdal-side export lacks cifs/${fqdn} (provisioning regression)" >&2
         "${BUILDER}" logs "${heimdal_name}" 2>&1 | tail -20 >&2 || true
