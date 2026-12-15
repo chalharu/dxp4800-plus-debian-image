@@ -366,8 +366,10 @@ run_ldap() {
     ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
     reprove_config
     seed "ldap://127.0.0.1:${LDAP_PORT}/"
-    # ldaps read-back: the KDC binds here with demand verification.
-    ldap_wait "ldaps://127.0.0.1:${LDAPS_PORT}/"
+    # ldaps read-back over the FQDN (demand verification with hostname
+    # check — the same URL the KDC binds; the Quadlet Hosts= line and
+    # the pod --add-host point it at loopback).
+    ldap_wait "ldaps://${server_fqdn}:${LDAPS_PORT}/"
     log "directory serving ${suffix} (ldap + ldaps loopback)"
     backup_once
     # Supervise: a dead slapd must fail the container (Quadlet restarts),
@@ -501,7 +503,7 @@ EOF
     # ldaps read-back with demand verification (the KDC's bind path).
     export LDAPCONF="${tmp}/ldap.conf"
     printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${CA_PUB_FILE}" >"${LDAPCONF}"
-    ldap_wait "ldaps://127.0.0.1:${LDAPS_PORT}/"
+    ldap_wait "ldaps://${server_fqdn}:${LDAPS_PORT}/"
     log "smoke: ldaps demand-verified bind proven"
     # Backup round-trip: slapcat, then restore into a fresh dir and
     # read the user back (the disaster-recovery path, in miniature).

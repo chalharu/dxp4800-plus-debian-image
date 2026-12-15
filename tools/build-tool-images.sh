@@ -141,6 +141,7 @@ smoke_ldap() {
         || { echo "error: chmod 640 m-key failed" >&2; return 1; }
     out="$("${BUILDER}" run --rm \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
+        --add-host "ldap.smoke.test:127.0.0.1" \
         -v "${work}/heimdal-state:/heimdal-state:ro" \
         -v "${work}/heimdal-state/m-key:/mkey:ro" \
         -e DXP4800_LDAP_SMOKE=1 \

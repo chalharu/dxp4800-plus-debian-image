@@ -6088,6 +6088,20 @@ fn ldap_heimdal_render_quadlets_and_requires_mounts() {
             "heimdal must order {want}:\n{heimdal}"
         );
     }
+    // The directory and the KDC bind ldaps://<fqdn>/ with demand
+    // verification while slapd listens on loopback only: the FQDN is
+    // pinned to loopback declaratively (entrypoints cannot rely on
+    // writing /etc/hosts as non-root).
+    for (app, quad) in [("ldap", &ldap), ("heimdal", &heimdal)] {
+        assert!(
+            quad.contains("Hosts=nas.home.arpa=127.0.0.1"),
+            "{app} must pin the FQDN to loopback:\n{quad}"
+        );
+    }
+    assert!(
+        !samba.contains("Hosts="),
+        "samba needs no FQDN pinning (its krb5.conf points at 127.0.0.1):\n{samba}"
+    );
 }
 
 #[test]
@@ -6097,12 +6111,14 @@ fn auth_trio_realm_mismatch_fails_closed() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
     let mut doc = auth_trio_doc();
-    doc["apps"]
+    if let Some(a) = doc["apps"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
         .find(|a| a["name"] == "samba")
-        .map(|a| a["params"]["realm"] = json!("OTHER.REALM"));
+    {
+        a["params"]["realm"] = json!("OTHER.REALM");
+    }
     let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
     assert_ne!(code, 0, "realm mismatch must fail");
     assert!(
