@@ -2949,7 +2949,7 @@ check_grep tools/build-tool-images.sh 'smoke_samba_via_heimdal' "samba pod smoke
 check_grep tools/build-tool-images.sh 'smoke_ldap' "ldap has an independent image smoke"
 check_grep tools/build-tool-images.sh 'smoke_heimdal_via_ldap' "heimdal has a pod smoke against a throwaway directory"
 check_grep tools/build-tool-images.sh '1735:1734:640' "pod smoke proves the production m-key perms"
-check_grep tools/build-tool-images.sh '--entrypoint kstash' "host-side kstash bypasses the image entrypoint (args are not entrypoint commands)"
+check_grep tools/build-tool-images.sh 'entrypoint kstash' "host-side kstash bypasses the image entrypoint (args are not entrypoint commands)"
 check_grep tools/tool-images/dxp4800-samba.sh '/etc/samba/keytab/nas.keytab' "samba consumes the production keytab path (KDC /keytab/nas.keytab via shared dir)"
 check_grep tools/tool-images/dxp4800-kdc.sh '/keytab/nas.keytab' "kdc exports to the production keytab path"
 check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/keytab:ro' "samba mounts the shared keytab dir read-only"
