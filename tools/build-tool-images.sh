@@ -113,7 +113,37 @@ ghcr_ref() {
 # The iscsi probe runs with the two production caps (the Quadlet grants
 # the same): targetcli takes its lockfile under /var/run, which needs
 # DAC_OVERRIDE for a non-root uid.
-# smoke_ldap <ldap-img>: single-container directory proof. The master
+# kstash_mkey <heimdal-state-dir> <realm>: throwaway master key with
+# the images' kstash (no host packages). kstash embeds the default realm
+# of its KRB5_CONFIG into the m-key file, and seal/unseal fail when it
+# does not match the operation realm — so the config is explicit here,
+# never the image's empty default. Production shape 1735:1734 0640.
+kstash_mkey() {
+    local _statedir="$1" _realm="$2"
+    printf '[libdefaults]\n\tdefault_realm = %s\n' "${_realm}" >"${_statedir}/kstash-krb5.conf"
+    "${BUILDER}" run --rm --entrypoint kstash \
+        -v "${_statedir}/kstash-krb5.conf:/tmp/kstash-krb5.conf:ro" \
+        -v "${_statedir}:/out" \
+        -e KRB5_CONFIG=/tmp/kstash-krb5.conf \
+        "${heimdal_img}" --random-key -k /out/m-key >/dev/null \
+        || { echo "error: host-side kstash failed" >&2; return 1; }
+    [[ -s "${_statedir}/m-key" ]] || { echo "error: kstash produced no m-key" >&2; return 1; }
+    chown 1735:1734 "${_statedir}/m-key" \
+        || { echo "error: chown 1735:1734 m-key failed" >&2; return 1; }
+    chmod 640 "${_statedir}/m-key" \
+        || { echo "error: chmod 640 m-key failed" >&2; return 1; }
+    local _owner
+    _owner="$(stat -c '%u:%g:%a' "${_statedir}/m-key" 2>/dev/null || echo '?')"
+    [[ "${_owner}" == "1735:1734:640" ]] \
+        || { echo "error: m-key is ${_owner} (want production 1735:1734:640)" >&2; return 1; }
+    if ! strings "${_statedir}/m-key" 2>/dev/null | grep -qF "${_realm}"; then
+        echo "error: m-key does not embed realm ${_realm} (kstash ran without realm config?)" >&2
+        return 1
+    fi
+    echo "m-key OK: 1735:1734:640, realm ${_realm} embedded (production)"
+}
+
+# smoke_ldap <ldap-img>: single-container directory proof.# smoke_ldap <ldap-img>: single-container directory proof. The master
 # key is generated on the host with the Heimdal image's kstash (images
 # carry no other app's binaries) and mounted in; the smoke then proves
 # provision + ldappasswd sync + negatives + ldaps + backup round-trip.
@@ -131,14 +161,7 @@ smoke_ldap() {
     trap "rm -rf '${work}'" RETURN
     mkdir -p "${work}/heimdal-state"
     chmod 777 "${work}/heimdal-state"
-    "${BUILDER}" run --rm --entrypoint kstash -v "${work}/heimdal-state:/out" "${heimdal_img}" \
-        --random-key -k /out/m-key >/dev/null \
-        || { echo "error: host-side kstash failed" >&2; return 1; }
-    [[ -s "${work}/heimdal-state/m-key" ]] || { echo "error: kstash produced no m-key" >&2; return 1; }
-    chown 1735:1734 "${work}/heimdal-state/m-key" \
-        || { echo "error: chown 1735:1734 m-key failed" >&2; return 1; }
-    chmod 640 "${work}/heimdal-state/m-key" \
-        || { echo "error: chmod 640 m-key failed" >&2; return 1; }
+    kstash_mkey "${work}/heimdal-state" "${realm}" || return 1
     out="$("${BUILDER}" run --rm \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
         --add-host "ldap.smoke.test:127.0.0.1" \
@@ -196,14 +219,7 @@ smoke_heimdal_via_ldap() {
     # Master key on the host with the images' kstash (no host packages):
     # throwaway m-key, production shape 1735:1734 0640. The LDAP side
     # needs it at provision (smbk5pwd krb5 enable seals with it).
-    "${BUILDER}" run --rm --entrypoint kstash -v "${work}/heimdalstate:/out" "${heimdal_img}" \
-        --random-key -k /out/m-key >/dev/null \
-        || { echo "error: host-side kstash failed" >&2; return 1; }
-    [[ -s "${work}/heimdalstate/m-key" ]] || { echo "error: kstash produced no m-key" >&2; return 1; }
-    chown 1735:1734 "${work}/heimdalstate/m-key" \
-        || { echo "error: chown 1735:1734 m-key failed" >&2; return 1; }
-    chmod 640 "${work}/heimdalstate/m-key" \
-        || { echo "error: chmod 640 m-key failed" >&2; return 1; }
+    kstash_mkey "${work}/heimdalstate" "${realm}" || return 1
     ldap_name="ldap-${$}"
     "${BUILDER}" run -d --pod "${pod}" --name "${ldap_name}" \
         -v "${work}/ldapstate:/var/lib/ldap" \
@@ -359,20 +375,8 @@ EOF
     trap "rm -rf '${work}'; '${BUILDER}' pod rm -f '${pod}' >/dev/null 2>&1 || true" RETURN
     ldap_name="ldap-${$}"
     heimdal_name="heimdal-${$}"
-    # Master key on the host with the images' kstash (no host packages):
-    # throwaway m-key, production shape 1735:1734 0640.
-    "${BUILDER}" run --rm --entrypoint kstash -v "${heimdalstate}:/out" "${heimdal_img}" \
-        --random-key -k /out/m-key >/dev/null \
-        || { echo "error: host-side kstash failed" >&2; return 1; }
-    [[ -s "${heimdalstate}/m-key" ]] || { echo "error: kstash produced no m-key" >&2; return 1; }
-    chown 1735:1734 "${heimdalstate}/m-key" \
-        || { echo "error: chown 1735:1734 m-key failed" >&2; return 1; }
-    chmod 640 "${heimdalstate}/m-key" \
-        || { echo "error: chmod 640 m-key failed" >&2; return 1; }
-    _mkey_owner="$(stat -c '%u:%g:%a' "${heimdalstate}/m-key" 2>/dev/null || echo '?')"
-    [[ "${_mkey_owner}" == "1735:1734:640" ]] \
-        || { echo "error: m-key is ${_mkey_owner} (want production 1735:1734:640)" >&2; return 1; }
-    echo "m-key ownership/perms OK: 1735:1734:640 (production)"
+    # Master key via the helper (realm-embedded, production-shaped).
+    kstash_mkey "${heimdalstate}" "${realm}" || return 1
     # Directory first: provisions schema + TLS, publishes the CA.
     "${BUILDER}" run -d --pod "${pod}" --name "${ldap_name}" \
         -v "${ldapstate}:/var/lib/ldap" \

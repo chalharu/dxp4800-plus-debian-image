@@ -446,11 +446,15 @@ run_heimdal() {
     chmod 750 "${STATE_DIR}" 2>/dev/null || true
     [[ -w "${STATE_DIR}" ]] \
         || die "state dir ${STATE_DIR} is not writable by uid $(id -u) (chown it 1735:1734)"
+    # Profiles first: kstash embeds the default realm of its KRB5_CONFIG
+    # into the m-key file, and seal/unseal fail when it does not match
+    # the operation realm — so the config (with the site realm) must
+    # exist before the key is created, never the image's empty default.
+    write_profiles posixAccount "${KRB5_CONF}"
+    write_profiles account "${INIT_CONF}"
     ensure_mkey
     write_secret_file
     write_ldap_conf
-    write_profiles posixAccount "${KRB5_CONF}"
-    write_profiles account "${INIT_CONF}"
     ldap_wait
     provision_realm
     ensure_identities
@@ -522,6 +526,12 @@ smoke() {
     ADMIN_DN="cn=admin,${suffix}"
     PEOPLE="ou=people,${suffix}"
     parse_secrets
+    # Profiles before kstash: the m-key embeds the default realm of its
+    # KRB5_CONFIG, and seal/unseal fail on a mismatch (same rule as
+    # production run_heimdal).
+    write_profiles posixAccount "${KRB5_CONF}"
+    write_profiles account "${INIT_CONF}"
+    export KRB5_CONFIG="${KRB5_CONF}"
     kstash --random-key -k "${MKEY_FILE}" >/dev/null || die "smoke: kstash failed"
     chmod 640 "${MKEY_FILE}"
     cat >"${LDAP_CONF}" <<EOF
@@ -530,9 +540,6 @@ TLS_REQCERT demand
 EOF
     export LDAPCONF="${LDAP_CONF}"
     write_secret_file
-    write_profiles posixAccount "${KRB5_CONF}"
-    write_profiles account "${INIT_CONF}"
-    export KRB5_CONFIG="${KRB5_CONF}"
     ldap_wait
     provision_realm
     # The KDC serves from here on (all kinit proofs below need it).
