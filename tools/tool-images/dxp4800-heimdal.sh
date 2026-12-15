@@ -424,9 +424,27 @@ export_keytab() {
         || die "re-key of cifs/${server_fqdn} failed"
     kadmin_l passwd --random-key "host/${server_fqdn}@${realm}" >/dev/null \
         || die "re-key of host/${server_fqdn} failed"
-    kadmin_l ext --keytab="${tmp}" "cifs/${server_fqdn}@${realm}" "host/${server_fqdn}@${realm}" >/dev/null \
-        || { rm -f "${tmp}"; die "keytab extraction failed"; }
+    local ext_out ext_rc=0
+    ext_out="$(kadmin_l ext --keytab="${tmp}" "cifs/${server_fqdn}@${realm}" "host/${server_fqdn}@${realm}" 2>&1)" || ext_rc=$?
+    if (( ext_rc != 0 )); then
+        printf '%s\n' "${ext_out}" >&2
+        rm -f "${tmp}"
+        die "keytab extraction failed (rc=${ext_rc})"
+    fi
     [[ -s "${tmp}" ]] || die "keytab extraction produced an empty keytab"
+    local klist_out
+    klist_out="$(klist -k "${tmp}" 2>&1 || true)"
+    if ! grep -q "cifs/${server_fqdn}@${realm}" <<<"${klist_out}"; then
+        printf '%s\n' "${klist_out}" >&2
+        ls -l "${tmp}" >&2
+        rm -f "${tmp}"
+        die "fresh keytab lacks cifs/${server_fqdn}@${realm} (exported something else?)"
+    fi
+    if ! grep -q "host/${server_fqdn}@${realm}" <<<"${klist_out}"; then
+        printf '%s\n' "${klist_out}" >&2
+        rm -f "${tmp}"
+        die "fresh keytab lacks host/${server_fqdn}@${realm}"
+    fi
     chmod 644 "${tmp}"
     mv -f "${tmp}" "${KEYTAB}"
     keytab_ok || die "fresh keytab lacks the service principals"
