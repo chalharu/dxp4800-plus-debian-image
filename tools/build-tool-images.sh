@@ -193,6 +193,17 @@ smoke_heimdal_via_ldap() {
     pod="$("${BUILDER}" pod create --add-host "${fqdn}:127.0.0.1" 2>&1)" || { echo "error: pod create failed (${pod})" >&2; rm -rf "${work}"; return 1; }
     # shellcheck disable=SC2064
     trap "rm -rf '${work}'; '${BUILDER}' pod rm -f '${pod}' >/dev/null 2>&1 || true" RETURN
+    # Master key on the host with the images' kstash (no host packages):
+    # throwaway m-key, production shape 1735:1734 0640. The LDAP side
+    # needs it at provision (smbk5pwd krb5 enable seals with it).
+    "${BUILDER}" run --rm --entrypoint kstash -v "${work}/heimdalstate:/out" "${heimdal_img}" \
+        --random-key -k /out/m-key >/dev/null \
+        || { echo "error: host-side kstash failed" >&2; return 1; }
+    [[ -s "${work}/heimdalstate/m-key" ]] || { echo "error: kstash produced no m-key" >&2; return 1; }
+    chown 1735:1734 "${work}/heimdalstate/m-key" \
+        || { echo "error: chown 1735:1734 m-key failed" >&2; return 1; }
+    chmod 640 "${work}/heimdalstate/m-key" \
+        || { echo "error: chmod 640 m-key failed" >&2; return 1; }
     ldap_name="ldap-${$}"
     "${BUILDER}" run -d --pod "${pod}" --name "${ldap_name}" \
         -v "${work}/ldapstate:/var/lib/ldap" \
