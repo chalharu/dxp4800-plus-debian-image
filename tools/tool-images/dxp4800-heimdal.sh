@@ -526,6 +526,19 @@ EOF
     export KRB5_CONFIG="${KRB5_CONF}"
     ldap_wait
     provision_realm
+    # The KDC serves from here on (all kinit proofs below need it).
+    /usr/lib/heimdal-servers/kdc --ports=${KDC_PORT} &
+    local kdc_pid=$!
+    local ok=0
+    for _ in $(seq 1 30); do
+        if (exec 3<>/dev/tcp/127.0.0.1/${KDC_PORT}) 2>/dev/null; then
+            exec 3<&- 3>&-
+            ok=1
+            break
+        fi
+        sleep 1
+    done
+    (( ok == 1 )) || { cat "${STATE_DIR}/kdc.log" 2>/dev/null >&2; die "smoke: kdc did not bind :${KDC_PORT}"; }
     ensure_identities
     # Full rotation loop with read-back (the acceptance criterion).
     sync_all_passwords
@@ -542,7 +555,7 @@ EOF
     fi
     log "smoke: rotation (new works, old refused) proven"
     # Negative: out-of-band edit dies loud (raw ldappasswd behind our back).
-    ldappasswd -x -D "${ADMIN_DN}" -w "${DXP4800_HEIMDAL_ADMIN_PASS}" -H "${DXP4800_HEIMDAL_LDAP_URI}" \
+    ldappasswd -x -D "${ADMIN_DN}" -w "${DXP4800_HEIMDAL_ADMIN_PASS}" -H "$(ldap_uri)" \
         -s "Smoke-OOB-11" "uid=smokeuser,${PEOPLE}" || die "smoke: raw ldappasswd setup failed"
     if ( sync_password "smokeuser" ) >/dev/null 2>&1; then
         die "smoke: out-of-band password change was NOT detected (must die loud)"
@@ -552,21 +565,9 @@ EOF
     export_keytab
     keytab_ok || die "smoke: fresh keytab invalid"
     log "smoke: service keytab export proven"
-    # Start the KDC on the throwaway port and prove serving.
-    /usr/lib/heimdal-servers/kdc --ports=${KDC_PORT} &
-    local kdc_pid=$!
-    local ok=0
-    for _ in $(seq 1 30); do
-        if (exec 3<>/dev/tcp/127.0.0.1/${KDC_PORT}) 2>/dev/null; then
-            exec 3<&- 3>&-
-            ok=1
-            break
-        fi
-        sleep 1
-    done
-    (( ok == 1 )) || { cat "${STATE_DIR}/kdc.log" 2>/dev/null >&2; die "smoke: kdc did not bind :${KDC_PORT}"; }
     # kadmind (749) and kpasswdd (464) must stay closed: administration
-    # is local-only and passwords change via LDAP.
+    # is local-only and passwords change via LDAP (the KDC above has
+    # been serving since provisioning — no second instance needed).
     if (exec 3<>/dev/tcp/127.0.0.1/749) 2>/dev/null; then
         exec 3<&- 3>&-
         kill -KILL "${kdc_pid}" 2>/dev/null || true
