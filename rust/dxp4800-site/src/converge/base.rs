@@ -1252,7 +1252,11 @@ pub(super) fn phase_zero(
                 receipt,
                 &format!("NTLM opt-in notification ({ntlm_notify})"),
             );
-            let _ = std::fs::remove_file(paths.state_dir.join(crate::converge::NTLM_NOTIFY_FAILED_FILE));
+            let _ = std::fs::remove_file(
+                paths
+                    .state_dir
+                    .join(crate::converge::NTLM_NOTIFY_FAILED_FILE),
+            );
         } else {
             note(
                 receipt,
@@ -1271,7 +1275,11 @@ pub(super) fn phase_zero(
             );
         }
     } else if samba_ntlm_final == "disabled" {
-        let _ = std::fs::remove_file(paths.state_dir.join(crate::converge::NTLM_NOTIFY_FAILED_FILE));
+        let _ = std::fs::remove_file(
+            paths
+                .state_dir
+                .join(crate::converge::NTLM_NOTIFY_FAILED_FILE),
+        );
     }
     // Review-1 item-6: a successful convergence is silent. Only failures,
     // degraded results, the deploy-stage completion above, and the NTLM

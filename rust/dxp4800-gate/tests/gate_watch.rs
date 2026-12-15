@@ -527,7 +527,11 @@ fn mixed_mount_mails_but_holds_rollback() {
         calls.contains("bless failed during an uncounted boot"),
         "mixed: non-mount reason swallowed (must reach the same mail): {calls}"
     );
-    assert_eq!(h.cursor_index(), 2, "mixed: all-uncounted must advance (no pass to wait for)");
+    assert_eq!(
+        h.cursor_index(),
+        2,
+        "mixed: all-uncounted must advance (no pass to wait for)"
+    );
     // No re-mail on re-run (identical window mails once).
     h.run(None);
     assert_eq!(
@@ -538,7 +542,12 @@ fn mixed_mount_mails_but_holds_rollback() {
         "mixed: re-mailed"
     );
     // Growth without a pass: a novel reason must still arrive.
-    h.rec("fail", "cannot import ZFS pool 'tank' (I/O error)", false, "boot-complete");
+    h.rec(
+        "fail",
+        "cannot import ZFS pool 'tank' (I/O error)",
+        false,
+        "boot-complete",
+    );
     h.run(None);
     assert!(
         h.calls().contains("cannot import ZFS pool"),

@@ -4980,7 +4980,11 @@ fn ntlm_failed_send_resends_on_next_run() {
     let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
     assert_eq!(code, 0, "{stdout}{stderr}");
     let rec = latest_receipt(&fx.state, "converge-*.json");
-    let first_notify = rec.get("ntlm_notify").and_then(Value::as_str).unwrap_or("").to_string();
+    let first_notify = rec
+        .get("ntlm_notify")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     assert!(
         first_notify.starts_with("notify FAILED"),
         "failing sender must record FAILED honestly: {rec}"
