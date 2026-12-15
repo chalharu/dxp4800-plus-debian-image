@@ -133,6 +133,7 @@ write_profiles() { # $1 = structural object
 		dbname = ldap:${suffix}
 		realm = ${realm}
 		mkey_file = ${MKEY_FILE}
+		log_file = ${STATE_DIR}/iprop.log
 	}
 	hdb-ldap-url = ldaps://${server_fqdn}:636/
 	hdb-ldap-structural-object = ${structural}
