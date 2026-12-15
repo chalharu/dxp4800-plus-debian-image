@@ -25,9 +25,12 @@
 #     them smbd aborts at startup (proved with capsh --drop).
 #   - CHOWN: groupadd/useradd write /etc/gshadow (measured: without it
 #     account reconciliation fails with "failure while writing changes").
+#   - DAC_OVERRIDE: root reads the 0600 KDC-owned samba.env (review-7:
+#     without it the pod smoke fails loud — root with a dropped
+#     DAC_OVERRIDE cannot read 1733-owned 0600).
 #   - NET_ADMIN: wsdd2's multicast discovery (Windows browsing). SMB and
 #     Kerberos themselves do not need it.
-#   SYS_ADMIN/NET_RAW/DAC_OVERRIDE/FOWNER are NOT granted: dropping them
+#   SYS_ADMIN/NET_RAW/FOWNER are NOT granted: dropping them
 #   still passed Kerberos login + share read/write with fruit and
 #   streams_xattr (capsh reproduction). The image runs as root because
 #   smbd exits 1 when started as a non-root uid even with

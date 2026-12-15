@@ -1542,7 +1542,7 @@ for app in ["iscsi", "samba", "kdc", "smart", "borg"]:
         for c in declared:
             if f"--cap-add {c}" not in open("tools/build-tool-images.sh").read():
                 problems.append(f"samba pod smoke lacks --cap-add {c}")
-        if "--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add NET_ADMIN" not in open("tools/build-tool-images.sh").read():
+        if "--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN" not in open("tools/build-tool-images.sh").read():
             problems.append("samba smoke lacks the production drop-all set")
     if app == "kdc" and not has("tools/build-tool-images.sh", "--cap-drop ALL --cap-add NET_BIND_SERVICE"):
         problems.append("kdc smoke caps != declaration")
@@ -3033,7 +3033,7 @@ if grep -qE '^version: 4\.2[0-9]+\.[0-9]+-p[0-9]+$' "${SAMBA_DECL}" \
     && grep -qE '^USER 0$' "${SAMBA_CF}" \
     && grep -qE '^HEALTHCHECK NONE$' "${SAMBA_CF}" \
     && grep -qF 'samba=2:4.25.3+dfsg-1' "${SAMBA_CF}" \
-    && grep -qF 'capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, NET_ADMIN]' "${SAMBA_DECL}" \
+    && grep -qF 'capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE, NET_ADMIN]' "${SAMBA_DECL}" \
     && ! grep -qE '^capabilities_max:.*SYS_ADMIN' "${SAMBA_DECL}" \
     && grep -qF 'DXP4800_SAMBA_SMOKE=1' tools/build-tool-images.sh \
     && grep -qF '*SMOKE-OK*)' tools/build-tool-images.sh; then

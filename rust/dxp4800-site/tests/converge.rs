@@ -4787,8 +4787,11 @@ fn samba_renders_smb_conf() {
     assert!(quad.contains("AddCapability=NET_ADMIN"), "{quad}");
     // Least privilege is production-effective: every service quadlet drops
     // the whole default set first and re-adds only the declared maximum.
+    // DAC_OVERRIDE is granted (review-7: root with a dropped DAC_OVERRIDE
+    // cannot read the 0600 KDC-owned samba.env — the pod smoke proved it);
+    // the rest stay denied.
     assert!(quad.contains("DropCapability=ALL"), "{quad}");
-    for denied in ["NET_RAW", "SYS_ADMIN", "DAC_OVERRIDE", "SYS_PTRACE"] {
+    for denied in ["NET_RAW", "SYS_ADMIN", "SYS_PTRACE", "FOWNER"] {
         assert!(
             !quad.contains(&format!("AddCapability={denied}")),
             "{denied} must not be added to samba:\n{quad}"
@@ -4804,7 +4807,14 @@ fn samba_renders_smb_conf() {
     adds_sorted.sort_unstable();
     assert_eq!(
         adds_sorted,
-        vec!["CHOWN", "NET_ADMIN", "NET_BIND_SERVICE", "SETGID", "SETUID"],
+        vec![
+            "CHOWN",
+            "DAC_OVERRIDE",
+            "NET_ADMIN",
+            "NET_BIND_SERVICE",
+            "SETGID",
+            "SETUID"
+        ],
         "samba Add set must equal capabilities_max exactly:\n{quad}"
     );
     assert!(!quad.contains("EnvironmentFile="), "{quad}");

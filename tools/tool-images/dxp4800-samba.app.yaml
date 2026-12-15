@@ -28,12 +28,14 @@ model: service
 # SETUID/SETGID (measured); the DS-0002 waiver is path-scoped to this
 # Containerfile in .trivyignore.yaml.
 user: 0
-# Measured minimal runtime set (review-1 item-9): NET_BIND_SERVICE for
+# Measured minimal runtime set (review-1 item-9, review-7 item-3): NET_BIND_SERVICE for
 # 139/445+mDNS, SETUID/SETGID for per-user smbd, CHOWN for groupadd/useradd
 # (dynamic account reconciliation fails on /etc/gshadow without it),
-# NET_ADMIN for wsdd2 multicast. SYS_ADMIN/NET_RAW/DAC_OVERRIDE/FOWNER were
+# DAC_OVERRIDE to read the 0600 KDC-owned samba.env (review-7: the pod
+# smoke failed loud without it — root with a dropped DAC_OVERRIDE cannot
+# read 1733-owned 0600), NET_ADMIN for wsdd2 multicast. SYS_ADMIN/NET_RAW/FOWNER were
 # dropped and Kerberos login + fruit/streams_xattr read-write still passed.
-capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, NET_ADMIN]
+capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE, NET_ADMIN]
 network:
   allow: [host]
   default: host
@@ -144,6 +146,8 @@ privileges:
     reason: smbd switches to each share user's gid (measured with SETUID)
   - grant: capability CHOWN
     reason: groupadd/useradd reconcile dynamic accounts at startup (measured - /etc/gshadow fails without it)
+  - grant: capability DAC_OVERRIDE
+    reason: read the 0600 KDC-owned samba.env (measured - pod smoke failed loud without it; DropCapability=ALL drops root's implicit bypass)
   - grant: capability NET_ADMIN
     reason: wsdd2 multicast discovery only; SMB/Kerberos work without it
   - grant: the state volume holds passdb/tdbsam

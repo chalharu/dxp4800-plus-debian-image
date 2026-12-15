@@ -237,7 +237,7 @@ EOF
     # The entrypoint runs through run_member正経路 (backgrounded; execs
     # smbd) — no duplicated inline startup.
     out="$("${BUILDER}" run --rm --pod "${pod}" \
-        --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add NET_ADMIN \
+        --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN \
         -v "${shared}:/etc/samba/keytab:ro" \
         -v "${work}/krb5.conf:/tmp/samba-krb5.conf:ro" \
         -v "${work}/samba.env:/run/secrets/samba.env:ro" \
@@ -277,7 +277,7 @@ EOF
     # FAIL loud instead of silently passing.
     local neg_out="" neg_rc=0
     neg_out="$("${BUILDER}" run --rm --pod "${pod}" \
-        --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add NET_ADMIN \
+        --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN \
         -v "${shared}:/tmp/keytab-rw" \
         -v "${work}/krb5.conf:/tmp/samba-krb5.conf:ro" \
         -v "${work}/samba.env:/run/secrets/samba.env:ro" \
@@ -346,7 +346,7 @@ smoke_probe() {
     # image layer's xattr support (production mounts a real volume there).
     # samba (review-1 item-9): prove the measured minimal set, not the
     # host's default capability bundle. SYS_ADMIN is deliberately gone.
-    [[ "${job}" == "samba" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add NET_ADMIN)
+    [[ "${job}" == "samba" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN)
     # kdc: only port 88 is privileged.
     [[ "${job}" == "kdc" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE)
     case "${job}" in

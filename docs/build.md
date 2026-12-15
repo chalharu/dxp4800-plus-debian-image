@@ -135,11 +135,13 @@ SETUID/SETGID, measured), while the KDC runs as the dedicated uid 1733
 (non-root): its realm DB/stash and exported keytab are owned by that uid
 and port 88 is bound via NET_BIND_SERVICE (capsh isolation proven in CI).
 The member declares only
-NET_BIND_SERVICE + SETUID + SETGID + CHOWN + NET_ADMIN; SYS_ADMIN (the
-AD sysvol NTACL requirement) is GONE — Kerberos login and
+NET_BIND_SERVICE + SETUID + SETGID + CHOWN + DAC_OVERRIDE + NET_ADMIN;
+SYS_ADMIN (the AD sysvol NTACL requirement) is GONE — Kerberos login and
 fruit/streams_xattr read/write pass with `capsh --drop` of
-SYS_ADMIN/NET_RAW/DAC_OVERRIDE/FOWNER. CHOWN is required by
-groupadd/useradd (/etc/gshadow), and NET_ADMIN only by wsdd2. The KDC declares only
+SYS_ADMIN/NET_RAW/FOWNER. CHOWN is required by
+groupadd/useradd (/etc/gshadow), DAC_OVERRIDE by the 0600 KDC-owned
+samba.env (review-7: root with a dropped DAC_OVERRIDE cannot read it —
+proven by the pod smoke failing loud), and NET_ADMIN only by wsdd2. The KDC declares only
 NET_BIND_SERVICE. Both carry `HEALTHCHECK NONE` with the authenticated-
 only reason and the build-time smoke as proof.
 The only scanner exemption is one path-scoped YAML entry
