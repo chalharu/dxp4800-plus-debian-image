@@ -161,6 +161,8 @@ smoke_ldap() {
     trap "rm -rf '${work}'" RETURN
     mkdir -p "${work}/heimdal-state"
     chmod 777 "${work}/heimdal-state"
+    # Smoke identity (must match the entrypoint's throwaway smoke values).
+    local realm="SMOKE.TEST" suffix="dc=smoke,dc=test" fqdn="ldap.smoke.test"
     kstash_mkey "${work}/heimdal-state" "${realm}" || return 1
     out="$("${BUILDER}" run --rm \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
