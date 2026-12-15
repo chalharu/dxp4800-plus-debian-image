@@ -487,13 +487,9 @@ run_heimdal() {
     write_ldap_conf
     ldap_wait
     provision_realm
-    ensure_identities
-    sync_all_passwords
-    export_keytab
-    # Liveness proof before serving: one kinit through the fresh KDC.
-    local first
-    first="$(printf '%s\n' "${!ACCOUNTS[@]}" | sort | head -n 1)"
-    # kdc start (daemonizes or not — supervise the port either way).
+    # The KDC serves from here on: password sync proves every account
+    # with kinit, so the daemon must already answer (same order as the
+    # smoke). A later kinit can only fail on data, never on startup.
     /usr/lib/heimdal-servers/kdc &
     local kdc_pid=$!
     local ok=0
@@ -510,6 +506,12 @@ run_heimdal() {
         die "kdc did not bind :${KDC_PORT}"
     fi
     log "kdc serving ${realm} on :${KDC_PORT}"
+    ensure_identities
+    sync_all_passwords
+    export_keytab
+    # Liveness proof of the serving KDC: one kinit after the export.
+    local first
+    first="$(printf '%s\n' "${!ACCOUNTS[@]}" | sort | head -n 1)"
     kinit_verify "${first}" "${ACCOUNTS[$first]}"
     log "kinit liveness proven for ${first}@${realm}"
     while true; do
