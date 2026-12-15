@@ -131,8 +131,8 @@ smoke_ldap() {
     trap "rm -rf '${work}'" RETURN
     mkdir -p "${work}/heimdal-state"
     chmod 777 "${work}/heimdal-state"
-    "${BUILDER}" run --rm -v "${work}/heimdal-state:/out" "${heimdal_img}" \
-        kstash --random-key -k /out/m-key >/dev/null \
+    "${BUILDER}" run --rm --entrypoint kstash -v "${work}/heimdal-state:/out" "${heimdal_img}" \
+        --random-key -k /out/m-key >/dev/null \
         || { echo "error: host-side kstash failed" >&2; return 1; }
     [[ -s "${work}/heimdal-state/m-key" ]] || { echo "error: kstash produced no m-key" >&2; return 1; }
     chown 1735:1734 "${work}/heimdal-state/m-key" \
@@ -212,6 +212,7 @@ smoke_heimdal_via_ldap() {
         -v "${work}/heimdalstate:/var/lib/heimdal" \
         -v "${work}/castate:/etc/ldap-ca:ro" \
         -v "${work}/heimdal.env:/run/secrets/heimdal.env:ro" \
+        --add-host "${fqdn}:127.0.0.1" \
         -e DXP4800_HEIMDAL_SMOKE=1 \
         -e realm="${realm}" -e suffix="${suffix}" -e server_fqdn="${fqdn}" \
         -e DXP4800_HEIMDAL_CA_FILE=/etc/ldap-ca/ca-cert.pem \
@@ -331,8 +332,8 @@ EOF
     heimdal_name="heimdal-${$}"
     # Master key on the host with the images' kstash (no host packages):
     # throwaway m-key, production shape 1735:1734 0640.
-    "${BUILDER}" run --rm -v "${heimdalstate}:/out" "${heimdal_img}" \
-        kstash --random-key -k /out/m-key >/dev/null \
+    "${BUILDER}" run --rm --entrypoint kstash -v "${heimdalstate}:/out" "${heimdal_img}" \
+        --random-key -k /out/m-key >/dev/null \
         || { echo "error: host-side kstash failed" >&2; return 1; }
     [[ -s "${heimdalstate}/m-key" ]] || { echo "error: kstash produced no m-key" >&2; return 1; }
     chown 1735:1734 "${heimdalstate}/m-key" \
@@ -367,6 +368,7 @@ EOF
         -v "${shared}:/keytab" \
         -v "${castate}:/etc/ldap-ca:ro" \
         -v "${work}/heimdal.env:/run/secrets/heimdal.env:ro" \
+        --add-host "${fqdn}:127.0.0.1" \
         -e realm="${realm}" -e suffix="${suffix}" -e server_fqdn="${fqdn}" \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
         "${heimdal_img}" >/dev/null \

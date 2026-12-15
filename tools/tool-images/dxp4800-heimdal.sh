@@ -459,10 +459,12 @@ run_heimdal() {
             ok=1
             break
         fi
-        kill -0 "${kdc_pid}" 2>/dev/null || break
         sleep 1
     done
-    (( ok == 1 )) || die "kdc did not bind :${KDC_PORT}"
+    if (( ok != 1 )); then
+        tail -20 "${STATE_DIR}/kdc.log" 2>/dev/null || true
+        die "kdc did not bind :${KDC_PORT}"
+    fi
     log "kdc serving ${realm} on :${KDC_PORT}"
     kinit_verify "${first}" "${ACCOUNTS[$first]}"
     log "kinit liveness proven for ${first}@${realm}"
@@ -482,7 +484,9 @@ smoke() {
     need realm "SMOKE realm (env realm)"
     need suffix "SMOKE suffix (env suffix)"
     need server_fqdn "SMOKE fqdn (env server_fqdn)"
-    [[ -n "${DXP4800_HEIMDAL_LDAP_URI:-}" ]] || die "smoke needs DXP4800_HEIMDAL_LDAP_URI (throwaway directory from the pod)"
+    # The profiles bind ldaps://<fqdn>:636/ with demand verification
+    # (same as production); the pod wires <fqdn> to loopback via
+    # --add-host, so no separate LDAP URI knob exists.
     [[ -n "${DXP4800_HEIMDAL_CA_FILE:-}" ]] || die "smoke needs DXP4800_HEIMDAL_CA_FILE"
     [[ -n "${DXP4800_HEIMDAL_ADMIN_PASS:-}" ]] || die "smoke needs DXP4800_HEIMDAL_ADMIN_PASS"
     local tmp pass="Smoke-Heimdal-Pass-9"
@@ -519,8 +523,6 @@ EOF
     write_profiles posixAccount "${KRB5_CONF}"
     write_profiles account "${INIT_CONF}"
     export KRB5_CONFIG="${KRB5_CONF}"
-    # Point the profiles at the throwaway directory.
-    sed -i "s|ldaps://${server_fqdn}:636/|${DXP4800_HEIMDAL_LDAP_URI}/|" "${KRB5_CONF}" "${INIT_CONF}"
     ldap_wait
     provision_realm
     ensure_identities
@@ -559,7 +561,6 @@ EOF
             ok=1
             break
         fi
-        kill -0 "${kdc_pid}" 2>/dev/null || break
         sleep 1
     done
     (( ok == 1 )) || { cat "${STATE_DIR}/kdc.log" 2>/dev/null >&2; die "smoke: kdc did not bind :${KDC_PORT}"; }
