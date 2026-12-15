@@ -35,7 +35,7 @@ SECRETS_FILE="${DXP4800_KDC_SECRETS_FILE:-/run/secrets/samba.env}"
 META="${STATE_DIR}/dxp4800-realm.env"
 MASTER_FILE="${STATE_DIR}/master.pass"
 KDC_PORT="${DXP4800_KDC_PORT:-88}"
-TEST_PORT="${DXP4800_KDC_TEST_PORT:-10088}"
+TEST_PORT="${DXP4800_KDC_TEST_PORT:-88}"
 
 log() { printf 'dxp4800-kdc: %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -121,7 +121,16 @@ verify() { # $1 = realm
 parse_secrets() {
     local line key value
     declare -gA ACCOUNTS=() UIDS=()
-    [[ -r "${SECRETS_FILE}" ]] || return 0
+    # Review6 item-3: an unreadable (or missing) secrets file must fail
+    # loud here, never degrade to an empty account set. The volume
+    # /run/secrets/samba.env is required in production (0440/0644 or
+    # chown 1733); the KDC runs as uid 1733 and must be able to read it.
+    if [[ ! -e "${SECRETS_FILE}" ]]; then
+        die "secrets file ${SECRETS_FILE} is missing (mount /run/dxp4800/secrets/samba.env first)"
+    fi
+    if [[ ! -r "${SECRETS_FILE}" ]]; then
+        die "secrets file ${SECRETS_FILE} is not readable by uid $(id -u) (chown it to the KDC uid 1733 or keep it at 644)"
+    fi
     while IFS= read -r line || [[ -n "${line}" ]]; do
         case "${line}" in ''|'#'*|';'*) continue ;; esac
         [[ "${line}" == *=* ]] || continue
@@ -184,7 +193,12 @@ export_keytab() { # $1 = fqdn, $2 = keytab
     kadmin.local -q "ktadd -k ${tmp} -norandkey cifs/${fqdn} host/${fqdn}" >/dev/null \
         || { rm -f "${tmp}"; die "ktadd failed"; }
     [[ -s "${tmp}" ]] || die "ktadd produced an empty keytab"
-    chmod 600 "${tmp}"
+    # Production perms: 0644 owned by the KDC uid. The parent dataset is
+    # 0700 owned by 1733 (operator chown), so the mode is effectively
+    # restricted by the directory; the :ro mount lets the rootful Samba
+    # container read it, and the rootless CI throwaway dirs (777) prove
+    # the same bytes without a smoke-only chmod.
+    chmod 644 "${tmp}"
     mv -f "${tmp}" "${keytab}"
     flush_state
     log "service keytab exported: ${keytab} (cifs/host ${fqdn})"
@@ -263,6 +277,24 @@ smoke() {
     keytab_list="$(KRB5_CONFIG="${KRB5_CONF}" klist -k "${KEYTAB}")"
     grep -q "cifs/${fqdn}@${realm}" <<<"${keytab_list}" \
         || die "smoke: service keytab lacks cifs/${fqdn}"
+    # Review6 item-3 negative: an unreadable secrets file must fail loud,
+    # never degrade to an empty account set.
+    _unreadable="${tmp}/secrets-unreadable.env"
+    printf 'ACCOUNT_smokeuser=%s\nUID_smokeuser=3999\n' "${pass}" >"${_unreadable}"
+    chmod 000 "${_unreadable}"
+    if ( SECRETS_FILE="${_unreadable}" parse_secrets ) >/dev/null 2>&1; then
+        die "smoke: parse_secrets SUCCEEDED with an unreadable secrets file (must be loud)"
+    fi
+    log "smoke: unreadable secrets refused loud (no silent empty accounts)"
+    # Review6 item-4: bind proof inside the container on the production
+    # port (:88). The throwaway KDC must hold 88 while serving, with
+    # only NET_BIND_SERVICE (capsh isolation is proven in CI).
+    # Capture-then-grep, never `ss | grep -q` (SC2337).
+    _ss_out="$(ss -ltn 2>/dev/null || true)"
+    if ! grep -q ":${TEST_PORT} " <<<"${_ss_out}"; then
+        die "smoke: KDC does not hold :${TEST_PORT} inside the container (bind proof missing)"
+    fi
+    log "smoke: KDC holds :${TEST_PORT} inside the container (bind proven)"
     kill "${pid}" 2>/dev/null || true
     wait "${pid}" 2>/dev/null || true
     log "kinit + TGT + service keytab read-back proven"

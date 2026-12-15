@@ -188,6 +188,22 @@ curl -fsSL -o "${ZFS_PACKAGES_GZ}" \
 # index fails closed before any stanza is trusted.
 curl -fsSL -o "${ZFS_INRELEASE}" \
   "https://snapshot.debian.org/archive/debian/${ZFS_SNAP}/dists/trixie/InRelease"
+# Review6 item-5: InRelease authenticity (signature presence + keyring
+# verification when available). The snapshot timestamp itself is the repo
+# pin (builder/version.conf SNAPSHOT_DATE/TIME); the index must be a
+# clearsigned document carrying that date, and the Packages.gz hash must
+# match it. When the Debian archive keyring is present, verify the
+# clearsign for real; otherwise the signature-block presence + hash match
+# is the recorded check (transport is HTTPS to snapshot.debian.org).
+grep -q "BEGIN PGP SIGNATURE" "${ZFS_INRELEASE}" \
+  || { echo "error: snapshot InRelease lacks a PGP signature block" >&2; exit 1; }
+if command -v gpgv >/dev/null 2>&1 && [[ -f /usr/share/keyrings/debian-archive-keyring.gpg ]]; then
+  gpgv --keyring /usr/share/keyrings/debian-archive-keyring.gpg "${ZFS_INRELEASE}" /dev/null \
+    || { echo "error: snapshot InRelease PGP verification failed" >&2; exit 1; }
+  echo "snapshot InRelease PGP signature verified (debian-archive-keyring)"
+else
+  echo "snapshot InRelease carries a PGP signature block (keyring absent: hash+size match is the recorded check)"
+fi
 ZFS_PKG_ENTRY="$(grep -E '^[[:space:]]*[0-9a-f]{64}[[:space:]]+[0-9]+[[:space:]]+contrib/binary-amd64/Packages\.gz$' "${ZFS_INRELEASE}" | head -n 1)"
 [[ -n "${ZFS_PKG_ENTRY}" ]] \
   || { echo "error: Packages.gz entry missing from snapshot InRelease" >&2; exit 1; }

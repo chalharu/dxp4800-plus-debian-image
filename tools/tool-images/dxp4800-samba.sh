@@ -274,6 +274,13 @@ EOF
 
 run_member() {
     require_site
+    # Review6 item-2: the bad cell runs through this same path with an
+    # overridden STATE_DIR, so the hash path must follow the live state
+    # dir (production keeps STATE_DIR unchanged, so this is a no-op
+    # there). Without the rebind the bad instance would reuse the good
+    # hash file and skip its own passdb, confounding the keytab proof
+    # with a missing-user failure.
+    SECRETS_HASH="${STATE_DIR}/dxp4800-secrets.sha256"
     [[ -f "${KEYTAB}" ]] \
         || die "service keytab ${KEYTAB} is missing (the KDC app must export it first; start/enable the KDC before samba)"
     [[ -s "${KEYTAB}" ]] || die "service keytab ${KEYTAB} is empty"
@@ -368,6 +375,10 @@ smoke() {
         sleep 1
     done
     (( ok == 1 )) || { cat "${tmp}/smbd.log" >&2; die "smoke: smbd did not bind :${SMB_PORT} via run_member"; }
+    # Review6 item-2: good-conf read-back of what smbd actually serves.
+    _good_eff_keytab="$(testparm -s "${SMB_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    [[ "${_good_eff_keytab}" == "${KEYTAB}" ]] \
+        || die "smoke: good conf effective keytab is '${_good_eff_keytab}' (want ${KEYTAB})"
     # Smoke-share ownership (smoke-only): the throwaway /srv/smoke-share
     # starts root-owned but the share must be writable by smokeuser.
     # Production shares live on operator-owned mounts; here the port bind
@@ -455,6 +466,26 @@ smoke() {
         || die "smoke: bad conf does not isolate the ncalrpc directory"
     testparm -s "${BAD_CONF}" >/dev/null 2>&1 \
         || die "smoke: bad conf failed testparm"
+    # Review6 item-2: read-back of the effective settings (not just the
+    # file bytes): the bad instance must effectively serve the
+    # wrong-service keytab on the throwaway port. A sed that silently
+    # missed would still pass a byte grep on a continuation line.
+    _bad_eff_keytab="$(testparm -s "${BAD_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    [[ "${_bad_eff_keytab}" == "${BAD_KEYTAB}" ]] \
+        || die "smoke: bad conf effective keytab is '${_bad_eff_keytab}' (want ${BAD_KEYTAB})"
+    _bad_eff_port="$(testparm -s "${BAD_CONF}" --parameter-name "smb ports" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    [[ "${_bad_eff_port}" == "${BAD_PORT}" ]] \
+        || die "smoke: bad conf effective smb ports is '${_bad_eff_port}' (want ${BAD_PORT})"
+    # Counterfactual anchor: the wrong-service keytab must NOT carry the
+    # good cifs/fqdn (otherwise the NT_STATUS failure below could come
+    # from the isolated passdb, not the keytab). The good keytab carries
+    # it (proven above), so regressing the bad cell to the good keytab
+    # would let the session succeed and trip the MUST-fail guard.
+    _bad_klist="$(klist -k "${BAD_KEYTAB}" 2>&1 || true)"
+    if grep -q "cifs/${fqdn}@${realm}" <<<"${_bad_klist}"; then
+        die "smoke: wrong-service keytab unexpectedly carries cifs/${fqdn} (counterfactual broken: regressing to the good keytab would not change the outcome)"
+    fi
+    log "smoke: counterfactual anchored (bad keytab lacks cifs/${fqdn}; good keytab carries it)"
     ( SMB_CONF="${BAD_CONF}" SMB_PORT="${BAD_PORT}" \
         STATE_DIR="${BAD_STATE}" DXP4800_SAMBA_STATE_DIR="${BAD_STATE}" \
         KEYTAB="${BAD_KEYTAB}" DXP4800_SAMBA_KEYTAB="${BAD_KEYTAB}" \
@@ -497,7 +528,9 @@ smoke() {
             die "smoke: wrong-service smbclient hit a transport error, not an auth refusal (got: ${bad_out:0:300})"
         fi
         bad_log="$(cat "${tmp}/smbd-bad.log" 2>/dev/null || true)"
-        if ! grep -qiE 'fail|denied|error|NT_STATUS|kerberos|keytab|spnego|session|auth' <<<"${bad_log}"; then
+        # Review6 item-2: bound-branch server evidence is limited to
+        # auth-caused lines (never a generic fail/denied/error word).
+        if ! grep -qiE 'NT_STATUS|kerberos|krb5|keytab|spnego|auth|logon|session setup|KDC|cifs/' <<<"${bad_log}"; then
             kill -KILL "${bad_pid}" 2>/dev/null || true
             wait "${bad_pid}" 2>/dev/null || true
             die "smoke: bad smbd log carries no server-side auth-failure evidence"
@@ -516,9 +549,13 @@ smoke() {
         [[ "${bad_rc}" -ne 0 ]] \
             || die "smoke: wrong-service run_member exited 0 without binding (must fail loud)"
         bad_log="$(cat "${tmp}/smbd-bad.log" 2>/dev/null || true)"
-        if ! grep -qiE 'fail|denied|error|keytab|kerberos|NT_STATUS|smb\.conf|bind|port|cannot|refus' <<<"${bad_log}"; then
-            die "smoke: wrong-service refusal has no log evidence (arbitrary exit ${bad_rc} is not a proof)"
+        # Review6 item-2: startup-exit evidence is limited to
+        # keytab/auth-caused lines (never a generic fail/denied/error or
+        # bind/port word that would pass an unrelated crash).
+        if ! grep -qiE 'keytab|kerberos|krb5|NT_STATUS|spnego|auth|logon|session setup|KDC|cifs/' <<<"${bad_log}"; then
+            die "smoke: bad smbd log carries no keytab/auth-failure evidence"
         fi
+        log "smoke: wrong-service keytab refused at startup (rc=${bad_rc}, keytab/auth log evidence proven)"
         log "smoke: wrong-service keytab refused at startup (rc=${bad_rc}, log evidence proven)"
     fi
     # Restore proof: the untouched good run_member instance still

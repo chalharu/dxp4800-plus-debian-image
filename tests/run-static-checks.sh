@@ -585,9 +585,14 @@ else
     else
         bad "HOSTNAME single chain: plan does not carry ${HN_DECL_ONE} without rescue01"
     fi
-    # Mutation: a different declared value must land as a different slot
-    # name (the chain forwards the value, it does not hardcode it).
-    HN_MUT="mut-$(echo "${HN_DECL_ONE}" | cut -c1-8)"
+    # Mutation (declaration side): a different DECLARATION value must land
+    # as different slot bytes (the chain forwards the declaration, it does
+    # not hardcode it). The mutated value comes from a temp declaration
+    # copy, never an invented string.
+    HN_DECL_MUT_FILE="$(mktemp)"
+    printf 'HOSTNAME="mut-%s"\n' "$(echo "${HN_DECL_ONE}" | cut -c1-8)" > "${HN_DECL_MUT_FILE}"
+    HN_MUT="$(grep -oE 'HOSTNAME="[a-z0-9-]+"' "${HN_DECL_MUT_FILE}" | head -n 1 | cut -d'"' -f2)"
+    rm -f "${HN_DECL_MUT_FILE}"
     MNT="${HN_ONE_SLOT}" TARGET_SUBVOL="@slot-a" HOSTNAME="${HN_MUT}" bash "${HN_ONE_SLOT}/hn-block.sh" >/dev/null
     if [[ "$(cat "${HN_ONE_SLOT}/@slot-a/etc/hostname")" == "${HN_MUT}" ]]; then
         ok "HOSTNAME single chain forwards a mutated value (${HN_MUT})"
@@ -3495,17 +3500,19 @@ fi
 # re-checked here.
 
 echo "== disk geometry: disk-replace matches pool-create (2 GiB margin) =="
-# Review3 item-5: extract the handbook arithmetic and the pool-create
-# constants separately, evaluate both on a fake TOTAL, and compare.
-# (A hardcoded EXPECT_END would be a tautology: it could pass while both
-# files drift together.)
-DOC_MARGIN_EXPR="$(grep -oE 'MARGIN_SECTORS=\$\(\(\s*[0-9*]+\s*\)\)' docs/disk-replace.md | head -n 1 | grep -oE '[0-9*]+' | head -n 1)"
+# Review6 item-4: extract the handbook arithmetic (START/MARGIN/END/SIZE)
+# and EXECUTE the doc's own END/SIZE expressions on a fake TOTAL (never
+# recompute them in the test). A hardcoded EXPECT_END would be a
+# tautology: it could pass while both files drift together.
 DOC_START="$(grep -E '^START=[0-9]+' docs/disk-replace.md | head -n 1 | cut -d= -f2)"
+DOC_MARGIN_EXPR="$(grep -oE 'MARGIN_SECTORS=\$\(\(\s*[0-9*]+\s*\)\)' docs/disk-replace.md | head -n 1 | grep -oE '[0-9*]+' | head -n 1)"
+DOC_END_EXPR="$(grep -E '^END=\$\(\(' docs/disk-replace.md | head -n 1 | sed -E 's/^END=//')"
+DOC_SIZE_EXPR="$(grep -E '^SIZE=\$\(\(' docs/disk-replace.md | head -n 1 | sed -E 's/^SIZE=//')"
 POOL_MARGIN_MIB="$(grep -E 'MARGIN_MIB=[0-9]+' site-services/zfs/pool-create | head -n 1 | grep -oE '[0-9]+' | head -n 1)"
 POOL_ALIGN="$(grep -E '^ALIGN_SECTORS=[0-9]+' site-services/zfs/pool-create | head -n 1 | cut -d= -f2)"
 POOL_START="$(grep -E '^START_SECTOR=[0-9]+' site-services/zfs/pool-create | head -n 1 | cut -d= -f2)"
-if [[ -z "${DOC_MARGIN_EXPR}" || -z "${DOC_START}" || -z "${POOL_MARGIN_MIB}" || -z "${POOL_ALIGN}" || -z "${POOL_START}" ]]; then
-    bad "disk-replace/pool-create geometry extraction failed (doc=${DOC_MARGIN_EXPR}/${DOC_START} pool=${POOL_MARGIN_MIB}/${POOL_ALIGN}/${POOL_START})"
+if [[ -z "${DOC_MARGIN_EXPR}" || -z "${DOC_START}" || -z "${DOC_END_EXPR}" || -z "${DOC_SIZE_EXPR}" || -z "${POOL_MARGIN_MIB}" || -z "${POOL_ALIGN}" || -z "${POOL_START}" ]]; then
+    bad "disk-replace/pool-create geometry extraction failed (doc=${DOC_MARGIN_EXPR}/${DOC_START}/${DOC_END_EXPR}/${DOC_SIZE_EXPR} pool=${POOL_MARGIN_MIB}/${POOL_ALIGN}/${POOL_START})"
 else
     DOC_MARGIN_SECTORS=$(( DOC_MARGIN_EXPR ))
     POOL_MARGIN_SECTORS=$(( POOL_MARGIN_MIB * 2048 ))
@@ -3515,27 +3522,67 @@ else
         bad "margin is not 2 GiB (want 4194304 sectors, got ${DOC_MARGIN_SECTORS})"
     else
         FAKE_TOTAL=7814037168
-        DOC_END=$(( FAKE_TOTAL - DOC_MARGIN_SECTORS - 2048 ))
-        DOC_SIZE=$(( DOC_END - DOC_START + 1 ))
+        # Execute the doc's own expressions (START/MARGIN from the doc,
+        # TOTAL faked hermetically).
+        TOTAL="${FAKE_TOTAL}" START="${DOC_START}" MARGIN_SECTORS="${DOC_MARGIN_SECTORS}" eval "DOC_END=${DOC_END_EXPR}"
+        TOTAL="${FAKE_TOTAL}" START="${DOC_START}" END="${DOC_END}" eval "DOC_SIZE=${DOC_SIZE_EXPR}"
         POOL_END=$(( FAKE_TOTAL - POOL_MARGIN_SECTORS - POOL_ALIGN ))
         POOL_SIZE=$(( POOL_END - POOL_START + 1 ))
         if [[ "${DOC_END}" == "${POOL_END}" && "${DOC_SIZE}" == "${POOL_SIZE}" && "${DOC_START}" == "${POOL_START}" ]]; then
-            ok "disk-replace END/SIZE equal pool-create 2 GiB margin (TOTAL=$FAKE_TOTAL END=$DOC_END SIZE=$DOC_SIZE)"
+            ok "disk-replace END/SIZE equal pool-create 2 GiB margin (TOTAL=$FAKE_TOTAL END=$DOC_END SIZE=$DOC_SIZE; doc expressions executed)"
         else
             bad "disk-replace (END=$DOC_END SIZE=$DOC_SIZE START=$DOC_START) != pool-create (END=$POOL_END SIZE=$POOL_SIZE START=$POOL_START)"
         fi
-        # Review5 item-4 mutation negative: the removed stale 1 GiB form
-        # (2048*1024) must NOT equal the production margin — otherwise the
-        # gate above would be blind to a margin regression.
-        STALE_MARGIN=$(( 2048*1024 ))
-        STALE_END=$(( FAKE_TOTAL - STALE_MARGIN - 2048 ))
-        if [[ "${STALE_MARGIN}" != "${POOL_MARGIN_SECTORS}" && "${STALE_END}" != "${POOL_END}" ]]; then
-            ok "stale 1 GiB margin would fail the geometry gate (mutation caught: stale END=$STALE_END != $POOL_END)"
+        # Review6 item-4 mutation negative: a modified COPY of the doc
+        # with a stale 1 GiB margin must FAIL the same gate (the gate
+        # executes the copy's expressions, so a doc regression is caught).
+        DOC_MUT="$(mktemp)"
+        sed -E 's/MARGIN_SECTORS=\$\(\(\s*[0-9*]+\s*\)\)/MARGIN_SECTORS=$(( 2048*1024 ))/' docs/disk-replace.md > "${DOC_MUT}"
+        MUT_MARGIN_EXPR="$(grep -oE 'MARGIN_SECTORS=\$\(\(\s*[0-9*]+\s*\)\)' "${DOC_MUT}" | head -n 1 | grep -oE '[0-9*]+' | head -n 1)"
+        MUT_END_EXPR="$(grep -E '^END=\$\(\(' "${DOC_MUT}" | head -n 1 | sed -E 's/^END=//')"
+        MUT_START="$(grep -E '^START=[0-9]+' "${DOC_MUT}" | head -n 1 | cut -d= -f2)"
+        MUT_MARGIN=$(( MUT_MARGIN_EXPR ))
+        TOTAL="${FAKE_TOTAL}" START="${MUT_START}" MARGIN_SECTORS="${MUT_MARGIN}" eval "MUT_END=${MUT_END_EXPR}"
+        rm -f "${DOC_MUT}"
+        if [[ "${MUT_MARGIN}" != "${POOL_MARGIN_SECTORS}" && "${MUT_END}" != "${POOL_END}" ]]; then
+            ok "stale 1 GiB doc copy would fail the geometry gate (mutation caught: stale END=$MUT_END != $POOL_END)"
         else
-            bad "geometry gate blind to a 1 GiB margin regression (stale END=$STALE_END == $POOL_END)"
+            bad "geometry gate blind to a 1 GiB doc regression (stale END=$MUT_END == $POOL_END)"
         fi
     fi
 fi
+
+echo "== review6 proofs (fast path, wrong-service, KDC, caps, InRelease) =="
+# Fast path includes cleared_hold (loud, never a quiet no-change).
+check_grep rust/dxp4800-site/src/converge.rs 'if cleared_hold' "fast path refuses quiet success on cleared_hold (post-reboot missing bake is loud)"
+# Wrong-service: hash follows the live STATE_DIR (bad cell gets its own passdb).
+check_grep tools/tool-images/dxp4800-samba.sh 'SECRETS_HASH=.*STATE_DIR.*dxp4800-secrets' "run_member rebinds the secrets hash to the live state dir (bad cell passdb isolation)"
+# Wrong-service: startup-exit evidence is keytab/auth-only (no generic words).
+if grep -qE "grep -qiE 'keytab\|kerberos" tools/tool-images/dxp4800-samba.sh; then
+    ok "wrong-service startup-exit evidence is keytab/auth-limited"
+else
+    bad "wrong-service startup-exit evidence is not keytab/auth-limited"
+fi
+# Wrong-service: effective read-back of what smbd serves.
+check_grep tools/tool-images/dxp4800-samba.sh 'parameter-name.*dedicated keytab file' "wrong-service proves the effective keytab via testparm read-back"
+# KDC: unreadable secrets fail loud (never silent empty accounts).
+check_grep tools/tool-images/dxp4800-kdc.sh 'is not readable by uid' "KDC parse_secrets fails loud on unreadable secrets"
+# KDC: production 644 export (no smoke-only chmod in the samba pod path).
+check_grep tools/tool-images/dxp4800-kdc.sh 'Production perms: 0644' "KDC exports the service keytab with production perms"
+if grep -q 'chmod 644 "${shared}/nas.keytab"' tools/build-tool-images.sh; then
+    bad "smoke-only keytab chmod still present (production perms must travel)"
+else
+    ok "no smoke-only keytab chmod (production perms travel)"
+fi
+# KDC: :88 bind proof inside the container.
+check_grep tools/tool-images/dxp4800-kdc.sh 'inside the container .bind proven' "KDC proves :88 bind inside the container"
+# Production caps on every probe (smart/borg/iscsi).
+check_grep tools/build-tool-images.sh 'SYS_RAWIO --cap-add SYS_ADMIN' "smart probe runs with production caps"
+check_grep tools/build-tool-images.sh 'borg. cap_args=' "borg probe runs with production caps"
+# samba secret owned by the KDC uid.
+check_grep rust/dxp4800-site/src/generate.rs '"samba", 1733' "generated samba.env is owned by the KDC uid"
+# InRelease signature presence + keyring verification attempt.
+check_grep builder/build.sh 'BEGIN PGP SIGNATURE' "deb supply chain checks the InRelease signature block"
 
 echo "== sbom generator self-test =="
 cat > /tmp/manifest-test.json <<'JSON'

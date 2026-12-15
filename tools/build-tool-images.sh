@@ -187,6 +187,20 @@ EOF
     "${BUILDER}" exec "${kdc_name}" kadmin.local -q "ktadd -k /keytab/nas.bad -norandkey cifs/wrong.smoke.test" >/dev/null 2>&1 \
         || { echo "error: KDC failed to export the wrong-service keytab" >&2; return 1; }
     [[ -s "${shared}/nas.bad" ]] || { echo "error: wrong-service keytab missing" >&2; return 1; }
+    # Smoke-only throwaway (never production): the wrong-service keytab
+    # is created directly by ktadd (mode 600); relax it via the owner
+    # (the KDC uid inside the container) so the rootless-CI consumer can
+    # read it. Production nas.keytab needs no relaxation (exported 644).
+    "${BUILDER}" exec "${kdc_name}" chmod 644 /keytab/nas.bad >/dev/null 2>&1 || true
+    # Principal-sync proof (production path): the ACCOUNT_smokeuser from
+    # samba.env must exist as a principal before Samba starts.
+    _princs="$("${BUILDER}" exec "${kdc_name}" kadmin.local -q "listprincs" 2>&1 || true)"
+    if ! grep -q "smokeuser@${realm}" <<<"${_princs}"; then
+        echo "error: KDC did not sync principal smokeuser@${realm} (secrets unreadable?)" >&2
+        "${BUILDER}" logs "${kdc_name}" 2>&1 | tail -20 >&2 || true
+        return 1
+    fi
+    echo "KDC principal sync OK: smokeuser@${realm} present"
     # Fail-fast distribution proof (KDC side): the exported keytab must
     # carry the service principal BEFORE the samba container starts, so a
     # provisioning regression points at the KDC, not the mount.
@@ -198,11 +212,18 @@ EOF
         return 1
     fi
     echo "KDC-side export OK: cifs/${fqdn}@${realm} present"
-    # Rootless-CI mapping (smoke only): the KDC (uid 1733) exports mode 600,
-    # which the samba container's root cannot read under a rootless UID map
-    # (production is rootful: root reads all, 600 stays). Relax the
-    # throwaway copies so the consumer side proves the mount, not the map.
-    chmod 644 "${shared}/nas.keytab" "${shared}/nas.bad"
+    # Production perms travel with the files (KDC exports 0644 owned by
+    # uid 1733; the throwaway dirs are 777 in CI, 0700 chown 1733:1733
+    # in production). No smoke-only chmod: the consumer proves the
+    # mount with the production bytes.
+    # Production ownership proof (KDC uid 1733 owns the exports).
+    _owner="$(stat -c '%u' "${shared}/nas.keytab" 2>/dev/null || echo '?')"
+    [[ "${_owner}" == "1733" ]] \
+        || { echo "error: nas.keytab owner is ${_owner} (want 1733)" >&2; return 1; }
+    _mode="$(stat -c '%a' "${shared}/nas.keytab" 2>/dev/null || echo '?')"
+    [[ "${_mode}" == "644" ]] \
+        || { echo "error: nas.keytab mode is ${_mode} (want production 644)" >&2; return 1; }
+    echo "keytab ownership/perms OK: 1733:644 (production)"
     # Samba side: consume via the :ro production mount, KDC via KRB5_CONFIG.
     # The entrypoint runs through run_member正経路 (backgrounded; execs
     # smbd) — no duplicated inline startup.
@@ -301,10 +322,14 @@ EOF
 smoke_probe() {
     local job="$1" img="$2" out="" rc=0
     local -a cap_args=()
-    # Review5 item-4: iscsi runs with the production set (DropCapability=ALL
-    # + declared adds only); targetcli takes its lockfile under /var/run,
-    # which needs DAC_OVERRIDE for a non-root uid.
-    [[ "${job}" == "iscsi" ]] && cap_args=(--cap-drop ALL --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN)
+    # Review6 item-4: every probe runs with the production set
+    # (DropCapability=ALL + declared adds only). smart needs the two
+    # ioctls caps, borg needs none (empty adds), iscsi needs its two.
+    case "${job}" in
+        smart) cap_args=(--cap-drop ALL --cap-add SYS_RAWIO --cap-add SYS_ADMIN) ;;
+        borg) cap_args=(--cap-drop ALL) ;;
+        iscsi) cap_args=(--cap-drop ALL --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN) ;;
+    esac
     # samba's smoke runs with the production capability set: wsdd2 needs
     # NET_ADMIN for its multicast socket and Samba's sysvol NT ACLs need
     # SYS_ADMIN for security.NTACL xattrs, exactly as the Quadlet grants
@@ -316,8 +341,8 @@ smoke_probe() {
     # kdc: only port 88 is privileged.
     [[ "${job}" == "kdc" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE)
     case "${job}" in
-        smart) out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" || rc=$? ;;
-        borg)  out="$("${BUILDER}" run --rm "${img}" --version 2>&1)" || rc=$? ;;
+        smart) out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --version 2>&1)" || rc=$? ;;
+        borg)  out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --version 2>&1)" || rc=$? ;;
         iscsi) out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" targetcli --version 2>&1)" || rc=$? ;;
         samba)
             # Production distribution path via the KDC pod (review3

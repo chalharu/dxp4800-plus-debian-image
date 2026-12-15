@@ -4396,6 +4396,93 @@ fn pending_cleared_holds_until_mountpoints_effective() {
 }
 
 #[test]
+fn post_reboot_missing_bake_loud_on_same_sha_fast_path() {
+    // Review6 item-1: the fast path must include cleared_hold. From an
+    // applied state (declaration sha matches) a post-reboot missing bake
+    // stays loud (failure receipt + notification), even though the
+    // declaration is unchanged and otherwise fully applied. Hermetic:
+    // RELEASE_BASE_URL points at file:///nonexistent so any fetch attempt
+    // would fail for the wrong reason; the loud mountpoint refusal must
+    // fire first with no update-slot re-stage.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mp = fx.tmp.join("mnt/fast-path-missing");
+    std::fs::create_dir_all(&mp).unwrap();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_VERIFY_MOUNTPOINTS".into(), "1".into());
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    env.insert(
+        "DXP4800_RELEASE_BASE_URL".into(),
+        "file:///nonexistent".into(),
+    );
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    write_stub(
+        &fx.bin.join("update-slot"),
+        &format!(
+            "echo \"update-slot $@\" >> \"{calls}\"\necho \"DXP4800_SKELETON_VERIFIED=${{MOUNTPOINT_DIRS}}\"\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.12");
+    doc["storage"]["mountpoints"] = json!([mp.to_string_lossy()]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    // Applied state is now recorded (declaration.sha == yaml_sha).
+    assert!(fx.state.join("declaration.sha").is_file());
+    // Simulate the reboot: the bake is gone from the running slot and the
+    // pending record carries a stale boot_id.
+    std::fs::remove_dir_all(&mp).ok();
+    assert!(!mp.is_dir());
+    std::fs::write(
+        fx.state.join("pending-base.json"),
+        json!({"release": "v0.1.0-alpha.12", "declaration_sha": "x".repeat(64), "boot_id": "00000000-0000-0000-0000-000000000000", "timezone": "Asia/Tokyo", "mountpoints": [mp.to_string_lossy()]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    assert_ne!(
+        code2, 0,
+        "post-reboot missing bake on the fast path must fail loud: {stdout2}{stderr2}"
+    );
+    assert!(
+        !fx.calls().contains("update-slot --slot auto"),
+        "a fast-path missing bake must not be masked by a re-stage: {}",
+        fx.calls()
+    );
+    assert!(
+        fx.state.join("pending-base.json").is_file(),
+        "pending must be held on a loud fast-path bake failure"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = format!(
+        "{:?}",
+        rec.get("refused")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    );
+    assert!(
+        refused.contains("mountpoint"),
+        "loud fast-path failure must name the mountpoint bake: {refused}"
+    );
+    assert!(
+        rec.get("notify").is_some(),
+        "loud fast-path failure must carry a notify receipt: {rec}"
+    );
+    assert!(
+        fx.calls().contains("notify-send send"),
+        "loud fast-path failure must notify (cleared_hold is loud): {}",
+        fx.calls()
+    );
+}
+
+#[test]
 fn same_release_staged_this_boot_holds_without_renotify() {
     // Review5 item-1: same-release cell (running == want). A skeleton
     // redeploy staged THIS boot must hold on the second converge with
@@ -4931,6 +5018,84 @@ fn ntlm_disabled_sends_no_opt_in_mail() {
         rec.get("ntlm_notify").is_none(),
         "disabled posture must record no ntlm_notify: {rec}"
     );
+}
+
+#[test]
+fn ntlm_opt_out_to_disabled_sends_no_enable_mail() {
+    // Review6 item-4: the NTLM judgement covers enabled as well as
+    // disabled. An enabled->disabled (opt-out) transition must NOT send
+    // the enable mail: only the opt-in direction notifies, in the
+    // instructed cell.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "ntlmv2-only",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.calls().contains("NTLM enabled"),
+        "opt-in must notify once: {}",
+        fx.calls()
+    );
+    // Opt out: same cell, ntlm_auth back to disabled. No enable mail.
+    doc["apps"][2]["params"]["ntlm_auth"] = json!("disabled");
+    let config2 = fx.write_config(&doc);
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    assert!(
+        !fx.calls().contains("NTLM enabled") && !fx.calls().contains("NTLM opt-in"),
+        "opt-out to disabled must not send the enable mail: {}",
+        fx.calls()
+    );
+    let rec2 = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(rec2["samba_ntlm_auth"], json!("disabled"), "{rec2}");
+    assert!(
+        rec2.get("ntlm_notify").is_none(),
+        "opt-out must record no ntlm_notify: {rec2}"
+    );
+    assert!(
+        !fx.state.join("ntlm-notify-failed.json").is_file(),
+        "disabled must clear the retry marker"
+    );
+}
+
+#[test]
+fn samba_secret_is_owned_by_kdc_uid() {
+    // Review6 item-3: the generated samba.env must be readable by the KDC
+    // uid 1733 (non-root). The ownership table is the contract; the file
+    // mode stays 0600 and root (samba) still reads it.
+    let uid = dxp4800_site::generate::APP_SECRET_UID
+        .iter()
+        .find(|(name, _)| *name == "samba")
+        .map(|(_, uid)| *uid);
+    assert_eq!(uid, Some(1733), "samba secret must be owned by the KDC uid");
 }
 
 #[test]

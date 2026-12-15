@@ -319,7 +319,7 @@ pub fn gen_modprobe(data: &Value) -> Result<GenFiles, String> {
     Ok(out)
 }
 
-pub const APP_SECRET_UID: &[(&str, u32)] = &[("borg", 1730)];
+pub const APP_SECRET_UID: &[(&str, u32)] = &[("borg", 1730), ("samba", 1733)];
 pub const ONESHOT_APPS: &[&str] = &["smart", "borg"];
 pub const LONG_RUNNING_APPS: &[&str] = &["iscsi", "samba", "kdc", "versitygw"];
 pub const STATIC_SERVICE_SMART: &str = "dxp4800-smart-collect.service";

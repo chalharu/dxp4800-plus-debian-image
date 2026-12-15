@@ -1334,6 +1334,7 @@ fn converge(
         &running,
         pending_cleared,
         already_staged,
+        cleared_hold,
         this_boot,
         &files,
         &fingerprint,
@@ -1371,6 +1372,7 @@ fn converge_apply(
     running: &Option<String>,
     pending_cleared: bool,
     mountpoints_hold: bool,
+    cleared_hold: bool,
     this_boot: String,
     files: &crate::generate::GenFiles,
     fingerprint: &str,
@@ -1450,6 +1452,19 @@ fn converge_apply(
         && pull_set.is_empty()
         && !ntlm_resend_due
     {
+        // Review6 item-1: a post-reboot missing bake (cleared_hold) must
+        // never take the quiet no-change receipt, even when the declaration
+        // sha matches and nothing else changed. Hold (already staged this
+        // boot) stays silent; cleared_hold is loud (failure receipt +
+        // notification, never a masking re-stage).
+        if cleared_hold {
+            fail!(
+                &format!(
+                    "declared mountpoint(s) absent from the running slot after reboot (post-reboot bake missing; refusing success over an unbaked slot)"
+                ),
+                "dxp4800 converge failed (mountpoint skeleton)"
+            );
+        }
         let mut drifted: Vec<String> = Vec::new();
         for name in want_enabled {
             if !long_running.contains(name.as_str()) {
