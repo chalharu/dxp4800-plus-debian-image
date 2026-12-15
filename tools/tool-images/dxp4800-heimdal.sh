@@ -531,14 +531,25 @@ smoke() {
     ADMIN_DN="cn=admin,${suffix}"
     PEOPLE="ou=people,${suffix}"
     parse_secrets
-    # Profiles before kstash: the m-key embeds the default realm of its
-    # KRB5_CONFIG, and seal/unseal fail on a mismatch (same rule as
-    # production run_heimdal).
+    # Profiles before any key material: the m-key embeds the default
+    # realm of its KRB5_CONFIG, and seal/unseal fail on a mismatch (same
+    # rule as production run_heimdal).
     write_profiles posixAccount "${KRB5_CONF}"
     write_profiles account "${INIT_CONF}"
     export KRB5_CONFIG="${KRB5_CONF}"
-    kstash --random-key -k "${MKEY_FILE}" >/dev/null || die "smoke: kstash failed"
+    # The master key comes from the orchestrator (realm-embedded by its
+    # configured kstash, same as production restore); a local kstash is
+    # only a manual-run fallback and runs under the profiles above.
+    if [[ -n "${DXP4800_HEIMDAL_MKEY_FILE:-}" ]]; then
+        cp -f "${DXP4800_HEIMDAL_MKEY_FILE}" "${MKEY_FILE}" \
+            || die "smoke: cannot stage the orchestrator m-key"
+    elif command -v kstash >/dev/null 2>&1; then
+        kstash --random-key -k "${MKEY_FILE}" >/dev/null || die "smoke: kstash failed"
+    else
+        die "smoke needs a master-key file: mount one at DXP4800_HEIMDAL_MKEY_FILE (kstash on the orchestrator)"
+    fi
     chmod 640 "${MKEY_FILE}"
+    [[ -s "${MKEY_FILE}" ]] || die "smoke: master key missing after staging"
     cat >"${LDAP_CONF}" <<EOF
 TLS_CACERT ${CA_FILE}
 TLS_REQCERT demand

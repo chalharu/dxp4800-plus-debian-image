@@ -258,9 +258,11 @@ smoke_heimdal_via_ldap() {
     out="$("${BUILDER}" run --rm --pod "${pod}" \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
         -v "${work}/heimdalstate:/var/lib/heimdal" \
+        -v "${work}/heimdalstate/m-key:/mkey:ro" \
         -v "${work}/castate:/etc/ldap-ca:ro" \
         -v "${work}/heimdal.env:/run/secrets/heimdal.env:ro" \
         -e DXP4800_HEIMDAL_SMOKE=1 \
+        -e DXP4800_HEIMDAL_MKEY_FILE=/mkey \
         -e realm="${realm}" -e suffix="${suffix}" -e server_fqdn="${fqdn}" \
         -e DXP4800_HEIMDAL_CA_FILE=/etc/ldap-ca/ca-cert.pem \
         -e DXP4800_HEIMDAL_ADMIN_PASS="${pass}" \
