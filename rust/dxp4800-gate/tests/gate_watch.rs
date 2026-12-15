@@ -233,7 +233,10 @@ fn uncounted_helper_and_pool_failures_mail_immediately() {
     // pool-import failures on uncounted boots (no reboot will ever
     // produce the pass the matcher waits for).
     for (name, reason) in [
-        ("helper", "dxp4800-boot-complete: helper dxp4800-dataset-gate missing (not executable)"),
+        (
+            "helper",
+            "dxp4800-boot-complete: helper dxp4800-dataset-gate missing (not executable)",
+        ),
         ("pool", "cannot import ZFS pool 'tank' (I/O error)"),
     ] {
         let h = Harness::fresh(&format!("uncounted-{name}"));

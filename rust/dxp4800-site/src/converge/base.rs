@@ -1248,7 +1248,9 @@ pub(super) fn phase_zero(
         } else {
             note(
                 receipt,
-                &format!("NTLM opt-in notification FAILED to send ({ntlm_notify}); posture stays ntlmv2-only in the receipt"),
+                &format!(
+                    "NTLM opt-in notification FAILED to send ({ntlm_notify}); posture stays ntlmv2-only in the receipt"
+                ),
             );
         }
     }

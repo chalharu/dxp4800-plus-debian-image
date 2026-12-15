@@ -4036,10 +4036,7 @@ fn same_release_restage_before_reboot_does_not_redeploy_or_renotify() {
     let mut env = fx.env.clone();
     env.insert("DXP4800_VERIFY_MOUNTPOINTS".into(), "1".into());
     env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
-    env.insert(
-        "DXP4800_RUNNING_RELEASE".into(),
-        "v0.1.0-alpha.13".into(),
-    );
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.13".into());
     write_stub(
         &fx.bin.join("update-slot"),
         &format!(
@@ -4372,7 +4369,10 @@ fn pending_cleared_holds_until_mountpoints_effective() {
     doc["base_image"]["release"] = json!("v0.1.0-alpha.12");
     doc["storage"]["mountpoints"] = json!([mp.to_string_lossy()]);
     let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
-    assert_ne!(code, 0, "post-reboot missing bake must fail loud: {stdout}{stderr}");
+    assert_ne!(
+        code, 0,
+        "post-reboot missing bake must fail loud: {stdout}{stderr}"
+    );
     assert!(
         !fx.calls().contains("update-slot --slot auto"),
         "a post-reboot missing bake must not be masked by a re-stage: {}",
