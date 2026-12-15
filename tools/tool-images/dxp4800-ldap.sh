@@ -207,11 +207,29 @@ provision() {
         mkdir -p "${CONF_DIR}"
         local tmpconf="${STATE_DIR}/slapd.conf.gen"
         write_slapd_conf "${tmpconf}"
-        # The krb5 enable below fails loud here (not at 3am) when the
-        # master key is unreadable or the Heimdal schema is missing —
-        # never a silent no-sync directory.
-        slaptest -f "${tmpconf}" -F "${CONF_DIR}" >"${STATE_DIR}/slaptest.log" 2>&1 \
-            || { tail -60 "${STATE_DIR}/slaptest.log" >&2; ls -ld "${DATA_DIR}" >&2; ls -l "${MKEY_FILE}" "$(dirname "${MKEY_FILE}")" >&2; die "slaptest conversion failed (smbk5pwd krb5 enable refused? check the master-key mount and hdb.schema)"; }
+        # slaptest opens the mdb backend read-only during the check, so
+        # on a FRESH volume (empty data dir) it always reports the
+        # backend startup probe as failed — while still writing the full
+        # converted tree. Judge the conversion by its OUTPUT plus a live
+        # server proof (below), not by the exit code alone: the only
+        # acceptable complaints here are the empty-dir probe and the
+        # rootdn notice; anything else (a real schema/overlay error)
+        # fails fast with the log attached.
+        slaptest -f "${tmpconf}" -F "${CONF_DIR}" >"${STATE_DIR}/slaptest.log" 2>&1 || true
+        local badline=""
+        badline="$(grep -aEi 'error|failed|undefined|invalid|unknown|bad configuration|no such object|unable to|refused|handler exited' "${STATE_DIR}/slaptest.log" 2>/dev/null \
+            | grep -avE 'rootdn is always granted|mdb_db_open|backend_startup_one|slap_startup failed|PROXIED attributeDescription' || true)"
+        if [[ -n "${badline}" ]]; then
+            printf '%s\n' "${badline}" >&2
+            die "slaptest conversion failed (log above; check the schema sources and the master-key mount)"
+        fi
+        # Structural proof: the converted tree must be complete.
+        for want in "cn=config.ldif" "cn=config/cn=schema" "cn=config/olcDatabase={1}mdb.ldif" "cn=config/olcDatabase={1}mdb/olcOverlay={0}smbk5pwd.ldif" "cn=config/olcDatabase={1}mdb/olcOverlay={1}ppolicy.ldif" "cn=config/cn=module{0}.ldif"; do
+            [[ -e "${CONF_DIR}/${want}" ]] \
+                || die "slaptest conversion incomplete (missing ${want})"
+        done
+        [[ -n "$(ls -A "${CONF_DIR}/cn=config/cn=schema" 2>/dev/null)" ]] \
+            || die "slaptest conversion incomplete (no schemas converted)"
         rm -f "${tmpconf}"
         {
             printf 'realm=%s\n' "${realm}"
@@ -233,7 +251,24 @@ ldap_wait() { # $1 = uri
         fi
         sleep 1
     done
-    (( ok == 1 )) || die "slapd did not answer admin bind on ${uri}"
+    (( ok == 1 )) || die "slapd did not answer admin bind on ${uri} (broken conversion? TLS files? check the log)"
+}
+
+reprove_config() {
+    # Post-start conversion re-proof: the running slapd has initialized
+    # the data dir by now, so the backend opens and slaptest's exit code
+    # is meaningful again. A nonzero here (after a live bind!) can only
+    # mean conversion drift — fail loud, never serve an unchecked tree.
+    local reproof="${STATE_DIR}/slapd.conf.reproof" redir
+    redir="$(mktemp -d)"
+    write_slapd_conf "${reproof}"
+    if ! slaptest -f "${reproof}" -F "${redir}" >"${STATE_DIR}/slaptest-reproof.log" 2>&1; then
+        tail -30 "${STATE_DIR}/slaptest-reproof.log" >&2
+        rm -rf "${redir}" "${reproof}"
+        die "post-start config re-proof failed (conversion drift?)"
+    fi
+    rm -rf "${redir}" "${reproof}"
+    log "config re-proof passed (live tree matches the declaration)"
 }
 
 seed() { # $1 = uri
@@ -328,6 +363,7 @@ run_ldap() {
     slapd -F "${CONF_DIR}" -h "ldap://127.0.0.1:${LDAP_PORT}/ ldaps://127.0.0.1:${LDAPS_PORT}/" &
     local slapd_pid=$!
     ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
+    reprove_config
     seed "ldap://127.0.0.1:${LDAP_PORT}/"
     # ldaps read-back: the KDC binds here with demand verification.
     ldap_wait "ldaps://127.0.0.1:${LDAPS_PORT}/"
@@ -400,6 +436,7 @@ EOF
     slapd -F "${CONF_DIR}" -h "ldap://127.0.0.1:${LDAP_PORT}/ ldaps://127.0.0.1:${LDAPS_PORT}/" &
     local slapd_pid=$!
     ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
+    reprove_config
     seed "ldap://127.0.0.1:${LDAP_PORT}/"
     ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
     # Seed a natural person the Heimdal way (posix + krb AUX, kvno 0,
