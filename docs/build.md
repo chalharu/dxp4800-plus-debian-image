@@ -140,8 +140,9 @@ SYS_ADMIN (the AD sysvol NTACL requirement) is GONE — Kerberos login and
 fruit/streams_xattr read/write pass with `capsh --drop` of
 SYS_ADMIN/NET_RAW/FOWNER. CHOWN is required by
 groupadd/useradd (/etc/gshadow), DAC_OVERRIDE by the 0600 KDC-owned
-samba.env (review-7: root with a dropped DAC_OVERRIDE cannot read it —
-proven by the pod smoke failing loud), and NET_ADMIN only by wsdd2. The KDC declares only
+samba.env (review-7: root with a dropped DAC_OVERRIDE cannot read
+it — proven by the pod smoke failing loud), and NET_ADMIN only
+by wsdd2. The KDC declares only
 NET_BIND_SERVICE. Both carry `HEALTHCHECK NONE` with the authenticated-
 only reason and the build-time smoke as proof.
 The only scanner exemption is one path-scoped YAML entry

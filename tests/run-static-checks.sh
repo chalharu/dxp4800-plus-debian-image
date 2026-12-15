@@ -3531,6 +3531,7 @@ check_grep rust/dxp4800-site/tests/converge.rs 'fn ntlm_disable_app_sends_no_ena
 # KDC secrets: pod smoke uses production 1733:600 (no smoke-only chmod).
 check_grep tools/build-tool-images.sh 'chown 1733:1733' "pod smoke stages samba.env owned by 1733 (production)"
 check_grep tools/build-tool-images.sh '1733:600' "pod smoke asserts samba.env 1733:600 read-back"
+# shellcheck disable=SC2016 # the "${work}" is literal file text being searched, not a shell variable to expand
 if grep -q 'chmod 644 "${work}/samba.env"' tools/build-tool-images.sh; then
     bad "smoke-only samba.env chmod still present (production 1733:600 must travel)"
 else
