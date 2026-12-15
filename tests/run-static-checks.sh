@@ -2951,6 +2951,7 @@ check_grep tools/build-tool-images.sh 'smoke_heimdal_via_ldap' "heimdal has a po
 check_grep tools/build-tool-images.sh '1735:1734:640' "pod smoke proves the production m-key perms"
 check_grep tools/build-tool-images.sh 'entrypoint kstash' "host-side kstash bypasses the image entrypoint (args are not entrypoint commands)"
 check_grep tools/build-tool-images.sh 'kstash-krb5.conf' "orchestrator kstash runs with an explicit realm config (seal/unseal fail on realm mismatch)"
+check_grep tools/build-tool-images.sh 'DXP4800_HEIMDAL_MKEY_FILE' "heimdal smoke consumes the orchestrator master key (never mints a realm-less one)"
 check_grep rust/dxp4800-site/src/generate.rs "Hosts=" "ldap/heimdal quadlets pin the FQDN to loopback (demand-verified ldaps on a loopback-only slapd)"
 check_grep tools/tool-images/dxp4800-samba.sh '/etc/samba/keytab/nas.keytab' "samba consumes the production keytab path (KDC /keytab/nas.keytab via shared dir)"
 check_grep tools/tool-images/dxp4800-kdc.sh '/keytab/nas.keytab' "kdc exports to the production keytab path"
