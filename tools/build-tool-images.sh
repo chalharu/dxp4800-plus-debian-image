@@ -435,7 +435,7 @@ EOF
     # (posix + krb, like the real service identities) whose keytab the
     # good keytab lacks — exported by the Heimdal side (the samba image
     # has no kadmin to make one itself).
-    "${BUILDER}" exec "${heimdal_name}" sh -c "ldapadd -x -D 'cn=admin,${suffix}' -w '${pass}' -H 'ldaps://127.0.0.1:636/' <<'WRONGEOF' >/dev/null || exit 1
+    "${BUILDER}" exec "${heimdal_name}" sh -c "ldapadd -x -D 'cn=admin,${suffix}' -w '${pass}' -H 'ldaps://${fqdn}:636/' <<'WRONGEOF' >/dev/null || exit 1
 dn: uid=wrong,ou=people,${suffix}
 objectClass: top
 objectClass: person
