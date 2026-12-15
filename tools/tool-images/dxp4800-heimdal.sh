@@ -375,10 +375,14 @@ kinit_verify() { # $1 = user, $2 = password
     pwf="$(mktemp)"
     chmod 600 "${pwf}"
     printf '%s' "${pass}" >"${pwf}"
-    local rc=0
-    KRB5_CONFIG="${KRB5_CONF}" kinit.heimdal --password-file="${pwf}" "${user}@${realm}" >/dev/null 2>&1 || rc=$?
+    local rc=0 kout
+    kout="$(KRB5_CONFIG="${KRB5_CONF}" kinit.heimdal --password-file="${pwf}" "${user}@${realm}" 2>&1)" || rc=$?
     rm -f "${pwf}"
-    (( rc == 0 )) || die "kinit proof failed for ${user}@${realm} (sync read-back mismatch)"
+    if (( rc != 0 )); then
+        printf '%s\n' "${kout}" >&2
+        tail -20 "${STATE_DIR}/kdc.log" 2>/dev/null >&2 || true
+        die "kinit proof failed for ${user}@${realm} (sync read-back mismatch)"
+    fi
 }
 
 sync_all_passwords() {
