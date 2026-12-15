@@ -1,6 +1,6 @@
 # Standalone Samba member server + file shares, on Debian forky-slim.
 #
-# Authentication (review-1 item-9): the site's MIT KDC is a separate app.
+# Authentication: the site's Heimdal KDC is a separate app.
 # This image is NOT an AD DC: `security = user`, `server role =
 # standalone server`, `kerberos method = dedicated keytab`. It validates
 # cifs/<fqdn> service tickets from the mounted keytab; there is no LDAP,

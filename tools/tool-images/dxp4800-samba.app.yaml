@@ -1,7 +1,7 @@
 # App declaration for the standalone Samba member server + file shares.
 #
-# Authentication (review-1 item-9): the site's MIT KDC is an independent
-# app (dxp4800-kdc). This Samba server is a standalone member: it trusts
+# Authentication (review-1 item-9): the site's Heimdal KDC is an
+# independent app (dxp4800-heimdal). This Samba server is a standalone
 # the KDC's cifs/<fqdn> service ticket via a dedicated keytab, and does
 # NOT provide LDAP, an AD DNS zone, SYSVOL or GPO. NTLM is disabled by
 # default (`ntlm auth = disabled`); the site may opt into `ntlmv2-only`
@@ -16,8 +16,8 @@
 # Discovery (avahi mDNS/Finder + wsdd2 WS-Discovery/Windows) is part of
 # this image; Time Machine rides the same SMB shares with the fruit VFS.
 app: samba
-version: 4.25.3-p0
-image: ghcr.io/chalharu/dxp4800-samba:4.25.3-p0
+version: 4.25.3-p1
+image: ghcr.io/chalharu/dxp4800-samba:4.25.3-p1
 containerfile: dxp4800-samba.Containerfile
 base_pin: base-forky.pin
 # Service: smbd is the long-running process holding
@@ -47,7 +47,8 @@ volumes:
   - "{{state_host_path}}:/var/lib/samba:z"
   # The KDC-exported service keytab (read-only here).
   - "{{keytab_host_dir}}:/etc/samba/keytab:ro"
-  - "{{share_host_path}}:{{share_guest_path}}:z"
+  - "{{public_host_path}}:{{public_guest_path}}:z"
+  - "{{private_host_path}}:{{private_guest_path}}:z"
   - "{{tm_host_path}}:{{tm_guest_path}}:z"
   # Shares rendered by site-converge from site.yaml.
   - /run/dxp4800/samba/dxp4800-shares.conf:/etc/samba/dxp4800-shares.conf:ro
@@ -89,21 +90,31 @@ params:
     default: /mnt/tank/appdata/krb5
     pattern: "^/mnt/[A-Za-z0-9_./-]+$"
     description: "host directory shared with the KDC app (Samba reads /etc/samba/keytab/nas.keytab:ro)"
-  - name: share_host_path
+  - name: public_host_path
     type: string
     default: /mnt/tank/share
     pattern: "^/mnt/[A-Za-z0-9_./-]+$"
-    description: "host path of the general share"
-  - name: share_guest_path
+    description: "host path of the Public share (all four natural persons read-write; guests never)"
+  - name: public_guest_path
     type: string
     default: /mnt/share
     pattern: "^/mnt/[A-Za-z0-9_./-]+$"
-    description: "guest path of the general share (fixed layout)"
-  - name: share_users
+    description: "guest path of the Public share (fixed layout)"
+  - name: public_users
     type: string
     default: "@share-users"
     pattern: "^@[A-Za-z0-9_.-]+$"
-    description: "Unix/Kerberos group (or user) allowed on the general share"
+    description: "Unix/Kerberos group allowed on the Public share (all natural persons)"
+  - name: private_host_path
+    type: string
+    default: /mnt/tank/private
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host path of the Private share base (per-user %U dirs, enforced 0700 by the entrypoint)"
+  - name: private_guest_path
+    type: string
+    default: /mnt/private
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "guest path of the Private share base (fixed layout; the share serves %U beneath it)"
   - name: tm_host_path
     type: string
     default: /mnt/tank/timemachine

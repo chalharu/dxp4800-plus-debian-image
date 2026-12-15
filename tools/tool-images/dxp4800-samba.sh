@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # dxp4800-samba -- standalone Samba member server with a dedicated keytab.
 #
-# Authentication model (review-1 item-9): the site's MIT KDC (separate
-# app) issues realm tickets; Samba is a STANDALONE member
+# Authentication model (review-1 item-9): the site's Heimdal KDC
+# (separate app) issues realm tickets; Samba is a STANDALONE member
 # (`security = user`, `kerberos method = dedicated keytab`) and validates
 # the cifs/<fqdn> service ticket from the mounted keytab. There is no AD
 # DC, no LDAP, no AD DNS zone, no SYSVOL and no GPO. `ntlm auth` is
@@ -53,6 +53,8 @@ require_site() {
     need WANT_REALM "apps[samba].params.realm"
     need WANT_DOMAIN "apps[samba].params.domain"
     need WANT_FQDN "apps[samba].params.server_fqdn"
+    PRIVATE_HOST_PATH="${private_host_path:-}"
+    need PRIVATE_HOST_PATH "apps[samba].params.private_host_path"
     ntlm_auth="${ntlm_auth:-disabled}"
     case "${ntlm_auth}" in
         disabled|ntlmv2-only) : ;;
@@ -276,6 +278,48 @@ EOF
     fi
 }
 
+# ------------------------------------------------- private dirs --
+# Private/%U base: every account owns exactly one directory, 0700.
+# Declaration-fixed paths, kernel-enforced isolation: a session can only
+# ever address its own %U directory through the share, and nothing else
+# on the host can traverse another user's 0700. Reconciled idempotently
+# at every start (operator never hand-mkdirs).
+ensure_private_dirs() {
+    local uname dir
+    [[ -n "${PRIVATE_HOST_PATH:-}" ]] || die "private_host_path is empty (apps[samba].params.private_host_path)"
+    [[ "${PRIVATE_HOST_PATH}" != *..* ]] || die "private_host_path must not contain '..'"
+    mkdir -p "${PRIVATE_HOST_PATH}" || die "mkdir ${PRIVATE_HOST_PATH} failed"
+    for uname in $(printf '%s\n' "${!ACCOUNTS[@]}" | sort); do
+        [[ -n "${UIDS[$uname]:-}" ]] || die "UID_${uname} is required (POSIX ownership of the Private dir)"
+        dir="${PRIVATE_HOST_PATH}/${uname}"
+        mkdir -p "${dir}" || die "mkdir ${dir} failed"
+        # Primary group is the user-private group (gid == uid), matching
+        # the directory's gidNumber: no supplementary-group dependence.
+        chown "${UIDS[$uname]}:${UIDS[$uname]}" "${dir}" || die "chown ${dir} failed"
+        chmod 700 "${dir}" || die "chmod 700 ${dir} failed"
+    done
+}
+
+write_krb5_conf() {
+    # Minimal client config so smbd/smbclient resolve the site KDC
+    # without DNS. The pod smoke manages its own KRB5_CONFIG file and
+    # keeps it (orchestrator-owned); production writes the host default.
+    if [[ -n "${KRB5_CONFIG:-}" && "${KRB5_CONFIG}" != "/etc/krb5.conf" ]]; then
+        return 0
+    fi
+    cat >/etc/krb5.conf <<EOF
+[libdefaults]
+	default_realm = ${WANT_REALM}
+	dns_lookup_realm = false
+	dns_lookup_kdc = false
+[realms]
+	${WANT_REALM} = {
+		kdc = 127.0.0.1:88
+	}
+EOF
+    chmod 644 /etc/krb5.conf
+}
+
 # -------------------------------------------------------------- main path --
 
 run_member() {
@@ -288,11 +332,13 @@ run_member() {
     # with a missing-user failure.
     SECRETS_HASH="${STATE_DIR}/dxp4800-secrets.sha256"
     [[ -f "${KEYTAB}" ]] \
-        || die "service keytab ${KEYTAB} is missing (the KDC app must export it first; start/enable the KDC before samba)"
+        || die "service keytab ${KEYTAB} is missing (the KDC app must export it first; start/enable Heimdal before samba)"
     [[ -s "${KEYTAB}" ]] || die "service keytab ${KEYTAB} is empty"
     load_secrets
     detect_network
     ensure_unix_accounts
+    ensure_private_dirs
+    write_krb5_conf
     write_smb_conf
     reconcile_passdb
     start_discovery
@@ -417,6 +463,63 @@ smoke() {
     fi
     grep -q 'NT_STATUS_NTLM_BLOCKED' "${tmp}/ntlm.out" \
         || { cat "${tmp}/ntlm.out" >&2; die "smoke: NTLM was refused for an unexpected reason"; }
+
+    # Guest negative: map to guest = Never + guest ok = no on every
+    # share. An unauthenticated session must fail, never map to guest.
+    if smbclient -N -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/guest.out" 2>&1; then
+        die "smoke: guest session SUCCEEDED although guests are denied"
+    fi
+    guest_out="$(cat "${tmp}/guest.out" 2>/dev/null || true)"
+    if ! grep -qE 'NT_STATUS_(ACCESS_DENIED|LOGON_FAILURE|ACCOUNT_DISABLED)' <<<"${guest_out}"; then
+        cat "${tmp}/guest.out" >&2
+        die "smoke: guest was refused for an unexpected reason (want an auth denial, got: ${guest_out:0:200})"
+    fi
+    log "smoke: guest connection refused (no guest mapping proven)"
+
+    # Private/%U cells: the throwaway [privatetest] share mirrors the
+    # production [Private] shape (path %U, valid users %U). Two users
+    # prove %U resolution AND isolation: each sees only its own dir.
+    PRIV_BASE="${DXP4800_SAMBA_PRIVATETEST_BASE:-}"
+    [[ -n "${PRIV_BASE}" ]] || die "smoke: DXP4800_SAMBA_PRIVATETEST_BASE is required (throwaway Private base)"
+    [[ -n "${SMOKE_PASS2:-}" ]] || die "smoke: SMOKE_PASS2 is required (second test user)"
+    grep -q '^\[privatetest\]$' "${SHARES_CONF}" \
+        || die "smoke: shares conf lacks [privatetest] (orchestrator must mirror the [Private] shape)"
+    grep -q 'path = .*/%U' "${SHARES_CONF}" \
+        || die "smoke: [privatetest] is not a %U share (must mirror production [Private])"
+    mkdir -p "${PRIV_BASE}/smokeuser" "${PRIV_BASE}/smokeuser2"
+    chown "$(id -u smokeuser):$(id -u smokeuser)" "${PRIV_BASE}/smokeuser"
+    chown "$(id -u smokeuser2):$(id -u smokeuser2)" "${PRIV_BASE}/smokeuser2"
+    chmod 700 "${PRIV_BASE}/smokeuser" "${PRIV_BASE}/smokeuser2"
+    [[ "$(stat -c '%a' "${PRIV_BASE}/smokeuser")" == "700" ]] \
+        || die "smoke: Private dir is not 0700 (kernel enforcement missing)"
+    [[ "$(stat -c '%a' "${PRIV_BASE}/smokeuser2")" == "700" ]] \
+        || die "smoke: Private dir is not 0700 (kernel enforcement missing)"
+    log "smoke: Private dirs are 0700 (kernel-enforced isolation proven)"
+    printf 'private-probe\n' >"${tmp}/pprobe"
+    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/privatetest" \
+        -c "put ${tmp}/pprobe probe.txt" >"${tmp}/priv-put.out" 2>&1 \
+        || { cat "${tmp}/priv-put.out" >&2; die "smoke: Private write as smokeuser failed"; }
+    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/privatetest" -c 'ls' >"${tmp}/priv-ls1.out" 2>&1 \
+        || { cat "${tmp}/priv-ls1.out" >&2; die "smoke: Private ls as smokeuser failed"; }
+    grep -q "probe.txt" "${tmp}/priv-ls1.out" \
+        || { cat "${tmp}/priv-ls1.out" >&2; die "smoke: %U did not resolve to smokeuser's dir"; }
+    log "smoke: Private %U resolves for smokeuser"
+    ok=0
+    for _ in $(seq 1 30); do
+        if printf '%s\n' "${SMOKE_PASS2}" | kinit "smokeuser2@${realm}" >/dev/null 2>&1; then
+            ok=1
+            break
+        fi
+        sleep 1
+    done
+    (( ok == 1 )) || die "smoke: kinit failed for smokeuser2"
+    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/privatetest" -c 'ls' >"${tmp}/priv-ls2.out" 2>&1 \
+        || { cat "${tmp}/priv-ls2.out" >&2; die "smoke: Private ls as smokeuser2 failed"; }
+    if grep -q "probe.txt" "${tmp}/priv-ls2.out"; then
+        cat "${tmp}/priv-ls2.out" >&2
+        die "smoke: smokeuser2 SEES smokeuser's probe.txt (Private/%U isolation broken)"
+    fi
+    log "smoke: Private/%U isolation proven (smokeuser2 cannot see smokeuser's files)"
 
     # Negative proofs on the production keytab path (loud failures, no
     # silent success): missing and empty keytabs refuse loud through the

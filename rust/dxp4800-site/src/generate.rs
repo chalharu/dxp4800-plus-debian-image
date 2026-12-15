@@ -319,7 +319,12 @@ pub fn gen_modprobe(data: &Value) -> Result<GenFiles, String> {
     Ok(out)
 }
 
-pub const APP_SECRET_UID: &[(&str, u32)] = &[("borg", 1730), ("samba", 1733)];
+pub const APP_SECRET_UID: &[(&str, u32)] = &[
+    ("borg", 1730),
+    ("samba", 1733),
+    ("ldap", 1734),
+    ("heimdal", 1735),
+];
 
 /// Review7 item-3: the secrets files of THIS generation that must be owned
 /// by a service uid (pure function of the rendered file list, so it is
@@ -339,7 +344,7 @@ pub fn secret_ownership_plan(files: &GenFiles) -> Vec<(String, u32)> {
     plan
 }
 pub const ONESHOT_APPS: &[&str] = &["smart", "borg"];
-pub const LONG_RUNNING_APPS: &[&str] = &["iscsi", "samba", "kdc", "versitygw"];
+pub const LONG_RUNNING_APPS: &[&str] = &["iscsi", "samba", "kdc", "versitygw", "ldap", "heimdal"];
 pub const STATIC_SERVICE_SMART: &str = "dxp4800-smart-collect.service";
 pub const STATIC_SERVICE_BORG: &str = "dxp4800-borg-backup.service";
 
@@ -460,8 +465,9 @@ fn app_env_file(name: &str) -> &'static str {
 }
 
 const SMB_TEMPLATE_VARS: &[&str] = &[
-    "SMB_SHARE_PATH",
-    "SMB_SHARE_USERS",
+    "SMB_PUBLIC_PATH",
+    "SMB_PUBLIC_USERS",
+    "SMB_PRIVATE_PATH",
     "SMB_TM_PATH",
     "SMB_TM_USER",
     "SMB_TM_MAX_SIZE",
@@ -507,8 +513,9 @@ pub fn render_smb_conf(params: &BTreeMap<String, Value>) -> Result<Vec<u8>, Stri
     let template = smb_template()?;
     let get = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("");
     let mapping = [
-        ("SMB_SHARE_PATH", get("share_guest_path")),
-        ("SMB_SHARE_USERS", get("share_users")),
+        ("SMB_PUBLIC_PATH", get("public_guest_path")),
+        ("SMB_PUBLIC_USERS", get("public_users")),
+        ("SMB_PRIVATE_PATH", get("private_guest_path")),
         ("SMB_TM_PATH", get("tm_guest_path")),
         ("SMB_TM_USER", get("tm_user")),
         ("SMB_TM_MAX_SIZE", get("tm_max_size")),
@@ -679,24 +686,25 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
         }
     }
     let mut requires_mounts_for = String::new();
-    if name == "samba" {
-        let hosts: Vec<&str> = [
-            merged
-                .get("share_host_path")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            merged
-                .get("tm_host_path")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            merged
-                .get("state_host_path")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        ]
-        .into_iter()
-        .filter(|h| !h.is_empty())
-        .collect();
+    // Host paths each app needs mounted before start (fail-closed
+    // ordering via systemd, not comments).
+    let mount_params: &[&str] = match name {
+        "samba" => &[
+            "public_host_path",
+            "private_host_path",
+            "tm_host_path",
+            "state_host_path",
+        ],
+        "ldap" => &["state_host_path", "ca_host_dir", "heimdal_state_host_path"],
+        "heimdal" => &["state_host_path", "keytab_host_dir", "ca_host_dir"],
+        _ => &[],
+    };
+    if !mount_params.is_empty() {
+        let hosts: Vec<&str> = mount_params
+            .iter()
+            .map(|k| merged.get(*k).and_then(Value::as_str).unwrap_or(""))
+            .filter(|h| !h.is_empty())
+            .collect();
         if !hosts.is_empty() {
             requires_mounts_for = format!("RequiresMountsFor={}\n", hosts.join(" "));
         }
@@ -823,6 +831,11 @@ pub fn gen_apps(data: &Value, user_persist: &str) -> Result<GenFiles, String> {
             // same account material the member serves); it never owns a
             // kdc.env. Both apps decrypt the same sops file; different
             // bytes under the shared name fail loud, never last-write-wins.
+            // The auth trio (samba/ldap/heimdal) shares ONE sops file:
+            // ldap/heimdal render it under their own owned names
+            // (per-uid 0600 via secret_ownership_plan); any divergence
+            // between the rendered copies fails loud below (single
+            // rotation point, never silent split-brain material).
             let rel = if name == "kdc" {
                 "secrets/samba.env".to_string()
             } else {
@@ -950,6 +963,52 @@ pub fn gen_apps(data: &Value, user_persist: &str) -> Result<GenFiles, String> {
     if kdc_enabled && !out.contains_key("secrets/samba.env") {
         return Err(
             "kdc enabled but secrets/samba.env is not rendered (give kdc the samba secrets_ref, or enable samba with the same samba.sops.yaml)"
+                .to_string(),
+        );
+    }
+    // The auth trio (samba/ldap/heimdal) shares ONE sops file. Each app
+    // renders its own owned copy; any divergence between the copies is
+    // a split-brain rotation waiting to happen: fail loud, naming it.
+    {
+        let trio = [
+            "secrets/samba.env",
+            "secrets/ldap.env",
+            "secrets/heimdal.env",
+        ];
+        let mut seen: Vec<(&str, &Vec<u8>)> = Vec::new();
+        for rel in trio {
+            if let Some((bytes, _)) = out.get(rel) {
+                for (other_rel, other_bytes) in &seen {
+                    if *other_bytes != bytes {
+                        return Err(format!(
+                            "auth trio secret divergence: {rel} differs from {other_rel} (samba/ldap/heimdal must share one samba.sops.yaml)"
+                        ));
+                    }
+                }
+                seen.push((rel, bytes));
+            }
+        }
+    }
+    // ldap needs its admin credential rendered (rootdn cannot be empty).
+    if apps.iter().any(|a| {
+        a.get("name").and_then(Value::as_str) == Some("ldap")
+            && a.get("enabled") == Some(&Value::Bool(true))
+    }) && !out.contains_key("secrets/ldap.env")
+    {
+        return Err(
+            "ldap enabled but secrets/ldap.env is not rendered (give ldap a secrets_ref to the shared samba.sops.yaml)"
+                .to_string(),
+        );
+    }
+    // heimdal needs account material + the admin credential rendered.
+    if apps.iter().any(|a| {
+        a.get("name").and_then(Value::as_str) == Some("heimdal")
+            && a.get("enabled") == Some(&Value::Bool(true))
+    }) && !out.contains_key("secrets/heimdal.env")
+        && !out.contains_key("secrets/samba.env")
+    {
+        return Err(
+            "heimdal enabled but no auth-trio secrets are rendered (give heimdal a secrets_ref to the shared samba.sops.yaml)"
                 .to_string(),
         );
     }

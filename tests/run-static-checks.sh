@@ -27,6 +27,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
             tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh \
+            tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
             tools/tool-images/dxp4800-samba.sh tools/tool-images/dxp4800-kdc.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
@@ -1528,7 +1529,7 @@ def has(path, *needles):
     text = open(path).read()
     return all(n in text for n in needles)
 problems = []
-for app in ["iscsi", "samba", "kdc", "smart", "borg"]:
+for app in ["iscsi", "samba", "kdc", "smart", "borg", "ldap", "heimdal"]:
     declared = caps(app)
     if declared is None:
         problems.append(f"{app}: no capabilities_max")
@@ -1546,6 +1547,11 @@ for app in ["iscsi", "samba", "kdc", "smart", "borg"]:
             problems.append("samba smoke lacks the production drop-all set")
     if app == "kdc" and not has("tools/build-tool-images.sh", "--cap-drop ALL --cap-add NET_BIND_SERVICE"):
         problems.append("kdc smoke caps != declaration")
+    if app in ("ldap", "heimdal"):
+        if declared != ["NET_BIND_SERVICE"]:
+            problems.append(f"{app} declaration drift (want [NET_BIND_SERVICE], got {declared})")
+        if not has("tools/build-tool-images.sh", f"--cap-drop ALL --cap-add NET_BIND_SERVICE"):
+            problems.append(f"{app} smoke caps != declaration")
     if app == "smart":
         if declared != ["SYS_ADMIN", "SYS_RAWIO"]:
             problems.append(f"smart declaration drift: {declared}")
@@ -1561,7 +1567,7 @@ for app in ["iscsi", "samba", "kdc", "smart", "borg"]:
 if problems:
     print("cap drift:", "; ".join(problems))
     sys.exit(1)
-print("production caps match declarations (iscsi/samba/kdc/smart/borg)")
+print("production caps match declarations (iscsi/samba/kdc/smart/borg/ldap/heimdal)")
 PYEOF
 then
     ok "production cap sets match declarations (review4 item-5)"
@@ -2891,7 +2897,7 @@ check_grep .github/workflows/app-images.yml 'matrix:' "app-images workflow build
 check_grep .github/workflows/app-images.yml 'packages: write' "app-images workflow can push to GHCR"
 check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
-check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba, kdc\]' "app-images builds samba+kdc as normal app images (the mirror job is gone)"
+check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba, kdc, ldap, heimdal\]' "app-images builds ldap+heimdal as normal app images"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.3)"
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.3\+dfsg-1' "samba Containerfile pins the member suite exactly"
 check_grep tools/tool-images/dxp4800-kdc.Containerfile 'krb5-kdc=1.22.3-1' "kdc Containerfile pins the MIT krb5 suite exactly"
@@ -2903,6 +2909,46 @@ check_grep tools/tool-images/dxp4800-kdc.sh 'kdb5_util create' "kdc provisions a
 check_grep tools/tool-images/dxp4800-kdc.sh 'ktadd' "kdc exports the cifs/host service keytab"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'expect: "SMOKE-OK"' "samba declares the Kerberos smoke"
 check_grep tools/tool-images/dxp4800-kdc.app.yaml 'expect: "SMOKE-OK"' "kdc declares the realm/kinit smoke"
+# LDAP directory gates (identity台帳 + password source of truth).
+check_grep tools/tool-images/dxp4800-ldap.app.yaml 'version: 2.6.14-p0' "ldap pins the forky OpenLDAP suite (2.6.14)"
+check_grep tools/tool-images/dxp4800-ldap.app.yaml 'user: 1734' "ldap runs as the dedicated non-root uid 1734"
+check_grep tools/tool-images/dxp4800-ldap.app.yaml 'capabilities_max: \[NET_BIND_SERVICE\]' "ldap grants only NET_BIND_SERVICE"
+check_grep tools/tool-images/dxp4800-ldap.app.yaml 'expect: "SMOKE-OK"' "ldap declares the sync/ldaps/backup smoke"
+check_grep tools/tool-images/dxp4800-ldap.Containerfile 'slapd=2\.6\.14\+dfsg-2\+b1' "ldap Containerfile pins slapd exactly"
+check_grep tools/tool-images/dxp4800-ldap.Containerfile 'slapd-contrib=2\.6\.14\+dfsg-2\+b1' "ldap Containerfile pins slapd-contrib (smbk5pwd) exactly"
+check_grep tools/tool-images/dxp4800-ldap.Containerfile 'USER 1734' "ldap image runs as USER 1734 (non-root)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'smbk5pwd-enable krb5' "ldap enables the smbk5pwd krb5 sync (Heimdal-only by construction)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'disallow bind_anon' "ldap refuses anonymous binds"
+check_grep tools/tool-images/dxp4800-ldap.sh 'slapcat' "ldap keeps slapcat backups (keep N, fail closed on empty)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'TLSCACertificateFile' "ldap serves ldaps with a site-generated CA"
+# Heimdal KDC gates (hdb-ldap backend; no kadmind/kpasswdd ever).
+check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'version: 7.8-p0' "heimdal pins the forky Heimdal suite (7.8)"
+check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'user: 1735' "heimdal runs as the dedicated non-root uid 1735"
+check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'capabilities_max: \[NET_BIND_SERVICE\]' "heimdal grants only NET_BIND_SERVICE"
+check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'expect: "SMOKE-OK"' "heimdal declares the realm/sync/keytab smoke"
+check_grep tools/tool-images/dxp4800-heimdal.Containerfile 'heimdal-kdc=7\.8\.git20240113\.1b4565a\+dfsg-2' "heimdal Containerfile pins heimdal-kdc exactly"
+check_grep tools/tool-images/dxp4800-heimdal.Containerfile 'USER 1735' "heimdal image runs as USER 1735 (non-root)"
+check_grep tools/tool-images/dxp4800-heimdal.Containerfile '\-G 1734' "heimdal image carries the LDAP supplementary group (0640 m-key sharing)"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'hdb-ldap-url = ldaps://' "heimdal binds the directory over demand-verified ldaps"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'aes256-cts-hmac-sha384-192:pw-salt' "heimdal defaults to aes-sha2-384 first (RFC 8009)"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'OUT-OF-BAND' "heimdal dies loud on out-of-band password edits (no stale keys)"
+check_grep tools/tool-images/dxp4800-heimdal.sh '749' "heimdal smoke proves kadmind (749) stays closed"
+check_grep tools/tool-images/dxp4800-heimdal.sh '464' "heimdal smoke proves kpasswdd (464) stays closed"
+# Samba three-share gates (final form: Public / Private / TimeMachine).
+check_grep site-services/samba/shares.conf.tmpl '\[Public\]' "shares template carries Public"
+check_grep site-services/samba/shares.conf.tmpl '\[Private\]' "shares template carries Private"
+check_grep site-services/samba/shares.conf.tmpl 'path = @SMB_PRIVATE_PATH@/%U' "Private serves per-user %U dirs"
+check_grep site-services/samba/shares.conf.tmpl 'guest ok = no' "shares template denies guests on every share"
+check_grep tools/tool-images/dxp4800-samba.sh 'ensure_private_dirs' "samba enforces Private/%U 0700 at every start"
+check_grep tools/tool-images/dxp4800-samba.sh 'chmod 700' "samba Private dirs are kernel-enforced 0700"
+check_grep tools/tool-images/dxp4800-samba.sh 'privatetest' "samba smoke proves the Private/%U isolation shape"
+check_grep tools/tool-images/dxp4800-samba.sh 'SMOKE_PASS2' "samba smoke uses a second user for the isolation proof"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'private_host_path' "samba declares the Private base path"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'public_users' "samba declares the Public allowlist"
+check_grep tools/build-tool-images.sh 'smoke_samba_via_heimdal' "samba pod smoke runs against LDAP+Heimdal (production path)"
+check_grep tools/build-tool-images.sh 'smoke_ldap' "ldap has an independent image smoke"
+check_grep tools/build-tool-images.sh 'smoke_heimdal_via_ldap' "heimdal has a pod smoke against a throwaway directory"
+check_grep tools/build-tool-images.sh '1735:1734:640' "pod smoke proves the production m-key perms"
 check_grep tools/tool-images/dxp4800-samba.sh '/etc/samba/keytab/nas.keytab' "samba consumes the production keytab path (KDC /keytab/nas.keytab via shared dir)"
 check_grep tools/tool-images/dxp4800-kdc.sh '/keytab/nas.keytab' "kdc exports to the production keytab path"
 check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/keytab:ro' "samba mounts the shared keytab dir read-only"
@@ -2941,7 +2987,7 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # (alpha.13): declarations also carry model/capabilities_max/network/
 # devices/volumes/params — the declaration-fixed boundary the site
 # cannot override (docs/app-image-contract.md).
-BUILT_JOBS="smart iscsi borg samba kdc"
+BUILT_JOBS="smart iscsi borg samba kdc ldap heimdal"
 for tool_job in ${BUILT_JOBS}; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     decl_version="$(grep -E '^version: ' "${decl}" | head -n 1 | sed 's/^version: //')"
@@ -3012,11 +3058,11 @@ for tool_job in ${BUILT_JOBS}; do
 done
 # Declaration <-> Containerfile relation: five built images (bijection)
 # plus one declared-only app (versitygw stub).
-if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 5 \
-    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 6 ]]; then
-    ok "five Containerfiles, six declarations (5 built + versitygw)"
+if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 7 \
+    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 8 ]]; then
+    ok "seven Containerfiles, eight declarations (7 built + versitygw)"
 else
-    bad "Containerfile/declaration count broke (want 5 Containerfiles + 6 declarations)"
+    bad "Containerfile/declaration count broke (want 7 Containerfiles + 8 declarations)"
 fi
 # Samba is a standalone member (not an AD DC): root by upstream's smbd
 # model, a measured capability set (SYS_ADMIN removed), an explicit NONE

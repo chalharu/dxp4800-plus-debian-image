@@ -86,10 +86,12 @@ that looks like a plaintext secret (fail-closed: nothing changes).
 | smart | job | none (devices/network/caps fixed; thresholds under `maintenance.smart`) |
 | iscsi | service | none (zvol path, user, exec, network fixed; IQN/ACL/CHAP via `secrets_ref`) |
 | borg | job | `source_dirs` (string-list under `/mnt/`) |
-| samba | service | `realm`, `domain`, `server_fqdn`, `ntlm_auth`, `state_host_path`, `keytab_host_dir`, `share_host_path`, `share_guest_path`, `share_users`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size` |
-| kdc | service | `realm`, `server_fqdn`, `state_host_path`, `keytab_host_dir` |
+| samba | service | `realm`, `domain`, `server_fqdn`, `ntlm_auth`, `state_host_path`, `keytab_host_dir`, `public_host_path`, `public_guest_path`, `public_users`, `private_host_path`, `private_guest_path`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size` |
+| kdc | service | `realm`, `server_fqdn`, `state_host_path`, `keytab_host_dir` (MIT legacy; new deployments use `heimdal`) |
+| ldap | service | `realm`, `suffix`, `server_fqdn`, `state_host_path`, `ca_host_dir`, `heimdal_state_host_path` |
+| heimdal | service | `realm`, `suffix`, `server_fqdn`, `state_host_path`, `keytab_host_dir`, `ca_host_dir` |
 
-Real host paths enter as param VALUES (e.g. `share_host_path:
+Real host paths enter as param VALUES (e.g. `public_host_path:
 /mnt/tank/share`), never as raw `Volume=` strings — the generator
 renders `Volume=` from the declaration template + the validated path.
 Guest paths, the SMB/discovery listen surface (host network: 139/445,
@@ -108,30 +110,43 @@ App-specific rendering (fail-closed when the app is enabled):
   because usernames such as `tm-user` contain a dash that systemd's
   `EnvironmentFile` cannot export.
 
-### KDC + standalone Samba member — operational prerequisites
+### LDAP + Heimdal KDC + standalone Samba — operational prerequisites
 
-`samba` is a standalone member server, not an AD DC. The independent
-`kdc` app is the realm authority; there is no LDAP, AD DNS zone, SYSVOL
-or GPO.
+`samba` is a standalone file server, not an AD DC. OpenLDAP is the
+identity台帳 and password source of truth; the independent `heimdal`
+app is the realm authority (hdb-ldap backend — principals live in the
+directory, not in a separate database). There is no AD DNS zone, SYSVOL
+or GPO. (The MIT `kdc` app is legacy; new deployments use `heimdal`.)
 
-- `realm` / `server_fqdn` must match in both declarations. The KDC
-  records them in `state_host_path` at the one-time realm creation and
-  refuses a mismatch; `domain` is the Samba workgroup.
-- Start/enable the KDC first: it exports `nas.keytab` into
-  `keytab_host_dir`; Samba mounts that directory read-only and refuses
-  to start while the keytab is missing.
+- `realm` / `suffix` / `server_fqdn` must match across `ldap`,
+  `heimdal` and `samba`. The directory and the KDC record them at
+  one-time provisioning and refuse a mismatch; `domain` is the Samba
+  workgroup.
+- Start/enable in order: LDAP, then Heimdal (exports `nas.keytab` into
+  `keytab_host_dir`), then Samba (mounts that directory read-only and
+  refuses to start while the keytab is missing).
+- Passwords flow exclusively through LDAP: the Heimdal entrypoint
+  writes each `ACCOUNT_` password with `ldappasswd`, smbk5pwd seals the
+  Kerberos keys, and `kinit` proves the loop. Rotate via the secrets
+  file, never with raw `ldappasswd`/`kadmin` (out-of-band edits fail
+  loud instead of serving stale keys).
 - Kerberos is the only SMB authentication by default
   (`ntlm_auth: disabled`). Clients need the realm in `/etc/krb5.conf`
-  and a TGT (`kinit`); macOS joins no domain in this design (standalone
-  member — `kinit` only). iOS Files.app
+  and a TGT (`kinit`); macOS joins no domain in this design
+  (`kinit` only). iOS Files.app
   and non-joined Windows need `ntlm_auth: ntlmv2-only` explicitly.
   NTLMv1 is never accepted.
-- Back up BOTH `state_host_path` volumes (realm DB/master key and Samba
-  passdb) plus `keytab_host_dir`. Losing the realm DB loses every
-  client's tickets; losing the keytab breaks SMB until the KDC exports
-  it again.
-- avahi (Finder) and wsdd2 (Windows) advertise the share automatically;
-  Time Machine uses the `TimeMachine` share with the fruit VFS.
+- Shares are exactly three: `Public` (all natural persons read-write,
+  guests never), `Private` (per-user `%U` dirs, 0700 enforced by the
+  entrypoint), `TimeMachine` (single Mac target, fruit VFS).
+- Back up the `ldap` state (directory + TLS + slapcat backups), the
+  `heimdal` state (master key + profiles — plus an OFFLINE copy of the
+  master key), the Samba passdb state, and `keytab_host_dir`. Losing the
+  directory loses every identity; losing the master key loses every
+  Kerberos key; losing the keytab breaks SMB until Heimdal exports it
+  again. Restore order: directory (slapcat) first, then Heimdal, then
+  Samba.
+- avahi (Finder) and wsdd2 (Windows) advertise the share automatically.
 - iscsi mounts the in-image `/usr/libexec/dxp4800/iscsi-apply` as
   `/apply.sh` (entrypoint versions with the OS release, not the tool
   image); LIO secrets come from the decrypted `iscsi.env`.

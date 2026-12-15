@@ -64,7 +64,7 @@ params:
     type: string
     default: /mnt/share
     pattern: "^/mnt/[A-Za-z0-9_.-]+$"
-    description: "guest-visible share root (host path comes from share_host_path)"
+    description: "guest-visible share root (host path comes from public_host_path)"
 ```
 
 Fields: `name` (snake_case), `type` (`string`|`integer`|`boolean`|
@@ -93,7 +93,7 @@ apps:
 
 The image REPO is declaration-fixed: `apps[].image` must be
 `<declaration image ref minus tag>@sha256:<digest>` (today
-`ghcr.io/chalharu/dxp4800-<name>` for all five apps). The site changes
+`ghcr.io/chalharu/dxp4800-<name>` for all apps). The site changes
 ONLY the digest; a swapped repo — even another dxp4800 image — is
 rejected, so an arbitrary image can never ride the declaration-fixed
 caps/devices. `versitygw` additionally pins `enableable: false`: the
@@ -103,7 +103,7 @@ Forbidden in `apps[]` (rejected with a migration hint):
 `network`, `devices`, `capabilities` (now declaration-fixed) and the
 old `config` structural keys (`volume`, `exec`, `user`, `publish`,
 `container_name`, `requires_mounts_for`). Real host paths enter as
-param VALUES (e.g. `share_host_path: /mnt/tank/share`), never as raw
+param VALUES (e.g. `public_host_path: /mnt/tank/share`), never as raw
 `Volume=` strings — the generator renders `Volume=` from the
 declaration template + the validated path.
 
@@ -130,19 +130,41 @@ Per-app params (alpha.13):
   are fixed by contract; IQN/ACL/CHAP arrive via `secrets_ref`).
 - `borg` (job): `source_dirs` (string-list, each `^/mnt/[A-Za-z0-9_./-]+$`,
   default `[/mnt/tank/backup-src /mnt/tank/containers-data]`).
-- `samba` (service): `realm` / `domain` / `server_fqdn` (must match the
-  KDC), `ntlm_auth` (`disabled`|`ntlmv2-only`), `state_host_path`
-  (passdb/tdbsam state), `keytab_host_dir` (shared with the KDC),
-  `share_host_path` + `tm_host_path` (each `^/mnt/[A-Za-z0-9_./-]+$`),
-  `share_users` (pattern), `tm_user`, `tm_max_size`
-  (pattern `^[0-9]+[GMKT]$`). Guest paths, the SMB listen surface, the
-  user and the share template are fixed. Accounts arrive via
-  `secrets_ref`; the decrypted file is mounted read-only and parsed by
-  the entrypoint (dashed usernames cannot be exported by
-  `EnvironmentFile`).
-- `kdc` (service): `realm`, `server_fqdn`, `state_host_path` (realm DB +
-  master-key stash), `keytab_host_dir` (shared with Samba). The same
-  account secrets file feeds principals; keytab export is local.
+- `samba` (service): `realm` / `domain` / `server_fqdn` (must match
+  the KDC), `ntlm_auth` (`disabled`|`ntlmv2-only`), `state_host_path`
+  (passdb/tdbsam state), `keytab_host_dir` (shared with the KDC app),
+  `public_host_path` / `public_guest_path` / `public_users` (the Public
+  share, all natural persons), `private_host_path` /
+  `private_guest_path` (the Private base; per-user `%U` dirs enforced
+  0700 by the entrypoint), `tm_host_path` + `tm_guest_path` + `tm_user`
+  + `tm_max_size` (pattern `^[0-9]+[GMKT]$`, the TimeMachine share).
+  Guest paths, the SMB listen surface, the user and the share template
+  are fixed. Accounts arrive via `secrets_ref`; the decrypted file is
+  mounted read-only and parsed by the entrypoint (dashed usernames
+  cannot be exported by `EnvironmentFile`).
+- `kdc` (service, MIT legacy): `realm`, `server_fqdn`,
+  `state_host_path` (realm DB + master-key stash), `keytab_host_dir`
+  (shared with Samba). The same account secrets file feeds principals;
+  keytab export is local. New deployments use `heimdal`.
+- `ldap` (service): `realm`, `suffix` (the directory root, must match
+  `heimdal`), `server_fqdn` (TLS identity + ldaps bind name),
+  `state_host_path` (DB + generated config + TLS + slapcat backups),
+  `ca_host_dir` (published site CA), `heimdal_state_host_path`
+  (read-only; the KDC master key seals the smbk5pwd keys). Runs as the
+  dedicated uid 1734 with only `NET_BIND_SERVICE`. `LDAP_ADMIN_PASS`
+  arrives via `secrets_ref` (rootdn credential for the generated
+  config); identity entries themselves are created by the `heimdal`
+  app from the shared account material.
+- `heimdal` (service): `realm`, `suffix` (must match `ldap`),
+  `server_fqdn` (cifs/host SPNs + ldaps bind name), `state_host_path`
+  (master key + generated profiles + bind secret + logs),
+  `keytab_host_dir` (writes `nas.keytab` for Samba), `ca_host_dir`
+  (read-only site CA). Runs as the dedicated uid 1735 with only
+  `NET_BIND_SERVICE` (supplementary group 1734 for the 0640 master
+  key). kadmind (749) and kpasswdd (464) are never started. Passwords
+  flow exclusively through LDAP (`ldappasswd` + smbk5pwd + kinit
+  proof); kadmin only provisions the realm and re-keys the service
+  principals for keytab export.
 
 ## 5. Generation (Quadlet / oneshot env)
 
@@ -170,9 +192,12 @@ The converger renders ONLY from declaration + validated site params:
   built image `USER` equals the declaration `user`, the smoke probe
   passes (with `smoke_caps` when declared), and the healthcheck
   metadata survived the build (docker format). samba’s smoke is the
-  destructive `--smoke`: provision a throwaway MIT KDC + keytab, prove
-  kinit, a Kerberos-only SMB session, NTLM refusal and a fruit read/write
-  (`SMOKE-OK`); kdc’s smoke proves realm + kinit + keytab read-back.
+  destructive `--smoke` against a throwaway LDAP + Heimdal pod: provision
+  the directory and realm, prove kinit, a Kerberos-only SMB session,
+  NTLM refusal, guest refusal, Private/%U isolation and a fruit
+  read/write (`SMOKE-OK`); the MIT kdc’s smoke proves realm + kinit +
+  keytab read-back; ldap’s smoke proves ldappasswd sync + negatives +
+  ldaps + slapcat; heimdal’s smoke proves rotation + drift + keytab.
   Trivy scans the saved tarball before it is pushed, with the
   declarations’ image-CVE waivers; config waivers are the path-scoped
   YAML file, not `scan_waivers`.
