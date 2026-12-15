@@ -142,6 +142,10 @@ receipt_count() {
     ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true
 }
 
+guest_receipts() { # stream converge receipts to the runner ('== path' + JSON); no python3 on the guest path
+    ssh_root "sh -c 'for f in /persist/dxp4800-converge/receipts/*.json; do [ -f \"\$f\" ] || continue; printf \"== %s\\n\" \"\$f\"; cat \"\$f\"; done'" 2>/dev/null
+}
+
 # --- keypairs (admin only; root stays locked, like production) -----------
 ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q
 ssh-keygen -lf "${WORK}/admin.pub" || true
@@ -206,7 +210,7 @@ if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
 "${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot a --image "${TAR}" \
     "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" --tries 3 \
     --config "${WORK}/site-tz.conf" \
-    --cmdline-extra "modprobe.blacklist=sr_mod,cdrom" --yes
+    --yes
 
 BOOTX64_SRC="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 [[ -f "${BOOTX64_SRC}" ]] || { echo "error: ${BOOTX64_SRC} missing (install package 'systemd-boot-efi')" >&2; exit 1; }
@@ -335,7 +339,7 @@ system:
   zram_size_mb: 4096
 storage:
   pools: []
-  mountpoints: [/mnt/tank]
+  mountpoints: [/persist]
 base_image:
   release: {release}
 reboot_policy: manual
@@ -474,6 +478,8 @@ VERSION_FILE_BASENAME="$(basename "${VERSION_FILE}")"
 
 # --- 5. host-side converge (proves the generation boots correctly) -----------
 echo "==> host converge into the seeded persist"
+CONVERGE_BIN="${DXP4800_SITE_CONVERGE_BIN:-${REPO_ROOT}/rust/target/debug/dxp4800-site-converge}"
+[[ -x "${CONVERGE_BIN}" ]] || { echo "FAIL: missing host converge bin ${CONVERGE_BIN} (cargo build -p dxp4800-site)" >&2; exit 1; }
 DXP4800_USER_PERSIST="${PPERSIST}/user-persist" \
 DXP4800_SYSTEM_PERSIST="${PPERSIST}/system-persist" \
 DXP4800_STATE_DIR="${PPERSIST}/dxp4800-converge" \
@@ -486,7 +492,7 @@ DXP4800_SYSTEMCTL_BIN="${WORK}/stubs/systemctl" \
 DXP4800_NO_REBOOT=1 SOPS_BIN="${PPERSIST}/deploy/tools/bin/sops" \
 DXP4800_ETC_LOCALTIME="${WORK}/etc-localtime" \
 DXP4800_NOTIFY_SEND="" DXP4800_ALLOW_ENV=1 \
-python3 "${REPO_ROOT}/updater/site_converge.py" \
+"${CONVERGE_BIN}" \
     --config "${PPERSIST}/user-persist/site.yaml" \
     || { echo "FAIL: host converge failed" >&2; exit 1; }
 [[ -L "${PPERSIST}/system-persist/current" ]] \
@@ -894,15 +900,25 @@ ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen
 comm -13 /tmp/scen9b-receipts-before.log /tmp/scen9b-receipts-final.log > /tmp/scen9b-receipts-final-new.log || true
 [[ -s /tmp/scen9b-receipts-final-new.log ]] \
     || { echo "FAIL: scenario 9b — no new converge receipts beyond baseline post-repair" >&2; exit 1; }
-ssh_root "python3 - <<'PYEOF9C'
-import glob, json
-fs = sorted(glob.glob('/persist/dxp4800-converge/receipts/converge-*-invalid.json'))
+guest_receipts | python3 -c "import os
+import sys, json
+objs = {}
+cur = None
+for line in sys.stdin:
+    if line.startswith(\"== \"):
+        cur = line[3:].strip()
+        objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
+fs = sorted(objs)
+fs = [f for f in fs if os.path.basename(f).startswith('converge-') and f.endswith('-invalid.json')]
 assert fs, 'no invalid receipt post-repair'
-d = json.load(open(fs[-1]))
+d = objs[fs[-1]]
 assert d.get('refused'), d
 assert d.get('notify') in ('notify sent', 'notify queued (outbox owns redelivery)'), d.get('notify')
-print('INVALID-RECEIPT-NEW', fs[-1], 'notify:', d.get('notify'))
-PYEOF9C" \
+print('INVALID-RECEIPT-NEW', fs[-1], 'notify:', d.get('notify'))"
+(( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
     || { echo "FAIL: scenario 9b — newest invalid receipt lost its refused/notify post-repair" >&2; exit 1; }
 # Live-outbox degraded assert removed (kill-timing artifact: outbox
 # files queued in the force-reboot-chopped window can read 0-byte both

@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       app:
-        description: "App to publish (smart, iscsi, borg, or all)"
+        description: "App to publish (smart, iscsi, borg, samba, kdc, or all)"
         required: false
         default: all
 permissions:
@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        app: [smart, iscsi, borg]
+        app: [smart, iscsi, borg, samba, kdc]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -136,7 +136,8 @@ jobs:
       # PM-13: the waiver mechanism lives in the declarations and IS used
       # here — the renderer output feeds the scan, so a future waiver takes
       # effect through review of the declaration diff, never a side file.
-      # (Today every declaration waives nothing: the ignorefile is empty
+      # (No image-CVE waivers today; the samba DS-0002 config waiver is
+      # path-scoped in the repo .trivyignore.yaml, not here)
       # and the scan runs clean by construction.)
       - name: Render waiver ignorefile from declarations (PM-13)
         if: env.SKIP_APP != '1'

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# JSON helper path (the image ships dxp4800-json; the env override
+# lets host-side fixtures run the built binary without root-owned /usr).
+JSON_BIN="${DXP4800_JSON_BIN:-/usr/libexec/dxp4800/dxp4800-json}"
 # Converge start-failure notifier (PB-6 OnFailure target).
 #
 # When dxp4800-site-converge.service or .path enters the failed state
@@ -39,7 +42,7 @@ if [[ -x /usr/libexec/dxp4800/notify-send ]]; then
 fi
 BODY="$(cat "${DETAIL}" 2>/dev/null || echo unavailable)"
 # Minimal JSON escaping for the captured status text.
-ESCAPED="$(printf '%s' "${BODY}" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))' 2>/dev/null || echo '""')"
+ESCAPED="$(printf '%s' "${BODY}" | "${JSON_BIN}" escape 2>/dev/null || echo '""')"
 # Atomic, never-empty receipt: a 0-byte receipt (killed mid-write, full
 # disk) would break every JSON consumer (monthly report, QEMU asserts).
 # Write the tmp, verify it is non-empty, fsync, then move into place.
@@ -49,11 +52,11 @@ if printf '{"kind": "unit-failure", "stamp": "%s", "notify": "%s", "detail": %s}
     "${STAMP}" "${NOTIFY}" "${ESCAPED}" \
     > "${TMP}" 2>/dev/null \
     && [[ -s "${TMP}" ]]; then
-    python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "${TMP}" 2>/dev/null \
+    "${JSON_BIN}" validate-object "${TMP}" 2>/dev/null \
         || printf '{"kind": "unit-failure", "stamp": "%s", "notify": "%s", "detail": ""}\n' \
             "${STAMP}" "${NOTIFY}" > "${TMP}" 2>/dev/null || true
     [[ -s "${TMP}" ]] || exit 0
-    python3 -c 'import os,sys; f=os.open(sys.argv[1], os.O_RDONLY); os.fsync(f); os.close(f)' "${TMP}" 2>/dev/null || true
+    "${JSON_BIN}" fsync "${TMP}" 2>/dev/null || true
     mv "${TMP}" "${FINAL}" 2>/dev/null || true
 else
     rm -f "${TMP}" 2>/dev/null || true

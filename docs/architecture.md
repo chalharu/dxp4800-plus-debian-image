@@ -19,8 +19,8 @@ installer/    install.sh --disk1 --disk2 [--image] [--ssh-key]
    |  optionally calls updater/ to populate @slot-a
    v
 updater/      update.sh --slot auto --image <tar>
-              deploys tarball into inactive slot, builds UKI with ukify,
-              switches loader default, seals slot read-only
+              deploys tarball into inactive slot, installs the CI-built
+              slot UKI, switches loader default, seals slot read-only
 ```
 
 ## A/B slots and rollback
@@ -199,4 +199,11 @@ What the OS can see, and who owns control:
   `builder/mkosi.build`, autoloaded via `etc/modules-load.d/it87.conf`
   alongside the sensor). The image only ships the device — blink/color
   policy (pool health → bay LEDs) lives in the private site overlay and
-  is a no-op where the device is absent (QEMU). See [docs/build.md](build.md).
+  is a no-op where the device is absent (QEMU). A present I801 adapter
+  whose bind fails is loud (led-instantiate exits non-zero), never a
+  silently stuck display (review-1 item-12). See [docs/build.md](build.md).
+- IEEE i915 is present only as firmware/basic display support (GuC/DMC/
+  HuC firmware). **QSV/VA-API is NOT supported**: no
+  intel-media-driver/libva userland is shipped. Using QSV would require
+  adding that userland and a hardware acceptance item; until then the
+  feature is explicitly unsupported.

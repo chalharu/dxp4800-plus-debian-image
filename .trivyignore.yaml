@@ -1,0 +1,14 @@
+# Path-scoped Trivy suppressions for this repository (review-1 item-9).
+#
+# Every entry MUST carry id + paths (or purls), a statement, and an
+# expiry. A repo-wide exemption is forbidden: paths are relative to the
+# scan target (tools/tool-images/). The canonical file is this one; it is
+# referenced by trivy.yaml (`ignorefile: .trivyignore.yaml`) so both the
+# local static gate and the shared linter service read the same rules.
+misconfigurations:
+  - id: AVD-DS-0002
+    paths:
+      - "dxp4800-samba.Containerfile"
+      - "tools/tool-images/dxp4800-samba.Containerfile"
+    statement: "smbd needs root to switch to each share user's uid; non-root exits 1 (measured)"
+    expired_at: "2027-06-30T00:00:00Z"

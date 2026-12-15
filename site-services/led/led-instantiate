@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Instantiate the UGREEN LED controller on the SMBus (alpha.15 item-4).
+#
+# The led-ugreen module loads ("initializing") but binds to nothing by
+# itself: the control chip at I2C 0x3a on the *SMBus I801 adapter* is not
+# enumerated by ACPI/DT, so Linux never creates the client and
+# /sys/class/leds stays empty (the alpha.14 symptom: led-policy
+# "no LED device (QEMU?)" with the boot display stuck). Instantiation is
+# one sysfs write per boot (the client persists until reboot):
+#   echo led-ugreen 0x3a > /sys/bus/i2c/devices/i2c-N/new_device
+# where i2c-N is the adapter whose name contains "SMBus I801".
+#
+# Missing hardware is a legitimate skip (QEMU has no I801 adapter) and
+# stays exit 0. A PRESENT adapter whose new_device write fails is NOT:
+# that is a real bind failure (driver missing, I2C fault, permission) and
+# must be loud (review-1 item-12): exit 1 so the unit shows failed in the
+# journal and `systemctl --failed`, instead of silently leaving the boot
+# display stuck as before. With the device present the policy drives the
+# degraded display (per-bay red on degraded vdevs).
+#
+# Test hooks (same shape as led-policy): DXP4800_SYSFS (default /sys)
+# and DXP4800_I2C_ADAPTER_MATCH (default "SMBus I801") redirect the
+# scan at a stub tree; the static fixture proves instantiate + skip.
+set -u
+
+SYSFS="${DXP4800_SYSFS:-/sys}"
+ADAPTER_MATCH="${DXP4800_I2C_ADAPTER_MATCH:-SMBus I801}"
+DRIVER="led-ugreen"
+ADDR="0x3a"
+
+log() {
+    echo "dxp4800-led-instantiate: $*"
+}
+
+# Capture-then-grep (never a live pipe into grep -q: SIGPIPE under
+# pipefail, see the repo SC2337 ban).
+leds="$({ ls "${SYSFS}/class/leds" 2>/dev/null || true; } | grep . || true)"
+if [[ -n "${leds}" ]]; then
+    log "LED devices already present, nothing to do"
+    exit 0
+fi
+
+if command -v modprobe >/dev/null 2>&1; then
+    modprobe "${DRIVER}" 2>/dev/null || true
+fi
+
+adapter=""
+for node in "${SYSFS}"/bus/i2c/devices/i2c-*; do
+    [[ -f "${node}/name" ]] || continue
+    name="$(cat "${node}/name" 2>/dev/null || true)"
+    if [[ "${name}" == *"${ADAPTER_MATCH}"* ]]; then
+        adapter="${node}"
+        break
+    fi
+done
+if [[ -z "${adapter}" ]]; then
+    log "no '${ADAPTER_MATCH}' I2C adapter (QEMU?); skipping instantiate"
+    exit 0
+fi
+if [[ ! -e "${adapter}/new_device" ]]; then
+    log "ERROR: adapter $(basename "${adapter}") has no new_device (cannot bind ${DRIVER}); LED display unavailable"
+    exit 1
+fi
+if echo "${DRIVER} ${ADDR}" > "${adapter}/new_device" 2>/dev/null; then
+    # A successful write is not yet success: a wrong address, I2C NAK or
+    # driver mismatch swallows the write and no LED class appears (the
+    # display would stay stuck with a green unit). Poll briefly, then
+    # fail loud like any other bind failure (review2 item-6).
+    for _ in $(seq 1 10); do
+        if [[ -n "$({ ls "${SYSFS}/class/leds" 2>/dev/null || true; } | grep . || true)" ]]; then
+            log "instantiated ${DRIVER} at ${ADDR} on $(basename "${adapter}")"
+            exit 0
+        fi
+        sleep 0.5
+    done
+    log "ERROR: instantiated ${DRIVER} at ${ADDR} on $(basename "${adapter}") but no LED class appeared (wrong address or I2C NAK); LED display unavailable"
+    exit 1
+fi
+# An already-bound device is success only when the LED class appeared;
+# otherwise this is a genuine bind failure and must not be silent.
+if [[ -n "$({ ls "${SYSFS}/class/leds" 2>/dev/null || true; } | grep . || true)" ]]; then
+    log "LED device already bound on $(basename "${adapter}") (no rebind needed)"
+    exit 0
+fi
+log "ERROR: instantiate ${DRIVER} at ${ADDR} on $(basename "${adapter}") failed (driver missing or I2C fault); LED display unavailable"
+exit 1

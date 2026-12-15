@@ -1,0 +1,17 @@
+[package]
+name = "dxp4800-gate"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Gate-event watcher (Rust port of site-services/notify/gate-watch): cursor, rollback/degraded stories, notify-send handoff"
+license = "Apache-2.0"
+
+[[bin]]
+name = "gate-watch"
+path = "src/main.rs"
+
+[dependencies]
+dxp4800-core = { path = "../dxp4800-core" }
+serde_json = "=1.0.157"
+
+[dev-dependencies]

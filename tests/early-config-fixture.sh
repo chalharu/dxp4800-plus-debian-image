@@ -20,6 +20,12 @@ GATE_LOG="${PERSIST}/dxp4800-boot-gate.jsonl"
 mkdir -p "${PERSIST}" "${RUN}"
 
 export DXP4800_ALLOW_ENV=1
+# JSON helper: the image path needs root-owned /usr; point at the built
+# binary (cargo build runs before this fixture in the static gate).
+DXP4800_JSON_BIN="${DXP4800_JSON_BIN:-${REPO_ROOT}/rust/target/debug/dxp4800-json}"
+[[ -x "${DXP4800_JSON_BIN}" ]] \
+    || { echo "early-config fixture: missing ${DXP4800_JSON_BIN} (cargo build -p dxp4800-tools)" >&2; exit 1; }
+export DXP4800_JSON_BIN
 export DXP4800_SYS_PERSIST="${SYS_PERSIST}" DXP4800_PERSIST="${PERSIST}"
 export DXP4800_RUN_ROOT="${RUN}" DXP4800_GATE_LOG="${GATE_LOG}"
 export DXP4800_HOSTNAME_BIN="${TMP}/fake-hostname"
@@ -81,6 +87,15 @@ grep -q "IMAGE=x" "${RUN}/dxp4800/services/dxp4800-smart-collect.env" || fail "h
 [[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify.env")" == "600" ]] || fail "happy: secret env mode"
 grep -q '"degraded": false' "${GATE_LOG}" || fail "happy: gate log flag"
 grep -q '"generation": "gen-aaa"' "${GATE_LOG}" || fail "happy: gate log gen"
+# Review2 item-6: the gate record is per-boot attributable (a boot_id-scoped
+# consumer must match it to the live boot, never to a stale boot's record).
+LIVE_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+if [[ -n "${LIVE_BOOT_ID}" ]]; then
+    grep -q "\"boot_id\": \"${LIVE_BOOT_ID}\"" "${GATE_LOG}" \
+        || fail "happy: gate log lacks this boot's boot_id"
+else
+    grep -q '"boot_id": null' "${GATE_LOG}" || fail "happy: gate log lacks null boot_id"
+fi
 
 # 2. generator links
 NORMAL="${TMP}/normal"
@@ -1122,5 +1137,171 @@ STUBEOF
     export DXP4800_ETC_LOCALTIME="${TMP}/etc-localtime"
     unset DXP4800_CMDLINE
 fi
+
+# 34. limping OS mirror (alpha.15 item-1): a single-lung boot applies
+# the generation fine (flag ro, zone correct), yet the root btrfs
+# misses a member — the gate record must read degraded (so gate-watch
+# mails the degraded story), naming the single-lung mirror, while the
+# applied generation is kept. The mount's `degraded` OPTION is not the
+# signal (the cmdline always carries it); only the missing line is.
+seed_generation gen-limp
+rm -f "${TMP}/etc-localtime"
+ln -sfn "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
+printf 'ro=true\n' > "${TMP}/btrfs-flag"
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then cat "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then printf 'ro=true\n' > "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "filesystem show" ]]; then cat "${TMP}/btrfs-show"; exit 0; fi
+exit 0
+STUBEOF
+cat > "${TMP}/stubbin/mount" <<STUBEOF
+#!/usr/bin/env bash
+echo "mount \$*" >> "${TMP}/stub-calls"
+exit 0
+STUBEOF
+cat > "${TMP}/stubbin/findmnt" <<STUBEOF
+#!/usr/bin/env bash
+echo "findmnt \$*" >> "${TMP}/stub-calls"
+if [[ "\$*" == *"FSTYPE"* ]]; then echo "btrfs"; else echo "ro,relatime"; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs" "${TMP}/stubbin/mount" "${TMP}/stubbin/findmnt"
+printf '/dev/vda2 / btrfs ro,relatime 0 0\n' > "${TMP}/proc-mounts"
+export DXP4800_PROC_MOUNTS="${TMP}/proc-mounts"
+export PATH="${TMP}/stubbin:${PATH}"
+cat > "${TMP}/btrfs-show" <<SHOWEOF
+Label: 'dxp4800-root'  uuid: 11111111-2222-3333-4444-555555555555
+        Total devices 2 FS bytes used 1.00GiB
+        devid    1 size 5.00GiB used 2.00GiB path /dev/vda2
+        *** Some devices missing
+SHOWEOF
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out34" 2>&1 || fail "mirror-limping: boot must not fail"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "mirror-limping: limping mirror must record degraded"
+grep -q 'single-lung' <<< "${_last_gate}" \
+    || fail "mirror-limping: gate reason must name the single-lung mirror"
+grep -q '"generation": "gen-limp"' <<< "${_last_gate}" \
+    || fail "mirror-limping: degraded record keeps the applied generation"
+
+# 34b. limping mirror, current btrfs-progs row format (alpha.15 item-1):
+# the QEMU single-lung boot prints NO `Some devices missing` banner —
+# the lost member is a `path MISSING` device row. The probe must match
+# the shipped reality, not just the old banner.
+cat > "${TMP}/btrfs-show" <<SHOWEOF
+Label: 'dxp4800-root'  uuid: 11111111-2222-3333-4444-555555555555
+        Total devices 2 FS bytes used 1.97GiB
+        devid    1 size 5.50GiB used 4.26GiB path /dev/vda2
+        devid    2 size 0 used 0 path  MISSING
+SHOWEOF
+seed_generation gen-limprow
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out34b" 2>&1 || fail "mirror-limping-row: boot must not fail"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "mirror-limping-row: MISSING row must record degraded"
+grep -q 'single-lung' <<< "${_last_gate}" \
+    || fail "mirror-limping-row: gate reason must name the single-lung mirror"
+grep -q '"generation": "gen-limprow"' <<< "${_last_gate}" \
+    || fail "mirror-limping-row: degraded record keeps the applied generation"
+
+# 35. unreadable mirror state leans loud (alpha.15 item-1): `btrfs
+# filesystem show` failing on a btrfs root is UNKNOWN, never a quiet
+# non-degraded over an unchecked mirror.
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then cat "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then printf 'ro=true\n' > "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "filesystem show" ]]; then echo "ERROR: cannot open /dev/vda2" >&2; exit 3; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs"
+seed_generation gen-limpshow
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out35" 2>&1 || fail "mirror-unreadable: boot must not fail"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": true' <<< "${_last_gate}" \
+    || fail "mirror-unreadable: unknown mirror state must record degraded"
+grep -q 'state unknown' <<< "${_last_gate}" \
+    || fail "mirror-unreadable: gate reason must name the unknown state"
+grep -q '"generation": "gen-limpshow"' <<< "${_last_gate}" \
+    || fail "mirror-unreadable: degraded record keeps the applied generation"
+
+# 36. healthy mirror stays quiet (alpha.15 item-1): both members
+# present, no missing line — a fully assembled mirror must NOT record
+# degraded (the probe proves the pass, not just the absence of fail).
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then cat "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then printf 'ro=true\n' > "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "filesystem show" ]]; then cat "${TMP}/btrfs-show"; exit 0; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs"
+cat > "${TMP}/btrfs-show" <<SHOWEOF
+Label: 'dxp4800-root'  uuid: 11111111-2222-3333-4444-555555555555
+        Total devices 2 FS bytes used 1.00GiB
+        devid    1 size 5.00GiB used 2.00GiB path /dev/vda2
+        devid    2 size 5.00GiB used 2.00GiB path /dev/vdb2
+SHOWEOF
+seed_generation gen-full
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out36" 2>&1 || fail "mirror-healthy: boot must not fail"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": false' <<< "${_last_gate}" \
+    || fail "mirror-healthy: assembled mirror must not record degraded"
+grep -q '"generation": "gen-full"' <<< "${_last_gate}" \
+    || fail "mirror-healthy: record keeps the applied generation"
+
+# 37. persist invisibility (alpha.15 item-7): user-persist and
+# system-persist left world-readable are clamped to 0700 on boot —
+# the age key and generation secrets must be invisible to general
+# users (the admin works through root). A clamp failure would stay
+# degraded-visible; here the clamp succeeds so the record stays clean.
+seed_generation gen-perms
+rm -f "${TMP}/etc-localtime"
+ln -sfn "/usr/share/zoneinfo/Asia/Tokyo" "${TMP}/etc-localtime"
+printf 'ro=true\n' > "${TMP}/btrfs-flag"
+cat > "${TMP}/stubbin/btrfs" <<STUBEOF
+#!/usr/bin/env bash
+echo "btrfs \$*" >> "${TMP}/stub-calls"
+if [[ "\$1 \$2" == "property get" ]]; then cat "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "property set" ]]; then printf 'ro=true\n' > "${TMP}/btrfs-flag"; exit 0; fi
+if [[ "\$1 \$2" == "filesystem show" ]]; then cat "${TMP}/btrfs-show"; exit 0; fi
+exit 0
+STUBEOF
+chmod +x "${TMP}/stubbin/btrfs"
+cat > "${TMP}/btrfs-show" <<SHOWEOF
+Label: 'dxp4800-root'  uuid: 11111111-2222-3333-4444-555555555555
+        Total devices 2 FS bytes used 1.00GiB
+        devid    1 size 5.00GiB used 2.00GiB path /dev/vda2
+        devid    2 size 5.00GiB used 2.00GiB path /dev/vdb2
+SHOWEOF
+mkdir -p "${PERSIST}/user-persist"
+chmod 755 "${SYS_PERSIST}" "${PERSIST}/user-persist"
+: > "${TMP}/stub-calls"
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+"${EARLY}" > "${TMP}/out37" 2>&1 || fail "persist-perms: boot must not fail"
+[[ "$(stat -c %a "${SYS_PERSIST}")" == "700" ]] \
+    || fail "persist-perms: system-persist not clamped to 0700"
+[[ "$(stat -c %a "${PERSIST}/user-persist")" == "700" ]] \
+    || fail "persist-perms: user-persist not clamped to 0700"
+_last_gate="$(tail -n 1 "${GATE_LOG}")"
+grep -q '"degraded": false' <<< "${_last_gate}" \
+    || fail "persist-perms: successful clamp must stay non-degraded"
 
 echo "early-config fixture: ALL OK"

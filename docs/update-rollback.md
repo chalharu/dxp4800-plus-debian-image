@@ -27,7 +27,9 @@ Stage the image's own snapshot `binutils` (plus its library dependencies)
 under `/persist` and prepend it to `PATH`/`LD_LIBRARY_PATH` for that one
 run — the same-snapshot debs unpacked, never installed. Once alpha.8
 runs, the host carries `objcopy` itself and later deploys need no
-staging. `--dry-run` prints every step without changing anything.
+staging. (Alpha.15 item-5 removes the objcopy/ukify need entirely:
+deploys install CI-built bytes, so post-item-5 hosts drop both tools.)
+`--dry-run` prints every step without changing anything.
 The root device auto-resolves from the running system (a booted btrfs
 subvolume reports `/dev/xxx[/@slot-y]`; the suffix is stripped, so a
 copied `findmnt` value also works as an explicit `--root-dev`) and is
@@ -83,20 +85,23 @@ extracts the tarball, ensures every fstab mountpoint plus every declared
 identity (network files, timezone link, hostname; `/etc/hosts` is aligned
 only when it references the image default), installs
 key/gate config, picks the newest
-`vmlinuz` plus its initrd (a loose `initrd.img-*`, or `.initrd`
-extracted from the bundled UKI when the tarball ships none — see the
-`/boot` contract in [docs/build.md](build.md)), removes BOTH the previous blessed
-(plain-name) and counted UKIs of that slot — both the pre-generation plain
-names and the generation-ordered names — so a stale file can neither match
-the loader glob nor sort as a good entry (a stale plain-name file would
-match the loader default glob and boot an old kernel — or bypass boot
-counting), builds `/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi` with ukify
-(`... rootflags=subvol=@slot-<x>,degraded ro`, `<gen>` is the per-deploy
-generation: max generation on the ESP + 1; the UKI version is
-`<image-ver>.g<gen>` so the loader version-sort orders every deploy strictly
-newer, including same-version redeploys — see Rollback below), sets
-`LoaderEntryOneShot` to the new entry for the first reboot (counter-less ID,
-fail-soft), refreshes `loader.conf` WITHOUT a pinned `default` line (pinning a
+`vmlinuz` plus its loose `initrd.img-*` (both required — see the
+`/boot` contract in [docs/build.md](build.md)), installs the CI-built
+per-slot UKI (`boot/EFI/Linux/dxp4800-slot-<x>.efi` from the tarball,
+verified by the tarball checksum — the host never rebuilds it) as
+`/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi`, removing BOTH the
+previous blessed (plain-name) and counted UKIs of that slot — both the
+pre-generation plain names and the generation-ordered names — so a stale
+file can neither match the loader glob nor sort as a good entry (a stale
+plain-name file would match the loader default glob and boot an old
+kernel — or bypass boot counting). `<gen>` is the per-deploy
+generation (max generation on the ESP + 1) carried by the filename;
+the embedded `.osrel` `VERSION_ID` is the plain image version (CI
+cannot know the deploy-time gen, and the host must not rebuild), so
+same-version ties fall through to the generation-ordered filenames
+(proven by QEMU scenario C) with `LoaderEntryOneShot` steering the
+first reboot best-effort (counter-less ID, fail-soft). Refreshes
+`loader.conf` WITHOUT a pinned `default` line (pinning a
 slot glob would re-select even a counter-exhausted entry and the loader
 would loop on the broken slot instead of falling back — see Rollback
 below), seals the slot read-only.
@@ -104,22 +109,22 @@ below), seals the slot read-only.
 ## Rollback (automatic)
 
 1. The updater installs the new slot as
-   `/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi` (UKI version
-   `<image-ver>.g<gen>`) and refreshes
+   `/EFI/Linux/dxp4800-g<gen>-slot-<x>+<tries>.efi` (CI-built bytes,
+   generation-ordered filename) and refreshes
    `loader.conf` WITHOUT a pinned `default` line (deliberately: pinning a
    slot glob would re-select even a counter-exhausted entry and the loader
    would loop on the broken slot instead of falling back). `<gen>` is a
-   per-deploy generation (max generation on the ESP + 1), embedded both in
-   the filename AND in the UKI version: the filename alone does not sort
-   (systemd-boot sorts Type #2 by `.osrel` `VERSION_ID`, then by filename
-   version-sort — same upstream versions tie without the suffix, and the
-   2026-12-09 hardware redeploy alpha.9→slot-a lost the tie to the blessed
-   slot-b). With the suffix the just-deployed slot sorts strictly newest
-   and the loader's automatic selection boots it first; the deploy
-   additionally sets `LoaderEntryOneShot` to the new entry (counter-less
-   ID, fail-soft) so the first reboot is steered even if sorting ever ties
-   again, and the failure path re-arms the one-shot to itself while tries
-   remain (a one-shot steers only one boot).
+   per-deploy generation (max generation on the ESP + 1) carried by the
+   filename; the embedded `.osrel` `VERSION_ID` is the plain image
+   version, so same-version ties fall through to the filename ordering
+   (newest deploy sorts first — proven by QEMU scenario C, which
+   redeploys identical bytes). The deploy additionally sets
+   `LoaderEntryOneShot` to the new entry (counter-less ID, fail-soft)
+   so the first reboot is steered best-effort, and the failure path
+   re-arms the one-shot to itself while tries remain (a one-shot steers
+   only one boot). (Pre-item-5, the gen also lived in the UKI version
+   as `<image-ver>.g<gen>`; CI cannot know the deploy-time gen, so the
+   filename carries it alone now.)
 2. On a healthy boot, `dxp4800-boot-complete.service` (health gate: base
    system + optional ZFS pool import from `/etc/dxp4800/zfs-pools.conf`,
    pulled in by `multi-user.target` with no `After=` on it — alpha.11
@@ -175,8 +180,8 @@ cycle and stays forbidden.
 | Failure phase | What drives the return | Notes |
 | --- | --- | --- |
 | Bootloader cannot load the UKI (corrupt file) | systemd-boot itself (tries the next entry) | No counter is consumed for an unloadable entry; the fallback is immediate. |
-| Kernel panic before userspace (e.g. broken init handoff — no working init; the scenario-B harness rebuilds the slot UKI with rdinit pointing nowhere) | `panic=60` kernel cmdline (deployed slots) → reboot 60s after the panic → attempt consumed → fallback after tries | Panic-timeout reboot, not orderly shutdown. An oops is deliberately NOT escalated (`oops=panic` would reboot-loop a blessed slot with no counter to stop it). An unmountable root instead lands in initrd emergency, which `rd.emergency=reboot` turns into a reboot (otherwise it prompts forever on serial). |
-| initrd emergency (root cannot mount) | `rd.emergency=reboot` kernel cmdline → reboot instead of the emergency prompt | Without it the boot would hang at the emergency shell with nobody to answer. |
+| Kernel panic before userspace (e.g. broken init handoff — no working init; the scenario-B harness rebuilds the slot UKI with rdinit pointing nowhere) | `panic=60` kernel cmdline (deployed slots) → reboot 60s after the panic → attempt consumed → fallback after tries | Panic-timeout reboot, not orderly shutdown. An oops is deliberately NOT escalated (`oops=panic` would reboot-loop a blessed slot with no counter to stop it). An unmountable root instead lands in initrd emergency, which the image's `emergency.service` drop-in runs through `usr/libexec/dxp4800/emergency-reboot` (client-side `reboot --force --force` before sulogin starts — the manager-mediated `systemctl reboot` was proven losable in initrd emergency — otherwise it prompts forever on a console nobody can use: root is locked by design). The helper only reboots a **counted** boot and at most five times (counter on `/persist` or `/efi`, cleared by a healthy boot); an uncounted/blessed boot or the cap prints a `TERMINAL` line on the console and stays in emergency, so a permanently broken blessed slot and a both-slots-broken machine cannot loop. It syncs before rebooting. |
+| initrd emergency (root cannot mount) | `initrd-root-device.target` `OnFailure=dxp4800-timeout-reboot.service` (`usr/lib/systemd/system/initrd-root-device.target.d/10-dxp4800-timeout-reboot.conf` + `usr/lib/systemd/system/dxp4800-timeout-reboot.service`, both calling `usr/libexec/dxp4800/emergency-reboot` — client-side `reboot --force --force` with console echo, no manager job) plus the image drop-in `usr/lib/systemd/system/emergency.service.d/10-dxp4800-unmanned-reboot.conf` → reboot instead of any emergency prompt, **only** on a counted boot and under the five-reboot cap (otherwise a loud `TERMINAL` hold) | Two layers because T2 proved the timeout isolation can reach emergency.service WITHOUT executing the shell drop-in — and the debug serial shows why a target `FailureAction` cannot cover it either: the target fails with result `dependency` (which triggers `OnFailure` but never enters the failed STATE `FailureAction` requires), so the layer keys on `OnFailure`, the one mechanism proven to fire on exactly this path. A device-unit `JobTimeoutAction` was tried first and deliberately removed: the by-label device is legitimately absent on raw/uncounted boots (nofail mounts with `x-systemd.device-timeout=10`), so a device-level action reboots healthy machines — proven by the boot-md serial (device timeouts, then an unmanned reboot before any marker). The forced-emergency debug boot (`systemd.unit=emergency.target`) pivots to the host before any initrd emergency (switch-root completes, then the host emergency runs), so it proves the HOST shell drop-in — the initrd timeout path is covered by the target layer. Without these, the boot would hang at the emergency shell with nobody to answer. `rd.emergency=reboot` does NOT work here (dracut-only; our initrd is mkosi's systemd-native initrd — proven by the alpha.15 T2 QEMU boot, which prompted despite it), and `systemd.emergency_action=reboot` does not exist at all (no such option in systemd v257 source or docs — verified against the shipped `config_parse_emergency_action` symbol, which only serves `CtrlAltDelBurstAction=`). The terminal condition is proven by the QEMU harness: the counted emergency side reboots once (loader fallback advances), then the same broken disk is re-armed to the plain/blessed name and booted twice — both boots print `TERMINAL: uncounted/blessed boot`, stay alive, and never bless. A broken blessed slot therefore cannot loop, and the both-slots-broken state ends in the same hold after each counted slot's attempts are exhausted. Single-lung root additionally needs the btrfs readiness-gate lift (`builder/mkosi.skeleton/usr/lib/udev/rules.d/65-dxp4800-btrfs-degraded.rules`): without it the surviving member stays `SYSTEMD_READY=0` and even a degraded-flagged root times out. All drop-ins MUST live under `/usr/lib`, not `/etc`: mkosi's initrd carries `/usr/lib/{systemd,udev}` from the image but no `/etc` customizations (proven by extracting the shipped UKI's initrd). |
 | Hang with no panic and no emergency (wedged driver, deadlock) | Hardware watchdog (`it87_wdt` → `/dev/watchdog1`, systemd `RuntimeWatchdogSec=30` / `RebootWatchdogSec=120`, alpha.11; BIOS watchdog must be ENABLED, see docs/install.md) → hardware reset | Separate system from the gate-failure reboot path (that path never runs when PID1 is wedged). QEMU cannot emulate IT87 WDT, so CI only proves the boot completes with the device absent (systemd warns and continues); real arming is a hardware acceptance item (`wdctl`, `watchdog1/state = active`). |
 | Gate failure on a counted boot (pool import, health, bless, generation) | `dxp4800-boot-complete` fails → `OnFailure=` → `dxp4800-autoreboot` sleeps the grace (cancellable with `systemctl stop`) → `FailureAction=reboot-force` (PID1, no logind/D-Bus) → attempt consumed → fallback after tries | Grace default 60s (`REBOOT_GRACE` in `/etc/dxp4800/boot-gate.conf`); `AUTO_REBOOT=0` disables. Since alpha.14 a declaration with no usable generation also fails here. |
 | Gate failure on an uncounted (blessed) boot | Nobody reboots: the machine stays up with a loud gate failure | A blessed-boot failure is storage trouble, not a bad update; reboot-looping it would be wrong. |

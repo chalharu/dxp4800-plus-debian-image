@@ -1,0 +1,21 @@
+# DXP4800 Plus: unmanned reboot when the root device never appears
+# (alpha.15 item-1b, OnFailure half of the target layer).
+#
+# Activated via OnFailure= from initrd-root-device.target — the one
+# mechanism proven (debug serial, T2) to fire when the device wait
+# expires (result 'dependency' triggers OnFailure but never enters
+# the failed state FailureAction needs). The reboot is client-side
+# (systemctl reboot --force --force = the reboot(2) syscall from this
+# process itself, no manager job involved): with no root mounted
+# there is nothing to shut down, and an orderly reboot.target
+# transition inside a rootless initrd is exactly the kind of queued
+# job already proven losable. The shared helper applies the review-1
+# item-1 terminal condition (counted boots only, capped, sync first) and
+# writes the audit trail to the console.
+[Unit]
+Description=DXP4800 Plus unmanned reboot on unmountable root
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/emergency-reboot timeout

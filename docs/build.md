@@ -5,9 +5,17 @@ Prerequisites: Linux x86-64, `mkosi` at the pinned git commit (see
 releases — install it from the pinned git tag),
 root or user-namespace support, `zstd`, `gcc` + `make` (the it87 sensor
 module is compiled on the build host against the image kernel headers),
-~10 GiB free space.
+Rust (`cargo`) with the workspace built once so
+`rust/target/release/dxp4800-*` exists — the image ships the compiled
+converger/fetcher/notify tools and runs no Python services and no Python
+interpreter (review3 item-2: zfsutils-linux is repackaged locally without
+the `python3` Depends and without the four stats helpers; core ZFS tools
+need no python)
+(`cargo build --release --locked`; see CI's "Build Rust updater/tool
+binaries"), ~10 GiB free space.
 
 ```sh
+cargo build --release --locked --manifest-path rust/Cargo.toml
 ./builder/build.sh --format all
 ./tools/build-tool-images.sh --dry-run   # plan first
 sudo ./tools/build-tool-images.sh
@@ -96,15 +104,22 @@ procedure in [docs/release.md](release.md).
 
 ## Tool images (CI-built release assets)
 
-`tools/tool-images/` carries the three tool Containerfiles (smartmontools,
-LIO targetcli, borg) plus the shared base pin (`base.pin`, the single
-digest anchor every `FROM` line must equal). `tools/build-tool-images.sh`
-builds them with podman, smoke-tests each image with a harmless in-image
-probe (`smartctl --version`, `borg --version`, `targetcli --version` —
-never a daemon, never a network peer), and saves deterministic
+`tools/tool-images/` carries the five tool Containerfiles (smartmontools,
+LIO targetcli, borg, the standalone Samba member, and the MIT KDC) plus
+the shared base pin (`base.pin`, the digest anchor every `FROM` line must
+equal). Samba and the KDC are the exceptions: they track Samba 4.25.3 /
+MIT krb5 1.22.3, which Debian trixie does not carry, so they pin
+`base-forky.pin` (Debian forky) and exact apt versions instead — the OS
+image stays on trixie. `tools/build-tool-images.sh` builds them with
+podman, smoke-tests each image with an in-image probe (`smartctl
+--version`, `borg --version`, `targetcli --version`; samba's destructive
+`--smoke` provisions a throwaway MIT KDC + keytab and proves kinit +
+Kerberos-only SMB + NTLM refusal + fruit read/write; kdc's `--smoke`
+proves realm provisioning + kinit + keytab read-back — no network peer
+beyond loopback), and saves deterministic
 (`gzip -9 -n`) `podman load`-ready tarballs
 `dxp4800-tool-<job>_<version>.tar.gz` with a `SHA256SUMS.tools` covering
-exactly the three.
+exactly those images.
 
 The bar is "the published tarball loads and runs": CI passes `--roundtrip`
 (save, drop the images, `podman load`, re-smoke the reloaded images), so
@@ -113,12 +128,30 @@ verified tarballs into the Release and folds their checksums into the
 same `SHA256SUMS` as the host payload — the site deploy verifies the
 tool tarballs against those entries.
 
-Hardened, waiver-free (alpha.12 remand): the images run as non-root
-users (`smartmon`, `iscsi`, `borg`) with least-privilege runtimes (caps
-instead of `--privileged`) and carry a HEALTHCHECK each (genuine probes
-where long-lived, explicit `NONE` for the run-to-completion oneshots).
-No scanner exemptions exist anywhere: the trivy posture scan passes
-clean by construction, and the same CI job additionally scans the
+Hardened with measured capabilities (review-1 item-9, review5 item-4):
+the jobs run as non-root; the Samba member runs as root because smbd
+switches to each share user's uid (non-root exits 1 even with
+SETUID/SETGID, measured), while the KDC runs as the dedicated uid 1733
+(non-root): its realm DB/stash and exported keytab are owned by that uid
+and port 88 is bound via NET_BIND_SERVICE (capsh isolation proven in CI).
+The member declares only
+NET_BIND_SERVICE + SETUID + SETGID + CHOWN + DAC_OVERRIDE + NET_ADMIN;
+SYS_ADMIN (the AD sysvol NTACL requirement) is GONE — Kerberos login and
+fruit/streams_xattr read/write pass with `capsh --drop` of
+SYS_ADMIN/NET_RAW/FOWNER. CHOWN is required by
+groupadd/useradd (/etc/gshadow), DAC_OVERRIDE by the 0600 KDC-owned
+samba.env (review-7: root with a dropped DAC_OVERRIDE cannot read
+it — proven by the pod smoke failing loud), and NET_ADMIN only
+by wsdd2. The KDC declares only
+NET_BIND_SERVICE. Both carry `HEALTHCHECK NONE` with the authenticated-
+only reason and the build-time smoke as proof.
+The only scanner exemption is one path-scoped YAML entry
+(`/.trivyignore.yaml`) for DS-0002 for the root Samba image; `trivy.yaml`
+sets `ignorefile: .trivyignore.yaml` so the shared linter service reads
+the same rules (no plain `/.trivyignore`). Each entry carries id,
+paths, statement and expiry. hadolint's DL3002 exception stays inline.
+Otherwise the trivy posture scan passes clean by construction, and the
+same CI job additionally scans the
 published tarballs for fixable HIGH/CRITICAL CVEs
 (`trivy image --input`, fail closed — bump `base.pin` or the apt pins
 and rebuild on red).
@@ -143,30 +176,64 @@ the scanner is armed (`tests/fixtures/trivy-negative/`). Details in
 The tarball guarantees under `boot/`:
 
 - `vmlinuz-<kver>` (exactly one kernel; the build fails otherwise),
-- the initrd EITHER as a loose `boot/initrd.img-<kver>` OR only inside
-  the bundled UKI `boot/EFI/Linux/dxp4800-host-<kver>.efi` (its `.initrd`
-  section; the bundled `.cmdline` is the raw-image console default,
-  never slot boot parameters).
+- the loose initrd `boot/initrd.img-<kver>` (always present since
+  alpha.15 item-5; CI inserts it alongside the slot UKIs below),
+- the per-slot CI-built UKIs `boot/EFI/Linux/dxp4800-slot-a.efi` and
+  `dxp4800-slot-b.efi`, built by CI (`update.sh --emit-slot-ukis`)
+  from the same kernel+initrd with the slot command line
+  (`root=LABEL=dxp4800-root rootflags=subvol=@slot-<x>,degraded ro
+  console=tty0 console=ttyS0,115200n8 panic=60`) and the slot
+  os-release — plus the initrd-only files the mkosi default-initrd
+  cannot inherit (btrfs gate lift, unmanned emergency reboot, sr
+  blacklist), injected by the emit step and verified by re-listing.
+  The repack source is the bundled host UKI's `.initrd` section
+  (deterministic full initrd), never the loose file: the loose
+  `boot/initrd.img-*` is produced by the distro kernel-install path
+  and varies run to run (observed 129MB full vs 25MB module-less
+  dep-based, which boots systemd yet detects no disks), while the
+  UKI section is the exact bytes the verified host UKI boots. A
+  50MB size floor fails the emit fast on a dep-based stub instead
+  of shipping broken slot UKIs.
+  The bundled `boot/EFI/Linux/dxp4800-host-<kver>.efi` remains as the
+  raw-image console UKI (its `.cmdline` is the console default, never
+  slot boot params).
 
-The updater always builds the slot UKI from a loose kernel+initrd pair
-with the slot command line (`root=LABEL=dxp4800-root
-rootflags=subvol=@slot-<x>,degraded ro`): when no loose initrd ships,
-it extracts `.initrd` from the bundled UKI with
-`objcopy -O binary --only-section=.initrd` (needs `binutils` on the
-deploying host) and fails loudly when neither source exists — including
-in `--dry-run`, which reports the detected source.
+The updater verifies the tarball by checksum, extracts the prebuilt
+slot UKI for the target slot plus the loose kernel+initrd into the
+slot's `/boot`, copies the UKI onto the ESP with the per-deploy
+generation filename — and never runs ukify/objcopy (the host image
+carries neither; the CI runner keeps its own for emission). QEMU
+deploys from this exact tarball, so the verified bytes are the booted
+bytes.
+
+### Why root stays by-label (alpha.15 item-1 decision)
+
+The T2 failure looked like a label-resolution problem but was not:
+the udev readiness gate (`64-btrfs.rules`: `ID_BTRFS_READY==0` →
+`SYSTEMD_READY=0`) kills the device unit for ANY name form — by-label,
+by-uuid, or raw `/dev/vdXn` — because the gate keys on the btrfs
+filesystem (same FSID either way), never on the name. Switching to
+`root=UUID=` would move the same timeout to
+`dev-disk-by\x2duuid-....device` and fix nothing. The lift (our
+`65-dxp4800-btrfs-degraded.rules` forcing `SYSTEMD_READY=1` for our
+label only) must live where the ROOT MOUNT happens: the mkosi
+default-initrd, which is a separate sub-image that does NOT inherit
+the main skeleton trees (scope=local — proven by extracting the
+shipped UKI: image carries the rule, initrd lacks it). CI injects it
+there (see the /boot contract above), so QEMU T2/T3 (both lungs) is
+the proof.
 
 ## Image contents (thin host)
 
 Kernel (`linux-image-amd64`), systemd + networkd/resolved, systemd-boot
-(incl. `systemd-bless-boot` for A/B boot assessment) + `ukify`, `mdadm`,
+(incl. `systemd-bless-boot` for A/B boot assessment), `mdadm`,
 `btrfs-progs`, OpenZFS userspace (`zfsutils-linux`) with kernel modules
 built at image-build time (from `zfs-dkms` sources + headers as
 build-only inputs, like the `it87` module below — no compiler, dkms, or
 headers ship in the image; `WithRecommends=no` keeps the toolchain
-Recommends chain out), `binutils` (`objcopy`: the updater extracts
-`.initrd` from the bundled UKI on the main deploy path, and the deploying
-host IS this image once it runs — the alpha.7 gap), `zfs-zed` (the host
+Recommends chain out — and since alpha.15 item-5 no `ukify`/`binutils`
+either: the host installs CI-built slot UKIs verbatim, never
+rebuilding), `zfs-zed` (the host
 ZED; its zedlets ship in this image under site-services/notify/zedlets —
 the private site repo is data-only and holds no executable zedlets — plus an
 empty local `dxp4800-zfs-modules` stub providing the virtual

@@ -52,7 +52,11 @@ jobs:
   lint:
     name: lint and static checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Was 15: the gate now runs `cargo test --locked` (the Rust suites
+    # replaced the Python ones) and builds the debug bins its fixtures
+    # execute, on top of shellcheck/yamllint. Runners ship a stable
+    # toolchain; the gate fails loud if cargo is absent.
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -61,6 +65,22 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      # Review-1 item-15: warm the Rust build between runs without
+      # weakening the gate. Tag builds skip it (release artifacts must
+      # never consume a cache another ref could have poisoned), exactly
+      # like the apt/mkosi caches below.
+      - name: Restore cargo cache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          key: cargo-lint-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-lint-${{ runner.os }}-
       - name: Verify actions lockfile is current
         env:
           # gh-actions-lock resolves tags via the API; authenticate with the
@@ -80,6 +100,12 @@ jobs:
             gdisk parted mdadm dosfstools btrfs-progs efibootmgr \
             systemd-ukify binutils
           pip install --disable-pip-version-check yamllint
+          # The gate runs the Rust suites and builds the debug bins its
+          # fixtures execute (the Python suites and scripts are gone).
+          # Runners ship a stable toolchain; fail loud if it is missing
+          # instead of silently skipping the coverage.
+          cargo --version
+          rustc --version
       - name: Secret scan (gitleaks, checksum-verified)
         run: |
           cd /tmp
@@ -134,6 +160,18 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      - name: Restore cargo cache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          key: cargo-build-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-build-${{ runner.os }}-
       # Tag builds only: the tag name is the single source of truth for the
       # version. Overwrite IMAGE_VERSION in the workspace so build.sh, the
       # SBOM step and every artifact name pick it up untouched. Non-tag
@@ -224,12 +262,37 @@ jobs:
           # kmod provides the host depmod that indexes it (mkosi.finalize).
           # mdadm assembles the RAID1 ESP mirror in the md-bless QEMU test;
           # openssh-client drives the SSH login in the deployed-slot test.
+          # python3 is HOST-only for the build steps below (mkosi.finalize
+          # runs on the host, not in the image). The image itself carries
+          # no python3 (zfsutils-linux is repackaged locally without the
+          # Depends; see builder/build.sh and mkosi.conf).
           sudo apt-get update
           sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
             install -y debian-archive-keyring systemd-ukify \
             systemd-boot systemd-boot-efi mtools qemu-system-x86 ovmf zstd \
-            gcc make kmod mdadm openssh-client
+            gcc make kmod mdadm openssh-client python3
           sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Build Rust updater/tool binaries
+        # The updater path is Python-free (no Python services run anywhere):
+        # update.sh --emit-slot-ukis calls dxp4800-repack-initrd, and the
+        # image stages the site/notify/gate binaries below (builder
+        # copies them from rust/target/release into the payload). Pinned
+        # versions (=X.Y.Z, verified on crates.io) + committed Cargo.lock
+        # make every build resolve identically; --locked fails loud on
+        # lock drift instead of silently resolving newer.
+        run: |
+          cargo --version
+          cargo build --release --locked --manifest-path rust/Cargo.toml
+          echo "${GITHUB_WORKSPACE}/rust/target/release" >> "${GITHUB_PATH}"
+          # Assert the exact set the image/build stages need, fail loud
+          # on any missing one (a silent gap only surfaces inside mkosi).
+          for bin in dxp4800-site-converge dxp4800-site-fetch dxp4800-json \
+                     dxp4800-repack-initrd dxp4800-check-image-prereqs \
+                     dxp4800-sbom-generate gate-watch notify-send gmail-auth; do
+            [[ -x "rust/target/release/${bin}" ]] \
+              || { echo "error: missing release bin ${bin}" >&2; exit 1; }
+            echo "built: ${bin}"
+          done
       - name: Build disk + tar artifacts
         env:
           MKOSI_CACHE_DIR: ${{ github.workspace }}/mkosi-cache
@@ -242,6 +305,51 @@ jobs:
           # mkosi cache, which actions/cache saves as the runner user) back.
           sudo chown -R "$(id -u):$(id -g)" out/ mkosi-cache/ 2>/dev/null || \
             sudo chown -R "$(id -u):$(id -g)" out/
+      - name: Build slot UKIs and complete the tarball (alpha.15 item-5)
+        # CI builds the per-slot UKIs from the tarball's kernel+initrd
+        # (update.sh --emit-slot-ukis: same cmdline/osrel code the old
+        # host build used, now frozen at CI time) and inserts them plus
+        # the loose initrd into the tarball — the host verifies the
+        # tarball checksum and copies, never rebuilds. The initrd is
+        # repacked with the initrd-only files (btrfs gate lift, unmanned
+        # emergency reboot, sr blacklist) that the mkosi default-initrd
+        # sub-image cannot inherit from the main skeleton (scope=local).
+        # QEMU deploys from this exact tarball, so the verified bytes are
+        # the booted bytes.
+        # Ownership discipline (thin-image invariant): the tarball tree is
+        # root-owned throughout (mkosi builds as root). The edit below
+        # runs as root so extraction preserves owners and the repack
+        # records root ownership — a runner-owned tree breaks sshd
+        # StrictModes on every path (/ must be root-owned) and strips
+        # setuid bits. Artifacts return to the runner user afterwards.
+        run: |
+          set -euo pipefail
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          command -v ukify >/dev/null || sudo apt-get install -y systemd-ukify
+          command -v objcopy >/dev/null || sudo apt-get install -y binutils
+          ./updater/update.sh --image "${TARBALL}" --emit-slot-ukis /tmp/slot-ukis
+          ls -l /tmp/slot-ukis/
+          [[ -s /tmp/slot-ukis/dxp4800-slot-a.efi && -s /tmp/slot-ukis/dxp4800-slot-b.efi ]] \
+            || { echo "error: slot UKI emission failed" >&2; exit 1; }
+          ls /tmp/slot-ukis/initrd.img-* >/dev/null \
+            || { echo "error: loose initrd not emitted" >&2; exit 1; }
+          sudo chown -R root:root /tmp/slot-ukis
+          sudo mkdir -p /tmp/tarball-edit && sudo rm -rf /tmp/tarball-edit
+          sudo mkdir -p /tmp/tarball-edit
+          sudo tar -xzf "${TARBALL}" -C /tmp/tarball-edit
+          sudo mkdir -p /tmp/tarball-edit/boot/EFI/Linux
+          sudo cp /tmp/slot-ukis/dxp4800-slot-a.efi /tmp/slot-ukis/dxp4800-slot-b.efi \
+            /tmp/tarball-edit/boot/EFI/Linux/
+          sudo cp /tmp/slot-ukis/initrd.img-* /tmp/tarball-edit/boot/
+          (cd /tmp/tarball-edit && sudo tar -czf "${GITHUB_WORKSPACE}/out/$(basename "${TARBALL}").new" ./)
+          sudo mv "${GITHUB_WORKSPACE}/out/$(basename "${TARBALL}").new" "${TARBALL}"
+          sudo chown -R "$(id -u):$(id -g)" "${GITHUB_WORKSPACE}/out" /tmp/slot-ukis
+          sudo rm -rf /tmp/tarball-edit
+          tar -tzf "${TARBALL}" | grep -E "boot/EFI/Linux/dxp4800-slot-[ab]\.efi|boot/initrd\.img-" \
+            || { echo "error: slot UKIs / loose initrd missing after insert" >&2; exit 1; }
+          echo "tarball completed with CI-built slot UKIs + loose initrd"
       - name: Checksums
         # Hash exactly the release/handoff set: mkosi also emits split UKI
         # artifacts (.efi/.initrd/.vmlinuz) and a convenience symlink that
@@ -265,6 +373,48 @@ jobs:
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
           tar tzf "${TARBALL}" > /tmp/tar-list.txt
           echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
+      - name: Assert no Python interpreter in the image (repackaged zfsutils)
+        # Review3 item-2, review4 item-4, review5 item-5: zfsutils-linux is
+        # repackaged locally (builder/build.sh, Packages.gz InRelease-checked,
+        # stanza SHA256/MD5/size-verified) without the `python3` Depends and
+        # without the four optional stats helpers
+        # (arcstat/dbufstat/arc_summary/zilstat). Core zfs/zpool/zdb need no
+        # python (link + strings proof at repack time). Assert no python*
+        # interpreter file anywhere, no python lib tree, no helper basenames,
+        # no staged .py/.pyc service; prove core ZFS tools stay.
+        run: |
+          set -euo pipefail
+          if grep -E '^\./usr/bin/python3?(\.[0-9]+)?$|^\./usr/bin/python$' /tmp/tar-list.txt; then
+            echo "error: python* interpreter present in the image (repack failed?)" >&2
+            exit 1
+          fi
+          if grep -E '^\./usr/lib/python3?|^\./usr/lib/python' /tmp/tar-list.txt; then
+            echo "error: python lib tree present in the image (repack failed?)" >&2
+            exit 1
+          fi
+          if grep -E '(^|/)python[0-9.]*$' /tmp/tar-list.txt; then
+            echo "error: python-named file present in the image (repack failed?)" >&2
+            exit 1
+          fi
+          for helper in arcstat dbufstat arc_summary zilstat; do
+            if grep -E "(^|/)${helper}$" /tmp/tar-list.txt; then
+              echo "error: python stats helper ${helper} present after repack" >&2
+              exit 1
+            fi
+          done
+          if grep -E '^\./usr/(libexec/dxp4800|share/dxp4800)/.*\.py[c]?$' /tmp/tar-list.txt; then
+            echo "error: staged .py/.pyc service in the image (Rust binaries only)" >&2
+            exit 1
+          fi
+          if grep -E '\.pyc$' /tmp/tar-list.txt | grep -E '^\./usr/'; then
+            echo "error: staged .pyc bytecode in /usr (repack failed?)" >&2
+            exit 1
+          fi
+          for tool in ./usr/sbin/zfs ./usr/sbin/zpool ./usr/sbin/zdb; do
+            grep -qx "${tool}" /tmp/tar-list.txt \
+              || { echo "error: missing core ZFS tool ${tool} after repack" >&2; exit 1; }
+          done
+          echo "no python*, no stats helpers, no staged .py/.pyc; core zfs/zpool/zdb present"
       - name: Verify it87 sensor module in tarball
         # The tarball is the deployment payload: prove the image kernel
         # carries the pinned sensor module with depmod metadata, in exactly
@@ -361,8 +511,9 @@ jobs:
         # util-linux disk tools plus zpool: all of them must ship in the
         # host image (physical-layer storage work is the host's job, not a
         # container's). Package sources: hdparm (hdparm), sgdisk (gdisk),
-        # partprobe (parted), zpool (zfsutils-linux), lsblk/blkid/blockdev
-        # (util-linux, via the systemd dependency chain).
+        # fdisk/sfdisk (fdisk; alpha.15 item-3 — disk exchange must complete
+        # on the host), partprobe (parted), zpool (zfsutils-linux),
+        # lsblk/blkid/blockdev (util-linux, via the systemd dependency chain).
         # objcopy (binutils) is the updater's main-path .initrd extraction
         # (alpha.7: the image lacked it while the deploying host had it, so
         # nothing failed until the next deploy ran FROM the new host); zed
@@ -383,12 +534,18 @@ jobs:
           TARBALL="${tars[0]}"
           [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
           # Shared listing (review 6, item-8) — see "List tarball contents once".
-          for f in usr/sbin/hdparm usr/sbin/sgdisk usr/sbin/partprobe \
+          for f in usr/sbin/hdparm usr/sbin/sgdisk usr/sbin/fdisk usr/sbin/sfdisk \
+                   usr/sbin/partprobe \
                    usr/sbin/zpool usr/bin/lsblk usr/sbin/blkid usr/sbin/blockdev \
-                   usr/bin/objcopy usr/sbin/zed usr/lib/systemd/systemd-logind \
-                   usr/sbin/zgenhostid usr/bin/openssl usr/bin/python3 \
+                   usr/sbin/zed usr/lib/systemd/systemd-logind \
+                   usr/sbin/zgenhostid usr/bin/openssl \
                    usr/bin/sops \
                    usr/bin/tar \
+                   usr/libexec/dxp4800/site/dxp4800-site-converge \
+                   usr/libexec/dxp4800/site/dxp4800-site-fetch \
+                   usr/libexec/dxp4800/dxp4800-json \
+                   usr/libexec/dxp4800/gate-watch \
+                   usr/libexec/dxp4800/notify-send \
                    etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf \
                    etc/systemd/system/zfs-import-cache.service \
                    etc/systemd/system/zfs-import-scan.service; do
@@ -397,12 +554,55 @@ jobs:
             else
               echo "error: ${f} missing from ${TARBALL}" >&2
               echo "--- storage-tool entries actually in the tarball: ---" >&2
-              TOOL_RE='hdparm|sgdisk|partprobe|zpool|lsblk|blkid|blockdev|objcopy|/zed$|systemd-logind|zgenhostid|zfs-import'
+              TOOL_RE='hdparm|sgdisk|fdisk|sfdisk|partprobe|zpool|lsblk|blkid|blockdev|/zed$|systemd-logind|zgenhostid|zfs-import'
               grep -E "${TOOL_RE}" /tmp/tar-list.txt >&2 || echo "(none)" >&2
               exit 1
             fi
           done
           echo "host operational tool set complete in ${TARBALL}"
+          # Alpha.15 item-5: the host never rebuilds UKIs — ukify and
+          # objcopy must NOT ship (the CI runner keeps its own for
+          # --emit-slot-ukis; the updater has no objcopy fallback). The
+          # interpreter may remain only because zfsutils-linux hard-depends
+          # on it; the updater path itself is compiled Rust.
+          for f in usr/bin/ukify usr/bin/objcopy; do
+            if grep -qE "(^|\./)${f}$" /tmp/tar-list.txt; then
+              echo "error: ${f} ships in ${TARBALL} (must not: item-5 thin host)" >&2
+              exit 1
+            fi
+          done
+          echo "thin host verified: no ukify, no objcopy in ${TARBALL}"
+          # Alpha.15 item-5 /boot contract: the tarball carries the
+          # CI-built per-slot UKIs and the loose initrd the deploy
+          # installs verbatim (verified by the tarball checksum).
+          for f in boot/EFI/Linux/dxp4800-slot-a.efi boot/EFI/Linux/dxp4800-slot-b.efi; do
+            grep -qE "(^|\./)${f}$" /tmp/tar-list.txt \
+              || { echo "error: CI-built ${f} missing from ${TARBALL}" >&2; exit 1; }
+            echo "CI-built slot UKI present: ${f}"
+          done
+          grep -qE '(^|\./)boot/initrd\.img-' /tmp/tar-list.txt \
+            || { echo "error: loose boot/initrd.img-* missing from ${TARBALL}" >&2; exit 1; }
+          echo "loose slot initrd present in ${TARBALL}"
+      - name: Verify Intel i915 firmware (alpha.15)
+        # The N100 iGPU needs GuC + DMC (+HuC for QSV) from
+        # firmware-intel-graphics; without them i915 wedges on init.
+        # Filenames carry firmware revisions (adlp_dmc_ver2_*.bin), so
+        # the check is prefix-based, not version-pinned: at least one
+        # Alder Lake-P GuC and one DMC blob must ship. Init success and
+        # QSV stay hardware acceptance (QEMU has no Intel GPU).
+        # Capture-then-test (never a live pipe into grep -c: SIGPIPE
+        # under pipefail reads as failure, cf. the SC2337 ban).
+        run: |
+          set -euo pipefail
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in out/" >&2; exit 1; }
+          GUC_N="$(grep -cE '(^|/)lib/firmware/i915/adlp.*guc' /tmp/tar-list.txt || true)"
+          DMC_N="$(grep -cE '(^|/)lib/firmware/i915/adlp.*dmc' /tmp/tar-list.txt || true)"
+          echo "adlp GuC blobs: ${GUC_N}, adlp DMC blobs: ${DMC_N}"
+          [[ "${GUC_N}" -ge 1 ]] || { echo "error: no adlp GuC firmware in ${TARBALL}" >&2; exit 1; }
+          [[ "${DMC_N}" -ge 1 ]] || { echo "error: no adlp DMC firmware in ${TARBALL}" >&2; exit 1; }
+          echo "i915 adlp firmware present in ${TARBALL}"
       - name: Verify staged sops decryptor executes (alpha.14)
         # The image carries the pinned upstream sops binary (Debian ships
         # no sops package): prove the SHIPPED bytes execute and report the
@@ -488,17 +688,17 @@ jobs:
           fi
           echo "zfs.ko present for kernel ${ZFSKVER} and indexed in modules.dep"
       - name: Verify no toolchain in image manifest
-        # The thin-host guarantee: no compiler, dkms, headers or packaging
-        # tools in the final image (they live in BuildPackages only, for
-        # mkosi.build). Fails the build if any banned package — or the
-        # zfs-dkms re-pull via the zfsutils-linux Recommends
+        # The thin-host guarantee: no compiler, dkms, headers, packaging
+        # tools, ukify or objcopy in the final image (they live in
+        # BuildPackages only, for mkosi.build, or on the CI runner for
+        # --emit-slot-ukis). Fails the build if any banned package — or
+        # the zfs-dkms re-pull via the zfsutils-linux Recommends
         # (zfs-modules | zfs-dkms) — lands in the payload tree.
-        # binutils is NOT banned: the updater extracts .initrd from the
-        # bundled UKI with objcopy on the main deploy path, and the
-        # deploying host IS this image once it runs (alpha.7 field lesson).
-        # One exception: gcc-<ver>-base is a hard dependency of libstdc++6 /
-        # libgcc-s1 (a metadata stub, not a compiler), so it stays; the
-        # tarball binary check below proves no compiler frontend ships.
+        # (Alpha.15 item-5: ukify/objcopy joined the ban — the host never
+        # rebuilds UKIs. One exception: gcc-<ver>-base is a hard
+        # dependency of libstdc++6 / libgcc-s1 (a metadata stub, not a
+        # compiler), so it stays; the tarball binary check below proves
+        # no compiler frontend ships.)
         run: |
           set -euo pipefail
           MANIFEST="out/manifest-tar.json"
@@ -508,7 +708,7 @@ jobs:
           python3 - "${MANIFEST}" <<'EOF'
           import json, re, sys
           banned = re.compile(
-              r'^(gcc|g\+\+|cpp|dkms|dpkg-dev|make|patch)(-.+)?$'
+              r'^(gcc|g\+\+|cpp|dkms|dpkg-dev|make|patch|binutils|systemd-ukify)(-.+)?$'
               r'|^linux-headers|^zfs-dkms$'
           )
           # Hard runtime stub (libstdc++6/libgcc-s1 depend on it), no
@@ -554,7 +754,7 @@ jobs:
         # Alpha.11: openssl rides along too (private GitHub-App helper signs
         # JWT with the openssl CLI; the helper lives in the site repo, the
         # crypto CLI is the host's job).
-        # tools/check-image-prereqs.py is also run
+        # dxp4800-check-image-prereqs (the Rust port) is also run
         # with fixture manifests in the static gate (positive + negative).
         run: |
           set -euo pipefail
@@ -562,7 +762,7 @@ jobs:
           if [[ ! -f "${MANIFEST}" ]]; then MANIFEST="out/manifest-disk.json"; fi
           [[ -f "${MANIFEST}" ]] || { echo "error: no per-format package manifest in out/" >&2; exit 1; }
           echo "manifest: ${MANIFEST}"
-          python3 tools/check-image-prereqs.py --manifest "${MANIFEST}" \
+          dxp4800-check-image-prereqs --manifest "${MANIFEST}" \
             --expect zfs-zed --expect locales --expect openssl updater/update.sh
       - name: Generate SPDX SBOM
         run: |
@@ -576,25 +776,23 @@ jobs:
           test -f "${MANIFEST}"
           VERSION="$(grep -E '^IMAGE_VERSION=' builder/version.conf | cut -d= -f2)"
           CHECKSUM="$(sha256sum out/dxp4800-host_*.raw | head -n 1 | cut -d' ' -f1)"
-          python3 tools/sbom-generate.py --manifest "${MANIFEST}" \
+          dxp4800-sbom-generate --manifest "${MANIFEST}" \
             --image-version "${VERSION}" --image-checksum "${CHECKSUM}" \
             --output "out/sbom-${VERSION}.spdx.json"
           sed -i "s/1970-01-01T00:00:00Z/$(date -u +%Y-%m-%dT%H:%M:%SZ)/" "out/sbom-${VERSION}.spdx.json"
           python3 -c "import json; json.load(open('out/sbom-${VERSION}.spdx.json')); print('SBOM JSON valid')"
       - name: Updater slot-apply test on current tarball
         # The deploy path the hardware bug came from: apply update.sh to the
-        # just-built tarball (current /boot layout, no loose initrd) and
-        # prove a slot UKI is generated. Runs on a loop-mounted btrfs file
+        # just-built tarball (current /boot layout: loose kernel+initrd and
+        # CI-built slot UKIs) and prove the prebuilt slot UKI is installed
+        # with a generation-ordered name. Runs on a loop-mounted btrfs file
         # plus a scratch ESP directory; the original artifacts stay untouched
         # (re-verified by SHA256SUMS at publish time).
-        # NOTE on the alpha.7 objcopy gap: this test deploys FROM the CI
-        # host, so host objcopy legitimately satisfies the updater's require
-        # gate here (same as a rescue stick on hardware). It can therefore
-        # never prove the IMAGE ships objcopy — the manifest step and the
-        # tarball tool step above are that proof. Keep the host fallback
-        # below for what it is (host tooling), not an image assertion.
         run: |
           set -euo pipefail
+          # Host objcopy stays for TEST-side inspection only (.osrel
+          # read-back below): the deploy itself never runs it anymore
+          # (alpha.15 item-5 — the host installs CI-built bytes).
           command -v objcopy >/dev/null || { sudo apt-get update && sudo apt-get install -y binutils; }
           command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing" >&2; exit 1; }
           tars=(out/dxp4800-host_*.tar.gz)
@@ -641,7 +839,7 @@ jobs:
           if grep -q '^default' "${ESPDIR}/loader/loader.conf"; then
             echo "error: loader.conf pins a default (fallback would loop on a bad slot)" >&2; exit 1;
           fi
-          echo "slot UKI generated from current tarball:"
+          echo "slot UKI installed from CI-built bytes:"
           ls -l "${ESPDIR}/EFI/Linux/"
           # Item 1: every fstab mountpoint must exist in the deployed slot
           # (a missing /persist broke SSH + firstboot on hardware while the
@@ -693,19 +891,16 @@ jobs:
         run: |
           set -euo pipefail
           command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing" >&2; exit 1; }
-          FIX="$(mktemp -d)"; mkdir -p "${FIX}/boot" "${FIX}/etc"
-          # Real kernel + bundled UKI from the just-built tarball: ukify
-          # scrapes the kernel version off --linux (a fake blob dies with
-          # "unknown file format"), and the updater takes the
-          # objcopy-from-bundled-UKI initrd path (no loose initrd ships).
-          tars=(out/dxp4800-host_*.tar.gz)
-          TARBALL="${tars[0]}"
-          # Shared listing (review 6, item-8) — see "List tarball contents once".
-          KFILE="$(grep -E '(^|\./)boot/vmlinuz-' /tmp/tar-list.txt | head -n 1)"
-          EFILE="$(grep -E '(^|\./)boot/EFI/Linux/dxp4800-host-.*\.efi$' /tmp/tar-list.txt | head -n 1)"
-          [[ -n "${KFILE}" && -n "${EFILE}" ]] \
-            || { echo "error: no kernel + bundled UKI in ${TARBALL}" >&2; exit 1; }
-          tar -xzf "${TARBALL}" -C "${FIX}" "${KFILE}" "${EFILE}"
+          FIX="$(mktemp -d)"; mkdir -p "${FIX}/boot" "${FIX}/boot/EFI/Linux" "${FIX}/etc"
+          # Minimal fixture tarball in the CURRENT /boot contract
+          # (alpha.15 item-5): loose kernel + loose initrd + CI-built
+          # slot UKIs (fake bytes — the updater verifies presence and
+          # copies, never parses; the real bytes are proven by the
+          # slot-apply test above and every QEMU deploy).
+          echo kernel > "${FIX}/boot/vmlinuz-6.12.0-test"
+          echo initrd > "${FIX}/boot/initrd.img-6.12.0-test"
+          echo slotuki > "${FIX}/boot/EFI/Linux/dxp4800-slot-a.efi"
+          echo slotuki > "${FIX}/boot/EFI/Linux/dxp4800-slot-b.efi"
           # Minimal fstab: the updater guarantees every listed mountpoint
           # exists in the slot (and refuses a slot without fstab).
           printf 'LABEL=dxp4800-root  /persist  btrfs  defaults  0  0\n' > "${FIX}/etc/fstab"
@@ -998,6 +1193,115 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           name: qemu-serial-deployed
+          path: qemu-artifacts/
+          retention-days: 14
+  qemu-degraded-root:
+    name: QEMU single-lung root boot (T2/T3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-host-release
+          path: artifacts
+      - name: Prepare apt cache directory
+        # Runner-owned dir (not /var/cache): a /var/cache save fails on the
+        # root-owned partial/ subdir the install creates.
+        run: mkdir -p "${HOME}/.cache/apt-archives"
+      - name: Restore apt package cache
+        # Release safety (zizmor cache-poisoning): tag builds publish from
+        # these artifacts, so they never touch a cache another ref could have
+        # written. The step-level `if:` skips the step entirely on tags at
+        # runtime; the `lookup-only` expression is the audit's model of the
+        # same rule (it only understands the action input, not step
+        # conditions): on a tag push it evaluates to true, i.e. caching
+        # disabled. On branches/PRs it is false and the cache works normally.
+        # Static key (bump v1 when a package list changes): hashing this
+        # file would bust the cache on every CI comment/timeout tweak.
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.cache/apt-archives
+          key: apt-debs-${{ runner.os }}-v1
+          restore-keys: |
+            apt-debs-${{ runner.os }}-
+      - name: Install QEMU test dependencies
+        # Minimal set for the degraded-root harness: qemu+ovmf to boot,
+        # fdisk (sfdisk) to partition, btrfs-progs + dosfstools (mkfs.vfat)
+        # for the two-disk RAID1 setup, openssh-client for the admin-login
+        # proofs, systemd-boot-efi for the bootloader binaries the harness
+        # copies onto both ESP members, systemd-ukify + binutils (objcopy)
+        # because update.sh builds the slot UKI on the host, python3 for
+        # guest-state parsing. .debs land in the runner-owned cache dir
+        # (cached across runs); re-chown afterwards so the tar-as-runner
+        # save can read them.
+        run: |
+          sudo apt-get update
+          sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" \
+            install -y qemu-system-x86 ovmf fdisk btrfs-progs \
+            dosfstools openssh-client systemd-ukify systemd-boot-efi \
+            binutils python3
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives"
+      - name: Enable KVM for the runner user
+        # amd64 runners CAN do KVM, but the runner user is outside the kvm
+        # group (/dev/kvm is root:kvm 0660), so the harness silently falls
+        # back to TCG. Install the 99-kvm4all udev rule (MODE 0666 with
+        # OPTIONS+="static_node=kvm", cf. randax/talos-box#74) and FAIL FAST
+        # when /dev/kvm stays unwritable — a silent TCG fallback would
+        # re-inflate CI time without anyone noticing (no workflow edit can
+        # compensate for missing acceleration).
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          # trigger is async: wait until the rule has been applied to the
+          # node before asserting writability (without this, test -w races
+          # the re-created 0666 node and fails on the stale 0660).
+          sudo udevadm settle --timeout=60 || true
+          test -w /dev/kvm || {
+            echo "error: /dev/kvm not writable after 99-kvm4all rule" >&2
+            ls -la /dev/kvm 2>&1 || true
+            exit 1
+          }
+          echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: QEMU single-lung root boot (T2/T3)
+        # Alpha.15 item-1: two-disk btrfs-RAID1 root, then boot with each
+        # disk alone (plus a partitionless witness disk, the T2 shape).
+        # Proves unmanned completion, SSH reachability, the degraded mount
+        # option, and the limping-mirror read-back per side, plus the
+        # emergency side (unmountable root reboots unmanned). Boots six
+        # guests (control + lung-a + lung-b + emergency + a forced
+        # initrd-emergency debug entry that isolates drop-in loading
+        # from the device-timeout path + a debug-logged timeout-path
+        # entry that records the manager's drop-in handling); the
+        # download stays untouched (re-verified by SHA256SUMS at
+        # publish time).
+        env:
+          QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts
+        run: |
+          mkdir -p "${QEMU_ARTIFACT_DIR}"
+          tars=(artifacts/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] || { echo "error: no dxp4800-host_*.tar.gz in artifacts/" >&2; exit 1; }
+          grep ' dxp4800-host_.*\.tar\.gz$' artifacts/SHA256SUMS > /tmp/degraded-tar.sums \
+            || { echo "error: no tarball entry in artifacts/SHA256SUMS" >&2; exit 1; }
+          echo "testing single-lung root boot from ${TARBALL}"
+          ./tests/qemu-degraded-root-test.sh --tar "${TARBALL}" \
+            --sha256 /tmp/degraded-tar.sums --side both --timeout 480
+          rm -f /tmp/degraded-tar.sums
+      - name: Upload QEMU serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: qemu-serial-degraded-root
           path: qemu-artifacts/
           retention-days: 14
   qemu-hostid:
@@ -1420,7 +1724,9 @@ jobs:
       - name: Install QEMU test dependencies
         # GitOps loop harness: boot + partition + btrfs/vfat setup + SSH/SCP
         # probes, update.sh slot deploy (systemd-ukify + bootloader
-        # binaries), plus python3-yaml for the host-side converge runs.
+        # binaries), plus python3 + python3-yaml for RUNNER-side receipt
+        # parsing and YAML fixture mutation (the host/guest converger is
+        # the compiled Rust binary and the guest image carries no python).
         # No mdadm (plain-partition disk).
         run: |
           sudo apt-get update
@@ -1451,6 +1757,13 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Build Rust host converge binary
+        # The harnesses run the REAL converger on the host (the image
+        # ships the same code as /usr/libexec/dxp4800/site/*); it is a
+        # Rust binary now, so the job builds it before booting QEMU.
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          test -x rust/target/debug/dxp4800-site-converge
       - name: QEMU GitOps loop acceptance test
         # Alpha.14 acceptance: the REAL converge/generate/early-boot code
         # (no stubs in the boot path) through scenarios 1..9 —
@@ -1534,6 +1847,13 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Build Rust host converge binary
+        # The harnesses run the REAL converger on the host (the image
+        # ships the same code as /usr/libexec/dxp4800/site/*); it is a
+        # Rust binary now, so the job builds it before booting QEMU.
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          test -x rust/target/debug/dxp4800-site-converge
       - name: QEMU GitOps recovery scenario 9a (gate fail + repair) test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9a
@@ -1613,6 +1933,13 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Build Rust host converge binary
+        # The harnesses run the REAL converger on the host (the image
+        # ships the same code as /usr/libexec/dxp4800/site/*); it is a
+        # Rust binary now, so the job builds it before booting QEMU.
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          test -x rust/target/debug/dxp4800-site-converge
       - name: QEMU GitOps recovery scenario 9b (counted fallback) test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9b
@@ -1691,6 +2018,13 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Build Rust host converge binary
+        # The harnesses run the REAL converger on the host (the image
+        # ships the same code as /usr/libexec/dxp4800/site/*); it is a
+        # Rust binary now, so the job builds it before booting QEMU.
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          test -x rust/target/debug/dxp4800-site-converge
       - name: QEMU GitOps 9c unattended fallback test
         env:
           QEMU_ARTIFACT_DIR: ${{ github.workspace }}/qemu-artifacts-9c
@@ -1729,6 +2063,7 @@ jobs:
       - build
       - qemu-boot-md
       - qemu-deployed
+      - qemu-degraded-root
       - qemu-hostid
       - qemu-gitops
       - qemu-gitops-9a
@@ -1810,7 +2145,18 @@ jobs:
           # handoff itself was already verified against the build-time file).
           # OS assets only (alpha.13): tool images ship via GHCR, never
           # as Release tarballs (no combined SHA256SUMS coupling).
-          FILES=( "${TARBALL}" "${SBOM}" "manifest-${VERSION}.json" )
+          # Alpha.15 item-5: the CI-built slot UKIs ship as standalone
+          # assets too (same bytes as inside the tarball — audit/diff
+          # without unpacking 500 MB).
+          tar -xzf "dist/${TARBALL}" -C dist/ ./boot/EFI/Linux/dxp4800-slot-a.efi \
+            || { echo "error: cannot extract slot-a UKI from tarball" >&2; exit 1; }
+          tar -xzf "dist/${TARBALL}" -C dist/ ./boot/EFI/Linux/dxp4800-slot-b.efi \
+            || { echo "error: cannot extract slot-b UKI from tarball" >&2; exit 1; }
+          mv "dist/boot/EFI/Linux/dxp4800-slot-a.efi" "dist/dxp4800-slot-a_${VERSION}.efi"
+          mv "dist/boot/EFI/Linux/dxp4800-slot-b.efi" "dist/dxp4800-slot-b_${VERSION}.efi"
+          rm -rf dist/boot
+          FILES=( "${TARBALL}" "dxp4800-slot-a_${VERSION}.efi"
+            "dxp4800-slot-b_${VERSION}.efi" "${SBOM}" "manifest-${VERSION}.json" )
           if [[ "${SKIP_RAW}" != "true" ]]; then FILES+=( "${RAWZST}" ); fi
           (cd dist && sha256sum "${FILES[@]}" > SHA256SUMS && cat SHA256SUMS)
           TARBALL_SHA="$(awk '$2 ~ /\.tar\.gz$/ {print $1}' dist/SHA256SUMS | head -n 1)"
@@ -1845,6 +2191,9 @@ jobs:
 
           - \`dxp4800-host_${VERSION}.tar.gz\` — slot deployment payload
             (the updater input; plain \`.tar\` stays accepted)
+          - \`dxp4800-slot-a_${VERSION}.efi\`, \`dxp4800-slot-b_${VERSION}.efi\` —
+            CI-built per-slot UKIs (byte-identical to the tarball's
+            \`boot/EFI/Linux/\` copies; the updater installs these bytes verbatim)
           - Tool images (smart / iscsi / borg) ship via GHCR
             (\`ghcr.io/chalharu/dxp4800-<app>:<app-version>\`, digest-pinned
             in site.yaml); this Release carries no tool tarballs
@@ -1867,6 +2216,8 @@ jobs:
           VERSION="${VERSION:?VERSION not set by tag check}"
           ASSETS=(
             "dist/dxp4800-host_${VERSION}.tar.gz"
+            "dist/dxp4800-slot-a_${VERSION}.efi"
+            "dist/dxp4800-slot-b_${VERSION}.efi"
             dist/SHA256SUMS
             "dist/sbom-${VERSION}.spdx.json"
             "dist/manifest-${VERSION}.json"

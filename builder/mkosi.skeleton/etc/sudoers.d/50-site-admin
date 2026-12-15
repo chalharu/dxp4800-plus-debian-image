@@ -1,7 +1,7 @@
 # DXP4800 site admin (GitOps userdb identity, fixed UID 1600).
 #
 # Uid-based, not name-based: system.admin.user is site-configurable, but
-# the UID is the fixed contract (SITE_ADMIN_UID in updater/site_generate.py),
+# the UID is the fixed contract (SITE_ADMIN_UID in rust/dxp4800-site generate.rs),
 # so this rule survives renames and resolves without consulting NSS at
 # all. Root itself stays locked with no key; only UID 1600 — the sole
 # userdb identity provisioned by the converged generation — holds this

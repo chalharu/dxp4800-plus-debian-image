@@ -1,0 +1,1824 @@
+//! Site converger (Rust port of `updater/site_converge.py`).
+//!
+//! Usage: dxp4800-site-converge --config <site.yaml> [--dry-run]
+//!
+//! Only the config location is an argument; every site value comes from
+//! the YAML. Environment overrides exist for tests and fixed host paths
+//! (gated by DXP4800_ALLOW_ENV=1 exactly like the Python tool).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use regex::Regex;
+use serde_json::{Map, Value};
+
+mod base;
+mod tz;
+use base::*;
+pub use base::{prune_oldest_first, store_usage_percent, write_back_base_pin};
+pub use tz::*;
+
+pub const PAUSE_FILE: &str = "dxp4800-converge.pause";
+pub const DECLARATION_FILE: &str = "declaration.sha";
+pub const APPS_FILE: &str = "apps.json";
+pub const PENDING_BASE_FILE: &str = "pending-base.json";
+pub const REJECTED_BASE_FILE: &str = "rejected-base.json";
+pub const MOUNTPOINTS_APPLIED_FILE: &str = "mountpoints-applied.json";
+pub const TZ_REZONE_PENDING_FILE: &str = "tz-rezone-pending.json";
+pub const NTLM_NOTIFY_FAILED_FILE: &str = "ntlm-notify-failed.json";
+
+pub const TZ_STATIC_WALLCLOCK_TIMERS: &[&str] = &[
+    "zfs-snapshot-hourly.timer",
+    "zfs-snapshot-daily.timer",
+    "zfs-snapshot-weekly.timer",
+    "zfs-snapshot-monthly.timer",
+    "monthly-report.timer",
+    "dxp4800-led.timer",
+];
+
+pub const TZ_MONOTONIC_ONLY_TIMERS: &[(&str, &str)] = &[
+    (
+        "dxp4800-tempmon.timer",
+        "OnBootSec/OnUnitActiveSec only, no OnCalendar: monotonic clock, TZ-independent",
+    ),
+    (
+        "systemd-tmpfiles-clean.timer",
+        "OnBootSec=15min + OnUnitActiveSec=1d, no OnCalendar: monotonic, TZ-independent (statically enabled via the vendor /usr/lib wants link, needs no re-arm)",
+    ),
+];
+
+// Distro-bundled (Debian package) wall-clock timers as re-zone TARGETS.
+// mkosi runs `systemctl preset-all` at build time, and the build gate
+// enforces this list against the real built tree post preset-all.
+pub const TZ_DISTRO_WALLCLOCK_TARGETS: &[&str] = &[
+    "fstrim.timer",
+    "dpkg-db-backup.timer",
+    "e2scrub_all.timer",
+    "apt-daily.timer",
+    "apt-daily-upgrade.timer",
+    // mdadm (image package): monthly array scrub + daily continuation.
+    // Installed WantedBy=mdmonitor.service (NOT timers.target) with
+    // Also=mdcheck_continue.timer — the *.wants-wide scan covers the
+    // mdmonitor.service.wants path that a timers.target-only scan
+    // would miss.
+    "mdcheck_start.timer",
+    "mdcheck_continue.timer",
+    "mdmonitor-oneshot.timer",
+    "podman-auto-update.timer",
+];
+
+pub const TZ_DISTRO_WALLCLOCK_KNOWN: &[(&str, &str)] = &[
+    (
+        "zfs-scrub-weekly@.timer",
+        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime discovery",
+    ),
+    (
+        "zfs-scrub-monthly@.timer",
+        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime discovery",
+    ),
+    (
+        "zfs-trim-weekly@.timer",
+        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime discovery",
+    ),
+    (
+        "zfs-trim-monthly@.timer",
+        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime discovery",
+    ),
+    (
+        "mdadm-last-resort@.timer",
+        "mdadm companion template: no instance enabled by default; an enabled instance is nudged via runtime discovery",
+    ),
+    (
+        "logrotate.timer",
+        "carrier (logrotate) not in the image package set: absent",
+    ),
+    (
+        "man-db.timer",
+        "carrier (man-db) not in the image package set: absent",
+    ),
+    (
+        "btrfs-scrub.timer",
+        "carrier (btrfsmaintenance) not in the image package set: absent",
+    ),
+    (
+        "btrfs-balance.timer",
+        "carrier (btrfsmaintenance) not in the image package set: absent",
+    ),
+    (
+        "btrfs-defrag.timer",
+        "carrier (btrfsmaintenance) not in the image package set: absent",
+    ),
+    (
+        "btrfs-trim.timer",
+        "carrier (btrfsmaintenance) not in the image package set: absent",
+    ),
+];
+
+pub const TZ_TIMER_CARRIERS: &[(&str, &str)] = &[
+    ("fstrim.timer", "util-linux"),
+    ("dpkg-db-backup.timer", "dpkg"),
+    ("e2scrub_all.timer", "e2fsprogs"),
+    ("apt-daily.timer", "apt"),
+    ("apt-daily-upgrade.timer", "apt"),
+    ("mdcheck_start.timer", "mdadm"),
+    ("mdcheck_continue.timer", "mdadm"),
+    ("mdmonitor-oneshot.timer", "mdadm"),
+    ("mdadm-last-resort@.timer", "mdadm"),
+    ("podman-auto-update.timer", "podman"),
+    ("zfs-scrub-weekly@.timer", "zfsutils-linux"),
+    ("zfs-scrub-monthly@.timer", "zfsutils-linux"),
+    ("zfs-trim-weekly@.timer", "zfsutils-linux"),
+    ("zfs-trim-monthly@.timer", "zfsutils-linux"),
+    ("systemd-tmpfiles-clean.timer", "systemd"),
+    ("logrotate.timer", "logrotate"),
+    ("man-db.timer", "man-db"),
+    ("btrfs-scrub.timer", "btrfsmaintenance"),
+    ("btrfs-balance.timer", "btrfsmaintenance"),
+    ("btrfs-defrag.timer", "btrfsmaintenance"),
+    ("btrfs-trim.timer", "btrfsmaintenance"),
+];
+
+pub const TZ_SKELETON_FETCH_DEFAULT: &str = "dxp4800-site-fetch.timer";
+
+// System enablement roots: every *.wants/*.requires dir under these is
+// scanned. On Debian /lib is a symlink to /usr/lib, so the scan visits
+// the same tree twice, which is harmless because names merge into a
+// set — no realpath dedupe happens here, the set merge is the dedupe.
+// [Unit] Wants=/Requires= directives with no on-disk entity are out of scope by design (there is nothing to scan for them). Our site
+// generator links into /run/systemd/system/timers.target.wants, which
+// is the /run/systemd/system entry below — not an unlisted path.
+pub const WANTS_SYSTEM_ROOTS: &[&str] = &[
+    "/etc/systemd/system.control",
+    "/run/systemd/system.control",
+    "/run/systemd/transient",
+    "/run/systemd/generator.early",
+    "/etc/systemd/system",
+    "/etc/systemd/system.attached",
+    "/run/systemd/system",
+    "/run/systemd/system.attached",
+    "/run/systemd/generator",
+    "/usr/local/lib/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+    "/run/systemd/generator.late",
+];
+pub const WANTS_SUFFIXES: &[&str] = &[".wants", ".requires"];
+
+pub const TZ_TOPMOUNT_PREFIXES: &[&str] = &["tzswap-", "tzflag-", "update-slot-top-"];
+
+/// Host/tool paths, resolved once (ALLOW_ENV-gated exactly like Python).
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub user_persist: PathBuf,
+    pub system_persist: PathBuf,
+    pub state_dir: PathBuf,
+    pub run_dir: PathBuf,
+    pub version_file: PathBuf,
+    pub update_sh: String,
+    pub podman: String,
+    pub systemctl: String,
+    pub timedatectl: String,
+    pub early_config: String,
+    pub release_base: String,
+    pub running_override: Option<String>,
+    pub notify_override: Option<String>,
+    pub no_reboot: bool,
+    pub notify_send: String,
+}
+
+pub fn allow_env() -> bool {
+    std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1")
+}
+
+fn env_or(key: &str, fallback: &str) -> String {
+    if allow_env() {
+        std::env::var(key)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    } else {
+        fallback.to_string()
+    }
+}
+fn env_path(key: &str, fallback: &str) -> PathBuf {
+    PathBuf::from(env_or(key, fallback))
+}
+
+pub fn default_paths() -> Paths {
+    let notify_send = match std::env::var("DXP4800_NOTIFY_SEND")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        Some(v) if allow_env() => v,
+        _ => {
+            let p = "/usr/libexec/dxp4800/notify-send";
+            if allow_env() {
+                if let Ok(v) = std::env::var("DXP4800_NOTIFY_SEND") {
+                    if !v.is_empty() {
+                        v
+                    } else if Path::new(p).is_file() && is_executable(p) {
+                        p.to_string()
+                    } else {
+                        String::new()
+                    }
+                } else if Path::new(p).is_file() && is_executable(p) {
+                    p.to_string()
+                } else {
+                    String::new()
+                }
+            } else if Path::new(p).is_file() && is_executable(p) {
+                p.to_string()
+            } else {
+                String::new()
+            }
+        }
+    };
+    Paths {
+        user_persist: env_path("DXP4800_USER_PERSIST", "/persist/user-persist"),
+        system_persist: env_path("DXP4800_SYSTEM_PERSIST", "/persist/system-persist"),
+        state_dir: env_path("DXP4800_STATE_DIR", "/persist/dxp4800-converge"),
+        run_dir: env_path("DXP4800_RUN_DIR", "/run"),
+        version_file: env_path("DXP4800_IMAGE_VERSION_FILE", "/etc/dxp4800-version"),
+        update_sh: env_or("DXP4800_UPDATE_SH", "/usr/libexec/dxp4800/site/update-slot"),
+        podman: env_or("DXP4800_PODMAN_BIN", "podman"),
+        systemctl: env_or("DXP4800_SYSTEMCTL_BIN", "systemctl"),
+        timedatectl: env_or("DXP4800_TIMEDATECTL_BIN", "timedatectl"),
+        early_config: env_or(
+            "DXP4800_EARLY_CONFIG_BIN",
+            "/usr/libexec/dxp4800/early-config",
+        ),
+        release_base: env_or(
+            "DXP4800_RELEASE_BASE_URL",
+            "https://github.com/chalharu/dxp4800-plus-debian-image/releases/download",
+        ),
+        running_override: if allow_env() {
+            std::env::var("DXP4800_RUNNING_RELEASE").ok()
+        } else {
+            None
+        },
+        notify_override: if allow_env() {
+            std::env::var("DXP4800_NOTIFY_SEND").ok()
+        } else {
+            None
+        },
+        no_reboot: std::env::var("DXP4800_NO_REBOOT").as_deref() == Ok("1"),
+        notify_send,
+    }
+}
+
+#[cfg(unix)]
+fn is_executable(path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_path: &str) -> bool {
+    true
+}
+
+pub fn log(msg: &str) {
+    println!("site-converge: {msg}");
+}
+
+pub fn err(msg: &str) {
+    eprintln!("site-converge: error: {msg}");
+}
+
+pub fn read_state(paths: &Paths, name: &str) -> Option<Value> {
+    let path = paths.state_dir.join(name);
+    if !path.is_file() {
+        return None;
+    }
+    serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()
+}
+
+pub fn write_state(paths: &Paths, name: &str, obj: &Value) {
+    let _ = std::fs::create_dir_all(&paths.state_dir);
+    let tmp = paths
+        .state_dir
+        .join(format!(".{name}.{}", std::process::id()));
+    let text = dxp4800_core::json_sorted_string(obj);
+    if let Ok(mut fh) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+    {
+        use std::io::Write as _;
+        if fh.write_all(text.as_bytes()).is_ok() {
+            let _ = fh.flush();
+            let _ = fh.sync_all();
+            let _ = std::fs::rename(&tmp, paths.state_dir.join(name));
+        }
+    }
+    if let Ok(dir) = std::fs::File::open(&paths.state_dir) {
+        let _ = dir.sync_all();
+    }
+}
+
+pub fn current_boot_id() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+pub fn acquire_lock(paths: &Paths) -> Option<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let _ = std::fs::create_dir_all(&paths.state_dir);
+    let fh = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(paths.state_dir.join("converge.lock"))
+        .ok()?;
+    let wait_secs: u64 = if allow_env() {
+        std::env::var("DXP4800_LOCK_WAIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(180)
+    } else {
+        180
+    };
+    let deadline = Instant::now() + Duration::from_secs(wait_secs.max(1));
+    let mut first = true;
+    loop {
+        let rc = unsafe { libc::flock(fh.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Some(fh);
+        }
+        if first {
+            log("another converge is running; waiting for the lock");
+            first = false;
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+pub fn norm_release(value: Option<&str>) -> Option<String> {
+    let v = value?.trim().strip_prefix('v').unwrap_or(value?).trim();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+
+pub fn notify_summary(paths: &Paths, subject: &str, body: &str) -> String {
+    if paths.notify_send.is_empty() || !Path::new(&paths.notify_send).is_file() {
+        return "notify skipped (no sender configured)".to_string();
+    }
+    let out = std::process::Command::new(&paths.notify_send)
+        .args(["send", "--subject", subject])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            child.stdin.as_mut().unwrap().write_all(body.as_bytes())?;
+            child.wait_with_output()
+        });
+    match out {
+        Err(e) => format!("notify FAILED ({e}; recorded, converge unaffected)"),
+        Ok(o) if o.status.code() == Some(0) => "notify sent".to_string(),
+        Ok(o) if o.status.code() == Some(1) => "notify queued (outbox owns redelivery)".to_string(),
+        Ok(o) => format!(
+            "notify FAILED (exit {}; recorded, converge unaffected)",
+            o.status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string())
+        ),
+    }
+}
+
+pub fn write_receipt(paths: &Paths, name: &str, receipt: &Map<String, Value>) -> PathBuf {
+    let receipts = paths.state_dir.join("receipts");
+    let _ = std::fs::create_dir_all(&receipts);
+    let (stem, dot, suffix) = match name.find('.') {
+        Some(i) => (&name[..i], ".", &name[i + 1..]),
+        None => (name, "", ""),
+    };
+    let kinds = ["nochange", "paused", "invalid", "failed"];
+    let (stem, kind) = kinds
+        .iter()
+        .find_map(|k| stem.strip_suffix(&format!("-{k}")).map(|s| (s, *k)))
+        .unwrap_or((stem, ""));
+    let unique = if kind.is_empty() {
+        format!(
+            "{stem}-{}{}{suffix}",
+            std::process::id(),
+            if dot.is_empty() { "" } else { dot }
+        )
+    } else {
+        format!(
+            "{stem}-{}-{kind}{}{suffix}",
+            std::process::id(),
+            if dot.is_empty() { "" } else { dot }
+        )
+    };
+    let path = receipts.join(unique);
+    let tmp = path.with_extension("tmp");
+    // Atomic AND durable: write + fsync the tmp, rename, fsync the dir.
+    // Without the data fsync a hard kill can persist the rename while the
+    // data blocks are lost, leaving a 0-byte receipt (observed: QEMU 9a
+    // frozen-disk check read an empty converge-*-invalid.json). Every
+    // JSON consumer (monthly report, gate, QEMU asserts) breaks on that.
+    let write_ok = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut fh = std::fs::File::create(&tmp)?;
+        fh.write_all(dxp4800_core::json_sorted_string(&Value::Object(receipt.clone())).as_bytes())?;
+        fh.sync_all()?;
+        Ok(())
+    })()
+    .is_ok();
+    if write_ok {
+        let _ = std::fs::rename(&tmp, &path);
+        if let Ok(dir) = std::fs::File::open(&receipts) {
+            let _ = dir.sync_all();
+        }
+    }
+    path
+}
+
+/// Converge entry point (mirrors `main()` + `_converge()`).
+/// Full implementation follows; currently fails closed as unimplemented.
+fn fail_with(
+    paths: &Paths,
+    receipt: &mut Map<String, Value>,
+    stamp: &str,
+    note: &str,
+    notify_subject: &str,
+) -> i32 {
+    err(note);
+    if let Some(Value::Array(refused)) = receipt.get_mut("refused") {
+        refused.push(Value::String(note.to_string()));
+    }
+    let body = dxp4800_core::json_sorted_compact(&Value::Object(receipt.clone()));
+    receipt.insert(
+        "notify".to_string(),
+        Value::String(notify_summary(paths, notify_subject, &body)),
+    );
+    write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
+    1
+}
+
+fn stamp_now() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // UTC calendar from epoch without extra crates: derive via libc gmtime.
+    let t = now as i64;
+    let days = t.div_euclid(86400);
+    let mut secs = t.rem_euclid(86400);
+    let hour = secs / 3600;
+    secs %= 3600;
+    let minute = secs / 60;
+    let sec = secs % 60;
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}{m:02}{d:02}T{hour:02}{minute:02}{sec:02}Z")
+}
+
+/// Converge entry point (mirrors `main()` + `_converge()`).
+pub fn run(config: &Path, dry_run: bool) -> i32 {
+    let paths = default_paths();
+    let mut receipt = Map::new();
+    receipt.insert(
+        "config".to_string(),
+        Value::String(config.to_string_lossy().into_owned()),
+    );
+    receipt.insert("dry_run".to_string(), Value::Bool(dry_run));
+    receipt.insert("changed".to_string(), Value::Array(vec![]));
+    receipt.insert("refused".to_string(), Value::Array(vec![]));
+    receipt.insert("notes".to_string(), Value::Array(vec![]));
+    let stamp = stamp_now();
+    let lockfh = acquire_lock(&paths);
+    let Some(lockfh) = lockfh else {
+        err("another converge is running and the lock wait timed out (nothing changed)");
+        return 1;
+    };
+    let _hold = lockfh;
+    converge(&paths, config, dry_run, &mut receipt, &stamp)
+}
+
+fn note(receipt: &mut Map<String, Value>, text: &str) {
+    if let Some(Value::Array(notes)) = receipt.get_mut("notes") {
+        notes.push(Value::String(text.to_string()));
+    }
+}
+
+fn refuse(receipt: &mut Map<String, Value>, text: &str) {
+    if let Some(Value::Array(v)) = receipt.get_mut("refused") {
+        v.push(Value::String(text.to_string()));
+    }
+}
+
+fn converge(
+    paths: &Paths,
+    config: &Path,
+    dry_run: bool,
+    receipt: &mut Map<String, Value>,
+    stamp: &str,
+) -> i32 {
+    if !config.is_file() {
+        err(&format!(
+            "config not found: {} (nothing changed)",
+            config.display()
+        ));
+        if dry_run {
+            return 2;
+        }
+        if current_generation(paths).is_none() {
+            log("no declaration and no generation (fresh-install idle); doing nothing");
+            return 0;
+        }
+        receipt.insert(
+            "notify".to_string(),
+            Value::String(notify_summary(
+                paths,
+                "dxp4800 converge failed (config missing)",
+                &dxp4800_core::json_sorted_compact(&json_obj(&[
+                    ("error", "config not found"),
+                    ("config", &config.to_string_lossy()),
+                ])),
+            )),
+        );
+        write_receipt(
+            paths,
+            &format!("converge-{stamp}-invalid.json"),
+            &merge_receipt(receipt, &[("refused", vec!["config not found"])]),
+        );
+        return 2;
+    }
+    let raw = match std::fs::read(config) {
+        Ok(b) => b,
+        Err(e) => {
+            err(&format!("config unreadable: {e} (nothing changed)"));
+            if dry_run {
+                return 2;
+            }
+            receipt.insert(
+                "notify".to_string(),
+                Value::String(notify_summary(
+                    paths,
+                    "dxp4800 converge failed (unreadable)",
+                    &dxp4800_core::json_sorted_compact(&json_obj(&[
+                        ("error", &e.to_string()),
+                        ("config", &config.to_string_lossy()),
+                    ])),
+                )),
+            );
+            let mut r2 = receipt.clone();
+            r2.insert(
+                "refused".to_string(),
+                Value::Array(vec![Value::String(e.to_string())]),
+            );
+            write_receipt(paths, &format!("converge-{stamp}-invalid.json"), &r2);
+            return 2;
+        }
+    };
+    let text = match String::from_utf8(raw.clone()) {
+        Ok(t) => t,
+        Err(e) => {
+            err(&format!("config unreadable: {e} (nothing changed)"));
+            if dry_run {
+                return 2;
+            }
+            return 2;
+        }
+    };
+    let data: Value = match crate::yaml::load_yaml_no_dup(&text) {
+        Ok(v) => v,
+        Err(e) if e.starts_with("duplicate key:") => {
+            err(&format!("config duplicate key: {e} (nothing changed)"));
+            if dry_run {
+                return 2;
+            }
+            receipt.insert(
+                "notify".to_string(),
+                Value::String(notify_summary(
+                    paths,
+                    "dxp4800 converge failed (duplicate key)",
+                    &dxp4800_core::json_sorted_compact(&json_obj(&[
+                        ("error", &e),
+                        ("config", &config.to_string_lossy()),
+                    ])),
+                )),
+            );
+            let mut r2 = receipt.clone();
+            r2.insert("refused".to_string(), Value::Array(vec![Value::String(e)]));
+            write_receipt(paths, &format!("converge-{stamp}-invalid.json"), &r2);
+            return 2;
+        }
+        Err(e) => {
+            err(&format!("config unreadable: {e} (nothing changed)"));
+            if dry_run {
+                return 2;
+            }
+            receipt.insert(
+                "notify".to_string(),
+                Value::String(notify_summary(
+                    paths,
+                    "dxp4800 converge failed (unreadable)",
+                    &dxp4800_core::json_sorted_compact(&json_obj(&[
+                        ("error", &e),
+                        ("config", &config.to_string_lossy()),
+                    ])),
+                )),
+            );
+            let mut r2 = receipt.clone();
+            r2.insert("refused".to_string(), Value::Array(vec![Value::String(e)]));
+            write_receipt(paths, &format!("converge-{stamp}-invalid.json"), &r2);
+            return 2;
+        }
+    };
+    let schema_errors = crate::schema::validate(&data);
+    if !schema_errors.is_empty() {
+        for item in &schema_errors {
+            err(&format!("schema: {item}"));
+        }
+        err("schema validation failed (fail-closed: nothing changed)");
+        if dry_run {
+            return 2;
+        }
+        receipt.insert(
+            "notify".to_string(),
+            Value::String(notify_summary(
+                paths,
+                "dxp4800 converge failed (schema)",
+                &dxp4800_core::json_sorted_compact(&json_obj(&[(
+                    "config",
+                    &config.to_string_lossy(),
+                )])),
+            )),
+        );
+        let mut r2 = receipt.clone();
+        r2.insert(
+            "refused".to_string(),
+            Value::Array(schema_errors.into_iter().map(Value::String).collect()),
+        );
+        write_receipt(paths, &format!("converge-{stamp}-invalid.json"), &r2);
+        return 2;
+    }
+    // Declared zone must exist on this host before the generation swap.
+    let tz_declared = data
+        .pointer("/system/timezone")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !tz_declared.is_empty()
+        && !Path::new(&format!("/usr/share/zoneinfo/{tz_declared}")).is_file()
+    {
+        // A declared zone with no zoneinfo on this host fails BEFORE the generation swap (a typo never pollutes current/last-good).
+        let msg = format!(
+            "system.timezone: unknown zone {tz_declared} (/usr/share/zoneinfo/{tz_declared} absent on this host)"
+        );
+        err(&format!("{msg} (fail-closed: nothing changed)"));
+        if dry_run {
+            return 2;
+        }
+        receipt.insert(
+            "notify".to_string(),
+            Value::String(notify_summary(
+                paths,
+                "dxp4800 converge failed (timezone)",
+                "{}",
+            )),
+        );
+        let mut r2 = receipt.clone();
+        r2.insert(
+            "refused".to_string(),
+            Value::Array(vec![Value::String(msg)]),
+        );
+        write_receipt(paths, &format!("converge-{stamp}-failed.json"), &r2);
+        return 2;
+    }
+    let yaml_sha = dxp4800_core::sha256_hex_bytes(&raw);
+    receipt.insert(
+        "declaration_sha".to_string(),
+        Value::String(yaml_sha.clone()),
+    );
+    if !dry_run {
+        for f in restrict_persist_dirs(paths) {
+            log(&f);
+            note(receipt, &f);
+        }
+    }
+    if data
+        .pointer("/base_image/sha256")
+        .and_then(Value::as_str)
+        .is_none()
+    {
+        let n = "base_image.sha256 is not pinned: trusting Release SHA256SUMS only (the verified fetch writes the pin back post-release)";
+        log(n);
+        note(receipt, n);
+    }
+    // Pause switch.
+    let paused =
+        data.get("pause") == Some(&Value::Bool(true)) || paths.run_dir.join(PAUSE_FILE).exists();
+    if paused {
+        log("paused (config flag or host-local pause file); changing nothing");
+        if dry_run {
+            return 0;
+        }
+        let mut r2 = receipt.clone();
+        if let Some(Value::Array(notes)) = r2.get_mut("notes") {
+            notes.push(Value::String("paused".to_string()));
+        }
+        write_receipt(paths, &format!("converge-{stamp}-paused.json"), &r2);
+        return 0;
+    }
+    // Reconcile an in-flight base update.
+    let pending = read_state(paths, PENDING_BASE_FILE);
+    let running = running_release(paths);
+    receipt.insert(
+        "running_release".to_string(),
+        running.clone().map(Value::String).unwrap_or(Value::Null),
+    );
+    let this_boot = current_boot_id();
+    let mut pending_cleared = false;
+    let mut pending_action: Option<&str> = None;
+    // Review4 item-1: "staged in THIS boot" is identified by the pending
+    // boot_id matching the live boot. A same release staged on an earlier
+    // boot that never blessed becomes rejected, never a silent hold.
+    let mut cleared_hold = false;
+    // Review5 item-1: boot_id gates hold vs loud. A pending record staged
+    // in THIS boot (boot_id == live boot) is a hold even when
+    // release==running (same-release skeleton redeploy): the running fs
+    // cannot have the baked dirs before the reboot. Only a post-reboot
+    // pending (boot_id != live boot) with release==running may clear, and
+    // a missing bake there is loud, never a masking re-stage.
+    let pending_boot_id: Option<String> = pending
+        .as_ref()
+        .and_then(|p| p.get("boot_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let pending_boot_matches =
+        !this_boot.is_empty() && pending_boot_id.as_deref() == Some(this_boot.as_str());
+    if let Some(Value::Object(pmap)) = pending.as_ref()
+        && pmap.get("release").and_then(Value::as_str).is_some()
+    {
+        let prelease = pmap
+            .get("release")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if pending_boot_matches {
+            let n = format!(
+                "base {prelease} staged this boot, awaiting reboot (running {}; policy {})",
+                running.as_deref().unwrap_or("unknown"),
+                data.get("reboot_policy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            );
+            log(&n);
+            note(receipt, &n);
+            pending_action = Some("waiting");
+        } else if norm_release(Some(&prelease)) == norm_release(running.as_deref()) {
+            pending_action = Some("cleared");
+        } else if pmap
+            .get("boot_id")
+            .and_then(Value::as_str)
+            .filter(|b| !b.is_empty())
+            .is_some()
+            && !this_boot.is_empty()
+            && pmap.get("boot_id").and_then(Value::as_str) != Some(this_boot.as_str())
+        {
+            pending_action = Some("rejected");
+        } else {
+            if this_boot.is_empty()
+                || pmap
+                    .get("boot_id")
+                    .and_then(Value::as_str)
+                    .map(str::is_empty)
+                    .unwrap_or(true)
+            {
+                log("boot_id unavailable; cannot prove a rollback (keeping pending)");
+            }
+            let n = format!(
+                "base {prelease} staged, awaiting reboot (running {}; policy {})",
+                running.as_deref().unwrap_or("unknown"),
+                data.get("reboot_policy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            );
+            log(&n);
+            note(receipt, &n);
+            pending_action = Some("waiting");
+        }
+    }
+    if pending_action == Some("cleared") {
+        // Review3 item-1: pending is held until the mountpoints-validated
+        // bake is effective on the running slot. release==running alone must
+        // not delete it: before the reboot the running fs lacks the baked
+        // directories, and after the reboot they must be present.
+        let verify_cleared =
+            !allow_env() || std::env::var("DXP4800_VERIFY_MOUNTPOINTS").as_deref() == Ok("1");
+        let want_mps_cleared: Vec<String> = data
+            .pointer("/storage/mountpoints")
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let effective = !verify_cleared
+            || want_mps_cleared.is_empty()
+            || want_mps_cleared
+                .iter()
+                .all(|p| std::path::Path::new(p).is_dir());
+        if !effective {
+            let n = format!(
+                "base {} arrived but mountpoints not yet effective on the running slot (want {want_mps_cleared:?}); holding pending until the bake is effective",
+                running.as_deref().unwrap_or("?"),
+            );
+            log(&n);
+            note(receipt, &n);
+            // Review4 item-1: post-reboot missing dirs mean the bake did
+            // not survive sealing — never mask it with a same-release
+            // re-stage here; the running-slot read-back below fails loud.
+            pending_action = Some("waiting");
+            cleared_hold = true;
+        } else {
+            note(
+                receipt,
+                &format!(
+                    "base {} arrived (pending cleared)",
+                    running.as_deref().unwrap_or("?")
+                ),
+            );
+            if !dry_run {
+                let _ = std::fs::remove_file(paths.state_dir.join(PENDING_BASE_FILE));
+            }
+            pending_cleared = true;
+        }
+    } else if pending_action == Some("rejected") {
+        let prelease = pending
+            .as_ref()
+            .and_then(|p| p.get("release"))
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_string();
+        let n = format!(
+            "base {prelease} did not bless (running {}); recorded as rejected, will not retry until the declaration changes",
+            running.as_deref().unwrap_or("?")
+        );
+        log(&n);
+        note(receipt, &n);
+        refuse(receipt, &format!("base {prelease}: gate fallback"));
+        if !dry_run {
+            let mut rec = Map::new();
+            rec.insert("release".to_string(), Value::String(prelease.clone()));
+            rec.insert(
+                "declaration_sha".to_string(),
+                pending
+                    .as_ref()
+                    .and_then(|p| p.get("declaration_sha"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            rec.insert(
+                "observed_running".to_string(),
+                running.clone().map(Value::String).unwrap_or(Value::Null),
+            );
+            rec.insert(
+                "rejected_boot_id".to_string(),
+                Value::String(this_boot.clone()),
+            );
+            write_state(paths, REJECTED_BASE_FILE, &Value::Object(rec));
+            let _ = std::fs::remove_file(paths.state_dir.join(PENDING_BASE_FILE));
+        }
+    }
+    let _last_decl_sha = read_state(paths, DECLARATION_FILE)
+        .and_then(|v| v.get("sha").and_then(Value::as_str).map(str::to_string));
+    let rejected = read_state(paths, REJECTED_BASE_FILE);
+    let want_release = data
+        .pointer("/base_image/release")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let pin_sha256 = data
+        .pointer("/base_image/sha256")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if pending_action == Some("waiting") {
+        let prelease = pending
+            .as_ref()
+            .and_then(|p| p.get("release"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if norm_release(Some(&want_release)) != norm_release(Some(prelease)) {
+            let n = format!(
+                "pending base {prelease} superseded (declaration now wants {want_release}); dropping"
+            );
+            log(&n);
+            note(receipt, &n);
+            if !dry_run {
+                let _ = std::fs::remove_file(paths.state_dir.join(PENDING_BASE_FILE));
+            }
+            pending_action = None;
+        }
+    }
+    // --- base decision ---
+    let mut base_action = "none";
+    let _tarball_path: Option<PathBuf> = None;
+    let _tarball_hex: Option<String> = None;
+    let pending_tz: Option<String> = pending
+        .as_ref()
+        .and_then(|p| p.get("timezone"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let pending_mp: Vec<String> = pending
+        .as_ref()
+        .and_then(|p| p.get("mountpoints"))
+        .and_then(Value::as_array)
+        .map(|l| {
+            let mut v: Vec<String> = l
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            v.sort();
+            v
+        })
+        .unwrap_or_default();
+    let mut slot_mountpoints: Vec<String> = data
+        .pointer("/storage/mountpoints")
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    slot_mountpoints.sort();
+    let pending_release = pending
+        .as_ref()
+        .and_then(|p| p.get("release"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    // Review-1 item-4: changing only storage.mountpoints must still get the
+    // skeleton baked into the slot. A sealed slot cannot grow directories at
+    // runtime, so compare the declaration with the last VERIFIED bake and
+    // force a same-release redeploy when it differs or a declared directory
+    // is absent. (Production is always strict; the explicit hook lets the
+    // fixture exercise the same path without root.)
+    let verify_mountpoints =
+        !allow_env() || std::env::var("DXP4800_VERIFY_MOUNTPOINTS").as_deref() == Ok("1");
+    let applied_mountpoints: Vec<String> = read_state(paths, MOUNTPOINTS_APPLIED_FILE)
+        .and_then(|v| {
+            v.get("mountpoints").and_then(Value::as_array).map(|l| {
+                let mut found: Vec<String> = l
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                found.sort();
+                found
+            })
+        })
+        .unwrap_or_default();
+    let mountpoints_changed = verify_mountpoints
+        && !slot_mountpoints.is_empty()
+        && !applied_mountpoints.is_empty()
+        && applied_mountpoints != slot_mountpoints;
+    // Review3 item-1: before the reboot the running fs cannot have the
+    // baked directories (they live in the staged slot and become visible
+    // only after the reboot). When the same release is already staged with
+    // the same mountpoints, the missing-on-running-fs check must not force
+    // a re-stage: the pending record itself is the verified bake.
+    // Review4 item-1: "already staged" is strictly this-boot: the pending
+    // boot_id must equal the live boot. A post-reboot cleared_hold is
+    // never an already-staged hold (it fails loud below, never redeploys).
+    // Review5 item-1: hold vs loud is boot_id-gated and release-agnostic.
+    // The stale `want != running` residue is removed: a same-release
+    // skeleton redeploy staged this boot (release==running==want) must
+    // hold, not redeploy; only a post-reboot missing bake is loud.
+    let pending_boot_matches = !this_boot.is_empty()
+        && pending
+            .as_ref()
+            .and_then(|p| p.get("boot_id"))
+            .and_then(Value::as_str)
+            == Some(this_boot.as_str());
+    let already_staged = pending_action == Some("waiting")
+        && !cleared_hold
+        && pending_boot_matches
+        && norm_release(Some(&want_release)) == norm_release(Some(&pending_release))
+        && pending_tz.as_deref() == data.pointer("/system/timezone").and_then(Value::as_str)
+        && pending_mp == slot_mountpoints;
+    let mountpoints_missing = verify_mountpoints
+        && !already_staged
+        && !cleared_hold
+        && slot_mountpoints
+            .iter()
+            .any(|p| !std::path::Path::new(p).is_dir());
+    if verify_mountpoints && (mountpoints_changed || mountpoints_missing) {
+        let n = format!(
+            "storage.mountpoints need a slot bake (applied {:?}, want {:?}, missing={mountpoints_missing}); forcing a same-release redeploy of {want_release}",
+            applied_mountpoints, slot_mountpoints
+        );
+        log(&n);
+        note(receipt, &n);
+    }
+    if cleared_hold {
+        let n = format!(
+            "base {want_release} arrived but the mountpoint bake is absent from the running slot; refusing a masking re-stage (bake failure is loud)"
+        );
+        log(&n);
+        note(receipt, &n);
+    }
+    if already_staged {
+        let n = format!(
+            "base {want_release} already staged (slot values unchanged; awaiting reboot; not re-fetching)"
+        );
+        log(&n);
+        note(receipt, &n);
+    } else if norm_release(Some(&want_release)) != norm_release(running.as_deref()) {
+        let mut rejected_same = false;
+        if let Some(Value::Object(rmap)) = rejected.as_ref()
+            && norm_release(rmap.get("release").and_then(Value::as_str))
+                == norm_release(Some(&want_release))
+            && rmap.get("declaration_sha").and_then(Value::as_str) == Some(yaml_sha.as_str())
+        {
+            rejected_same = true;
+        }
+        // A trial rejected on THIS boot (pending -> rejected above) must not
+        // be re-fetched in the same run: a pin write-back can change the
+        // declaration hash after the pending record was written, which made
+        // the old hash-only comparison retry a release the gate had just
+        // rejected (QEMU 9c: fetch 404 for the consumed trial).
+        if !rejected_same
+            && pending_action == Some("rejected")
+            && norm_release(Some(&want_release)) == norm_release(Some(&pending_release))
+        {
+            rejected_same = true;
+        }
+        if rejected_same {
+            let n = format!(
+                "base {want_release} was rejected by the gate and the declaration is unchanged; not retrying"
+            );
+            log(&n);
+            refuse(
+                receipt,
+                &format!("base {want_release}: rejected, unchanged"),
+            );
+        } else {
+            base_action = "deploy";
+        }
+    }
+    if base_action == "none" && verify_mountpoints && (mountpoints_changed || mountpoints_missing) {
+        base_action = "deploy";
+    }
+    receipt.insert(
+        "base_action".to_string(),
+        Value::String(base_action.to_string()),
+    );
+    if data.get("reboot_policy").and_then(Value::as_str) == Some("maintenance-window") {
+        note(
+            receipt,
+            "reboot_policy maintenance-window behaves as manual (no window reboot mechanism; pending reboot recorded)",
+        );
+    }
+    // --- apps set ---
+    let (mut apps_prev, mut apps_prev_images) =
+        (Vec::<String>::new(), BTreeMap::<String, String>::new());
+    if let Some(prev) = read_state(paths, APPS_FILE)
+        .as_ref()
+        .and_then(Value::as_object)
+    {
+        if let Some(Value::Array(l)) = prev.get("enabled") {
+            apps_prev = l
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(Value::Object(m)) = prev.get("images") {
+            for (k, v) in m {
+                if let Some(s) = v.as_str() {
+                    apps_prev_images.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+    } else {
+        // PM-6: state loss discovers live app units instead of assuming none.
+        let probe = std::process::Command::new(&paths.systemctl)
+            .args([
+                "list-units",
+                "dxp4800-app-*.service",
+                "--all",
+                "--no-legend",
+                "--plain",
+            ])
+            .output();
+        if let Ok(out) = probe {
+            let mut found = false;
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let unit = line.split_whitespace().next().unwrap_or("");
+                if unit.starts_with("dxp4800-app-") && unit.ends_with(".service") {
+                    apps_prev.push(
+                        unit["dxp4800-app-".len()..unit.len() - ".service".len()].to_string(),
+                    );
+                    found = true;
+                }
+            }
+            if found {
+                apps_prev.sort();
+                note(
+                    receipt,
+                    &format!("state lost: discovered live app units {apps_prev:?}"),
+                );
+            }
+        }
+    }
+    let want_enabled: Vec<String> = data
+        .get("apps")
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter(|a| a.get("enabled") == Some(&Value::Bool(true)))
+                .filter_map(|a| a.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let want_images: BTreeMap<String, String> = data
+        .get("apps")
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter(|a| a.get("enabled") == Some(&Value::Bool(true)))
+                .filter_map(|a| {
+                    Some((
+                        a.get("name")?.as_str()?.to_string(),
+                        a.get("image")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let long_running: std::collections::HashSet<&str> =
+        crate::generate::LONG_RUNNING_APPS.iter().cloned().collect();
+    let stopped: Vec<String> = apps_prev
+        .iter()
+        .filter(|n| !want_enabled.contains(n) && long_running.contains(n.as_str()))
+        .cloned()
+        .collect();
+    receipt.insert(
+        "apps_stop".to_string(),
+        Value::Array(stopped.iter().map(|s| Value::String(s.clone())).collect()),
+    );
+    // --- generate phase ---
+    let files = match crate::generate::render_all(&data, &paths.user_persist.to_string_lossy()) {
+        Ok(f) => f,
+        Err(e) => {
+            err(&format!("generation failed: {e} (old generation kept)"));
+            refuse(receipt, &format!("generation: {e}"));
+            if dry_run {
+                return 1;
+            }
+            receipt.insert(
+                "notify".to_string(),
+                Value::String(notify_summary(
+                    paths,
+                    "dxp4800 converge failed (generation)",
+                    &dxp4800_core::json_sorted_compact(&json_obj(&[
+                        ("error", &e),
+                        ("config", &config.to_string_lossy()),
+                    ])),
+                )),
+            );
+            write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
+            return 1;
+        }
+    };
+    let fingerprint = crate::generate::generation_fingerprint(&files);
+    receipt.insert(
+        "generation_fingerprint".to_string(),
+        Value::String(fingerprint.clone()),
+    );
+    let cur = current_generation(paths);
+    let old_snap: BTreeMap<String, Vec<u8>> = cur
+        .as_ref()
+        .map(|g| snapshot_generation(g))
+        .unwrap_or_default();
+    let mut changed: Vec<String> = {
+        let mut keys = std::collections::BTreeSet::new();
+        for k in old_snap.keys() {
+            keys.insert(k.clone());
+        }
+        for k in files.keys() {
+            keys.insert(k.clone());
+        }
+        keys.into_iter()
+            .filter(|p| {
+                let old = old_snap.get(p).map(Vec::as_slice);
+                let new = files.get(p).map(|(c, _)| c.as_slice());
+                old != new
+            })
+            .collect()
+    };
+    changed.sort();
+    receipt.insert(
+        "changed".to_string(),
+        Value::Array(changed.iter().map(|s| Value::String(s.clone())).collect()),
+    );
+    let apps_start_long: Vec<String> = {
+        let mut out: BTreeSet<String> = want_enabled
+            .iter()
+            .filter(|n| !apps_prev.contains(n) && long_running.contains(n.as_str()))
+            .cloned()
+            .collect();
+        for n in &want_enabled {
+            if long_running.contains(n.as_str())
+                && changed
+                    .iter()
+                    .any(|p| p.starts_with("quadlets/") && p.contains(n.as_str()))
+            {
+                out.insert(n.clone());
+            }
+        }
+        out.into_iter().collect()
+    };
+    receipt.insert(
+        "apps_start".to_string(),
+        Value::Array(
+            apps_start_long
+                .iter()
+                .map(|s| Value::String(s.clone()))
+                .collect(),
+        ),
+    );
+    let pull_set: Vec<String> = want_enabled
+        .iter()
+        .filter(|n| {
+            apps_prev_images.get(*n) != want_images.get(*n)
+                || changed
+                    .iter()
+                    .any(|p| p.starts_with("quadlets/") && p.contains(n.as_str()))
+                || !apps_prev.contains(n)
+        })
+        .cloned()
+        .collect();
+    receipt.insert(
+        "apps_pull_set".to_string(),
+        Value::Array(pull_set.iter().map(|s| Value::String(s.clone())).collect()),
+    );
+    if dry_run {
+        log(&format!(
+            "dry-run: {} generated file(s) would change",
+            changed.len()
+        ));
+        for path in &changed {
+            log(&format!("  change: {path}"));
+        }
+        if base_action == "deploy" {
+            log(&format!(
+                "dry-run: would deploy base {want_release} (running {})",
+                running.as_deref().unwrap_or("?")
+            ));
+        }
+        for name in &pull_set {
+            log(&format!(
+                "dry-run: would pull {} {}",
+                name,
+                want_images.get(name).map(String::as_str).unwrap_or("?")
+            ));
+        }
+        for name in &stopped {
+            log(&format!("dry-run: would stop disabled app {name}"));
+        }
+        for name in &apps_start_long {
+            log(&format!("dry-run: would start {name}"));
+        }
+        return 0;
+    }
+    // Fast path + normal path + phase 0..3 implemented in part two.
+    converge_apply(
+        paths,
+        config,
+        &data,
+        receipt,
+        stamp,
+        &yaml_sha,
+        &want_release,
+        pin_sha256.as_deref(),
+        base_action,
+        &stopped,
+        &apps_start_long,
+        &pull_set,
+        &changed,
+        &want_enabled,
+        &want_images,
+        &running,
+        pending_cleared,
+        already_staged,
+        cleared_hold,
+        this_boot,
+        &files,
+        &fingerprint,
+    )
+}
+
+fn merge_receipt(base: &Map<String, Value>, extra: &[(&str, Vec<&str>)]) -> Map<String, Value> {
+    let mut out = base.clone();
+    for (k, v) in extra {
+        out.insert(
+            k.to_string(),
+            Value::Array(v.iter().map(|s| Value::String(s.to_string())).collect()),
+        );
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn converge_apply(
+    paths: &Paths,
+    config: &Path,
+    data: &Value,
+    receipt: &mut Map<String, Value>,
+    stamp: &str,
+    yaml_sha: &str,
+    want_release: &str,
+    pin_sha256: Option<&str>,
+    base_action: &str,
+    stopped: &[String],
+    apps_start_long: &[String],
+    pull_set: &[String],
+    changed: &[String],
+    want_enabled: &[String],
+    want_images: &BTreeMap<String, String>,
+    running: &Option<String>,
+    pending_cleared: bool,
+    mountpoints_hold: bool,
+    cleared_hold: bool,
+    this_boot: String,
+    files: &crate::generate::GenFiles,
+    fingerprint: &str,
+) -> i32 {
+    let allow_env = allow_env();
+    let tz_etc_link: PathBuf = if allow_env {
+        std::env::var("DXP4800_ETC_LOCALTIME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/etc/localtime"))
+    } else {
+        PathBuf::from("/etc/localtime")
+    };
+    let hook = allow_env && tz_etc_link != Path::new("/etc/localtime");
+    let want_tz = data
+        .pointer("/system/timezone")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let want_link = format!("/usr/share/zoneinfo/{want_tz}");
+    let want_target = want_link.clone();
+    let long_running: std::collections::HashSet<&str> =
+        crate::generate::LONG_RUNNING_APPS.iter().cloned().collect();
+
+    macro_rules! fail {
+        ($note:expr, $subject:expr) => {{
+            err($note);
+            if let Some(Value::Array(r)) = receipt.get_mut("refused") {
+                r.push(Value::String($note.to_string()));
+            }
+            let body = dxp4800_core::json_sorted_compact(&Value::Object(receipt.clone()));
+            receipt.insert(
+                "notify".to_string(),
+                Value::String(notify_summary(paths, $subject, &body)),
+            );
+            write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
+            return 1;
+        }};
+    }
+
+    let tz_link_ok = || -> bool {
+        let Ok(link) = std::fs::read_link(&tz_etc_link) else {
+            return false;
+        };
+        if link.to_string_lossy() != want_link {
+            return false;
+        }
+        let (Ok(current), Ok(want)) = (std::fs::read(&tz_etc_link), std::fs::read(&want_target))
+        else {
+            return false;
+        };
+        current == want
+    };
+
+    // Fast path.
+    let last_decl_sha = read_state(paths, DECLARATION_FILE)
+        .and_then(|v| v.get("sha").and_then(Value::as_str).map(str::to_string));
+    // Review5 item-4: a failed NTLM opt-in notification must be retried
+    // even with no changes, so the fast path stays off while the retry
+    // marker is armed (disabled posture never arms it).
+    // Review7 item-2: the retry is for the enabled opt-in only; a
+    // disabled app never resends.
+    let ntlm_resend_due = base::samba_enabled(data)
+        && base::samba_ntlm_auth(data) != "disabled"
+        && paths.state_dir.join(NTLM_NOTIFY_FAILED_FILE).is_file();
+    if last_decl_sha.as_deref() == Some(yaml_sha)
+        && changed.is_empty()
+        && base_action == "none"
+        && stopped.is_empty()
+        && apps_start_long.is_empty()
+        && pull_set.is_empty()
+        && !ntlm_resend_due
+    {
+        // Review6 item-1: a post-reboot missing bake (cleared_hold) must
+        // never take the quiet no-change receipt, even when the declaration
+        // sha matches and nothing else changed. Hold (already staged this
+        // boot) stays silent; cleared_hold is loud (failure receipt +
+        // notification, never a masking re-stage).
+        if cleared_hold {
+            fail!(
+                "declared mountpoint(s) absent from the running slot after reboot (post-reboot bake missing; refusing success over an unbaked slot)",
+                "dxp4800 converge failed (mountpoint skeleton)"
+            );
+        }
+        let mut drifted: Vec<String> = Vec::new();
+        for name in want_enabled {
+            if !long_running.contains(name.as_str()) {
+                continue;
+            }
+            match std::process::Command::new(&paths.systemctl)
+                .args(["is-active", &format!("dxp4800-app-{name}.service")])
+                .output()
+            {
+                Ok(o) if o.status.success() => {}
+                Ok(_) => drifted.push(name.clone()),
+                Err(e) => {
+                    fail!(
+                        &format!("service probe spawn failed ({e}); unit state unknown"),
+                        "dxp4800 converge failed (services)"
+                    );
+                }
+            }
+        }
+        let mut timer_drifted: Vec<String> = Vec::new();
+        {
+            let mut expected = tz_expected_declaration_timers(want_enabled);
+            expected.extend(TZ_STATIC_WALLCLOCK_TIMERS.iter().map(|s| s.to_string()));
+            for unit in expected {
+                match std::process::Command::new(&paths.systemctl)
+                    .args(["is-active", "--quiet", &unit])
+                    .output()
+                {
+                    Err(e) => {
+                        fail!(
+                            &format!("timer probe spawn failed ({e}); timer state unknown"),
+                            "dxp4800 converge failed (services)"
+                        );
+                    }
+                    Ok(o) if o.status.success() => {
+                        let en = std::process::Command::new(&paths.systemctl)
+                            .args(["is-enabled", &unit])
+                            .output();
+                        match en {
+                            Err(e) => {
+                                fail!(
+                                    &format!("timer probe spawn failed ({e}); timer state unknown"),
+                                    "dxp4800 converge failed (services)"
+                                );
+                            }
+                            Ok(eo) => {
+                                let text = format!(
+                                    "{}{}",
+                                    String::from_utf8_lossy(&eo.stdout),
+                                    String::from_utf8_lossy(&eo.stderr)
+                                );
+                                if eo.status.code() != Some(0) || text.contains("masked") {
+                                    timer_drifted.push(unit);
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        timer_drifted.push(unit);
+                    }
+                }
+            }
+        }
+        if !timer_drifted.is_empty() {
+            timer_drifted.sort();
+            log(&format!(
+                "fast-path skipped: inactive timers need repair: {timer_drifted:?}"
+            ));
+            note(receipt, &format!("timer drift repair: {timer_drifted:?}"));
+            drifted.push(format!("timers:{}", timer_drifted.join(",")));
+        }
+        if drifted.is_empty() {
+            let tz_drifted = !tz_link_ok();
+            if tz_drifted {
+                if !Path::new(&want_target).is_file() {
+                    fail!(
+                        &format!(
+                            "system.timezone: unknown zone {want_tz} ({want_target} absent on this host)"
+                        ),
+                        "dxp4800 converge failed (timezone)"
+                    );
+                }
+                let slot_mount = if hook { None } else { tz_slot_topmount() };
+                let root_fs = tz_root_fs();
+                if slot_mount.is_none() && !hook && root_fs != "other" {
+                    fail!(
+                        &format!(
+                            "{} (flag state unknown); refusing a possibly-writable success receipt",
+                            if root_fs == "btrfs" {
+                                "btrfs root but booted slot not detectable"
+                            } else {
+                                "root filesystem undetectable (findmnt + /proc/mounts failed)"
+                            }
+                        ),
+                        "dxp4800 converge failed (slot flag)"
+                    );
+                }
+                if !hook {
+                    if let Err(e) = tz_rezone_pending_write(paths, &want_tz) {
+                        fail!(
+                            &format!(
+                                "pending timer re-zone record unwritable before TZ repair on quiet path: {e}"
+                            ),
+                            "dxp4800 converge failed (services)"
+                        );
+                    }
+                    note(
+                        receipt,
+                        "pending timer re-zone recorded before TZ repair (quiet path)",
+                    );
+                }
+                let mut rebound = false;
+                if slot_mount.is_none() {
+                    match tz_direct_rewrite(
+                        &tz_etc_link,
+                        want_link.as_str(),
+                        Path::new(&want_target),
+                        &want_tz,
+                        hook,
+                        "on quiet path",
+                    ) {
+                        (true, dnote, r) => {
+                            note(receipt, &dnote);
+                            rebound = r;
+                        }
+                        (false, dnote, _) if !hook => {
+                            // Item-2 loud direct failure (non-fixture).
+                            fail!(
+                                &format!(
+                                    "effective timezone fix failed on quiet path: {dnote} (want {want_tz})"
+                                ),
+                                "dxp4800 converge failed (timezone)"
+                            );
+                        }
+                        (false, dnote, _) => {
+                            note(
+                                receipt,
+                                &format!(
+                                    "effective timezone fix failed on quiet path: {dnote} (want {want_tz})"
+                                ),
+                            );
+                        }
+                    }
+                } else if let Some((dev, slot)) = slot_mount {
+                    match tz_rewrite_via_topmount(
+                        &dev,
+                        &slot,
+                        &want_link,
+                        &PathBuf::from(&want_target),
+                        &want_tz,
+                        &tz_etc_link,
+                        hook,
+                    ) {
+                        Ok(detail) => {
+                            note(
+                                receipt,
+                                &format!(
+                                    "effective timezone fixed on quiet path via topmount (no / remount): {want_tz} ({detail})"
+                                ),
+                            );
+                            rebound = true;
+                        }
+                        Err(dnote) => {
+                            fail!(
+                                &format!(
+                                    "effective timezone fix failed on quiet path: {dnote} (want {want_tz})"
+                                ),
+                                "dxp4800 converge failed (timezone)"
+                            );
+                        }
+                    }
+                }
+                if rebound
+                    && let Err(e) = tz_nudge_consumers(
+                        paths,
+                        receipt,
+                        &want_tz,
+                        hook,
+                        Some(want_enabled.iter().cloned().collect()),
+                    )
+                {
+                    fail!(
+                        &format!("re-zone after quiet TZ repair failed: {e}"),
+                        "dxp4800 converge failed (services)"
+                    );
+                }
+            } else {
+                let slot_mount = tz_slot_topmount();
+                if let Some((dev, slot)) = slot_mount {
+                    match tz_ensure_slot_ro(&dev, &slot) {
+                        (true, detail) => {
+                            if detail.contains("re-asserted") {
+                                note(receipt, &format!("slot ro flag {detail} on quiet path"));
+                            }
+                        }
+                        (false, detail) => {
+                            fail!(
+                                &format!("slot ro flag check failed on quiet path: {detail}"),
+                                "dxp4800 converge failed (slot flag)"
+                            );
+                        }
+                    }
+                } else if !hook && tz_root_fs() != "other" {
+                    fail!(
+                        "btrfs root but booted slot not detectable (flag state unknown); refusing a possibly-writable success receipt",
+                        "dxp4800 converge failed (slot flag)"
+                    );
+                }
+                if !hook {
+                    if let Err(e) = tz_quiet_display_verify(
+                        paths,
+                        receipt,
+                        &want_tz,
+                        false,
+                        Some(want_enabled.iter().cloned().collect()),
+                    ) {
+                        fail!(
+                            &format!("stale zone display on quiet path: {e}"),
+                            "dxp4800 converge failed (timezone)"
+                        );
+                    }
+                    if tz_rezone_pending(paths) {
+                        if let Err(e) = tz_nudge_consumers(
+                            paths,
+                            receipt,
+                            &want_tz,
+                            false,
+                            Some(want_enabled.iter().cloned().collect()),
+                        ) {
+                            fail!(
+                                &format!("pending timer re-zone on quiet path: {e}"),
+                                "dxp4800 converge failed (services)"
+                            );
+                        }
+                        note(receipt, "pending timer re-zone completed on quiet path");
+                    }
+                }
+            }
+            let resid = tz_residual_topmounts(&paths.run_dir, None);
+            if !resid.is_empty() {
+                fail!(
+                    &format!(
+                        "residual private topmount(s) still mounted: {resid:?} (refusing no-change success over a writable view)"
+                    ),
+                    "dxp4800 converge failed (stale mount)"
+                );
+            }
+            log("no-change converge (declaration already applied)");
+            if pending_cleared && let Some(cur_gen) = current_generation(paths) {
+                let base = cur_gen
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let last_good = paths.system_persist.join("last-good");
+                let tmp_good = paths
+                    .system_persist
+                    .join(format!(".last-good-{}", std::process::id()));
+                let _ = std::fs::remove_file(&tmp_good);
+                #[cfg(unix)]
+                let link_ok = std::os::unix::fs::symlink(&base, &tmp_good).is_ok();
+                #[cfg(not(unix))]
+                let link_ok = std::fs::write(&tmp_good, base.as_bytes()).is_ok();
+                if link_ok && std::fs::rename(&tmp_good, &last_good).is_ok() {
+                    note(
+                        receipt,
+                        "last-good advanced to the blessed generation (no-change fast path)",
+                    );
+                } else {
+                    note(receipt, "last-good advance skipped: link failed");
+                }
+            }
+            write_receipt(paths, &format!("converge-{stamp}-nochange.json"), receipt);
+            return 0;
+        }
+        log(&format!(
+            "fast-path skipped: drifted units need repair: {drifted:?}"
+        ));
+        note(receipt, &format!("drift repair: {drifted:?}"));
+        receipt.insert(
+            "apps_start".to_string(),
+            Value::Array(
+                drifted
+                    .into_iter()
+                    .filter(|n| !n.starts_with("timers:"))
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+    }
+
+    // --- phase 0: runtime materialization FIRST ---
+    if let Err(e) = _resolve_data_refs(paths, data, receipt) {
+        return fail_with(
+            paths,
+            receipt,
+            stamp,
+            &e,
+            "dxp4800 converge failed (storage refs)",
+        );
+    }
+    phase_zero(
+        paths,
+        config,
+        data,
+        receipt,
+        stamp,
+        yaml_sha,
+        want_release,
+        pin_sha256,
+        base_action,
+        stopped,
+        apps_start_long,
+        pull_set,
+        changed,
+        want_enabled,
+        want_images,
+        running,
+        pending_cleared,
+        mountpoints_hold,
+        &this_boot,
+        files,
+        fingerprint,
+    )
+}
+
+fn _resolve_data_refs(
+    paths: &Paths,
+    data: &Value,
+    receipt: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let user_persist = paths.user_persist.clone();
+    let resolve = |r: &str| -> Option<String> {
+        let mut cands = vec![r.to_string()];
+        match r {
+            "zfs/datasets.yaml" => cands.push("datasets.yaml".to_string()),
+            "datasets.yaml" => cands.push("zfs/datasets.yaml".to_string()),
+            "zfs/snapshot-policy.yaml" => cands.push("snapshot-policy.yaml".to_string()),
+            "snapshot-policy.yaml" => cands.push("zfs/snapshot-policy.yaml".to_string()),
+            _ => {}
+        }
+        cands.into_iter().find(|c| user_persist.join(c).is_file())
+    };
+    for key in ["datasets_ref", "snapshot_policy_ref"] {
+        if let Some(r) = data
+            .pointer(&format!("/storage/{key}"))
+            .and_then(Value::as_str)
+        {
+            match resolve(r) {
+                None => {
+                    return Err(format!("storage.{key}: referenced file missing: {r}"));
+                }
+                Some(found) if found != r => {
+                    let n = format!(
+                        "storage.{key}: {r} not on disk, using {found} (deprecated spelling fallback)"
+                    );
+                    log(&n);
+                    note(receipt, &n);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+// ============================ TZ helpers ============================

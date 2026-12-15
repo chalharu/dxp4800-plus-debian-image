@@ -74,7 +74,7 @@ borg_run() {
         src_args+=("${src}")
         src_vols+=(-v "${src}:${src}:ro")
     done
-    podman run --rm --network="${NETWORK:-host}" \
+    podman run --rm --cap-drop ALL --network="${NETWORK:-host}" \
         --env-file "${SECRET_ENV}" \
         -e "BORG_RSH=ssh -i /secrets/borg-ssh.key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/secrets/ssh_known_hosts -o BatchMode=yes" \
         -v "${SECRET_ENV}:/secrets/borg.env:ro" \

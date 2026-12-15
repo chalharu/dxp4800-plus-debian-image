@@ -143,6 +143,10 @@ receipt_count() {
     ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true
 }
 
+guest_receipts() { # stream converge receipts to the runner ('== path' + JSON); no python3 on the guest path
+    ssh_root "sh -c 'for f in /persist/dxp4800-converge/receipts/*.json; do [ -f \"\$f\" ] || continue; printf \"== %s\\n\" \"\$f\"; cat \"\$f\"; done'" 2>/dev/null
+}
+
 # --- keypairs (admin only; root stays locked, like production) -----------
 ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q
 ssh-keygen -lf "${WORK}/admin.pub" || true
@@ -207,7 +211,7 @@ if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
 "${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot a --image "${TAR}" \
     "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" --tries 3 \
     --config "${WORK}/site-tz.conf" \
-    --cmdline-extra "modprobe.blacklist=sr_mod,cdrom" --yes
+    --yes
 
 BOOTX64_SRC="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 [[ -f "${BOOTX64_SRC}" ]] || { echo "error: ${BOOTX64_SRC} missing (install package 'systemd-boot-efi')" >&2; exit 1; }
@@ -336,7 +340,7 @@ system:
   zram_size_mb: 4096
 storage:
   pools: []
-  mountpoints: [/mnt/tank]
+  mountpoints: [/persist]
 base_image:
   release: {release}
 reboot_policy: manual
@@ -475,6 +479,8 @@ VERSION_FILE_BASENAME="$(basename "${VERSION_FILE}")"
 
 # --- 5. host-side converge (proves the generation boots correctly) -----------
 echo "==> host converge into the seeded persist"
+CONVERGE_BIN="${DXP4800_SITE_CONVERGE_BIN:-${REPO_ROOT}/rust/target/debug/dxp4800-site-converge}"
+[[ -x "${CONVERGE_BIN}" ]] || { echo "FAIL: missing host converge bin ${CONVERGE_BIN} (cargo build -p dxp4800-site)" >&2; exit 1; }
 DXP4800_USER_PERSIST="${PPERSIST}/user-persist" \
 DXP4800_SYSTEM_PERSIST="${PPERSIST}/system-persist" \
 DXP4800_STATE_DIR="${PPERSIST}/dxp4800-converge" \
@@ -487,7 +493,7 @@ DXP4800_SYSTEMCTL_BIN="${WORK}/stubs/systemctl" \
 DXP4800_NO_REBOOT=1 SOPS_BIN="${PPERSIST}/deploy/tools/bin/sops" \
 DXP4800_ETC_LOCALTIME="${WORK}/etc-localtime" \
 DXP4800_NOTIFY_SEND="" DXP4800_ALLOW_ENV=1 \
-python3 "${REPO_ROOT}/updater/site_converge.py" \
+"${CONVERGE_BIN}" \
     --config "${PPERSIST}/user-persist/site.yaml" \
     || { echo "FAIL: host converge failed" >&2; exit 1; }
 [[ -L "${PPERSIST}/system-persist/current" ]] \
@@ -702,7 +708,7 @@ command -v ukify >/dev/null 2>&1 || { echo "FAIL: scenario 9c — ukify missing 
 tr -d '\0' < "${WORK}/slot9c.osrel" > "${WORK}/slot9c.osrel.clean"
 mv "${WORK}/slot9c.osrel.clean" "${WORK}/slot9c.osrel"
 [[ -s "${WORK}/slot9c.osrel" ]] || { echo "FAIL: scenario 9c — extracted os-release is empty" >&2; exit 1; }
-_PANIC_CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=ttyS0,115200n8 rd.emergency=reboot panic=5 rdinit=/does-not-exist"
+_PANIC_CMDLINE="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=tty0 console=ttyS0,115200n8 panic=5 rdinit=/does-not-exist"
 "${SUDO[@]}" ukify build --linux="${_PANIC_KERNEL}" --initrd="${_PANIC_INITRD}" --cmdline="${_PANIC_CMDLINE}" \
     --os-release="@${WORK}/slot9c.osrel" --output="${WORK}/slot9c-panic.efi" \
     || { echo "FAIL: scenario 9c — ukify panic rebuild failed" >&2; exit 1; }
@@ -801,7 +807,7 @@ while true; do
     (( SECONDS >= REJ9C_BY )) && { echo "FAIL: scenario 9c — consumed trial never recorded rejected (pending left forever?)" >&2; exit 1; }
     sleep "${POLL}"
 done
-REJ9C_REL="$(ssh_root "python3 -c \"import json; print(json.load(open('/persist/dxp4800-converge/rejected-base.json')).get('release',''))\"")"
+REJ9C_REL="$(ssh_root "cat /persist/dxp4800-converge/rejected-base.json" | python3 -c "import sys, json; print(json.load(sys.stdin).get('release',''))")"
 [[ "${REJ9C_REL}" == "${FAKE9C_RELEASE}" ]] \
     || { echo "FAIL: scenario 9c — rejected release is '${REJ9C_REL}', want ${FAKE9C_RELEASE}" >&2; exit 1; }
 ssh_root "test ! -f /persist/dxp4800-converge/pending-base.json" \
@@ -818,10 +824,9 @@ GATE9C_BEFORE="$(cat /tmp/scen9c-gatelines-before.log 2>/dev/null || echo 0)"
 [[ "${GATE9C_BEFORE}" =~ ^[0-9]+$ ]] || { echo "FAIL: scenario 9c — gate baseline unreadable (${GATE9C_BEFORE})" >&2; exit 1; }
 [[ "${GATE9C_AFTER}" -gt "${GATE9C_BEFORE}" ]] \
     || { echo "FAIL: scenario 9c — gate log did not grow beyond baseline (${GATE9C_BEFORE} -> ${GATE9C_AFTER})" >&2; exit 1; }
-ssh_root "python3 - <<PYEOF9C
-import json
+ssh_root "cat /persist/dxp4800-boot-gate.jsonl" | python3 -c "import json, sys
 base = ${GATE9C_BEFORE}
-lines = open('/persist/dxp4800-boot-gate.jsonl').read().splitlines()
+lines = sys.stdin.read().splitlines()
 new = [json.loads(l) for l in lines[base:] if l.strip()]
 passes = [r for r in new if r.get('result') == 'pass']
 ok = [r for r in passes if r.get('slot') == 'a' and not r.get('counted')]
@@ -829,19 +834,21 @@ fails = [r for r in new if r.get('result') == 'fail']
 print('GATE-9C-NEW total:', len(new), 'passes:', len(passes), 'slot-a-uncounted-pass:', len(ok), 'fails:', len(fails))
 assert new, 'no gate records beyond baseline'
 assert ok, 'no slot-a uncounted pass beyond baseline (fallback gate OK unproven)'
-assert not fails, 'gate FAIL after fallback: %s' % (fails,)
-PYEOF9C" \
+assert not fails, 'gate FAIL after fallback: %s' % (fails,)"
+(( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
     || { echo "FAIL: scenario 9c — no slot-a gate-OK pass beyond baseline (fallback health unproven)" >&2; exit 1; }
 echo "PASS: scenario 9c — gate log grew with a slot-a uncounted pass beyond baseline (fallback gate OK)"
 # Teardown (test hygiene, NOT recovery — recovery already proven above
 # by SSH-up with zero surgery): restore SITE_RELEASE, clean the panic
 # trial UKI + seed, converge healthy.
+# Baseline BEFORE the edit: the path unit can fire immediately when the
+# release line is restored, so a post-start baseline races the receipt.
+RC9C_BEFORE="$(receipt_count)"
 ssh_root "sed -i 's/release: .*/release: ${SITE_RELEASE}/' /persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 9c — cannot restore SITE_RELEASE" >&2; exit 1; }
 ssh_root "rm -rf /persist/test-base9c" 2>/dev/null || true
 ssh_root "rm -f /efi/EFI/Linux/*slot-b*.efi" 2>/dev/null || true
 ssh_root "systemctl start dxp4800-site-converge.path" 2>/dev/null || true
-RC9C_BEFORE="$(receipt_count)"
 wait_receipt_count "${RC9C_BEFORE}" 180 || exit 1
 echo "PASS: scenario 9c — teardown converged healthy (trial cleaned, SITE_RELEASE restored)"
 

@@ -1,0 +1,356 @@
+//! Unit tests for the site schema, ported from `tests/test-site-schema.py`.
+//!
+//! Needle-assertions mirror the Python suite exactly.
+
+use serde_json::{Value, json};
+
+use dxp4800_site::schema;
+use dxp4800_site::yaml::load_yaml_no_dup;
+
+const DIGEST: &str = "ghcr.io/chalharu/dxp4800-smart@sha256:aa7a62603e687200382cf023f2e29e2e41d0acf89125c5adef123f2a916c42f9";
+
+fn valid_doc() -> Value {
+    serde_json::from_str(&format!(r#"{{
+        "schema_version": 1,
+        "pause": false,
+        "system": {{
+            "hostname": "nas102",
+            "timezone": "Asia/Tokyo",
+            "admin": {{"user": "siteadmin", "ssh_key_ref": "admin.pub"}},
+            "network": {{"interfaces": {{"enp6s0": {{"address": "203.0.113.12/24", "gateway": "203.0.113.1", "dns": ["203.0.113.1"]}}}}}},
+            "zfs_arc_max": 8589934592,
+            "zram_size_mb": 8192
+        }},
+        "storage": {{"pools": ["tank"], "mountpoints": ["/mnt/tank"]}},
+        "base_image": {{"release": "v0.1.0-alpha.13"}},
+        "reboot_policy": "manual",
+        "fetch": {{"repo": "example/dxp4800-plus-homelab", "ref": "main", "on_calendar": "hourly", "installation_id": 42}},
+        "apps": [{{"name": "smart", "image": "{DIGEST}", "enabled": true}}],
+        "maintenance": {{
+            "smart": {{"on_calendar": "daily", "on_boot": true, "warn_pending": 16, "warn_reallocated": 8, "warn_uncorrectable": 1}},
+            "scrub": {{"on_calendar": "Sun *-*-1..7 02:00:00"}},
+            "backup": {{"on_calendar": "daily"}},
+            "tempmon": {{"interval": "5min", "drive_warn_c": 50, "cpu_warn_c": 85}},
+            "fan_min_rpm": 0
+        }},
+        "notify": {{"secrets_ref": "secrets/notify.sops.yaml"}},
+        "prune": {{"disk_pressure_threshold_percent": 85}}
+    }}"#)).unwrap()
+}
+
+fn assert_valid(doc: &Value) {
+    let errors = schema::validate(doc);
+    assert!(errors.is_empty(), "expected clean, got {errors:?}");
+}
+
+fn assert_invalid(doc: &Value, needle: &str) {
+    let errors = schema::validate(doc);
+    assert!(
+        !errors.is_empty(),
+        "expected failure containing {needle:?}, got clean"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains(needle)),
+        "expected {needle:?} in {errors:?}"
+    );
+}
+
+#[test]
+fn valid_doc_passes() {
+    assert_eq!(schema::validate(&valid_doc()), Vec::<String>::new());
+}
+
+#[test]
+fn unknown_top_level_key_rejected() {
+    let mut doc = valid_doc();
+    doc["surprise"] = json!(1);
+    assert_invalid(&doc, "unknown key");
+}
+
+#[test]
+fn missing_top_level_key_rejected() {
+    let mut doc = valid_doc();
+    doc.as_object_mut().unwrap().remove("apps");
+    assert_invalid(&doc, "missing key");
+}
+
+#[test]
+fn unknown_nested_key_rejected() {
+    let mut doc = valid_doc();
+    doc["system"]["bogus"] = json!(1);
+    assert_invalid(&doc, "system: unknown key");
+}
+
+#[test]
+fn bad_schema_version() {
+    let mut doc = valid_doc();
+    doc["schema_version"] = json!(2);
+    assert_invalid(&doc, "schema_version");
+}
+
+#[test]
+fn bad_hostname() {
+    for bad in ["NAS102", "-lead", &"toolong".repeat(10), "under_score"] {
+        let mut doc = valid_doc();
+        doc["system"]["hostname"] = json!(bad);
+        assert_invalid(&doc, "system.hostname");
+    }
+}
+
+#[test]
+fn bad_timezone() {
+    let mut doc = valid_doc();
+    doc["system"]["timezone"] = json!("not-a-zone");
+    assert_invalid(&doc, "system.timezone");
+}
+
+#[test]
+fn bad_ifname_rejected() {
+    let mut doc = valid_doc();
+    doc["system"]["network"]["interfaces"]["bad name!"] = json!({"dhcp": true});
+    assert_invalid(&doc, "bad interface name");
+}
+
+#[test]
+fn glob_ifname_accepted() {
+    let mut doc = valid_doc();
+    doc["system"]["network"]["interfaces"] = json!({"en*": {"dhcp": true}});
+    assert_eq!(schema::validate(&doc), Vec::<String>::new());
+}
+
+#[test]
+fn empty_pools_accepted() {
+    let mut doc = valid_doc();
+    doc["storage"]["pools"] = json!([]);
+    assert_eq!(schema::validate(&doc), Vec::<String>::new());
+}
+
+#[test]
+fn zfs_data_refs_accepted() {
+    let mut doc = valid_doc();
+    doc["storage"]["datasets_ref"] = json!("zfs/datasets.yaml");
+    doc["storage"]["snapshot_policy_ref"] = json!("zfs/snapshot-policy.yaml");
+    assert_valid(&doc);
+}
+
+#[test]
+fn root_data_refs_deprecated_but_accepted() {
+    let mut doc = valid_doc();
+    doc["storage"]["datasets_ref"] = json!("datasets.yaml");
+    assert_valid(&doc);
+    let mut doc = valid_doc();
+    doc["storage"]["snapshot_policy_ref"] = json!("snapshot-policy.yaml");
+    assert_valid(&doc);
+}
+
+#[test]
+fn absolute_ssh_key_ref_rejected() {
+    let mut doc = valid_doc();
+    doc["system"]["admin"]["ssh_key_ref"] = json!("/etc/passwd");
+    assert_invalid(&doc, "ssh_key_ref");
+}
+
+#[test]
+fn traversal_ssh_key_ref_rejected() {
+    let mut doc = valid_doc();
+    doc["system"]["admin"]["ssh_key_ref"] = json!("../escape.pub");
+    assert_invalid(&doc, "ssh_key_ref");
+}
+
+#[test]
+fn dhcp_and_address_conflict() {
+    let mut doc = valid_doc();
+    doc["system"]["network"]["interfaces"]["enp6s0"]["dhcp"] = json!(true);
+    assert_invalid(&doc, "conflict");
+}
+
+#[test]
+fn neither_dhcp_nor_address() {
+    let mut doc = valid_doc();
+    doc["system"]["network"]["interfaces"]["enp6s0"]
+        .as_object_mut()
+        .unwrap()
+        .remove("address");
+    assert_invalid(&doc, "need dhcp");
+}
+
+#[test]
+fn bad_cidr() {
+    let mut doc = valid_doc();
+    doc["system"]["network"]["interfaces"]["enp6s0"]["address"] = json!("999.1.1.1/24");
+    assert_invalid(&doc, "bad CIDR");
+}
+
+#[test]
+fn bad_release() {
+    let mut doc = valid_doc();
+    doc["base_image"]["release"] = json!("0.1.0-alpha.13");
+    assert_invalid(&doc, "base_image.release");
+}
+
+#[test]
+fn non_ghcr_image_rejected() {
+    let mut doc = valid_doc();
+    doc["apps"][0]["image"] = json!("localhost/dxp4800-smart:1");
+    assert_invalid(&doc, "apps[0].image");
+}
+
+#[test]
+fn placeholder_digest_rejected() {
+    let mut doc = valid_doc();
+    doc["apps"][0]["image"] = json!(format!(
+        "ghcr.io/chalharu/dxp4800-smart@sha256:{}",
+        "0".repeat(64)
+    ));
+    assert_invalid(&doc, "placeholder digest");
+}
+
+#[test]
+fn placeholder_digest_allowed_when_disabled() {
+    let mut doc = valid_doc();
+    doc["apps"][0]["image"] = json!(format!(
+        "ghcr.io/chalharu/dxp4800-smart@sha256:{}",
+        "0".repeat(64)
+    ));
+    doc["apps"][0]["enabled"] = json!(false);
+    assert_valid(&doc);
+}
+
+#[test]
+fn placeholder_digest_rejected_when_enabling() {
+    let mut doc = valid_doc();
+    doc["apps"][0]["image"] = json!(format!(
+        "ghcr.io/chalharu/dxp4800-smart@sha256:{}",
+        "0".repeat(64)
+    ));
+    doc["apps"][0]["enabled"] = json!(true);
+    assert_invalid(&doc, "placeholder digest");
+}
+
+#[test]
+fn unknown_app_rejected() {
+    let mut doc = valid_doc();
+    doc["apps"][0]["name"] = json!("cryptominer");
+    assert_invalid(&doc, "apps[0].name");
+}
+
+#[test]
+fn duplicate_app_rejected() {
+    let mut doc = valid_doc();
+    let first = doc["apps"][0].clone();
+    doc["apps"].as_array_mut().unwrap().push(first);
+    assert_invalid(&doc, "duplicate app");
+}
+
+#[test]
+fn removed_keys_rejected() {
+    for (key, val) in [
+        ("network", json!("none")),
+        ("devices", json!(["/dev/disk/by-id/ata-*"])),
+        ("capabilities", json!(["SYS_RAWIO"])),
+        ("config", json!({"volume": "/:/host:ro"})),
+    ] {
+        let mut doc = valid_doc();
+        doc["apps"][0][key] = val;
+        assert_invalid(&doc, "declaration-fixed");
+    }
+}
+
+#[test]
+fn plaintext_secrets_ref_rejected() {
+    let mut doc = valid_doc();
+    doc["notify"]["secrets_ref"] = json!("secrets/notify.env");
+    assert_invalid(&doc, "secrets_ref");
+}
+
+#[test]
+fn bad_reboot_policy() {
+    let mut doc = valid_doc();
+    doc["reboot_policy"] = json!("sometimes");
+    assert_invalid(&doc, "reboot_policy");
+}
+
+#[test]
+fn bad_prune_threshold() {
+    let mut doc = valid_doc();
+    doc["prune"]["disk_pressure_threshold_percent"] = json!(100);
+    assert_invalid(&doc, "prune");
+}
+
+#[test]
+fn non_map_top_level() {
+    assert!(!schema::validate(&json!(["nope"])).is_empty());
+}
+
+#[test]
+fn pause_must_be_bool() {
+    let mut doc = valid_doc();
+    doc["pause"] = json!("yes");
+    assert_invalid(&doc, "pause");
+}
+
+#[test]
+fn duplicate_keys_rejected() {
+    let text = "a: 1\na: 2\n";
+    let err = load_yaml_no_dup(text).expect_err("duplicate keys must fail");
+    assert!(err.contains("duplicate key"), "unexpected: {err}");
+}
+
+#[test]
+fn nested_duplicate_keys_rejected() {
+    let text = "system:\n  hostname: a\n  hostname: b\n";
+    let err = load_yaml_no_dup(text).expect_err("nested duplicate must fail");
+    assert!(err.contains("duplicate key"), "unexpected: {err}");
+}
+
+#[test]
+fn alias_cannot_bypass_unknown_key_rejection() {
+    let text = "schema_version: 1\nsystem: &sys\n  hostname: a\nalso: *sys\n";
+    let doc = load_yaml_no_dup(text).expect("alias resolves");
+    assert_eq!(
+        doc["also"]["hostname"], "a",
+        "alias must resolve to the anchor"
+    );
+    assert_invalid(&doc, "unknown key");
+}
+
+#[test]
+fn merge_key_cannot_bypass_duplicate_key_rejection() {
+    let text = "system: &base\n  hostname: a\nsystem:\n  <<: *base\n  hostname: b\n";
+    let err = load_yaml_no_dup(text).expect_err("merge-generated duplicate must fail");
+    assert!(err.contains("duplicate key"), "unexpected: {err}");
+}
+
+#[test]
+fn scalar_type_coercion_is_rejected() {
+    let mut doc = valid_doc();
+    doc["system"]["zfs_arc_max"] = json!("8589934592");
+    assert_invalid(&doc, "zfs_arc_max");
+    let mut doc = valid_doc();
+    doc["system"]["zram_size_mb"] = json!(true);
+    assert_invalid(&doc, "zram_size_mb");
+    let mut doc = valid_doc();
+    doc["base_image"]["release"] = json!(13);
+    assert_invalid(&doc, "release");
+}
+
+#[test]
+fn example_file_is_shape_valid_with_placeholder_digests_only() {
+    // Ports the static-gate example check (was: python yaml.safe_load +
+    // site_schema.validate on config/site.yaml.example): the shipped
+    // example must validate except for its by-design placeholder
+    // digests, and must carry at least one (the gate asserts both
+    // directions so the example can neither rot nor silently deploy).
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../config/site.yaml.example"
+    );
+    let text = std::fs::read_to_string(path).expect("example file readable");
+    let doc = load_yaml_no_dup(&text).expect("example parses without duplicate keys");
+    let errs = schema::validate(&doc);
+    assert!(!errs.is_empty(), "example must carry placeholder digests");
+    assert!(
+        errs.iter().all(|e| e.contains("placeholder digest")),
+        "example has non-placeholder errors: {errs:?}"
+    );
+}

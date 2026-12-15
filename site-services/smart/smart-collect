@@ -36,7 +36,11 @@ ENV_FILE="${DXP4800_RUN_ENV:-/run/dxp4800/services/dxp4800-smart-collect.env}"
 IMAGE="${IMAGE:-}"
 NETWORK="${NETWORK:-none}"
 DEV_GLOBS="${DEV_GLOBS:-}"
-CAPS="${CAPS:-SYS_RAWIO SYS_ADMIN}"
+# Review3 item-5: no resurrection. The generated env always sets CAPS
+# (possibly empty when the declaration is empty); only an UNSET CAPS
+# (manual run without the env file) falls back to the smart default.
+# `${CAPS-...}` (no colon) keeps an explicit empty declaration empty.
+CAPS="${CAPS-SYS_RAWIO SYS_ADMIN}"
 STATE_DIR="${STATE_DIR:-/persist/dxp4800-smart}"
 WARN_PENDING="${WARN_PENDING:-1}"
 WARN_REALLOCATED="${WARN_REALLOCATED:-1}"
@@ -48,7 +52,7 @@ CACHE_FILE="${STATE_DIR}/smart-summary.txt"
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "[dry-run] enumerate host devices from DEV_GLOBS='${DEV_GLOBS}' (NVMe -> n1 nodes, by-id -> kernel names)"
-    echo "[dry-run] podman run --rm --network=${NETWORK} ${IMAGE} -H -A -i <each disk> (--device, caps ${CAPS})"
+    echo "[dry-run] podman run --rm --cap-drop ALL --network=${NETWORK} ${IMAGE} -H -A -i <each disk> (--device, caps ${CAPS})"
     echo "[dry-run] write ${CACHE_FILE} atomically (timestamp + devices + thresholds + one line per disk)"
     exit 0
 fi
@@ -119,7 +123,7 @@ done
     || { echo "error: tool image missing: ${IMAGE} (converge pulls it; see receipts)" >&2; exit 2; }
 mkdir -p "${STATE_DIR}"
 
-CAP_ARGS=()
+CAP_ARGS=(--cap-drop ALL)
 for cap in ${CAPS}; do CAP_ARGS+=(--cap-add "${cap}"); done
 
 smart_run() { # $1 = device; rest = smartctl args

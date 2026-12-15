@@ -47,14 +47,16 @@ Target: UGREEN DXP4800 Plus with 2x 256 GiB-class NVMe OS SSDs.
    - `systemd-boot-efi` — bootloader binary copied to the ESP
      (`bootctl` itself is never used: it cannot drive md devices, so
      the installer lays out the ESP by hand).
-   - `systemd-ukify` — slot UKI build.
-   - `binutils` — `objcopy` initrd extraction from the bundled UKI.
    - `git` — cloning this repository.
+   (Alpha.15 item-5: `systemd-ukify`/`binutils` are gone from this
+   list — the slot UKIs arrive CI-built in the tarball and the host
+   verifies + copies them, never rebuilding. The CI runner keeps its
+   own ukify/objcopy for the emission step.)
 
    ```sh
    sudo apt-get update
    sudo apt-get install -y mdadm btrfs-progs dosfstools efibootmgr \
-     gdisk parted systemd-boot-efi systemd-ukify binutils git
+     gdisk parted systemd-boot-efi git
    git clone <this-repository-url>
    ```
 

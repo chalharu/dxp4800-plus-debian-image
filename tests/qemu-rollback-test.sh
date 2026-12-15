@@ -228,16 +228,15 @@ EOF
 ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q
 ADMIN_PUB="${WORK}/admin.pub"
 
-deploy_slot() { # $1 = a|b ; $2 = site-update.conf path; $3 = extra cmdline-extra
-    local slot="$1" conf="$2" extra="$3"
-    shift 3
+deploy_slot() { # $1 = a|b ; $2 = site-update.conf path
+    local slot="$1" conf="$2"
+    shift 2
     SHA_ARGS=()
     if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
     "${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot "${slot}" --image "${TAR}" \
         "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" \
         --ssh-key "${ADMIN_PUB}" --admin-user admin --tries "${TRIES}" \
-        --config "${conf}" \
-        --cmdline-extra "modprobe.blacklist=sr_mod,cdrom${extra:+ ${extra}}" --yes
+        --config "${conf}" --yes
 }
 
 intrude_slot() { # $1 = slot; test-only DHCP + timeouts + boot-gate.conf ($2 = file content or empty to skip)
@@ -352,11 +351,11 @@ scenario_a() {
     setup_disk
     # slot-a stays healthy (no POOLS: gate skips ZFS, blesses on boot).
     printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > "${WORK}/site-a.conf"
-    deploy_slot a "${WORK}/site-a.conf" ""
+    deploy_slot a "${WORK}/site-a.conf"
     # slot-b points at a pool that cannot exist: the import branch fails
     # deterministically (same branch as the hostid-mismatch field failure).
     printf 'MOUNTPOINT_DIRS="/mnt/tank"\nPOOLS="dxp4800-no-such-pool"\n' > "${WORK}/site-b.conf"
-    deploy_slot b "${WORK}/site-b.conf" ""
+    deploy_slot b "${WORK}/site-b.conf"
     GATECONF="$(printf 'AUTO_REBOOT=1\nREBOOT_GRACE=%s\nEVENT_LOG=1\nIMPORT_BUDGET_SECS=15\n' "${GRACE}")"
     if [[ "${NEGATE}" == "autoreboot-off" ]]; then
         GATECONF="$(printf 'AUTO_REBOOT=0\nREBOOT_GRACE=%s\nEVENT_LOG=1\nIMPORT_BUDGET_SECS=15\n' "${GRACE}")"
@@ -557,11 +556,12 @@ scenario_b() {
     echo "=== scenario B: kernel panic must roll back to slot-a ==="
     setup_disk
     printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > "${WORK}/site-a.conf"
-    deploy_slot a "${WORK}/site-a.conf" ""
+    deploy_slot a "${WORK}/site-a.conf"
     printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > "${WORK}/site-b.conf"
     # panic=5: the test knob (last cmdline value wins over the image
-    # default panic=60). rd.emergency stays from the updater base.
-    deploy_slot b "${WORK}/site-b.conf" "panic=5"
+    # default panic=60). Unmanned emergency recovery comes from the
+    # image's emergency.service drop-in, not the cmdline.
+    deploy_slot b "${WORK}/site-b.conf"
     GATECONF="$(printf 'AUTO_REBOOT=1\nREBOOT_GRACE=%s\nEVENT_LOG=1\nIMPORT_BUDGET_SECS=15\n' "${GRACE}")"
     intrude_slot a "${GATECONF}"
     intrude_slot b "${GATECONF}"
@@ -604,7 +604,7 @@ scenario_b() {
     mv "${WORK}/slot-b.osrel.clean" "${WORK}/slot-b.osrel"
     [[ -s "${WORK}/slot-b.osrel" ]] \
         || { fail "scenario B: extracted os-release is empty"; return 0; }
-    CMDLINE_B="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=ttyS0,115200n8 rd.emergency=reboot panic=5 rdinit=/does-not-exist"
+    CMDLINE_B="root=LABEL=dxp4800-root rootflags=subvol=@slot-b,degraded ro console=tty0 console=ttyS0,115200n8 panic=5 rdinit=/does-not-exist"
     "${SUDO[@]}" ukify build --linux="${KERNEL}" --initrd="${INITRD}" --cmdline="${CMDLINE_B}" \
         --os-release="@${WORK}/slot-b.osrel" \
         --output="${WORK}/slot-b-panic.efi" \
@@ -715,16 +715,17 @@ scenario_c() {
     # Slot-a healthy (no POOLS): will be blessed to simulate the previously
     # blessed slot from hardware T1.
     printf 'MOUNTPOINT_DIRS="/mnt/tank"\n' > "${WORK}/site-a.conf"
-    deploy_slot a "${WORK}/site-a.conf" ""
+    deploy_slot a "${WORK}/site-a.conf"
     # Slot-b SAME tarball (same upstream version) with a failing gate.
     printf 'MOUNTPOINT_DIRS="/mnt/tank"\nPOOLS="dxp4800-no-such-pool"\n' > "${WORK}/site-b.conf"
-    deploy_slot b "${WORK}/site-b.conf" ""
+    deploy_slot b "${WORK}/site-b.conf"
     GATECONF="$(printf 'AUTO_REBOOT=1\nREBOOT_GRACE=%s\nEVENT_LOG=1\nIMPORT_BUDGET_SECS=15\n' "${GRACE}")"
     intrude_slot a "${GATECONF}"
     intrude_slot b "${GATECONF}"
     # Bless slot-a by hand (rename counted -> plain, generation kept): the
     # previously blessed side of the T1 tie. Slot-b stays counted with a
-    # higher generation and a strictly newer UKI version (<ver>.g<gen>).
+    # higher generation filename but the IDENTICAL UKI version (CI-built
+    # bytes installed verbatim — alpha.15 item-5).
     mapfile -t BLESS_A < <(ls "${ESPDIR}"/EFI/Linux/dxp4800-*-slot-a+*.efi 2>/dev/null || true)
     if (( ${#BLESS_A[@]} != 1 )); then
         fail "scenario C: expected exactly one counted slot-a file, found ${#BLESS_A[@]}"
@@ -733,10 +734,15 @@ scenario_c() {
     "${SUDO[@]}" mv "${BLESS_A[0]}" \
         "${ESPDIR}/EFI/Linux/$(basename "${BLESS_A[0]%%+*}.efi")"
     echo "scenario C: slot-a blessed (plain name), slot-b counted same-version redeploy"
-    # Version-sort proof on the ESP before boot: slot-b's UKI version must
-    # be strictly newer than slot-a's (the .g<gen> suffix breaks the tie).
-    # Extract .osrel VERSION_ID from both UKIs via objcopy (ukify-version
-    # independent, same technique as scenario B).
+    # Same-bytes proof (alpha.15 item-5): the redeploy installs the
+    # CI-built UKI verbatim, so both slots carry the IDENTICAL version —
+    # the old .g<gen> version suffix is gone by design (CI cannot know
+    # the deploy-time gen). Ordering on a version tie comes from the
+    # generation-ordered filenames (newest gen sorts first) plus
+    # LoaderEntryOneShot steering; the boot below proves the loader
+    # actually tries the redeployed slot first and falls back when its
+    # gate fails. Extract .osrel VERSION_ID from both UKIs via objcopy
+    # (ukify-version independent, same technique as scenario B).
     "${SUDO[@]}" objcopy --dump-section ".osrel=${WORK}/slot-a.osrel" \
         "${ESPDIR}/EFI/Linux/$(basename "${BLESS_A[0]%%+*}.efi")" \
         "${WORK}/slot-a-objcopy.tmp" \
@@ -760,21 +766,20 @@ scenario_c() {
         fail "scenario C: empty VERSION_ID (a='${VER_A}' b='${VER_B}')"
         return 0
     fi
-    # Capture-then-grep (never `python3 ... | grep -q`: the pipe quits grep
-    # early and the producer dies with SIGPIPE under pipefail — see SC2337).
-    VER_CMP="$(python3 -c "
-import sys
-def parse(v):
-    import re
-    return [int(x) if x.isdigit() else x for x in re.split(r'([0-9]+)', v) if x not in ('', '.', '-', '+')]
-a, b = sys.argv[1], sys.argv[2]
-# suffix rule: longer-with-common-prefix is newer (covers .g<gen>)
-print('NEWER' if parse(b) > parse(a) else 'NOT-NEWER')
-" "${VER_A}" "${VER_B}")"
-    if [[ "${VER_B}" != "${VER_A}" ]] && grep -q NEWER <<< "${VER_CMP}"; then
-        pass "scenario C: slot-b UKI version strictly newer (${VER_B} > ${VER_A})"
+    if [[ "${VER_B}" == "${VER_A}" ]]; then
+        pass "scenario C: identical UKI versions (CI-built bytes installed verbatim: '${VER_A}')"
     else
-        fail "scenario C: slot-b UKI version not newer (a='${VER_A}' b='${VER_B}')"
+        fail "scenario C: UKI versions differ on a same-tarball redeploy (a='${VER_A}' b='${VER_B}'; expected identical)"
+        return 0
+    fi
+    # Generation-ordered filenames carry the deploy order (the only
+    # per-deploy sort key left): slot-b's generation must exceed slot-a's.
+    GEN_A="$(basename "${BLESS_A[0]}" | grep -oE 'g[0-9]+' | tr -d 'g')"
+    GEN_B="$(basename "${COUNT_B[0]}" | grep -oE 'g[0-9]+' | tr -d 'g')"
+    if [[ -n "${GEN_A}" && -n "${GEN_B}" && "${GEN_B}" -gt "${GEN_A}" ]]; then
+        pass "scenario C: slot-b filename generation newer (g${GEN_B} > g${GEN_A})"
+    else
+        fail "scenario C: slot-b filename generation not newer (a='${GEN_A}' b='${GEN_B}')"
         return 0
     fi
     populate_esp

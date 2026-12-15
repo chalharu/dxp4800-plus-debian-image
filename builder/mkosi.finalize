@@ -101,6 +101,7 @@ if [[ ! -x "${BUILDROOT}/usr/bin/sops" ]]; then
 fi
 echo "finalize: usr/bin/sops present and executable"
 
+
 # Timer inventory gate (review 11, item-1; review 12, items 1+2+5;
 # review 13, items 1+2; review 14, items 1+3; review 15, items 1+3):
 # runs AFTER `systemctl preset-all` (mkosi Execution Flow, after
@@ -109,7 +110,7 @@ echo "finalize: usr/bin/sops present and executable"
 # plus everything the Debian enable-everything preset policy turned
 # on. Fails the build if a wall-clock (OnCalendar) timer is enabled in
 # the built tree without a classification in builder/image-timers.allow
-# (build-visible copy of the updater/site_converge.py _TZ_* tables;
+# (build-visible copy of the rust/dxp4800-site converge _TZ_* tables;
 # the unit test asserts exact equality, so the copy cannot drift) —
 # an unclassified enabled wall-clock timer would keep its old schedule
 # after a TZ repair with no nudge covering it. Monotonic-classified
@@ -150,6 +151,15 @@ import sys
 allow_path = os.path.join(os.environ["SRCDIR"], "image-timers.allow")
 buildroot = os.environ.get("BUILDROOT", "")
 oncal_re = re.compile(r"(?m)^\s*OnCalendar\s*=")
+
+
+def fold_continuations(body):
+    # Addendum16, item-2: systemd joins a line ending in "\" with the
+    # next line (dropping the backslash, the newline, and leading
+    # whitespace), so "OnCalendar\" + newline + "=daily" parses as a
+    # live schedule that a raw-text regex misses. Fold first so the
+    # gate detection stays exact; the direction is fail-closed.
+    return re.sub(r"\\\r?\n[ \t]*", "", body)
 
 
 def fail(msg):
@@ -251,7 +261,7 @@ for unit_dir in unit_dirs:
 def unit_file_has_oncalendar(path):
     try:
         with open(path, encoding="utf-8") as fh:
-            return oncal_re.search(fh.read()) is not None
+            return oncal_re.search(fold_continuations(fh.read())) is not None
     except (OSError, UnicodeError) as exc:
         # Review 14, item-3: a non-UTF-8 body is unverifiable schedule
         # content — fail with a shaped message, never a traceback.
@@ -263,7 +273,9 @@ def dropin_dirs_for(name):
     # the dash-prefix truncation (foo-.timer.d, foo-bar-.timer.d for
     # foo-bar-baz.timer) and the template form (foo@.timer.d for
     # foo@inst.timer), plus the type-wide timer.d/*.conf that hits
-    # every timer. All of them can inject OnCalendar into a
+    # every timer. Addendum16, minor: the template prefix form
+    # (foo-@.timer.d for foo-bar@inst.timer) too — same truncation
+    # on the template name. All of them can inject OnCalendar into a
     # monotonic-classified timer, so all are scanned.
     dirs = [f"{name}.d"]
     if "@" in name:
@@ -271,6 +283,10 @@ def dropin_dirs_for(name):
         tmpl = f"{base}@.timer"
         if tmpl not in dirs:
             dirs.append(f"{tmpl}.d")
+        for i in range(1, len(base.split("-"))):
+            cand = "-".join(base.split("-")[:i]) + "-@.timer.d"
+            if cand not in dirs:
+                dirs.append(cand)
         stem = name[: -len(".timer")]
         # Instance-prefix truncation on the full stem as well.
         parts = stem.split("-")
@@ -330,7 +346,7 @@ def dropin_has_oncalendar(name):
                     # Review 14, item-3: non-UTF-8 drop-ins fail shaped,
                     # never a traceback.
                     fail(f"cannot read drop-in {path}: {exc}")
-                if oncal_re.search(body) is not None:
+                if oncal_re.search(fold_continuations(body)) is not None:
                     hits.append(path)
     return hits
 
@@ -396,9 +412,13 @@ for name in sorted(monotonic):
     # either as the unit file or as the enablement entry) is not an
     # inactive timer — it can never fire. A masked static timer must
     # fail the build, never ride as "classified so safe".
+    # Addendum16, item-5: resolution-based, not string-based — a
+    # relative symlink mask (../dev/null), a wants-side relative
+    # mask, or a mask chain (link -> link -> /dev/null) all resolve
+    # to /dev/null via realpath and must fail the same way.
     def _is_masked_link(p):
         try:
-            if os.path.islink(p) and os.readlink(p) == "/dev/null":
+            if os.path.islink(p) and os.path.realpath(p) == "/dev/null":
                 return True
         except OSError as exc:
             fail(f"cannot read link {p}: {exc}")
@@ -441,7 +461,7 @@ for name in sorted(monotonic):
             if unit_file_has_oncalendar(path):
                 fail(
                     f"monotonic-classified {name} carries OnCalendar in {path} "
-                    "(reclassify as a nudge target in site_converge.py _TZ_* "
+                    "(reclassify as a nudge target in rust converge.rs _TZ_* "
                     "tables and re-sync the allow file first)"
                 )
     # Wants-alias check for enabled monotonic timers: the enablement
@@ -522,7 +542,7 @@ for name in sorted(monotonic):
                                 f"outside-search-path alias ({entry} -> {target}): "
                                 f"cannot read target ({exc})"
                             )
-                        if oncal_re.search(_outside) is not None:
+                        if oncal_re.search(fold_continuations(_outside)) is not None:
                             fail(
                                 f"monotonic-classified {name} enabled via "
                                 f"outside-search-path alias ({entry} -> {target}) "
@@ -543,7 +563,7 @@ for name in sorted(monotonic):
     if hits:
         fail(
             f"monotonic-classified {name} gains OnCalendar via drop-in {sorted(hits)} "
-            "(reclassify as a nudge target in site_converge.py _TZ_* "
+            "(reclassify as a nudge target in rust converge.rs _TZ_* "
             "tables and re-sync the allow file first)"
         )
     if checked_any:
@@ -552,7 +572,7 @@ for name in sorted(monotonic):
         fail(
             f"monotonic-classified {name} is enabled but has no unit file in "
             "the image (dangling enablement — classify the real schedule in "
-            "site_converge.py _TZ_* tables or drop the enablement first)"
+            "rust converge.rs _TZ_* tables or drop the enablement first)"
         )
     else:
         print(f"finalize:   monotonic {name} not enabled, nothing to verify")
@@ -562,13 +582,13 @@ print(f"finalize:   enabled monotonic (classified): {sorted(monotonic_ok)}")
 if dangling:
     fail(
         "enabled timer(s) without a unit file in the image (unverifiable schedule): "
-        f"{sorted(dangling)} (classify in site_converge.py _TZ_* tables or drop the enablement first)"
+        f"{sorted(dangling)} (classify in rust converge.rs _TZ_* tables or drop the enablement first)"
     )
 if unclassified_monotonic:
     fail(
         "monotonic timer(s) enabled in the image without a "
         f"builder/image-timers.allow classification: {sorted(unclassified_monotonic)} "
-        "(classify in site_converge.py _TZ_* tables and re-sync the allow file first)"
+        "(classify in rust converge.rs _TZ_* tables and re-sync the allow file first)"
     )
 for name in sorted(static | {fetch_default}):
     if name not in enabled:
@@ -585,10 +605,12 @@ for name in sorted(static | {fetch_default}):
     else:
         # Review 15, item-3: a masked static timer can never fire —
         # fail, never bless a dead schedule as "classified".
+        # Addendum16, item-5: resolution-based mask check (relative
+        # links and chains resolve to /dev/null via realpath).
         for unit_dir in unit_dirs:
             _p = os.path.join(unit_dir, name)
             try:
-                if os.path.islink(_p) and os.readlink(_p) == "/dev/null":
+                if os.path.islink(_p) and os.path.realpath(_p) == "/dev/null":
                     fail(
                         f"skeleton timer {name} is masked at {_p} "
                         "(symlink to /dev/null — unmask or drop the enablement first)"
@@ -598,7 +620,7 @@ for name in sorted(static | {fetch_default}):
         for wants_dir in enabled.get(name, []):
             _e = os.path.join(wants_dir, name)
             try:
-                if os.path.islink(_e) and os.readlink(_e) == "/dev/null":
+                if os.path.islink(_e) and os.path.realpath(_e) == "/dev/null":
                     fail(
                         f"skeleton timer {name} is masked via {_e} "
                         "(symlink to /dev/null — unmask or drop the enablement first)"
@@ -612,6 +634,7 @@ for name in sorted(targets):
         # Review 15, minor: an ENABLED distro target must resolve to
         # a real unit file — a dangling or masked entity is
         # unverifiable, fail loud instead of riding as "classified".
+        # Addendum16, item-5: resolution-based mask check.
         if has_oncalendar(name) is None:
             fail(
                 f"distro target {name} enabled but has no unit file in the image "
@@ -620,7 +643,7 @@ for name in sorted(targets):
         for unit_dir in unit_dirs:
             _p = os.path.join(unit_dir, name)
             try:
-                if os.path.islink(_p) and os.readlink(_p) == "/dev/null":
+                if os.path.islink(_p) and os.path.realpath(_p) == "/dev/null":
                     fail(
                         f"distro target {name} is masked at {_p} "
                         "(symlink to /dev/null — unmask or drop the enablement first)"
@@ -630,7 +653,7 @@ for name in sorted(targets):
         for wants_dir in enabled.get(name, []):
             _e = os.path.join(wants_dir, name)
             try:
-                if os.path.islink(_e) and os.readlink(_e) == "/dev/null":
+                if os.path.islink(_e) and os.path.realpath(_e) == "/dev/null":
                     fail(
                         f"distro target {name} is masked via {_e} "
                         "(symlink to /dev/null — unmask or drop the enablement first)"
@@ -641,7 +664,7 @@ if unclassified_wallclock:
     fail(
         "wall-clock timer(s) enabled in the image without a "
         f"builder/image-timers.allow classification: {sorted(unclassified_wallclock)} "
-        "(classify in site_converge.py _TZ_* tables and re-sync the allow file first)"
+        "(classify in rust converge.rs _TZ_* tables and re-sync the allow file first)"
     )
 print("finalize: timer gate OK (no unclassified enabled wall-clock timer)")
 PYEOF

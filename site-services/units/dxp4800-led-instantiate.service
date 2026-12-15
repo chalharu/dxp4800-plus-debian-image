@@ -1,0 +1,14 @@
+[Unit]
+Description=DXP4800 LED controller instantiate (I2C 0x3a on SMBus I801)
+Documentation=file:/etc/dxp4800/README
+# Before the policy: the controller must exist before led-policy reads
+# /sys/class/leds. Best-effort itself (no I801 on QEMU skips quietly).
+Before=dxp4800-led.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/dxp4800/led-instantiate
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

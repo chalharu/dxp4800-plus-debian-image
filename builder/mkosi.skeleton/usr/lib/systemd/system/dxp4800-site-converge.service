@@ -9,7 +9,7 @@ Documentation=file:/etc/dxp4800/README
 # quiet no-change receipt (cheap); a boot-time FAILURE is loud (receipt
 # + notify + failed unit) and never blocks the boot (oneshot, no
 # Requires). Hand runs use the same entry:
-#   /usr/libexec/dxp4800/site-converge [--dry-run via python directly]
+#   /usr/libexec/dxp4800/site-converge [--dry-run via the binary directly]
 # Start frequency is bounded here, not in custom code: hitting the burst
 # limit means "converge is flapping". Refused runs never execute the
 # converger (no per-run receipt), so they are reported through
@@ -23,6 +23,10 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# A failed converge must be diagnosable from the serial log alone (the
+# QEMU harness has no post-mortem journal): route its output to both.
+StandardOutput=journal+console
+StandardError=journal+console
 ExecStart=/usr/libexec/dxp4800/site-converge
 RemainAfterExit=no
 # A first boot can legitimately converge long (base fetch + slot deploy +

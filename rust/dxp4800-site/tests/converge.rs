@@ -1,0 +1,5918 @@
+//! Fixture tests for the site converger, ported from
+//! `tests/test-site-converge.py` (no root, no outside network).
+//!
+//! Hermetic: temp dirs, stub podman/systemctl/update-sh/sops, file://
+//! release base. Each case shells out to the built
+//! `dxp4800-site-converge` binary with the same `DXP4800_*` hooks the
+//! Python suite uses.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const DIGEST_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+const ENV_DOTENV: &str = "\
+REPORT_EMAIL_FROM=a@example.invalid
+REPORT_EMAIL_TO=b@example.invalid
+GMAIL_CLIENT_ID=cid
+GMAIL_CLIENT_SECRET=sec
+GMAIL_REFRESH_TOKEN=tok
+LINE_CHANNEL_TOKEN=line
+LINE_NOTIFY_ID=nid
+";
+
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_dxp4800-site-converge"))
+}
+
+fn base_doc() -> Value {
+    json!({
+        "schema_version": 1,
+        "pause": false,
+        "system": {
+            "hostname": "nas102",
+            "timezone": "Asia/Tokyo",
+            "admin": {"user": "siteadmin", "ssh_key_ref": "admin.pub"},
+            "network": {
+                "interfaces": {
+                    "enp6s0": {
+                        "address": "203.0.113.12/24",
+                        "gateway": "203.0.113.1",
+                        "dns": ["203.0.113.1"]
+                    }
+                }
+            },
+            "zfs_arc_max": 8589934592u64,
+            "zram_size_mb": 8192
+        },
+        "storage": {"pools": ["tank"], "mountpoints": ["/mnt/tank"]},
+        "base_image": {"release": "v0.1.0-alpha.13"},
+        "reboot_policy": "manual",
+        "fetch": {
+            "repo": "example/dxp4800-plus-homelab",
+            "ref": "main",
+            "on_calendar": "hourly",
+            "installation_id": 42
+        },
+        "apps": [
+            {
+                "name": "smart",
+                "image": format!("ghcr.io/chalharu/dxp4800-smart@sha256:{DIGEST_A}"),
+                "enabled": true
+            },
+            {
+                "name": "borg",
+                "image": format!("ghcr.io/chalharu/dxp4800-borg@sha256:{DIGEST_B}"),
+                "enabled": false
+            }
+        ],
+        "maintenance": {
+            "smart": {
+                "on_calendar": "daily",
+                "on_boot": true,
+                "warn_pending": 16,
+                "warn_reallocated": 8,
+                "warn_uncorrectable": 1
+            },
+            "scrub": {"on_calendar": "Sun *-*-1..7 02:00:00"},
+            "backup": {"on_calendar": "daily"},
+            "tempmon": {"interval": "5min", "drive_warn_c": 50, "cpu_warn_c": 85},
+            "fan_min_rpm": 0
+        },
+        "notify": {"secrets_ref": "secrets/notify.sops.yaml"},
+        "prune": {"disk_pressure_threshold_percent": 85}
+    })
+}
+
+struct Fixture {
+    tmp: PathBuf,
+    user: PathBuf,
+    system: PathBuf,
+    state: PathBuf,
+    run: PathBuf,
+    bin: PathBuf,
+    calls: PathBuf,
+    version_file: PathBuf,
+    env: HashMap<String, String>,
+}
+
+fn yaml_scalar(v: &Value, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => {
+            out.push('\'');
+            out.push_str(&s.replace('\'', "''"));
+            out.push('\'');
+        }
+        Value::Array(a) if a.is_empty() => out.push_str("[]"),
+        Value::Object(m) if m.is_empty() => out.push_str("{}"),
+        _ => unreachable!("yaml_scalar on non-empty container"),
+    }
+}
+
+fn yaml_key(k: &str, out: &mut String) {
+    if !k.is_empty()
+        && k.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        out.push_str(k);
+    } else {
+        out.push('\'');
+        out.push_str(&k.replace('\'', "''"));
+        out.push('\'');
+    }
+}
+
+fn yaml_block(v: &Value, indent: usize, out: &mut String) {
+    let pad = " ".repeat(indent);
+    match v {
+        Value::Object(m) => {
+            for (k, val) in m {
+                let nested = matches!(val, Value::Object(mm) if !mm.is_empty())
+                    || matches!(val, Value::Array(a) if !a.is_empty());
+                out.push_str(&pad);
+                yaml_key(k, out);
+                if nested {
+                    out.push_str(":\n");
+                    yaml_block(val, indent + 2, out);
+                } else {
+                    out.push_str(": ");
+                    yaml_scalar(val, out);
+                    out.push('\n');
+                }
+            }
+        }
+        Value::Array(a) => {
+            for item in a {
+                let nested = matches!(item, Value::Object(mm) if !mm.is_empty())
+                    || matches!(item, Value::Array(x) if !x.is_empty());
+                if nested {
+                    out.push_str(&pad);
+                    out.push_str("-\n");
+                    yaml_block(item, indent + 2, out);
+                } else {
+                    out.push_str(&pad);
+                    out.push_str("- ");
+                    yaml_scalar(item, out);
+                    out.push('\n');
+                }
+            }
+        }
+        _ => {
+            out.push_str(&pad);
+            yaml_scalar(v, out);
+            out.push('\n');
+        }
+    }
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmp = std::env::temp_dir().join(format!(
+            "converge-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let user = tmp.join("user-persist");
+        let system = tmp.join("system-persist");
+        let state = tmp.join("state");
+        let run = tmp.join("run");
+        let bin = tmp.join("bin");
+        for d in [&user, &system, &state, &run, &bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::create_dir_all(user.join("secrets")).unwrap();
+        std::fs::write(
+            user.join("admin.pub"),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 test@example.invalid\n",
+        )
+        .unwrap();
+        std::fs::write(user.join("secrets/notify.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+        let version_file = tmp.join("dxp4800-version");
+        std::fs::write(&version_file, "IMAGE_VERSION=v0.1.0-alpha.13\n").unwrap();
+        let calls = tmp.join("calls.log");
+        let mut fx = Self {
+            tmp,
+            user,
+            system,
+            state,
+            run,
+            bin,
+            calls,
+            version_file,
+            env: HashMap::new(),
+        };
+        fx.stub("podman", "exit 0\n");
+        fx.stub("systemctl", "exit 0\n");
+        // The nudge verifies the effective zone through timedatectl:
+        // the stub reports the declared test zone.
+        fx.stub("timedatectl", "echo \"Asia/Tokyo\"\n");
+        fx.stub("update-slot", "exit 0\n");
+        fx.stub_sops();
+        let mut env: HashMap<String, String> = HashMap::new();
+        env.insert(
+            "PATH".into(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+        );
+        env.insert(
+            "DXP4800_USER_PERSIST".into(),
+            fx.user.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "DXP4800_SYSTEM_PERSIST".into(),
+            fx.system.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "DXP4800_STATE_DIR".into(),
+            fx.state.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "DXP4800_RUN_DIR".into(),
+            fx.run.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "DXP4800_ETC_LOCALTIME".into(),
+            fx.tmp.join("etc-localtime").to_string_lossy().into_owned(),
+        );
+        env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.13".into());
+        env.insert(
+            "DXP4800_IMAGE_VERSION_FILE".into(),
+            fx.version_file.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "DXP4800_UPDATE_SH".into(),
+            fx.bin.join("update-slot").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "DXP4800_PODMAN_BIN".into(),
+            fx.bin.join("podman").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "DXP4800_SYSTEMCTL_BIN".into(),
+            fx.bin.join("systemctl").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "DXP4800_TIMEDATECTL_BIN".into(),
+            fx.bin.join("timedatectl").to_string_lossy().into_owned(),
+        );
+        env.insert("DXP4800_NO_REBOOT".into(), "1".into());
+        env.insert("DXP4800_ALLOW_ENV".into(), "1".into());
+        env.insert(
+            "SOPS_BIN".into(),
+            fx.bin.join("sops").to_string_lossy().into_owned(),
+        );
+        env.insert("DXP4800_NOTIFY_SEND".into(), String::new());
+        // The wants discovery reads the live host dirs by default — pin
+        // it at an absent dir so every run is hermetic.
+        env.insert(
+            "DXP4800_WANTS_DIRS".into(),
+            fx.tmp.join("no-such-wants").to_string_lossy().into_owned(),
+        );
+        fx.env = env;
+        fx
+    }
+
+    fn stub(&self, name: &str, body: &str) {
+        let path = self.bin.join(name);
+        let calls = self.calls.to_string_lossy().into_owned();
+        let content = format!("#!/usr/bin/env bash\necho \"{name} $@\" >> \"{calls}\"\n{body}");
+        std::fs::write(&path, content).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn stub_sops(&self) {
+        let path = self.bin.join("sops");
+        let calls = self.calls.to_string_lossy().into_owned();
+        let content = format!(
+            "#!/usr/bin/env bash\necho \"sops $@\" >> \"{calls}\"\necho \"SOPS_AGE_KEY_FILE=${{SOPS_AGE_KEY_FILE:-unset}}\" >> \"{calls}\"\ncat <<'DOTENV_EOF'\n{ENV_DOTENV}DOTENV_EOF\n"
+        );
+        std::fs::write(&path, content).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn write_config(&self, doc: &Value) -> PathBuf {
+        // Block-style YAML like PyYAML's safe_dump (the pin write-back
+        // is comment-preserving line surgery specified for block
+        // style; flow style would dodge its line patterns).
+        let path = self.tmp.join("site.yaml");
+        let mut text = String::new();
+        yaml_block(doc, 0, &mut text);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn run_converge(&self, config: &Path, extra: &[&str]) -> (i32, String, String) {
+        let out = Command::new(bin())
+            .arg("--config")
+            .arg(config)
+            .args(extra)
+            .env_clear()
+            .envs(&self.env)
+            .output()
+            .expect("spawn converge");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(&self.calls).unwrap_or_default()
+    }
+
+    fn run_converge_env(
+        &self,
+        config: &Path,
+        extra: &[&str],
+        env: &HashMap<String, String>,
+    ) -> (i32, String, String) {
+        let out = Command::new(bin())
+            .arg("--config")
+            .arg(config)
+            .args(extra)
+            .env_clear()
+            .envs(env)
+            .output()
+            .expect("spawn converge");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.tmp);
+    }
+}
+
+fn read_link(dir: &Path) -> String {
+    std::fs::read_link(dir.join("current"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn happy_path() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (code, _, stderr) = fx.run_converge(&fx.write_config(&base_doc()), &[]);
+    assert_eq!(code, 0, "{stderr}");
+    let gen_name = read_link(&fx.system);
+    assert_eq!(
+        std::fs::read_to_string(fx.system.join(&gen_name).join("hostname")).unwrap(),
+        "nas102\n"
+    );
+    let body = std::fs::read_to_string(
+        fx.system
+            .join(&gen_name)
+            .join("network/10-site-enp6s0.network"),
+    )
+    .unwrap();
+    assert!(body.contains("Address=203.0.113.12/24"), "{body}");
+    let record: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.system.join(&gen_name).join("userdb/siteadmin.user")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["uid"], 1600);
+    assert!(
+        record["memberOfGroups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g == "sudo")
+    );
+    let group: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.system.join(&gen_name).join("userdb/siteadmin.group")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(group["gid"], 1600);
+    assert!(
+        group["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "siteadmin")
+    );
+    // Numeric aliases: both spellings must ship identically.
+    for alias in ["userdb/1600.user", "userdb/1600.group"] {
+        assert!(fx.system.join(&gen_name).join(alias).is_file(), "{alias}");
+    }
+    let alias_user: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.system.join(&gen_name).join("userdb/1600.user")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(alias_user["userName"], "siteadmin");
+    assert!(
+        fx.system
+            .join(&gen_name)
+            .join("gate/zfs-pools.conf")
+            .is_file()
+    );
+    // smart is oneshot: parameterized .env + boot-want, never a quadlet.
+    assert!(
+        !fx.system
+            .join(&gen_name)
+            .join("quadlets/dxp4800-app-smart.container")
+            .exists()
+    );
+    let env_body = std::fs::read_to_string(
+        fx.system
+            .join(&gen_name)
+            .join("services/dxp4800-smart-collect.env"),
+    )
+    .unwrap();
+    assert!(
+        env_body.contains(&format!(
+            "IMAGE='ghcr.io/chalharu/dxp4800-smart@sha256:{DIGEST_A}'"
+        )),
+        "{env_body}"
+    );
+    assert!(env_body.contains("NETWORK='none'"), "{env_body}");
+    assert!(
+        fx.system
+            .join(&gen_name)
+            .join("services/dxp4800-smart-collect.boot-want")
+            .is_file()
+    );
+    assert!(fx.system.join(&gen_name).join("keys/siteadmin").is_file());
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(fx.system.join(&gen_name).join("keys/siteadmin"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    // borg disabled: no env, no timer.
+    assert!(
+        !fx.system
+            .join(&gen_name)
+            .join("services/dxp4800-borg-backup.env")
+            .exists()
+    );
+    assert!(
+        !fx.system
+            .join(&gen_name)
+            .join("timers/dxp4800-borg-backup.timer")
+            .exists()
+    );
+    assert!(
+        fx.system
+            .join(&gen_name)
+            .join("timers/dxp4800-smart-collect.timer")
+            .is_file()
+    );
+    assert!(
+        !fx.system
+            .join(&gen_name)
+            .join("quadlets/dxp4800-app-borg.container")
+            .exists()
+    );
+    assert_eq!(
+        std::fs::metadata(fx.system.join(&gen_name).join("secrets/notify.env"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let decl: Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.state.join("declaration.sha")).unwrap())
+            .unwrap();
+    assert_eq!(decl["sha"].as_str().unwrap().len(), 64);
+    let calls = fx.calls();
+    assert!(calls.contains("podman pull"), "{calls}");
+    assert!(calls.contains("daemon-reload"), "{calls}");
+}
+
+#[test]
+fn invalid_config_exit2_no_generation() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["system"]["hostname"] = json!("BAD_NAME");
+    let (code, _, _) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 2);
+    assert!(!fx.system.join("current").exists());
+}
+
+#[test]
+fn unknown_key_exit2() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["nope"] = json!(1);
+    let (code, _, _) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 2);
+}
+
+#[test]
+fn pause_flag_changes_nothing() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["pause"] = json!(true);
+    let (code, _, _) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 0);
+    assert!(!fx.system.join("current").exists());
+}
+
+#[test]
+fn pause_file_changes_nothing() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    std::fs::write(fx.run.join("dxp4800-converge.pause"), "").unwrap();
+    let (code, _, _) = fx.run_converge(&fx.write_config(&base_doc()), &[]);
+    assert_eq!(code, 0);
+    assert!(!fx.system.join("current").exists());
+}
+
+#[test]
+fn dry_run_changes_nothing() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&base_doc()), &["--dry-run"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("dry-run"), "{stdout}");
+    assert!(!fx.system.join("current").exists());
+    assert!(!fx.state.join("declaration.sha").exists());
+}
+
+#[test]
+fn nochange_rerun() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let config = fx.write_config(&base_doc());
+    let (code, _, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stderr}");
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("no-change"), "{stdout}");
+}
+
+use dxp4800_site::converge as conv;
+
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn set_env(k: &str, v: impl AsRef<std::ffi::OsStr>) {
+    unsafe { std::env::set_var(k, v) }
+}
+fn unset_env(k: &str) {
+    unsafe { std::env::remove_var(k) }
+}
+
+fn latest_receipt(state: &Path, pattern: &str) -> Value {
+    let dir = state.join("receipts");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| {
+            let (pre, suf) = pattern.split_once('*').unwrap();
+            n.starts_with(pre) && n.ends_with(suf)
+        })
+        .collect();
+    names.sort();
+    assert!(!names.is_empty(), "no receipt matching {pattern}");
+    serde_json::from_str(&std::fs::read_to_string(dir.join(names.last().unwrap())).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn timezone_link_applied_live() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let config = fx.write_config(&base_doc());
+    let (code, _, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stderr}");
+    let hooked = std::fs::read(fx.tmp.join("etc-localtime")).unwrap();
+    let wanted = std::fs::read("/usr/share/zoneinfo/Asia/Tokyo").unwrap();
+    assert_eq!(hooked, wanted);
+}
+
+#[test]
+fn timezone_drift_stays_quiet_with_loud_note() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let config = fx.write_config(&base_doc());
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    let _rec = latest_receipt(&fx.state, "converge-*.json");
+    let hook = fx.tmp.join("etc-localtime");
+    std::fs::remove_file(&hook).unwrap();
+    let utc_bytes = std::fs::read("/usr/share/zoneinfo/UTC").unwrap();
+    std::fs::write(&hook, utc_bytes).unwrap();
+    // Fixture fs is writable, so the normal path repairs the bytes
+    // (first drift run is mutating) ...
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stderr}{stdout}");
+    let hooked = std::fs::read(&hook).unwrap();
+    let wanted = std::fs::read("/usr/share/zoneinfo/Asia/Tokyo").unwrap();
+    assert_eq!(hooked, wanted);
+    // ... and the run after the repair is quiet again.
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stderr}{stdout}");
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    let _ = rec;
+    // The latest receipt must be a no-change one with no drift note.
+    let dir = fx.state.join("receipts");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert!(
+        names.last().unwrap().ends_with("-nochange.json"),
+        "{}",
+        names.last().unwrap()
+    );
+    let rec: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join(names.last().unwrap())).unwrap())
+            .unwrap();
+    let notes = rec
+        .get("notes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(!format!("{notes:?}").contains("drift"), "{notes:?}");
+}
+
+#[test]
+fn effective_timezone_fixed_when_writable() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let hook = fx.tmp.join("etc-localtime");
+    let utc_bytes = std::fs::read("/usr/share/zoneinfo/Etc/UTC").unwrap();
+    std::fs::write(&hook, utc_bytes).unwrap();
+    let config = fx.write_config(&base_doc());
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stderr}{stdout}");
+    let hooked = std::fs::read(&hook).unwrap();
+    let wanted = std::fs::read("/usr/share/zoneinfo/Asia/Tokyo").unwrap();
+    assert_eq!(hooked, wanted);
+}
+
+#[test]
+fn unknown_timezone_fails_closed_with_notify() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&base_doc()), &[]);
+    assert_eq!(code, 0, "{stderr}{stdout}");
+    let current_link = fx.system.join("current");
+    assert!(current_link.is_symlink());
+    let before = std::fs::read_link(&current_link).unwrap();
+    let last_good_link = fx.system.join("last-good");
+    assert!(last_good_link.is_symlink());
+    let before_good = std::fs::read_link(&last_good_link).unwrap();
+    let gens_before: Vec<String> = std::fs::read_dir(&fx.system)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("gen-") && fx.system.join(n).is_dir())
+        .collect();
+    assert!(!gens_before.is_empty());
+
+    let mut doc = base_doc();
+    doc["system"]["timezone"] = json!("Asia/TypoFixture");
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(code, 0, "{stderr}{stdout}");
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("unknown zone")),
+        "{refused:?}"
+    );
+    assert!(rec.get("notify").is_some());
+    assert!(current_link.is_symlink());
+    assert_eq!(
+        std::fs::read_link(&current_link).unwrap(),
+        before,
+        "current must stay on the good generation"
+    );
+    assert!(last_good_link.is_symlink());
+    assert_eq!(
+        std::fs::read_link(&last_good_link).unwrap(),
+        before_good,
+        "last-good must stay on the good generation"
+    );
+    let mut gens_after: Vec<String> = std::fs::read_dir(&fx.system)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("gen-") && fx.system.join(n).is_dir())
+        .collect();
+    gens_after.sort();
+    let mut gens_before_sorted = gens_before.clone();
+    gens_before_sorted.sort();
+    assert_eq!(
+        gens_after, gens_before_sorted,
+        "the typo generation must never reach disk"
+    );
+}
+
+#[test]
+fn regular_file_with_correct_bytes_still_repairs() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let hook = fx.tmp.join("etc-localtime");
+    let tokyo = std::fs::read("/usr/share/zoneinfo/Asia/Tokyo").unwrap();
+    std::fs::write(&hook, &tokyo).unwrap();
+    assert!(!hook.is_symlink());
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&base_doc()), &[]);
+    assert_eq!(code, 0, "{stderr}{stdout}");
+    assert!(hook.is_symlink(), "regular file must become a symlink");
+    assert_eq!(
+        std::fs::read_link(&hook).unwrap().to_string_lossy(),
+        "/usr/share/zoneinfo/Asia/Tokyo"
+    );
+    assert_eq!(std::fs::read(&hook).unwrap(), tokyo);
+}
+
+#[test]
+fn quiet_tz_repair_nudges_timedated() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let config = fx.write_config(&base_doc());
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    let hook = fx.tmp.join("etc-localtime");
+    std::fs::remove_file(&hook).unwrap();
+    let utc = std::fs::read("/usr/share/zoneinfo/UTC").unwrap();
+    std::fs::write(&hook, utc).unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stderr}{stdout}");
+    let calls = fx.calls();
+    assert!(
+        calls.contains("systemctl try-restart systemd-timedated.service"),
+        "quiet TZ repair must nudge timedated: {calls}"
+    );
+}
+
+#[test]
+fn direct_rewrite_helper_loud_and_quiet() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let bad = fx.tmp.join("no-such-dir/localtime");
+    let zone = "/usr/share/zoneinfo/Asia/Tokyo";
+    let (ok, note, rebounded) = conv::tz_direct_rewrite(
+        &bad,
+        zone,
+        Path::new(zone),
+        "Asia/Tokyo",
+        false,
+        "on quiet path",
+    );
+    assert!(!ok, "non-fixture direct failure must be loud-decided");
+    assert!(note.contains("direct rewrite failed"), "{note}");
+    assert!(!rebounded);
+    let (ok, note, rebounded) = conv::tz_direct_rewrite(
+        &bad,
+        zone,
+        Path::new(zone),
+        "Asia/Tokyo",
+        true,
+        "on quiet path",
+    );
+    assert!(ok, "fixture failure degrades, never loud: {note}");
+    assert!(!rebounded);
+    assert!(note.contains("fix failed"), "{note}");
+    let good = fx.tmp.join("hook-direct");
+    let (ok, note, rebounded) =
+        conv::tz_direct_rewrite(&good, zone, Path::new(zone), "Asia/Tokyo", true, "");
+    assert!(ok && rebounded, "{note}");
+    assert!(good.is_symlink());
+    assert_eq!(std::fs::read_link(&good).unwrap().to_string_lossy(), zone);
+}
+
+impl Fixture {
+    fn stub_slot_detection(
+        &self,
+        cmdline: &str,
+        get_fail: bool,
+        set_fail: bool,
+        mount_fail: bool,
+        root_opts: &str,
+    ) -> (HashMap<String, String>, PathBuf) {
+        let stubbin = self.tmp.join("slotstub");
+        std::fs::create_dir_all(&stubbin).unwrap();
+        let flag_path = self.tmp.join("stub-flag");
+        std::fs::write(&flag_path, "ro=true\n").unwrap();
+        let stub_calls = self.tmp.join("stub-calls");
+        let write = |name: &str, body: &str| {
+            let p = stubbin.join(name);
+            std::fs::write(&p, format!("#!/usr/bin/env bash\n{body}")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write(
+            "findmnt",
+            &format!(
+                "echo \"findmnt $@\" >> \"{}\"\nif [[ \"$*\" == *\"FSTYPE\"* ]]; then echo \"btrfs\";\nelif [[ \"$*\" == *\"SOURCE\"* ]]; then echo \"/dev/vda2\";\nelse echo \"{root_opts}\"; fi\nexit 0\n",
+                stub_calls.to_string_lossy()
+            ),
+        );
+        let get_body = if get_fail {
+            "  exit 5\n".to_string()
+        } else {
+            format!("  cat \"{}\"; exit 0\n", flag_path.to_string_lossy())
+        };
+        let set_body = if set_fail {
+            "  exit 3\n".to_string()
+        } else {
+            format!(
+                "  printf 'ro=true\\n' > \"{}\"; exit 0\n",
+                flag_path.to_string_lossy()
+            )
+        };
+        write(
+            "btrfs",
+            &format!(
+                "echo \"btrfs $@\" >> \"{}\"\nif [[ \"$1 $2\" == \"property get\" ]]; then\n{get_body}fi\nif [[ \"$1 $2\" == \"property set\" ]]; then\n{set_body}fi\nexit 0\n",
+                stub_calls.to_string_lossy()
+            ),
+        );
+        write(
+            "mount",
+            &format!(
+                "echo \"mount $@\" >> \"{}\"\n{}\n",
+                stub_calls.to_string_lossy(),
+                if mount_fail { "exit 1" } else { "exit 0" }
+            ),
+        );
+        write(
+            "umount",
+            &format!(
+                "echo \"umount $@\" >> \"{}\"\nexit 0\n",
+                stub_calls.to_string_lossy()
+            ),
+        );
+        let cmdline_path = self.tmp.join("stub-cmdline");
+        std::fs::write(&cmdline_path, cmdline).unwrap();
+        let mounts_path = self.tmp.join("stub-mounts");
+        std::fs::write(&mounts_path, format!("/dev/vda2 / btrfs {root_opts} 0 0\n")).unwrap();
+        let mut env = self.env.clone();
+        let old_path = env.get("PATH").cloned().unwrap_or_default();
+        env.insert(
+            "PATH".into(),
+            format!("{}:{old_path}", stubbin.to_string_lossy()),
+        );
+        env.insert(
+            "DXP4800_CMDLINE".into(),
+            cmdline_path.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "DXP4800_PROC_MOUNTS".into(),
+            mounts_path.to_string_lossy().into_owned(),
+        );
+        (env, flag_path)
+    }
+}
+
+#[test]
+fn slot_flag_cleared_heals_on_nochange() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (env, flag_path) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        false,
+        false,
+        "ro,relatime",
+    );
+    let config = fx.write_config(&base_doc());
+    assert_eq!(fx.run_converge_env(&config, &[], &env).0, 0);
+    assert_eq!(fx.run_converge_env(&config, &[], &env).0, 0);
+    // Simulate a power cut inside a toggle window.
+    std::fs::write(&flag_path, "ro=false\n").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stderr}{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(&flag_path).unwrap(),
+        "ro=true\n",
+        "cleared flag must heal"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-nochange.json");
+    let notes = rec
+        .get("notes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(format!("{notes:?}").contains("re-asserted"), "{notes:?}");
+    // Unhealable (set fails) -> loud, never a success receipt.
+    let (env_loud, _) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        true,
+        false,
+        "ro,relatime",
+    );
+    std::fs::write(&flag_path, "ro=false\n").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env_loud);
+    assert_ne!(code, 0, "{stderr}{stdout}");
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused.iter().any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("slot ro flag check failed")),
+        "{refused:?}"
+    );
+    assert!(rec.get("notify").is_some());
+}
+
+#[test]
+fn undetectable_slot_on_btrfs_fails_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let config = fx.write_config(&base_doc());
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    let current_link = fx.system.join("current");
+    let before = std::fs::read_link(&current_link).unwrap();
+    let gens_before: Vec<String> = std::fs::read_dir(&fx.system)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("gen-") && fx.system.join(n).is_dir())
+        .collect();
+    let host_before = std::fs::read("/etc/localtime").ok();
+    let (mut env, _) = fx.stub_slot_detection(
+        "root=/dev/vda2 ro console=ttyS0\n",
+        false,
+        false,
+        false,
+        "ro,relatime",
+    );
+    // Production branch (non-hook) with hermetic dirs: keep ALLOW_ENV=1
+    // so the state-dir redirects still apply, but drop the hook link so
+    // etc_link is the real /etc/localtime. The loud gate fires BEFORE
+    // any rewrite — the host link is only ever read, never written.
+    env.remove("DXP4800_ETC_LOCALTIME");
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_ne!(code, 0, "{stderr}{stdout}");
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("not detectable")),
+        "{refused:?}"
+    );
+    assert!(rec.get("notify").is_some());
+    assert_eq!(std::fs::read_link(&current_link).unwrap(), before);
+    let gens_after: Vec<String> = std::fs::read_dir(&fx.system)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("gen-") && fx.system.join(n).is_dir())
+        .collect();
+    assert_eq!(gens_after, gens_before);
+    if let Some(want) = host_before {
+        assert_eq!(
+            std::fs::read("/etc/localtime").unwrap(),
+            want,
+            "host link untouched"
+        );
+    }
+}
+
+#[test]
+fn slot_subvol_parses_uki_rootflags() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!(
+        "slot-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let slot = |cmdline: &str| {
+        let p = dir.join(format!(
+            "cmdline-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&p, cmdline).unwrap();
+        conv::tz_slot_subvol(&p.to_string_lossy())
+    };
+    assert_eq!(
+        slot("root=LABEL=x rootflags=subvol=@slot-a,degraded ro console=ttyS0\n").as_deref(),
+        Some("@slot-a")
+    );
+    assert_eq!(
+        slot("root=LABEL=x rootflags=subvol=@slot-b,degraded ro\n").as_deref(),
+        Some("@slot-b")
+    );
+    assert_eq!(slot("root=/dev/sda1 ro\n"), None);
+    assert_eq!(slot(""), None);
+    assert_eq!(conv::tz_slot_subvol("/nonexistent-cmdline-xyz"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn root_fs_tristate_findmnt_outage_is_unknown() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // findmnt outage is simulated by an empty PATH (spawn fails -> ""),
+    // the mounts side by the ALLOW_ENV-gated DXP4800_PROC_MOUNTS hook.
+    let fx_tmp = std::env::temp_dir().join(format!(
+        "tristate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&fx_tmp).unwrap();
+    let mounts = fx_tmp.join("mounts");
+    let old_path = std::env::var("PATH").ok();
+    let old_pm = std::env::var("DXP4800_PROC_MOUNTS").ok();
+    let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    set_env("DXP4800_ALLOW_ENV", "1");
+    // Use a PATH dir that exists but holds no binaries.
+    let empty_bin = fx_tmp.join("emptybin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    set_env("PATH", &empty_bin);
+    let set_mounts = |fstype: Option<&str>| {
+        match fstype {
+            Some(fs) => {
+                std::fs::write(&mounts, format!("/dev/vda2 / {fs} ro,relatime 0 0\n")).unwrap()
+            }
+            None => {
+                let _ = std::fs::remove_file(&mounts);
+            }
+        }
+        set_env("DXP4800_PROC_MOUNTS", &mounts);
+    };
+    set_mounts(None);
+    assert_eq!(conv::tz_root_fs(), "unknown");
+    assert!(!conv::tz_btrfs_root());
+    set_mounts(Some("btrfs"));
+    assert_eq!(conv::tz_root_fs(), "btrfs");
+    assert!(conv::tz_btrfs_root());
+    // Lone non-btrfs answer with the finder blind is unknown; both
+    // agreeing non-btrfs reads "other". findmnt is blind throughout
+    // here (empty PATH), so ext4-alone must stay unknown — emulate the
+    // both-agree case by restoring a findmnt that reports ext4.
+    set_mounts(Some("ext4"));
+    assert_eq!(conv::tz_root_fs(), "unknown");
+    assert!(!conv::tz_btrfs_root());
+    // Both sources agreeing non-btrfs: restore PATH so the real findmnt
+    // answers (host root is not btrfs on CI runners) — instead emulate
+    // deterministically with a findmnt stub reporting ext4.
+    let stubbin = fx_tmp.join("stubbin");
+    std::fs::create_dir_all(&stubbin).unwrap();
+    std::fs::write(stubbin.join("findmnt"), "#!/bin/bash\necho \"ext4\"\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        stubbin.join("findmnt"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    set_env("PATH", &stubbin);
+    set_mounts(Some("ext4"));
+    assert_eq!(conv::tz_root_fs(), "other");
+    assert!(!conv::tz_btrfs_root());
+    set_env("PATH", &empty_bin);
+    set_mounts(Some("ext4"));
+    assert_eq!(conv::tz_root_fs(), "unknown");
+    // Restore.
+    match old_path {
+        Some(v) => set_env("PATH", v),
+        None => unset_env("PATH"),
+    }
+    match old_pm {
+        Some(v) => set_env("DXP4800_PROC_MOUNTS", v),
+        None => unset_env("DXP4800_PROC_MOUNTS"),
+    }
+    match old_allow {
+        Some(v) => set_env("DXP4800_ALLOW_ENV", v),
+        None => unset_env("DXP4800_ALLOW_ENV"),
+    }
+    let _ = std::fs::remove_dir_all(&fx_tmp);
+}
+
+#[test]
+fn cmdline_hook_ignored_without_allow_env() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (env, _) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        false,
+        false,
+        "ro,relatime",
+    );
+    let old_path = std::env::var("PATH").ok();
+    let old_cmd = std::env::var("DXP4800_CMDLINE").ok();
+    let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    set_env("PATH", env.get("PATH").unwrap());
+    set_env("DXP4800_CMDLINE", env.get("DXP4800_CMDLINE").unwrap());
+    unset_env("DXP4800_ALLOW_ENV");
+    // The real /proc/cmdline names no @slot-* on a CI runner, so no
+    // slot may be detected despite the hook file naming one.
+    let got = conv::tz_slot_topmount();
+    match old_path {
+        Some(v) => set_env("PATH", v),
+        None => unset_env("PATH"),
+    }
+    match old_cmd {
+        Some(v) => set_env("DXP4800_CMDLINE", v),
+        None => unset_env("DXP4800_CMDLINE"),
+    }
+    match old_allow {
+        Some(v) => set_env("DXP4800_ALLOW_ENV", v),
+        None => unset_env("DXP4800_ALLOW_ENV"),
+    }
+    assert_eq!(got, None);
+}
+
+fn empty_receipt() -> serde_json::Map<String, Value> {
+    serde_json::Map::from_iter([
+        ("notes".to_string(), Value::Array(vec![])),
+        ("refused".to_string(), Value::Array(vec![])),
+    ])
+}
+
+fn helper_paths(fx: &Fixture, systemctl: &Path, timedatectl: &Path) -> conv::Paths {
+    conv::Paths {
+        user_persist: fx.user.clone(),
+        system_persist: fx.system.clone(),
+        state_dir: fx.state.clone(),
+        run_dir: fx.run.clone(),
+        version_file: fx.version_file.clone(),
+        update_sh: fx.bin.join("update-slot").to_string_lossy().into_owned(),
+        podman: fx.bin.join("podman").to_string_lossy().into_owned(),
+        systemctl: systemctl.to_string_lossy().into_owned(),
+        timedatectl: timedatectl.to_string_lossy().into_owned(),
+        early_config: "/nonexistent-early-config".into(),
+        release_base: "file:///nonexistent".into(),
+        running_override: Some("v0.1.0-alpha.13".into()),
+        notify_override: None,
+        no_reboot: true,
+        notify_send: String::new(),
+    }
+}
+
+fn write_stub(path: &Path, body: &str) {
+    std::fs::write(path, format!("#!/bin/bash\n{body}")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn garbage_flag_answer_heals_never_trusts() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (env, flag_path) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        false,
+        false,
+        "ro,relatime",
+    );
+    let stubbin = fx.tmp.join("slotstub");
+    std::fs::write(stubbin.join("btrfs"), format!("#!/usr/bin/env bash\nif [[ \"$1 $2\" == \"property get\" ]]; then cat \"{f}\"; exit 0; fi\nif [[ \"$1 $2\" == \"property set\" ]]; then printf 'ro=true\\n' > \"{f}\"; exit 0; fi\nexit 0\n", f = flag_path.to_string_lossy())).unwrap();
+    std::fs::write(&flag_path, "ro=maybe\n").unwrap();
+    let config = fx.write_config(&base_doc());
+    assert_eq!(fx.run_converge_env(&config, &[], &env).0, 0);
+    // Second run is the fast path: garbage must not read as already-ro.
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stderr}{stdout}");
+    let rec = latest_receipt(&fx.state, "converge-*-nochange.json");
+    let notes = rec
+        .get("notes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(format!("{notes:?}").contains("re-asserted"), "{notes:?}");
+}
+
+#[test]
+fn direct_rewrite_directory_fails_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let zone = "/usr/share/zoneinfo/Asia/Tokyo";
+    let linkdir = fx.tmp.join("localtime-dir");
+    std::fs::create_dir_all(&linkdir).unwrap();
+    let (ok, note, rebounded) =
+        conv::tz_direct_rewrite(&linkdir, zone, Path::new(zone), "Asia/Tokyo", false, "");
+    assert!(!ok, "directory must fail loud on a real path");
+    assert!(note.contains("refusing to create a nested link"), "{note}");
+    assert!(!rebounded);
+    assert!(linkdir.is_dir(), "directory must be untouched");
+    assert!(
+        !linkdir.join("Tokyo").exists(),
+        "no nested link may pollute the directory"
+    );
+}
+
+#[test]
+fn nudge_rejects_stale_zone_display() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let td = fx.bin.join("nudge-timedatectl");
+    write_stub(&td, "echo 'Etc/UTC'\n");
+    let paths = helper_paths(&fx, &fx.bin.join("systemctl"), &td);
+    let mut receipt = empty_receipt();
+    let err = conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None);
+    assert!(
+        err.is_err(),
+        "stale display must fail loud on real-host runs"
+    );
+    write_stub(&td, "echo 'Asia/Tokyo'\n");
+    let mut receipt = empty_receipt();
+    conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None)
+        .expect("matching display must nudge clean");
+    // Hook runs stay best-effort: a stale host display must not fail a scratch-link repair.
+    write_stub(&td, "echo 'Etc/UTC'\n");
+    let mut receipt = empty_receipt();
+    conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", true, None)
+        .expect("hook nudge never fails");
+    let notes: Vec<String> = receipt
+        .get("notes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    assert!(
+        notes.iter().any(|n| n.contains("hook nudge best-effort")),
+        "{notes:?}"
+    );
+    write_stub(&fx.bin.join("timedatectl"), "echo \"Asia/Tokyo\"\n");
+}
+
+#[test]
+fn nudge_rejects_failed_restart() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let shaky = fx.bin.join("systemctl-shaky");
+    write_stub(
+        &shaky,
+        "if [[ \"$*\" == *\"try-restart\"* ]]; then exit 3; fi\nexit 0\n",
+    );
+    let paths = helper_paths(&fx, &shaky, &fx.bin.join("timedatectl"));
+    let mut receipt = empty_receipt();
+    let err = conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None);
+    assert!(
+        err.is_err(),
+        "failed try-restart must fail loud on real-host runs"
+    );
+    // Best-effort on hook runs: the same failure is suppressed.
+    let mut receipt = empty_receipt();
+    conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", true, None)
+        .expect("hook nudge never fails");
+    let notes: Vec<String> = receipt
+        .get("notes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    assert!(
+        notes.iter().any(|n| n.contains("hook nudge best-effort")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn umount_residual_is_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let stubbin = fx.tmp.join("umountstub");
+    std::fs::create_dir_all(&stubbin).unwrap();
+    write_stub(&stubbin.join("umount"), "exit 1\n");
+    let mp = fx.tmp.join("tzswap-fake");
+    std::fs::create_dir_all(&mp).unwrap();
+    let mounts = fx.tmp.join("mounts");
+    std::fs::write(
+        &mounts,
+        format!(
+            "/dev/vda2 / btrfs ro,relatime 0 0\n/dev/vda2 {} btrfs rw,relatime 0 0\n",
+            mp.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let old_path = std::env::var("PATH").ok();
+    let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    set_env("DXP4800_ALLOW_ENV", "1");
+    let joined = format!(
+        "{}:{}",
+        stubbin.to_string_lossy(),
+        old_path.clone().unwrap_or_default()
+    );
+    set_env("PATH", joined.as_str());
+    let (ok, detail) = conv::tz_umount_tree(&mp, Some(&mounts));
+    match old_path.clone() {
+        Some(v) => set_env("PATH", v.as_str()),
+        None => unset_env("PATH"),
+    }
+    match old_allow.clone() {
+        Some(v) => set_env("DXP4800_ALLOW_ENV", v.as_str()),
+        None => unset_env("DXP4800_ALLOW_ENV"),
+    }
+    assert!(!ok, "residual topmount must be loud");
+    assert!(detail.contains("residual"), "{detail}");
+    // Clean unmount still verifies.
+    let (ok, _detail) = conv::tz_umount_tree(&fx.tmp.join("tzswap-absent"), Some(&mounts));
+    assert!(ok);
+}
+
+#[test]
+fn root_fs_disagreeing_detectors_is_unknown() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!(
+        "disagree-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stubbin = dir.join("stubbin");
+    std::fs::create_dir_all(&stubbin).unwrap();
+    let mounts = dir.join("mounts");
+    let old_path = std::env::var("PATH").ok();
+    let old_pm = std::env::var("DXP4800_PROC_MOUNTS").ok();
+    let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    set_env("DXP4800_ALLOW_ENV", "1");
+    let use_findmnt = |text: &str| {
+        std::fs::write(
+            stubbin.join("findmnt"),
+            format!("#!/bin/bash\necho \"{text}\"\n"),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            stubbin.join("findmnt"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        set_env("PATH", stubbin.as_os_str());
+    };
+    let use_mounts = |fstype: &str| {
+        std::fs::write(&mounts, format!("/dev/vda2 / {fstype} ro,relatime 0 0\n")).unwrap();
+        set_env("DXP4800_PROC_MOUNTS", mounts.as_os_str());
+    };
+    let restore_path = || match &old_path {
+        Some(v) => set_env("PATH", v.as_str()),
+        None => set_env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        ),
+    };
+    use_findmnt("ext4");
+    use_mounts("btrfs");
+    assert_eq!(conv::tz_root_fs(), "unknown");
+    assert!(!conv::tz_btrfs_root());
+    assert_eq!(conv::tz_slot_topmount(), None);
+    use_findmnt("btrfs");
+    use_mounts("btrfs");
+    assert_eq!(conv::tz_root_fs(), "btrfs");
+    restore_path();
+    match old_pm.clone() {
+        Some(v) => set_env("DXP4800_PROC_MOUNTS", v.as_str()),
+        None => unset_env("DXP4800_PROC_MOUNTS"),
+    }
+    match old_allow.clone() {
+        Some(v) => set_env("DXP4800_ALLOW_ENV", v.as_str()),
+        None => unset_env("DXP4800_ALLOW_ENV"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cleanup_mp_never_descends_into_residual() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mp = fx.tmp.join("tzswap-cleanup");
+    std::fs::create_dir_all(&mp).unwrap();
+    let sentinel = mp.join("slot-data.txt");
+    std::fs::write(&sentinel, "live slot data").unwrap();
+    let mounts = fx.tmp.join("mounts-cleanup");
+    std::fs::write(
+        &mounts,
+        format!(
+            "/dev/vda2 / btrfs ro,relatime 0 0\n/dev/vda2 {} btrfs rw,relatime 0 0\n",
+            mp.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    assert!(!conv::tz_cleanup_mp(&mp, Some(&mounts)));
+    assert!(sentinel.is_file(), "residual data must survive");
+    assert!(mp.is_dir(), "residual mountpoint must stay");
+    std::fs::write(&mounts, "/dev/vda2 / btrfs rw,relatime 0 0\n").unwrap();
+    // The private dir is empty in production (only mount artifacts
+    // live there); rmdir removes it, never a recursive delete.
+    std::fs::remove_file(&sentinel).unwrap();
+    assert!(conv::tz_cleanup_mp(&mp, Some(&mounts)));
+    assert!(!mp.exists(), "unmounted dir must be removed");
+    // Unverifiable (unreadable table) counts as still-mounted.
+    std::fs::create_dir_all(&mp).unwrap();
+    std::fs::write(&sentinel, "live slot data").unwrap();
+    assert!(!conv::tz_cleanup_mp(
+        &mp,
+        Some(&fx.tmp.join("no-such-mounts"))
+    ));
+    assert!(sentinel.is_file(), "unverifiable must not descend");
+}
+
+#[test]
+fn quiet_display_verify_stale_empty_and_spawn() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let tctl = fx.bin.join("timedatectl");
+    let paths = helper_paths(&fx, &fx.bin.join("systemctl"), &tctl);
+    write_stub(&tctl, "echo 'Etc/UTC'\n");
+    let mut receipt = empty_receipt();
+    assert!(
+        conv::tz_quiet_display_verify(&paths, &mut receipt, "Asia/Tokyo", false, None).is_err(),
+        "stale display must fail"
+    );
+    write_stub(&tctl, "echo ''\n");
+    let mut receipt = empty_receipt();
+    assert!(
+        conv::tz_quiet_display_verify(&paths, &mut receipt, "Asia/Tokyo", false, None).is_err(),
+        "empty display must fail"
+    );
+    write_stub(&tctl, "echo 'Asia/Tokyo'\n");
+    let mut receipt = empty_receipt();
+    conv::tz_quiet_display_verify(&paths, &mut receipt, "Asia/Tokyo", false, None)
+        .expect("matching display passes");
+    // Hook runs skip: even a stale host display passes, because
+    // the scratch link (already verified) is the repaired state.
+    write_stub(&tctl, "echo 'Etc/UTC'\n");
+    let mut receipt = empty_receipt();
+    conv::tz_quiet_display_verify(&paths, &mut receipt, "Asia/Tokyo", true, None)
+        .expect("hook runs skip");
+    // Spawn failure (no timedatectl at all) is loud, never quiet.
+    let bad_paths = helper_paths(
+        &fx,
+        &fx.bin.join("systemctl"),
+        Path::new("/nonexistent-timedatectl-xyz"),
+    );
+    let mut receipt = empty_receipt();
+    assert!(
+        conv::tz_quiet_display_verify(&bad_paths, &mut receipt, "Asia/Tokyo", false, None).is_err(),
+        "spawn failure must fail"
+    );
+    write_stub(&fx.bin.join("timedatectl"), "echo \"Asia/Tokyo\"\n");
+}
+
+#[test]
+fn nudge_timer_probe_unexpected_rc_is_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    write_stub(&fx.bin.join("timedatectl"), "echo 'Asia/Tokyo'\n");
+    let shaky = fx.bin.join("systemctl-probe");
+    // Only rc 0 (re-zone) and rc 3/4 (inactive/absent) are answerable.
+    write_stub(
+        &shaky,
+        "if [[ \"$1\" == \"is-active\" ]]; then exit 1; fi\nexit 0\n",
+    );
+    let paths = helper_paths(&fx, &shaky, &fx.bin.join("timedatectl"));
+    let mut receipt = empty_receipt();
+    assert!(
+        conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None).is_err(),
+        "rc 1 probe must fail loud"
+    );
+    // rc 3 skips for non-static timers while static timers stay active.
+    write_stub(
+        &shaky,
+        "if [[ \"$1\" == \"is-active\" ]]; then\n  case \"$3\" in\n    dxp4800-led.timer|monthly-report.timer|zfs-snapshot-*.timer) exit 0;;\n    *) exit 3;;\n  esac\nfi\nexit 0\n",
+    );
+    let mut receipt = empty_receipt();
+    conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None)
+        .expect("rc-3 skips prove the quiet path");
+    // A static timer that is inactive (rc 3) fails loud.
+    write_stub(
+        &shaky,
+        "if [[ \"$1\" == \"is-active\" && \"$3\" == \"dxp4800-led.timer\" ]]; then exit 3; fi\nexit 0\n",
+    );
+    let mut receipt = empty_receipt();
+    let err = conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None)
+        .expect_err("static inactive must fail loud");
+    assert!(err.contains("dxp4800-led.timer"), "{err}");
+    // A timer restart that fails is loud too.
+    write_stub(
+        &shaky,
+        "if [[ \"$1\" == \"restart\" ]]; then exit 2; fi\nexit 0\n",
+    );
+    let mut receipt = empty_receipt();
+    assert!(
+        conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None).is_err(),
+        "restart failure must fail loud"
+    );
+    // A timer probe that cannot spawn is unknown state, loud: point
+    // systemctl at nothing so try-restart succeeds... (spawn fails at
+    // the first call, which is equally loud unknown state).
+    let bad_paths = helper_paths(
+        &fx,
+        Path::new("/nonexistent-systemctl-xyz"),
+        &fx.bin.join("timedatectl"),
+    );
+    let mut receipt = empty_receipt();
+    assert!(
+        conv::tz_nudge_consumers(&bad_paths, &mut receipt, "Asia/Tokyo", false, None).is_err(),
+        "spawn failure must fail loud"
+    );
+    write_stub(&fx.bin.join("timedatectl"), "echo \"Asia/Tokyo\"\n");
+}
+
+#[test]
+fn topmount_mount_failure_fails_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (mut env, _) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        false,
+        true,
+        "ro,relatime",
+    );
+    env.remove("DXP4800_ETC_LOCALTIME");
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&base_doc()), &[], &env);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("topmount failed")),
+        "{refused:?}"
+    );
+    let calls = std::fs::read_to_string(fx.tmp.join("stub-calls")).unwrap();
+    assert!(
+        !calls.contains("umount"),
+        "nothing mounted, nothing to unmount: {calls}"
+    );
+}
+
+#[test]
+fn topmount_link_failure_fails_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (mut env, _) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        false,
+        false,
+        "ro,relatime",
+    );
+    let host_before = std::fs::read("/etc/localtime").ok();
+    env.remove("DXP4800_ETC_LOCALTIME");
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&base_doc()), &[], &env);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("link rewrite failed")),
+        "{refused:?}"
+    );
+    let calls = std::fs::read_to_string(fx.tmp.join("stub-calls")).unwrap();
+    assert!(
+        calls.contains("umount"),
+        "link failure must still unmount: {calls}"
+    );
+    assert!(
+        calls.contains("property set"),
+        "link failure must re-assert the flag: {calls}"
+    );
+    if let Some(want) = host_before {
+        assert_eq!(
+            std::fs::read("/etc/localtime").unwrap(),
+            want,
+            "host clock untouched"
+        );
+    }
+}
+
+#[test]
+fn topmount_flag_clear_failure_unmounts_and_fails_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (mut env, _) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        true,
+        false,
+        "ro,relatime",
+    );
+    let host_before = std::fs::read("/etc/localtime").ok();
+    env.remove("DXP4800_ETC_LOCALTIME");
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&base_doc()), &[], &env);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("flag clear failed")),
+        "{refused:?}"
+    );
+    let calls = std::fs::read_to_string(fx.tmp.join("stub-calls")).unwrap();
+    assert!(
+        calls.contains("umount"),
+        "flag-clear failure must still unmount: {calls}"
+    );
+    assert!(
+        calls.find("mount ").unwrap() < calls.find("umount").unwrap(),
+        "unmount follows the mount: {calls}"
+    );
+    if let Some(want) = host_before {
+        assert_eq!(
+            std::fs::read("/etc/localtime").unwrap(),
+            want,
+            "host clock untouched"
+        );
+    }
+}
+
+#[test]
+fn fast_path_probe_spawn_failure_is_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let config = fx.write_config(&base_doc());
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_SYSTEMCTL_BIN".into(),
+        "/nonexistent-systemctl-xyz".into(),
+    );
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("spawn failed")),
+        "{refused:?}"
+    );
+    assert!(rec.get("notify").is_some());
+}
+
+fn host_zone() -> Option<String> {
+    let link = Path::new("/etc/localtime");
+    let target = std::fs::read_link(link)
+        .ok()?
+        .to_string_lossy()
+        .into_owned();
+    let prefix = "/usr/share/zoneinfo/";
+    let zone = target.strip_prefix(prefix)?.to_string();
+    if !Path::new(&target).is_file() {
+        return None;
+    }
+    Some(zone)
+}
+
+fn stub_timedatectl(fx: &Fixture, zone: &str) {
+    write_stub(&fx.bin.join("timedatectl"), &format!("echo '{zone}'\n"));
+}
+
+fn tz_doc(zone: &str) -> Value {
+    let mut doc = base_doc();
+    doc["system"]["timezone"] = json!(zone);
+    doc
+}
+
+fn failed_receipt(state: &Path) -> Value {
+    latest_receipt(state, "converge-*-failed.json")
+}
+
+#[test]
+fn normal_path_stale_display_fails_loud_real_run() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let Some(zone) = host_zone() else { return };
+    stub_timedatectl(&fx, &zone);
+    let (env, _) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        false,
+        false,
+        "ro,relatime",
+    );
+    let config = fx.write_config(&tz_doc(&zone));
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    let mut env_nh = env.clone();
+    env_nh.remove("DXP4800_ETC_LOCALTIME");
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env_nh);
+    assert_eq!(
+        code, 0,
+        "link-ok + display-ok no-change must pass: {stdout}{stderr}"
+    );
+    let stale = if zone != "Asia/Tokyo" {
+        "Asia/Tokyo"
+    } else {
+        "Etc/UTC"
+    };
+    stub_timedatectl(&fx, stale);
+    let mut doc = tz_doc(&zone);
+    doc["system"]["hostname"] = json!("nas103");
+    let config = fx.write_config(&doc);
+    let host_before = std::fs::read("/etc/localtime").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env_nh);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = failed_receipt(&fx.state);
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused.iter().any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("stale zone display on normal path")),
+        "{refused:?}"
+    );
+    // The nudge wrote its retry marker and kept it (display never verified).
+    assert!(
+        fx.state.join("tz-rezone-pending.json").is_file(),
+        "failed nudge keeps the marker"
+    );
+    assert_eq!(
+        std::fs::read("/etc/localtime").unwrap(),
+        host_before,
+        "host clock untouched"
+    );
+    // Flag is evaluated first: an unhealable flag plus a stale display
+    // reports the flag, never the display.
+    let (mut env_loud, flag_path) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        true,
+        false,
+        "ro,relatime",
+    );
+    env_loud.remove("DXP4800_ETC_LOCALTIME");
+    std::fs::write(&flag_path, "ro=false\n").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env_loud);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = failed_receipt(&fx.state);
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused.iter().any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("slot ro flag check failed")),
+        "{refused:?}"
+    );
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+}
+
+#[test]
+fn rezone_targets_match_wants_entities() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut doc = base_doc();
+    for app in doc["apps"].as_array_mut().unwrap() {
+        if app["name"] == "borg" {
+            app["enabled"] = json!(true);
+        }
+    }
+    let timers = dxp4800_site::generate::gen_timers(&doc).expect("gen_timers");
+    let gen_names: std::collections::BTreeSet<String> = timers
+        .keys()
+        .filter(|k| k.ends_with(".timer"))
+        .map(|k| {
+            Path::new(k)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let units_dir = repo_root().join("site-services/units");
+    let mut static_oncal = std::collections::BTreeSet::new();
+    let mut static_offcal = std::collections::BTreeSet::new();
+    let mut names: Vec<String> = std::fs::read_dir(&units_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    for name in names {
+        if !name.ends_with(".timer") {
+            continue;
+        }
+        let body = std::fs::read_to_string(units_dir.join(&name)).unwrap();
+        if body.contains("OnCalendar=") {
+            static_oncal.insert(name);
+        } else {
+            static_offcal.insert(name);
+        }
+    }
+    let skel_wants =
+        repo_root().join("builder/mkosi.skeleton/etc/systemd/system/timers.target.wants");
+    assert!(skel_wants.is_dir(), "skeleton wants dir must exist");
+    let skel_names: std::collections::BTreeSet<String> = std::fs::read_dir(&skel_wants)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".timer"))
+        .collect();
+    assert!(
+        !skel_names.is_empty(),
+        "skeleton must enable static timers via wants"
+    );
+    let skel_unit_dir = repo_root().join("builder/mkosi.skeleton/usr/lib/systemd/system");
+    let mut sorted_skel: Vec<String> = skel_names.iter().cloned().collect();
+    sorted_skel.sort();
+    for name in &sorted_skel {
+        let link = skel_wants.join(name);
+        if std::fs::symlink_metadata(&link)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let target_base = Path::new(&std::fs::read_link(&link).unwrap())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                units_dir.join(&target_base).is_file()
+                    || skel_unit_dir.join(&target_base).is_file(),
+                "wants link {name} must resolve to a shipped unit"
+            );
+        }
+        let content_path = if units_dir.join(name).is_file() {
+            units_dir.join(name)
+        } else {
+            skel_unit_dir.join(name)
+        };
+        let body = std::fs::read_to_string(&content_path).unwrap();
+        assert!(
+            body.contains("OnCalendar="),
+            "skeleton wants timer {name} must be wall-clock"
+        );
+    }
+    let skel_system = repo_root().join("builder/mkosi.skeleton/etc/systemd/system");
+    let mut skel_other_timers = std::collections::BTreeSet::new();
+    let mut children: Vec<String> = std::fs::read_dir(&skel_system)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    children.sort();
+    for child in children {
+        if !(child.ends_with(".wants") || child.ends_with(".requires"))
+            || child == "timers.target.wants"
+        {
+            continue;
+        }
+        for name in std::fs::read_dir(skel_system.join(&child))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+        {
+            if name.ends_with(".timer") {
+                skel_other_timers.insert(name);
+            }
+        }
+    }
+    assert!(
+        skel_other_timers.is_empty(),
+        "a skeleton timer outside timers.target.wants needs a classification: {skel_other_timers:?}"
+    );
+    let gen_script = repo_root()
+        .join("builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator");
+    let gen_body = std::fs::read_to_string(&gen_script).unwrap();
+    assert!(gen_body.contains("timers.target.wants"));
+    assert!(gen_body.contains("timers/*.timer"));
+    let enabled: std::collections::BTreeSet<String> = ["smart".to_string(), "borg".to_string()]
+        .into_iter()
+        .collect();
+    let targets: std::collections::BTreeSet<String> =
+        conv::tz_rezone_targets(Some(enabled.clone()), None)
+            .into_iter()
+            .collect();
+    let mono: std::collections::BTreeSet<String> = conv::TZ_MONOTONIC_ONLY_TIMERS
+        .iter()
+        .map(|(n, _)| n.to_string())
+        .collect();
+    let mut expected: std::collections::BTreeSet<String> = gen_names
+        .union(&static_oncal)
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .union(&skel_names)
+        .cloned()
+        .collect();
+    expected.extend(
+        conv::TZ_DISTRO_WALLCLOCK_TARGETS
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    expected = expected.difference(&mono).cloned().collect();
+    assert_eq!(targets, expected);
+    let static_set: std::collections::BTreeSet<String> = conv::TZ_STATIC_WALLCLOCK_TIMERS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(static_set, static_oncal);
+    let fetch_default = conv::TZ_SKELETON_FETCH_DEFAULT.to_string();
+    let skel_minus_fetch: std::collections::BTreeSet<String> = skel_names
+        .difference(&[fetch_default].into_iter().collect())
+        .cloned()
+        .collect();
+    assert_eq!(skel_minus_fetch, static_oncal);
+    let mono_set: std::collections::BTreeSet<String> = conv::TZ_MONOTONIC_ONLY_TIMERS
+        .iter()
+        .map(|(n, _)| n.to_string())
+        .collect();
+    let mut offcal_plus = static_offcal.clone();
+    offcal_plus.insert("dxp4800-tempmon.timer".to_string());
+    offcal_plus.insert("systemd-tmpfiles-clean.timer".to_string());
+    assert_eq!(mono_set, offcal_plus);
+    // Distro inventory closure: every inventoried timer has a carrier entry.
+    let distro_all: std::collections::BTreeSet<String> = conv::TZ_DISTRO_WALLCLOCK_TARGETS
+        .iter()
+        .map(|s| s.to_string())
+        .chain(
+            conv::TZ_MONOTONIC_ONLY_TIMERS
+                .iter()
+                .map(|(n, _)| n.to_string()),
+        )
+        .chain(
+            conv::TZ_DISTRO_WALLCLOCK_KNOWN
+                .iter()
+                .map(|(n, _)| n.to_string()),
+        )
+        .filter(|n| n != "dxp4800-tempmon.timer")
+        .collect();
+    let carriers: std::collections::BTreeSet<String> = conv::TZ_TIMER_CARRIERS
+        .iter()
+        .map(|(n, _)| n.to_string())
+        .collect();
+    assert_eq!(
+        carriers, distro_all,
+        "every inventoried distro timer needs a carrier entry"
+    );
+    for (name, carrier) in conv::TZ_TIMER_CARRIERS {
+        assert!(name.ends_with(".timer"), "{name}");
+        assert!(!carrier.trim().is_empty(), "{name} needs its carrier");
+    }
+    let mkosi_conf = std::fs::read_to_string(repo_root().join("builder/mkosi.conf")).unwrap();
+    assert!(
+        !mkosi_conf.contains("RemovePackages="),
+        "nothing is stripped post preset-all (implicit set stays)"
+    );
+    let mut in_packages = std::collections::BTreeSet::new();
+    let conf_lines: Vec<&str> = mkosi_conf.lines().collect();
+    for (i, line) in conf_lines.iter().enumerate() {
+        if line.starts_with("Packages=") {
+            let mut chunk = Vec::new();
+            let rest = line.split('=').nth(1).unwrap_or("").trim();
+            if !rest.is_empty() {
+                chunk.push(rest.to_string());
+            }
+            let mut j = i;
+            while j + 1 < conf_lines.len() {
+                let nxt = conf_lines[j + 1];
+                if nxt.trim().is_empty() || !nxt.starts_with(|c: char| c.is_whitespace()) {
+                    break;
+                }
+                j += 1;
+                chunk.push(conf_lines[j].to_string());
+            }
+            for part in chunk {
+                for token in part.split_whitespace() {
+                    let token = token.trim().trim_end_matches(',');
+                    if !token.is_empty() && !token.contains('=') {
+                        in_packages.insert(token.to_string());
+                    }
+                }
+            }
+            break;
+        }
+    }
+    assert!(
+        in_packages.contains("zfsutils-linux"),
+        "parser must see image packages"
+    );
+    let implicit: std::collections::BTreeSet<String> = ["apt", "dpkg", "e2fsprogs"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let absent_claimed: Vec<&&str> = conv::TZ_DISTRO_WALLCLOCK_KNOWN
+        .iter()
+        .filter(|(_, reason)| reason.contains("not in the image package set"))
+        .map(|(n, _)| n)
+        .collect();
+    assert!(!absent_claimed.is_empty(), "absent carriers must be named");
+    for name in absent_claimed {
+        let carrier = conv::TZ_TIMER_CARRIERS
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, c)| *c)
+            .unwrap();
+        assert!(
+            !in_packages.contains(carrier),
+            "{name}: carrier {carrier} claimed absent but listed in Packages"
+        );
+        assert!(
+            !implicit.contains(carrier),
+            "{name}: carrier {carrier} claimed absent but implicitly retained"
+        );
+    }
+    // Build-gate closure file.
+    let allow_file = repo_root().join("builder/image-timers.allow");
+    assert!(allow_file.is_file(), "image-timers.allow must exist");
+    let mut allow_static = std::collections::BTreeSet::new();
+    let mut allow_targets = std::collections::BTreeSet::new();
+    let mut allow_monotonic = std::collections::BTreeSet::new();
+    let mut allow_known = std::collections::BTreeSet::new();
+    let mut allow_fetch: Option<String> = None;
+    for raw in std::fs::read_to_string(&allow_file).unwrap().lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, cls) = line.split_once(':').expect("allow line needs class");
+        let (name, cls) = (name.trim(), cls.trim());
+        match cls {
+            "static" => {
+                allow_static.insert(name.to_string());
+            }
+            "distro-target" => {
+                allow_targets.insert(name.to_string());
+            }
+            "monotonic" => {
+                allow_monotonic.insert(name.to_string());
+            }
+            "known" => {
+                allow_known.insert(name.to_string());
+            }
+            "fetch-default" => {
+                allow_fetch = Some(name.to_string());
+            }
+            _ => panic!("unknown class {cls} for {name} in allow file"),
+        }
+    }
+    assert_eq!(allow_static, static_set);
+    assert_eq!(
+        allow_targets,
+        conv::TZ_DISTRO_WALLCLOCK_TARGETS
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+    assert_eq!(allow_monotonic, mono_set);
+    assert_eq!(
+        allow_known,
+        conv::TZ_DISTRO_WALLCLOCK_KNOWN
+            .iter()
+            .map(|(n, _)| n.to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+    assert_eq!(
+        allow_fetch.as_deref(),
+        Some(conv::TZ_SKELETON_FETCH_DEFAULT)
+    );
+    let finalize = repo_root().join("builder/mkosi.finalize");
+    assert!(finalize.is_file(), "mkosi.finalize must exist");
+    use std::os::unix::fs::PermissionsExt;
+    assert!(
+        std::fs::metadata(&finalize).unwrap().permissions().mode() & 0o111 != 0,
+        "mkosi.finalize must run"
+    );
+    let fin_body = std::fs::read_to_string(&finalize).unwrap();
+    assert!(
+        fin_body.contains("image-timers.allow"),
+        "finalize must pin the allow file"
+    );
+    assert!(
+        fin_body.contains("unclassified"),
+        "finalize must fail on unclassified timers"
+    );
+    assert!(!conv::TZ_DISTRO_WALLCLOCK_KNOWN.is_empty());
+    for (name, reason) in conv::TZ_DISTRO_WALLCLOCK_KNOWN {
+        assert!(name.ends_with(".timer"), "{name}");
+        assert!(
+            !reason.trim().is_empty(),
+            "{name} needs its exclusion reason"
+        );
+    }
+    // Runtime discovery merges an enabled timer even when no hardcoded
+    // list names it; monotonic exclusions still apply.
+    let discovered: std::collections::BTreeSet<String> = ["fstrim.timer", "custom-wall.timer"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let merged: std::collections::BTreeSet<String> =
+        conv::tz_rezone_targets(Some(enabled.clone()), Some(discovered))
+            .into_iter()
+            .collect();
+    assert!(merged.contains("fstrim.timer"));
+    assert!(merged.contains("custom-wall.timer"));
+    let tpl: std::collections::BTreeSet<String> = ["zfs-scrub-weekly@tank.timer"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let merged_tpl: std::collections::BTreeSet<String> =
+        conv::tz_rezone_targets(Some(enabled.clone()), Some(tpl))
+            .into_iter()
+            .collect();
+    assert!(merged_tpl.contains("zfs-scrub-weekly@tank.timer"));
+    let mm: std::collections::BTreeSet<String> = ["dxp4800-tempmon.timer"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let merged_mono: std::collections::BTreeSet<String> =
+        conv::tz_rezone_targets(Some(enabled.clone()), Some(mm))
+            .into_iter()
+            .collect();
+    assert!(!merged_mono.contains("dxp4800-tempmon.timer"));
+    let mt: std::collections::BTreeSet<String> = ["systemd-tmpfiles-clean.timer"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let merged_tmpfiles: std::collections::BTreeSet<String> =
+        conv::tz_rezone_targets(Some(enabled.clone()), Some(mt))
+            .into_iter()
+            .collect();
+    assert!(!merged_tmpfiles.contains("systemd-tmpfiles-clean.timer"));
+    // Monotonic-only timers carry no OnCalendar anywhere.
+    for (name, _) in conv::TZ_MONOTONIC_ONLY_TIMERS {
+        assert!(
+            !static_oncal.contains(*name),
+            "{name} is wall-clock but excluded as monotonic"
+        );
+        if *name == "dxp4800-tempmon.timer" {
+            let content = &timers["timers/dxp4800-tempmon.timer"].0;
+            assert!(!String::from_utf8_lossy(content).contains("OnCalendar="));
+        }
+        if *name == "systemd-tmpfiles-clean.timer" {
+            let skel_unit = repo_root()
+                .join("builder/mkosi.skeleton/usr/lib/systemd/system")
+                .join(name);
+            if skel_unit.is_file() {
+                assert!(
+                    !std::fs::read_to_string(&skel_unit)
+                        .unwrap()
+                        .contains("OnCalendar="),
+                    "{name} body must stay monotonic"
+                );
+            }
+        }
+    }
+    for root in [
+        "/etc/systemd/system.control",
+        "/run/systemd/system.control",
+        "/run/systemd/transient",
+        "/run/systemd/generator.early",
+        "/etc/systemd/system",
+        "/etc/systemd/system.attached",
+        "/run/systemd/system",
+        "/run/systemd/system.attached",
+        "/run/systemd/generator",
+        "/usr/local/lib/systemd/system",
+        "/usr/lib/systemd/system",
+        "/lib/systemd/system",
+        "/run/systemd/generator.late",
+    ] {
+        assert!(conv::WANTS_SYSTEM_ROOTS.contains(&root), "{root}");
+    }
+    assert_eq!(conv::WANTS_SUFFIXES, &[".wants", ".requires"]);
+}
+
+#[test]
+fn wants_discovery_lists_enabled_timers() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let wants = fx.tmp.join("timers.target.wants");
+    std::fs::create_dir_all(&wants).unwrap();
+    std::os::unix::fs::symlink("/usr/lib/systemd/system/a.timer", wants.join("a.timer")).unwrap();
+    std::fs::write(wants.join("b.timer"), "[Timer]\n").unwrap();
+    std::fs::write(wants.join("not-a-timer.service"), "[Service]\n").unwrap();
+    let found = conv::tz_wants_timer_names(Some(std::slice::from_ref(&wants))).expect("discovery");
+    assert_eq!(
+        found,
+        ["a.timer".to_string(), "b.timer".to_string()]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+    let empty = conv::tz_wants_timer_names(Some(&[fx.tmp.join("no-such-dir")]))
+        .expect("missing reads empty");
+    assert!(empty.is_empty());
+    // A sibling target's wants plus .requires and generator roots.
+    let root = fx.tmp.join("sysroot");
+    for d in [
+        "timers.target.wants",
+        "mdmonitor.service.wants",
+        "multi-user.target.wants",
+        "sockets.target.requires",
+        "plain-dir",
+    ] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::write(root.join("timers.target.wants/a.timer"), "[Timer]\n").unwrap();
+    std::fs::write(
+        root.join("mdmonitor.service.wants/mdcheck_start.timer"),
+        "[Timer]\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("multi-user.target.wants/x.timer"), "[Timer]\n").unwrap();
+    std::fs::write(
+        root.join("multi-user.target.wants/y.service"),
+        "[Service]\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("sockets.target.requires/r.timer"), "[Timer]\n").unwrap();
+    std::fs::write(root.join("plain-dir/z.timer"), "[Timer]\n").unwrap();
+    let found = conv::tz_wants_timer_names(Some(std::slice::from_ref(&root))).expect("wide scan");
+    assert_eq!(
+        found,
+        ["a.timer", "mdcheck_start.timer", "x.timer", "r.timer"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+    let found = conv::tz_wants_timer_names(Some(&[root.join("mdmonitor.service.wants")]))
+        .expect("narrow scan");
+    assert_eq!(
+        found,
+        ["mdcheck_start.timer".to_string()]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+}
+
+#[test]
+fn wants_discovery_unreadable_is_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    // ENOTDIR reads loud (only ENOENT reads as empty).
+    let notdir = fx.tmp.join("not-a-dir");
+    std::fs::write(&notdir, "x").unwrap();
+    let err = conv::tz_wants_timer_names(Some(std::slice::from_ref(&notdir)))
+        .expect_err("ENOTDIR must be loud");
+    assert!(err.contains("unreadable"), "{err}");
+    let err = conv::tz_wants_timer_names(Some(&[fx.tmp.join("no-such-dir-denied")]))
+        .expect("ENOENT reads empty");
+    assert!(err.is_empty());
+    // EACCES reads loud (skipped for root, which bypasses permission checks).
+    if unsafe { libc::geteuid() } != 0 {
+        let denied = fx.tmp.join("denied");
+        std::fs::create_dir_all(&denied).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = conv::tz_wants_timer_names(Some(std::slice::from_ref(&denied)))
+            .expect_err("EACCES must be loud");
+        assert!(err.contains("unreadable"), "{err}");
+        std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn slot_source_mismatch_is_unknown() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(conv::tz_norm_dev("/dev/vda2[/@slot-a]"), "/dev/vda2");
+    assert_eq!(conv::tz_norm_dev("/dev/vda2 extra"), "/dev/vda2");
+    assert_eq!(conv::tz_norm_dev(""), "");
+    let fx = Fixture::new();
+    let real = fx.tmp.join("real-dev");
+    std::fs::write(&real, "").unwrap();
+    let link = fx.tmp.join("by-label-link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(
+        conv::tz_norm_dev(&link.to_string_lossy()),
+        conv::tz_norm_dev(&real.to_string_lossy())
+    );
+    // Agreeing detectors (bracket annotation tolerated) detect.
+    let stubbin = fx.tmp.join("fieldstub");
+    std::fs::create_dir_all(&stubbin).unwrap();
+    std::fs::write(stubbin.join("findmnt"), "#!/bin/bash\nif [[ \"$*\" == *\"FSTYPE\"* ]]; then echo \"btrfs\"; else echo \"/dev/vda2[/@slot-a]\"; fi\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        stubbin.join("findmnt"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let mounts = fx.tmp.join("field-mounts");
+    std::fs::write(&mounts, "/dev/vda2 / btrfs ro,relatime 0 0\n").unwrap();
+    let cmdline = fx.tmp.join("cmdline-slot");
+    std::fs::write(
+        &cmdline,
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+    )
+    .unwrap();
+    let old_path = std::env::var("PATH").ok();
+    let old_cmd = std::env::var("DXP4800_CMDLINE").ok();
+    let old_pm = std::env::var("DXP4800_PROC_MOUNTS").ok();
+    let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    set_env("DXP4800_ALLOW_ENV", "1");
+    set_env("DXP4800_CMDLINE", cmdline.as_os_str());
+    set_env("DXP4800_PROC_MOUNTS", mounts.as_os_str());
+    let joined = format!(
+        "{}:{}",
+        stubbin.to_string_lossy(),
+        old_path.clone().unwrap_or_default()
+    );
+    set_env("PATH", joined.as_str());
+    assert_eq!(
+        conv::tz_slot_topmount(),
+        Some(("/dev/vda2".to_string(), "@slot-a".to_string()))
+    );
+    // Disagreeing devices refuse.
+    std::fs::write(&mounts, "/dev/vdb1 / btrfs ro,relatime 0 0\n").unwrap();
+    assert_eq!(conv::tz_slot_topmount(), None);
+    assert_eq!(conv::tz_root_fs(), "btrfs");
+    match old_path.clone() {
+        Some(v) => set_env("PATH", v.as_str()),
+        None => unset_env("PATH"),
+    }
+    match old_cmd.clone() {
+        Some(v) => set_env("DXP4800_CMDLINE", v.as_str()),
+        None => unset_env("DXP4800_CMDLINE"),
+    }
+    match old_pm.clone() {
+        Some(v) => set_env("DXP4800_PROC_MOUNTS", v.as_str()),
+        None => unset_env("DXP4800_PROC_MOUNTS"),
+    }
+    match old_allow.clone() {
+        Some(v) => set_env("DXP4800_ALLOW_ENV", v.as_str()),
+        None => unset_env("DXP4800_ALLOW_ENV"),
+    }
+}
+
+#[test]
+fn proc_mounts_last_match_wins() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let stacked = fx.tmp.join("stacked-mounts");
+    std::fs::write(
+        &stacked,
+        "/dev/vda1 / overlay rw,relatime 0 0\n/dev/vda2 / btrfs ro,relatime 0 0\n",
+    )
+    .unwrap();
+    assert_eq!(conv::tz_proc_mounts_field(2, Some(&stacked)), "btrfs");
+    std::fs::write(
+        &stacked,
+        "/dev/vda2 / btrfs ro,relatime 0 0\n/dev/vda1 / overlay rw,relatime 0 0\n",
+    )
+    .unwrap();
+    assert_eq!(conv::tz_proc_mounts_field(2, Some(&stacked)), "overlay");
+}
+
+#[test]
+fn residual_scan_generalized() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mounts = fx.tmp.join("general-mounts");
+    std::fs::write(&mounts, "/dev/vda2 / btrfs ro,relatime 0 0\n/dev/vda2 /tmp/update-slot-top-ABC btrfs rw,relatime 0 0\n/dev/loop0 /tmp/tmp.harness123/mnt btrfs rw,relatime 0 0\n").unwrap();
+    let found = conv::tz_residual_topmounts(&fx.run, Some(&mounts));
+    assert!(
+        found.contains(&"/tmp/update-slot-top-ABC".to_string()),
+        "{found:?}"
+    );
+    assert!(
+        !found.contains(&"/tmp/tmp.harness123/mnt".to_string()),
+        "{found:?}"
+    );
+    std::fs::write(&mounts, "").unwrap();
+    let found = conv::tz_residual_topmounts(&fx.run, Some(&mounts));
+    assert_eq!(found.len(), 1, "an empty table must not read as clean");
+    assert!(found[0].contains("empty"), "{found:?}");
+    std::fs::write(&mounts, "garbage line without a root entry here\n").unwrap();
+    let found = conv::tz_residual_topmounts(&fx.run, Some(&mounts));
+    assert_eq!(found.len(), 1, "a root-less table must not read as clean");
+    assert!(found[0].contains("no / entry"), "{found:?}");
+}
+
+fn state_paths(fx: &Fixture) -> conv::Paths {
+    conv::Paths {
+        user_persist: fx.user.clone(),
+        system_persist: fx.system.clone(),
+        state_dir: fx.state.clone(),
+        run_dir: fx.run.clone(),
+        version_file: fx.version_file.clone(),
+        update_sh: String::new(),
+        podman: String::new(),
+        systemctl: String::new(),
+        timedatectl: String::new(),
+        early_config: String::new(),
+        release_base: String::new(),
+        running_override: None,
+        notify_override: None,
+        no_reboot: true,
+        notify_send: String::new(),
+    }
+}
+
+#[test]
+fn rezone_pending_lstat_dangling() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let paths = state_paths(&fx);
+    let marker = fx.state.join(conv::TZ_REZONE_PENDING_FILE);
+    std::os::unix::fs::symlink(fx.tmp.join("no-such-target"), &marker).unwrap();
+    assert!(
+        conv::tz_rezone_pending(&paths),
+        "dangling marker still retries"
+    );
+    assert_eq!(conv::tz_rezone_pending_clear(&paths).expect("clear"), None);
+    assert!(
+        !std::fs::symlink_metadata(&marker).is_ok(),
+        "symlink marker clears"
+    );
+}
+
+#[test]
+fn rezone_pending_clear_removal_failure_is_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fx = Fixture::new();
+    let marker = fx.state.join(conv::TZ_REZONE_PENDING_FILE);
+    std::fs::write(&marker, "{}\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fx.state, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let paths = state_paths(&fx);
+    let err = conv::tz_rezone_pending_clear(&paths).expect_err("removal failure must be loud");
+    assert!(err.contains("marker removal failed"), "{err}");
+    std::fs::set_permissions(&fx.state, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn rezone_pending_clear_dir_self_heal() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let paths = state_paths(&fx);
+    let marker = fx.state.join(conv::TZ_REZONE_PENDING_FILE);
+    std::fs::create_dir_all(&marker).unwrap();
+    let note = conv::tz_rezone_pending_clear(&paths).expect("empty dir self-heals");
+    assert!(note.map(|n| n.contains("self-healed")).unwrap_or(false));
+    assert!(!marker.exists());
+    assert!(!conv::tz_rezone_pending(&paths));
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join("stray.txt"), "stray\n").unwrap();
+    let err = conv::tz_rezone_pending_clear(&paths).expect_err("non-empty dir refuses loud");
+    assert!(err.contains("not empty"), "{err}");
+    assert!(marker.is_dir(), "refused dir is left alone");
+    assert!(
+        marker.join("stray.txt").is_file(),
+        "refused dir keeps its content"
+    );
+    let _ = std::fs::remove_dir_all(&marker);
+}
+
+#[test]
+fn rezone_pending_write_fsync_failure_is_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    // A state dir that is a file makes every write step unwritable.
+    let notdir = fx.tmp.join("not-a-dir");
+    std::fs::write(&notdir, "x").unwrap();
+    let mut paths = state_paths(&fx);
+    paths.state_dir = notdir;
+    let err = conv::tz_rezone_pending_write(&paths, "Asia/Tokyo")
+        .expect_err("unwritable record must be loud");
+    assert!(err.contains("pending record unwritable"), "{err}");
+}
+
+#[test]
+fn rezone_pending_is_existence_based() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let paths = state_paths(&fx);
+    let marker = fx.state.join(conv::TZ_REZONE_PENDING_FILE);
+    assert!(!conv::tz_rezone_pending(&paths));
+    std::fs::write(&marker, "{not json\n").unwrap();
+    assert!(conv::tz_rezone_pending(&paths), "corrupt marker retries");
+    std::fs::write(&marker, "null\n").unwrap();
+    assert!(conv::tz_rezone_pending(&paths), "null marker retries");
+    if unsafe { libc::geteuid() } != 0 {
+        // EACCES on lstat (no search permission on the parent) still retries.
+        std::fs::remove_file(&marker).unwrap();
+        let locked = fx.tmp.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let locked_marker = locked.join(conv::TZ_REZONE_PENDING_FILE);
+        std::os::unix::fs::symlink(fx.tmp.join("no-such-target"), &locked_marker).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let mut locked_paths = state_paths(&fx);
+        locked_paths.state_dir = locked.clone();
+        assert!(
+            conv::tz_rezone_pending(&locked_paths),
+            "unreadable marker retries"
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = std::fs::remove_file(&marker);
+    assert!(!conv::tz_rezone_pending(&paths), "absent marker skips");
+}
+
+#[test]
+fn rezone_pending_write_failure_is_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    write_stub(&fx.bin.join("timedatectl"), "echo 'Asia/Tokyo'\n");
+    let notdir = fx.tmp.join("not-a-dir");
+    std::fs::write(&notdir, "x").unwrap();
+    let paths = conv::Paths {
+        state_dir: notdir,
+        systemctl: fx.bin.join("systemctl").to_string_lossy().into_owned(),
+        timedatectl: fx.bin.join("timedatectl").to_string_lossy().into_owned(),
+        ..state_paths(&fx)
+    };
+    let mut receipt = empty_receipt();
+    let err = conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None)
+        .expect_err("unwritable pending must be loud");
+    assert!(err.contains("pending record unwritable"), "{err}");
+}
+
+#[test]
+fn nudge_wants_unreadable_leaves_pending_for_retry() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    write_stub(&fx.bin.join("timedatectl"), "echo 'Asia/Tokyo'\n");
+    let paths = helper_paths(&fx, &fx.bin.join("systemctl"), &fx.bin.join("timedatectl"));
+    let marker = fx.state.join(conv::TZ_REZONE_PENDING_FILE);
+    if marker.exists() {
+        let _ = std::fs::remove_file(&marker);
+    }
+    // Unreadable wants table: a file where a dir is expected (ENOTDIR reads loud).
+    let notdir = fx.tmp.join("wants-not-a-dir");
+    std::fs::write(&notdir, "x").unwrap();
+    let old_hook = std::env::var("DXP4800_WANTS_DIRS").ok();
+    let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    set_env("DXP4800_ALLOW_ENV", "1");
+    set_env("DXP4800_WANTS_DIRS", notdir.as_os_str());
+    let mut receipt = empty_receipt();
+    let err = conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None)
+        .expect_err("unreadable scan must be loud");
+    assert!(err.contains("unreadable"), "{err}");
+    // Hook runs suppress the same failure (best-effort).
+    let mut receipt = empty_receipt();
+    conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", true, None)
+        .expect("hook suppresses");
+    let notes: Vec<String> = receipt
+        .get("notes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    assert!(
+        notes.iter().any(|n| n.contains("hook nudge best-effort")),
+        "{notes:?}"
+    );
+    assert!(
+        conv::tz_rezone_pending(&paths),
+        "a failed scan must leave the pending marker for retry"
+    );
+    // Next run with a readable table retries and clears.
+    let ok_wants = fx.tmp.join("ok-wants");
+    std::fs::create_dir_all(ok_wants.join("timers.target.wants")).unwrap();
+    set_env("DXP4800_WANTS_DIRS", ok_wants.as_os_str());
+    let mut receipt = empty_receipt();
+    conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None)
+        .expect("retry clears");
+    assert!(
+        !conv::tz_rezone_pending(&paths),
+        "retry must clear the marker on success"
+    );
+    match old_hook.clone() {
+        Some(v) => set_env("DXP4800_WANTS_DIRS", v.as_str()),
+        None => unset_env("DXP4800_WANTS_DIRS"),
+    }
+    match old_allow.clone() {
+        Some(v) => set_env("DXP4800_ALLOW_ENV", v.as_str()),
+        None => unset_env("DXP4800_ALLOW_ENV"),
+    }
+    write_stub(&fx.bin.join("timedatectl"), "echo \"Asia/Tokyo\"\n");
+}
+
+#[test]
+fn wallclockified_monotonic_via_typewide_and_prefix() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sysroot = fx.tmp.join("unit-roots/usr/lib/systemd/system");
+    std::fs::create_dir_all(&sysroot).unwrap();
+    let mono = "dxp4800-tempmon.timer";
+    std::fs::write(
+        sysroot.join(mono),
+        "[Unit]\nDescription=t\n[Timer]\nOnBootSec=5min\n",
+    )
+    .unwrap();
+    let r = sysroot.to_string_lossy().into_owned();
+    let roots = [r.as_str()];
+    assert!(!conv::tz_unit_has_oncalendar(mono, &roots).unwrap_or(true));
+    assert!(conv::tz_wallclockified_monotonic(Some(&roots)).is_empty());
+    // Type-wide timer.d drop-in hits every timer.
+    std::fs::create_dir_all(sysroot.join("timer.d")).unwrap();
+    std::fs::write(
+        sysroot.join("timer.d/10-wall.conf"),
+        "[Timer]\nOnCalendar=daily\n",
+    )
+    .unwrap();
+    assert_eq!(conv::tz_unit_has_oncalendar(mono, &roots), Some(true));
+    assert!(conv::tz_wallclockified_monotonic(Some(&roots)).contains(mono));
+    // Prefix form (dxp4800-.timer.d) counts too.
+    std::fs::remove_file(sysroot.join("timer.d/10-wall.conf")).unwrap();
+    assert!(!conv::tz_unit_has_oncalendar(mono, &roots).unwrap_or(true));
+    std::fs::create_dir_all(sysroot.join("dxp4800-.timer.d")).unwrap();
+    std::fs::write(
+        sysroot.join("dxp4800-.timer.d/10-wall.conf"),
+        "[Timer]\nOnCalendar=hourly\n",
+    )
+    .unwrap();
+    assert_eq!(conv::tz_unit_has_oncalendar(mono, &roots), Some(true));
+    assert!(conv::tz_wallclockified_monotonic(Some(&roots)).contains(mono));
+    // Per-unit drop-in re-includes without discovery.
+    std::fs::remove_file(sysroot.join("dxp4800-.timer.d/10-wall.conf")).unwrap();
+    std::fs::create_dir_all(sysroot.join(format!("{mono}.d"))).unwrap();
+    std::fs::write(
+        sysroot.join(format!("{mono}.d/10-wall.conf")),
+        "[Timer]\nOnCalendar=daily\n",
+    )
+    .unwrap();
+    assert_eq!(conv::tz_unit_has_oncalendar(mono, &roots), Some(true));
+    assert!(conv::tz_wallclockified_monotonic(Some(&roots)).contains(mono));
+    // A backslash-continued OnCalendar is a live schedule.
+    std::fs::write(
+        sysroot.join(mono),
+        "[Unit]\nDescription=t\n[Timer]\nOnBootSec=5min\n",
+    )
+    .unwrap();
+    std::fs::remove_file(sysroot.join(format!("{mono}.d/10-wall.conf"))).unwrap();
+    std::fs::write(
+        sysroot.join(format!("{mono}.d/10-wall.conf")),
+        "[Timer]\nOnCalendar\\\n=daily\n",
+    )
+    .unwrap();
+    assert_eq!(conv::tz_unit_has_oncalendar(mono, &roots), Some(true));
+    assert!(conv::tz_wallclockified_monotonic(Some(&roots)).contains(mono));
+    std::fs::remove_file(sysroot.join(format!("{mono}.d/10-wall.conf"))).unwrap();
+    std::fs::write(
+        sysroot.join(mono),
+        "[Timer]\nOnCalendar\\\n   =weekly\nOnBootSec=5min\n",
+    )
+    .unwrap();
+    assert_eq!(conv::tz_unit_has_oncalendar(mono, &roots), Some(true));
+    assert!(conv::tz_wallclockified_monotonic(Some(&roots)).contains(mono));
+}
+
+#[test]
+fn dropin_dirs_template_prefix() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let dirs = conv::tz_dropin_dirs_for("dxp4800-foo@bar.timer");
+    for want in [
+        "dxp4800-foo@bar.timer.d",
+        "dxp4800-foo@.timer.d",
+        "dxp4800-@.timer.d",
+        "timer.d",
+    ] {
+        assert!(dirs.contains(&want.to_string()), "{want} in {dirs:?}");
+    }
+    let plain = conv::tz_dropin_dirs_for("dxp4800-foo-bar.timer");
+    assert!(!plain.iter().any(|d| d == "dxp4800-@.timer.d"));
+    assert!(plain.contains(&"dxp4800-.timer.d".to_string()));
+    assert!(plain.contains(&"dxp4800-foo-.timer.d".to_string()));
+    // Detection: a schedule in the template-prefix dir reaches the instance.
+    let sysroot = fx.tmp.join("unit-roots-tmpl/usr/lib/systemd/system");
+    std::fs::create_dir_all(&sysroot).unwrap();
+    let inst = "dxp4800-foo@bar.timer";
+    std::fs::write(
+        sysroot.join(inst),
+        "[Unit]\nDescription=t\n[Timer]\nOnBootSec=5min\n",
+    )
+    .unwrap();
+    let r = sysroot.to_string_lossy().into_owned();
+    let roots = [r.as_str()];
+    assert!(!conv::tz_unit_has_oncalendar(inst, &roots).unwrap_or(true));
+    std::fs::create_dir_all(sysroot.join("dxp4800-@.timer.d")).unwrap();
+    std::fs::write(
+        sysroot.join("dxp4800-@.timer.d/10-wall.conf"),
+        "[Timer]\nOnCalendar=daily\n",
+    )
+    .unwrap();
+    assert_eq!(conv::tz_unit_has_oncalendar(inst, &roots), Some(true));
+}
+
+#[test]
+fn static_inactive_and_masked_are_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    write_stub(&fx.bin.join("timedatectl"), "echo 'Asia/Tokyo'\n");
+    let shaky = fx.bin.join("systemctl-static-loud");
+    write_stub(
+        &shaky,
+        "if [[ \"$1\" == \"is-active\" && \"$3\" == \"zfs-snapshot-hourly.timer\" ]]; then exit 3; fi\nexit 0\n",
+    );
+    let paths = helper_paths(&fx, &shaky, &fx.bin.join("timedatectl"));
+    let mut receipt = empty_receipt();
+    let err = conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None)
+        .expect_err("static inactive must be loud");
+    assert!(err.contains("zfs-snapshot-hourly.timer"), "{err}");
+    // Masked: is-active non-zero + is-enabled reports masked.
+    write_stub(
+        &shaky,
+        "if [[ \"$1\" == \"is-active\" && \"$3\" == \"monthly-report.timer\" ]]; then exit 3; fi\nif [[ \"$1\" == \"is-enabled\" && \"$2\" == \"monthly-report.timer\" ]]; then echo \"masked\"; exit 1; fi\nexit 0\n",
+    );
+    let mut receipt = empty_receipt();
+    let err = conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None)
+        .expect_err("masked must be loud");
+    assert!(err.contains("masked"), "{err}");
+    write_stub(&fx.bin.join("timedatectl"), "echo \"Asia/Tokyo\"\n");
+}
+
+#[test]
+fn changed_path_masked_static_fails_loud_real_run() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let Some(zone) = host_zone() else { return };
+    stub_timedatectl(&fx, &zone);
+    write_stub(
+        &fx.bin.join("systemctl"),
+        "if [[ \"$1\" == \"is-enabled\" && \"$*\" == *\"monthly-report.timer\"* ]]; then echo \"masked\"; exit 1; fi\nexit 0\n",
+    );
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&tz_doc(&zone)), &[]);
+    let combined = format!("{stdout}{stderr}");
+    assert_ne!(code, 0, "{combined}");
+    assert!(combined.contains("monthly-report.timer"), "{combined}");
+    assert!(combined.contains("masked"), "{combined}");
+}
+
+#[test]
+fn fast_path_masked_active_timer_drifts_loud_real_run() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let Some(zone) = host_zone() else { return };
+    stub_timedatectl(&fx, &zone);
+    let config = fx.write_config(&tz_doc(&zone));
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    write_stub(
+        &fx.bin.join("systemctl"),
+        "if [[ \"$1\" == \"is-enabled\" && \"$*\" == *\"dxp4800-site-fetch.timer\"* ]]; then echo \"masked\"; exit 1; fi\nexit 0\n",
+    );
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    let combined = format!("{stdout}{stderr}");
+    assert_ne!(code, 0, "{combined}");
+    assert!(combined.contains("dxp4800-site-fetch.timer"), "{combined}");
+    assert!(combined.contains("masked"), "{combined}");
+}
+
+#[test]
+fn pending_write_failure_from_stale_link_real_run() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fx = Fixture::new();
+    let Some(host_zone) = host_zone() else { return };
+    let zone = if host_zone != "Asia/Tokyo" {
+        "Asia/Tokyo"
+    } else {
+        "America/New_York"
+    };
+    stub_timedatectl(&fx, zone);
+    let (env, _) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        false,
+        false,
+        "ro,relatime",
+    );
+    let mut env_nh = env.clone();
+    env_nh.remove("DXP4800_ETC_LOCALTIME");
+    let real_link = Path::new("/etc/localtime");
+    let before = std::fs::read_link(real_link).unwrap();
+    let config = fx.write_config(&tz_doc(zone));
+    let marker = fx.state.join("tz-rezone-pending.json");
+    std::fs::write(fx.state.join("converge.lock"), "").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fx.state, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env_nh);
+    let combined = format!("{stdout}{stderr}");
+    std::fs::set_permissions(&fx.state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(code, 0, "{combined}");
+    assert!(
+        combined.contains("pending timer re-zone record unwritable"),
+        "{combined}"
+    );
+    assert_eq!(
+        std::fs::read_link(real_link).unwrap(),
+        before,
+        "a failed pending write must not touch the stale link"
+    );
+    assert!(
+        !marker.exists(),
+        "a failed pending write must not half-create a marker"
+    );
+    // Retry with the host zone through the hook link converges clean.
+    stub_timedatectl(&fx, &host_zone);
+    let config_ok = fx.write_config(&tz_doc(&host_zone));
+    let (code, stdout, stderr) = fx.run_converge_env(&config_ok, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(!marker.exists(), "retry converges clean with no marker");
+    assert_eq!(
+        std::fs::read_link(real_link).unwrap(),
+        before,
+        "the host clock was never rewritten"
+    );
+}
+
+#[test]
+fn rezone_pending_write_failure_keeps_the_existing_marker() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let paths = state_paths(&fx);
+    let marker = fx.state.join(conv::TZ_REZONE_PENDING_FILE);
+    std::fs::write(&marker, "{\"want_tz\":\"Old/Zone\"}\n").unwrap();
+    let old_inject = std::env::var("DXP4800_INJECT_PENDING_REPLACE_FAILURE").ok();
+    let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    set_env("DXP4800_ALLOW_ENV", "1");
+    set_env("DXP4800_INJECT_PENDING_REPLACE_FAILURE", "1");
+    let err = conv::tz_rezone_pending_write(&paths, "Asia/Tokyo")
+        .expect_err("injected replace failure must be loud");
+    assert!(err.contains("pending record unwritable"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        "{\"want_tz\":\"Old/Zone\"}\n",
+        "a failed replacement must leave the previous marker intact"
+    );
+    assert!(
+        conv::tz_rezone_pending(&paths),
+        "the previous marker still forces a retry"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(&fx.state)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&format!(".{}.", conv::TZ_REZONE_PENDING_FILE)))
+        .collect();
+    assert!(leftovers.is_empty(), "no tmp litter: {leftovers:?}");
+    match old_inject {
+        Some(v) => set_env("DXP4800_INJECT_PENDING_REPLACE_FAILURE", v.as_str()),
+        None => unset_env("DXP4800_INJECT_PENDING_REPLACE_FAILURE"),
+    }
+    match old_allow {
+        Some(v) => set_env("DXP4800_ALLOW_ENV", v.as_str()),
+        None => unset_env("DXP4800_ALLOW_ENV"),
+    }
+}
+
+#[test]
+fn rezone_pending_write_dir_self_heal() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let paths = state_paths(&fx);
+    let marker = fx.state.join(conv::TZ_REZONE_PENDING_FILE);
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join("stray.txt"), "stray\n").unwrap();
+    conv::tz_rezone_pending_write(&paths, "Asia/Tokyo").expect("dir marker heals on write");
+    assert!(marker.is_file(), "dir marker heals into a file");
+    assert!(conv::tz_rezone_pending(&paths), "written marker retries");
+    let body: Value = serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+    assert_eq!(body["want_tz"], "Asia/Tokyo");
+    let leftovers: Vec<String> = std::fs::read_dir(&fx.state)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&format!("{}.evac.", conv::TZ_REZONE_PENDING_FILE)))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "successful heal leaves no evac litter: {leftovers:?}"
+    );
+    let note = conv::tz_rezone_pending_clear(&paths).expect("clear");
+    assert!(note.is_none(), "a healed file clears quietly");
+    assert!(!marker.exists());
+}
+
+#[test]
+fn rezone_pending_write_replace_failure_restores_dir() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let paths = state_paths(&fx);
+    let marker = fx.state.join(conv::TZ_REZONE_PENDING_FILE);
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join("stray.txt"), "stray\n").unwrap();
+    let old_inject = std::env::var("DXP4800_INJECT_PENDING_REPLACE_FAILURE").ok();
+    let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    set_env("DXP4800_ALLOW_ENV", "1");
+    set_env("DXP4800_INJECT_PENDING_REPLACE_FAILURE", "1");
+    let err = conv::tz_rezone_pending_write(&paths, "Asia/Tokyo")
+        .expect_err("injected replace failure must be loud");
+    assert!(err.contains("pending record unwritable"), "{err}");
+    assert!(marker.is_dir(), "evacuated dir is restored");
+    assert!(
+        marker.join("stray.txt").is_file(),
+        "restored dir keeps its content"
+    );
+    assert!(
+        conv::tz_rezone_pending(&paths),
+        "restored dir marker still forces a retry (nothing lost)"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(&fx.state)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&format!("{}.evac.", conv::TZ_REZONE_PENDING_FILE)))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "failed write leaves no evac litter: {leftovers:?}"
+    );
+    unset_env("DXP4800_INJECT_PENDING_REPLACE_FAILURE");
+    conv::tz_rezone_pending_write(&paths, "Asia/Tokyo").expect("later write still heals");
+    assert!(marker.is_file(), "later write still heals");
+    match old_inject.clone() {
+        Some(v) => set_env("DXP4800_INJECT_PENDING_REPLACE_FAILURE", v.as_str()),
+        None => unset_env("DXP4800_INJECT_PENDING_REPLACE_FAILURE"),
+    }
+    match old_allow.clone() {
+        Some(v) => set_env("DXP4800_ALLOW_ENV", v.as_str()),
+        None => unset_env("DXP4800_ALLOW_ENV"),
+    }
+}
+
+#[test]
+fn umount_tree_empty_table_is_unverifiable() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let stubbin = fx.tmp.join("emptyumountstub");
+    std::fs::create_dir_all(&stubbin).unwrap();
+    write_stub(&stubbin.join("umount"), "exit 1\n");
+    let mp = fx.tmp.join("tzswap-empty");
+    std::fs::create_dir_all(&mp).unwrap();
+    let mounts = fx.tmp.join("empty-mounts");
+    std::fs::write(&mounts, "").unwrap();
+    let old_path = std::env::var("PATH").ok();
+    set_env("PATH", stubbin.as_os_str());
+    let (ok, detail) = conv::tz_umount_tree(&mp, Some(&mounts));
+    match old_path.clone() {
+        Some(v) => set_env("PATH", v.as_str()),
+        None => unset_env("PATH"),
+    }
+    assert!(!ok, "empty table must not read as gone");
+    assert!(detail.contains("unverifiable"), "{detail}");
+    assert!(detail.contains("empty"), "{detail}");
+}
+
+#[test]
+fn umount_tree_garbage_without_root_is_unverifiable() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let stubbin = fx.tmp.join("garbageumountstub");
+    std::fs::create_dir_all(&stubbin).unwrap();
+    write_stub(&stubbin.join("umount"), "exit 1\n");
+    let mp = fx.tmp.join("tzswap-garbage");
+    std::fs::create_dir_all(&mp).unwrap();
+    let mounts = fx.tmp.join("garbage-mounts");
+    std::fs::write(&mounts, "garbage line without a root entry here\n").unwrap();
+    let old_path = std::env::var("PATH").ok();
+    set_env("PATH", stubbin.as_os_str());
+    let (ok, detail) = conv::tz_umount_tree(&mp, Some(&mounts));
+    match old_path.clone() {
+        Some(v) => set_env("PATH", v.as_str()),
+        None => unset_env("PATH"),
+    }
+    assert!(!ok, "garbage table without / must not read as gone");
+    assert!(detail.contains("unverifiable"), "{detail}");
+    assert!(detail.contains("no / entry"), "{detail}");
+}
+
+#[test]
+fn dir_marker_self_heals_real_run() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let Some(zone) = host_zone() else { return };
+    stub_timedatectl(&fx, &zone);
+    let (env, _) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        false,
+        false,
+        "ro,relatime",
+    );
+    let config = fx.write_config(&tz_doc(&zone));
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    let mut env_nh = env.clone();
+    env_nh.remove("DXP4800_ETC_LOCALTIME");
+    assert_eq!(fx.run_converge_env(&config, &[], &env_nh).0, 0);
+    let marker = fx.state.join("tz-rezone-pending.json");
+    if marker.exists() {
+        let _ = std::fs::remove_file(&marker);
+    }
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join("stray.txt"), "stray\n").unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env_nh);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        !combined.contains("pending record unwritable"),
+        "{combined}"
+    );
+    assert!(!marker.exists(), "dir marker heals and clears on success");
+    let calls = fx.calls();
+    assert!(
+        calls.contains("restart"),
+        "the healed nudge still re-arms timers: {calls}"
+    );
+}
+
+#[test]
+fn pending_forces_nudge_quiet_real_run() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let Some(zone) = host_zone() else { return };
+    stub_timedatectl(&fx, &zone);
+    let (env, _) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        false,
+        false,
+        "ro,relatime",
+    );
+    let config = fx.write_config(&tz_doc(&zone));
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    let mut env_nh = env.clone();
+    env_nh.remove("DXP4800_ETC_LOCALTIME");
+    assert_eq!(fx.run_converge_env(&config, &[], &env_nh).0, 0);
+    std::fs::write(
+        fx.state.join("tz-rezone-pending.json"),
+        json!({"want_tz": zone}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env_nh);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        calls.contains("restart monthly-report.timer"),
+        "static timers are re-zoned: {calls}"
+    );
+    assert!(
+        calls.contains("restart zfs-snapshot-hourly.timer"),
+        "snapshot timers re-armed: {calls}"
+    );
+    assert!(
+        !calls.contains("restart dxp4800-tempmon.timer"),
+        "monotonic tempmon needs no re-zone: {calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-nochange.json");
+    let notes = rec
+        .get("notes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        notes.iter().any(|n| n
+            .as_str()
+            .unwrap_or("")
+            .contains("pending timer re-zone completed on quiet path")),
+        "{notes:?}"
+    );
+    assert!(
+        !fx.state.join("tz-rezone-pending.json").exists(),
+        "marker clears on full success"
+    );
+}
+
+#[test]
+fn wants_discovery_merges_into_nudge_real_run() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let Some(zone) = host_zone() else { return };
+    stub_timedatectl(&fx, &zone);
+    let (env, _) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        false,
+        false,
+        "ro,relatime",
+    );
+    let config = fx.write_config(&tz_doc(&zone));
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    let mut env_nh = env.clone();
+    env_nh.remove("DXP4800_ETC_LOCALTIME");
+    assert_eq!(fx.run_converge_env(&config, &[], &env_nh).0, 0);
+    let wants = fx.tmp.join("merge-wants");
+    std::fs::create_dir_all(&wants).unwrap();
+    std::fs::write(
+        wants.join("custom-wall.timer"),
+        "[Timer]\nOnCalendar=daily\n",
+    )
+    .unwrap();
+    std::fs::write(wants.join("dxp4800-tempmon.timer"), "[Timer]\n").unwrap();
+    std::fs::write(
+        fx.state.join("tz-rezone-pending.json"),
+        json!({"want_tz": zone}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    let mut env_merge = env_nh.clone();
+    env_merge.insert(
+        "DXP4800_WANTS_DIRS".into(),
+        wants.to_string_lossy().into_owned(),
+    );
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env_merge);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        calls.contains("restart custom-wall.timer"),
+        "a wants-enabled timer rides the nudge with no hardcoded entry: {calls}"
+    );
+    assert!(
+        !calls.contains("restart dxp4800-tempmon.timer"),
+        "monotonic exclusions survive the wants merge: {calls}"
+    );
+}
+
+#[test]
+fn pending_failure_retained_and_retried_real_run() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let Some(zone) = host_zone() else { return };
+    stub_timedatectl(&fx, &zone);
+    let (env, _) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        false,
+        false,
+        "ro,relatime",
+    );
+    let mut env_nh = env.clone();
+    env_nh.remove("DXP4800_ETC_LOCALTIME");
+    let config = fx.write_config(&tz_doc(&zone));
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    let flaky = fx.bin.join("systemctl-flaky");
+    write_stub(
+        &flaky,
+        "if [[ \"$1 $2\" == \"restart dxp4800-site-fetch.timer\" ]]; then exit 2; fi\nexit 0\n",
+    );
+    let mut env_flaky = env_nh.clone();
+    env_flaky.insert(
+        "DXP4800_SYSTEMCTL_BIN".into(),
+        flaky.to_string_lossy().into_owned(),
+    );
+    std::fs::write(
+        fx.state.join("tz-rezone-pending.json"),
+        json!({"want_tz": zone}).to_string(),
+    )
+    .unwrap();
+    let mut doc = tz_doc(&zone);
+    doc["system"]["hostname"] = json!("nas104");
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env_flaky);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = failed_receipt(&fx.state);
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused.iter().any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("pending timer re-zone on normal path")),
+        "{refused:?}"
+    );
+    assert!(
+        refused.iter().any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("re-zone dxp4800-site-fetch.timer failed")),
+        "{refused:?}"
+    );
+    assert!(
+        fx.state.join("tz-rezone-pending.json").is_file(),
+        "failed nudge retains the marker"
+    );
+    write_stub(&flaky, "exit 0\n");
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env_flaky);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !fx.state.join("tz-rezone-pending.json").exists(),
+        "retry clears the marker"
+    );
+}
+
+#[test]
+fn slot_flag_true_but_root_rw_fails_loud_real_run() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let Some(zone) = host_zone() else { return };
+    stub_timedatectl(&fx, &zone);
+    let (env, _) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        false,
+        false,
+        "ro,relatime",
+    );
+    let config = fx.write_config(&tz_doc(&zone));
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    let mut env_nh = env.clone();
+    env_nh.remove("DXP4800_ETC_LOCALTIME");
+    assert_eq!(fx.run_converge_env(&config, &[], &env_nh).0, 0);
+    let (mut env_rw, _) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        false,
+        false,
+        "rw,relatime",
+    );
+    env_rw.remove("DXP4800_ETC_LOCALTIME");
+    let mut doc = tz_doc(&zone);
+    doc["system"]["hostname"] = json!("nas105");
+    let config = fx.write_config(&doc);
+    let host_before = std::fs::read("/etc/localtime").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env_rw);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = failed_receipt(&fx.state);
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("root mount / is rw")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        std::fs::read("/etc/localtime").unwrap(),
+        host_before,
+        "host clock untouched"
+    );
+}
+
+#[test]
+fn residual_topmount_blocks_success() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mounts = fx.tmp.join("residual-mounts");
+    std::fs::write(&mounts, format!("/dev/vda2 / overlay rw,relatime 0 0\ntmpfs {}/tzswap-fake btrfs rw,relatime 0 0\ntmpfs {}/tzflag-fake btrfs rw,relatime 0 0\ntmpfs /run/docker overlay rw,relatime 0 0\n", fx.run.to_string_lossy(), fx.run.to_string_lossy())).unwrap();
+    let found = conv::tz_residual_topmounts(&fx.run, Some(&mounts));
+    assert_eq!(
+        found,
+        vec![
+            format!("{}/tzflag-fake", fx.run.to_string_lossy()),
+            format!("{}/tzswap-fake", fx.run.to_string_lossy())
+        ]
+    );
+    let found = conv::tz_residual_topmounts(&fx.run, Some(&fx.tmp.join("no-such-mounts")));
+    assert_eq!(found.len(), 1);
+    // Real run: quiet path first, then normal path.
+    let Some(zone) = host_zone() else { return };
+    stub_timedatectl(&fx, &zone);
+    let config = fx.write_config(&tz_doc(&zone));
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    let mut env_r = fx.env.clone();
+    env_r.insert(
+        "DXP4800_RUN_DIR".into(),
+        fx.run.to_string_lossy().into_owned(),
+    );
+    env_r.insert(
+        "DXP4800_PROC_MOUNTS".into(),
+        mounts.to_string_lossy().into_owned(),
+    );
+    std::fs::create_dir_all(fx.run.join("tzswap-fake")).unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env_r);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = failed_receipt(&fx.state);
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused.iter().any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("residual private topmount")),
+        "{refused:?}"
+    );
+    let mut doc = tz_doc(&zone);
+    doc["system"]["hostname"] = json!("nas106");
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env_r);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = failed_receipt(&fx.state);
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused.iter().any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .contains("residual private topmount")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn root_mount_ro_reads_dual_detectors() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let stubbin = fx.tmp.join("ro-stubbin");
+    std::fs::create_dir_all(&stubbin).unwrap();
+    let mounts = fx.tmp.join("ro-mounts");
+    let old_path = std::env::var("PATH").ok();
+    let old_pm = std::env::var("DXP4800_PROC_MOUNTS").ok();
+    let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    set_env("DXP4800_ALLOW_ENV", "1");
+    let use_pair = |findmnt_out: &str, mounts_fstype: &str| {
+        std::fs::write(
+            stubbin.join("findmnt"),
+            format!("#!/bin/bash\necho \"{findmnt_out}\"\n"),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            stubbin.join("findmnt"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        set_env("PATH", stubbin.as_os_str());
+        std::fs::write(&mounts, format!("/dev/vda2 / {mounts_fstype} 0 0\n")).unwrap();
+        set_env("DXP4800_PROC_MOUNTS", mounts.as_os_str());
+    };
+    // findmnt reports OPTIONS; the mounts hook reports the full options
+    // field — craft both sides per case via direct field values.
+    std::fs::write(
+        stubbin.join("findmnt"),
+        "#!/bin/bash\necho \"ro,relatime\"\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        stubbin.join("findmnt"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    set_env("PATH", stubbin.as_os_str());
+    std::fs::write(&mounts, "/dev/vda2 / btrfs ro,relatime 0 0\n").unwrap();
+    set_env("DXP4800_PROC_MOUNTS", mounts.as_os_str());
+    assert_eq!(conv::tz_root_mount_ro(), "ro");
+    use_pair("rw,relatime", "rw,relatime");
+    // NOTE: mounts hook column 3 is the options field here.
+    std::fs::write(&mounts, "/dev/vda2 / btrfs rw,relatime 0 0\n").unwrap();
+    assert_eq!(conv::tz_root_mount_ro(), "rw");
+    use_pair("ro,relatime", "rw,relatime");
+    std::fs::write(&mounts, "/dev/vda2 / btrfs rw,relatime 0 0\n").unwrap();
+    assert_eq!(conv::tz_root_mount_ro(), "unknown");
+    set_env("PATH", fx.tmp.as_os_str());
+    std::fs::write(&mounts, "").unwrap();
+    assert_eq!(conv::tz_root_mount_ro(), "unknown");
+    set_env("PATH", stubbin.as_os_str());
+    std::fs::write(&mounts, "/dev/vda2 / btrfs ro,relatime 0 0\n").unwrap();
+    // findmnt blind (empty PATH dir) + mounts ro -> ro.
+    let emptybin = fx.tmp.join("ro-emptybin");
+    std::fs::create_dir_all(&emptybin).unwrap();
+    set_env("PATH", emptybin.as_os_str());
+    assert_eq!(conv::tz_root_mount_ro(), "ro");
+    match old_path.clone() {
+        Some(v) => set_env("PATH", v.as_str()),
+        None => unset_env("PATH"),
+    }
+    match old_pm.clone() {
+        Some(v) => set_env("DXP4800_PROC_MOUNTS", v.as_str()),
+        None => unset_env("DXP4800_PROC_MOUNTS"),
+    }
+    match old_allow.clone() {
+        Some(v) => set_env("DXP4800_ALLOW_ENV", v.as_str()),
+        None => unset_env("DXP4800_ALLOW_ENV"),
+    }
+}
+
+#[test]
+fn ensure_ro_spawn_failure_keeps_umount_verdict() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let stubbin = fx.tmp.join("ensurestub");
+    std::fs::create_dir_all(&stubbin).unwrap();
+    write_stub(&stubbin.join("mount"), "exit 0\n");
+    write_stub(&stubbin.join("umount"), "exit 0\n");
+    std::fs::write(stubbin.join("btrfs"), "#!/nonexistent-interp-xyz\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        stubbin.join("btrfs"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("/bin/bash", stubbin.join("bash")).unwrap();
+    let old_path = std::env::var("PATH").ok();
+    let old_run = std::env::var("DXP4800_RUN_DIR").ok();
+    let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    set_env("DXP4800_ALLOW_ENV", "1");
+    set_env("DXP4800_RUN_DIR", fx.run.as_os_str());
+    set_env("PATH", stubbin.as_os_str());
+    let (ok, note) = conv::tz_ensure_slot_ro("/dev/vda2", "@slot-a");
+    match old_path.clone() {
+        Some(v) => set_env("PATH", v.as_str()),
+        None => unset_env("PATH"),
+    }
+    match old_run.clone() {
+        Some(v) => set_env("DXP4800_RUN_DIR", v.as_str()),
+        None => unset_env("DXP4800_RUN_DIR"),
+    }
+    match old_allow.clone() {
+        Some(v) => set_env("DXP4800_ALLOW_ENV", v.as_str()),
+        None => unset_env("DXP4800_ALLOW_ENV"),
+    }
+    assert!(!ok);
+    assert!(note.contains("spawn failed"), "{note}");
+    assert!(
+        note.contains("unmounted after spawn failure"),
+        "post-mount spawn failure must still own the unmount note: {note}"
+    );
+    // And when the umount itself reports a residual, the residue is
+    // named instead of being erased by the exception: the hook mounts
+    // table lists the private dir the helper just created.
+    let pid = std::process::id();
+    let mp = fx.run.join(format!("tzflag-{pid}-0"));
+    let mounts = fx.tmp.join("ensure-mounts");
+    std::fs::write(
+        &mounts,
+        format!(
+            "/dev/vda2 / btrfs ro,relatime 0 0\n/dev/vda2 {} btrfs rw,relatime 0 0\n",
+            mp.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let old_pm = std::env::var("DXP4800_PROC_MOUNTS").ok();
+    set_env("DXP4800_ALLOW_ENV", "1");
+    set_env("DXP4800_RUN_DIR", fx.run.as_os_str());
+    set_env("DXP4800_PROC_MOUNTS", mounts.as_os_str());
+    set_env("PATH", stubbin.as_os_str());
+    let (ok, note) = conv::tz_ensure_slot_ro("/dev/vda2", "@slot-a");
+    match old_path.clone() {
+        Some(v) => set_env("PATH", v.as_str()),
+        None => unset_env("PATH"),
+    }
+    match old_run.clone() {
+        Some(v) => set_env("DXP4800_RUN_DIR", v.as_str()),
+        None => unset_env("DXP4800_RUN_DIR"),
+    }
+    match old_pm.clone() {
+        Some(v) => set_env("DXP4800_PROC_MOUNTS", v.as_str()),
+        None => unset_env("DXP4800_PROC_MOUNTS"),
+    }
+    match old_allow.clone() {
+        Some(v) => set_env("DXP4800_ALLOW_ENV", v.as_str()),
+        None => unset_env("DXP4800_ALLOW_ENV"),
+    }
+    assert!(!ok);
+    assert!(note.contains("spawn failed"), "{note}");
+    assert!(note.contains("residual rw topmount"), "{note}");
+}
+
+#[test]
+fn live_link_ok_helper() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let tokyo = "/usr/share/zoneinfo/Asia/Tokyo";
+    let utc = "/usr/share/zoneinfo/Etc/UTC";
+    let good = fx.tmp.join("live-good");
+    std::os::unix::fs::symlink(tokyo, &good).unwrap();
+    assert!(conv::tz_live_link_ok(&good, tokyo, Path::new(tokyo)));
+    let wrong = fx.tmp.join("live-wrong");
+    std::os::unix::fs::symlink(utc, &wrong).unwrap();
+    assert!(!conv::tz_live_link_ok(&wrong, tokyo, Path::new(tokyo)));
+    let blob = std::fs::read(tokyo).unwrap();
+    let regular = fx.tmp.join("live-regular");
+    std::fs::write(&regular, blob).unwrap();
+    assert!(!conv::tz_live_link_ok(&regular, tokyo, Path::new(tokyo)));
+    let dank = fx.tmp.join("live-dir");
+    std::fs::create_dir_all(&dank).unwrap();
+    assert!(!conv::tz_live_link_ok(&dank, tokyo, Path::new(tokyo)));
+    assert!(!conv::tz_live_link_ok(
+        &fx.tmp.join("live-missing"),
+        tokyo,
+        Path::new(tokyo)
+    ));
+}
+
+#[test]
+fn topmount_spawn_failure_still_unmounts() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (mut env, _) = fx.stub_slot_detection(
+        "root=LABEL=x rootflags=subvol=@slot-a ro console=ttyS0\n",
+        false,
+        false,
+        false,
+        "ro,relatime",
+    );
+    let stubbin = fx.tmp.join("slotstub");
+    // Bad-interpreter btrfs: found by lookup, OSError on exec.
+    std::fs::write(stubbin.join("btrfs"), "#!/nonexistent-interp-xyz\n").unwrap();
+    // Hermetic host tools for the stubs/child (no host fallback).
+    if !stubbin.join("bash").exists() {
+        std::os::unix::fs::symlink("/bin/bash", stubbin.join("bash")).unwrap();
+    }
+    for tool in ["cat", "ls", "rm", "mkdir"] {
+        let dest = stubbin.join(tool);
+        if !dest.exists() {
+            let _ = std::os::unix::fs::symlink(format!("/bin/{tool}"), &dest);
+        }
+    }
+    if !stubbin.join("ip").exists() {
+        write_stub(
+            &stubbin.join("ip"),
+            "echo '2: eth0 inet 203.0.113.7/24 scope global'\n",
+        );
+    }
+    // Hermetic PATH: stubbin + fixture bin only.
+    env.insert(
+        "PATH".into(),
+        format!("{}:{}", stubbin.to_string_lossy(), fx.bin.to_string_lossy()),
+    );
+    env.remove("DXP4800_ETC_LOCALTIME");
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&base_doc()), &[], &env);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("spawn failed")),
+        "{refused:?}"
+    );
+    let calls = std::fs::read_to_string(fx.tmp.join("stub-calls")).unwrap();
+    assert!(calls.contains("mount "), "mount must have run: {calls}");
+    assert!(
+        calls.contains("umount"),
+        "spawn failure must still unmount: {calls}"
+    );
+}
+
+#[test]
+fn live_symlink_mismatch_is_loud_direct() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let tokyo = "/usr/share/zoneinfo/Asia/Tokyo";
+    let utc = "/usr/share/zoneinfo/Etc/UTC";
+    let live = fx.tmp.join("live-direct");
+    let utc_bytes = std::fs::read(utc).unwrap();
+    std::fs::write(&live, utc_bytes).unwrap();
+    std::fs::remove_file(&live).unwrap();
+    std::os::unix::fs::symlink(utc, &live).unwrap();
+    assert!(!conv::tz_live_link_ok(&live, tokyo, Path::new(tokyo)));
+    std::fs::remove_file(&live).unwrap();
+    std::os::unix::fs::symlink(tokyo, &live).unwrap();
+    assert!(conv::tz_live_link_ok(&live, tokyo, Path::new(tokyo)));
+}
+
+#[test]
+fn pending_rezone_forces_nudge_on_link_ok() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    write_stub(&fx.bin.join("timedatectl"), "echo 'Asia/Tokyo'\n");
+    let paths = helper_paths(&fx, &fx.bin.join("systemctl"), &fx.bin.join("timedatectl"));
+    conv::write_state(
+        &paths,
+        conv::TZ_REZONE_PENDING_FILE,
+        &json!({"want_tz": "Asia/Tokyo"}),
+    );
+    assert!(conv::read_state(&paths, conv::TZ_REZONE_PENDING_FILE).is_some());
+    let mut receipt = empty_receipt();
+    conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None)
+        .expect("pending forces nudge");
+    assert!(
+        conv::read_state(&paths, conv::TZ_REZONE_PENDING_FILE).is_none(),
+        "marker clears on success"
+    );
+    write_stub(&fx.bin.join("timedatectl"), "echo \"Asia/Tokyo\"\n");
+}
+
+#[test]
+fn single_detector_lie_is_unknown() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let stubbin = fx.tmp.join("lie-stubbin");
+    std::fs::create_dir_all(&stubbin).unwrap();
+    std::fs::write(stubbin.join("findmnt"), "#!/bin/bash\necho \"ext4\"\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        stubbin.join("findmnt"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let missing = fx.tmp.join("no-such-mounts-lie");
+    let old_path = std::env::var("PATH").ok();
+    let old_pm = std::env::var("DXP4800_PROC_MOUNTS").ok();
+    let old_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+    set_env("DXP4800_ALLOW_ENV", "1");
+    set_env("PATH", stubbin.as_os_str());
+    set_env("DXP4800_PROC_MOUNTS", missing.as_os_str());
+    assert_eq!(conv::tz_root_fs(), "unknown");
+    assert_eq!(conv::tz_slot_topmount(), None);
+    match old_path.clone() {
+        Some(v) => set_env("PATH", v.as_str()),
+        None => unset_env("PATH"),
+    }
+    match old_pm.clone() {
+        Some(v) => set_env("DXP4800_PROC_MOUNTS", v.as_str()),
+        None => unset_env("DXP4800_PROC_MOUNTS"),
+    }
+    match old_allow.clone() {
+        Some(v) => set_env("DXP4800_ALLOW_ENV", v.as_str()),
+        None => unset_env("DXP4800_ALLOW_ENV"),
+    }
+}
+
+fn make_release_tree(fx: &Fixture, release: &str) -> (String, String) {
+    // Minimal gzip tarball + SHA256SUMS under tmp/rel/<release>/.
+    let release_dir = fx.tmp.join("rel").join(release);
+    std::fs::create_dir_all(&release_dir).unwrap();
+    let version = release.strip_prefix('v').unwrap_or(release);
+    let tarball_name = format!("dxp4800-host_{version}.tar.gz");
+    let tarball = release_dir.join(&tarball_name);
+    let gz = vec![
+        0x1fu8, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    std::fs::write(&tarball, &gz).unwrap();
+    let hexsum = dxp4800_core::sha256_hex_bytes(&gz);
+    std::fs::write(
+        release_dir.join("SHA256SUMS"),
+        format!("{hexsum}  {tarball_name}\n"),
+    )
+    .unwrap();
+    (
+        format!("file://{}", fx.tmp.join("rel").to_string_lossy()),
+        hexsum,
+    )
+}
+
+#[test]
+fn phase_zero_order_network_before_base_and_pull() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let early = fx.bin.join("early-config");
+    write_stub(
+        &early,
+        &format!(
+            "echo \"early-config replay $@\" >> \"{}\"\nexit 0\n",
+            fx.calls.to_string_lossy()
+        ),
+    );
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_EARLY_CONFIG_BIN".into(),
+        early.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "DXP4800_FETCH_LOG".into(),
+        fx.calls.to_string_lossy().into_owned(),
+    );
+    // First converge to establish baseline state.
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&base_doc()), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    std::fs::write(&fx.calls, "").unwrap();
+    // Second run: network change + new base + new app digest.
+    let mut fx_env2 = env.clone();
+    fx_env2.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.99");
+    fx_env2.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.99");
+    doc["system"]["network"]["interfaces"]["enp6s0"]["address"] = json!("203.0.113.99/24");
+    doc["apps"][0]["image"] = json!(format!(
+        "ghcr.io/chalharu/dxp4800-smart@sha256:{}",
+        "e".repeat(64)
+    ));
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &fx_env2);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    for needle in [
+        "early-config replay",
+        "restart systemd-networkd.service",
+        "fetch v0.1.0-alpha.99",
+        "update-slot --slot auto --image",
+        "podman pull",
+    ] {
+        assert!(calls.contains(needle), "{needle} missing in:\n{calls}");
+    }
+    let pos = |n: &str| calls.find(n).unwrap();
+    assert!(
+        pos("early-config replay") < pos("restart systemd-networkd.service"),
+        "replay must precede networkd restart"
+    );
+    assert!(
+        pos("restart systemd-networkd.service") < pos("fetch v0.1.0-alpha.99"),
+        "networkd restart must precede base fetch"
+    );
+    assert!(
+        pos("fetch v0.1.0-alpha.99") < pos("update-slot --slot auto --image"),
+        "base fetch must precede slot deploy"
+    );
+    assert!(
+        pos("restart systemd-networkd.service") < pos("update-slot --slot auto --image"),
+        "networkd restart must precede base deploy"
+    );
+    assert!(
+        pos("restart systemd-networkd.service") < pos("podman pull"),
+        "networkd restart must precede app pull"
+    );
+}
+
+#[test]
+fn base_deploy_passes_declared_env_to_updater() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut env = fx.env.clone();
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&base_doc()), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    std::fs::write(&fx.calls, "").unwrap();
+    write_stub(
+        &fx.bin.join("update-slot"),
+        &format!(
+            "echo \"update-slot $@\" >> \"{}\"\necho \"DEPLOY_ENV TIMEZONE=${{TIMEZONE-unset}} MOUNTPOINT_DIRS=${{MOUNTPOINT_DIRS-unset}} DXP4800_SITE_HOSTNAME=${{DXP4800_SITE_HOSTNAME-unset}} HOSTNAME=${{HOSTNAME-unset}}\" >> \"{}\"\nexit 0\n",
+            fx.calls.to_string_lossy(),
+            fx.calls.to_string_lossy()
+        ),
+    );
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.99");
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    env.insert("HOSTNAME".into(), "attacker000".into());
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.99");
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(calls.contains("update-slot --slot auto --image"), "{calls}");
+    assert!(
+        calls.contains(
+            "DEPLOY_ENV TIMEZONE=Asia/Tokyo MOUNTPOINT_DIRS=/mnt/tank DXP4800_SITE_HOSTNAME=nas102"
+        ),
+        "deploy env must carry the declaration under DXP4800_SITE_HOSTNAME (never the ambient HOSTNAME): {calls}"
+    );
+}
+
+fn notify_stub(fx: &Fixture) -> PathBuf {
+    let path = fx.bin.join("notify-send");
+    let calls = fx.calls.to_string_lossy().into_owned();
+    write_stub(
+        &path,
+        &format!(
+            "echo \"notify-send $@\" >> \"{calls}\"\ncat >> \"{calls}\"\necho '---' >> \"{calls}\"\nexit 0\n"
+        ),
+    );
+    path
+}
+
+#[test]
+fn success_convergence_sends_no_notification() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let config = fx.write_config(&base_doc());
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        !calls.contains("notify-send send"),
+        "success convergence must not notify (review-1 item-6): {calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert!(
+        rec.get("notify").is_none(),
+        "success receipt must not claim a notification: {rec}"
+    );
+}
+
+#[test]
+fn deploy_stage_notifies_once_with_the_release_change() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    std::fs::write(&fx.calls, "").unwrap();
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.99");
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.13".into());
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.99");
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    let n = calls.matches("notify-send send").count();
+    assert_eq!(n, 1, "deploy stage must notify exactly once: {calls}");
+    assert!(
+        calls.contains("deploy staged: v0.1.0-alpha.99 (reboot pending)"),
+        "stage subject must name the release: {calls}"
+    );
+    assert!(
+        calls.contains("release: 0.1.0-alpha.13 -> v0.1.0-alpha.99"),
+        "stage body must carry the release change: {calls}"
+    );
+    assert!(
+        calls.contains("timezone: Asia/Tokyo") && calls.contains("mountpoints: /mnt/tank"),
+        "stage body must carry the changed slot values: {calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(
+        rec.get("deploy_notify").and_then(Value::as_str),
+        Some("notify sent"),
+        "{rec}"
+    );
+}
+
+#[test]
+fn immediate_reboot_failure_is_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.99");
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.13".into());
+    env.remove("DXP4800_NO_REBOOT");
+    fx.stub(
+        "systemctl",
+        "if [[ \"${1:-}\" == reboot ]]; then exit 7; fi\nexit 0\n",
+    );
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.99");
+    doc["reboot_policy"] = json!("immediate");
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_ne!(
+        code, 0,
+        "immediate reboot failure must fail loud: {stdout}{stderr}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = rec
+        .get("refused")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        refused
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("immediate reboot failed")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn mountpoints_only_change_forces_a_same_release_redeploy_and_verifies_the_skeleton() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mp1 = fx.tmp.join("mnt/site1");
+    std::fs::create_dir_all(&mp1).unwrap();
+    let mp2 = fx.tmp.join("mnt/site2");
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.13");
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_VERIFY_MOUNTPOINTS".into(), "1".into());
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    let mut doc = base_doc();
+    doc["storage"]["mountpoints"] = json!([mp1.to_string_lossy()]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !fx.calls().contains("update-slot --slot auto"),
+        "unchanged first converge must not deploy"
+    );
+    let applied_after_first = std::fs::read_to_string(fx.state.join("mountpoints-applied.json"))
+        .unwrap_or_else(|e| panic!("missing applied state after first converge: {e}"));
+    assert!(
+        applied_after_first.contains(&mp1.to_string_lossy().to_string()),
+        "applied state must record the first mountpoint: {applied_after_first}"
+    );
+
+    // Only the mountpoint list changes; the release stays identical.
+    doc["storage"]["mountpoints"] = json!([mp1.to_string_lossy(), mp2.to_string_lossy()]);
+    std::fs::remove_dir_all(&mp2).ok();
+    std::fs::remove_dir_all(&mp1).unwrap();
+    write_stub(
+        &fx.bin.join("update-slot"),
+        &format!(
+            "echo \"update-slot $@\" >> \"{calls}\"\nfor d in ${{MOUNTPOINT_DIRS}}; do mkdir -p \"$d\" || exit 1; done\necho \"DXP4800_SKELETON_VERIFIED=${{MOUNTPOINT_DIRS}}\"\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        calls.contains("update-slot --slot auto --image"),
+        "a mountpoints-only change must force the slot redeploy: {calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(
+        rec.get("base_action").and_then(Value::as_str),
+        Some("deploy"),
+        "{rec}"
+    );
+    assert_eq!(
+        rec.get("skeleton_verified")
+            .and_then(Value::as_array)
+            .map(|a| a.len()),
+        Some(2),
+        "receipt must carry the read-back skeleton list: {rec}"
+    );
+    let state: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.state.join("mountpoints-applied.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["mountpoints"].as_array().unwrap().len(), 2);
+
+    // Next run: same declaration, directories present -> no redeploy.
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        !fx.calls().contains("update-slot --slot auto"),
+        "a converged mountpoint set must not redeploy again"
+    );
+}
+
+#[test]
+fn same_release_restage_before_reboot_does_not_redeploy_or_renotify() {
+    // Review3 item-1: after a stage, reboot comes later. The running fs
+    // still lacks the baked directories (they live in the staged slot).
+    // A second converge with the identical release must hold pending with
+    // base_action=none and no deploy_notify — never re-deploy/re-notify.
+    // The stub proves the production shape: it reports the skeleton
+    // verified WITHOUT creating the directory on the running fs (a stub
+    // that mkdirs the live fs would hide the regression).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mp = fx.tmp.join("mnt/staged-vol");
+    std::fs::remove_dir_all(&mp).ok();
+    assert!(!mp.is_dir());
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.99");
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_VERIFY_MOUNTPOINTS".into(), "1".into());
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.13".into());
+    write_stub(
+        &fx.bin.join("update-slot"),
+        &format!(
+            "echo \"update-slot $@\" >> \"{calls}\"\necho \"DXP4800_SKELETON_VERIFIED=${{MOUNTPOINT_DIRS}}\"\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.99");
+    doc["storage"]["mountpoints"] = json!([mp.to_string_lossy()]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.calls().contains("update-slot --slot auto --image"),
+        "first converge must stage the slot: {}",
+        fx.calls()
+    );
+    assert!(
+        fx.state.join("pending-base.json").is_file(),
+        "first converge must hold pending until the reboot"
+    );
+    assert!(
+        !mp.is_dir(),
+        "fixture must not create the running-fs directory (slot bake only)"
+    );
+    // Second converge: identical declaration, still before the reboot.
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    assert!(
+        stdout2.contains("already staged"),
+        "second converge must recognise the staged slot: {stdout2}"
+    );
+    assert!(
+        !fx.calls().contains("update-slot"),
+        "second converge must not re-stage the same release: {}",
+        fx.calls()
+    );
+    assert!(
+        fx.state.join("pending-base.json").is_file(),
+        "pending must be held until the mountpoints bake is effective"
+    );
+    let mut receipts: Vec<_> = std::fs::read_dir(fx.state.join("receipts"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    receipts.sort();
+    let body = std::fs::read_to_string(receipts.last().expect("receipt")).unwrap();
+    let rec: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rec["base_action"], json!("none"), "{body}");
+    assert!(
+        rec.get("deploy_notify").is_none(),
+        "already-staged must not re-notify: {body}"
+    );
+}
+
+#[test]
+fn missing_skeleton_without_updater_readback_fails_closed() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mp = fx.tmp.join("mnt/missing");
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.13");
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_VERIFY_MOUNTPOINTS".into(), "1".into());
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    let mut doc = base_doc();
+    doc["storage"]["mountpoints"] = json!([mp.to_string_lossy()]);
+    // Updater says success but never prints the verified marker (the old
+    // note-only path). Converge must refuse the success receipt.
+    write_stub(&fx.bin.join("update-slot"), "exit 0\n");
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = format!(
+        "{:?}",
+        rec.get("refused")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    );
+    assert!(
+        refused.contains("did not report a verified slot skeleton"),
+        "missing skeleton read-back must fail closed: {refused}"
+    );
+}
+
+#[test]
+fn boot_completeness_replay() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let stub = fx.bin.join("early-config");
+    write_stub(
+        &stub,
+        &format!(
+            "echo \"early-config replay $@\" >> \"{}\"\nexit 0\n",
+            fx.calls.to_string_lossy()
+        ),
+    );
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_EARLY_CONFIG_BIN".into(),
+        stub.to_string_lossy().into_owned(),
+    );
+    let config = fx.write_config(&base_doc());
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(calls.contains("early-config replay"), "{calls}");
+    let replays_before = calls.matches("early-config replay").count();
+    // A no-change rerun replays nothing (fast path stays quiet).
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert_eq!(
+        fx.calls().matches("early-config replay").count(),
+        replays_before
+    );
+}
+
+#[test]
+fn declaration_rollback_returns_current() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let doc_a = base_doc();
+    let config = fx.write_config(&doc_a);
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    let gen_a = std::fs::read_link(fx.system.join("current")).unwrap();
+    let mut doc_b = base_doc();
+    doc_b["system"]["hostname"] = json!("nas103");
+    fx.write_config(&doc_b);
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    let gen_b = std::fs::read_link(fx.system.join("current")).unwrap();
+    assert_ne!(gen_a, gen_b);
+    fx.write_config(&doc_a);
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert_eq!(
+        std::fs::read_link(fx.system.join("current")).unwrap(),
+        gen_a
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.system.join(&gen_a).join("hostname")).unwrap(),
+        "nas102\n"
+    );
+}
+
+#[test]
+fn generation_failure_keeps_old() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let config = fx.write_config(&base_doc());
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    let before = std::fs::read_link(fx.system.join("current")).unwrap();
+    std::fs::remove_file(fx.bin.join("sops")).unwrap();
+    let mut env = fx.env.clone();
+    env.remove("SOPS_BIN");
+    env.insert("PATH".into(), fx.bin.to_string_lossy().into_owned());
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert_eq!(
+        std::fs::read_link(fx.system.join("current")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn missing_key_file_fails_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    std::fs::remove_file(fx.user.join("admin.pub")).unwrap();
+    let (code, _, _) = fx.run_converge(&fx.write_config(&base_doc()), &[]);
+    assert_eq!(code, 1);
+}
+
+#[test]
+fn pending_same_boot_is_waiting_not_rejected() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    let this_boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let this_boot = this_boot.trim().to_string();
+    std::fs::write(fx.state.join("pending-base.json"), json!({"release": "v0.1.0-alpha.13", "declaration_sha": "x".repeat(64), "boot_id": this_boot}).to_string()).unwrap();
+    env.insert(
+        "DXP4800_RELEASE_BASE_URL".into(),
+        "file:///nonexistent".into(),
+    );
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&base_doc()), &[], &env);
+    let combined = format!("{stdout}{stderr}");
+    assert!(combined.contains("awaiting reboot"), "{combined}");
+    assert!(fx.state.join("pending-base.json").is_file());
+    assert!(!fx.state.join("rejected-base.json").exists());
+    let _ = code;
+}
+
+#[test]
+fn pending_other_boot_is_rejected() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    std::fs::write(fx.state.join("pending-base.json"), json!({"release": "v0.1.0-alpha.13", "declaration_sha": "x".repeat(64), "boot_id": "00000000-0000-0000-0000-000000000000"}).to_string()).unwrap();
+    env.insert(
+        "DXP4800_RELEASE_BASE_URL".into(),
+        "file:///nonexistent".into(),
+    );
+    let _ = fx.run_converge_env(&fx.write_config(&base_doc()), &[], &env);
+    assert!(!fx.state.join("pending-base.json").exists());
+    let rejected: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.state.join("rejected-base.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rejected["release"], "v0.1.0-alpha.13");
+    assert!(
+        !fx.calls().contains("update-slot"),
+        "a just-rejected trial must not be re-fetched in the same run: {}",
+        fx.calls()
+    );
+}
+
+#[test]
+fn pending_superseded_when_declaration_walks_away() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.13".into());
+    let this_boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    std::fs::write(fx.state.join("pending-base.json"), json!({"release": "v0.1.0-alpha.99", "declaration_sha": "x".repeat(64), "boot_id": this_boot.trim()}).to_string()).unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&base_doc()), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(!fx.state.join("pending-base.json").exists());
+    assert!(
+        format!("{stdout}{stderr}").contains("superseded"),
+        "{stdout}{stderr}"
+    );
+}
+
+#[test]
+fn lock_timeout_is_loud_not_fake_success() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(fx.state.join("converge.lock"))
+        .unwrap();
+    use std::os::unix::io::AsRawFd;
+    let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0);
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_LOCK_WAIT".into(), "2".into());
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&base_doc()), &[], &env);
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(
+        format!("{stdout}{stderr}").contains("timed out"),
+        "{stdout}{stderr}"
+    );
+}
+
+#[test]
+fn rejected_base_not_retried() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    let config = fx.write_config(&base_doc());
+    let raw = std::fs::read(&config).unwrap();
+    let sha = dxp4800_core::sha256_hex_bytes(&raw);
+    std::fs::write(
+        fx.state.join("rejected-base.json"),
+        json!({"release": "v0.1.0-alpha.13", "declaration_sha": sha}).to_string(),
+    )
+    .unwrap();
+    let (code, _, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!fx.calls().contains("update-slot"), "{}", fx.calls());
+}
+
+#[test]
+fn pending_base_fallback_recorded() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    std::fs::write(
+        fx.state.join("pending-base.json"),
+        json!({"release": "v0.1.0-alpha.12", "declaration_sha": "x".repeat(64)}).to_string(),
+    )
+    .unwrap();
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.12");
+    env.insert(
+        "DXP4800_RELEASE_BASE_URL".into(),
+        "file:///nonexistent".into(),
+    );
+    let (code, _, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!fx.state.join("pending-base.json").exists());
+}
+
+#[test]
+fn pending_cleared_holds_until_mountpoints_effective() {
+    // Review5 item-1: post-reboot missing bake (pending boot_id != live
+    // boot, same declaration) must fail LOUD, never a masking re-stage.
+    // The mountpoints-validated bake must be effective on the running
+    // slot first. A stale boot_id simulates the reboot hermetically.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mp = fx.tmp.join("mnt/not-yet-effective");
+    std::fs::remove_dir_all(&mp).ok();
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_VERIFY_MOUNTPOINTS".into(), "1".into());
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    write_stub(
+        &fx.bin.join("update-slot"),
+        &format!(
+            "echo \"update-slot $@\" >> \"{calls}\"\necho \"DXP4800_SKELETON_VERIFIED=${{MOUNTPOINT_DIRS}}\"\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    std::fs::write(
+        fx.state.join("pending-base.json"),
+        json!({"release": "v0.1.0-alpha.12", "declaration_sha": "x".repeat(64), "boot_id": "00000000-0000-0000-0000-000000000000", "timezone": "Asia/Tokyo", "mountpoints": [mp.to_string_lossy()]}).to_string(),
+    )
+    .unwrap();
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.12");
+    doc["storage"]["mountpoints"] = json!([mp.to_string_lossy()]);
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_ne!(
+        code, 0,
+        "post-reboot missing bake must fail loud: {stdout}{stderr}"
+    );
+    assert!(
+        !fx.calls().contains("update-slot --slot auto"),
+        "a post-reboot missing bake must not be masked by a re-stage: {}",
+        fx.calls()
+    );
+    assert!(
+        fx.state.join("pending-base.json").is_file(),
+        "pending must be held (not cleared, not redeployed) on a loud bake failure"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = format!(
+        "{:?}",
+        rec.get("refused")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    );
+    assert!(
+        refused.contains("mountpoint"),
+        "loud failure must name the mountpoint bake: {refused}"
+    );
+}
+
+#[test]
+fn post_reboot_missing_bake_loud_on_same_sha_fast_path() {
+    // Review6 item-1: the fast path must include cleared_hold. From an
+    // applied state (declaration sha matches) a post-reboot missing bake
+    // stays loud (failure receipt + notification), even though the
+    // declaration is unchanged and otherwise fully applied. Hermetic:
+    // RELEASE_BASE_URL points at file:///nonexistent so any fetch attempt
+    // would fail for the wrong reason; the loud mountpoint refusal must
+    // fire first with no update-slot re-stage.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mp = fx.tmp.join("mnt/fast-path-missing");
+    std::fs::create_dir_all(&mp).unwrap();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_VERIFY_MOUNTPOINTS".into(), "1".into());
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    env.insert(
+        "DXP4800_RELEASE_BASE_URL".into(),
+        "file:///nonexistent".into(),
+    );
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    write_stub(
+        &fx.bin.join("update-slot"),
+        &format!(
+            "echo \"update-slot $@\" >> \"{calls}\"\necho \"DXP4800_SKELETON_VERIFIED=${{MOUNTPOINT_DIRS}}\"\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.12");
+    doc["storage"]["mountpoints"] = json!([mp.to_string_lossy()]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    // Applied state is now recorded (declaration.sha == yaml_sha).
+    assert!(fx.state.join("declaration.sha").is_file());
+    // Simulate the reboot: the bake is gone from the running slot and the
+    // pending record carries a stale boot_id.
+    std::fs::remove_dir_all(&mp).ok();
+    assert!(!mp.is_dir());
+    std::fs::write(
+        fx.state.join("pending-base.json"),
+        json!({"release": "v0.1.0-alpha.12", "declaration_sha": "x".repeat(64), "boot_id": "00000000-0000-0000-0000-000000000000", "timezone": "Asia/Tokyo", "mountpoints": [mp.to_string_lossy()]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    assert_ne!(
+        code2, 0,
+        "post-reboot missing bake on the fast path must fail loud: {stdout2}{stderr2}"
+    );
+    assert!(
+        !fx.calls().contains("update-slot --slot auto"),
+        "a fast-path missing bake must not be masked by a re-stage: {}",
+        fx.calls()
+    );
+    assert!(
+        fx.state.join("pending-base.json").is_file(),
+        "pending must be held on a loud fast-path bake failure"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = format!(
+        "{:?}",
+        rec.get("refused")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    );
+    assert!(
+        refused.contains("mountpoint"),
+        "loud fast-path failure must name the mountpoint bake: {refused}"
+    );
+    assert!(
+        rec.get("notify").is_some(),
+        "loud fast-path failure must carry a notify receipt: {rec}"
+    );
+    assert!(
+        fx.calls().contains("notify-send send"),
+        "loud fast-path failure must notify (cleared_hold is loud): {}",
+        fx.calls()
+    );
+}
+
+#[test]
+fn same_release_staged_this_boot_holds_without_renotify() {
+    // Review5 item-1: same-release cell (running == want). A skeleton
+    // redeploy staged THIS boot must hold on the second converge with
+    // base_action=none and no failure/deploy notification (fast path is
+    // off because the running fs lacks the bake; the hold notes but never
+    // fails). A post-reboot missing bake with the identical declaration
+    // is loud (proven by pending_cleared_holds_until_mountpoints_effective).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mp = fx.tmp.join("mnt/same-release-vol");
+    std::fs::remove_dir_all(&mp).ok();
+    assert!(!mp.is_dir());
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.12");
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_VERIFY_MOUNTPOINTS".into(), "1".into());
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    // running == want: only the missing skeleton forces the redeploy.
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    write_stub(
+        &fx.bin.join("update-slot"),
+        &format!(
+            "echo \"update-slot $@\" >> \"{calls}\"\necho \"DXP4800_SKELETON_VERIFIED=${{MOUNTPOINT_DIRS}}\"\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.12");
+    doc["storage"]["mountpoints"] = json!([mp.to_string_lossy()]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.calls().contains("update-slot --slot auto --image"),
+        "first converge must stage the same-release skeleton: {}",
+        fx.calls()
+    );
+    assert!(
+        fx.state.join("pending-base.json").is_file(),
+        "first converge must hold pending until the reboot"
+    );
+    assert!(
+        !mp.is_dir(),
+        "fixture must not create the running-fs directory (slot bake only)"
+    );
+    // Second converge: identical declaration, still before the reboot.
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    assert!(
+        !fx.calls().contains("update-slot"),
+        "second converge must not re-stage the same release: {}",
+        fx.calls()
+    );
+    assert!(
+        fx.state.join("pending-base.json").is_file(),
+        "pending must be held (this-boot stage, not cleared) until the reboot"
+    );
+    let mut receipts: Vec<_> = std::fs::read_dir(fx.state.join("receipts"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    receipts.sort();
+    let body = std::fs::read_to_string(receipts.last().expect("receipt")).unwrap();
+    let rec: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rec["base_action"], json!("none"), "{body}");
+    assert!(
+        rec.get("deploy_notify").is_none(),
+        "already-staged hold must not re-notify: {body}"
+    );
+    assert!(
+        rec.get("notify").is_none(),
+        "hold outside the fast path must not send a failure notification: {body}"
+    );
+    assert!(
+        format!("{stdout2}{stderr2}").contains("already staged")
+            || format!("{stdout2}{stderr2}").contains("staged this boot"),
+        "second converge must recognise the this-boot stage: {stdout2}{stderr2}"
+    );
+}
+
+#[test]
+fn base_deploy_reboot_pending() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.13");
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&base_doc()), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.calls().contains("update-slot --slot auto --image"),
+        "{}",
+        fx.calls()
+    );
+    let pending: Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.state.join("pending-base.json")).unwrap())
+            .unwrap();
+    assert_eq!(pending["release"], "v0.1.0-alpha.13");
+}
+
+#[test]
+fn write_back_base_pin_surgery() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cfg = fx.tmp.join("pin.yaml");
+    std::fs::write(&cfg, "# operator comment stays\nschema_version: 1\nbase_image:\n  release: v0.1.0-alpha.13\n# trailing comment stays\npause: false\n").unwrap();
+    let note = conv::write_back_base_pin(&cfg, "v0.1.0-alpha.13", &"a".repeat(64))
+        .expect("pin write-back");
+    assert!(
+        note.map(|n| n.contains("pinned")).unwrap_or(false),
+        "pin note names the pin"
+    );
+    let body = std::fs::read_to_string(&cfg).unwrap();
+    assert!(body.contains("# operator comment stays"), "{body}");
+    assert!(body.contains("# trailing comment stays"), "{body}");
+    assert!(
+        body.contains(&format!("  sha256: {}", "a".repeat(64))),
+        "{body}"
+    );
+    // Equal pin is an idempotent no-op.
+    let note2 =
+        conv::write_back_base_pin(&cfg, "v0.1.0-alpha.13", &"a".repeat(64)).expect("idempotent");
+    assert!(note2.is_none());
+    let body2 = std::fs::read_to_string(&cfg).unwrap();
+    assert_eq!(body, body2);
+    // Differing pin or moved release fails loud.
+    assert!(
+        conv::write_back_base_pin(&cfg, "v0.1.0-alpha.13", &"d".repeat(64)).is_err(),
+        "differing pin fails loud"
+    );
+    assert!(
+        conv::write_back_base_pin(&cfg, "v0.1.0-alpha.14", &"a".repeat(64)).is_err(),
+        "moved release fails loud"
+    );
+}
+
+#[test]
+fn base_pin_written_back_on_deploy() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    let (base_url, hexsum) = make_release_tree(&fx, "v0.1.0-alpha.13");
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    let config = fx.write_config(&base_doc());
+    std::fs::write(
+        &config,
+        format!(
+            "{}# operator comment survives the pin write-back\n",
+            std::fs::read_to_string(&config).unwrap()
+        ),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains(&format!("sha256: {hexsum}")), "{text}");
+    assert!(text.contains("# operator comment survives"), "{text}");
+    assert!(stdout.to_string().contains("pinned to"), "{stdout}");
+}
+
+#[test]
+fn persist_dirs_clamped_invisible() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fx.user, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&fx.system, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&base_doc()), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert_eq!(
+        std::fs::metadata(&fx.user).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&fx.system).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[test]
+fn long_running_app_renders_quadlet() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "iscsi",
+        "image": format!("ghcr.io/chalharu/dxp4800-iscsi@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "secrets_ref": "secrets/iscsi.sops.yaml",
+    }));
+    std::fs::write(fx.user.join("secrets/iscsi.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen_name = read_link(&fx.system);
+    let body = std::fs::read_to_string(
+        fx.system
+            .join(&gen_name)
+            .join("quadlets/dxp4800-app-iscsi.container"),
+    )
+    .unwrap();
+    for needle in [
+        "Network=host",
+        "DropCapability=ALL",
+        "AddCapability=DAC_OVERRIDE",
+        "AddCapability=SYS_ADMIN",
+        "Volume=/dev/zvol:/dev/zvol",
+        "Volume=/usr/libexec/dxp4800/iscsi-apply:/apply.sh:ro",
+        "User=1731",
+        "Exec=/apply.sh",
+        "EnvironmentFile=/run/dxp4800/secrets/iscsi.env",
+    ] {
+        assert!(body.contains(needle), "{needle} missing in:\n{body}");
+    }
+    // Production-effect proof: only the declared maximum may be added;
+    // podman/quadlet defaults must not survive the drop.
+    for denied in ["NET_ADMIN", "NET_RAW", "SYS_PTRACE", "DAC_READ_SEARCH"] {
+        assert!(
+            !body.contains(&format!("AddCapability={denied}")),
+            "{denied} must not be added:\n{body}"
+        );
+    }
+    // Review3 item-5: exact Add set (no more, no less).
+    let adds: Vec<&str> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("AddCapability="))
+        .collect();
+    let mut adds_sorted = adds.clone();
+    adds_sorted.sort_unstable();
+    assert_eq!(
+        adds_sorted,
+        vec!["DAC_OVERRIDE", "SYS_ADMIN"],
+        "iscsi Add set must equal capabilities_max exactly:\n{body}"
+    );
+    assert!(
+        fx.system
+            .join(&gen_name)
+            .join("secrets/iscsi.env")
+            .is_file()
+    );
+}
+
+#[test]
+fn samba_renders_smb_conf() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "disabled",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen_name = read_link(&fx.system);
+    let body = std::fs::read_to_string(fx.system.join(&gen_name).join("samba/dxp4800-shares.conf"))
+        .unwrap();
+    assert!(body.contains("[share]"), "{body}");
+    assert!(body.contains("path = /mnt/share"), "{body}");
+    assert!(body.contains("valid users = @share-users"), "{body}");
+    assert!(body.contains("fruit:time machine = yes"), "{body}");
+    assert!(!body.contains("@SMB_"), "{body}");
+    let quad = std::fs::read_to_string(
+        fx.system
+            .join(&gen_name)
+            .join("quadlets/dxp4800-app-samba.container"),
+    )
+    .unwrap();
+    assert!(quad.contains("Network=host"), "{quad}");
+    assert!(quad.contains("HostName=nas\n"), "{quad}");
+    assert!(
+        quad.contains("Volume=/mnt/tank/appdata/samba:/var/lib/samba:z"),
+        "{quad}"
+    );
+    assert!(
+        quad.contains(
+            "Volume=/run/dxp4800/samba/dxp4800-shares.conf:/etc/samba/dxp4800-shares.conf:ro"
+        ),
+        "{quad}"
+    );
+    assert!(
+        quad.contains("Volume=/run/dxp4800/secrets/samba.env:/run/secrets/samba.env:ro"),
+        "{quad}"
+    );
+    assert!(quad.contains("AddCapability=NET_ADMIN"), "{quad}");
+    // Least privilege is production-effective: every service quadlet drops
+    // the whole default set first and re-adds only the declared maximum.
+    // DAC_OVERRIDE is granted (review-7: root with a dropped DAC_OVERRIDE
+    // cannot read the 0600 KDC-owned samba.env — the pod smoke proved it);
+    // the rest stay denied.
+    assert!(quad.contains("DropCapability=ALL"), "{quad}");
+    for denied in ["NET_RAW", "SYS_ADMIN", "SYS_PTRACE", "FOWNER"] {
+        assert!(
+            !quad.contains(&format!("AddCapability={denied}")),
+            "{denied} must not be added to samba:\n{quad}"
+        );
+    }
+    // Review3 item-5: the Add set must equal the declaration exactly
+    // (no more, no less) — count the lines, not just substrings.
+    let adds: Vec<&str> = quad
+        .lines()
+        .filter_map(|l| l.strip_prefix("AddCapability="))
+        .collect();
+    let mut adds_sorted = adds.clone();
+    adds_sorted.sort_unstable();
+    assert_eq!(
+        adds_sorted,
+        vec![
+            "CHOWN",
+            "DAC_OVERRIDE",
+            "NET_ADMIN",
+            "NET_BIND_SERVICE",
+            "SETGID",
+            "SETUID"
+        ],
+        "samba Add set must equal capabilities_max exactly:\n{quad}"
+    );
+    assert!(!quad.contains("EnvironmentFile="), "{quad}");
+    // out-of-range samba param fails loud.
+    doc["apps"][2]["params"]["tm_user"] = json!("BAD USER!");
+    let (code, _, _) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 2);
+}
+
+#[test]
+fn ntlm_opt_in_is_explicit_in_receipt() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "ntlmv2-only",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let mut receipts: Vec<_> = std::fs::read_dir(fx.state.join("receipts"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    receipts.sort();
+    let last = receipts.last().expect("no converge receipt");
+    let body = std::fs::read_to_string(last).unwrap();
+    let rec: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rec["samba_ntlm_auth"], json!("ntlmv2-only"), "{body}");
+    let notes = rec["notes"].as_array().cloned().unwrap_or_default();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").contains("NTLM enabled")),
+        "opt-in must be explicit in receipt notes: {body}"
+    );
+}
+
+#[test]
+fn ntlm_opt_in_reaches_the_normal_notify_route() {
+    // Review3 item-4: an app-param-only switch to ntlmv2-only (no slot
+    // redeploy) must still put "NTLM enabled" in a notification body via
+    // the normal route, as an explicit exception to silent success.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "ntlmv2-only",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        calls.contains("notify-send send"),
+        "NTLM opt-in must notify via the normal route: {calls}"
+    );
+    assert!(
+        calls.contains("NTLM enabled"),
+        "NTLM opt-in notification body must name the opt-in: {calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(rec["base_action"], json!("none"), "{rec}");
+    assert_eq!(
+        rec.get("ntlm_notify").and_then(Value::as_str),
+        Some("notify sent"),
+        "opt-in receipt must record the dedicated notification: {rec}"
+    );
+}
+
+#[test]
+fn ntlm_opt_in_does_not_resend_on_no_change() {
+    // Review4 item-5: the dedicated NTLM mail fires on the opt-in switch
+    // only (samba generation changed), never on every no-change converge.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "ntlmv2-only",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.calls().contains("notify-send send"),
+        "opt-in switch must notify once: {}",
+        fx.calls()
+    );
+    // Second run: identical declaration, nothing changed -> silent.
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    assert!(
+        !fx.calls().contains("notify-send send"),
+        "no-change rerun must not resend the NTLM mail: {}",
+        fx.calls()
+    );
+    let rec2 = latest_receipt(&fx.state, "converge-*.json");
+    assert!(
+        rec2.get("ntlm_notify").is_none(),
+        "resent suppression must leave no ntlm_notify on a quiet rerun: {rec2}"
+    );
+}
+
+#[test]
+fn ntlm_disabled_sends_no_opt_in_mail() {
+    // Review5 item-4: disabled is the default posture and must never send
+    // the dedicated opt-in mail (enabled judgement, no mail when disabled).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "disabled",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        !calls.contains("NTLM enabled") && !calls.contains("NTLM opt-in"),
+        "disabled posture must not send the opt-in mail: {calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(rec["samba_ntlm_auth"], json!("disabled"), "{rec}");
+    assert!(
+        rec.get("ntlm_notify").is_none(),
+        "disabled posture must record no ntlm_notify: {rec}"
+    );
+}
+
+#[test]
+fn ntlm_opt_out_to_disabled_sends_no_enable_mail() {
+    // Review6 item-4: the NTLM judgement covers enabled as well as
+    // disabled. An enabled->disabled (opt-out) transition must NOT send
+    // the enable mail: only the opt-in direction notifies, in the
+    // instructed cell.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "ntlmv2-only",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.calls().contains("NTLM enabled"),
+        "opt-in must notify once: {}",
+        fx.calls()
+    );
+    // Opt out: same cell, ntlm_auth back to disabled. No enable mail.
+    doc["apps"][2]["params"]["ntlm_auth"] = json!("disabled");
+    let config2 = fx.write_config(&doc);
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    assert!(
+        !fx.calls().contains("NTLM enabled") && !fx.calls().contains("NTLM opt-in"),
+        "opt-out to disabled must not send the enable mail: {}",
+        fx.calls()
+    );
+    let rec2 = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(rec2["samba_ntlm_auth"], json!("disabled"), "{rec2}");
+    assert!(
+        rec2.get("ntlm_notify").is_none(),
+        "opt-out must record no ntlm_notify: {rec2}"
+    );
+    assert!(
+        !fx.state.join("ntlm-notify-failed.json").is_file(),
+        "disabled must clear the retry marker"
+    );
+}
+
+#[test]
+fn ntlm_disable_app_sends_no_enable_mail() {
+    // Review7 item-2: the dedicated "NTLM enabled" mail requires the samba
+    // app to be ENABLED. Flipping enabled true->false while ntlmv2-only
+    // stays set is an opt-out (no SMB served at all), never an opt-in: no
+    // enable mail, no ntlm_notify, retry marker cleared.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "ntlmv2-only",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.calls().contains("NTLM enabled"),
+        "opt-in must notify once: {}",
+        fx.calls()
+    );
+    // Disable the app, keeping ntlmv2-only in params. No enable mail.
+    doc["apps"][2]["enabled"] = json!(false);
+    let config2 = fx.write_config(&doc);
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    assert!(
+        !fx.calls().contains("NTLM enabled") && !fx.calls().contains("NTLM opt-in"),
+        "disabling the app with ntlmv2-only kept must not send the enable mail: {}",
+        fx.calls()
+    );
+    let rec2 = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(rec2["samba_ntlm_auth"], json!("ntlmv2-only"), "{rec2}");
+    assert!(
+        rec2.get("ntlm_notify").is_none(),
+        "disabled app must record no ntlm_notify: {rec2}"
+    );
+    assert!(
+        !rec2
+            .get("notes")
+            .and_then(Value::as_array)
+            .map(|l| l
+                .iter()
+                .any(|n| n.as_str().unwrap_or("").contains("NTLM enabled")))
+            .unwrap_or(false),
+        "disabled app must carry no NTLM enabled note: {rec2}"
+    );
+    assert!(
+        !fx.state.join("ntlm-notify-failed.json").is_file(),
+        "disabled app must clear the retry marker"
+    );
+}
+
+#[test]
+fn secret_ownership_correct_or_loud() {
+    // Review7 item-3: a generated secret must be owned by its service uid
+    // (borg 1730) with mode 0600 — read back from the REAL file, never
+    // just the APP_SECRET_UID table. A failed chown is loud (no silent
+    // wrong-owned secret), including on same-fingerprint reuse (repair or
+    // loud fail). Root proves the correct file; non-root proves the loud
+    // refusal (production runs as root, so the refusal is the dev/test
+    // posture, never a masked success).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"][1]["enabled"] = json!(true);
+    doc["apps"][1]["secrets_ref"] = json!("secrets/borg.sops.yaml");
+    std::fs::write(fx.user.join("secrets/borg.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let config = fx.write_config(&doc);
+    let euid_root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false);
+    if euid_root {
+        let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        let gen_dir: PathBuf = std::fs::read_link(fx.system.join("current")).unwrap();
+        let secret = fx.system.join(&gen_dir).join("secrets/borg.env");
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(&secret).unwrap();
+        assert_eq!(m.uid(), 1730, "real borg secret owner is the service uid");
+        assert_eq!(m.mode() & 0o777, 0o600, "real borg secret mode stays 0600");
+        // Same-fingerprint reuse repairs a corrupted owner: corrupt the
+        // owner, drop the `current` link (defeats the fast path without
+        // changing the declaration), and re-run.
+        use std::os::unix::fs::chown;
+        chown(&secret, Some(0), Some(0)).unwrap();
+        std::fs::remove_file(fx.system.join("current")).unwrap();
+        let (code2, stdout2, stderr2) = fx.run_converge(&config, &[]);
+        assert_eq!(code2, 0, "{stdout2}{stderr2}");
+        let gen_dir2: PathBuf = std::fs::read_link(fx.system.join("current")).unwrap();
+        assert_eq!(gen_dir, gen_dir2, "reuse keeps the same generation dir");
+        let m2 = std::fs::metadata(fx.system.join(&gen_dir2).join("secrets/borg.env")).unwrap();
+        assert_eq!(m2.uid(), 1730, "reuse repaired the corrupted owner");
+        assert_eq!(m2.mode() & 0o777, 0o600, "reuse kept mode 0600");
+    } else {
+        let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+        assert_ne!(
+            code, 0,
+            "non-root staging without chown privilege must fail loud, never stage a wrong-owned secret: {stdout}{stderr}"
+        );
+        let body = format!("{stdout}{stderr}");
+        assert!(
+            body.contains("chown") && body.contains("1730"),
+            "refusal must name the failed chown and the wanted uid: {body}"
+        );
+        // The render happened first (sops decrypt ran): the failure is
+        // the ownership gate, not a missing render.
+        assert!(
+            fx.calls().contains("sops "),
+            "sops must have run before the ownership refusal: {}",
+            fx.calls()
+        );
+    }
+}
+
+#[test]
+fn kdc_alone_renders_shared_samba_env() {
+    // Review7 item-4: a lone KDC (samba disabled) renders the SHARED
+    // samba.env — never a kdc.env — and refuses loud without the samba
+    // secrets_ref. Root asserts the real file (owner 1733, mode 0600, no
+    // kdc.env); non-root asserts the loud ownership refusal (which proves
+    // the render passed the kdc validation first).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "kdc",
+        "image": format!("ghcr.io/chalharu/dxp4800-kdc@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "server_fqdn": "nas.home.arpa",
+            "state_host_path": "/mnt/tank/appdata/krb5kdc",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5"
+        },
+        "secrets_ref": "secrets/samba.sops.yaml"
+    }));
+    std::fs::write(fx.user.join("secrets/samba.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let config = fx.write_config(&doc);
+    let euid_root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false);
+    if euid_root {
+        let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        let gen_dir: PathBuf = std::fs::read_link(fx.system.join("current")).unwrap();
+        let base = fx.system.join(&gen_dir);
+        assert!(
+            !base.join("secrets/kdc.env").is_file(),
+            "the KDC must never own a kdc.env"
+        );
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(base.join("secrets/samba.env")).unwrap();
+        assert_eq!(m.uid(), 1733, "shared samba.env is owned by the KDC uid");
+        assert_eq!(m.mode() & 0o777, 0o600, "shared samba.env mode stays 0600");
+    } else {
+        let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+        assert_ne!(code, 0, "non-root staging must fail loud: {stdout}{stderr}");
+        let body = format!("{stdout}{stderr}");
+        assert!(
+            body.contains("chown") && body.contains("1733"),
+            "refusal must name the failed chown and the KDC uid (render passed kdc validation): {body}"
+        );
+    }
+}
+
+#[test]
+fn kdc_without_secrets_ref_fails_loud() {
+    // Review7 item-4: a KDC with no account material must fail loud here,
+    // never start a realm with zero principals. Hermetic for every uid
+    // (no staging is reached).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "kdc",
+        "image": format!("ghcr.io/chalharu/dxp4800-kdc@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "server_fqdn": "nas.home.arpa",
+            "state_host_path": "/mnt/tank/appdata/krb5kdc",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5"
+        }
+    }));
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_ne!(
+        code, 0,
+        "kdc without account material must fail loud: {stdout}{stderr}"
+    );
+    let body = format!("{stdout}{stderr}");
+    assert!(
+        body.contains("secrets/samba.env"),
+        "refusal must name the missing shared secret: {body}"
+    );
+}
+
+/// Review7 item-1 helper: a hermetic fixture whose update-slot entrypoint
+/// forwards converge's environment untouched into the REAL
+/// updater/update.sh (whole file, real mode, storage layer stubbed) and
+/// reports the slot root. The slot tarball is scaffolding (block layer),
+/// never the value under test.
+fn hn_chain_fixture() -> Fixture {
+    let fx = Fixture::new();
+    let real_update = concat!(env!("CARGO_MANIFEST_DIR"), "/../../updater/update.sh");
+    assert!(
+        Path::new(real_update).is_file(),
+        "real updater missing: {real_update}"
+    );
+    let chain_tmp = fx.tmp.join("hn-chain");
+    let stubbin = chain_tmp.join("stubbin");
+    let work = chain_tmp.join("work");
+    std::fs::create_dir_all(&stubbin).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    // Storage-layer stubs only (block/btrfs/ESP virtualization). The
+    // hostname logic itself always runs from the real update.sh file.
+    std::fs::write(
+        stubbin.join("btrfs"),
+        "#!/usr/bin/env bash\nif [[ \"$1\" == \"subvolume\" && \"$2\" == \"create\" ]]; then mkdir -p \"$3\"; exit 0; fi\nif [[ \"$1\" == \"subvolume\" && \"$2\" == \"delete\" ]]; then rm -rf \"$3\"; exit 0; fi\nif [[ \"$1\" == \"property\" && \"$2\" == \"set\" ]]; then exit 0; fi\nif [[ \"$1\" == \"property\" && \"$2\" == \"get\" ]]; then echo \"$4 ro=true\"; exit 0; fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        stubbin.join("mount"),
+        "#!/usr/bin/env bash\nmkdir -p \"${@: -1}\"\n",
+    )
+    .unwrap();
+    for name in ["umount", "findmnt", "blkid"] {
+        let body = if name == "blkid" {
+            "#!/usr/bin/env bash\necho btrfs\n"
+        } else {
+            "#!/usr/bin/env bash\nexit 0\n"
+        };
+        std::fs::write(stubbin.join(name), body).unwrap();
+    }
+    use std::os::unix::fs::PermissionsExt;
+    for entry in std::fs::read_dir(&stubbin).unwrap() {
+        let p = entry.unwrap().path();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let wrapper = fx.bin.join("update-slot");
+    let wrapper_body = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\nCALLS={calls}\nSTUBBIN={stubbin}\nWORK={work}\nREAL_UPDATE={real}\necho \"update-slot $@\" >>\"$CALLS\"\necho \"DEPLOY_ENV TIMEZONE=${{TIMEZONE-unset}} MOUNTPOINT_DIRS=${{MOUNTPOINT_DIRS-unset}} DXP4800_SITE_HOSTNAME=${{DXP4800_SITE_HOSTNAME-unset}} HOSTNAME=${{HOSTNAME-unset}}\" >>\"$CALLS\"\nR=\"$WORK/root\"\nmkdir -p \"$R/etc\" \"$R/boot/EFI/Linux\" \"$R/usr/share/zoneinfo/Asia\" \"$WORK/esp/EFI/Linux\"\nprintf 'LABEL=dxp4800-root / btrfs defaults 0 0\\n' > \"$R/etc/fstab\"\nprintf 'dxp4800\\n' > \"$R/etc/hostname\"\nprintf '127.0.0.1 localhost\\n127.0.1.1 dxp4800\\n' > \"$R/etc/hosts\"\nprintf 'kernel' > \"$R/boot/vmlinuz-test\"\nprintf 'initrd' > \"$R/boot/initrd.img-test\"\nprintf 'UKI-BYTES' > \"$R/boot/EFI/Linux/dxp4800-slot-a.efi\"\n: > \"$R/usr/share/zoneinfo/Asia/Tokyo\"\ntar -cf \"$WORK/slot.tar\" -C \"$R\" etc boot usr\nHEX=\"$(sha256sum \"$WORK/slot.tar\" | awk '{{print $1}}')\"\nexport TMPDIR=\"$WORK/tmp\"\nmkdir -p \"$TMPDIR\"\nexport PATH=\"$STUBBIN:/usr/bin:/bin\"\nbash \"$REAL_UPDATE\" --slot a --image \"$WORK/slot.tar\" --sha256 \"$HEX\" --root-dev /dev/fake-root --esp \"$WORK/esp\" --yes >>\"$CALLS\" 2>&1\nMNT=\"$(ls -d \"$TMPDIR\"/update-slot-top-* 2>/dev/null | head -n 1)\"\necho \"HN_CHAIN_SLOT_ROOT=${{MNT}}/@slot-a\" >>\"$CALLS\"\n",
+        calls = fx.calls.to_string_lossy(),
+        stubbin = stubbin.to_string_lossy(),
+        work = work.to_string_lossy(),
+        real = real_update,
+    );
+    std::fs::write(&wrapper, wrapper_body).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fx
+}
+
+/// One hermetic chain run: fresh declaration -> real converge binary ->
+/// real update.sh -> slot bytes read back. Returns (hostname file, hosts
+/// file). The declaration value is the only input that varies.
+fn hn_chain_run(hostname: &str) -> (String, String) {
+    let fx = hn_chain_fixture();
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.99");
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    // Ambient HOSTNAME differs from the declaration on purpose.
+    env.insert("HOSTNAME".into(), "rescue99".into());
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.99");
+    doc["system"]["hostname"] = json!(hostname);
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "hostname={hostname}: {stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        calls.contains(&format!("DXP4800_SITE_HOSTNAME={hostname}")),
+        "converge must forward the declaration, not the ambient name:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}\nCALLS:\n{calls}"
+    );
+    let root = calls
+        .lines()
+        .filter_map(|l| l.strip_prefix("HN_CHAIN_SLOT_ROOT="))
+        .next_back()
+        .expect("wrapper must report the slot root")
+        .to_string();
+    let slot = PathBuf::from(&root);
+    let baked = std::fs::read_to_string(slot.join("etc/hostname")).unwrap();
+    assert_eq!(
+        baked,
+        format!("{hostname}\n"),
+        "slot bytes must be the declaration"
+    );
+    assert!(
+        !baked.contains("rescue99"),
+        "ambient HOSTNAME must never be baked: {baked}"
+    );
+    let hosts = std::fs::read_to_string(slot.join("etc/hosts")).unwrap();
+    assert!(
+        hosts.contains(hostname) && !hosts.contains("rescue99"),
+        "slot hosts must track the declaration, never the ambient name: {hosts}"
+    );
+    (baked, hosts)
+}
+
+#[test]
+fn hostname_single_chain_converge_to_slot() {
+    // Review7 item-1: ONE hermetic chain per run — declaration (mutated on
+    // the declaration side only) -> real converge binary -> the REAL
+    // updater/update.sh (whole file, real mode, storage layer stubbed) ->
+    // slot /etc/hostname read back. No declaration grep, no hand-exported
+    // env, no line-number-extracted block. An ambient HOSTNAME with a
+    // different value must never be baked. Each hostname gets a FRESH
+    // fixture: a staged deploy legitimately holds (no re-fetch), so the
+    // mutation proof compares two independent chains.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (baked207, _) = hn_chain_run("nas207");
+    let (baked208, _) = hn_chain_run("nas208");
+    assert_ne!(
+        baked207, baked208,
+        "declaration-side mutation must land as different slot bytes"
+    );
+}
+
+#[test]
+fn samba_secret_is_owned_by_kdc_uid() {
+    // Review6 item-3: the generated samba.env must be readable by the KDC
+    // uid 1733 (non-root). The ownership table is the contract; the file
+    // mode stays 0600 and root (samba) still reads it.
+    let uid = dxp4800_site::generate::APP_SECRET_UID
+        .iter()
+        .find(|(name, _)| *name == "samba")
+        .map(|(_, uid)| *uid);
+    assert_eq!(uid, Some(1733), "samba secret must be owned by the KDC uid");
+}
+
+#[test]
+fn ntlm_failed_send_resends_on_next_run() {
+    // Review5 item-4: a FAILED dedicated send must be retried on the next
+    // run even with no changes; success clears the retry marker.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = fx.bin.join("notify-send");
+    let calls = fx.calls.to_string_lossy().into_owned();
+    let rc_file = fx.tmp.join("notify-rc");
+    std::fs::write(&rc_file, "2").unwrap();
+    write_stub(
+        &sender,
+        &format!(
+            "echo \"notify-send $@\" >> \"{calls}\"\ncat >> \"{calls}\"\necho '---' >> \"{calls}\"\nexit \"$(cat \"{}\")\"\n",
+            rc_file.to_string_lossy(),
+        ),
+    );
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "ntlmv2-only",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    let first_notify = rec
+        .get("ntlm_notify")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        first_notify.starts_with("notify FAILED"),
+        "failing sender must record FAILED honestly: {rec}"
+    );
+    assert!(
+        fx.state.join("ntlm-notify-failed.json").is_file(),
+        "failed send must arm the resend marker"
+    );
+    // Next run: identical declaration, nothing changed, but the failed
+    // marker forces a resend. Flip the stub to success first.
+    std::fs::write(&rc_file, "0").unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    assert!(
+        fx.calls().contains("notify-send send"),
+        "failed send must be retried on the next run: {}",
+        fx.calls()
+    );
+    let rec2 = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(
+        rec2.get("ntlm_notify").and_then(Value::as_str),
+        Some("notify sent"),
+        "resend must record success: {rec2}"
+    );
+    assert!(
+        !fx.state.join("ntlm-notify-failed.json").is_file(),
+        "success must clear the resend marker"
+    );
+    // Third run: quiet again, no further resend.
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code3, stdout3, stderr3) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code3, 0, "{stdout3}{stderr3}");
+    assert!(
+        !fx.calls().contains("notify-send send"),
+        "success must not resend again: {}",
+        fx.calls()
+    );
+}
+
+#[test]
+fn network_change_restarts_networkd() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let config = fx.write_config(&base_doc());
+    assert_eq!(fx.run_converge(&config, &[]).0, 0);
+    std::fs::write(&fx.calls, "").unwrap();
+    let mut doc = base_doc();
+    doc["system"]["network"]["interfaces"]["enp6s0"]["address"] = json!("203.0.113.99/24");
+    let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        fx.calls().contains("restart systemd-networkd.service"),
+        "{}",
+        fx.calls()
+    );
+}
+
+#[test]
+fn pending_waiting_suppresses_redispatch() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    let this_boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.99");
+    let config = fx.write_config(&doc);
+    let raw = std::fs::read(&config).unwrap();
+    let sha = dxp4800_core::sha256_hex_bytes(&raw);
+    std::fs::write(fx.state.join("pending-base.json"), json!({"release": "v0.1.0-alpha.99", "declaration_sha": sha, "boot_id": this_boot.trim(), "timezone": "Asia/Tokyo", "mountpoints": ["/mnt/tank"]}).to_string()).unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    // Hermetic by construction: no stub directory is created on the live
+    // filesystem (the mountpoint check is env-gated off in fixtures, as in
+    // production the pending record itself gates the re-stage).
+    let (code, stdout, _stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("already staged"), "{stdout}");
+    assert!(!fx.calls().contains("update-slot"), "{}", fx.calls());
+    assert!(fx.state.join("pending-base.json").is_file());
+    // No re-stage means no re-notify: the success receipt carries no
+    // deploy notification.
+    let mut receipts: Vec<_> = std::fs::read_dir(fx.state.join("receipts"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    receipts.sort();
+    let body = std::fs::read_to_string(receipts.last().expect("receipt")).unwrap();
+    let rec: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rec["base_action"], json!("none"), "{body}");
+    assert!(
+        rec.get("deploy_notify").is_none(),
+        "already-staged must not re-notify: {body}"
+    );
+}
+
+#[test]
+fn pending_waiting_small_edit_no_slot_rewrite() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    let this_boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.99");
+    doc["system"]["hostname"] = json!("renamed-host");
+    let config = fx.write_config(&doc);
+    std::fs::write(fx.state.join("pending-base.json"), json!({"release": "v0.1.0-alpha.99", "declaration_sha": format!("{}{}", "old".repeat(21), "x"), "boot_id": this_boot.trim(), "timezone": "Asia/Tokyo", "mountpoints": ["/mnt/tank"]}).to_string()).unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(!fx.calls().contains("update-slot"), "{}", fx.calls());
+}
+
+#[test]
+fn missing_boot_id_never_rejects() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    std::fs::write(
+        fx.state.join("pending-base.json"),
+        json!({"release": "v0.1.0-alpha.13", "declaration_sha": "x".repeat(64)}).to_string(),
+    )
+    .unwrap();
+    env.insert(
+        "DXP4800_RELEASE_BASE_URL".into(),
+        "file:///nonexistent".into(),
+    );
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&base_doc()), &[], &env);
+    let combined = format!("{stdout}{stderr}");
+    assert!(combined.contains("awaiting reboot"), "{combined}");
+    assert!(fx.state.join("pending-base.json").is_file());
+    assert!(!fx.state.join("rejected-base.json").exists());
+    let _ = code;
+}
+
+#[test]
+fn missing_config_leaves_receipt() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (code, _, _) = fx.run_converge(&fx.tmp.join("absent.yaml"), &[]);
+    assert_eq!(code, 0);
+    // With a generation present, a vanished declaration is loud.
+    assert_eq!(fx.run_converge(&fx.write_config(&base_doc()), &[]).0, 0);
+    let (code, _, _) = fx.run_converge(&fx.tmp.join("absent.yaml"), &[]);
+    assert_eq!(code, 2);
+    let names: Vec<String> = std::fs::read_dir(fx.state.join("receipts"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().any(|n| n.contains("invalid")), "{names:?}");
+}
+
+#[test]
+fn state_loss_discovers_live_units() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "iscsi",
+        "image": format!("ghcr.io/chalharu/dxp4800-iscsi@sha256:{}", DIGEST_B),
+        "enabled": false,
+    }));
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $@\" >> \"{}\"\nif [[ \" $* \" == *\" list-units \"* ]]; then echo \"dxp4800-app-iscsi.service loaded active running iscsi app\"; exit 0; fi\nexit 0\n",
+            fx.calls.to_string_lossy()
+        ),
+    );
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.calls().contains("stop dxp4800-app-iscsi.service"),
+        "{}",
+        fx.calls()
+    );
+}
+
+#[test]
+fn unpinned_base_warns() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&base_doc()), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("not pinned"), "{stdout}");
+}
+
+#[test]
+fn sops_decrypt_uses_fixed_age_key() {
+    // The decryptor must use the fixed age-key file (never ambient keys).
+    // Notify-only here: app secrets chown is proven (loud or correct) by
+    // the dedicated ownership test, so this cell stays hermetic for every
+    // uid by decrypting only the notify envelope.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&base_doc()), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    let key_lines: Vec<&str> = calls
+        .lines()
+        .filter(|l| l.starts_with("SOPS_AGE_KEY_FILE="))
+        .collect();
+    assert_eq!(key_lines.len(), 1, "{calls}");
+    let want = format!(
+        "SOPS_AGE_KEY_FILE={}/secrets/age-key.txt",
+        fx.user.to_string_lossy()
+    );
+    for line in key_lines {
+        assert_eq!(line, want);
+    }
+}
+
+#[test]
+fn ref_transition_root_to_zfs_in_one_flow() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["storage"]["datasets_ref"] = json!("datasets.yaml");
+    doc["storage"]["snapshot_policy_ref"] = json!("snapshot-policy.yaml");
+    assert!(dxp4800_site::schema::validate(&doc).is_empty());
+    std::fs::write(fx.user.join("datasets.yaml"), "pool: tank\n").unwrap();
+    std::fs::write(fx.user.join("snapshot-policy.yaml"), "daily: 7\n").unwrap();
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    std::fs::create_dir_all(fx.user.join("zfs")).unwrap();
+    std::fs::write(fx.user.join("zfs/datasets.yaml"), "pool: tank\n").unwrap();
+    std::fs::write(fx.user.join("zfs/snapshot-policy.yaml"), "daily: 7\n").unwrap();
+    std::fs::remove_file(fx.user.join("datasets.yaml")).unwrap();
+    std::fs::remove_file(fx.user.join("snapshot-policy.yaml")).unwrap();
+    doc["storage"]["datasets_ref"] = json!("zfs/datasets.yaml");
+    doc["storage"]["snapshot_policy_ref"] = json!("zfs/snapshot-policy.yaml");
+    assert!(dxp4800_site::schema::validate(&doc).is_empty());
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    std::fs::remove_file(fx.user.join("zfs/datasets.yaml")).unwrap();
+    std::fs::write(fx.user.join("datasets.yaml"), "pool: tank\n").unwrap();
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+}
+
+#[test]
+fn datasets_map_is_rendered_for_the_boot_gate() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["storage"]["datasets_ref"] = json!("zfs/datasets.yaml");
+    std::fs::create_dir_all(fx.user.join("zfs")).unwrap();
+    std::fs::write(
+        fx.user.join("zfs/datasets.yaml"),
+        "pool: tank\ndefaults:\n  compression: lz4\ndatasets:\n  - name: tank/share\n    type: filesystem\n    mountpoint: /mnt/tank/share\n  - name: tank/k8s\n    type: zvol\n    volsize: 500G\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen_dir = fx.system.join(read_link(&fx.system));
+    let got = std::fs::read_to_string(gen_dir.join("datasets")).unwrap();
+    assert_eq!(got, "tank\t/mnt/tank\ntank/share\t/mnt/tank/share\n");
+    assert!(
+        !got.contains("tank/k8s"),
+        "zvol has no mountpoint and must not enter the mount gate: {got}"
+    );
+}
+
+#[test]
+fn declared_datasets_file_missing_fails_closed() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["storage"]["datasets_ref"] = json!("zfs/datasets.yaml");
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let refused = format!(
+        "{:?}",
+        rec.get("refused")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    );
+    assert!(
+        refused.contains("no datasets file exists"),
+        "missing declared datasets file must fail closed: {refused}"
+    );
+}
+
+fn prune_fake<'a>(
+    calls: &'a std::sync::Mutex<Vec<Vec<String>>>,
+    listing: &'a str,
+    fail_on: Option<&'a str>,
+) -> impl Fn(&[&str], &str) -> Result<String, String> + 'a {
+    let listing = listing.to_string();
+    let fail_on = fail_on.map(str::to_string);
+    move |argv: &[&str], _what: &str| {
+        calls
+            .lock()
+            .unwrap()
+            .push(argv.iter().map(|s| s.to_string()).collect());
+        if argv[0] == "images" {
+            return Ok(listing.clone());
+        }
+        if let Some(fail) = fail_on.as_deref()
+            && argv.get(1) == Some(&fail)
+        {
+            return Err("rmi boom".to_string());
+        }
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn stops_when_store_recovers() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let calls = std::sync::Mutex::new(Vec::new());
+    let mut notes = Vec::new();
+    let usage = std::sync::Mutex::new(vec![90u64, 40u64]);
+    let err = conv::prune_oldest_first(
+        &prune_fake(
+            &calls,
+            "aaa 2024-01-01\nbbb 2024-02-01\nccc 2024-03-01\n",
+            None,
+        ),
+        &|| Some(usage.lock().unwrap().remove(0)),
+        85,
+        &mut notes,
+    );
+    assert!(err.is_none(), "{err:?}");
+    let calls = calls.lock().unwrap();
+    let rmis: Vec<&str> = calls
+        .iter()
+        .filter(|c| c[0] == "rmi")
+        .map(|c| c[1].as_str())
+        .collect();
+    assert_eq!(rmis, vec!["aaa", "bbb"]);
+    assert!(
+        notes.iter().any(|n| n.contains("recovered to 40%")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn drains_when_pressure_persists() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let calls = std::sync::Mutex::new(Vec::new());
+    let mut notes = Vec::new();
+    let err = conv::prune_oldest_first(
+        &prune_fake(&calls, "bbb 2024-02-01\naaa 2024-01-01\n", None),
+        &|| Some(99u64),
+        85,
+        &mut notes,
+    );
+    assert!(err.is_none(), "{err:?}");
+    let calls = calls.lock().unwrap();
+    let rmis: Vec<&str> = calls
+        .iter()
+        .filter(|c| c[0] == "rmi")
+        .map(|c| c[1].as_str())
+        .collect();
+    assert_eq!(rmis, vec!["aaa", "bbb"]);
+}
+
+#[test]
+fn rmi_failure_is_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let calls = std::sync::Mutex::new(Vec::new());
+    let mut notes = Vec::new();
+    let err = conv::prune_oldest_first(
+        &prune_fake(&calls, "aaa 2024-01-01\n", Some("aaa")),
+        &|| Some(99u64),
+        85,
+        &mut notes,
+    );
+    assert!(err.is_some());
+    assert!(err.unwrap().contains("prune: image prune failed"));
+}
+
+#[test]
+fn unreadable_store_reports_none() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(conv::store_usage_percent("/nonexistent-dxp4800-path").is_none());
+}
+
+#[test]
+fn timer_probe_rc4_skips() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    write_stub(&fx.bin.join("timedatectl"), "echo 'Asia/Tokyo'\n");
+    let shaky = fx.bin.join("systemctl-rc4");
+    write_stub(
+        &shaky,
+        "if [[ \"$1\" == \"is-active\" ]]; then\n  case \"$3\" in\n    dxp4800-led.timer|monthly-report.timer|zfs-snapshot-*.timer) exit 0;;\n    *) exit 4;;\n  esac\nfi\nexit 0\n",
+    );
+    let paths = helper_paths(&fx, &shaky, &fx.bin.join("timedatectl"));
+    // rc 4 (no such unit) skips like rc 3 for non-static timers.
+    let mut receipt = empty_receipt();
+    conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None)
+        .expect("rc-4 skips prove the quiet path");
+    // Static timers fail loud on rc 4 too.
+    write_stub(
+        &shaky,
+        "if [[ \"$1\" == \"is-active\" && \"$3\" == \"monthly-report.timer\" ]]; then exit 4; fi\nexit 0\n",
+    );
+    let mut receipt = empty_receipt();
+    let err = conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None)
+        .expect_err("static rc-4 must be loud");
+    assert!(err.contains("monthly-report.timer"), "{err}");
+    write_stub(&fx.bin.join("timedatectl"), "echo \"Asia/Tokyo\"\n");
+}

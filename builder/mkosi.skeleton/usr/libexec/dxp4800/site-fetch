@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 # Site snapshot fetch entry (GitOps pull side).
 set -euo pipefail
-exec /usr/bin/python3 /usr/libexec/dxp4800/site/site_fetch.py
+exec /usr/libexec/dxp4800/site/dxp4800-site-fetch

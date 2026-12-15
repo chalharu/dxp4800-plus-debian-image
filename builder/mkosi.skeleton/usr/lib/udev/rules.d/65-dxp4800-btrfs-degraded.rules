@@ -1,0 +1,30 @@
+# DXP4800 Plus OS mirror: lift the btrfs readiness gate (alpha.15 item-1).
+#
+# Upstream 64-btrfs.rules marks a multi-device btrfs filesystem with
+# missing members not-ready (ID_BTRFS_READY==0 -> SYSTEMD_READY=0), so
+# systemd's device units never activate. On a single-lung boot the
+# surviving member is fully readable, yet root dies with
+# "Timed out waiting for device dev-disk-by-label-dxp4800-root" into
+# a root-locked emergency shell — even though the UKI cmdline carries
+# rootflags=subvol=@slot-<x>,degraded (the udev rule never consults
+# rootflags). QEMU T2/T3 proof: control boots, both single-lung boots
+# time out on the by-label device while the kernel has already
+# scanned the surviving member
+# ("BTRFS: device label dxp4800-root devid N ... scanned by
+# (udev-worker)").
+#
+# The product requires single-lung boot, and the slot root is ALWAYS
+# mounted read-only (+degraded), for which a degraded mount is safe
+# (no degraded-RW data-loss exposure). So for OUR filesystem label
+# only, force readiness back on after the upstream gate ran (this file
+# sorts after 64-btrfs.rules; last assignment wins). The upstream
+# scan/retrigger logic is untouched, and non-mirror btrfs filesystems
+# (ID_FS_LABEL other than ours) keep the gate.
+#
+# LOCATION (load-bearing): this MUST live under /usr/lib, not /etc.
+# The slot root is mounted by the mkosi-built initrd, and that initrd
+# carries /usr/lib/udev/rules.d from the image but NOT
+# /etc/udev/rules.d (proven by extracting the shipped UKI's initrd:
+# 49 rules under usr/lib, zero under etc). A copy under /etc would
+# apply to the main system only — useless for the mount that matters.
+SUBSYSTEM=="block", ENV{ID_FS_TYPE}=="btrfs", ENV{ID_FS_LABEL}=="dxp4800-root", ENV{SYSTEMD_READY}="1"

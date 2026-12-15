@@ -9,7 +9,7 @@ loading in this tree — all abolished in alpha.13:
   converged from `/persist/user-persist/site.yaml`). The old per-file
   declarations (`host.conf`, `update.conf`, `maintenance.conf`,
   `tool-apps.conf`, `image.pin`, `host/network/*.network`) are absorbed
-  by the schema (`updater/site_schema.py`, `config/site.yaml.example`,
+  by the schema (`rust/dxp4800-site/src/schema.rs`, `config/site.yaml.example`,
   `docs/site-yaml.md` migration table).
 - The slot carries **no site config**. Settings live in
   `@persist/user-persist` (declaration) and `@persist/system-persist`

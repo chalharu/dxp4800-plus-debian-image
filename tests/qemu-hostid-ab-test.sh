@@ -162,7 +162,7 @@ deploy_slot() { # $1 = a|b, $2 = hostid-src for the updater seeding
         "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" \
         --ssh-key "${ADMIN_PUB}" --admin-user admin --tries 3 \
         --config "${WORK}/site-update.conf" \
-        --cmdline-extra "modprobe.blacklist=sr_mod,cdrom" --yes
+        --yes
 }
 
 prep_booted_slot() { # $1 = slot just deployed: DHCP intrusion + timeouts
@@ -250,6 +250,19 @@ boot_phase() { # $1 = phase label (a|b|c)
                 SSH_OUT="$(ssh_guest "echo SSH_LOGIN_OK")"
                 if grep -qx 'SSH_LOGIN_OK' <<< "${SSH_OUT}"; then
                     echo "PASS: phase ${phase}: admin SSH key login works"
+                    # Review-1 item-5: prove the slot actually executed its
+                    # own cmdline (phase c redeploys/boots slot-b).
+                    local want_slot="${phase}" guest_cmdline guest_root
+                    if [[ "${phase}" == "c" ]]; then want_slot="b"; fi
+                    guest_cmdline="$(ssh_guest "cat /proc/cmdline" || true)"
+                    guest_root="$(ssh_guest "findmnt -n -o SOURCE /" || true)"
+                    if grep -q "subvol=@slot-${want_slot}" <<< "${guest_cmdline}" \
+                        && grep -q "@slot-${want_slot}" <<< "${guest_root}"; then
+                        echo "PASS: phase ${phase}: slot-${want_slot} cmdline executed (root=${guest_root})"
+                    else
+                        echo "FAIL: phase ${phase}: cmdline/root not slot-${want_slot} (cmdline='${guest_cmdline}' root='${guest_root}')" >&2
+                        return 1
+                    fi
                     # Durability: the guest may have just minted state
                     # (firstboot hostid/keys in phase A). The harness
                     # SIGTERMs QEMU right after the probes, so flush the

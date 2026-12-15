@@ -1,0 +1,86 @@
+# App declaration for the site's MIT Kerberos KDC (independent service).
+#
+# It issues realm tickets and the cifs/<fqdn> + host/<fqdn> service
+# keytab consumed by the standalone Samba member. It is deliberately NOT
+# an AD DC: no LDAP, no AD DNS zone, no SYSVOL, no GPO. Accounts are the
+# same samba.env secrets the Samba app uses; this app creates the
+# principals and exports the keytab into a shared host directory.
+#
+# Start/enable this app before Samba: Samba refuses to start while the
+# keytab is missing. Clients need the realm in /etc/krb5.conf and a TGT
+# (`kinit`) before `smbclient -k`; no domain join in this design
+# (standalone member — `kinit` only) because NTLM is disabled.
+app: kdc
+version: 1.22.3-p0
+image: ghcr.io/chalharu/dxp4800-kdc:1.22.3-p0
+containerfile: dxp4800-kdc.Containerfile
+base_pin: base-forky.pin
+# Service: krb5kdc is the long-running process holding dxp4800-app-kdc.service.
+model: service
+# Dedicated non-root uid (Review5 item-4): the realm DB/stash and the
+# exported keytab are owned by this uid on the state/keytab volumes, so
+# kdb5_util/kadmin.local/krb5kdc never need uid 0. Port 88 is bound via
+# NET_BIND_SERVICE, not via root (capsh isolation is proven in CI:
+# non-root without the cap is denied, with the cap it binds).
+user: 1733
+# Only the KDC port is privileged; no NET_ADMIN/SYS_ADMIN.
+capabilities_max: [NET_BIND_SERVICE]
+network:
+  allow: [host]
+  default: host
+devices:
+  patterns: []
+volumes:
+  # Realm database + master-key stash. This is the Kerberos identity:
+  # 0700 on the host OWNED BY uid 1733 (chown 1733:1733 the dataset),
+  # snapshotted, and restored with the Samba state.
+  - "{{state_host_path}}:/var/lib/krb5kdc:z"
+  # Shared keytab directory (Samba mounts the same host path read-only).
+  # Owned by uid 1733 (the KDC writes nas.keytab there).
+  - "{{keytab_host_dir}}:/keytab:z"
+  # Account material (ACCOUNT_/UID_/...); the entrypoint creates principals.
+  # Readable by uid 1733 (the KDC runs non-root): keep the host file at
+  # 644 or chown it to 1733 (a root-only 600 would starve the KDC).
+  - /run/dxp4800/secrets/samba.env:/run/secrets/samba.env:ro
+# Host networking: clients reach the KDC on 88 directly. (kadmind is not
+# started; keytab export happens locally in the entrypoint.)
+ports: []
+params:
+  - name: realm
+    type: string
+    default: HOME.ARPA
+    pattern: "^[A-Z0-9][A-Z0-9-]*(\\.[A-Z0-9-]+)+$"
+    description: "Kerberos realm (immutable once provisioned)"
+  - name: server_fqdn
+    type: string
+    default: nas.home.arpa
+    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+    description: "service FQDN inside the realm (cifs/<fqdn> SPN)"
+  - name: state_host_path
+    type: string
+    default: /mnt/tank/appdata/krb5kdc
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host path of the realm database (ZFS dataset with snapshots)"
+  - name: keytab_host_dir
+    type: string
+    default: /mnt/tank/appdata/krb5
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host directory shared with the Samba app (KDC writes /keytab/nas.keytab)"
+# Build-time proof: throwaway realm + kinit + TGT + service keytab
+# read-back. Destructive, so the entrypoint requires DXP4800_KDC_SMOKE=1.
+smoke:
+  run: "--smoke"
+  expect: "SMOKE-OK"
+# Liveness is the Quadlet unit (Restart=always) + build-time smoke; a
+# Kerberos probe needs a principal and would assert little beyond it.
+healthcheck: none
+privileges:
+  - grant: host network port 88
+    reason: clients must reach the KDC without port translation
+  - grant: capability NET_BIND_SERVICE
+    reason: bind port 88 below 1024
+  - grant: the realm state volume (database + master-key stash)
+    reason: the Kerberos identity; 0700 on the host, snapshotted, never rendered by converge
+  - grant: the shared keytab directory (write)
+    reason: the KDC exports nas.keytab there; Samba mounts the same path read-only
+scan_waivers: []

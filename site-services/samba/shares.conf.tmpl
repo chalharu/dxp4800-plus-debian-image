@@ -1,0 +1,41 @@
+# dxp4800-samba shares include (rendered by site-converge from site.yaml).
+#
+# This file carries ONLY share definitions. The AD DC's own smb.conf is
+# generated once by `samba-tool domain provision` inside the state volume;
+# the image entrypoint includes this file at the end of its [global]
+# section. Authentication, AD internals and the managed block never live
+# here -- site.yaml decides only which host paths are shared and who may
+# use them. Accounts/passwords come from the decrypted samba.env
+# (ACCOUNT_/UID_/GROUP_/GROUPS_), never from YAML.
+#
+# Placeholders look like @SMB_SHARE_PATH@ and are replaced verbatim; any
+# placeholder left unfilled fails the converge (fail-closed: no
+# half-rendered share definition is ever published).
+#
+# shadow_copy2 exposes the visible ZFS snapdir; snapshot names (auto-*)
+# must match the snapshot naming (auto-<freq>-<timestamp>).
+[share]
+   comment = General file share
+   path = @SMB_SHARE_PATH@
+   read only = no
+   valid users = @SMB_SHARE_USERS@
+   vfs objects = shadow_copy2 fruit streams_xattr
+   fruit:metadata = stream
+   fruit:veto_appledouble = no
+   shadow:snapdir = .zfs/snapshot
+   shadow:sort = desc
+   shadow:format = auto-%Y%m%dT%H%M%SZ
+
+[TimeMachine]
+   comment = Time Machine target
+   path = @SMB_TM_PATH@
+   read only = no
+   valid users = @SMB_TM_USER@
+   fruit:time machine = yes
+   fruit:time machine max size = @SMB_TM_MAX_SIZE@
+   vfs objects = shadow_copy2 fruit streams_xattr
+   fruit:metadata = stream
+   fruit:veto_appledouble = no
+   shadow:snapdir = .zfs/snapshot
+   shadow:sort = desc
+   shadow:format = auto-%Y%m%dT%H%M%SZ

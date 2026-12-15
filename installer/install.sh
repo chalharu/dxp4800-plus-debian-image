@@ -90,8 +90,8 @@ fi
 # here — before the dry-run plan AND before the YES gate — so a missing
 # tool aborts up front naming its package instead of failing mid-layout.
 # The dry-run therefore runs the same prerequisite gate as a real install.
-# (ukify/objcopy run inside update.sh but are checked here too so one
-# pass covers the whole install.)
+# (Alpha.15 item-5: update.sh never runs ukify/objcopy on the host — the
+# slot UKIs arrive CI-built — so the live host needs neither.)
 require() { # <command> <package>
     command -v "$1" >/dev/null 2>&1 \
         || { echo "error: $1 missing (install package '$2' on the Live/rescue host)" >&2; exit 1; }
@@ -108,8 +108,6 @@ require mkfs.vfat dosfstools
 require mkfs.btrfs btrfs-progs
 require btrfs btrfs-progs
 require efibootmgr efibootmgr
-require ukify systemd-ukify
-require objcopy binutils
 require tar tar
 require sha256sum coreutils
 

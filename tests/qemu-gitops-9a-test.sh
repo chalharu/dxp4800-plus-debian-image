@@ -140,6 +140,10 @@ receipt_count() {
     ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true
 }
 
+guest_receipts() { # stream converge receipts to the runner ('== path' + JSON); no python3 on the guest path
+    ssh_root "sh -c 'for f in /persist/dxp4800-converge/receipts/*.json; do [ -f \"\$f\" ] || continue; printf \"== %s\\n\" \"\$f\"; cat \"\$f\"; done'" 2>/dev/null
+}
+
 # --- keypairs (admin only; root stays locked, like production) -----------
 ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q
 ssh-keygen -lf "${WORK}/admin.pub" || true
@@ -204,7 +208,7 @@ if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
 "${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot a --image "${TAR}" \
     "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" --tries 3 \
     --config "${WORK}/site-tz.conf" \
-    --cmdline-extra "modprobe.blacklist=sr_mod,cdrom" --yes
+    --yes
 
 BOOTX64_SRC="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 [[ -f "${BOOTX64_SRC}" ]] || { echo "error: ${BOOTX64_SRC} missing (install package 'systemd-boot-efi')" >&2; exit 1; }
@@ -333,7 +337,7 @@ system:
   zram_size_mb: 4096
 storage:
   pools: []
-  mountpoints: [/mnt/tank]
+  mountpoints: [/persist]
 base_image:
   release: {release}
 reboot_policy: manual
@@ -472,6 +476,8 @@ VERSION_FILE_BASENAME="$(basename "${VERSION_FILE}")"
 
 # --- 5. host-side converge (proves the generation boots correctly) -----------
 echo "==> host converge into the seeded persist"
+CONVERGE_BIN="${DXP4800_SITE_CONVERGE_BIN:-${REPO_ROOT}/rust/target/debug/dxp4800-site-converge}"
+[[ -x "${CONVERGE_BIN}" ]] || { echo "FAIL: missing host converge bin ${CONVERGE_BIN} (cargo build -p dxp4800-site)" >&2; exit 1; }
 DXP4800_USER_PERSIST="${PPERSIST}/user-persist" \
 DXP4800_SYSTEM_PERSIST="${PPERSIST}/system-persist" \
 DXP4800_STATE_DIR="${PPERSIST}/dxp4800-converge" \
@@ -484,7 +490,7 @@ DXP4800_SYSTEMCTL_BIN="${WORK}/stubs/systemctl" \
 DXP4800_NO_REBOOT=1 SOPS_BIN="${PPERSIST}/deploy/tools/bin/sops" \
 DXP4800_ETC_LOCALTIME="${WORK}/etc-localtime" \
 DXP4800_NOTIFY_SEND="" DXP4800_ALLOW_ENV=1 \
-python3 "${REPO_ROOT}/updater/site_converge.py" \
+"${CONVERGE_BIN}" \
     --config "${PPERSIST}/user-persist/site.yaml" \
     || { echo "FAIL: host converge failed" >&2; exit 1; }
 [[ -L "${PPERSIST}/system-persist/current" ]] \
@@ -808,21 +814,31 @@ echo "PASS: scenario 9 (PB-6) — degraded mail queued in the notify outbox"
 scp -i "${WORK}/admin" -P "${SSHPORT}" -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null /tmp/scen9-receipts-before.log \
     "gitopsadmin@127.0.0.1:/tmp/scen9-before.txt" >/dev/null 2>&1 || true
-ssh_root "python3 - <<'PYEOF9A'
-import glob, json, os
-before = set(l.strip().split('/')[-1] for l in open('/tmp/scen9-before.txt') if l.strip())
-fs = sorted(glob.glob('/persist/dxp4800-converge/receipts/*.json'))
-new = [f for f in fs if os.path.basename(f) not in before]
-invalid = [f for f in new if '-invalid.json' in os.path.basename(f)]
+BEFORE_SCEN9="$(ssh_root "cat /tmp/scen9-before.txt" || true)"
+guest_receipts | BEFORE_SCEN9="${BEFORE_SCEN9}" python3 -c "import os
+import sys, json
+objs = {}
+cur = None
+for line in sys.stdin:
+    if line.startswith(\"== \"):
+        cur = line[3:].strip()
+        objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
+fs = sorted(objs)
+before = set(l.strip().split('/')[-1] for l in os.environ.get('BEFORE_SCEN9', '').splitlines() if l.strip())
+new = [f for f in fs if f.split('/')[-1] not in before]
+invalid = [f for f in new if '-invalid.json' in f.split('/')[-1]]
 assert invalid, 'no NEW invalid receipt beyond the pre-9a baseline'
-d = json.load(open(invalid[-1]))
+d = objs[invalid[-1]]
 assert d.get('refused'), d
 assert d.get('notify') in ('notify sent', 'notify queued (outbox owns redelivery)'), d.get('notify')
-print('INVALID-RECEIPT-NEW', invalid[-1], 'notify:', d.get('notify'))
-PYEOF9A" \
+print('INVALID-RECEIPT-NEW', invalid[-1], 'notify:', d.get('notify'))"
+(( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
     || { echo "FAIL: scenario 9 — no NEW invalid receipt beyond baseline post-repair (refused + notify lost)" >&2; exit 1; }
 echo "PASS: scenario 9 — boot-time converge failure recorded + notified (frozen proof + baseline-diff surviving invalid receipt)"
-ssh_root "python3 -c \"import json; d=json.load(open('/persist/dxp4800-notify/gate-cursor.json')); assert d.get('index', 0) > 0, d\"" \
+ssh_root "cat /persist/dxp4800-notify/gate-cursor.json" | python3 -c "import sys, json; d=json.load(sys.stdin); assert d.get('index', 0) > 0, d" \
     || { echo "FAIL: scenario 9 (PB-6) — gate cursor did not advance" >&2; exit 1; }
 echo "PASS: scenario 9 (PB-6) — gate cursor advanced past the degraded story"
 

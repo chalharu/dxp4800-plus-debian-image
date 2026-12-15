@@ -1,51 +1,94 @@
-# App declaration for the samba example (alpha.13 contract).
+# App declaration for the standalone Samba member server + file shares.
 #
-# Samba has NO CI-built image: it runs a GHCR-mirrored ServerContainers
-# image referenced by the site digest pin. This file still declares the
-# full contract (model, privileges, params) so the site validator and the
-# generator treat samba exactly like the built apps. The image is the only
-# part that versions outside this repo. The site image repo is fixed to
-# ghcr.io/chalharu/dxp4800-samba (validator-enforced; only the digest is
-# site-settable) — any other repo is rejected, so a swapped image can
-# never ride the declaration-fixed caps/ports.
+# Authentication (review-1 item-9): the site's MIT KDC is an independent
+# app (dxp4800-kdc). This Samba server is a standalone member: it trusts
+# the KDC's cifs/<fqdn> service ticket via a dedicated keytab, and does
+# NOT provide LDAP, an AD DNS zone, SYSVOL or GPO. NTLM is disabled by
+# default (`ntlm auth = disabled`); the site may opt into `ntlmv2-only`
+# for clients that cannot hold a TGT (iOS Files.app, non-joined Windows).
+# NTLMv1 is never available.
 #
-# ServerContainers provisions share users from ACCOUNT_<user> entries in
-# the decrypted samba.env (never from the YAML).
+# Realm/domain/FQDN are site params and must match the KDC declaration.
+# The keytab directory is produced by the KDC app; Samba mounts it
+# read-only and refuses to start if the keytab is missing (start/enable
+# the KDC first).
+#
+# Discovery (avahi mDNS/Finder + wsdd2 WS-Discovery/Windows) is part of
+# this image; Time Machine rides the same SMB shares with the fruit VFS.
 app: samba
-version: 0.0.0-p0
-image: ghcr.io/chalharu/dxp4800-samba:0.0.0-p0
-containerfile: null
-base_pin: null
-# Service: long-running SMB daemon holding dxp4800-app-samba.service.
+version: 4.25.3-p0
+image: ghcr.io/chalharu/dxp4800-samba:4.25.3-p0
+containerfile: dxp4800-samba.Containerfile
+base_pin: base-forky.pin
+# Service: smbd is the long-running process holding
+# dxp4800-app-samba.service.
 model: service
-# Samba binds 445/139: runs as root in the container (user 0) with the
-# bind capability only. No other privilege is granted.
+# Root is required by Samba's own model: smbd starts as root and switches
+# to each share user's uid/gid. A non-root start exits 1 even with
+# SETUID/SETGID (measured); the DS-0002 waiver is path-scoped to this
+# Containerfile in .trivyignore.yaml.
 user: 0
-capabilities_max: [NET_BIND_SERVICE]
+# Measured minimal runtime set (review-1 item-9, review-7 item-3): NET_BIND_SERVICE for
+# 139/445+mDNS, SETUID/SETGID for per-user smbd, CHOWN for groupadd/useradd
+# (dynamic account reconciliation fails on /etc/gshadow without it),
+# DAC_OVERRIDE to read the 0600 KDC-owned samba.env (review-7: the pod
+# smoke failed loud without it — root with a dropped DAC_OVERRIDE cannot
+# read 1733-owned 0600), NET_ADMIN for wsdd2 multicast. SYS_ADMIN/NET_RAW/FOWNER were
+# dropped and Kerberos login + fruit/streams_xattr read-write still passed.
+capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE, NET_ADMIN]
 network:
   allow: [host]
   default: host
 devices:
   patterns: []
 volumes:
+  # Passdb/tdbsam, lock/cache and the generated smb.conf. Not a domain:
+  # the KDC owns the realm. Snapshots are still useful for account data.
+  - "{{state_host_path}}:/var/lib/samba:z"
+  # The KDC-exported service keytab (read-only here).
+  - "{{keytab_host_dir}}:/etc/samba/keytab:ro"
   - "{{share_host_path}}:{{share_guest_path}}:z"
   - "{{tm_host_path}}:{{tm_guest_path}}:z"
-  - /run/dxp4800/samba/smb.conf:/etc/samba/smb.conf:ro
-ports:
-  - "445:445"
-  - "139:139"
-exec: /usr/bin/samba.sh
+  # Shares rendered by site-converge from site.yaml.
+  - /run/dxp4800/samba/dxp4800-shares.conf:/etc/samba/dxp4800-shares.conf:ro
+  # Decrypted account material; parsed by the entrypoint (usernames may
+  # contain '-', which EnvironmentFile would reject).
+  - /run/dxp4800/secrets/samba.env:/run/secrets/samba.env:ro
+# Host networking carries SMB + discovery; PublishPort would be discarded.
+# Ports: 139/445 SMB, 5353 mDNS (avahi), 3702/5355 (wsdd2). No KDC/LDAP
+# ports here — 88 belongs to the separate KDC app.
+ports: []
 params:
-  - name: workgroup
+  - name: realm
     type: string
-    default: WORKGROUP
-    pattern: "^[A-Z0-9_.-]{1,15}$"
-    description: "SMB workgroup"
-  - name: server_string
+    default: HOME.ARPA
+    pattern: "^[A-Z0-9][A-Z0-9-]*(\\.[A-Z0-9-]+)+$"
+    description: "Kerberos realm served by the KDC app (must match it)"
+  - name: domain
     type: string
-    default: sitehost01
-    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
-    description: "server string (usually the site hostname)"
+    default: HOME
+    pattern: "^[A-Z0-9]{1,15}$"
+    description: "NetBIOS workgroup (must match the KDC declaration)"
+  - name: server_fqdn
+    type: string
+    default: nas.home.arpa
+    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+    description: "SMB service FQDN (cifs/<fqdn> in the keytab; first label is NetBIOS)"
+  - name: ntlm_auth
+    type: string
+    default: disabled
+    enum: [disabled, ntlmv2-only]
+    description: "disabled = Kerberos only (default); ntlmv2-only = explicit fallback for clients without a TGT"
+  - name: state_host_path
+    type: string
+    default: /mnt/tank/appdata/samba
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host path of the passdb/state volume (ZFS dataset with snapshots)"
+  - name: keytab_host_dir
+    type: string
+    default: /mnt/tank/appdata/krb5
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host directory shared with the KDC app (Samba reads /etc/samba/keytab/nas.keytab:ro)"
   - name: share_host_path
     type: string
     default: /mnt/tank/share
@@ -60,7 +103,7 @@ params:
     type: string
     default: "@share-users"
     pattern: "^@[A-Za-z0-9_.-]+$"
-    description: "SMB valid users for the general share"
+    description: "Unix/Kerberos group (or user) allowed on the general share"
   - name: tm_host_path
     type: string
     default: /mnt/tank/timemachine
@@ -75,24 +118,38 @@ params:
     type: string
     default: tm-user
     pattern: "^[a-z_][a-z0-9_-]{0,31}$"
-    description: "SMB valid user for Time Machine"
+    description: "Kerberos/Unix account allowed on the Time Machine share (ACCOUNT_tm-user)"
   - name: tm_max_size
     type: string
     default: 1024G
     pattern: "^[0-9]+[GMKT]$"
     description: "fruit:time machine max size"
+# Build-time proof: provisions a throwaway MIT KDC + keytab INSIDE the
+# build container and proves kinit + Kerberos-only SMB + NTLM refusal +
+# a fruit/streams_xattr read/write + discovery binds. Destructive, so
+# the entrypoint requires DXP4800_SAMBA_SMOKE=1.
 smoke:
-  run: null
-  expect: null
-# healthcheck: none is deliberate, not missing: SMB serves through the
-# ServerContainers entrypoint supervised by the quadlet unit itself —
-# there is no in-container HTTP/TCP probe endpoint to query, and a fake
-# probe (e.g. pid-exists) would assert nothing about serving. Liveness is
-# the quadlet unit state (Restart=always) plus the monthly SMB checks.
+  run: "--smoke"
+  expect: "SMOKE-OK"
+# No in-container probe is possible: every observable is authenticated
+# (Kerberos/SMB). Liveness is the Quadlet unit (Restart=always) plus the
+# build-time smoke; the site's monthly SMB checks cover a running host.
 healthcheck: none
 privileges:
-  - grant: host network + published SMB ports (fixed)
-    reason: SMB must serve the LAN on 445/139; no other network mode exists
-  - grant: capability NET_BIND_SERVICE at runtime (no --privileged)
-    reason: bind 445/139 as the service user; namespaces, mounts and devices stay confined
+  - grant: host network (139/445 SMB, 5353 mDNS, 3702/5355 WSD)
+    reason: LAN clients and discovery reach the server without port translation
+  - grant: capability NET_BIND_SERVICE
+    reason: bind 139/445 and mDNS 5353 below 1024 (measured - without it smbd aborts)
+  - grant: capability SETUID
+    reason: smbd switches to each share user's uid (measured - non-root start fails)
+  - grant: capability SETGID
+    reason: smbd switches to each share user's gid (measured with SETUID)
+  - grant: capability CHOWN
+    reason: groupadd/useradd reconcile dynamic accounts at startup (measured - /etc/gshadow fails without it)
+  - grant: capability DAC_OVERRIDE
+    reason: read the 0600 KDC-owned samba.env (measured - pod smoke fails loud without it)
+  - grant: capability NET_ADMIN
+    reason: wsdd2 multicast discovery only; SMB/Kerberos work without it
+  - grant: the state volume holds passdb/tdbsam
+    reason: account data; 0700 on the host, backed up like other app data
 scan_waivers: []

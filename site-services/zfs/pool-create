@@ -5,7 +5,8 @@
 #   pool-create.sh --disk1 /dev/disk/by-id/<id> --disk2 ... --disk3 ... --disk4 ...
 #                  [--pool tank] [--margin-mib 2048] [--dry-run] [--yes]
 #
-# Design (see docs/zfs-design.md):
+# Design (see the site repo's docs/zfs-design.md; this public repo only
+# ships the executable procedure):
 #   - RAIDZ2 (dual parity) across 4 data HDDs (4 TB class; the 4th member may
 #     provisionally be the 3 TB disk with bad sectors, later replaced with a
 #     regular 4 TB member via `zpool replace`).
@@ -15,8 +16,8 @@
 #     real sector counts, so a same-size replacement always fits with room
 #     to spare. `autoexpand=off` is fixed so growth never happens
 #     implicitly; controlled expansion stays a deliberate per-disk
-#     `zpool online -e` operation (see zfs/zedlet-memo.md; no custom zedlet
-#     is shipped here). The margin lives in the layout itself, so every
+#     `zpool online -e` operation (see the site repo's zfs/zedlet-memo.md;
+#     no custom zedlet is shipped here). The margin lives in the layout itself, so every
 #     member disk stays self-describing and uniform.
 #   - Mountpoint discipline (T5 2026-12-09): the image host's root is
 #     read-only, so `zpool create` must never attempt a mount — the default

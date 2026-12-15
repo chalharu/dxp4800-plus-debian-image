@@ -1,0 +1,892 @@
+//! Site snapshot fetcher (Rust port of `updater/site_fetch.py`).
+//!
+//! Pulls the private site repo as a GitHub tarball snapshot (no git on
+//! the host) and converges `/persist/user-persist` toward it. Only data
+//! files cross the channel (allowlist); the fetcher never installs code.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::Value;
+
+pub const API_DEFAULT: &str = "https://api.github.com";
+pub const MAX_TARBALL_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_MEMBERS: usize = 32;
+pub const NET_TIMEOUT_SECS: u64 = 60;
+pub const DOWNLOAD_TIMEOUT_SECS: u64 = 300;
+
+pub const ALLOW_TOP: &[&str] = &[
+    "site.yaml",
+    "admin.pub",
+    "zfs/datasets.yaml",
+    "zfs/snapshot-policy.yaml",
+    "datasets.yaml",
+    "snapshot-policy.yaml",
+];
+pub const ALLOW_SECRETS_SUFFIX: &str = ".sops.yaml";
+
+pub fn api_base() -> String {
+    let hook = std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1");
+    match std::env::var("DXP4800_GITHUB_API")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        Some(url) if hook => url,
+        _ => API_DEFAULT.to_string(),
+    }
+}
+
+pub fn log(msg: &str) {
+    println!("site-fetch: {msg}");
+}
+
+pub fn err(msg: &str) {
+    eprintln!("site-fetch: error: {msg}");
+}
+
+pub fn b64url(data: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+}
+
+/// Parse KEY=VALUE-ish defaults (also tolerates `key: value` lines).
+/// Quote stripping mirrors Python `strip().strip("'").strip('"')`.
+pub fn load_simple_kv(text: &str) -> BTreeMap<String, String> {
+    fn strip_quotes(value: &str) -> String {
+        value
+            .trim()
+            .trim_matches('\'')
+            .trim_matches('"')
+            .to_string()
+    }
+    let mut out = BTreeMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(eq) = line.find('=') {
+            let before = &line[..eq];
+            if !before.contains(':') {
+                let key = before.trim();
+                if !key.is_empty() {
+                    out.insert(key.to_string(), strip_quotes(&line[eq + 1..]));
+                }
+                continue;
+            }
+        }
+        if let Some(colon) = line.find(':') {
+            let key = line[..colon].trim();
+            if !key.is_empty() {
+                out.insert(key.to_string(), strip_quotes(&line[colon + 1..]));
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FetchParams {
+    pub repo: String,
+    pub git_ref: String,
+    pub app_id: Option<String>,
+    pub client_id: Option<String>,
+    pub installation_id: Option<String>,
+    pub source: String,
+}
+
+fn as_int_or_none(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
+    match value.parse::<i64>() {
+        Ok(_) => Some(value.to_string()),
+        Err(_) => Some(value.to_string()),
+    }
+}
+
+pub fn load_fetch_params(site_yaml: Option<&Path>, defaults: &Path) -> Result<FetchParams, String> {
+    if let Some(sy) = site_yaml {
+        if let Some(dir) = sy.parent() {
+            let bootstrap = dir.join("fetch.conf");
+            if bootstrap.is_file() {
+                let text = std::fs::read_to_string(&bootstrap).unwrap_or_default();
+                let kv = load_simple_kv(&text);
+                let or_empty = |k: &str| kv.get(k).cloned().unwrap_or_default();
+                return Ok(FetchParams {
+                    repo: or_empty("repo"),
+                    git_ref: {
+                        let r = or_empty("ref");
+                        if r.is_empty() { "main".to_string() } else { r }
+                    },
+                    app_id: kv.get("app_id").and_then(|v| as_int_or_none(v)),
+                    client_id: kv.get("client_id").cloned(),
+                    installation_id: kv.get("installation_id").and_then(|v| as_int_or_none(v)),
+                    source: "fetch.conf".to_string(),
+                });
+            }
+        }
+        if sy.is_file() {
+            let text =
+                std::fs::read_to_string(sy).map_err(|e| format!("site YAML unreadable: {e}"))?;
+            let data: Value = super::yaml::load_yaml_no_dup(&text)
+                .map_err(|e| format!("site YAML unreadable: {e}"))?;
+            let map = data
+                .as_object()
+                .ok_or_else(|| format!("site YAML top level must be a map: {}", sy.display()))?;
+            let fetch = map.get("fetch").cloned().unwrap_or(Value::Null);
+            let fmap = fetch.as_object();
+            let get = |k: &str| fmap.and_then(|m| m.get(k));
+            let s = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").to_string();
+            return Ok(FetchParams {
+                repo: s(get("repo")),
+                git_ref: {
+                    let r = s(get("ref"));
+                    if r.is_empty() { "main".to_string() } else { r }
+                },
+                app_id: get("app_id").map(json_scalar_string),
+                client_id: get("client_id").map(json_scalar_string),
+                installation_id: get("installation_id").map(json_scalar_string),
+                source: "site.yaml".to_string(),
+            });
+        }
+    }
+    if defaults.is_file() {
+        let text = std::fs::read_to_string(defaults).unwrap_or_default();
+        let kv = load_simple_kv(&text);
+        let or_empty = |k: &str| kv.get(k).cloned().unwrap_or_default();
+        return Ok(FetchParams {
+            repo: or_empty("repo"),
+            git_ref: {
+                let r = or_empty("ref");
+                if r.is_empty() { "main".to_string() } else { r }
+            },
+            app_id: kv.get("app_id").and_then(|v| as_int_or_none(v)),
+            client_id: kv.get("client_id").cloned(),
+            installation_id: kv.get("installation_id").and_then(|v| as_int_or_none(v)),
+            source: "defaults".to_string(),
+        });
+    }
+    Ok(FetchParams::default())
+}
+
+fn json_scalar_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(true) => "True".to_string(),
+        Value::Bool(false) => "False".to_string(),
+        Value::Null => "None".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Refuse group/other-visible or implausibly sized key files.
+pub fn check_key(key_path: &Path) -> Result<(), String> {
+    let meta =
+        std::fs::metadata(key_path).map_err(|e| format!("refusing: cannot stat key: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "refusing: key {} is group/other-visible",
+                key_path.display()
+            ));
+        }
+    }
+    if meta.len() == 0 || meta.len() > 16384 {
+        return Err(format!(
+            "refusing: key {} has implausible size",
+            key_path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct JwtHeader {
+    alg: &'static str,
+    typ: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct JwtPayload<'a> {
+    iat: i64,
+    exp: i64,
+    iss: &'a str,
+}
+
+pub fn mint_jwt(key_path: &Path, iss: &str) -> Result<String, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let header = serde_json::to_string(&JwtHeader {
+        alg: "RS256",
+        typ: "JWT",
+    })
+    .unwrap();
+    let payload = serde_json::to_string(&JwtPayload {
+        iat: now - 60,
+        exp: now + 600,
+        iss,
+    })
+    .unwrap();
+    use base64::Engine as _;
+    let signing_input = format!(
+        "{}.{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(header.as_bytes()),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.as_bytes())
+    );
+    let out = std::process::Command::new("openssl")
+        .args(["dgst", "-sha256", "-sign", &key_path.to_string_lossy()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(signing_input.as_bytes())?;
+            child.wait_with_output()
+        })
+        .map_err(|_| "JWT signing failed".to_string())?;
+    if !out.status.success() {
+        return Err("JWT signing failed".to_string());
+    }
+    Ok(format!(
+        "{signing_input}.{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&out.stdout)
+    ))
+}
+
+fn http_agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .build()
+        .into()
+}
+
+pub fn api_json(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    payload: Option<&Value>,
+) -> Result<Value, String> {
+    let agent = http_agent(NET_TIMEOUT_SECS);
+    if method == "POST" {
+        let mut req = agent.post(url);
+        req = req
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "dxp4800-site-fetch/1.0");
+        if let Some(t) = token {
+            req = req.header("Authorization", format!("Bearer {t}"));
+        }
+        let mut resp = match payload {
+            Some(p) => req.send_json(p),
+            None => req.send_empty(),
+        }
+        .map_err(|e| format!("API request failed: {method} {url} ({e:?})"))?;
+        resp.body_mut()
+            .read_json::<Value>()
+            .map_err(|e| format!("API request failed: {method} {url} ({e:?})"))
+    } else {
+        let mut req = agent.get(url);
+        req = req
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "dxp4800-site-fetch/1.0");
+        if let Some(t) = token {
+            req = req.header("Authorization", format!("Bearer {t}"));
+        }
+        let mut resp = req
+            .call()
+            .map_err(|e| format!("API request failed: {method} {url} ({e:?})"))?;
+        resp.body_mut()
+            .read_json::<Value>()
+            .map_err(|e| format!("API request failed: {method} {url} ({e:?})"))
+    }
+}
+
+pub fn installation_token(jwt: &str, installation_id: &str) -> Result<String, String> {
+    let data = api_json(
+        "POST",
+        &format!(
+            "{}/app/installations/{installation_id}/access_tokens",
+            api_base()
+        ),
+        Some(jwt),
+        None,
+    )?;
+    data.get("token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "token endpoint returned no token".to_string())
+}
+
+pub fn resolve_sha(repo: &str, git_ref: &str, token: &str) -> Result<String, String> {
+    let data = api_json(
+        "GET",
+        &format!("{}/repos/{repo}/commits/{git_ref}", api_base()),
+        Some(token),
+        None,
+    )?;
+    match data.get("sha").and_then(Value::as_str) {
+        Some(sha) if sha.len() == 40 => Ok(sha.to_string()),
+        _ => Err("ref resolution returned no commit SHA".to_string()),
+    }
+}
+
+pub fn download_tarball(repo: &str, sha: &str, token: &str, dest: &Path) -> Result<(), String> {
+    let agent = http_agent(DOWNLOAD_TIMEOUT_SECS);
+    let resp = agent
+        .get(format!("{}/repos/{repo}/tarball/{sha}", api_base()))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/vnd.github.raw")
+        .header("User-Agent", "dxp4800-site-fetch/1.0")
+        .call()
+        .map_err(|_| "snapshot download failed".to_string())?;
+    let mut fh = std::fs::File::create(dest).map_err(|_| "snapshot download failed".to_string())?;
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 65536];
+    use std::io::Read as _;
+    let mut reader = resp.into_body().into_reader();
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|_| "snapshot download failed".to_string())?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_TARBALL_BYTES {
+            return Err(format!(
+                "snapshot exceeds {MAX_TARBALL_BYTES} bytes (refusing)"
+            ));
+        }
+        use std::io::Write as _;
+        fh.write_all(&buf[..n])
+            .map_err(|_| "snapshot download failed".to_string())?;
+    }
+    let _ = fh.sync_all();
+    drop(fh);
+    if let Ok(dir) = std::fs::File::open(dest.parent().unwrap_or(Path::new("."))) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Map a tarball member to its user-persist destination, or None.
+pub fn allowed_member(name: &str) -> Option<String> {
+    let rel = name.split_once('/')?.1;
+    if ALLOW_TOP.contains(&rel) {
+        return Some(rel.to_string());
+    }
+    if let Some(rest) = rel.strip_prefix("secrets/")
+        && rest.ends_with(ALLOW_SECRETS_SUFFIX)
+        && !rest.contains('/')
+        && !rest.is_empty()
+    {
+        return Some(rel.to_string());
+    }
+    None
+}
+
+/// Lexically confine `rel` under `staging` (no absolute paths, no `..` escapes).
+fn join_staging(staging: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || rel.starts_with('/') {
+        return None;
+    }
+    let mut out = staging.to_path_buf();
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        out.push(part);
+    }
+    Some(out)
+}
+
+pub fn extract_allowlisted(tarball: &Path, staging: &Path) -> Result<Vec<String>, String> {
+    let data = std::fs::read(tarball).map_err(|e| format!("snapshot unreadable: {e}"))?;
+    let gz = flate2::read::GzDecoder::new(&data[..]);
+    let mut tar = tar::Archive::new(gz);
+    let entries = tar
+        .entries()
+        .map_err(|e| format!("snapshot unreadable: {e}"))?;
+    // First pass: collect regular files (count cap mirrors tar.getmembers).
+    let mut members: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in entries {
+        let mut entry = entry.map_err(|e| format!("snapshot unreadable: {e}"))?;
+        if entry.header().entry_type().is_file() {
+            let mut buf = Vec::new();
+            use std::io::Read as _;
+            entry
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("snapshot unreadable: {e}"))?;
+            // Raw bytes: the validated `path()` rejects `..` members
+            // outright, but traversal members must be *seen* (and skipped
+            // by the allowlist) rather than fail the whole snapshot.
+            let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+            members.push((name, buf));
+        }
+    }
+    if members.len() > MAX_MEMBERS * 4 {
+        return Err("snapshot has too many files (refusing)".to_string());
+    }
+    let mut placed = Vec::new();
+    let mut total: u64 = 0;
+    for (name, body) in &members {
+        let Some(dest_rel) = allowed_member(name) else {
+            continue;
+        };
+        if body.len() as u64 > MAX_MEMBER_BYTES {
+            return Err(format!("snapshot member too large: {dest_rel}"));
+        }
+        total += body.len() as u64;
+        if total > MAX_TARBALL_BYTES {
+            return Err("snapshot unpacked size exceeds limit (refusing)".to_string());
+        }
+        let Some(dest) = join_staging(staging, &dest_rel) else {
+            continue;
+        };
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("staging failed: {e}"))?;
+        }
+        std::fs::write(&dest, body).map_err(|e| format!("staging failed: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if dest_rel == "site.yaml" || dest_rel.starts_with("secrets/") {
+                0o600
+            } else {
+                0o644
+            };
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode));
+        }
+        placed.push(dest_rel);
+    }
+    // fsync the staging tree.
+    for entry in walk_files(staging) {
+        if let Ok(fh) = std::fs::File::open(&entry) {
+            let _ = fh.sync_all();
+        }
+    }
+    if let Ok(dir) = std::fs::File::open(staging) {
+        let _ = dir.sync_all();
+    }
+    Ok(placed)
+}
+
+fn walk_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn file_sha256(path: &Path) -> Option<String> {
+    let data = std::fs::read(path).ok()?;
+    Some(dxp4800_core::sha256_hex_bytes(&data))
+}
+
+pub fn read_manifest(manifest_file: &Path) -> BTreeMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(manifest_file) else {
+        return BTreeMap::new();
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
+        return BTreeMap::new();
+    };
+    match map.get("files") {
+        Some(Value::Object(files)) => files
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+            .collect(),
+        _ => BTreeMap::new(),
+    }
+}
+
+pub fn snapshot_incomplete(user_persist: &Path, manifest_file: &Path) -> bool {
+    let files = read_manifest(manifest_file);
+    if files.is_empty() {
+        return !user_persist.join("site.yaml").is_file();
+    }
+    for (rel, want) in &files {
+        // Python: `not isinstance(rel, str) or ("/" in rel and rel.startswith("/"))`
+        // (JSON object keys are always strings, so this is the starts-with-/ case).
+        if rel.starts_with('/') {
+            return true;
+        }
+        match file_sha256(&user_persist.join(rel)) {
+            Some(have) if have == *want => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+pub fn write_manifest(manifest_file: &Path, placed: &[String], user_persist: &Path) {
+    let mut files = BTreeMap::new();
+    for rel in placed {
+        if let Some(digest) = file_sha256(&user_persist.join(rel)) {
+            files.insert(rel.clone(), digest);
+        }
+    }
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "files".to_string(),
+        Value::Object(
+            files
+                .into_iter()
+                .map(|(k, v)| (k, Value::String(v)))
+                .collect(),
+        ),
+    );
+    if dxp4800_core::fsync_write(
+        manifest_file,
+        dxp4800_core::json_sorted_string(&Value::Object(map)).as_bytes(),
+        0o644,
+    )
+    .is_err()
+    {
+        let _ = std::fs::remove_file(manifest_file.with_extension("tmp"));
+    }
+}
+
+pub fn prune_snapshot_gone(user_persist: &Path, manifest_file: &Path, placed: &BTreeSet<String>) {
+    let files = read_manifest(manifest_file);
+    let mut rels: Vec<&String> = files.keys().collect();
+    rels.sort();
+    for rel in rels {
+        if placed.contains(rel.as_str()) {
+            continue;
+        }
+        if allowed_member(&format!("x/{rel}")).is_none() {
+            continue;
+        }
+        if *rel == "site.yaml" {
+            continue;
+        }
+        if std::fs::remove_file(user_persist.join(rel)).is_ok() {
+            log(&format!("removed repo-deleted file: {rel}"));
+        }
+    }
+}
+
+/// Acquire the shared converge lock (fail fast after 30s, like the
+/// Python fetcher: a converge reading mid-install must never mix
+/// half-old/half-new snapshot files).
+fn acquire_converge_lock(state_dir: &Path) -> Option<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let _ = std::fs::create_dir_all(state_dir);
+    // Lock file: never written, so truncation is irrelevant; state it
+    // explicitly instead of leaving the mode implicit.
+    let fh = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state_dir.join("converge.lock"))
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let rc = unsafe { libc::flock(fh.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Some(fh);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+pub mod fetch_lock {
+    //! Lock acquisition wrapper so the bin stays thin.
+    use super::*;
+
+    pub fn run(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_dir: &Path) -> i32 {
+        let _lock = match acquire_converge_lock(state_dir) {
+            Some(fh) => fh,
+            None => {
+                err("converge lock busy (converge in progress); fetch deferred to next tick");
+                return 1;
+            }
+        };
+        fetch_main(site_yaml, user_persist, defaults, state_dir)
+    }
+}
+
+pub fn fetch_main(
+    site_yaml: &Path,
+    user_persist: &Path,
+    defaults: &Path,
+    _state_dir: &Path,
+) -> i32 {
+    let params = match load_fetch_params(Some(site_yaml), defaults) {
+        Ok(p) => p,
+        Err(e) => {
+            err(&format!("cannot read fetch params: {e}"));
+            return 1;
+        }
+    };
+    let repo = params.repo.clone();
+    let git_ref = if params.git_ref.is_empty() {
+        "main".to_string()
+    } else {
+        params.git_ref.clone()
+    };
+    if repo.is_empty() {
+        log("no repo configured (first boot before operator setup); idle");
+        return 0;
+    }
+    let installation_id: i64 = match params.installation_id.as_deref().unwrap_or("").parse() {
+        Ok(v) => v,
+        Err(_) => {
+            err("fetch.installation_id must be numeric (nothing changed)");
+            return 1;
+        }
+    };
+    let iss = params
+        .client_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or(params.app_id.clone())
+        .unwrap_or_default();
+    if iss.is_empty() {
+        err("fetch needs client_id or app_id (nothing changed)");
+        return 1;
+    }
+    let key_path = user_persist.join("secrets/github-app.key");
+    if !key_path.is_file() {
+        err(&format!(
+            "missing {} (operator places it; nothing changed)",
+            key_path.display()
+        ));
+        return 1;
+    }
+    if let Err(e) = check_key(&key_path) {
+        err(&format!("{e} (nothing changed)"));
+        return 1;
+    }
+    let jwt = match mint_jwt(&key_path, &iss) {
+        Ok(j) => j,
+        Err(e) => {
+            err(&format!("{e} (nothing changed)"));
+            return 1;
+        }
+    };
+    let token = match installation_token(&jwt, &installation_id.to_string()) {
+        Ok(t) => t,
+        Err(e) => {
+            err(&format!("{e} (nothing changed)"));
+            return 1;
+        }
+    };
+    let sha = match resolve_sha(&repo, &git_ref, &token) {
+        Ok(s) => s,
+        Err(e) => {
+            err(&format!("{e} (nothing changed)"));
+            return 1;
+        }
+    };
+    let sha_file = user_persist.join(".site-sha");
+    let manifest_file = user_persist.join(".site-files");
+    let recorded = std::fs::read_to_string(&sha_file)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if recorded == sha && !snapshot_incomplete(user_persist, &manifest_file) {
+        log(&format!(
+            "{repo}@{git_ref} unchanged ({}); nothing to do",
+            &sha[..12.min(sha.len())]
+        ));
+        return 0;
+    }
+    if recorded == sha {
+        log(&format!(
+            "{repo}@{git_ref} SHA matches but local files need repair; re-fetching"
+        ));
+    }
+    let tmpdir = match tempfile_dir(user_persist) {
+        Some(d) => d,
+        None => {
+            err("cannot create staging dir (nothing changed)");
+            return 1;
+        }
+    };
+    let code = (|| -> i32 {
+        let tarball = tmpdir.join("snapshot.tar.gz");
+        if let Err(e) = download_tarball(&repo, &sha, &token, &tarball) {
+            err(&format!("{e} (nothing changed)"));
+            return 1;
+        }
+        let staging = tmpdir.join("staging");
+        if std::fs::create_dir_all(&staging).is_err() {
+            err("cannot create staging dir (nothing changed)");
+            return 1;
+        }
+        let placed = match extract_allowlisted(&tarball, &staging) {
+            Ok(p) => p,
+            Err(e) => {
+                err(&format!("{e} (nothing changed)"));
+                return 1;
+            }
+        };
+        if !placed.iter().any(|r| r == "site.yaml") {
+            err("snapshot has no site.yaml at top level (nothing changed)");
+            return 1;
+        }
+        let staged_yaml = staging.join("site.yaml");
+        let staged_text = std::fs::read_to_string(&staged_yaml).unwrap_or_default();
+        // Validate the fetched declaration before it replaces the live
+        // one. A broken commit must never destroy the last-known-good.
+        let staged_val = match super::yaml::load_yaml_no_dup(&staged_text) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            Ok(_) => {
+                err("fetched site.yaml is not a map (keeping live declaration)");
+                return 1;
+            }
+            Err(e) if e.starts_with("duplicate key:") => {
+                err(&format!(
+                    "fetched site.yaml duplicate key: {e} (keeping live declaration)"
+                ));
+                fetch_notify(
+                    "dxp4800 fetch rejected invalid declaration",
+                    &format!(
+                        "{repo}@{git_ref} -> {} duplicate key",
+                        &sha[..12.min(sha.len())]
+                    ),
+                );
+                return 1;
+            }
+            Err(e) => {
+                err(&format!(
+                    "fetched site.yaml unreadable: {e} (keeping live declaration)"
+                ));
+                fetch_notify(
+                    "dxp4800 fetch rejected unreadable declaration",
+                    &format!(
+                        "{repo}@{git_ref} -> {} does not parse",
+                        &sha[..12.min(sha.len())]
+                    ),
+                );
+                return 1;
+            }
+        };
+        let schema_errors = super::schema::validate(&staged_val);
+        if !schema_errors.is_empty() {
+            for item in &schema_errors {
+                err(&format!("fetched site.yaml schema: {item}"));
+            }
+            err("fetched declaration invalid (keeping live declaration)");
+            fetch_notify(
+                "dxp4800 fetch rejected invalid declaration",
+                &format!(
+                    "{repo}@{git_ref} -> {} failed schema validation",
+                    &sha[..12.min(sha.len())]
+                ),
+            );
+            return 1;
+        }
+        let mut ordered: Vec<String> = placed
+            .iter()
+            .filter(|r| *r != "site.yaml")
+            .cloned()
+            .collect();
+        ordered.sort();
+        if placed.iter().any(|r| r == "site.yaml") {
+            ordered.push("site.yaml".to_string());
+        }
+        for rel in &ordered {
+            let dest = user_persist.join(rel);
+            if let Some(dir) = dest.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if std::fs::rename(staging.join(rel), &dest).is_err() {
+                err(&format!("install failed for {rel} (nothing changed)"));
+                return 1;
+            }
+        }
+        let placed_set: std::collections::BTreeSet<String> = placed.into_iter().collect();
+        prune_snapshot_gone(user_persist, &manifest_file, &placed_set);
+        write_manifest(
+            &manifest_file,
+            &placed_set.into_iter().collect::<Vec<_>>(),
+            user_persist,
+        );
+        if let Ok(dir) = std::fs::File::open(user_persist) {
+            let _ = dir.sync_all();
+        }
+        let tmp_sha = user_persist.join(".site-sha.tmp");
+        if let Err(e) = std::fs::write(&tmp_sha, format!("{sha}\n")) {
+            err(&format!(
+                ".site-sha write failed: {e} (snapshot installed, marker not advanced; next fetch re-verifies)"
+            ));
+            return 1;
+        }
+        if let Ok(fh) = std::fs::File::open(&tmp_sha) {
+            let _ = fh.sync_all();
+        }
+        if let Err(e) = std::fs::rename(&tmp_sha, &sha_file) {
+            err(&format!(
+                ".site-sha rename failed: {e} (snapshot installed, marker not advanced)"
+            ));
+            return 1;
+        }
+        log(&format!(
+            "{repo}@{git_ref} -> {} ({} data files)",
+            &sha[..12.min(sha.len())],
+            ordered.len()
+        ));
+        0
+    })();
+    let _ = std::fs::remove_dir_all(&tmpdir);
+    code
+}
+
+fn tempfile_dir(parent: &Path) -> Option<PathBuf> {
+    let dir = parent.join(format!("site-fetch-{}.tmp", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn fetch_notify(subject: &str, body: &str) {
+    let sender = "/usr/libexec/dxp4800/notify-send";
+    if !Path::new(sender).is_file() {
+        return;
+    }
+    use std::io::Write as _;
+    let mut child = match std::process::Command::new(sender)
+        .args(["send", "--subject", subject])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    if let Some(stdin) = child.stdin.as_mut() {
+        let _ = stdin.write_all(body.as_bytes());
+    }
+    let _ = child.wait();
+}

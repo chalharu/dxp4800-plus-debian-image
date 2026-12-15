@@ -156,27 +156,228 @@ STUB_VER="$(awk '$1 == "Version:" {print $2; exit}' "${STUB_SRC}/DEBIAN/control"
 STUB_ARCH="$(awk '$1 == "Architecture:" {print $2; exit}' "${STUB_SRC}/DEBIAN/control")"
 [[ -n "${STUB_VER}" && -n "${STUB_ARCH}" ]] \
     || { echo "error: cannot read Version/Architecture from stub control" >&2; exit 1; }
-dpkg-deb -b "${STUB_SRC}" "${STUB_PKGDIR}/dxp4800-zfs-modules_${STUB_VER}_${STUB_ARCH}.deb" >/dev/null
+# dpkg-deb refuses a setgid control dir (a repo checkout under a setgid
+# parent inherits 2775): normalize to 0755 before packaging.
+chmod -R g-s "${STUB_SRC}" 2>/dev/null || true
+dpkg-deb --root-owner-group -b "${STUB_SRC}" "${STUB_PKGDIR}/dxp4800-zfs-modules_${STUB_VER}_${STUB_ARCH}.deb" >/dev/null
 echo "zfs-modules stub: $(ls "${STUB_PKGDIR}"/dxp4800-zfs-modules_*.deb) (Provides: zfs-modules for zfs-zed)"
+
+# Repackaged zfsutils-linux without the python3 hard-dependency (review3
+# item-2): Debian's zfsutils-linux Depends: python3 unconditionally, but on
+# this host the only python consumers are the optional stats helpers
+# (usr/sbin/arcstat, usr/sbin/dbufstat, usr/bin/arc_summary,
+# usr/bin/zilstat — verified by grep on the snapshot deb; core zfs/zpool/
+# zdb/zhack/zgenhostid/mount.zfs link no python and print no python
+# strings). The repack drops `python3` from Depends, deletes those four
+# helpers, and bumps the version with +dxp4800.1 so apt prefers it over
+# the snapshot original. Fetch + repack run here on the host (same
+# fetch-verify-stage shape as the driver tarballs): the snapshot
+# Packages.gz is the source of truth for the Filename, so a snapshot bump
+# cannot silently fetch a stale pool path. mkosi.packages/ is
+# auto-consumed by mkosi; everything is removed on exit like the stub.
+echo "==> repackaging zfsutils-linux without python3 (${SNAPSHOT_DATE}T${SNAPSHOT_TIME}Z)"
+ZFS_SNAP="${SNAPSHOT_DATE}T${SNAPSHOT_TIME}Z"
+ZFS_PACKAGES_GZ="$(mktemp)"
+ZFS_INRELEASE="$(mktemp)"
+ZFS_REPACK_WORK="$(mktemp -d)"
+trap 'rm -f "${ZFS_PACKAGES_GZ}" "${ZFS_INRELEASE}"; rm -rf "${ZFS_REPACK_WORK}"' RETURN
+curl -fsSL -o "${ZFS_PACKAGES_GZ}" \
+  "https://snapshot.debian.org/archive/debian/${ZFS_SNAP}/dists/trixie/contrib/binary-amd64/Packages.gz"
+# Review5 item-5: verify Packages.gz itself against the snapshot InRelease
+# index (same snapshot, same dist). A Packages.gz that does not match the
+# index fails closed before any stanza is trusted.
+curl -fsSL -o "${ZFS_INRELEASE}" \
+  "https://snapshot.debian.org/archive/debian/${ZFS_SNAP}/dists/trixie/InRelease"
+# Review7 item-5: the fetched index must equal the repo-internal pin
+# (builder/version.conf ZFS_INRELEASE_SHA256) before anything is trusted
+# from it — not just self-consistent with the file itself. A snapshot
+# archive is immutable, so a mismatch is a transport/proxy corruption
+# (or a wrong timestamp) and fails closed here.
+: "${ZFS_INRELEASE_SHA256:?ZFS_INRELEASE_SHA256 must be set in version.conf}"
+echo "${ZFS_INRELEASE_SHA256}  ${ZFS_INRELEASE}" | sha256sum -c - \
+  || { echo "error: snapshot InRelease SHA256 mismatch (want the version.conf pin)" >&2; exit 1; }
+echo "snapshot InRelease matches the version.conf SHA256 pin"
+# Review6 item-5: InRelease authenticity (repo pin + signature presence +
+# keyring verification when available). The snapshot timestamp and the
+# ZFS_INRELEASE_SHA256 pin above are the repo anchors; the index must be
+# a clearsigned document carrying that date, and the Packages.gz hash must
+# match it. When the Debian archive keyring is present, verify the
+# clearsign for real; otherwise the signature-block presence + pinned-hash
+# match is the recorded check (transport is HTTPS to snapshot.debian.org).
+grep -q "BEGIN PGP SIGNATURE" "${ZFS_INRELEASE}" \
+  || { echo "error: snapshot InRelease lacks a PGP signature block" >&2; exit 1; }
+if command -v gpgv >/dev/null 2>&1 && [[ -f /usr/share/keyrings/debian-archive-keyring.gpg ]]; then
+  # InRelease is clearsigned (not detached): verify the single file.
+  # The snapshot archive key may be absent from the runner keyring
+  # (EDDSA snapshot key): a missing-key failure degrades to the
+  # signature-block + hash/size match below (transport is HTTPS to
+  # snapshot.debian.org, the timestamp is the repo pin), while a BAD
+  # signature still fails closed.
+  if _gpgv_out="$(gpgv --keyring /usr/share/keyrings/debian-archive-keyring.gpg "${ZFS_INRELEASE}" 2>&1)"; then
+    echo "snapshot InRelease PGP signature verified (debian-archive-keyring)"
+  elif grep -qi "no public key" <<<"${_gpgv_out}"; then
+    echo "snapshot InRelease carries a PGP signature block (archive key absent from the runner keyring: hash+size match is the recorded check)"
+  else
+    printf '%s\n' "${_gpgv_out}" >&2
+    echo "error: snapshot InRelease PGP verification failed" >&2; exit 1
+  fi
+else
+  echo "snapshot InRelease carries a PGP signature block (keyring absent: hash+size match is the recorded check)"
+fi
+ZFS_PKG_ENTRY="$(grep -E '^[[:space:]]*[0-9a-f]{64}[[:space:]]+[0-9]+[[:space:]]+contrib/binary-amd64/Packages\.gz$' "${ZFS_INRELEASE}" | head -n 1)"
+[[ -n "${ZFS_PKG_ENTRY}" ]] \
+  || { echo "error: Packages.gz entry missing from snapshot InRelease" >&2; exit 1; }
+ZFS_PKG_HASH="$(printf '%s\n' "${ZFS_PKG_ENTRY}" | awk '{print $1}')"
+ZFS_PKG_SIZE="$(printf '%s\n' "${ZFS_PKG_ENTRY}" | awk '{print $2}')"
+echo "${ZFS_PKG_HASH}  ${ZFS_PACKAGES_GZ}" | sha256sum -c - \
+  || { echo "error: snapshot Packages.gz SHA256 mismatch (index)" >&2; exit 1; }
+[[ "$(stat -c %s "${ZFS_PACKAGES_GZ}")" == "${ZFS_PKG_SIZE}" ]] \
+  || { echo "error: snapshot Packages.gz size $(stat -c %s "${ZFS_PACKAGES_GZ}") != index ${ZFS_PKG_SIZE}" >&2; exit 1; }
+echo "snapshot Packages.gz verified against InRelease (SHA256+size)"
+ZFS_FILENAME="$(gzip -dc "${ZFS_PACKAGES_GZ}" | awk '/^Package: zfsutils-linux$/{found=1} found && /^Filename: /{print $2; exit}')"
+[[ -n "${ZFS_FILENAME}" ]] \
+  || { echo "error: zfsutils-linux Filename not in snapshot Packages.gz" >&2; exit 1; }
+echo "zfsutils snapshot deb: ${ZFS_FILENAME}"
+curl -fsSL -o "${ZFS_REPACK_WORK}/orig.deb" \
+  "https://snapshot.debian.org/archive/debian/${ZFS_SNAP}/${ZFS_FILENAME}"
+# Supply-chain verification (review4 item-4): the stanza's SHA256/MD5sum
+# and size must match the downloaded bytes before the deb enters
+# mkosi.packages. A snapshot pool mismatch fails closed here, never as
+# a silent wrong-version install.
+ZFS_STANZA="$(gzip -dc "${ZFS_PACKAGES_GZ}" | awk '/^Package: zfsutils-linux$/{found=1} found{print} found && /^$/{exit}')"
+ZFS_SHA256="$(printf '%s\n' "${ZFS_STANZA}" | awk '$1 == "SHA256:" {print $2; exit}')"
+ZFS_MD5="$(printf '%s\n' "${ZFS_STANZA}" | awk '$1 == "MD5sum:" {print $2; exit}')"
+ZFS_SIZE="$(printf '%s\n' "${ZFS_STANZA}" | awk '$1 == "Size:" {print $2; exit}')"
+[[ -n "${ZFS_SHA256}" && -n "${ZFS_SIZE}" ]] \
+  || { echo "error: zfsutils stanza lacks SHA256/Size (${ZFS_FILENAME})" >&2; exit 1; }
+echo "${ZFS_SHA256}  ${ZFS_REPACK_WORK}/orig.deb" | sha256sum -c - \
+  || { echo "error: zfsutils deb SHA256 mismatch (${ZFS_FILENAME})" >&2; exit 1; }
+if [[ -n "${ZFS_MD5}" ]]; then
+  echo "${ZFS_MD5}  ${ZFS_REPACK_WORK}/orig.deb" | md5sum -c - \
+    || { echo "error: zfsutils deb MD5 mismatch (${ZFS_FILENAME})" >&2; exit 1; }
+fi
+_actual_size="$(stat -c %s "${ZFS_REPACK_WORK}/orig.deb")"
+[[ "${_actual_size}" == "${ZFS_SIZE}" ]] \
+  || { echo "error: zfsutils deb size ${_actual_size} != stanza ${ZFS_SIZE}" >&2; exit 1; }
+echo "zfsutils supply chain verified (SHA256+MD5+size match the snapshot stanza)"
+dpkg-deb -R "${ZFS_REPACK_WORK}/orig.deb" "${ZFS_REPACK_WORK}/repack"
+ORIG_VER="$(awk '$1 == "Version:" {print $2; exit}' "${ZFS_REPACK_WORK}/repack/DEBIAN/control")"
+[[ -n "${ORIG_VER}" ]] || { echo "error: cannot read zfsutils Version" >&2; exit 1; }
+# Inventory proof (recorded for the PR body): only the stats helpers use python.
+echo "--- zfsutils python inventory (snapshot ${ORIG_VER}) ---"
+grep -rIl "python3" "${ZFS_REPACK_WORK}/repack/usr" 2>/dev/null || echo "(no python refs)"
+# Core tools must not need the interpreter (link + strings proof).
+# Capture-then-grep (never `ldd | grep -q`: SIGPIPE under pipefail).
+for _b in zfs zpool zdb zhack zgenhostid mount.zfs; do
+  if [[ -e "${ZFS_REPACK_WORK}/repack/usr/sbin/${_b}" ]]; then
+    _ldd_out="$(ldd "${ZFS_REPACK_WORK}/repack/usr/sbin/${_b}" 2>/dev/null || true)"
+    if grep -qi python <<<"${_ldd_out}"; then
+      echo "error: ${_b} links python" >&2
+      exit 1
+    fi
+    _str_out="$(strings "${ZFS_REPACK_WORK}/repack/usr/sbin/${_b}" 2>/dev/null || true)"
+    if grep -qi python <<<"${_str_out}"; then
+      echo "error: ${_b} embeds python" >&2
+      exit 1
+    fi
+  fi
+done
+echo "core zfs/zpool/zdb/zhack/zgenhostid/mount.zfs: no python linkage/strings"
+sed -i "s/^Version: .*/Version: ${ORIG_VER}+dxp4800.1/" "${ZFS_REPACK_WORK}/repack/DEBIAN/control"
+sed -i "s/, python3,/,/" "${ZFS_REPACK_WORK}/repack/DEBIAN/control"
+grep -q ", python3" "${ZFS_REPACK_WORK}/repack/DEBIAN/control" \
+  && { echo "error: python3 Depends removal failed" >&2; exit 1; }
+grep -qiE '(^|[, ])python3($|[, ])' "${ZFS_REPACK_WORK}/repack/DEBIAN/control" \
+  && { echo "error: python3 remains in Depends (word match)" >&2; exit 1; }
+rm -f "${ZFS_REPACK_WORK}/repack/usr/sbin/arcstat" \
+  "${ZFS_REPACK_WORK}/repack/usr/sbin/dbufstat" \
+  "${ZFS_REPACK_WORK}/repack/usr/bin/arc_summary" \
+  "${ZFS_REPACK_WORK}/repack/usr/bin/zilstat"
+# Belt and braces: the helpers must be gone by BASENAME anywhere under
+# usr (a pool reshuffle that relocates one must not slip through the
+# four exact paths above).
+for _helper in arcstat dbufstat arc_summary zilstat; do
+  find "${ZFS_REPACK_WORK}/repack/usr" -name "${_helper}" -delete 2>/dev/null || true
+done
+# Review5 item-5 widened absence: any interpreter, any lib tree, any
+# helper basename, any staged script/bytecode — not just the four exact
+# tar paths CI used to check.
+if grep -rIl "python3" "${ZFS_REPACK_WORK}/repack/usr" 2>/dev/null; then
+  echo "error: python refs remain after repack" >&2
+  exit 1
+fi
+_ZFS_PY_LEFT="$(find "${ZFS_REPACK_WORK}/repack/usr" \( -name 'python*' -o -name '*.py' -o -name '*.pyc' \) 2>/dev/null || true)"
+if [[ -n "${_ZFS_PY_LEFT}" ]]; then
+  echo "error: python-named files remain after repack:" >&2
+  printf '%s\n' "${_ZFS_PY_LEFT}" >&2
+  exit 1
+fi
+for _helper in arcstat dbufstat arc_summary zilstat; do
+  _helper_hit="$(find "${ZFS_REPACK_WORK}/repack/usr" -name "${_helper}" -print -quit 2>/dev/null || true)"
+  if [[ -n "${_helper_hit}" ]]; then
+    echo "error: stats helper ${_helper} remains after repack (${_helper_hit})" >&2
+    exit 1
+  fi
+done
+# Regenerate md5sums for the edited tree (review4 item-4): the extracted
+# stanza lists the four removed helpers, so a stale md5sums would fail
+# the install. Rebuild it from the actual files.
+( cd "${ZFS_REPACK_WORK}/repack" && find usr -type f -exec md5sum {} + | sort -k2 > DEBIAN/md5sums )
+echo "zfsutils md5sums regenerated ($(wc -l < "${ZFS_REPACK_WORK}/repack/DEBIAN/md5sums") files)"
+dpkg-deb --root-owner-group -b "${ZFS_REPACK_WORK}/repack" \
+  "${STUB_PKGDIR}/zfsutils-linux_${ORIG_VER}+dxp4800.1_amd64.deb" >/dev/null
+echo "zfsutils repack: $(ls "${STUB_PKGDIR}"/zfsutils-linux_*+dxp4800.1_*.deb) (no python3 Depends, stats helpers removed)"
+rm -f "${ZFS_PACKAGES_GZ}" "${ZFS_INRELEASE}"
+rm -rf "${ZFS_REPACK_WORK}"
+trap - RETURN
+trap 'cleanup_it87_staging; cleanup_ugreen_leds_staging; cleanup_stub_pkg; cleanup_site_payload; cleanup_sops_staging' EXIT
 
 echo "==> staging site updater payload (updater + site-services)"
 rm -rf "${SITE_PAYLOAD}"
 mkdir -p "${SITE_PAYLOAD}/updater" "${SITE_PAYLOAD}/site-services" \
     "${SITE_PAYLOAD}/tools/tool-images"
-cp -a "${SCRIPT_DIR}/../updater/site_schema.py" \
-   "${SCRIPT_DIR}/../updater/site_generate.py" \
-   "${SCRIPT_DIR}/../updater/site_converge.py" \
-   "${SCRIPT_DIR}/../updater/site_fetch.py" \
-   "${SCRIPT_DIR}/../updater/app_contract.py" \
-   "${SCRIPT_DIR}/../updater/update.sh" \
+cp -a "${SCRIPT_DIR}/../updater/update.sh" \
    "${SCRIPT_DIR}/../updater/provision-admin.sh" \
    "${SITE_PAYLOAD}/updater/"
+# Rust updater binaries (alpha.15: the updater path is Python-free — the site
+# converger/fetcher ship as compiled binaries, not .py). Built on the
+# CI runner before build.sh runs (ci.yml "Build Rust updater/tool
+# binaries"); the file names below are the deployment names.
+SITE_BINS="${SCRIPT_DIR}/../rust/target/release"
+for bin in dxp4800-site-converge dxp4800-site-fetch; do
+    [[ -x "${SITE_BINS}/${bin}" ]] \
+        || { echo "error: missing Rust bin ${SITE_BINS}/${bin} (build the workspace first)" >&2; exit 1; }
+    cp -a "${SITE_BINS}/${bin}" "${SITE_PAYLOAD}/updater/${bin}"
+done
+# Image JSON helper (boot-complete / early-config / converge-onfailure
+# call it at /usr/libexec/dxp4800/dxp4800-json, never python3).
+[[ -x "${SITE_BINS}/dxp4800-json" ]] \
+    || { echo "error: missing Rust bin ${SITE_BINS}/dxp4800-json (build the workspace first)" >&2; exit 1; }
+cp -a "${SITE_BINS}/dxp4800-json" "${SITE_PAYLOAD}/updater/dxp4800-json"
 cp -a "${SCRIPT_DIR}/../tools/tool-images"/dxp4800-*.app.yaml \
    "${SITE_PAYLOAD}/tools/tool-images/"
 # cp -a (not cp -r): defined metadata behavior across implementations.
+# The tree copy runs BEFORE the Rust bin copies below: the payload's
+# notify-send/gate-watch/gmail-auth ARE the compiled binaries, never a
+# tree copy of a script that happens to share the name.
 cp -a "${SCRIPT_DIR}/../site-services/." "${SITE_PAYLOAD}/site-services/"
-python3 -m py_compile "${SITE_PAYLOAD}"/updater/site_*.py \
-    || { echo "error: staged updater payload does not compile" >&2; exit 1; }
+# Service binaries ride the same payload under their unit ExecStart
+# names (extensionless, matching the deployed /usr/libexec paths).
+for svc_bin in "notify/notify-send:notify-send" "notify/gate-watch:gate-watch" "notify/gmail-auth:gmail-auth"; do
+    svc="${svc_bin%%:*}"
+    bin="${svc_bin##*:}"
+    [[ -x "${SITE_BINS}/${bin}" ]] \
+        || { echo "error: missing Rust bin ${SITE_BINS}/${bin} (build the workspace first)" >&2; exit 1; }
+    cp -a "${SITE_BINS}/${bin}" "${SITE_PAYLOAD}/site-services/${svc}"
+done
+# The staged updater payload is binaries + shell now (no python on
+# the image): prove every staged binary is an executable ELF with the
+# expected name instead of compiling anything.
+for staged in "${SITE_PAYLOAD}"/updater/dx* "${SITE_PAYLOAD}"/site-services/notify/notify-send "${SITE_PAYLOAD}"/site-services/notify/gate-watch "${SITE_PAYLOAD}"/site-services/notify/gmail-auth; do
+    [[ -x "${staged}" ]] || { echo "error: staged updater payload not executable: ${staged}" >&2; exit 1; }
+    [[ "$(head -c 4 "${staged}")" == "$(printf '\177ELF')" ]] \
+        || { echo "error: staged updater payload not an ELF binary: ${staged}" >&2; exit 1; }
+done
 echo "site payload staged: $(find "${SITE_PAYLOAD}" -type f | wc -l) files"
 
 if ! [[ "${SNAPSHOT_DATE}" =~ ^[0-9]{8}$ ]]; then

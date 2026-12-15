@@ -88,15 +88,33 @@ apps:
     params:
       source_dirs: [/mnt/tank/backup-src, /mnt/tank/containers-data]
     secrets_ref: secrets/borg.sops.yaml
-  # Long-running example (disabled): samba params are validated against
-  # tools/tool-images/dxp4800-samba.app.yaml; guest paths, ports, user
-  # and the smb.conf template are fixed there.
+  # Long-running examples (disabled): the MIT KDC is the realm authority
+  # and samba is a standalone member server (no AD DC, no LDAP/SYSVOL).
+  # Params are validated against the declarations; the SMB/discovery
+  # listen surface, the user and the share template are fixed there.
+  # Start/enable the KDC first (it exports nas.keytab); realm/server_fqdn
+  # must match in both apps and are immutable once provisioned. Kerberos
+  # is the only SMB auth unless ntlm_auth is explicitly relaxed for
+  # clients without a TGT (iOS Files.app, non-joined Windows).
+  - name: kdc
+    image: ghcr.io/chalharu/dxp4800-kdc@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    enabled: false
+    params:
+      realm: HOME.ARPA
+      server_fqdn: nas.home.arpa
+      state_host_path: /mnt/tank/appdata/krb5kdc
+      keytab_host_dir: /mnt/tank/appdata/krb5
+    secrets_ref: secrets/samba.sops.yaml
   - name: samba
     image: ghcr.io/chalharu/dxp4800-samba@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: false
     params:
-      workgroup: WORKGROUP
-      server_string: sitehost01
+      realm: HOME.ARPA
+      domain: HOME
+      server_fqdn: nas.home.arpa
+      ntlm_auth: disabled
+      state_host_path: /mnt/tank/appdata/samba
+      keytab_host_dir: /mnt/tank/appdata/krb5
       share_host_path: /mnt/tank/share
       share_guest_path: /mnt/share
       share_users: "@share-users"

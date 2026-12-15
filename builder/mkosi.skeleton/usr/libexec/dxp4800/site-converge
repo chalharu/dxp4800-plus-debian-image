@@ -3,5 +3,5 @@
 # Extra args (e.g. --dry-run for hand runs) pass through to the converger;
 # the systemd unit calls this with no args.
 set -euo pipefail
-exec /usr/bin/python3 /usr/libexec/dxp4800/site/site_converge.py \
+exec /usr/libexec/dxp4800/site/dxp4800-site-converge \
     --config /persist/user-persist/site.yaml "$@"

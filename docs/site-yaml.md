@@ -3,8 +3,9 @@
 One YAML file is the whole site declaration. The updater converges the host
 toward it; nothing else feeds site values.
 
-- Schema: `updater/site_schema.py` (`validate()`; fail-closed, unknown keys
-  rejected). Shape example: `config/site.yaml.example` (dummy values only).
+- Schema: `rust/dxp4800-site/src/schema.rs` (`validate()`; fail-closed,
+  unknown keys rejected). Shape example: `config/site.yaml.example`
+  (dummy values only).
 - Entry: `updater --config <path>` (only the config location; `--dry-run`
   shows the diff without changes). Manual runs use the same entry as the
   path-unit trigger.
@@ -85,18 +86,52 @@ that looks like a plaintext secret (fail-closed: nothing changes).
 | smart | job | none (devices/network/caps fixed; thresholds under `maintenance.smart`) |
 | iscsi | service | none (zvol path, user, exec, network fixed; IQN/ACL/CHAP via `secrets_ref`) |
 | borg | job | `source_dirs` (string-list under `/mnt/`) |
-| samba | service (example) | `workgroup`, `server_string`, `share_host_path`, `share_guest_path`, `share_users`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size` |
+| samba | service | `realm`, `domain`, `server_fqdn`, `ntlm_auth`, `state_host_path`, `keytab_host_dir`, `share_host_path`, `share_guest_path`, `share_users`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size` |
+| kdc | service | `realm`, `server_fqdn`, `state_host_path`, `keytab_host_dir` |
 
 Real host paths enter as param VALUES (e.g. `share_host_path:
 /mnt/tank/share`), never as raw `Volume=` strings — the generator
 renders `Volume=` from the declaration template + the validated path.
-Guest paths, ports (`445:445 139:139`), user and the smb.conf template
-are fixed in the declaration.
+Guest paths, the SMB/discovery listen surface (host network: 139/445,
+mDNS 5353, WSD 3702/5355), the user and the share template are fixed in
+the declaration. The KDC owns port 88 in its own declaration.
 
 App-specific rendering (fail-closed when the app is enabled):
 
-- samba renders `samba/smb.conf` from `site-services/samba/smb.conf.tmpl`
-  with the validated params; any leftover `@SMB_*@` aborts.
+- samba renders `samba/dxp4800-shares.conf` from
+  `site-services/samba/shares.conf.tmpl` with the validated share
+  params; any leftover `@SMB_*@` aborts. The member `smb.conf` itself
+  is written inside the state volume by the entrypoint (it includes the
+  rendered shares file), so YAML never carries authentication
+  internals. Accounts come from the decrypted `samba.env`
+  (`ACCOUNT_`/`UID_`/`GROUP_`/`GROUPS_`); the file is mounted read-only
+  because usernames such as `tm-user` contain a dash that systemd's
+  `EnvironmentFile` cannot export.
+
+### KDC + standalone Samba member — operational prerequisites
+
+`samba` is a standalone member server, not an AD DC. The independent
+`kdc` app is the realm authority; there is no LDAP, AD DNS zone, SYSVOL
+or GPO.
+
+- `realm` / `server_fqdn` must match in both declarations. The KDC
+  records them in `state_host_path` at the one-time realm creation and
+  refuses a mismatch; `domain` is the Samba workgroup.
+- Start/enable the KDC first: it exports `nas.keytab` into
+  `keytab_host_dir`; Samba mounts that directory read-only and refuses
+  to start while the keytab is missing.
+- Kerberos is the only SMB authentication by default
+  (`ntlm_auth: disabled`). Clients need the realm in `/etc/krb5.conf`
+  and a TGT (`kinit`); macOS joins no domain in this design (standalone
+  member — `kinit` only). iOS Files.app
+  and non-joined Windows need `ntlm_auth: ntlmv2-only` explicitly.
+  NTLMv1 is never accepted.
+- Back up BOTH `state_host_path` volumes (realm DB/master key and Samba
+  passdb) plus `keytab_host_dir`. Losing the realm DB loses every
+  client's tickets; losing the keytab breaks SMB until the KDC exports
+  it again.
+- avahi (Finder) and wsdd2 (Windows) advertise the share automatically;
+  Time Machine uses the `TimeMachine` share with the fruit VFS.
 - iscsi mounts the in-image `/usr/libexec/dxp4800/iscsi-apply` as
   `/apply.sh` (entrypoint versions with the OS release, not the tool
   image); LIO secrets come from the decrypted `iscsi.env`.

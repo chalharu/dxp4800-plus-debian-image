@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# JSON helper path (the image ships dxp4800-json; the env override
+# lets host-side fixtures run the built binary without root-owned /usr).
+JSON_BIN="${DXP4800_JSON_BIN:-/usr/libexec/dxp4800/dxp4800-json}"
 # dxp4800 early boot: populate /run from the converged system-persist
 # generation. Pure consumer: no YAML parsing, no conversion, no network.
 #
@@ -11,11 +14,17 @@
 #   gen/userdb/*.user          -> /run/userdb/ (nss-systemd merges /run)
 #   gen/keys/<user> (0600)     -> /run/dxp4800/keys/ (sshd AuthorizedKeysFile)
 #   gen/gate/zfs-pools.conf    -> /run/dxp4800/zfs-pools.conf (boot gate)
+#   gen/datasets               -> /run/dxp4800/datasets (boot gate: every
+#     declared dataset's findmnt SOURCE must match, review-1 item-2)
+#   gen/mountpoints            -> /run/dxp4800/mountpoints (boot gate: a
+#     declared point that is not a mountpoint fails the gate, never a
+#     silent success; absent means no declaration, gate skips)
 #   gen/defaults/dxp4800-zram  -> /run/dxp4800/dxp4800-zram (zram EnvironmentFile)
 #   gen/modprobe/*.conf        -> /run/modprobe.d/ (modprobe native path)
 #   gen/services/*.env         -> /run/dxp4800/services/ (service params)
 #   gen/secrets/*.env (0600)   -> /run/dxp4800/secrets/ (service secrets)
-#   gen/samba/smb.conf         -> /run/dxp4800/samba/ (container mount)
+#   gen/samba/*.conf           -> /run/dxp4800/samba/ (share include; the AD
+#     smb.conf itself is provisioned into the DC state volume, not here)
 #   gen/timers/*, gen/quadlets/*, gen/services/*.boot-want -> linked by the
 #     dxp4800-site-generator (runs before units load), not here.
 #
@@ -62,7 +71,33 @@ else
 fi
 
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+# Review2 item-6: per-boot attribution. boot-complete records carry
+# boot_id (dxp4800-json record-gate); early-config records historically
+# did not, so a boot_id-scoped consumer could never match the degraded
+# record to the live boot. Read it once here (null when unreadable, same
+# contract as the schema table).
+BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
 COPY_FAILS=0
+# Alpha.15 item-7: persist invisibility. user-persist holds the age key
+# plus secrets references, system-persist holds generations with
+# secrets: both must be 0700 (the admin works through root, never a
+# direct read). Creation happens in several places with default modes,
+# so every boot re-asserts; a failed enforcement is FAILED serial plus
+# a degraded gate record — an unenforced permission is never a quiet
+# skip. (The converger re-asserts on every run too, closing the window
+# between creation and the next boot.)
+_persist_failed=0
+_persist_detail=""
+for _pdir in "${SYS_PERSIST}" "${PERSIST}/user-persist"; do
+    if [[ -d "${_pdir}" ]]; then
+        if ! chmod 700 "${_pdir}" 2>/dev/null; then
+            _persist_failed=1
+            _persist_detail="cannot restrict ${_pdir} to 0700"
+            echo "dxp4800-early-config: FAILED ${_persist_detail}"
+            echo "dxp4800-early-config: FAILED ${_persist_detail}" > /dev/console 2>/dev/null || true
+        fi
+    fi
+done
 # Item-3: 1 while a slot ro-flag heal is failing keeps the final gate
 # record degraded (gate-visible). Set in the TZ heal block below.
 _heal_failed=0
@@ -90,7 +125,9 @@ record_event() { # $1 = true|false (degraded), $2 = detail; $3 = generation over
     if [[ -z "${gen}" ]]; then
         [[ "${degraded}" == "true" ]] && gen="null" || gen="\"${GEN_NAME:-unknown}\""
     fi
-    local rec="{\"schema\": 1, \"ts\": \"${TS}\", \"result\": \"pass\", \"reason\": \"early-config: ${detail}\", \"source\": \"early-config\", \"degraded\": ${degraded}, \"generation\": ${gen}, \"pools\": {}}"
+    local boot_json="null"
+    [[ -n "${BOOT_ID:-}" ]] && boot_json="\"${BOOT_ID}\""
+    local rec="{\"schema\": 1, \"ts\": \"${TS}\", \"result\": \"pass\", \"reason\": \"early-config: ${detail}\", \"source\": \"early-config\", \"degraded\": ${degraded}, \"generation\": ${gen}, \"pools\": {}, \"boot_id\": ${boot_json}}"
     if [[ -d "${PERSIST}" ]]; then
         printf '%s\n' "${rec}" >> "${GATE_LOG}" 2>/dev/null || true
     fi
@@ -104,8 +141,7 @@ GEN_DIR=""
 gen_json_valid() { # $1 = candidate dir: generation.json exists, non-empty, parses as JSON object
     local _gf="$1/generation.json"
     [[ -f "${_gf}" && -s "${_gf}" ]] || return 1
-    command -v python3 >/dev/null 2>&1 || return 1
-    python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); assert isinstance(d,dict) and d, "empty/non-object"' "${_gf}" 2>/dev/null
+    "${JSON_BIN}" validate-object "${_gf}" 2>/dev/null
 }
 for link in current last-good; do
     if [[ -L "${SYS_PERSIST}/${link}" ]]; then
@@ -310,7 +346,7 @@ if [[ -z "${GEN_DIR}" ]]; then
     # never even be queued (the sender dies pre-enqueue with exit 2 and
     # the gate cursor never advances). Secrets land 0600 in tmpfs /run,
     # same handling as the generated path.
-    # sops lookup mirrors updater/site_generate.py (bundled-first supply
+    # sops lookup mirrors rust/dxp4800-site generate.rs (bundled-first supply
     # chain, alpha.14 §2): the image ships /usr/bin/sops (pinned upstream
     # bytes, hash-verified); PATH operator tooling second; the deploy
     # fallback last. The age key is the fixed operator-placed file both
@@ -719,6 +755,18 @@ if [[ -f "${GEN_DIR}/gate/zfs-pools.conf" ]]; then
     cp_track -f "${GEN_DIR}/gate/zfs-pools.conf" "${RUN}/dxp4800/zfs-pools.conf"
 fi
 
+# Alpha.15 item-2: the generation's declared site mountpoints ride to
+# /run with the pools list — the boot gate reads the effective state
+# back from here (a declared point that is not a mountpoint fails the
+# gate, never a silent success). A missing file means no declaration
+# (the gate skips, never fails).
+if [[ -f "${GEN_DIR}/datasets" ]]; then
+    cp_track -f "${GEN_DIR}/datasets" "${RUN}/dxp4800/datasets"
+fi
+if [[ -f "${GEN_DIR}/mountpoints" ]]; then
+    cp_track -f "${GEN_DIR}/mountpoints" "${RUN}/dxp4800/mountpoints"
+fi
+
 if [[ -f "${GEN_DIR}/defaults/dxp4800-zram" ]]; then
     cp_track -f "${GEN_DIR}/defaults/dxp4800-zram" "${RUN}/dxp4800/dxp4800-zram"
 fi
@@ -754,6 +802,44 @@ fi
 # the zone still stale. A single record composes BOTH reasons when
 # both fail (heal never masks the TZ reason): the order is flag
 # first (the heal block runs before the TZ block needs it), then TZ.
+#
+# alpha.15 item-1: limping-mirror probe. A single-lung boot applies
+# the generation fine (heal + TZ both pass), yet the OS mirror lost a
+# member — that IS degraded and gate-watch must mail it. The mount's
+# `degraded` OPTION is not evidence either way (the UKI cmdline always
+# carries degraded, even on a fully assembled mirror); only the
+# missing-devices line is. Detection is dual-source in spirit: root
+# must read btrfs from the agreed detectors (reuse _tz_root_fstype —
+# a findmnt outage never reads as non-btrfs), then `btrfs filesystem
+# show` must succeed with non-empty output. Anything else on a btrfs
+# root is UNKNOWN and leans loud (degraded), never a quiet
+# non-degraded over an unchecked mirror. Non-btrfs roots skip (dev /
+# fixture ext4 roots carry no mirror to limp).
+_mirror_limping=0
+_mirror_detail=""
+if [[ "$(_tz_root_fstype)" == "btrfs" ]]; then
+    if ! command -v btrfs >/dev/null 2>&1; then
+        _mirror_limping=1
+        _mirror_detail="btrfs tool missing; root mirror state unprovable"
+    else
+        # Capture-then-grep (never `btrfs ... | grep -q`: grep -q
+        # quitting early kills the producer with SIGPIPE — SC2337).
+        _mirror_show="$(btrfs filesystem show / 2>&1)"
+        _mirror_rc=$?
+        if [[ "${_mirror_rc}" -ne 0 || -z "${_mirror_show}" ]]; then
+            _mirror_limping=1
+            _mirror_detail="btrfs filesystem show failed (rc=${_mirror_rc}); root mirror state unknown"
+        # Canonical missing-member signals, either format: current
+        # btrfs-progs prints `path MISSING` device rows (proven on the
+        # QEMU limping mirror), older releases print the `Some devices
+        # missing` banner. Either one proves a lost member; the mount's
+        # `degraded` option never does (always present on our cmdline).
+        elif grep -qE "MISSING|Some devices missing" <<< "${_mirror_show}"; then
+            _mirror_limping=1
+            _mirror_detail="root btrfs mirror missing member(s) (single-lung boot)"
+        fi
+    fi
+fi
 if [[ "${_heal_failed}" == "1" ]]; then
     _degraded_reason="slot ro flag restore FAILED — ${_heal_detail:-root left writable}"
     if [[ "${_tz_failed}" == "1" ]]; then
@@ -762,6 +848,10 @@ if [[ "${_heal_failed}" == "1" ]]; then
     record_event true "applied generation ${GEN_NAME} (${_degraded_reason})" "\"${GEN_NAME:-unknown}\""
 elif [[ "${_tz_failed}" == "1" ]]; then
     record_event true "applied generation ${GEN_NAME} (${_tz_fail_detail})" "\"${GEN_NAME:-unknown}\""
+elif [[ "${_mirror_limping}" == "1" ]]; then
+    record_event true "applied generation ${GEN_NAME} (root mirror limping: ${_mirror_detail})" "\"${GEN_NAME:-unknown}\""
+elif [[ "${_persist_failed}" == "1" ]]; then
+    record_event true "applied generation ${GEN_NAME} (persist perms unenforced: ${_persist_detail})" "\"${GEN_NAME:-unknown}\""
 else
     record_event false "applied generation ${GEN_NAME}"
 fi
