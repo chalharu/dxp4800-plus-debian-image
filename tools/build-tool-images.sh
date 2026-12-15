@@ -261,6 +261,7 @@ EOF
     echo "negative OK: writable keytab mount refused by the :ro assertion"
     # Review4 item-4: the samba image carries no Python interpreter
     # (member needs no samba-tool). Prove it on the proven bytes.
+    # shellcheck disable=SC2016 # the $(...) must expand in the container's sh, not here
     if ! "${BUILDER}" run --rm --entrypoint sh "${samba_img}" -c 'test ! -e /usr/bin/python3 && test ! -e /usr/bin/python3.11 && test -z "$(ls /usr/bin/python* 2>/dev/null)"'; then
         echo "error: python interpreter present in ${samba_img} (member must stay interpreter-free)" >&2
         "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
