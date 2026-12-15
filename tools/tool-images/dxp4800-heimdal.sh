@@ -381,6 +381,11 @@ kinit_verify() { # $1 = user, $2 = password
     if (( rc != 0 )); then
         printf '%s\n' "${kout}" >&2
         tail -20 "${STATE_DIR}/kdc.log" 2>/dev/null >&2 || true
+        log "--- KDC-view dump for ${user}@${realm} (oracle: what the KDC stack sees) ---"
+        kadmin.heimdal -l list 2>&1 | grep -a "${user}@" >&2 || echo "(principal absent from kadmin list)" >&2
+        kadmin.heimdal -l get "${user}@${realm}" 2>&1 | head -12 >&2 || true
+        ldapsearch -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "$(ldap_uri)" \
+            -b "uid=${user},${PEOPLE}" -s base objectClass krb5PrincipalName krb5KeyVersionNumber 2>&1 | head -20 >&2 || true
         die "kinit proof failed for ${user}@${realm} (sync read-back mismatch)"
     fi
 }
