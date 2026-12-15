@@ -289,10 +289,12 @@ smoke() {
     # Review6 item-4: bind proof inside the container on the production
     # port (:88). The throwaway KDC must hold 88 while serving, with
     # only NET_BIND_SERVICE (capsh isolation is proven in CI).
-    # krb5kdc serves UDP (TCP only for large tickets): check both.
-    # Capture-then-grep, never `ss | grep -q` (SC2337).
-    _ss_out="$(ss -ln 2>/dev/null || true)"
-    if ! grep -q ":${TEST_PORT} " <<<"${_ss_out}"; then
+    # No ss/iproute2 in this minimal image: read the kernel tables
+    # directly (krb5kdc serves UDP; TCP appears for large tickets).
+    # Port 88 == hex 0058. Capture-then-grep, never `cat | grep -q`.
+    _hexport="$(printf '%04X' "${TEST_PORT}")"
+    _proc_nets="$(cat /proc/net/udp /proc/net/udp6 /proc/net/tcp /proc/net/tcp6 2>/dev/null || true)"
+    if ! grep -qi ":${_hexport}" <<<"${_proc_nets}"; then
         die "smoke: KDC does not hold :${TEST_PORT} inside the container (bind proof missing)"
     fi
     log "smoke: KDC holds :${TEST_PORT} inside the container (bind proven)"
