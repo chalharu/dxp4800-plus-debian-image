@@ -39,6 +39,8 @@ volumes:
   # Owned by uid 1733 (the KDC writes nas.keytab there).
   - "{{keytab_host_dir}}:/keytab:z"
   # Account material (ACCOUNT_/UID_/...); the entrypoint creates principals.
+  # Readable by uid 1733 (the KDC runs non-root): keep the host file at
+  # 644 or chown it to 1733 (a root-only 600 would starve the KDC).
   - /run/dxp4800/secrets/samba.env:/run/secrets/samba.env:ro
 # Host networking: clients reach the KDC on 88 directly. (kadmind is not
 # started; keytab export happens locally in the entrypoint.)

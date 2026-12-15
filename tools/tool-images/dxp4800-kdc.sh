@@ -202,7 +202,14 @@ run_kdc() {
     require_site
     WANT_FQDN="${server_fqdn}"
     mkdir -p "${STATE_DIR}" "${CONF_DIR}"
-    chmod 700 "${STATE_DIR}"
+    # The image layer ships these 0700/owned; a mounted volume keeps the
+    # host's ownership. Harden when possible, never fail on a correctly
+    # owned volume: writability is the real gate (production volumes are
+    # chown 1733:1733 by the operator; the smoke chmods its throwaway
+    # dirs world-writable).
+    chmod 700 "${STATE_DIR}" 2>/dev/null || true
+    [[ -w "${STATE_DIR}" ]] \
+        || die "state dir ${STATE_DIR} is not writable by uid $(id -u) (chown it to the KDC uid 1733)"
     write_conf "${STATE_DIR}" "${KDC_PORT}" "${realm}"
     if [[ ! -s "${STATE_DIR}/principal" ]]; then
         provision "${realm}"

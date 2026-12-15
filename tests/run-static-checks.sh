@@ -1653,7 +1653,7 @@ if command -v capsh >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
                 bad "root-without-cap bind failed unexpectedly (want Permission denied)"
             fi
         fi
-        if sudo capsh --user="$(id -un)" --addamb=cap_net_bind_service --keep=0 -- -c "python3 -c '${BIND_PY}'" >/dev/null 2>&1; then
+        if sudo capsh --user="$(id -un)" --addamb=cap_net_bind_service --keep=1 -- -c "python3 -c '${BIND_PY}'" >/dev/null 2>&1; then
             ok "non-root with NET_BIND_SERVICE binds :88 (isolation, sufficiency side)"
         else
             bad "non-root with NET_BIND_SERVICE could not bind :88"

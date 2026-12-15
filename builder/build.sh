@@ -257,6 +257,12 @@ rm -f "${ZFS_REPACK_WORK}/repack/usr/sbin/arcstat" \
   "${ZFS_REPACK_WORK}/repack/usr/sbin/dbufstat" \
   "${ZFS_REPACK_WORK}/repack/usr/bin/arc_summary" \
   "${ZFS_REPACK_WORK}/repack/usr/bin/zilstat"
+# Belt and braces: the helpers must be gone by BASENAME anywhere under
+# usr (a pool reshuffle that relocates one must not slip through the
+# four exact paths above).
+for _helper in arcstat dbufstat arc_summary zilstat; do
+  find "${ZFS_REPACK_WORK}/repack/usr" -name "${_helper}" -delete 2>/dev/null || true
+done
 # Review5 item-5 widened absence: any interpreter, any lib tree, any
 # helper basename, any staged script/bytecode — not just the four exact
 # tar paths CI used to check.
@@ -273,7 +279,7 @@ fi
 for _helper in arcstat dbufstat arc_summary zilstat; do
   _helper_hit="$(find "${ZFS_REPACK_WORK}/repack/usr" -name "${_helper}" -print -quit 2>/dev/null || true)"
   if [[ -n "${_helper_hit}" ]]; then
-    echo "error: stats helper ${_helper} remains after repack" >&2
+    echo "error: stats helper ${_helper} remains after repack (${_helper_hit})" >&2
     exit 1
   fi
 done

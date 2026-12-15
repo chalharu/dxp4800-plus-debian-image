@@ -133,11 +133,15 @@ smoke_samba_via_kdc() {
     shared="${work}/shared"
     kdcstate="${work}/kdcstate"
     mkdir -p "${shared}" "${kdcstate}"
-    chmod 700 "${kdcstate}"
+    # Throwaway smoke dirs: the KDC container runs as uid 1733, so the
+    # host-owned tmp dirs must be writable by it (production uses
+    # chown 1733:1733 0700 datasets instead).
+    chmod 777 "${shared}" "${kdcstate}"
     local realm="SMOKE.TEST" fqdn="nas.smoke.test" pass="Smoke-Test-Pass-9"
     printf 'ACCOUNT_smokeuser=%s\nUID_smokeuser=3999\nGROUP_smoke=3998\nGROUPS_smokeuser=smoke\n' \
         "${pass}" >"${work}/samba.env"
-    chmod 600 "${work}/samba.env"
+    # The KDC (uid 1733) and samba (root) containers both read this file.
+    chmod 644 "${work}/samba.env"
     cat >"${work}/krb5.conf" <<EOF
 [libdefaults]
 	default_realm = ${realm}
