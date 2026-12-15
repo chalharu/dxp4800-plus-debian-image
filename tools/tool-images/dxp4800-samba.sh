@@ -90,7 +90,7 @@ detect_network() {
 }
 
 write_smb_conf() {
-    mkdir -p "$(dirname "${SMB_CONF}")" "${STATE_DIR}/private" "${STATE_DIR}/lock" "${STATE_DIR}/cache"
+    mkdir -p "$(dirname "${SMB_CONF}")" "${STATE_DIR}/private" "${STATE_DIR}/lock" "${STATE_DIR}/cache" "${STATE_DIR}/ncalrpc"
     chmod 700 "${STATE_DIR}" "${STATE_DIR}/private"
     local include_line=""
     [[ -f "${SHARES_CONF}" ]] && include_line="include = ${SHARES_CONF}"
@@ -116,6 +116,7 @@ write_smb_conf() {
 	state directory = ${STATE_DIR}
 	cache directory = ${STATE_DIR}/cache
 	pid directory = ${STATE_DIR}
+	ncalrpc dir = ${STATE_DIR}/ncalrpc
 ${include_line}
 EOF
     chmod 600 "${SMB_CONF}"
@@ -438,6 +439,7 @@ smoke() {
         -e "s|^\\(\\s*lock directory\\s*=\\).*|\\1 ${BAD_STATE}/lock|" \
         -e "s|^\\(\\s*state directory\\s*=\\).*|\\1 ${BAD_STATE}|" \
         -e "s|^\\(\\s*cache directory\\s*=\\).*|\\1 ${BAD_STATE}/cache|" \
+        -e "s|^\\(\\s*ncalrpc dir\\s*=\\).*|\\1 ${BAD_STATE}/ncalrpc|" \
         -e "s|^\\(\\s*pid directory\\s*=\\).*|\\1 ${BAD_STATE}|" \
         "${SMB_CONF}" >"${BAD_CONF}"
     grep -q "dedicated keytab file = ${BAD_KEYTAB}" "${BAD_CONF}" \
@@ -446,6 +448,8 @@ smoke() {
         || die "smoke: bad conf does not use the throwaway port"
     grep -q "state directory = ${BAD_STATE}" "${BAD_CONF}" \
         || die "smoke: bad conf does not isolate the state directory"
+    grep -q "ncalrpc dir = ${BAD_STATE}/ncalrpc" "${BAD_CONF}" \
+        || die "smoke: bad conf does not isolate the ncalrpc directory"
     testparm -s "${BAD_CONF}" >/dev/null 2>&1 \
         || die "smoke: bad conf failed testparm"
     ( SMB_CONF="${BAD_CONF}" SMB_PORT="${BAD_PORT}" \
