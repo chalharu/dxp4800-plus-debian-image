@@ -431,6 +431,9 @@ smoke() {
     BAD_CONF="${tmp}/smb-bad.conf"
     BAD_STATE="${tmp}/bad-state"
     mkdir -p "${BAD_STATE}"
+    # testparm validates directory existence: create the bad subdirs up
+    # front exactly like write_smb_conf does for the good instance.
+    mkdir -p "${BAD_STATE}/private" "${BAD_STATE}/lock" "${BAD_STATE}/cache" "${BAD_STATE}/ncalrpc"
     # Derive the bad conf from the PROVEN good conf (same shares, only the
     # keytab file, the port and the isolated state dirs differ).
     sed -e "s|^\\(\\s*dedicated keytab file\\s*=\\).*|\\1 ${BAD_KEYTAB}|" \
