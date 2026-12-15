@@ -2957,8 +2957,9 @@ else
 fi
 # Review4 item-4: no python* package at all in the samba install set
 # (comments may name python3-samba as deliberately absent; only the RUN
-# install lines count).
-if grep -E '^\s*RUN ' tools/tool-images/dxp4800-samba.Containerfile | grep -qwE 'python3?(\.[0-9]+)?'; then
+# install lines count). Capture-then-grep, never a live pipe (SC2337).
+_run_lines="$(grep -E '^\s*RUN ' tools/tool-images/dxp4800-samba.Containerfile || true)"
+if grep -qwE 'python3?(\.[0-9]+)?' <<<"${_run_lines}"; then
     bad "samba image installs a python interpreter package (member must stay interpreter-free)"
 else
     ok "samba image installs no python interpreter package"

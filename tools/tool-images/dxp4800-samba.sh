@@ -360,6 +360,12 @@ smoke() {
         sleep 1
     done
     (( ok == 1 )) || { cat "${tmp}/smbd.log" >&2; die "smoke: smbd did not bind :${SMB_PORT} via run_member"; }
+    # Smoke-share ownership (smoke-only): the throwaway /srv/smoke-share
+    # starts root-owned but the share must be writable by smokeuser.
+    # Production shares live on operator-owned mounts; here the port bind
+    # above proves run_member already created the users, so chown now.
+    chown smokeuser:smoke /srv/smoke-share \
+        || die "smoke: chown /srv/smoke-share failed"
 
     local ok=0
     for _ in $(seq 1 30); do
