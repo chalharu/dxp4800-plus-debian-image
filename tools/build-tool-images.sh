@@ -435,7 +435,8 @@ EOF
     # (posix + krb, like the real service identities) whose keytab the
     # good keytab lacks — exported by the Heimdal side (the samba image
     # has no kadmin to make one itself).
-    "${BUILDER}" exec "${heimdal_name}" sh -c "ldapadd -x -D 'cn=admin,${suffix}' -w '${pass}' -H 'ldaps://${fqdn}:636/' <<'WRONGEOF' >/dev/null || exit 1
+    local wrong_out="" wrong_rc=0
+    wrong_out="$("${BUILDER}" exec "${heimdal_name}" sh -c "ldapadd -x -D 'cn=admin,${suffix}' -w '${pass}' -H 'ldaps://${fqdn}:636/' <<'WRONGEOF' 2>&1 || exit 1
 dn: uid=wrong,ou=people,${suffix}
 objectClass: top
 objectClass: person
@@ -459,8 +460,12 @@ krb5KeyVersionNumber: 0
 krb5KDCFlags: 126
 krb5MaxLife: 86400
 krb5MaxRenew: 604800
-WRONGEOF" >/dev/null 2>&1 \
-        || { echo "error: wrong-identity seed failed" >&2; return 1; }
+WRONGEOF" 2>&1)" || wrong_rc=$?
+    if (( wrong_rc != 0 )); then
+        printf '%s\n' "${wrong_out}" >&2
+        echo "error: wrong-identity seed failed (rc=${wrong_rc})" >&2
+        return 1
+    fi
     "${BUILDER}" exec "${heimdal_name}" kadmin.heimdal -l passwd --random-key "cifs/wrong.smoke.test@${realm}" >/dev/null 2>&1 \
         || { echo "error: Heimdal failed to key the wrong-service identity" >&2; return 1; }
     "${BUILDER}" exec "${heimdal_name}" kadmin.heimdal -l ext --keytab=/keytab/nas.bad "cifs/wrong.smoke.test@${realm}" >/dev/null 2>&1 \
