@@ -415,12 +415,19 @@ smoke() {
     # No WARN skip: BAD_KEYTAB is required above.
     BAD_PORT=$(( SMB_PORT + 1 ))
     BAD_CONF="${tmp}/smb-bad.conf"
-    _SAVE_CONF="${SMB_CONF}" _SAVE_KEYTAB="${KEYTAB}" _SAVE_PORT="${SMB_PORT}"
-    SMB_CONF="${BAD_CONF}" KEYTAB="${BAD_KEYTAB}" SMB_PORT="${BAD_PORT}"
-    write_smb_conf
-    SMB_CONF="${_SAVE_CONF}" KEYTAB="${_SAVE_KEYTAB}" SMB_PORT="${_SAVE_PORT}"
+    # Derive the bad conf from the PROVEN good conf (run_member wrote and
+    # testparm-checked it): same shares, only the keytab file and the port
+    # differ. No write_smb_conf re-entry here (its WANT_* inputs live in
+    # the run_member subshell and must not be duplicated).
+    sed -e "s|^\(\s*dedicated keytab file\s*=\).*|\1 ${BAD_KEYTAB}|" \
+        -e "s|^\(\s*smb ports\s*=\).*|\1 ${BAD_PORT}|" \
+        "${SMB_CONF}" >"${BAD_CONF}"
     grep -q "dedicated keytab file = ${BAD_KEYTAB}" "${BAD_CONF}" \
         || die "smoke: bad conf does not point at the wrong-service keytab"
+    grep -q "smb ports = ${BAD_PORT}" "${BAD_CONF}" \
+        || die "smoke: bad conf does not use the throwaway port"
+    testparm -s "${BAD_CONF}" >/dev/null 2>&1 \
+        || die "smoke: bad conf failed testparm"
     ( smbd -s "${BAD_CONF}" --foreground --no-process-group --debug-stdout >"${tmp}/smbd-bad.log" 2>&1 & echo $! >"${tmp}/smbd-bad.pid" )
     bad_pid="$(cat "${tmp}/smbd-bad.pid")"
     [[ "${bad_pid}" =~ ^[0-9]+$ ]] || die "smoke: could not track the bad-keytab smbd"
