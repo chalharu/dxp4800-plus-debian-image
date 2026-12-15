@@ -42,7 +42,7 @@ MKEY_FILE="${STATE_DIR}/m-key"
 SECRET_FILE="${STATE_DIR}/kdc-ldap-secret"
 KRB5_CONF="${DXP4800_KRB5_CONF:-/etc/krb5.conf}"
 INIT_CONF="${STATE_DIR}/krb5-init.conf"
-LDAP_CONF="${DXP4800_LDAP_CONF:-/etc/ldap/ldap.conf}"
+LDAP_CONF="${DXP4800_LDAP_CONF:-}"
 META="${STATE_DIR}/dxp4800-heimdal.env"
 KEYTAB="${DXP4800_HEIMDAL_KEYTAB:-/keytab/nas.keytab}"
 SECRETS_FILE="${DXP4800_HEIMDAL_SECRETS_FILE:-/run/secrets/heimdal.env}"
@@ -153,12 +153,18 @@ EOF
 }
 
 write_ldap_conf() {
-    mkdir -p "$(dirname "${LDAP_CONF}")"
-    cat >"${LDAP_CONF}" <<EOF
+    # OpenLDAP client defaults for this host's directory traffic (KDC
+    # hdb-ldap bind, ldappasswd, ldapsearch): demand-verified TLS with
+    # the site CA. Lives in the state volume (0600-owned by the service
+    # uid): /etc/ldap is not writable non-root and must not be assumed.
+    local target="${LDAP_CONF:-${STATE_DIR}/ldap.conf}"
+    mkdir -p "$(dirname "${target}")"
+    cat >"${target}" <<EOF
 TLS_CACERT ${CA_FILE}
 TLS_REQCERT demand
 EOF
-    chmod 644 "${LDAP_CONF}"
+    chmod 644 "${target}"
+    export LDAPCONF="${target}"
 }
 
 ldap_uri() { printf 'ldaps://%s:636/' "${server_fqdn}"; }
@@ -178,8 +184,7 @@ ldap_wait() {
 ensure_mkey() {
     if [[ ! -s "${MKEY_FILE}" ]]; then
         log "creating KDC master key (kstash --random-key)"
-        kstash --random-key -k "${MKEY_FILE}" >/dev/null \
-            || die "kstash failed (state ${STATE_DIR})"
+        kstash --random-key -k "${MKEY_FILE}" >/dev/null || die "kstash failed (state ${STATE_DIR})"
     fi
     # Group-shared 0640 with the LDAP uid (supplementary group 1734 in
     # this image): smbk5pwd reads it, nobody else can.
