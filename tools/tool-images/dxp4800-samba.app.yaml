@@ -147,8 +147,7 @@ privileges:
   - grant: capability CHOWN
     reason: groupadd/useradd reconcile dynamic accounts at startup (measured - /etc/gshadow fails without it)
   - grant: capability DAC_OVERRIDE
-    reason: read the 0600 KDC-owned samba.env (measured - pod smoke failed
-      loud without it; DropCapability=ALL drops root's implicit bypass)
+    reason: read the 0600 KDC-owned samba.env (measured - pod smoke fails loud without it)
   - grant: capability NET_ADMIN
     reason: wsdd2 multicast discovery only; SMB/Kerberos work without it
   - grant: the state volume holds passdb/tdbsam
