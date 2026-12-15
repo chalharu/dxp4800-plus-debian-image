@@ -3537,6 +3537,7 @@ else
         # with a stale 1 GiB margin must FAIL the same gate (the gate
         # executes the copy's expressions, so a doc regression is caught).
         DOC_MUT="$(mktemp)"
+        # shellcheck disable=SC2016 # the \$(( )): the dollars are sed-pattern text (match literal $ in the doc), not shell expansion
         sed -E 's/MARGIN_SECTORS=\$\(\(\s*[0-9*]+\s*\)\)/MARGIN_SECTORS=$(( 2048*1024 ))/' docs/disk-replace.md > "${DOC_MUT}"
         MUT_MARGIN_EXPR="$(grep -oE 'MARGIN_SECTORS=\$\(\(\s*[0-9*]+\s*\)\)' "${DOC_MUT}" | head -n 1 | grep -oE '[0-9*]+' | head -n 1)"
         MUT_END_EXPR="$(grep -E '^END=\$\(\(' "${DOC_MUT}" | head -n 1 | sed -E 's/^END=//')"
@@ -3569,6 +3570,7 @@ check_grep tools/tool-images/dxp4800-samba.sh 'parameter-name.*dedicated keytab 
 check_grep tools/tool-images/dxp4800-kdc.sh 'is not readable by uid' "KDC parse_secrets fails loud on unreadable secrets"
 # KDC: production 644 export (no smoke-only chmod in the samba pod path).
 check_grep tools/tool-images/dxp4800-kdc.sh 'Production perms: 0644' "KDC exports the service keytab with production perms"
+# shellcheck disable=SC2016 # the "${shared}" is literal file text being searched, not a shell variable to expand
 if grep -q 'chmod 644 "${shared}/nas.keytab"' tools/build-tool-images.sh; then
     bad "smoke-only keytab chmod still present (production perms must travel)"
 else

@@ -1459,9 +1459,7 @@ fn converge_apply(
         // notification, never a masking re-stage).
         if cleared_hold {
             fail!(
-                &format!(
-                    "declared mountpoint(s) absent from the running slot after reboot (post-reboot bake missing; refusing success over an unbaked slot)"
-                ),
+                "declared mountpoint(s) absent from the running slot after reboot (post-reboot bake missing; refusing success over an unbaked slot)",
                 "dxp4800 converge failed (mountpoint skeleton)"
             );
         }
