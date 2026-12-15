@@ -5087,6 +5087,351 @@ fn ntlm_opt_out_to_disabled_sends_no_enable_mail() {
 }
 
 #[test]
+fn ntlm_disable_app_sends_no_enable_mail() {
+    // Review7 item-2: the dedicated "NTLM enabled" mail requires the samba
+    // app to be ENABLED. Flipping enabled true->false while ntlmv2-only
+    // stays set is an opt-out (no SMB served at all), never an opt-in: no
+    // enable mail, no ntlm_notify, retry marker cleared.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let sender = notify_stub(&fx);
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_NOTIFY_SEND".into(),
+        sender.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "ntlmv2-only",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "share_host_path": "/mnt/tank/share",
+            "share_guest_path": "/mnt/share",
+            "share_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.calls().contains("NTLM enabled"),
+        "opt-in must notify once: {}",
+        fx.calls()
+    );
+    // Disable the app, keeping ntlmv2-only in params. No enable mail.
+    doc["apps"][2]["enabled"] = json!(false);
+    let config2 = fx.write_config(&doc);
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    assert!(
+        !fx.calls().contains("NTLM enabled") && !fx.calls().contains("NTLM opt-in"),
+        "disabling the app with ntlmv2-only kept must not send the enable mail: {}",
+        fx.calls()
+    );
+    let rec2 = latest_receipt(&fx.state, "converge-*.json");
+    assert_eq!(rec2["samba_ntlm_auth"], json!("ntlmv2-only"), "{rec2}");
+    assert!(
+        rec2.get("ntlm_notify").is_none(),
+        "disabled app must record no ntlm_notify: {rec2}"
+    );
+    assert!(
+        !rec2
+            .get("notes")
+            .and_then(Value::as_array)
+            .map(|l| l
+                .iter()
+                .any(|n| n.as_str().unwrap_or("").contains("NTLM enabled")))
+            .unwrap_or(false),
+        "disabled app must carry no NTLM enabled note: {rec2}"
+    );
+    assert!(
+        !fx.state.join("ntlm-notify-failed.json").is_file(),
+        "disabled app must clear the retry marker"
+    );
+}
+
+#[test]
+fn secret_ownership_correct_or_loud() {
+    // Review7 item-3: a generated secret must be owned by its service uid
+    // (borg 1730) with mode 0600 — read back from the REAL file, never
+    // just the APP_SECRET_UID table. A failed chown is loud (no silent
+    // wrong-owned secret), including on same-fingerprint reuse (repair or
+    // loud fail). Root proves the correct file; non-root proves the loud
+    // refusal (production runs as root, so the refusal is the dev/test
+    // posture, never a masked success).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"][1]["enabled"] = json!(true);
+    doc["apps"][1]["secrets_ref"] = json!("secrets/borg.sops.yaml");
+    std::fs::write(fx.user.join("secrets/borg.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let config = fx.write_config(&doc);
+    let euid_root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false);
+    if euid_root {
+        let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        let gen_dir: PathBuf = std::fs::read_link(fx.system.join("current")).unwrap();
+        let secret = fx.system.join(&gen_dir).join("secrets/borg.env");
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(&secret).unwrap();
+        assert_eq!(m.uid(), 1730, "real borg secret owner is the service uid");
+        assert_eq!(m.mode() & 0o777, 0o600, "real borg secret mode stays 0600");
+        // Same-fingerprint reuse repairs a corrupted owner: corrupt the
+        // owner, drop the `current` link (defeats the fast path without
+        // changing the declaration), and re-run.
+        use std::os::unix::fs::chown;
+        chown(&secret, Some(0), Some(0)).unwrap();
+        std::fs::remove_file(fx.system.join("current")).unwrap();
+        let (code2, stdout2, stderr2) = fx.run_converge(&config, &[]);
+        assert_eq!(code2, 0, "{stdout2}{stderr2}");
+        let gen_dir2: PathBuf = std::fs::read_link(fx.system.join("current")).unwrap();
+        assert_eq!(gen_dir, gen_dir2, "reuse keeps the same generation dir");
+        let m2 = std::fs::metadata(fx.system.join(&gen_dir2).join("secrets/borg.env")).unwrap();
+        assert_eq!(m2.uid(), 1730, "reuse repaired the corrupted owner");
+        assert_eq!(m2.mode() & 0o777, 0o600, "reuse kept mode 0600");
+    } else {
+        let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+        assert_ne!(
+            code, 0,
+            "non-root staging without chown privilege must fail loud, never stage a wrong-owned secret: {stdout}{stderr}"
+        );
+        let body = format!("{stdout}{stderr}");
+        assert!(
+            body.contains("chown") && body.contains("1730"),
+            "refusal must name the failed chown and the wanted uid: {body}"
+        );
+        // The render happened first (sops decrypt ran): the failure is
+        // the ownership gate, not a missing render.
+        assert!(
+            fx.calls().contains("sops "),
+            "sops must have run before the ownership refusal: {}",
+            fx.calls()
+        );
+    }
+}
+
+#[test]
+fn kdc_alone_renders_shared_samba_env() {
+    // Review7 item-4: a lone KDC (samba disabled) renders the SHARED
+    // samba.env — never a kdc.env — and refuses loud without the samba
+    // secrets_ref. Root asserts the real file (owner 1733, mode 0600, no
+    // kdc.env); non-root asserts the loud ownership refusal (which proves
+    // the render passed the kdc validation first).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "kdc",
+        "image": format!("ghcr.io/chalharu/dxp4800-kdc@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "server_fqdn": "nas.home.arpa",
+            "state_host_path": "/mnt/tank/appdata/krb5kdc",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5"
+        },
+        "secrets_ref": "secrets/samba.sops.yaml"
+    }));
+    std::fs::write(fx.user.join("secrets/samba.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let config = fx.write_config(&doc);
+    let euid_root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false);
+    if euid_root {
+        let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        let gen_dir: PathBuf = std::fs::read_link(fx.system.join("current")).unwrap();
+        let base = fx.system.join(&gen_dir);
+        assert!(
+            !base.join("secrets/kdc.env").is_file(),
+            "the KDC must never own a kdc.env"
+        );
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(base.join("secrets/samba.env")).unwrap();
+        assert_eq!(m.uid(), 1733, "shared samba.env is owned by the KDC uid");
+        assert_eq!(m.mode() & 0o777, 0o600, "shared samba.env mode stays 0600");
+    } else {
+        let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+        assert_ne!(code, 0, "non-root staging must fail loud: {stdout}{stderr}");
+        let body = format!("{stdout}{stderr}");
+        assert!(
+            body.contains("chown") && body.contains("1733"),
+            "refusal must name the failed chown and the KDC uid (render passed kdc validation): {body}"
+        );
+    }
+}
+
+#[test]
+fn kdc_without_secrets_ref_fails_loud() {
+    // Review7 item-4: a KDC with no account material must fail loud here,
+    // never start a realm with zero principals. Hermetic for every uid
+    // (no staging is reached).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "kdc",
+        "image": format!("ghcr.io/chalharu/dxp4800-kdc@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "server_fqdn": "nas.home.arpa",
+            "state_host_path": "/mnt/tank/appdata/krb5kdc",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5"
+        }
+    }));
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_ne!(
+        code, 0,
+        "kdc without account material must fail loud: {stdout}{stderr}"
+    );
+    let body = format!("{stdout}{stderr}");
+    assert!(
+        body.contains("secrets/samba.env"),
+        "refusal must name the missing shared secret: {body}"
+    );
+}
+
+/// Review7 item-1 helper: a hermetic fixture whose update-slot entrypoint
+/// forwards converge's environment untouched into the REAL
+/// updater/update.sh (whole file, real mode, storage layer stubbed) and
+/// reports the slot root. The slot tarball is scaffolding (block layer),
+/// never the value under test.
+fn hn_chain_fixture() -> Fixture {
+    let fx = Fixture::new();
+    let real_update = concat!(env!("CARGO_MANIFEST_DIR"), "/../../updater/update.sh");
+    assert!(
+        Path::new(real_update).is_file(),
+        "real updater missing: {real_update}"
+    );
+    let chain_tmp = fx.tmp.join("hn-chain");
+    let stubbin = chain_tmp.join("stubbin");
+    let work = chain_tmp.join("work");
+    std::fs::create_dir_all(&stubbin).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    // Storage-layer stubs only (block/btrfs/ESP virtualization). The
+    // hostname logic itself always runs from the real update.sh file.
+    std::fs::write(
+        stubbin.join("btrfs"),
+        "#!/usr/bin/env bash\nif [[ \"$1\" == \"subvolume\" && \"$2\" == \"create\" ]]; then mkdir -p \"$3\"; exit 0; fi\nif [[ \"$1\" == \"subvolume\" && \"$2\" == \"delete\" ]]; then rm -rf \"$3\"; exit 0; fi\nif [[ \"$1\" == \"property\" && \"$2\" == \"set\" ]]; then exit 0; fi\nif [[ \"$1\" == \"property\" && \"$2\" == \"get\" ]]; then echo \"$4 ro=true\"; exit 0; fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        stubbin.join("mount"),
+        "#!/usr/bin/env bash\nmkdir -p \"${@: -1}\"\n",
+    )
+    .unwrap();
+    for name in ["umount", "findmnt", "blkid"] {
+        let body = if name == "blkid" {
+            "#!/usr/bin/env bash\necho btrfs\n"
+        } else {
+            "#!/usr/bin/env bash\nexit 0\n"
+        };
+        std::fs::write(stubbin.join(name), body).unwrap();
+    }
+    use std::os::unix::fs::PermissionsExt;
+    for entry in std::fs::read_dir(&stubbin).unwrap() {
+        let p = entry.unwrap().path();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let wrapper = fx.bin.join("update-slot");
+    let wrapper_body = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\nCALLS={calls}\nSTUBBIN={stubbin}\nWORK={work}\nREAL_UPDATE={real}\necho \"update-slot $@\" >>\"$CALLS\"\necho \"DEPLOY_ENV TIMEZONE=${{TIMEZONE-unset}} MOUNTPOINT_DIRS=${{MOUNTPOINT_DIRS-unset}} DXP4800_SITE_HOSTNAME=${{DXP4800_SITE_HOSTNAME-unset}} HOSTNAME=${{HOSTNAME-unset}}\" >>\"$CALLS\"\nR=\"$WORK/root\"\nmkdir -p \"$R/etc\" \"$R/boot/EFI/Linux\" \"$R/usr/share/zoneinfo/Asia\" \"$WORK/esp/EFI/Linux\"\nprintf 'LABEL=dxp4800-root / btrfs defaults 0 0\\n' > \"$R/etc/fstab\"\nprintf 'dxp4800\\n' > \"$R/etc/hostname\"\nprintf '127.0.0.1 localhost\\n127.0.1.1 dxp4800\\n' > \"$R/etc/hosts\"\nprintf 'kernel' > \"$R/boot/vmlinuz-test\"\nprintf 'initrd' > \"$R/boot/initrd.img-test\"\nprintf 'UKI-BYTES' > \"$R/boot/EFI/Linux/dxp4800-slot-a.efi\"\n: > \"$R/usr/share/zoneinfo/Asia/Tokyo\"\ntar -cf \"$WORK/slot.tar\" -C \"$R\" etc boot usr\nHEX=\"$(sha256sum \"$WORK/slot.tar\" | awk '{{print $1}}')\"\nexport TMPDIR=\"$WORK/tmp\"\nmkdir -p \"$TMPDIR\"\nexport PATH=\"$STUBBIN:/usr/bin:/bin\"\nbash \"$REAL_UPDATE\" --slot a --image \"$WORK/slot.tar\" --sha256 \"$HEX\" --root-dev /dev/fake-root --esp \"$WORK/esp\" --yes >>\"$CALLS\" 2>&1\nMNT=\"$(ls -d \"$TMPDIR\"/update-slot-top-* 2>/dev/null | head -n 1)\"\necho \"HN_CHAIN_SLOT_ROOT=${{MNT}}/@slot-a\" >>\"$CALLS\"\n",
+        calls = fx.calls.to_string_lossy(),
+        stubbin = stubbin.to_string_lossy(),
+        work = work.to_string_lossy(),
+        real = real_update,
+    );
+    std::fs::write(&wrapper, wrapper_body).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fx
+}
+
+/// One hermetic chain run: fresh declaration -> real converge binary ->
+/// real update.sh -> slot bytes read back. Returns (hostname file, hosts
+/// file). The declaration value is the only input that varies.
+fn hn_chain_run(hostname: &str) -> (String, String) {
+    let fx = hn_chain_fixture();
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.12".into());
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.99");
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    // Ambient HOSTNAME differs from the declaration on purpose.
+    env.insert("HOSTNAME".into(), "rescue99".into());
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.99");
+    doc["system"]["hostname"] = json!(hostname);
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "hostname={hostname}: {stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        calls.contains(&format!("DXP4800_SITE_HOSTNAME={hostname}")),
+        "converge must forward the declaration, not the ambient name:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}\nCALLS:\n{calls}"
+    );
+    let root = calls
+        .lines()
+        .filter_map(|l| l.strip_prefix("HN_CHAIN_SLOT_ROOT="))
+        .next_back()
+        .expect("wrapper must report the slot root")
+        .to_string();
+    let slot = PathBuf::from(&root);
+    let baked = std::fs::read_to_string(slot.join("etc/hostname")).unwrap();
+    assert_eq!(
+        baked,
+        format!("{hostname}\n"),
+        "slot bytes must be the declaration"
+    );
+    assert!(
+        !baked.contains("rescue99"),
+        "ambient HOSTNAME must never be baked: {baked}"
+    );
+    let hosts = std::fs::read_to_string(slot.join("etc/hosts")).unwrap();
+    assert!(
+        hosts.contains(hostname) && !hosts.contains("rescue99"),
+        "slot hosts must track the declaration, never the ambient name: {hosts}"
+    );
+    (baked, hosts)
+}
+
+#[test]
+fn hostname_single_chain_converge_to_slot() {
+    // Review7 item-1: ONE hermetic chain per run — declaration (mutated on
+    // the declaration side only) -> real converge binary -> the REAL
+    // updater/update.sh (whole file, real mode, storage layer stubbed) ->
+    // slot /etc/hostname read back. No declaration grep, no hand-exported
+    // env, no line-number-extracted block. An ambient HOSTNAME with a
+    // different value must never be baked. Each hostname gets a FRESH
+    // fixture: a staged deploy legitimately holds (no re-fetch), so the
+    // mutation proof compares two independent chains.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (baked207, _) = hn_chain_run("nas207");
+    let (baked208, _) = hn_chain_run("nas208");
+    assert_ne!(
+        baked207, baked208,
+        "declaration-side mutation must land as different slot bytes"
+    );
+}
+
+#[test]
 fn samba_secret_is_owned_by_kdc_uid() {
     // Review6 item-3: the generated samba.env must be readable by the KDC
     // uid 1733 (non-root). The ownership table is the contract; the file
@@ -5343,20 +5688,20 @@ fn unpinned_base_warns() {
 
 #[test]
 fn sops_decrypt_uses_fixed_age_key() {
+    // The decryptor must use the fixed age-key file (never ambient keys).
+    // Notify-only here: app secrets chown is proven (loud or correct) by
+    // the dedicated ownership test, so this cell stays hermetic for every
+    // uid by decrypting only the notify envelope.
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
-    let mut doc = base_doc();
-    doc["apps"][1]["enabled"] = json!(true);
-    doc["apps"][1]["secrets_ref"] = json!("secrets/borg.sops.yaml");
-    std::fs::write(fx.user.join("secrets/borg.sops.yaml"), "ENC[DUMMY]\n").unwrap();
-    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&base_doc()), &[]);
     assert_eq!(code, 0, "{stdout}{stderr}");
     let calls = fx.calls();
     let key_lines: Vec<&str> = calls
         .lines()
         .filter(|l| l.starts_with("SOPS_AGE_KEY_FILE="))
         .collect();
-    assert_eq!(key_lines.len(), 2, "{calls}");
+    assert_eq!(key_lines.len(), 1, "{calls}");
     let want = format!(
         "SOPS_AGE_KEY_FILE={}/secrets/age-key.txt",
         fx.user.to_string_lossy()

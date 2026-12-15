@@ -122,7 +122,8 @@ or GPO.
   to start while the keytab is missing.
 - Kerberos is the only SMB authentication by default
   (`ntlm_auth: disabled`). Clients need the realm in `/etc/krb5.conf`
-  and a TGT (`kinit`); macOS must be AD-bound or kinit'd. iOS Files.app
+  and a TGT (`kinit`); macOS joins no domain in this design (standalone
+  member — `kinit` only). iOS Files.app
   and non-joined Windows need `ntlm_auth: ntlmv2-only` explicitly.
   NTLMv1 is never accepted.
 - Back up BOTH `state_host_path` volumes (realm DB/master key and Samba

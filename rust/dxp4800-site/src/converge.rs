@@ -1432,17 +1432,10 @@ fn converge_apply(
     // Review5 item-4: a failed NTLM opt-in notification must be retried
     // even with no changes, so the fast path stays off while the retry
     // marker is armed (disabled posture never arms it).
-    let ntlm_resend_due = data
-        .get("apps")
-        .and_then(Value::as_array)
-        .iter()
-        .flat_map(|l| l.iter())
-        .find(|a| a.get("name").and_then(Value::as_str) == Some("samba"))
-        .and_then(|a| a.get("params"))
-        .and_then(|p| p.get("ntlm_auth"))
-        .and_then(Value::as_str)
-        .unwrap_or("disabled")
-        != "disabled"
+    // Review7 item-2: the retry is for the enabled opt-in only; a
+    // disabled app never resends.
+    let ntlm_resend_due = base::samba_enabled(data)
+        && base::samba_ntlm_auth(data) != "disabled"
         && paths.state_dir.join(NTLM_NOTIFY_FAILED_FILE).is_file();
     if last_decl_sha.as_deref() == Some(yaml_sha)
         && changed.is_empty()

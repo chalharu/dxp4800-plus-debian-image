@@ -188,13 +188,22 @@ curl -fsSL -o "${ZFS_PACKAGES_GZ}" \
 # index fails closed before any stanza is trusted.
 curl -fsSL -o "${ZFS_INRELEASE}" \
   "https://snapshot.debian.org/archive/debian/${ZFS_SNAP}/dists/trixie/InRelease"
-# Review6 item-5: InRelease authenticity (signature presence + keyring
-# verification when available). The snapshot timestamp itself is the repo
-# pin (builder/version.conf SNAPSHOT_DATE/TIME); the index must be a
-# clearsigned document carrying that date, and the Packages.gz hash must
+# Review7 item-5: the fetched index must equal the repo-internal pin
+# (builder/version.conf ZFS_INRELEASE_SHA256) before anything is trusted
+# from it — not just self-consistent with the file itself. A snapshot
+# archive is immutable, so a mismatch is a transport/proxy corruption
+# (or a wrong timestamp) and fails closed here.
+: "${ZFS_INRELEASE_SHA256:?ZFS_INRELEASE_SHA256 must be set in version.conf}"
+echo "${ZFS_INRELEASE_SHA256}  ${ZFS_INRELEASE}" | sha256sum -c - \
+  || { echo "error: snapshot InRelease SHA256 mismatch (want the version.conf pin)" >&2; exit 1; }
+echo "snapshot InRelease matches the version.conf SHA256 pin"
+# Review6 item-5: InRelease authenticity (repo pin + signature presence +
+# keyring verification when available). The snapshot timestamp and the
+# ZFS_INRELEASE_SHA256 pin above are the repo anchors; the index must be
+# a clearsigned document carrying that date, and the Packages.gz hash must
 # match it. When the Debian archive keyring is present, verify the
-# clearsign for real; otherwise the signature-block presence + hash match
-# is the recorded check (transport is HTTPS to snapshot.debian.org).
+# clearsign for real; otherwise the signature-block presence + pinned-hash
+# match is the recorded check (transport is HTTPS to snapshot.debian.org).
 grep -q "BEGIN PGP SIGNATURE" "${ZFS_INRELEASE}" \
   || { echo "error: snapshot InRelease lacks a PGP signature block" >&2; exit 1; }
 if command -v gpgv >/dev/null 2>&1 && [[ -f /usr/share/keyrings/debian-archive-keyring.gpg ]]; then

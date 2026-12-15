@@ -161,6 +161,12 @@ load_secrets() {
         load_secrets_line "${line%%=*}" "${line#*=}"
     done <"${envfile}"
     rm -f "${envfile}"
+    # Review7 item-4: zero accounts (empty file plus no ACCOUNT_ in the
+    # environment) is a loud failure — starting with no users would serve
+    # empty shares as success.
+    if (( ${#ACCOUNTS[@]} == 0 )); then
+        die "no accounts: ${SECRETS_FILE} and the environment hold no ACCOUNT_ entries (refusing to serve empty shares)"
+    fi
 }
 
 canonical_secrets() {
@@ -424,6 +430,14 @@ smoke() {
         die "smoke: run_member SUCCEEDED with an empty keytab (must be loud)"
     fi
     log "smoke: empty keytab refused (loud failure proven)"
+    # Review7 item-4: zero accounts (empty secrets file, no ACCOUNT_ in the
+    # environment) refuses loud through run_member正経路 — the good keytab
+    # stays mounted so the failure is attributable to the accounts.
+    : >"${tmp}/samba.env.empty"
+    if (SECRETS_FILE="${tmp}/samba.env.empty" run_member) >/dev/null 2>&1; then
+        die "smoke: run_member SUCCEEDED with zero accounts (must be loud)"
+    fi
+    log "smoke: zero-account secrets refused loud (loud failure proven)"
 
     # Wrong-service cell: AUTHENTICATION failure proof (not a klist
     # listing check). Start the run_member正経路 a second time on a
@@ -438,6 +452,9 @@ smoke() {
     # state/lock/pid dirs are isolated, the port is bind-polled, and the
     # verdict requires NT_STATUS + log evidence (never any non-zero exit
     # or any smbclient failure).
+    # Review7 item-5: the effective testparm read-back moved AFTER the
+    # start (both branches), and the server-log patterns dropped the
+    # broad `auth|logon|session setup` alternatives.
     BAD_PORT=$(( SMB_PORT + 1 ))
     BAD_CONF="${tmp}/smb-bad.conf"
     BAD_STATE="${tmp}/bad-state"
@@ -466,16 +483,6 @@ smoke() {
         || die "smoke: bad conf does not isolate the ncalrpc directory"
     testparm -s "${BAD_CONF}" >/dev/null 2>&1 \
         || die "smoke: bad conf failed testparm"
-    # Review6 item-2: read-back of the effective settings (not just the
-    # file bytes): the bad instance must effectively serve the
-    # wrong-service keytab on the throwaway port. A sed that silently
-    # missed would still pass a byte grep on a continuation line.
-    _bad_eff_keytab="$(testparm -s "${BAD_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
-    [[ "${_bad_eff_keytab}" == "${BAD_KEYTAB}" ]] \
-        || die "smoke: bad conf effective keytab is '${_bad_eff_keytab}' (want ${BAD_KEYTAB})"
-    _bad_eff_port="$(testparm -s "${BAD_CONF}" --parameter-name "smb ports" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
-    [[ "${_bad_eff_port}" == "${BAD_PORT}" ]] \
-        || die "smoke: bad conf effective smb ports is '${_bad_eff_port}' (want ${BAD_PORT})"
     # Counterfactual anchor: the wrong-service keytab must NOT carry the
     # good cifs/fqdn (otherwise the NT_STATUS failure below could come
     # from the isolated passdb, not the keytab). The good keytab carries
@@ -509,6 +516,18 @@ smoke() {
             wait "${bad_pid}" 2>/dev/null || true
             die "smoke: bad smbd cmdline lacks '-s ${BAD_CONF}' (bad conf never reached smbd)"
         fi
+        # Review7 item-5: effective read-back AFTER startup (not just the
+        # file bytes before it): the RUNNING instance must effectively
+        # serve the wrong-service keytab on the throwaway port. A sed that
+        # silently missed would still pass a byte grep on a continuation
+        # line, and a pre-start read-back would not prove the live server.
+        _bad_eff_keytab="$(testparm -s "${BAD_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+        [[ "${_bad_eff_keytab}" == "${BAD_KEYTAB}" ]] \
+            || { kill -KILL "${bad_pid}" 2>/dev/null || true; wait "${bad_pid}" 2>/dev/null || true; die "smoke: live bad conf effective keytab is '${_bad_eff_keytab}' (want ${BAD_KEYTAB})"; }
+        _bad_eff_port="$(testparm -s "${BAD_CONF}" --parameter-name "smb ports" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+        [[ "${_bad_eff_port}" == "${BAD_PORT}" ]] \
+            || { kill -KILL "${bad_pid}" 2>/dev/null || true; wait "${bad_pid}" 2>/dev/null || true; die "smoke: live bad conf effective smb ports is '${_bad_eff_port}' (want ${BAD_PORT})"; }
+        log "smoke: bad conf effective settings read back from the running instance"
         # Bound despite the wrong keytab: the session itself must fail
         # with Kerberos auth evidence (never any transport failure).
         if smbclient -k -p "${BAD_PORT}" -s "${BAD_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/badkt.out" 2>&1; then
@@ -528,9 +547,11 @@ smoke() {
             die "smoke: wrong-service smbclient hit a transport error, not an auth refusal (got: ${bad_out:0:300})"
         fi
         bad_log="$(cat "${tmp}/smbd-bad.log" 2>/dev/null || true)"
-        # Review6 item-2: bound-branch server evidence is limited to
-        # auth-caused lines (never a generic fail/denied/error word).
-        if ! grep -qiE 'NT_STATUS|kerberos|krb5|keytab|spnego|auth|logon|session setup|KDC|cifs/' <<<"${bad_log}"; then
+        # Review7 item-5: bound-branch server evidence is limited to
+        # keytab/Kerberos-caused lines (never a generic fail/denied/error
+        # word, and never the broad `auth|logon|session setup` which would
+        # also match unrelated authentication chatter).
+        if ! grep -qiE 'NT_STATUS|kerberos|krb5|keytab|spnego|KDC|cifs/' <<<"${bad_log}"; then
             kill -KILL "${bad_pid}" 2>/dev/null || true
             wait "${bad_pid}" 2>/dev/null || true
             die "smoke: bad smbd log carries no server-side auth-failure evidence"
@@ -549,14 +570,20 @@ smoke() {
         [[ "${bad_rc}" -ne 0 ]] \
             || die "smoke: wrong-service run_member exited 0 without binding (must fail loud)"
         bad_log="$(cat "${tmp}/smbd-bad.log" 2>/dev/null || true)"
-        # Review6 item-2: startup-exit evidence is limited to
-        # keytab/auth-caused lines (never a generic fail/denied/error or
-        # bind/port word that would pass an unrelated crash).
-        if ! grep -qiE 'keytab|kerberos|krb5|NT_STATUS|spnego|auth|logon|session setup|KDC|cifs/' <<<"${bad_log}"; then
-            die "smoke: bad smbd log carries no keytab/auth-failure evidence"
+        # Review7 item-5: startup-exit evidence names the keytab/Kerberos
+        # cause (never a generic fail/denied/error or bind/port word that
+        # would pass an unrelated crash, and never the broad
+        # `auth|logon|session setup`).
+        if ! grep -qiE 'keytab|kerberos|krb5|NT_STATUS|spnego|KDC|cifs/' <<<"${bad_log}"; then
+            die "smoke: bad smbd log carries no keytab/Kerberos-failure evidence"
         fi
+        # The dead instance was started with this conf: read back what it
+        # effectively served (post-startup read-back, same gate as the
+        # bound branch).
+        _bad_eff_keytab="$(testparm -s "${BAD_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+        [[ "${_bad_eff_keytab}" == "${BAD_KEYTAB}" ]] \
+            || die "smoke: dead bad conf effective keytab is '${_bad_eff_keytab}' (want ${BAD_KEYTAB})"
         log "smoke: wrong-service keytab refused at startup (rc=${bad_rc}, keytab/auth log evidence proven)"
-        log "smoke: wrong-service keytab refused at startup (rc=${bad_rc}, log evidence proven)"
     fi
     # Restore proof: the untouched good run_member instance still
     # authenticates after the wrong-service failure.

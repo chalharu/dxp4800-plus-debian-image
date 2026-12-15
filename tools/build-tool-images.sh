@@ -140,8 +140,19 @@ smoke_samba_via_kdc() {
     local realm="SMOKE.TEST" fqdn="nas.smoke.test" pass="Smoke-Test-Pass-9"
     printf 'ACCOUNT_smokeuser=%s\nUID_smokeuser=3999\nGROUP_smoke=3998\nGROUPS_smokeuser=smoke\n' \
         "${pass}" >"${work}/samba.env"
-    # The KDC (uid 1733) and samba (root) containers both read this file.
-    chmod 644 "${work}/samba.env"
+    # Review7 item-3: production ownership/perms (1733:0600), never a
+    # smoke-only chmod 644. The script runs under sudo in CI (and the
+    # operator runs it privileged), so the chown must succeed: a failure
+    # is loud. KDC (uid 1733) reads it as owner; samba (root) reads it
+    # regardless of mode.
+    chown 1733:1733 "${work}/samba.env" \
+        || { echo "error: chown 1733:1733 ${work}/samba.env failed" >&2; return 1; }
+    chmod 600 "${work}/samba.env" \
+        || { echo "error: chmod 600 ${work}/samba.env failed" >&2; return 1; }
+    _senv_owner="$(stat -c '%u:%a' "${work}/samba.env" 2>/dev/null || echo '?')"
+    [[ "${_senv_owner}" == "1733:600" ]] \
+        || { echo "error: samba.env is ${_senv_owner} (want production 1733:600)" >&2; return 1; }
+    echo "samba.env ownership/perms OK: 1733:600 (production)"
     cat >"${work}/krb5.conf" <<EOF
 [libdefaults]
 	default_realm = ${realm}
@@ -187,11 +198,9 @@ EOF
     "${BUILDER}" exec "${kdc_name}" kadmin.local -q "ktadd -k /keytab/nas.bad -norandkey cifs/wrong.smoke.test" >/dev/null 2>&1 \
         || { echo "error: KDC failed to export the wrong-service keytab" >&2; return 1; }
     [[ -s "${shared}/nas.bad" ]] || { echo "error: wrong-service keytab missing" >&2; return 1; }
-    # Smoke-only throwaway (never production): the wrong-service keytab
-    # is created directly by ktadd (mode 600); relax it via the owner
-    # (the KDC uid inside the container) so the rootless-CI consumer can
-    # read it. Production nas.keytab needs no relaxation (exported 644).
-    "${BUILDER}" exec "${kdc_name}" chmod 644 /keytab/nas.bad >/dev/null 2>&1 || true
+    # No permission relaxation: ktadd created nas.bad mode 600, and the
+    # samba container runs as root, so it reads the file regardless of
+    # owner/mode. (The old `chmod 644 ... || true` swallow is gone.)
     # Principal-sync proof (production path): the ACCOUNT_smokeuser from
     # samba.env must exist as a principal before Samba starts.
     _princs="$("${BUILDER}" exec "${kdc_name}" kadmin.local -q "listprincs" 2>&1 || true)"

@@ -123,13 +123,21 @@ parse_secrets() {
     declare -gA ACCOUNTS=() UIDS=()
     # Review6 item-3: an unreadable (or missing) secrets file must fail
     # loud here, never degrade to an empty account set. The volume
-    # /run/secrets/samba.env is required in production (0440/0644 or
-    # chown 1733); the KDC runs as uid 1733 and must be able to read it.
+    # /run/secrets/samba.env is required in production (0600 owned by
+    # uid 1733); the KDC runs as uid 1733 and must be able to read it.
+    # Review7 item-4: empty files, directories and account-less files are
+    # loud failures too — an empty account set must never read as success.
     if [[ ! -e "${SECRETS_FILE}" ]]; then
         die "secrets file ${SECRETS_FILE} is missing (mount /run/dxp4800/secrets/samba.env first)"
     fi
+    if [[ ! -f "${SECRETS_FILE}" ]]; then
+        die "secrets file ${SECRETS_FILE} is not a regular file (got a directory or special file; mount the decrypted samba.env)"
+    fi
+    if [[ ! -s "${SECRETS_FILE}" ]]; then
+        die "secrets file ${SECRETS_FILE} is empty (no account material; refusing to serve a realm with zero principals)"
+    fi
     if [[ ! -r "${SECRETS_FILE}" ]]; then
-        die "secrets file ${SECRETS_FILE} is not readable by uid $(id -u) (chown it to the KDC uid 1733 or keep it at 644)"
+        die "secrets file ${SECRETS_FILE} is not readable by uid $(id -u) (chown it to the KDC uid 1733; mode 0600 owned by 1733)"
     fi
     while IFS= read -r line || [[ -n "${line}" ]]; do
         case "${line}" in ''|'#'*|';'*) continue ;; esac
@@ -145,6 +153,9 @@ parse_secrets() {
             UID_*) UIDS["${key#UID_}"]="${value}" ;;
         esac
     done <"${SECRETS_FILE}"
+    if (( ${#ACCOUNTS[@]} == 0 )); then
+        die "secrets file ${SECRETS_FILE} holds no ACCOUNT_ entries (refusing to serve a realm with zero principals)"
+    fi
 }
 
 principal_exists() { # $1 = principal
@@ -286,6 +297,26 @@ smoke() {
         die "smoke: parse_secrets SUCCEEDED with an unreadable secrets file (must be loud)"
     fi
     log "smoke: unreadable secrets refused loud (no silent empty accounts)"
+    # Review7 item-4 negatives: empty, directory and account-less secrets
+    # must all fail loud (never an empty realm served as success).
+    _empty="${tmp}/secrets-empty.env"
+    : >"${_empty}"
+    if ( SECRETS_FILE="${_empty}" parse_secrets ) >/dev/null 2>&1; then
+        die "smoke: parse_secrets SUCCEEDED with an empty secrets file (must be loud)"
+    fi
+    log "smoke: empty secrets refused loud"
+    _dir="${tmp}/secrets-dir"
+    mkdir -p "${_dir}"
+    if ( SECRETS_FILE="${_dir}" parse_secrets ) >/dev/null 2>&1; then
+        die "smoke: parse_secrets SUCCEEDED with a directory as secrets file (must be loud)"
+    fi
+    log "smoke: directory secrets refused loud"
+    _noacct="${tmp}/secrets-noacct.env"
+    printf '# no accounts here\nOTHER_THING=1\n' >"${_noacct}"
+    if ( SECRETS_FILE="${_noacct}" parse_secrets ) >/dev/null 2>&1; then
+        die "smoke: parse_secrets SUCCEEDED with zero ACCOUNT_ entries (must be loud)"
+    fi
+    log "smoke: zero-account secrets refused loud"
     # Review6 item-4: bind proof inside the container on the production
     # port (:88). The throwaway KDC must hold 88 while serving, with
     # only NET_BIND_SERVICE (capsh isolation is proven in CI).

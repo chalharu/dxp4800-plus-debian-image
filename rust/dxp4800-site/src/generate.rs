@@ -320,6 +320,24 @@ pub fn gen_modprobe(data: &Value) -> Result<GenFiles, String> {
 }
 
 pub const APP_SECRET_UID: &[(&str, u32)] = &[("borg", 1730), ("samba", 1733)];
+
+/// Review7 item-3: the secrets files of THIS generation that must be owned
+/// by a service uid (pure function of the rendered file list, so it is
+/// unit-testable without privileges). The KDC needs no entry of its own:
+/// it consumes the shared `secrets/samba.env` (rendered under the samba
+/// name by `gen_apps`), which the samba entry already covers with uid
+/// 1733 — the same uid the KDC runs as.
+pub fn secret_ownership_plan(files: &GenFiles) -> Vec<(String, u32)> {
+    let mut plan = Vec::new();
+    for (app_name, uid) in APP_SECRET_UID {
+        let rel = format!("secrets/{app_name}.env");
+        if files.contains_key(&rel) {
+            plan.push((rel, *uid));
+        }
+    }
+    plan.sort();
+    plan
+}
 pub const ONESHOT_APPS: &[&str] = &["smart", "borg"];
 pub const LONG_RUNNING_APPS: &[&str] = &["iscsi", "samba", "kdc", "versitygw"];
 pub const STATIC_SERVICE_SMART: &str = "dxp4800-smart-collect.service";
@@ -783,6 +801,7 @@ pub fn sh_quote(value: &str) -> String {
 
 pub fn gen_apps(data: &Value, user_persist: &str) -> Result<GenFiles, String> {
     let mut out = GenFiles::new();
+    let mut kdc_enabled = false;
     let apps = data
         .get("apps")
         .and_then(Value::as_array)
@@ -793,11 +812,31 @@ pub fn gen_apps(data: &Value, user_persist: &str) -> Result<GenFiles, String> {
             continue;
         }
         let name = app.get("name").and_then(Value::as_str).unwrap_or("?");
+        if name == "kdc" {
+            kdc_enabled = true;
+        }
         let decl = super::app_contract::load_declaration(name)?;
         if let Some(secrets_ref) = app.get("secrets_ref") {
             let sops_path = Path::new(user_persist).join(secrets_ref.as_str().unwrap_or(""));
             let dotenv = sops_decrypt_to_dotenv(&sops_path, user_persist)?;
-            out.insert(format!("secrets/{name}.env"), (dotenv.into_bytes(), 0o600));
+            // Review7 item-4: the KDC consumes the SHARED samba.env (the
+            // same account material the member serves); it never owns a
+            // kdc.env. Both apps decrypt the same sops file; different
+            // bytes under the shared name fail loud, never last-write-wins.
+            let rel = if name == "kdc" {
+                "secrets/samba.env".to_string()
+            } else {
+                format!("secrets/{name}.env")
+            };
+            if let Some((existing, _)) = out.get(&rel) {
+                if existing != &dotenv.as_bytes().to_vec() {
+                    return Err(format!(
+                        "apps[{name}]: decrypted {rel} differs from the already-rendered bytes (kdc and samba must share one samba.sops.yaml)"
+                    ));
+                }
+            } else {
+                out.insert(rel, (dotenv.into_bytes(), 0o600));
+            }
         }
         let is_service = decl.get("model").and_then(Value::as_str) == Some("service");
         let is_long = LONG_RUNNING_APPS.contains(&name);
@@ -903,6 +942,16 @@ pub fn gen_apps(data: &Value, user_persist: &str) -> Result<GenFiles, String> {
         } else {
             return Err(format!("unknown app {name:?}"));
         }
+    }
+    // Review7 item-4: a lone KDC (samba disabled or missing) renders no
+    // account material on its own. Without the shared samba.env the KDC
+    // would start with zero principals: fail loud here instead of
+    // serving an empty realm.
+    if kdc_enabled && !out.contains_key("secrets/samba.env") {
+        return Err(
+            "kdc enabled but secrets/samba.env is not rendered (give kdc the samba secrets_ref, or enable samba with the same samba.sops.yaml)"
+                .to_string(),
+        );
     }
     Ok(out)
 }

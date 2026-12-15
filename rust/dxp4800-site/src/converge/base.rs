@@ -53,6 +53,73 @@ pub fn snapshot_generation(gen_dir: &Path) -> BTreeMap<String, Vec<u8>> {
     snap
 }
 
+/// Review7 item-2: every NTLM judgement keys on the samba app being
+/// ENABLED as well as `ntlm_auth != "disabled"`. Disabling the app while
+/// `ntlm_auth` stays `ntlmv2-only` is an opt-out, never an opt-in: it must
+/// not send the dedicated "NTLM enabled" mail.
+pub(super) fn samba_app(data: &Value) -> Option<&Value> {
+    data.get("apps")?
+        .as_array()?
+        .iter()
+        .find(|a| a.get("name").and_then(Value::as_str) == Some("samba"))
+}
+
+pub(super) fn samba_enabled(data: &Value) -> bool {
+    samba_app(data)
+        .and_then(|a| a.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+pub(super) fn samba_ntlm_auth(data: &Value) -> String {
+    samba_app(data)
+        .and_then(|a| a.get("params"))
+        .and_then(|p| p.get("ntlm_auth"))
+        .and_then(Value::as_str)
+        .unwrap_or("disabled")
+        .to_string()
+}
+
+/// Review7 item-3: stage (or repair) one secrets file for its service uid.
+/// Production runs as root, so the chown must succeed; a failure is a loud
+/// error naming the file, the wanted uid and the observed owner — never a
+/// silent wrong-owned secret. The mode (0600, set by the stager before the
+/// chown) and the owner are both read back from the real file.
+#[cfg(unix)]
+fn ensure_secret_ownership(dest: &Path, uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, chown};
+    chown(dest, Some(uid), Some(uid)).map_err(|e| {
+        let cur = std::fs::metadata(dest)
+            .map(|m| format!("owner={} mode={:o}", m.uid(), m.mode() & 0o777))
+            .unwrap_or_else(|_| "unstatable".to_string());
+        format!(
+            "chown {} to {}:{} failed ({e}); current {cur} (secrets must be owned by the service uid)",
+            dest.display(),
+            uid,
+            uid
+        )
+    })?;
+    let m = std::fs::metadata(dest).map_err(|e| format!("stat {} failed ({e})", dest.display()))?;
+    if m.uid() != uid || m.mode() & 0o777 != 0o600 {
+        return Err(format!(
+            "secrets ownership read-back mismatch for {}: owner={} mode={:o} (want {} 0600)",
+            dest.display(),
+            m.uid(),
+            m.mode() & 0o777,
+            uid
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_secret_ownership(dest: &Path, _uid: u32) -> Result<(), String> {
+    Err(format!(
+        "secrets ownership unsupported on non-unix ({})",
+        dest.display()
+    ))
+}
+
 pub fn write_generation(
     paths: &Paths,
     files: &crate::generate::GenFiles,
@@ -95,11 +162,11 @@ pub fn write_generation(
             }
             for (app_name, uid) in crate::generate::APP_SECRET_UID {
                 if rel == &format!("secrets/{app_name}.env") {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::chown;
-                        let _ = chown(&dest, Some(*uid), Some(*uid));
-                    }
+                    // Review7 item-3: a failed chown is loud (the `let _`
+                    // swallow is gone); the owner/mode read-back lives in
+                    // ensure_secret_ownership.
+                    ensure_secret_ownership(&dest, *uid)
+                        .map_err(|e| format!("generation staging failed: {e}"))?;
                 }
             }
             if rel.starts_with("keys/") {
@@ -126,7 +193,7 @@ pub fn write_generation(
         return result.map(|_| PathBuf::new());
     }
 
-    result.map(|_| {
+    result.and_then(|_| {
         let final_dir = paths.system_persist.join(&gen_name);
         if final_dir.is_dir() {
             let same = std::fs::read_to_string(final_dir.join("generation.json"))
@@ -149,6 +216,24 @@ pub fn write_generation(
                 if std::fs::rename(&final_dir, &backup).is_ok() {
                     let _ = std::fs::rename(&staging, &final_dir);
                     let _ = std::fs::remove_dir_all(&backup);
+                }
+            } else {
+                // Review7 item-3: same-fingerprint reuse must not ride on
+                // wrong-owned (or vanished) secrets. Repair the owner/mode
+                // in place; anything unrepairable fails loud, and the
+                // throwaway staging tree is removed on every loud path.
+                for (rel, uid) in crate::generate::secret_ownership_plan(files) {
+                    let dest = final_dir.join(&rel);
+                    if !dest.is_file() {
+                        let _ = std::fs::remove_dir_all(&staging);
+                        return Err(format!(
+                            "generation reuse {gen_name}: expected secrets file {rel} missing (refusing success over a corrupt generation)"
+                        ));
+                    }
+                    ensure_secret_ownership(&dest, uid).map_err(|e| {
+                        let _ = std::fs::remove_dir_all(&staging);
+                        format!("generation reuse {gen_name}: {e}")
+                    })?;
                 }
             }
         } else {
@@ -183,7 +268,7 @@ pub fn write_generation(
             let _ = std::fs::rename(&tmp_good, last_good);
         }
         prune_generations(paths, 5);
-        final_dir
+        Ok(final_dir)
     })
 }
 
@@ -869,22 +954,13 @@ pub(super) fn phase_zero(
             .get("reboot_policy")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let samba_ntlm = data
-            .get("apps")
-            .and_then(Value::as_array)
-            .iter()
-            .flat_map(|l| l.iter())
-            .find(|a| a.get("name").and_then(Value::as_str) == Some("samba"))
-            .and_then(|a| a.get("params"))
-            .and_then(|p| p.get("ntlm_auth"))
-            .and_then(Value::as_str)
-            .unwrap_or("disabled")
-            .to_string();
+        let samba_ntlm = samba_ntlm_auth(data);
+        let samba_on = samba_enabled(data);
         receipt.insert(
             "samba_ntlm_auth".to_string(),
             Value::String(samba_ntlm.clone()),
         );
-        if samba_ntlm != "disabled" {
+        if samba_on && samba_ntlm != "disabled" {
             let n =
                 format!("NTLM enabled (ntlm_auth={samba_ntlm} opt-in; Kerberos remains primary)");
             log(&n);
@@ -924,7 +1000,7 @@ pub(super) fn phase_zero(
                 })
                 .unwrap_or_default(),
             ntlm = samba_ntlm,
-            ntlm_warn = if samba_ntlm != "disabled" {
+            ntlm_warn = if samba_on && samba_ntlm != "disabled" {
                 " (NTLM enabled opt-in)"
             } else {
                 ""
@@ -1178,22 +1254,14 @@ pub(super) fn phase_zero(
     // Review2 item 3: every success receipt names the NTLM posture; the
     // deploy-stage mail above already warns on opt-in. A silent opt-in is
     // forbidden: ntlmv2-only must read as an explicit note.
-    let samba_ntlm_final = data
-        .get("apps")
-        .and_then(Value::as_array)
-        .iter()
-        .flat_map(|l| l.iter())
-        .find(|a| a.get("name").and_then(Value::as_str) == Some("samba"))
-        .and_then(|a| a.get("params"))
-        .and_then(|p| p.get("ntlm_auth"))
-        .and_then(Value::as_str)
-        .unwrap_or("disabled")
-        .to_string();
+    // Review7 item-2: the note also requires the app to be enabled.
+    let samba_ntlm_final = samba_ntlm_auth(data);
     receipt.insert(
         "samba_ntlm_auth".to_string(),
         Value::String(samba_ntlm_final.clone()),
     );
-    if samba_ntlm_final != "disabled"
+    if samba_enabled(data)
+        && samba_ntlm_final != "disabled"
         && !receipt
             .get("notes")
             .and_then(Value::as_array)
@@ -1224,7 +1292,11 @@ pub(super) fn phase_zero(
         .and_then(|v| v.get("failed").and_then(Value::as_bool))
         .unwrap_or(false);
     let ntlm_switch_changed = changed.iter().any(|p| p.contains("samba"));
-    if samba_ntlm_final != "disabled"
+    // Review7 item-2: the dedicated mail fires only while the samba app
+    // is enabled. Flipping enabled true->false with ntlmv2-only kept is
+    // an opt-out: no enable mail, marker cleared below.
+    if samba_enabled(data)
+        && samba_ntlm_final != "disabled"
         && base_action == "none"
         && receipt.get("deploy_notify").is_none()
         && (ntlm_switch_changed || ntlm_failed_pending)

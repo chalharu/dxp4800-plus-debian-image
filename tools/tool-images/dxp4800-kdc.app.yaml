@@ -8,8 +8,8 @@
 #
 # Start/enable this app before Samba: Samba refuses to start while the
 # keytab is missing. Clients need the realm in /etc/krb5.conf and a TGT
-# (`kinit`) before `smbclient -k`; macOS must be AD-bound or kinit'd
-# because NTLM is disabled.
+# (`kinit`) before `smbclient -k`; no domain join in this design
+# (standalone member — `kinit` only) because NTLM is disabled.
 app: kdc
 version: 1.22.3-p0
 image: ghcr.io/chalharu/dxp4800-kdc:1.22.3-p0

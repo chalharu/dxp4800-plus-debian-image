@@ -516,23 +516,20 @@ if [[ -n "${DECL_HN}" ]] && grep -qF "set @slot-a/etc/hostname to '${DECL_HN}'" 
 else
     bad "declared HOSTNAME did not bind into the slot hostname (got: ${DECL_HN:-<none>})"
 fi
-# Review3 item-5 HOSTNAME read-back: run the REAL hostname block from
-# updater/update.sh against a fake slot and read back the slot file
-# (dry-run only prints the plan; this proves the bytes land).
-HN_SLOT="$(mktemp -d)"
-mkdir -p "${HN_SLOT}/@slot-a/etc"
-printf 'dxp4800\n' > "${HN_SLOT}/@slot-a/etc/hostname"
-printf '127.0.1.1 dxp4800\n' > "${HN_SLOT}/@slot-a/etc/hosts"
-sed -n '945,954p' updater/update.sh > "${HN_SLOT}/hn-block.sh"
-MNT="${HN_SLOT}" TARGET_SUBVOL="@slot-a" HOSTNAME="nas102" bash "${HN_SLOT}/hn-block.sh" >/dev/null
-if [[ "$(cat "${HN_SLOT}/@slot-a/etc/hostname")" == "nas102" ]] \
-    && grep -qw "nas102" "${HN_SLOT}/@slot-a/etc/hosts" \
-    && ! grep -qw "dxp4800" "${HN_SLOT}/@slot-a/etc/hosts"; then
-    ok "real update.sh hostname block writes slot /etc/hostname with read-back (nas102)"
+# Review7 item-1: the slot-byte proof lives in the cargo suite
+# (hostname_single_chain_converge_to_slot): declaration -> real converge
+# binary -> the WHOLE updater/update.sh in real mode (storage layer
+# stubbed) -> slot /etc/hostname read back, with an ambient HOSTNAME
+# that must never be baked and a declaration-side mutation. The old
+# sed-extracted block execution is gone by rule below (line-number
+# coupling to update.sh fails this gate).
+# The ERE below cannot match its own bracketed text, so a hit is always
+# a real extraction site.
+if grep -qE "sed -n '[0-9]+,[0-9]+p' updater/update.sh" tests/run-static-checks.sh; then
+    bad "run-static-checks extracts an update.sh line range (review7 item-1: the whole-file chain in the cargo suite replaces it)"
 else
-    bad "real update.sh hostname block did not write slot /etc/hostname (got: $(cat "${HN_SLOT}/@slot-a/etc/hostname" 2>/dev/null))"
+    ok "run-static-checks carries no update.sh line-range extraction (whole-file chain only)"
 fi
-rm -rf "${HN_SLOT}"
 printf 'HOSTNAME="BAD_NAME"
 ' > /tmp/site-hn-bad5.conf
 if PATH="${UPD_STUBBIN}:${PATH}" DXP4800_SITE_HOSTNAME="okname" ./updater/update.sh --slot a --image x.tar --config /tmp/site-hn-bad5.conf --dry-run >/dev/null 2>&1; then
@@ -557,49 +554,21 @@ else
 fi
 rm -f /tmp/site-hn.conf /tmp/site-hn-bad.conf /tmp/site-hn-bad2.conf /tmp/site-hn-bad3.conf /tmp/site-hn-bad4.conf
 
-echo "== HOSTNAME single chain (review5 item-4) =="
-# One hermetic chain (no scattered cells): declaration value ->
-# DXP4800_SITE_HOSTNAME (converge's dedicated var, ambient ignored) ->
-# updater dry-run plan -> real slot bytes read back. A mutation of the
-# declared value must change every link (no hardcoded nas102 tautology).
-HN_DECL_ONE="$(grep -oE 'HOSTNAME="[a-z0-9-]+"' config/host.conf.example | head -1 | cut -d'"' -f2)"
-if [[ -z "${HN_DECL_ONE}" ]]; then
-    bad "HOSTNAME single chain: no declaration value in config/host.conf.example"
+echo "== HOSTNAME single chain (review7 item-1) =="
+# ONE hermetic chain, executed by the cargo suite (hostname_single_chain_
+# converge_to_slot): declaration value -> DXP4800_SITE_HOSTNAME (converge's
+# dedicated var, ambient ignored) -> the whole updater/update.sh in real
+# mode -> real slot bytes read back. A declaration-side mutation (nas207
+# vs nas208) must change the slot bytes; the ambient rescue99 must never
+# be baked. The hand-offs this replaces (declaration grep, hand-exported
+# env + dry-run, line-number-extracted block) are deleted above/by rule.
+# The full cargo suite already ran it; this names the chain explicitly in
+# the shell gate output (incremental build, seconds).
+if cargo test --locked --manifest-path rust/Cargo.toml -p dxp4800-site --test converge -- hostname_single_chain_converge_to_slot >/tmp/hn-chain.log 2>&1; then
+    ok "HOSTNAME single chain binds declaration to slot bytes via converge and real update.sh (nas207/nas208, ambient rescue99 never baked)"
 else
-    HN_ONE_SLOT="$(mktemp -d)"
-    mkdir -p "${HN_ONE_SLOT}/@slot-a/etc"
-    printf 'dxp4800\n' > "${HN_ONE_SLOT}/@slot-a/etc/hostname"
-    printf '127.0.1.1 dxp4800\n' > "${HN_ONE_SLOT}/@slot-a/etc/hosts"
-    sed -n '945,954p' updater/update.sh > "${HN_ONE_SLOT}/hn-block.sh"
-    HN_ONE_PLAN="$(PATH="${UPD_STUBBIN}:${PATH}" HOSTNAME="rescue01" DXP4800_SITE_HOSTNAME="${HN_DECL_ONE}" ./updater/update.sh --slot a --image x.tar --dry-run 2>/dev/null || true)"
-    if grep -qF "set @slot-a/etc/hostname to '${HN_DECL_ONE}'" <<< "${HN_ONE_PLAN}" \
-        && ! grep -qF "rescue01" <<< "${HN_ONE_PLAN}"; then
-        MNT="${HN_ONE_SLOT}" TARGET_SUBVOL="@slot-a" HOSTNAME="${HN_DECL_ONE}" bash "${HN_ONE_SLOT}/hn-block.sh" >/dev/null
-        if [[ "$(cat "${HN_ONE_SLOT}/@slot-a/etc/hostname")" == "${HN_DECL_ONE}" ]] \
-            && grep -qw "${HN_DECL_ONE}" "${HN_ONE_SLOT}/@slot-a/etc/hosts" \
-            && ! grep -qw "dxp4800" "${HN_ONE_SLOT}/@slot-a/etc/hosts"; then
-            ok "HOSTNAME single chain binds declaration to slot bytes (${HN_DECL_ONE})"
-        else
-            bad "HOSTNAME single chain: slot bytes do not read back ${HN_DECL_ONE}"
-        fi
-    else
-        bad "HOSTNAME single chain: plan does not carry ${HN_DECL_ONE} without rescue01"
-    fi
-    # Mutation (declaration side): a different DECLARATION value must land
-    # as different slot bytes (the chain forwards the declaration, it does
-    # not hardcode it). The mutated value comes from a temp declaration
-    # copy, never an invented string.
-    HN_DECL_MUT_FILE="$(mktemp)"
-    printf 'HOSTNAME="mut-%s"\n' "$(echo "${HN_DECL_ONE}" | cut -c1-8)" > "${HN_DECL_MUT_FILE}"
-    HN_MUT="$(grep -oE 'HOSTNAME="[a-z0-9-]+"' "${HN_DECL_MUT_FILE}" | head -n 1 | cut -d'"' -f2)"
-    rm -f "${HN_DECL_MUT_FILE}"
-    MNT="${HN_ONE_SLOT}" TARGET_SUBVOL="@slot-a" HOSTNAME="${HN_MUT}" bash "${HN_ONE_SLOT}/hn-block.sh" >/dev/null
-    if [[ "$(cat "${HN_ONE_SLOT}/@slot-a/etc/hostname")" == "${HN_MUT}" ]]; then
-        ok "HOSTNAME single chain forwards a mutated value (${HN_MUT})"
-    else
-        bad "HOSTNAME single chain ignored the mutated value (want ${HN_MUT})"
-    fi
-    rm -rf "${HN_ONE_SLOT}"
+    bad "HOSTNAME single chain failed (see /tmp/hn-chain.log)"
+    tail -n 20 /tmp/hn-chain.log || true
 fi
 
 echo "== updater hostid seeding (alpha.9 problem 1) =="
@@ -3553,23 +3522,76 @@ else
     fi
 fi
 
-echo "== review6 proofs (fast path, wrong-service, KDC, caps, InRelease) =="
+echo "== review7 proofs (NTLM enabled gate, KDC perms, secrets loud, wrong-service, HOSTNAME chain, InRelease pin) =="
+# NTLM: every judgement keys on the app being ENABLED, not just the param.
+check_grep rust/dxp4800-site/src/converge/base.rs 'samba_enabled\(data\)' "NTLM judgements require the samba app enabled (deploy note, receipt note, dedicated mail)"
+check_grep rust/dxp4800-site/src/converge.rs 'base::samba_enabled\(data\)' "NTLM fast-path resend requires the samba app enabled"
+# NTLM: disabling the app with ntlmv2-only kept sends no enable mail.
+check_grep rust/dxp4800-site/tests/converge.rs 'fn ntlm_disable_app_sends_no_enable_mail' "enabled:true->false with ntlmv2-only kept sends no NTLM enable mail"
+# KDC secrets: pod smoke uses production 1733:600 (no smoke-only chmod).
+check_grep tools/build-tool-images.sh 'chown 1733:1733' "pod smoke stages samba.env owned by 1733 (production)"
+check_grep tools/build-tool-images.sh '1733:600' "pod smoke asserts samba.env 1733:600 read-back"
+if grep -q 'chmod 644 "${work}/samba.env"' tools/build-tool-images.sh; then
+    bad "smoke-only samba.env chmod still present (production 1733:600 must travel)"
+else
+    ok "no smoke-only samba.env chmod (production 1733:600 travels)"
+fi
+# KDC: empty file, directory and zero-account secrets fail loud.
+check_grep tools/tool-images/dxp4800-kdc.sh 'is not a regular file' "KDC parse_secrets fails loud on a directory secrets file"
+check_grep tools/tool-images/dxp4800-kdc.sh 'holds no ACCOUNT_ entries' "KDC parse_secrets fails loud on zero accounts"
+check_grep tools/tool-images/dxp4800-kdc.sh 'secrets-empty.env' "KDC smoke proves the empty-secrets negative"
+# Samba: zero accounts fail loud through run_member.
+check_grep tools/tool-images/dxp4800-samba.sh 'and the environment hold no ACCOUNT_ entries' "samba load_secrets fails loud on zero accounts"
+check_grep tools/tool-images/dxp4800-samba.sh 'zero-account secrets refused loud' "samba smoke proves the zero-account negative"
+# KDC generation: the KDC consumes the shared samba.env, never a kdc.env;
+# a lone KDC without it fails loud.
+check_grep rust/dxp4800-site/src/generate.rs 'kdc enabled but secrets/samba.env is not rendered' "lone KDC without account material fails loud"
+check_grep rust/dxp4800-site/tests/converge.rs 'fn kdc_without_secrets_ref_fails_loud' "lone-KDC negative cell exists"
+check_grep rust/dxp4800-site/tests/converge.rs 'fn kdc_alone_renders_shared_samba_env' "lone-KDC shared-secret positive cell exists"
+# Generation ownership: real-file read-back + loud chown + reuse repair.
+check_grep rust/dxp4800-site/src/generate.rs 'fn secret_ownership_plan' "ownership plan is a pure function of the rendered files"
+check_grep rust/dxp4800-site/src/converge/base.rs 'generation staging failed: {e}' "staging chown failure is loud (no swallow)"
+check_grep rust/dxp4800-site/src/converge/base.rs 'generation reuse' "same-fingerprint reuse repairs ownership or fails loud"
+check_grep rust/dxp4800-site/tests/converge.rs 'fn secret_ownership_correct_or_loud' "real-file owner/mode cell exists (or loud refusal)"
 # Fast path includes cleared_hold (loud, never a quiet no-change).
 check_grep rust/dxp4800-site/src/converge.rs 'if cleared_hold' "fast path refuses quiet success on cleared_hold (post-reboot missing bake is loud)"
 # Wrong-service: hash follows the live STATE_DIR (bad cell gets its own passdb).
 check_grep tools/tool-images/dxp4800-samba.sh 'SECRETS_HASH=.*STATE_DIR.*dxp4800-secrets' "run_member rebinds the secrets hash to the live state dir (bad cell passdb isolation)"
-# Wrong-service: startup-exit evidence is keytab/auth-only (no generic words).
-if grep -qE "grep -qiE 'keytab\|kerberos" tools/tool-images/dxp4800-samba.sh; then
-    ok "wrong-service startup-exit evidence is keytab/auth-limited"
+# Wrong-service: server-log evidence patterns exclude the broad
+# `|auth|`, `|logon|` and `|session setup|` alternatives
+# (keytab/Kerberos-only). Fixed strings: the ERE alternation bar is part
+# of the evidence text being searched.
+_WS_EVID="$(grep -E "grep -qiE '[^']*spnego" tools/tool-images/dxp4800-samba.sh || true)"
+if [[ -n "${_WS_EVID}" ]] && ! grep -qF -e '|auth|' -e '|logon|' -e '|session setup|' <<<"${_WS_EVID}"; then
+    ok "wrong-service server evidence is keytab/Kerberos-limited (broad auth words gone)"
 else
-    bad "wrong-service startup-exit evidence is not keytab/auth-limited"
+    bad "wrong-service server evidence still carries broad auth words"
 fi
-# Wrong-service: effective read-back of what smbd serves.
+# Wrong-service: effective read-back of what smbd serves, AFTER startup.
 check_grep tools/tool-images/dxp4800-samba.sh 'parameter-name.*dedicated keytab file' "wrong-service proves the effective keytab via testparm read-back"
+_WS_POLL="$(grep -n 'Bind poll (no fixed sleep)' tools/tool-images/dxp4800-samba.sh | head -n 1 | cut -d: -f1)"
+_WS_EFF="$(grep -n 'live bad conf effective' tools/tool-images/dxp4800-samba.sh | head -n 1 | cut -d: -f1)"
+if [[ -n "${_WS_POLL}" && -n "${_WS_EFF}" && "${_WS_EFF}" -gt "${_WS_POLL}" ]]; then
+    ok "wrong-service effective read-back runs after startup (not pre-start file bytes)"
+else
+    bad "wrong-service effective read-back is not ordered after startup"
+fi
 # KDC: unreadable secrets fail loud (never silent empty accounts).
 check_grep tools/tool-images/dxp4800-kdc.sh 'is not readable by uid' "KDC parse_secrets fails loud on unreadable secrets"
 # KDC: production 644 export (no smoke-only chmod in the samba pod path).
 check_grep tools/tool-images/dxp4800-kdc.sh 'Production perms: 0644' "KDC exports the service keytab with production perms"
+# Standalone member, never AD: the old AD-bound wording is gone from the
+# shipped docs and declarations (this gate file names the rule, so it is
+# excluded from its own search).
+if grep -rq 'AD-bound' docs/ tools/tool-images/ updater/ site-services/ installer/ 2>/dev/null; then
+    bad "AD-bound wording still present (standalone member is never AD-bound)"
+else
+    ok "no AD-bound wording (standalone member, kinit only)"
+fi
+# InRelease is anchored by the repo-internal SHA256 pin, not just the
+# self-referential hash match.
+check_grep builder/version.conf 'ZFS_INRELEASE_SHA256=' "InRelease SHA256 is pinned in version.conf"
+check_grep builder/build.sh 'InRelease SHA256 mismatch' "build verifies InRelease against the repo pin"
 # shellcheck disable=SC2016 # the "${shared}" is literal file text being searched, not a shell variable to expand
 if grep -q 'chmod 644 "${shared}/nas.keytab"' tools/build-tool-images.sh; then
     bad "smoke-only keytab chmod still present (production perms must travel)"
