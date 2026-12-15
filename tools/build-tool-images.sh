@@ -187,6 +187,15 @@ EOF
     "${BUILDER}" exec "${kdc_name}" kadmin.local -q "ktadd -k /keytab/nas.bad -norandkey cifs/wrong.smoke.test" >/dev/null 2>&1 \
         || { echo "error: KDC failed to export the wrong-service keytab" >&2; return 1; }
     [[ -s "${shared}/nas.bad" ]] || { echo "error: wrong-service keytab missing" >&2; return 1; }
+    # Fail-fast distribution proof (KDC side): the exported keytab must
+    # carry the service principal BEFORE the samba container starts, so a
+    # provisioning regression points at the KDC, not the mount.
+    if ! "${BUILDER}" exec "${kdc_name}" klist -k /keytab/nas.keytab 2>&1 | grep -q "cifs/${fqdn}@${realm}"; then
+        echo "error: KDC-side export lacks cifs/${fqdn} (provisioning regression)" >&2
+        "${BUILDER}" logs "${kdc_name}" 2>&1 | tail -20 >&2 || true
+        return 1
+    fi
+    echo "KDC-side export OK: cifs/${fqdn}@${realm} present"
     # Samba side: consume via the :ro production mount, KDC via KRB5_CONFIG.
     # The entrypoint runs through run_member正経路 (backgrounded; execs
     # smbd) — no duplicated inline startup.
@@ -211,6 +220,8 @@ EOF
     printf '%s\n' "${out}"
     if [[ "${rc}" -ne 0 ]]; then
         echo "error: samba pod smoke container exited ${rc} (output above)" >&2
+        echo "--- kdc container log tail (distribution diagnosis) ---" >&2
+        "${BUILDER}" logs "${kdc_name}" 2>&1 | tail -20 >&2 || true
         "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
         rm -rf "${work}"
         trap - RETURN

@@ -1653,13 +1653,24 @@ if command -v capsh >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
                 bad "root-without-cap bind failed unexpectedly (want Permission denied)"
             fi
         fi
-        if sudo capsh --user="$(id -un)" --addamb=cap_net_bind_service --keep=1 -- -c "python3 -c '${BIND_PY}'" >/dev/null 2>&1; then
-            ok "non-root with NET_BIND_SERVICE binds :88 (isolation, sufficiency side)"
+    else
+        bad "capsh isolation needs root/sudo for the drop side (no silent skip)"
+    fi
+    # Sufficiency via file capabilities (no ambient-set semantics to
+    # depend on): a private python3 copy carrying only
+    # cap_net_bind_service binds :88 as the invoking non-root user.
+    if command -v setcap >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+        PYCAP_DIR="$(mktemp -d)"
+        cp "$(command -v python3)" "${PYCAP_DIR}/python3-cap"
+        if sudo setcap cap_net_bind_service+ep "${PYCAP_DIR}/python3-cap" >/dev/null 2>&1 \
+            && sudo -n -u "$(id -un)" "${PYCAP_DIR}/python3-cap" -c "${BIND_PY}" >/dev/null 2>&1; then
+            ok "non-root with NET_BIND_SERVICE binds :88 (file-cap isolation, sufficiency side)"
         else
             bad "non-root with NET_BIND_SERVICE could not bind :88"
         fi
+        rm -rf "${PYCAP_DIR}"
     else
-        bad "capsh isolation needs root/sudo for the grant/drop sides (no silent skip)"
+        bad "setcap/sudo missing (kdc isolation sufficiency must execute, not skip)"
     fi
 else
     bad "capsh or python3 missing (kdc isolation must execute, not skip)"
