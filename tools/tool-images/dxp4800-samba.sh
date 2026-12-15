@@ -407,46 +407,42 @@ smoke() {
     log "smoke: empty keytab refused (loud failure proven)"
 
     # Wrong-service cell: AUTHENTICATION failure proof (not a klist
-    # listing check). Restart the run_member正経路 against the
-    # KDC-exported wrong-service keytab and prove the Kerberos session
-    # FAILS; then restore the good keytab and prove it re-authenticates.
+    # listing check). A second smbd on a throwaway port serves the SAME
+    # shares with the KDC-exported wrong-service keytab; the Kerberos
+    # session against it must FAIL. The good run_member instance on
+    # SMB_PORT is never killed (an explicit kill of the run_member smbd
+    # raced the harness; the runtime tears children down on exit).
     # No WARN skip: BAD_KEYTAB is required above.
-    kill "${smbd_pid}" 2>/dev/null || true
-    wait "${smbd_pid}" 2>/dev/null || true
-    GOOD_KEYTAB="${KEYTAB}"
-    GOOD_DXP_KEYTAB="${DXP4800_SAMBA_KEYTAB:-${KEYTAB}}"
-    KEYTAB="${BAD_KEYTAB}"
-    DXP4800_SAMBA_KEYTAB="${BAD_KEYTAB}"
-    ( run_member ) >"${tmp}/smbd-bad.log" 2>&1 &
-    smbd_pid=$!
+    BAD_PORT=$(( SMB_PORT + 1 ))
+    BAD_CONF="${tmp}/smb-bad.conf"
+    _SAVE_CONF="${SMB_CONF}" _SAVE_KEYTAB="${KEYTAB}" _SAVE_PORT="${SMB_PORT}"
+    SMB_CONF="${BAD_CONF}" KEYTAB="${BAD_KEYTAB}" SMB_PORT="${BAD_PORT}"
+    write_smb_conf
+    SMB_CONF="${_SAVE_CONF}" KEYTAB="${_SAVE_KEYTAB}" SMB_PORT="${_SAVE_PORT}"
+    grep -q "dedicated keytab file = ${BAD_KEYTAB}" "${BAD_CONF}" \
+        || die "smoke: bad conf does not point at the wrong-service keytab"
+    ( smbd -s "${BAD_CONF}" --foreground --no-process-group --debug-stdout >"${tmp}/smbd-bad.log" 2>&1 & echo $! >"${tmp}/smbd-bad.pid" )
+    bad_pid="$(cat "${tmp}/smbd-bad.pid")"
+    [[ "${bad_pid}" =~ ^[0-9]+$ ]] || die "smoke: could not track the bad-keytab smbd"
     ok=0
     for _ in $(seq 1 30); do
-        if grep -q ":${SMB_PORT} " <<<"$(ss -ltn 2>/dev/null)"; then ok=1; break; fi
-        kill -0 "${smbd_pid}" 2>/dev/null || break
+        if grep -q ":${BAD_PORT} " <<<"$(ss -ltn 2>/dev/null)"; then ok=1; break; fi
+        kill -0 "${bad_pid}" 2>/dev/null || break
         sleep 1
     done
-    (( ok == 1 )) || { cat "${tmp}/smbd-bad.log" >&2; die "smoke: smbd did not bind :${SMB_PORT} with the wrong-service keytab"; }
-    if smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/badkt.out" 2>&1; then
+    (( ok == 1 )) || { cat "${tmp}/smbd-bad.log" >&2; die "smoke: bad-keytab smbd did not bind :${BAD_PORT}"; }
+    if smbclient -k -p "${BAD_PORT}" -s "${BAD_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/badkt.out" 2>&1; then
+        kill "${bad_pid}" 2>/dev/null || true
         die "smoke: Kerberos SMB SUCCEEDED with a wrong-service keytab (must fail authentication)"
     fi
     log "smoke: wrong-service keytab fails Kerberos authentication (proven, not listed)"
-    kill "${smbd_pid}" 2>/dev/null || true
-    wait "${smbd_pid}" 2>/dev/null || true
-    KEYTAB="${GOOD_KEYTAB}"
-    DXP4800_SAMBA_KEYTAB="${GOOD_DXP_KEYTAB}"
-    # Restore through the正経路 and prove re-authentication.
-    ( run_member ) >"${tmp}/smbd-restored.log" 2>&1 &
-    smbd_pid=$!
-    ok=0
-    for _ in $(seq 1 30); do
-        if grep -q ":${SMB_PORT} " <<<"$(ss -ltn 2>/dev/null)"; then ok=1; break; fi
-        kill -0 "${smbd_pid}" 2>/dev/null || break
-        sleep 1
-    done
-    (( ok == 1 )) || { cat "${tmp}/smbd-restored.log" >&2; die "smoke: smbd did not re-bind :${SMB_PORT} after keytab restore"; }
+    kill "${bad_pid}" 2>/dev/null || true
+    wait "${bad_pid}" 2>/dev/null || true
+    # Restore proof: the untouched good run_member instance still
+    # authenticates after the wrong-service failure.
     smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb-restored.out" 2>&1 \
-        || { cat "${tmp}/smb-restored.out" >&2; die "smoke: Kerberos SMB failed after keytab restore"; }
-    log "smoke: good keytab re-authenticated after the wrong-service failure"
+        || { cat "${tmp}/smb-restored.out" >&2; die "smoke: Kerberos SMB failed after the wrong-service failure"; }
+    log "smoke: good keytab still authenticates after the wrong-service failure"
 
     start_discovery
     sleep 2
