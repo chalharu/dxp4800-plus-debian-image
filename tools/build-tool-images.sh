@@ -190,12 +190,19 @@ EOF
     # Fail-fast distribution proof (KDC side): the exported keytab must
     # carry the service principal BEFORE the samba container starts, so a
     # provisioning regression points at the KDC, not the mount.
-    if ! "${BUILDER}" exec "${kdc_name}" klist -k /keytab/nas.keytab 2>&1 | grep -q "cifs/${fqdn}@${realm}"; then
+    # Capture-then-grep, never `producer | grep -q` (SC2337).
+    _kdc_klist="$("${BUILDER}" exec "${kdc_name}" klist -k /keytab/nas.keytab 2>&1 || true)"
+    if ! grep -q "cifs/${fqdn}@${realm}" <<<"${_kdc_klist}"; then
         echo "error: KDC-side export lacks cifs/${fqdn} (provisioning regression)" >&2
         "${BUILDER}" logs "${kdc_name}" 2>&1 | tail -20 >&2 || true
         return 1
     fi
     echo "KDC-side export OK: cifs/${fqdn}@${realm} present"
+    # Rootless-CI mapping (smoke only): the KDC (uid 1733) exports mode 600,
+    # which the samba container's root cannot read under a rootless UID map
+    # (production is rootful: root reads all, 600 stays). Relax the
+    # throwaway copies so the consumer side proves the mount, not the map.
+    chmod 644 "${shared}/nas.keytab" "${shared}/nas.bad"
     # Samba side: consume via the :ro production mount, KDC via KRB5_CONFIG.
     # The entrypoint runs through run_member正経路 (backgrounded; execs
     # smbd) — no duplicated inline startup.

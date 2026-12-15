@@ -344,9 +344,11 @@ smoke() {
     # shared keytab_host_dir. No staging, no cp simulation (dead code
     # removed: the image never copies keytabs).
     assert_keytab_ro "${KEYTAB}"
-    keytab_list="$(klist -k "${KEYTAB}" 2>/dev/null || true)"
+    # Keep stderr: an unreadable keytab (wrong perms, UID map) must show
+    # its error, never an empty grep miss.
+    keytab_list="$(klist -k "${KEYTAB}" 2>&1 || true)"
     grep -q "cifs/${fqdn}@${realm}" <<<"${keytab_list}" \
-        || die "smoke: distributed keytab lacks cifs/${fqdn} (KDC export did not arrive via the mount)"
+        || { printf '%s\n' "${keytab_list}" >&2; ls -l "${KEYTAB}" "$(dirname "${KEYTAB}")" >&2; die "smoke: distributed keytab lacks cifs/${fqdn} (KDC export did not arrive via the mount)"; }
     export realm domain="${domain:-SMOKE}" server_fqdn="${fqdn}" ntlm_auth="${ntlm_auth:-disabled}"
     # Share for the throwaway session (same shape as production, but under
     # the smoke port and tmp secrets file).
@@ -460,7 +462,9 @@ smoke() {
     done
     if [[ "${bad_bound}" == "1" ]]; then
         # Prove the bad conf actually reached smbd (not the good default).
-        if tr '\0' ' ' <"/proc/${bad_pid}/cmdline" 2>/dev/null | grep -qF -- "-s ${BAD_CONF}"; then
+        # Capture-then-grep, never `producer | grep -q` (SC2337).
+        _bad_cmdline="$(tr '\0' ' ' <"/proc/${bad_pid}/cmdline" 2>/dev/null || true)"
+        if grep -qF -- "-s ${BAD_CONF}" <<<"${_bad_cmdline}"; then
             log "smoke: bad smbd runs with -s ${BAD_CONF} (conf path proven)"
         else
             kill -KILL "${bad_pid}" 2>/dev/null || true
