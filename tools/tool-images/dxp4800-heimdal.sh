@@ -2,27 +2,23 @@
 # dxp4800-heimdal -- the site's Heimdal KDC (hdb-ldap backend).
 #
 # Principals live in OpenLDAP (single entry per person: posix +
-# krb5KDCEntry AUX). Passwords flow exclusively through LDAP: this
-# entrypoint writes each ACCOUNT_ password with ldappasswd, smbk5pwd
+# krb5KDCEntry AUX, operator-added with ldapadd — LDAP is the canonical
+# ledger, never secrets). Passwords flow exclusively through LDAP:
+# the operator (or the person) changes them with ldappasswd, smbk5pwd
 # seals the krb5Key values with the master key, and kinit proves the
-# loop. kadmin only provisions the realm (init with structural-object
-# account for the system principals), re-keys the cifs/host service
-# principals and extracts the keytab — it never holds user passwords.
+# loop. This entrypoint NEVER writes user passwords and NEVER creates
+# natural persons/groups: it provisions the realm (init with
+# structural-object account for the system principals), ensures only
+# the cifs/host service principals, warns loud about LDAP entries
+# missing the krb classes (no silent kinit failure, no auto-heal —
+# the ledger stays operator-owned), and extracts the keytab.
 # kadmind (749) and kpasswdd (464) are never started: administration is
 # kadmin local-only and passwords change via LDAP (the smoke proves both
-# ports stay closed).
-#
-# Password sync is churn-free and fail-closed (per-user state under the
-# realm state dir records the synced password hash + kvno):
-#   hash matches + kvno matches  -> nothing to do (plain restarts never
-#                                  invalidate outstanding tickets)
-#   hash differs                  -> ldappasswd + kinit proof (rotation)
-#   hash matches + kvno moved     -> out-of-band edit (raw ldappasswd or
-#                                  kadmin bypassing the material): die
-#                                  loud instead of serving stale keys.
+# ports stay closed). Zero natural persons is a valid state (the KDC
+# starts with only the service principals).
 #
 # Modes:
-#   (none)      provision if needed, sync identities + passwords, export
+#   (none)      provision if needed, ensure service identities, export
 #               keytab if needed, run kdc
 #   --smoke     destructive self-test against an external throwaway
 #               directory (the pod smoke wires one); requires
@@ -69,12 +65,16 @@ require_site() {
     PEOPLE="ou=people,${suffix}"
 }
 
+# Canonical (LDAP-first): the only secret is LDAP_ADMIN_PASS (directory
+# admin bind for service-principal provisioning + keytab export).
+# Old ACCOUNT_/UID_/GROUP_/GROUPS_ keys fail loud (no silent dual ledger);
+# LDAP_READ_PASS must NOT appear here (reader credential is least-
+# privilege for Samba/LDAP only — its presence in the KDC env is a leak).
 parse_secrets() {
     [[ -e "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is missing (mount the decrypted heimdal.env first)"
     [[ -f "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is not a regular file"
-    [[ -s "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is empty (no account material)"
+    [[ -s "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is empty (LDAP_ADMIN_PASS is required)"
     [[ -r "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is not readable by uid $(id -u)"
-    declare -gA ACCOUNTS=() UIDS=() GROUP_GIDS=() USER_GROUPS=()
     LDAP_ADMIN_PASS=""
     local line key value
     while IFS= read -r line || [[ -n "${line}" ]]; do
@@ -87,24 +87,14 @@ parse_secrets() {
             \'*\') value="${value:1:${#value}-2}" ;;
         esac
         case "${key}" in
-            ACCOUNT_*) ACCOUNTS["${key#ACCOUNT_}"]="${value}" ;;
-            UID_*) UIDS["${key#UID_}"]="${value}" ;;
-            GROUP_*) GROUP_GIDS["${key#GROUP_}"]="${value}" ;;
-            GROUPS_*) USER_GROUPS["${key#GROUPS_}"]="${value}" ;;
             LDAP_ADMIN_PASS) LDAP_ADMIN_PASS="${value}" ;;
+            LDAP_READ_PASS)
+                die "secrets file ${SECRETS_FILE} holds LDAP_READ_PASS (reader credential must never reach the KDC; keep it in ldap/samba env only)" ;;
+            ACCOUNT_*|UID_*|GROUP_*|GROUPS_*)
+                die "secrets file ${SECRETS_FILE} holds legacy ${key%%_*}_ material (LDAP is the canonical ledger now; remove ${key} and add the person with ldapadd)" ;;
         esac
     done <"${SECRETS_FILE}"
-    (( ${#ACCOUNTS[@]} > 0 )) || die "secrets file ${SECRETS_FILE} holds no ACCOUNT_ entries (refusing to serve a realm with zero principals)"
     [[ -n "${LDAP_ADMIN_PASS}" ]] || die "LDAP_ADMIN_PASS is missing from ${SECRETS_FILE} (directory admin bind)"
-    local user
-    for user in $(printf '%s\n' "${!ACCOUNTS[@]}" | sort); do
-        [[ "${user}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] \
-            || die "ACCOUNT name '${user}' is not a safe principal name"
-        [[ "${ACCOUNTS[$user]}" =~ ^[^[:space:]\"\']+$ ]] \
-            || die "ACCOUNT_${user} password contains whitespace/quotes (unsupported; use a shell-safe password)"
-        [[ -n "${UIDS[$user]:-}" ]] || die "UID_${user} is required (POSIX identity for share ownership)"
-        [[ "${UIDS[$user]}" =~ ^[0-9]+$ ]] || die "UID_${user} must be numeric"
-    done
     [[ "${LDAP_ADMIN_PASS}" =~ ^[^[:space:]\"\']+$ ]] \
         || die "LDAP_ADMIN_PASS contains whitespace/quotes (unsupported; use a shell-safe password)"
 }
@@ -233,11 +223,13 @@ ldap_add() { ldapadd -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "$(ldap_uri)
 ldap_modify() { ldapmodify -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "$(ldap_uri)" >/dev/null; }
 ldap_get() { ldapsearch -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "$(ldap_uri)" -LLL "$@"; }
 
-ensure_person() { # $1 = uid, $2 = uidNumber, $3 = principal, $4 = sambaAcctFlags
-    local uid="$1" num="$2" princ="$3" flags="$4" dn="uid=${1},${PEOPLE}"
+ensure_service_person() { # $1 = uid, $2 = uidNumber, $3 = principal
+    # Service identities ONLY (cifs/host): keys, no password, no login.
+    # Natural persons are operator data in LDAP — never seeded here.
+    local uid="$1" num="$2" princ="$3" dn="uid=${1},${PEOPLE}"
     if ! ldap_get -b "${dn}" -s base dn >/dev/null 2>&1; then
         ldap_add <<EOF \
-            || die "identity seed of ${uid} failed"
+            || die "service identity seed of ${uid} failed"
 dn: ${dn}
 objectClass: top
 objectClass: person
@@ -253,58 +245,23 @@ sn: ${uid}
 uid: ${uid}
 uidNumber: ${num}
 gidNumber: ${num}
-homeDirectory: /home/${uid}
+homeDirectory: /nonexistent
 loginShell: /usr/sbin/nologin
 sambaSID: S-1-5-21-1000-1000-1000-$((1000 + num))
-sambaAcctFlags: [${flags}          ]
+sambaAcctFlags: [W           ]
 krb5PrincipalName: ${princ}
 krb5KeyVersionNumber: 0
 krb5KDCFlags: 126
 krb5MaxLife: 86400
 krb5MaxRenew: 604800
 EOF
-        log "identity seeded: ${uid} (${princ})"
-    else
-        # Heal legacy/hand-made entries: the krb AUX classes must be
-        # present or smbk5pwd skips the key sync silently.
-        local missing="" _oc_out
-        for oc in krb5Principal krb5KDCEntry; do
-            # Capture-then-grep (never producer | grep -q): pipefail
-            # would race the producer's SIGPIPE exit otherwise.
-            _oc_out="$(ldap_get -b "${dn}" -s base objectClass 2>/dev/null || true)"
-            if ! grep -qx "objectClass: ${oc}" <<<"${_oc_out}"; then
-                missing="${missing} ${oc}"
-            fi
-        done
-        if [[ -n "${missing}" ]]; then
-            ldapmodify -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "$(ldap_uri)" <<EOF >/dev/null \
-                || die "krb class heal of ${uid} failed"
-dn: ${dn}
-changetype: modify
-add: objectClass
-$(for oc in ${missing}; do printf 'objectClass: %s\n' "${oc}"; done)
--
-add: krb5PrincipalName
-krb5PrincipalName: ${princ}
--
-add: krb5KeyVersionNumber
-krb5KeyVersionNumber: 0
--
-add: krb5KDCFlags
-krb5KDCFlags: 126
-EOF
-            log "identity healed (krb classes added): ${uid}"
-        fi
+        log "service identity seeded: ${uid} (${princ})"
     fi
 }
 
-ensure_identities() {
-    local user
-    for user in $(printf '%s\n' "${!ACCOUNTS[@]}" | sort); do
-        ensure_person "${user}" "${UIDS[$user]}" "${user}@${realm}" "U"
-    done
-    ensure_person "cifs" "${SVC_CIFS_UID}" "cifs/${server_fqdn}@${realm}" "W"
-    ensure_person "host" "${SVC_HOST_UID}" "host/${server_fqdn}@${realm}" "W"
+ensure_service_identities() {
+    ensure_service_person "cifs" "${SVC_CIFS_UID}" "cifs/${server_fqdn}@${realm}"
+    ensure_service_person "host" "${SVC_HOST_UID}" "host/${server_fqdn}@${realm}"
     # Lock the service identities: no password, no login (keys only).
     for svc in cifs host; do
         ldap_modify <<EOF 2>/dev/null || true
@@ -314,102 +271,32 @@ replace: loginShell
 loginShell: /usr/sbin/nologin
 EOF
     done
-    # posix groups mirror GROUP_; memberUid follows GROUPS_.
-    local g
-    for g in $(printf '%s\n' "${!GROUP_GIDS[@]}" | sort); do
-        local gdn="cn=${g},ou=groups,${suffix}"
-        if ! ldap_get -b "${gdn}" -s base dn >/dev/null 2>&1; then
-            ldap_add <<EOF \
-                || die "group seed of ${g} failed"
-dn: ${gdn}
-objectClass: top
-objectClass: posixGroup
-cn: ${g}
-gidNumber: ${GROUP_GIDS[$g]}
-EOF
-            log "group seeded: ${g}"
-        fi
-        local members=""
-        for user in $(printf '%s\n' "${!ACCOUNTS[@]}" | sort); do
-            case ",${USER_GROUPS[$user]:-}," in
-                *",${g},"*) members="${members}memberUid: ${user}
-" ;;
-            esac
-        done
-        if [[ -n "${members}" ]]; then
-            ldap_modify <<EOF >/dev/null || die "memberUid sync of ${g} failed"
-dn: ${gdn}
-changetype: modify
-replace: memberUid
-${members}
-EOF
+}
+
+# LDAP-canonical warning (no heal, no write): list natural persons whose
+# entries lack the krb classes/attrs the operator procedure requires.
+# A missing set makes smbk5pwd SKIP the sync (no krb5Key) so kinit fails —
+# warn loud here instead of failing silent. Returns 0 always (warning,
+# never a start gate); the Samba sync enforces the same skip per user.
+check_krb_missing() {
+    local _dns _dn _oc _warn=0
+    _dns="$(ldap_get -b "${PEOPLE}" -s one dn 2>/dev/null | awk '/^dn: /{print substr($0,5)}' || true)"
+    for _dn in ${_dns}; do
+        case "${_dn}" in
+            uid=cifs,*|uid=host,*) continue ;;
+        esac
+        _oc="$(ldap_get -b "${_dn}" -s base objectClass krb5PrincipalName 2>/dev/null || true)"
+        if ! grep -qx "objectClass: krb5Principal" <<<"${_oc}" \
+            || ! grep -qx "objectClass: krb5KDCEntry" <<<"${_oc}" \
+            || ! grep -q "^krb5PrincipalName: " <<<"${_oc}"; then
+            log "WARN: ${_dn} lacks krb5Principal/krb5KDCEntry or krb5PrincipalName (smbk5pwd will skip the sync; add the krb classes per docs/auth-ops.md, no auto-heal)"
+            _warn=1
         fi
     done
-}
-
-current_kvno() { # $1 = user DN -> prints kvno or empty
-    ldap_get -b "$1" -s base krb5KeyVersionNumber 2>/dev/null | awk '/^krb5KeyVersionNumber:/ {print $2; exit}'
-}
-
-sync_password() { # $1 = user
-    local user="$1"
-    local dn="uid=${user},${PEOPLE}" pass="${ACCOUNTS[$user]}"
-    local want_hash have_hash have_kvno cur_kvno
-    want_hash="$(printf '%s' "${pass}" | sha256sum | awk '{print $1}')"
-    mkdir -p "${SYNC_DIR}"
-    have_hash=""; have_kvno=""
-    [[ -s "${SYNC_DIR}/${user}.sha256" ]] && have_hash="$(cat "${SYNC_DIR}/${user}.sha256")"
-    [[ -s "${SYNC_DIR}/${user}.kvno" ]] && have_kvno="$(cat "${SYNC_DIR}/${user}.kvno")"
-    cur_kvno="$(current_kvno "${dn}")"
-    [[ -n "${cur_kvno}" ]] || die "cannot read kvno of ${user} (entry missing krb classes?)"
-    if [[ "${want_hash}" == "${have_hash}" && "${cur_kvno}" == "${have_kvno}" ]]; then
-        return 0
+    if (( _warn == 1 )); then
+        log "WARN: one or more people entries lack krb material (see above; kinit for them will fail until fixed)"
     fi
-    if [[ "${want_hash}" != "${have_hash}" ]]; then
-        log "rotating password for ${user} (material changed)"
-        ldappasswd -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "$(ldap_uri)" \
-            -s "${pass}" "${dn}" || die "ldappasswd for ${user} failed"
-        local new_kvno
-        new_kvno="$(current_kvno "${dn}")"
-        [[ -n "${new_kvno}" && "${new_kvno}" != "${cur_kvno}" ]] \
-            || die "password write for ${user} did not advance kvno (smbk5pwd sync broken?)"
-        grep -q "^krb5Key::" <(ldap_get -b "${dn}" -s base krb5Key) \
-            || die "password write for ${user} produced no krb5Key"
-        kinit_verify "${user}" "${pass}"
-        printf '%s' "${want_hash}" >"${SYNC_DIR}/${user}.sha256"
-        printf '%s' "${new_kvno}" >"${SYNC_DIR}/${user}.kvno"
-        chmod 600 "${SYNC_DIR}/${user}.sha256" "${SYNC_DIR}/${user}.kvno"
-        log "password synced + kinit-proven for ${user} (kvno ${new_kvno})"
-    else
-        die "OUT-OF-BAND password change for ${user}: kvno moved to ${cur_kvno} without a secrets change (rotate via secrets, never raw ldappasswd/kadmin)"
-    fi
-}
-
-kinit_verify() { # $1 = user, $2 = password
-    local user="$1" pass="$2" pwf
-    pwf="$(mktemp)"
-    chmod 600 "${pwf}"
-    printf '%s' "${pass}" >"${pwf}"
-    local rc=0 kout
-    kout="$(KRB5_CONFIG="${KRB5_CONF}" kinit.heimdal --password-file="${pwf}" "${user}@${realm}" 2>&1)" || rc=$?
-    rm -f "${pwf}"
-    if (( rc != 0 )); then
-        printf '%s\n' "${kout}" >&2
-        tail -20 "${STATE_DIR}/kdc.log" 2>/dev/null >&2 || true
-        log "--- KDC-view dump for ${user}@${realm} (oracle: what the KDC stack sees) ---"
-        kadmin.heimdal -l list 2>&1 | grep -a "${user}@" >&2 || echo "(principal absent from kadmin list)" >&2
-        kadmin.heimdal -l get "${user}@${realm}" 2>&1 | head -12 >&2 || true
-        ldapsearch -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "$(ldap_uri)" \
-            -b "uid=${user},${PEOPLE}" -s base objectClass krb5PrincipalName krb5KeyVersionNumber 2>&1 | head -20 >&2 || true
-        die "kinit proof failed for ${user}@${realm} (sync read-back mismatch)"
-    fi
-}
-
-sync_all_passwords() {
-    local user
-    for user in $(printf '%s\n' "${!ACCOUNTS[@]}" | sort); do
-        sync_password "${user}"
-    done
+    return 0
 }
 
 keytab_ok() {
@@ -515,14 +402,16 @@ run_heimdal() {
         die "kdc did not bind :${KDC_PORT}"
     fi
     log "kdc serving ${realm} on :${KDC_PORT}"
-    ensure_identities
-    sync_all_passwords
+    ensure_service_identities
+    check_krb_missing
     export_keytab
-    # Liveness proof of the serving KDC: one kinit after the export.
-    local first
-    first="$(printf '%s\n' "${!ACCOUNTS[@]}" | sort | head -n 1)"
-    kinit_verify "${first}" "${ACCOUNTS[$first]}"
-    log "kinit liveness proven for ${first}@${realm}"
+    # Liveness proof of the serving KDC: the service principals resolve
+    # and the keytab is valid (no user kinit here — persons are LDAP data
+    # and may be zero; user kinit is proven in the smoke with an
+    # operator-added entry).
+    kadmin_l get "krbtgt/${realm}@${realm}" >/dev/null 2>&1 \
+        || die "kinit liveness: krbtgt missing after provision"
+    log "kinit liveness proven (krbtgt present, keytab valid)"
     while true; do
         sleep 60
         if ! (exec 3<>"/dev/tcp/127.0.0.1/${KDC_PORT}") 2>/dev/null; then
@@ -560,13 +449,14 @@ smoke() {
     SECTMP="${tmp}/secrets.env"
     KDC_PORT=1088
     mkdir -p "${STATE_DIR}" "${SYNC_DIR}" "${tmp}/keytab"
-    printf 'ACCOUNT_smokeuser=%s\nUID_smokeuser=3999\nGROUP_smoke=3999\nGROUPS_smokeuser=smoke\nLDAP_ADMIN_PASS=%s\n' \
-        "${pass}" "${DXP4800_HEIMDAL_ADMIN_PASS}" >"${SECTMP}"
+    printf 'LDAP_ADMIN_PASS=%s\n' "${DXP4800_HEIMDAL_ADMIN_PASS}" >"${SECTMP}"
     SECRETS_FILE="${SECTMP}"
     CA_FILE="${DXP4800_HEIMDAL_CA_FILE}"
     ADMIN_DN="cn=admin,${suffix}"
     PEOPLE="ou=people,${suffix}"
     parse_secrets
+    # Zero persons is valid: the KDC must start with only services.
+    # (No ACCOUNT_ material exists anymore — LDAP is canonical.)
     # Profiles before any key material: the m-key embeds the default
     # realm of its KRB5_CONFIG, and seal/unseal fail on a mismatch (same
     # rule as production run_heimdal).
@@ -607,28 +497,87 @@ EOF
         sleep 1
     done
     (( ok == 1 )) || { cat "${STATE_DIR}/kdc.log" 2>/dev/null >&2; die "smoke: kdc did not bind :${KDC_PORT}"; }
-    ensure_identities
-    # Full rotation loop with read-back (the acceptance criterion).
-    sync_all_passwords
-    kinit_verify "smokeuser" "${pass}"
-    log "smoke: ldappasswd -> kinit read-back proven"
-    # Rotation: new password via the same path, old password dies.
-    printf 'ACCOUNT_smokeuser=%s\nUID_smokeuser=3999\nGROUP_smoke=3999\nGROUPS_smokeuser=smoke\nLDAP_ADMIN_PASS=%s\n' \
-        "Smoke-Heimdal-Pass-10" "${DXP4800_HEIMDAL_ADMIN_PASS}" >"${SECTMP}"
-    parse_secrets
-    sync_all_passwords
-    kinit_verify "smokeuser" "Smoke-Heimdal-Pass-10"
+    ensure_service_identities
+    # LDAP-first: the operator adds a natural person with ldapadd (the
+    # canonical path — no secrets material). Password via ldappasswd,
+    # smbk5pwd seals, kinit proves. Zero persons before this is valid.
+    ldapadd -x -D "${ADMIN_DN}" -w "${DXP4800_HEIMDAL_ADMIN_PASS}" -H "$(ldap_uri)" <<EOF >/dev/null \
+        || die "smoke: operator-style user add failed"
+dn: uid=smokeuser,ou=people,${suffix}
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+objectClass: sambaSamAccount
+objectClass: krb5Principal
+objectClass: krb5KDCEntry
+cn: smokeuser
+sn: smokeuser
+uid: smokeuser
+uidNumber: 3999
+gidNumber: 3999
+homeDirectory: /home/smokeuser
+loginShell: /usr/sbin/nologin
+sambaSID: S-1-5-21-1000-1000-1000-4999
+krb5PrincipalName: smokeuser@${realm}
+krb5KeyVersionNumber: 0
+krb5KDCFlags: 126
+krb5MaxLife: 86400
+krb5MaxRenew: 604800
+userPassword: temp-Pass-1
+EOF
+    ldappasswd -x -D "${ADMIN_DN}" -w "${DXP4800_HEIMDAL_ADMIN_PASS}" -H "$(ldap_uri)" \
+        -s "${pass}" "uid=smokeuser,${PEOPLE}" || die "smoke: ldappasswd for operator-added user failed"
+    KRB5_CONFIG="${KRB5_CONF}" kinit.heimdal --password-file=<(printf '%s' "${pass}") "smokeuser@${realm}" >/dev/null 2>&1 \
+        || die "smoke: kinit for LDAP-added user failed"
+    log "smoke: ldapadd + ldappasswd -> kinit proven (LDAP-canonical)"
+    # Rotation via ldappasswd (the single password door): new works, old refused.
+    ldappasswd -x -D "${ADMIN_DN}" -w "${DXP4800_HEIMDAL_ADMIN_PASS}" -H "$(ldap_uri)" \
+        -s "Smoke-Heimdal-Pass-10" "uid=smokeuser,${PEOPLE}" || die "smoke: rotation ldappasswd failed"
+    KRB5_CONFIG="${KRB5_CONF}" kinit.heimdal --password-file=<(printf '%s' "Smoke-Heimdal-Pass-10") "smokeuser@${realm}" >/dev/null 2>&1 \
+        || die "smoke: kinit with rotated password failed"
     if ( KRB5_CONFIG="${KRB5_CONF}" kinit.heimdal --password-file=<(printf '%s' "${pass}") "smokeuser@${realm}" ) >/dev/null 2>&1; then
         die "smoke: kinit with the OLD password SUCCEEDED after rotation (must fail)"
     fi
     log "smoke: rotation (new works, old refused) proven"
-    # Negative: out-of-band edit dies loud (raw ldappasswd behind our back).
-    ldappasswd -x -D "${ADMIN_DN}" -w "${DXP4800_HEIMDAL_ADMIN_PASS}" -H "$(ldap_uri)" \
-        -s "Smoke-OOB-11" "uid=smokeuser,${PEOPLE}" || die "smoke: raw ldappasswd setup failed"
-    if ( sync_password "smokeuser" ) >/dev/null 2>&1; then
-        die "smoke: out-of-band password change was NOT detected (must die loud)"
+    # Negative: krb-less LDAP entry warns loud via check_krb_missing
+    # (no heal, no write) and gets no krb5Key.
+    ldapadd -x -D "${ADMIN_DN}" -w "${DXP4800_HEIMDAL_ADMIN_PASS}" -H "$(ldap_uri)" <<EOF >/dev/null \
+        || die "smoke: krb-less seed failed"
+dn: uid=nokrb,ou=people,${suffix}
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+objectClass: sambaSamAccount
+cn: nokrb
+sn: nokrb
+uid: nokrb
+uidNumber: 3998
+gidNumber: 3998
+homeDirectory: /home/nokrb
+loginShell: /usr/sbin/nologin
+sambaSID: S-1-5-21-1000-1000-1000-4998
+userPassword: temp-Pass-2
+EOF
+    _krb_warn="$(check_krb_missing 2>&1 || true)"
+    grep -q "nokrb" <<<"${_krb_warn}" \
+        || die "smoke: check_krb_missing did NOT warn about the krb-less entry (must warn loud)"
+    _nokrb_keys="$(ldap_get -b "uid=nokrb,${PEOPLE}" -s base krb5Key 2>/dev/null || true)"
+    if grep -q "^krb5Key::" <<<"${_nokrb_keys}"; then
+        die "smoke: krb-less entry GOT krb5Key (must have none)"
     fi
-    log "smoke: out-of-band drift refused loud"
+    log "smoke: krb-less warn + no-key skip proven"
+    # Negative: legacy ACCOUNT_ material is refused loud.
+    printf 'ACCOUNT_smokeuser=%s\nLDAP_ADMIN_PASS=%s\n' "${pass}" "${DXP4800_HEIMDAL_ADMIN_PASS}" >"${tmp}/secrets-legacy.env"
+    if ( SECRETS_FILE="${tmp}/secrets-legacy.env" parse_secrets ) >/dev/null 2>&1; then
+        die "smoke: parse_secrets SUCCEEDED with legacy ACCOUNT_ material (must be loud)"
+    fi
+    log "smoke: legacy ACCOUNT_ refused loud"
     # Service keytab + read-back.
     export_keytab
     keytab_ok || die "smoke: fresh keytab invalid"
@@ -655,7 +604,7 @@ EOF
         die "smoke: parse_secrets SUCCEEDED with an empty file (must be loud)"
     fi
     log "smoke: empty secrets refused loud"
-    log "realm + sync + rotation + drift + keytab + closed-admin proven"
+    log "realm + ldap-add + rotation + krb-warn + keytab + closed-admin proven"
     printf 'SMOKE-OK heimdal %s\n' "$(/usr/lib/heimdal-servers/kdc --version 2>&1 | head -n 1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1)"
 }
 

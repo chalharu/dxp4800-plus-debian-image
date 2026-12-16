@@ -521,13 +521,21 @@ fn smb_template() -> Result<String, String> {
 pub fn render_smb_conf(params: &BTreeMap<String, Value>) -> Result<Vec<u8>, String> {
     let template = smb_template()?;
     let get = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("");
+    // LDAP-canonical: Public access rides the LDAP posixGroup named by
+    // public_group (rendered as @<group> for `valid users`).
+    let public_group = get("public_group");
+    let public_users = if public_group.is_empty() {
+        String::new()
+    } else {
+        format!("@{public_group}")
+    };
     let mapping = [
-        ("SMB_PUBLIC_PATH", get("public_guest_path")),
-        ("SMB_PUBLIC_USERS", get("public_users")),
-        ("SMB_PRIVATE_PATH", get("private_guest_path")),
-        ("SMB_TM_PATH", get("tm_guest_path")),
-        ("SMB_TM_USER", get("tm_user")),
-        ("SMB_TM_MAX_SIZE", get("tm_max_size")),
+        ("SMB_PUBLIC_PATH", get("public_guest_path").to_string()),
+        ("SMB_PUBLIC_USERS", public_users),
+        ("SMB_PRIVATE_PATH", get("private_guest_path").to_string()),
+        ("SMB_TM_PATH", get("tm_guest_path").to_string()),
+        ("SMB_TM_USER", get("tm_user").to_string()),
+        ("SMB_TM_MAX_SIZE", get("tm_max_size").to_string()),
     ];
     for (var, value) in &mapping {
         if value.is_empty() {
@@ -863,28 +871,71 @@ pub fn gen_apps(data: &Value, user_persist: &str) -> Result<GenFiles, String> {
         if let Some(secrets_ref) = app.get("secrets_ref") {
             let sops_path = Path::new(user_persist).join(secrets_ref.as_str().unwrap_or(""));
             let dotenv = sops_decrypt_to_dotenv(&sops_path, user_persist)?;
-            // Review7 item-4: the KDC consumes the SHARED samba.env (the
-            // same account material the member serves); it never owns a
-            // kdc.env. Both apps decrypt the same sops file; different
-            // bytes under the shared name fail loud, never last-write-wins.
-            // The auth trio (samba/ldap/heimdal) shares ONE sops file:
-            // ldap/heimdal render it under their own owned names
-            // (per-uid 0600 via secret_ownership_plan); any divergence
-            // between the rendered copies fails loud below (single
-            // rotation point, never silent split-brain material).
+            // LDAP-canonical: the shared samba.sops.yaml holds ONLY the
+            // two directory credentials (LDAP_ADMIN_PASS + LDAP_READ_PASS).
+            // Generation renders per-app FILTERED copies (least privilege):
+            // ldap gets both, heimdal gets ADMIN only, samba gets READ
+            // only. Old ACCOUNT_/UID_/GROUP_/GROUPS_ material fails loud
+            // here (no silent dual ledger). The MIT kdc app is LEGACY and
+            // keeps the full file (it needs ACCOUNT_); mixing it with the
+            // canonical sops fails loud below (use heimdal instead).
             let rel = if name == "kdc" {
                 "secrets/samba.env".to_string()
             } else {
                 format!("secrets/{name}.env")
             };
-            if let Some((existing, _)) = out.get(&rel) {
-                if existing != &dotenv.as_bytes().to_vec() {
+            let rendered: String = if name == "kdc" {
+                dotenv
+            } else if ["ldap", "heimdal", "samba"].contains(&name) {
+                // Fail loud on legacy dual-ledger material in the envelope.
+                for legacy in ["ACCOUNT_", "UID_", "GROUP_", "GROUPS_"] {
+                    if dotenv.lines().any(|l| {
+                        let t = l.trim();
+                        !t.starts_with('#') && t.starts_with(legacy) && t.contains('=')
+                    }) {
+                        return Err(format!(
+                            "apps[{name}]: sops envelope holds legacy {legacy} material (LDAP is canonical now; remove it and add persons with ldapadd)"
+                        ));
+                    }
+                }
+                let keep: &[&str] = match name {
+                    "ldap" => &["LDAP_ADMIN_PASS", "LDAP_READ_PASS"],
+                    "heimdal" => &["LDAP_ADMIN_PASS"],
+                    "samba" => &["LDAP_READ_PASS"],
+                    _ => &[],
+                };
+                let mut lines: Vec<String> = Vec::new();
+                for line in dotenv.lines() {
+                    let t = line.trim();
+                    if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+                        continue;
+                    }
+                    let Some((k, _)) = line.split_once('=') else {
+                        continue;
+                    };
+                    if keep.contains(&k) {
+                        lines.push(line.to_string());
+                    }
+                }
+                if lines.is_empty() {
                     return Err(format!(
-                        "apps[{name}]: decrypted {rel} differs from the already-rendered bytes (kdc and samba must share one samba.sops.yaml)"
+                        "apps[{name}]: filtered secrets empty (need {} from {})",
+                        keep.join("+"),
+                        secrets_ref.as_str().unwrap_or("?")
+                    ));
+                }
+                lines.join("\n") + "\n"
+            } else {
+                dotenv
+            };
+            if let Some((existing, _)) = out.get(&rel) {
+                if existing != &rendered.as_bytes().to_vec() {
+                    return Err(format!(
+                        "apps[{name}]: decrypted {rel} differs from the already-rendered bytes (kdc legacy and canonical samba cannot share one envelope; use heimdal)"
                     ));
                 }
             } else {
-                out.insert(rel, (dotenv.into_bytes(), 0o600));
+                out.insert(rel, (rendered.into_bytes(), 0o600));
             }
         }
         let is_service = decl.get("model").and_then(Value::as_str) == Some("service");
@@ -1002,30 +1053,12 @@ pub fn gen_apps(data: &Value, user_persist: &str) -> Result<GenFiles, String> {
                 .to_string(),
         );
     }
-    // The auth trio (samba/ldap/heimdal) shares ONE sops file. Each app
-    // renders its own owned copy; any divergence between the copies is
-    // a split-brain rotation waiting to happen: fail loud, naming it.
-    {
-        let trio = [
-            "secrets/samba.env",
-            "secrets/ldap.env",
-            "secrets/heimdal.env",
-        ];
-        let mut seen: Vec<(&str, &Vec<u8>)> = Vec::new();
-        for rel in trio {
-            if let Some((bytes, _)) = out.get(rel) {
-                for (other_rel, other_bytes) in &seen {
-                    if *other_bytes != bytes {
-                        return Err(format!(
-                            "auth trio secret divergence: {rel} differs from {other_rel} (samba/ldap/heimdal must share one samba.sops.yaml)"
-                        ));
-                    }
-                }
-                seen.push((rel, bytes));
-            }
-        }
-    }
-    // ldap needs its admin credential rendered (rootdn cannot be empty).
+    // LDAP-canonical: each app renders its own filtered copy (least
+    // privilege), so byte-divergence between trio copies is EXPECTED
+    // (ldap=ADMIN+READ, heimdal=ADMIN, samba=READ). The old divergence
+    // gate is removed; presence gates below stay (fail-closed when the
+    // filtered credential is missing).
+    // ldap needs both credentials rendered (rootdn + reader seed).
     if apps.iter().any(|a| {
         a.get("name").and_then(Value::as_str) == Some("ldap")
             && a.get("enabled") == Some(&Value::Bool(true))
@@ -1036,7 +1069,7 @@ pub fn gen_apps(data: &Value, user_persist: &str) -> Result<GenFiles, String> {
                 .to_string(),
         );
     }
-    // heimdal needs account material + the admin credential rendered.
+    // heimdal needs the admin credential rendered.
     if apps.iter().any(|a| {
         a.get("name").and_then(Value::as_str) == Some("heimdal")
             && a.get("enabled") == Some(&Value::Bool(true))

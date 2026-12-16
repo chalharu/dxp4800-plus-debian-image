@@ -5,10 +5,10 @@
 # (auto-*) must match zfs/snapshot-policy.md.
 #
 # Users/groups referenced here (share-users, tm-user) are provisioned from
-# ACCOUNT_<user> entries in the decrypted samba.env by the
-# ServerContainers entrypoint — verify on hardware that the custom
-# smb.conf mount and the image's user provisioning compose (fallback: the
-# image's SAMBA_CONF_* env scheme; see services/README.md).
+# LDAP (ou=people/ou=groups via the read-only samba-reader bind) by the
+# entrypoint — verify on hardware that the custom smb.conf mount and the
+# image's LDAP sync compose (fallback: the image's SAMBA_CONF_* env
+# scheme; see services/README.md).
 [global]
    workgroup = WORKGROUP
    server string = nas-example

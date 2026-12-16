@@ -23,6 +23,8 @@ GMAIL_CLIENT_SECRET=sec
 GMAIL_REFRESH_TOKEN=tok
 LINE_CHANNEL_TOKEN=line
 LINE_NOTIFY_ID=nid
+LDAP_ADMIN_PASS=admin-pass-9
+LDAP_READ_PASS=reader-pass-9
 ";
 
 fn bin() -> PathBuf {
@@ -4747,7 +4749,10 @@ fn samba_renders_smb_conf() {
             "private_host_path": "/mnt/tank/private",
             "private_guest_path": "/mnt/private",
             "public_guest_path": "/mnt/share",
-            "public_users": "@share-users",
+            "public_group": "share-users",
+            "suffix": "dc=home,dc=arpa",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+            "ldap_sync_interval": 60,
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -4851,7 +4856,10 @@ fn ntlm_opt_in_is_explicit_in_receipt() {
             "private_host_path": "/mnt/tank/private",
             "private_guest_path": "/mnt/private",
             "public_guest_path": "/mnt/share",
-            "public_users": "@share-users",
+            "public_group": "share-users",
+            "suffix": "dc=home,dc=arpa",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+            "ldap_sync_interval": 60,
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -4908,7 +4916,10 @@ fn ntlm_opt_in_reaches_the_normal_notify_route() {
             "private_host_path": "/mnt/tank/private",
             "private_guest_path": "/mnt/private",
             "public_guest_path": "/mnt/share",
-            "public_users": "@share-users",
+            "public_group": "share-users",
+            "suffix": "dc=home,dc=arpa",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+            "ldap_sync_interval": 60,
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -4964,7 +4975,10 @@ fn ntlm_opt_in_does_not_resend_on_no_change() {
             "private_host_path": "/mnt/tank/private",
             "private_guest_path": "/mnt/private",
             "public_guest_path": "/mnt/share",
-            "public_users": "@share-users",
+            "public_group": "share-users",
+            "suffix": "dc=home,dc=arpa",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+            "ldap_sync_interval": 60,
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -5023,7 +5037,10 @@ fn ntlm_disabled_sends_no_opt_in_mail() {
             "private_host_path": "/mnt/tank/private",
             "private_guest_path": "/mnt/private",
             "public_guest_path": "/mnt/share",
-            "public_users": "@share-users",
+            "public_group": "share-users",
+            "suffix": "dc=home,dc=arpa",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+            "ldap_sync_interval": 60,
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -5075,7 +5092,10 @@ fn ntlm_opt_out_to_disabled_sends_no_enable_mail() {
             "private_host_path": "/mnt/tank/private",
             "private_guest_path": "/mnt/private",
             "public_guest_path": "/mnt/share",
-            "public_users": "@share-users",
+            "public_group": "share-users",
+            "suffix": "dc=home,dc=arpa",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+            "ldap_sync_interval": 60,
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -5143,7 +5163,10 @@ fn ntlm_disable_app_sends_no_enable_mail() {
             "private_host_path": "/mnt/tank/private",
             "private_guest_path": "/mnt/private",
             "public_guest_path": "/mnt/share",
-            "public_users": "@share-users",
+            "public_group": "share-users",
+            "suffix": "dc=home,dc=arpa",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+            "ldap_sync_interval": 60,
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -5525,7 +5548,10 @@ fn ntlm_failed_send_resends_on_next_run() {
             "private_host_path": "/mnt/tank/private",
             "private_guest_path": "/mnt/private",
             "public_guest_path": "/mnt/share",
-            "public_users": "@share-users",
+            "public_group": "share-users",
+            "suffix": "dc=home,dc=arpa",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+            "ldap_sync_interval": 60,
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -5999,7 +6025,10 @@ fn auth_trio_doc() -> Value {
             "private_host_path": "/mnt/tank/private",
             "private_guest_path": "/mnt/private",
             "public_guest_path": "/mnt/share",
-            "public_users": "@share-users",
+            "public_group": "share-users",
+            "suffix": "dc=home,dc=arpa",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+            "ldap_sync_interval": 60,
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -6202,29 +6231,22 @@ fn heimdal_without_secrets_fails_closed() {
 }
 
 #[test]
-fn auth_trio_secrets_divergence_fails_closed() {
-    // One sops file for the trio: divergent copies are a split-brain
-    // rotation waiting to happen.
+fn auth_trio_legacy_material_fails_closed() {
+    // LDAP-canonical: legacy ACCOUNT_ material in the shared envelope
+    // fails loud (no silent dual ledger). Generation rejects it before
+    // any entrypoint ever sees it.
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
-    std::fs::write(fx.bin.join("sops"), "#!/usr/bin/env bash\nfor a in \"$@\"; do\n  case \"$a\" in\n    *samba.sops.yaml) printf 'ACCOUNT_a=x\\n' ;;\n    *ldap.sops.yaml) printf 'ACCOUNT_b=y\\n' ;;\n    *) printf 'ACCOUNT_a=x\\n' ;;\n  esac\ndone\n").unwrap();
+    std::fs::write(fx.bin.join("sops"), "#!/usr/bin/env bash\nprintf 'ACCOUNT_a=x\\nLDAP_ADMIN_PASS=admin-pass-9\\nLDAP_READ_PASS=reader-pass-9\\n'\n").unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut doc = auth_trio_doc();
-    for app in doc["apps"].as_array_mut().unwrap() {
-        if app["name"] == "ldap" {
-            app["secrets_ref"] = json!("secrets/ldap.sops.yaml");
-        } else if app["name"] == "samba" || app["name"] == "heimdal" {
-            app["secrets_ref"] = json!("secrets/samba.sops.yaml");
-        }
-    }
+    let doc = auth_trio_doc();
     std::fs::write(fx.user.join("secrets/samba.sops.yaml"), "ENC[DUMMY]\n").unwrap();
-    std::fs::write(fx.user.join("secrets/ldap.sops.yaml"), "ENC[DUMMY]\n").unwrap();
     let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
-    assert_ne!(code, 0, "divergent trio secrets must fail");
+    assert_ne!(code, 0, "legacy ACCOUNT_ material must fail");
     assert!(
-        stderr.contains("divergence"),
-        "want the divergence error: {stderr}"
+        stderr.contains("legacy"),
+        "want the legacy-material error: {stderr}"
     );
 }
 

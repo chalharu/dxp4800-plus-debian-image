@@ -45,6 +45,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         samba-common-bin=2:4.25.3+dfsg-1 \
         smbclient=2:4.25.3+dfsg-1 \
         krb5-user=1.22.3-1 \
+        ldap-utils \
+        openssl \
         avahi-daemon \
         avahi-utils \
         dbus \
