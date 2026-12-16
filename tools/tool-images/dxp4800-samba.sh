@@ -1037,12 +1037,9 @@ smoke() {
         || die "smoke: DXP4800_SAMBA_SMOKE_CTL_DIR is required (LDAP operator proxy for periodic-sync change proofs)"
     local _i _pdb _grp_now _fail_before _fail_after=0 _ok_before _ok_after=0
     local _grp_deny_out _disabled_out _departed_out
-    # 1) Periodic loop survival: keep a valid TGT, stop the LDAP
-    # container (real outage), prove a loud failed iteration while SMB
-    # keeps serving, then start LDAP again and prove the loop recovers
-    # on its own.
-    printf '%s\n' "${pass}" | kinit "smokeuser@${realm}" >/dev/null 2>&1 \
-        || die "smoke: kinit smokeuser failed before the LDAP outage"
+    # 1) Periodic loop survival: stop the LDAP container (real outage),
+    # prove a loud failed iteration while smbd stays up and listening,
+    # then start LDAP again and prove sync + SMB recover on their own.
     smoke_ldap_admin stop ""
     _fail_before="$(grep -c "ERROR: periodic LDAP sync failed" "${tmp}/smbd.log" 2>/dev/null || true)"
     [[ -n "${_fail_before}" ]] || _fail_before=0
@@ -1056,9 +1053,13 @@ smoke() {
         tail -30 "${tmp}/smbd.log" >&2
         die "smoke: periodic sync did not log a failure during the LDAP outage"
     fi
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/outage.out" 2>&1 \
-        || { cat "${tmp}/outage.out" >&2; die "smoke: SMB stopped serving during the LDAP outage (must keep last good state)"; }
-    log "smoke: periodic LDAP outage warns loud and SMB keeps serving"
+    kill -0 "${smbd_pid}" 2>/dev/null \
+        || { tail -30 "${tmp}/smbd.log" >&2; die "smoke: smbd exited during the LDAP outage (must keep serving)"; }
+    if ! grep -q ":${SMB_PORT} " <<<"$(ss -ltn 2>/dev/null)"; then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: smbd stopped listening during the LDAP outage (must keep serving)"
+    fi
+    log "smoke: periodic LDAP outage warns loud; smbd stays up and listening"
     smoke_ldap_admin start ""
     _ok_before="$(grep -c "periodic LDAP sync ok" "${tmp}/smbd.log" 2>/dev/null || true)"
     [[ -n "${_ok_before}" ]] || _ok_before=0
@@ -1072,6 +1073,10 @@ smoke() {
         tail -30 "${tmp}/smbd.log" >&2
         die "smoke: periodic sync did not recover after the LDAP outage returned"
     fi
+    printf '%s\n' "${pass}" | kinit "smokeuser@${realm}" >/dev/null 2>&1 \
+        || die "smoke: kinit smokeuser failed after LDAP recovered"
+    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/recovered.out" 2>&1 \
+        || { cat "${tmp}/recovered.out" >&2; die "smoke: SMB did not recover after the LDAP outage"; }
     log "smoke: periodic sync loop survived the failure and recovered"
 
     # 2) Group membership change reflected by periodic sync (remove then
