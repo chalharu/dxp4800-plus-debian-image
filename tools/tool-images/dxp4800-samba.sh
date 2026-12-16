@@ -308,13 +308,18 @@ ensure_unix_accounts_from_ldap() {
             fi
         done
         _members="$(printf '%s' "${_members}" | tr ' ' '\n' | grep -v '^$' | paste -sd, - || true)"
-        if [[ -n "${_members}" ]]; then
-            usermod -G "${_members}" "${uname}" || die "usermod -G ${uname} failed"
-        else
-            usermod -G "" "${uname}" 2>/dev/null || true
+        # Skip usermod when already correct (avoid rewriting /etc/group
+        # every interval and racing concurrent sync loops).
+        _current="$(id -Gn "${uname}" 2>/dev/null | tr ' ' '\n' | grep -vx "${uname}" | paste -sd, - || true)"
+        if [[ "${_current}" != "${_members}" ]]; then
+            if [[ -n "${_members}" ]]; then
+                usermod -G "${_members}" "${uname}" || die "usermod -G ${uname} failed"
+            else
+                usermod -G "" "${uname}" 2>/dev/null || true
+            fi
         fi
-        rm -f "${STATE_DIR}/.ldap-members-"*.tmp 2>/dev/null || true
     done
+    rm -f "${STATE_DIR}/.ldap-members-"*.tmp 2>/dev/null || true
     # Removal: previously-synced users gone from LDAP lose their Unix
     # account + passdb entry (Private dirs are KEPT — data never deleted).
     if [[ -s "${SYNC_STATE}" ]]; then
@@ -498,6 +503,10 @@ run_member() {
             log "periodic LDAP sync ok (${#LDAP_UIDS[@]} persons)"
         fi
     done ) &
+    # Track the sync loop so the smoke can reap it with the bad cell
+    # (an orphaned bad loop would otherwise keep rewriting Unix state
+    # after its smbd is killed).
+    echo "$!" >"${STATE_DIR}/sync-loop.pid" 2>/dev/null || true
     exec smbd -s "${SMB_CONF}" --foreground --no-process-group --debug-stdout
 }
 
@@ -834,6 +843,11 @@ smoke() {
         log "smoke: wrong-service keytab fails Kerberos authentication (NT_STATUS + server log proven, not listed)"
         kill -KILL "${bad_pid}" 2>/dev/null || true
         wait "${bad_pid}" 2>/dev/null || true
+        # Reap the orphaned bad sync loop (it outlives its exec'd smbd
+        # and would otherwise keep rewriting Unix state every interval).
+        if [[ -s "${BAD_STATE}/sync-loop.pid" ]]; then
+            kill -KILL "$(cat "${BAD_STATE}/sync-loop.pid")" 2>/dev/null || true
+        fi
     else
         # Never bound: refusal (exited non-zero with log evidence) or hang.
         if kill -0 "${bad_pid}" 2>/dev/null; then
