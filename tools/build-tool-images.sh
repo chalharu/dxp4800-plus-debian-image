@@ -472,18 +472,15 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         || { echo "error: Heimdal failed to export the wrong-service keytab" >&2; return 1; }
     [[ -s "${shared}/nas.bad" ]] || { echo "error: wrong-service keytab missing" >&2; return 1; }
     # Principal-sync proof (production path): the ACCOUNT_ users from
-    # heimdal.env must exist as principals before Samba starts.
-    _princs="$("${BUILDER}" exec -e LDAPCONF=/var/lib/heimdal/ldap.conf -e KRB5_CONFIG=/etc/krb5.conf "${heimdal_name}" kadmin.heimdal -l list 2>&1 || true)"
-    if ! grep -q "smokeuser@${realm}" <<<"${_princs}"; then
-        echo "error: Heimdal did not sync principal smokeuser@${realm} (secrets unreadable?)" >&2
-        "${BUILDER}" logs "${heimdal_name}" 2>&1 | tail -20 >&2 || true
-        return 1
-    fi
-    if ! grep -q "smokeuser2@${realm}" <<<"${_princs}"; then
-        echo "error: Heimdal did not sync principal smokeuser2@${realm}" >&2
-        "${BUILDER}" logs "${heimdal_name}" 2>&1 | tail -20 >&2 || true
-        return 1
-    fi
+    # heimdal.env must exist as principals before Samba starts (explicit
+    # get per principal — bare list output is not contractual).
+    for _princ in "smokeuser@${realm}" "smokeuser2@${realm}"; do
+        if ! "${BUILDER}" exec -e LDAPCONF=/var/lib/heimdal/ldap.conf -e KRB5_CONFIG=/etc/krb5.conf "${heimdal_name}" kadmin.heimdal -l get "${_princ}" >/dev/null 2>&1; then
+            echo "error: Heimdal did not sync principal ${_princ}" >&2
+            "${BUILDER}" logs "${heimdal_name}" 2>&1 | tail -20 >&2 || true
+            return 1
+        fi
+    done
     echo "Heimdal principal sync OK: smokeuser/smokeuser2@${realm} present"
     # Fail-fast distribution proof (Heimdal side): the exported keytab
     # must carry the service principal BEFORE the samba container
