@@ -224,7 +224,7 @@ log "tools sidecar up (in-pod curl)"
     "${CHALLTESTSRV_IMAGE}" >/dev/null \
     || die "challtestsrv failed to start"
 wait_url "${CHALL_API}/" 60 || {
-    "${BUILDER}" logs e2e-challtestsrv 2>&1 | tail -5 >&2 || true
+    "${BUILDER}" logs e2e-challtestsrv 2>&1 | tail -30 >&2 || true
     "${BUILDER}" ps --pod 2>&1 | tail -8 >&2 || true
     die "challtestsrv management API did not answer"
 }
@@ -233,10 +233,10 @@ log "challtestsrv up (DNS :8053, mgmt :8055, pod-local only)"
 "${BUILDER}" run -d --pod "${POD}" --name "e2e-pebble" \
     -e PEBBLE_VA_NOSLEEP=1 \
     "${PEBBLE_IMAGE}" \
-    -config test/config/pebble-config.json -strict false -dnsserver "${RESOLVER}" >/dev/null \
+    -config=test/config/pebble-config.json -strict=false "-dnsserver=${RESOLVER}" >/dev/null \
     || die "pebble failed to start"
 wait_url "${PEBBLE_DIR_URL}" 60 || {
-    "${BUILDER}" logs e2e-pebble 2>&1 | tail -5 >&2 || true
+    "${BUILDER}" logs e2e-pebble 2>&1 | tail -30 >&2 || true
     "${BUILDER}" ps --pod 2>&1 | tail -8 >&2 || true
     die "pebble ACME directory did not answer (test config path changed?)"
 }
