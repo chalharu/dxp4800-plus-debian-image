@@ -862,8 +862,14 @@ smoke() {
     fi
     # Restore proof: the untouched good run_member instance still
     # authenticates after the wrong-service failure.
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb-restored.out" 2>&1 \
-        || { cat "${tmp}/smb-restored.out" >&2; die "smoke: Kerberos SMB failed after the wrong-service failure"; }
+    if ! smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb-restored.out" 2>&1; then
+        cat "${tmp}/smb-restored.out" >&2
+        echo "--- good smbd log tail (restore diagnosis) ---" >&2
+        tail -30 "${tmp}/smbd.log" 2>/dev/null >&2 || true
+        echo "--- good smbd process state ---" >&2
+        ( ss -ltn 2>/dev/null | grep -E ":${SMB_PORT} |:${BAD_PORT} " || true ) >&2
+        die "smoke: Kerberos SMB failed after the wrong-service failure"
+    fi
     log "smoke: good keytab still authenticates after the wrong-service failure"
 
     start_discovery
