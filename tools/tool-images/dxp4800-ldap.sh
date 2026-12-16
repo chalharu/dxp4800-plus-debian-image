@@ -549,7 +549,10 @@ run_ldap() {
     # the site declares it. The URLs below are the enforcement point.
     _bind="$(ldap_bind_urls)"
     # The entrypoint runs as the non-root service uid; slapd inherits it.
-    slapd -F "${CONF_DIR}" -h "${_bind}" &
+    # -d 0 keeps slapd in the foreground so the supervisor below tracks
+    # the real PID (without a debug flag slapd daemonizes and the child
+    # pid would exit immediately).
+    slapd -F "${CONF_DIR}" -h "${_bind}" -d 0 &
     local slapd_pid=$!
     if [[ "${listen}" == "lan" ]]; then
         ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
@@ -646,7 +649,7 @@ smoke() {
     [[ "${_lan_urls}" != *"ldap://0.0.0.0"* ]] \
         || die "smoke: plaintext ldap must never bind 0.0.0.0 (ldaps-only LAN)"
     log "smoke: bind shape proven (loopback vs ldaps-only LAN)"
-    slapd -F "${CONF_DIR}" -h "$(ldap_bind_urls)" &
+    slapd -F "${CONF_DIR}" -h "$(ldap_bind_urls)" -d 0 &
     local slapd_pid=$!
     ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
     reprove_config
