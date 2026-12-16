@@ -2982,6 +2982,8 @@ if grep -qF -- '--ari-wait ' tools/tool-images/dxp4800-lego.sh; then
 else
     ok "lego entrypoint uses no dead --ari-wait flag"
 fi
+check_grep tools/tool-images/dxp4800-lego.sh 'DXP4800_LEGO_DNS_SKIP_PROPAGATION' "propagation skip is CI-only env-gated, never a declared param"
+check_grep tools/tool-images/dxp4800-lego.sh 'propagation\.disable-ans.*propagation\.disable-rns' "mock-DNS propagation skip exists only in the CI branch"
 # PEBBLE_VA_ALWAYS_VALID skips validation entirely and is forbidden
 # everywhere (the E2E must prove real validation, never skip it).
 # The E2E documents the prohibition; no activation may exist.

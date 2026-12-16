@@ -24,8 +24,11 @@
 #   DXP4800_LEGO_DNS=exec, DXP4800_LEGO_ACME_SERVER (Pebble /dir),
 #   DXP4800_LEGO_CA_CERT (minica bundle, exported as
 #   LEGO_CA_CERTIFICATES), DXP4800_LEGO_RESOLVERS (challtestsrv),
+#   DXP4800_LEGO_DNS_SKIP_PROPAGATION=1 (mock DNS has no NS/SOA apex,
+#   so client pre-checks stay off; CA-side validation is the real
+#   gate, proven via dns-request-history),
 #   DXP4800_LEGO_FORCE_RENEW (renewal-equivalence trigger),
-#   EXEC_PATH + EXEC_* (lego exec provider), E2E_* (this script).
+#   EXEC_PATH (lego exec provider), E2E_* (this script).
 #
 # Phases (fail loud, never silent):
 #   PN wrong TXT -> issuance dies loud, no bundle is distributed.
@@ -257,7 +260,7 @@ LEGO_BASE_ENV=(
     -e "DXP4800_LEGO_CA_CERT=/ci-minica/pebble-minica-ca.pem"
     -e "DXP4800_LEGO_RESOLVERS=${RESOLVER}"
     -e "EXEC_PATH=/ci-exec/exec-dns.sh"
-    -e "EXEC_PROPAGATION_TIMEOUT=120"
+    -e "DXP4800_LEGO_DNS_SKIP_PROPAGATION=1"
     -e "E2E_CNAME_FROM=${CNAME_NAME}"
     -e "E2E_CNAME_TARGET=${CNAME_TARGET}"
 )

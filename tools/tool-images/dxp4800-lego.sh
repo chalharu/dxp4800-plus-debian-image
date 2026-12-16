@@ -119,9 +119,11 @@ ensure_service() { # $1 = service (issue when missing; renew when due)
     # The same holds for DXP4800_LEGO_ACME_SERVER (test ACME endpoint),
     # DXP4800_LEGO_CA_CERT (test trust bundle, exported as
     # LEGO_CA_CERTIFICATES), DXP4800_LEGO_RESOLVERS (test resolvers for
-    # --dns.resolvers) and DXP4800_LEGO_FORCE_RENEW (CI-only renewal
-    # trigger). Production knows exactly one server (LE), one provider
-    # (cloudflare), the system trust pool and the default resolvers.
+    # --dns.resolvers), DXP4800_LEGO_DNS_SKIP_PROPAGATION=1 (mock DNS
+    # has no NS/SOA apex; CA-side validation stays the real gate) and
+    # DXP4800_LEGO_FORCE_RENEW (CI-only renewal trigger). Production
+    # knows exactly one server (LE), one provider (cloudflare), the
+    # system trust pool, the default resolvers and enabled checks.
     local dns_provider
     dns_provider="$(dns_provider)"
     local acme_server_url="${DXP4800_LEGO_ACME_SERVER:-${acme_server}}"
@@ -137,6 +139,13 @@ ensure_service() { # $1 = service (issue when missing; renew when due)
         for _r in ${DXP4800_LEGO_RESOLVERS}; do
             lego_extra+=(--dns.resolvers "${_r}")
         done
+    fi
+    if [[ "${DXP4800_LEGO_DNS_SKIP_PROPAGATION:-0}" == "1" ]]; then
+        # CI-only (mock DNS has no NS/SOA apex, so lego's own
+        # propagation pre-checks could never pass). The real gate is
+        # CA-side validation, proven via challtestsrv
+        # dns-request-history. Production keeps both checks enabled.
+        lego_extra+=(--dns.propagation.disable-ans --dns.propagation.disable-rns)
     fi
     if [[ "${dns_provider}" == "exec" ]]; then
         [[ -n "${EXEC_PATH:-}" && -x "${EXEC_PATH}" ]] \
