@@ -189,6 +189,15 @@ ensure_service() { # $1 = service (issue when missing; renew when due)
     install -m 0640 "${STATE_DIR}/certificates/${sans[1]}.crt" "${dir}/cert.pem"
     install -m 0640 "${STATE_DIR}/certificates/${sans[1]}.key" "${dir}/key.pem"
     install -m 0640 "${STATE_DIR}/certificates/${sans[1]}.issuer.crt" "${dir}/chain.pem"
+    # Consumer contract: bundles are 0640 1736:1734. install(1) stamps
+    # the primary gid (1736), but the LDAP reader is uid 1734 with no
+    # shared group — so re-group explicitly. Legal for non-root: the
+    # image joins the issuer to supplementary group 1734, and the
+    # owner stays 1736. Without this the directory cannot even read
+    # the leaf (loud startup failure on the consumer side).
+    chgrp 1734 "${dir}/cert.pem" "${dir}/key.pem" "${dir}/chain.pem" \
+        || die "cannot group-share the bundle with uid 1734 for ${svc}"
+    chmod 640 "${dir}/cert.pem" "${dir}/key.pem" "${dir}/chain.pem"
     # Read-back: leaf covers the triple, key is P-384, not expired.
     # Capture-then-grep (never producer | grep -q): pipefail races.
     local san

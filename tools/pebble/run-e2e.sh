@@ -302,8 +302,8 @@ sleep 3
 for f in cert.pem key.pem chain.pem; do
     [[ -s "${WORK}/out/${SVC}/${f}" ]] || die "P2: out/${SVC}/${f} missing"
 done
-OWNER="$(stat -c '%u:%a' "${WORK}/out/${SVC}/key.pem")"
-[[ "${OWNER}" == "1736:640" ]] || die "P2: key.pem is ${OWNER} (want production 1736:640)"
+OWNER="$(stat -c '%u:%g:%a' "${WORK}/out/${SVC}/key.pem")"
+[[ "${OWNER}" == "1736:1734:640" ]] || die "P2: key.pem is ${OWNER} (want production 1736:1734:640)"
 WANT="$(printf 'DNS:ldap.chalharu.top\nDNS:ldap.nas102.chalharu.top\nDNS:nas102.chalharu.top\n')"
 GOT="$(leaf_dns "${WORK}/out/${SVC}/cert.pem")"
 [[ "${GOT}" == "${WANT}" ]] || die "P2: SAN set differs (got [${GOT}] want [${WANT}])"
@@ -312,7 +312,7 @@ grep -q "384 bit" <<<"${PKEY}" || die "P2: key is not P-384"
 openssl x509 -in "${WORK}/out/${SVC}/cert.pem" -noout -checkend 0 2>/dev/null \
     || die "P2: leaf already expired"
 S1="$(serial_of "${WORK}/out/${SVC}/cert.pem")"
-log "P2 proven: bundle 1736:640, SAN triple exact, P-384, valid (serial ${S1})"
+log "P2 proven: bundle 1736:1734:640, SAN triple exact, P-384, valid (serial ${S1})"
 # Validation actually ran (not skipped): Pebble queried every name.
 for n in "_acme-challenge.${PRIMARY_FQDN}" "_acme-challenge.ldap.${PRIMARY_FQDN}" "${CNAME_NAME}"; do
     HITS="$(pod_curl --data "{\"host\":\"${n}\"}" "${CHALL_API}/dns-request-history" 2>/dev/null || true)"
@@ -362,7 +362,10 @@ for _ in $(seq 1 60); do
     fi
     sleep 2
 done
-(( ok == 1 )) || die "P3: ldaps never answered"
+if (( ok == 0 )); then
+    "${BUILDER}" logs e2e-ldap 2>&1 | tail -30 >&2 || true
+    die "P3: ldaps never answered (ldap log above)"
+fi
 [[ "${FP_GOT}" == "${FP_WANT}" ]] || die "P3: presented [${FP_GOT}] != issued [${FP_WANT}]"
 log "P3 proven: presented leaf == issued leaf"
 # Demand-verify against the published chain copy.
@@ -383,6 +386,10 @@ for _ in $(seq 1 60); do
     [[ -n "${FP_GOT2}" ]] && break
     sleep 2
 done
+if [[ -z "${FP_GOT2}" ]]; then
+    "${BUILDER}" logs e2e-ldap 2>&1 | tail -30 >&2 || true
+    die "P3: ldaps never answered after restart (ldap log above)"
+fi
 [[ "${FP_GOT2}" == "${FP_WANT}" ]] || die "P3: post-restart presented [${FP_GOT2}] != issued [${FP_WANT}]"
 log "P3 proven: restart keeps serving the issued leaf"
 
@@ -455,6 +462,10 @@ for _ in $(seq 1 60); do
     [[ -n "${FP_GOT3}" ]] && break
     sleep 2
 done
+if [[ -z "${FP_GOT3}" ]]; then
+    "${BUILDER}" logs e2e-ldap 2>&1 | tail -30 >&2 || true
+    die "P5: ldaps never answered after renewal (ldap log above)"
+fi
 [[ "${FP_GOT3}" == "${FP_WANT3}" ]] || die "P5: post-renewal presented [${FP_GOT3}] != renewed [${FP_WANT3}]"
 log "P5 proven: restart after renewal presents the new leaf"
 
