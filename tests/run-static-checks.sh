@@ -2957,7 +2957,7 @@ if [[ -n "${RUN_TOS_HITS}" ]]; then
 else
     ok "lego passes --accept-tos only to accounts register"
 fi
-check_grep tools/tool-images/dxp4800-lego.sh 'run.*force_args' "lego obtains-or-renews via run (v5 has no renew subcommand)"
+check_grep tools/tool-images/dxp4800-lego.sh '^    lego run' "lego puts app flags after the run subcommand (v5 takes subcommand-first)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'assert_san_set' "ldap asserts the exact declaration SAN triple (fail loud on mismatch)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'ldap://127.0.0.1' "ldap keeps plaintext 389 on loopback (ldaps-only LAN)"
 # Pebble E2E gates (review-3, CI-only issuance proof).

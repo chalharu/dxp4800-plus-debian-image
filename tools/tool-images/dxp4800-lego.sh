@@ -169,9 +169,13 @@ ensure_service() { # $1 = service (issue when missing; renew when due)
     # --ari-disable is passed — which this entrypoint never does
     # (proven by the smoke's call-line read-back).
     log "issuing/renewing ${svc} via ${dns_provider} (${sans[*]})"
-    lego --path "${STATE_DIR}" --server "${acme_server_url}" \
+    # v5 takes subcommand-first: everything except the global log/config
+    # flags must follow `run` (pre-subcommand app flags die loud with
+    # "flag provided but not defined").
+    lego run \
+        --path "${STATE_DIR}" --server "${acme_server_url}" \
         --email "${LEGO_EMAIL}" --dns "${dns_provider}" --key-type ec384 \
-        "${lego_extra[@]}" "${sans[@]}" run "${force_args[@]}" \
+        "${lego_extra[@]}" "${sans[@]}" "${force_args[@]}" \
         || die "issuance/renewal failed for ${svc} (token scope? CNAME delegation? check Cloudflare)"
     install -m 0640 "${STATE_DIR}/certificates/${sans[1]}.crt" "${dir}/cert.pem"
     install -m 0640 "${STATE_DIR}/certificates/${sans[1]}.key" "${dir}/key.pem"
