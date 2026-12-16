@@ -225,9 +225,12 @@ fetch_ldap_ledger() {
     for k in "${!LDAP_KRB_OK[@]}"; do unset "LDAP_KRB_OK[$k]"; done
     for k in "${!LDAP_DISABLED[@]}"; do unset "LDAP_DISABLED[$k]"; done
     for k in "${!LDAP_GROUP_MEMBERS[@]}"; do unset "LDAP_GROUP_MEMBERS[$k]"; done
-    local _ldif _rows _dn _uid _uidn _gidn _kv _kd _kp _flags
-    _ldif="$(ldap_search -b "${PEOPLE}" -s one uid uidNumber gidNumber objectClass krb5PrincipalName sambaAcctFlags 2>/dev/null || true)"
-    [[ -n "${_ldif}" ]] || die "LDAP people search returned no entries (refusing to serve empty shares; add persons with ldapadd first)"
+    local _ldif _ldif_err _rows _dn _uid _uidn _gidn _kv _kd _kp _flags
+    _ldif="$(ldap_search -b "${PEOPLE}" -s one uid uidNumber gidNumber objectClass krb5PrincipalName sambaAcctFlags 2>&1 || true)"
+    if ! grep -q '^dn: ' <<<"${_ldif}"; then
+        _ldif_err="$(head -n 1 <<<"${_ldif}" 2>/dev/null || true)"
+        die "LDAP people search returned no entries (${_ldif_err:-empty output}; refusing to serve empty shares; add persons with ldapadd first)"
+    fi
     _rows="$(awk -v RS='' '
         {
             dn=""; uid=""; uidn=""; gidn=""; kv=0; kd=0; kp="-"; flags="-";
@@ -285,8 +288,12 @@ fetch_ldap_ledger() {
     done <<<"${_rows}"
     (( ${#LDAP_UIDS[@]} > 0 )) || die "no natural persons in LDAP (refusing to serve empty shares; cifs/host are service-only)"
     # Groups: posixGroup cn/gidNumber/memberUid in one search.
-    local _gldif _grows _cn _gid _members _m
-    _gldif="$(ldap_search -b "${GROUPS_OU}" -s one cn gidNumber memberUid 2>/dev/null || true)"
+    local _gldif _gldif_err _grows _cn _gid _members _m
+    _gldif="$(ldap_search -b "${GROUPS_OU}" -s one cn gidNumber memberUid 2>&1 || true)"
+    if [[ -n "${_gldif}" ]] && ! grep -q '^dn: ' <<<"${_gldif}"; then
+        _gldif_err="$(head -n 1 <<<"${_gldif}" 2>/dev/null || true)"
+        die "LDAP groups search failed (${_gldif_err:-no entries})"
+    fi
     _grows="$(awk -v RS='' '
         {
             cn=""; gid=""; members="-";

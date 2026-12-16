@@ -672,6 +672,8 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         echo "error: samba pod smoke container exited ${rc} (output above)" >&2
         echo "--- heimdal container log tail (distribution diagnosis) ---" >&2
         "${BUILDER}" logs "${heimdal_name}" 2>&1 | tail -20 >&2 || true
+        echo "--- ldap container log tail (timeout/restart diagnosis) ---" >&2
+        "${BUILDER}" logs "${ldap_name}" 2>&1 | tail -20 >&2 || true
         "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
         rm -rf "${work}"
         return 1
