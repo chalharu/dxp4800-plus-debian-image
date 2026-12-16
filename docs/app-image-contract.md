@@ -216,9 +216,9 @@ The converger renders ONLY from declaration + validated site params:
 
 - Naming: the image repo is `ghcr.io/chalharu/dxp4800-<app>` for every
   app (built or stub); tags are `<upstream>-p<patch>` for
-  built images (`smart 7.4-p0`, `iscsi 2.1.53-p0`, `borg 1.4.0-p0`),
-  `<upstream-version>-p<patch>` (samba `4.25.3-p0` tracks the Samba
-  release), and `0.0.0-p0` for declared-only placeholders
+  built images (`smart 7.4-p0`, `iscsi 2.1.53-p0`, `borg 1.4.0-p0`,
+  `samba 4.25.3-p1`, `kdc 1.22.3-p0`, `ldap 2.6.14-p0`,
+  `heimdal 7.8-p0`; each tracks its upstream release), and `0.0.0-p0` for declared-only placeholders
   (versitygw stub). A rename needs a declaration change (which the
   schema gate pins), never a site edit.
 - Distribution: built images publish to public GHCR via the
