@@ -424,8 +424,8 @@ EOF
     for _u in "smokeuser:3999:${pass}" "smokeuser2:3997:${pass2}"; do
         _name="${_u%%:*}"; _rest="${_u#*:}"; _num="${_rest%%:*}"; _pw="${_rest##*:}"
         "${BUILDER}" exec "${ldap_name}" ldapadd -x \
-            -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <<EOF >/dev/null 2>&1 \
-            || { echo "error: operator-style ldapadd ${_name} failed" >&2; return 1; }
+            -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <<EOF 2>&1 \
+            || { echo "error: operator-style ldapadd ${_name} failed (output above)" >&2; return 1; }
 dn: uid=${_name},ou=people,${suffix}
 objectClass: top
 objectClass: person
@@ -451,10 +451,16 @@ krb5MaxLife: 86400
 krb5MaxRenew: 604800
 userPassword: temp-Pass-1
 EOF
-        "${BUILDER}" exec "${ldap_name}" ldappasswd -x \
+        _pw_out=""
+        _pw_rc=0
+        _pw_out="$("${BUILDER}" exec "${ldap_name}" ldappasswd -x \
             -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ \
-            -s "${_pw}" "uid=${_name},ou=people,${suffix}" >/dev/null 2>&1 \
-            || { echo "error: ldappasswd ${_name} failed" >&2; return 1; }
+            -s "${_pw}" "uid=${_name},ou=people,${suffix}" 2>&1)" || _pw_rc=$?
+        if (( _pw_rc != 0 )); then
+            printf '%s\n' "${_pw_out}" >&2
+            echo "error: ldappasswd ${_name} failed (rc=${_pw_rc}, output above)" >&2
+            return 1
+        fi
     done
     "${BUILDER}" exec "${ldap_name}" ldapadd -x \
         -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <<EOF >/dev/null 2>&1 \
