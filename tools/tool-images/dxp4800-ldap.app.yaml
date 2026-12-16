@@ -1,6 +1,7 @@
-# App declaration for the site's OpenLDAP directory (identity台帳).
+# App declaration for the site's OpenLDAP directory (identity台帳, canonical).
 #
-# This is the password source of truth for natural persons (userPassword).
+# This is the password source of truth for natural persons (userPassword),
+# added by the operator with LDAP clients (never from secrets).
 # The smbk5pwd overlay syncs every LDAP password modify on the SAME entry
 # to the Heimdal Kerberos keys (krb5Key), the NT hash (sambaNTPassword)
 # and shadow data — proven in CI (ldappasswd read-back). The krb5 mode
@@ -12,11 +13,17 @@
 # Entry model (single entry per person — no split principal entries):
 #   uid=<user>,ou=people,<suffix>  inetOrgPerson + posixAccount +
 #     shadowAccount + sambaSamAccount + krb5Principal + krb5KDCEntry
-#     (all AUX on the posix STRUCTURAL class; created by the Heimdal
-#     app from the shared ACCOUNT_ material, never by hand).
-#   ou=people / ou=groups / ou=hosts / ou=policies seed the tree;
-#   ou=hosts holds device allowlist entries (operator data);
+#     (all AUX on the posix STRUCTURAL class; operator adds with ldapadd
+#     per docs/auth-ops.md — the krb classes are REQUIRED, a missing set
+#     skips the sync with no krb5Key and kinit fails, negatively proven).
+#   ou=people / ou=groups / ou=services / ou=hosts / ou=policies seed
+#   the tree; ou=services holds cn=samba-reader (read-only Samba bind,
+#   posix reads only, never password hashes); ou=hosts holds device
+#   allowlist entries (operator data);
 #   cn=kerberos,<suffix> is NOT here (Heimdal keeps no realm container).
+# Password doors: admin (rootdn) adds entries and resets; the person
+# changes their own password via LDAP Password Modify (self write ACL,
+# smoke-proven); the Samba reader binds only for posix/group reads.
 #
 # Reach: loopback by default, ldaps-only LAN when declared.
 #   listen=loopback (default): slapd binds 127.0.0.1 for both
@@ -71,10 +78,12 @@ volumes:
   # a 0750 dataset — traversal without world access. Without this mount
   # the krb5 enable refuses loud at provision (never silent no-sync).
   - "{{heimdal_state_host_path}}:/heimdal-state:ro"
-  # Account material + LDAP_ADMIN_PASS (rootdn credential for the
-  # generated OLC config); the same secrets file the Samba and Heimdal
-  # apps consume. Readable by uid 1734: keep the host file at 644 or
-  # chown it to 1734 (a root-only 600 would starve the provisioner).
+  # LDAP_ADMIN_PASS (rootdn credential for the generated OLC config)
+  # + LDAP_READ_PASS (read-only samba-reader credential seeded here).
+  # The same sops envelope the Samba and Heimdal apps share; generation
+  # renders per-app filtered copies (ldap gets both keys). Readable by
+  # uid 1734: keep the host file at 644 or chown it to 1734 (a root-only
+  # 600 would starve the provisioner). No ACCOUNT_ material, ever.
   - /run/dxp4800/secrets/ldap.env:/run/secrets/ldap.env:ro
 # Host networking: the KDC reaches the directory on 127.0.0.1 directly.
 # loopback is the default bind; listen=lan additionally binds the LAN

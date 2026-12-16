@@ -5,16 +5,31 @@
 # (separate app) issues realm tickets; Samba is a STANDALONE member
 # (`security = user`, `kerberos method = dedicated keytab`) and validates
 # the cifs/<fqdn> service ticket from the mounted keytab. There is no AD
-# DC, no LDAP, no AD DNS zone, no SYSVOL and no GPO. `ntlm auth` is
+# DC, no AD DNS zone, no SYSVOL and no GPO. OpenLDAP IS consulted —
+# as the canonical identity ledger (posixAccount/posixGroup reads via
+# a read-only bind) — but it is never an AD DC. `ntlm auth` is
 # disabled by default; the site may explicitly opt into `ntlmv2-only`
 # for clients that cannot hold a TGT (iOS Files.app, non-joined Windows).
 #
-# Accounts: the decrypted samba.env (ACCOUNT_/UID_/GROUP_/GROUPS_) is
-# parsed here (usernames such as `tm-user` are not EnvironmentFile
-# identifiers). Unix groups/users are created idempotently and the Samba
-# passdb (tdbsam) is reconciled only when the secret material changes.
-# The passdb entry is what maps a Kerberos principal to a local account;
-# NTLM is never used while `ntlm auth = disabled`.
+# Accounts (LDAP-canonical, no secrets material): ou=people posixAccount
+# (uid/uidNumber/gidNumber/sambaAcctFlags) and ou=groups posixGroup (cn/
+# gidNumber/memberUid) are read over demand-verified ldaps with the
+# read-only samba-reader bind (LDAP_READ_PASS only — the admin password
+# never reaches this container). Unix groups/users are created idempotently
+# from LDAP (the person's gidNumber is the Unix primary group and Private
+# dirs are owned uidNumber:gidNumber) and the Samba passdb (tdbsam) is
+# reconciled to the same ledger: the passdb entry maps a Kerberos
+# principal to a local account (random unknown password via smbpasswd —
+# Kerberos only, NTLM never used while `ntlm auth = disabled`). A person
+# with sambaAcctFlags containing D is disabled: its Unix login and
+# passdb entry are removed so SMB denies (including Kerberos tickets),
+# while its Private dir/data stay; re-enabling restores the Unix login
+# and passdb. Sync runs at startup
+# (first iteration, fail-closed) and then every ldap_sync_interval seconds
+# (each iteration isolated in a subshell; an LDAP outage after startup
+# warns loud and keeps serving the last good state, then recovers on a
+# later iteration — SMB never falls with LDAP), while a startup outage
+# fails loud (never serve empty shares).
 #
 # The keytab is produced by the KDC app and mounted read-only at
 # /etc/samba/keytab/nas.keytab (the shared keytab_host_dir; KDC writes
@@ -35,8 +50,9 @@ SMB_CONF="${DXP4800_SAMBA_CONF:-/etc/samba/smb.conf}"
 KEYTAB="${DXP4800_SAMBA_KEYTAB:-/etc/samba/keytab/nas.keytab}"
 SHARES_CONF="${DXP4800_SAMBA_SHARES_CONF:-/etc/samba/dxp4800-shares.conf}"
 SECRETS_FILE="${DXP4800_SAMBA_SECRETS_FILE:-/run/secrets/samba.env}"
-SECRETS_HASH="${STATE_DIR}/dxp4800-secrets.sha256"
+SYNC_STATE="${STATE_DIR}/dxp4800-ldap-users.txt"
 SMB_PORT="${DXP4800_SAMBA_PORT:-445}"
+CA_FILE="${DXP4800_SAMBA_CA_FILE:-/etc/ldap-ca/ca-cert.pem}"
 
 log() { printf 'dxp4800-samba: %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -55,18 +71,35 @@ require_site() {
     need WANT_FQDN "apps[samba].params.server_fqdn"
     PRIVATE_HOST_PATH="${private_host_path:-}"
     need PRIVATE_HOST_PATH "apps[samba].params.private_host_path"
+    WANT_SUFFIX="${suffix:-}"
+    need WANT_SUFFIX "apps[samba].params.suffix"
+    WANT_PUBLIC_GROUP="${public_group:-}"
+    need WANT_PUBLIC_GROUP "apps[samba].params.public_group"
+    WANT_TM_USER="${tm_user:-}"
+    need WANT_TM_USER "apps[samba].params.tm_user"
     ntlm_auth="${ntlm_auth:-disabled}"
     case "${ntlm_auth}" in
         disabled|ntlmv2-only) : ;;
         *) die "ntlm_auth must be 'disabled' or 'ntlmv2-only' (got '${ntlm_auth}')" ;;
     esac
+    ldap_sync_interval="${ldap_sync_interval:-60}"
+    [[ "${ldap_sync_interval}" =~ ^[0-9]+$ ]] || die "ldap_sync_interval must be an integer number of seconds"
+    (( ldap_sync_interval >= 10 && ldap_sync_interval <= 3600 )) \
+        || die "ldap_sync_interval must be 10..3600 seconds (got ${ldap_sync_interval})"
     [[ "${WANT_DOMAIN}" =~ ^[A-Z0-9]{1,15}$ ]] || die "domain must be 1-15 uppercase alphanumerics"
     [[ "${WANT_REALM}" =~ ^[A-Z0-9][A-Z0-9.-]*$ ]] || die "realm must be uppercase DNS"
     [[ "${WANT_FQDN}" == *.* ]] || die "server_fqdn must be an FQDN"
     [[ "${WANT_FQDN,,}" == *.${WANT_REALM,,} ]] || die "server_fqdn must sit inside realm ${WANT_REALM}"
+    [[ "${WANT_SUFFIX}" =~ ^dc=[a-z0-9-]+(,dc=[a-z0-9-]+)+$ ]] || die "suffix must look like dc=...,dc=... (got ${WANT_SUFFIX})"
+    [[ "${WANT_PUBLIC_GROUP}" =~ ^[A-Za-z0-9_.-]+$ ]] || die "public_group must be a plain group name (no @; got ${WANT_PUBLIC_GROUP})"
+    [[ "${WANT_TM_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "tm_user must be a safe account name"
     NETBIOS_NAME="${WANT_FQDN%%.*}"
     NETBIOS_NAME="${NETBIOS_NAME^^}"
     [[ "${NETBIOS_NAME}" =~ ^[A-Z0-9-]{1,15}$ ]] || die "server_fqdn's first label is not a valid NetBIOS name"
+    PEOPLE="ou=people,${WANT_SUFFIX}"
+    GROUPS_OU="ou=groups,${WANT_SUFFIX}"
+    READER_DN="cn=samba-reader,ou=services,${WANT_SUFFIX}"
+    LDAP_URI="ldaps://${WANT_FQDN}:636/"
 }
 
 detect_network() {
@@ -125,116 +158,331 @@ EOF
     testparm -s "${SMB_CONF}" >/dev/null 2>&1 || die "generated smb.conf failed testparm"
 }
 
-# -------------------------------------------------------------- accounts --
+# --------------------------------------------- LDAP-canonical accounts --
 
-declare -A ACCOUNTS=() UIDS=() GROUP_GIDS=() USER_GROUPS=()
-
-load_secrets_line() { # <KEY> <VALUE>
-    case "$1" in
-        ACCOUNT_*) ACCOUNTS["${1#ACCOUNT_}"]="$2" ;;
-        UID_*) UIDS["${1#UID_}"]="$2" ;;
-        GROUPS_*) USER_GROUPS["${1#GROUPS_}"]="$2" ;;
-        GROUP_*) GROUP_GIDS["${1#GROUP_}"]="$2" ;;
-    esac
-}
+# The ONLY secret here is LDAP_READ_PASS (read-only samba-reader bind).
+# Old ACCOUNT_/UID_/GROUP_/GROUPS_ material and LDAP_ADMIN_PASS fail loud
+# (no silent dual ledger; the admin password must never reach Samba).
+declare -A LDAP_UIDS=() LDAP_USER_GIDS=() LDAP_GROUPS_GIDS=() LDAP_KRB_OK=() LDAP_DISABLED=() LDAP_GROUP_MEMBERS=()
+LDAP_READ_PASS=""
 
 load_secrets() {
+    [[ -e "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is missing (mount the decrypted samba.env first)"
+    [[ -f "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is not a regular file"
+    [[ -s "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is empty (LDAP_READ_PASS is required)"
+    [[ -r "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is not readable"
     local line key value
-    if [[ -r "${SECRETS_FILE}" ]]; then
-        while IFS= read -r line || [[ -n "${line}" ]]; do
-            case "${line}" in ''|'#'*|';'*) continue ;; esac
-            [[ "${line}" == *=* ]] || continue
-            key="${line%%=*}"
-            value="${line#*=}"
-            case "${value}" in
-                \"*\") value="${value:1:${#value}-2}" ;;
-                \'*\') value="${value:1:${#value}-2}" ;;
-            esac
-            load_secrets_line "${key}" "${value}"
-        done <"${SECRETS_FILE}"
-    fi
-    local envfile="/tmp/.dxp4800-samba-env.$$"
-    env >"${envfile}"
-    while IFS= read -r line; do
-        case "${line}" in
-            ACCOUNT_*|UID_*|GROUP_*|GROUPS_*) : ;;
-            *) continue ;;
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        case "${line}" in ''|'#'*|';'*) continue ;; esac
+        [[ "${line}" == *=* ]] || continue
+        key="${line%%=*}"
+        value="${line#*=}"
+        case "${value}" in
+            \"*\") value="${value:1:${#value}-2}" ;;
+            \'*\') value="${value:1:${#value}-2}" ;;
         esac
-        load_secrets_line "${line%%=*}" "${line#*=}"
-    done <"${envfile}"
-    rm -f "${envfile}"
-    # Review7 item-4: zero accounts (empty file plus no ACCOUNT_ in the
-    # environment) is a loud failure — starting with no users would serve
-    # empty shares as success.
-    if (( ${#ACCOUNTS[@]} == 0 )); then
-        die "no accounts: ${SECRETS_FILE} and the environment hold no ACCOUNT_ entries (refusing to serve empty shares)"
+        case "${key}" in
+            LDAP_READ_PASS) LDAP_READ_PASS="${value}" ;;
+            LDAP_ADMIN_PASS)
+                die "secrets file ${SECRETS_FILE} holds LDAP_ADMIN_PASS (admin must never reach Samba; keep only LDAP_READ_PASS here)" ;;
+            ACCOUNT_*|UID_*|GROUP_*|GROUPS_*)
+                die "secrets file ${SECRETS_FILE} holds legacy ${key%%_*}_ material (LDAP is canonical now; remove ${key} and add the person with ldapadd)" ;;
+        esac
+    done <"${SECRETS_FILE}"
+    [[ -n "${LDAP_READ_PASS}" ]] || die "LDAP_READ_PASS is missing from ${SECRETS_FILE} (read-only reader credential)"
+    [[ "${LDAP_READ_PASS}" =~ ^[^[:space:]\"\']+$ ]] \
+        || die "LDAP_READ_PASS contains whitespace/quotes (unsupported; use a shell-safe password)"
+}
+
+ldap_search() { # pass-through to ldapsearch over demand-verified ldaps
+    LDAPCONF="${LDAP_CONF}" ldapsearch -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" -LLL -o ldif-wrap=no "$@"
+}
+
+ldap_wait() {
+    [[ -r "${CA_FILE}" ]] || die "CA certificate ${CA_FILE} is missing (LDAP must publish it first; start/enable LDAP before Samba)"
+    export LDAP_CONF="${STATE_DIR}/ldap.conf"
+    printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${CA_FILE}" >"${LDAP_CONF}"
+    chmod 644 "${LDAP_CONF}"
+    export LDAPCONF="${LDAP_CONF}"
+    local ok=0
+    for _ in $(seq 1 30); do
+        if ldap_search -b "${PEOPLE}" -s base dn >/dev/null 2>&1; then ok=1; break; fi
+        sleep 1
+    done
+    (( ok == 1 )) || die "directory did not answer reader bind on ${LDAP_URI} (CA verified? LDAP up? reader password rotated?)"
+}
+
+# Fetch the LDAP ledger into the LDAP_* maps. Fails loud on collision,
+# invalid/unsafe names/ids, missing tm_user/public_group, unreachable
+# directory, or empty people (never serve empty shares). krb-missing
+# users are KEPT with LDAP_KRB_OK=0 (warn loud, skip passdb — SMB
+# denies them). sambaAcctFlags containing D marks a disabled person
+# (passdb entry removed, Unix/Private kept — SMB denies). One search
+# per OU (no N+1, no DN word-splitting, no predictable temp files).
+fetch_ldap_ledger() {
+    local k
+    for k in "${!LDAP_UIDS[@]}"; do unset "LDAP_UIDS[$k]"; done
+    for k in "${!LDAP_USER_GIDS[@]}"; do unset "LDAP_USER_GIDS[$k]"; done
+    for k in "${!LDAP_GROUPS_GIDS[@]}"; do unset "LDAP_GROUPS_GIDS[$k]"; done
+    for k in "${!LDAP_KRB_OK[@]}"; do unset "LDAP_KRB_OK[$k]"; done
+    for k in "${!LDAP_DISABLED[@]}"; do unset "LDAP_DISABLED[$k]"; done
+    for k in "${!LDAP_GROUP_MEMBERS[@]}"; do unset "LDAP_GROUP_MEMBERS[$k]"; done
+    local _ldif _ldif_err _rows _dn _uid _uidn _gidn _kv _kd _kp _flags
+    _ldif="$(ldap_search -b "${PEOPLE}" -s one uid uidNumber gidNumber objectClass krb5PrincipalName sambaAcctFlags 2>&1 || true)"
+    if ! grep -q '^dn: ' <<<"${_ldif}"; then
+        _ldif_err="$(head -n 1 <<<"${_ldif}" 2>/dev/null || true)"
+        die "LDAP people search returned no entries (${_ldif_err:-empty output}; refusing to serve empty shares; add persons with ldapadd first)"
     fi
+    _rows="$(awk -v RS='' '
+        {
+            dn=""; uid=""; uidn=""; gidn=""; kv=0; kd=0; kp="-"; flags="-";
+            n=split($0, lines, "\n");
+            for (i=1; i<=n; i++) {
+                l=lines[i];
+                if (l ~ /^dn: /) { v=l; sub(/^dn: /, "", v); dn=v; }
+                else if (l ~ /^uid: /) { v=l; sub(/^uid: /, "", v); uid=v; }
+                else if (l ~ /^uidNumber: /) { v=l; sub(/^uidNumber: /, "", v); uidn=v; }
+                else if (l ~ /^gidNumber: /) { v=l; sub(/^gidNumber: /, "", v); gidn=v; }
+                else if (l ~ /^sambaAcctFlags: /) { v=l; sub(/^sambaAcctFlags: /, "", v); flags=v; }
+                else if (l ~ /^krb5PrincipalName: /) { v=l; sub(/^krb5PrincipalName: /, "", v); kp=v; }
+                else if (l == "objectClass: krb5Principal") kv=1;
+                else if (l == "objectClass: krb5KDCEntry") kd=1;
+            }
+            printf "%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n", dn, uid, uidn, gidn, kv, kd, kp, flags;
+        }' <<<"${_ldif}")"
+    while IFS=$'\037' read -r _dn _uid _uidn _gidn _kv _kd _kp _flags; do
+        [[ -n "${_dn}" && -n "${_uid}" ]] || continue
+        # Natural persons live at uid=<name>,ou=people,...; skip Heimdal
+        # internal entries (e.g. krb5PrincipalName=default@...,ou=people)
+        # and service identities.
+        [[ "${_dn}" == uid=* ]] || continue
+        case "${_uid}" in cifs|host) continue ;; esac
+        [[ "${_uid}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] \
+            || die "LDAP uid '${_uid}' is not a safe account name"
+        [[ -n "${_uidn}" && "${_uidn}" =~ ^[0-9]+$ ]] || die "LDAP ${_dn} lacks numeric uidNumber"
+        (( 10#${_uidn} >= 3000 )) \
+            || die "LDAP ${_dn} uidNumber ${_uidn} is below the allocation floor 3000"
+        [[ -n "${_gidn}" && "${_gidn}" =~ ^[0-9]+$ ]] || die "LDAP ${_dn} lacks numeric gidNumber"
+        (( 10#${_gidn} >= 3000 )) \
+            || die "LDAP ${_dn} gidNumber ${_gidn} is below the allocation floor 3000"
+        [[ -z "${LDAP_UIDS[$_uid]:-}" ]] || die "LDAP duplicate uid ${_uid} (ledger collision)"
+        for k in "${!LDAP_UIDS[@]}"; do
+            if [[ "${LDAP_UIDS[$k]}" == "${_uidn}" ]]; then
+                die "LDAP uidNumber collision: ${_uid} and ${k} share ${_uidn}"
+            fi
+        done
+        LDAP_UIDS["${_uid}"]="${_uidn}"
+        LDAP_USER_GIDS["${_uid}"]="${_gidn}"
+        if [[ "${_flags}" == "-" ]]; then
+            LDAP_DISABLED["${_uid}"]=0
+        elif [[ "${_flags}" == *D* ]]; then
+            LDAP_DISABLED["${_uid}"]=1
+        else
+            LDAP_DISABLED["${_uid}"]=0
+        fi
+        [[ "${_kp}" == "-" ]] && _kp=""
+        if [[ "${_kv}" == "1" && "${_kd}" == "1" && -n "${_kp}" ]]; then
+            LDAP_KRB_OK["${_uid}"]=1
+        else
+            LDAP_KRB_OK["${_uid}"]=0
+            log "ERROR: LDAP ${_dn} lacks krb5Principal/krb5KDCEntry or krb5PrincipalName (smbk5pwd skips the sync; add the krb classes per docs/auth-ops.md — SMB will deny ${_uid} until fixed)"
+        fi
+    done <<<"${_rows}"
+    (( ${#LDAP_UIDS[@]} > 0 )) || die "no natural persons in LDAP (refusing to serve empty shares; cifs/host are service-only)"
+    # Groups: posixGroup cn/gidNumber/memberUid in one search.
+    local _gldif _gldif_err _grows _cn _gid _members _m
+    _gldif="$(ldap_search -b "${GROUPS_OU}" -s one cn gidNumber memberUid 2>&1 || true)"
+    if [[ -n "${_gldif}" ]] && ! grep -q '^dn: ' <<<"${_gldif}"; then
+        _gldif_err="$(head -n 1 <<<"${_gldif}" 2>/dev/null || true)"
+        die "LDAP groups search failed (${_gldif_err:-no entries})"
+    fi
+    _grows="$(awk -v RS='' '
+        {
+            cn=""; gid=""; members="-";
+            n=split($0, lines, "\n");
+            for (i=1; i<=n; i++) {
+                l=lines[i];
+                if (l ~ /^cn: /) { v=l; sub(/^cn: /, "", v); cn=v; }
+                else if (l ~ /^gidNumber: /) { v=l; sub(/^gidNumber: /, "", v); gid=v; }
+                else if (l ~ /^memberUid: /) {
+                    v=l; sub(/^memberUid: /, "", v);
+                    if (members == "-") members=v; else members=members " " v;
+                }
+            }
+            if (cn != "") printf "%s\037%s\037%s\n", cn, gid, members;
+        }' <<<"${_gldif}")"
+    while IFS=$'\037' read -r _cn _gid _members; do
+        [[ -n "${_cn}" ]] || continue
+        [[ "${_cn}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] \
+            || die "LDAP group cn '${_cn}' is not a safe name"
+        [[ -n "${_gid}" && "${_gid}" =~ ^[0-9]+$ ]] || die "LDAP group ${_cn} lacks numeric gidNumber"
+        (( 10#${_gid} >= 3000 )) \
+            || die "LDAP group ${_cn} gidNumber ${_gid} is below the allocation floor 3000"
+        [[ -z "${LDAP_GROUPS_GIDS[$_cn]:-}" ]] \
+            || die "LDAP duplicate group cn ${_cn} (ledger collision)"
+        for k in "${!LDAP_GROUPS_GIDS[@]}"; do
+            if [[ "${LDAP_GROUPS_GIDS[$k]}" == "${_gid}" ]]; then
+                die "LDAP gidNumber collision: ${_cn} and ${k} share ${_gid}"
+            fi
+        done
+        [[ "${_members}" == "-" ]] && _members=""
+        LDAP_GROUPS_GIDS["${_cn}"]="${_gid}"
+        LDAP_GROUP_MEMBERS["${_cn}"]="${_members}"
+        # Invert memberUid into per-user secondary groups (service ids excluded).
+        local -a _member_arr=()
+        read -r -a _member_arr <<<"${_members}"
+        for _m in "${_member_arr[@]}"; do
+            case "${_m}" in cifs|host|"") continue ;; esac
+            [[ "${_m}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] \
+                || { log "WARN: LDAP group ${_cn} lists unsafe memberUid '${_m}' (ignored)"; continue; }
+            [[ -n "${LDAP_UIDS[$_m]:-}" ]] || log "WARN: LDAP group ${_cn} lists unknown memberUid ${_m} (ignored; add ${_m} to ou=people first)"
+        done
+    done <<<"${_grows}"
+    [[ -n "${LDAP_UIDS[${WANT_TM_USER}]:-}" ]] \
+        || die "LDAP is missing tm_user ${WANT_TM_USER} (add it with ldapadd; TimeMachine needs its account)"
+    [[ -n "${LDAP_GROUPS_GIDS[${WANT_PUBLIC_GROUP}]:-}" ]] \
+        || die "LDAP is missing group ${WANT_PUBLIC_GROUP} (Public share needs @${WANT_PUBLIC_GROUP}; add it with ldapadd)"
 }
 
-canonical_secrets() {
-    local key
-    for key in $(printf '%s\n' "${!ACCOUNTS[@]}" | sort); do
-        printf 'A %s %s\n' "${key}" "${ACCOUNTS[$key]}"
-    done
-    for key in $(printf '%s\n' "${!UIDS[@]}" | sort); do
-        printf 'U %s %s\n' "${key}" "${UIDS[$key]}"
-    done
-    for key in $(printf '%s\n' "${!GROUP_GIDS[@]}" | sort); do
-        printf 'G %s %s\n' "${key}" "${GROUP_GIDS[$key]}"
-    done
-    for key in $(printf '%s\n' "${!USER_GROUPS[@]}" | sort); do
-        printf 'M %s %s\n' "${key}" "${USER_GROUPS[$key]}"
-    done
-}
-
-ensure_unix_accounts() {
-    local gname uname have_uid memberships extra
-    for gname in $(printf '%s\n' "${!GROUP_GIDS[@]}" | sort); do
+ensure_unix_accounts_from_ldap() {
+    local gname uname have_uid have_gid _members _current _gid _primary_name
+    for gname in $(printf '%s\n' "${!LDAP_GROUPS_GIDS[@]}" | sort); do
         if ! getent group "${gname}" >/dev/null 2>&1; then
-            log "creating Unix group ${gname} (gid ${GROUP_GIDS[$gname]})"
-            groupadd -g "${GROUP_GIDS[$gname]}" "${gname}" || die "groupadd ${gname} failed"
+            log "creating Unix group ${gname} (gid ${LDAP_GROUPS_GIDS[$gname]})"
+            groupadd -g "${LDAP_GROUPS_GIDS[$gname]}" "${gname}" || die "groupadd ${gname} failed"
+        else
+            have_gid="$(getent group "${gname}" | cut -d: -f3)"
+            [[ "${have_gid}" == "${LDAP_GROUPS_GIDS[$gname]}" ]] \
+                || die "Unix group ${gname} has gid ${have_gid}, LDAP says ${LDAP_GROUPS_GIDS[$gname]}; gid changes are not applied automatically"
         fi
     done
-    for uname in $(printf '%s\n' "${!ACCOUNTS[@]}" | sort); do
-        [[ -n "${UIDS[$uname]:-}" ]] || die "UID_${uname} is required (POSIX ownership of the shares)"
+    for uname in $(printf '%s\n' "${!LDAP_UIDS[@]}" | sort); do
+        _gid="${LDAP_USER_GIDS[$uname]}"
+        if [[ "${LDAP_DISABLED[$uname]:-0}" == "1" ]]; then
+            # Disabled (sambaAcctFlags D): drop the Unix login and the
+            # passdb entry so SMB (including KDC-ticket auth) denies;
+            # Private dir/data stay (ensure_private_dirs runs below).
+            if getent passwd "${uname}" >/dev/null 2>&1; then
+                log "disabling Unix login for ${uname} (LDAP sambaAcctFlags D; Private dir kept)"
+                pdbedit -s "${SMB_CONF}" -x "${uname}" >/dev/null 2>&1 || smbpasswd -c "${SMB_CONF}" -x "${uname}" >/dev/null 2>&1 || true
+                userdel "${uname}" 2>/dev/null || log "WARN: userdel ${uname} failed (manual cleanup may be needed)"
+            fi
+            continue
+        fi
+        # The LDAP gidNumber is the Unix primary group (never useradd's
+        # implicit gid=uid default). Ensure a Unix group carries it: an
+        # LDAP posixGroup above, or a user-private group when the ledger
+        # defines no group entry for that gidNumber.
+        if ! getent group "${_gid}" >/dev/null 2>&1; then
+            _primary_name=""
+            for gname in $(printf '%s\n' "${!LDAP_GROUPS_GIDS[@]}" | sort); do
+                if [[ "${LDAP_GROUPS_GIDS[$gname]}" == "${_gid}" ]]; then
+                    _primary_name="${gname}"
+                    break
+                fi
+            done
+            if [[ -z "${_primary_name}" ]]; then
+                _primary_name="${uname}"
+                if getent group "${_primary_name}" >/dev/null 2>&1; then
+                    die "Unix group ${_primary_name} exists with a different gid; LDAP ${uname} needs primary gid ${_gid}"
+                fi
+                log "creating primary Unix group ${_primary_name} (gid ${_gid} from LDAP gidNumber)"
+                groupadd -g "${_gid}" "${_primary_name}" \
+                    || die "groupadd primary group ${_primary_name} failed"
+            fi
+        fi
         if getent passwd "${uname}" >/dev/null 2>&1; then
             have_uid="$(id -u "${uname}")"
-            [[ "${have_uid}" == "${UIDS[$uname]}" ]] \
-                || die "Unix user ${uname} has uid ${have_uid}, UID_${uname}=${UIDS[$uname]}; uid changes are not applied automatically (CHOWN the share data first)"
+            [[ "${have_uid}" == "${LDAP_UIDS[$uname]}" ]] \
+                || die "Unix user ${uname} has uid ${have_uid}, LDAP says ${LDAP_UIDS[$uname]}; uid changes are not applied automatically (CHOWN the share data first)"
+            have_gid="$(id -g "${uname}")"
+            if [[ "${have_gid}" != "${_gid}" ]]; then
+                log "reconciling primary gid of ${uname} from ${have_gid} to LDAP gidNumber ${_gid}"
+                usermod -g "${_gid}" "${uname}" || die "usermod -g ${uname} failed"
+            fi
         else
-            log "creating Unix user ${uname} (uid ${UIDS[$uname]})"
-            useradd -u "${UIDS[$uname]}" -M -s /usr/sbin/nologin "${uname}" \
+            log "creating Unix user ${uname} (uid ${LDAP_UIDS[$uname]}, gid ${_gid})"
+            useradd -u "${LDAP_UIDS[$uname]}" -g "${_gid}" -M -s /usr/sbin/nologin "${uname}" \
                 || die "useradd ${uname} failed"
         fi
-        memberships="${USER_GROUPS[$uname]:-}"
-        if [[ -n "${memberships}" ]]; then
-            # Exact secondary-group set (comma list), never a silent add-only
-            # drift; the primary group stays useradd's default.
-            for extra in ${memberships//,/ }; do
-                getent group "${extra}" >/dev/null 2>&1 || die "GROUPS_${uname} names unknown group ${extra}"
-            done
-            usermod -G "${memberships// /,}" "${uname}" || die "usermod -G ${uname} failed"
+        # Exact secondary-group set from memberUid inversion (never add-only drift).
+        _members=""
+        for gname in $(printf '%s\n' "${!LDAP_GROUPS_GIDS[@]}" | sort); do
+            if [[ " ${LDAP_GROUP_MEMBERS[$gname]:-} " == *" ${uname} "* ]]; then
+                _members="${_members} ${gname}"
+            fi
+        done
+        _members="$(printf '%s' "${_members}" | tr ' ' '\n' | grep -v '^$' | paste -sd, - || true)"
+        # Skip usermod when already correct (avoid rewriting /etc/group
+        # every interval and racing concurrent sync loops).
+        _current="$(id -Gn "${uname}" 2>/dev/null | tr ' ' '\n' | grep -vx "${uname}" | paste -sd, - || true)"
+        if [[ "${_current}" != "${_members}" ]]; then
+            if [[ -n "${_members}" ]]; then
+                usermod -G "${_members}" "${uname}" || die "usermod -G ${uname} failed"
+            else
+                usermod -G "" "${uname}" 2>/dev/null || true
+            fi
         fi
     done
+    # Removal: previously-synced users gone from LDAP lose their Unix
+    # account + passdb entry (Private dirs are KEPT — data never deleted).
+    if [[ -s "${SYNC_STATE}" ]]; then
+        local _old
+        while IFS= read -r _old || [[ -n "${_old}" ]]; do
+            [[ -n "${_old}" ]] || continue
+            if [[ -z "${LDAP_UIDS[$_old]:-}" ]]; then
+                log "removing departed LDAP user ${_old} (Unix + passdb; Private dir kept)"
+                pdbedit -s "${SMB_CONF}" -x "${_old}" >/dev/null 2>&1 || smbpasswd -c "${SMB_CONF}" -x "${_old}" >/dev/null 2>&1 || true
+                userdel "${_old}" 2>/dev/null || log "WARN: userdel ${_old} failed (manual cleanup may be needed)"
+            fi
+        done <"${SYNC_STATE}"
+    fi
+    printf '%s\n' "${!LDAP_UIDS[@]}" | sort >"${SYNC_STATE}"
+    chmod 600 "${SYNC_STATE}"
 }
 
-reconcile_passdb() {
-    local hash uname
-    hash="$(canonical_secrets | sha256sum | awk '{print $1}')"
-    if [[ -f "${SECRETS_HASH}" && "$(cat "${SECRETS_HASH}")" == "${hash}" ]]; then
-        return 0
-    fi
-    for uname in $(printf '%s\n' "${!ACCOUNTS[@]}" | sort); do
-        printf '%s\n%s\n' "${ACCOUNTS[$uname]}" "${ACCOUNTS[$uname]}" \
+reconcile_passdb_from_ldap() {
+    # Kerberos-only mapping: the passdb entry maps principal->local user.
+    # The NT password is NEVER needed (ntlm disabled default), so every
+    # entry is created with a random UNKNOWN password (generated, used
+    # once, never stored). krb-missing LDAP users get NO entry (SMB
+    # denies them) with a loud error above from fetch_ldap_ledger.
+    local uname _pw _list
+    for uname in $(printf '%s\n' "${!LDAP_UIDS[@]}" | sort); do
+        if [[ "${LDAP_DISABLED[$uname]:-0}" == "1" ]]; then
+            log "LDAP user ${uname} is disabled (sambaAcctFlags D); removing passdb entry (Private dir kept)"
+            pdbedit -s "${SMB_CONF}" -x "${uname}" >/dev/null 2>&1 || smbpasswd -c "${SMB_CONF}" -x "${uname}" >/dev/null 2>&1 || true
+            continue
+        fi
+        if [[ "${LDAP_KRB_OK[$uname]:-0}" != "1" ]]; then
+            log "ERROR: skipping passdb for ${uname} (krb material missing in LDAP; fix the entry per docs/auth-ops.md)"
+            pdbedit -s "${SMB_CONF}" -x "${uname}" >/dev/null 2>&1 || smbpasswd -c "${SMB_CONF}" -x "${uname}" >/dev/null 2>&1 || true
+            continue
+        fi
+        _list="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 || true)"
+        if grep -qx "${uname}" <<<"${_list}"; then
+            continue
+        fi
+        _pw="$(openssl rand -hex 24)"
+        printf '%s\n%s\n' "${_pw}" "${_pw}" \
             | smbpasswd -c "${SMB_CONF}" -a -s "${uname}" >/dev/null 2>&1 \
             || die "smbpasswd -a ${uname} failed"
-        passdb_list="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1)"
-        grep -qx "${uname}" <<<"${passdb_list}" \
+        _list="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 || true)"
+        grep -qx "${uname}" <<<"${_list}" \
             || die "smbpasswd reported success but ${uname} is absent from the passdb"
-        log "Samba passdb reconciled for ${uname}"
+        log "Samba passdb created for ${uname} (random unknown password, Kerberos-only)"
     done
-    printf '%s\n' "${hash}" >"${SECRETS_HASH}"
-    chmod 600 "${SECRETS_HASH}"
+    # Departed users are removed by ensure_unix_accounts_from_ldap's
+    # SYNC_STATE sweep above; belt-and-braces: any passdb entry with no
+    # LDAP user is deleted (never silently remains).
+    _list="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 || true)"
+    local _p
+    for _p in ${_list}; do
+        if [[ -z "${LDAP_UIDS[$_p]:-}" || "${LDAP_DISABLED[$_p]:-0}" == "1" ]]; then
+            log "removing passdb entry ${_p} (no longer enabled in LDAP)"
+            pdbedit -s "${SMB_CONF}" -x "${_p}" >/dev/null 2>&1 || smbpasswd -c "${SMB_CONF}" -x "${_p}" >/dev/null 2>&1 || true
+        fi
+    done
 }
 
 # ------------------------------------------------------------- discovery --
@@ -279,18 +527,18 @@ EOF
 }
 
 # ------------------------------------------------- private dirs --
-# Private/%U base: every account owns exactly one directory, 0700.
+# Private/%U base: every LDAP person owns exactly one directory, 0700.
 # Declaration-fixed paths, kernel-enforced isolation: a session can only
 # ever address its own %U directory through the share, and nothing else
 # on the host can traverse another user's 0700. Reconciled idempotently
-# at every start (operator never hand-mkdirs).
-ensure_private_dirs() {
+# at every sync (operator never hand-mkdirs). Departed users' dirs are
+# KEPT (data never deleted on disable/remove).
+ensure_private_dirs_from_ldap() {
     local uname dir
     [[ -n "${PRIVATE_HOST_PATH:-}" ]] || die "private_host_path is empty (apps[samba].params.private_host_path)"
     [[ "${PRIVATE_HOST_PATH}" != *..* ]] || die "private_host_path must not contain '..'"
     mkdir -p "${PRIVATE_HOST_PATH}" || die "mkdir ${PRIVATE_HOST_PATH} failed"
-    for uname in $(printf '%s\n' "${!ACCOUNTS[@]}" | sort); do
-        [[ -n "${UIDS[$uname]:-}" ]] || die "UID_${uname} is required (POSIX ownership of the Private dir)"
+    for uname in $(printf '%s\n' "${!LDAP_UIDS[@]}" | sort); do
         dir="${PRIVATE_HOST_PATH}/${uname}"
         mkdir -p "${dir}" || die "mkdir ${dir} failed"
         # No CAP_FOWNER in the declared set (least privilege): chmod as
@@ -299,7 +547,8 @@ ensure_private_dirs() {
         # chown). Idempotent for fresh and reused volumes alike.
         chown 0:0 "${dir}" || die "chown root ${dir} failed"
         chmod 700 "${dir}" || die "chmod 700 ${dir} failed"
-        chown "${UIDS[$uname]}:${UIDS[$uname]}" "${dir}" || die "chown ${dir} failed"
+        chown "${LDAP_UIDS[$uname]}:${LDAP_USER_GIDS[$uname]}" "${dir}" \
+            || die "chown ${dir} (${LDAP_UIDS[$uname]}:${LDAP_USER_GIDS[$uname]}) failed"
     done
 }
 
@@ -325,27 +574,57 @@ EOF
 
 # -------------------------------------------------------------- main path --
 
+sync_cycle() { # one LDAP->Unix->passdb iteration; 0 ok, 1 failed (caller decides loud vs warn)
+    fetch_ldap_ledger || return 1
+    ensure_unix_accounts_from_ldap || return 1
+    ensure_private_dirs_from_ldap || return 1
+    reconcile_passdb_from_ldap || return 1
+    return 0
+}
+
 run_member() {
     require_site
-    # Review6 item-2: the bad cell runs through this same path with an
-    # overridden STATE_DIR, so the hash path must follow the live state
-    # dir (production keeps STATE_DIR unchanged, so this is a no-op
-    # there). Without the rebind the bad instance would reuse the good
-    # hash file and skip its own passdb, confounding the keytab proof
-    # with a missing-user failure.
-    SECRETS_HASH="${STATE_DIR}/dxp4800-secrets.sha256"
+    SYNC_STATE="${STATE_DIR}/dxp4800-ldap-users.txt"
     [[ -f "${KEYTAB}" ]] \
         || die "service keytab ${KEYTAB} is missing (the KDC app must export it first; start/enable Heimdal before samba)"
     [[ -s "${KEYTAB}" ]] || die "service keytab ${KEYTAB} is empty"
     load_secrets
     detect_network
-    ensure_unix_accounts
-    ensure_private_dirs
+    # Startup sync is the first periodic iteration, fail-closed: LDAP
+    # unreachable / empty / collision here refuses startup (never serve
+    # empty shares). Later iterations warn loud and keep serving.
+    ldap_wait
+    sync_cycle || die "startup LDAP sync failed (see above; fix LDAP or the ledger)"
     write_krb5_conf
     write_smb_conf
-    reconcile_passdb
     start_discovery
-    log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth})"
+    log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth}, ldap-sync every ${ldap_sync_interval}s)"
+    # Periodic LDAP sync in the background (the LDAP-first immediacy):
+    # additions, group changes, disables and removals take effect within
+    # one interval with NO restart and NO secrets change. A failed
+    # iteration warns loud and keeps serving. smbd stays the foreground
+    # process (exec) so the supervisor PID is smbd itself (the smoke
+    # proves the bad conf via the live cmdline).
+    ( while true; do
+        sleep "${ldap_sync_interval}"
+        # Each iteration runs in its own subshell with errexit active
+        # (the outer `set +e` allows capturing the status instead of
+        # exiting the loop): a die/exit or unguarded failure kills only
+        # that attempt. The failure is loud and the next interval retries.
+        set +e
+        ( set -e; sync_cycle )
+        _sync_rc=$?
+        set -e
+        if (( _sync_rc == 0 )); then
+            log "periodic LDAP sync ok"
+        else
+            log "ERROR: periodic LDAP sync failed (keeping previous state; will retry in ${ldap_sync_interval}s)"
+        fi
+    done ) &
+    # Track the sync loop so the smoke can reap it with the bad cell
+    # (an orphaned bad loop would otherwise keep rewriting Unix state
+    # after its smbd is killed).
+    echo "$!" >"${STATE_DIR}/sync-loop.pid" 2>/dev/null || true
     exec smbd -s "${SMB_CONF}" --foreground --no-process-group --debug-stdout
 }
 
@@ -356,6 +635,44 @@ smoke_cleanup() {
     # could hit an unrelated process). Tracked PIDs are killed explicitly
     # by the smoke, and the stale pid files are removed for a clean start.
     rm -f /run/samba/smbd.pid /var/lib/samba/lock/smbd.pid 2>/dev/null || true
+}
+
+smoke_ldap_admin() { # $1 = add|modify|delete, $2 = LDIF/DN payload
+    # The throwaway pod smoke pairs this with a host-side operator proxy
+    # (it holds the throwaway admin password and runs ldapmodify/
+    # ldapdelete in the LDAP container); Samba itself never receives the
+    # admin credential. Requests/responses are atomic files in the shared
+    # control directory.
+    local op="$1" payload="$2" ctl token req tmp resp line rc _i
+    ctl="${DXP4800_SAMBA_SMOKE_CTL_DIR:-}"
+    [[ -n "${ctl}" && -d "${ctl}" ]] \
+        || die "smoke: LDAP operator proxy dir is missing (set DXP4800_SAMBA_SMOKE_CTL_DIR)"
+    token="smoke-$$-$(date +%s%N)-${RANDOM}"
+    req="${ctl}/req-${op}-${token}"
+    tmp="${ctl}/.req-${token}"
+    printf '%s\n' "${payload}" >"${tmp}" || die "smoke: cannot write LDAP operator request"
+    mv "${tmp}" "${req}" || die "smoke: cannot submit LDAP operator request"
+    for _i in $(seq 1 300); do
+        resp="${ctl}/resp-${op}-${token}"
+        if [[ -f "${resp}" ]]; then
+            line="$(head -n 1 "${resp}" 2>/dev/null || true)"
+            if [[ "${line}" != rc=* ]]; then
+                cat "${resp}" >&2
+                rm -f "${resp}"
+                die "smoke: LDAP operator ${op} returned a malformed response"
+            fi
+            rc="${line#rc=}"
+            if [[ "${rc}" != "0" ]]; then
+                cat "${resp}" >&2
+                rm -f "${resp}"
+                die "smoke: LDAP operator ${op} failed (rc=${rc})"
+            fi
+            rm -f "${resp}"
+            return 0
+        fi
+        sleep 0.2
+    done
+    die "smoke: LDAP operator ${op} timed out (no response from host proxy)"
 }
 
 smoke() {
@@ -386,8 +703,9 @@ smoke() {
     tmp="$(mktemp -d)"
     trap 'if [[ "${DXP4800_SMOKE_KEEP:-0}" != "1" && -n "${tmp:-}" ]]; then rm -rf "${tmp}"; fi; smoke_cleanup' EXIT
     smoke_cleanup
-    # Test identity comes from the environment (the pod smoke sets the
-    # SMOKE.* values; a manual run may export them the same way).
+    # Test identity comes from LDAP (the pod smoke ldapadds the users;
+    # passwords ride SMOKE_PASS/SMOKE_PASS2). A manual run wires an
+    # external LDAP the same way (reader bind + CA).
     realm="${realm:-SMOKE.TEST}"
     fqdn="${server_fqdn:-nas.smoke.test}"
     pass="${SMOKE_PASS:-Smoke-Test-Pass-9}"
@@ -398,10 +716,12 @@ smoke() {
     SECRETS_FILE="${DXP4800_SAMBA_SECRETS_FILE:-/run/secrets/samba.env}"
     SMB_PORT="${DXP4800_SAMBA_PORT:-10445}"
     BAD_KEYTAB="${DXP4800_SAMBA_BAD_KEYTAB:-}"
+    CA_FILE="${DXP4800_SAMBA_CA_FILE:-/etc/ldap-ca/ca-cert.pem}"
     [[ -n "${KRB5_CONFIG:-}" ]] || die "smoke: KRB5_CONFIG is required (must point at the KDC)"
     [[ -f "${KRB5_CONFIG}" ]] || die "smoke: KRB5_CONFIG ${KRB5_CONFIG} is missing"
     [[ -n "${BAD_KEYTAB}" ]] || die "smoke: DXP4800_SAMBA_BAD_KEYTAB is required (wrong-service cell, exported by the KDC side)"
     [[ -s "${BAD_KEYTAB}" ]] || die "smoke: wrong-service keytab ${BAD_KEYTAB} is empty"
+    [[ -s "${CA_FILE}" ]] || die "smoke: LDAP CA ${CA_FILE} is missing (mount the LDAP-published CA)"
     export KRB5_CONFIG
     # Production keytab path: the file must already be mounted :ro from the
     # shared keytab_host_dir. No staging, no cp simulation (dead code
@@ -413,6 +733,9 @@ smoke() {
     grep -q "cifs/${fqdn}@${realm}" <<<"${keytab_list}" \
         || { printf '%s\n' "${keytab_list}" >&2; ls -l "${KEYTAB}" "$(dirname "${KEYTAB}")" >&2; die "smoke: distributed keytab lacks cifs/${fqdn} (KDC export did not arrive via the mount)"; }
     export realm domain="${domain:-SMOKE}" server_fqdn="${fqdn}" ntlm_auth="${ntlm_auth:-disabled}"
+    export suffix="${suffix:-dc=smoke,dc=test}" public_group="${public_group:-smoke}" tm_user="${tm_user:-smokeuser}"
+    export ldap_sync_interval="${ldap_sync_interval:-10}" ca_host_dir="${ca_host_dir:-/mnt/tank/appdata/ldap-ca}"
+    export private_host_path="${private_host_path:-/srv/smoke-private}"
     # Share for the throwaway session (same shape as production, but under
     # the smoke port and tmp secrets file).
     mkdir -p /srv/smoke-share
@@ -496,7 +819,13 @@ smoke() {
         || die "smoke: Private dir is not 0700 (kernel enforcement missing)"
     [[ "$(stat -c '%a' "${PRIV_BASE}/smokeuser2")" == "700" ]] \
         || die "smoke: Private dir is not 0700 (kernel enforcement missing)"
-    log "smoke: Private dirs are 0700 (kernel-enforced isolation proven)"
+    [[ "$(id -g smokeuser2)" == "3990" ]] \
+        || die "smoke: smokeuser2 primary gid does not follow LDAP gidNumber (want 3990, got $(id -g smokeuser2))"
+    for _priv_u in smokeuser smokeuser2; do
+        [[ "$(stat -c '%u:%g' "${PRIV_BASE}/${_priv_u}")" == "$(id -u "${_priv_u}"):$(id -g "${_priv_u}")" ]] \
+            || die "smoke: Private dir ${_priv_u} owner/group does not follow LDAP uid:gidNumber"
+    done
+    log "smoke: Private dirs are 0700 with LDAP uid:gidNumber ownership"
     printf 'private-probe\n' >"${tmp}/pprobe"
     smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/privatetest" \
         -c "put ${tmp}/pprobe probe.txt" >"${tmp}/priv-put.out" 2>&1 \
@@ -522,6 +851,13 @@ smoke() {
         die "smoke: smokeuser2 SEES smokeuser's probe.txt (Private/%U isolation broken)"
     fi
     log "smoke: Private/%U isolation proven (smokeuser2 cannot see smokeuser's files)"
+    # Periodic sync proof (LDAP-first immediacy): the background
+    # run_member must complete at least one periodic iteration without
+    # LDAP errors (users came from LDAP, no restart needed).
+    sleep $(( ldap_sync_interval + 5 ))
+    grep -q "periodic LDAP sync ok" "${tmp}/smbd.log" \
+        || { tail -20 "${tmp}/smbd.log" >&2; die "smoke: no periodic LDAP sync completed (interval ${ldap_sync_interval}s)"; }
+    log "smoke: periodic LDAP sync proven (no-restart immediacy)"
 
     # Negative proofs on the production keytab path (loud failures, no
     # silent success): missing and empty keytabs refuse loud through the
@@ -535,14 +871,19 @@ smoke() {
         die "smoke: run_member SUCCEEDED with an empty keytab (must be loud)"
     fi
     log "smoke: empty keytab refused (loud failure proven)"
-    # Review7 item-4: zero accounts (empty secrets file, no ACCOUNT_ in the
-    # environment) refuses loud through run_member正経路 — the good keytab
-    # stays mounted so the failure is attributable to the accounts.
+    # LDAP-canonical negatives: empty secrets and legacy ACCOUNT_
+    # material refuse loud through run_member正経路 — the good keytab
+    # stays mounted so the failure is attributable to the secrets.
     : >"${tmp}/samba.env.empty"
     if (SECRETS_FILE="${tmp}/samba.env.empty" run_member) >/dev/null 2>&1; then
-        die "smoke: run_member SUCCEEDED with zero accounts (must be loud)"
+        die "smoke: run_member SUCCEEDED with empty secrets (must be loud)"
     fi
-    log "smoke: zero-account secrets refused loud (loud failure proven)"
+    log "smoke: empty secrets refused loud (loud failure proven)"
+    printf 'ACCOUNT_smokeuser=x\nLDAP_READ_PASS=y\n' >"${tmp}/samba.env.legacy"
+    if (SECRETS_FILE="${tmp}/samba.env.legacy" run_member) >/dev/null 2>&1; then
+        die "smoke: run_member SUCCEEDED with legacy ACCOUNT_ material (must be loud)"
+    fi
+    log "smoke: legacy ACCOUNT_ refused loud (no dual ledger proven)"
 
     # Wrong-service cell: AUTHENTICATION failure proof (not a klist
     # listing check). Start the run_member正経路 a second time on a
@@ -664,6 +1005,11 @@ smoke() {
         log "smoke: wrong-service keytab fails Kerberos authentication (NT_STATUS + server log proven, not listed)"
         kill -KILL "${bad_pid}" 2>/dev/null || true
         wait "${bad_pid}" 2>/dev/null || true
+        # Reap the orphaned bad sync loop (it outlives its exec'd smbd
+        # and would otherwise keep rewriting Unix state every interval).
+        if [[ -s "${BAD_STATE}/sync-loop.pid" ]]; then
+            kill -KILL "$(cat "${BAD_STATE}/sync-loop.pid")" 2>/dev/null || true
+        fi
     else
         # Never bound: refusal (exited non-zero with log evidence) or hang.
         if kill -0 "${bad_pid}" 2>/dev/null; then
@@ -692,9 +1038,211 @@ smoke() {
     fi
     # Restore proof: the untouched good run_member instance still
     # authenticates after the wrong-service failure.
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb-restored.out" 2>&1 \
-        || { cat "${tmp}/smb-restored.out" >&2; die "smoke: Kerberos SMB failed after the wrong-service failure"; }
+    if ! smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb-restored.out" 2>&1; then
+        cat "${tmp}/smb-restored.out" >&2
+        echo "--- good smbd log tail (restore diagnosis) ---" >&2
+        tail -30 "${tmp}/smbd.log" 2>/dev/null >&2 || true
+        echo "--- good smbd process state ---" >&2
+        ( ss -ltn 2>/dev/null | grep -E ":${SMB_PORT} |:${BAD_PORT} " || true ) >&2
+        die "smoke: Kerberos SMB failed after the wrong-service failure"
+    fi
     log "smoke: good keytab still authenticates after the wrong-service failure"
+
+    # --- LDAP-first dynamic reconciliation proofs (periodic sync) -----
+    # The host-side operator proxy applies admin LDAP modifies/deletes in
+    # the throwaway LDAP container; Samba never holds the admin
+    # credential.
+    local ctl_dir="${DXP4800_SAMBA_SMOKE_CTL_DIR:-}"
+    [[ -n "${ctl_dir}" && -d "${ctl_dir}" ]] \
+        || die "smoke: DXP4800_SAMBA_SMOKE_CTL_DIR is required (LDAP operator proxy for periodic-sync change proofs)"
+    local _i _pdb _grp_now _fail_before _fail_after=0 _ok_before _ok_after=0
+    local _grp_deny_out _disabled_out _departed_out
+    # 1) Periodic loop survival: stop the LDAP container (real outage),
+    # prove a loud failed iteration while smbd stays up and listening,
+    # then start LDAP again and prove sync + SMB recover on their own.
+    smoke_ldap_admin stop ""
+    _fail_before="$(grep -c "ERROR: periodic LDAP sync failed" "${tmp}/smbd.log" 2>/dev/null || true)"
+    [[ -n "${_fail_before}" ]] || _fail_before=0
+    for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
+        _fail_after="$(grep -c "ERROR: periodic LDAP sync failed" "${tmp}/smbd.log" 2>/dev/null || true)"
+        [[ -n "${_fail_after}" ]] || _fail_after=0
+        if (( _fail_after > _fail_before )); then break; fi
+        sleep 1
+    done
+    if (( _fail_after <= _fail_before )); then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: periodic sync did not log a failure during the LDAP outage"
+    fi
+    kill -0 "${smbd_pid}" 2>/dev/null \
+        || { tail -30 "${tmp}/smbd.log" >&2; die "smoke: smbd exited during the LDAP outage (must keep serving)"; }
+    if ! grep -q ":${SMB_PORT} " <<<"$(ss -ltn 2>/dev/null)"; then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: smbd stopped listening during the LDAP outage (must keep serving)"
+    fi
+    log "smoke: periodic LDAP outage warns loud; smbd stays up and listening"
+    smoke_ldap_admin start ""
+    _ok_before="$(grep -c "periodic LDAP sync ok" "${tmp}/smbd.log" 2>/dev/null || true)"
+    [[ -n "${_ok_before}" ]] || _ok_before=0
+    for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
+        _ok_after="$(grep -c "periodic LDAP sync ok" "${tmp}/smbd.log" 2>/dev/null || true)"
+        [[ -n "${_ok_after}" ]] || _ok_after=0
+        if (( _ok_after > _ok_before )); then break; fi
+        sleep 1
+    done
+    if (( _ok_after <= _ok_before )); then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: periodic sync did not recover after the LDAP outage returned"
+    fi
+    printf '%s\n' "${pass}" | kinit "smokeuser@${realm}" >/dev/null 2>&1 \
+        || die "smoke: kinit smokeuser failed after LDAP recovered"
+    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/recovered.out" 2>&1 \
+        || { cat "${tmp}/recovered.out" >&2; die "smoke: SMB did not recover after the LDAP outage"; }
+    log "smoke: periodic sync loop survived the failure and recovered"
+
+    # 2) Group membership change reflected by periodic sync (remove then
+    # restore): Unix supplementary groups update and @smoke access follows.
+    smoke_ldap_admin modify "dn: cn=smoke,ou=groups,${suffix}
+changetype: modify
+delete: memberUid
+memberUid: smokeuser2"
+    _grp_now=""
+    for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
+        _grp_now="$(id -Gn smokeuser2 2>/dev/null || true)"
+        if [[ " ${_grp_now} " != *" smoke "* ]]; then break; fi
+        sleep 1
+    done
+    if [[ " ${_grp_now} " == *" smoke "* ]]; then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: group removal (memberUid) was not reflected in Unix groups"
+    fi
+    printf '%s\n' "${SMOKE_PASS2}" | kinit "smokeuser2@${realm}" >/dev/null 2>&1 \
+        || die "smoke: kinit smokeuser2 failed before the group-denial proof"
+    if smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/grp-deny.out" 2>&1; then
+        die "smoke: smokeuser2 still reached //${fqdn}/smoke after removal from @smoke"
+    fi
+    _grp_deny_out="$(cat "${tmp}/grp-deny.out" 2>/dev/null || true)"
+    if grep -qiE 'NT_STATUS_(CONNECTION_REFUSED|CONNECTION_RESET|HOST_UNREACHABLE|NETWORK_UNREACHABLE|IO_TIMEOUT|TIMEDOUT)' <<<"${_grp_deny_out}" \
+        || ! grep -qE 'NT_STATUS_(ACCESS_DENIED|LOGON_FAILURE|NO_SUCH_USER|WRONG_PASSWORD|ACCOUNT_DISABLED)' <<<"${_grp_deny_out}"; then
+        cat "${tmp}/grp-deny.out" >&2
+        die "smoke: @smoke denial failed for an unexpected reason"
+    fi
+    smoke_ldap_admin modify "dn: cn=smoke,ou=groups,${suffix}
+changetype: modify
+add: memberUid
+memberUid: smokeuser2"
+    _grp_now=""
+    for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
+        _grp_now="$(id -Gn smokeuser2 2>/dev/null || true)"
+        if [[ " ${_grp_now} " == *" smoke "* ]]; then break; fi
+        sleep 1
+    done
+    if [[ " ${_grp_now} " != *" smoke "* ]]; then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: group restore (memberUid add) was not reflected in Unix groups"
+    fi
+    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/grp-allow.out" 2>&1 \
+        || { cat "${tmp}/grp-allow.out" >&2; die "smoke: smokeuser2 lost //${fqdn}/smoke after group restore"; }
+    log "smoke: group membership change reflected without restart (deny + restore proven)"
+
+    # 3) Disable via sambaAcctFlags D: passdb entry removed, SMB denied,
+    # Private dir/data kept; re-enable restores access.
+    printf 'private-keep\n' >"${PRIV_BASE}/smokeuser2/keep.txt" \
+        || die "smoke: cannot stage Private keep file for smokeuser2"
+    chown "$(id -u smokeuser2):$(id -g smokeuser2)" "${PRIV_BASE}/smokeuser2/keep.txt" \
+        || die "smoke: cannot chown Private keep file"
+    smoke_ldap_admin modify "dn: uid=smokeuser2,ou=people,${suffix}
+changetype: modify
+replace: sambaAcctFlags
+sambaAcctFlags: [DU         ]"
+    _pdb=""
+    for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
+        _pdb="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 || true)"
+        # Require the passdb query to work (smokeuser still listed) and
+        # the disabled user gone; a transient empty listing must not pass.
+        if grep -qx "smokeuser" <<<"${_pdb}" && ! grep -qx "smokeuser2" <<<"${_pdb}"; then break; fi
+        sleep 1
+    done
+    if ! grep -qx "smokeuser" <<<"${_pdb:-}" || grep -qx "smokeuser2" <<<"${_pdb:-}"; then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: disabled LDAP user smokeuser2 still has a passdb entry (or listing failed)"
+    fi
+    if getent passwd smokeuser2 >/dev/null 2>&1; then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: disabled LDAP user smokeuser2 still has a Unix login (SMB would fall back)"
+    fi
+    [[ -d "${PRIV_BASE}/smokeuser2" && -f "${PRIV_BASE}/smokeuser2/keep.txt" ]] \
+        || die "smoke: disabled user's Private dir/data was removed (must be kept)"
+    # Use the TGT already in the ccache (the KDC may itself refuse a
+    # disabled sambaAcctFlags user; Samba passdb removal must deny SMB).
+    if smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/disabled.out" 2>&1; then
+        die "smoke: disabled LDAP user smokeuser2 still logged in over SMB"
+    fi
+    _disabled_out="$(cat "${tmp}/disabled.out" 2>/dev/null || true)"
+    if grep -qiE 'NT_STATUS_(CONNECTION_REFUSED|CONNECTION_RESET|HOST_UNREACHABLE|NETWORK_UNREACHABLE|IO_TIMEOUT|TIMEDOUT)' <<<"${_disabled_out}" \
+        || ! grep -qE 'NT_STATUS_(ACCOUNT_DISABLED|LOGON_FAILURE|ACCESS_DENIED|NO_SUCH_USER|WRONG_PASSWORD)' <<<"${_disabled_out}"; then
+        cat "${tmp}/disabled.out" >&2
+        die "smoke: disabled-user SMB denial failed for an unexpected reason"
+    fi
+    if printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/disabled.ccache" kinit "smokeuser2@${realm}" >/dev/null 2>&1; then
+        log "smoke: KDC still issues a TGT for the disabled user (Samba passdb is the gate)"
+    else
+        log "smoke: KDC also refuses a TGT for the disabled user (defense in depth)"
+    fi
+    [[ "$(stat -c '%a' "${PRIV_BASE}/smokeuser2")" == "700" ]] \
+        || die "smoke: disabled user's Private dir lost mode 0700"
+    log "smoke: LDAP disable removes passdb/SMB while keeping Private dir/data"
+    smoke_ldap_admin modify "dn: uid=smokeuser2,ou=people,${suffix}
+changetype: modify
+replace: sambaAcctFlags
+sambaAcctFlags: [U          ]"
+    for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
+        _pdb="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 || true)"
+        if grep -qx "smokeuser" <<<"${_pdb}" && grep -qx "smokeuser2" <<<"${_pdb}"; then break; fi
+        sleep 1
+    done
+    if ! grep -qx "smokeuser2" <<<"${_pdb:-}"; then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: re-enabled LDAP user smokeuser2 did not get a passdb entry back"
+    fi
+    printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/reenabled.ccache" kinit "smokeuser2@${realm}" >/dev/null 2>&1 \
+        || die "smoke: kinit smokeuser2 failed after re-enable"
+    KRB5CCNAME="${tmp}/reenabled.ccache" smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" \
+        "//${fqdn}/smoke" -c 'ls' >"${tmp}/reenabled.out" 2>&1 \
+        || { cat "${tmp}/reenabled.out" >&2; die "smoke: re-enabled smokeuser2 SMB login failed"; }
+    log "smoke: LDAP re-enable restores SMB access (periodic sync proven)"
+
+    # 4) Deletion (departure): Unix account + passdb swept, Private
+    # dir/data kept; the existing ticket no longer passes SMB and the KDC
+    # refuses new kinit for the removed LDAP entry.
+    smoke_ldap_admin modify "dn: cn=smoke,ou=groups,${suffix}
+changetype: modify
+delete: memberUid
+memberUid: smokeuser2"
+    smoke_ldap_admin delete "uid=smokeuser2,ou=people,${suffix}"
+    for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
+        _pdb="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 || true)"
+        if ! getent passwd smokeuser2 >/dev/null 2>&1 && ! grep -qx "smokeuser2" <<<"${_pdb}"; then break; fi
+        sleep 1
+    done
+    if getent passwd smokeuser2 >/dev/null 2>&1 || grep -qx "smokeuser2" <<<"${_pdb:-}"; then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: departed LDAP user smokeuser2 still has Unix account or passdb entry"
+    fi
+    [[ -d "${PRIV_BASE}/smokeuser2" && -f "${PRIV_BASE}/smokeuser2/keep.txt" ]] \
+        || die "smoke: departed user's Private dir/data was removed (must be kept)"
+    if smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/departed.out" 2>&1; then
+        die "smoke: departed LDAP user smokeuser2 still authenticated over SMB"
+    fi
+    _departed_out="$(cat "${tmp}/departed.out" 2>/dev/null || true)"
+    if grep -qiE 'NT_STATUS_(CONNECTION_REFUSED|CONNECTION_RESET|HOST_UNREACHABLE|NETWORK_UNREACHABLE|IO_TIMEOUT|TIMEDOUT)' <<<"${_departed_out}" \
+        || ! grep -qE 'NT_STATUS_(ACCESS_DENIED|LOGON_FAILURE|NO_SUCH_USER|WRONG_PASSWORD|ACCOUNT_DISABLED)' <<<"${_departed_out}"; then
+        cat "${tmp}/departed.out" >&2
+        die "smoke: departed-user SMB denial failed for an unexpected reason"
+    fi
+    if printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/departed.ccache" kinit "smokeuser2@${realm}" >/dev/null 2>&1; then
+        die "smoke: kinit succeeded for the deleted LDAP user (KDC still has the entry)"
+    fi
+    log "smoke: LDAP deletion sweeps Unix+passdb, keeps Private, and KDC/SMB deny"
 
     start_discovery
     sleep 2

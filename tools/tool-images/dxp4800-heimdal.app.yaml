@@ -1,25 +1,25 @@
 # App declaration for the site's Heimdal KDC (Kerberos ticket service).
 #
 # The KDC reads principals from OpenLDAP via hdb-ldap (single entry per
-# person: posix + krb5KDCEntry AUX on the same DN the directory seeds).
-# Passwords flow exclusively through LDAP: the entrypoint writes each
-# ACCOUNT_ password with ldappasswd, smbk5pwd seals the krb5Key values
-# with the master key, and kinit proves the loop. kadmin only provisions
-# the realm, re-keys the service principals and extracts the keytab —
-# it never holds user passwords. (The MIT kdc app cannot do this:
-# smbk5pwd's krb5 mode is Heimdal-only, so the MIT app stays for legacy
-# and new deployments use this one.)
+# person: posix + krb5KDCEntry AUX, operator-added — LDAP is canonical,
+# never secrets). Passwords flow exclusively through LDAP: the operator
+# (or the person) changes them with ldappasswd, smbk5pwd seals the
+# krb5Key values with the master key, and kinit proves the loop. This
+# entrypoint NEVER writes user passwords and NEVER creates natural
+# persons/groups. kadmin only provisions the realm, ensures the
+# cifs/host service principals and extracts the keytab. (The MIT kdc
+# app cannot do this: smbk5pwd's krb5 mode is Heimdal-only, so the MIT
+# app stays for legacy and new deployments use this one.)
 #
 # Provisioning model (all idempotent, all fail loud):
 #   realm init        kadmin init with structural-object=account (system
 #                     principals only; never user entries)
-#   identity sync     uid/group entries via ldaps (admin bind), service
-#                     identities cifs/host as locked posix entries
-#   password sync     ldappasswd per user (skipped when the stored
-#                     password hash + kvno match — no ticket churn on
-#                     plain restarts; a kvno that moved without a
-#                     secrets change is an out-of-band edit and fails
-#                     loud instead of serving stale keys)
+#   service sync      cifs/host service identities as locked posix
+#                     entries via ldaps (admin bind); natural persons and
+#                     groups are operator data, never touched here
+#   krb check         warn loud about people entries missing the krb
+#                     classes/attrs (no heal, no write — kinit for them
+#                     fails until the operator fixes the entry)
 #   keytab            cifs/host re-keyed + exported only when the shared
 #                     keytab is missing or invalid (re-keying invalidates
 #                     service tickets, so it never happens gratuitously)
@@ -60,10 +60,12 @@ volumes:
   - "{{keytab_host_dir}}:/keytab:z"
   # Site CA certificate (LDAP publishes it; demand-verified ldaps bind).
   - "{{ca_host_dir}}:/etc/ldap-ca:ro"
-  # Account material (ACCOUNT_/UID_/GROUP_/GROUPS_) + LDAP_ADMIN_PASS
-  # (directory admin bind for identity sync + ldappasswd); the same
-  # secrets file the Samba and LDAP apps consume. Readable by uid 1735:
-  # keep the host file at 644 or chown it to 1735.
+  # LDAP_ADMIN_PASS only (directory admin bind for service-principal
+  # provisioning + keytab export). The same sops envelope the LDAP and
+  # Samba apps share; generation renders per-app filtered copies
+  # (heimdal gets only the admin key — no reader key, no ACCOUNT_
+  # material ever). Readable by uid 1735: keep the host file at 644 or
+  # chown it to 1735.
   - /run/dxp4800/secrets/heimdal.env:/run/secrets/heimdal.env:ro
 # Host networking: LAN + local clients reach the KDC on 88 directly.
 ports: []
@@ -98,9 +100,10 @@ params:
     default: /mnt/tank/appdata/ldap-ca
     pattern: "^/mnt/[A-Za-z0-9_./-]+$"
     description: "host directory where LDAP publishes the site CA (mounted read-only)"
-# Build-time proof: throwaway LDAP + realm init + identity sync +
-# ldappasswd -> kinit read-back + service keytab ext + negatives (no
-# secrets, zero accounts, out-of-band drift, closed 749/464).
+# Build-time proof: throwaway LDAP + realm init (zero persons valid) +
+# operator-style ldapadd + ldappasswd -> kinit + rotation + krb-less
+# warn/skip + service keytab ext + negatives (no secrets, legacy
+# ACCOUNT_ refused, closed 749/464).
 # Destructive, so the entrypoint requires DXP4800_HEIMDAL_SMOKE=1 and
 # an external directory (the pod smoke wires one).
 smoke:

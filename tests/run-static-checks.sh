@@ -2940,7 +2940,8 @@ check_grep tools/tool-images/dxp4800-heimdal.Containerfile 'USER 1735' "heimdal 
 check_grep tools/tool-images/dxp4800-heimdal.Containerfile '\-G 1734' "heimdal image carries the LDAP supplementary group (0640 m-key sharing)"
 check_grep tools/tool-images/dxp4800-heimdal.sh 'hdb-ldap-url = ldaps://' "heimdal binds the directory over demand-verified ldaps"
 check_grep tools/tool-images/dxp4800-heimdal.sh 'aes256-cts-hmac-sha384-192:pw-salt' "heimdal defaults to aes-sha2-384 first (RFC 8009)"
-check_grep tools/tool-images/dxp4800-heimdal.sh 'OUT-OF-BAND' "heimdal dies loud on out-of-band password edits (no stale keys)"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'check_krb_missing' "heimdal warns loud about krb-missing LDAP entries (no heal, no silent kinit failure)"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'holds legacy' "heimdal refuses legacy ACCOUNT_ material loud (LDAP-canonical, no dual ledger)"
 check_grep tools/tool-images/dxp4800-heimdal.sh '749' "heimdal smoke proves kadmind (749) stays closed"
 check_grep tools/tool-images/dxp4800-heimdal.sh '464' "heimdal smoke proves kpasswdd (464) stays closed"
 # Lego ACME gates (Cloudflare DNS-01, ARI, P-384, offline smoke).
@@ -3031,7 +3032,7 @@ check_grep tools/tool-images/dxp4800-samba.sh 'chmod 700' "samba Private dirs ar
 check_grep tools/tool-images/dxp4800-samba.sh 'privatetest' "samba smoke proves the Private/%U isolation shape"
 check_grep tools/tool-images/dxp4800-samba.sh 'SMOKE_PASS2' "samba smoke uses a second user for the isolation proof"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'private_host_path' "samba declares the Private base path"
-check_grep tools/tool-images/dxp4800-samba.app.yaml 'public_users' "samba declares the Public allowlist"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'public_group' "samba declares the Public LDAP group (canonical ledger, rendered as @group)"
 check_grep tools/build-tool-images.sh 'smoke_samba_via_heimdal' "samba pod smoke runs against LDAP+Heimdal (production path)"
 check_grep tools/build-tool-images.sh 'smoke_ldap' "ldap has an independent image smoke"
 check_grep tools/build-tool-images.sh 'smoke_heimdal_via_ldap' "heimdal has a pod smoke against a throwaway directory"
@@ -3680,9 +3681,10 @@ fi
 check_grep tools/tool-images/dxp4800-kdc.sh 'is not a regular file' "KDC parse_secrets fails loud on a directory secrets file"
 check_grep tools/tool-images/dxp4800-kdc.sh 'holds no ACCOUNT_ entries' "KDC parse_secrets fails loud on zero accounts"
 check_grep tools/tool-images/dxp4800-kdc.sh 'secrets-empty.env' "KDC smoke proves the empty-secrets negative"
-# Samba: zero accounts fail loud through run_member.
-check_grep tools/tool-images/dxp4800-samba.sh 'and the environment hold no ACCOUNT_ entries' "samba load_secrets fails loud on zero accounts"
-check_grep tools/tool-images/dxp4800-samba.sh 'zero-account secrets refused loud' "samba smoke proves the zero-account negative"
+# Samba (LDAP-canonical): reader credential required, legacy refused loud.
+check_grep tools/tool-images/dxp4800-samba.sh 'LDAP_READ_PASS.*is missing' "samba load_secrets requires the reader credential (fail loud when absent)"
+check_grep tools/tool-images/dxp4800-samba.sh 'holds legacy' "samba load_secrets refuses legacy ACCOUNT_ material loud (no dual ledger)"
+check_grep tools/tool-images/dxp4800-samba.sh 'LDAP_ADMIN_PASS.*must never reach Samba' "samba refuses the admin password (least privilege: reader only)"
 # KDC generation: the KDC consumes the shared samba.env, never a kdc.env;
 # a lone KDC without it fails loud.
 check_grep rust/dxp4800-site/src/generate.rs 'kdc enabled but secrets/samba.env is not rendered' "lone KDC without account material fails loud"
@@ -3695,8 +3697,38 @@ check_grep rust/dxp4800-site/src/converge/base.rs 'generation reuse' "same-finge
 check_grep rust/dxp4800-site/tests/converge.rs 'fn secret_ownership_correct_or_loud' "real-file owner/mode cell exists (or loud refusal)"
 # Fast path includes cleared_hold (loud, never a quiet no-change).
 check_grep rust/dxp4800-site/src/converge.rs 'if cleared_hold' "fast path refuses quiet success on cleared_hold (post-reboot missing bake is loud)"
-# Wrong-service: hash follows the live STATE_DIR (bad cell gets its own passdb).
-check_grep tools/tool-images/dxp4800-samba.sh 'SECRETS_HASH=.*STATE_DIR.*dxp4800-secrets' "run_member rebinds the secrets hash to the live state dir (bad cell passdb isolation)"
+# LDAP-canonical sync: startup is the first periodic iteration
+# (fail-closed), later outages warn and keep serving; every iteration
+# reconciles Unix + passdb from LDAP (no secrets hash anymore).
+check_grep tools/tool-images/dxp4800-samba.sh 'sync_cycle' "samba syncs LDAP->Unix/passdb every interval (startup is the first iteration)"
+check_grep tools/tool-images/dxp4800-samba.sh 'periodic LDAP sync' "samba periodic sync warns loud and keeps serving on LDAP outage"
+check_grep tools/tool-images/dxp4800-samba.sh 'reconcile_passdb_from_ldap' "samba reconciles the passdb from LDAP (random unknown password, Kerberos-only)"
+# Review 2026-12-17 blockers/majors: least-privilege reader ACL, loop
+# survival, disable reflection, LDAP-derived validation, secrets
+# integrity (required keys + cross-app agreement).
+check_grep tools/tool-images/dxp4800-ldap.sh 'access to attrs=entry,children,uid,uidNumber,gidNumber,cn,memberUid,objectClass,krb5PrincipalName,sambaAcctFlags' "ldap reader/users read is restricted to posix/group metadata"
+check_grep tools/tool-images/dxp4800-ldap.sh 'by self =w' "ldap userPassword self access is write-only (hashes unreadable by the user)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'general user CAN read' "ldap smoke proves the general user cannot read hashes"
+if grep -q 'access to \* by dn\.exact=.*read by users read' tools/tool-images/dxp4800-ldap.sh; then
+    bad "old broad read-any ACL still present (reader/users could read hashes)"
+else
+    ok "no broad read-any ACL on the directory"
+fi
+check_grep tools/tool-images/dxp4800-samba.sh '\( set -e; sync_cycle \)' "samba periodic sync runs each iteration in a subshell (die cannot kill the loop)"
+check_grep tools/tool-images/dxp4800-samba.sh 'sambaAcctFlags' "samba reads sambaAcctFlags for disable reflection"
+check_grep tools/tool-images/dxp4800-samba.sh 'LDAP_DISABLED' "samba removes passdb entries for disabled LDAP users"
+check_grep tools/tool-images/dxp4800-samba.sh 'allocation floor 3000' "samba validates uidNumber/gidNumber allocation floor"
+check_grep tools/tool-images/dxp4800-samba.sh 'LDAP duplicate group cn' "samba fails loud on duplicate group cn"
+check_grep tools/tool-images/dxp4800-samba.sh 'LDAP group cn .* is not a safe name' "samba validates group cn before use"
+check_grep tools/tool-images/dxp4800-samba.sh 'useradd -u .* -g ' "samba uses LDAP gidNumber as primary group"
+check_grep tools/tool-images/dxp4800-samba.sh 'chown .*LDAP_USER_GIDS' "samba Private dirs are owned uidNumber:gidNumber"
+check_grep tools/tool-images/dxp4800-samba.sh 'DXP4800_SAMBA_SMOKE_CTL_DIR' "samba smoke uses the host-side LDAP operator proxy (admin never in Samba)"
+check_grep tools/build-tool-images.sh 'DXP4800_SAMBA_SMOKE_CTL_DIR=/smoke-ctl' "pod smoke wires the LDAP operator proxy"
+check_grep rust/dxp4800-site/src/generate.rs 'lacks required key' "secrets generation validates required keys after filtering"
+check_grep rust/dxp4800-site/src/generate.rs 'shared auth credentials must match' "secrets generation checks cross-app credential agreement"
+check_grep rust/dxp4800-site/tests/converge.rs 'fn auth_trio_missing_admin_credential_fails_closed' "missing-admin required-key test exists"
+check_grep rust/dxp4800-site/tests/converge.rs 'fn auth_trio_missing_reader_credential_fails_closed' "missing-reader required-key test exists"
+check_grep rust/dxp4800-site/tests/converge.rs 'fn auth_trio_mismatched_credentials_fail_closed' "mismatched-credential consistency test exists"
 # Wrong-service: server-log evidence patterns exclude the broad
 # `|auth|`, `|logon|` and `|session setup|` alternatives
 # (keytab/Kerberos-only). Fixed strings: the ERE alternation bar is part

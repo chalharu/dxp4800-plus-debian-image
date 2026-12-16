@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
-# dxp4800-ldap -- the site's OpenLDAP directory (identity台帳).
+# dxp4800-ldap -- the site's OpenLDAP directory (identity台帳, canonical).
 #
-# Password source of truth: natural persons live here (userPassword).
-# smbk5pwd syncs every password modify on the SAME entry to the Heimdal
-# Kerberos keys (krb5Key), the NT hash (sambaNTPassword) and shadow data.
-# The krb5 mode needs the Heimdal hdb.schema (vendored, converted at
-# provision) and the KDC master key (read-only mount of the Heimdal
-# state dir); without either the krb5 enable refuses loud at provision
-# (never a silent no-sync). Single entry per person (krb5KDCEntry AUX on
-# the posix STRUCTURAL class); identity entries themselves are created
-# by the Heimdal app from the shared ACCOUNT_ material — this app seeds
-# only the structural OUs and the password policy.
+# Password source of truth: natural persons live here (userPassword),
+# added by the operator with LDAP clients (ldapadd/ldappasswd) — never
+# from secrets. smbk5pwd syncs every password modify on the SAME entry
+# to the Heimdal Kerberos keys (krb5Key), the NT hash (sambaNTPassword)
+# and shadow data. The krb5 mode needs the Heimdal hdb.schema (vendored,
+# converted at provision) and the KDC master key (read-only mount of the
+# Heimdal state dir); without either the krb5 enable refuses loud at
+# provision (never a silent no-sync). Single entry per person
+# (krb5KDCEntry AUX on the posix STRUCTURAL class); identity entries
+# themselves are operator data — this app seeds only the structural OUs,
+# the password policy and the read-only service reader below.
 #
 # Layout:
 #   <suffix>                    directory root (param)
-#   ou=people,<suffix>          natural persons (Heimdal app populates)
-#   ou=groups,<suffix>          posix groups (Heimdal app populates)
+#   ou=people,<suffix>          natural persons (operator adds via ldapadd)
+#   ou=groups,<suffix>          posix groups (operator adds via ldapadd)
+#   ou=services,<suffix>        service bind identities (this app seeds)
+#     cn=samba-reader           read-only LDAP reader for the Samba app
+#                               (posix/group metadata attrs only; never
+#                               hashes: krb5Key/sambaNTPassword and
+#                               userPassword are admin-only)
 #   ou=hosts,<suffix>           device allowlist entries (operator data)
 #   ou=policies,<suffix>        password policy (lockout enforced)
 #
@@ -82,6 +88,7 @@ require_site() {
         *) die "tls_source must be site-ca or letsencrypt (got ${tls_source})" ;;
     esac
     ADMIN_DN="cn=admin,${suffix}"
+    READER_DN="cn=samba-reader,ou=services,${suffix}"
 }
 
 # Expected SAN set, one per line, deduped (review-2 major-2): the
@@ -128,13 +135,18 @@ ldap_bind_urls() {
 }
 
 # Shell-safe secrets only (slapd.conf rootpw line cannot quote).
+# Canonical (LDAP-first): two credentials, no ACCOUNT_ material.
+# LDAP_ADMIN_PASS provisions the rootdn; LDAP_READ_PASS provisions the
+# read-only samba-reader bind (posix attrs only, never password hashes).
+# Old ACCOUNT_/UID_/GROUP_/GROUPS_ keys fail loud (no silent dual ledger).
 load_secrets() {
     [[ -e "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is missing (mount the decrypted ldap.env first)"
     [[ -f "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is not a regular file"
-    [[ -s "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is empty (LDAP_ADMIN_PASS is required)"
+    [[ -s "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is empty (LDAP_ADMIN_PASS + LDAP_READ_PASS are required)"
     [[ -r "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is not readable by uid $(id -u)"
     local line key value
     LDAP_ADMIN_PASS=""
+    LDAP_READ_PASS=""
     while IFS= read -r line || [[ -n "${line}" ]]; do
         case "${line}" in ''|'#'*|';'*) continue ;; esac
         [[ "${line}" == *=* ]] || continue
@@ -144,11 +156,21 @@ load_secrets() {
             \"*\") value="${value:1:${#value}-2}" ;;
             \'*\') value="${value:1:${#value}-2}" ;;
         esac
-        [[ "${key}" == "LDAP_ADMIN_PASS" ]] && LDAP_ADMIN_PASS="${value}"
+        case "${key}" in
+            LDAP_ADMIN_PASS) LDAP_ADMIN_PASS="${value}" ;;
+            LDAP_READ_PASS) LDAP_READ_PASS="${value}" ;;
+            ACCOUNT_*|UID_*|GROUP_*|GROUPS_*)
+                die "secrets file ${SECRETS_FILE} holds legacy ${key%%_*}_ material (LDAP is the canonical ledger now; remove ${key} and add the person with ldapadd)" ;;
+        esac
     done <"${SECRETS_FILE}"
     [[ -n "${LDAP_ADMIN_PASS}" ]] || die "LDAP_ADMIN_PASS is missing from ${SECRETS_FILE} (rootdn credential)"
+    [[ -n "${LDAP_READ_PASS}" ]] || die "LDAP_READ_PASS is missing from ${SECRETS_FILE} (samba-reader credential)"
+    [[ "${LDAP_ADMIN_PASS}" != "${LDAP_READ_PASS}" ]] \
+        || die "LDAP_ADMIN_PASS must differ from LDAP_READ_PASS (separate privilege; never share the rootdn password)"
     [[ "${LDAP_ADMIN_PASS}" =~ ^[^[:space:]\"\']+$ ]] \
         || die "LDAP_ADMIN_PASS contains whitespace/quotes (unsupported in the generated slapd config; use a shell-safe password)"
+    [[ "${LDAP_READ_PASS}" =~ ^[^[:space:]\"\']+$ ]] \
+        || die "LDAP_READ_PASS contains whitespace/quotes (unsupported; use a shell-safe password)"
 }
 
 write_krb5_conf() {
@@ -207,8 +229,25 @@ smbk5pwd-enable krb5
 overlay ppolicy
 ppolicy_default "cn=default,ou=policies,${suffix}"
 ppolicy_use_lockout
-access to attrs=userPassword by self write by anonymous auth by dn.exact="${ADMIN_DN}" manage by * none
-access to * by dn.exact="${ADMIN_DN}" manage by users read by * none
+# Least privilege (review 2026-12-17 blocker-1): userPassword is
+# auth-only (plus write-only self for Password Modify and manage for
+# rootdn). Only posix/group/principal metadata is readable by the
+# reader and authenticated users; password hashes (krb5Key,
+# sambaNTPassword, userPassword, ...) stay admin-only.
+access to attrs=userPassword
+    by self =w
+    by anonymous auth
+    by dn.exact="${ADMIN_DN}" manage
+    by dn.exact="${READER_DN}" auth
+    by * none
+access to attrs=entry,children,uid,uidNumber,gidNumber,cn,memberUid,objectClass,krb5PrincipalName,sambaAcctFlags
+    by dn.exact="${ADMIN_DN}" manage
+    by dn.exact="${READER_DN}" read
+    by users read
+    by * none
+access to *
+    by dn.exact="${ADMIN_DN}" manage
+    by * none
 TLSCACertificateFile ${TLS_DIR}/ca-cert.pem
 TLSCertificateFile ${TLS_DIR}/srv-cert.pem
 TLSCertificateKeyFile ${TLS_DIR}/srv-key.pem
@@ -394,7 +433,7 @@ reprove_config() {
 
 seed() { # $1 = uri
     local uri="$1"
-    for dn in "${suffix}" "ou=people,${suffix}" "ou=groups,${suffix}" "ou=hosts,${suffix}" "ou=policies,${suffix}"; do
+    for dn in "${suffix}" "ou=people,${suffix}" "ou=groups,${suffix}" "ou=services,${suffix}" "ou=hosts,${suffix}" "ou=policies,${suffix}"; do
         if ! ldapsearch -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "${uri}" -b "${dn}" -s base dn >/dev/null 2>&1; then
             case "${dn}" in
                 "${suffix}")
@@ -443,6 +482,31 @@ pwdAllowUserChange: TRUE
 EOF
         log "seeded default password policy (lockout 5/300s)"
     fi
+    # Read-only service reader for the Samba app (LDAP-canonical):
+    # posix/group reads only, never password hashes (ACL above grants
+    # read on * but auth-only on userPassword). Password lives in the
+    # LDAP_READ_PASS secret; rotation = new secret + restart (re-seed).
+    if ! ldapsearch -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "${uri}" \
+            -b "${READER_DN}" -s base dn >/dev/null 2>&1; then
+        ldapadd -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "${uri}" <<EOF >/dev/null \
+            || die "samba-reader seed failed"
+dn: ${READER_DN}
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: inetOrgPerson
+cn: samba-reader
+sn: samba-reader
+userPassword: ${LDAP_READ_PASS}
+EOF
+        log "seeded ${READER_DN} (read-only Samba reader)"
+    else
+        # Rotation path: the secret changed but the entry exists —
+        # reset the password to the declared secret (admin bind).
+        ldappasswd -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "${uri}" \
+            -s "${LDAP_READ_PASS}" "${READER_DN}" >/dev/null \
+            || die "samba-reader password reconcile failed"
+    fi
 }
 
 backup_once() {
@@ -485,7 +549,10 @@ run_ldap() {
     # the site declares it. The URLs below are the enforcement point.
     _bind="$(ldap_bind_urls)"
     # The entrypoint runs as the non-root service uid; slapd inherits it.
-    slapd -F "${CONF_DIR}" -h "${_bind}" &
+    # -d 0 keeps slapd in the foreground so the supervisor below tracks
+    # the real PID (without a debug flag slapd daemonizes and the child
+    # pid would exit immediately).
+    slapd -F "${CONF_DIR}" -h "${_bind}" -d 0 &
     local slapd_pid=$!
     if [[ "${listen}" == "lan" ]]; then
         ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
@@ -497,7 +564,11 @@ run_ldap() {
     # ldaps read-back over the FQDN (demand verification with hostname
     # check — the same URL the KDC binds; the Quadlet Hosts= line and
     # the pod --add-host point it at loopback). The failover name gets
-    # the same read-back when declared.
+    # the same read-back when declared. Trust the published site CA
+    # (never fall back to system roots for the site-generated CA).
+    export LDAPCONF="${STATE_DIR}/ldap.conf"
+    printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${CA_PUB_FILE}" >"${LDAPCONF}"
+    chmod 644 "${LDAPCONF}"
     ldap_wait "ldaps://${server_fqdn}:${LDAPS_PORT}/"
     if [[ -n "${alt_fqdn}" && "${alt_fqdn}" != "${server_fqdn}" ]]; then
         log "failover name ${alt_fqdn} declared (SAN-proven at provision)"
@@ -534,7 +605,8 @@ smoke() {
     LDAP_PORT=1389
     LDAPS_PORT=1636
     mkdir -p "${STATE_DIR}" "${DATA_DIR}" "${CA_PUB_DIR}"
-    printf 'LDAP_ADMIN_PASS=%s\n' "${pass}" >"${SECRETS_FILE}"
+    _reader_pass="Smoke-Reader-Pass-9"
+    printf 'LDAP_ADMIN_PASS=%s\nLDAP_READ_PASS=%s\n' "${pass}" "${_reader_pass}" >"${SECRETS_FILE}"
     # Throwaway master key (same shape as production: group-shared 0640).
     # kstash lives in the Heimdal image, never here (images carry no
     # other app's binaries): the orchestrator (build-tool-images.sh)
@@ -553,7 +625,9 @@ smoke() {
     listen="loopback"
     tls_source="site-ca"
     ADMIN_DN="cn=admin,${suffix}"
+    READER_DN="cn=samba-reader,ou=services,${suffix}"
     LDAP_ADMIN_PASS="${pass}"
+    LDAP_READ_PASS="${_reader_pass}"
     provision
     [[ -s "${CA_PUB_FILE}" ]] || die "smoke: CA publish missing"
     cmp -s "${TLS_DIR}/ca-cert.pem" "${CA_PUB_FILE}" || die "smoke: CA publish differs"
@@ -575,7 +649,7 @@ smoke() {
     [[ "${_lan_urls}" != *"ldap://0.0.0.0"* ]] \
         || die "smoke: plaintext ldap must never bind 0.0.0.0 (ldaps-only LAN)"
     log "smoke: bind shape proven (loopback vs ldaps-only LAN)"
-    slapd -F "${CONF_DIR}" -h "$(ldap_bind_urls)" &
+    slapd -F "${CONF_DIR}" -h "$(ldap_bind_urls)" -d 0 &
     local slapd_pid=$!
     ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
     reprove_config
@@ -639,6 +713,89 @@ EOF
     ldapwhoami -x -D "uid=smokeuser,ou=people,${suffix}" -w "${pass}" -H "ldap://127.0.0.1:${LDAP_PORT}/" >/dev/null \
         || die "smoke: user bind with the new password failed"
     log "smoke: user bind with rotated password proven"
+    # Self password change (Password Modify one door): the user changes
+    # their own password without the admin (self write ACL). New binds,
+    # old is refused.
+    ldappasswd -x -D "uid=smokeuser,ou=people,${suffix}" -w "${pass}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
+        -s "Smoke-Self-Change-10" "uid=smokeuser,ou=people,${suffix}" \
+        || die "smoke: self ldappasswd failed (self write ACL?)"
+    ldapwhoami -x -D "uid=smokeuser,ou=people,${suffix}" -w "Smoke-Self-Change-10" -H "ldap://127.0.0.1:${LDAP_PORT}/" >/dev/null \
+        || die "smoke: user bind with self-changed password failed"
+    if ldapwhoami -x -D "uid=smokeuser,ou=people,${suffix}" -w "${pass}" -H "ldap://127.0.0.1:${LDAP_PORT}/" >/dev/null 2>&1; then
+        die "smoke: user bind with the OLD password SUCCEEDED after self change (must fail)"
+    fi
+    log "smoke: self password change proven (new works, old refused)"
+    # Negative anchor: the hashes really exist and admin can read them.
+    _admin_hashes="$(ldapsearch -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
+        -b "uid=smokeuser,ou=people,${suffix}" -s base krb5Key sambaNTPassword userPassword 2>&1 || true)"
+    grep -q "^krb5Key" <<<"${_admin_hashes}" || die "smoke: admin cannot read krb5Key (negative anchor missing)"
+    grep -q "^sambaNTPassword: " <<<"${_admin_hashes}" || die "smoke: admin cannot read sambaNTPassword (negative anchor missing)"
+    grep -q "^userPassword" <<<"${_admin_hashes}" || die "smoke: admin cannot read userPassword (negative anchor missing)"
+    # Read-only reader: binds with LDAP_READ_PASS, reads posix attrs,
+    # but must NOT read password hashes (auth-only on userPassword;
+    # least-privilege whitelist on the metadata attributes).
+    ldapwhoami -x -D "${READER_DN}" -w "${_reader_pass}" -H "ldap://127.0.0.1:${LDAP_PORT}/" >/dev/null \
+        || die "smoke: reader bind failed"
+    _reader_out="$(ldapsearch -x -D "${READER_DN}" -w "${_reader_pass}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
+        -b "uid=smokeuser,ou=people,${suffix}" -s base uid uidNumber krb5PrincipalName 2>&1)"
+    grep -q "^uid: smokeuser" <<<"${_reader_out}" || die "smoke: reader cannot read posix attrs"
+    if grep -qE "^krb5Key|^sambaNTPassword|^userPassword" <<<"${_reader_out}"; then
+        die "smoke: reader CAN read password hashes in the posix read-back"
+    fi
+    _reader_pw_out="$(ldapsearch -x -D "${READER_DN}" -w "${_reader_pass}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
+        -b "uid=smokeuser,ou=people,${suffix}" -s base krb5Key sambaNTPassword userPassword '*' 2>&1 || true)"
+    if grep -qE "^krb5Key|^sambaNTPassword|^userPassword" <<<"${_reader_pw_out}"; then
+        die "smoke: reader CAN read krb5Key/sambaNTPassword/userPassword explicitly (must be admin-only)"
+    fi
+    log "smoke: read-only reader proven (posix attrs only, no hashes)"
+    # General user negative: a natural person cannot read the hashes on
+    # their own entry either (users read is whitelisted, userPassword is
+    # write-only self).
+    _user_hash_out="$(ldapsearch -x -D "uid=smokeuser,ou=people,${suffix}" -w "Smoke-Self-Change-10" \
+        -H "ldap://127.0.0.1:${LDAP_PORT}/" -b "uid=smokeuser,ou=people,${suffix}" -s base \
+        krb5Key sambaNTPassword userPassword '*' 2>&1 || true)"
+    if grep -qE "^krb5Key|^sambaNTPassword|^userPassword" <<<"${_user_hash_out}"; then
+        die "smoke: general user CAN read krb5Key/sambaNTPassword/userPassword (must be admin-only)"
+    fi
+    log "smoke: general user hash read refused (least privilege proven)"
+    # Negative: krb-less entry gets NO sync (smbk5pwd skips without the
+    # krb classes). The operator procedure requires the krb objectClasses;
+    # a missing set must never silently produce keys — prove the skip.
+    ldapadd -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "ldap://127.0.0.1:${LDAP_PORT}/" <<EOF >/dev/null \
+        || die "smoke: krb-less user seed failed"
+dn: uid=nokrb,ou=people,${suffix}
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+objectClass: sambaSamAccount
+cn: nokrb
+sn: nokrb
+uid: nokrb
+uidNumber: 3998
+gidNumber: 3998
+homeDirectory: /home/nokrb
+loginShell: /usr/sbin/nologin
+sambaSID: S-1-5-21-1000-1000-1000-4998
+userPassword: temp-Pass-2
+EOF
+    ldappasswd -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
+        -s "Smoke-Nokrb-Pass-9" "uid=nokrb,ou=people,${suffix}" \
+        || die "smoke: ldappasswd for krb-less user failed"
+    _nokrb_out="$(ldapsearch -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
+        -b "uid=nokrb,ou=people,${suffix}" -s base krb5Key krb5KeyVersionNumber 2>&1 || true)"
+    if grep -q "^krb5Key::" <<<"${_nokrb_out}"; then
+        die "smoke: krb-less entry GOT krb5Key (smbk5pwd must skip without krb classes)"
+    fi
+    log "smoke: krb-less skip proven (no krb5Key without krb classes)"
+    # Negative: legacy ACCOUNT_ material is refused loud (no dual ledger).
+    printf 'ACCOUNT_smokeuser=x\nLDAP_ADMIN_PASS=%s\nLDAP_READ_PASS=%s\n' "${pass}" "${_reader_pass}" >"${tmp}/secrets-legacy.env"
+    if ( SECRETS_FILE="${tmp}/secrets-legacy.env" load_secrets ) >/dev/null 2>&1; then
+        die "smoke: load_secrets SUCCEEDED with legacy ACCOUNT_ material (must be loud)"
+    fi
+    log "smoke: legacy ACCOUNT_ refused loud"
     # Negative: anonymous binds stay refused (disallow bind_anon).
     if ldapsearch -x -H "ldap://127.0.0.1:${LDAP_PORT}/" -b "${suffix}" -s base dn >/dev/null 2>&1; then
         die "smoke: anonymous bind SUCCEEDED (must be refused)"

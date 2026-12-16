@@ -150,18 +150,21 @@ apps:
       realm: HOME.ARPA
       domain: HOME
       server_fqdn: nas.home.arpa
+      suffix: dc=home,dc=arpa
+      ca_host_dir: /mnt/tank/appdata/ldap-ca
       ntlm_auth: disabled
       state_host_path: /mnt/tank/appdata/samba
       keytab_host_dir: /mnt/tank/appdata/krb5
       public_host_path: /mnt/tank/share
       public_guest_path: /mnt/share
-      public_users: "@share-users"
+      public_group: share-users
       private_host_path: /mnt/tank/private
       private_guest_path: /mnt/private
       tm_host_path: /mnt/tank/timemachine
       tm_guest_path: /mnt/timemachine
       tm_user: tm-user
       tm_max_size: 1024G
+      ldap_sync_interval: 60
     secrets_ref: secrets/samba.sops.yaml
 maintenance:
   # Absorbs maintenance.conf (all items).

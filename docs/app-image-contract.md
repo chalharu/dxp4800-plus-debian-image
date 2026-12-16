@@ -137,30 +137,50 @@ Per-app params (alpha.13):
 - `borg` (job): `source_dirs` (string-list, each `^/mnt/[A-Za-z0-9_./-]+$`,
   default `[/mnt/tank/backup-src /mnt/tank/containers-data]`).
 - `samba` (service): `realm` / `domain` / `server_fqdn` (must match
-  the KDC), `ntlm_auth` (`disabled`|`ntlmv2-only`), `state_host_path`
-  (passdb/tdbsam state), `keytab_host_dir` (shared with the KDC app),
-  `public_host_path` / `public_guest_path` / `public_users` (the Public
-  share, all natural persons), `private_host_path` /
+  the KDC), `suffix` (LDAP base, must match ldap/heimdal), `ca_host_dir`
+  (read-only site CA for the ldaps reader bind), `ntlm_auth`
+  (`disabled`|`ntlmv2-only`), `state_host_path` (passdb/tdbsam state),
+  `keytab_host_dir` (shared with the KDC app), `public_host_path` /
+  `public_guest_path` / `public_group` (the Public share; the LDAP
+  posixGroup named here, rendered as `@<group>`), `private_host_path` /
   `private_guest_path` (the Private base; per-user `%U` dirs enforced
   0700 by the entrypoint), `tm_host_path` + `tm_guest_path` + `tm_user`
-  and `tm_max_size` (pattern `^[0-9]+[GMKT]$`, the TimeMachine share).
+  (must exist in LDAP ou=people) and `tm_max_size` (pattern
+  `^[0-9]+[GMKT]$`, the TimeMachine share), `ldap_sync_interval`
+  (integer 10..3600s, LDAP->Unix/passdb period; startup sync is the
+  first iteration and fails closed; a failed periodic iteration is
+  isolated in a subshell — warn loud, keep serving, retry next period).
   Guest paths, the SMB listen surface, the user and the share template
-  are fixed. Accounts arrive via `secrets_ref`; the decrypted file is
-  mounted read-only and parsed by the entrypoint (dashed usernames
-  cannot be exported by `EnvironmentFile`).
+  are fixed. Identity arrives from LDAP at runtime via the read-only
+  `samba-reader` bind (`LDAP_READ_PASS` only in the filtered
+  `samba.env`, never the admin password); the decrypted file is mounted
+  read-only (dashed usernames cannot be exported by `EnvironmentFile`).
+  Samba validates LDAP names/ids before use: `uid`/group `cn` are safe
+  names, `uidNumber`/`gidNumber` are numeric at least 3000, duplicate
+  uid/cn/gid fail loud; the person's `gidNumber` is the Unix primary
+  group and `Private/%U` is owned `uidNumber:gidNumber`. A person whose
+  `sambaAcctFlags` contains `D` is disabled (Unix login and passdb
+  entry removed, SMB denied, Private data kept); re-enabling restores
+  them. Deletion sweeps Unix+passdb and also keeps Private data.
 - `kdc` (service, MIT legacy): `realm`, `server_fqdn`,
   `state_host_path` (realm DB + master-key stash), `keytab_host_dir`
   (shared with Samba). The same account secrets file feeds principals;
   keytab export is local. New deployments use `heimdal`.
 - `ldap` (service): `realm`, `suffix` (the directory root, must match
-  `heimdal`), `server_fqdn` (TLS identity + ldaps bind name),
+  `heimdal`/`samba`), `server_fqdn` (TLS identity + ldaps bind name),
   `state_host_path` (DB + generated config + TLS + slapcat backups),
   `ca_host_dir` (published site CA), `heimdal_state_host_path`
   (read-only; the KDC master key seals the smbk5pwd keys). Runs as the
   dedicated uid 1734 with only `NET_BIND_SERVICE`. `LDAP_ADMIN_PASS`
-  arrives via `secrets_ref` (rootdn credential for the generated
-  config); identity entries themselves are created by the `heimdal`
-  app from the shared account material.
+  (rootdn) + `LDAP_READ_PASS` (read-only samba-reader seed) arrive via
+  `secrets_ref` (filtered `ldap.env` gets both); identity entries
+  themselves are operator data added with ldapadd (never from secrets).
+  The reader (`cn=samba-reader,ou=services`) reads posix/group metadata
+  attrs only (uid, uidNumber, gidNumber, cn, memberUid, objectClass,
+  krb5PrincipalName, sambaAcctFlags); `krb5Key`/`sambaNTPassword`/
+  `userPassword` are admin-only (general users cannot read them either;
+  userPassword is auth-only with self write-only for Password Modify,
+  smoke-proven).
 - `heimdal` (service): `realm`, `suffix` (must match `ldap`),
   `server_fqdn` (cifs/host SPNs + ldaps bind name), `state_host_path`
   (master key + generated profiles + bind secret + logs),
@@ -168,9 +188,16 @@ Per-app params (alpha.13):
   (read-only site CA). Runs as the dedicated uid 1735 with only
   `NET_BIND_SERVICE` (supplementary group 1734 for the 0640 master
   key). kadmind (749) and kpasswdd (464) are never started. Passwords
-  flow exclusively through LDAP (`ldappasswd` + smbk5pwd + kinit
-  proof); kadmin only provisions the realm and re-keys the service
-  principals for keytab export.
+  flow exclusively through LDAP (`ldappasswd` by operator/person +
+  smbk5pwd + kinit proof); this app never writes user passwords and
+  never creates persons/groups — it ensures only the cifs/host service
+  principals, warns loud about krb-missing LDAP entries (no heal), and
+  re-keys the service principals for keytab export. `LDAP_ADMIN_PASS`
+  only arrives via `secrets_ref` (filtered `heimdal.env`). Generation
+  validates the required keys after filtering per app (ldap = ADMIN +
+  READ, heimdal = ADMIN, samba = READ; failure loud) and checks that any
+  shared credential rendered for multiple apps agrees (mismatched
+  envelopes fail loud).
 
 ## 5. Generation (Quadlet / oneshot env)
 

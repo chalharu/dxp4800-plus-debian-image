@@ -1,10 +1,11 @@
 # dxp4800-samba shares include (rendered by site-converge from site.yaml).
 #
 # This file carries ONLY share definitions. The entrypoint includes it at
-# the end of the [global] section. Authentication, AD internals and the
+# the end of the [global] section. Authentication internals and the
 # managed block never live here -- site.yaml decides only which host
-# paths are shared and who may use them. Accounts/passwords come from
-# the decrypted samba.env (ACCOUNT_/UID_/GROUP_/GROUPS_), never from YAML.
+# paths are shared and which LDAP group may use Public (@<public_group>).
+# Identity comes from LDAP at runtime (read-only samba-reader bind),
+# never from YAML or secrets user lists.
 #
 # Placeholders look like @SMB_PUBLIC_PATH@ and are replaced verbatim; any
 # placeholder left unfilled fails the converge (fail-closed: no

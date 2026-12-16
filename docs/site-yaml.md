@@ -86,7 +86,7 @@ that looks like a plaintext secret (fail-closed: nothing changes).
 | smart | job | none (devices/network/caps fixed; thresholds under `maintenance.smart`) |
 | iscsi | service | none (zvol path, user, exec, network fixed; IQN/ACL/CHAP via `secrets_ref`) |
 | borg | job | `source_dirs` (string-list under `/mnt/`) |
-| samba | service | `realm`, `domain`, `server_fqdn`, `ntlm_auth`, `state_host_path`, `keytab_host_dir`, `public_host_path`, `public_guest_path`, `public_users`, `private_host_path`, `private_guest_path`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size` |
+| samba | service | `realm`, `domain`, `server_fqdn`, `suffix`, `ca_host_dir`, `ntlm_auth`, `state_host_path`, `keytab_host_dir`, `public_host_path`, `public_guest_path`, `public_group`, `private_host_path`, `private_guest_path`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size`, `ldap_sync_interval` |
 | kdc | service | `realm`, `server_fqdn`, `state_host_path`, `keytab_host_dir` (MIT LEGACY, deprecated: disabled by default, validator rejects kdc+heimdal, removal in alpha.16) |
 | ldap | service | `realm`, `suffix`, `server_fqdn`, `alt_fqdn`, `listen` (loopback\|lan), `tls_source` (site-ca\|letsencrypt), `state_host_path`, `ca_host_dir`, `heimdal_state_host_path`, `le_host_dir` |
 | heimdal | service | `realm`, `suffix`, `server_fqdn`, `state_host_path`, `keytab_host_dir`, `ca_host_dir` |
@@ -106,8 +106,11 @@ App-specific rendering (fail-closed when the app is enabled):
   params; any leftover `@SMB_*@` aborts. The member `smb.conf` itself
   is written inside the state volume by the entrypoint (it includes the
   rendered shares file), so YAML never carries authentication
-  internals. Accounts come from the decrypted `samba.env`
-  (`ACCOUNT_`/`UID_`/`GROUP_`/`GROUPS_`); the file is mounted read-only
+  internals. `public_group` (e.g. `share-users`) renders as
+  `@<group>` for `valid users` — LDAP groups are the single ledger,
+  never a YAML user list. Identity comes from LDAP at runtime (read-only
+  `samba-reader` bind with `LDAP_READ_PASS` only); the decrypted
+  `samba.env` holds just that one key and is mounted read-only
   because usernames such as `tm-user` contain a dash that systemd's
   `EnvironmentFile` cannot export.
 
@@ -148,11 +151,14 @@ use `heimdal`; enabling both fails closed; removal is alpha.16.)
 - Start/enable in order: LDAP, then Heimdal (exports `nas.keytab` into
   `keytab_host_dir`), then Samba (mounts that directory read-only and
   refuses to start while the keytab is missing).
-- Passwords flow exclusively through LDAP: the Heimdal entrypoint
-  writes each `ACCOUNT_` password with `ldappasswd`, smbk5pwd seals the
-  Kerberos keys, and `kinit` proves the loop. Rotate via the secrets
-  file, never with raw `ldappasswd`/`kadmin` (out-of-band edits fail
-  loud instead of serving stale keys).
+- Passwords flow exclusively through LDAP: the operator (or the person
+  themselves via LDAP Password Modify) changes them with `ldappasswd`,
+  smbk5pwd seals the Kerberos keys, and `kinit` proves the loop. There
+  is no secrets-driven rotation anymore (`ACCOUNT_` material is refused
+  loud); the directory is the canonical ledger. Entries missing the krb
+  classes skip the sync (no `krb5Key`) and `kinit` fails — add the
+  required classes per the operator procedure instead of healing them
+  from automation.
 - Kerberos is the only SMB authentication by default
   (`ntlm_auth: disabled`). Clients need the realm in `/etc/krb5.conf`
   and a TGT (`kinit`); macOS joins no domain in this design
