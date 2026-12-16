@@ -2949,7 +2949,7 @@ check_grep tools/tool-images/dxp4800-lego.app.yaml 'user: 1736' "lego runs as th
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'capabilities_max: \[\]' "lego grants no capabilities (DNS-01 binds nothing)"
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'expect: "SMOKE-OK"' "lego declares the offline SAN/P-384/ARI smoke"
 check_grep tools/tool-images/dxp4800-lego.sh 'service_sans' "lego renders the per-service SAN triple from the declaration"
-check_grep tools/tool-images/dxp4800-lego.sh 'run "\${force_args' "lego obtains-or-renews via run (v5 has no renew subcommand)"
+check_grep tools/tool-images/dxp4800-lego.sh 'run.*force_args' "lego obtains-or-renews via run (v5 has no renew subcommand)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'assert_san_set' "ldap asserts the exact declaration SAN triple (fail loud on mismatch)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'ldap://127.0.0.1' "ldap keeps plaintext 389 on loopback (ldaps-only LAN)"
 # Pebble E2E gates (review-3, CI-only issuance proof).

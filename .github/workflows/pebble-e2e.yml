@@ -38,6 +38,8 @@ jobs:
     steps:
       - name: Check out the tree
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Pebble E2E (isolated pod, no published ports)
         run: |
           set -euo pipefail
