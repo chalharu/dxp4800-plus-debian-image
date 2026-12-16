@@ -120,4 +120,13 @@ privileges:
     reason: the KDC exports nas.keytab there; Samba mounts the same path read-only
   - grant: the site CA directory (read-only)
     reason: demand-verified ldaps bind to the directory
-scan_waivers: []
+scan_waivers:
+  # Time-boxed base-image 0-day (disclosed 2026-12-16, mid-PR): CVE-2026-150246
+  # (DSA-6714-1) is a shadow-utils LPE needing AccountsService plus a local
+  # attacker steering a privileged account-tool call plus a symlink race.
+  # This image runs no AccountsService, has no local users, and its
+  # privileged account-tool calls (if any) consume operator secrets only.
+  # REMOVE when the base carries the fix (trixie 1:4.17.5-0+deb13u1 at the
+  # next base-pin bump; forky still 1:4.20.4-1 vulnerable, fixed in sid).
+  - rule: CVE-2026-150246
+    reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."

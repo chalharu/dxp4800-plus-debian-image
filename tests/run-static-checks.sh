@@ -3336,13 +3336,14 @@ fi
 # a reason (shape-checked here). `scan_waivers` remains the mechanism for
 # image-CVE waivers rendered by the app-images workflow; config
 # misconfigurations use the YAML above. The two are not interchangeable
-# and the declarations carry no image-CVE waivers today.
+# and the declarations carry one time-boxed image-CVE waiver
+# (CVE-2026-150246, removal-tracked) today.
 # Waivers usable AND gated: every scan_waivers entry must carry a rule +
 # a reason (shape-checked here), the renderer stays deterministic, and
 # every rendered rule line traces to a declared waiver (no side-channel
-# exemptions). The declarations carry no image-CVE waivers today; the one
-# config waiver (samba DS-0002) is path-scoped in .trivyignore.yaml, so
-# the scan runs
+# exemptions). One time-boxed image-CVE waiver exists
+# (CVE-2026-150246, removal-tracked); the one config waiver (samba
+# DS-0002) is path-scoped in .trivyignore.yaml, so the scan runs
 # clean — but the mechanism accepts a reasoned waiver without a gate
 # change (previously the gate forced `scan_waivers: []`, which made the
 # whole mechanism unusable).
@@ -3384,7 +3385,8 @@ else
 fi
 # Every rendered rule line traces to a declared waiver (count equality:
 # the renderer is the ONLY path from declaration to ignore input).
-RENDERED_RULES="$(grep -cE '^([A-Z]+-)?[A-Z]+-[0-9]+ ' /tmp/dxp4800-render-a.ignore || true)"
+# Rule IDs are CVE/GHSA/DS tokens: match caps/digits/dashes to the space.
+RENDERED_RULES="$(grep -cE '^[A-Z0-9-]+ ' /tmp/dxp4800-render-a.ignore || true)"
 DECLARED_WAIVERS="$(python3 -c "
 import glob
 import yaml
