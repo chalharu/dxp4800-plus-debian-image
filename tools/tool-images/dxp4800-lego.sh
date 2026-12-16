@@ -150,12 +150,26 @@ ensure_service() { # $1 = service (issue when missing; renew when due)
         # i.e. ~2/3 elapsed for 90d/45d profiles) say due.
         force_args+=(--renew-force --no-random-sleep)
     fi
+    # Account registration is explicit in v5: `run` carries no
+    # --accept-tos (that flag lives on `accounts register` only), and
+    # the guides register once, then run. The marker keeps container
+    # restarts (same state dir) from re-registering; wiping the state
+    # dir re-registers from scratch (same rule as every identity
+    # volume in this site).
+    if [[ ! -s "${STATE_DIR}/.account-registered" ]]; then
+        log "registering ACME account for ${svc} (one-time per state dir)"
+        lego accounts register --accept-tos \
+            --path "${STATE_DIR}" --server "${acme_server_url}" \
+            --email "${LEGO_EMAIL}" --key-type ec384 \
+            || die "account registration failed for ${svc}"
+        date -u +%Y-%m-%dT%H:%M:%SZ >"${STATE_DIR}/.account-registered"
+    fi
     # lego v5: `run` obtains or renews (there is no `renew`
     # subcommand). ARI (renewalInfo) is consulted by default unless
     # --ari-disable is passed — which this entrypoint never does
     # (proven by the smoke's call-line read-back).
     log "issuing/renewing ${svc} via ${dns_provider} (${sans[*]})"
-    lego --accept-tos --path "${STATE_DIR}" --server "${acme_server_url}" \
+    lego --path "${STATE_DIR}" --server "${acme_server_url}" \
         --email "${LEGO_EMAIL}" --dns "${dns_provider}" --key-type ec384 \
         "${lego_extra[@]}" "${sans[@]}" run "${force_args[@]}" \
         || die "issuance/renewal failed for ${svc} (token scope? CNAME delegation? check Cloudflare)"
