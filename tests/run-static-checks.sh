@@ -28,7 +28,8 @@ if command -v shellcheck >/dev/null 2>&1; then
             installer/install.sh updater/update.sh updater/provision-admin.sh \
             tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
-            tools/tool-images/dxp4800-lego.sh \
+            tools/tool-images/dxp4800-lego.sh tools/pebble/run-e2e.sh \
+            tools/pebble/exec-dns.sh \
             tools/tool-images/dxp4800-samba.sh tools/tool-images/dxp4800-kdc.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
@@ -2948,9 +2949,68 @@ check_grep tools/tool-images/dxp4800-lego.app.yaml 'user: 1736' "lego runs as th
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'capabilities_max: \[\]' "lego grants no capabilities (DNS-01 binds nothing)"
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'expect: "SMOKE-OK"' "lego declares the offline SAN/P-384/ARI smoke"
 check_grep tools/tool-images/dxp4800-lego.sh 'service_sans' "lego renders the per-service SAN triple from the declaration"
-check_grep tools/tool-images/dxp4800-lego.sh 'ari-disable' "lego never disables ARI (static read-back in smoke)"
+check_grep tools/tool-images/dxp4800-lego.sh 'run "\${force_args' "lego obtains-or-renews via run (v5 has no renew subcommand)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'assert_san_set' "ldap asserts the exact declaration SAN triple (fail loud on mismatch)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'ldap://127.0.0.1' "ldap keeps plaintext 389 on loopback (ldaps-only LAN)"
+# Pebble E2E gates (review-3, CI-only issuance proof).
+check_grep tools/pebble/images.pin 'PEBBLE_IMAGE=.*@sha256:[0-9a-f]{64}' "pebble image is digest-pinned"
+check_grep tools/pebble/images.pin 'CHALLTESTSRV_IMAGE=.*@sha256:[0-9a-f]{64}' "challtestsrv image is digest-pinned"
+check_grep tools/pebble/run-e2e.sh 'E2E-OK pebble-lego' "pebble E2E ends in a success receipt"
+check_grep tools/pebble/run-e2e.sh 'set-cname' "pebble E2E stages the CNAME-delegation cell"
+check_grep tools/pebble/run-e2e.sh 'dns-request-history' "pebble E2E proves validation queried every name"
+check_grep tools/pebble/exec-dns.sh 'set-txt' "exec provider programs challtestsrv TXT (present)"
+check_grep tools/pebble/exec-dns.sh 'clear-txt' "exec provider clears challtestsrv TXT (cleanup)"
+check_grep .github/workflows/pebble-e2e.yml 'run-e2e.sh' "pebble E2E runs in CI on lego/pebble paths"
+# The v5 CLI has no `renew` subcommand (`run` obtains or renews) and no
+# `--ari-wait` flag (it is `--ari-wait-to-renew-duration`); the old
+# broken call shape must never return.
+if grep -E '"\$\{sans\[@\]\}" renew' tools/tool-images/dxp4800-lego.sh; then
+    bad "lego entrypoint uses the nonexistent renew subcommand (v5: run obtains or renews)"
+else
+    ok "lego entrypoint uses run for obtain-or-renew (no dead renew subcommand)"
+fi
+if grep -qF -- '--ari-wait ' tools/tool-images/dxp4800-lego.sh; then
+    bad "lego entrypoint uses the nonexistent --ari-wait flag"
+else
+    ok "lego entrypoint uses no dead --ari-wait flag"
+fi
+# PEBBLE_VA_ALWAYS_VALID skips validation entirely and is forbidden
+# everywhere (the E2E must prove real validation, never skip it).
+# The E2E documents the prohibition; no activation may exist.
+if grep -qF 'no VA_ALWAYS_VALID' tools/pebble/run-e2e.sh; then
+    ok "pebble E2E documents the VA_ALWAYS_VALID prohibition"
+else
+    bad "pebble E2E must document that validation is never skipped"
+fi
+VA_HITS="$(grep -rn --exclude=run-static-checks.sh -- 'VA_ALWAYS_VALID=1\|VA_ALWAYS_VALID"' tools/ tests/ builder/ site-services/ 2>/dev/null || true)"
+if [[ -n "${VA_HITS}" ]]; then
+    bad "PEBBLE_VA_ALWAYS_VALID is activated somewhere (validation must never be skipped)"
+else
+    ok "VA_ALWAYS_VALID is never activated (validation is always performed)"
+fi
+# Test-only knobs must not be expressible from site.yaml: the
+# declaration carries none of them (generate renders Environment=
+# lines only from declared params).
+if grep -E 'DXP4800_|EXEC_PATH|LEGO_CA|minica|challtestsrv|pebble|14000|8053|8055' tools/tool-images/dxp4800-lego.app.yaml; then
+    bad "lego declaration leaks a CI-only test knob (test path must stay unreachable from site.yaml)"
+else
+    ok "lego declaration carries no test-only knob (site.yaml cannot enable the test path)"
+fi
+# minica is CI-only: present as the E2E trust anchor, absent from
+# everything shipped (images, services, builders).
+if grep -rli 'minica' tools/tool-images site-services builder 2>/dev/null; then
+    bad "minica present outside tools/pebble (must stay CI-only)"
+else
+    ok "minica absent from shipped trees (CI-only trust anchor)"
+fi
+# The E2E pod publishes no ports (challtestsrv mgmt API is
+# unauthenticated: isolation is the only guard).
+PUB_HITS="$(grep -En -- '-p[0-9]|--publish' tools/pebble/run-e2e.sh || true)"
+if [[ -n "${PUB_HITS}" ]]; then
+    bad "pebble E2E publishes pod ports (mgmt API must stay pod-local)"
+else
+    ok "pebble E2E publishes no ports (isolated pod)"
+fi
 # Samba three-share gates (final form: Public / Private / TimeMachine).
 check_grep site-services/samba/shares.conf.tmpl '\[Public\]' "shares template carries Public"
 check_grep site-services/samba/shares.conf.tmpl '\[Private\]' "shares template carries Private"

@@ -130,11 +130,16 @@ use `heimdal`; enabling both fails closed; removal is alpha.16.)
   ride the leaf SAN (exact-set assert) and the Hosts= pin.
 - Certificates: server certificates are Let's Encrypt by principle
   (the `lego` app: per-app key, ECDSA P-384, SAN triple, Cloudflare
-  DNS-01 with least-privilege CNAME token, ARI + 2/3 renewal,
-  restart-on-renewal with presented-leaf read-back). The
+  DNS-01 with least-privilege CNAME token, ARI + dynamic-clock
+  renewal, restart-on-renewal with presented-leaf read-back). The
   site-generated CA (`tls_source: site-ca`) is the migration fallback;
   `tls_source: letsencrypt` consumes `/tls-le/<service>/` and fails
   loud when the bundle is missing/invalid (never silent fallback).
+  Test-only knobs (Pebble endpoint, test trust bundle, exec provider,
+  test resolvers, forced renewal) exist only as `DXP4800_` container
+  env in the CI Pebble E2E — never as declared params, so site.yaml
+  cannot enable the test path (converge negative cells + E2E
+  preflight prove it).
 
 - `realm` / `suffix` / `server_fqdn` must match across `ldap`,
   `heimdal` and `samba`. The directory and the KDC record them at

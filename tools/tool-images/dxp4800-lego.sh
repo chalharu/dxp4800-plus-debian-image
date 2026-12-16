@@ -57,6 +57,16 @@ require_site() {
     [[ -n "${acme_server}" ]] || die "acme_server is required"
 }
 
+dns_provider() {
+    # CI-only override (Pebble E2E); production is always cloudflare.
+    # Not a declared param, hence unreachable from site.yaml.
+    local p="${DXP4800_LEGO_DNS:-cloudflare}"
+    case "${p}" in
+        cloudflare|exec) printf '%s' "${p}" ;;
+        *) die "DXP4800_LEGO_DNS must be cloudflare or exec (got ${p})" ;;
+    esac
+}
+
 load_secrets() {
     [[ -e "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is missing"
     [[ -s "${SECRETS_FILE}" ]] || die "secrets file ${SECRETS_FILE} is empty"
@@ -77,10 +87,12 @@ load_secrets() {
             LEGO_EMAIL) LEGO_EMAIL="${value}" ;;
         esac
     done <"${SECRETS_FILE}"
-    [[ -n "${CLOUDFLARE_DNS_API_TOKEN}" ]] \
-        || die "CLOUDFLARE_DNS_API_TOKEN is missing (least-privilege CNAME token preferred)"
-    [[ "${CLOUDFLARE_DNS_API_TOKEN}" != *$'\n'* ]] \
-        || die "token must be a single line"
+    if [[ "$(dns_provider)" == "cloudflare" ]]; then
+        [[ -n "${CLOUDFLARE_DNS_API_TOKEN}" ]] \
+            || die "CLOUDFLARE_DNS_API_TOKEN is missing (least-privilege CNAME token preferred)"
+        [[ "${CLOUDFLARE_DNS_API_TOKEN}" != *$'\n'* ]] \
+            || die "token must be a single line"
+    fi
     if [[ -z "${LEGO_EMAIL}" ]]; then
         [[ -n "${acme_email}" ]] || die "LEGO_EMAIL missing and acme_email empty"
         LEGO_EMAIL="${acme_email}"
@@ -93,46 +105,63 @@ service_sans() { # $1 = service -> prints 3 SANs, one per line
     printf '%s\n' "${primary_fqdn}" "${svc}.${short_host}.${parent}" "${svc}.${parent}"
 }
 
-ensure_service() { # $1 = service (issue when missing; renew when ARI/2-3 due)
+ensure_service() { # $1 = service (issue when missing; renew when due)
     local svc="$1"
     local dir="${OUT_DIR}/${svc}"
     local sans=() d
     while IFS= read -r d; do sans+=(-d "$d"); done < <(service_sans "$svc")
     mkdir -p "${STATE_DIR}" "${dir}"
-    if [[ ! -s "${dir}/cert.pem" || ! -s "${dir}/key.pem" ]]; then
-        log "issuing ${svc} (${sans[*]})"
-        lego --accept-tos --path "${STATE_DIR}" --server "${acme_server}" \
-            --email "${LEGO_EMAIL}" --dns cloudflare --key-type ec384 \
-            "${sans[@]}" run \
-            || die "issuance failed for ${svc} (token scope? CNAME delegation? check Cloudflare)"
-        install -m 0640 "${STATE_DIR}/certificates/${sans[1]}.crt" "${dir}/cert.pem"
-        install -m 0640 "${STATE_DIR}/certificates/${sans[1]}.key" "${dir}/key.pem"
-        install -m 0640 "${STATE_DIR}/certificates/${sans[1]}.issuer.crt" "${dir}/chain.pem"
-        log "issued ${svc} (P-384, SAN triple)"
-        return 0
+    # Provider dispatch (review-3): cloudflare in production; exec only
+    # via the CI-only DXP4800_LEGO_DNS override. DXP4800_* overrides are
+    # never rendered by generate (declared params only become
+    # Environment= lines), hence unreachable from site.yaml — the
+    # converge negative cells prove unknown test knobs fail closed.
+    # The same holds for DXP4800_LEGO_ACME_SERVER (test ACME endpoint),
+    # DXP4800_LEGO_CA_CERT (test trust bundle, exported as
+    # LEGO_CA_CERTIFICATES), DXP4800_LEGO_RESOLVERS (test resolvers for
+    # --dns.resolvers) and DXP4800_LEGO_FORCE_RENEW (CI-only renewal
+    # trigger). Production knows exactly one server (LE), one provider
+    # (cloudflare), the system trust pool and the default resolvers.
+    local dns_provider
+    dns_provider="$(dns_provider)"
+    local acme_server_url="${DXP4800_LEGO_ACME_SERVER:-${acme_server}}"
+    local lego_extra=()
+    if [[ -n "${DXP4800_LEGO_CA_CERT:-}" ]]; then
+        [[ -s "${DXP4800_LEGO_CA_CERT}" ]] \
+            || die "DXP4800_LEGO_CA_CERT points at a missing bundle (${DXP4800_LEGO_CA_CERT})"
+        export LEGO_CA_CERTIFICATES="${DXP4800_LEGO_CA_CERT}"
     fi
-    # Due check: ARI first (lego renew --ari-wait), then 2/3 lifetime.
-    if lego --path "${STATE_DIR}" --server "${acme_server}" \
-        --email "${LEGO_EMAIL}" --dns cloudflare "${sans[@]}" renew --ari-wait 2>/dev/null; then
-        log "ARI renew checked for ${svc}"
+    if [[ -n "${DXP4800_LEGO_RESOLVERS:-}" ]]; then
+        # Space-separated "host:port" list (lego takes repeats).
+        # shellcheck disable=SC2086
+        for _r in ${DXP4800_LEGO_RESOLVERS}; do
+            lego_extra+=(--dns.resolvers "${_r}")
+        done
     fi
-    local not_after now total
-    not_after="$(date -d "$(openssl x509 -in "${dir}/cert.pem" -noout -enddate | cut -d= -f2)" +%s 2>/dev/null || echo 0)"
-    now="$(date -u +%s)"
-    if (( not_after > now )); then
-        total=$(( not_after - now ))
-        # 2/3 elapsed ~= remaining < 1/3 of a 90d life (30d). For 45d
-        # profiles this is 15d. Keep the simple wall-clock gate: renew
-        # when fewer than 30 days remain OR lego says ARI-due above.
-        if (( total < 30*86400 )); then
-            log "renewing ${svc} (remaining ${total}s < 30d)"
-            lego --accept-tos --path "${STATE_DIR}" --server "${acme_server}" \
-                --email "${LEGO_EMAIL}" --dns cloudflare --key-type ec384 \
-                "${sans[@]}" renew \
-                || die "renewal failed for ${svc}"
-            install -m 0640 "${STATE_DIR}/certificates/${sans[1]}.crt" "${dir}/cert.pem"
-        fi
+    if [[ "${dns_provider}" == "exec" ]]; then
+        [[ -n "${EXEC_PATH:-}" && -x "${EXEC_PATH}" ]] \
+            || die "exec provider needs an executable EXEC_PATH (CI mounts the challtestsrv script)"
     fi
+    local force_args=()
+    if [[ "${DXP4800_LEGO_FORCE_RENEW:-0}" == "1" ]]; then
+        # CI-only renewal-equivalence trigger (Pebble E2E second
+        # issuance). Never set in production: without it lego renews
+        # only when ARI + its dynamic clock (~1/3 of lifetime left,
+        # i.e. ~2/3 elapsed for 90d/45d profiles) say due.
+        force_args+=(--renew-force --no-random-sleep)
+    fi
+    # lego v5: `run` obtains or renews (there is no `renew`
+    # subcommand). ARI (renewalInfo) is consulted by default unless
+    # --ari-disable is passed — which this entrypoint never does
+    # (proven by the smoke's call-line read-back).
+    log "issuing/renewing ${svc} via ${dns_provider} (${sans[*]})"
+    lego --accept-tos --path "${STATE_DIR}" --server "${acme_server_url}" \
+        --email "${LEGO_EMAIL}" --dns "${dns_provider}" --key-type ec384 \
+        "${lego_extra[@]}" "${sans[@]}" run "${force_args[@]}" \
+        || die "issuance/renewal failed for ${svc} (token scope? CNAME delegation? check Cloudflare)"
+    install -m 0640 "${STATE_DIR}/certificates/${sans[1]}.crt" "${dir}/cert.pem"
+    install -m 0640 "${STATE_DIR}/certificates/${sans[1]}.key" "${dir}/key.pem"
+    install -m 0640 "${STATE_DIR}/certificates/${sans[1]}.issuer.crt" "${dir}/chain.pem"
     # Read-back: leaf covers the triple, key is P-384, not expired.
     # Capture-then-grep (never producer | grep -q): pipefail races.
     local san

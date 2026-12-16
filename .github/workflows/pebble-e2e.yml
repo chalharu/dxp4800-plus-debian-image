@@ -1,0 +1,46 @@
+name: pebble-e2e
+# Pebble E2E for the lego ACME issuance flow (review-3, CI-only).
+#
+# Stands up throwaway Pebble + pebble-challtestsrv (digest-pinned,
+# pod-local network, no published ports) and runs
+# tools/pebble/run-e2e.sh: declaration params -> entrypoint ->
+# DNS-01 issuance -> LDAP restart presenting the leaf, plus the
+# wrong-TXT negative, the CNAME-delegation cell, ARI observation and
+# forced-renewal replacement. The images under test are built from
+# the tree (same Containerfiles the app-images workflow ships).
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/tool-images/dxp4800-lego.*
+      - tools/tool-images/dxp4800-ldap.*
+      - tools/tool-images/dxp4800-heimdal.*
+      - tools/build-tool-images.sh
+      - tools/pebble/**
+      - .github/workflows/pebble-e2e.yml
+  push:
+    branches: [main]
+    paths:
+      - tools/tool-images/dxp4800-lego.*
+      - tools/pebble/**
+      - .github/workflows/pebble-e2e.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  e2e:
+    name: pebble ACME issuance end to end (lego)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the tree
+        uses: actions/checkout@v7.0.1
+      - name: Pebble E2E (isolated pod, no published ports)
+        run: |
+          set -euo pipefail
+          command -v podman >/dev/null \
+            || { sudo apt-get update; sudo apt-get install -y podman; }
+          sudo -E ./tools/pebble/run-e2e.sh

@@ -16,11 +16,12 @@
 #   shared across services by design (accepted spoofing scope); the
 #   per-service names keep the blast radius explicit.
 # Key type is ECDSA P-384 (lego v5.9+ defaults to EC384; the smoke
-# asserts it). Renewal runs daily: lego follows ARI by default, and
-# the entrypoint additionally renews when 2/3 of the validity has
-# passed (LE short-lifetime ready). Consumers restart on renewal
-# (alpha.15.1: restart-allowed; the receipt records the presented
-# leaf read-back).
+# asserts it). Renewal runs daily: lego consults ARI (renewalInfo)
+# first, then its dynamic clock (~1/3 of lifetime left, i.e. ~2/3
+# elapsed for 90d/45d profiles — LE short-lifetime ready). No
+# --ari-disable, no clock override: the defaults are the policy.
+# Consumers restart on renewal (alpha.15.1: restart-allowed; the
+# receipt records the presented leaf read-back).
 #
 # Cloudflare token: least privilege is a CNAME-delegated
 # _acme-challenge token; a whole-zone token also works. The token

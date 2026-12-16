@@ -211,3 +211,65 @@ fn stub_app_cannot_be_enabled() {
     apps.push(json!({"name": "versitygw", "image": DIGEST_SMART.replace("smart", "versitygw"), "enabled": true}));
     assert_rejected(apps, "cannot be enabled");
 }
+
+const DIGEST_LEGO: &str = "ghcr.io/chalharu/dxp4800-lego@sha256:aa7a62603e687200382cf023f2e29e2e41d0acf89125c5adef123f2a916c42f9";
+
+fn lego_valid_params() -> Value {
+    json!({
+        "primary_fqdn": "nas.home.arpa",
+        "short_host": "nas",
+        "dns_zone": "home.arpa",
+        "services": ["ldap"],
+        "acme_email": "admin@home.arpa",
+        "acme_server": "https://acme-v02.api.letsencrypt.org/directory",
+        "state_host_path": "/mnt/tank/appdata/lego",
+        "output_host_dir": "/mnt/tank/appdata/tls-le",
+    })
+}
+
+fn lego_app(params: Value) -> Value {
+    json!({"name": "lego", "image": DIGEST_LEGO, "enabled": true, "params": params})
+}
+
+#[test]
+fn lego_valid_contract_passes() {
+    let mut apps = base_apps();
+    apps.push(lego_app(lego_valid_params()));
+    assert_eq!(schema::validate(&doc_with(apps)), Vec::<String>::new());
+}
+
+#[test]
+fn lego_test_knobs_rejected() {
+    // The CI-only test path (Pebble endpoint, trust bundle, exec
+    // provider, resolvers) must not be expressible from site.yaml:
+    // none of these names is a declared param, so each fails closed
+    // as an unknown param (review-3 negative gate).
+    for evil in [
+        "dns_provider",
+        "le_ca_bundle",
+        "le_resolvers",
+        "dns_exec_path",
+        "acme_server_override",
+    ] {
+        let mut params = lego_valid_params();
+        params[evil] = json!("e2e-test-value");
+        let mut apps = base_apps();
+        apps.push(lego_app(params));
+        assert_rejected(apps, "unknown param");
+    }
+}
+
+#[test]
+fn lego_pebble_server_url_rejected() {
+    // The test ACME endpoint carries a port (:14000); the declared
+    // acme_server pattern admits portless https URLs only (staging
+    // pre-flight stays allowed), so a Pebble URL fails closed here
+    // instead of reaching the test path from site.yaml.
+    for evil in ["https://127.0.0.1:14000/dir", "https://pebble:14000/dir"] {
+        let mut params = lego_valid_params();
+        params["acme_server"] = json!(evil);
+        let mut apps = base_apps();
+        apps.push(lego_app(params));
+        assert_rejected(apps, "outside");
+    }
+}
