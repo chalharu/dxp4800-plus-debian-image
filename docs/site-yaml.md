@@ -87,9 +87,10 @@ that looks like a plaintext secret (fail-closed: nothing changes).
 | iscsi | service | none (zvol path, user, exec, network fixed; IQN/ACL/CHAP via `secrets_ref`) |
 | borg | job | `source_dirs` (string-list under `/mnt/`) |
 | samba | service | `realm`, `domain`, `server_fqdn`, `ntlm_auth`, `state_host_path`, `keytab_host_dir`, `public_host_path`, `public_guest_path`, `public_users`, `private_host_path`, `private_guest_path`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size` |
-| kdc | service | `realm`, `server_fqdn`, `state_host_path`, `keytab_host_dir` (MIT legacy; new deployments use `heimdal`) |
-| ldap | service | `realm`, `suffix`, `server_fqdn`, `state_host_path`, `ca_host_dir`, `heimdal_state_host_path` |
+| kdc | service | `realm`, `server_fqdn`, `state_host_path`, `keytab_host_dir` (MIT LEGACY, deprecated: disabled by default, validator rejects kdc+heimdal, removal in alpha.16) |
+| ldap | service | `realm`, `suffix`, `server_fqdn`, `alt_fqdn`, `listen` (loopback\|lan), `tls_source` (site-ca\|letsencrypt), `state_host_path`, `ca_host_dir`, `heimdal_state_host_path`, `le_host_dir` |
 | heimdal | service | `realm`, `suffix`, `server_fqdn`, `state_host_path`, `keytab_host_dir`, `ca_host_dir` |
+| lego | service | `primary_fqdn`, `short_host`, `dns_zone`, `services` (e.g. [ldap]), `acme_email`, `acme_server`, `state_host_path`, `output_host_dir` (LE issuer: Cloudflare DNS-01, ARI, P-384; token via secrets_ref lego.sops.yaml only) |
 
 Real host paths enter as param VALUES (e.g. `public_host_path:
 /mnt/tank/share`), never as raw `Volume=` strings — the generator
@@ -116,7 +117,23 @@ App-specific rendering (fail-closed when the app is enabled):
 identity台帳 and password source of truth; the independent `heimdal`
 app is the realm authority (hdb-ldap backend — principals live in the
 directory, not in a separate database). There is no AD DNS zone, SYSVOL
-or GPO. (The MIT `kdc` app is legacy; new deployments use `heimdal`.)
+or GPO. (The MIT `kdc` app is LEGACY and deprecated: new deployments
+use `heimdal`; enabling both fails closed; removal is alpha.16.)
+
+- LDAP listen scope is declaration-selected: `listen: loopback`
+  (default, fail-closed — LAN connects are refused and the smoke
+  proves the negative) vs `listen: lan` (bind 0.0.0.0 for general
+  clients). The directory serves ldaps under both `server_fqdn`
+  (e.g. nas102.chalharu.top) and the failover `alt_fqdn`
+  (e.g. ldap.chalharu.top); both names ride the server certificate
+  SAN and the Quadlet Hosts= pin.
+- Certificates: server certificates are Let's Encrypt by principle
+  (the `lego` app: per-app key, ECDSA P-384, SAN triple, Cloudflare
+  DNS-01 with least-privilege CNAME token, ARI + 2/3 renewal,
+  restart-on-renewal with presented-leaf read-back). The
+  site-generated CA (`tls_source: site-ca`) is the migration fallback;
+  `tls_source: letsencrypt` consumes `/tls-le/<service>/` and fails
+  loud when the bundle is missing/invalid (never silent fallback).
 
 - `realm` / `suffix` / `server_fqdn` must match across `ldap`,
   `heimdal` and `samba`. The directory and the KDC record them at

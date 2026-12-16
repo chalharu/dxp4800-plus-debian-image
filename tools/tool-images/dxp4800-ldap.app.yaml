@@ -18,12 +18,19 @@
 #   ou=hosts holds device allowlist entries (operator data);
 #   cn=kerberos,<suffix> is NOT here (Heimdal keeps no realm container).
 #
-# Reach: loopback only (ldap://127.0.0.1:389 + ldaps://127.0.0.1:636).
-# LAN clients never speak LDAP: they use Kerberos tickets (port 88) and
-# SMB (ports 139/445). TLS uses a site-generated CA + server certificate
-# (CN = server_fqdn) kept in the state volume; the CA certificate is
-# published into ca_host_dir for the Heimdal KDC's demand-verified
-# ldaps bind.
+# Reach: loopback by default, LAN-selectable by declaration.
+#   listen=loopback (default): slapd binds 127.0.0.1 only; LAN
+#     clients never speak LDAP (they use Kerberos tickets + SMB).
+#   listen=lan: slapd binds 0.0.0.0 (loopback + LAN) so general
+#     clients can reach ldaps://<server_fqdn> and the failover
+#     name <alt_fqdn> (default ldap.<domain>). The smoke proves the
+#     negative: loopback mode refuses a non-loopback connect loud.
+# TLS: site-generated CA + server certificate (CN/SAN = server_fqdn,
+# alt_fqdn) is the migration fallback. tls_source=letsencrypt consumes
+# operator-placed LE material from le_host_dir instead (per-app key,
+# ECDSA P-384, SAN triple, ARI + 2/3 renewal by the lego app; LDAP
+# restart on renewal). tls_source=letsencrypt with missing/invalid LE
+# material fails loud (never silent fallback).
 app: ldap
 version: 2.6.14-p0
 image: ghcr.io/chalharu/dxp4800-ldap:2.6.14-p0
@@ -53,6 +60,11 @@ volumes:
   # read-only for its demand-verified ldaps bind). World-readable bytes
   # (a CA certificate is public); the directory stays 0700.
   - "{{ca_host_dir}}:/ldap-ca:z"
+  # LE material published by the lego app (read-only here): per-app
+  # directory /tls-le/ldap/{cert.pem,key.pem,chain.pem} (ECDSA P-384,
+  # SAN triple). Consumed only when tls_source=letsencrypt; ignored
+  # otherwise (site-ca fallback needs no LE mount to exist).
+  - "{{le_host_dir}}:/tls-le:ro"
   # KDC master key (read-only): the smbk5pwd overlay seals the generated
   # krb5Key values with it. 0640 owned by the Heimdal uid with group
   # 1734 (the supplementary group is declared in the Heimdal image), on
@@ -64,8 +76,9 @@ volumes:
   # apps consume. Readable by uid 1734: keep the host file at 644 or
   # chown it to 1734 (a root-only 600 would starve the provisioner).
   - /run/dxp4800/secrets/ldap.env:/run/secrets/ldap.env:ro
-# Host networking: the KDC reaches the directory on 127.0.0.1 directly
-# (loopback-only bind — nothing is exposed to the LAN).
+# Host networking: the KDC reaches the directory on 127.0.0.1 directly.
+# loopback is the default bind; listen=lan additionally binds the LAN
+# (declaration-selected scope, negative-proven in smoke).
 ports: []
 params:
   - name: realm
@@ -83,6 +96,26 @@ params:
     default: nas.home.arpa
     pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
     description: "TLS certificate identity + the ldaps bind name (hosts entry points it at 127.0.0.1)"
+  - name: alt_fqdn
+    type: string
+    default: ldap.home.arpa
+    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+    description: "failover ldaps name (SAN + ldaps bind alias; e.g. ldap.chalharu.top)"
+  - name: listen
+    type: string
+    default: loopback
+    enum: [loopback, lan]
+    description: "loopback = bind 127.0.0.1 only (default, fail-closed); lan = bind 0.0.0.0 for general clients"
+  - name: tls_source
+    type: string
+    default: site-ca
+    enum: [site-ca, letsencrypt]
+    description: "site-ca = generated CA fallback; letsencrypt = consume LE material (fail loud when absent)"
+  - name: le_host_dir
+    type: string
+    default: /mnt/tank/appdata/tls-le
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host dir where lego publishes per-app LE bundles (ldap reads /tls-le/ldap/ when letsencrypt)"
   - name: state_host_path
     type: string
     default: /mnt/tank/appdata/ldap
@@ -109,8 +142,8 @@ smoke:
 # directory observable needs an authenticated bind.
 healthcheck: none
 privileges:
-  - grant: host network loopback LDAP ports 389/636
-    reason: the KDC reaches the directory on 127.0.0.1; nothing is exposed to the LAN
+  - grant: host network LDAP ports 389/636 (loopback default, LAN when listen=lan)
+    reason: the KDC reaches the directory on 127.0.0.1; LAN clients reach ldaps only when the site declares listen=lan
   - grant: capability NET_BIND_SERVICE
     reason: bind 389/636 below 1024
   - grant: the directory state volume (DB + generated config + TLS + backups)

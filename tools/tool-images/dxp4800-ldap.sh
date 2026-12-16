@@ -37,6 +37,10 @@ set -euo pipefail
 realm="${realm:-}"
 suffix="${suffix:-}"
 server_fqdn="${server_fqdn:-}"
+alt_fqdn="${alt_fqdn:-}"
+listen="${listen:-loopback}"
+tls_source="${tls_source:-site-ca}"
+LE_DIR="${DXP4800_LDAP_LE_DIR:-/tls-le/ldap}"
 
 STATE_DIR="${DXP4800_LDAP_STATE_DIR:-/var/lib/ldap}"
 CONF_DIR="${STATE_DIR}/slapd.d"
@@ -64,7 +68,30 @@ require_site() {
     [[ "${suffix}" =~ ^dc=[a-z0-9-]+(,dc=[a-z0-9-]+)+$ ]] || die "suffix must look like dc=...,dc=... (got ${suffix})"
     [[ "${server_fqdn}" == *.* ]] || die "server_fqdn must be an FQDN"
     [[ "${server_fqdn,,}" == *.${realm,,} ]] || die "server_fqdn must sit inside realm ${realm}"
+    # alt_fqdn is the failover ldaps name (ldap.<domain>); empty means
+    # "same as server_fqdn" (single-name deployments stay valid).
+    if [[ -n "${alt_fqdn}" ]]; then
+        [[ "${alt_fqdn}" == *.* ]] || die "alt_fqdn must be an FQDN"
+    fi
+    case "${listen}" in
+        loopback|lan) : ;;
+        *) die "listen must be loopback or lan (got ${listen})" ;;
+    esac
+    case "${tls_source}" in
+        site-ca|letsencrypt) : ;;
+        *) die "tls_source must be site-ca or letsencrypt (got ${tls_source})" ;;
+    esac
     ADMIN_DN="cn=admin,${suffix}"
+}
+
+ldap_bind_urls() {
+    # Declaration-selected scope: loopback binds 127.0.0.1 only
+    # (fail-closed default); lan binds 0.0.0.0 (loopback + LAN).
+    if [[ "${listen}" == "lan" ]]; then
+        printf 'ldap://0.0.0.0:%s/ ldaps://0.0.0.0:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
+    else
+        printf 'ldap://127.0.0.1:%s/ ldaps://127.0.0.1:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
+    fi
 }
 
 # Shell-safe secrets only (slapd.conf rootpw line cannot quote).
@@ -157,29 +184,73 @@ EOF
 
 ensure_tls() {
     mkdir -p "${TLS_DIR}"
-    if [[ ! -s "${TLS_DIR}/ca-cert.pem" || ! -s "${TLS_DIR}/srv-cert.pem" || ! -s "${TLS_DIR}/srv-key.pem" ]]; then
+    if [[ "${tls_source}" == "letsencrypt" ]]; then
+        # LE path: operator-placed per-app material from the lego app
+        # (/tls-le/ldap/{cert.pem,key.pem,chain.pem}: ECDSA P-384, SAN
+        # triple nas102/<service>.nas102/<service>.<domain>). Never
+        # silently fall back to site-ca: a missing/invalid LE bundle is
+        # a loud provisioning failure (fail-closed).
+        for f in cert.pem key.pem chain.pem; do
+            [[ -s "${LE_DIR}/${f}" ]] \
+                || die "tls_source=letsencrypt but ${LE_DIR}/${f} is missing (lego has not published ldap yet?)"
+        done
+        # Presented-identity read-back: the leaf must cover both the
+        # primary and the failover ldaps names.
+        _san="$(openssl x509 -in "${LE_DIR}/cert.pem" -noout -ext subjectAltName 2>/dev/null || true)"
+        grep -qF "${server_fqdn}" <<<"${_san}" \
+            || die "LE cert lacks SAN ${server_fqdn} (${LE_DIR}/cert.pem)"
+        if [[ -n "${alt_fqdn}" ]]; then
+            grep -qF "${alt_fqdn}" <<<"${_san}" \
+                || die "LE cert lacks SAN ${alt_fqdn} (${LE_DIR}/cert.pem)"
+        fi
+        # Key-type read-back: ECDSA P-384 only (LE short-lifetime ready).
+        openssl pkey -in "${LE_DIR}/key.pem" -noout -text 2>/dev/null | grep -q "384 bit" \
+            || die "LE key is not ECDSA P-384 (${LE_DIR}/key.pem)"
+        # Expiry read-back: refuse an expired/stale bundle loud.
+        openssl x509 -in "${LE_DIR}/cert.pem" -noout -checkend 0 2>/dev/null \
+            || die "LE cert is expired (${LE_DIR}/cert.pem)"
+        cp -f "${LE_DIR}/cert.pem" "${TLS_DIR}/srv-cert.pem"
+        cp -f "${LE_DIR}/key.pem" "${TLS_DIR}/srv-key.pem"
+        cp -f "${LE_DIR}/chain.pem" "${TLS_DIR}/ca-cert.pem"
+        chmod 600 "${TLS_DIR}/srv-key.pem"
+        chmod 644 "${TLS_DIR}/srv-cert.pem" "${TLS_DIR}/ca-cert.pem"
+        log "TLS from letsencrypt (LE leaf + chain, P-384 verified)"
+    elif [[ ! -s "${TLS_DIR}/ca-cert.pem" || ! -s "${TLS_DIR}/srv-cert.pem" || ! -s "${TLS_DIR}/srv-key.pem" ]]; then
+        # Site-CA fallback (migration period): self-signed CA + server
+        # cert with SAN = server_fqdn (+ alt_fqdn when declared).
         log "generating site CA + server certificate (CN=${server_fqdn})"
         rm -f "${TLS_DIR}"/ca-cert.pem "${TLS_DIR}"/srv-cert.pem "${TLS_DIR}"/srv-key.pem "${TLS_DIR}"/ca-key.pem
         openssl req -x509 -newkey rsa:2048 -nodes \
             -keyout "${TLS_DIR}/ca-key.pem" -out "${TLS_DIR}/ca-cert.pem" \
             -days 3650 -subj "/CN=dxp4800-ldap-ca" 2>/dev/null \
             || die "CA generation failed"
+        _san_conf="$(mktemp)"
+        {
+            printf '[req]\ndistinguished_name=dn\nreq_extensions=ext\n[dn]\n[ext]\nsubjectAltName=DNS:%s' "${server_fqdn}"
+            if [[ -n "${alt_fqdn}" && "${alt_fqdn}" != "${server_fqdn}" ]]; then
+                printf ',DNS:%s' "${alt_fqdn}"
+            fi
+            printf '\n'
+        } >"${_san_conf}"
         openssl req -newkey rsa:2048 -nodes \
             -keyout "${TLS_DIR}/srv-key.pem" -out "${TLS_DIR}/srv.csr" \
-            -subj "/CN=${server_fqdn}" 2>/dev/null \
-            || die "server key generation failed"
+            -subj "/CN=${server_fqdn}" -config "${_san_conf}" 2>/dev/null \
+            || { rm -f "${_san_conf}"; die "server key generation failed"; }
         openssl x509 -req -in "${TLS_DIR}/srv.csr" \
             -CA "${TLS_DIR}/ca-cert.pem" -CAkey "${TLS_DIR}/ca-key.pem" \
-            -CAcreateserial -out "${TLS_DIR}/srv-cert.pem" -days 825 2>/dev/null \
-            || die "server certificate signing failed"
-        rm -f "${TLS_DIR}/srv.csr"
+            -CAcreateserial -out "${TLS_DIR}/srv-cert.pem" -days 825 \
+            -extensions ext -extfile "${_san_conf}" 2>/dev/null \
+            || { rm -f "${_san_conf}"; die "server certificate signing failed"; }
+        rm -f "${TLS_DIR}/srv.csr" "${_san_conf}"
         chmod 600 "${TLS_DIR}/ca-key.pem" "${TLS_DIR}/srv-key.pem"
         chmod 644 "${TLS_DIR}/ca-cert.pem" "${TLS_DIR}/srv-cert.pem"
-        log "TLS material generated (CA + server cert, 825d)"
+        log "TLS material generated (site CA + server cert SAN ${server_fqdn}${alt_fqdn:+,}${alt_fqdn}, 825d)"
     fi
     [[ -s "${TLS_DIR}/ca-cert.pem" && -s "${TLS_DIR}/srv-cert.pem" && -s "${TLS_DIR}/srv-key.pem" ]] \
         || die "TLS material missing after generation"
     # Publish the CA certificate for the KDC's demand-verified ldaps bind.
+    # Under letsencrypt this publishes the LE chain (public bytes);
+    # Heimdal verifies LE leaves against the system bundle instead.
     mkdir -p "${CA_PUB_DIR}"
     cp -f "${TLS_DIR}/ca-cert.pem" "${CA_PUB_FILE}.tmp"
     chmod 644 "${CA_PUB_FILE}.tmp"
@@ -205,6 +276,13 @@ provision() {
         . "${META}"
         [[ "${realm:-}" == "${realm}" && "${suffix:-}" == "${suffix}" && "${server_fqdn:-}" == "${server_fqdn}" ]] \
             || die "state volume holds realm=${realm:-?} suffix=${suffix:-?} fqdn=${server_fqdn:-?}, site declares ${realm}/${suffix}/${server_fqdn}; restore the matching state volume or wipe it deliberately"
+        # alt_fqdn is cert identity: a mismatch means the served leaf
+        # no longer matches the declaration (fail loud, reissue first).
+        # shellcheck disable=SC1090
+        _meta_alt="$(grep -E '^alt_fqdn=' "${META}" 2>/dev/null | cut -d= -f2- || true)"
+        if [[ -n "${_meta_alt}" || -n "${alt_fqdn}" ]] && [[ "${_meta_alt}" != "${alt_fqdn}" ]]; then
+            die "state volume holds alt_fqdn=${_meta_alt:-?}, site declares ${alt_fqdn:-?}; reissue TLS or wipe deliberately"
+        fi
     fi
     if (( regen == 1 )); then
         log "converting schema to OLC (slaptest)"
@@ -240,6 +318,7 @@ provision() {
             printf 'realm=%s\n' "${realm}"
             printf 'suffix=%s\n' "${suffix}"
             printf 'server_fqdn=%s\n' "${server_fqdn}"
+            printf 'alt_fqdn=%s\n' "${alt_fqdn}"
             printf 'provisioned_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         } >"${META}"
         chmod 600 "${META}"
@@ -365,17 +444,28 @@ run_ldap() {
     require_site
     load_secrets
     provision
+    # Declaration-selected scope (major-1): loopback default, lan when
+    # the site declares it. The URLs below are the enforcement point.
+    _bind="$(ldap_bind_urls)"
     # The entrypoint runs as the non-root service uid; slapd inherits it.
-    slapd -F "${CONF_DIR}" -h "ldap://127.0.0.1:${LDAP_PORT}/ ldaps://127.0.0.1:${LDAPS_PORT}/" &
+    slapd -F "${CONF_DIR}" -h "${_bind}" &
     local slapd_pid=$!
-    ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
+    if [[ "${listen}" == "lan" ]]; then
+        ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
+    else
+        ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
+    fi
     reprove_config
     seed "ldap://127.0.0.1:${LDAP_PORT}/"
     # ldaps read-back over the FQDN (demand verification with hostname
     # check — the same URL the KDC binds; the Quadlet Hosts= line and
-    # the pod --add-host point it at loopback).
+    # the pod --add-host point it at loopback). The failover name gets
+    # the same read-back when declared.
     ldap_wait "ldaps://${server_fqdn}:${LDAPS_PORT}/"
-    log "directory serving ${suffix} (ldap + ldaps loopback)"
+    if [[ -n "${alt_fqdn}" && "${alt_fqdn}" != "${server_fqdn}" ]]; then
+        log "failover name ${alt_fqdn} declared (SAN-proven at provision)"
+    fi
+    log "directory serving ${suffix} (ldap + ldaps ${listen}, tls=${tls_source})"
     backup_once
     # Supervise: a dead slapd must fail the container (Quadlet restarts),
     # never idle with a silent dead directory.
@@ -422,18 +512,38 @@ smoke() {
     fi
     chmod 640 "${MKEY_FILE}"
     server_fqdn="${fqdn}"
+    alt_fqdn="alt.smoke.test"
+    listen="loopback"
+    tls_source="site-ca"
     ADMIN_DN="cn=admin,${suffix}"
     LDAP_ADMIN_PASS="${pass}"
     provision
     [[ -s "${CA_PUB_FILE}" ]] || die "smoke: CA publish missing"
     cmp -s "${TLS_DIR}/ca-cert.pem" "${CA_PUB_FILE}" || die "smoke: CA publish differs"
     log "smoke: provision + CA publish proven"
-    slapd -F "${CONF_DIR}" -h "ldap://127.0.0.1:${LDAP_PORT}/ ldaps://127.0.0.1:${LDAPS_PORT}/" &
+    # SAN read-back: the site-CA leaf must cover both the primary and
+    # the failover ldaps names (design premise: nas + ldap names).
+    _smoke_san="$(openssl x509 -in "${TLS_DIR}/srv-cert.pem" -noout -ext subjectAltName 2>/dev/null || true)"
+    grep -qF "${server_fqdn}" <<<"${_smoke_san}" || die "smoke: leaf lacks SAN ${server_fqdn}"
+    grep -qF "${alt_fqdn}" <<<"${_smoke_san}" || die "smoke: leaf lacks SAN ${alt_fqdn}"
+    log "smoke: SAN triple premise proven (${server_fqdn},${alt_fqdn})"
+    slapd -F "${CONF_DIR}" -h "$(ldap_bind_urls)" &
     local slapd_pid=$!
     ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
     reprove_config
     seed "ldap://127.0.0.1:${LDAP_PORT}/"
     ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
+    # Scope negative (loopback default): a non-loopback connect must be
+    # refused. Probe the container's LAN address when one exists.
+    _lan_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    if [[ -n "${_lan_ip}" && "${_lan_ip}" != "127.0.0.1" ]]; then
+        if ldapsearch -x -H "ldap://${_lan_ip}:${LDAP_PORT}/" -b "${suffix}" -s base dn >/dev/null 2>&1; then
+            die "smoke: LAN connect SUCCEEDED in loopback mode (must be refused)"
+        fi
+        log "smoke: loopback scope negative proven (LAN ${_lan_ip} refused)"
+    else
+        log "smoke: no LAN address present, loopback negative skipped (bind URLs assert scope)"
+    fi
     # Seed a natural person the Heimdal way (posix + krb AUX, kvno 0,
     # kadmin defaults for flags/lifetimes); the password comes only
     # from ldappasswd below.
@@ -497,6 +607,12 @@ EOF
     printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${CA_PUB_FILE}" >"${LDAPCONF}"
     ldap_wait "ldaps://${server_fqdn}:${LDAPS_PORT}/"
     log "smoke: ldaps demand-verified bind proven"
+    # TLS-source negative: letsencrypt mode with no LE bundle must
+    # fail loud (never silent site-ca fallback).
+    if ( tls_source="letsencrypt" LE_DIR="${tmp}/no-le" ensure_tls ) >/dev/null 2>&1; then
+        die "smoke: letsencrypt mode SUCCEEDED with no bundle (must be loud)"
+    fi
+    log "smoke: letsencrypt-missing fails loud proven"
     # Backup round-trip: slapcat, then restore into a fresh dir and
     # read the user back (the disaster-recovery path, in miniature).
     backup_once

@@ -6069,6 +6069,7 @@ fn ldap_heimdal_render_quadlets_and_requires_mounts() {
         "/mnt/tank/appdata/ldap",
         "/mnt/tank/appdata/ldap-ca",
         "/mnt/tank/appdata/heimdal",
+        "/mnt/tank/appdata/tls-le",
     ] {
         assert!(ldap.contains(want), "ldap must order {want}:\n{ldap}");
     }

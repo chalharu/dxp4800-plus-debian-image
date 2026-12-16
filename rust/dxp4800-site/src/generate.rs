@@ -324,6 +324,7 @@ pub const APP_SECRET_UID: &[(&str, u32)] = &[
     ("samba", 1733),
     ("ldap", 1734),
     ("heimdal", 1735),
+    ("lego", 1736),
 ];
 
 /// Review7 item-3: the secrets files of THIS generation that must be owned
@@ -344,7 +345,15 @@ pub fn secret_ownership_plan(files: &GenFiles) -> Vec<(String, u32)> {
     plan
 }
 pub const ONESHOT_APPS: &[&str] = &["smart", "borg"];
-pub const LONG_RUNNING_APPS: &[&str] = &["iscsi", "samba", "kdc", "versitygw", "ldap", "heimdal"];
+pub const LONG_RUNNING_APPS: &[&str] = &[
+    "iscsi",
+    "samba",
+    "kdc",
+    "versitygw",
+    "ldap",
+    "heimdal",
+    "lego",
+];
 pub const STATIC_SERVICE_SMART: &str = "dxp4800-smart-collect.service";
 pub const STATIC_SERVICE_BORG: &str = "dxp4800-borg-backup.service";
 
@@ -695,7 +704,12 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
             "tm_host_path",
             "state_host_path",
         ],
-        "ldap" => &["state_host_path", "ca_host_dir", "heimdal_state_host_path"],
+        "ldap" => &[
+            "state_host_path",
+            "ca_host_dir",
+            "heimdal_state_host_path",
+            "le_host_dir",
+        ],
         "heimdal" => &["state_host_path", "keytab_host_dir", "ca_host_dir"],
         _ => &[],
     };
@@ -726,16 +740,25 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
         }
     }
     // The directory and the KDC talk ldaps://<fqdn>/ with demand
-    // verification, but slapd binds loopback only (nothing on the LAN).
-    // Pin the FQDN to loopback declaratively: neither entrypoint can
-    // rely on writing /etc/hosts (non-root), and site DNS rightly
-    // resolves the FQDN to the LAN address.
+    // verification. slapd binds loopback by default (listen=loopback)
+    // and the LAN only when the site declares listen=lan; either way
+    // the local ldaps bind must not depend on site DNS, so pin the
+    // FQDN (and the failover alt_fqdn) to loopback declaratively:
+    // neither entrypoint can rely on writing /etc/hosts (non-root),
+    // and site DNS rightly resolves the FQDN to the LAN address.
     let mut hosts_line = String::new();
     if (name == "ldap" || name == "heimdal")
         && let Some(fqdn) = merged.get("server_fqdn").and_then(Value::as_str)
         && !fqdn.is_empty()
     {
         hosts_line = format!("Hosts={fqdn}=127.0.0.1\n");
+        if name == "ldap"
+            && let Some(alt) = merged.get("alt_fqdn").and_then(Value::as_str)
+            && !alt.is_empty()
+            && alt != fqdn
+        {
+            hosts_line.push_str(&format!("Hosts={alt}=127.0.0.1\n"));
+        }
     }
     let mut publish = String::new();
     if let Some(ports) = decl.get("ports").and_then(Value::as_array) {

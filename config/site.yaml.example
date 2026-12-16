@@ -102,9 +102,13 @@ apps:
       realm: HOME.ARPA
       suffix: dc=home,dc=arpa
       server_fqdn: nas.home.arpa
+      alt_fqdn: ldap.home.arpa
+      listen: loopback
+      tls_source: site-ca
       state_host_path: /mnt/tank/appdata/ldap
       ca_host_dir: /mnt/tank/appdata/ldap-ca
       heimdal_state_host_path: /mnt/tank/appdata/heimdal
+      le_host_dir: /mnt/tank/appdata/tls-le
     secrets_ref: secrets/samba.sops.yaml
   - name: heimdal
     image: ghcr.io/chalharu/dxp4800-heimdal@sha256:0000000000000000000000000000000000000000000000000000000000000000
@@ -117,6 +121,19 @@ apps:
       keytab_host_dir: /mnt/tank/appdata/krb5
       ca_host_dir: /mnt/tank/appdata/ldap-ca
     secrets_ref: secrets/samba.sops.yaml
+  - name: lego
+    image: ghcr.io/chalharu/dxp4800-lego@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    enabled: false
+    params:
+      primary_fqdn: nas.home.arpa
+      short_host: nas
+      dns_zone: home.arpa
+      services: [ldap]
+      acme_email: admin@home.arpa
+      acme_server: https://acme-v02.api.letsencrypt.org/directory
+      state_host_path: /mnt/tank/appdata/lego
+      output_host_dir: /mnt/tank/appdata/tls-le
+    secrets_ref: secrets/lego.sops.yaml
   - name: kdc
     image: ghcr.io/chalharu/dxp4800-kdc@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: false

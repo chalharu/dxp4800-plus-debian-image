@@ -22,6 +22,7 @@ pub const KNOWN_APPS: &[&str] = &[
     "versitygw",
     "ldap",
     "heimdal",
+    "lego",
 ];
 pub const KNOWN_NETWORKS: &[&str] = &["none", "host", "pasta"];
 pub const ZERO_DIGEST: &str =
@@ -421,6 +422,23 @@ fn validate_apps(apps: &Value, errors: &mut Vec<String>) {
                 "apps: suffix mismatch (ldap={l:?} vs heimdal={h:?}; directory and KDC must share one suffix)"
             )),
             _ => {}
+        }
+        // MIT kdc is legacy (alpha.15.1): it must never serve
+        // alongside the Heimdal KDC (split-brain realm). New
+        // deployments use heimdal; alpha.16 removes the kdc app.
+        let kdc_on = list.iter().filter_map(|a| a.as_object()).any(|m| {
+            m.get("name").and_then(Value::as_str) == Some("kdc")
+                && m.get("enabled") == Some(&Value::Bool(true))
+        });
+        let heimdal_on = list.iter().filter_map(|a| a.as_object()).any(|m| {
+            m.get("name").and_then(Value::as_str) == Some("heimdal")
+                && m.get("enabled") == Some(&Value::Bool(true))
+        });
+        if kdc_on && heimdal_on {
+            errors.push(
+                "apps: kdc (MIT legacy) must not be enabled together with heimdal (split-brain realm; use heimdal, removal in alpha.16)"
+                    .to_string(),
+            );
         }
     }
 }

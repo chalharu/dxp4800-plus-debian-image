@@ -20,15 +20,21 @@ Two models, declared per app in `dxp4800-<name>.app.yaml` (`model:`):
   Declares its listen surface (`ports:`) and probe (`healthcheck:`).
   Examples: `iscsi` (kernel LIO, host network, no published ports),
   `samba` (standalone SMB member, host network for SMB + discovery; no
-  `PublishPort=`), `kdc` (MIT Kerberos KDC, host network for port 88).
+  `PublishPort=`), `kdc` (MIT Kerberos KDC, host network for port 88 —
+  LEGACY, deprecated), `ldap` (directory, host network for 389/636;
+  loopback by default, LAN when declared), `heimdal` (KDC, host
+  network for port 88), `lego` (ACME issuer, host network outbound
+  only, no listener).
 
 A `job` MUST NOT gain ports or a listener; a `service` MUST declare
 every listen port and a genuine probe (or `none` with a reason when the
 kernel, not the process, is the data plane — iscsi documents this —
-or when every observable is authenticated (Kerberos/SMB) so a TCP/pid
-probe would assert nothing — samba and kdc document this, and prove the
-stack with build-time `--smoke` runs (throwaway realm + kinit + a
-Kerberos-only SMB session / keytab read-back).
+or when every observable is authenticated (Kerberos/SMB/LDAP) or
+file-based (lego issuance state) so a TCP/pid probe would assert
+nothing — samba, kdc, ldap, heimdal and lego document this, and prove
+the stack with build-time `--smoke` runs (throwaway realm + kinit + a
+Kerberos-only SMB session / keytab read-back; lego proves version +
+SAN + P-384 + ARI + token shape offline).
 
 ## 2. Declaration (`*.app.yaml`) — what the app side owns
 
