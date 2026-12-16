@@ -148,12 +148,20 @@ Per-app params (alpha.13):
   (must exist in LDAP ou=people) and `tm_max_size` (pattern
   `^[0-9]+[GMKT]$`, the TimeMachine share), `ldap_sync_interval`
   (integer 10..3600s, LDAP->Unix/passdb period; startup sync is the
-  first iteration). Guest paths, the SMB listen surface, the user and
-  the share template are fixed. Identity arrives from LDAP at runtime
-  via the read-only `samba-reader` bind (`LDAP_READ_PASS` only in the
-  filtered `samba.env`, never the admin password); the decrypted file
-  is mounted read-only (dashed usernames cannot be exported by
-  `EnvironmentFile`).
+  first iteration and fails closed; a failed periodic iteration is
+  isolated in a subshell — warn loud, keep serving, retry next period).
+  Guest paths, the SMB listen surface, the user and the share template
+  are fixed. Identity arrives from LDAP at runtime via the read-only
+  `samba-reader` bind (`LDAP_READ_PASS` only in the filtered
+  `samba.env`, never the admin password); the decrypted file is mounted
+  read-only (dashed usernames cannot be exported by `EnvironmentFile`).
+  Samba validates LDAP names/ids before use: `uid`/group `cn` are safe
+  names, `uidNumber`/`gidNumber` are numeric at least 3000, duplicate
+  uid/cn/gid fail loud; the person's `gidNumber` is the Unix primary
+  group and `Private/%U` is owned `uidNumber:gidNumber`. A person whose
+  `sambaAcctFlags` contains `D` is disabled (passdb entry removed, SMB
+  denied, Private data kept); deletion sweeps Unix+passdb and also keeps
+  Private data.
 - `kdc` (service, MIT legacy): `realm`, `server_fqdn`,
   `state_host_path` (realm DB + master-key stash), `keytab_host_dir`
   (shared with Samba). The same account secrets file feeds principals;
@@ -167,9 +175,12 @@ Per-app params (alpha.13):
   (rootdn) + `LDAP_READ_PASS` (read-only samba-reader seed) arrive via
   `secrets_ref` (filtered `ldap.env` gets both); identity entries
   themselves are operator data added with ldapadd (never from secrets).
-  The reader (`cn=samba-reader,ou=services`) reads posix attrs only
-  (userPassword is auth-only for it); persons change their own password
-  via LDAP Password Modify (self write, smoke-proven).
+  The reader (`cn=samba-reader,ou=services`) reads posix/group metadata
+  attrs only (uid, uidNumber, gidNumber, cn, memberUid, objectClass,
+  krb5PrincipalName, sambaAcctFlags); `krb5Key`/`sambaNTPassword`/
+  `userPassword` are admin-only (general users cannot read them either;
+  userPassword is auth-only with self write-only for Password Modify,
+  smoke-proven).
 - `heimdal` (service): `realm`, `suffix` (must match `ldap`),
   `server_fqdn` (cifs/host SPNs + ldaps bind name), `state_host_path`
   (master key + generated profiles + bind secret + logs),
@@ -182,7 +193,11 @@ Per-app params (alpha.13):
   never creates persons/groups — it ensures only the cifs/host service
   principals, warns loud about krb-missing LDAP entries (no heal), and
   re-keys the service principals for keytab export. `LDAP_ADMIN_PASS`
-  only arrives via `secrets_ref` (filtered `heimdal.env`).
+  only arrives via `secrets_ref` (filtered `heimdal.env`). Generation
+  validates the required keys after filtering per app (ldap = ADMIN +
+  READ, heimdal = ADMIN, samba = READ; failure loud) and checks that any
+  shared credential rendered for multiple apps agrees (mismatched
+  envelopes fail loud).
 
 ## 5. Generation (Quadlet / oneshot env)
 

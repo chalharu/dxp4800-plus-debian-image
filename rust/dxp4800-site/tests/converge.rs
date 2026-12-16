@@ -6251,6 +6251,86 @@ fn auth_trio_legacy_material_fails_closed() {
 }
 
 #[test]
+fn auth_trio_missing_admin_credential_fails_closed() {
+    // Required-key validation after filtering: a file with only the
+    // reader credential must not be accepted for ldap.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    std::fs::write(
+        fx.bin.join("sops"),
+        "#!/usr/bin/env bash\nprintf 'LDAP_READ_PASS=reader-pass-9\\n'\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let doc = auth_trio_doc();
+    std::fs::write(fx.user.join("secrets/samba.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(code, 0, "missing LDAP_ADMIN_PASS must fail");
+    assert!(
+        stderr.contains("lacks required key LDAP_ADMIN_PASS"),
+        "want the required-key error: {stderr}"
+    );
+}
+
+#[test]
+fn auth_trio_missing_reader_credential_fails_closed() {
+    // samba needs LDAP_READ_PASS specifically (presence of the rendered
+    // file with only an admin credential must not pass).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    std::fs::write(
+        fx.bin.join("sops"),
+        "#!/usr/bin/env bash\nprintf 'LDAP_ADMIN_PASS=admin-pass-9\\n'\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut doc = auth_trio_doc();
+    let apps = doc["apps"].as_array_mut().unwrap();
+    apps.retain(|a| a["name"] == "samba");
+    apps[0]["secrets_ref"] = json!("secrets/samba.sops.yaml");
+    std::fs::write(fx.user.join("secrets/samba.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(code, 0, "missing LDAP_READ_PASS must fail");
+    assert!(
+        stderr.contains("lacks required key LDAP_READ_PASS"),
+        "want the required-key error: {stderr}"
+    );
+}
+
+#[test]
+fn auth_trio_mismatched_credentials_fail_closed() {
+    // The same shared credential rendered for two apps must agree;
+    // divergent envelopes fail loud (cross-app consistency check).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    std::fs::write(
+        fx.bin.join("sops"),
+        "#!/usr/bin/env bash\ncase \"$*\" in\n  *a.sops.yaml*) printf 'LDAP_ADMIN_PASS=admin-pass-9\\nLDAP_READ_PASS=reader-pass-9\\n' ;;\n  *) printf 'LDAP_ADMIN_PASS=other-pass-9\\nLDAP_READ_PASS=reader-pass-9\\n' ;;\nesac\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut doc = auth_trio_doc();
+    for app in doc["apps"].as_array_mut().unwrap().iter_mut() {
+        if app["name"] == "ldap" {
+            app["secrets_ref"] = json!("secrets/a.sops.yaml");
+        } else if app["name"] == "heimdal" {
+            app["secrets_ref"] = json!("secrets/b.sops.yaml");
+        }
+    }
+    std::fs::write(fx.user.join("secrets/a.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    std::fs::write(fx.user.join("secrets/b.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(code, 0, "mismatched shared credentials must fail");
+    assert!(
+        stderr.contains("LDAP_ADMIN_PASS differs"),
+        "want the cross-app consistency error: {stderr}"
+    );
+}
+
+#[test]
 fn ldap_dotdot_param_fails_closed() {
     // Range injection through directory paths: no parent escapes.
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

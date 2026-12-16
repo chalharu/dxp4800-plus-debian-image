@@ -313,16 +313,18 @@ smoke_samba_via_heimdal() {
                 -f "${IMG_DIR}/dxp4800-${_app}.Containerfile" "${IMG_DIR}"
         fi
     done
-    local work shared ldapstate heimdalstate castate pod ldap_name heimdal_name
+    local work shared ldapstate heimdalstate castate pod ldap_name heimdal_name op_pid=""
     work="$(mktemp -d)"
     shared="${work}/shared"
     ldapstate="${work}/ldapstate"
     heimdalstate="${work}/heimdalstate"
     castate="${work}/castate"
-    mkdir -p "${shared}" "${ldapstate}" "${heimdalstate}" "${castate}"
+    mkdir -p "${shared}" "${ldapstate}" "${heimdalstate}" "${castate}" "${work}/ctl"
     # Throwaway pod dirs are world-writable (production uses chown
-    # 1734:1734 / 1735:1734 0750 datasets instead).
-    chmod 777 "${shared}" "${ldapstate}" "${heimdalstate}" "${castate}"
+    # 1734:1734 / 1735:1734 0750 datasets instead). ctl is the request/
+    # response directory between the samba smoke and the host-side LDAP
+    # operator proxy (the smoke itself never gets the admin password).
+    chmod 777 "${shared}" "${ldapstate}" "${heimdalstate}" "${castate}" "${work}/ctl"
     local realm="SMOKE.TEST" suffix="dc=smoke,dc=test" fqdn="nas.smoke.test" pass="Smoke-Test-Pass-9" pass2="Smoke-Test-Pass-10" reader_pass="Smoke-Reader-Pass-9"
     # LDAP-canonical secrets: admin + reader in one envelope; generation
     # renders filtered copies (ldap=both, heimdal=admin, samba=reader).
@@ -380,7 +382,7 @@ EOF
 EOF
     pod="$("${BUILDER}" pod create --add-host "${fqdn}:127.0.0.1" 2>&1)" || { echo "error: pod create failed (${pod})" >&2; rm -rf "${work}"; return 1; }
     # shellcheck disable=SC2064
-    trap "rm -rf '${work}'; '${BUILDER}' pod rm -f '${pod}' >/dev/null 2>&1 || true" RETURN
+    trap "touch '${work}/ctl/stop' 2>/dev/null || true; if [[ -n \"\${op_pid:-}\" ]]; then kill \"\${op_pid}\" 2>/dev/null || true; wait \"\${op_pid}\" 2>/dev/null || true; fi; rm -rf '${work}'; '${BUILDER}' pod rm -f '${pod}' >/dev/null 2>&1 || true" RETURN
     ldap_name="ldap-${$}"
     heimdal_name="heimdal-${$}"
     # Master key via the helper (realm-embedded, production-shaped).
@@ -421,8 +423,12 @@ EOF
     # LDAP-canonical persons + group (operator path via ldapadd, never
     # ACCOUNT_): the two smoke users, the smoke group and tm-user.
     # Passwords come from ldappasswd below (smbk5pwd seals the keys).
-    for _u in "smokeuser:3999:${pass}" "smokeuser2:3997:${pass2}"; do
-        _name="${_u%%:*}"; _rest="${_u#*:}"; _num="${_rest%%:*}"; _pw="${_rest##*:}"
+    for _u in "smokeuser:3999:3999:${pass}" "smokeuser2:3997:3990:${pass2}"; do
+        _name="${_u%%:*}"; _rest="${_u#*:}"
+        _num="${_rest%%:*}"; _rest="${_rest#*:}"
+        _gidnum="${_rest%%:*}"; _pw="${_rest#*:}"
+        # smokeuser2 has gidNumber != uidNumber to prove the primary group
+        # follows LDAP gidNumber (never useradd's implicit uid=id default).
         _sid=$((1000 + _num))
         # Heredoc runs INSIDE the container via sh (podman exec without
         # -i does not forward host stdin — the existing wrong-identity
@@ -442,10 +448,11 @@ cn: ${_name}
 sn: ${_name}
 uid: ${_name}
 uidNumber: ${_num}
-gidNumber: ${_num}
+gidNumber: ${_gidnum}
 homeDirectory: /home/${_name}
 loginShell: /usr/sbin/nologin
 sambaSID: S-1-5-21-1000-1000-1000-${_sid}
+sambaAcctFlags: [U          ]
 krb5PrincipalName: ${_name}@${realm}
 krb5KeyVersionNumber: 0
 krb5KDCFlags: 126
@@ -568,6 +575,69 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
     [[ "${_mode}" == "644" ]] \
         || { echo "error: nas.keytab mode is ${_mode} (want production 644)" >&2; return 1; }
     echo "keytab ownership/perms OK: 1735:644 (production)"
+    # Host-side LDAP operator proxy for the periodic-sync change proofs:
+    # it holds the throwaway admin password and applies admin add/
+    # modify/delete in the LDAP container. Samba never receives the
+    # admin credential. Requests/responses are atomic files under
+    # ${work}/ctl (mounted at /smoke-ctl in the smoke container).
+    (
+        set +e
+        while [[ ! -e "${work}/ctl/stop" ]]; do
+            for _req in "${work}"/ctl/req-*; do
+                [[ -f "${_req}" ]] || continue
+                _base="${_req##*/}"
+                _rest="${_base#req-}"
+                _op="${_rest%%-*}"
+                _resp="${work}/ctl/resp-${_rest}"
+                _rc=0
+                _out=""
+                case "${_op}" in
+                    add)
+                        _out="$("${BUILDER}" exec -i "${ldap_name}" ldapadd -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <"${_req}" 2>&1)" || _rc=$?
+                        ;;
+                    modify)
+                        _out="$("${BUILDER}" exec -i "${ldap_name}" ldapmodify -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <"${_req}" 2>&1)" || _rc=$?
+                        ;;
+                    delete)
+                        _dn="$(head -n 1 "${_req}" 2>/dev/null || true)"
+                        _out="$("${BUILDER}" exec "${ldap_name}" ldapdelete -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ "${_dn}" 2>&1)" || _rc=$?
+                        ;;
+                    stop)
+                        _out="$("${BUILDER}" stop -t 2 "${ldap_name}" 2>&1)" || _rc=$?
+                        ;;
+                    start)
+                        _out="$("${BUILDER}" start "${ldap_name}" 2>&1)" || _rc=$?
+                        if (( _rc == 0 )); then
+                            _ready=0
+                            for _i in $(seq 1 30); do
+                                if "${BUILDER}" exec "${ldap_name}" ldapsearch -x \
+                                    -D "cn=admin,${suffix}" -w "${pass}" \
+                                    -H ldap://127.0.0.1:389/ \
+                                    -b "ou=people,${suffix}" -s base dn >/dev/null 2>&1; then
+                                    _ready=1
+                                    break
+                                fi
+                                sleep 1
+                            done
+                            if (( _ready != 1 )); then
+                                _rc=1
+                                _out="LDAP did not become ready after start"
+                            fi
+                        fi
+                        ;;
+                    *)
+                        _rc=1
+                        _out="unknown operator request ${_op}"
+                        ;;
+                esac
+                printf 'rc=%s\n%s\n' "${_rc}" "${_out}" >"${_resp}.tmp"
+                mv -f "${_resp}.tmp" "${_resp}"
+                rm -f "${_req}"
+            done
+            sleep 0.1
+        done
+    ) >"${work}/ldap-operator.log" 2>&1 &
+    op_pid=$!
     # Samba side: consume via the :ro production mount, KDC via KRB5_CONFIG.
     # The entrypoint runs through run_member正経路 (backgrounded; execs
     # smbd) — no duplicated inline startup.
@@ -578,7 +648,9 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         -v "${work}/krb5.conf:/tmp/samba-krb5.conf:ro" \
         -v "${work}/samba.env:/run/secrets/samba.env:ro" \
         -v "${work}/shares.conf:/etc/samba/smoke-shares.conf:ro" \
+        -v "${work}/ctl:/smoke-ctl" \
         -e DXP4800_SAMBA_SMOKE=1 \
+        -e DXP4800_SAMBA_SMOKE_CTL_DIR=/smoke-ctl \
         -e KRB5_CONFIG=/tmp/samba-krb5.conf \
         -e realm="${realm}" -e domain=SMOKE -e server_fqdn="${fqdn}" \
         -e suffix="${suffix}" -e ca_host_dir=/mnt/tank/appdata/ldap-ca \
@@ -602,7 +674,6 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         "${BUILDER}" logs "${heimdal_name}" 2>&1 | tail -20 >&2 || true
         "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
         rm -rf "${work}"
-        trap - RETURN
         return 1
     fi
     case "${out}" in
@@ -610,7 +681,6 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         *) echo "error: samba pod smoke failed (unexpected output above)" >&2
             "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
             rm -rf "${work}"
-            trap - RETURN
             return 1 ;;
     esac
     # Negative: the :ro assertion is effective (directory-unit search).
@@ -646,7 +716,6 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         echo "error: :ro assertion ineffective (writable keytab mount passed the smoke)" >&2
         "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
         rm -rf "${work}"
-        trap - RETURN
         return 1
     fi
     if ! grep -q "not a read-only mount" <<<"${neg_out}"; then
@@ -654,7 +723,6 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         echo "error: writable-mount negative failed for the wrong reason (want the :ro assertion)" >&2
         "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
         rm -rf "${work}"
-        trap - RETURN
         return 1
     fi
     echo "negative OK: writable keytab mount refused by the :ro assertion"
@@ -665,13 +733,11 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         echo "error: python interpreter present in ${samba_img} (member must stay interpreter-free)" >&2
         "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
         rm -rf "${work}"
-        trap - RETURN
         return 1
     fi
     echo "python OK: no interpreter in ${samba_img}"
     "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
     rm -rf "${work}"
-    trap - RETURN
     echo "smoke OK: ${samba_img} (production mount path via ldap+heimdal pod + :ro negative)"
 }
 

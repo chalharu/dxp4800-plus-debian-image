@@ -19,7 +19,9 @@
 #   ou=groups,<suffix>          posix groups (operator adds via ldapadd)
 #   ou=services,<suffix>        service bind identities (this app seeds)
 #     cn=samba-reader           read-only LDAP reader for the Samba app
-#                               (posix attrs only, never userPassword)
+#                               (posix/group metadata attrs only; never
+#                               hashes: krb5Key/sambaNTPassword and
+#                               userPassword are admin-only)
 #   ou=hosts,<suffix>           device allowlist entries (operator data)
 #   ou=policies,<suffix>        password policy (lockout enforced)
 #
@@ -227,8 +229,25 @@ smbk5pwd-enable krb5
 overlay ppolicy
 ppolicy_default "cn=default,ou=policies,${suffix}"
 ppolicy_use_lockout
-access to attrs=userPassword by self write by anonymous auth by dn.exact="${ADMIN_DN}" manage by dn.exact="${READER_DN}" auth by * none
-access to * by dn.exact="${ADMIN_DN}" manage by dn.exact="${READER_DN}" read by users read by * none
+# Least privilege (review 2026-12-17 blocker-1): userPassword is
+# auth-only (plus write-only self for Password Modify and manage for
+# rootdn). Only posix/group/principal metadata is readable by the
+# reader and authenticated users; password hashes (krb5Key,
+# sambaNTPassword, userPassword, ...) stay admin-only.
+access to attrs=userPassword
+    by self =w
+    by anonymous auth
+    by dn.exact="${ADMIN_DN}" manage
+    by dn.exact="${READER_DN}" auth
+    by * none
+access to attrs=entry,children,uid,uidNumber,gidNumber,cn,memberUid,objectClass,krb5PrincipalName,sambaAcctFlags
+    by dn.exact="${ADMIN_DN}" manage
+    by dn.exact="${READER_DN}" read
+    by users read
+    by * none
+access to *
+    by dn.exact="${ADMIN_DN}" manage
+    by * none
 TLSCACertificateFile ${TLS_DIR}/ca-cert.pem
 TLSCertificateFile ${TLS_DIR}/srv-cert.pem
 TLSCertificateKeyFile ${TLS_DIR}/srv-key.pem
@@ -699,22 +718,39 @@ EOF
         die "smoke: user bind with the OLD password SUCCEEDED after self change (must fail)"
     fi
     log "smoke: self password change proven (new works, old refused)"
+    # Negative anchor: the hashes really exist and admin can read them.
+    _admin_hashes="$(ldapsearch -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
+        -b "uid=smokeuser,ou=people,${suffix}" -s base krb5Key sambaNTPassword userPassword 2>&1 || true)"
+    grep -q "^krb5Key" <<<"${_admin_hashes}" || die "smoke: admin cannot read krb5Key (negative anchor missing)"
+    grep -q "^sambaNTPassword: " <<<"${_admin_hashes}" || die "smoke: admin cannot read sambaNTPassword (negative anchor missing)"
+    grep -q "^userPassword" <<<"${_admin_hashes}" || die "smoke: admin cannot read userPassword (negative anchor missing)"
     # Read-only reader: binds with LDAP_READ_PASS, reads posix attrs,
-    # but must NOT read password hashes (auth-only on userPassword).
+    # but must NOT read password hashes (auth-only on userPassword;
+    # least-privilege whitelist on the metadata attributes).
     ldapwhoami -x -D "${READER_DN}" -w "${_reader_pass}" -H "ldap://127.0.0.1:${LDAP_PORT}/" >/dev/null \
         || die "smoke: reader bind failed"
     _reader_out="$(ldapsearch -x -D "${READER_DN}" -w "${_reader_pass}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
         -b "uid=smokeuser,ou=people,${suffix}" -s base uid uidNumber krb5PrincipalName 2>&1)"
     grep -q "^uid: smokeuser" <<<"${_reader_out}" || die "smoke: reader cannot read posix attrs"
-    if grep -qi "^userPassword" <<<"${_reader_out}"; then
-        die "smoke: reader CAN read userPassword (must be auth-only)"
+    if grep -qE "^krb5Key|^sambaNTPassword|^userPassword" <<<"${_reader_out}"; then
+        die "smoke: reader CAN read password hashes in the posix read-back"
     fi
     _reader_pw_out="$(ldapsearch -x -D "${READER_DN}" -w "${_reader_pass}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
-        -b "uid=smokeuser,ou=people,${suffix}" -s base userPassword 2>&1 || true)"
-    if grep -qi "^userPassword:" <<<"${_reader_pw_out}"; then
-        die "smoke: reader CAN read userPassword explicitly (must be auth-only)"
+        -b "uid=smokeuser,ou=people,${suffix}" -s base krb5Key sambaNTPassword userPassword '*' 2>&1 || true)"
+    if grep -qE "^krb5Key|^sambaNTPassword|^userPassword" <<<"${_reader_pw_out}"; then
+        die "smoke: reader CAN read krb5Key/sambaNTPassword/userPassword explicitly (must be admin-only)"
     fi
-    log "smoke: read-only reader proven (posix reads, no password hashes)"
+    log "smoke: read-only reader proven (posix attrs only, no hashes)"
+    # General user negative: a natural person cannot read the hashes on
+    # their own entry either (users read is whitelisted, userPassword is
+    # write-only self).
+    _user_hash_out="$(ldapsearch -x -D "uid=smokeuser,ou=people,${suffix}" -w "Smoke-Self-Change-10" \
+        -H "ldap://127.0.0.1:${LDAP_PORT}/" -b "uid=smokeuser,ou=people,${suffix}" -s base \
+        krb5Key sambaNTPassword userPassword '*' 2>&1 || true)"
+    if grep -qE "^krb5Key|^sambaNTPassword|^userPassword" <<<"${_user_hash_out}"; then
+        die "smoke: general user CAN read krb5Key/sambaNTPassword/userPassword (must be admin-only)"
+    fi
+    log "smoke: general user hash read refused (least privilege proven)"
     # Negative: krb-less entry gets NO sync (smbk5pwd skips without the
     # krb classes). The operator procedure requires the krb objectClasses;
     # a missing set must never silently produce keys — prove the skip.

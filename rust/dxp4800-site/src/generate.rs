@@ -859,6 +859,10 @@ pub fn gen_apps(data: &Value, user_persist: &str) -> Result<GenFiles, String> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // Canonical trio credentials rendered across apps: key -> (app, value).
+    // Same key must resolve to the same value wherever it is rendered
+    // (shared secrets envelope; mismatched refs fail loud).
+    let mut canonical_creds: BTreeMap<String, (String, String)> = BTreeMap::new();
     for app in &apps {
         if app.get("enabled") != Some(&Value::Bool(true)) {
             continue;
@@ -905,24 +909,46 @@ pub fn gen_apps(data: &Value, user_persist: &str) -> Result<GenFiles, String> {
                     _ => &[],
                 };
                 let mut lines: Vec<String> = Vec::new();
+                let mut present: BTreeMap<String, String> = BTreeMap::new();
                 for line in dotenv.lines() {
                     let t = line.trim();
                     if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
                         continue;
                     }
-                    let Some((k, _)) = line.split_once('=') else {
+                    let Some((k, v)) = line.split_once('=') else {
                         continue;
                     };
                     if keep.contains(&k) {
                         lines.push(line.to_string());
+                        present.insert(k.to_string(), v.to_string());
                     }
                 }
-                if lines.is_empty() {
-                    return Err(format!(
-                        "apps[{name}]: filtered secrets empty (need {} from {})",
-                        keep.join("+"),
-                        secrets_ref.as_str().unwrap_or("?")
-                    ));
+                // Required-key check AFTER filtering (presence of the
+                // rendered file alone would let a missing READ/ADMIN
+                // credential through: ldap needs both, heimdal ADMIN,
+                // samba READ).
+                for key in keep {
+                    match present.get(*key) {
+                        Some(v) if !v.is_empty() => {}
+                        _ => {
+                            return Err(format!(
+                                "apps[{name}]: filtered secrets {} lacks required key {key} (need {} from {})",
+                                rel,
+                                keep.join("+"),
+                                secrets_ref.as_str().unwrap_or("?")
+                            ));
+                        }
+                    }
+                    let value = present.get(*key).cloned().unwrap_or_default();
+                    if let Some((other_app, other_val)) = canonical_creds.get(*key) {
+                        if other_val != &value {
+                            return Err(format!(
+                                "apps[{name}]: {key} differs from the value rendered for apps[{other_app}] (shared auth credentials must match; use one sops envelope)"
+                            ));
+                        }
+                    } else {
+                        canonical_creds.insert((*key).to_string(), (name.to_string(), value));
+                    }
                 }
                 lines.join("\n") + "\n"
             } else {

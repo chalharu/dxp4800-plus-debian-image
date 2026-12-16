@@ -3703,6 +3703,32 @@ check_grep rust/dxp4800-site/src/converge.rs 'if cleared_hold' "fast path refuse
 check_grep tools/tool-images/dxp4800-samba.sh 'sync_cycle' "samba syncs LDAP->Unix/passdb every interval (startup is the first iteration)"
 check_grep tools/tool-images/dxp4800-samba.sh 'periodic LDAP sync' "samba periodic sync warns loud and keeps serving on LDAP outage"
 check_grep tools/tool-images/dxp4800-samba.sh 'reconcile_passdb_from_ldap' "samba reconciles the passdb from LDAP (random unknown password, Kerberos-only)"
+# Review 2026-12-17 blockers/majors: least-privilege reader ACL, loop
+# survival, disable reflection, LDAP-derived validation, secrets
+# integrity (required keys + cross-app agreement).
+check_grep tools/tool-images/dxp4800-ldap.sh 'access to attrs=entry,children,uid,uidNumber,gidNumber,cn,memberUid,objectClass,krb5PrincipalName,sambaAcctFlags' "ldap reader/users read is restricted to posix/group metadata"
+check_grep tools/tool-images/dxp4800-ldap.sh 'by self =w' "ldap userPassword self access is write-only (hashes unreadable by the user)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'general user CAN read' "ldap smoke proves the general user cannot read hashes"
+if grep -q 'access to \* by dn\.exact=.*read by users read' tools/tool-images/dxp4800-ldap.sh; then
+    bad "old broad read-any ACL still present (reader/users could read hashes)"
+else
+    ok "no broad read-any ACL on the directory"
+fi
+check_grep tools/tool-images/dxp4800-samba.sh '\( set -e; sync_cycle \)' "samba periodic sync runs each iteration in a subshell (die cannot kill the loop)"
+check_grep tools/tool-images/dxp4800-samba.sh 'sambaAcctFlags' "samba reads sambaAcctFlags for disable reflection"
+check_grep tools/tool-images/dxp4800-samba.sh 'LDAP_DISABLED' "samba removes passdb entries for disabled LDAP users"
+check_grep tools/tool-images/dxp4800-samba.sh 'allocation floor 3000' "samba validates uidNumber/gidNumber allocation floor"
+check_grep tools/tool-images/dxp4800-samba.sh 'LDAP duplicate group cn' "samba fails loud on duplicate group cn"
+check_grep tools/tool-images/dxp4800-samba.sh 'LDAP group cn .* is not a safe name' "samba validates group cn before use"
+check_grep tools/tool-images/dxp4800-samba.sh 'useradd -u .* -g ' "samba uses LDAP gidNumber as primary group"
+check_grep tools/tool-images/dxp4800-samba.sh 'chown .*LDAP_USER_GIDS' "samba Private dirs are owned uidNumber:gidNumber"
+check_grep tools/tool-images/dxp4800-samba.sh 'DXP4800_SAMBA_SMOKE_CTL_DIR' "samba smoke uses the host-side LDAP operator proxy (admin never in Samba)"
+check_grep tools/build-tool-images.sh 'DXP4800_SAMBA_SMOKE_CTL_DIR=/smoke-ctl' "pod smoke wires the LDAP operator proxy"
+check_grep rust/dxp4800-site/src/generate.rs 'lacks required key' "secrets generation validates required keys after filtering"
+check_grep rust/dxp4800-site/src/generate.rs 'shared auth credentials must match' "secrets generation checks cross-app credential agreement"
+check_grep rust/dxp4800-site/tests/converge.rs 'fn auth_trio_missing_admin_credential_fails_closed' "missing-admin required-key test exists"
+check_grep rust/dxp4800-site/tests/converge.rs 'fn auth_trio_missing_reader_credential_fails_closed' "missing-reader required-key test exists"
+check_grep rust/dxp4800-site/tests/converge.rs 'fn auth_trio_mismatched_credentials_fail_closed' "mismatched-credential consistency test exists"
 # Wrong-service: server-log evidence patterns exclude the broad
 # `|auth|`, `|logon|` and `|session setup|` alternatives
 # (keytab/Kerberos-only). Fixed strings: the ERE alternation bar is part
