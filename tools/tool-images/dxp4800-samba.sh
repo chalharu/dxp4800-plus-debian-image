@@ -484,23 +484,21 @@ run_member() {
     write_smb_conf
     start_discovery
     log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth}, ldap-sync every ${ldap_sync_interval}s)"
-    smbd -s "${SMB_CONF}" --foreground --no-process-group --debug-stdout &
-    local smbd_pid=$!
-    # Periodic LDAP sync (the LDAP-first immediacy): additions, group
-    # changes, disables and removals take effect within one interval
-    # with NO restart and NO secrets change. A failed iteration warns
-    # loud (log + notify target) and keeps serving the last good state.
-    while true; do
+    # Periodic LDAP sync in the background (the LDAP-first immediacy):
+    # additions, group changes, disables and removals take effect within
+    # one interval with NO restart and NO secrets change. A failed
+    # iteration warns loud and keeps serving. smbd stays the foreground
+    # process (exec) so the supervisor PID is smbd itself (the smoke
+    # proves the bad conf via the live cmdline).
+    ( while true; do
         sleep "${ldap_sync_interval}"
-        if ! kill -0 "${smbd_pid}" 2>/dev/null; then
-            die "smbd died (failing loud for restart)"
-        fi
         if ! sync_cycle; then
             log "ERROR: periodic LDAP sync failed (keeping previous state; will retry in ${ldap_sync_interval}s)"
         else
             log "periodic LDAP sync ok (${#LDAP_UIDS[@]} persons)"
         fi
-    done
+    done ) &
+    exec smbd -s "${SMB_CONF}" --foreground --no-process-group --debug-stdout
 }
 
 # ------------------------------------------------------------- self-test --

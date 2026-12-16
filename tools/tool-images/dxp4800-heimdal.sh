@@ -284,6 +284,8 @@ check_krb_missing() {
     for _dn in ${_dns}; do
         case "${_dn}" in
             uid=cifs,*|uid=host,*) continue ;;
+            uid=*,${PEOPLE}) : ;;
+            *) continue ;; # Heimdal-internal entries (krb5PrincipalName=...)
         esac
         _oc="$(ldap_get -b "${_dn}" -s base objectClass krb5PrincipalName 2>/dev/null || true)"
         if ! grep -qx "objectClass: krb5Principal" <<<"${_oc}" \
