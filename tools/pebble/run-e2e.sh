@@ -12,6 +12,12 @@
 # lego itself is never invoked directly here: every issuance goes
 # through the image entrypoint (the production code path).
 #
+# Network note: pod containers share one netns, so pod-localhost
+# (127.0.0.1) reaches every service from inside the pod — but NOT
+# from the host. All HTTP readiness/API calls therefore go through
+# the e2e-tools sidecar (lego image, known to carry curl) via
+# `podman exec`, never from the host.
+#
 # Test-only surface (never reachable from site.yaml — generate renders
 # Environment= lines only from declared params; the preflight asserts
 # the declaration carries none of these names):
@@ -93,9 +99,11 @@ wait_file() { # $1 = file, $2 = timeout secs
     done
 }
 
-wait_url() { # $1 = url (curl -k), $2 = timeout secs
+wait_url() { # $1 = url (pod-local), $2 = timeout secs
+    # NOTE: the host cannot reach pod-localhost; all HTTP goes through
+    # the e2e-tools sidecar (pod netns) via podman exec.
     local u="$1" t="${2:-60}" i=0
-    while ! curl -sS -k -m 5 -o /dev/null "${u}" 2>/dev/null; do
+    while ! pod_exec curl -sS -k -m 5 -o /dev/null "${u}" >/dev/null 2>&1; do
         if (( i >= t )); then
             return 1
         fi
@@ -122,6 +130,8 @@ wait_log() { # $1 = container, $2 = needle, $3 = timeout secs
 
 serial_of() { openssl x509 -in "$1" -noout -serial | cut -d= -f2; }
 fp_of() { openssl x509 -in "$1" -noout -fingerprint -sha256 | sed 's/^.*=//'; }
+pod_exec() { "${BUILDER}" exec e2e-tools "$@"; }
+pod_curl() { pod_exec curl -sS -m 10 "$@"; }
 leaf_dns() { # $1 = cert -> sorted DNS names, one per line
     openssl x509 -in "$1" -noout -text 2>/dev/null | tr ',' '\n' | grep -o 'DNS:[A-Za-z0-9_.-]*' | sort -u
 }
@@ -201,12 +211,21 @@ POD="$("${BUILDER}" pod create \
     --add-host "ldap.${DNS_ZONE}:127.0.0.1" 2>&1)" \
     || die "pod create failed (${POD})"
 log "pod created: ${POD} (no published ports: isolated)"
+# In-pod curl sidecar: the host cannot reach pod-localhost, so every
+# HTTP readiness/API call goes through this container (lego image is
+# known to carry curl). Started before any service.
+"${BUILDER}" run -d --pod "${POD}" --name "e2e-tools" --entrypoint sleep \
+    localhost/dxp4800-lego:1 infinity >/dev/null \
+    || die "tools sidecar failed to start"
+pod_exec true || die "tools sidecar not exec-able"
+log "tools sidecar up (in-pod curl)"
 
 "${BUILDER}" run -d --pod "${POD}" --name "e2e-challtestsrv" \
     "${CHALLTESTSRV_IMAGE}" >/dev/null \
     || die "challtestsrv failed to start"
 wait_url "${CHALL_API}/" 60 || {
     "${BUILDER}" logs e2e-challtestsrv 2>&1 | tail -5 >&2 || true
+    "${BUILDER}" ps --pod 2>&1 | tail -8 >&2 || true
     die "challtestsrv management API did not answer"
 }
 log "challtestsrv up (DNS :8053, mgmt :8055, pod-local only)"
@@ -218,12 +237,13 @@ log "challtestsrv up (DNS :8053, mgmt :8055, pod-local only)"
     || die "pebble failed to start"
 wait_url "${PEBBLE_DIR_URL}" 60 || {
     "${BUILDER}" logs e2e-pebble 2>&1 | tail -5 >&2 || true
+    "${BUILDER}" ps --pod 2>&1 | tail -8 >&2 || true
     die "pebble ACME directory did not answer (test config path changed?)"
 }
 log "pebble up (ACME :14000, -strict false, VA_NOSLEEP, no VA_ALWAYS_VALID)"
 
 # CNAME cell: the ldap failover challenge name is delegated.
-curl -sS -m 10 -X POST --data "{\"host\":\"${CNAME_NAME}\", \"target\": \"${CNAME_TARGET}\"}" \
+pod_curl -X POST --data "{\"host\":\"${CNAME_NAME}\", \"target\": \"${CNAME_TARGET}\"}" \
     "${CHALL_API}/set-cname" >/dev/null \
     || die "set-cname failed (CNAME cell cannot be staged)"
 log "CNAME staged: ${CNAME_NAME} -> ${CNAME_TARGET}"
@@ -292,7 +312,7 @@ S1="$(serial_of "${WORK}/out/${SVC}/cert.pem")"
 log "P2 proven: bundle 1736:640, SAN triple exact, P-384, valid (serial ${S1})"
 # Validation actually ran (not skipped): Pebble queried every name.
 for n in "_acme-challenge.${PRIMARY_FQDN}" "_acme-challenge.ldap.${PRIMARY_FQDN}" "${CNAME_NAME}"; do
-    HITS="$(curl -sS -m 10 --data "{\"host\":\"${n}\"}" "${CHALL_API}/dns-request-history" 2>/dev/null || true)"
+    HITS="$(pod_curl --data "{\"host\":\"${n}\"}" "${CHALL_API}/dns-request-history" 2>/dev/null || true)"
     [[ "${HITS}" != "null" && -n "${HITS}" ]] || die "P2: no DNS query history for ${n} (validation skipped?)"
 done
 log "P2 proven: Pebble queried all three challenge names (CNAME followed)"
