@@ -18,13 +18,13 @@
 #   ou=hosts holds device allowlist entries (operator data);
 #   cn=kerberos,<suffix> is NOT here (Heimdal keeps no realm container).
 #
-# Reach: loopback by default, LAN-selectable by declaration.
-#   listen=loopback (default): slapd binds 127.0.0.1 only; LAN
-#     clients never speak LDAP (they use Kerberos tickets + SMB).
-#   listen=lan: slapd binds 0.0.0.0 (loopback + LAN) so general
-#     clients can reach ldaps://<server_fqdn> and the failover
-#     name <alt_fqdn> (default ldap.<domain>). The smoke proves the
-#     negative: loopback mode refuses a non-loopback connect loud.
+# Reach: loopback by default, ldaps-only LAN when declared.
+#   listen=loopback (default): slapd binds 127.0.0.1 for both
+#     ldap (389) and ldaps (636); nothing reaches the LAN.
+#   listen=lan: slapd binds ldap://127.0.0.1 (plaintext stays
+#     loopback-only, never LAN) + ldaps://0.0.0.0 (LAN). LAN clients
+#     must use ldaps (636) only; 389 on the LAN stays refused in both
+#     modes and the smoke proves the bind shape + the negative.
 # TLS: site-generated CA + server certificate (CN/SAN = server_fqdn,
 # alt_fqdn) is the migration fallback. tls_source=letsencrypt consumes
 # operator-placed LE material from le_host_dir instead (per-app key,
@@ -105,7 +105,7 @@ params:
     type: string
     default: loopback
     enum: [loopback, lan]
-    description: "loopback = bind 127.0.0.1 only (default, fail-closed); lan = bind 0.0.0.0 for general clients"
+    description: "loopback = 127.0.0.1 for 389+636 (default); lan = 389 loopback, 636 0.0.0.0 (ldaps-only LAN)"
   - name: tls_source
     type: string
     default: site-ca
@@ -142,7 +142,7 @@ smoke:
 # directory observable needs an authenticated bind.
 healthcheck: none
 privileges:
-  - grant: host network LDAP ports 389/636 (loopback default, LAN when listen=lan)
+  - grant: host network LDAP ports 389/636 (loopback default; lan = 389 loopback + 636 LAN)
     reason: the KDC reaches the directory on 127.0.0.1; LAN clients reach ldaps only when the site declares listen=lan
   - grant: capability NET_BIND_SERVICE
     reason: bind 389/636 below 1024

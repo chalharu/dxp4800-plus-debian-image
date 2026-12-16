@@ -122,11 +122,12 @@ use `heimdal`; enabling both fails closed; removal is alpha.16.)
 
 - LDAP listen scope is declaration-selected: `listen: loopback`
   (default, fail-closed — LAN connects are refused and the smoke
-  proves the negative) vs `listen: lan` (bind 0.0.0.0 for general
-  clients). The directory serves ldaps under both `server_fqdn`
-  (e.g. nas102.chalharu.top) and the failover `alt_fqdn`
-  (e.g. ldap.chalharu.top); both names ride the server certificate
-  SAN and the Quadlet Hosts= pin.
+  proves the negative) vs `listen: lan` (plaintext `ldap` stays on
+  127.0.0.1, `ldaps` binds 0.0.0.0 — ldaps-only LAN). The directory
+  serves ldaps under `server_fqdn` (e.g. nas102.chalharu.top), the
+  failover `alt_fqdn` (e.g. ldap.chalharu.top) and
+  `ldap.<server_fqdn>` (e.g. ldap.nas102.chalharu.top); all three
+  ride the leaf SAN (exact-set assert) and the Hosts= pin.
 - Certificates: server certificates are Let's Encrypt by principle
   (the `lego` app: per-app key, ECDSA P-384, SAN triple, Cloudflare
   DNS-01 with least-privilege CNAME token, ARI + 2/3 renewal,

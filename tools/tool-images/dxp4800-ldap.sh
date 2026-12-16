@@ -84,11 +84,44 @@ require_site() {
     ADMIN_DN="cn=admin,${suffix}"
 }
 
+# Expected SAN set, one per line, deduped (review-2 major-2): the
+# triple's source is the declaration itself —
+#   server_fqdn              (e.g. nas102.chalharu.top, the primary)
+#   alt_fqdn                 (e.g. ldap.chalharu.top, the failover)
+#   ldap.<server_fqdn>       (e.g. ldap.nas102.chalharu.top, the
+#                             service.short name the lego app issues)
+# The lego app builds the same triple from primary_fqdn/short_host/
+# dns_zone; the leaf must match this set exactly (no more, no less).
+expected_sans() {
+    printf '%s\n' "${server_fqdn}"
+    if [[ -n "${alt_fqdn}" && "${alt_fqdn}" != "${server_fqdn}" ]]; then
+        printf '%s\n' "${alt_fqdn}"
+    fi
+    _short="ldap.${server_fqdn}"
+    if [[ "${_short}" != "${server_fqdn}" && "${_short}" != "${alt_fqdn}" ]]; then
+        printf '%s\n' "${_short}"
+    fi
+}
+
+assert_san_set() { # $1 = cert path; fails loud on any mismatch
+    local cert="$1" leaf_raw leaf_dns want_dns
+    leaf_raw="$(openssl x509 -in "${cert}" -noout -text 2>/dev/null | tr ',' '\n' || true)"
+    leaf_dns="$(grep -o 'DNS:[A-Za-z0-9_.-]*' <<<"${leaf_raw}" | sort -u || true)"
+    want_dns="$(expected_sans | sed 's/^/DNS:/' | sort -u)"
+    [[ -n "${leaf_dns}" ]] || die "leaf has no SAN DNS entries (${cert})"
+    [[ "${leaf_dns}" == "${want_dns}" ]] \
+        || die "leaf SAN set differs: got [${leaf_dns//$'\n'/,}] want [${want_dns//$'\n'/,}] (${cert})"
+}
+
 ldap_bind_urls() {
     # Declaration-selected scope: loopback binds 127.0.0.1 only
-    # (fail-closed default); lan binds 0.0.0.0 (loopback + LAN).
+    # (fail-closed default); lan binds ldaps://0.0.0.0 (LAN) while
+    # plaintext ldap:// stays on 127.0.0.1 (never LAN). Rationale
+    # (review-2 major-1): opening 389 to the LAN would serve
+    # unauthenticated plaintext binds; LAN clients must use ldaps
+    # (636) only. 389 on the LAN stays refused in both modes.
     if [[ "${listen}" == "lan" ]]; then
-        printf 'ldap://0.0.0.0:%s/ ldaps://0.0.0.0:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
+        printf 'ldap://127.0.0.1:%s/ ldaps://0.0.0.0:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
     else
         printf 'ldap://127.0.0.1:%s/ ldaps://127.0.0.1:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
     fi
@@ -194,17 +227,13 @@ ensure_tls() {
             [[ -s "${LE_DIR}/${f}" ]] \
                 || die "tls_source=letsencrypt but ${LE_DIR}/${f} is missing (lego has not published ldap yet?)"
         done
-        # Presented-identity read-back: the leaf must cover both the
-        # primary and the failover ldaps names.
-        _san="$(openssl x509 -in "${LE_DIR}/cert.pem" -noout -ext subjectAltName 2>/dev/null || true)"
-        grep -qF "${server_fqdn}" <<<"${_san}" \
-            || die "LE cert lacks SAN ${server_fqdn} (${LE_DIR}/cert.pem)"
-        if [[ -n "${alt_fqdn}" ]]; then
-            grep -qF "${alt_fqdn}" <<<"${_san}" \
-                || die "LE cert lacks SAN ${alt_fqdn} (${LE_DIR}/cert.pem)"
-        fi
+        # Presented-identity read-back: the leaf SAN set must equal
+        # the declaration-derived triple exactly (review-2 major-2).
+        assert_san_set "${LE_DIR}/cert.pem"
         # Key-type read-back: ECDSA P-384 only (LE short-lifetime ready).
-        openssl pkey -in "${LE_DIR}/key.pem" -noout -text 2>/dev/null | grep -q "384 bit" \
+        # Capture-then-grep (never producer | grep -q): pipefail races.
+        _pkey="$(openssl pkey -in "${LE_DIR}/key.pem" -noout -text 2>/dev/null || true)"
+        grep -q "384 bit" <<<"${_pkey}" \
             || die "LE key is not ECDSA P-384 (${LE_DIR}/key.pem)"
         # Expiry read-back: refuse an expired/stale bundle loud.
         openssl x509 -in "${LE_DIR}/cert.pem" -noout -checkend 0 2>/dev/null \
@@ -217,7 +246,7 @@ ensure_tls() {
         log "TLS from letsencrypt (LE leaf + chain, P-384 verified)"
     elif [[ ! -s "${TLS_DIR}/ca-cert.pem" || ! -s "${TLS_DIR}/srv-cert.pem" || ! -s "${TLS_DIR}/srv-key.pem" ]]; then
         # Site-CA fallback (migration period): self-signed CA + server
-        # cert with SAN = server_fqdn (+ alt_fqdn when declared).
+        # cert with SAN = the declaration triple (same set LE issues).
         log "generating site CA + server certificate (CN=${server_fqdn})"
         rm -f "${TLS_DIR}"/ca-cert.pem "${TLS_DIR}"/srv-cert.pem "${TLS_DIR}"/srv-key.pem "${TLS_DIR}"/ca-key.pem
         openssl req -x509 -newkey rsa:2048 -nodes \
@@ -226,10 +255,16 @@ ensure_tls() {
             || die "CA generation failed"
         _san_conf="$(mktemp)"
         {
-            printf '[req]\ndistinguished_name=dn\nreq_extensions=ext\n[dn]\n[ext]\nsubjectAltName=DNS:%s' "${server_fqdn}"
-            if [[ -n "${alt_fqdn}" && "${alt_fqdn}" != "${server_fqdn}" ]]; then
-                printf ',DNS:%s' "${alt_fqdn}"
-            fi
+            printf '[req]\ndistinguished_name=dn\nreq_extensions=ext\n[dn]\n[ext]\nsubjectAltName='
+            _first=1
+            while IFS= read -r _d; do
+                if (( _first == 1 )); then
+                    _first=0
+                else
+                    printf ','
+                fi
+                printf 'DNS:%s' "${_d}"
+            done < <(expected_sans)
             printf '\n'
         } >"${_san_conf}"
         openssl req -newkey rsa:2048 -nodes \
@@ -244,7 +279,9 @@ ensure_tls() {
         rm -f "${TLS_DIR}/srv.csr" "${_san_conf}"
         chmod 600 "${TLS_DIR}/ca-key.pem" "${TLS_DIR}/srv-key.pem"
         chmod 644 "${TLS_DIR}/ca-cert.pem" "${TLS_DIR}/srv-cert.pem"
-        log "TLS material generated (site CA + server cert SAN ${server_fqdn}${alt_fqdn:+,}${alt_fqdn}, 825d)"
+        # The generated leaf must carry the same triple LE would issue.
+        assert_san_set "${TLS_DIR}/srv-cert.pem"
+        log "TLS material generated (site CA + server cert triple, 825d)"
     fi
     [[ -s "${TLS_DIR}/ca-cert.pem" && -s "${TLS_DIR}/srv-cert.pem" && -s "${TLS_DIR}/srv-key.pem" ]] \
         || die "TLS material missing after generation"
@@ -521,12 +558,23 @@ smoke() {
     [[ -s "${CA_PUB_FILE}" ]] || die "smoke: CA publish missing"
     cmp -s "${TLS_DIR}/ca-cert.pem" "${CA_PUB_FILE}" || die "smoke: CA publish differs"
     log "smoke: provision + CA publish proven"
-    # SAN read-back: the site-CA leaf must cover both the primary and
-    # the failover ldaps names (design premise: nas + ldap names).
-    _smoke_san="$(openssl x509 -in "${TLS_DIR}/srv-cert.pem" -noout -ext subjectAltName 2>/dev/null || true)"
-    grep -qF "${server_fqdn}" <<<"${_smoke_san}" || die "smoke: leaf lacks SAN ${server_fqdn}"
-    grep -qF "${alt_fqdn}" <<<"${_smoke_san}" || die "smoke: leaf lacks SAN ${alt_fqdn}"
-    log "smoke: SAN triple premise proven (${server_fqdn},${alt_fqdn})"
+    # SAN read-back: the site-CA leaf must equal the declaration
+    # triple exactly (nas + ldap short + failover).
+    assert_san_set "${TLS_DIR}/srv-cert.pem"
+    log "smoke: SAN triple proven"
+    # Bind-shape proof (review-2 major-1): plaintext ldap:// must
+    # never bind 0.0.0.0, even in lan mode (ldaps-only LAN).
+    _loop_urls="$(listen=loopback ldap_bind_urls)"
+    [[ "${_loop_urls}" == *"ldap://127.0.0.1"* && "${_loop_urls}" == *"ldaps://127.0.0.1"* ]] \
+        || die "smoke: loopback bind shape wrong (${_loop_urls})"
+    [[ "${_loop_urls}" != *"0.0.0.0"* ]] \
+        || die "smoke: loopback mode must not bind 0.0.0.0"
+    _lan_urls="$(listen=lan ldap_bind_urls)"
+    [[ "${_lan_urls}" == *"ldap://127.0.0.1"* && "${_lan_urls}" == *"ldaps://0.0.0.0"* ]] \
+        || die "smoke: lan bind shape wrong (${_lan_urls})"
+    [[ "${_lan_urls}" != *"ldap://0.0.0.0"* ]] \
+        || die "smoke: plaintext ldap must never bind 0.0.0.0 (ldaps-only LAN)"
+    log "smoke: bind shape proven (loopback vs ldaps-only LAN)"
     slapd -F "${CONF_DIR}" -h "$(ldap_bind_urls)" &
     local slapd_pid=$!
     ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"

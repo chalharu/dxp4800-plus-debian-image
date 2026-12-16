@@ -134,13 +134,15 @@ ensure_service() { # $1 = service (issue when missing; renew when ARI/2-3 due)
         fi
     fi
     # Read-back: leaf covers the triple, key is P-384, not expired.
+    # Capture-then-grep (never producer | grep -q): pipefail races.
     local san
     san="$(openssl x509 -in "${dir}/cert.pem" -noout -ext subjectAltName 2>/dev/null || true)"
     local want
     while IFS= read -r want; do
         grep -qF "${want}" <<<"${san}" || die "${svc}: leaf lacks SAN ${want}"
     done < <(service_sans "$svc")
-    openssl pkey -in "${dir}/key.pem" -noout -text 2>/dev/null | grep -q "384 bit" \
+    _pkey="$(openssl pkey -in "${dir}/key.pem" -noout -text 2>/dev/null || true)"
+    grep -q "384 bit" <<<"${_pkey}" \
         || die "${svc}: key is not P-384"
     openssl x509 -in "${dir}/cert.pem" -noout -checkend 0 2>/dev/null \
         || die "${svc}: cert expired"
@@ -173,8 +175,9 @@ run_lego() {
 smoke() {
     [[ "${DXP4800_LEGO_SMOKE:-}" == "1" ]] \
         || die "--smoke is offline-only; set DXP4800_LEGO_SMOKE=1 to allow it"
-    # Version pin read-back.
-    lego --version 2>&1 | grep -q "5.10.3" \
+    # Version pin read-back (capture-then-grep, never | grep -q).
+    _ver="$(lego --version 2>&1 || true)"
+    grep -q "5.10.3" <<<"${_ver}" \
         || die "smoke: lego is not v5.10.3 ($(lego --version 2>&1 | head -n 1))"
     log "smoke: version pin proven (v5.10.3)"
     # SAN render read-back (triple premise).
@@ -192,7 +195,8 @@ smoke() {
     trap "rm -rf '${_tmp}'" EXIT
     openssl ecparam -name secp384r1 -genkey -noout -out "${_tmp}/k.pem" 2>/dev/null \
         || die "smoke: openssl P-384 generation failed"
-    openssl pkey -in "${_tmp}/k.pem" -noout -text 2>/dev/null | grep -q "384 bit" \
+    _pkey="$(openssl pkey -in "${_tmp}/k.pem" -noout -text 2>/dev/null || true)"
+    grep -q "384 bit" <<<"${_pkey}" \
         || die "smoke: P-384 read-back failed"
     log "smoke: P-384 proven"
     # ARI default: lego v5 enables ARI unless --ari-disable is passed;
