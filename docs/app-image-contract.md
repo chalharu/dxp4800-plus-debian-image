@@ -159,9 +159,9 @@ Per-app params (alpha.13):
   names, `uidNumber`/`gidNumber` are numeric at least 3000, duplicate
   uid/cn/gid fail loud; the person's `gidNumber` is the Unix primary
   group and `Private/%U` is owned `uidNumber:gidNumber`. A person whose
-  `sambaAcctFlags` contains `D` is disabled (passdb entry removed, SMB
-  denied, Private data kept); deletion sweeps Unix+passdb and also keeps
-  Private data.
+  `sambaAcctFlags` contains `D` is disabled (Unix login and passdb
+  entry removed, SMB denied, Private data kept); re-enabling restores
+  them. Deletion sweeps Unix+passdb and also keeps Private data.
 - `kdc` (service, MIT legacy): `realm`, `server_fqdn`,
   `state_host_path` (realm DB + master-key stash), `keytab_host_dir`
   (shared with Samba). The same account secrets file feeds principals;

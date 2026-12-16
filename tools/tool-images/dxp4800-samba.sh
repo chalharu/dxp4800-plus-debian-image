@@ -21,8 +21,10 @@
 # reconciled to the same ledger: the passdb entry maps a Kerberos
 # principal to a local account (random unknown password via smbpasswd —
 # Kerberos only, NTLM never used while `ntlm auth = disabled`). A person
-# with sambaAcctFlags containing D is disabled: its passdb entry is
-# removed (SMB denies) while Unix/Private data stay. Sync runs at startup
+# with sambaAcctFlags containing D is disabled: its Unix login and
+# passdb entry are removed so SMB denies (including Kerberos tickets),
+# while its Private dir/data stay; re-enabling restores the Unix login
+# and passdb. Sync runs at startup
 # (first iteration, fail-closed) and then every ldap_sync_interval seconds
 # (each iteration isolated in a subshell; an LDAP outage after startup
 # warns loud and keeps serving the last good state, then recovers on a
@@ -356,6 +358,17 @@ ensure_unix_accounts_from_ldap() {
     done
     for uname in $(printf '%s\n' "${!LDAP_UIDS[@]}" | sort); do
         _gid="${LDAP_USER_GIDS[$uname]}"
+        if [[ "${LDAP_DISABLED[$uname]:-0}" == "1" ]]; then
+            # Disabled (sambaAcctFlags D): drop the Unix login and the
+            # passdb entry so SMB (including KDC-ticket auth) denies;
+            # Private dir/data stay (ensure_private_dirs runs below).
+            if getent passwd "${uname}" >/dev/null 2>&1; then
+                log "disabling Unix login for ${uname} (LDAP sambaAcctFlags D; Private dir kept)"
+                pdbedit -s "${SMB_CONF}" -x "${uname}" >/dev/null 2>&1 || smbpasswd -c "${SMB_CONF}" -x "${uname}" >/dev/null 2>&1 || true
+                userdel "${uname}" 2>/dev/null || log "WARN: userdel ${uname} failed (manual cleanup may be needed)"
+            fi
+            continue
+        fi
         # The LDAP gidNumber is the Unix primary group (never useradd's
         # implicit gid=uid default). Ensure a Unix group carries it: an
         # LDAP posixGroup above, or a user-private group when the ledger
@@ -1144,12 +1157,18 @@ sambaAcctFlags: [DU         ]"
     _pdb=""
     for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
         _pdb="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 || true)"
-        if ! grep -qx "smokeuser2" <<<"${_pdb}"; then break; fi
+        # Require the passdb query to work (smokeuser still listed) and
+        # the disabled user gone; a transient empty listing must not pass.
+        if grep -qx "smokeuser" <<<"${_pdb}" && ! grep -qx "smokeuser2" <<<"${_pdb}"; then break; fi
         sleep 1
     done
-    if grep -qx "smokeuser2" <<<"${_pdb:-}"; then
+    if ! grep -qx "smokeuser" <<<"${_pdb:-}" || grep -qx "smokeuser2" <<<"${_pdb:-}"; then
         tail -30 "${tmp}/smbd.log" >&2
-        die "smoke: disabled LDAP user smokeuser2 still has a passdb entry"
+        die "smoke: disabled LDAP user smokeuser2 still has a passdb entry (or listing failed)"
+    fi
+    if getent passwd smokeuser2 >/dev/null 2>&1; then
+        tail -30 "${tmp}/smbd.log" >&2
+        die "smoke: disabled LDAP user smokeuser2 still has a Unix login (SMB would fall back)"
     fi
     [[ -d "${PRIV_BASE}/smokeuser2" && -f "${PRIV_BASE}/smokeuser2/keep.txt" ]] \
         || die "smoke: disabled user's Private dir/data was removed (must be kept)"
@@ -1178,7 +1197,7 @@ replace: sambaAcctFlags
 sambaAcctFlags: [U          ]"
     for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
         _pdb="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 || true)"
-        if grep -qx "smokeuser2" <<<"${_pdb}"; then break; fi
+        if grep -qx "smokeuser" <<<"${_pdb}" && grep -qx "smokeuser2" <<<"${_pdb}"; then break; fi
         sleep 1
     done
     if ! grep -qx "smokeuser2" <<<"${_pdb:-}"; then
