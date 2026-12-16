@@ -293,10 +293,13 @@ ensure_private_dirs() {
         [[ -n "${UIDS[$uname]:-}" ]] || die "UID_${uname} is required (POSIX ownership of the Private dir)"
         dir="${PRIVATE_HOST_PATH}/${uname}"
         mkdir -p "${dir}" || die "mkdir ${dir} failed"
-        # Primary group is the user-private group (gid == uid), matching
-        # the directory's gidNumber: no supplementary-group dependence.
-        chown "${UIDS[$uname]}:${UIDS[$uname]}" "${dir}" || die "chown ${dir} failed"
+        # No CAP_FOWNER in the declared set (least privilege): chmod as
+        # root only works on root-owned files, so take ownership first,
+        # set the mode, then hand the dir to the user (mode survives
+        # chown). Idempotent for fresh and reused volumes alike.
+        chown 0:0 "${dir}" || die "chown root ${dir} failed"
         chmod 700 "${dir}" || die "chmod 700 ${dir} failed"
+        chown "${UIDS[$uname]}:${UIDS[$uname]}" "${dir}" || die "chown ${dir} failed"
     done
 }
 
