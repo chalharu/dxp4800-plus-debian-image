@@ -709,8 +709,9 @@ EOF
     if grep -qi "^userPassword" <<<"${_reader_out}"; then
         die "smoke: reader CAN read userPassword (must be auth-only)"
     fi
-    if ldapsearch -x -D "${READER_DN}" -w "${_reader_pass}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
-        -b "uid=smokeuser,ou=people,${suffix}" -s base userPassword 2>&1 | grep -qi "^userPassword:"; then
+    _reader_pw_out="$(ldapsearch -x -D "${READER_DN}" -w "${_reader_pass}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
+        -b "uid=smokeuser,ou=people,${suffix}" -s base userPassword 2>&1 || true)"
+    if grep -qi "^userPassword:" <<<"${_reader_pw_out}"; then
         die "smoke: reader CAN read userPassword explicitly (must be auth-only)"
     fi
     log "smoke: read-only reader proven (posix reads, no password hashes)"
