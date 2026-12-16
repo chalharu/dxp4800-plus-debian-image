@@ -28,6 +28,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             installer/install.sh updater/update.sh updater/provision-admin.sh \
             tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
+            tools/tool-images/dxp4800-lego.sh \
             tools/tool-images/dxp4800-samba.sh tools/tool-images/dxp4800-kdc.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
@@ -1529,7 +1530,7 @@ def has(path, *needles):
     text = open(path).read()
     return all(n in text for n in needles)
 problems = []
-for app in ["iscsi", "samba", "kdc", "smart", "borg", "ldap", "heimdal"]:
+for app in ["iscsi", "samba", "kdc", "smart", "borg", "ldap", "heimdal", "lego"]:
     declared = caps(app)
     if declared is None:
         problems.append(f"{app}: no capabilities_max")
@@ -1564,10 +1565,17 @@ for app in ["iscsi", "samba", "kdc", "smart", "borg", "ldap", "heimdal"]:
             problems.append("borg-backup lacks drop-all")
         if "--cap-add" in open("site-services/borg/borg-backup").read():
             problems.append("borg-backup grants caps despite an empty declaration")
+    if app == "lego":
+        if declared != []:
+            problems.append(f"lego declaration drift (want empty, got {declared})")
+        if not has("tools/build-tool-images.sh", '"lego"'):
+            problems.append("lego has no smoke entry in the build script")
+        if "--cap-add" in open("tools/tool-images/dxp4800-lego.Containerfile").read().split("USER 1736")[0]:
+            problems.append("lego Containerfile grants caps despite an empty declaration")
 if problems:
     print("cap drift:", "; ".join(problems))
     sys.exit(1)
-print("production caps match declarations (iscsi/samba/kdc/smart/borg/ldap/heimdal)")
+print("production caps match declarations (iscsi/samba/kdc/smart/borg/ldap/heimdal/lego)")
 PYEOF
 then
     ok "production cap sets match declarations (review4 item-5)"
@@ -2897,7 +2905,7 @@ check_grep .github/workflows/app-images.yml 'matrix:' "app-images workflow build
 check_grep .github/workflows/app-images.yml 'packages: write' "app-images workflow can push to GHCR"
 check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
-check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba, kdc, ldap, heimdal\]' "app-images builds ldap+heimdal as normal app images"
+check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba, kdc, ldap, heimdal, lego\]' "app-images builds ldap+heimdal+lego as normal app images"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.3)"
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.3\+dfsg-1' "samba Containerfile pins the member suite exactly"
 check_grep tools/tool-images/dxp4800-kdc.Containerfile 'krb5-kdc=1.22.3-1' "kdc Containerfile pins the MIT krb5 suite exactly"
@@ -2934,6 +2942,15 @@ check_grep tools/tool-images/dxp4800-heimdal.sh 'aes256-cts-hmac-sha384-192:pw-s
 check_grep tools/tool-images/dxp4800-heimdal.sh 'OUT-OF-BAND' "heimdal dies loud on out-of-band password edits (no stale keys)"
 check_grep tools/tool-images/dxp4800-heimdal.sh '749' "heimdal smoke proves kadmind (749) stays closed"
 check_grep tools/tool-images/dxp4800-heimdal.sh '464' "heimdal smoke proves kpasswdd (464) stays closed"
+# Lego ACME gates (Cloudflare DNS-01, ARI, P-384, offline smoke).
+check_grep tools/tool-images/dxp4800-lego.app.yaml 'version: 5.10.3-p0' "lego pins the upstream release (5.10.3)"
+check_grep tools/tool-images/dxp4800-lego.app.yaml 'user: 1736' "lego runs as the dedicated non-root uid 1736"
+check_grep tools/tool-images/dxp4800-lego.app.yaml 'capabilities_max: \[\]' "lego grants no capabilities (DNS-01 binds nothing)"
+check_grep tools/tool-images/dxp4800-lego.app.yaml 'expect: "SMOKE-OK"' "lego declares the offline SAN/P-384/ARI smoke"
+check_grep tools/tool-images/dxp4800-lego.sh 'service_sans' "lego renders the per-service SAN triple from the declaration"
+check_grep tools/tool-images/dxp4800-lego.sh 'ari-disable' "lego never disables ARI (static read-back in smoke)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'assert_san_set' "ldap asserts the exact declaration SAN triple (fail loud on mismatch)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'ldap://127.0.0.1' "ldap keeps plaintext 389 on loopback (ldaps-only LAN)"
 # Samba three-share gates (final form: Public / Private / TimeMachine).
 check_grep site-services/samba/shares.conf.tmpl '\[Public\]' "shares template carries Public"
 check_grep site-services/samba/shares.conf.tmpl '\[Private\]' "shares template carries Private"
@@ -2952,7 +2969,7 @@ check_grep tools/build-tool-images.sh '1735:1734:640' "pod smoke proves the prod
 check_grep tools/build-tool-images.sh 'entrypoint kstash' "host-side kstash bypasses the image entrypoint (args are not entrypoint commands)"
 check_grep tools/build-tool-images.sh 'kstash-krb5.conf' "orchestrator kstash runs with an explicit realm config (seal/unseal fail on realm mismatch)"
 check_grep tools/build-tool-images.sh 'DXP4800_HEIMDAL_MKEY_FILE' "heimdal smoke consumes the orchestrator master key (never mints a realm-less one)"
-check_grep rust/dxp4800-site/src/generate.rs "Hosts=" "ldap/heimdal quadlets pin the FQDN to loopback (demand-verified ldaps on a loopback-only slapd)"
+check_grep rust/dxp4800-site/src/generate.rs "Hosts=" "ldap/heimdal quadlets pin the FQDN to loopback (demand-verified ldaps)"
 check_grep tools/tool-images/dxp4800-samba.sh '/etc/samba/keytab/nas.keytab' "samba consumes the production keytab path (KDC /keytab/nas.keytab via shared dir)"
 check_grep tools/tool-images/dxp4800-kdc.sh '/keytab/nas.keytab' "kdc exports to the production keytab path"
 check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/keytab:ro' "samba mounts the shared keytab dir read-only"
@@ -2991,7 +3008,7 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # (alpha.13): declarations also carry model/capabilities_max/network/
 # devices/volumes/params — the declaration-fixed boundary the site
 # cannot override (docs/app-image-contract.md).
-BUILT_JOBS="smart iscsi borg samba kdc ldap heimdal"
+BUILT_JOBS="smart iscsi borg samba kdc ldap heimdal lego"
 for tool_job in ${BUILT_JOBS}; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     decl_version="$(grep -E '^version: ' "${decl}" | head -n 1 | sed 's/^version: //')"

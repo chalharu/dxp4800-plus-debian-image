@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       app:
-        description: "App to publish (smart, iscsi, borg, samba, kdc, ldap, heimdal, or all)"
+        description: "App to publish (smart, iscsi, borg, samba, kdc, ldap, heimdal, lego, or all)"
         required: false
         default: all
 permissions:
@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        app: [smart, iscsi, borg, samba, kdc, ldap, heimdal]
+        app: [smart, iscsi, borg, samba, kdc, ldap, heimdal, lego]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
