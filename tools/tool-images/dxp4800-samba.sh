@@ -1153,8 +1153,8 @@ sambaAcctFlags: [DU         ]"
     fi
     [[ -d "${PRIV_BASE}/smokeuser2" && -f "${PRIV_BASE}/smokeuser2/keep.txt" ]] \
         || die "smoke: disabled user's Private dir/data was removed (must be kept)"
-    printf '%s\n' "${SMOKE_PASS2}" | kinit "smokeuser2@${realm}" >/dev/null 2>&1 \
-        || die "smoke: kinit smokeuser2 failed before the disable-denial proof"
+    # Use the TGT already in the ccache (the KDC may itself refuse a
+    # disabled sambaAcctFlags user; Samba passdb removal must deny SMB).
     if smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/disabled.out" 2>&1; then
         die "smoke: disabled LDAP user smokeuser2 still logged in over SMB"
     fi
@@ -1163,6 +1163,11 @@ sambaAcctFlags: [DU         ]"
         || ! grep -qE 'NT_STATUS_(ACCOUNT_DISABLED|LOGON_FAILURE|ACCESS_DENIED|NO_SUCH_USER|WRONG_PASSWORD)' <<<"${_disabled_out}"; then
         cat "${tmp}/disabled.out" >&2
         die "smoke: disabled-user SMB denial failed for an unexpected reason"
+    fi
+    if printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/disabled.ccache" kinit "smokeuser2@${realm}" >/dev/null 2>&1; then
+        log "smoke: KDC still issues a TGT for the disabled user (Samba passdb is the gate)"
+    else
+        log "smoke: KDC also refuses a TGT for the disabled user (defense in depth)"
     fi
     [[ "$(stat -c '%a' "${PRIV_BASE}/smokeuser2")" == "700" ]] \
         || die "smoke: disabled user's Private dir lost mode 0700"
@@ -1180,7 +1185,10 @@ sambaAcctFlags: [U          ]"
         tail -30 "${tmp}/smbd.log" >&2
         die "smoke: re-enabled LDAP user smokeuser2 did not get a passdb entry back"
     fi
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/reenabled.out" 2>&1 \
+    printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/reenabled.ccache" kinit "smokeuser2@${realm}" >/dev/null 2>&1 \
+        || die "smoke: kinit smokeuser2 failed after re-enable"
+    KRB5CCNAME="${tmp}/reenabled.ccache" smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" \
+        "//${fqdn}/smoke" -c 'ls' >"${tmp}/reenabled.out" 2>&1 \
         || { cat "${tmp}/reenabled.out" >&2; die "smoke: re-enabled smokeuser2 SMB login failed"; }
     log "smoke: LDAP re-enable restores SMB access (periodic sync proven)"
 
