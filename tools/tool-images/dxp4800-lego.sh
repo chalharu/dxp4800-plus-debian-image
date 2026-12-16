@@ -200,10 +200,13 @@ smoke() {
         || die "smoke: P-384 read-back failed"
     log "smoke: P-384 proven"
     # ARI default: lego v5 enables ARI unless --ari-disable is passed;
-    # assert our invocation never disables it (static read-back).
-    grep -q "ari-disable" "$0" \
-        && die "smoke: entrypoint must never pass --ari-disable"
-    log "smoke: ARI enabled (no --ari-disable anywhere)"
+    # assert no lego invocation disables it (read back only lego call
+    # lines — the check itself and its message mention the flag, so a
+    # bare grep of this file would always match itself).
+    if grep -E '^[[:space:]]*lego .*--ari-disable([[:space:]]|$)' "$0"; then
+        die "smoke: entrypoint must never pass --ari-disable"
+    fi
+    log "smoke: ARI enabled (no --ari-disable on any lego call)"
     # Token-shape refusal (no network): empty file must fail loud, and
     # the token must stay inside this container (no other app mounts
     # lego.env — asserted by the app-contract volumes, not here).

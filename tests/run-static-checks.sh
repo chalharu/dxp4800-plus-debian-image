@@ -3077,11 +3077,11 @@ for tool_job in ${BUILT_JOBS}; do
         bad "declared smoke not found in build probes: ${tool_job}"
     fi
 done
-# Declaration <-> Containerfile relation: five built images (bijection)
-# plus one declared-only app (versitygw stub).
-if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 7 \
-    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 8 ]]; then
-    ok "seven Containerfiles, eight declarations (7 built + versitygw)"
+# Declaration <-> Containerfile relation: eight built images
+# (bijection) plus one declared-only app (versitygw stub).
+if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 8 \
+    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 9 ]]; then
+    ok "eight Containerfiles, nine declarations (8 built + versitygw)"
 else
     bad "Containerfile/declaration count broke (want 7 Containerfiles + 8 declarations)"
 fi
