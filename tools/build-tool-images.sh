@@ -423,9 +423,11 @@ EOF
     # Passwords come from ldappasswd below (smbk5pwd seals the keys).
     for _u in "smokeuser:3999:${pass}" "smokeuser2:3997:${pass2}"; do
         _name="${_u%%:*}"; _rest="${_u#*:}"; _num="${_rest%%:*}"; _pw="${_rest##*:}"
-        "${BUILDER}" exec "${ldap_name}" ldapadd -x \
-            -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <<EOF 2>&1 \
-            || { echo "error: operator-style ldapadd ${_name} failed (output above)" >&2; return 1; }
+        _sid=$((1000 + _num))
+        # Heredoc runs INSIDE the container via sh (podman exec without
+        # -i does not forward host stdin — the existing wrong-identity
+        # seed uses this same sh -c pattern).
+        "${BUILDER}" exec "${ldap_name}" sh -c "ldapadd -x -D 'cn=admin,${suffix}' -w '${pass}' -H ldap://127.0.0.1:389/ <<'SMOKEEOF' 2>&1 || exit 1
 dn: uid=${_name},ou=people,${suffix}
 objectClass: top
 objectClass: person
@@ -443,14 +445,15 @@ uidNumber: ${_num}
 gidNumber: ${_num}
 homeDirectory: /home/${_name}
 loginShell: /usr/sbin/nologin
-sambaSID: S-1-5-21-1000-1000-1000-$((1000 + _num))
+sambaSID: S-1-5-21-1000-1000-1000-${_sid}
 krb5PrincipalName: ${_name}@${realm}
 krb5KeyVersionNumber: 0
 krb5KDCFlags: 126
 krb5MaxLife: 86400
 krb5MaxRenew: 604800
 userPassword: temp-Pass-1
-EOF
+SMOKEEOF" 2>&1 \
+            || { echo "error: operator-style ldapadd ${_name} failed (output above)" >&2; return 1; }
         _pw_out=""
         _pw_rc=0
         _pw_out="$("${BUILDER}" exec "${ldap_name}" ldappasswd -x \
@@ -462,9 +465,7 @@ EOF
             return 1
         fi
     done
-    "${BUILDER}" exec "${ldap_name}" ldapadd -x \
-        -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <<EOF >/dev/null 2>&1 \
-        || { echo "error: smoke group ldapadd failed" >&2; return 1; }
+    "${BUILDER}" exec "${ldap_name}" sh -c "ldapadd -x -D 'cn=admin,${suffix}' -w '${pass}' -H ldap://127.0.0.1:389/ <<'SMOKEGROUPEOF' 2>&1 || exit 1
 dn: cn=smoke,ou=groups,${suffix}
 objectClass: top
 objectClass: posixGroup
@@ -472,7 +473,8 @@ cn: smoke
 gidNumber: 3998
 memberUid: smokeuser
 memberUid: smokeuser2
-EOF
+SMOKEGROUPEOF" 2>&1 \
+        || { echo "error: smoke group ldapadd failed (output above)" >&2; return 1; }
     echo "LDAP persons + group added (operator path, ldapadd + ldappasswd)"
     # Heimdal next: realm init + service identities + keytab export,
     # then serve on :88 inside the pod network. Natural persons are
