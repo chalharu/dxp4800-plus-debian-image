@@ -1,0 +1,164 @@
+# App declaration for the site's OpenLDAP directory (identity台帳).
+#
+# This is the password source of truth for natural persons (userPassword).
+# The smbk5pwd overlay syncs every LDAP password modify on the SAME entry
+# to the Heimdal Kerberos keys (krb5Key), the NT hash (sambaNTPassword)
+# and shadow data — proven in CI (ldappasswd read-back). The krb5 mode
+# works because the Heimdal hdb.schema is loaded and the KDC master key
+# is visible to the overlay (read-only mount of the Heimdal state dir);
+# with an MIT KDC the same mode refuses to enable (Heimdal-only by
+# construction — no krbPrincipalKey sync, ever).
+#
+# Entry model (single entry per person — no split principal entries):
+#   uid=<user>,ou=people,<suffix>  inetOrgPerson + posixAccount +
+#     shadowAccount + sambaSamAccount + krb5Principal + krb5KDCEntry
+#     (all AUX on the posix STRUCTURAL class; created by the Heimdal
+#     app from the shared ACCOUNT_ material, never by hand).
+#   ou=people / ou=groups / ou=hosts / ou=policies seed the tree;
+#   ou=hosts holds device allowlist entries (operator data);
+#   cn=kerberos,<suffix> is NOT here (Heimdal keeps no realm container).
+#
+# Reach: loopback by default, ldaps-only LAN when declared.
+#   listen=loopback (default): slapd binds 127.0.0.1 for both
+#     ldap (389) and ldaps (636); nothing reaches the LAN.
+#   listen=lan: slapd binds ldap://127.0.0.1 (plaintext stays
+#     loopback-only, never LAN) + ldaps://0.0.0.0 (LAN). LAN clients
+#     must use ldaps (636) only; 389 on the LAN stays refused in both
+#     modes and the smoke proves the bind shape + the negative.
+# TLS: site-generated CA + server certificate (CN/SAN = server_fqdn,
+# alt_fqdn) is the migration fallback. tls_source=letsencrypt consumes
+# operator-placed LE material from le_host_dir instead (per-app key,
+# ECDSA P-384, SAN triple, ARI + 2/3 renewal by the lego app; LDAP
+# restart on renewal). tls_source=letsencrypt with missing/invalid LE
+# material fails loud (never silent fallback).
+app: ldap
+version: 2.6.14-p0
+image: ghcr.io/chalharu/dxp4800-ldap:2.6.14-p0
+containerfile: dxp4800-ldap.Containerfile
+base_pin: base-forky.pin
+# Service: slapd is the long-running process holding dxp4800-app-ldap.
+model: service
+# Dedicated non-root uid (KDC pattern): the DB, generated config, TLS
+# material, backups and slapcat output are owned by this uid, so
+# slapd/slapcat/slaptest never need uid 0. Ports 389/636 are bound via
+# NET_BIND_SERVICE, not via root (same isolation proof shape as the KDC:
+# non-root without the cap is denied).
+user: 1734
+# Only the LDAP ports are privileged; no NET_ADMIN/SYS_ADMIN.
+capabilities_max: [NET_BIND_SERVICE]
+network:
+  allow: [host]
+  default: host
+devices:
+  patterns: []
+volumes:
+  # Directory data + generated OLC config + TLS material + slapcat
+  # backups. The directory identity: 0700 on the host OWNED BY uid 1734
+  # (chown 1734:1734 the dataset), snapshotted like the KDC state.
+  - "{{state_host_path}}:/var/lib/ldap:z"
+  # Published CA certificate (the Heimdal app mounts the same host path
+  # read-only for its demand-verified ldaps bind). World-readable bytes
+  # (a CA certificate is public); the directory stays 0700.
+  - "{{ca_host_dir}}:/ldap-ca:z"
+  # LE material published by the lego app (read-only here): per-app
+  # directory /tls-le/ldap/{cert.pem,key.pem,chain.pem} (ECDSA P-384,
+  # SAN triple). Consumed only when tls_source=letsencrypt; ignored
+  # otherwise (site-ca fallback needs no LE mount to exist).
+  - "{{le_host_dir}}:/tls-le:ro"
+  # KDC master key (read-only): the smbk5pwd overlay seals the generated
+  # krb5Key values with it. 0640 owned by the Heimdal uid with group
+  # 1734 (the supplementary group is declared in the Heimdal image), on
+  # a 0750 dataset — traversal without world access. Without this mount
+  # the krb5 enable refuses loud at provision (never silent no-sync).
+  - "{{heimdal_state_host_path}}:/heimdal-state:ro"
+  # Account material + LDAP_ADMIN_PASS (rootdn credential for the
+  # generated OLC config); the same secrets file the Samba and Heimdal
+  # apps consume. Readable by uid 1734: keep the host file at 644 or
+  # chown it to 1734 (a root-only 600 would starve the provisioner).
+  - /run/dxp4800/secrets/ldap.env:/run/secrets/ldap.env:ro
+# Host networking: the KDC reaches the directory on 127.0.0.1 directly.
+# loopback is the default bind; listen=lan additionally binds the LAN
+# (declaration-selected scope, negative-proven in smoke).
+ports: []
+params:
+  - name: realm
+    type: string
+    default: HOME.ARPA
+    pattern: "^[A-Z0-9][A-Z0-9-]*(\\.[A-Z0-9-]+)+$"
+    description: "Kerberos realm served by the Heimdal app (must match it)"
+  - name: suffix
+    type: string
+    default: dc=home,dc=arpa
+    pattern: "^(dc=[a-z0-9-]+)(,dc=[a-z0-9-]+)+$"
+    description: "LDAP suffix, the directory root (must match the Heimdal app)"
+  - name: server_fqdn
+    type: string
+    default: nas.home.arpa
+    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+    description: "TLS certificate identity + the ldaps bind name (hosts entry points it at 127.0.0.1)"
+  - name: alt_fqdn
+    type: string
+    default: ldap.home.arpa
+    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+    description: "failover ldaps name (SAN + ldaps bind alias; e.g. ldap.chalharu.top)"
+  - name: listen
+    type: string
+    default: loopback
+    enum: [loopback, lan]
+    description: "loopback = 127.0.0.1 for 389+636 (default); lan = 389 loopback, 636 0.0.0.0 (ldaps-only LAN)"
+  - name: tls_source
+    type: string
+    default: site-ca
+    enum: [site-ca, letsencrypt]
+    description: "site-ca = generated CA fallback; letsencrypt = consume LE material (fail loud when absent)"
+  - name: le_host_dir
+    type: string
+    default: /mnt/tank/appdata/tls-le
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host dir where lego publishes per-app LE bundles (ldap reads /tls-le/ldap/ when letsencrypt)"
+  - name: state_host_path
+    type: string
+    default: /mnt/tank/appdata/ldap
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host path of the directory data + generated config + TLS + backups (ZFS dataset with snapshots)"
+  - name: ca_host_dir
+    type: string
+    default: /mnt/tank/appdata/ldap-ca
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host directory where the site CA certificate is published (Heimdal mounts the same path read-only)"
+  - name: heimdal_state_host_path
+    type: string
+    default: /mnt/tank/appdata/heimdal
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host path of the Heimdal state (read-only here; the m-key inside seals the smbk5pwd keys)"
+# Build-time proof: throwaway provision + user seed + ldappasswd ->
+# krb5Key/NT/shadow sync read-back + krb5-enable proof + anonymous-bind
+# refusal + ldaps bind + slapcat backup round-trip. Destructive, so the
+# entrypoint requires DXP4800_LDAP_SMOKE=1.
+smoke:
+  run: "--smoke"
+  expect: "SMOKE-OK"
+# Liveness is the Quadlet unit (Restart=always) + build-time smoke; every
+# directory observable needs an authenticated bind.
+healthcheck: none
+privileges:
+  - grant: host network LDAP ports 389/636 (loopback default; lan = 389 loopback + 636 LAN)
+    reason: the KDC reaches the directory on 127.0.0.1; LAN clients reach ldaps only when the site declares listen=lan
+  - grant: capability NET_BIND_SERVICE
+    reason: bind 389/636 below 1024
+  - grant: the directory state volume (DB + generated config + TLS + backups)
+    reason: the directory identity; 0700 on the host, snapshotted, never rendered by converge
+  - grant: the published CA directory (write)
+    reason: the app publishes ca-cert.pem there; Heimdal mounts the same path read-only
+  - grant: the Heimdal state directory (read-only)
+    reason: the KDC master key inside seals the smbk5pwd-generated krb5Key values; without it the krb5 enable fails loud
+scan_waivers:
+  # Time-boxed base-image 0-day (disclosed 2026-12-16, mid-PR): CVE-2026-150246
+  # (DSA-6714-1) is a shadow-utils LPE needing AccountsService plus a local
+  # attacker steering a privileged account-tool call plus a symlink race.
+  # This image runs no AccountsService, has no local users, and its
+  # privileged account-tool calls (if any) consume operator secrets only.
+  # REMOVE when the base carries the fix (trixie 1:4.17.5-0+deb13u1 at the
+  # next base-pin bump; forky still 1:4.20.4-1 vulnerable, fixed in sid).
+  - rule: CVE-2026-150246
+    reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."

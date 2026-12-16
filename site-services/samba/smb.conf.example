@@ -19,11 +19,24 @@
    fruit:metadata = stream
    fruit:veto_appledouble = no
 
-[share]
-   comment = General file share (DUMMY name)
+[Public]
+   comment = Public file share (DUMMY name)
    path = /mnt/share
    read only = no
    valid users = @share-users
+   guest ok = no
+   vfs objects = shadow_copy2 fruit streams_xattr
+   shadow:snapdir = .zfs/snapshot
+   shadow:sort = desc
+   shadow:format = auto-%Y%m%dT%H%M%SZ
+
+[Private]
+   comment = Private home shares (DUMMY name)
+   path = /mnt/private/%U
+   read only = no
+   valid users = %U
+   guest ok = no
+   hide unreadable = yes
    vfs objects = shadow_copy2 fruit streams_xattr
    shadow:snapdir = .zfs/snapshot
    shadow:sort = desc

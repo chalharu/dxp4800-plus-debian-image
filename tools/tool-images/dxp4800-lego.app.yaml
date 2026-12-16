@@ -1,0 +1,130 @@
+# App declaration for the site's ACME client (Let's Encrypt via lego).
+#
+# Server certificates are Let's Encrypt by principle (alpha.15.1
+# review): this app issues and renews one key+certificate per
+# application (LDAP now, VersityGW next, OIDC later) with DNS-01
+# through Cloudflare, ARI-driven renewal, and ECDSA P-384 keys.
+# The site-generated CA in the LDAP app stays only as the migration
+# fallback (tls_source=site-ca); flipping an app to
+# tls_source=letsencrypt consumes the material below and fails loud
+# when it is missing/invalid (never silent fallback).
+#
+# Certificate shape (per app, separate key):
+#   SAN = <primary_fqdn>, <service>.<short-host>, <service>.<dns_zone>
+#   e.g. nas102.chalharu.top, ldap.nas102.chalharu.top,
+#   ldap.chalharu.top (the failover ldaps name). The nas102 name is
+#   shared across services by design (accepted spoofing scope); the
+#   per-service names keep the blast radius explicit.
+# Key type is ECDSA P-384 (lego v5.9+ defaults to EC384; the smoke
+# asserts it). Renewal runs daily: lego consults ARI (renewalInfo)
+# first, then its dynamic clock (~1/3 of lifetime left, i.e. ~2/3
+# elapsed for 90d/45d profiles — LE short-lifetime ready). No
+# --ari-disable, no clock override: the defaults are the policy.
+# Consumers restart on renewal (alpha.15.1: restart-allowed; the
+# receipt records the presented leaf read-back).
+#
+# Cloudflare token: least privilege is a CNAME-delegated
+# _acme-challenge token; a whole-zone token also works. The token
+# lives ONLY in secrets/lego.sops.yaml (sops-encrypted, Private
+# repo) and is mounted ONLY into this container (uid 1736). No other
+# app receives it.
+app: lego
+version: 5.10.3-p0
+image: ghcr.io/chalharu/dxp4800-lego:5.10.3-p0
+containerfile: dxp4800-lego.Containerfile
+base_pin: base-forky.pin
+# Service: the entrypoint issues missing certificates at start, then
+# sleeps 24h and renews (ARI + 2/3). No listener: DNS-01 needs only
+# outbound HTTPS, so no ports are bound.
+model: service
+# Dedicated non-root uid 1736 (supplementary group 1734 so the LDAP
+# reader can traverse the 0750 output dataset and read the 0640
+# per-app bundles; keys are never world-readable).
+user: 1736
+capabilities_max: []
+network:
+  allow: [host]
+  default: host
+devices:
+  patterns: []
+volumes:
+  # Lego accounts + staging state (ACME account key, renewal clocks).
+  # 0700 owned by 1736 on the host (operator chown), snapshotted.
+  - "{{state_host_path}}:/var/lib/lego:z"
+  # Published per-app bundles: /lego-out/<service>/{cert.pem,key.pem,
+  # chain.pem}. 0750 1736:1734 on the host; files 0640 1736:1734.
+  # LDAP mounts the same host path read-only at /tls-le.
+  - "{{output_host_dir}}:/lego-out:z"
+  # Cloudflare DNS-01 token + ACME contact (CLOUDFLARE_DNS_API_TOKEN,
+  # LEGO_EMAIL). Readable by uid 1736: keep the host file at 644 or
+  # chown it to 1736 (a root-only 600 would starve the issuer).
+  - /run/dxp4800/secrets/lego.env:/run/secrets/lego.env:ro
+ports: []
+params:
+  - name: primary_fqdn
+    type: string
+    default: nas.home.arpa
+    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+    description: "base server name (first SAN of every certificate)"
+  - name: short_host
+    type: string
+    default: nas
+    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    description: "short host label used for <service>.<short_host>.<parent> SANs"
+  - name: dns_zone
+    type: string
+    default: home.arpa
+    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+    description: "Cloudflare DNS zone holding the _acme-challenge records"
+  - name: services
+    type: string-list
+    item_pattern: "^[a-z][a-z0-9-]{0,31}$"
+    default: ["ldap"]
+    description: "services to issue (one directory per name under output_host_dir; versitygw/oidc join later)"
+  - name: acme_email
+    type: string
+    default: admin@home.arpa
+    pattern: "^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:space:]]+$"
+    description: "ACME contact email (also LEGO_EMAIL default when the secrets file omits it)"
+  - name: acme_server
+    type: string
+    default: https://acme-v02.api.letsencrypt.org/directory
+    pattern: "^https://[A-Za-z0-9_./-]+$"
+    description: "ACME directory (staging URL for pre-flight tests)"
+  - name: state_host_path
+    type: string
+    default: /mnt/tank/appdata/lego
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host path of the lego accounts + renewal state (ZFS dataset with snapshots; 0700 uid 1736)"
+  - name: output_host_dir
+    type: string
+    default: /mnt/tank/appdata/tls-le
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host directory of the published per-app bundles (0750 1736:1734; LDAP reads the ldap/ subdir)"
+# Build-time proof: version + P-384 default + ARI default + SAN render
+# + token-shape refusal + CNAME-delegation note. No network issuance
+# in CI (the token is never in CI); issuance is proven on the real
+# machine (presented-leaf read-back in auth-ops).
+smoke:
+  run: "--smoke"
+  expect: "SMOKE-OK"
+healthcheck: none
+privileges:
+  - grant: host network outbound HTTPS only (no bound ports)
+    reason: DNS-01 needs Let's Encrypt + Cloudflare APIs; nothing listens
+  - grant: the lego state volume (accounts + renewal clocks)
+    reason: ACME identity; 0700 on the host, snapshotted, never rendered by converge
+  - grant: the published bundle directory (write)
+    reason: per-app cert/key/chain published there; consumers mount the same path read-only
+  - grant: the Cloudflare token env file (read-only)
+    reason: least-privilege DNS-01 credential, mounted only into this container
+scan_waivers:
+  # Time-boxed base-image 0-day (disclosed 2026-12-16, mid-PR): CVE-2026-150246
+  # (DSA-6714-1) is a shadow-utils LPE needing AccountsService plus a local
+  # attacker steering a privileged account-tool call plus a symlink race.
+  # This image runs no AccountsService, has no local users, and its
+  # privileged account-tool calls (if any) consume operator secrets only.
+  # REMOVE when the base carries the fix (trixie 1:4.17.5-0+deb13u1 at the
+  # next base-pin bump; forky still 1:4.20.4-1 vulnerable, fixed in sid).
+  - rule: CVE-2026-150246
+    reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."

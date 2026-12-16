@@ -86,10 +86,13 @@ that looks like a plaintext secret (fail-closed: nothing changes).
 | smart | job | none (devices/network/caps fixed; thresholds under `maintenance.smart`) |
 | iscsi | service | none (zvol path, user, exec, network fixed; IQN/ACL/CHAP via `secrets_ref`) |
 | borg | job | `source_dirs` (string-list under `/mnt/`) |
-| samba | service | `realm`, `domain`, `server_fqdn`, `ntlm_auth`, `state_host_path`, `keytab_host_dir`, `share_host_path`, `share_guest_path`, `share_users`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size` |
-| kdc | service | `realm`, `server_fqdn`, `state_host_path`, `keytab_host_dir` |
+| samba | service | `realm`, `domain`, `server_fqdn`, `ntlm_auth`, `state_host_path`, `keytab_host_dir`, `public_host_path`, `public_guest_path`, `public_users`, `private_host_path`, `private_guest_path`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size` |
+| kdc | service | `realm`, `server_fqdn`, `state_host_path`, `keytab_host_dir` (MIT LEGACY, deprecated: disabled by default, validator rejects kdc+heimdal, removal in alpha.16) |
+| ldap | service | `realm`, `suffix`, `server_fqdn`, `alt_fqdn`, `listen` (loopback\|lan), `tls_source` (site-ca\|letsencrypt), `state_host_path`, `ca_host_dir`, `heimdal_state_host_path`, `le_host_dir` |
+| heimdal | service | `realm`, `suffix`, `server_fqdn`, `state_host_path`, `keytab_host_dir`, `ca_host_dir` |
+| lego | service | `primary_fqdn`, `short_host`, `dns_zone`, `services` (e.g. [ldap]), `acme_email`, `acme_server`, `state_host_path`, `output_host_dir` (LE issuer: Cloudflare DNS-01, ARI, P-384; token via secrets_ref lego.sops.yaml only) |
 
-Real host paths enter as param VALUES (e.g. `share_host_path:
+Real host paths enter as param VALUES (e.g. `public_host_path:
 /mnt/tank/share`), never as raw `Volume=` strings — the generator
 renders `Volume=` from the declaration template + the validated path.
 Guest paths, the SMB/discovery listen surface (host network: 139/445,
@@ -108,30 +111,65 @@ App-specific rendering (fail-closed when the app is enabled):
   because usernames such as `tm-user` contain a dash that systemd's
   `EnvironmentFile` cannot export.
 
-### KDC + standalone Samba member — operational prerequisites
+### LDAP + Heimdal KDC + standalone Samba — operational prerequisites
 
-`samba` is a standalone member server, not an AD DC. The independent
-`kdc` app is the realm authority; there is no LDAP, AD DNS zone, SYSVOL
-or GPO.
+`samba` is a standalone file server, not an AD DC. OpenLDAP is the
+identity台帳 and password source of truth; the independent `heimdal`
+app is the realm authority (hdb-ldap backend — principals live in the
+directory, not in a separate database). There is no AD DNS zone, SYSVOL
+or GPO. (The MIT `kdc` app is LEGACY and deprecated: new deployments
+use `heimdal`; enabling both fails closed; removal is alpha.16.)
 
-- `realm` / `server_fqdn` must match in both declarations. The KDC
-  records them in `state_host_path` at the one-time realm creation and
-  refuses a mismatch; `domain` is the Samba workgroup.
-- Start/enable the KDC first: it exports `nas.keytab` into
-  `keytab_host_dir`; Samba mounts that directory read-only and refuses
-  to start while the keytab is missing.
+- LDAP listen scope is declaration-selected: `listen: loopback`
+  (default, fail-closed — LAN connects are refused and the smoke
+  proves the negative) vs `listen: lan` (plaintext `ldap` stays on
+  127.0.0.1, `ldaps` binds 0.0.0.0 — ldaps-only LAN). The directory
+  serves ldaps under `server_fqdn` (e.g. nas102.chalharu.top), the
+  failover `alt_fqdn` (e.g. ldap.chalharu.top) and
+  `ldap.<server_fqdn>` (e.g. ldap.nas102.chalharu.top); all three
+  ride the leaf SAN (exact-set assert) and the Hosts= pin.
+- Certificates: server certificates are Let's Encrypt by principle
+  (the `lego` app: per-app key, ECDSA P-384, SAN triple, Cloudflare
+  DNS-01 with least-privilege CNAME token, ARI + dynamic-clock
+  renewal, restart-on-renewal with presented-leaf read-back). The
+  site-generated CA (`tls_source: site-ca`) is the migration fallback;
+  `tls_source: letsencrypt` consumes `/tls-le/<service>/` and fails
+  loud when the bundle is missing/invalid (never silent fallback).
+  Test-only knobs (Pebble endpoint, test trust bundle, exec provider,
+  test resolvers, forced renewal) exist only as `DXP4800_` container
+  env in the CI Pebble E2E — never as declared params, so site.yaml
+  cannot enable the test path (converge negative cells + E2E
+  preflight prove it).
+
+- `realm` / `suffix` / `server_fqdn` must match across `ldap`,
+  `heimdal` and `samba`. The directory and the KDC record them at
+  one-time provisioning and refuse a mismatch; `domain` is the Samba
+  workgroup.
+- Start/enable in order: LDAP, then Heimdal (exports `nas.keytab` into
+  `keytab_host_dir`), then Samba (mounts that directory read-only and
+  refuses to start while the keytab is missing).
+- Passwords flow exclusively through LDAP: the Heimdal entrypoint
+  writes each `ACCOUNT_` password with `ldappasswd`, smbk5pwd seals the
+  Kerberos keys, and `kinit` proves the loop. Rotate via the secrets
+  file, never with raw `ldappasswd`/`kadmin` (out-of-band edits fail
+  loud instead of serving stale keys).
 - Kerberos is the only SMB authentication by default
   (`ntlm_auth: disabled`). Clients need the realm in `/etc/krb5.conf`
-  and a TGT (`kinit`); macOS joins no domain in this design (standalone
-  member — `kinit` only). iOS Files.app
+  and a TGT (`kinit`); macOS joins no domain in this design
+  (`kinit` only). iOS Files.app
   and non-joined Windows need `ntlm_auth: ntlmv2-only` explicitly.
   NTLMv1 is never accepted.
-- Back up BOTH `state_host_path` volumes (realm DB/master key and Samba
-  passdb) plus `keytab_host_dir`. Losing the realm DB loses every
-  client's tickets; losing the keytab breaks SMB until the KDC exports
-  it again.
-- avahi (Finder) and wsdd2 (Windows) advertise the share automatically;
-  Time Machine uses the `TimeMachine` share with the fruit VFS.
+- Shares are exactly three: `Public` (all natural persons read-write,
+  guests never), `Private` (per-user `%U` dirs, 0700 enforced by the
+  entrypoint), `TimeMachine` (single Mac target, fruit VFS).
+- Back up the `ldap` state (directory + TLS + slapcat backups), the
+  `heimdal` state (master key + profiles — plus an OFFLINE copy of the
+  master key), the Samba passdb state, and `keytab_host_dir`. Losing the
+  directory loses every identity; losing the master key loses every
+  Kerberos key; losing the keytab breaks SMB until Heimdal exports it
+  again. Restore order: directory (slapcat) first, then Heimdal, then
+  Samba.
+- avahi (Finder) and wsdd2 (Windows) advertise the share automatically.
 - iscsi mounts the in-image `/usr/libexec/dxp4800/iscsi-apply` as
   `/apply.sh` (entrypoint versions with the OS release, not the tool
   image); LIO secrets come from the decrypted `iscsi.env`.

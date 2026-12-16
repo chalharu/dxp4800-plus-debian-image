@@ -88,14 +88,52 @@ apps:
     params:
       source_dirs: [/mnt/tank/backup-src, /mnt/tank/containers-data]
     secrets_ref: secrets/borg.sops.yaml
-  # Long-running examples (disabled): the MIT KDC is the realm authority
-  # and samba is a standalone member server (no AD DC, no LDAP/SYSVOL).
-  # Params are validated against the declarations; the SMB/discovery
-  # listen surface, the user and the share template are fixed there.
-  # Start/enable the KDC first (it exports nas.keytab); realm/server_fqdn
-  # must match in both apps and are immutable once provisioned. Kerberos
-  # is the only SMB auth unless ntlm_auth is explicitly relaxed for
-  # clients without a TGT (iOS Files.app, non-joined Windows).
+  # Long-running examples (disabled): the Heimdal KDC is the realm
+  # authority, LDAP is the identity台帳, samba is standalone (no AD DC).
+  # Params are validated against the declarations (fixed listen surface,
+  # user, share template). Start/enable LDAP, then Heimdal (exports
+  # nas.keytab), then samba; realm/suffix/fqdn must match and are
+  # immutable once provisioned. Kerberos is the only SMB auth unless
+  # ntlm_auth is explicitly relaxed for clients without a TGT.
+  - name: ldap
+    image: ghcr.io/chalharu/dxp4800-ldap@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    enabled: false
+    params:
+      realm: HOME.ARPA
+      suffix: dc=home,dc=arpa
+      server_fqdn: nas.home.arpa
+      alt_fqdn: ldap.home.arpa
+      listen: loopback
+      tls_source: site-ca
+      state_host_path: /mnt/tank/appdata/ldap
+      ca_host_dir: /mnt/tank/appdata/ldap-ca
+      heimdal_state_host_path: /mnt/tank/appdata/heimdal
+      le_host_dir: /mnt/tank/appdata/tls-le
+    secrets_ref: secrets/samba.sops.yaml
+  - name: heimdal
+    image: ghcr.io/chalharu/dxp4800-heimdal@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    enabled: false
+    params:
+      realm: HOME.ARPA
+      suffix: dc=home,dc=arpa
+      server_fqdn: nas.home.arpa
+      state_host_path: /mnt/tank/appdata/heimdal
+      keytab_host_dir: /mnt/tank/appdata/krb5
+      ca_host_dir: /mnt/tank/appdata/ldap-ca
+    secrets_ref: secrets/samba.sops.yaml
+  - name: lego
+    image: ghcr.io/chalharu/dxp4800-lego@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    enabled: false
+    params:
+      primary_fqdn: nas.home.arpa
+      short_host: nas
+      dns_zone: home.arpa
+      services: [ldap]
+      acme_email: admin@home.arpa
+      acme_server: https://acme-v02.api.letsencrypt.org/directory
+      state_host_path: /mnt/tank/appdata/lego
+      output_host_dir: /mnt/tank/appdata/tls-le
+    secrets_ref: secrets/lego.sops.yaml
   - name: kdc
     image: ghcr.io/chalharu/dxp4800-kdc@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: false
@@ -115,9 +153,11 @@ apps:
       ntlm_auth: disabled
       state_host_path: /mnt/tank/appdata/samba
       keytab_host_dir: /mnt/tank/appdata/krb5
-      share_host_path: /mnt/tank/share
-      share_guest_path: /mnt/share
-      share_users: "@share-users"
+      public_host_path: /mnt/tank/share
+      public_guest_path: /mnt/share
+      public_users: "@share-users"
+      private_host_path: /mnt/tank/private
+      private_guest_path: /mnt/private
       tm_host_path: /mnt/tank/timemachine
       tm_guest_path: /mnt/timemachine
       tm_user: tm-user

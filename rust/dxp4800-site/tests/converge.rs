@@ -4743,9 +4743,11 @@ fn samba_renders_smb_conf() {
             "keytab_host_dir": "/mnt/tank/appdata/krb5",
             "ntlm_auth": "disabled",
             "state_host_path": "/mnt/tank/appdata/samba",
-            "share_host_path": "/mnt/tank/share",
-            "share_guest_path": "/mnt/share",
-            "share_users": "@share-users",
+            "public_host_path": "/mnt/tank/share",
+            "private_host_path": "/mnt/tank/private",
+            "private_guest_path": "/mnt/private",
+            "public_guest_path": "/mnt/share",
+            "public_users": "@share-users",
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -4757,9 +4759,14 @@ fn samba_renders_smb_conf() {
     let gen_name = read_link(&fx.system);
     let body = std::fs::read_to_string(fx.system.join(&gen_name).join("samba/dxp4800-shares.conf"))
         .unwrap();
-    assert!(body.contains("[share]"), "{body}");
+    assert!(body.contains("[Public]"), "{body}");
     assert!(body.contains("path = /mnt/share"), "{body}");
     assert!(body.contains("valid users = @share-users"), "{body}");
+    assert!(body.contains("[Private]"), "{body}");
+    assert!(body.contains("path = /mnt/private/%U"), "{body}");
+    assert!(body.contains("valid users = %U"), "{body}");
+    assert!(body.contains("guest ok = no"), "{body}");
+    assert!(body.contains("[TimeMachine]"), "{body}");
     assert!(body.contains("fruit:time machine = yes"), "{body}");
     assert!(!body.contains("@SMB_"), "{body}");
     let quad = std::fs::read_to_string(
@@ -4840,9 +4847,11 @@ fn ntlm_opt_in_is_explicit_in_receipt() {
             "keytab_host_dir": "/mnt/tank/appdata/krb5",
             "ntlm_auth": "ntlmv2-only",
             "state_host_path": "/mnt/tank/appdata/samba",
-            "share_host_path": "/mnt/tank/share",
-            "share_guest_path": "/mnt/share",
-            "share_users": "@share-users",
+            "public_host_path": "/mnt/tank/share",
+            "private_host_path": "/mnt/tank/private",
+            "private_guest_path": "/mnt/private",
+            "public_guest_path": "/mnt/share",
+            "public_users": "@share-users",
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -4895,9 +4904,11 @@ fn ntlm_opt_in_reaches_the_normal_notify_route() {
             "keytab_host_dir": "/mnt/tank/appdata/krb5",
             "ntlm_auth": "ntlmv2-only",
             "state_host_path": "/mnt/tank/appdata/samba",
-            "share_host_path": "/mnt/tank/share",
-            "share_guest_path": "/mnt/share",
-            "share_users": "@share-users",
+            "public_host_path": "/mnt/tank/share",
+            "private_host_path": "/mnt/tank/private",
+            "private_guest_path": "/mnt/private",
+            "public_guest_path": "/mnt/share",
+            "public_users": "@share-users",
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -4949,9 +4960,11 @@ fn ntlm_opt_in_does_not_resend_on_no_change() {
             "keytab_host_dir": "/mnt/tank/appdata/krb5",
             "ntlm_auth": "ntlmv2-only",
             "state_host_path": "/mnt/tank/appdata/samba",
-            "share_host_path": "/mnt/tank/share",
-            "share_guest_path": "/mnt/share",
-            "share_users": "@share-users",
+            "public_host_path": "/mnt/tank/share",
+            "private_host_path": "/mnt/tank/private",
+            "private_guest_path": "/mnt/private",
+            "public_guest_path": "/mnt/share",
+            "public_users": "@share-users",
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -5006,9 +5019,11 @@ fn ntlm_disabled_sends_no_opt_in_mail() {
             "keytab_host_dir": "/mnt/tank/appdata/krb5",
             "ntlm_auth": "disabled",
             "state_host_path": "/mnt/tank/appdata/samba",
-            "share_host_path": "/mnt/tank/share",
-            "share_guest_path": "/mnt/share",
-            "share_users": "@share-users",
+            "public_host_path": "/mnt/tank/share",
+            "private_host_path": "/mnt/tank/private",
+            "private_guest_path": "/mnt/private",
+            "public_guest_path": "/mnt/share",
+            "public_users": "@share-users",
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -5056,9 +5071,11 @@ fn ntlm_opt_out_to_disabled_sends_no_enable_mail() {
             "keytab_host_dir": "/mnt/tank/appdata/krb5",
             "ntlm_auth": "ntlmv2-only",
             "state_host_path": "/mnt/tank/appdata/samba",
-            "share_host_path": "/mnt/tank/share",
-            "share_guest_path": "/mnt/share",
-            "share_users": "@share-users",
+            "public_host_path": "/mnt/tank/share",
+            "private_host_path": "/mnt/tank/private",
+            "private_guest_path": "/mnt/private",
+            "public_guest_path": "/mnt/share",
+            "public_users": "@share-users",
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -5122,9 +5139,11 @@ fn ntlm_disable_app_sends_no_enable_mail() {
             "keytab_host_dir": "/mnt/tank/appdata/krb5",
             "ntlm_auth": "ntlmv2-only",
             "state_host_path": "/mnt/tank/appdata/samba",
-            "share_host_path": "/mnt/tank/share",
-            "share_guest_path": "/mnt/share",
-            "share_users": "@share-users",
+            "public_host_path": "/mnt/tank/share",
+            "private_host_path": "/mnt/tank/private",
+            "private_guest_path": "/mnt/private",
+            "public_guest_path": "/mnt/share",
+            "public_users": "@share-users",
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -5454,6 +5473,21 @@ fn samba_secret_is_owned_by_kdc_uid() {
 }
 
 #[test]
+fn ldap_heimdal_secrets_owned_by_service_uids() {
+    // The auth trio renders one owned copy each (per-uid 0600): ldap
+    // reads ldap.env as 1734, heimdal reads heimdal.env as 1735. The
+    // ownership table is the contract (no root-only staging needed to
+    // assert it).
+    for (name, want) in [("samba", 1733), ("ldap", 1734), ("heimdal", 1735)] {
+        let uid = dxp4800_site::generate::APP_SECRET_UID
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, u)| *u);
+        assert_eq!(uid, Some(want), "{name} secret must be owned by uid {want}");
+    }
+}
+
+#[test]
 fn ntlm_failed_send_resends_on_next_run() {
     // Review5 item-4: a FAILED dedicated send must be retried on the next
     // run even with no changes; success clears the retry marker.
@@ -5487,9 +5521,11 @@ fn ntlm_failed_send_resends_on_next_run() {
             "keytab_host_dir": "/mnt/tank/appdata/krb5",
             "ntlm_auth": "ntlmv2-only",
             "state_host_path": "/mnt/tank/appdata/samba",
-            "share_host_path": "/mnt/tank/share",
-            "share_guest_path": "/mnt/share",
-            "share_users": "@share-users",
+            "public_host_path": "/mnt/tank/share",
+            "private_host_path": "/mnt/tank/private",
+            "private_guest_path": "/mnt/private",
+            "public_guest_path": "/mnt/share",
+            "public_users": "@share-users",
             "tm_host_path": "/mnt/tank/timemachine",
             "tm_guest_path": "/mnt/timemachine",
             "tm_user": "tm-user",
@@ -5915,4 +5951,321 @@ fn timer_probe_rc4_skips() {
         .expect_err("static rc-4 must be loud");
     assert!(err.contains("monthly-report.timer"), "{err}");
     write_stub(&fx.bin.join("timedatectl"), "echo \"Asia/Tokyo\"\n");
+}
+
+fn auth_trio_doc() -> Value {
+    let mut doc = base_doc();
+    let apps = doc["apps"].as_array_mut().unwrap();
+    apps.push(json!({
+        "name": "ldap",
+        "image": format!("ghcr.io/chalharu/dxp4800-ldap@sha256:{DIGEST_A}"),
+        "enabled": true,
+        "secrets_ref": "secrets/samba.sops.yaml",
+        "params": {
+            "realm": "HOME.ARPA",
+            "suffix": "dc=home,dc=arpa",
+            "server_fqdn": "nas.home.arpa",
+            "state_host_path": "/mnt/tank/appdata/ldap",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+            "heimdal_state_host_path": "/mnt/tank/appdata/heimdal",
+        },
+    }));
+    apps.push(json!({
+        "name": "heimdal",
+        "image": format!("ghcr.io/chalharu/dxp4800-heimdal@sha256:{DIGEST_B}"),
+        "enabled": true,
+        "secrets_ref": "secrets/samba.sops.yaml",
+        "params": {
+            "realm": "HOME.ARPA",
+            "suffix": "dc=home,dc=arpa",
+            "server_fqdn": "nas.home.arpa",
+            "state_host_path": "/mnt/tank/appdata/heimdal",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+        },
+    }));
+    apps.push(json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{DIGEST_A}"),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA",
+            "domain": "HOME",
+            "server_fqdn": "nas.home.arpa",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ntlm_auth": "disabled",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "public_host_path": "/mnt/tank/share",
+            "private_host_path": "/mnt/tank/private",
+            "private_guest_path": "/mnt/private",
+            "public_guest_path": "/mnt/share",
+            "public_users": "@share-users",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user",
+            "tm_max_size": "1024G",
+        },
+    }));
+    doc
+}
+
+#[test]
+fn ldap_heimdal_render_quadlets_and_requires_mounts() {
+    // The auth trio renders service quadlets with declaration-fixed
+    // volumes and fail-closed mount ordering (no start-before-mount).
+    // Staging chowns to service uids: root-only, like the borg/kdc
+    // ownership cells (non-root runs assert the plan, not the files).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let euid_root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false);
+    if !euid_root {
+        return;
+    }
+    let fx = Fixture::new();
+    std::fs::write(fx.user.join("secrets/samba.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let doc = auth_trio_doc();
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen_name = read_link(&fx.system);
+    for app in ["ldap", "heimdal", "samba"] {
+        let quad = std::fs::read_to_string(
+            fx.system
+                .join(&gen_name)
+                .join(format!("quadlets/dxp4800-app-{app}.container")),
+        )
+        .unwrap_or_else(|_| panic!("{app} quadlet missing"));
+        assert!(
+            quad.contains("DropCapability=ALL"),
+            "{app} must drop all caps:\n{quad}"
+        );
+        assert!(
+            quad.contains("RequiresMountsFor="),
+            "{app} must order mounts:\n{quad}"
+        );
+    }
+    let samba = std::fs::read_to_string(
+        fx.system
+            .join(&gen_name)
+            .join("quadlets/dxp4800-app-samba.container"),
+    )
+    .unwrap();
+    for want in [
+        "/mnt/tank/share",
+        "/mnt/tank/private",
+        "/mnt/tank/appdata/samba",
+    ] {
+        assert!(samba.contains(want), "samba must order {want}:\n{samba}");
+    }
+    let ldap = std::fs::read_to_string(
+        fx.system
+            .join(&gen_name)
+            .join("quadlets/dxp4800-app-ldap.container"),
+    )
+    .unwrap();
+    for want in [
+        "/mnt/tank/appdata/ldap",
+        "/mnt/tank/appdata/ldap-ca",
+        "/mnt/tank/appdata/heimdal",
+        "/mnt/tank/appdata/tls-le",
+    ] {
+        assert!(ldap.contains(want), "ldap must order {want}:\n{ldap}");
+    }
+    let heimdal = std::fs::read_to_string(
+        fx.system
+            .join(&gen_name)
+            .join("quadlets/dxp4800-app-heimdal.container"),
+    )
+    .unwrap();
+    for want in [
+        "/mnt/tank/appdata/heimdal",
+        "/mnt/tank/appdata/krb5",
+        "/mnt/tank/appdata/ldap-ca",
+    ] {
+        assert!(
+            heimdal.contains(want),
+            "heimdal must order {want}:\n{heimdal}"
+        );
+    }
+    // The directory and the KDC bind ldaps://<fqdn>/ with demand
+    // verification while slapd listens on loopback only: the FQDN is
+    // pinned to loopback declaratively (entrypoints cannot rely on
+    // writing /etc/hosts as non-root).
+    for (app, quad) in [("ldap", &ldap), ("heimdal", &heimdal)] {
+        assert!(
+            quad.contains("Hosts=nas.home.arpa=127.0.0.1"),
+            "{app} must pin the FQDN to loopback:\n{quad}"
+        );
+    }
+    assert!(
+        !samba.contains("Hosts="),
+        "samba needs no FQDN pinning (its krb5.conf points at 127.0.0.1):\n{samba}"
+    );
+}
+
+#[test]
+fn auth_trio_realm_mismatch_fails_closed() {
+    // Split-brain realms must fail at converge, not at 3am with half
+    // the clients on the wrong KDC.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = auth_trio_doc();
+    if let Some(a) = doc["apps"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|a| a["name"] == "samba")
+    {
+        a["params"]["realm"] = json!("OTHER.REALM");
+    }
+    let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(code, 0, "realm mismatch must fail");
+    assert!(
+        stderr.contains("realm mismatch"),
+        "want the realm coherence error: {stderr}"
+    );
+}
+
+#[test]
+fn auth_trio_suffix_mismatch_fails_closed() {
+    // Directory and KDC must share one suffix: principals the KDC
+    // cannot find are an outage, not a warning.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = auth_trio_doc();
+    if let Some(a) = doc["apps"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|a| a["name"] == "heimdal")
+    {
+        a["params"]["suffix"] = json!("dc=other,dc=arpa");
+    }
+    let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(code, 0, "suffix mismatch must fail");
+    assert!(
+        stderr.contains("suffix mismatch"),
+        "want the suffix coherence error: {stderr}"
+    );
+}
+
+#[test]
+fn ldap_without_secrets_fails_closed() {
+    // No admin credential, no directory: the rootdn cannot be empty.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = auth_trio_doc();
+    doc["apps"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|a| a["name"] != "heimdal" && a["name"] != "samba");
+    doc["apps"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .for_each(|a| {
+            a.as_object_mut().unwrap().remove("secrets_ref");
+        });
+    let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(code, 0, "ldap without secrets must fail");
+    assert!(
+        stderr.contains("secrets/ldap.env"),
+        "want the missing-material error: {stderr}"
+    );
+}
+
+#[test]
+fn heimdal_without_secrets_fails_closed() {
+    // No account material, no realm: serving an empty KDC is refused.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = auth_trio_doc();
+    doc["apps"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|a| a["name"] != "ldap" && a["name"] != "samba");
+    doc["apps"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .for_each(|a| {
+            a.as_object_mut().unwrap().remove("secrets_ref");
+        });
+    let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(code, 0, "heimdal without secrets must fail");
+    assert!(
+        stderr.contains("heimdal"),
+        "want the missing-material error: {stderr}"
+    );
+}
+
+#[test]
+fn auth_trio_secrets_divergence_fails_closed() {
+    // One sops file for the trio: divergent copies are a split-brain
+    // rotation waiting to happen.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    std::fs::write(fx.bin.join("sops"), "#!/usr/bin/env bash\nfor a in \"$@\"; do\n  case \"$a\" in\n    *samba.sops.yaml) printf 'ACCOUNT_a=x\\n' ;;\n    *ldap.sops.yaml) printf 'ACCOUNT_b=y\\n' ;;\n    *) printf 'ACCOUNT_a=x\\n' ;;\n  esac\ndone\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut doc = auth_trio_doc();
+    for app in doc["apps"].as_array_mut().unwrap() {
+        if app["name"] == "ldap" {
+            app["secrets_ref"] = json!("secrets/ldap.sops.yaml");
+        } else if app["name"] == "samba" || app["name"] == "heimdal" {
+            app["secrets_ref"] = json!("secrets/samba.sops.yaml");
+        }
+    }
+    std::fs::write(fx.user.join("secrets/samba.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    std::fs::write(fx.user.join("secrets/ldap.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(code, 0, "divergent trio secrets must fail");
+    assert!(
+        stderr.contains("divergence"),
+        "want the divergence error: {stderr}"
+    );
+}
+
+#[test]
+fn ldap_dotdot_param_fails_closed() {
+    // Range injection through directory paths: no parent escapes.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = auth_trio_doc();
+    if let Some(a) = doc["apps"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|a| a["name"] == "ldap")
+    {
+        a["params"]["state_host_path"] = json!("/mnt/tank/../../etc");
+    }
+    let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(code, 0, "dotdot path must fail");
+    assert!(stderr.contains(".."), "want the traversal error: {stderr}");
+}
+
+#[test]
+fn ldap_unknown_param_fails_closed() {
+    // Out-of-contract params never reach the renderer: declaration-fixed
+    // means declaration-fixed.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = auth_trio_doc();
+    if let Some(a) = doc["apps"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|a| a["name"] == "ldap")
+    {
+        a["params"]["devices"] = json!(["/dev/sda"]);
+    }
+    let (code, _, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(code, 0, "unknown param must fail");
+    assert!(
+        stderr.contains("unknown param"),
+        "want the contract error: {stderr}"
+    );
 }

@@ -1,0 +1,132 @@
+# App declaration for the site's Heimdal KDC (Kerberos ticket service).
+#
+# The KDC reads principals from OpenLDAP via hdb-ldap (single entry per
+# person: posix + krb5KDCEntry AUX on the same DN the directory seeds).
+# Passwords flow exclusively through LDAP: the entrypoint writes each
+# ACCOUNT_ password with ldappasswd, smbk5pwd seals the krb5Key values
+# with the master key, and kinit proves the loop. kadmin only provisions
+# the realm, re-keys the service principals and extracts the keytab —
+# it never holds user passwords. (The MIT kdc app cannot do this:
+# smbk5pwd's krb5 mode is Heimdal-only, so the MIT app stays for legacy
+# and new deployments use this one.)
+#
+# Provisioning model (all idempotent, all fail loud):
+#   realm init        kadmin init with structural-object=account (system
+#                     principals only; never user entries)
+#   identity sync     uid/group entries via ldaps (admin bind), service
+#                     identities cifs/host as locked posix entries
+#   password sync     ldappasswd per user (skipped when the stored
+#                     password hash + kvno match — no ticket churn on
+#                     plain restarts; a kvno that moved without a
+#                     secrets change is an out-of-band edit and fails
+#                     loud instead of serving stale keys)
+#   keytab            cifs/host re-keyed + exported only when the shared
+#                     keytab is missing or invalid (re-keying invalidates
+#                     service tickets, so it never happens gratuitously)
+#
+# Reach: port 88 on 127.0.0.1 (host network, loopback clients + LAN
+# clients alike — Kerberos is the LAN protocol). kadmind (749) and
+# kpasswdd (464) are NOT started: administration is kadmin local-only
+# (master key + LDAP) and passwords change via LDAP. The smoke proves
+# both ports stay closed.
+app: heimdal
+version: 7.8-p0
+image: ghcr.io/chalharu/dxp4800-heimdal:7.8-p0
+containerfile: dxp4800-heimdal.Containerfile
+base_pin: base-forky.pin
+# Service: kdc is the long-running process holding dxp4800-app-heimdal.
+model: service
+# Dedicated non-root uid: the realm state (m-key, configs, logs) is owned
+# by this uid; kdc/kadmin/kstash never need uid 0. Port 88 is bound via
+# NET_BIND_SERVICE, not via root. Supplementary group 1734 (the LDAP
+# uid) lets the directory's smbk5pwd read the 0640 m-key — the only
+# cross-uid grant, on a 0750 dataset.
+user: 1735
+# Only the KDC port is privileged; no NET_ADMIN/SYS_ADMIN.
+capabilities_max: [NET_BIND_SERVICE]
+network:
+  allow: [host]
+  default: host
+devices:
+  patterns: []
+volumes:
+  # Realm state: master key (kstash), generated krb5.conf profiles,
+  # LDAP bind secret, iprop log. 0750 on the host OWNED BY 1735:1734
+  # (chown the dataset), snapshotted like any identity volume.
+  - "{{state_host_path}}:/var/lib/heimdal:z"
+  # KDC-exported service keytab (Samba mounts the same host path
+  # read-only). 0644 owned by 1735; the parent dataset is 0700 owned by
+  # 1735 (operator chown) so the mode is restricted by the directory.
+  - "{{keytab_host_dir}}:/keytab:z"
+  # Site CA certificate (LDAP publishes it; demand-verified ldaps bind).
+  - "{{ca_host_dir}}:/etc/ldap-ca:ro"
+  # Account material (ACCOUNT_/UID_/GROUP_/GROUPS_) + LDAP_ADMIN_PASS
+  # (directory admin bind for identity sync + ldappasswd); the same
+  # secrets file the Samba and LDAP apps consume. Readable by uid 1735:
+  # keep the host file at 644 or chown it to 1735.
+  - /run/dxp4800/secrets/heimdal.env:/run/secrets/heimdal.env:ro
+# Host networking: LAN + local clients reach the KDC on 88 directly.
+ports: []
+params:
+  - name: realm
+    type: string
+    default: HOME.ARPA
+    pattern: "^[A-Z0-9][A-Z0-9-]*(\\.[A-Z0-9-]+)+$"
+    description: "Kerberos realm (immutable once provisioned)"
+  - name: suffix
+    type: string
+    default: dc=home,dc=arpa
+    pattern: "^(dc=[a-z0-9-]+)(,dc=[a-z0-9-]+)+$"
+    description: "LDAP suffix holding the principals (must match the LDAP app)"
+  - name: server_fqdn
+    type: string
+    default: nas.home.arpa
+    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+    description: "service FQDN inside the realm (cifs/<fqdn> SPN; ldaps bind name)"
+  - name: state_host_path
+    type: string
+    default: /mnt/tank/appdata/heimdal
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host path of the realm state incl. master key (ZFS dataset with snapshots; 0750 uid 1735 gid 1734)"
+  - name: keytab_host_dir
+    type: string
+    default: /mnt/tank/appdata/krb5
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host directory shared with the Samba app (KDC writes /keytab/nas.keytab)"
+  - name: ca_host_dir
+    type: string
+    default: /mnt/tank/appdata/ldap-ca
+    pattern: "^/mnt/[A-Za-z0-9_./-]+$"
+    description: "host directory where LDAP publishes the site CA (mounted read-only)"
+# Build-time proof: throwaway LDAP + realm init + identity sync +
+# ldappasswd -> kinit read-back + service keytab ext + negatives (no
+# secrets, zero accounts, out-of-band drift, closed 749/464).
+# Destructive, so the entrypoint requires DXP4800_HEIMDAL_SMOKE=1 and
+# an external directory (the pod smoke wires one).
+smoke:
+  run: "--smoke"
+  expect: "SMOKE-OK"
+# Liveness is the Quadlet unit (Restart=always) + build-time smoke; every
+# Kerberos observable needs a principal and a password.
+healthcheck: none
+privileges:
+  - grant: host network KDC port 88
+    reason: LAN and local clients reach the KDC without port translation
+  - grant: capability NET_BIND_SERVICE
+    reason: bind port 88 below 1024
+  - grant: the realm state volume (master key + generated profiles + logs)
+    reason: the Kerberos identity; 0750 1735:1734 on the host, snapshotted, never rendered by converge
+  - grant: the shared keytab directory (write)
+    reason: the KDC exports nas.keytab there; Samba mounts the same path read-only
+  - grant: the site CA directory (read-only)
+    reason: demand-verified ldaps bind to the directory
+scan_waivers:
+  # Time-boxed base-image 0-day (disclosed 2026-12-16, mid-PR): CVE-2026-150246
+  # (DSA-6714-1) is a shadow-utils LPE needing AccountsService plus a local
+  # attacker steering a privileged account-tool call plus a symlink race.
+  # This image runs no AccountsService, has no local users, and its
+  # privileged account-tool calls (if any) consume operator secrets only.
+  # REMOVE when the base carries the fix (trixie 1:4.17.5-0+deb13u1 at the
+  # next base-pin bump; forky still 1:4.20.4-1 vulnerable, fixed in sid).
+  - rule: CVE-2026-150246
+    reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."

@@ -1,0 +1,13 @@
+# CI-only ACME test-server pins (Pebble E2E, review-3).
+#
+# These images run ONLY inside the pebble-e2e CI job (throwaway pod,
+# no published ports). They are NEVER shipped in host/app images and
+# never run on the site: the site talks to Let's Encrypt production.
+# Pinned by digest (GHCR manifest digests resolved 2026-12-16 for
+# pebble v2.10.3; the challtestsrv ships in the same release).
+# Pebble is volatile by design (state dropped between invocations,
+# issuance keys randomized) — see the Pebble README "NOT INTENDED
+# FOR PRODUCTION USE" guardrail.
+PEBBLE_IMAGE=ghcr.io/letsencrypt/pebble@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+CHALLTESTSRV_IMAGE=ghcr.io/letsencrypt/pebble-challtestsrv@sha256:0152c8cb506e2ecba2900ed47d23932e27e3e6575a7d2c8ef93c7719ee3dea4c
+PEBBLE_VERSION=2.10.3

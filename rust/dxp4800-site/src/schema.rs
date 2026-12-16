@@ -13,7 +13,17 @@ use std::collections::HashSet;
 
 pub const SCHEMA_VERSION: u64 = 1;
 
-pub const KNOWN_APPS: &[&str] = &["smart", "iscsi", "borg", "samba", "kdc", "versitygw"];
+pub const KNOWN_APPS: &[&str] = &[
+    "smart",
+    "iscsi",
+    "borg",
+    "samba",
+    "kdc",
+    "versitygw",
+    "ldap",
+    "heimdal",
+    "lego",
+];
 pub const KNOWN_NETWORKS: &[&str] = &["none", "host", "pasta"];
 pub const ZERO_DIGEST: &str =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
@@ -373,6 +383,62 @@ fn validate_apps(apps: &Value, errors: &mut Vec<String>) {
             if name == Some("smart") {
                 errors.push(format!("{wh}.secrets_ref: smart takes no secrets (thresholds live under maintenance.smart)"));
             }
+        }
+    }
+    // Cross-app identity coherence (fail closed at converge, not at 3am
+    // with a realm/suffix split-brain): the auth trio must agree on the
+    // realm, and ldap/heimdal must share the directory suffix.
+    {
+        let enabled_param = |app: &str, key: &str| -> Option<String> {
+            list.iter()
+                .filter_map(|a| a.as_object())
+                .find(|m| {
+                    m.get("name").and_then(Value::as_str) == Some(app)
+                        && m.get("enabled") == Some(&Value::Bool(true))
+                })
+                .and_then(|m| m.get("params"))
+                .and_then(|p| p.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let realms: Vec<(&str, Option<String>)> = ["ldap", "heimdal", "samba"]
+            .iter()
+            .map(|a| (*a, enabled_param(a, "realm")))
+            .collect();
+        let present: Vec<(&str, String)> = realms
+            .iter()
+            .filter_map(|(a, r)| r.clone().map(|v| (*a, v)))
+            .collect();
+        for w in present.windows(2) {
+            if w[0].1 != w[1].1 {
+                errors.push(format!(
+                    "apps: realm mismatch ({}={:?} vs {}={:?}; the auth trio must share one realm)",
+                    w[0].0, w[0].1, w[1].0, w[1].1
+                ));
+            }
+        }
+        match (enabled_param("ldap", "suffix"), enabled_param("heimdal", "suffix")) {
+            (Some(l), Some(h)) if l != h => errors.push(format!(
+                "apps: suffix mismatch (ldap={l:?} vs heimdal={h:?}; directory and KDC must share one suffix)"
+            )),
+            _ => {}
+        }
+        // MIT kdc is legacy (alpha.15.1): it must never serve
+        // alongside the Heimdal KDC (split-brain realm). New
+        // deployments use heimdal; alpha.16 removes the kdc app.
+        let kdc_on = list.iter().filter_map(|a| a.as_object()).any(|m| {
+            m.get("name").and_then(Value::as_str) == Some("kdc")
+                && m.get("enabled") == Some(&Value::Bool(true))
+        });
+        let heimdal_on = list.iter().filter_map(|a| a.as_object()).any(|m| {
+            m.get("name").and_then(Value::as_str) == Some("heimdal")
+                && m.get("enabled") == Some(&Value::Bool(true))
+        });
+        if kdc_on && heimdal_on {
+            errors.push(
+                "apps: kdc (MIT legacy) must not be enabled together with heimdal (split-brain realm; use heimdal, removal in alpha.16)"
+                    .to_string(),
+            );
         }
     }
 }
