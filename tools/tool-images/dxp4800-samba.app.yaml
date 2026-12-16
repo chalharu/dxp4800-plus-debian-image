@@ -107,12 +107,14 @@ params:
     type: string
     default: dc=home,dc=arpa
     pattern: "^(dc=[a-z0-9-]+)(,dc=[a-z0-9-]+)+$"
-    description: "LDAP suffix holding people/groups (must match the ldap/heimdal apps; reader base DN)"
+    description: "LDAP suffix holding people/groups
+      (must match the ldap/heimdal apps; reader base DN)"
   - name: ca_host_dir
     type: string
     default: /mnt/tank/appdata/ldap-ca
     pattern: "^/mnt/[A-Za-z0-9_./-]+$"
-    description: "host directory where LDAP publishes the site CA (mounted read-only for the demand-verified ldaps bind)"
+    description: "host directory where LDAP publishes the site CA
+      (mounted read-only for the demand-verified ldaps bind)"
   - name: public_group
     type: string
     default: share-users
@@ -123,7 +125,9 @@ params:
     default: 60
     min: 10
     max: 3600
-    description: "LDAP->Unix/passdb sync interval in seconds (startup sync is the first iteration; LDAP outage after startup warns and keeps serving)"
+    description: "LDAP->Unix/passdb sync interval in seconds
+      (startup sync is the first iteration;
+      LDAP outage after startup warns and keeps serving)"
   - name: private_host_path
     type: string
     default: /mnt/tank/private
@@ -148,7 +152,8 @@ params:
     type: string
     default: tm-user
     pattern: "^[a-z_][a-z0-9_-]{0,31}$"
-    description: "LDAP person allowed on the Time Machine share (must exist in ou=people; added with ldapadd like any natural person)"
+    description: "LDAP person allowed on the Time Machine share
+      (must exist in ou=people; added with ldapadd like any natural person)"
   - name: tm_max_size
     type: string
     default: 1024G
