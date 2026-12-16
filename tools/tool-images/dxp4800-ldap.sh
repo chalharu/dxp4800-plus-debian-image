@@ -561,7 +561,11 @@ run_ldap() {
     # ldaps read-back over the FQDN (demand verification with hostname
     # check — the same URL the KDC binds; the Quadlet Hosts= line and
     # the pod --add-host point it at loopback). The failover name gets
-    # the same read-back when declared.
+    # the same read-back when declared. Trust the published site CA
+    # (never fall back to system roots for the site-generated CA).
+    export LDAPCONF="${STATE_DIR}/ldap.conf"
+    printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${CA_PUB_FILE}" >"${LDAPCONF}"
+    chmod 644 "${LDAPCONF}"
     ldap_wait "ldaps://${server_fqdn}:${LDAPS_PORT}/"
     if [[ -n "${alt_fqdn}" && "${alt_fqdn}" != "${server_fqdn}" ]]; then
         log "failover name ${alt_fqdn} declared (SAN-proven at provision)"
