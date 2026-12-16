@@ -267,9 +267,14 @@ EOF
     else
         # Heal legacy/hand-made entries: the krb AUX classes must be
         # present or smbk5pwd skips the key sync silently.
-        local missing=""
+        local missing="" _oc_out
         for oc in krb5Principal krb5KDCEntry; do
-            ldap_get -b "${dn}" -s base objectClass 2>/dev/null | grep -qx "objectClass: ${oc}" || missing="${missing} ${oc}"
+            # Capture-then-grep (never producer | grep -q): pipefail
+            # would race the producer's SIGPIPE exit otherwise.
+            _oc_out="$(ldap_get -b "${dn}" -s base objectClass 2>/dev/null || true)"
+            if ! grep -qx "objectClass: ${oc}" <<<"${_oc_out}"; then
+                missing="${missing} ${oc}"
+            fi
         done
         if [[ -n "${missing}" ]]; then
             ldapmodify -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "$(ldap_uri)" <<EOF >/dev/null \
@@ -410,9 +415,13 @@ sync_all_passwords() {
 keytab_ok() {
     # Heimdal klist has no -k (that is MIT syntax): read keytabs with
     # ktutil (Vno/Type/Principal table, same greppable shape).
+    # Capture-then-grep (never producer | grep -q): pipefail would race
+    # the producer's SIGPIPE exit otherwise.
     [[ -s "${KEYTAB}" ]] || return 1
-    ktutil.heimdal -k "${KEYTAB}" list 2>/dev/null | grep -q "cifs/${server_fqdn}@${realm}" || return 1
-    ktutil.heimdal -k "${KEYTAB}" list 2>/dev/null | grep -q "host/${server_fqdn}@${realm}" || return 1
+    local _klist_out
+    _klist_out="$(ktutil.heimdal -k "${KEYTAB}" list 2>&1 || true)"
+    grep -q "cifs/${server_fqdn}@${realm}" <<<"${_klist_out}" || return 1
+    grep -q "host/${server_fqdn}@${realm}" <<<"${_klist_out}" || return 1
     return 0
 }
 
@@ -494,7 +503,7 @@ run_heimdal() {
     local kdc_pid=$!
     local ok=0
     for _ in $(seq 1 30); do
-        if (exec 3<>/dev/tcp/127.0.0.1/${KDC_PORT}) 2>/dev/null; then
+        if (exec 3<>"/dev/tcp/127.0.0.1/${KDC_PORT}") 2>/dev/null; then
             exec 3<&- 3>&-
             ok=1
             break
@@ -516,7 +525,7 @@ run_heimdal() {
     log "kinit liveness proven for ${first}@${realm}"
     while true; do
         sleep 60
-        if ! (exec 3<>/dev/tcp/127.0.0.1/${KDC_PORT}) 2>/dev/null; then
+        if ! (exec 3<>"/dev/tcp/127.0.0.1/${KDC_PORT}") 2>/dev/null; then
             die "kdc stopped answering :${KDC_PORT} (failing loud for restart)"
         fi
         exec 3<&- 3>&-
@@ -590,7 +599,7 @@ EOF
     local kdc_pid=$!
     local ok=0
     for _ in $(seq 1 30); do
-        if (exec 3<>/dev/tcp/127.0.0.1/${KDC_PORT}) 2>/dev/null; then
+        if (exec 3<>"/dev/tcp/127.0.0.1/${KDC_PORT}") 2>/dev/null; then
             exec 3<&- 3>&-
             ok=1
             break

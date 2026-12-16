@@ -136,7 +136,9 @@ kstash_mkey() {
     _owner="$(stat -c '%u:%g:%a' "${_statedir}/m-key" 2>/dev/null || echo '?')"
     [[ "${_owner}" == "1735:1734:640" ]] \
         || { echo "error: m-key is ${_owner} (want production 1735:1734:640)" >&2; return 1; }
-    if ! strings "${_statedir}/m-key" 2>/dev/null | grep -qF "${_realm}"; then
+    local _mkey_strings
+    _mkey_strings="$(strings "${_statedir}/m-key" 2>/dev/null || true)"
+    if ! grep -qF "${_realm}" <<<"${_mkey_strings}"; then
         echo "error: m-key does not embed realm ${_realm} (kstash ran without realm config?)" >&2
         return 1
     fi

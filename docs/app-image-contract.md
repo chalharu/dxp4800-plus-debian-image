@@ -137,7 +137,7 @@ Per-app params (alpha.13):
   share, all natural persons), `private_host_path` /
   `private_guest_path` (the Private base; per-user `%U` dirs enforced
   0700 by the entrypoint), `tm_host_path` + `tm_guest_path` + `tm_user`
-  + `tm_max_size` (pattern `^[0-9]+[GMKT]$`, the TimeMachine share).
+  and `tm_max_size` (pattern `^[0-9]+[GMKT]$`, the TimeMachine share).
   Guest paths, the SMB listen surface, the user and the share template
   are fixed. Accounts arrive via `secrets_ref`; the decrypted file is
   mounted read-only and parsed by the entrypoint (dashed usernames
@@ -218,7 +218,8 @@ The converger renders ONLY from declaration + validated site params:
   app (built or stub); tags are `<upstream>-p<patch>` for
   built images (`smart 7.4-p0`, `iscsi 2.1.53-p0`, `borg 1.4.0-p0`,
   `samba 4.25.3-p1`, `kdc 1.22.3-p0`, `ldap 2.6.14-p0`,
-  `heimdal 7.8-p0`; each tracks its upstream release), and `0.0.0-p0` for declared-only placeholders
+  `heimdal 7.8-p0`; each tracks its upstream release), and `0.0.0-p0`
+  for declared-only placeholders
   (versitygw stub). A rename needs a declaration change (which the
   schema gate pins), never a site edit.
 - Distribution: built images publish to public GHCR via the

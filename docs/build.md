@@ -118,10 +118,9 @@ image with an in-image probe (`smartctl --version`, `borg --version`,
 throwaway LDAP + Heimdal pod and proves kinit + Kerberos-only SMB +
 NTLM refusal + guest refusal + Private/%U isolation + fruit read/write;
 the MIT kdc's `--smoke` proves realm provisioning + kinit + keytab
-read-back; ldap's `--smoke` proves ldappasswd sync + negatives + ldaps
-+ slapcat; heimdal's `--smoke` proves rotation + drift + keytab — no
+read-back; ldap's `--smoke` proves ldappasswd sync, negatives, ldaps,
+and slapcat; heimdal's `--smoke` proves rotation + drift + keytab — no
 network peer beyond loopback), and saves deterministic
-(`gzip -9 -n`) `podman load`-ready tarballs
 `dxp4800-tool-<job>_<version>.tar.gz` with a `SHA256SUMS.tools` covering
 exactly those images.
 
