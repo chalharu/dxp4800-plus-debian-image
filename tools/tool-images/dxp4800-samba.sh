@@ -247,6 +247,10 @@ fetch_ldap_ledger() {
         }' <<<"${_ldif}")"
     while IFS=$'\037' read -r _dn _uid _uidn _gidn _kv _kd _kp _flags; do
         [[ -n "${_dn}" && -n "${_uid}" ]] || continue
+        # Natural persons live at uid=<name>,ou=people,...; skip Heimdal
+        # internal entries (e.g. krb5PrincipalName=default@...,ou=people)
+        # and service identities.
+        [[ "${_dn}" == uid=* ]] || continue
         case "${_uid}" in cifs|host) continue ;; esac
         [[ "${_uid}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] \
             || die "LDAP uid '${_uid}' is not a safe account name"
