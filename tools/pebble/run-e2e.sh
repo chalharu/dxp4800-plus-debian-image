@@ -73,6 +73,7 @@ CNAME_NAME="_acme-challenge.ldap.chalharu.top"
 CNAME_TARGET="txt-delegated.chalharu.top"
 
 PEBBLE_DIR_URL="https://127.0.0.1:14000/dir"
+PEBBLE_MGMT_URL="https://127.0.0.1:15000"
 CHALL_API="http://127.0.0.1:8055"
 RESOLVER="127.0.0.1:8053"
 
@@ -323,6 +324,17 @@ log "P2 proven: Pebble queried all three challenge names (CNAME followed)"
 
 # --- P3: LDAP serves the leaf + restart ------------------------------------------
 log "P3: OpenLDAP serves the issued leaf (tls_source=letsencrypt)"
+# Trust anchor for the verify step: Pebble's per-run root via its
+# management API (documented for exactly this: "verify the complete
+# trust chain ... in end-to-end tests"). Production equivalent: the
+# LE root already present in the system bundle. The chain file alone
+# carries only intermediates, so chain-only verification would fail
+# even for a correct issuance — the bundle models prod correctly.
+pod_exec curl -sS -k -m 10 "${PEBBLE_MGMT_URL}/roots/0" >"${WORK}/pebble-root.pem" \
+    || die "P3: cannot fetch the Pebble test root (management API changed?)"
+openssl x509 -in "${WORK}/pebble-root.pem" -noout -subject >/dev/null \
+    || die "P3: Pebble root is not a valid certificate"
+cat "${WORK}/out/${SVC}/chain.pem" "${WORK}/pebble-root.pem" >"${WORK}/verify-bundle.pem"
 # Master key via the images' kstash (same shape as build-tool-images.sh).
 printf '[libdefaults]\n\tdefault_realm = %s\n' "${REALM}" >"${WORK}/heimdalstate/kstash-krb5.conf"
 "${BUILDER}" run --rm --entrypoint kstash \
@@ -339,6 +351,7 @@ start_ldap() { # $1 = container name
         -v "${WORK}/castate:/ldap-ca" \
         -v "${WORK}/heimdalstate:/heimdal-state:ro" \
         -v "${WORK}/out:/tls-le:ro" \
+        -v "${WORK}/verify-bundle.pem:/e2e/verify-chain.pem:ro" \
         -v "${WORK}/ldap.env:/run/secrets/ldap.env:ro" \
         -e "realm=${REALM}" -e "suffix=${SUFFIX}" \
         -e "server_fqdn=${PRIMARY_FQDN}" -e "alt_fqdn=ldap.${DNS_ZONE}" \
@@ -368,10 +381,11 @@ if (( ok == 0 )); then
 fi
 [[ "${FP_GOT}" == "${FP_WANT}" ]] || die "P3: presented [${FP_GOT}] != issued [${FP_WANT}]"
 log "P3 proven: presented leaf == issued leaf"
-# Demand-verify against the published chain copy.
+# Demand-verify against chain + test root (production: chain +
+# system roots; here the per-run Pebble root stands in for them).
 "${BUILDER}" exec e2e-ldap openssl s_client -connect 127.0.0.1:636 \
-    -verify_return_error -CAfile /ldap-ca/ca-cert.pem </dev/null >/dev/null 2>&1 \
-    || die "P3: presented leaf does not verify against the published chain"
+    -verify_return_error -CAfile /e2e/verify-chain.pem </dev/null >/dev/null 2>&1 \
+    || die "P3: presented leaf does not verify against chain + test root"
 log "P3 proven: leaf verifies against the published chain"
 # minica must not live in the shipped image trust store.
 MINICA_HITS="$("${BUILDER}" exec e2e-ldap sh -c 'grep -rli minica /etc/ssl/certs 2>/dev/null' || true)"
