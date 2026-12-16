@@ -436,7 +436,7 @@ EOF
     # good keytab lacks — exported by the Heimdal side (the samba image
     # has no kadmin to make one itself).
     local wrong_out="" wrong_rc=0
-    wrong_out="$("${BUILDER}" exec "${heimdal_name}" sh -c "ldapadd -x -D 'cn=admin,${suffix}' -w '${pass}' -H 'ldaps://${fqdn}:636/' <<'WRONGEOF' 2>&1 || exit 1
+    wrong_out="$("${BUILDER}" exec -e LDAPCONF=/var/lib/heimdal/ldap.conf "${heimdal_name}" sh -c "ldapadd -x -D 'cn=admin,${suffix}' -w '${pass}' -H 'ldaps://${fqdn}:636/' <<'WRONGEOF' 2>&1 || exit 1
 dn: uid=wrong,ou=people,${suffix}
 objectClass: top
 objectClass: person
@@ -466,14 +466,14 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         echo "error: wrong-identity seed failed (rc=${wrong_rc})" >&2
         return 1
     fi
-    "${BUILDER}" exec "${heimdal_name}" kadmin.heimdal -l passwd --random-key "cifs/wrong.smoke.test@${realm}" >/dev/null 2>&1 \
+    "${BUILDER}" exec -e LDAPCONF=/var/lib/heimdal/ldap.conf -e KRB5_CONFIG=/etc/krb5.conf "${heimdal_name}" kadmin.heimdal -l passwd --random-key "cifs/wrong.smoke.test@${realm}" >/dev/null 2>&1 \
         || { echo "error: Heimdal failed to key the wrong-service identity" >&2; return 1; }
-    "${BUILDER}" exec "${heimdal_name}" kadmin.heimdal -l ext --keytab=/keytab/nas.bad "cifs/wrong.smoke.test@${realm}" >/dev/null 2>&1 \
+    "${BUILDER}" exec -e LDAPCONF=/var/lib/heimdal/ldap.conf -e KRB5_CONFIG=/etc/krb5.conf "${heimdal_name}" kadmin.heimdal -l ext --keytab=/keytab/nas.bad "cifs/wrong.smoke.test@${realm}" >/dev/null 2>&1 \
         || { echo "error: Heimdal failed to export the wrong-service keytab" >&2; return 1; }
     [[ -s "${shared}/nas.bad" ]] || { echo "error: wrong-service keytab missing" >&2; return 1; }
     # Principal-sync proof (production path): the ACCOUNT_ users from
     # heimdal.env must exist as principals before Samba starts.
-    _princs="$("${BUILDER}" exec "${heimdal_name}" kadmin.heimdal -l list 2>&1 || true)"
+    _princs="$("${BUILDER}" exec -e LDAPCONF=/var/lib/heimdal/ldap.conf -e KRB5_CONFIG=/etc/krb5.conf "${heimdal_name}" kadmin.heimdal -l list 2>&1 || true)"
     if ! grep -q "smokeuser@${realm}" <<<"${_princs}"; then
         echo "error: Heimdal did not sync principal smokeuser@${realm} (secrets unreadable?)" >&2
         "${BUILDER}" logs "${heimdal_name}" 2>&1 | tail -20 >&2 || true
