@@ -489,10 +489,9 @@ smoke() {
         || die "smoke: shares conf lacks [privatetest] (orchestrator must mirror the [Private] shape)"
     grep -q 'path = .*/%U' "${SHARES_CONF}" \
         || die "smoke: [privatetest] is not a %U share (must mirror production [Private])"
-    mkdir -p "${PRIV_BASE}/smokeuser" "${PRIV_BASE}/smokeuser2"
-    chown "$(id -u smokeuser):$(id -u smokeuser)" "${PRIV_BASE}/smokeuser"
-    chown "$(id -u smokeuser2):$(id -u smokeuser2)" "${PRIV_BASE}/smokeuser2"
-    chmod 700 "${PRIV_BASE}/smokeuser" "${PRIV_BASE}/smokeuser2"
+    # The run_member path above already created the per-user dirs via
+    # ensure_private_dirs (same code as production); the smoke only
+    # verifies the kernel-enforced 0700 here, never re-chowns.
     [[ "$(stat -c '%a' "${PRIV_BASE}/smokeuser")" == "700" ]] \
         || die "smoke: Private dir is not 0700 (kernel enforcement missing)"
     [[ "$(stat -c '%a' "${PRIV_BASE}/smokeuser2")" == "700" ]] \
