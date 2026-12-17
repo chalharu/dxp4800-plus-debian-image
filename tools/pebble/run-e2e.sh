@@ -699,11 +699,19 @@ chown -R 1736:1736 "${WORK}/estate"
 chmod 600 "${WORK}/estate/.state-sentinel" "${E_ACCT}/${ACME_EMAIL}.key"
 E_SHA_BEFORE="$(sha256sum "${E_ACCT}/${ACME_EMAIL}.key" | cut -d' ' -f1)"
 E_ENV=()
-for item in "${LEGO_BASE_ENV[@]}"; do
-    if [[ "${item}" == "DXP4800_LEGO_ACME_SERVER=${PEBBLE_DIR_URL}" ]]; then
-        continue
+E_IDX=0
+while (( E_IDX < ${#LEGO_BASE_ENV[@]} )); do
+    if [[ "${LEGO_BASE_ENV[$E_IDX]}" == "-e" ]] \
+        && (( E_IDX + 1 < ${#LEGO_BASE_ENV[@]} )); then
+        E_PAIR="${LEGO_BASE_ENV[$((E_IDX + 1))]}"
+        if [[ "${E_PAIR}" != "DXP4800_LEGO_ACME_SERVER=${PEBBLE_DIR_URL}" ]]; then
+            E_ENV+=("-e" "${E_PAIR}")
+        fi
+        E_IDX=$((E_IDX + 2))
+    else
+        E_ENV+=("${LEGO_BASE_ENV[$E_IDX]}")
+        E_IDX=$((E_IDX + 1))
     fi
-    E_ENV+=("${item}")
 done
 E_ENV+=(-e "DXP4800_LEGO_ACME_SERVER=${E_SERVER}")
 for attempt in 1 2; do
@@ -720,8 +728,10 @@ for attempt in 1 2; do
     E_RC=$?
     set -e
     [[ "${E_RC}" -ne 0 ]] || die "E: network failure attempt ${attempt} unexpectedly succeeded"
-    grep -qF "state preserved (error was not accountDoesNotExist)" "${WORK}/e${attempt}.log" \
-        || die "E: attempt ${attempt} did not fail loud with the state-preserved diagnostic"
+    if ! grep -qF "state preserved (error was not accountDoesNotExist)" "${WORK}/e${attempt}.log"; then
+        cat "${WORK}/e${attempt}.log" >&2 || true
+        die "E: attempt ${attempt} did not fail loud with the state-preserved diagnostic"
+    fi
     if grep -qF "removing only unregistered account directory" "${WORK}/e${attempt}.log"; then
         die "E: attempt ${attempt} entered the C removal path"
     fi
