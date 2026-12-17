@@ -11,8 +11,8 @@
 #
 # Certificate shape (per app, separate key):
 #   SAN = <primary_fqdn>, <service>.<short-host>, <service>.<dns_zone>
-#   e.g. nas102.chalharu.top, ldap.nas102.chalharu.top,
-#   ldap.chalharu.top (the failover ldaps name). The nas102 name is
+#   e.g. nas102.example.test, ldap.nas102.example.test,
+#   ldap.example.test (the failover ldaps name). The nas102 name is
 #   shared across services by design (accepted spoofing scope); the
 #   per-service names keep the blast radius explicit.
 # Key type is ECDSA P-384 (lego v5.9+ defaults to EC384; the smoke
@@ -23,14 +23,28 @@
 # Consumers restart on renewal (alpha.15.1: restart-allowed; the
 # receipt records the presented leaf read-back).
 #
+# Propagation checks: production always passes
+# --dns.propagation.disable-rns. System/site resolvers can split-
+# horizon, cache the pre-insert CNAME NXDOMAIN, or lag the CA's view,
+# producing false negatives and stopping valid issuance. The
+# authoritative-NS pre-check (ANS) stays enabled and CA validation is
+# the final gate; the Cloudflare provider ANS window is widened from
+# 120s to 300s (CLOUDFLARE_PROPAGATION_TIMEOUT). The CI-only mock-DNS
+# override still disables both pre-checks.
+#
+# Account state: .account-registered records the ACME server + email
+# (mismatch re-evaluates registration). A key-only state is removed and
+# re-registered once only when lego returns accountDoesNotExist for that
+# server/email; other errors preserve state and fail loud.
+#
 # Cloudflare token: least privilege is a CNAME-delegated
 # _acme-challenge token; a whole-zone token also works. The token
 # lives ONLY in secrets/lego.sops.yaml (sops-encrypted, Private
 # repo) and is mounted ONLY into this container (uid 1736). No other
 # app receives it.
 app: lego
-version: 5.10.3-p0
-image: ghcr.io/chalharu/dxp4800-lego:5.10.3-p0
+version: 5.10.3-p1
+image: ghcr.io/chalharu/dxp4800-lego:5.10.3-p1
 containerfile: dxp4800-lego.Containerfile
 base_pin: base-forky.pin
 # Service: the entrypoint issues missing certificates at start, then
@@ -110,8 +124,8 @@ smoke:
   expect: "SMOKE-OK"
 healthcheck: none
 privileges:
-  - grant: host network outbound HTTPS only (no bound ports)
-    reason: DNS-01 needs Let's Encrypt + Cloudflare APIs; nothing listens
+  - grant: host network outbound HTTPS + DNS queries (no bound ports)
+    reason: DNS-01 needs Let's Encrypt + Cloudflare APIs and DNS pre-checks; nothing listens
   - grant: the lego state volume (accounts + renewal clocks)
     reason: ACME identity; 0700 on the host, snapshotted, never rendered by converge
   - grant: the published bundle directory (write)

@@ -99,9 +99,9 @@ require_site() {
 
 # Expected SAN set, one per line, deduped (review-2 major-2): the
 # triple's source is the declaration itself —
-#   server_fqdn              (e.g. nas102.chalharu.top, the primary)
-#   alt_fqdn                 (e.g. ldap.chalharu.top, the failover)
-#   ldap.<server_fqdn>       (e.g. ldap.nas102.chalharu.top, the
+#   server_fqdn              (e.g. nas102.example.test, the primary)
+#   alt_fqdn                 (e.g. ldap.example.test, the failover)
+#   ldap.<server_fqdn>       (e.g. ldap.nas102.example.test, the
 #                             service.short name the lego app issues)
 # The lego app builds the same triple from primary_fqdn/short_host/
 # dns_zone; the leaf must match this set exactly (no more, no less).

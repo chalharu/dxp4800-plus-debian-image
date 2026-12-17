@@ -9,9 +9,9 @@
 # Per-service SAN triple (separate key each):
 #   <primary_fqdn>, <service>.<short_host>.<parent>, <service>.<dns_zone>
 # where <parent> is dns_zone minus its first label's host part... in
-# practice: primary=nas102.chalharu.top, short_host=nas102,
-# dns_zone=chalharu.top gives ldap.nas102.chalharu.top and
-# ldap.chalharu.top (the failover ldaps name).
+# practice: primary=nas102.example.test, short_host=nas102,
+# dns_zone=example.test gives ldap.nas102.example.test and
+# ldap.example.test (the failover ldaps name).
 #
 # Token model: CLOUDFLARE_DNS_API_TOKEN from the decrypted lego.env.
 # Least privilege is a CNAME-delegated _acme-challenge token; a
@@ -24,6 +24,22 @@
 # validity as due (LE short-lifetime ready). Consumers restart on
 # renewal (alpha.15.1: restart-allowed; receipt records the presented
 # leaf).
+#
+# Propagation checks: production always passes
+# --dns.propagation.disable-rns. The recursive-NS pre-check queries the
+# system/site resolvers, which can split-horizon, negative-cache the
+# pre-insert CNAME lookup, or lag the CA's view, and then stop a valid
+# issuance. The authoritative-NS pre-check (ANS) stays enabled and the
+# CA validation remains the final gate. The Cloudflare provider's ANS
+# wait window is 300s (overriding its 120s default). The CI-only
+# DXP4800_LEGO_DNS_SKIP_PROPAGATION=1 branch disables both pre-checks
+# for mock DNS.
+#
+# Account state: the .account-registered marker records the ACME server
+# + email; a server/email mismatch re-evaluates registration. An
+# interrupted key-only state is healed only for the current server/email
+# when lego reports accountDoesNotExist, then re-registered once; other
+# failures preserve state and fail loud.
 #
 # Modes:
 #   (none)    issue missing bundles, then renew-due loop (24h)
@@ -42,6 +58,8 @@ acme_server="${acme_server:-https://acme-v02.api.letsencrypt.org/directory}"
 STATE_DIR="${DXP4800_LEGO_STATE_DIR:-/var/lib/lego}"
 OUT_DIR="${DXP4800_LEGO_OUT_DIR:-/lego-out}"
 SECRETS_FILE="${DXP4800_LEGO_SECRETS_FILE:-/run/secrets/lego.env}"
+ACCOUNT_MARKER="${STATE_DIR}/.account-registered"
+ACCOUNT_REGISTER_OUTPUT=""
 
 log() { printf 'dxp4800-lego: %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -105,6 +123,98 @@ service_sans() { # $1 = service -> prints 3 SANs, one per line
     printf '%s\n' "${primary_fqdn}" "${svc}.${short_host}.${parent}" "${svc}.${parent}"
 }
 
+account_dir_for_current() {
+    # Same layout lego v5 uses: accounts/<sanitized server host>/<account id>.
+    local host="${acme_server_url#*://}"
+    host="${host%%/*}"
+    host="$(printf '%s' "${host}" | sed 's/[:/\\]/_/g')"
+    local id="${LEGO_EMAIL:-noemail@example.com}"
+    printf '%s/accounts/%s/%s' "${STATE_DIR}" "${host}" "${id}"
+}
+
+account_locally_registered() { # $1 = account dir
+    local acct_json="${1}/account.json"
+    [[ -s "${acct_json}" ]] \
+        && grep -Eq '"registration"[[:space:]]*:[[:space:]]*\{' "${acct_json}" \
+        && grep -Eq '"accountURL"[[:space:]]*:[[:space:]]*"' "${acct_json}"
+}
+
+account_marker_matches_current() {
+    [[ -s "${ACCOUNT_MARKER}" ]] || return 1
+    local m_server="" m_email="" key value
+    while IFS='=' read -r key value; do
+        case "${key}" in
+            server) m_server="${value}" ;;
+            email) m_email="${value}" ;;
+        esac
+    done <"${ACCOUNT_MARKER}"
+    [[ "${m_server}" == "${acme_server_url}" && "${m_email}" == "${LEGO_EMAIL}" ]]
+}
+
+write_account_marker() {
+    local tmp="${ACCOUNT_MARKER}.tmp.$$"
+    printf 'server=%s\nemail=%s\nregistered_at=%s\n' \
+        "${acme_server_url}" "${LEGO_EMAIL}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"${tmp}"
+    chmod 600 "${tmp}"
+    mv -f -- "${tmp}" "${ACCOUNT_MARKER}"
+}
+
+run_account_register() {
+    local out
+    if out="$(lego accounts register --accept-tos \
+        --path "${STATE_DIR}" --server "${acme_server_url}" \
+        --email "${LEGO_EMAIL}" --key-type ec384 2>&1)"; then
+        if [[ -n "${out}" ]]; then printf '%s\n' "${out}" >&2; fi
+        ACCOUNT_REGISTER_OUTPUT="${out}"
+        return 0
+    fi
+    if [[ -n "${out}" ]]; then printf '%s\n' "${out}" >&2; fi
+    ACCOUNT_REGISTER_OUTPUT="${out}"
+    return 1
+}
+
+ensure_account_registered() {
+    local acct_dir err
+    acct_dir="$(account_dir_for_current)"
+
+    if account_marker_matches_current && account_locally_registered "${acct_dir}"; then
+        log "ACME account marker matches ${acme_server_url} / ${LEGO_EMAIL}; skipping registration"
+        return 0
+    fi
+    if [[ -e "${ACCOUNT_MARKER}" ]]; then
+        log "ACME account marker mismatched for ${acme_server_url} / ${LEGO_EMAIL}; re-evaluating registration"
+    else
+        log "ACME account marker absent; registering/checking ${LEGO_EMAIL} at ${acme_server_url}"
+    fi
+
+    # A: fresh state registers. B mismatch: lego no-ops for an already
+    # registered local account. D: key + account.json already exist and
+    # are registered server-side (crash before local save/marker), so
+    # lego resolves the existing key and saves its account URL.
+    if run_account_register; then
+        write_account_marker
+        return 0
+    fi
+
+    err="${ACCOUNT_REGISTER_OUTPUT}"
+    if [[ "${err}" != *accountDoesNotExist* ]]; then
+        # E: network/TOS/rate-limit/etc. Keep every state file and fail
+        # loud; a later retry must not fall into the C removal path.
+        die "account registration failed for ${LEGO_EMAIL} at ${acme_server_url}; state preserved (error was not accountDoesNotExist)"
+    fi
+
+    # C: the key/account.json was created locally but never registered
+    # on this server. Remove ONLY this server/email account directory
+    # (other servers/emails, certificates and the rest of state stay)
+    # and re-register exactly once.
+    log "accountDoesNotExist for ${LEGO_EMAIL} at ${acme_server_url}; removing only unregistered account directory ${acct_dir} (other accounts/certs preserved)"
+    rm -rf -- "${acct_dir}"
+    if ! run_account_register; then
+        die "account registration retry failed after removing unregistered account directory ${acct_dir}"
+    fi
+    write_account_marker
+}
+
 ensure_service() { # $1 = service (issue when missing; renew when due)
     local svc="$1"
     local dir="${OUT_DIR}/${svc}"
@@ -120,10 +230,11 @@ ensure_service() { # $1 = service (issue when missing; renew when due)
     # DXP4800_LEGO_CA_CERT (test trust bundle, exported as
     # LEGO_CA_CERTIFICATES), DXP4800_LEGO_RESOLVERS (test resolvers for
     # --dns.resolvers), DXP4800_LEGO_DNS_SKIP_PROPAGATION=1 (mock DNS
-    # has no NS/SOA apex; CA-side validation stays the real gate) and
+    # has no NS/SOA apex; both client pre-checks off in CI) and
     # DXP4800_LEGO_FORCE_RENEW (CI-only renewal trigger). Production
-    # knows exactly one server (LE), one provider (cloudflare), the
-    # system trust pool, the default resolvers and enabled checks.
+    # knows one server (LE), one provider (cloudflare), the system trust
+    # pool, system DNS, RNS pre-check disabled, ANS pre-check enabled
+    # with a 300s Cloudflare propagation window, and CA validation.
     local dns_provider
     dns_provider="$(dns_provider)"
     local acme_server_url="${DXP4800_LEGO_ACME_SERVER:-${acme_server}}"
@@ -140,12 +251,26 @@ ensure_service() { # $1 = service (issue when missing; renew when due)
             lego_extra+=(--dns.resolvers "${_r}")
         done
     fi
+    if [[ "${dns_provider}" == "cloudflare" ]]; then
+        # Cloudflare provider default is 120s; widen the ANS propagation
+        # window to 300s (observed 120s timeout while other names
+        # validated seconds later). exec provider (CI) is unaffected.
+        export CLOUDFLARE_PROPAGATION_TIMEOUT="${CLOUDFLARE_PROPAGATION_TIMEOUT:-300}"
+    else
+        unset CLOUDFLARE_PROPAGATION_TIMEOUT
+    fi
     if [[ "${DXP4800_LEGO_DNS_SKIP_PROPAGATION:-0}" == "1" ]]; then
         # CI-only (mock DNS has no NS/SOA apex, so lego's own
         # propagation pre-checks could never pass). The real gate is
         # CA-side validation, proven via challtestsrv
-        # dns-request-history. Production keeps both checks enabled.
+        # dns-request-history.
         lego_extra+=(--dns.propagation.disable-ans --dns.propagation.disable-rns)
+    else
+        # Production: disable ONLY the recursive-NS pre-check. System
+        # and site DNS can split-horizon, cache the pre-insert CNAME
+        # NXDOMAIN, or lag the CA's view; ANS stays enabled as the
+        # meaningful pre-check and CA validation remains the final gate.
+        lego_extra+=(--dns.propagation.disable-rns)
     fi
     if [[ "${dns_provider}" == "exec" ]]; then
         [[ -n "${EXEC_PATH:-}" && -x "${EXEC_PATH}" ]] \
@@ -160,19 +285,12 @@ ensure_service() { # $1 = service (issue when missing; renew when due)
         force_args+=(--renew-force --no-random-sleep)
     fi
     # Account registration is explicit in v5: `run` carries no
-    # --accept-tos (that flag lives on `accounts register` only), and
-    # the guides register once, then run. The marker keeps container
-    # restarts (same state dir) from re-registering; wiping the state
-    # dir re-registers from scratch (same rule as every identity
-    # volume in this site).
-    if [[ ! -s "${STATE_DIR}/.account-registered" ]]; then
-        log "registering ACME account for ${svc} (one-time per state dir)"
-        lego accounts register --accept-tos \
-            --path "${STATE_DIR}" --server "${acme_server_url}" \
-            --email "${LEGO_EMAIL}" --key-type ec384 \
-            || die "account registration failed for ${svc}"
-        date -u +%Y-%m-%dT%H:%M:%SZ >"${STATE_DIR}/.account-registered"
-    fi
+    # --accept-tos (that flag lives on `accounts register` only).
+    # ensure_account_registered implements states A-E: marker
+    # match/mismatch, idempotent local re-check, accountDoesNotExist
+    # recovery (only the current server/email directory), and
+    # state-preserving loud failure for every other error.
+    ensure_account_registered
     # lego v5: `run` obtains or renews (there is no `renew`
     # subcommand). ARI (renewalInfo) is consulted by default unless
     # --ari-disable is passed — which this entrypoint never does
