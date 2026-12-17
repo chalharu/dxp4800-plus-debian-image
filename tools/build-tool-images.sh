@@ -315,7 +315,7 @@ smoke_samba_via_heimdal() {
                 -f "${IMG_DIR}/dxp4800-${_app}.Containerfile" "${IMG_DIR}"
         fi
     done
-    local work shared ldapstate heimdalstate castate sambastate pod ldap_name heimdal_name op_pid=""
+    local work shared ldapstate heimdalstate castate sambastate privateguest pod ldap_name heimdal_name op_pid=""
     work="$(mktemp -d)"
     shared="${work}/shared"
     ldapstate="${work}/ldapstate"
@@ -326,8 +326,14 @@ smoke_samba_via_heimdal() {
     # nas102 fresh-volume path (write_smb_conf must init private/passdb
     # before reconcile calls smbpasswd).
     sambastate="${work}/sambastate"
-    mkdir -p "${shared}" "${ldapstate}" "${heimdalstate}" "${castate}" "${sambastate}" "${work}/ctl"
+    # Production-shaped Private volume: private_host_path (/mnt/tank/private)
+    # is only the volume source name and must never be created in the
+    # container; private_guest_path (/mnt/private) is the mounted target
+    # where the entrypoint creates per-user 0700 dirs.
+    privateguest="${work}/privateguest"
+    mkdir -p "${shared}" "${ldapstate}" "${heimdalstate}" "${castate}" "${sambastate}" "${privateguest}" "${work}/ctl"
     chmod 700 "${sambastate}"
+    chmod 755 "${privateguest}"
     # Throwaway pod dirs are world-writable (production uses chown
     # 1734:1734 / 1735:1734 0750 datasets instead). ctl is the request/
     # response directory between the samba smoke and the host-side LDAP
@@ -381,8 +387,8 @@ EOF
 	read only = No
 	valid users = @smoke
 	vfs objects = fruit streams_xattr
-[privatetest]
-	path = /srv/smoke-private/%U
+[Private]
+	path = /mnt/private/%U
 	read only = No
 	valid users = %U
 	guest ok = no
@@ -654,6 +660,7 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         -v "${shared}:/etc/samba/keytab:ro" \
         -v "${castate}:/etc/ldap-ca:ro" \
         -v "${sambastate}:/var/lib/samba" \
+        -v "${privateguest}:/mnt/private" \
         -v "${work}/krb5.conf:/tmp/samba-krb5.conf:ro" \
         -v "${work}/samba.env:/run/secrets/samba.env:ro" \
         -v "${work}/shares.conf:/etc/samba/smoke-shares.conf:ro" \
@@ -666,8 +673,10 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         -e DXP4800_SAMBA_CA_FILE=/etc/ldap-ca/ca-cert.pem \
         -e public_group=smoke -e tm_user=smokeuser -e ldap_sync_interval=10 \
         -e ntlm_auth=disabled -e SMOKE_PASS="${pass}" -e SMOKE_PASS2="${pass2}" \
-        -e private_host_path=/srv/smoke-private \
-        -e DXP4800_SAMBA_PRIVATETEST_BASE=/srv/smoke-private \
+        -e private_host_path=/mnt/tank/private \
+        -e private_guest_path=/mnt/private \
+        -e DXP4800_SAMBA_PRIVATE_BASE=/mnt/private \
+        -e DXP4800_SAMBA_SMOKE_UNUSED_HOST_DIR=/mnt/tank/private \
         -e DXP4800_SAMBA_CONF=/etc/samba/smb.conf \
         -e DXP4800_SAMBA_KEYTAB=/etc/samba/keytab/nas.keytab \
         -e DXP4800_SAMBA_SHARES_CONF=/etc/samba/smoke-shares.conf \
@@ -705,6 +714,30 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         return 1
     fi
     echo "empty-state regression OK: samba pod smoke initialized private/passdb.tdb in an empty state volume"
+    # Host!=guest Private regression read-back on the mounted guest volume:
+    # the entrypoint must create per-user 0700 dirs in private_guest_path
+    # (mounted from privateguest) with LDAP uid:gidNumber ownership, and
+    # must not touch the volume-source-only host path name in-container.
+    for _priv_pair in "smokeuser:3999:3999" "smokeuser2:3997:3990"; do
+        _u="${_priv_pair%%:*}"; _rest="${_priv_pair#*:}"
+        _uid="${_rest%%:*}"; _gid="${_rest##*:}"
+        if [[ ! -d "${privateguest}/${_u}" ]]; then
+            echo "error: host!=guest Private regression: ${privateguest}/${_u} missing on the mounted guest volume" >&2
+            ls -laR "${privateguest}" >&2 || true
+            "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+            rm -rf "${work}"
+            return 1
+        fi
+        _mode="$(stat -c '%a' "${privateguest}/${_u}")"
+        _owner="$(stat -c '%u:%g' "${privateguest}/${_u}")"
+        if [[ "${_mode}" != "700" || "${_owner}" != "${_uid}:${_gid}" ]]; then
+            echo "error: host!=guest Private regression: ${privateguest}/${_u} is ${_mode} ${_owner} (want 700 ${_uid}:${_gid})" >&2
+            "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+            rm -rf "${work}"
+            return 1
+        fi
+    done
+    echo "host!=guest Private regression OK: guest volume initialized per-user 0700 LDAP-owned dirs; host path stayed unused"
     # Negative: the :ro assertion is effective (directory-unit search).
     # The same smoke with the keytab on a writable (non-:ro) mount must
     # FAIL loud instead of silently passing.
@@ -723,8 +756,10 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         -e DXP4800_SAMBA_CA_FILE=/etc/ldap-ca/ca-cert.pem \
         -e public_group=smoke -e tm_user=smokeuser -e ldap_sync_interval=10 \
         -e ntlm_auth=disabled -e SMOKE_PASS="${pass}" -e SMOKE_PASS2="${pass2}" \
-        -e private_host_path=/srv/smoke-private \
-        -e DXP4800_SAMBA_PRIVATETEST_BASE=/srv/smoke-private \
+        -e private_host_path=/mnt/tank/private \
+        -e private_guest_path=/mnt/private \
+        -e DXP4800_SAMBA_PRIVATE_BASE=/mnt/private \
+        -e DXP4800_SAMBA_SMOKE_UNUSED_HOST_DIR=/mnt/tank/private \
         -e DXP4800_SAMBA_CONF=/etc/samba/smb.conf \
         -e DXP4800_SAMBA_KEYTAB=/tmp/keytab-rw/nas.keytab \
         -e DXP4800_SAMBA_SHARES_CONF=/etc/samba/smoke-shares.conf \

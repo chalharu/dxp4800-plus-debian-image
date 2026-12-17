@@ -114,8 +114,8 @@ require_site() {
     need WANT_REALM "apps[samba].params.realm"
     need WANT_DOMAIN "apps[samba].params.domain"
     need WANT_FQDN "apps[samba].params.server_fqdn"
-    PRIVATE_HOST_PATH="${private_host_path:-}"
-    need PRIVATE_HOST_PATH "apps[samba].params.private_host_path"
+    PRIVATE_GUEST_PATH="${private_guest_path:-}"
+    need PRIVATE_GUEST_PATH "apps[samba].params.private_guest_path"
     WANT_SUFFIX="${suffix:-}"
     need WANT_SUFFIX "apps[samba].params.suffix"
     WANT_PUBLIC_GROUP="${public_group:-}"
@@ -607,11 +607,11 @@ EOF
 # KEPT (data never deleted on disable/remove).
 ensure_private_dirs_from_ldap() {
     local uname dir
-    [[ -n "${PRIVATE_HOST_PATH:-}" ]] || die "private_host_path is empty (apps[samba].params.private_host_path)"
-    [[ "${PRIVATE_HOST_PATH}" != *..* ]] || die "private_host_path must not contain '..'"
-    mkdir -p "${PRIVATE_HOST_PATH}" || die "mkdir ${PRIVATE_HOST_PATH} failed"
+    [[ -n "${PRIVATE_GUEST_PATH:-}" ]] || die "private_guest_path is empty (apps[samba].params.private_guest_path)"
+    [[ "${PRIVATE_GUEST_PATH}" != *..* ]] || die "private_guest_path must not contain '..'"
+    mkdir -p "${PRIVATE_GUEST_PATH}" || die "mkdir ${PRIVATE_GUEST_PATH} failed"
     for uname in $(printf '%s\n' "${!LDAP_UIDS[@]}" | sort); do
-        dir="${PRIVATE_HOST_PATH}/${uname}"
+        dir="${PRIVATE_GUEST_PATH}/${uname}"
         mkdir -p "${dir}" || die "mkdir ${dir} failed"
         # No CAP_FOWNER in the declared set (least privilege): chmod as
         # root only works on root-owned files, so take ownership first,
@@ -813,13 +813,29 @@ smoke() {
     export realm domain="${domain:-SMOKE}" server_fqdn="${fqdn}" ntlm_auth="${ntlm_auth:-disabled}"
     export suffix="${suffix:-dc=smoke,dc=test}" public_group="${public_group:-smoke}" tm_user="${tm_user:-smokeuser}"
     export ldap_sync_interval="${ldap_sync_interval:-10}" ca_host_dir="${ca_host_dir:-/mnt/tank/appdata/ldap-ca}"
-    export private_host_path="${private_host_path:-/srv/smoke-private}"
+    export private_guest_path="${private_guest_path:-/srv/smoke-private}"
     # Share for the throwaway session (same shape as production, but under
     # the smoke port and tmp secrets file).
     mkdir -p /srv/smoke-share
     chmod 755 /srv/smoke-share
     export DXP4800_SAMBA_INTERFACES="${DXP4800_SAMBA_INTERFACES:-lo}"
     export DXP4800_SAMBA_HOST_IP="${DXP4800_SAMBA_HOST_IP:-127.0.0.1}"
+    # Production-shaped host!=guest Private cell: the guest path is a real
+    # mount (bind/volume) and the host path must never be touched in-container.
+    PRIV_BASE="${DXP4800_SAMBA_PRIVATE_BASE:-}"
+    HOST_UNUSED="${DXP4800_SAMBA_SMOKE_UNUSED_HOST_DIR:-}"
+    [[ -n "${PRIV_BASE}" ]] || die "smoke: DXP4800_SAMBA_PRIVATE_BASE is required (mounted Private guest base)"
+    [[ "${PRIV_BASE}" == "${private_guest_path}" ]] \
+        || die "smoke: DXP4800_SAMBA_PRIVATE_BASE must equal private_guest_path (${private_guest_path})"
+    [[ -n "${HOST_UNUSED}" ]] \
+        || die "smoke: DXP4800_SAMBA_SMOKE_UNUSED_HOST_DIR is required (host!=guest negative guard)"
+    [[ "${HOST_UNUSED}" != "${PRIV_BASE}" ]] \
+        || die "smoke: host and guest Private paths must differ (production-shaped host!=guest cell)"
+    [[ ! -e "${HOST_UNUSED}" ]] \
+        || die "smoke: precondition: unused host path ${HOST_UNUSED} exists inside the container"
+    mounts="$(mount 2>/dev/null || true)"
+    grep -qF " on ${PRIV_BASE} " <<<"${mounts}" \
+        || die "smoke: Private guest path ${PRIV_BASE} is not a real mount (bind/volume required)"
     # Fresh-state regression (2026-12-17 nas102): the production state
     # volume is empty (no private dir), unlike the image layer's
     # package-created /var/lib/samba/private. Assert the smoke really
@@ -840,6 +856,11 @@ smoke() {
     [[ -s "${STATE_DIR}/private/passdb.tdb" ]] \
         || { cat "${tmp}/smbd.log" >&2; die "smoke: fresh-state startup did not create STATE_DIR/private/passdb.tdb"; }
     log "smoke: empty-state startup created smb.conf/private/passdb and bound SMB"
+    if [[ -e "${HOST_UNUSED}" ]]; then
+        ls -la "${HOST_UNUSED}" >&2 || true
+        die "smoke: container-local host path ${HOST_UNUSED} was created (entrypoint must use private_guest_path only)"
+    fi
+    log "smoke: host!=guest Private paths separated (guest path mounted; host path untouched in container)"
     # Review6 item-2: good-conf read-back of what smbd actually serves.
     _good_eff_keytab="$(testparm -s "${SMB_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
     [[ "${_good_eff_keytab}" == "${KEYTAB}" ]] \
@@ -889,16 +910,14 @@ smoke() {
     fi
     log "smoke: guest connection refused (no guest mapping proven)"
 
-    # Private/%U cells: the throwaway [privatetest] share mirrors the
-    # production [Private] shape (path %U, valid users %U). Two users
-    # prove %U resolution AND isolation: each sees only its own dir.
-    PRIV_BASE="${DXP4800_SAMBA_PRIVATETEST_BASE:-}"
-    [[ -n "${PRIV_BASE}" ]] || die "smoke: DXP4800_SAMBA_PRIVATETEST_BASE is required (throwaway Private base)"
+    # Private/%U cells: the production-shaped [Private] share (path
+    # <private_guest_path>/%U, valid users %U) on the real guest mount.
+    # Two users prove %U resolution AND isolation: each sees only its own dir.
     [[ -n "${SMOKE_PASS2:-}" ]] || die "smoke: SMOKE_PASS2 is required (second test user)"
-    grep -q '^\[privatetest\]$' "${SHARES_CONF}" \
-        || die "smoke: shares conf lacks [privatetest] (orchestrator must mirror the [Private] shape)"
-    grep -q 'path = .*/%U' "${SHARES_CONF}" \
-        || die "smoke: [privatetest] is not a %U share (must mirror production [Private])"
+    grep -q '^\[Private\]$' "${SHARES_CONF}" \
+        || die "smoke: shares conf lacks [Private] (orchestrator must mirror the production share)"
+    grep -qF "path = ${PRIV_BASE}/%U" "${SHARES_CONF}" \
+        || die "smoke: [Private] path is not ${PRIV_BASE}/%U (must mirror production [Private])"
     # The run_member path above already created the per-user dirs via
     # ensure_private_dirs (same code as production); the smoke only
     # verifies the kernel-enforced 0700 here, never re-chowns.
@@ -912,12 +931,12 @@ smoke() {
         [[ "$(stat -c '%u:%g' "${PRIV_BASE}/${_priv_u}")" == "$(id -u "${_priv_u}"):$(id -g "${_priv_u}")" ]] \
             || die "smoke: Private dir ${_priv_u} owner/group does not follow LDAP uid:gidNumber"
     done
-    log "smoke: Private dirs are 0700 with LDAP uid:gidNumber ownership"
+    log "smoke: Private dirs are 0700 with LDAP uid:gidNumber ownership on the guest mount"
     printf 'private-probe\n' >"${tmp}/pprobe"
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/privatetest" \
+    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" \
         -c "put ${tmp}/pprobe probe.txt" >"${tmp}/priv-put.out" 2>&1 \
         || { cat "${tmp}/priv-put.out" >&2; die "smoke: Private write as smokeuser failed"; }
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/privatetest" -c 'ls' >"${tmp}/priv-ls1.out" 2>&1 \
+    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" -c 'ls' >"${tmp}/priv-ls1.out" 2>&1 \
         || { cat "${tmp}/priv-ls1.out" >&2; die "smoke: Private ls as smokeuser failed"; }
     grep -q "probe.txt" "${tmp}/priv-ls1.out" \
         || { cat "${tmp}/priv-ls1.out" >&2; die "smoke: %U did not resolve to smokeuser's dir"; }
@@ -931,7 +950,7 @@ smoke() {
         sleep 1
     done
     (( ok == 1 )) || die "smoke: kinit failed for smokeuser2"
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/privatetest" -c 'ls' >"${tmp}/priv-ls2.out" 2>&1 \
+    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" -c 'ls' >"${tmp}/priv-ls2.out" 2>&1 \
         || { cat "${tmp}/priv-ls2.out" >&2; die "smoke: Private ls as smokeuser2 failed"; }
     if grep -q "probe.txt" "${tmp}/priv-ls2.out"; then
         cat "${tmp}/priv-ls2.out" >&2

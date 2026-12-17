@@ -3042,7 +3042,14 @@ check_grep site-services/samba/shares.conf.tmpl 'path = @SMB_PRIVATE_PATH@/%U' "
 check_grep site-services/samba/shares.conf.tmpl 'guest ok = no' "shares template denies guests on every share"
 check_grep tools/tool-images/dxp4800-samba.sh 'ensure_private_dirs' "samba enforces Private/%U 0700 at every start"
 check_grep tools/tool-images/dxp4800-samba.sh 'chmod 700' "samba Private dirs are kernel-enforced 0700"
-check_grep tools/tool-images/dxp4800-samba.sh 'privatetest' "samba smoke proves the Private/%U isolation shape"
+check_grep tools/tool-images/dxp4800-samba.sh 'PRIVATE_GUEST_PATH' "samba Private dirs target the guest path (PRIVATE_GUEST_PATH)"
+check_grep tools/tool-images/dxp4800-samba.sh '\[Private\]' "samba smoke proves the production [Private] %U isolation shape"
+if grep -q 'private_host_path' tools/tool-images/dxp4800-samba.sh; then
+    bad "samba entrypoint still references private_host_path (container must use private_guest_path only)"
+else
+    ok "samba entrypoint has no private_host_path reference (volume source only)"
+fi
+check_grep tools/build-tool-images.sh 'DXP4800_SAMBA_SMOKE_UNUSED_HOST_DIR=/mnt/tank/private' "pod smoke passes the host!=guest Private regression cell"
 check_grep tools/tool-images/dxp4800-samba.sh 'SMOKE_PASS2' "samba smoke uses a second user for the isolation proof"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'private_host_path' "samba declares the Private base path"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'public_group' "samba declares the Public LDAP group (canonical ledger, rendered as @group)"
