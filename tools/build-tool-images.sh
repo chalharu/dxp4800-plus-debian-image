@@ -315,13 +315,19 @@ smoke_samba_via_heimdal() {
                 -f "${IMG_DIR}/dxp4800-${_app}.Containerfile" "${IMG_DIR}"
         fi
     done
-    local work shared ldapstate heimdalstate castate pod ldap_name heimdal_name op_pid=""
+    local work shared ldapstate heimdalstate castate sambastate pod ldap_name heimdal_name op_pid=""
     work="$(mktemp -d)"
     shared="${work}/shared"
     ldapstate="${work}/ldapstate"
     heimdalstate="${work}/heimdalstate"
     castate="${work}/castate"
-    mkdir -p "${shared}" "${ldapstate}" "${heimdalstate}" "${castate}" "${work}/ctl"
+    # Empty production-shaped state volume: hides the image layer's
+    # package-created /var/lib/samba/private so the smoke reproduces the
+    # nas102 fresh-volume path (write_smb_conf must init private/passdb
+    # before reconcile calls smbpasswd).
+    sambastate="${work}/sambastate"
+    mkdir -p "${shared}" "${ldapstate}" "${heimdalstate}" "${castate}" "${sambastate}" "${work}/ctl"
+    chmod 700 "${sambastate}"
     # Throwaway pod dirs are world-writable (production uses chown
     # 1734:1734 / 1735:1734 0750 datasets instead). ctl is the request/
     # response directory between the samba smoke and the host-side LDAP
@@ -647,6 +653,7 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN \
         -v "${shared}:/etc/samba/keytab:ro" \
         -v "${castate}:/etc/ldap-ca:ro" \
+        -v "${sambastate}:/var/lib/samba" \
         -v "${work}/krb5.conf:/tmp/samba-krb5.conf:ro" \
         -v "${work}/samba.env:/run/secrets/samba.env:ro" \
         -v "${work}/shares.conf:/etc/samba/smoke-shares.conf:ro" \
@@ -687,6 +694,17 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
             rm -rf "${work}"
             return 1 ;;
     esac
+    # Empty-state regression read-back on the host mount: the container
+    # must have initialized private/passdb.tdb inside the empty state
+    # volume (not the image layer's pre-created /var/lib/samba).
+    if [[ ! -s "${sambastate}/private/passdb.tdb" ]]; then
+        echo "error: samba smoke did not create passdb.tdb in the empty state volume" >&2
+        ls -laR "${sambastate}" >&2 || true
+        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+        rm -rf "${work}"
+        return 1
+    fi
+    echo "empty-state regression OK: samba pod smoke initialized private/passdb.tdb in an empty state volume"
     # Negative: the :ro assertion is effective (directory-unit search).
     # The same smoke with the keytab on a writable (non-:ro) mount must
     # FAIL loud instead of silently passing.
