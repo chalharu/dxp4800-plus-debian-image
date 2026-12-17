@@ -152,17 +152,42 @@ wait_boot_count() { # $1 = expected BOOT_COMPLETE_OK count, $2 = deadline
         sleep "${POLL}"
     done
 }
-wait_receipt_count() { # $1 = baseline count, $2 = deadline
-    local start="${SECONDS}" n=0
-    while true; do
-        n="$(ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true)"
-        [[ "${n}" -gt "$1" ]] && { echo "PASS: new converge receipt (${n} total)"; return 0; }
-        (( SECONDS - start >= $2 )) && { echo "FAIL: no new converge receipt" >&2; return 1; }
-        sleep "${POLL}"
-    done
-}
 receipt_count() {
     ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true
+}
+receipt_names() { # current receipt basenames, sorted (guest-side sh; no python on guest)
+    ssh_root "sh -c 'for f in /persist/dxp4800-converge/receipts/*.json; do [ -f \"\$f\" ] || continue; printf \"%s\\n\" \"\${f##*/}\"; done; true'" 2>/dev/null | sort || true
+}
+capture_receipt_baseline() { # $1 = host baseline file; fails loud when empty
+    local got=""
+    got="$(receipt_names || true)"
+    printf '%s\n' "${got}" > "$1"
+    [[ -n "${got}" ]] || { echo "FAIL: receipts baseline empty (capture failed)" >&2; return 1; }
+}
+new_receipts() { # $1 = host baseline file; prints NEW basenames beyond baseline (sorted)
+    local cur=""
+    cur="$(receipt_names || true)"
+    comm -13 <(sort -u "$1") <(printf '%s\n' "${cur}" | grep -v '^$' | sort -u) || true
+}
+wait_new_receipt() { # $1 = baseline file, $2 = deadline, $3 = optional ERE on basename
+    local start="${SECONDS}" new="" found="" filter="${3:-}"
+    while true; do
+        new="$(new_receipts "$1")"
+        if [[ -n "${filter}" ]]; then
+            found="$(grep -E -- "${filter}" <<<"${new}" || true)"
+        else
+            found="${new}"
+        fi
+        if [[ -n "${found}" ]]; then
+            echo "PASS: new converge receipt(s) beyond baseline: $(tr '\n' ' ' <<<"${found}")"
+            return 0
+        fi
+        (( SECONDS - start >= $2 )) && { echo "FAIL: no new converge receipt beyond baseline${filter:+ matching ${filter}}" >&2; return 1; }
+        sleep "${POLL:-5}"
+    done
+}
+wait_mutating_receipt() { # $1 = baseline file, $2 = deadline; mutating success receipt
+    wait_new_receipt "$1" "$2" '^converge-[0-9]{8}T[0-9]{6}Z-[0-9]+\.json$'
 }
 
 guest_receipts() { # stream converge receipts to the runner ('== path' + JSON); no python3 on the guest path
@@ -671,8 +696,8 @@ echo "PASS: contract stubs bound (guest pulls/decrypts go through the stubs)"
 
 # ============ scenario 1 (config-only change, no reboot) ======================
 echo "==> scenario 1: threshold edit must converge without reboot"
-diag_last_receipt() { # ground truth for converge outcome (all scenarios use this)
-    guest_receipts | python3 -c "import sys, json
+diag_new_receipts() { # $1 = baseline file; ground truth = NEW receipts beyond baseline
+    guest_receipts | BEFORE_FILE="$1" python3 -c "import os, sys, json
 objs = {}
 cur = None
 for line in sys.stdin:
@@ -682,18 +707,22 @@ for line in sys.stdin:
     elif cur is not None:
         objs[cur].append(line)
 objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
-fs = sorted(objs)
-d = objs[fs[-1]]
-print('LAST-RECEIPT', fs[-1])
-print(' refused:', d.get('refused'))
-print(' notes:', d.get('notes'))
-print(' base_action:', d.get('base_action'), 'changed:', d.get('changed'))" || true
+before = set(l.strip() for l in open(os.environ['BEFORE_FILE'], encoding='utf-8') if l.strip())
+fs = sorted(f for f in objs if os.path.basename(f) not in before)
+assert fs, 'no NEW receipt beyond baseline'
+for f in fs:
+    d = objs[f]
+    print('NEW-RECEIPT', os.path.basename(f))
+    print(' refused:', d.get('refused'))
+    print(' notes:', d.get('notes'))
+    print(' base_action:', d.get('base_action'), 'changed:', d.get('changed'))" || true
 }
 UPTIME_BEFORE="$(ssh_root "cut -d. -f1 /proc/uptime" || true)"
-RC_BEFORE="$(receipt_count)"
+BASE_SCEN1="/tmp/scen1-threshold-receipts-before.log"
+capture_receipt_baseline "${BASE_SCEN1}" || exit 1
 ssh_root "sed -i 's/interval: 5min/interval: 10min/' /persist/user-persist/site.yaml"
-wait_receipt_count "${RC_BEFORE}" 120 || exit 1
-diag_last_receipt
+wait_mutating_receipt "${BASE_SCEN1}" 120 || exit 1
+diag_new_receipts "${BASE_SCEN1}"
 grep -q "OnUnitActiveSec=10min" <(ssh_root "cat /persist/system-persist/current/timers/dxp4800-tempmon.timer" || true) \
     || { echo "FAIL: scenario 1 — timer not re-rendered" >&2;
          ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 40" >&2 || true;
@@ -743,17 +772,18 @@ echo "PASS: scenario 1 — smart boot-want service enabled (generator wants)"
 # (schema requires Area/Location form, so bare UTC is not a valid
 # round-trip target — fail-closed refusal is the correct product
 # behavior, proven by the schema negative tests).
-RC_BEFORE="$(receipt_count)"
+BASE_LONDON="/tmp/scen1-tz-london-receipts-before.log"
+capture_receipt_baseline "${BASE_LONDON}" || exit 1
 ssh_root "sed -i 's/timezone: Asia\/Tokyo/timezone: Europe\/London/' /persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 1 (M-3) — cannot stage Europe/London timezone" >&2; exit 1; }
-wait_receipt_count "${RC_BEFORE}" 120 || exit 1
+wait_mutating_receipt "${BASE_LONDON}" 120 || exit 1
 TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
 [[ "${TZ_NOW}" == "Europe/London" ]] \
     || { echo "FAIL: scenario 1 (M-3) — timedatectl reports '${TZ_NOW}' after TZ-only edit, want Europe/London (no redeploy)" >&2;
          echo "--- M-3 triage:" >&2;
          ssh_root "readlink /etc/localtime && cmp -s /etc/localtime /usr/share/zoneinfo/Europe/London && echo BYTES-LONDON || echo BYTES-NOT-LONDON" >&2 || true;
          ssh_root "findmnt -n -o OPTIONS /; btrfs property get -ts / ro 2>&1 || echo NO-BTRFS-GET" >&2 || true;
-         guest_receipts | python3 -c "import sys, json
+         guest_receipts | BEFORE_FILE="${BASE_LONDON}" python3 -c "import os, sys, json
 objs = {}
 cur = None
 for line in sys.stdin:
@@ -763,23 +793,27 @@ for line in sys.stdin:
     elif cur is not None:
         objs[cur].append(line)
 objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
-fs = sorted(objs)
+before = set(l.strip() for l in open(os.environ['BEFORE_FILE'], encoding='utf-8') if l.strip())
+fs = sorted(f for f in objs if os.path.basename(f) not in before)
 conv = [f for f in fs if 'unit-failed' not in f]
-d = objs[conv[-1]]
-print('LAST-CONVERGE-RECEIPT', conv[-1])
-print(' changed:', d.get('changed'))
-print(' refused:', d.get('refused'))
-print(' notes:', d.get('notes'))
-print(' notify:', d.get('notify'))" >&2 || true;
+assert conv, 'no NEW converge receipt beyond baseline'
+for f in conv:
+    d = objs[f]
+    print('NEW-CONVERGE-RECEIPT', os.path.basename(f))
+    print(' changed:', d.get('changed'))
+    print(' refused:', d.get('refused'))
+    print(' notes:', d.get('notes'))
+    print(' notify:', d.get('notify'))" >&2 || true;
          ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 40" >&2 || true;
          exit 1; }
 ssh_root "cmp -s /etc/localtime /usr/share/zoneinfo/Europe/London" \
     || { echo "FAIL: scenario 1 (M-3) — /etc/localtime bytes not Europe/London after TZ-only edit" >&2; exit 1; }
 echo "PASS: scenario 1 (M-3) — TZ-only edit to Europe/London effective with no base redeploy (topmount rewrite)"
-RC_BEFORE="$(receipt_count)"
+BASE_TZ_RESTORE="/tmp/scen1-tz-restore-receipts-before.log"
+capture_receipt_baseline "${BASE_TZ_RESTORE}" || exit 1
 ssh_root "sed -i 's/timezone: Europe\/London/timezone: Asia\/Tokyo/' /persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 1 (M-3) — cannot restore Asia/Tokyo timezone" >&2; exit 1; }
-wait_receipt_count "${RC_BEFORE}" 120 || exit 1
+wait_mutating_receipt "${BASE_TZ_RESTORE}" 120 || exit 1
 TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
 [[ "${TZ_NOW}" == "Asia/Tokyo" ]] \
     || { echo "FAIL: scenario 1 (M-3) — timedatectl reports '${TZ_NOW}' after restore, want Asia/Tokyo" >&2; exit 1; }
@@ -796,7 +830,7 @@ case ",${MNT_OPTS}," in
     *,ro,*) echo "PASS: scenario 1 (M-3) — slot root remounted ro after TZ round-trip" ;;
     *) echo "FAIL: scenario 1 (M-3) — slot root not remounted ro after TZ round-trip (options: ${MNT_OPTS}; rw window left open)" >&2;
        echo "--- M-3 ro-restore triage (last receipt carries the blocker scan):" >&2;
-       guest_receipts | python3 -c "import sys, json
+       guest_receipts | BEFORE_FILE="${BASE_TZ_RESTORE}" python3 -c "import os, sys, json
 objs = {}
 cur = None
 for line in sys.stdin:
@@ -806,13 +840,14 @@ for line in sys.stdin:
     elif cur is not None:
         objs[cur].append(line)
 objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
-fs = sorted(objs)
-conv = [f for f in fs if 'unit-failed' not in f]
-fs = conv or fs
-d = objs[fs[-1]]
-print('LAST-RECEIPT', fs[-1])
-print(' refused:', d.get('refused'))
-print(' notes:', d.get('notes'))" >&2 || true;
+before = set(l.strip() for l in open(os.environ['BEFORE_FILE'], encoding='utf-8') if l.strip())
+fs = sorted(f for f in objs if os.path.basename(f) not in before)
+assert fs, 'no NEW receipt beyond baseline'
+for f in fs:
+    d = objs[f]
+    print('NEW-RECEIPT', os.path.basename(f))
+    print(' refused:', d.get('refused'))
+    print(' notes:', d.get('notes'))" >&2 || true;
        ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 25" >&2 || true;
        exit 1 ;;
 esac
@@ -834,11 +869,12 @@ ssh_root "systemctl reset-failed dxp4800-site-converge.service dxp4800-site-conv
 
 # ============ scenario 2 (digest change -> pull + re-render) ==================
 echo "==> scenario 2: digest change must pull and re-render"
-RC_BEFORE="$(receipt_count)"
+BASE_SCEN2="/tmp/scen2-digest-receipts-before.log"
+capture_receipt_baseline "${BASE_SCEN2}" || exit 1
 NEW_DIGEST="cccc$(printf 'd%.0s' {1..60})"
 [[ "${#NEW_DIGEST}" == "64" ]] || { echo "FAIL: test digest length" >&2; exit 1; }
 ssh_root "sed -i 's/sha256:aaa[^\"]*/sha256:${NEW_DIGEST}/' /persist/user-persist/site.yaml"
-wait_receipt_count "${RC_BEFORE}" 120 || exit 1
+wait_mutating_receipt "${BASE_SCEN2}" 120 || exit 1
 ssh_root "grep -q 'pull ghcr.io/chalharu/dxp4800-smart@sha256:cccc' /persist/test-stubs/podman.log" \
     || { echo "FAIL: scenario 2 — new digest was not pulled" >&2; exit 1; }
 ssh_root "grep -q 'sha256:cccc' /persist/system-persist/current/services/dxp4800-smart-collect.env" \
@@ -857,7 +893,8 @@ ssh_root "chmod 600 /persist/user-persist/secrets/iscsi.sops.yaml"
 # Remove apps.json BEFORE the declaration edit so the triggered converge
 # deterministically reads missing state (no rm/startup race): this is the
 # first-converge shape (PM-6 discovery finds nothing running yet).
-RC_BEFORE="$(receipt_count)"
+BASE_2B_ENABLE="/tmp/scen2b-enable-receipts-before.log"
+capture_receipt_baseline "${BASE_2B_ENABLE}" || exit 1
 ssh_root "rm -f /persist/dxp4800-converge/apps.json"
 EDITED_YAML="$(ssh_root "cat /persist/user-persist/site.yaml" | python3 -c "import sys, yaml
 doc = yaml.safe_load(sys.stdin)
@@ -866,12 +903,12 @@ sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
     || { echo "FAIL: scenario 2b — cannot enable iscsi" >&2; exit 1; }
 printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >/dev/null" \
     || { echo "FAIL: scenario 2b — cannot enable iscsi" >&2; exit 1; }
-wait_receipt_count "${RC_BEFORE}" 180 || exit 1
+wait_mutating_receipt "${BASE_2B_ENABLE}" 180 || exit 1
 ssh_root "grep -q 'Network=host' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
     || { echo "FAIL: scenario 2b — iscsi quadlet not rendered (declaration-fixed Network)" >&2;
          echo "--- 2b triage:" >&2;
          ssh_root "ls /persist/system-persist/current/ 2>&1" >&2 || true;
-         guest_receipts | python3 -c "import sys, json
+         guest_receipts | BEFORE_FILE="${BASE_2B_ENABLE}" python3 -c "import os, sys, json
 objs = {}
 cur = None
 for line in sys.stdin:
@@ -881,15 +918,18 @@ for line in sys.stdin:
     elif cur is not None:
         objs[cur].append(line)
 objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
-fs = sorted(objs)
-print('ALL-RECEIPTS', [f.split('/')[-1] for f in fs[-4:]])
+before = set(l.strip() for l in open(os.environ['BEFORE_FILE'], encoding='utf-8') if l.strip())
+fs = sorted(f for f in objs if os.path.basename(f) not in before)
+print('ALL-NEW-RECEIPTS', [os.path.basename(f) for f in fs])
 conv = [f for f in fs if 'unit-failed' not in f]
-d = objs[conv[-1]]
-print('LAST-CONVERGE-RECEIPT', conv[-1])
-print(' changed:', d.get('changed'))
-print(' refused:', d.get('refused'))
-print(' notes:', d.get('notes'))
-print(' pulled:', d.get('apps_pulled'), 'start:', d.get('apps_start'))" >&2 || true;
+assert conv, 'no NEW converge receipt beyond baseline'
+for f in conv:
+    d = objs[f]
+    print('NEW-CONVERGE-RECEIPT', os.path.basename(f))
+    print(' changed:', d.get('changed'))
+    print(' refused:', d.get('refused'))
+    print(' notes:', d.get('notes'))
+    print(' pulled:', d.get('apps_pulled'), 'start:', d.get('apps_start'))" >&2 || true;
          ssh_root "tail -n 4 /persist/test-stubs/sops.log" >&2 || true;
          ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 25" >&2 || true;
          exit 1; }
@@ -906,7 +946,7 @@ ssh_root "grep -q 'AddCapability=DAC_OVERRIDE' /persist/system-persist/current/q
 [[ "$(ssh_root "systemctl is-enabled dxp4800-app-iscsi.service" || true)" == *"generated"* ]] \
     || { echo "FAIL: scenario 2b — iscsi not enabled (generator wants) on real systemd" >&2;
          echo "--- last receipts:" >&2;
-         guest_receipts | python3 -c "import sys, json
+         guest_receipts | BEFORE_FILE="${BASE_2B_ENABLE}" python3 -c "import os, sys, json
 objs = {}
 cur = None
 for line in sys.stdin:
@@ -916,8 +956,11 @@ for line in sys.stdin:
     elif cur is not None:
         objs[cur].append(line)
 objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
-fs = sorted(objs)
-[print('==', f) or print(json.dumps(objs[f])) for f in fs[-3:]]" >&2 || true;
+before = set(l.strip() for l in open(os.environ['BEFORE_FILE'], encoding='utf-8') if l.strip())
+fs = sorted(f for f in objs if os.path.basename(f) not in before)
+assert fs, 'no NEW receipt beyond baseline'
+for f in fs:
+    print('==', f); print(json.dumps(objs[f]))" >&2 || true;
          echo "--- is-enabled raw:" >&2;
          ssh_root "systemctl is-enabled dxp4800-app-iscsi.service; echo rc=\$?" >&2 || true;
          echo "--- unit show:" >&2;
@@ -932,7 +975,8 @@ echo "PASS: scenario 2b — iscsi enabled + active via real systemd (apps.json a
 # PM-6: state loss must still stop a disabled long-running app. Disable
 # iscsi, wipe apps.json again: discovery finds the LIVE unit and stops it.
 # (rm before the edit, as above: no rm/startup race.)
-RC_BEFORE="$(receipt_count)"
+BASE_2B_DISABLE="/tmp/scen2b-disable-receipts-before.log"
+capture_receipt_baseline "${BASE_2B_DISABLE}" || exit 1
 ssh_root "rm -f /persist/dxp4800-converge/apps.json"
 EDITED_YAML="$(ssh_root "cat /persist/user-persist/site.yaml" | python3 -c "import sys, yaml
 doc = yaml.safe_load(sys.stdin)
@@ -943,7 +987,7 @@ sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
     || { echo "FAIL: scenario 2b — cannot disable iscsi" >&2; exit 1; }
 printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >/dev/null" \
     || { echo "FAIL: scenario 2b — cannot disable iscsi" >&2; exit 1; }
-wait_receipt_count "${RC_BEFORE}" 180 || exit 1
+wait_mutating_receipt "${BASE_2B_DISABLE}" 180 || exit 1
 if ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" 2>/dev/null; then
     echo "FAIL: scenario 2b (PM-6) — disabled iscsi still active after state loss" >&2; exit 1
 fi
@@ -965,7 +1009,6 @@ FAKE_RELEASE="v${FAKE_VER}"
 ssh_root "systemctl stop dxp4800-site-converge.path" \
     || { echo "FAIL: scenario 3 — cannot stop the path unit" >&2; exit 1; }
 UKIS_BEFORE="$(ssh_root "ls /efi/EFI/Linux/*.efi 2>/dev/null | wc -l" || true)"
-RC_BEFORE="$(receipt_count)"
 ssh_root "cp -r /persist/test-base-seed /persist/test-base"
 ssh_root "sed -i 's/release: .*/release: ${FAKE_RELEASE}/' /persist/user-persist/site.yaml"
 ssh_root "DXP4800_ALLOW_ENV=1 DXP4800_RELEASE_BASE_URL=file:///persist/test-base /usr/libexec/dxp4800/site-converge" \
@@ -1008,12 +1051,13 @@ echo "==> scenario 7: rapid declaration writes must trip StartLimit"
 # never appears in the *service* status for this shape (the PATH shows
 # unit-start-limit-hit when it trips).
 ssh_root "systemctl reset-failed dxp4800-site-converge.service dxp4800-site-converge.path" || true
-RC_RESTORE="$(receipt_count)"
+BASE_SCEN7_RESTORE="/tmp/scen7-restore-receipts-before.log"
+capture_receipt_baseline "${BASE_SCEN7_RESTORE}" || exit 1
 ssh_root "sed -i 's/release: .*/release: ${SITE_RELEASE}/' /persist/user-persist/site.yaml"
-wait_receipt_count "${RC_RESTORE}" 120 || exit 1
+wait_mutating_receipt "${BASE_SCEN7_RESTORE}" 120 || exit 1
 echo "PASS: scenario 7 — release restored, success path converges"
 ssh_root "grep -E '^  release:' /persist/user-persist/site.yaml" || true
-guest_receipts | python3 -c "import sys, json
+guest_receipts | BEFORE_FILE="${BASE_SCEN7_RESTORE}" python3 -c "import os, sys, json
 objs = {}
 cur = None
 for line in sys.stdin:
@@ -1023,10 +1067,14 @@ for line in sys.stdin:
     elif cur is not None:
         objs[cur].append(line)
 objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
-fs = sorted(objs)
-d = objs[fs[-1]]
-print('LAST-RECEIPT base_action:', d.get('base_action'), 'refused:', d.get('refused'))" || true
-RC_BEFORE="$(receipt_count)"
+before = set(l.strip() for l in open(os.environ['BEFORE_FILE'], encoding='utf-8') if l.strip())
+fs = sorted(f for f in objs if os.path.basename(f) not in before)
+assert fs, 'no NEW receipt beyond baseline'
+for f in fs:
+    d = objs[f]
+    print('NEW-RECEIPT', os.path.basename(f), 'base_action:', d.get('base_action'), 'refused:', d.get('refused'))" || true
+BASE_SCEN7_FLAP="/tmp/scen7-flap-receipts-before.log"
+capture_receipt_baseline "${BASE_SCEN7_FLAP}" || exit 1
 # Flap until the limiter refuses (bounded): each converge takes seconds,
 # so triggers coalesce and a fixed write count cannot guarantee Burst+1
 # starts. Sustained flapping must still trip StartLimitIntervalSec=300/
@@ -1064,19 +1112,12 @@ echo "PASS: scenario 7 — path unit reports start-limit-hit (structural trip pr
 # PB-6: refused starts leave no per-run receipt (the converger never ran),
 # so OnFailure must have recorded a unit-failed receipt + notify instead.
 echo "==> scenario 7: waiting for the OnFailure record (up to 90s)"
-ONFAIL_END=$((SECONDS + 90))
-while true; do
-    if ssh_root "ls /persist/dxp4800-converge/receipts/converge-*-unit-failed.json >/dev/null 2>&1"; then
-        break
-    fi
-    if (( SECONDS >= ONFAIL_END )); then
-        echo "FAIL: scenario 7 (PB-6) — no unit-failed receipt after the trip" >&2
-        ssh_root "systemctl status dxp4800-converge-onfailure.service --no-pager" >&2 || true
-        exit 1
-    fi
-    sleep 5
-done
-guest_receipts | python3 -c "import sys, json
+if ! wait_new_receipt "${BASE_SCEN7_FLAP}" 90 '-unit-failed\.json$'; then
+    echo "FAIL: scenario 7 (PB-6) — no NEW unit-failed receipt beyond baseline after the trip" >&2
+    ssh_root "systemctl status dxp4800-converge-onfailure.service --no-pager" >&2 || true
+    exit 1
+fi
+guest_receipts | BEFORE_FILE="${BASE_SCEN7_FLAP}" python3 -c "import os, sys, json
 objs = {}
 cur = None
 for line in sys.stdin:
@@ -1086,14 +1127,16 @@ for line in sys.stdin:
     elif cur is not None:
         objs[cur].append(line)
 objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
-fs = sorted(objs)
-import os
+before = set(l.strip() for l in open(os.environ['BEFORE_FILE'], encoding='utf-8') if l.strip())
+fs = sorted(f for f in objs if os.path.basename(f) not in before)
 fs = [f for f in fs if os.path.basename(f).startswith('converge-') and f.endswith('-unit-failed.json')]
-d = objs[fs[-1]]
-n = str(d.get('notify', ''))
-assert d.get('kind') == 'unit-failure', d
-assert n in ('notify sent', 'notify queued (outbox owns redelivery)'), n
-print('ONFAILURE-WIRED:', n)"
+assert fs, 'no NEW unit-failed receipt beyond baseline'
+for f in fs:
+    d = objs[f]
+    n = str(d.get('notify', ''))
+    assert d.get('kind') == 'unit-failure', d
+    assert n in ('notify sent', 'notify queued (outbox owns redelivery)'), n
+    print('ONFAILURE-WIRED:', os.path.basename(f), n)" >&2
 (( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
     || { echo "FAIL: scenario 7 (PB-6) — unit-failed receipt lacks the notify arrival record" >&2; exit 1; }
 # Arrival, not wiring: the onfailure mail must sit in the notify outbox
@@ -1108,9 +1151,10 @@ echo "PASS: scenario 7 (PB-6) — refused starts recorded + notified via OnFailu
 ssh_root "systemctl reset-failed dxp4800-site-converge.service dxp4800-site-converge.path" || true
 ssh_root "systemctl restart dxp4800-site-converge.path" \
     || { echo "FAIL: scenario 7 — path unit would not resume watching" >&2; exit 1; }
-RC_RECOVER="$(receipt_count)"
+BASE_SCEN7_RECOVER="/tmp/scen7-recover-receipts-before.log"
+capture_receipt_baseline "${BASE_SCEN7_RECOVER}" || exit 1
 ssh_root "printf '# flap recovery probe\n' | sudo tee -a /persist/user-persist/site.yaml >/dev/null" || true
-wait_receipt_count "${RC_RECOVER}" 180 || {
+wait_new_receipt "${BASE_SCEN7_RECOVER}" 180 || {
     echo "--- converge service+path status after recovery wait:" >&2
     ssh_root "systemctl status dxp4800-site-converge.service dxp4800-site-converge.path --no-pager" >&2 || true
     echo "--- converge journal tail:" >&2
@@ -1120,8 +1164,9 @@ wait_receipt_count "${RC_RECOVER}" 180 || {
 echo "PASS: scenario 7 — limiter reset, path unit fires again"
 # Review-1 item-6: a SUCCESSFUL convergence is silent. The OnFailure mail
 # above already proved failure notification arrival; this negative assert
-# proves the recovery itself enqueued no success mail.
-SUCCESS_STAMP="$(guest_receipts | python3 -c "import sys, json
+# proves the recovery itself enqueued no success mail. Baseline-diff: only
+# NEW receipts beyond the capture are considered (never filename-last).
+SUCCESS_STAMPS="$(guest_receipts | BEFORE_FILE="${BASE_SCEN7_RECOVER}" python3 -c "import os, sys, json
 objs = {}
 cur = None
 for line in sys.stdin:
@@ -1131,17 +1176,23 @@ for line in sys.stdin:
     elif cur is not None:
         objs[cur].append(line)
 objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
-fs = sorted(objs)
-d = objs[fs[-1]]
-assert d.get('notify') is None, 'success convergence must not notify: ' + repr(d.get('notify'))
-print(fs[-1])")" || {
+before = set(l.strip() for l in open(os.environ['BEFORE_FILE'], encoding='utf-8') if l.strip())
+fs = sorted(f for f in objs if os.path.basename(f) not in before)
+assert fs, 'no NEW receipt beyond baseline'
+for f in fs:
+    d = objs[f]
+    assert d.get('notify') is None, 'success convergence must not notify: ' + repr(d.get('notify'))
+    print(os.path.basename(f))")" || {
     echo "FAIL: scenario 7 (item-6) — success convergence still records a notify" >&2; exit 1; }
-SUCCESS_STAMP="$(basename "${SUCCESS_STAMP}" .json)"; SUCCESS_STAMP="${SUCCESS_STAMP#converge-}"
-if ssh_root "grep -rlF 'dxp4800 converge ${SUCCESS_STAMP}' /persist/dxp4800-notify/outbox/ 2>/dev/null" >/tmp/scen7-success-outbox.log 2>/dev/null; then
-    echo "FAIL: scenario 7 (item-6) — success convergence enqueued a mail" >&2
-    cat /tmp/scen7-success-outbox.log >&2 || true
-    exit 1
-fi
+while IFS= read -r _rcpt; do
+    [[ -n "${_rcpt}" ]] || continue
+    SUCCESS_STAMP="${_rcpt%.json}"; SUCCESS_STAMP="${SUCCESS_STAMP#converge-}"
+    if ssh_root "grep -rlF 'dxp4800 converge ${SUCCESS_STAMP}' /persist/dxp4800-notify/outbox/ 2>/dev/null" >/tmp/scen7-success-outbox.log 2>/dev/null; then
+        echo "FAIL: scenario 7 (item-6) — success convergence enqueued a mail (${_rcpt})" >&2
+        cat /tmp/scen7-success-outbox.log >&2 || true
+        exit 1
+    fi
+done <<< "${SUCCESS_STAMPS}"
 echo "PASS: scenario 7 — success convergence stayed silent (no success mail)"
 
 # ============ scenario 4 (broken YAML keeps old generation + boot) ============
@@ -1158,10 +1209,11 @@ GEN_AFTER="$(ssh_root "readlink /persist/system-persist/current" || true)"
 echo "PASS: scenario 4 — broken YAML rejected, old generation kept"
 # restore a valid declaration (drop the appended lines + flap comments);
 # the path unit reconverges the repair (receipt-count wait, not sleep).
-RC_BEFORE="$(receipt_count)"
+BASE_SCEN4_REPAIR="/tmp/scen4-repair-receipts-before.log"
+capture_receipt_baseline "${BASE_SCEN4_REPAIR}" || exit 1
 ssh_root "sed -i -e '/^# flap/d' -e '/BAD INDENT/d' -e '/unclosed/d' /persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 4 — cannot repair the declaration" >&2; exit 1; }
-wait_receipt_count "${RC_BEFORE}" 180 || exit 1
+wait_mutating_receipt "${BASE_SCEN4_REPAIR}" 180 || exit 1
 GEN_FIXED="$(ssh_root "readlink /persist/system-persist/current" || true)"
 [[ "${GEN_FIXED}" != "${GEN_BEFORE}" ]] \
     || { echo "FAIL: scenario 4 — repaired YAML did not converge" >&2; exit 1; }
@@ -1178,7 +1230,8 @@ echo "PASS: scenario 4 — repaired declaration converged again"
 # re-enable never converges — observed as changed:[] start:[] with the
 # unit dead (run 49104325647). Scenario 3 uses this same stop-manual-
 # converge-restart shape for the same reason.
-RC_BEFORE="$(receipt_count)"
+BASE_SCEN4_REENABLE="/tmp/scen4-reenable-receipts-before.log"
+capture_receipt_baseline "${BASE_SCEN4_REENABLE}" || exit 1
 ssh_root "systemctl stop dxp4800-site-converge.path" \
     || { echo "FAIL: scenario 4 — cannot stop the path unit" >&2; exit 1; }
 EDITED_YAML="$(ssh_root "cat /persist/user-persist/site.yaml" | python3 -c "import sys, yaml
@@ -1194,10 +1247,10 @@ ssh_root "/usr/libexec/dxp4800/site-converge" \
     || { echo "FAIL: scenario 4 — re-enable converge failed" >&2; exit 1; }
 ssh_root "systemctl start dxp4800-site-converge.path" \
     || { echo "FAIL: scenario 4 — cannot restart the path unit" >&2; exit 1; }
-wait_receipt_count "${RC_BEFORE}" 180 || exit 1
+wait_mutating_receipt "${BASE_SCEN4_REENABLE}" 180 || exit 1
 ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
     || { echo "FAIL: scenario 4 — iscsi not active before the reboot (triage:)" >&2;
-         guest_receipts | python3 -c "import sys, json
+         guest_receipts | BEFORE_FILE="${BASE_SCEN4_REENABLE}" python3 -c "import os, sys, json
 objs = {}
 cur = None
 for line in sys.stdin:
@@ -1207,12 +1260,15 @@ for line in sys.stdin:
     elif cur is not None:
         objs[cur].append(line)
 objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
-fs = sorted(objs)
-d = objs[fs[-1]]
-print('LAST-RECEIPT', fs[-1])
-print(' refused:', d.get('refused'))
-print(' notes:', d.get('notes'))
-print(' base_action:', d.get('base_action'), 'changed:', d.get('changed'), 'pull:', d.get('apps_pulled'), 'start:', d.get('apps_start'))" >&2 || true;
+before = set(l.strip() for l in open(os.environ['BEFORE_FILE'], encoding='utf-8') if l.strip())
+fs = sorted(f for f in objs if os.path.basename(f) not in before)
+assert fs, 'no NEW receipt beyond baseline'
+for f in fs:
+    d = objs[f]
+    print('NEW-RECEIPT', os.path.basename(f))
+    print(' refused:', d.get('refused'))
+    print(' notes:', d.get('notes'))
+    print(' base_action:', d.get('base_action'), 'changed:', d.get('changed'), 'pull:', d.get('apps_pulled'), 'start:', d.get('apps_start'))" >&2 || true;
          ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true;
          ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 30" >&2 || true;
          ssh_root "ls -la /persist/system-persist/current/quadlets/ 2>&1" >&2 || true;
@@ -1221,8 +1277,7 @@ echo "PASS: scenario 4 — resident app enabled pre-reboot"
 # PB-1 (reboot persistence): capture the receipt set before the reboot.
 # After the boot, the declaration timers must already be live from the
 # early-config replay — with no mutating converge in between.
-ssh_root "ls /persist/dxp4800-converge/receipts/*.json | sort" > /tmp/scen4-receipts-before.log 2>/dev/null || { echo "FAIL: scenario 4 — cannot capture receipts baseline" >&2; exit 1; }
-[[ -s /tmp/scen4-receipts-before.log ]] || { echo "FAIL: scenario 4 — receipts baseline empty (capture failed)" >&2; exit 1; }
+capture_receipt_baseline /tmp/scen4-receipts-before.log || { echo "FAIL: scenario 4 — cannot capture receipts baseline" >&2; exit 1; }
 # The scenario-3 fake base dispatched a stale slot-b UKI (same image
 # bytes, fake release label; its pending record was already dropped as
 # superseded). A reboot now would land on slot-b — which carries no
@@ -1388,7 +1443,8 @@ PODMAN_STAGED="$(ssh_root "wc -l < /persist/test-stubs/podman.log 2>/dev/null ||
 [[ "${PODMAN_STAGED}" == "${PODMAN_BEFORE}" ]] \
     || { echo "FAIL: scenario 8 — podman.log grew pre-reboot (${PODMAN_BEFORE} -> ${PODMAN_STAGED}; path stop failed to block)" >&2; exit 1; }
 echo "PASS: scenario 8 — pull-required digest staged, state wiped, system-persist removed (no pre-reboot pull; starting condition)"
-RC_BEFORE="$(receipt_count)"
+BASE_SCEN8="/tmp/scen8-receipts-before.log"
+capture_receipt_baseline "${BASE_SCEN8}" || exit 1
 DEGRADED_BEFORE="$(grep -cF "${EARLY_DEGRADED}" "${SERIAL_LOG}" 2>/dev/null || true)"
 REBOOTS_BEFORE="$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)"
 ssh_root "reboot" >/dev/null 2>&1 || true
@@ -1407,7 +1463,7 @@ echo "PASS: scenario 8 — boot 3 started with no generation (early-config degra
 # (WantedBy multi-user), not by hand. SSH itself is the network proof:
 # the pre-boot network was image defaults (unreachable); reachability now
 # means the generated network config materialized and networkd restarted.
-wait_receipt_count "${RC_BEFORE}" 300 || exit 1
+wait_mutating_receipt "${BASE_SCEN8}" 300 || exit 1
 ssh_root "test -L /persist/system-persist/current" \
     || { echo "FAIL: scenario 8 — boot-time converge created no generation" >&2; exit 1; }
 echo "PASS: scenario 8 — generation re-created by boot-time converge"
@@ -1418,7 +1474,7 @@ echo "PASS: scenario 8 — network reachable after boot-time converge (SSH up)"
 # On failure, dump the receipt set (names + changed/refused/notify) plus
 # the converge service state and journal, so the run is diagnosable
 # from the job log, not just the serial.
-guest_receipts | python3 -c "import sys, json
+guest_receipts | BEFORE_FILE="${BASE_SCEN8}" python3 -c "import os, re, sys, json
 objs = {}
 cur = None
 for line in sys.stdin:
@@ -1428,13 +1484,15 @@ for line in sys.stdin:
     elif cur is not None:
         objs[cur].append(line)
 objs = {p: json.loads(\"\".join(b)) for p, b in objs.items() if \"\".join(b).strip()}
-fs = sorted(objs)
-for f in fs[-4:]:
+before = set(l.strip() for l in open(os.environ['BEFORE_FILE'], encoding='utf-8') if l.strip())
+new = sorted(f for f in objs if os.path.basename(f) not in before)
+for f in new:
     d = objs[f]
-    print('RECEIPT', f.split('/')[-1], 'changed:', d.get('changed'), 'refused:', d.get('refused'), 'notify:', d.get('notify'), 'kind:', d.get('kind', 'converge'))
-d = objs[fs[-1]]
-assert d.get('changed'), d.get('changed')
-print('HEALED-BY-CONVERGE changed:', len(d['changed']))"
+    print('NEW-RECEIPT', os.path.basename(f), 'changed:', d.get('changed'), 'refused:', d.get('refused'), 'notify:', d.get('notify'), 'kind:', d.get('kind', 'converge'))
+plain = [f for f in new if re.match(r'^converge-[0-9]{8}T[0-9]{6}Z-[0-9]+\.json$', os.path.basename(f))]
+healed = [f for f in plain if objs[f].get('changed')]
+assert healed, 'no NEW mutating plain converge receipt beyond baseline'
+print('HEALED-BY-CONVERGE', os.path.basename(healed[-1]), 'changed:', len(objs[healed[-1]]['changed']))"
 (( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
     || { echo "FAIL: scenario 8 — no mutating converge receipt for the heal (guest triage:)" >&2;
          ssh_root "systemctl status dxp4800-site-converge.service --no-pager -n 5" >&2 || true;

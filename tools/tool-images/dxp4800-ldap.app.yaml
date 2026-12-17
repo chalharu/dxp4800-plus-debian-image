@@ -8,7 +8,11 @@
 # works because the Heimdal hdb.schema is loaded and the KDC master key
 # is visible to the overlay (read-only mount of the Heimdal state dir);
 # with an MIT KDC the same mode refuses to enable (Heimdal-only by
-# construction — no krbPrincipalKey sync, ever).
+# construction — no krbPrincipalKey sync, ever). If the master key is
+# missing/unreadable, LDAP still starts and binds, but a generated
+# constraint overlay makes Password Modify fail closed (constraint
+# violation, no krb5Key/sambaNTPassword written) until the key is
+# readable and LDAP restarts (never silent unsealed sync).
 #
 # Entry model (single entry per person — no split principal entries):
 #   uid=<user>,ou=people,<suffix>  inetOrgPerson + posixAccount +
@@ -75,8 +79,10 @@ volumes:
   # KDC master key (read-only): the smbk5pwd overlay seals the generated
   # krb5Key values with it. 0640 owned by the Heimdal uid with group
   # 1734 (the supplementary group is declared in the Heimdal image), on
-  # a 0750 dataset — traversal without world access. Without this mount
-  # the krb5 enable refuses loud at provision (never silent no-sync).
+  # a 0750 dataset — traversal without world access. Without a readable
+  # key the directory still starts/binds; password changes fail closed
+  # with a constraint violation until the key is readable and LDAP
+  # restarts (never a silent unsealed/no-sync password change).
   - "{{heimdal_state_host_path}}:/heimdal-state:ro"
   # LDAP_ADMIN_PASS (rootdn credential for the generated OLC config)
   # + LDAP_READ_PASS (read-only samba-reader credential seeded here).
@@ -160,7 +166,7 @@ privileges:
   - grant: the published CA directory (write)
     reason: the app publishes ca-cert.pem there; Heimdal mounts the same path read-only
   - grant: the Heimdal state directory (read-only)
-    reason: the KDC master key inside seals the smbk5pwd-generated krb5Key values; without it the krb5 enable fails loud
+    reason: the m-key seals smbk5pwd krb5Key; unreadable blocks password changes until restart
 scan_waivers:
   # Time-boxed base-image 0-day (disclosed 2026-12-16, mid-PR): CVE-2026-150246
   # (DSA-6714-1) is a shadow-utils LPE needing AccountsService plus a local

@@ -48,6 +48,12 @@ env:
   # as gitleaks above).
   TRIVY_VERSION: "0.69.3"
   TRIVY_SHA256: "1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75"
+  # Podman quadlet generator for the real-generator regression test.
+  # Ubuntu 24.04 ships podman 4.9, which predates the AddHost key
+  # (podman >= 5.3); pin the Debian trixie podman 5.4 package and run
+  # its real /usr/libexec/podman/quadlet binary after checksum verify.
+  QUADLET_VERSION: "5.4.2+ds1-2+b3"
+  QUADLET_DEB_SHA256: "c135b9a6e9dac8c159369abde0d7ae16b8565af02bf9438019e54c36797d28c7"
 jobs:
   lint:
     name: lint and static checks
@@ -131,6 +137,26 @@ jobs:
           mkdir -p /tmp/trivy-bin
           tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C /tmp/trivy-bin trivy
           echo "/tmp/trivy-bin" >> "${GITHUB_PATH}"
+      - name: Install pinned podman quadlet generator (AddHost requires >= 5.3)
+        # The Ubuntu 24.04 runner's podman 4.9 generator rejects AddHost=
+        # (the real generator in the deployed host image is >= 5.3).
+        # Fetch the pinned Debian trixie podman package, verify its
+        # checksum, and export its standalone real quadlet generator for
+        # the Rust regression test.
+        run: |
+          set -euo pipefail
+          cd /tmp
+          DEB="podman_${QUADLET_VERSION}_amd64.deb"
+          curl -sSL -o "${DEB}" \
+            "https://deb.debian.org/debian/pool/main/p/podman/${DEB}"
+          printf '%s  %s\n' "${QUADLET_DEB_SHA256}" "${DEB}" | sha256sum -c -
+          rm -rf /tmp/quadlet-extract
+          mkdir -p /tmp/quadlet-extract
+          dpkg-deb -x "${DEB}" /tmp/quadlet-extract
+          GEN=/tmp/quadlet-extract/usr/libexec/podman/quadlet
+          [[ -x "${GEN}" ]] || { echo "error: quadlet generator missing from ${DEB}" >&2; exit 1; }
+          echo "DXP4800_QUADLET_GENERATOR=${GEN}" >> "${GITHUB_ENV}"
+          ls -l "${GEN}"
       - name: Static checks
         env:
           # The app-declaration gate renders the trivy ignore from the

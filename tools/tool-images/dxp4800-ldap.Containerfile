@@ -6,8 +6,11 @@
 # on the SAME entry. The krb5KDCEntry AUX rides on the posix STRUCTURAL
 # class (single entry per person — no split principal entries). The krb5
 # sync needs the Heimdal hdb.schema (vendored) and the KDC master key
-# (read-only mount of the Heimdal state dir); without either, the krb5
-# enable refuses loud at provision (never a silent no-sync).
+# (read-only mount of the Heimdal state dir). Without a readable key the
+# directory still starts and binds; a generated constraint overlay makes
+# password changes fail closed (constraint violation, no partial sync)
+# until the key is readable and LDAP restarts (never silent unsealed
+# sync).
 #
 # Version: Debian forky ships OpenLDAP 2.6.14. The suite is pinned
 # exactly. slapd-contrib carries the smbk5pwd overlay; ldap-utils gives

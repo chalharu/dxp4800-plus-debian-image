@@ -2108,6 +2108,16 @@ check_grep tests/qemu-gitops-9b-test.sh 'FROZEN-GATE-OK' "9b shard frozen gate p
 check_grep tests/qemu-gitops-9b-test.sh 'slot-b' "9b shard stages the trial on slot-b via a real base deploy"
 check_grep tests/qemu-gitops-9b-test.sh 'trial counter exhausted' "9b shard proves tries consumed via the frozen exhausted counter"
 check_grep tests/qemu-gitops-9b-test.sh 'INVALID-RECEIPT-NEW' "9b shard proves arrivals by receipt baseline diff (never flushed)"
+check_grep tests/qemu-gitops-test.sh 'capture_receipt_baseline' "gitops test captures receipt baselines before actions (baseline-diff selection)"
+for _rcpt_test in tests/qemu-gitops-test.sh tests/qemu-gitops-9a-test.sh \
+        tests/qemu-gitops-9b-test.sh tests/qemu-gitops-9c-test.sh; do
+    if grep -qE 'wait_receipt_count|fs\[-1\]|conv\[-1\]|invalid\[-1\]|RC_BEFORE=.*receipt_count|RC_RESTORE=.*receipt_count|RC_RECOVER=.*receipt_count|RC9C_BEFORE' "${_rcpt_test}"; then
+        bad "${_rcpt_test} still selects receipts by filename-last/count wait"
+    else
+        ok "${_rcpt_test} selects receipts by baseline diff only"
+    fi
+done
+check_grep rust/dxp4800-site/tests/converge.rs 'newest_receipt_path' "Rust fixture receipt selection is mtime-ordered (same-second pid order cannot flake)"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'generation.json' "early-config resolves only generations carrying generation.json"
 check_grep rust/dxp4800-site/src/converge.rs 'fresh-install idle' "converge idles quietly with no declaration and no generation (fresh-install)"
 check_grep rust/dxp4800-site/src/converge/base.rs 'declaration changed during converge' "converge re-checks the declaration SHA at the end (no missed change)"
@@ -2927,6 +2937,9 @@ check_grep tools/tool-images/dxp4800-ldap.Containerfile 'slapd=2\.6\.14\+dfsg-2\
 check_grep tools/tool-images/dxp4800-ldap.Containerfile 'slapd-contrib=2\.6\.14\+dfsg-2\+b1' "ldap Containerfile pins slapd-contrib (smbk5pwd) exactly"
 check_grep tools/tool-images/dxp4800-ldap.Containerfile 'USER 1734' "ldap image runs as USER 1734 (non-root)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'smbk5pwd-enable krb5' "ldap enables the smbk5pwd krb5 sync (Heimdal-only by construction)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'constraint_attribute krb5Key' "ldap refuses password changes loud without the KDC master key (constraint overlay)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'mkey-unavailable' "ldap points smbk5pwd at an ENOENT path when the master key is unreadable (startup continues)"
+check_grep tools/tool-images/dxp4800-ldap.sh 'smoke_missing_mkey' "ldap smoke proves missing-m-key startup + fail-closed transition"
 check_grep tools/tool-images/dxp4800-ldap.sh 'disallow bind_anon' "ldap refuses anonymous binds"
 check_grep tools/tool-images/dxp4800-ldap.sh 'slapcat' "ldap keeps slapcat backups (keep N, fail closed on empty)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'TLSCACertificateFile' "ldap serves ldaps with a site-generated CA"
@@ -3040,7 +3053,15 @@ check_grep tools/build-tool-images.sh '1735:1734:640' "pod smoke proves the prod
 check_grep tools/build-tool-images.sh 'entrypoint kstash' "host-side kstash bypasses the image entrypoint (args are not entrypoint commands)"
 check_grep tools/build-tool-images.sh 'kstash-krb5.conf' "orchestrator kstash runs with an explicit realm config (seal/unseal fail on realm mismatch)"
 check_grep tools/build-tool-images.sh 'DXP4800_HEIMDAL_MKEY_FILE' "heimdal smoke consumes the orchestrator master key (never mints a realm-less one)"
-check_grep rust/dxp4800-site/src/generate.rs "Hosts=" "ldap/heimdal quadlets pin the FQDN to loopback (demand-verified ldaps)"
+check_grep rust/dxp4800-site/src/generate.rs "AddHost=" "ldap/heimdal quadlets pin the FQDN to loopback via AddHost (demand-verified ldaps)"
+if grep -q '"Hosts=' rust/dxp4800-site/src/generate.rs; then
+    bad "generated quadlets must not use the unsupported Hosts= key"
+else
+    ok "generated quadlets never emit Hosts= (Podman quadlet generator rejects it)"
+fi
+check_grep rust/dxp4800-site/tests/converge.rs 'podman-system-generator' "CI feeds generated quadlets through the real Podman quadlet generator"
+check_grep rust/dxp4800-site/tests/converge.rs 'DXP4800_QUADLET_GENERATOR' "generator test prefers the pinned real quadlet generator"
+check_grep .github/workflows/ci.yml 'QUADLET_DEB_SHA256' "CI pins and checksum-verifies the real quadlet generator (podman >= 5.3)"
 check_grep tools/tool-images/dxp4800-samba.sh '/etc/samba/keytab/nas.keytab' "samba consumes the production keytab path (KDC /keytab/nas.keytab via shared dir)"
 check_grep tools/tool-images/dxp4800-kdc.sh '/keytab/nas.keytab' "kdc exports to the production keytab path"
 check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/keytab:ro' "samba mounts the shared keytab dir read-only"

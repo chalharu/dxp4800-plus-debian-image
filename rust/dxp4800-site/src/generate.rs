@@ -754,18 +754,21 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
     // FQDN (and the failover alt_fqdn) to loopback declaratively:
     // neither entrypoint can rely on writing /etc/hosts (non-root),
     // and site DNS rightly resolves the FQDN to the LAN address.
+    // Quadlet's [Container] key is AddHost=name:ip (the Podman
+    // generator rejects Hosts= as an unsupported key and emits no
+    // unit at all).
     let mut hosts_line = String::new();
     if (name == "ldap" || name == "heimdal")
         && let Some(fqdn) = merged.get("server_fqdn").and_then(Value::as_str)
         && !fqdn.is_empty()
     {
-        hosts_line = format!("Hosts={fqdn}=127.0.0.1\n");
+        hosts_line = format!("AddHost={fqdn}:127.0.0.1\n");
         if name == "ldap"
             && let Some(alt) = merged.get("alt_fqdn").and_then(Value::as_str)
             && !alt.is_empty()
             && alt != fqdn
         {
-            hosts_line.push_str(&format!("Hosts={alt}=127.0.0.1\n"));
+            hosts_line.push_str(&format!("AddHost={alt}:127.0.0.1\n"));
         }
     }
     let mut publish = String::new();

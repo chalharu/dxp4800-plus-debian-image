@@ -170,7 +170,10 @@ Per-app params (alpha.13):
   `heimdal`/`samba`), `server_fqdn` (TLS identity + ldaps bind name),
   `state_host_path` (DB + generated config + TLS + slapcat backups),
   `ca_host_dir` (published site CA), `heimdal_state_host_path`
-  (read-only; the KDC master key seals the smbk5pwd keys). Runs as the
+  (read-only; the KDC master key seals the smbk5pwd keys; if it is
+  missing/unreadable LDAP still starts and binds but password changes
+  fail closed with a constraint violation until the key is readable and
+  LDAP restarts). Runs as the
   dedicated uid 1734 with only `NET_BIND_SERVICE`. `LDAP_ADMIN_PASS`
   (rootdn) + `LDAP_READ_PASS` (read-only samba-reader seed) arrive via
   `secrets_ref` (filtered `ldap.env` gets both); identity entries

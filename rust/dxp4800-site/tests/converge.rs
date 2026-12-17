@@ -581,21 +581,35 @@ fn unset_env(k: &str) {
     unsafe { std::env::remove_var(k) }
 }
 
-fn latest_receipt(state: &Path, pattern: &str) -> Value {
+/// Newest receipt matching the glob pattern. Filenames embed seconds and
+/// pid, so lexicographic order is not chronological when two receipts land
+/// in the same second (pid order is arbitrary). Select by mtime first and
+/// use the filename only as a deterministic tie-break; callers needing a
+/// specific action should still diff against a pre-action baseline.
+fn newest_receipt_path(state: &Path, pattern: &str) -> PathBuf {
     let dir = state.join("receipts");
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
+    let (pre, suf) = pattern.split_once('*').unwrap();
+    let mut files: Vec<(std::time::SystemTime, String, PathBuf)> = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| {
-            let (pre, suf) = pattern.split_once('*').unwrap();
-            n.starts_with(pre) && n.ends_with(suf)
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let mtime = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            (mtime, name, e.path())
         })
+        .filter(|(_, name, _)| name.starts_with(pre) && name.ends_with(suf))
         .collect();
-    names.sort();
-    assert!(!names.is_empty(), "no receipt matching {pattern}");
-    serde_json::from_str(&std::fs::read_to_string(dir.join(names.last().unwrap())).unwrap())
-        .unwrap()
+    assert!(!files.is_empty(), "no receipt matching {pattern}");
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    files.pop().unwrap().2
+}
+
+fn latest_receipt(state: &Path, pattern: &str) -> Value {
+    let path = newest_receipt_path(state, pattern);
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
 #[test]
@@ -632,24 +646,11 @@ fn timezone_drift_stays_quiet_with_loud_note() {
     // ... and the run after the repair is quiet again.
     let (code, stdout, stderr) = fx.run_converge(&config, &[]);
     assert_eq!(code, 0, "{stderr}{stdout}");
-    let rec = latest_receipt(&fx.state, "converge-*.json");
-    let _ = rec;
     // The latest receipt must be a no-change one with no drift note.
-    let dir = fx.state.join("receipts");
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    assert!(
-        names.last().unwrap().ends_with("-nochange.json"),
-        "{}",
-        names.last().unwrap()
-    );
-    let rec: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join(names.last().unwrap())).unwrap())
-            .unwrap();
+    let newest = newest_receipt_path(&fx.state, "converge-*.json");
+    let newest_name = newest.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(newest_name.ends_with("-nochange.json"), "{newest_name}");
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&newest).unwrap()).unwrap();
     let notes = rec
         .get("notes")
         .and_then(Value::as_array)
@@ -4082,13 +4083,8 @@ fn same_release_restage_before_reboot_does_not_redeploy_or_renotify() {
         fx.state.join("pending-base.json").is_file(),
         "pending must be held until the mountpoints bake is effective"
     );
-    let mut receipts: Vec<_> = std::fs::read_dir(fx.state.join("receipts"))
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .collect();
-    receipts.sort();
-    let body = std::fs::read_to_string(receipts.last().expect("receipt")).unwrap();
+    let newest = newest_receipt_path(&fx.state, "converge-*.json");
+    let body = std::fs::read_to_string(newest).unwrap();
     let rec: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(rec["base_action"], json!("none"), "{body}");
     assert!(
@@ -4542,13 +4538,8 @@ fn same_release_staged_this_boot_holds_without_renotify() {
         fx.state.join("pending-base.json").is_file(),
         "pending must be held (this-boot stage, not cleared) until the reboot"
     );
-    let mut receipts: Vec<_> = std::fs::read_dir(fx.state.join("receipts"))
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .collect();
-    receipts.sort();
-    let body = std::fs::read_to_string(receipts.last().expect("receipt")).unwrap();
+    let newest = newest_receipt_path(&fx.state, "converge-*.json");
+    let body = std::fs::read_to_string(newest).unwrap();
     let rec: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(rec["base_action"], json!("none"), "{body}");
     assert!(
@@ -4868,14 +4859,8 @@ fn ntlm_opt_in_is_explicit_in_receipt() {
     }));
     let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
     assert_eq!(code, 0, "{stdout}{stderr}");
-    let mut receipts: Vec<_> = std::fs::read_dir(fx.state.join("receipts"))
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .collect();
-    receipts.sort();
-    let last = receipts.last().expect("no converge receipt");
-    let body = std::fs::read_to_string(last).unwrap();
+    let newest = newest_receipt_path(&fx.state, "converge-*.json");
+    let body = std::fs::read_to_string(newest).unwrap();
     let rec: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(rec["samba_ntlm_auth"], json!("ntlmv2-only"), "{body}");
     let notes = rec["notes"].as_array().cloned().unwrap_or_default();
@@ -5649,13 +5634,8 @@ fn pending_waiting_suppresses_redispatch() {
     assert!(fx.state.join("pending-base.json").is_file());
     // No re-stage means no re-notify: the success receipt carries no
     // deploy notification.
-    let mut receipts: Vec<_> = std::fs::read_dir(fx.state.join("receipts"))
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .collect();
-    receipts.sort();
-    let body = std::fs::read_to_string(receipts.last().expect("receipt")).unwrap();
+    let newest = newest_receipt_path(&fx.state, "converge-*.json");
+    let body = std::fs::read_to_string(newest).unwrap();
     let rec: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(rec["base_action"], json!("none"), "{body}");
     assert!(
@@ -6124,14 +6104,161 @@ fn ldap_heimdal_render_quadlets_and_requires_mounts() {
     // writing /etc/hosts as non-root).
     for (app, quad) in [("ldap", &ldap), ("heimdal", &heimdal)] {
         assert!(
-            quad.contains("Hosts=nas.home.arpa=127.0.0.1"),
+            quad.contains("AddHost=nas.home.arpa:127.0.0.1"),
             "{app} must pin the FQDN to loopback:\n{quad}"
+        );
+        assert!(
+            !quad.contains("Hosts="),
+            "{app} must not use the unsupported Hosts= key:\n{quad}"
         );
     }
     assert!(
-        !samba.contains("Hosts="),
+        !samba.contains("AddHost=") && !samba.contains("Hosts="),
         "samba needs no FQDN pinning (its krb5.conf points at 127.0.0.1):\n{samba}"
     );
+}
+
+#[test]
+fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
+    // String matching alone let the unsupported `Hosts=` key through:
+    // the deployed quadlet generator rejected the rendered file and
+    // emitted no unit. Feed every generated [Container] file through
+    // the real generator and require the .service output.
+    let doc = auth_trio_doc();
+    let apps = doc["apps"].as_array().unwrap();
+    let tmp = std::env::temp_dir().join(format!(
+        "quadlet-gen-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    let units = tmp.join("units");
+    let out = tmp.join("out");
+    std::fs::create_dir_all(&units).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+
+    let generator = {
+        let mut found = std::env::var_os("DXP4800_QUADLET_GENERATOR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+        if found.is_none()
+            && let Some(paths) = std::env::var_os("PATH")
+        {
+            for dir in std::env::split_paths(&paths) {
+                let cand = dir.join("podman-system-generator");
+                if cand.is_file() {
+                    found = Some(cand);
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            for cand in [
+                "/usr/lib/systemd/system-generators/podman-system-generator",
+                "/lib/systemd/system-generators/podman-system-generator",
+                "/usr/libexec/podman/quadlet",
+                "/usr/libexec/podman/system-generators/podman-system-generator",
+            ] {
+                if Path::new(cand).is_file() {
+                    found = Some(PathBuf::from(cand));
+                    break;
+                }
+            }
+        }
+        found.expect(
+            "podman quadlet generator not found (CI pins DXP4800_QUADLET_GENERATOR \
+             to podman 5.4; AddHost requires podman >= 5.3; the generated quadlets \
+             must be checked by the real generator)",
+        )
+    };
+
+    // Every service declaration in the contract must render a quadlet
+    // the real generator accepts (not just ldap/heimdal: a future app
+    // could reintroduce an unsupported key).
+    let service_apps = [
+        "smart",
+        "iscsi",
+        "borg",
+        "samba",
+        "kdc",
+        "ldap",
+        "heimdal",
+        "lego",
+        "versitygw",
+    ];
+    let mut expected_hosts: Vec<(&str, Vec<&str>)> = Vec::new();
+    for name in service_apps {
+        let app = apps
+            .iter()
+            .find(|a| a["name"].as_str() == Some(name))
+            .cloned()
+            .unwrap_or_else(|| {
+                json!({
+                    "name": name,
+                    "image": format!("ghcr.io/chalharu/dxp4800-{name}@sha256:{}", "a".repeat(64))
+                })
+            });
+        let decl = dxp4800_site::app_contract::load_declaration(name).unwrap();
+        if decl.get("model").and_then(Value::as_str) != Some("service") {
+            continue;
+        }
+        let quad = dxp4800_site::generate::render_app_quadlet(&app)
+            .unwrap_or_else(|e| panic!("render {name}: {e}"));
+        std::fs::write(units.join(format!("dxp4800-app-{name}.container")), &quad).unwrap();
+        match name {
+            "ldap" => expected_hosts.push((
+                name,
+                vec![
+                    "--add-host nas.home.arpa:127.0.0.1",
+                    "--add-host ldap.home.arpa:127.0.0.1",
+                ],
+            )),
+            "heimdal" => expected_hosts.push((name, vec!["--add-host nas.home.arpa:127.0.0.1"])),
+            _ => {}
+        }
+    }
+
+    let output = Command::new(&generator)
+        .arg(&out)
+        .env("QUADLET_UNIT_DIRS", &units)
+        .output()
+        .unwrap_or_else(|e| panic!("run {}: {e}", generator.display()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && !stderr.contains("unsupported key") && !stderr.contains("error"),
+        "quadlet generator rejected generated units (status {}):\n{stderr}",
+        output.status
+    );
+    for name in ["ldap", "heimdal", "samba"] {
+        let unit = out.join(format!("dxp4800-app-{name}.service"));
+        assert!(
+            unit.is_file(),
+            "quadlet generator emitted no {name} service; stderr:\n{stderr}"
+        );
+        let body = std::fs::read_to_string(&unit).unwrap();
+        assert!(
+            body.contains(&format!(
+                "SourcePath={}",
+                units
+                    .join(format!("dxp4800-app-{name}.container"))
+                    .display()
+            )) || body.contains("ExecStart="),
+            "{name} service looks empty:\n{body}"
+        );
+    }
+    for (name, needles) in expected_hosts {
+        let body =
+            std::fs::read_to_string(out.join(format!("dxp4800-app-{name}.service"))).unwrap();
+        for needle in needles {
+            assert!(
+                body.contains(needle),
+                "{name} generated service lacks {needle}:\n{body}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
