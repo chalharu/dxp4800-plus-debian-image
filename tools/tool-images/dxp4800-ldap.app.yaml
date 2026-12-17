@@ -115,7 +115,7 @@ params:
     type: string
     default: ldap.home.arpa
     pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
-    description: "failover ldaps name (SAN + ldaps bind alias; e.g. ldap.chalharu.top)"
+    description: "failover ldaps name (SAN + ldaps bind alias; e.g. ldap.example.test)"
   - name: listen
     type: string
     default: loopback

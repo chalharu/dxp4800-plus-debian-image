@@ -90,7 +90,7 @@ that looks like a plaintext secret (fail-closed: nothing changes).
 | kdc | service | `realm`, `server_fqdn`, `state_host_path`, `keytab_host_dir` (MIT LEGACY, deprecated: disabled by default, validator rejects kdc+heimdal, removal in alpha.16) |
 | ldap | service | `realm`, `suffix`, `server_fqdn`, `alt_fqdn`, `listen` (loopback\|lan), `tls_source` (site-ca\|letsencrypt), `state_host_path`, `ca_host_dir`, `heimdal_state_host_path`, `le_host_dir` |
 | heimdal | service | `realm`, `suffix`, `server_fqdn`, `state_host_path`, `keytab_host_dir`, `ca_host_dir` |
-| lego | service | `primary_fqdn`, `short_host`, `dns_zone`, `services` (e.g. [ldap]), `acme_email`, `acme_server`, `state_host_path`, `output_host_dir` (LE issuer: Cloudflare DNS-01, ARI, P-384; token via secrets_ref lego.sops.yaml only) |
+| lego | service | `primary_fqdn`, `short_host`, `dns_zone`, `services` (e.g. [ldap]), `acme_email`, `acme_server`, `state_host_path`, `output_host_dir` (LE issuer: Cloudflare DNS-01, ARI, P-384; production disables only the recursive-NS propagation pre-check, keeps authoritative-NS with a 300s Cloudflare window, and recovers key-only accounts on accountDoesNotExist; token via secrets_ref lego.sops.yaml only) |
 
 Real host paths enter as param VALUES (e.g. `public_host_path:
 /mnt/tank/share`), never as raw `Volume=` strings — the generator
@@ -127,9 +127,9 @@ use `heimdal`; enabling both fails closed; removal is alpha.16.)
   (default, fail-closed — LAN connects are refused and the smoke
   proves the negative) vs `listen: lan` (plaintext `ldap` stays on
   127.0.0.1, `ldaps` binds 0.0.0.0 — ldaps-only LAN). The directory
-  serves ldaps under `server_fqdn` (e.g. nas102.chalharu.top), the
-  failover `alt_fqdn` (e.g. ldap.chalharu.top) and
-  `ldap.<server_fqdn>` (e.g. ldap.nas102.chalharu.top); all three
+  serves ldaps under `server_fqdn` (e.g. nas102.example.test), the
+  failover `alt_fqdn` (e.g. ldap.example.test) and
+  `ldap.<server_fqdn>` (e.g. ldap.nas102.example.test); all three
   ride the leaf SAN (exact-set assert) and the AddHost= pin.
 - Certificates: server certificates are Let's Encrypt by principle
   (the `lego` app: per-app key, ECDSA P-384, SAN triple, Cloudflare
@@ -138,10 +138,19 @@ use `heimdal`; enabling both fails closed; removal is alpha.16.)
   site-generated CA (`tls_source: site-ca`) is the migration fallback;
   `tls_source: letsencrypt` consumes `/tls-le/<service>/` and fails
   loud when the bundle is missing/invalid (never silent fallback).
-  Test-only knobs (Pebble endpoint, test trust bundle, exec provider,
-  test resolvers, forced renewal) exist only as `DXP4800_` container
-  env in the CI Pebble E2E — never as declared params, so site.yaml
-  cannot enable the test path (converge negative cells + E2E
+  Production lego always disables the recursive-NS propagation
+  pre-check (`--dns.propagation.disable-rns`): system/site DNS can
+  split-horizon, negative-cache the pre-insert CNAME lookup, or lag the
+  CA's view and stop a valid issuance, while the authoritative-NS
+  pre-check (ANS) and CA validation remain the gates. The Cloudflare
+  provider's ANS wait window is 300s (default 120s). The account marker
+  records the ACME server/email; a key-only account state is removed
+  and re-registered once only for that server/email on
+  `accountDoesNotExist`, and other failures preserve state. Test-only
+  knobs (Pebble endpoint, test trust bundle, exec provider, test
+  resolvers, propagation skip, forced renewal) exist only as `DXP4800_`
+  container env in the CI Pebble E2E — never as declared params, so
+  site.yaml cannot enable the test path (converge negative cells + E2E
   preflight prove it).
 
 - `realm` / `suffix` / `server_fqdn` must match across `ldap`,

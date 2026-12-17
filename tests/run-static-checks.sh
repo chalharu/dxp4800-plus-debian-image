@@ -2958,7 +2958,7 @@ check_grep tools/tool-images/dxp4800-heimdal.sh 'holds legacy' "heimdal refuses 
 check_grep tools/tool-images/dxp4800-heimdal.sh '749' "heimdal smoke proves kadmind (749) stays closed"
 check_grep tools/tool-images/dxp4800-heimdal.sh '464' "heimdal smoke proves kpasswdd (464) stays closed"
 # Lego ACME gates (Cloudflare DNS-01, ARI, P-384, offline smoke).
-check_grep tools/tool-images/dxp4800-lego.app.yaml 'version: 5.10.3-p0' "lego pins the upstream release (5.10.3)"
+check_grep tools/tool-images/dxp4800-lego.app.yaml 'version: 5\.10\.3-p1' "lego pins the upstream release (5.10.3) with the p1 entrypoint patch"
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'user: 1736' "lego runs as the dedicated non-root uid 1736"
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'capabilities_max: \[\]' "lego grants no capabilities (DNS-01 binds nothing)"
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'expect: "SMOKE-OK"' "lego declares the offline SAN/P-384/ARI smoke"
@@ -2978,6 +2978,8 @@ check_grep tools/tool-images/dxp4800-ldap.sh 'ldap://127.0.0.1' "ldap keeps plai
 check_grep tools/pebble/images.pin 'PEBBLE_IMAGE=.*@sha256:[0-9a-f]{64}' "pebble image is digest-pinned"
 check_grep tools/pebble/images.pin 'CHALLTESTSRV_IMAGE=.*@sha256:[0-9a-f]{64}' "challtestsrv image is digest-pinned"
 check_grep tools/pebble/run-e2e.sh 'E2E-OK pebble-lego' "pebble E2E ends in a success receipt"
+check_grep tools/pebble/run-e2e.sh 'PRIMARY_FQDN="nas102\.example\.test"' "pebble E2E uses a reserved .test placeholder FQDN"
+check_grep tools/pebble/run-e2e.sh 'DNS_ZONE="example\.test"' "pebble E2E uses a reserved .test placeholder zone"
 check_grep tools/pebble/run-e2e.sh 'set-cname' "pebble E2E stages the CNAME-delegation cell"
 check_grep tools/pebble/run-e2e.sh 'dns-request-history' "pebble E2E proves validation queried every name"
 check_grep tools/pebble/exec-dns.sh 'set-txt' "exec provider programs challtestsrv TXT (present)"
@@ -2996,8 +2998,30 @@ if grep -qF -- '--ari-wait ' tools/tool-images/dxp4800-lego.sh; then
 else
     ok "lego entrypoint uses no dead --ari-wait flag"
 fi
-check_grep tools/tool-images/dxp4800-lego.sh 'DXP4800_LEGO_DNS_SKIP_PROPAGATION' "propagation skip is CI-only env-gated, never a declared param"
-check_grep tools/tool-images/dxp4800-lego.sh 'propagation\.disable-ans.*propagation\.disable-rns' "mock-DNS propagation skip exists only in the CI branch"
+check_grep tools/tool-images/dxp4800-lego.sh 'DXP4800_LEGO_DNS_SKIP_PROPAGATION' "propagation skip switch is CI-only env-gated, never a declared param"
+# Production disables ONLY the recursive-NS propagation pre-check
+# (system/site DNS can split-horizon, negative-cache or lag); the
+# authoritative-NS pre-check stays on with a 300s Cloudflare window.
+# --dns.propagation.disable-ans appears only on the CI mock-DNS branch
+# (which carries both flags).
+check_grep tools/tool-images/dxp4800-lego.sh '^[[:space:]]*lego_extra\+=\(--dns\.propagation\.disable-rns\)$' "production lego call always disables only the recursive-NS propagation pre-check"
+check_grep tools/tool-images/dxp4800-lego.sh '^[[:space:]]*lego_extra\+=\(--dns\.propagation\.disable-ans --dns\.propagation\.disable-rns\)$' "CI mock-DNS branch passes both propagation skip flags"
+DISABLE_ANS_CODE_HITS="$(grep -En '^[[:space:]]*[^#].*--dns\.propagation\.disable-ans' tools/tool-images/dxp4800-lego.sh || true)"
+DISABLE_ANS_LINE="$(printf '%s\n' "${DISABLE_ANS_CODE_HITS}" | cut -d: -f1 | head -n 1)"
+DISABLE_ANS_WINDOW_START=$((DISABLE_ANS_LINE - 8))
+(( DISABLE_ANS_WINDOW_START < 1 )) && DISABLE_ANS_WINDOW_START=1
+DISABLE_ANS_CONTEXT=""
+if [[ -n "${DISABLE_ANS_LINE}" ]]; then
+    DISABLE_ANS_CONTEXT="$(sed -n "${DISABLE_ANS_WINDOW_START},$((DISABLE_ANS_LINE - 1))p" tools/tool-images/dxp4800-lego.sh)"
+fi
+if [[ "$(printf '%s\n' "${DISABLE_ANS_CODE_HITS}" | grep -c . || true)" -eq 1 ]] \
+    && [[ -n "${DISABLE_ANS_LINE}" ]] \
+    && grep -qF 'DXP4800_LEGO_DNS_SKIP_PROPAGATION:-0' <<<"${DISABLE_ANS_CONTEXT}"; then
+    ok "disable-ans is never in the production branch (CI-only mock DNS)"
+else
+    bad "disable-ans escaped the CI-only propagation branch (${DISABLE_ANS_CODE_HITS})"
+fi
+check_grep tools/tool-images/dxp4800-lego.sh 'CLOUDFLARE_PROPAGATION_TIMEOUT:-300' "Cloudflare ANS propagation window defaults to 300s (exec CI unaffected)"
 # PEBBLE_VA_ALWAYS_VALID skips validation entirely and is forbidden
 # everywhere (the E2E must prove real validation, never skip it).
 # The E2E documents the prohibition; no activation may exist.

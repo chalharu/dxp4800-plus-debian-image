@@ -38,9 +38,26 @@
 #       chain verifies, minica absent from the image store, restart
 #       keeps serving the same leaf.
 #   P4  ARI observation (non-forced run + debug log): record whether
-#       the renewalInfo endpoint was consulted and what it said.
+#       the renewalInfo endpoint was consulted and what it said; B
+#       matching marker (server/email) skips registration.
 #   P5  forced renewal -> serial changes, read-backs green, LDAP
 #       restart presents the new leaf.
+#   P6  B mismatch: marker server/email differs -> re-evaluate
+#       registration, rewrite marker, keep account key/URI.
+#   P7  C: unregistered key state -> real lego accountDoesNotExist
+#       output is detected; only that server/email account dir is
+#       removed (loud), retried once; decoy account + state sentinel
+#       stay untouched, new key/account/cert issued.
+#   P8  D: server-registered key with registration:null and no marker
+#       resolves the existing key/account URL without recreating it.
+#   P9  E: network failure preserves state, fails loud, and a retry
+#       still does not enter the C removal path.
+# A is proven by P2 (empty state -> registration + marker).
+# Production propagation: the entrypoint passes disable-rns only and
+# keeps ANS; ANS is NOT exercised here because mock DNS has no NS/SOA
+# apex (CI mock-only override disables both pre-checks). Real-machine
+# acceptance must prove ANS + CA validation; this E2E does not weaken
+# production checks to pass.
 # CNAME cell: _acme-challenge.ldap.<zone> is answered with a CNAME to
 # a delegation target and the TXT is placed at the target (mirrors the
 # production CNAME-delegation token shape); all three names validate
@@ -61,16 +78,16 @@ if ! command -v "${BUILDER}" >/dev/null 2>&1; then
 fi
 
 # Production triple under test (the exact production SAN set).
-PRIMARY_FQDN="nas102.chalharu.top"
+PRIMARY_FQDN="nas102.example.test"
 SHORT_HOST="nas102"
-DNS_ZONE="chalharu.top"
+DNS_ZONE="example.test"
 SVC="ldap"
 ACME_EMAIL="e2e@example.invalid"
-REALM="CHALHARU.TOP"
-SUFFIX="dc=chalharu,dc=top"
+REALM="EXAMPLE.TEST"
+SUFFIX="dc=example,dc=test"
 LDAP_PASS="Pebble-E2E-LDAP-9"
-CNAME_NAME="_acme-challenge.ldap.chalharu.top"
-CNAME_TARGET="txt-delegated.chalharu.top"
+CNAME_NAME="_acme-challenge.ldap.example.test"
+CNAME_TARGET="txt-delegated.example.test"
 
 PEBBLE_DIR_URL="https://127.0.0.1:14000/dir"
 PEBBLE_MGMT_URL="https://127.0.0.1:15000"
@@ -305,7 +322,7 @@ for f in cert.pem key.pem chain.pem; do
 done
 OWNER="$(stat -c '%u:%g:%a' "${WORK}/out/${SVC}/key.pem")"
 [[ "${OWNER}" == "1736:1734:640" ]] || die "P2: key.pem is ${OWNER} (want production 1736:1734:640)"
-WANT="$(printf 'DNS:ldap.chalharu.top\nDNS:ldap.nas102.chalharu.top\nDNS:nas102.chalharu.top\n')"
+WANT="$(printf 'DNS:ldap.example.test\nDNS:ldap.nas102.example.test\nDNS:nas102.example.test\n')"
 GOT="$(leaf_dns "${WORK}/out/${SVC}/cert.pem")"
 [[ "${GOT}" == "${WANT}" ]] || die "P2: SAN set differs (got [${GOT}] want [${WANT}])"
 PKEY="$(openssl pkey -in "${WORK}/out/${SVC}/key.pem" -noout -text 2>/dev/null || true)"
@@ -320,6 +337,19 @@ for n in "_acme-challenge.${PRIMARY_FQDN}" "_acme-challenge.ldap.${PRIMARY_FQDN}
     [[ "${HITS}" != "null" && -n "${HITS}" ]] || die "P2: no DNS query history for ${n} (validation skipped?)"
 done
 log "P2 proven: Pebble queried all three challenge names (CNAME followed)"
+# A: empty state registered and marker records the effective server
+# and email.
+P2_MARKER="${WORK}/legostate/.account-registered"
+[[ -s "${P2_MARKER}" ]] || die "A: account marker missing after registration"
+grep -qx "server=${PEBBLE_DIR_URL}" "${P2_MARKER}" \
+    || die "A: marker lacks server=${PEBBLE_DIR_URL}"
+grep -qx "email=${ACME_EMAIL}" "${P2_MARKER}" \
+    || die "A: marker lacks email=${ACME_EMAIL}"
+grep -q '^registered_at=' "${P2_MARKER}" || die "A: marker lacks registered_at"
+P2_LOG="$("${BUILDER}" logs e2e-lego 2>&1 || true)"
+grep -qF "ACME account marker absent; registering/checking" <<<"${P2_LOG}" \
+    || die "A: empty state did not take the registration path"
+log "A proven: empty state registered and marker records server/email"
 "${BUILDER}" rm -f e2e-lego >/dev/null 2>&1 || true
 
 # --- P3: LDAP serves the leaf + restart ------------------------------------------
@@ -420,6 +450,13 @@ log "P4: ARI observation run (non-forced, debug log)"
     localhost/dxp4800-lego:1 >/dev/null \
     || die "P4: observation container failed to start"
 wait_log e2e-lego-ari "presented leaf OK" 180 || die "P4: observation pass did not complete"
+P4_LOG="$("${BUILDER}" logs e2e-lego-ari 2>&1 || true)"
+grep -qF "skipping registration" <<<"${P4_LOG}" \
+    || die "B: matching marker did not skip account registration"
+if grep -qF "registering/checking" <<<"${P4_LOG}"; then
+    die "B: matching marker unexpectedly ran account registration"
+fi
+log "B proven: matching marker (server/email) skips registration"
 ARI_LINES="$("${BUILDER}" logs e2e-lego-ari 2>&1 | grep -a "RenewalInfo" || true)"
 S2="$(serial_of "${WORK}/out/${SVC}/cert.pem")"
 {
@@ -482,6 +519,220 @@ if [[ -z "${FP_GOT3}" ]]; then
 fi
 [[ "${FP_GOT3}" == "${FP_WANT3}" ]] || die "P5: post-renewal presented [${FP_GOT3}] != renewed [${FP_WANT3}]"
 log "P5 proven: restart after renewal presents the new leaf"
+
+# --- P6: account state B marker mismatch -------------------------------------------
+log "P6: marker server/email mismatch must re-evaluate registration and rewrite marker"
+mkdir -p "${WORK}/bmstate" "${WORK}/bmout"
+chmod 777 "${WORK}/bmstate" "${WORK}/bmout"
+cp -a "${WORK}/legostate/." "${WORK}/bmstate/"
+BM_MARKER="${WORK}/bmstate/.account-registered"
+printf 'server=%s\nemail=wrong@example.invalid\nregistered_at=1970-01-01T00:00:00Z\n' \
+    "${PEBBLE_DIR_URL}" >"${BM_MARKER}"
+chown 1736:1736 "${BM_MARKER}"
+chmod 600 "${BM_MARKER}"
+BM_ACCT_JSON="$(find "${WORK}/bmstate/accounts" -name account.json | head -n 1)"
+BM_KEY="$(find "${WORK}/bmstate/accounts" -name '*.key' | head -n 1)"
+BM_URL_BEFORE="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["registration"]["accountURL"])' "${BM_ACCT_JSON}")"
+BM_SHA_BEFORE="$(sha256sum "${BM_KEY}" | cut -d' ' -f1)"
+"${BUILDER}" run -d --pod "${POD}" --name "e2e-lego-bm" \
+    --cap-drop ALL \
+    -v "${WORK}/bmstate:/var/lib/lego" \
+    -v "${WORK}/bmout:/lego-out" \
+    -v "${WORK}/lego.env:/run/secrets/lego.env:ro" \
+    -v "${WORK}/exec-dns.sh:/ci-exec/exec-dns.sh:ro" \
+    -v "${SCRIPT_DIR}/pebble-minica-ca.pem:/ci-minica/pebble-minica-ca.pem:ro" \
+    "${LEGO_BASE_ENV[@]}" \
+    localhost/dxp4800-lego:1 >/dev/null \
+    || die "P6: mismatch container failed to start"
+wait_log e2e-lego-bm "presented leaf OK" 180 || die "P6: mismatch pass did not complete"
+BM_LOG="$("${BUILDER}" logs e2e-lego-bm 2>&1 || true)"
+grep -qF "ACME account marker mismatched" <<<"${BM_LOG}" \
+    || die "B mismatch: marker mismatch path was not taken"
+grep -qx "email=${ACME_EMAIL}" "${BM_MARKER}" \
+    || die "B mismatch: marker was not rewritten with the current email"
+[[ "$(sha256sum "${BM_KEY}" | cut -d' ' -f1)" == "${BM_SHA_BEFORE}" ]] \
+    || die "B mismatch: account key changed during re-evaluation"
+BM_URL_AFTER="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["registration"]["accountURL"])' "${BM_ACCT_JSON}")"
+[[ "${BM_URL_AFTER}" == "${BM_URL_BEFORE}" ]] \
+    || die "B mismatch: account URL changed (${BM_URL_BEFORE} -> ${BM_URL_AFTER})"
+if grep -qF "removing only unregistered account directory" <<<"${BM_LOG}"; then
+    die "B mismatch: removed account state instead of re-evaluating"
+fi
+log "P6 proven: B mismatch re-evaluated registration and rewrote marker (key/account URL unchanged)"
+"${BUILDER}" rm -f e2e-lego-bm >/dev/null 2>&1 || true
+
+# --- P7: account state C unregistered key -> accountDoesNotExist recovery ----------
+log "P7: C unregistered key state must recover via real accountDoesNotExist and touch only its account dir"
+mkdir -p "${WORK}/cstate" "${WORK}/cout"
+chmod 777 "${WORK}/cstate" "${WORK}/cout"
+C_HOST="$(printf '%s' "${PEBBLE_DIR_URL#*://}" | cut -d/ -f1 | sed 's/[:/\\]/_/g')"
+C_ACCT="${WORK}/cstate/accounts/${C_HOST}/${ACME_EMAIL}"
+mkdir -p "${C_ACCT}"
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 \
+    -out "${C_ACCT}/${ACME_EMAIL}.key" 2>/dev/null \
+    || die "P7: staging EC key failed"
+cat >"${C_ACCT}/account.json" <<EOF
+{
+  "id": "${ACME_EMAIL}",
+  "email": "${ACME_EMAIL}",
+  "server": "${PEBBLE_DIR_URL}",
+  "keyType": "EC384",
+  "registration": null
+}
+EOF
+mkdir -p "${WORK}/cstate/accounts/other.invalid/other@example.invalid"
+printf 'decoy-account\n' >"${WORK}/cstate/accounts/other.invalid/other@example.invalid/account.json"
+printf 'state-sentinel\n' >"${WORK}/cstate/.state-sentinel"
+chown -R 1736:1736 "${WORK}/cstate"
+chmod 600 "${WORK}/cstate/.state-sentinel" "${C_ACCT}/${ACME_EMAIL}.key"
+C_SHA_BEFORE="$(sha256sum "${C_ACCT}/${ACME_EMAIL}.key" | cut -d' ' -f1)"
+C_DECOY_SHA_BEFORE="$(sha256sum "${WORK}/cstate/accounts/other.invalid/other@example.invalid/account.json" | cut -d' ' -f1)"
+"${BUILDER}" run -d --pod "${POD}" --name "e2e-lego-c" \
+    --cap-drop ALL \
+    -v "${WORK}/cstate:/var/lib/lego" \
+    -v "${WORK}/cout:/lego-out" \
+    -v "${WORK}/lego.env:/run/secrets/lego.env:ro" \
+    -v "${WORK}/exec-dns.sh:/ci-exec/exec-dns.sh:ro" \
+    -v "${SCRIPT_DIR}/pebble-minica-ca.pem:/ci-minica/pebble-minica-ca.pem:ro" \
+    "${LEGO_BASE_ENV[@]}" \
+    localhost/dxp4800-lego:1 >/dev/null \
+    || die "P7: C recovery container failed to start"
+if ! wait_file "${WORK}/cout/${SVC}/cert.pem" 300; then
+    "${BUILDER}" logs e2e-lego-c 2>&1 | tail -40 >&2 || true
+    die "P7: C unregistered key state did not recover"
+fi
+C_LOG="$("${BUILDER}" logs e2e-lego-c 2>&1 || true)"
+grep -qF "accountDoesNotExist" <<<"${C_LOG}" \
+    || die "C: real lego v5.10.3 output did not contain accountDoesNotExist"
+grep -qF "removing only unregistered account directory" <<<"${C_LOG}" \
+    || die "C: removal was not logged loud"
+[[ -f "${C_ACCT}/${ACME_EMAIL}.key" ]] || die "C: re-registered account key missing"
+[[ "$(sha256sum "${C_ACCT}/${ACME_EMAIL}.key" | cut -d' ' -f1)" != "${C_SHA_BEFORE}" ]] \
+    || die "C: unregistered key was not replaced"
+C_URL_AFTER="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("registration") or {}).get("accountURL",""))' "${C_ACCT}/account.json")"
+[[ -n "${C_URL_AFTER}" ]] || die "C: recovered account lacks accountURL"
+[[ "$(sha256sum "${WORK}/cstate/accounts/other.invalid/other@example.invalid/account.json" | cut -d' ' -f1)" == "${C_DECOY_SHA_BEFORE}" ]] \
+    || die "C: decoy other-server account was modified"
+[[ -s "${WORK}/cstate/.state-sentinel" ]] || die "C: removal wiped unrelated state sentinel"
+grep -qx "server=${PEBBLE_DIR_URL}" "${WORK}/cstate/.account-registered" \
+    || die "C: marker not written after recovery"
+grep -qx "email=${ACME_EMAIL}" "${WORK}/cstate/.account-registered" \
+    || die "C: marker lacks current email after recovery"
+log "P7 proven: C accountDoesNotExist detected from real lego output, only current account dir replaced, decoy+state kept"
+"${BUILDER}" rm -f e2e-lego-c >/dev/null 2>&1 || true
+
+# --- P8: account state D registered key, registration:null, marker absent ----------
+log "P8: D registered key with registration:null and no marker must resolve existing account without recreating"
+mkdir -p "${WORK}/dstate" "${WORK}/dout"
+chmod 777 "${WORK}/dstate" "${WORK}/dout"
+cp -a "${WORK}/legostate/accounts" "${WORK}/dstate/accounts"
+rm -f "${WORK}/dstate/.account-registered"
+D_ACCT_JSON="$(find "${WORK}/dstate/accounts" -name account.json | head -n 1)"
+D_KEY="$(find "${WORK}/dstate/accounts" -name '*.key' | head -n 1)"
+D_URL_BEFORE="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["registration"]["accountURL"])' "${D_ACCT_JSON}")"
+D_SHA_BEFORE="$(sha256sum "${D_KEY}" | cut -d' ' -f1)"
+python3 - "${D_ACCT_JSON}" <<'PY'
+import json, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    data = json.load(fh)
+data["registration"] = None
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent="\t")
+PY
+chown -R 1736:1736 "${WORK}/dstate"
+"${BUILDER}" run -d --pod "${POD}" --name "e2e-lego-d" \
+    --cap-drop ALL \
+    -v "${WORK}/dstate:/var/lib/lego" \
+    -v "${WORK}/dout:/lego-out" \
+    -v "${WORK}/lego.env:/run/secrets/lego.env:ro" \
+    -v "${WORK}/exec-dns.sh:/ci-exec/exec-dns.sh:ro" \
+    -v "${SCRIPT_DIR}/pebble-minica-ca.pem:/ci-minica/pebble-minica-ca.pem:ro" \
+    "${LEGO_BASE_ENV[@]}" \
+    localhost/dxp4800-lego:1 >/dev/null \
+    || die "P8: D recovery container failed to start"
+if ! wait_file "${WORK}/dout/${SVC}/cert.pem" 300; then
+    "${BUILDER}" logs e2e-lego-d 2>&1 | tail -40 >&2 || true
+    die "P8: D existing registered key recovery failed"
+fi
+D_LOG="$("${BUILDER}" logs e2e-lego-d 2>&1 || true)"
+grep -qF "Trying to resolve the account by key" <<<"${D_LOG}" \
+    || die "D: existing key resolution was not attempted"
+if grep -qF "removing only unregistered account directory" <<<"${D_LOG}" \
+    || grep -qF "accountDoesNotExist" <<<"${D_LOG}"; then
+    die "D: registered key was misclassified as unregistered"
+fi
+[[ "$(sha256sum "${D_KEY}" | cut -d' ' -f1)" == "${D_SHA_BEFORE}" ]] \
+    || die "D: existing account key was recreated"
+D_URL_AFTER="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("registration") or {}).get("accountURL",""))' "${D_ACCT_JSON}")"
+[[ "${D_URL_AFTER}" == "${D_URL_BEFORE}" ]] \
+    || die "D: account URL changed (${D_URL_BEFORE} -> ${D_URL_AFTER})"
+grep -qx "server=${PEBBLE_DIR_URL}" "${WORK}/dstate/.account-registered" \
+    || die "D: marker not written after existing-key resolution"
+grep -qx "email=${ACME_EMAIL}" "${WORK}/dstate/.account-registered" \
+    || die "D: marker lacks current email after existing-key resolution"
+log "P8 proven: D resolved existing registered key (key SHA and account URL unchanged, marker written)"
+"${BUILDER}" rm -f e2e-lego-d >/dev/null 2>&1 || true
+
+# --- P9: account state E other failure preserves state ------------------------------
+log "P9: E network failure must preserve state, fail loud, and retries must not enter C removal"
+mkdir -p "${WORK}/estate" "${WORK}/eout"
+chmod 777 "${WORK}/estate" "${WORK}/eout"
+E_SERVER="https://127.0.0.1:1/dir"
+E_HOST="$(printf '%s' "${E_SERVER#*://}" | cut -d/ -f1 | sed 's/[:/\\]/_/g')"
+E_ACCT="${WORK}/estate/accounts/${E_HOST}/${ACME_EMAIL}"
+mkdir -p "${E_ACCT}"
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 \
+    -out "${E_ACCT}/${ACME_EMAIL}.key" 2>/dev/null \
+    || die "P9: staging E key failed"
+cat >"${E_ACCT}/account.json" <<EOF
+{
+  "id": "${ACME_EMAIL}",
+  "email": "${ACME_EMAIL}",
+  "server": "${E_SERVER}",
+  "keyType": "EC384",
+  "registration": null
+}
+EOF
+printf 'state-sentinel\n' >"${WORK}/estate/.state-sentinel"
+chown -R 1736:1736 "${WORK}/estate"
+chmod 600 "${WORK}/estate/.state-sentinel" "${E_ACCT}/${ACME_EMAIL}.key"
+E_SHA_BEFORE="$(sha256sum "${E_ACCT}/${ACME_EMAIL}.key" | cut -d' ' -f1)"
+E_ENV=()
+for item in "${LEGO_BASE_ENV[@]}"; do
+    if [[ "${item}" == "DXP4800_LEGO_ACME_SERVER=${PEBBLE_DIR_URL}" ]]; then
+        continue
+    fi
+    E_ENV+=("${item}")
+done
+E_ENV+=(-e "DXP4800_LEGO_ACME_SERVER=${E_SERVER}")
+for attempt in 1 2; do
+    set +e
+    "${BUILDER}" run --rm --pod "${POD}" --name "e2e-lego-e${attempt}" \
+        --cap-drop ALL \
+        -v "${WORK}/estate:/var/lib/lego" \
+        -v "${WORK}/eout:/lego-out" \
+        -v "${WORK}/lego.env:/run/secrets/lego.env:ro" \
+        -v "${WORK}/exec-dns.sh:/ci-exec/exec-dns.sh:ro" \
+        -v "${SCRIPT_DIR}/pebble-minica-ca.pem:/ci-minica/pebble-minica-ca.pem:ro" \
+        "${E_ENV[@]}" \
+        localhost/dxp4800-lego:1 >"${WORK}/e${attempt}.log" 2>&1
+    E_RC=$?
+    set -e
+    [[ "${E_RC}" -ne 0 ]] || die "E: network failure attempt ${attempt} unexpectedly succeeded"
+    grep -qF "state preserved (error was not accountDoesNotExist)" "${WORK}/e${attempt}.log" \
+        || die "E: attempt ${attempt} did not fail loud with the state-preserved diagnostic"
+    if grep -qF "removing only unregistered account directory" "${WORK}/e${attempt}.log"; then
+        die "E: attempt ${attempt} entered the C removal path"
+    fi
+    [[ -f "${E_ACCT}/account.json" && -f "${E_ACCT}/${ACME_EMAIL}.key" ]] \
+        || die "E: attempt ${attempt} deleted staged account state"
+    [[ "$(sha256sum "${E_ACCT}/${ACME_EMAIL}.key" | cut -d' ' -f1)" == "${E_SHA_BEFORE}" ]] \
+        || die "E: attempt ${attempt} changed the account key"
+    [[ -s "${WORK}/estate/.state-sentinel" ]] \
+        || die "E: attempt ${attempt} wiped unrelated state"
+done
+log "P9 proven: E network failure preserved state, failed loud, and retries did not enter C removal"
 
 # --- receipt -------------------------------------------------------------------------
 {
