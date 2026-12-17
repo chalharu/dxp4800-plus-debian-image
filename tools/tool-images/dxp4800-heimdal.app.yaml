@@ -30,8 +30,8 @@
 # (master key + LDAP) and passwords change via LDAP. The smoke proves
 # both ports stay closed.
 app: heimdal
-version: 7.8-p0
-image: ghcr.io/chalharu/dxp4800-heimdal:7.8-p0
+version: 7.8-p1
+image: ghcr.io/chalharu/dxp4800-heimdal:7.8-p1
 containerfile: dxp4800-heimdal.Containerfile
 base_pin: base-forky.pin
 # Service: kdc is the long-running process holding dxp4800-app-heimdal.
@@ -58,7 +58,9 @@ volumes:
   # read-only). 0644 owned by 1735; the parent dataset is 0700 owned by
   # 1735 (operator chown) so the mode is restricted by the directory.
   - "{{keytab_host_dir}}:/keytab:z"
-  # Site CA certificate (LDAP publishes it; demand-verified ldaps bind).
+  # Published LDAP CA/chain (site root or LE intermediate chain;
+  # concatenated at startup with the system ca-certificates bundle for
+  # the demand-verified ldaps bind).
   - "{{ca_host_dir}}:/etc/ldap-ca:ro"
   # LDAP_ADMIN_PASS only (directory admin bind for service-principal
   # provisioning + keytab export). The same sops envelope the LDAP and
@@ -99,7 +101,7 @@ params:
     type: string
     default: /mnt/tank/appdata/ldap-ca
     pattern: "^/mnt/[A-Za-z0-9_./-]+$"
-    description: "host directory where LDAP publishes the site CA (mounted read-only)"
+    description: "host directory where LDAP publishes the CA/chain (mounted read-only)"
 # Build-time proof: throwaway LDAP + realm init (zero persons valid) +
 # operator-style ldapadd + ldappasswd -> kinit + rotation + krb-less
 # warn/skip + service keytab ext + negatives (no secrets, legacy
@@ -121,7 +123,7 @@ privileges:
     reason: the Kerberos identity; 0750 1735:1734 on the host, snapshotted, never rendered by converge
   - grant: the shared keytab directory (write)
     reason: the KDC exports nas.keytab there; Samba mounts the same path read-only
-  - grant: the site CA directory (read-only)
+  - grant: the published CA directory (read-only)
     reason: demand-verified ldaps bind to the directory
 scan_waivers:
   # Time-boxed base-image 0-day (disclosed 2026-12-16, mid-PR): CVE-2026-150246

@@ -43,6 +43,8 @@ META="${STATE_DIR}/dxp4800-heimdal.env"
 KEYTAB="${DXP4800_HEIMDAL_KEYTAB:-/keytab/nas.keytab}"
 SECRETS_FILE="${DXP4800_HEIMDAL_SECRETS_FILE:-/run/secrets/heimdal.env}"
 CA_FILE="${DXP4800_HEIMDAL_CA_FILE:-/etc/ldap-ca/ca-cert.pem}"
+SYSTEM_CA_BUNDLE="${DXP4800_HEIMDAL_SYSTEM_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
+CA_BUNDLE_FILE=""
 KDC_PORT="${DXP4800_HEIMDAL_KDC_PORT:-88}"
 # Reserved posix identities for the service principals (locked, no
 # password; documented in the contract).
@@ -142,15 +144,37 @@ EOF
     chmod 600 "${dest}"
 }
 
+prepare_ldap_trust_bundle() {
+    # LDAP client trust anchor = published CA file + system
+    # ca-certificates bundle, concatenated at startup into a private
+    # temp file. With tls_source=site-ca the published file is the site
+    # root; with tls_source=letsencrypt it is the LE intermediate chain
+    # (no root), so the root comes from the system bundle. The root is
+    # never grafted into the published LDAP artifact itself.
+    [[ -r "${CA_FILE}" && -s "${CA_FILE}" ]] \
+        || die "CA certificate ${CA_FILE} is missing or empty (LDAP must publish it first; start/enable LDAP before Heimdal)"
+    [[ -r "${SYSTEM_CA_BUNDLE}" && -s "${SYSTEM_CA_BUNDLE}" ]] \
+        || die "system CA bundle ${SYSTEM_CA_BUNDLE} is missing or empty (ca-certificates must be installed)"
+    CA_BUNDLE_FILE="$(mktemp "${TMPDIR:-/tmp}/dxp4800-heimdal-ca.XXXXXX")" \
+        || die "cannot create temporary LDAP trust bundle"
+    chmod 600 "${CA_BUNDLE_FILE}" \
+        || { rm -f "${CA_BUNDLE_FILE}"; die "cannot chmod temporary LDAP trust bundle ${CA_BUNDLE_FILE}"; }
+    cat "${CA_FILE}" "${SYSTEM_CA_BUNDLE}" >"${CA_BUNDLE_FILE}" \
+        || { rm -f "${CA_BUNDLE_FILE}"; die "cannot write temporary LDAP trust bundle ${CA_BUNDLE_FILE}"; }
+}
+
 write_ldap_conf() {
     # OpenLDAP client defaults for this host's directory traffic (KDC
     # hdb-ldap bind, ldappasswd, ldapsearch): demand-verified TLS with
-    # the site CA. Lives in the state volume (0600-owned by the service
-    # uid): /etc/ldap is not writable non-root and must not be assumed.
+    # the concatenated trust bundle. Lives in the state volume
+    # (0600-owned by the service uid): /etc/ldap is not writable
+    # non-root and must not be assumed.
+    [[ -n "${CA_BUNDLE_FILE}" && -r "${CA_BUNDLE_FILE}" ]] \
+        || die "LDAP trust bundle is not prepared (internal error)"
     local target="${LDAP_CONF:-${STATE_DIR}/ldap.conf}"
     mkdir -p "$(dirname "${target}")"
     cat >"${target}" <<EOF
-TLS_CACERT ${CA_FILE}
+TLS_CACERT ${CA_BUNDLE_FILE}
 TLS_REQCERT demand
 EOF
     chmod 644 "${target}"
@@ -160,15 +184,15 @@ EOF
 ldap_uri() { printf 'ldaps://%s:636/' "${server_fqdn}"; }
 
 ldap_wait() {
-    local ok=0
+    local ok=0 _probe_out=""
     for _ in $(seq 1 30); do
-        if ldapwhoami -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "$(ldap_uri)" >/dev/null 2>&1; then
+        if _probe_out="$(ldapwhoami -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "$(ldap_uri)" 2>&1)"; then
             ok=1
             break
         fi
         sleep 1
     done
-    (( ok == 1 )) || die "directory did not answer admin bind on $(ldap_uri) (CA verified? LDAP up?)"
+    (( ok == 1 )) || die "directory did not answer admin bind on $(ldap_uri) (CA verified? LDAP up?): ${_probe_out:-no output}"
 }
 
 ensure_mkey() {
@@ -369,11 +393,11 @@ run_heimdal() {
     require_site
     parse_secrets
     ensure_hosts
-    [[ -r "${CA_FILE}" ]] || die "CA certificate ${CA_FILE} is missing (LDAP must publish it first; start/enable LDAP before Heimdal)"
     mkdir -p "${STATE_DIR}" "${SYNC_DIR}"
     chmod 750 "${STATE_DIR}" 2>/dev/null || true
     [[ -w "${STATE_DIR}" ]] \
         || die "state dir ${STATE_DIR} is not writable by uid $(id -u) (chown it 1735:1734)"
+    prepare_ldap_trust_bundle
     # Profiles first: kstash embeds the default realm of its KRB5_CONFIG
     # into the m-key file, and seal/unseal fail when it does not match
     # the operation realm — so the config (with the site realm) must
@@ -478,13 +502,47 @@ smoke() {
     fi
     chmod 640 "${MKEY_FILE}"
     [[ -s "${MKEY_FILE}" ]] || die "smoke: master key missing after staging"
-    cat >"${LDAP_CONF}" <<EOF
-TLS_CACERT ${CA_FILE}
-TLS_REQCERT demand
-EOF
-    export LDAPCONF="${LDAP_CONF}"
+    prepare_ldap_trust_bundle
+    write_ldap_conf
+    _conf_ca="$(awk '$1 == "TLS_CACERT" {print $2}' "${LDAP_CONF}")"
+    [[ -n "${_conf_ca}" && "${_conf_ca}" != "${CA_FILE}" && -s "${_conf_ca}" ]] \
+        || die "smoke: TLS_CACERT does not point at the temporary trust bundle (${_conf_ca:-empty})"
+    cmp -s "${_conf_ca}" <(cat "${CA_FILE}" "${SYSTEM_CA_BUNDLE}") \
+        || die "smoke: trust bundle is not published CA + system bundle concatenation"
     write_secret_file
     ldap_wait
+    # Negative: a self-signed chain with its root left out of the
+    # published file must still fail demand verification loud even with
+    # the system bundle appended.
+    openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "${tmp}/untrusted-root.key" -out "${tmp}/untrusted-root.pem" \
+        -days 1 -subj "/CN=untrusted-root" >/dev/null 2>&1 \
+        || die "smoke: untrusted root fixture generation failed"
+    openssl req -new -newkey rsa:2048 -nodes \
+        -keyout "${tmp}/untrusted-leaf.key" -out "${tmp}/untrusted-leaf.csr" \
+        -subj "/CN=untrusted-chain-only" >/dev/null 2>&1 \
+        || die "smoke: untrusted leaf CSR generation failed"
+    _bad_ca="${tmp}/untrusted-chain.pem"
+    openssl x509 -req -in "${tmp}/untrusted-leaf.csr" \
+        -CA "${tmp}/untrusted-root.pem" -CAkey "${tmp}/untrusted-root.key" \
+        -CAcreateserial -out "${_bad_ca}" -days 1 >/dev/null 2>&1 \
+        || die "smoke: untrusted chain fixture signing failed"
+    _good_ca="${CA_FILE}"
+    _good_bundle="${CA_BUNDLE_FILE}"
+    CA_FILE="${_bad_ca}"
+    prepare_ldap_trust_bundle
+    printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${CA_BUNDLE_FILE}" >"${tmp}/ldap-bad.conf"
+    _bad_rc=0
+    _bad_out="$(LDAPCONF="${tmp}/ldap-bad.conf" ldapwhoami -x -D "${ADMIN_DN}" \
+        -w "${DXP4800_HEIMDAL_ADMIN_PASS}" -H "$(ldap_uri)" 2>&1)" || _bad_rc=$?
+    rm -f "${CA_BUNDLE_FILE}"
+    CA_FILE="${_good_ca}"
+    CA_BUNDLE_FILE="${_good_bundle}"
+    (( _bad_rc != 0 )) \
+        || die "smoke: untrusted chain-only bundle SUCCEEDED (must fail loud)"
+    [[ -n "${_bad_out}" ]] \
+        || die "smoke: untrusted chain-only bundle failed silently (no diagnostic)"
+    log "smoke: untrusted chain-only refused loud (system bundle does not trust unmatched roots: ${_bad_out})"
     provision_realm
     # The KDC serves from here on (all kinit proofs below need it).
     /usr/lib/heimdal-servers/kdc --ports=${KDC_PORT} &

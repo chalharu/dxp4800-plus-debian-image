@@ -138,7 +138,8 @@ Per-app params (alpha.13):
   default `[/mnt/tank/backup-src /mnt/tank/containers-data]`).
 - `samba` (service): `realm` / `domain` / `server_fqdn` (must match
   the KDC), `suffix` (LDAP base, must match ldap/heimdal), `ca_host_dir`
-  (read-only site CA for the ldaps reader bind), `ntlm_auth`
+  (read-only published LDAP CA/chain; concatenated at startup with the
+  system ca-certificates bundle for the ldaps reader bind), `ntlm_auth`
   (`disabled`|`ntlmv2-only`), `state_host_path` (passdb/tdbsam state),
   `keytab_host_dir` (shared with the KDC app), `public_host_path` /
   `public_guest_path` / `public_group` (the Public share; the LDAP
@@ -176,7 +177,8 @@ Per-app params (alpha.13):
 - `ldap` (service): `realm`, `suffix` (the directory root, must match
   `heimdal`/`samba`), `server_fqdn` (TLS identity + ldaps bind name),
   `state_host_path` (DB + generated config + TLS + slapcat backups),
-  `ca_host_dir` (published site CA), `heimdal_state_host_path`
+  `ca_host_dir` (published CA/chain; site root or LE intermediate
+  chain), `heimdal_state_host_path`
   (read-only; the KDC master key seals the smbk5pwd keys; if it is
   missing/unreadable LDAP still starts and binds but password changes
   fail closed with a constraint violation until the key is readable and
@@ -195,7 +197,9 @@ Per-app params (alpha.13):
   `server_fqdn` (cifs/host SPNs + ldaps bind name), `state_host_path`
   (master key + generated profiles + bind secret + logs),
   `keytab_host_dir` (writes `nas.keytab` for Samba), `ca_host_dir`
-  (read-only site CA). Runs as the dedicated uid 1735 with only
+  (read-only published CA/chain; concatenated at startup with the
+  system ca-certificates bundle for the ldaps bind). Runs as the
+  dedicated uid 1735 with only
   `NET_BIND_SERVICE` (supplementary group 1734 for the 0640 master
   key). kadmind (749) and kpasswdd (464) are never started. Passwords
   flow exclusively through LDAP (`ldappasswd` by operator/person +
@@ -260,8 +264,8 @@ The converger renders ONLY from declaration + validated site params:
 - Naming: the image repo is `ghcr.io/chalharu/dxp4800-<app>` for every
   app (built or stub); tags are `<upstream>-p<patch>` for
   built images (`smart 7.4-p0`, `iscsi 2.1.53-p0`, `borg 1.4.0-p0`,
-  `samba 4.25.3-p1`, `kdc 1.22.3-p0`, `ldap 2.6.14-p0`,
-  `heimdal 7.8-p0`; each tracks its upstream release), and `0.0.0-p0`
+  `samba 4.25.3-p2`, `kdc 1.22.3-p0`, `ldap 2.6.14-p0`,
+  `heimdal 7.8-p1`; each tracks its upstream release), and `0.0.0-p0`
   for declared-only placeholders
   (versitygw stub). A rename needs a declaration change (which the
   schema gate pins), never a site edit.

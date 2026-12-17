@@ -138,6 +138,13 @@ use `heimdal`; enabling both fails closed; removal is alpha.16.)
   site-generated CA (`tls_source: site-ca`) is the migration fallback;
   `tls_source: letsencrypt` consumes `/tls-le/<service>/` and fails
   loud when the bundle is missing/invalid (never silent fallback).
+  LDAP publishes only the configured CA/chain (under letsencrypt the
+  LE intermediate chain, without the root). Heimdal and Samba build
+  their LDAP client trust anchor at startup by concatenating that
+  published file with the system `ca-certificates` bundle into a
+  private temp file and pointing `TLS_CACERT` at it: site-ca trusts
+  the published site root, letsencrypt roots come from the system
+  bundle, and a chain whose root is in neither still fails loud.
   Production lego always disables the recursive-NS propagation
   pre-check (`--dns.propagation.disable-rns`): system/site DNS can
   split-horizon, negative-cache the pre-insert CNAME lookup, or lag the

@@ -16,8 +16,8 @@
 # Discovery (avahi mDNS/Finder + wsdd2 WS-Discovery/Windows) is part of
 # this image; Time Machine rides the same SMB shares with the fruit VFS.
 app: samba
-version: 4.25.3-p1
-image: ghcr.io/chalharu/dxp4800-samba:4.25.3-p1
+version: 4.25.3-p2
+image: ghcr.io/chalharu/dxp4800-samba:4.25.3-p2
 containerfile: dxp4800-samba.Containerfile
 base_pin: base-forky.pin
 # Service: smbd is the long-running process holding
@@ -56,7 +56,9 @@ volumes:
   # admin password, never ACCOUNT_ material); parsed by the entrypoint
   # for the ldaps bind (dashed usernames cannot ride EnvironmentFile).
   - /run/dxp4800/secrets/samba.env:/run/secrets/samba.env:ro
-  # Site CA for the demand-verified ldaps reader bind (LDAP publishes it).
+  # Published LDAP CA/chain (site root or LE intermediate chain;
+  # concatenated at startup with the system ca-certificates bundle) for
+  # the demand-verified ldaps reader bind.
   - "{{ca_host_dir}}:/etc/ldap-ca:ro"
 # Host networking carries SMB + discovery; PublishPort would be discarded.
 # Ports: 139/445 SMB, 5353 mDNS (avahi), 3702/5355 (wsdd2). No KDC/LDAP
@@ -112,7 +114,7 @@ params:
     type: string
     default: /mnt/tank/appdata/ldap-ca
     pattern: "^/mnt/[A-Za-z0-9_./-]+$"
-    description: "host directory where LDAP publishes the site CA (read-only for ldaps)"
+    description: "host directory where LDAP publishes the CA/chain (read-only for ldaps)"
   - name: public_group
     type: string
     default: share-users
