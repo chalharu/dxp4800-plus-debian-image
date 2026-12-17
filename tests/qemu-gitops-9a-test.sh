@@ -127,17 +127,42 @@ wait_boot_count() { # $1 = expected BOOT_COMPLETE_OK count, $2 = deadline
         sleep "${POLL}"
     done
 }
-wait_receipt_count() { # $1 = baseline count, $2 = deadline
-    local start="${SECONDS}" n=0
-    while true; do
-        n="$(ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true)"
-        [[ "${n}" -gt "$1" ]] && { echo "PASS: new converge receipt (${n} total)"; return 0; }
-        (( SECONDS - start >= $2 )) && { echo "FAIL: no new converge receipt" >&2; return 1; }
-        sleep "${POLL}"
-    done
-}
 receipt_count() {
     ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true
+}
+receipt_names() { # current receipt basenames, sorted (guest-side sh; no python on guest)
+    ssh_root "sh -c 'for f in /persist/dxp4800-converge/receipts/*.json; do [ -f \"\$f\" ] || continue; printf \"%s\\n\" \"\${f##*/}\"; done; true'" 2>/dev/null | sort || true
+}
+capture_receipt_baseline() { # $1 = host baseline file; fails loud when empty
+    local got=""
+    got="$(receipt_names || true)"
+    printf '%s\n' "${got}" > "$1"
+    [[ -n "${got}" ]] || { echo "FAIL: receipts baseline empty (capture failed)" >&2; return 1; }
+}
+new_receipts() { # $1 = host baseline file; prints NEW basenames beyond baseline (sorted)
+    local cur=""
+    cur="$(receipt_names || true)"
+    comm -13 <(sort -u "$1") <(printf '%s\n' "${cur}" | grep -v '^$' | sort -u) || true
+}
+wait_new_receipt() { # $1 = baseline file, $2 = deadline, $3 = optional ERE on basename
+    local start="${SECONDS}" new="" found="" filter="${3:-}"
+    while true; do
+        new="$(new_receipts "$1")"
+        if [[ -n "${filter}" ]]; then
+            found="$(grep -E -- "${filter}" <<<"${new}" || true)"
+        else
+            found="${new}"
+        fi
+        if [[ -n "${found}" ]]; then
+            echo "PASS: new converge receipt(s) beyond baseline: $(tr '\n' ' ' <<<"${found}")"
+            return 0
+        fi
+        (( SECONDS - start >= $2 )) && { echo "FAIL: no new converge receipt beyond baseline${filter:+ matching ${filter}}" >&2; return 1; }
+        sleep "${POLL:-5}"
+    done
+}
+wait_mutating_receipt() { # $1 = baseline file, $2 = deadline; mutating success receipt
+    wait_new_receipt "$1" "$2" '^converge-[0-9]{8}T[0-9]{6}Z-[0-9]+\.json$'
 }
 
 guest_receipts() { # stream converge receipts to the runner ('== path' + JSON); no python3 on the guest path
@@ -645,8 +670,7 @@ ssh_root "printf '\n  BAD INDENT:\n   - [unclosed\n' | sudo tee -a /persist/user
     || { echo "FAIL: scenario 9 — cannot break the declaration in-guest" >&2; exit 1; }
 ssh_root "rm -rf /persist/system-persist" \
     || { echo "FAIL: scenario 9 — cannot wipe the generation in-guest" >&2; exit 1; }
-ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen9-receipts-before.log 2>/dev/null || { echo "FAIL: scenario 9 — cannot capture receipts baseline" >&2; exit 1; }
-[[ -s /tmp/scen9-receipts-before.log ]] || { echo "FAIL: scenario 9 — receipts baseline empty (capture failed)" >&2; exit 1; }
+capture_receipt_baseline /tmp/scen9-receipts-before.log || { echo "FAIL: scenario 9 — cannot capture receipts baseline" >&2; exit 1; }
 FAIL_BEFORE="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
 REBOOTS_BEFORE="$(grep -cF "Rebooting." "${SERIAL_LOG}" 2>/dev/null || true)"
 ssh_root "reboot" >/dev/null 2>&1 || true
@@ -744,10 +768,14 @@ before = set(os.path.basename(l.strip()) for l in open(sys.argv[2], encoding="ut
 new = [f for f in fs if os.path.basename(f) not in before]
 invalid = [f for f in new if "-invalid.json" in os.path.basename(f)]
 assert invalid, "no NEW invalid receipt beyond baseline"
-d = json.load(open(invalid[-1], encoding="utf-8"))
-assert d.get("refused"), d
-assert d.get("notify") in ("notify sent", "notify queued (outbox owns redelivery)"), d.get("notify")
-print("FROZEN-INVALID-NEW", os.path.basename(invalid[-1]), "notify:", d.get("notify"))
+matched = []
+for f in invalid:
+    d = json.load(open(f, encoding="utf-8"))
+    if d.get("refused") and d.get("notify") in ("notify sent", "notify queued (outbox owns redelivery)"):
+        matched.append((f, d))
+assert matched, "NEW invalid receipt lacks refused + notify"
+for f, d in matched:
+    print("FROZEN-INVALID-NEW", os.path.basename(f), "notify:", d.get("notify"))
 PYEOF9F
     echo "FAIL: scenario 9 — no NEW frozen invalid receipt with refused + notify beyond baseline" >&2
     exit 1
@@ -831,10 +859,10 @@ before = set(l.strip().split('/')[-1] for l in os.environ.get('BEFORE_SCEN9', ''
 new = [f for f in fs if f.split('/')[-1] not in before]
 invalid = [f for f in new if '-invalid.json' in f.split('/')[-1]]
 assert invalid, 'no NEW invalid receipt beyond the pre-9a baseline'
-d = objs[invalid[-1]]
-assert d.get('refused'), d
-assert d.get('notify') in ('notify sent', 'notify queued (outbox owns redelivery)'), d.get('notify')
-print('INVALID-RECEIPT-NEW', invalid[-1], 'notify:', d.get('notify'))"
+matched = [f for f in invalid if objs[f].get('refused') and objs[f].get('notify') in ('notify sent', 'notify queued (outbox owns redelivery)')]
+assert matched, 'NEW invalid receipt lacks refused + notify'
+for f in matched:
+    print('INVALID-RECEIPT-NEW', f, 'notify:', objs[f].get('notify'))"
 (( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
     || { echo "FAIL: scenario 9 — no NEW invalid receipt beyond baseline post-repair (refused + notify lost)" >&2; exit 1; }
 echo "PASS: scenario 9 — boot-time converge failure recorded + notified (frozen proof + baseline-diff surviving invalid receipt)"

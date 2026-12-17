@@ -148,7 +148,9 @@ kstash_mkey() {
 # smoke_ldap <ldap-img>: single-container directory proof.# smoke_ldap <ldap-img>: single-container directory proof. The master
 # key is generated on the host with the Heimdal image's kstash (images
 # carry no other app's binaries) and mounted in; the smoke then proves
-# provision + ldappasswd sync + negatives + ldaps + backup round-trip.
+# provision + ldappasswd sync + negatives + ldaps + backup round-trip,
+# plus the missing-m-key startup/bind and fail-closed transition
+# (constraint violation -> restart enables sync/reset).
 smoke_ldap() {
     local ldap_img="$1" heimdal_img="localhost/dxp4800-heimdal:1"
     local out="" rc=0

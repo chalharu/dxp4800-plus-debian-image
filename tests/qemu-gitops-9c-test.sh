@@ -130,17 +130,42 @@ wait_boot_count() { # $1 = expected BOOT_COMPLETE_OK count, $2 = deadline
         sleep "${POLL}"
     done
 }
-wait_receipt_count() { # $1 = baseline count, $2 = deadline
-    local start="${SECONDS}" n=0
-    while true; do
-        n="$(ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true)"
-        [[ "${n}" -gt "$1" ]] && { echo "PASS: new converge receipt (${n} total)"; return 0; }
-        (( SECONDS - start >= $2 )) && { echo "FAIL: no new converge receipt" >&2; return 1; }
-        sleep "${POLL}"
-    done
-}
 receipt_count() {
     ssh_root "ls /persist/dxp4800-converge/receipts/*.json 2>/dev/null | wc -l" || true
+}
+receipt_names() { # current receipt basenames, sorted (guest-side sh; no python on guest)
+    ssh_root "sh -c 'for f in /persist/dxp4800-converge/receipts/*.json; do [ -f \"\$f\" ] || continue; printf \"%s\\n\" \"\${f##*/}\"; done; true'" 2>/dev/null | sort || true
+}
+capture_receipt_baseline() { # $1 = host baseline file; fails loud when empty
+    local got=""
+    got="$(receipt_names || true)"
+    printf '%s\n' "${got}" > "$1"
+    [[ -n "${got}" ]] || { echo "FAIL: receipts baseline empty (capture failed)" >&2; return 1; }
+}
+new_receipts() { # $1 = host baseline file; prints NEW basenames beyond baseline (sorted)
+    local cur=""
+    cur="$(receipt_names || true)"
+    comm -13 <(sort -u "$1") <(printf '%s\n' "${cur}" | grep -v '^$' | sort -u) || true
+}
+wait_new_receipt() { # $1 = baseline file, $2 = deadline, $3 = optional ERE on basename
+    local start="${SECONDS}" new="" found="" filter="${3:-}"
+    while true; do
+        new="$(new_receipts "$1")"
+        if [[ -n "${filter}" ]]; then
+            found="$(grep -E -- "${filter}" <<<"${new}" || true)"
+        else
+            found="${new}"
+        fi
+        if [[ -n "${found}" ]]; then
+            echo "PASS: new converge receipt(s) beyond baseline: $(tr '\n' ' ' <<<"${found}")"
+            return 0
+        fi
+        (( SECONDS - start >= $2 )) && { echo "FAIL: no new converge receipt beyond baseline${filter:+ matching ${filter}}" >&2; return 1; }
+        sleep "${POLL:-5}"
+    done
+}
+wait_mutating_receipt() { # $1 = baseline file, $2 = deadline; mutating success receipt
+    wait_new_receipt "$1" "$2" '^converge-[0-9]{8}T[0-9]{6}Z-[0-9]+\.json$'
 }
 
 guest_receipts() { # stream converge receipts to the runner ('== path' + JSON); no python3 on the guest path
@@ -638,9 +663,7 @@ echo "==> scenario 9c: slot-specific trial panic must fall back with no hand rep
 # surgery (test setup); recovery is product-automatic (no SSH surgery,
 # no disk surgery after the fallback boot starts).
 # Baseline the pre-9c sets (receipts + gate lines + serial markers).
-ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen9c-receipts-before.log 2>/dev/null \
-    || { echo "FAIL: scenario 9c — cannot capture receipts baseline" >&2; exit 1; }
-[[ -s /tmp/scen9c-receipts-before.log ]] || { echo "FAIL: scenario 9c — receipts baseline empty" >&2; exit 1; }
+capture_receipt_baseline /tmp/scen9c-receipts-before.log || { echo "FAIL: scenario 9c — cannot capture receipts baseline" >&2; exit 1; }
 ssh_root "wc -l < /persist/dxp4800-boot-gate.jsonl 2>/dev/null || echo 0" > /tmp/scen9c-gatelines-before.log 2>/dev/null \
     || { echo "FAIL: scenario 9c — cannot capture gate baseline" >&2; exit 1; }
 # NOTE: serial baselines for panics/OK/FAIL are taken AFTER the switch to
@@ -843,13 +866,14 @@ echo "PASS: scenario 9c — gate log grew with a slot-a uncounted pass beyond ba
 # trial UKI + seed, converge healthy.
 # Baseline BEFORE the edit: the path unit can fire immediately when the
 # release line is restored, so a post-start baseline races the receipt.
-RC9C_BEFORE="$(receipt_count)"
+BASE_9C_TEARDOWN="/tmp/scen9c-teardown-receipts-before.log"
+capture_receipt_baseline "${BASE_9C_TEARDOWN}" || exit 1
 ssh_root "sed -i 's/release: .*/release: ${SITE_RELEASE}/' /persist/user-persist/site.yaml" \
     || { echo "FAIL: scenario 9c — cannot restore SITE_RELEASE" >&2; exit 1; }
 ssh_root "rm -rf /persist/test-base9c" 2>/dev/null || true
 ssh_root "rm -f /efi/EFI/Linux/*slot-b*.efi" 2>/dev/null || true
 ssh_root "systemctl start dxp4800-site-converge.path" 2>/dev/null || true
-wait_receipt_count "${RC9C_BEFORE}" 180 || exit 1
+wait_mutating_receipt "${BASE_9C_TEARDOWN}" 180 || exit 1
 echo "PASS: scenario 9c — teardown converged healthy (trial cleaned, SITE_RELEASE restored)"
 
 echo ""

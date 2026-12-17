@@ -56,6 +56,12 @@ BACKUP_DIR="${STATE_DIR}/backup"
 CA_PUB_DIR="${DXP4800_LDAP_CA_PUB_DIR:-/ldap-ca}"
 CA_PUB_FILE="${CA_PUB_DIR}/ca-cert.pem"
 MKEY_FILE="${DXP4800_LDAP_MKEY_FILE:-/heimdal-state/m-key}"
+# Master-key availability decides whether smbk5pwd may sync password
+# changes: without the key smbk5pwd would write unsealed/unusable keys
+# (silent partial success). provision flips this to 0, logs loud, and
+# the constraint overlay refuses password modifies until LDAP restarts
+# with a readable key.
+MKEY_OK=1
 SECRETS_FILE="${DXP4800_LDAP_SECRETS_FILE:-/run/secrets/ldap.env}"
 META="${STATE_DIR}/dxp4800-ldap.env"
 LDAP_PORT="${DXP4800_LDAP_PORT:-389}"
@@ -176,6 +182,15 @@ load_secrets() {
 write_krb5_conf() {
     # smbk5pwd's krb5 init reads the master key through this profile
     # (server-side admin init; no network involved on this path).
+    # When the key is missing/unreadable, point the profile at an
+    # ENOENT path instead of the unreadable file: hdb treats ENOENT as
+    # "no master key set" (startup continues), while EACCES would make
+    # smbk5pwd init fail and block the directory itself. The constraint
+    # overlay then refuses password changes loud until restart.
+    local mkey_path="${MKEY_FILE}"
+    if [[ "${MKEY_OK}" != "1" ]]; then
+        mkey_path="${STATE_DIR}/mkey-unavailable"
+    fi
     cat >"${STATE_DIR}/krb5.conf" <<EOF
 [libdefaults]
 	default_realm = ${realm}
@@ -184,11 +199,11 @@ write_krb5_conf() {
 	# ONLY here (never inside database{}), while kadmin/kdc also honor
 	# the database stanza. Both point at the same file; a mismatch would
 	# seal with one key and unseal with another (loud decrypt failure).
-	mkey_file = ${MKEY_FILE}
+	mkey_file = ${mkey_path}
 	database = {
 		dbname = ldap:${suffix}
 		realm = ${realm}
-		mkey_file = ${MKEY_FILE}
+		mkey_file = ${mkey_path}
 	}
 [kadmin]
 	default_keys = aes256-cts-hmac-sha384-192:pw-salt aes256-cts-hmac-sha1-96:pw-salt aes128-cts-hmac-sha1-96:pw-salt arcfour-hmac-md5:pw-salt
@@ -199,11 +214,27 @@ EOF
 
 write_slapd_conf() { # $1 = slapd.conf path
     local conf="$1"
+    # Without a readable master key, smbk5pwd would still accept a
+    # Password Modify and store unsealed krb5Key / stale NT hashes
+    # (silent half-sync). Constrain every smbk5pwd-owned password-sync
+    # attribute to the empty string: the modify fails LOUD (constraint
+    # violation, whole modify rejected, old password unchanged) while
+    # ordinary ldapadd reads/binds and temp-password entry adds work.
+    # Same-MKEY-state config is regenerated from META on restart.
+    local constraint_module="" constraint_overlay=""
+    if [[ "${MKEY_OK}" != "1" ]]; then
+        constraint_module="moduleload constraint.so"
+        constraint_overlay='overlay constraint
+constraint_attribute krb5Key regex ^$
+constraint_attribute sambaNTPassword regex ^$
+constraint_attribute shadowLastChange regex ^$'
+    fi
     cat >"${conf}" <<EOF
 modulepath /usr/lib/ldap
 moduleload back_mdb
 moduleload smbk5pwd.so
 moduleload ppolicy.so
+${constraint_module}
 include /etc/ldap/schema/core.schema
 include /etc/ldap/schema/cosine.schema
 include /etc/ldap/schema/inetorgperson.schema
@@ -229,6 +260,7 @@ smbk5pwd-enable krb5
 overlay ppolicy
 ppolicy_default "cn=default,ou=policies,${suffix}"
 ppolicy_use_lockout
+${constraint_overlay}
 # Least privilege (review 2026-12-17 blocker-1): userPassword is
 # auth-only (plus write-only self for Password Modify and manage for
 # rootdn). Only posix/group/principal metadata is readable by the
@@ -340,8 +372,12 @@ provision() {
     chmod 700 "${STATE_DIR}" 2>/dev/null || true
     [[ -w "${STATE_DIR}" ]] \
         || die "state dir ${STATE_DIR} is not writable by uid $(id -u) (chown it to the LDAP uid 1734)"
-    [[ -r "${MKEY_FILE}" ]] \
-        || die "KDC master key ${MKEY_FILE} is not readable by uid $(id -u) (mount the Heimdal state dir; want 0640 group-shared)"
+    MKEY_OK=0
+    if [[ -f "${MKEY_FILE}" && -r "${MKEY_FILE}" && -s "${MKEY_FILE}" ]]; then
+        MKEY_OK=1
+    else
+        log "WARN: KDC master key ${MKEY_FILE} is missing/unreadable for uid $(id -u); starting without krb5 password sync (password changes fail closed with LDAP constraint violation until the key is readable and LDAP restarts)"
+    fi
     write_krb5_conf
     ensure_tls
     local regen=0
@@ -358,6 +394,13 @@ provision() {
         _meta_alt="$(grep -E '^alt_fqdn=' "${META}" 2>/dev/null | cut -d= -f2- || true)"
         if [[ -n "${_meta_alt}" || -n "${alt_fqdn}" ]] && [[ "${_meta_alt}" != "${alt_fqdn}" ]]; then
             die "state volume holds alt_fqdn=${_meta_alt:-?}, site declares ${alt_fqdn:-?}; reissue TLS or wipe deliberately"
+        fi
+        # The m-key gate changes the generated OLC (constraint overlay
+        # and krb5.conf path). Regenerate whenever availability flips
+        # (including first boot of this image: old META had no marker).
+        _meta_mkey_ok="$(grep -E '^mkey_ok=' "${META}" 2>/dev/null | cut -d= -f2- || true)"
+        if [[ "${_meta_mkey_ok}" != "${MKEY_OK}" ]]; then
+            regen=1
         fi
     fi
     if (( regen == 1 )); then
@@ -395,6 +438,7 @@ provision() {
             printf 'suffix=%s\n' "${suffix}"
             printf 'server_fqdn=%s\n' "${server_fqdn}"
             printf 'alt_fqdn=%s\n' "${alt_fqdn}"
+            printf 'mkey_ok=%s\n' "${MKEY_OK}"
             printf 'provisioned_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         } >"${META}"
         chmod 600 "${META}"
@@ -562,7 +606,7 @@ run_ldap() {
     reprove_config
     seed "ldap://127.0.0.1:${LDAP_PORT}/"
     # ldaps read-back over the FQDN (demand verification with hostname
-    # check — the same URL the KDC binds; the Quadlet Hosts= line and
+    # check — the same URL the KDC binds; the Quadlet AddHost= line and
     # the pod --add-host point it at loopback). The failover name gets
     # the same read-back when declared. Trust the published site CA
     # (never fall back to system roots for the site-generated CA).
@@ -586,6 +630,144 @@ run_ldap() {
     die "slapd exited (supervisor failing loud for restart)"
 }
 
+# Missing-m-key transition proof: LDAP starts/binds without the KDC
+# master key; password changes fail closed (constraint violation, no
+# partial krb5Key/sambaNTPassword sync); a key appearing at runtime does
+# not take effect until LDAP restarts (the OLC constraint is removed on
+# the restart), after which ldappasswd syncs normally.
+smoke_missing_mkey() { # $1=tmp root, $2=valid mkey path, $3=realm, $4=suffix, $5=admin pass
+    local tmp="$1" valid_mkey="$2" realm="$3" suffix="$4" pass="$5"
+    local nomkey_pass="Smoke-Nomkey-Pass-9" final_pass="Smoke-Nomkey-Final-10"
+    STATE_DIR="${tmp}/nomkey-state"
+    DATA_DIR="${STATE_DIR}/data"
+    TLS_DIR="${STATE_DIR}/tls"
+    BACKUP_DIR="${STATE_DIR}/backup"
+    CONF_DIR="${STATE_DIR}/slapd.d"
+    META="${STATE_DIR}/dxp4800-ldap.env"
+    CA_PUB_DIR="${tmp}/nomkey-ca-pub"
+    CA_PUB_FILE="${CA_PUB_DIR}/ca-cert.pem"
+    MKEY_FILE="${tmp}/nomkey-heimdal/m-key"
+    SECRETS_FILE="${tmp}/secrets-nomkey.env"
+    LDAP_PORT=1390
+    LDAPS_PORT=1637
+    mkdir -p "${STATE_DIR}" "${DATA_DIR}" "${CA_PUB_DIR}"
+    printf 'LDAP_ADMIN_PASS=%s\nLDAP_READ_PASS=%s\n' "${pass}" "Smoke-Reader-Pass-9" >"${SECRETS_FILE}"
+    chmod 600 "${SECRETS_FILE}"
+    ADMIN_DN="cn=admin,${suffix}"
+    READER_DN="cn=samba-reader,ou=services,${suffix}"
+    LDAP_ADMIN_PASS="${pass}"
+    LDAP_READ_PASS="Smoke-Reader-Pass-9"
+    local out rc=0
+    provision >"${tmp}/nomkey-provision1.log" 2>&1 \
+        || die "smoke: provision without m-key failed ($(tail -10 "${tmp}/nomkey-provision1.log"))"
+    out="$(cat "${tmp}/nomkey-provision1.log")"
+    grep -q 'WARN: KDC master key' <<<"${out}" \
+        || die "smoke: missing m-key did not emit the loud warning"
+    slapd -F "${CONF_DIR}" -h "$(ldap_bind_urls)" -d 0 &
+    local slapd_pid=$!
+    ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
+    reprove_config
+    seed "ldap://127.0.0.1:${LDAP_PORT}/"
+    log "smoke: missing m-key startup + admin bind + seed proven"
+    ldapadd -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "ldap://127.0.0.1:${LDAP_PORT}/" <<EOF >/dev/null \
+        || die "smoke: temp-password entry add without m-key failed"
+dn: uid=nomkeyuser,ou=people,${suffix}
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+objectClass: sambaSamAccount
+objectClass: krb5Principal
+objectClass: krb5KDCEntry
+cn: nomkeyuser
+sn: nomkeyuser
+uid: nomkeyuser
+uidNumber: 3997
+gidNumber: 3997
+homeDirectory: /home/nomkeyuser
+loginShell: /usr/sbin/nologin
+sambaSID: S-1-5-21-1000-1000-1000-4997
+krb5PrincipalName: nomkeyuser@${realm}
+krb5KeyVersionNumber: 0
+krb5KDCFlags: 126
+krb5MaxLife: 86400
+krb5MaxRenew: 604800
+userPassword: temp-Pass-1
+EOF
+    rc=0
+    out="$(ldappasswd -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
+        -s "${nomkey_pass}" "uid=nomkeyuser,ou=people,${suffix}" 2>&1)" || rc=$?
+    (( rc != 0 )) || die "smoke: ldappasswd without m-key succeeded (must fail closed)"
+    grep -q 'Constraint violation' <<<"${out}" \
+        || die "smoke: ldappasswd without m-key failed without constraint violation (${out})"
+    local rb
+    rb="$(ldapsearch -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
+        -b "uid=nomkeyuser,ou=people,${suffix}" -s base krb5Key krb5KeyVersionNumber sambaNTPassword shadowLastChange userPassword 2>&1)"
+    if grep -q '^krb5Key::' <<<"${rb}"; then
+        die "smoke: no-m-key ldappasswd generated krb5Key (partial sync leaked)"
+    fi
+    if grep -q '^sambaNTPassword: ' <<<"${rb}"; then
+        die "smoke: no-m-key ldappasswd generated sambaNTPassword (partial sync leaked)"
+    fi
+    grep -q '^krb5KeyVersionNumber: 0' <<<"${rb}" \
+        || die "smoke: kvno advanced on a refused no-m-key password change"
+    ldapwhoami -x -D "uid=nomkeyuser,ou=people,${suffix}" -w "temp-Pass-1" \
+        -H "ldap://127.0.0.1:${LDAP_PORT}/" >/dev/null \
+        || die "smoke: old password stopped binding after refused change"
+    if ldapwhoami -x -D "uid=nomkeyuser,ou=people,${suffix}" -w "${nomkey_pass}" \
+        -H "ldap://127.0.0.1:${LDAP_PORT}/" >/dev/null 2>&1; then
+        die "smoke: refused no-m-key password change took effect"
+    fi
+    log "smoke: no-m-key password change fails closed (constraint violation, no krb5Key/sambaNTPassword, old password kept)"
+    # The key appearing at runtime without restart must not enable sync.
+    mkdir -p "$(dirname "${MKEY_FILE}")"
+    cp -f "${valid_mkey}" "${MKEY_FILE}"
+    chmod 640 "${MKEY_FILE}"
+    rc=0
+    out="$(ldappasswd -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
+        -s "${nomkey_pass}" "uid=nomkeyuser,ou=people,${suffix}" 2>&1)" || rc=$?
+    (( rc != 0 )) || die "smoke: ldappasswd succeeded after m-key appeared WITHOUT restart (must require restart)"
+    log "smoke: m-key appearing without restart does not enable sync (LDAP restart required)"
+    kill "${slapd_pid}" 2>/dev/null || true
+    wait "${slapd_pid}" 2>/dev/null || true
+    provision >"${tmp}/nomkey-provision2.log" 2>&1 \
+        || die "smoke: provision after m-key appeared failed ($(tail -10 "${tmp}/nomkey-provision2.log"))"
+    out="$(cat "${tmp}/nomkey-provision2.log")"
+    if grep -q 'WARN: KDC master key' <<<"${out}"; then
+        die "smoke: still warned about m-key after it became readable"
+    fi
+    slapd -F "${CONF_DIR}" -h "$(ldap_bind_urls)" -d 0 &
+    slapd_pid=$!
+    ldap_wait "ldap://127.0.0.1:${LDAP_PORT}/"
+    reprove_config
+    seed "ldap://127.0.0.1:${LDAP_PORT}/"
+    ldappasswd -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
+        -s "${final_pass}" "uid=nomkeyuser,ou=people,${suffix}" \
+        || die "smoke: ldappasswd after m-key restart failed"
+    rb="$(ldapsearch -x -D "${ADMIN_DN}" -w "${LDAP_ADMIN_PASS}" -H "ldap://127.0.0.1:${LDAP_PORT}/" \
+        -b "uid=nomkeyuser,ou=people,${suffix}" -s base krb5Key krb5KeyVersionNumber sambaNTPassword shadowLastChange 2>&1)"
+    grep -q '^krb5Key::' <<<"${rb}" \
+        || die "smoke: no krb5Key after m-key restart + ldappasswd"
+    grep -qE '^sambaNTPassword: [0-9a-f]{32}$' <<<"${rb}" \
+        || die "smoke: no sambaNTPassword after m-key restart + ldappasswd"
+    grep -q '^krb5KeyVersionNumber: 1' <<<"${rb}" \
+        || die "smoke: kvno did not advance after m-key restart"
+    grep -q '^shadowLastChange: ' <<<"${rb}" \
+        || die "smoke: no shadow sync after m-key restart"
+    ldapwhoami -x -D "uid=nomkeyuser,ou=people,${suffix}" -w "${final_pass}" \
+        -H "ldap://127.0.0.1:${LDAP_PORT}/" >/dev/null \
+        || die "smoke: new password bind failed after m-key restart"
+    if ldapwhoami -x -D "uid=nomkeyuser,ou=people,${suffix}" -w "temp-Pass-1" \
+        -H "ldap://127.0.0.1:${LDAP_PORT}/" >/dev/null 2>&1; then
+        die "smoke: temp password still binds after reset"
+    fi
+    log "smoke: m-key restart -> ldappasswd sync succeeds (krb5Key/sambaNTPassword/kvno/shadow, reset required)"
+    kill "${slapd_pid}" 2>/dev/null || true
+    wait "${slapd_pid}" 2>/dev/null || true
+}
+
 smoke() {
     [[ "${DXP4800_LDAP_SMOKE:-}" == "1" ]] \
         || die "--smoke is destructive; set DXP4800_LDAP_SMOKE=1 to allow it"
@@ -605,6 +787,7 @@ smoke() {
     LDAP_PORT=1389
     LDAPS_PORT=1636
     mkdir -p "${STATE_DIR}" "${DATA_DIR}" "${CA_PUB_DIR}"
+    CA_PUB_FILE="${CA_PUB_DIR}/ca-cert.pem"
     _reader_pass="Smoke-Reader-Pass-9"
     printf 'LDAP_ADMIN_PASS=%s\nLDAP_READ_PASS=%s\n' "${pass}" "${_reader_pass}" >"${SECRETS_FILE}"
     # Throwaway master key (same shape as production: group-shared 0640).
@@ -836,6 +1019,7 @@ EOF
     kill "${slapd_pid}" 2>/dev/null || true
     wait "${slapd_pid}" 2>/dev/null || true
     log "seed + sync + negatives + ldaps + backup proven"
+    smoke_missing_mkey "${tmp}" "${MKEY_FILE}" "${realm}" "${suffix}" "${pass}"
     printf 'SMOKE-OK ldap %s\n' "$(slapd -V 2>&1 | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
 }
 

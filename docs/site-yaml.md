@@ -130,7 +130,7 @@ use `heimdal`; enabling both fails closed; removal is alpha.16.)
   serves ldaps under `server_fqdn` (e.g. nas102.chalharu.top), the
   failover `alt_fqdn` (e.g. ldap.chalharu.top) and
   `ldap.<server_fqdn>` (e.g. ldap.nas102.chalharu.top); all three
-  ride the leaf SAN (exact-set assert) and the Hosts= pin.
+  ride the leaf SAN (exact-set assert) and the AddHost= pin.
 - Certificates: server certificates are Let's Encrypt by principle
   (the `lego` app: per-app key, ECDSA P-384, SAN triple, Cloudflare
   DNS-01 with least-privilege CNAME token, ARI + dynamic-clock
@@ -158,7 +158,12 @@ use `heimdal`; enabling both fails closed; removal is alpha.16.)
   loud); the directory is the canonical ledger. Entries missing the krb
   classes skip the sync (no `krb5Key`) and `kinit` fails — add the
   required classes per the operator procedure instead of healing them
-  from automation.
+  from automation. If the Heimdal master key is not readable, LDAP
+  still starts and binds but password modifies fail closed (constraint
+  violation, no partial sync); the key appearing later requires an LDAP
+  restart, and entries added with only temporary `userPassword` values
+  must have their password reset with `ldappasswd` after that restart
+  before `kinit`/SMB can succeed.
 - Kerberos is the only SMB authentication by default
   (`ntlm_auth: disabled`). Clients need the realm in `/etc/krb5.conf`
   and a TGT (`kinit`); macOS joins no domain in this design
