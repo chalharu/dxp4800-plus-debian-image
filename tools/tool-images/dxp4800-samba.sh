@@ -976,7 +976,8 @@ smoke() {
     # surface the tool's own stderr in the log (the old >/dev/null 2>&1
     # swallowed the 2026-12-17 smbpasswd failure reason). Fresh throwaway
     # state keeps the good instance's passdb untouched.
-    mkdir -p "${tmp}/failbin-smbpasswd" "${tmp}/failbin-pdbedit"
+    mkdir -p "${tmp}/failbin-smbpasswd" "${tmp}/failbin-pdbedit" \
+        "${tmp}/failstate-smbpasswd" "${tmp}/failstate-pdbedit"
     cat >"${tmp}/failbin-smbpasswd/smbpasswd" <<'EOF'
 #!/bin/sh
 printf 'smoke-injected smbpasswd failure reason\n' >&2
