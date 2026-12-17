@@ -60,6 +60,51 @@ need() { local n="$1" why="$2"; [ -n "${!n:-}" ] || die "${n} is required (${why
 
 samba_version() { smbd --version 2>/dev/null | head -n 1; }
 
+# Passdb helpers: success output is suppressed, but a non-zero exit must
+# always surface the tool's own stderr/stdout (never swallow the reason).
+passdb_list_users() {
+    local _out _err _tmp _rc=0
+    _tmp="$(mktemp)" || { log "ERROR: mktemp failed (pdbedit list)"; return 1; }
+    _out="$(pdbedit -L -s "${SMB_CONF}" 2>"${_tmp}")" || _rc=$?
+    _err="$(cat "${_tmp}" 2>/dev/null || true)"
+    rm -f "${_tmp}" 2>/dev/null || true
+    if (( _rc != 0 )); then
+        log "ERROR: pdbedit -L failed (rc=${_rc}): ${_err:-${_out:-no output}}"
+        return 1
+    fi
+    printf '%s\n' "${_out}" | cut -d: -f1 | sed '/^$/d'
+}
+
+passdb_add_user() {
+    local uname="$1" _pw _out _rc=0
+    _pw="$(openssl rand -hex 24)"
+    _out="$(printf '%s\n%s\n' "${_pw}" "${_pw}" \
+        | smbpasswd -c "${SMB_CONF}" -a -s "${uname}" 2>&1)" || _rc=$?
+    if (( _rc != 0 )); then
+        log "ERROR: smbpasswd -a ${uname} failed (rc=${_rc}): ${_out:-no output}"
+        return 1
+    fi
+    return 0
+}
+
+passdb_remove_user() {
+    local uname="$1" _users _out _out2 _rc=0 _rc2=0
+    _users="$(passdb_list_users)" || return 1
+    if ! grep -qxF -- "${uname}" <<<"${_users}"; then
+        return 0
+    fi
+    _out="$(pdbedit -s "${SMB_CONF}" -x "${uname}" 2>&1)" || _rc=$?
+    if (( _rc == 0 )); then
+        return 0
+    fi
+    _out2="$(smbpasswd -c "${SMB_CONF}" -x "${uname}" 2>&1)" || _rc2=$?
+    if (( _rc2 == 0 )); then
+        return 0
+    fi
+    log "ERROR: removing passdb entry ${uname} failed: pdbedit rc=${_rc}: ${_out:-no output}; smbpasswd rc=${_rc2}: ${_out2:-no output}"
+    return 1
+}
+
 # ---------------------------------------------------------------- config --
 
 require_site() {
@@ -69,8 +114,8 @@ require_site() {
     need WANT_REALM "apps[samba].params.realm"
     need WANT_DOMAIN "apps[samba].params.domain"
     need WANT_FQDN "apps[samba].params.server_fqdn"
-    PRIVATE_HOST_PATH="${private_host_path:-}"
-    need PRIVATE_HOST_PATH "apps[samba].params.private_host_path"
+    PRIVATE_GUEST_PATH="${private_guest_path:-}"
+    need PRIVATE_GUEST_PATH "apps[samba].params.private_guest_path"
     WANT_SUFFIX="${suffix:-}"
     need WANT_SUFFIX "apps[samba].params.suffix"
     WANT_PUBLIC_GROUP="${public_group:-}"
@@ -155,7 +200,9 @@ write_smb_conf() {
 ${include_line}
 EOF
     chmod 600 "${SMB_CONF}"
-    testparm -s "${SMB_CONF}" >/dev/null 2>&1 || die "generated smb.conf failed testparm"
+    local _testparm_out
+    _testparm_out="$(testparm -s "${SMB_CONF}" 2>&1)" \
+        || die "generated smb.conf failed testparm: ${_testparm_out:-no output}"
 }
 
 # --------------------------------------------- LDAP-canonical accounts --
@@ -204,12 +251,12 @@ ldap_wait() {
     printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${CA_FILE}" >"${LDAP_CONF}"
     chmod 644 "${LDAP_CONF}"
     export LDAPCONF="${LDAP_CONF}"
-    local ok=0
+    local ok=0 _probe_out=""
     for _ in $(seq 1 30); do
-        if ldap_search -b "${PEOPLE}" -s base dn >/dev/null 2>&1; then ok=1; break; fi
+        if _probe_out="$(ldap_search -b "${PEOPLE}" -s base dn 2>&1)"; then ok=1; break; fi
         sleep 1
     done
-    (( ok == 1 )) || die "directory did not answer reader bind on ${LDAP_URI} (CA verified? LDAP up? reader password rotated?)"
+    (( ok == 1 )) || die "directory did not answer reader bind on ${LDAP_URI} (CA verified? LDAP up? reader password rotated?): ${_probe_out:-no output}"
 }
 
 # Fetch the LDAP ledger into the LDAP_* maps. Fails loud on collision,
@@ -345,7 +392,7 @@ fetch_ldap_ledger() {
 }
 
 ensure_unix_accounts_from_ldap() {
-    local gname uname have_uid have_gid _members _current _gid _primary_name
+    local gname uname have_uid have_gid _members _current _gid _primary_name _out
     for gname in $(printf '%s\n' "${!LDAP_GROUPS_GIDS[@]}" | sort); do
         if ! getent group "${gname}" >/dev/null 2>&1; then
             log "creating Unix group ${gname} (gid ${LDAP_GROUPS_GIDS[$gname]})"
@@ -364,8 +411,10 @@ ensure_unix_accounts_from_ldap() {
             # Private dir/data stay (ensure_private_dirs runs below).
             if getent passwd "${uname}" >/dev/null 2>&1; then
                 log "disabling Unix login for ${uname} (LDAP sambaAcctFlags D; Private dir kept)"
-                pdbedit -s "${SMB_CONF}" -x "${uname}" >/dev/null 2>&1 || smbpasswd -c "${SMB_CONF}" -x "${uname}" >/dev/null 2>&1 || true
-                userdel "${uname}" 2>/dev/null || log "WARN: userdel ${uname} failed (manual cleanup may be needed)"
+                passdb_remove_user "${uname}" \
+                    || die "passdb removal for disabled ${uname} failed"
+                _out="$(userdel "${uname}" 2>&1)" \
+                    || die "userdel ${uname} failed: ${_out:-no output} (manual cleanup may be needed)"
             fi
             continue
         fi
@@ -420,7 +469,8 @@ ensure_unix_accounts_from_ldap() {
             if [[ -n "${_members}" ]]; then
                 usermod -G "${_members}" "${uname}" || die "usermod -G ${uname} failed"
             else
-                usermod -G "" "${uname}" 2>/dev/null || true
+                _out="$(usermod -G "" "${uname}" 2>&1)" \
+                    || die "usermod -G '' ${uname} failed: ${_out:-no output}"
             fi
         fi
     done
@@ -432,8 +482,10 @@ ensure_unix_accounts_from_ldap() {
             [[ -n "${_old}" ]] || continue
             if [[ -z "${LDAP_UIDS[$_old]:-}" ]]; then
                 log "removing departed LDAP user ${_old} (Unix + passdb; Private dir kept)"
-                pdbedit -s "${SMB_CONF}" -x "${_old}" >/dev/null 2>&1 || smbpasswd -c "${SMB_CONF}" -x "${_old}" >/dev/null 2>&1 || true
-                userdel "${_old}" 2>/dev/null || log "WARN: userdel ${_old} failed (manual cleanup may be needed)"
+                passdb_remove_user "${_old}" \
+                    || die "passdb removal for departed ${_old} failed"
+                _out="$(userdel "${_old}" 2>&1)" \
+                    || die "userdel ${_old} failed: ${_out:-no output} (manual cleanup may be needed)"
             fi
         done <"${SYNC_STATE}"
     fi
@@ -447,40 +499,41 @@ reconcile_passdb_from_ldap() {
     # entry is created with a random UNKNOWN password (generated, used
     # once, never stored). krb-missing LDAP users get NO entry (SMB
     # denies them) with a loud error above from fetch_ldap_ledger.
-    local uname _pw _list
+    local uname _list
     for uname in $(printf '%s\n' "${!LDAP_UIDS[@]}" | sort); do
         if [[ "${LDAP_DISABLED[$uname]:-0}" == "1" ]]; then
             log "LDAP user ${uname} is disabled (sambaAcctFlags D); removing passdb entry (Private dir kept)"
-            pdbedit -s "${SMB_CONF}" -x "${uname}" >/dev/null 2>&1 || smbpasswd -c "${SMB_CONF}" -x "${uname}" >/dev/null 2>&1 || true
+            passdb_remove_user "${uname}" \
+                || die "passdb removal for disabled ${uname} failed"
             continue
         fi
         if [[ "${LDAP_KRB_OK[$uname]:-0}" != "1" ]]; then
             log "ERROR: skipping passdb for ${uname} (krb material missing in LDAP; fix the entry per docs/auth-ops.md)"
-            pdbedit -s "${SMB_CONF}" -x "${uname}" >/dev/null 2>&1 || smbpasswd -c "${SMB_CONF}" -x "${uname}" >/dev/null 2>&1 || true
+            passdb_remove_user "${uname}" \
+                || die "passdb removal for krb-missing ${uname} failed"
             continue
         fi
-        _list="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 || true)"
-        if grep -qx "${uname}" <<<"${_list}"; then
+        _list="$(passdb_list_users)" || die "pdbedit -L failed during passdb sync"
+        if grep -qxF -- "${uname}" <<<"${_list}"; then
             continue
         fi
-        _pw="$(openssl rand -hex 24)"
-        printf '%s\n%s\n' "${_pw}" "${_pw}" \
-            | smbpasswd -c "${SMB_CONF}" -a -s "${uname}" >/dev/null 2>&1 \
+        passdb_add_user "${uname}" \
             || die "smbpasswd -a ${uname} failed"
-        _list="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 || true)"
-        grep -qx "${uname}" <<<"${_list}" \
+        _list="$(passdb_list_users)" || die "pdbedit -L failed after smbpasswd -a ${uname}"
+        grep -qxF -- "${uname}" <<<"${_list}" \
             || die "smbpasswd reported success but ${uname} is absent from the passdb"
         log "Samba passdb created for ${uname} (random unknown password, Kerberos-only)"
     done
     # Departed users are removed by ensure_unix_accounts_from_ldap's
     # SYNC_STATE sweep above; belt-and-braces: any passdb entry with no
     # LDAP user is deleted (never silently remains).
-    _list="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 || true)"
+    _list="$(passdb_list_users)" || die "pdbedit -L failed during departed passdb sweep"
     local _p
     for _p in ${_list}; do
         if [[ -z "${LDAP_UIDS[$_p]:-}" || "${LDAP_DISABLED[$_p]:-0}" == "1" ]]; then
             log "removing passdb entry ${_p} (no longer enabled in LDAP)"
-            pdbedit -s "${SMB_CONF}" -x "${_p}" >/dev/null 2>&1 || smbpasswd -c "${SMB_CONF}" -x "${_p}" >/dev/null 2>&1 || true
+            passdb_remove_user "${_p}" \
+                || die "passdb removal for ${_p} failed"
         fi
     done
 }
@@ -488,13 +541,21 @@ reconcile_passdb_from_ldap() {
 # ------------------------------------------------------------- discovery --
 
 start_discovery() {
+    local _out _tmp
     mkdir -p /run/dbus /run/avahi-daemon
     if ! pgrep -x dbus-daemon >/dev/null 2>&1; then
         # A stale pid from a previous container life blocks startup.
         rm -f /run/dbus/pid 2>/dev/null || true
-        dbus-daemon --system --fork 2>/dev/null || log "ERROR: dbus-daemon failed to start"
+        _tmp="$(mktemp)"
+        if dbus-daemon --system --fork >"${_tmp}" 2>&1; then
+            rm -f "${_tmp}"
+        else
+            _out="$(cat "${_tmp}" 2>/dev/null || true)"
+            rm -f "${_tmp}"
+            log "ERROR: dbus-daemon failed to start: ${_out:-no output}"
+        fi
     fi
-    cat >/etc/avahi/services/dxp4800-samba.service 2>/dev/null <<EOF
+    if ! cat >/etc/avahi/services/dxp4800-samba.service <<EOF
 <?xml version="1.0" standalone='no'?>
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
 <service-group>
@@ -507,21 +568,32 @@ start_discovery() {
     <txt-record>dk0=adVN=TimeMachine,adVF=0x82</txt-record></service>
 </service-group>
 EOF
+    then
+        log "ERROR: failed to write avahi service file (mDNS discovery unavailable; SMB continues)"
+    fi
     if ! pgrep -x avahi-daemon >/dev/null 2>&1; then
         # Drop to the avahi user (SETUID/SETGID/CHOWN are declared): the
         # service then owns its runtime/pid files and survives restarts
         # without needing DAC_OVERRIDE.
-        if avahi-daemon --no-chroot --daemonize >/dev/null 2>&1; then
+        _tmp="$(mktemp)"
+        if avahi-daemon --no-chroot --daemonize >"${_tmp}" 2>&1; then
+            rm -f "${_tmp}"
             log "avahi advertising _smb._tcp (model Xserve)"
         else
-            log "ERROR: avahi-daemon failed; mDNS discovery unavailable (SMB continues)"
+            _out="$(cat "${_tmp}" 2>/dev/null || true)"
+            rm -f "${_tmp}"
+            log "ERROR: avahi-daemon failed: ${_out:-no output}; mDNS discovery unavailable (SMB continues)"
         fi
     fi
     if ! pgrep -x wsdd2 >/dev/null 2>&1; then
-        if wsdd2 -d >/dev/null 2>&1; then
+        _tmp="$(mktemp)"
+        if wsdd2 -d >"${_tmp}" 2>&1; then
+            rm -f "${_tmp}"
             log "wsdd2 advertising WS-Discovery (netbios ${NETBIOS_NAME})"
         else
-            log "ERROR: wsdd2 failed; Windows discovery unavailable (SMB continues)"
+            _out="$(cat "${_tmp}" 2>/dev/null || true)"
+            rm -f "${_tmp}"
+            log "ERROR: wsdd2 failed: ${_out:-no output}; Windows discovery unavailable (SMB continues)"
         fi
     fi
 }
@@ -535,11 +607,11 @@ EOF
 # KEPT (data never deleted on disable/remove).
 ensure_private_dirs_from_ldap() {
     local uname dir
-    [[ -n "${PRIVATE_HOST_PATH:-}" ]] || die "private_host_path is empty (apps[samba].params.private_host_path)"
-    [[ "${PRIVATE_HOST_PATH}" != *..* ]] || die "private_host_path must not contain '..'"
-    mkdir -p "${PRIVATE_HOST_PATH}" || die "mkdir ${PRIVATE_HOST_PATH} failed"
+    [[ -n "${PRIVATE_GUEST_PATH:-}" ]] || die "private_guest_path is empty (apps[samba].params.private_guest_path)"
+    [[ "${PRIVATE_GUEST_PATH}" != *..* ]] || die "private_guest_path must not contain '..'"
+    mkdir -p "${PRIVATE_GUEST_PATH}" || die "mkdir ${PRIVATE_GUEST_PATH} failed"
     for uname in $(printf '%s\n' "${!LDAP_UIDS[@]}" | sort); do
-        dir="${PRIVATE_HOST_PATH}/${uname}"
+        dir="${PRIVATE_GUEST_PATH}/${uname}"
         mkdir -p "${dir}" || die "mkdir ${dir} failed"
         # No CAP_FOWNER in the declared set (least privilege): chmod as
         # root only works on root-owned files, so take ownership first,
@@ -590,13 +662,19 @@ run_member() {
     [[ -s "${KEYTAB}" ]] || die "service keytab ${KEYTAB} is empty"
     load_secrets
     detect_network
+    ldap_wait
+    # Prepare the generated smb.conf and the state subdirectories
+    # (private/lock/cache/ncalrpc) BEFORE the LDAP sync: reconcile runs
+    # pdbedit/smbpasswd against this conf, and a fresh production state
+    # volume has no private dir yet (Samba does not create it; smbpasswd
+    # fails to open private/secrets.tdb). This also keeps the first sync
+    # off Debian's stock smb.conf.
+    write_krb5_conf
+    write_smb_conf
     # Startup sync is the first periodic iteration, fail-closed: LDAP
     # unreachable / empty / collision here refuses startup (never serve
     # empty shares). Later iterations warn loud and keep serving.
-    ldap_wait
     sync_cycle || die "startup LDAP sync failed (see above; fix LDAP or the ledger)"
-    write_krb5_conf
-    write_smb_conf
     start_discovery
     log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth}, ldap-sync every ${ldap_sync_interval}s)"
     # Periodic LDAP sync in the background (the LDAP-first immediacy):
@@ -735,13 +813,35 @@ smoke() {
     export realm domain="${domain:-SMOKE}" server_fqdn="${fqdn}" ntlm_auth="${ntlm_auth:-disabled}"
     export suffix="${suffix:-dc=smoke,dc=test}" public_group="${public_group:-smoke}" tm_user="${tm_user:-smokeuser}"
     export ldap_sync_interval="${ldap_sync_interval:-10}" ca_host_dir="${ca_host_dir:-/mnt/tank/appdata/ldap-ca}"
-    export private_host_path="${private_host_path:-/srv/smoke-private}"
+    export private_guest_path="${private_guest_path:-/srv/smoke-private}"
     # Share for the throwaway session (same shape as production, but under
     # the smoke port and tmp secrets file).
     mkdir -p /srv/smoke-share
     chmod 755 /srv/smoke-share
     export DXP4800_SAMBA_INTERFACES="${DXP4800_SAMBA_INTERFACES:-lo}"
     export DXP4800_SAMBA_HOST_IP="${DXP4800_SAMBA_HOST_IP:-127.0.0.1}"
+    # Production-shaped host!=guest Private cell: the guest path is a real
+    # mount (bind/volume) and the host path must never be touched in-container.
+    PRIV_BASE="${DXP4800_SAMBA_PRIVATE_BASE:-}"
+    HOST_UNUSED="${DXP4800_SAMBA_SMOKE_UNUSED_HOST_DIR:-}"
+    [[ -n "${PRIV_BASE}" ]] || die "smoke: DXP4800_SAMBA_PRIVATE_BASE is required (mounted Private guest base)"
+    [[ "${PRIV_BASE}" == "${private_guest_path}" ]] \
+        || die "smoke: DXP4800_SAMBA_PRIVATE_BASE must equal private_guest_path (${private_guest_path})"
+    [[ -n "${HOST_UNUSED}" ]] \
+        || die "smoke: DXP4800_SAMBA_SMOKE_UNUSED_HOST_DIR is required (host!=guest negative guard)"
+    [[ "${HOST_UNUSED}" != "${PRIV_BASE}" ]] \
+        || die "smoke: host and guest Private paths must differ (production-shaped host!=guest cell)"
+    [[ ! -e "${HOST_UNUSED}" ]] \
+        || die "smoke: precondition: unused host path ${HOST_UNUSED} exists inside the container"
+    mounts="$(mount 2>/dev/null || true)"
+    grep -qF " on ${PRIV_BASE} " <<<"${mounts}" \
+        || die "smoke: Private guest path ${PRIV_BASE} is not a real mount (bind/volume required)"
+    # Fresh-state regression (2026-12-17 nas102): the production state
+    # volume is empty (no private dir), unlike the image layer's
+    # package-created /var/lib/samba/private. Assert the smoke really
+    # starts from an empty state; startup must create private/passdb.
+    [[ ! -e "${STATE_DIR}/private" && ! -e "${STATE_DIR}/passdb.tdb" ]] \
+        || die "smoke: STATE_DIR is not empty (fresh-state regression requires an empty state volume with no private dir/passdb)"
     # Start Samba through the run_member正経路 (backgrounded subshell; it
     # execs smbd). A duplicated inline startup would hide entrypoint drift.
     ( run_member ) >"${tmp}/smbd.log" 2>&1 &
@@ -753,6 +853,14 @@ smoke() {
         sleep 1
     done
     (( ok == 1 )) || { cat "${tmp}/smbd.log" >&2; die "smoke: smbd did not bind :${SMB_PORT} via run_member"; }
+    [[ -s "${STATE_DIR}/private/passdb.tdb" ]] \
+        || { cat "${tmp}/smbd.log" >&2; die "smoke: fresh-state startup did not create STATE_DIR/private/passdb.tdb"; }
+    log "smoke: empty-state startup created smb.conf/private/passdb and bound SMB"
+    if [[ -e "${HOST_UNUSED}" ]]; then
+        ls -la "${HOST_UNUSED}" >&2 || true
+        die "smoke: container-local host path ${HOST_UNUSED} was created (entrypoint must use private_guest_path only)"
+    fi
+    log "smoke: host!=guest Private paths separated (guest path mounted; host path untouched in container)"
     # Review6 item-2: good-conf read-back of what smbd actually serves.
     _good_eff_keytab="$(testparm -s "${SMB_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
     [[ "${_good_eff_keytab}" == "${KEYTAB}" ]] \
@@ -802,16 +910,14 @@ smoke() {
     fi
     log "smoke: guest connection refused (no guest mapping proven)"
 
-    # Private/%U cells: the throwaway [privatetest] share mirrors the
-    # production [Private] shape (path %U, valid users %U). Two users
-    # prove %U resolution AND isolation: each sees only its own dir.
-    PRIV_BASE="${DXP4800_SAMBA_PRIVATETEST_BASE:-}"
-    [[ -n "${PRIV_BASE}" ]] || die "smoke: DXP4800_SAMBA_PRIVATETEST_BASE is required (throwaway Private base)"
+    # Private/%U cells: the production-shaped [Private] share (path
+    # <private_guest_path>/%U, valid users %U) on the real guest mount.
+    # Two users prove %U resolution AND isolation: each sees only its own dir.
     [[ -n "${SMOKE_PASS2:-}" ]] || die "smoke: SMOKE_PASS2 is required (second test user)"
-    grep -q '^\[privatetest\]$' "${SHARES_CONF}" \
-        || die "smoke: shares conf lacks [privatetest] (orchestrator must mirror the [Private] shape)"
-    grep -q 'path = .*/%U' "${SHARES_CONF}" \
-        || die "smoke: [privatetest] is not a %U share (must mirror production [Private])"
+    grep -q '^\[Private\]$' "${SHARES_CONF}" \
+        || die "smoke: shares conf lacks [Private] (orchestrator must mirror the production share)"
+    grep -qF "path = ${PRIV_BASE}/%U" "${SHARES_CONF}" \
+        || die "smoke: [Private] path is not ${PRIV_BASE}/%U (must mirror production [Private])"
     # The run_member path above already created the per-user dirs via
     # ensure_private_dirs (same code as production); the smoke only
     # verifies the kernel-enforced 0700 here, never re-chowns.
@@ -825,12 +931,12 @@ smoke() {
         [[ "$(stat -c '%u:%g' "${PRIV_BASE}/${_priv_u}")" == "$(id -u "${_priv_u}"):$(id -g "${_priv_u}")" ]] \
             || die "smoke: Private dir ${_priv_u} owner/group does not follow LDAP uid:gidNumber"
     done
-    log "smoke: Private dirs are 0700 with LDAP uid:gidNumber ownership"
+    log "smoke: Private dirs are 0700 with LDAP uid:gidNumber ownership on the guest mount"
     printf 'private-probe\n' >"${tmp}/pprobe"
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/privatetest" \
+    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" \
         -c "put ${tmp}/pprobe probe.txt" >"${tmp}/priv-put.out" 2>&1 \
         || { cat "${tmp}/priv-put.out" >&2; die "smoke: Private write as smokeuser failed"; }
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/privatetest" -c 'ls' >"${tmp}/priv-ls1.out" 2>&1 \
+    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" -c 'ls' >"${tmp}/priv-ls1.out" 2>&1 \
         || { cat "${tmp}/priv-ls1.out" >&2; die "smoke: Private ls as smokeuser failed"; }
     grep -q "probe.txt" "${tmp}/priv-ls1.out" \
         || { cat "${tmp}/priv-ls1.out" >&2; die "smoke: %U did not resolve to smokeuser's dir"; }
@@ -844,7 +950,7 @@ smoke() {
         sleep 1
     done
     (( ok == 1 )) || die "smoke: kinit failed for smokeuser2"
-    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/privatetest" -c 'ls' >"${tmp}/priv-ls2.out" 2>&1 \
+    smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" -c 'ls' >"${tmp}/priv-ls2.out" 2>&1 \
         || { cat "${tmp}/priv-ls2.out" >&2; die "smoke: Private ls as smokeuser2 failed"; }
     if grep -q "probe.txt" "${tmp}/priv-ls2.out"; then
         cat "${tmp}/priv-ls2.out" >&2
@@ -884,6 +990,45 @@ smoke() {
         die "smoke: run_member SUCCEEDED with legacy ACCOUNT_ material (must be loud)"
     fi
     log "smoke: legacy ACCOUNT_ refused loud (no dual ledger proven)"
+
+    # Loud passdb failure injection: smbpasswd and pdbedit failures must
+    # surface the tool's own stderr in the log (the old >/dev/null 2>&1
+    # swallowed the 2026-12-17 smbpasswd failure reason). Fresh throwaway
+    # state keeps the good instance's passdb untouched.
+    mkdir -p "${tmp}/failbin-smbpasswd" "${tmp}/failbin-pdbedit" \
+        "${tmp}/failstate-smbpasswd" "${tmp}/failstate-pdbedit"
+    cat >"${tmp}/failbin-smbpasswd/smbpasswd" <<'EOF'
+#!/bin/sh
+printf 'smoke-injected smbpasswd failure reason\n' >&2
+exit 1
+EOF
+    chmod 755 "${tmp}/failbin-smbpasswd/smbpasswd"
+    if ( PATH="${tmp}/failbin-smbpasswd:${PATH}" \
+            STATE_DIR="${tmp}/failstate-smbpasswd" \
+            DXP4800_SAMBA_STATE_DIR="${tmp}/failstate-smbpasswd" \
+            SMB_CONF="${tmp}/fail-smbpasswd.conf" \
+            run_member ) >"${tmp}/fail-smbpasswd.log" 2>&1; then
+        die "smoke: run_member SUCCEEDED with injected smbpasswd failure (must be loud)"
+    fi
+    grep -q 'smoke-injected smbpasswd failure reason' "${tmp}/fail-smbpasswd.log" \
+        || { cat "${tmp}/fail-smbpasswd.log" >&2; die "smoke: injected smbpasswd failure reason missing from log (swallowed)"; }
+    log "smoke: injected smbpasswd failure reason surfaced loud"
+    cat >"${tmp}/failbin-pdbedit/pdbedit" <<'EOF'
+#!/bin/sh
+printf 'smoke-injected pdbedit failure reason\n' >&2
+exit 1
+EOF
+    chmod 755 "${tmp}/failbin-pdbedit/pdbedit"
+    if ( PATH="${tmp}/failbin-pdbedit:${PATH}" \
+            STATE_DIR="${tmp}/failstate-pdbedit" \
+            DXP4800_SAMBA_STATE_DIR="${tmp}/failstate-pdbedit" \
+            SMB_CONF="${tmp}/fail-pdbedit.conf" \
+            run_member ) >"${tmp}/fail-pdbedit.log" 2>&1; then
+        die "smoke: run_member SUCCEEDED with injected pdbedit failure (must be loud)"
+    fi
+    grep -q 'smoke-injected pdbedit failure reason' "${tmp}/fail-pdbedit.log" \
+        || { cat "${tmp}/fail-pdbedit.log" >&2; die "smoke: injected pdbedit failure reason missing from log (swallowed)"; }
+    log "smoke: injected pdbedit failure reason surfaced loud"
 
     # Wrong-service cell: AUTHENTICATION failure proof (not a klist
     # listing check). Start the run_member正経路 a second time on a
@@ -1156,7 +1301,7 @@ replace: sambaAcctFlags
 sambaAcctFlags: [DU         ]"
     _pdb=""
     for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
-        _pdb="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 || true)"
+        _pdb="$(passdb_list_users || true)"
         # Require the passdb query to work (smokeuser still listed) and
         # the disabled user gone; a transient empty listing must not pass.
         if grep -qx "smokeuser" <<<"${_pdb}" && ! grep -qx "smokeuser2" <<<"${_pdb}"; then break; fi
@@ -1196,7 +1341,7 @@ changetype: modify
 replace: sambaAcctFlags
 sambaAcctFlags: [U          ]"
     for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
-        _pdb="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 || true)"
+        _pdb="$(passdb_list_users || true)"
         if grep -qx "smokeuser" <<<"${_pdb}" && grep -qx "smokeuser2" <<<"${_pdb}"; then break; fi
         sleep 1
     done
@@ -1220,7 +1365,7 @@ delete: memberUid
 memberUid: smokeuser2"
     smoke_ldap_admin delete "uid=smokeuser2,ou=people,${suffix}"
     for _i in $(seq 1 $(( ldap_sync_interval * 3 + 15 ))); do
-        _pdb="$(pdbedit -L -s "${SMB_CONF}" 2>/dev/null | cut -d: -f1 || true)"
+        _pdb="$(passdb_list_users || true)"
         if ! getent passwd smokeuser2 >/dev/null 2>&1 && ! grep -qx "smokeuser2" <<<"${_pdb}"; then break; fi
         sleep 1
     done

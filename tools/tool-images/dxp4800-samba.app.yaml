@@ -128,12 +128,12 @@ params:
     type: string
     default: /mnt/tank/private
     pattern: "^/mnt/[A-Za-z0-9_./-]+$"
-    description: "host path of the Private share base (per-user %U dirs, enforced 0700 by the entrypoint)"
+    description: "host source path of the Private share volume (mount source only, never a container path)"
   - name: private_guest_path
     type: string
     default: /mnt/private
     pattern: "^/mnt/[A-Za-z0-9_./-]+$"
-    description: "guest path of the Private share base (fixed layout; the share serves %U beneath it)"
+    description: "guest path of the Private share base (entrypoint creates per-user %U dirs here, 0700)"
   - name: tm_host_path
     type: string
     default: /mnt/tank/timemachine

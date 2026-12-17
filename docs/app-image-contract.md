@@ -143,8 +143,10 @@ Per-app params (alpha.13):
   `keytab_host_dir` (shared with the KDC app), `public_host_path` /
   `public_guest_path` / `public_group` (the Public share; the LDAP
   posixGroup named here, rendered as `@<group>`), `private_host_path` /
-  `private_guest_path` (the Private base; per-user `%U` dirs enforced
-  0700 by the entrypoint), `tm_host_path` + `tm_guest_path` + `tm_user`
+  `private_guest_path`: `private_host_path` is only the volume host
+  source (never used as a container path), while `private_guest_path` is
+  the in-container Private base where the entrypoint creates per-user
+  `%U` dirs (enforced 0700), `tm_host_path` + `tm_guest_path` + `tm_user`
   (must exist in LDAP ou=people) and `tm_max_size` (pattern
   `^[0-9]+[GMKT]$`, the TimeMachine share), `ldap_sync_interval`
   (integer 10..3600s, LDAP->Unix/passdb period; startup sync is the
@@ -162,6 +164,11 @@ Per-app params (alpha.13):
   `sambaAcctFlags` contains `D` is disabled (Unix login and passdb
   entry removed, SMB denied, Private data kept); re-enabling restores
   them. Deletion sweeps Unix+passdb and also keeps Private data.
+  Startup writes the generated `smb.conf` and state subdirectories
+  (`private`/`lock`/`cache`/`ncalrpc`) before the first LDAP/passdb
+  reconciliation, so an empty `state_host_path` initializes
+  `private/passdb.tdb` + `secrets.tdb`; `smbpasswd`/`pdbedit` failures
+  fail closed and log the tool's stderr (never swallowed).
 - `kdc` (service, MIT legacy): `realm`, `server_fqdn`,
   `state_host_path` (realm DB + master-key stash), `keytab_host_dir`
   (shared with Samba). The same account secrets file feeds principals;
