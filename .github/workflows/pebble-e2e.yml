@@ -5,9 +5,11 @@ name: pebble-e2e
 # pod-local network, no published ports) and runs
 # tools/pebble/run-e2e.sh: declaration params -> entrypoint ->
 # DNS-01 issuance -> LDAP restart presenting the leaf, plus the
-# wrong-TXT negative, the CNAME-delegation cell, ARI observation and
-# forced-renewal replacement. The images under test are built from
-# the tree (same Containerfiles the app-images workflow ships).
+# heimdal/samba LDAPS trust-anchor cell (chain-only published CA +
+# system root), the wrong-TXT negative, the CNAME-delegation cell,
+# ARI observation and forced-renewal replacement. The images under
+# test are built from the tree (same Containerfiles the app-images
+# workflow ships).
 on:
   pull_request:
     branches: [main]
@@ -15,6 +17,7 @@ on:
       - tools/tool-images/dxp4800-lego.*
       - tools/tool-images/dxp4800-ldap.*
       - tools/tool-images/dxp4800-heimdal.*
+      - tools/tool-images/dxp4800-samba.*
       - tools/build-tool-images.sh
       - tools/pebble/**
       - .github/workflows/pebble-e2e.yml
@@ -22,6 +25,9 @@ on:
     branches: [main]
     paths:
       - tools/tool-images/dxp4800-lego.*
+      - tools/tool-images/dxp4800-ldap.*
+      - tools/tool-images/dxp4800-heimdal.*
+      - tools/tool-images/dxp4800-samba.*
       - tools/pebble/**
       - .github/workflows/pebble-e2e.yml
   workflow_dispatch:

@@ -2944,7 +2944,7 @@ check_grep tools/tool-images/dxp4800-ldap.sh 'disallow bind_anon' "ldap refuses 
 check_grep tools/tool-images/dxp4800-ldap.sh 'slapcat' "ldap keeps slapcat backups (keep N, fail closed on empty)"
 check_grep tools/tool-images/dxp4800-ldap.sh 'TLSCACertificateFile' "ldap serves ldaps with a site-generated CA"
 # Heimdal KDC gates (hdb-ldap backend; no kadmind/kpasswdd ever).
-check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'version: 7.8-p0' "heimdal pins the forky Heimdal suite (7.8)"
+check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'version: 7.8-p1' "heimdal pins the forky Heimdal suite (7.8)"
 check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'user: 1735' "heimdal runs as the dedicated non-root uid 1735"
 check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'capabilities_max: \[NET_BIND_SERVICE\]' "heimdal grants only NET_BIND_SERVICE"
 check_grep tools/tool-images/dxp4800-heimdal.app.yaml 'expect: "SMOKE-OK"' "heimdal declares the realm/sync/keytab smoke"
@@ -2957,6 +2957,18 @@ check_grep tools/tool-images/dxp4800-heimdal.sh 'check_krb_missing' "heimdal war
 check_grep tools/tool-images/dxp4800-heimdal.sh 'holds legacy' "heimdal refuses legacy ACCOUNT_ material loud (LDAP-canonical, no dual ledger)"
 check_grep tools/tool-images/dxp4800-heimdal.sh '749' "heimdal smoke proves kadmind (749) stays closed"
 check_grep tools/tool-images/dxp4800-heimdal.sh '464' "heimdal smoke proves kpasswdd (464) stays closed"
+# Alpha.15.6: LDAP client trust anchor is published CA + system bundle,
+# concatenated to a private temp file at startup (LE chain has no root;
+# site-ca root stays published). Chain-only without a matching root
+# must still fail loud.
+check_grep tools/tool-images/dxp4800-heimdal.sh 'prepare_ldap_trust_bundle' "heimdal builds the LDAP trust bundle at startup (alpha.15.6)"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'cat .*CA_FILE.*SYSTEM_CA_BUNDLE' "heimdal concatenates published CA with system ca-certificates bundle"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'TLS_CACERT \$\{CA_BUNDLE_FILE\}' "heimdal points TLS_CACERT at the temporary trust bundle"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'untrusted chain-only' "heimdal smoke proves chain-only/root-missing fails loud"
+check_grep tools/tool-images/dxp4800-samba.sh 'prepare_ldap_trust_bundle' "samba builds the LDAP trust bundle at startup (alpha.15.6)"
+check_grep tools/tool-images/dxp4800-samba.sh 'cat .*CA_FILE.*SYSTEM_CA_BUNDLE' "samba concatenates published CA with system ca-certificates bundle"
+check_grep tools/tool-images/dxp4800-samba.sh "printf 'TLS_CACERT %s.*LDAP_TRUST_BUNDLE" "samba points TLS_CACERT at the temporary trust bundle"
+check_grep tools/tool-images/dxp4800-samba.sh 'untrusted chain-only' "samba smoke proves chain-only/root-missing fails loud"
 # Lego ACME gates (Cloudflare DNS-01, ARI, P-384, offline smoke).
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'version: 5\.10\.3-p1' "lego pins the upstream release (5.10.3) with the p1 entrypoint patch"
 check_grep tools/tool-images/dxp4800-lego.app.yaml 'user: 1736' "lego runs as the dedicated non-root uid 1736"
@@ -2982,9 +2994,13 @@ check_grep tools/pebble/run-e2e.sh 'PRIMARY_FQDN="nas102\.example\.test"' "pebbl
 check_grep tools/pebble/run-e2e.sh 'DNS_ZONE="example\.test"' "pebble E2E uses a reserved .test placeholder zone"
 check_grep tools/pebble/run-e2e.sh 'set-cname' "pebble E2E stages the CNAME-delegation cell"
 check_grep tools/pebble/run-e2e.sh 'dns-request-history' "pebble E2E proves validation queried every name"
+check_grep tools/pebble/run-e2e.sh 'heimdal admin bind succeeds via chain \+ system root' "pebble E2E proves heimdal admin bind with chain-only CA + system root"
+check_grep tools/pebble/run-e2e.sh 'samba reader bind succeeds via chain \+ system root' "pebble E2E proves samba reader bind with chain-only CA + system root"
+check_grep tools/pebble/run-e2e.sh 'chain-only \(root missing\) still fails loud' "pebble E2E proves chain-only root-missing still fails loud"
 check_grep tools/pebble/exec-dns.sh 'set-txt' "exec provider programs challtestsrv TXT (present)"
 check_grep tools/pebble/exec-dns.sh 'clear-txt' "exec provider clears challtestsrv TXT (cleanup)"
 check_grep .github/workflows/pebble-e2e.yml 'run-e2e.sh' "pebble E2E runs in CI on lego/pebble paths"
+check_grep .github/workflows/pebble-e2e.yml 'dxp4800-samba\.\*' "pebble E2E CI triggers on samba image changes (alpha.15.6)"
 # The v5 CLI has no `renew` subcommand (`run` obtains or renews) and no
 # `--ari-wait` flag (it is `--ari-wait-to-renew-duration`); the old
 # broken call shape must never return.

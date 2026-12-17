@@ -53,6 +53,8 @@ SECRETS_FILE="${DXP4800_SAMBA_SECRETS_FILE:-/run/secrets/samba.env}"
 SYNC_STATE="${STATE_DIR}/dxp4800-ldap-users.txt"
 SMB_PORT="${DXP4800_SAMBA_PORT:-445}"
 CA_FILE="${DXP4800_SAMBA_CA_FILE:-/etc/ldap-ca/ca-cert.pem}"
+SYSTEM_CA_BUNDLE="${DXP4800_SAMBA_SYSTEM_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
+LDAP_TRUST_BUNDLE=""
 
 log() { printf 'dxp4800-samba: %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -245,10 +247,29 @@ ldap_search() { # pass-through to ldapsearch over demand-verified ldaps
     LDAPCONF="${LDAP_CONF}" ldapsearch -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" -LLL -o ldif-wrap=no "$@"
 }
 
+prepare_ldap_trust_bundle() {
+    # LDAP client trust anchor = published CA file + system
+    # ca-certificates bundle, concatenated at startup into a private
+    # temp file. With tls_source=site-ca the published file is the site
+    # root; with tls_source=letsencrypt it is the LE intermediate chain
+    # (no root), so the root comes from the system bundle. The root is
+    # never grafted into the published LDAP artifact itself.
+    [[ -r "${CA_FILE}" && -s "${CA_FILE}" ]] \
+        || die "CA certificate ${CA_FILE} is missing or empty (LDAP must publish it first; start/enable LDAP before Samba)"
+    [[ -r "${SYSTEM_CA_BUNDLE}" && -s "${SYSTEM_CA_BUNDLE}" ]] \
+        || die "system CA bundle ${SYSTEM_CA_BUNDLE} is missing or empty (ca-certificates must be installed)"
+    LDAP_TRUST_BUNDLE="$(mktemp "${TMPDIR:-/tmp}/dxp4800-samba-ca.XXXXXX")" \
+        || die "cannot create temporary LDAP trust bundle"
+    chmod 600 "${LDAP_TRUST_BUNDLE}" \
+        || { rm -f "${LDAP_TRUST_BUNDLE}"; die "cannot chmod temporary LDAP trust bundle ${LDAP_TRUST_BUNDLE}"; }
+    cat "${CA_FILE}" "${SYSTEM_CA_BUNDLE}" >"${LDAP_TRUST_BUNDLE}" \
+        || { rm -f "${LDAP_TRUST_BUNDLE}"; die "cannot write temporary LDAP trust bundle ${LDAP_TRUST_BUNDLE}"; }
+}
+
 ldap_wait() {
-    [[ -r "${CA_FILE}" ]] || die "CA certificate ${CA_FILE} is missing (LDAP must publish it first; start/enable LDAP before Samba)"
+    prepare_ldap_trust_bundle
     export LDAP_CONF="${STATE_DIR}/ldap.conf"
-    printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${CA_FILE}" >"${LDAP_CONF}"
+    printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${LDAP_TRUST_BUNDLE}" >"${LDAP_CONF}"
     chmod 644 "${LDAP_CONF}"
     export LDAPCONF="${LDAP_CONF}"
     local ok=0 _probe_out=""
@@ -856,6 +877,37 @@ smoke() {
     [[ -s "${STATE_DIR}/private/passdb.tdb" ]] \
         || { cat "${tmp}/smbd.log" >&2; die "smoke: fresh-state startup did not create STATE_DIR/private/passdb.tdb"; }
     log "smoke: empty-state startup created smb.conf/private/passdb and bound SMB"
+    _conf_ca="$(awk '$1 == "TLS_CACERT" {print $2}' "${STATE_DIR}/ldap.conf")"
+    [[ -n "${_conf_ca}" && "${_conf_ca}" != "${CA_FILE}" && -s "${_conf_ca}" ]] \
+        || die "smoke: TLS_CACERT does not point at the temporary trust bundle (${_conf_ca:-empty})"
+    cmp -s "${_conf_ca}" <(cat "${CA_FILE}" "${SYSTEM_CA_BUNDLE}") \
+        || die "smoke: trust bundle is not published CA + system bundle concatenation"
+    # Negative: a self-signed chain with its root left out of the
+    # published file must still fail demand verification loud even with
+    # the system bundle appended.
+    openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "${tmp}/untrusted-root.key" -out "${tmp}/untrusted-root.pem" \
+        -days 1 -subj "/CN=untrusted-root" >/dev/null 2>&1 \
+        || die "smoke: untrusted root fixture generation failed"
+    openssl req -new -newkey rsa:2048 -nodes \
+        -keyout "${tmp}/untrusted-leaf.key" -out "${tmp}/untrusted-leaf.csr" \
+        -subj "/CN=untrusted-chain-only" >/dev/null 2>&1 \
+        || die "smoke: untrusted leaf CSR generation failed"
+    _bad_ca="${tmp}/untrusted-chain.pem"
+    openssl x509 -req -in "${tmp}/untrusted-leaf.csr" \
+        -CA "${tmp}/untrusted-root.pem" -CAkey "${tmp}/untrusted-root.key" \
+        -CAcreateserial -out "${_bad_ca}" -days 1 >/dev/null 2>&1 \
+        || die "smoke: untrusted chain fixture signing failed"
+    if ( require_site; load_secrets; CA_FILE="${_bad_ca}"; prepare_ldap_trust_bundle; \
+        printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${LDAP_TRUST_BUNDLE}" >"${tmp}/ldap-bad.conf"; \
+        rc=0; LDAPCONF="${tmp}/ldap-bad.conf" ldapsearch -x -D "${READER_DN}" \
+            -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" -LLL -b "${PEOPLE}" -s base dn 2>&1 || rc=$?; \
+        rm -f "${LDAP_TRUST_BUNDLE}"; exit "${rc}" ) >"${tmp}/bad-ca.log" 2>&1; then
+        die "smoke: untrusted chain-only bundle SUCCEEDED (must fail loud)"
+    fi
+    [[ -s "${tmp}/bad-ca.log" ]] \
+        || die "smoke: untrusted chain-only bundle failed silently (no diagnostic)"
+    log "smoke: untrusted chain-only refused loud (system bundle does not trust unmatched roots: $(head -n 1 "${tmp}/bad-ca.log"))"
     if [[ -e "${HOST_UNUSED}" ]]; then
         ls -la "${HOST_UNUSED}" >&2 || true
         die "smoke: container-local host path ${HOST_UNUSED} was created (entrypoint must use private_guest_path only)"

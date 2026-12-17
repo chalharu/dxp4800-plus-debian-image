@@ -37,6 +37,12 @@
 #   P3  LDAP serves the leaf -> presented fingerprint == issued leaf,
 #       chain verifies, minica absent from the image store, restart
 #       keeps serving the same leaf.
+#   P3b LDAP client trust anchor (tls_source=letsencrypt equivalent):
+#       published CA is the intermediate chain only (no root); with
+#       the Pebble root standing in for the system ca-certificates
+#       bundle, heimdal admin bind and samba reader bind succeed via
+#       the startup concatenated temp file. Without the root in either
+#       file (chain-only) both still fail loud.
 #   P4  ARI observation (non-forced run + debug log): record whether
 #       the renewalInfo endpoint was consulted and what it said; B
 #       matching marker (server/email) skips registration.
@@ -193,7 +199,7 @@ DECLARED="$(python3 -c "import yaml; print(' '.join(e['name'] for e in yaml.safe
 log "preflight: declared params: ${DECLARED}"
 
 # --- images ---------------------------------------------------------------
-log "building localhost/dxp4800-{lego,ldap,heimdal}:1"
+log "building localhost/dxp4800-{lego,ldap,heimdal,samba}:1"
 "${BUILDER}" build --format docker -t localhost/dxp4800-lego:1 \
     -f "${IMG_DIR}/dxp4800-lego.Containerfile" "${IMG_DIR}" >/dev/null \
     || die "lego image build failed"
@@ -202,7 +208,10 @@ log "building localhost/dxp4800-{lego,ldap,heimdal}:1"
     || die "ldap image build failed"
 "${BUILDER}" build --format docker -t localhost/dxp4800-heimdal:1 \
     -f "${IMG_DIR}/dxp4800-heimdal.Containerfile" "${IMG_DIR}" >/dev/null \
-    || die "heimdal image build failed (kstash only)"
+    || die "heimdal image build failed"
+"${BUILDER}" build --format docker -t localhost/dxp4800-samba:1 \
+    -f "${IMG_DIR}/dxp4800-samba.Containerfile" "${IMG_DIR}" >/dev/null \
+    || die "samba image build failed"
 # Declaration linkage: the built image proves the pinned version.
 LEGO_VER="$("${BUILDER}" run --rm --entrypoint lego localhost/dxp4800-lego:1 --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
 DECL_VER="$(grep -E '^version: ' "${DECL}" | head -n 1 | sed 's/^version: //; s/-p[0-9]*$//')"
@@ -436,6 +445,169 @@ if [[ -z "${FP_GOT2}" ]]; then
 fi
 [[ "${FP_GOT2}" == "${FP_WANT}" ]] || die "P3: post-restart presented [${FP_GOT2}] != issued [${FP_WANT}]"
 log "P3 proven: restart keeps serving the issued leaf"
+
+# --- P3b: LDAP client trust anchor (tls_source=letsencrypt shape) ----------------
+# Published CA is the issued intermediate chain only (no root). The
+# Pebble root stands in for the production system ca-certificates
+# bundle (where ISRG Root X1 lives): heimdal/samba concatenate the
+# published chain and the system bundle into a private temp file and
+# point TLS_CACERT at it. Without the root in either file they must
+# still fail loud (chain-only negative).
+log "P3b: heimdal/samba LDAPS trust anchor (chain-only + system root)"
+mkdir -p "${WORK}/e2e-heimdalstate" "${WORK}/e2e-keytab" \
+    "${WORK}/e2e-sambastate" "${WORK}/e2e-privateguest" "${WORK}/e2e-public" \
+    "${WORK}/e2e-neg-hstate" "${WORK}/e2e-neg-keytab" "${WORK}/e2e-neg-sstate"
+chown 1735:1734 "${WORK}/e2e-heimdalstate" "${WORK}/e2e-keytab" \
+    "${WORK}/e2e-neg-hstate" "${WORK}/e2e-neg-keytab" \
+    || die "P3b: chown heimdal dirs failed"
+chmod 750 "${WORK}/e2e-heimdalstate" "${WORK}/e2e-neg-hstate"
+chmod 755 "${WORK}/e2e-keytab" "${WORK}/e2e-neg-keytab" \
+    "${WORK}/e2e-sambastate" "${WORK}/e2e-privateguest" "${WORK}/e2e-public" \
+    "${WORK}/e2e-neg-sstate"
+printf 'LDAP_ADMIN_PASS=%s\n' "${LDAP_PASS}" >"${WORK}/e2e-heimdal.env"
+chown 1735:1735 "${WORK}/e2e-heimdal.env" || die "P3b: chown heimdal.env failed"
+chmod 600 "${WORK}/e2e-heimdal.env"
+printf 'LDAP_READ_PASS=%s-reader\n' "${LDAP_PASS}" >"${WORK}/e2e-samba.env"
+chown 1733:1733 "${WORK}/e2e-samba.env" || die "P3b: chown samba.env failed"
+chmod 600 "${WORK}/e2e-samba.env"
+cat >"${WORK}/e2e-shares.conf" <<'EOF'
+[Public]
+	path = /mnt/share
+	read only = No
+	valid users = @share-users
+EOF
+cmp -s "${WORK}/castate/ca-cert.pem" "${WORK}/out/${SVC}/chain.pem" \
+    || die "P3b: published CA is not the issued intermediate chain"
+"${BUILDER}" run -d --pod "${POD}" --name "e2e-heimdal" \
+    --cap-drop ALL --cap-add NET_BIND_SERVICE \
+    -v "${WORK}/e2e-heimdalstate:/var/lib/heimdal" \
+    -v "${WORK}/e2e-keytab:/keytab" \
+    -v "${WORK}/castate:/etc/ldap-ca:ro" \
+    -v "${WORK}/e2e-heimdal.env:/run/secrets/heimdal.env:ro" \
+    -v "${WORK}/pebble-root.pem:/etc/ssl/certs/ca-certificates.crt:ro" \
+    -e "realm=${REALM}" -e "suffix=${SUFFIX}" -e "server_fqdn=${PRIMARY_FQDN}" \
+    localhost/dxp4800-heimdal:1 >/dev/null \
+    || die "P3b: heimdal container failed to start"
+wait_log e2e-heimdal "kinit liveness proven" 120 \
+    || die "P3b: heimdal admin bind did not succeed against chain + system root"
+H_BUNDLE_PATH="$("${BUILDER}" exec e2e-heimdal sh -c \
+    "awk '\$1 == \"TLS_CACERT\" {print \$2}' /var/lib/heimdal/ldap.conf")"
+[[ -n "${H_BUNDLE_PATH}" && "${H_BUNDLE_PATH}" != "/etc/ldap-ca/ca-cert.pem" ]] \
+    || die "P3b: heimdal TLS_CACERT is not the temporary trust bundle (${H_BUNDLE_PATH:-empty})"
+"${BUILDER}" exec e2e-heimdal cat "${H_BUNDLE_PATH}" >"${WORK}/h-trust.pem" \
+    || die "P3b: cannot read heimdal trust bundle"
+cmp -s "${WORK}/h-trust.pem" "${WORK}/verify-bundle.pem" \
+    || die "P3b: heimdal trust bundle is not chain + system bundle"
+log "P3b proven: heimdal admin bind succeeds via chain + system root temp bundle"
+# Seed one person/group (via LDAP loopback admin, operator path) so
+# Samba's reader bind and startup LDAP sync have a valid ledger.
+"${BUILDER}" exec e2e-ldap sh -c "ldapadd -x -D 'cn=admin,${SUFFIX}' -w '${LDAP_PASS}' -H ldap://127.0.0.1:389/ 2>&1 <<'EOF' || exit 1
+dn: uid=e2euser,ou=people,${SUFFIX}
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+objectClass: sambaSamAccount
+objectClass: krb5Principal
+objectClass: krb5KDCEntry
+cn: e2euser
+sn: e2euser
+uid: e2euser
+uidNumber: 3999
+gidNumber: 3998
+homeDirectory: /home/e2euser
+loginShell: /usr/sbin/nologin
+sambaSID: S-1-5-21-1000-1000-1000-4999
+sambaAcctFlags: [U          ]
+krb5PrincipalName: e2euser@${REALM}
+krb5KeyVersionNumber: 0
+krb5KDCFlags: 126
+krb5MaxLife: 86400
+krb5MaxRenew: 604800
+userPassword: temp-Pass-1
+
+dn: cn=share-users,ou=groups,${SUFFIX}
+objectClass: top
+objectClass: posixGroup
+cn: share-users
+gidNumber: 3998
+memberUid: e2euser
+EOF" >/dev/null \
+    || die "P3b: e2e person/group seed failed"
+"${BUILDER}" run -d --pod "${POD}" --name "e2e-samba" \
+    --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID \
+    --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN \
+    -v "${WORK}/e2e-keytab:/etc/samba/keytab:ro" \
+    -v "${WORK}/castate:/etc/ldap-ca:ro" \
+    -v "${WORK}/e2e-sambastate:/var/lib/samba" \
+    -v "${WORK}/e2e-privateguest:/mnt/private" \
+    -v "${WORK}/e2e-public:/mnt/share" \
+    -v "${WORK}/e2e-samba.env:/run/secrets/samba.env:ro" \
+    -v "${WORK}/e2e-shares.conf:/etc/samba/e2e-shares.conf:ro" \
+    -v "${WORK}/pebble-root.pem:/etc/ssl/certs/ca-certificates.crt:ro" \
+    -e "realm=${REALM}" -e "domain=EXAMPLE" -e "server_fqdn=${PRIMARY_FQDN}" \
+    -e "suffix=${SUFFIX}" -e "public_group=share-users" -e "tm_user=e2euser" \
+    -e "ldap_sync_interval=10" -e "private_guest_path=/mnt/private" \
+    -e "DXP4800_SAMBA_PORT=10445" \
+    -e "DXP4800_SAMBA_INTERFACES=lo" -e "DXP4800_SAMBA_HOST_IP=127.0.0.1" \
+    -e "DXP4800_SAMBA_SHARES_CONF=/etc/samba/e2e-shares.conf" \
+    localhost/dxp4800-samba:1 >/dev/null \
+    || die "P3b: samba container failed to start"
+wait_log e2e-samba "periodic LDAP sync ok" 90 \
+    || die "P3b: samba reader bind did not succeed against chain + system root"
+S_BUNDLE_PATH="$("${BUILDER}" exec e2e-samba sh -c \
+    "awk '\$1 == \"TLS_CACERT\" {print \$2}' /var/lib/samba/ldap.conf")"
+[[ -n "${S_BUNDLE_PATH}" && "${S_BUNDLE_PATH}" != "/etc/ldap-ca/ca-cert.pem" ]] \
+    || die "P3b: samba TLS_CACERT is not the temporary trust bundle (${S_BUNDLE_PATH:-empty})"
+"${BUILDER}" exec e2e-samba cat "${S_BUNDLE_PATH}" >"${WORK}/s-trust.pem" \
+    || die "P3b: cannot read samba trust bundle"
+cmp -s "${WORK}/s-trust.pem" "${WORK}/verify-bundle.pem" \
+    || die "P3b: samba trust bundle is not chain + system bundle"
+log "P3b proven: samba reader bind succeeds via chain + system root temp bundle"
+"${BUILDER}" rm -f e2e-samba e2e-heimdal >/dev/null 2>&1 || true
+# Negative: chain-only with no matching root in either file stays loud.
+set +e
+timeout 60 "${BUILDER}" run --rm --pod "${POD}" --name "e2e-heimdal-neg" \
+    --cap-drop ALL --cap-add NET_BIND_SERVICE \
+    -v "${WORK}/e2e-neg-hstate:/var/lib/heimdal" \
+    -v "${WORK}/e2e-neg-keytab:/keytab" \
+    -v "${WORK}/castate:/etc/ldap-ca:ro" \
+    -v "${WORK}/e2e-heimdal.env:/run/secrets/heimdal.env:ro" \
+    -e "realm=${REALM}" -e "suffix=${SUFFIX}" -e "server_fqdn=${PRIMARY_FQDN}" \
+    localhost/dxp4800-heimdal:1 >"${WORK}/neg-heimdal.log" 2>&1
+NEG_H_RC=$?
+set -e
+[[ "${NEG_H_RC}" -ne 0 && "${NEG_H_RC}" -ne 124 ]] \
+    || die "P3b: heimdal chain-only (root missing) did not fail loud (rc=${NEG_H_RC})"
+grep -qF "directory did not answer admin bind" "${WORK}/neg-heimdal.log" \
+    || die "P3b: heimdal chain-only failure lacked the loud bind diagnostic"
+set +e
+timeout 60 "${BUILDER}" run --rm --pod "${POD}" --name "e2e-samba-neg" \
+    --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID \
+    --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN \
+    -v "${WORK}/e2e-keytab:/etc/samba/keytab:ro" \
+    -v "${WORK}/castate:/etc/ldap-ca:ro" \
+    -v "${WORK}/e2e-neg-sstate:/var/lib/samba" \
+    -v "${WORK}/e2e-privateguest:/mnt/private" \
+    -v "${WORK}/e2e-public:/mnt/share" \
+    -v "${WORK}/e2e-samba.env:/run/secrets/samba.env:ro" \
+    -v "${WORK}/e2e-shares.conf:/etc/samba/e2e-shares.conf:ro" \
+    -e "realm=${REALM}" -e "domain=EXAMPLE" -e "server_fqdn=${PRIMARY_FQDN}" \
+    -e "suffix=${SUFFIX}" -e "public_group=share-users" -e "tm_user=e2euser" \
+    -e "ldap_sync_interval=10" -e "private_guest_path=/mnt/private" \
+    -e "DXP4800_SAMBA_PORT=10446" \
+    -e "DXP4800_SAMBA_INTERFACES=lo" -e "DXP4800_SAMBA_HOST_IP=127.0.0.1" \
+    -e "DXP4800_SAMBA_SHARES_CONF=/etc/samba/e2e-shares.conf" \
+    localhost/dxp4800-samba:1 >"${WORK}/neg-samba.log" 2>&1
+NEG_S_RC=$?
+set -e
+[[ "${NEG_S_RC}" -ne 0 && "${NEG_S_RC}" -ne 124 ]] \
+    || die "P3b: samba chain-only (root missing) did not fail loud (rc=${NEG_S_RC})"
+grep -qF "directory did not answer reader bind" "${WORK}/neg-samba.log" \
+    || die "P3b: samba chain-only failure lacked the loud bind diagnostic"
+log "P3b proven: chain-only (root missing) still fails loud for heimdal and samba"
 
 # --- P4: ARI observation (record, never gate) -------------------------------------
 log "P4: ARI observation run (non-forced, debug log)"
