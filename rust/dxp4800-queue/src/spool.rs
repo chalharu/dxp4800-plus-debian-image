@@ -425,7 +425,10 @@ impl Spool {
                 continue;
             }
             let msg = self.read_message(&path)?;
-            if let Some(exp) = msg.expires_at
+            // Critical never expires even if a malformed record somehow
+            // carries expires_at; wall clock is compared only here.
+            if msg.severity < crate::config::CRITICAL_SEVERITY
+                && let Some(exp) = msg.expires_at
                 && exp <= now_wall
             {
                 let expired = self.dir("expired").join(

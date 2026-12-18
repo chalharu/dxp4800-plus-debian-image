@@ -212,7 +212,7 @@ fn critical_survives_expiry_window_while_noncritical_is_recorded_expired() {
     let root = tmp("expiry-critical");
     let spool = Spool::new(&root).unwrap();
     let mut crit = msg("crit", 4, 1);
-    crit.expires_at = None;
+    crit.expires_at = Some(1); // defensive: critical must ignore expires_at
     spool.enqueue(&crit, "gmail", 100).unwrap();
     let c = spool
         .claim_oldest("gmail", 10, 101, 10_000_000_000)
@@ -265,6 +265,17 @@ fn spool_capacity_full_rejects_without_ack_or_writing() {
     assert!(r["error"].as_str().unwrap_or("").contains("spool"), "{r}");
     assert_eq!(core.spool.metrics(102).queued, 1);
     assert_eq!(core.spool.metrics(102).rejected, 1);
+    // Free space: the rejected notice must still be deliverable (dedup
+    // state was not committed for the unsaved attempt).
+    for ent in std::fs::read_dir(core.spool.dir("new")).unwrap() {
+        std::fs::remove_file(ent.unwrap().path()).unwrap();
+    }
+    let retry = core.handle_json(&payload("c2", 2, None), Some(0), 102, 1002);
+    assert_eq!(
+        retry["ack"], true,
+        "retry after space must succeed: {retry}"
+    );
+    assert_eq!(core.spool.metrics(103).queued, 1);
 }
 
 #[test]
