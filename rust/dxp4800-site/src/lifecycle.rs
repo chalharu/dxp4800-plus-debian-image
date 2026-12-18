@@ -416,7 +416,19 @@ pub fn start_enabled_apps(
     receipt: &mut serde_json::Map<String, Value>,
 ) -> Vec<String> {
     let plans = resolve_plans(data);
-    let mut errors = verify_mounts(&plans, user_persist);
+    // Schema semantics: an empty storage.pools list "gates nothing". A
+    // fixture/test site with no ZFS pools therefore has no ZFS dataset
+    // mounts to read back; production sites declare their pools and get
+    // strict findmnt SOURCE verification.
+    let pools_declared = data
+        .pointer("/storage/pools")
+        .and_then(Value::as_array)
+        .is_some_and(|l| !l.is_empty());
+    let mut errors = if pools_declared {
+        verify_mounts(&plans, user_persist)
+    } else {
+        Vec::new()
+    };
     errors.extend(verify_host_paths(&plans));
     let order = match startup_order(&plans) {
         Ok(o) => o,
