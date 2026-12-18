@@ -3914,11 +3914,7 @@ check_grep docs/alpha16.md 'P1.*fsync' "premises table documents P1 fallback"
 check_grep docs/alpha16.md 'GHCR/CI compromise' "digest pin trust boundary documented"
 check_grep docs/alpha16.md 'Lean models referenced by appendices' "Lean model positioning documented"
 check_grep tools/tool-images/dxp4800-lego.sh 'initial issuance/renewal pass failed' "lego initial issuance failures retry loudly with exponential backoff"
-if grep -qF 'initial_delay=$(( initial_delay * 2 ))' tools/tool-images/dxp4800-lego.sh; then
-    ok "lego initial backoff doubles"
-else
-    bad "lego initial backoff doubles"
-fi
+check_grep tools/tool-images/dxp4800-lego.sh 'initial_delay=.*\* 2' "lego initial backoff doubles"
 check_grep tools/tool-images/dxp4800-lego.sh 'DXP4800_LEGO_INITIAL_BACKOFF' "CI-only lego negative cell preserves terminal exit contract"
 
 echo "== alpha.16 second review (2026-12-19) =="
@@ -3929,8 +3925,11 @@ check_grep rust/dxp4800-site/src/lifecycle.rs 'stop_blocked' "active blocked app
 check_grep rust/dxp4800-site/src/lifecycle.rs 'no declared probe and .* is not active after start' "probe-less immediate death fails convergence"
 check_grep rust/dxp4800-site/src/lifecycle.rs 'read_bridge_ifname' "live bridge interface readback feeds nftables rules"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/entry-apply 'table inet dxp4800_entry' "boot-time entry apply validates/stages production table"
-[[ -L builder/mkosi.skeleton/etc/systemd/system/multi-user.target.wants/dxp4800-entry.service ]] \
-    && ok "boot entry apply unit is enabled" || bad "boot entry apply unit symlink missing"
+if [[ -L builder/mkosi.skeleton/etc/systemd/system/multi-user.target.wants/dxp4800-entry.service ]]; then
+    ok "boot entry apply unit is enabled"
+else
+    bad "boot entry apply unit symlink missing"
+fi
 check_grep tools/tool-images/dxp4800-notify-gmail.app.yaml '^model: plugin$' "notify-gmail is a contract plugin image"
 check_grep tools/tool-images/dxp4800-notify-line.app.yaml '^user: 1741$' "notify-line runs as dedicated non-root uid"
 check_grep tools/tool-images/dxp4800-notify-gmail.app.yaml '^version: 0\.1\.0-p0$' "notify-gmail has a public version pin placeholder"
@@ -3969,7 +3968,11 @@ check_grep tests/alpha16-review2-fixture.sh 'BootOrder unable-to-assert' "BootOr
 check_grep tests/alpha16-review2-fixture.sh 'LED partial controller' "LED absent-vs-partial fixture present"
 check_grep proofs/alpha16/QueueSafety.lean 'theorem second_claim_fails' "Lean proof has real claim-exclusivity theorem"
 check_grep proofs/alpha16/QueueSafety.lean 'theorem stale_ack_rejected' "Lean proof has stale epoch ack rejection theorem"
-[[ -f lean-toolchain ]] && ok "Lean toolchain pinned in lean-toolchain" || bad "lean-toolchain pin missing"
+if [[ -f lean-toolchain ]]; then
+    ok "Lean toolchain pinned in lean-toolchain"
+else
+    bad "lean-toolchain pin missing"
+fi
 check_grep .github/workflows/ci.yml 'ELAN_INIT_SHA256' "CI pins elan installer by SHA256"
 check_grep rust/dxp4800-site/src/schema.rs 'healthchecks_url: required non-empty' "healthchecks_url is mandatory in full validation"
 check_grep docs/alpha16.md 'NOT been measured yet' "docs honestly report CTDB mixed-version unmeasured boundary"

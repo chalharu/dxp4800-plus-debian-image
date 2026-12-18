@@ -168,7 +168,10 @@ params:
     type: string-list
     default: []
     item_pattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}$"
-    description: "additional CTDB peer node addresses; each generation injects its own bridge IP, and live old/new peers are exchanged through the shared state volume (never loopback-only)"
+    description: >-
+      additional CTDB peer node addresses; each generation injects its own
+      bridge IP, and live old/new peers are exchanged through the shared state
+      volume (never loopback-only)
 # Build-time proof: provisions a throwaway MIT KDC + keytab INSIDE the
 # build container and proves kinit + Kerberos-only SMB + NTLM refusal +
 # a fruit/streams_xattr read/write + discovery binds. Destructive, so

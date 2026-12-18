@@ -389,15 +389,16 @@ real-machine acceptance items and P7 requires the documented boundary.
 - Where appendices A/B/D use old "design draft"/"pending operator
   confirmation" wording, the body's confirmed decisions take precedence.
   Digest pins continue.
-- The Lean models referenced by appendices C-F remain requirement/cell enumerations, not empirical proof. The Lean queue proof is a real transition-system model of the queue
-  safety obligations (acked-never-lost and single-owner claim/epoch
-  guards across enqueue/ack/crash/restart/lease reclaim/multi-worker
-  actions), built with a pinned Lean toolchain in CI. It is not a
+- The Lean models referenced by appendices C-F remain requirement/cell
+  enumerations, not empirical proof. The Lean queue proof is a real
+  transition-system model of the queue safety obligations
+  (acked-never-lost and single-owner claim/epoch guards across
+  enqueue/ack/crash/restart/lease reclaim/multi-worker actions), built
+  with a pinned Lean toolchain in CI. It is not a
   definition-encoding substitute for empirical acceptance: read-back,
   negative tests and real-machine measurements remain authoritative.
   Other proof files/appendices that enumerate requirements/cells do not
   claim empirical proof.
-
 
 ## Second review remediation (2026-12-19)
 
