@@ -648,6 +648,8 @@ write_ctdb_config() {
  nodes list = /etc/ctdb/nodes
  node address = ${CTDB_NODES[0]}
  cluster lock = ${STATE_DIR}/ctdb/cluster.lock
+ # Containers run without CAP_SYS_NICE; CTDB must not abort on SCHED_FIFO.
+ realtime scheduling = false
 EOF
     chmod 644 /etc/ctdb/ctdb.conf
     # Read back the generated cluster definition (never start on stale/empty).
