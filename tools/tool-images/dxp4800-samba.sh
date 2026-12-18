@@ -58,6 +58,7 @@ LDAP_TRUST_BUNDLE=""
 
 log() { printf 'dxp4800-samba: %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
+kinit_t() { timeout -k 5 15 kinit "$@"; }
 need() { local n="$1" why="$2"; [ -n "${!n:-}" ] || die "${n} is required (${why})"; }
 
 samba_version() { smbd --version 2>/dev/null | head -n 1; }
@@ -67,7 +68,7 @@ samba_version() { smbd --version 2>/dev/null | head -n 1; }
 passdb_list_users() {
     local _out _err _tmp _rc=0
     _tmp="$(mktemp)" || { log "ERROR: mktemp failed (pdbedit list)"; return 1; }
-    _out="$(pdbedit -L -s "${SMB_CONF}" 2>"${_tmp}")" || _rc=$?
+    _out="$(timeout -k 5 10 pdbedit -L -s "${SMB_CONF}" 2>"${_tmp}")" || _rc=$?
     _err="$(cat "${_tmp}" 2>/dev/null || true)"
     rm -f "${_tmp}" 2>/dev/null || true
     if (( _rc != 0 )); then
@@ -81,7 +82,7 @@ passdb_add_user() {
     local uname="$1" _pw _out _rc=0
     _pw="$(openssl rand -hex 24)"
     _out="$(printf '%s\n%s\n' "${_pw}" "${_pw}" \
-        | smbpasswd -c "${SMB_CONF}" -a -s "${uname}" 2>&1)" || _rc=$?
+        | timeout -k 5 15 smbpasswd -c "${SMB_CONF}" -a -s "${uname}" 2>&1)" || _rc=$?
     if (( _rc != 0 )); then
         log "ERROR: smbpasswd -a ${uname} failed (rc=${_rc}): ${_out:-no output}"
         return 1
@@ -95,11 +96,11 @@ passdb_remove_user() {
     if ! grep -qxF -- "${uname}" <<<"${_users}"; then
         return 0
     fi
-    _out="$(pdbedit -s "${SMB_CONF}" -x "${uname}" 2>&1)" || _rc=$?
+    _out="$(timeout -k 5 10 pdbedit -s "${SMB_CONF}" -x "${uname}" 2>&1)" || _rc=$?
     if (( _rc == 0 )); then
         return 0
     fi
-    _out2="$(smbpasswd -c "${SMB_CONF}" -x "${uname}" 2>&1)" || _rc2=$?
+    _out2="$(timeout -k 5 15 smbpasswd -c "${SMB_CONF}" -x "${uname}" 2>&1)" || _rc2=$?
     if (( _rc2 == 0 )); then
         return 0
     fi
@@ -217,7 +218,7 @@ ${include_line}
 EOF
     chmod 600 "${SMB_CONF}"
     local _testparm_out
-    _testparm_out="$(testparm -s "${SMB_CONF}" 2>&1)" \
+    _testparm_out="$(timeout -k 5 10 timeout -k 5 10 testparm -s "${SMB_CONF}" 2>&1)" \
         || die "generated smb.conf failed testparm: ${_testparm_out:-no output}"
 }
 
@@ -258,7 +259,8 @@ load_secrets() {
 }
 
 ldap_search() { # pass-through to ldapsearch over demand-verified ldaps
-    LDAPCONF="${LDAP_CONF}" ldapsearch -x -D "${READER_DN}" -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" -LLL -o ldif-wrap=no "$@"
+    LDAPCONF="${LDAP_CONF}" timeout -k 5 20 ldapsearch -x -D "${READER_DN}" \
+        -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" -LLL -o ldif-wrap=no -o nettimeout=5 -l 10 "$@"
 }
 
 prepare_ldap_trust_bundle() {
@@ -675,11 +677,11 @@ start_ctdbd() {
     command -v ctdbd >/dev/null 2>&1 || die "ctdbd missing from image (cluster lock cannot be enforced)"
     # ctdbd has no command-line cluster options in modern CTDB: it
     # daemonizes itself and reads /etc/ctdb/ctdb.conf + /etc/ctdb/nodes.
-    ctdbd || die "ctdbd failed to start (config/log/nodes readback above)"
+    timeout -k 5 15 ctdbd || die "ctdbd failed to start (config/log/nodes readback above)"
     local ok=0 _st_err=""
     for _ in $(seq 1 20); do
-        if ctdb status >/dev/null 2>&1; then ok=1; break; fi
-        _st_err="$(ctdb status 2>&1 || true)"
+        if timeout -k 5 10 ctdb status >/dev/null 2>&1; then ok=1; break; fi
+        _st_err="$(timeout -k 5 10 ctdb status 2>&1 || true)"
         sleep 0.5
     done
     if (( ok != 1 )); then
@@ -695,7 +697,7 @@ start_ctdbd() {
         die "ctdbd did not become ready (no status/socket readback)"
     fi
     local st
-    st="$(ctdb status 2>&1)" || die "ctdb status failed: ${st}"
+    st="$(timeout -k 5 10 ctdb status 2>&1)" || die "ctdb status failed: ${st}"
     grep -q '^Number of nodes:' <<<"${st}" || die "ctdb status lacks node count: ${st}"
     # Before smbd starts the Samba event script may legitimately report
     # UNHEALTHY; the convergence probe and the background monitor require
@@ -715,7 +717,7 @@ fence_on_ctdb_lock_loss() {
     for _ in $(seq 1 60); do
         sleep 1
         if pgrep -x ctdbd >/dev/null 2>&1 \
-            && st="$(ctdb status 2>&1)" \
+            && st="$(timeout -k 5 10 ctdb status 2>&1)" \
             && grep -q '^Number of nodes:' <<<"${st}" \
             && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN' <<<"${st}"; then
             armed=1
@@ -738,7 +740,7 @@ fence_on_ctdb_lock_loss() {
             pkill -KILL -x smbd 2>/dev/null || true
             exit 1
         fi
-        if ! st="$(ctdb status 2>&1)"; then
+        if ! st="$(timeout -k 5 10 ctdb status 2>&1)"; then
             unhealthy=$((unhealthy + 1))
         elif grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN' <<<"${st}"; then
             unhealthy=$((unhealthy + 1))
@@ -1015,7 +1017,7 @@ smoke() {
     fi
     log "smoke: host!=guest Private paths separated (guest path mounted; host path untouched in container)"
     # Review6 item-2: good-conf read-back of what smbd actually serves.
-    _good_eff_keytab="$(testparm -s "${SMB_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    _good_eff_keytab="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
     [[ "${_good_eff_keytab}" == "${KEYTAB}" ]] \
         || die "smoke: good conf effective keytab is '${_good_eff_keytab}' (want ${KEYTAB})"
     # Smoke-share ownership (smoke-only): the throwaway /srv/smoke-share
@@ -1027,7 +1029,7 @@ smoke() {
 
     local ok=0
     for _ in $(seq 1 30); do
-        if printf '%s\n' "${pass}" | kinit "smokeuser@${realm}" >/dev/null 2>&1; then
+        if printf '%s\n' "${pass}" | kinit_t "smokeuser@${realm}" >/dev/null 2>&1; then
             ok=1
             break
         fi
@@ -1037,15 +1039,15 @@ smoke() {
     tgt_list="$(klist)"
     grep -q "krbtgt/${realm}@${realm}" <<<"${tgt_list}" || die "smoke: no TGT after kinit"
 
-    timeout 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb.out" 2>&1 \
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb.out" 2>&1 \
         || { cat "${tmp}/smb.out" >&2; die "smoke: Kerberos SMB session failed"; }
     printf 'smoke-share-probe\n' >"${tmp}/probe"
-    timeout 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" \
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" \
         -c "put ${tmp}/probe probe.txt; get probe.txt ${tmp}/probe.out" >"${tmp}/smb-rw.out" 2>&1 \
         || { cat "${tmp}/smb-rw.out" >&2; die "smoke: Kerberos share write/read failed"; }
     cmp -s "${tmp}/probe" "${tmp}/probe.out" || die "smoke: share read-back differs"
 
-    if timeout 20 smbclient -p "${SMB_PORT}" -s "${SMB_CONF}" -U "SMOKE\\smokeuser%${pass}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/ntlm.out" 2>&1; then
+    if timeout -k 5 20 smbclient -p "${SMB_PORT}" -s "${SMB_CONF}" -U "SMOKE\\smokeuser%${pass}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/ntlm.out" 2>&1; then
         die "smoke: NTLM session SUCCEEDED although ntlm auth = disabled"
     fi
     grep -q 'NT_STATUS_NTLM_BLOCKED' "${tmp}/ntlm.out" \
@@ -1053,7 +1055,7 @@ smoke() {
 
     # Guest negative: map to guest = Never + guest ok = no on every
     # share. An unauthenticated session must fail, never map to guest.
-    if timeout 20 smbclient -N -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/guest.out" 2>&1; then
+    if timeout -k 5 20 smbclient -N -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/guest.out" 2>&1; then
         die "smoke: guest session SUCCEEDED although guests are denied"
     fi
     guest_out="$(cat "${tmp}/guest.out" 2>/dev/null || true)"
@@ -1086,24 +1088,24 @@ smoke() {
     done
     log "smoke: Private dirs are 0700 with LDAP uid:gidNumber ownership on the guest mount"
     printf 'private-probe\n' >"${tmp}/pprobe"
-    timeout 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" \
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" \
         -c "put ${tmp}/pprobe probe.txt" >"${tmp}/priv-put.out" 2>&1 \
         || { cat "${tmp}/priv-put.out" >&2; die "smoke: Private write as smokeuser failed"; }
-    timeout 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" -c 'ls' >"${tmp}/priv-ls1.out" 2>&1 \
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" -c 'ls' >"${tmp}/priv-ls1.out" 2>&1 \
         || { cat "${tmp}/priv-ls1.out" >&2; die "smoke: Private ls as smokeuser failed"; }
     grep -q "probe.txt" "${tmp}/priv-ls1.out" \
         || { cat "${tmp}/priv-ls1.out" >&2; die "smoke: %U did not resolve to smokeuser's dir"; }
     log "smoke: Private %U resolves for smokeuser"
     ok=0
     for _ in $(seq 1 30); do
-        if printf '%s\n' "${SMOKE_PASS2}" | kinit "smokeuser2@${realm}" >/dev/null 2>&1; then
+        if printf '%s\n' "${SMOKE_PASS2}" | kinit_t "smokeuser2@${realm}" >/dev/null 2>&1; then
             ok=1
             break
         fi
         sleep 1
     done
     (( ok == 1 )) || die "smoke: kinit failed for smokeuser2"
-    timeout 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" -c 'ls' >"${tmp}/priv-ls2.out" 2>&1 \
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/Private" -c 'ls' >"${tmp}/priv-ls2.out" 2>&1 \
         || { cat "${tmp}/priv-ls2.out" >&2; die "smoke: Private ls as smokeuser2 failed"; }
     if grep -q "probe.txt" "${tmp}/priv-ls2.out"; then
         cat "${tmp}/priv-ls2.out" >&2
@@ -1225,7 +1227,7 @@ EOF
         || die "smoke: bad conf does not isolate the state directory"
     grep -q "ncalrpc dir = ${BAD_STATE}/ncalrpc" "${BAD_CONF}" \
         || die "smoke: bad conf does not isolate the ncalrpc directory"
-    testparm -s "${BAD_CONF}" >/dev/null 2>&1 \
+    timeout -k 5 10 testparm -s "${BAD_CONF}" >/dev/null 2>&1 \
         || die "smoke: bad conf failed testparm"
     # Counterfactual anchor: the wrong-service keytab must NOT carry the
     # good cifs/fqdn (otherwise the NT_STATUS failure below could come
@@ -1237,6 +1239,19 @@ EOF
         die "smoke: wrong-service keytab unexpectedly carries cifs/${fqdn} (counterfactual broken: regressing to the good keytab would not change the outcome)"
     fi
     log "smoke: counterfactual anchored (bad keytab lacks cifs/${fqdn}; good keytab carries it)"
+    bad_smbd_pid=""
+    bad_cleanup() {
+        if [[ -n "${bad_smbd_pid}" ]]; then
+            kill -TERM "${bad_smbd_pid}" 2>/dev/null || true
+            sleep 0.2
+            kill -KILL "${bad_smbd_pid}" 2>/dev/null || true
+        fi
+        kill -TERM "${bad_pid}" 2>/dev/null || true
+        wait "${bad_pid}" 2>/dev/null || true
+        if [[ -s "${BAD_STATE}/sync-loop.pid" ]]; then
+            kill -KILL "$(cat "${BAD_STATE}/sync-loop.pid")" 2>/dev/null || true
+        fi
+    }
     ( SMB_CONF="${BAD_CONF}" SMB_PORT="${BAD_PORT}" \
         STATE_DIR="${BAD_STATE}" DXP4800_SAMBA_STATE_DIR="${BAD_STATE}" \
         KEYTAB="${BAD_KEYTAB}" DXP4800_SAMBA_KEYTAB="${BAD_KEYTAB}" \
@@ -1250,14 +1265,22 @@ EOF
         sleep 1
     done
     if [[ "${bad_bound}" == "1" ]]; then
-        # Prove the bad conf actually reached smbd (not the good default).
-        # Capture-then-grep, never `producer | grep -q` (SC2337).
-        _bad_cmdline="$(tr '\0' ' ' <"/proc/${bad_pid}/cmdline" 2>/dev/null || true)"
-        if grep -qF -- "-s ${BAD_CONF}" <<<"${_bad_cmdline}"; then
+        # run_member supervises smbd now (no exec), so prove the actual
+        # bad smbd child carries -s BAD_CONF, not the supervising shell.
+        for _proc in /proc/[0-9]*; do
+            _pid="${_proc##*/}"
+            _cmdline="$(tr '\0' ' ' <"${_proc}/cmdline" 2>/dev/null || true)"
+            if grep -qF -- "smbd" <<<"${_cmdline}" \
+                && grep -qF -- "-s ${BAD_CONF}" <<<"${_cmdline}"; then
+                bad_smbd_pid="${_pid}"
+                break
+            fi
+        done
+        _bad_cmdline="$(tr '\0' ' ' <"/proc/${bad_smbd_pid:-none}/cmdline" 2>/dev/null || true)"
+        if [[ -n "${bad_smbd_pid}" ]] && grep -qF -- "-s ${BAD_CONF}" <<<"${_bad_cmdline}"; then
             log "smoke: bad smbd runs with -s ${BAD_CONF} (conf path proven)"
         else
-            kill -KILL "${bad_pid}" 2>/dev/null || true
-            wait "${bad_pid}" 2>/dev/null || true
+            bad_cleanup
             die "smoke: bad smbd cmdline lacks '-s ${BAD_CONF}' (bad conf never reached smbd)"
         fi
         # Review7 item-5: effective read-back AFTER startup (not just the
@@ -1265,29 +1288,26 @@ EOF
         # serve the wrong-service keytab on the throwaway port. A sed that
         # silently missed would still pass a byte grep on a continuation
         # line, and a pre-start read-back would not prove the live server.
-        _bad_eff_keytab="$(testparm -s "${BAD_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+        _bad_eff_keytab="$(timeout -k 5 10 testparm -s "${BAD_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
         [[ "${_bad_eff_keytab}" == "${BAD_KEYTAB}" ]] \
-            || { kill -KILL "${bad_pid}" 2>/dev/null || true; wait "${bad_pid}" 2>/dev/null || true; die "smoke: live bad conf effective keytab is '${_bad_eff_keytab}' (want ${BAD_KEYTAB})"; }
-        _bad_eff_port="$(testparm -s "${BAD_CONF}" --parameter-name "smb ports" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+            || { bad_cleanup; die "smoke: live bad conf effective keytab is '${_bad_eff_keytab}' (want ${BAD_KEYTAB})"; }
+        _bad_eff_port="$(timeout -k 5 10 testparm -s "${BAD_CONF}" --parameter-name "smb ports" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
         [[ "${_bad_eff_port}" == "${BAD_PORT}" ]] \
-            || { kill -KILL "${bad_pid}" 2>/dev/null || true; wait "${bad_pid}" 2>/dev/null || true; die "smoke: live bad conf effective smb ports is '${_bad_eff_port}' (want ${BAD_PORT})"; }
+            || { bad_cleanup; die "smoke: live bad conf effective smb ports is '${_bad_eff_port}' (want ${BAD_PORT})"; }
         log "smoke: bad conf effective settings read back from the running instance"
         # Bound despite the wrong keytab: the session itself must fail
         # with Kerberos auth evidence (never any transport failure).
-        if timeout 20 smbclient -k -p "${BAD_PORT}" -s "${BAD_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/badkt.out" 2>&1; then
-            kill -KILL "${bad_pid}" 2>/dev/null || true
-            wait "${bad_pid}" 2>/dev/null || true
+        if timeout -k 5 20 smbclient -k -p "${BAD_PORT}" -s "${BAD_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/badkt.out" 2>&1; then
+            bad_cleanup
             die "smoke: Kerberos SMB SUCCEEDED with a wrong-service keytab (must fail authentication)"
         fi
         bad_out="$(cat "${tmp}/badkt.out" 2>/dev/null || true)"
         if ! grep -qE 'NT_STATUS_(LOGON_FAILURE|ACCESS_DENIED|WRONG_PASSWORD|NO_SUCH_USER|UNSUCCESSFUL|NETWORK_SESSION_EXPIRED|NOT_SUPPORTED|INVALID_PARAMETER|ACCOUNT_(DISABLED|LOCKED_OUT|EXPIRED))' <<<"${bad_out}"; then
-            kill -KILL "${bad_pid}" 2>/dev/null || true
-            wait "${bad_pid}" 2>/dev/null || true
+            bad_cleanup
             die "smoke: wrong-service smbclient failed without Kerberos auth evidence (want NT_STATUS auth failure, got: ${bad_out:0:300})"
         fi
         if grep -qiE 'NT_STATUS_(CONNECTION_REFUSED|CONNECTION_RESET|HOST_UNREACHABLE|NETWORK_UNREACHABLE|IO_TIMEOUT|TIMEDOUT)' <<<"${bad_out}"; then
-            kill -KILL "${bad_pid}" 2>/dev/null || true
-            wait "${bad_pid}" 2>/dev/null || true
+            bad_cleanup
             die "smoke: wrong-service smbclient hit a transport error, not an auth refusal (got: ${bad_out:0:300})"
         fi
         bad_log="$(cat "${tmp}/smbd-bad.log" 2>/dev/null || true)"
@@ -1296,23 +1316,15 @@ EOF
         # word, and never the broad `auth|logon|session setup` which would
         # also match unrelated authentication chatter).
         if ! grep -qiE 'NT_STATUS|kerberos|krb5|keytab|spnego|KDC|cifs/' <<<"${bad_log}"; then
-            kill -KILL "${bad_pid}" 2>/dev/null || true
-            wait "${bad_pid}" 2>/dev/null || true
+            bad_cleanup
             die "smoke: bad smbd log carries no server-side auth-failure evidence"
         fi
         log "smoke: wrong-service keytab fails Kerberos authentication (NT_STATUS + server log proven, not listed)"
-        kill -KILL "${bad_pid}" 2>/dev/null || true
-        wait "${bad_pid}" 2>/dev/null || true
-        # Reap the orphaned bad sync loop (it outlives its exec'd smbd
-        # and would otherwise keep rewriting Unix state every interval).
-        if [[ -s "${BAD_STATE}/sync-loop.pid" ]]; then
-            kill -KILL "$(cat "${BAD_STATE}/sync-loop.pid")" 2>/dev/null || true
-        fi
+        bad_cleanup
     else
         # Never bound: refusal (exited non-zero with log evidence) or hang.
         if kill -0 "${bad_pid}" 2>/dev/null; then
-            kill -KILL "${bad_pid}" 2>/dev/null || true
-            wait "${bad_pid}" 2>/dev/null || true
+            bad_cleanup
             die "smoke: wrong-service smbd hung (bound nothing, exited nothing)"
         fi
         bad_rc=0; wait "${bad_pid}" 2>/dev/null || bad_rc=$?
@@ -1329,14 +1341,14 @@ EOF
         # The dead instance was started with this conf: read back what it
         # effectively served (post-startup read-back, same gate as the
         # bound branch).
-        _bad_eff_keytab="$(testparm -s "${BAD_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+        _bad_eff_keytab="$(timeout -k 5 10 testparm -s "${BAD_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
         [[ "${_bad_eff_keytab}" == "${BAD_KEYTAB}" ]] \
             || die "smoke: dead bad conf effective keytab is '${_bad_eff_keytab}' (want ${BAD_KEYTAB})"
         log "smoke: wrong-service keytab refused at startup (rc=${bad_rc}, keytab/auth log evidence proven)"
     fi
     # Restore proof: the untouched good run_member instance still
     # authenticates after the wrong-service failure.
-    if ! timeout 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb-restored.out" 2>&1; then
+    if ! timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/smb-restored.out" 2>&1; then
         cat "${tmp}/smb-restored.out" >&2
         echo "--- good smbd log tail (restore diagnosis) ---" >&2
         tail -30 "${tmp}/smbd.log" 2>/dev/null >&2 || true
@@ -1391,9 +1403,9 @@ EOF
         tail -30 "${tmp}/smbd.log" >&2
         die "smoke: periodic sync did not recover after the LDAP outage returned"
     fi
-    printf '%s\n' "${pass}" | kinit "smokeuser@${realm}" >/dev/null 2>&1 \
+    printf '%s\n' "${pass}" | kinit_t "smokeuser@${realm}" >/dev/null 2>&1 \
         || die "smoke: kinit smokeuser failed after LDAP recovered"
-    timeout 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/recovered.out" 2>&1 \
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/recovered.out" 2>&1 \
         || { cat "${tmp}/recovered.out" >&2; die "smoke: SMB did not recover after the LDAP outage"; }
     log "smoke: periodic sync loop survived the failure and recovered"
 
@@ -1413,9 +1425,9 @@ memberUid: smokeuser2"
         tail -30 "${tmp}/smbd.log" >&2
         die "smoke: group removal (memberUid) was not reflected in Unix groups"
     fi
-    printf '%s\n' "${SMOKE_PASS2}" | kinit "smokeuser2@${realm}" >/dev/null 2>&1 \
+    printf '%s\n' "${SMOKE_PASS2}" | kinit_t "smokeuser2@${realm}" >/dev/null 2>&1 \
         || die "smoke: kinit smokeuser2 failed before the group-denial proof"
-    if timeout 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/grp-deny.out" 2>&1; then
+    if timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/grp-deny.out" 2>&1; then
         die "smoke: smokeuser2 still reached //${fqdn}/smoke after removal from @smoke"
     fi
     _grp_deny_out="$(cat "${tmp}/grp-deny.out" 2>/dev/null || true)"
@@ -1438,7 +1450,7 @@ memberUid: smokeuser2"
         tail -30 "${tmp}/smbd.log" >&2
         die "smoke: group restore (memberUid add) was not reflected in Unix groups"
     fi
-    timeout 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/grp-allow.out" 2>&1 \
+    timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/grp-allow.out" 2>&1 \
         || { cat "${tmp}/grp-allow.out" >&2; die "smoke: smokeuser2 lost //${fqdn}/smoke after group restore"; }
     log "smoke: group membership change reflected without restart (deny + restore proven)"
 
@@ -1472,7 +1484,7 @@ sambaAcctFlags: [DU         ]"
         || die "smoke: disabled user's Private dir/data was removed (must be kept)"
     # Use the TGT already in the ccache (the KDC may itself refuse a
     # disabled sambaAcctFlags user; Samba passdb removal must deny SMB).
-    if timeout 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/disabled.out" 2>&1; then
+    if timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/disabled.out" 2>&1; then
         die "smoke: disabled LDAP user smokeuser2 still logged in over SMB"
     fi
     _disabled_out="$(cat "${tmp}/disabled.out" 2>/dev/null || true)"
@@ -1481,7 +1493,7 @@ sambaAcctFlags: [DU         ]"
         cat "${tmp}/disabled.out" >&2
         die "smoke: disabled-user SMB denial failed for an unexpected reason"
     fi
-    if printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/disabled.ccache" kinit "smokeuser2@${realm}" >/dev/null 2>&1; then
+    if printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/disabled.ccache" kinit_t "smokeuser2@${realm}" >/dev/null 2>&1; then
         log "smoke: KDC still issues a TGT for the disabled user (Samba passdb is the gate)"
     else
         log "smoke: KDC also refuses a TGT for the disabled user (defense in depth)"
@@ -1502,9 +1514,9 @@ sambaAcctFlags: [U          ]"
         tail -30 "${tmp}/smbd.log" >&2
         die "smoke: re-enabled LDAP user smokeuser2 did not get a passdb entry back"
     fi
-    printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/reenabled.ccache" kinit "smokeuser2@${realm}" >/dev/null 2>&1 \
+    printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/reenabled.ccache" kinit_t "smokeuser2@${realm}" >/dev/null 2>&1 \
         || die "smoke: kinit smokeuser2 failed after re-enable"
-    KRB5CCNAME="${tmp}/reenabled.ccache" timeout 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" \
+    KRB5CCNAME="${tmp}/reenabled.ccache" timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" \
         "//${fqdn}/smoke" -c 'ls' >"${tmp}/reenabled.out" 2>&1 \
         || { cat "${tmp}/reenabled.out" >&2; die "smoke: re-enabled smokeuser2 SMB login failed"; }
     log "smoke: LDAP re-enable restores SMB access (periodic sync proven)"
@@ -1528,7 +1540,7 @@ memberUid: smokeuser2"
     fi
     [[ -d "${PRIV_BASE}/smokeuser2" && -f "${PRIV_BASE}/smokeuser2/keep.txt" ]] \
         || die "smoke: departed user's Private dir/data was removed (must be kept)"
-    if timeout 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/departed.out" 2>&1; then
+    if timeout -k 5 20 smbclient -k -p "${SMB_PORT}" -s "${SMB_CONF}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/departed.out" 2>&1; then
         die "smoke: departed LDAP user smokeuser2 still authenticated over SMB"
     fi
     _departed_out="$(cat "${tmp}/departed.out" 2>/dev/null || true)"
@@ -1537,7 +1549,7 @@ memberUid: smokeuser2"
         cat "${tmp}/departed.out" >&2
         die "smoke: departed-user SMB denial failed for an unexpected reason"
     fi
-    if printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/departed.ccache" kinit "smokeuser2@${realm}" >/dev/null 2>&1; then
+    if printf '%s\n' "${SMOKE_PASS2}" | KRB5CCNAME="${tmp}/departed.ccache" kinit_t "smokeuser2@${realm}" >/dev/null 2>&1; then
         die "smoke: kinit succeeded for the deleted LDAP user (KDC still has the entry)"
     fi
     log "smoke: LDAP deletion sweeps Unix+passdb, keeps Private, and KDC/SMB deny"
