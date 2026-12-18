@@ -667,12 +667,24 @@ start_ctdbd() {
     # ctdbd has no command-line cluster options in modern CTDB: it
     # daemonizes itself and reads /etc/ctdb/ctdb.conf + /etc/ctdb/nodes.
     ctdbd || die "ctdbd failed to start (config/log/nodes readback above)"
-    local ok=0
-    for _ in $(seq 1 30); do
-        if [[ -S /var/run/ctdb/ctdbd.socket ]] && ctdb status >/dev/null 2>&1; then ok=1; break; fi
+    local ok=0 _st_err=""
+    for _ in $(seq 1 60); do
+        if ctdb status >/dev/null 2>&1; then ok=1; break; fi
+        _st_err="$(ctdb status 2>&1 || true)"
         sleep 0.5
     done
-    (( ok == 1 )) || die "ctdbd did not become ready (no status/socket readback)"
+    if (( ok != 1 )); then
+        log "ctdb status probe error: ${_st_err:-<none>}"
+        if [[ -f "${STATE_DIR}/ctdb/ctdb.log" ]]; then
+            log "--- ctdb.log tail ---"
+            tail -30 "${STATE_DIR}/ctdb/ctdb.log" >&2 || true
+        fi
+        if [[ -f /var/log/ctdb/log.ctdb ]]; then
+            log "--- /var/log/ctdb/log.ctdb tail ---"
+            tail -30 /var/log/ctdb/log.ctdb >&2 || true
+        fi
+        die "ctdbd did not become ready (no status/socket readback)"
+    fi
     local st
     st="$(ctdb status 2>&1)" || die "ctdb status failed: ${st}"
     grep -q '^Number of nodes:' <<<"${st}" || die "ctdb status lacks node count: ${st}"
