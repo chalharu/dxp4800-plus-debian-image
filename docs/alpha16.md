@@ -72,7 +72,12 @@ implemented surfaces and the acceptance/rollout boundaries.
   periodic delivery (`dxp4800-notify-deliver.timer`), stateless
   single-channel plugin (`notify-channel`), and a common retrying
   producer helper (`notify-enqueue`, stable id across retries, ack
-  timeout longer than core startup).
+  timeout longer than core startup). The image ships default
+  notify queue policy/routing/uid files under
+  `/usr/share/dxp4800/notify-defaults`; `early-config` seeds them into
+  `/run/dxp4800/notify` before a generation exists (degraded boot) so
+  degraded-boot/converge-failure notices still spool durably, and
+  generation `notify/*.json` overwrites them on a healthy boot.
 - Lean 4 proofs: `proofs/alpha16/QueueSafety.lean` (acked message never
   lost; claim exclusivity; clear re-arm; lease/G2 guard) and the
   Appendix G models in `ModelGaps.lean`/`ModelGaps2.lean`.

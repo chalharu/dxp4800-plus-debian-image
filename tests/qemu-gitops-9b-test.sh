@@ -700,7 +700,7 @@ echo "PASS: contract stubs bound (guest pulls/decrypts go through the stubs)"
 echo "==> scenario 9b: counted degraded boot must autoreboot, consume tries, fall back"
 # Baseline diff: notification/receipt asserts must prove NEW arrivals from
 # 9b, not re-count setup-boot leftovers. Capture the pre-9b sets now.
-ssh_root "ls /persist/dxp4800-notify/outbox/ 2>/dev/null | sort" > /tmp/scen9b-outbox-before.log 2>/dev/null || { echo "FAIL: scenario 9b — cannot capture outbox baseline" >&2; exit 1; }
+ssh_root "cd /persist/dxp4800-notify/spool 2>/dev/null && find . -type f | sort || true" > /tmp/scen9b-outbox-before.log 2>/dev/null || { echo "FAIL: scenario 9b — cannot capture notify spool baseline" >&2; exit 1; }
 capture_receipt_baseline /tmp/scen9b-receipts-before.log || { echo "FAIL: scenario 9b — cannot capture receipts baseline" >&2; exit 1; }
 ssh_root "wc -l < /persist/dxp4800-boot-gate.jsonl 2>/dev/null || echo 0" > /tmp/scen9b-gatelines-before.log 2>/dev/null || { echo "FAIL: scenario 9b — cannot capture gate baseline" >&2; exit 1; }
 [[ -s /tmp/scen9b-gatelines-before.log ]] || { echo "FAIL: scenario 9b — gate baseline empty (capture failed)" >&2; exit 1; }
@@ -860,18 +860,18 @@ for f in fs[-6:]:
           "changed:", d.get("changed"), "refused:", d.get("refused"),
           "notify:", d.get("notify"), "kind:", d.get("kind", "converge"))
 PYEOF9B
-echo "SCEN9B-STOPPED-DISK-TRIAGE outbox (new beyond baseline):" || true
-"${SUDO[@]}" ls "${WORK}/mnt9b/@persist/dxp4800-notify/outbox/" 2>&1 | sort > /tmp/scen9b-outbox-after.log || true
+echo "SCEN9B-STOPPED-DISK-TRIAGE notify spool (new beyond baseline):" || true
+"${SUDO[@]}" sh -c "cd '${WORK}/mnt9b/@persist/dxp4800-notify/spool' 2>/dev/null && find . -type f | sort || true" > /tmp/scen9b-outbox-after.log || true
 comm -13 /tmp/scen9b-outbox-before.log /tmp/scen9b-outbox-after.log > /tmp/scen9b-outbox-new.log || true
 cat /tmp/scen9b-outbox-new.log || true
 [[ -s /tmp/scen9b-outbox-new.log ]] \
-    || { echo "FAIL: scenario 9b — no NEW outbox mail beyond the pre-9b baseline (arrival not proven)" >&2; exit 1; }
+    || { echo "FAIL: scenario 9b — no NEW notify spool entries beyond the pre-9b baseline (arrival not proven)" >&2; exit 1; }
 # Frozen mail dump (diagnosis-only: a SIGTERM-killed tail can read
 # 0-byte, which carries no signal about the product).
 while IFS= read -r _nf; do
     [[ -n "${_nf}" ]] || continue
     echo "FROZEN-9B-NEW-FILE: ${_nf}" || true
-    "${SUDO[@]}" python3 - "${WORK}/mnt9b/@persist/dxp4800-notify/outbox/${_nf}" 2>&1 <<'PYEOF9D' || true
+    "${SUDO[@]}" python3 - "${WORK}/mnt9b/@persist/dxp4800-notify/spool/${_nf#./}" 2>&1 <<'PYEOF9D' || true
 import json, sys
 try:
     print("subject:", json.load(open(sys.argv[1], encoding="utf-8")).get("subject"))
@@ -892,7 +892,7 @@ assert invalid, "no NEW invalid receipt beyond 9b baseline"
 matched = []
 for f in invalid:
     d = json.load(open(f, encoding="utf-8"))
-    if d.get("refused") and d.get("notify") in ("notify sent", "notify queued (outbox owns redelivery)"):
+    if d.get("refused") and d.get("notify") in ("notify sent", "notify queued (outbox owns redelivery)", "notify queued (durable ack)"):
         matched.append((f, d))
 assert matched, "NEW invalid receipt lacks refused + notify"
 for f, d in matched:
@@ -957,7 +957,7 @@ wait_boot_count 1 "${TIMEOUT}" || exit 1
 wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
 echo "PASS: scenario 9b — fallback slot healthy again after repair (SSH up, blessed)"
 # Baseline-diff proofs post-repair: gate log grew beyond the pre-9b line
-# count with new fail records, and the outbox holds new arrivals.
+# count with new fail records, and the notify spool holds new arrivals.
 GATE_AFTER="$(ssh_root "wc -l < /persist/dxp4800-boot-gate.jsonl 2>/dev/null || echo 0" || true)"
 GATE_BEFORE="$(cat /tmp/scen9b-gatelines-before.log 2>/dev/null || echo 0)"
 [[ "${GATE_BEFORE}" =~ ^[0-9]+$ ]] || { echo "FAIL: scenario 9b — gate baseline unreadable (${GATE_BEFORE})" >&2; exit 1; }
@@ -967,9 +967,9 @@ echo "PASS: scenario 9b — gate log grew beyond baseline (fail records persiste
 # Post-repair 9b proofs (stable records only): the gate log grew, a NEW
 # invalid receipt sits beyond the pre-9b baseline (refused + loud notify —
 # receipts are never flushed, so this diff cannot race), and the degraded
-# story is present in the live outbox (gate-watch re-queues it while the
-# cursor trails, so it survives flushes). The live outbox is NOT asserted
-# for the converge mail (flush-owned: a successful send deletes it).
+# story is present in the live spool (gate-watch re-queues it while the
+# cursor trails, so it survives flushes). The live spool is NOT asserted
+# for the converge mail (delivery moves/removes it).
 ssh_root "ls /persist/dxp4800-converge/receipts/ 2>/dev/null | sort" > /tmp/scen9b-receipts-final.log 2>/dev/null || true
 comm -13 /tmp/scen9b-receipts-before.log /tmp/scen9b-receipts-final.log > /tmp/scen9b-receipts-final-new.log || true
 [[ -s /tmp/scen9b-receipts-final-new.log ]] \
@@ -989,18 +989,18 @@ before = set(l.strip() for l in open(os.environ['BEFORE_FILE'], encoding='utf-8'
 new = sorted(f for f in objs if os.path.basename(f) not in before)
 fs = [f for f in new if os.path.basename(f).startswith('converge-') and f.endswith('-invalid.json')]
 assert fs, 'no NEW invalid receipt beyond 9b baseline post-repair'
-matched = [f for f in fs if objs[f].get('refused') and objs[f].get('notify') in ('notify sent', 'notify queued (outbox owns redelivery)')]
+matched = [f for f in fs if objs[f].get('refused') and objs[f].get('notify') in ('notify sent', 'notify queued (outbox owns redelivery)', 'notify queued (durable ack)')]
 assert matched, 'NEW invalid receipt post-repair lacks refused/notify'
 for f in matched:
     print('INVALID-RECEIPT-NEW', f, 'notify:', objs[f].get('notify'))"
 (( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
     || { echo "FAIL: scenario 9b — NEW invalid receipt beyond baseline lost its refused/notify post-repair" >&2; exit 1; }
-# Live-outbox degraded assert removed (kill-timing artifact: outbox
-# files queued in the force-reboot-chopped window can read 0-byte both
-# frozen and live — same disk. The degraded story is proven frozen via
+# Live-spool degraded assert removed (kill-timing artifact: spool files
+# queued in the force-reboot-chopped window can read 0-byte both frozen
+# and live — same disk. The degraded story is proven frozen via
 # early-config degraded passes (committed long before the kill); the
-# live outbox is diagnosis-only from here.
-echo "PASS: scenario 9b — arrivals proven by receipt baseline diff (live outbox is diagnosis-only)"
+# live spool is diagnosis-only from here.
+echo "PASS: scenario 9b — arrivals proven by receipt baseline diff (live spool is diagnosis-only)"
 
 echo ""
 

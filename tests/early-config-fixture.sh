@@ -29,6 +29,7 @@ export DXP4800_JSON_BIN
 export DXP4800_SYS_PERSIST="${SYS_PERSIST}" DXP4800_PERSIST="${PERSIST}"
 export DXP4800_RUN_ROOT="${RUN}" DXP4800_GATE_LOG="${GATE_LOG}"
 export DXP4800_HOSTNAME_BIN="${TMP}/fake-hostname"
+export DXP4800_NOTIFY_DEFAULTS="${REPO_ROOT}/builder/mkosi.skeleton/usr/share/dxp4800/notify-defaults"
 # Effective-zone target (alpha.14 §2): the fixture must NEVER touch the
 # test host's /etc/localtime — every run pins a scratch link instead.
 export DXP4800_ETC_LOCALTIME="${TMP}/etc-localtime"
@@ -137,6 +138,10 @@ mkdir -p "${RUN}"
 [[ ! -s "${TMP}/calls" ]] || fail "degraded: hostname must not run"
 grep -q '"degraded": true' "${GATE_LOG}" || fail "degraded: gate log flag"
 [[ ! -e "${RUN}/systemd/network/10-site-enp6s0.network" ]] || fail "degraded: no network copy"
+[[ -f "${RUN}/dxp4800/notify/config.json" && -f "${RUN}/dxp4800/notify/routing.json" && -f "${RUN}/dxp4800/notify/uid-sources.json" ]] \
+    || fail "degraded: notify queue defaults not seeded"
+grep -q '"default_channels":\["gmail","line"\]' "${RUN}/dxp4800/notify/routing.json" \
+    || fail "degraded: notify default routing content"
 
 # 5. degraded notify: no generation, but the notify envelope decrypts so
 # gate-watch can still queue the degraded mail (PB-6). Best effort: no

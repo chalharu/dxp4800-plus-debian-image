@@ -472,12 +472,14 @@ touching `site.yaml` (the declaration is the only other trigger).
 - Notify intent (PB-6): every converge that CHANGES something notifies
   (success receipt included — the operator sees what moved); no-change,
   paused and dry-run converges stay silent (nothing to say). The receipt
-  `notify` field records arrival, not just wiring: `notify sent`
-  (delivered), `notify queued (outbox owns redelivery)` (the sender's
-  exit-1 at-least-once contract: the mail reached the outbox, the flush
-  is what is pending), `notify FAILED ...` (sender died pre-enqueue or
-  never ran), `notify skipped ...` (no sender). A bare "notify ..."
-  prefix proves nothing — arrival asserts check the value and the outbox.
+  `notify` field records arrival, not just wiring: `notify queued
+  (durable ack)` (the notification queue accepted and fsynced the notice
+  into its spool; `dxp4800-notify-deliver.timer` owns delivery),
+  legacy `notify sent` / `notify queued (outbox owns redelivery)` when
+  only the old sender is present, `notify FAILED ...` (enqueue/sender
+  died before durable acceptance), `notify skipped ...` (no sender). A
+  bare "notify ..." prefix proves nothing — arrival asserts check the
+  value and the notify spool.
   A refused start (notably a StartLimit trip, which never runs the
   converger) notifies through `OnFailure=dxp4800-converge-onfailure.service`
   (unit-failed receipt + notify), so refused runs are recorded too.
