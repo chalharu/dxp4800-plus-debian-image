@@ -1209,18 +1209,18 @@ for f in fs:
     d = objs[f]
     n = str(d.get('notify', ''))
     assert d.get('kind') == 'unit-failure', d
-    assert n in ('notify sent', 'notify queued (outbox owns redelivery)'), n
+    assert n in ('notify sent', 'notify queued (outbox owns redelivery)', 'notify queued (durable ack)'), n
     print('ONFAILURE-WIRED:', os.path.basename(f), n)" >&2
 (( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
     || { echo "FAIL: scenario 7 (PB-6) — unit-failed receipt lacks the notify arrival record" >&2; exit 1; }
-# Arrival, not wiring: the onfailure mail must sit in the notify outbox
-# (exit 1 = queued, outbox owns redelivery). A receipt string alone also
+# Arrival, not wiring: the onfailure mail must sit in the notify spool
+# (durable ack; legacy exit 1 also queued). A receipt string alone also
 # passes when the sender was skipped or died pre-enqueue. Capture-then-grep
 # (never `ssh ... | grep -q`: grep -q quitting early kills the producer
 # with SIGPIPE under pipefail — see SC2337).
-ONFAILURE_OUTBOX="$(ssh_root "grep -rlF 'converge start failed/refused' /persist/dxp4800-notify/outbox/ || true")"
+ONFAILURE_OUTBOX="$(ssh_root "grep -rlF 'converge start failed/refused' /persist/dxp4800-notify/spool/ || true")"
 grep -q . <<< "${ONFAILURE_OUTBOX}" \
-    || { echo "FAIL: scenario 7 (PB-6) — onfailure mail never reached the outbox" >&2; exit 1; }
+    || { echo "FAIL: scenario 7 (PB-6) — onfailure mail never reached the notify spool" >&2; exit 1; }
 echo "PASS: scenario 7 (PB-6) — refused starts recorded + notified via OnFailure"
 ssh_root "systemctl reset-failed dxp4800-site-converge.service dxp4800-site-converge.path" || true
 ssh_root "systemctl restart dxp4800-site-converge.path" \
@@ -1261,7 +1261,7 @@ for f in fs:
 while IFS= read -r _rcpt; do
     [[ -n "${_rcpt}" ]] || continue
     SUCCESS_STAMP="${_rcpt%.json}"; SUCCESS_STAMP="${SUCCESS_STAMP#converge-}"
-    if ssh_root "grep -rlF 'dxp4800 converge ${SUCCESS_STAMP}' /persist/dxp4800-notify/outbox/ 2>/dev/null" >/tmp/scen7-success-outbox.log 2>/dev/null; then
+    if ssh_root "grep -rlF 'dxp4800 converge ${SUCCESS_STAMP}' /persist/dxp4800-notify/spool/ 2>/dev/null" >/tmp/scen7-success-outbox.log 2>/dev/null; then
         echo "FAIL: scenario 7 (item-6) — success convergence enqueued a mail (${_rcpt})" >&2
         cat /tmp/scen7-success-outbox.log >&2 || true
         exit 1

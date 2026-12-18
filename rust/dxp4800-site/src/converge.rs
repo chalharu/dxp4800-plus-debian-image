@@ -398,7 +398,7 @@ pub fn notify_summary(paths: &Paths, subject: &str, body: &str) -> String {
                 "--dedup-key",
             ])
             .arg(format!("converge:{subject}"))
-            .args(["--correlation-group", "converge", "--ack-timeout", "30"])
+            .args(["--ack-timeout", "30"])
             .output();
         return match out {
             Err(e) => format!("notify FAILED ({e}; recorded, converge unaffected)"),

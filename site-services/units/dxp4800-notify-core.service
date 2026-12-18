@@ -2,7 +2,7 @@
 Description=DXP4800 notification core (durable spool + dedup + routing)
 Documentation=file:/etc/dxp4800/README
 Requires=dxp4800-notify-core.socket
-After=dxp4800-notify-core.socket persist.mount
+After=dxp4800-notify-core.socket persist.mount dxp4800-early-config.service
 RequiresMountsFor=/persist
 
 [Service]

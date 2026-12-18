@@ -106,7 +106,7 @@ for script in \
             || { echo "mkosi.build(site-services): bash syntax: ${name}" >&2; exit 1; }
     fi
 done
-for unit in "${SITE_SVC_SRC}"/units/*.service "${SITE_SVC_SRC}"/units/*.timer; do
+for unit in "${SITE_SVC_SRC}"/units/*.service "${SITE_SVC_SRC}"/units/*.timer "${SITE_SVC_SRC}"/units/*.socket; do
     [[ -f "${unit}" ]] || { echo "mkosi.build(site-services): missing ${unit}" >&2; exit 1; }
     cp "${unit}" "${SITE_UNITS}/"
 done

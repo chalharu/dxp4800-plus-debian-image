@@ -61,6 +61,7 @@ if [[ "${DXP4800_ALLOW_ENV:-}" == "1" ]]; then
     HOSTNAME_BIN="${DXP4800_HOSTNAME_BIN:-hostname}"
     ETC_OVERRIDE="${DXP4800_ETC_LOCALTIME:-}"
     MOUNTS_FILE="${DXP4800_PROC_MOUNTS:-/proc/mounts}"
+    NOTIFY_DEFAULTS="${DXP4800_NOTIFY_DEFAULTS:-/usr/share/dxp4800/notify-defaults}"
 else
     SYS_PERSIST="/persist/system-persist"
     PERSIST="/persist"
@@ -69,6 +70,7 @@ else
     HOSTNAME_BIN="hostname"
     ETC_OVERRIDE=""
     MOUNTS_FILE="/proc/mounts"
+    NOTIFY_DEFAULTS="/usr/share/dxp4800/notify-defaults"
 fi
 
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
@@ -334,18 +336,31 @@ else
     fi
 fi
 
+# Queue defaults for the degraded/early window: notify-core/notify-enqueue
+# must be able to durably spool the degraded-boot and converge-failure
+# notices even when no generation exists to provide /run/dxp4800/notify.
+# The generation's notify/*.json files overwrite these below on a healthy
+# boot; the image ships these defaults so missing files are a build bug
+# (cp_track counts it -> degraded/loud), never a silent fail-open.
+mkdir -p "${RUN}/dxp4800/notify" 2>/dev/null || COPY_FAILS=$((COPY_FAILS + 1))
+for _nf in config.json routing.json uid-sources.json; do
+    if [[ ! -e "${RUN}/dxp4800/notify/${_nf}" ]]; then
+        cp_track -f "${NOTIFY_DEFAULTS}/${_nf}" "${RUN}/dxp4800/notify/${_nf}" 2>/dev/null || true
+    fi
+done
+
 if [[ -z "${GEN_DIR}" ]]; then
     if [[ "${_heal_failed}" == "1" ]]; then
         record_event true "no usable system-persist generation; image defaults active (slot ro flag restore FAILED — root left writable)"
     else
         record_event true "no usable system-persist generation; image defaults active"
     fi
-    # PB-6 degraded-notify enabler: gate-watch mails this degraded story
-    # through notify-send, which needs the decrypted notify.env — but no
-    # generation exists to provide it. Decrypt the envelope directly here
-    # (best effort, never fatal): without this the degraded mail could
-    # never even be queued (the sender dies pre-enqueue with exit 2 and
-    # the gate cursor never advances). Secrets land 0600 in tmpfs /run,
+    # PB-6 degraded-notify enabler: gate-watch queues this degraded story
+    # through notify-enqueue/channel plugins, which need the per-channel
+    # decrypted env files — but no generation exists to provide them.
+    # Decrypt the envelope directly here (best effort, never fatal):
+    # without this the degraded mail could never be delivered and the
+    # gate cursor would never advance. Secrets land 0600 in tmpfs /run,
     # same handling as the generated path.
     # sops lookup mirrors rust/dxp4800-site generate.rs (bundled-first supply
     # chain, alpha.14 §2): the image ships /usr/bin/sops (pinned upstream

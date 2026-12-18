@@ -26,7 +26,21 @@ DETAIL="$(mktemp 2>/dev/null || echo /tmp/converge-onfailure.detail)"
         -p Id,LoadState,ActiveState,SubState,Result 2>&1 || true
 } > "${DETAIL}" 2>&1 || true
 NOTIFY="notify skipped (no sender configured)"
-if [[ -x /usr/libexec/dxp4800/notify-send ]]; then
+if [[ -x /usr/libexec/dxp4800/notify-enqueue ]]; then
+    rc=0
+    /usr/libexec/dxp4800/notify-enqueue \
+        --socket /run/dxp4800/notify.sock \
+        --subject "dxp4800 converge start failed/refused" \
+        --body-file "${DETAIL}" --severity 3 \
+        --dedup-key "converge:unit-failed" \
+        --correlation-group "converge:unit-failed" \
+        --ack-timeout 30 >/dev/null 2>&1 || rc=$?
+    if (( rc == 0 )); then
+        NOTIFY="notify queued (durable ack)"
+    else
+        NOTIFY="notify FAILED (exit ${rc}; recorded, converge unaffected)"
+    fi
+elif [[ -x /usr/libexec/dxp4800/notify-send ]]; then
     rc=0
     /usr/libexec/dxp4800/notify-send send \
         --subject "dxp4800 converge start failed/refused" \
@@ -34,7 +48,7 @@ if [[ -x /usr/libexec/dxp4800/notify-send ]]; then
     if (( rc == 0 )); then
         NOTIFY="notify sent"
     elif (( rc == 1 )); then
-        # Sender contract: exit 1 = queued, outbox owns redelivery.
+        # Legacy sender contract: exit 1 = queued, outbox owns redelivery.
         NOTIFY="notify queued (outbox owns redelivery)"
     else
         NOTIFY="notify FAILED (recorded, converge unaffected)"
