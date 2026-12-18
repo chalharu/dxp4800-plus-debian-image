@@ -607,6 +607,7 @@ pub(super) fn phase_zero(
     files: &crate::generate::GenFiles,
     fingerprint: &str,
     app_errors: &[String],
+    base_rejected_msg: Option<&str>,
     pre_pulled: &[String],
 ) -> i32 {
     macro_rules! fail {
@@ -1426,6 +1427,28 @@ pub(super) fn phase_zero(
             ),
             "dxp4800 converge degraded (apps)"
         );
+    }
+    if let Some(msg) = base_rejected_msg {
+        // A rejected trial base is refused loudly (fetch must not retry it)
+        // while the healthy fallback slot still converges its apps/timers
+        // and blesses: this is a slot-specific trial rollback, not a
+        // full-validation failure of the running generation, so no
+        // degraded-gate marker is written here.
+        err(msg);
+        if let Some(Value::Array(refused)) = receipt.get_mut("refused") {
+            refused.push(Value::String(msg.to_string()));
+        }
+        let body = dxp4800_core::json_sorted_compact(&Value::Object(receipt.clone()));
+        receipt.insert(
+            "notify".to_string(),
+            Value::String(notify_summary(
+                paths,
+                "dxp4800 converge degraded (base rejected)",
+                &body,
+            )),
+        );
+        write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
+        return 1;
     }
     // Done marker is written only after full convergence of every enabled
     // app in the current generation (degraded runs never mark done and
