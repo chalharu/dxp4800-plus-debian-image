@@ -1447,11 +1447,11 @@ fn converge(
     let files = report.files;
     let mut app_errors = initial_app_errors;
     app_errors.extend(report.app_errors);
-    if base_rejected {
-        app_errors.push(format!(
+    let base_rejected_msg = base_rejected.then(|| {
+        format!(
             "base {want_release}: gate fallback / counted rollback — declaration generation quarantined (no silent success)"
-        ));
-    }
+        )
+    });
     // Per-app contract failures are loud for that app only: keep the app in
     // the enabled/pull/done accounting, never stop the running old
     // generation, and let unrelated apps continue converging. The run ends
@@ -1601,6 +1601,7 @@ fn converge(
         &files,
         &fingerprint,
         &app_errors,
+        base_rejected_msg.as_deref(),
         &prepulled_names,
     )
 }
@@ -1641,6 +1642,7 @@ fn converge_apply(
     files: &crate::generate::GenFiles,
     fingerprint: &str,
     app_errors: &[String],
+    base_rejected_msg: Option<&str>,
     pre_pulled: &[String],
 ) -> i32 {
     let allow_env = allow_env();
@@ -1728,6 +1730,7 @@ fn converge_apply(
         && !ntlm_resend_due
         && !last_degraded
         && app_errors.is_empty()
+        && base_rejected_msg.is_none()
     {
         // Review6 item-1: a post-reboot missing bake (cleared_hold) must
         // never take the quiet no-change receipt, even when the declaration
@@ -2153,6 +2156,7 @@ fn converge_apply(
         files,
         fingerprint,
         app_errors,
+        base_rejected_msg,
         pre_pulled,
     )
 }
