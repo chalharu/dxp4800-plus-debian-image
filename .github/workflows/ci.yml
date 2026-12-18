@@ -114,9 +114,11 @@ jobs:
           TOOLCHAIN="$(tr -d '[:space:]' < lean-toolchain)"
           [[ -n "${TOOLCHAIN}" ]] || { echo "error: lean-toolchain is empty" >&2; exit 1; }
           elan toolchain install "${TOOLCHAIN}"
+          WANT_LEAN="${TOOLCHAIN##*:}"
+          WANT_LEAN="${WANT_LEAN#v}"
           LEAN_VERSION="$(lean --version)"
           echo "${LEAN_VERSION}"
-          [[ "${LEAN_VERSION}" == *"${TOOLCHAIN##*:}"* ]] \
+          [[ "${LEAN_VERSION}" == *"${WANT_LEAN}"* ]] \
             || { echo "error: lean --version does not match pinned ${TOOLCHAIN}" >&2; exit 1; }
           for f in proofs/alpha16/*.lean; do
             echo "== lean ${f}"
