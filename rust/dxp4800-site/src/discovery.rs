@@ -15,15 +15,7 @@ pub fn gen_discovery(data: &Value) -> Result<DiscoveryFiles, String> {
     Ok(files)
 }
 
-pub fn gen_discovery_report(
-    data: &Value,
-) -> Result<
-    (
-        std::collections::BTreeMap<String, (Vec<u8>, u32)>,
-        Vec<String>,
-    ),
-    String,
-> {
+pub fn gen_discovery_report(data: &Value) -> Result<DiscoveryReport, String> {
     let mut out = std::collections::BTreeMap::new();
     let mut app_errors = Vec::new();
     out.insert("advertise/vip/.keep".to_string(), (Vec::new(), 0o644));
