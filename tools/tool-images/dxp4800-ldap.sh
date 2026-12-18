@@ -416,6 +416,9 @@ provision() {
     write_krb5_conf
     ensure_tls
     local regen=0
+    # Bump when the generated OLC must change for an existing state volume
+    # (alpha.16 addendum v2 adds the syncprov provider overlay).
+    local cfg_version=2
     if [[ ! -d "${CONF_DIR}" || ! -s "${META}" ]]; then
         regen=1
     else
@@ -435,6 +438,10 @@ provision() {
         # (including first boot of this image: old META had no marker).
         _meta_mkey_ok="$(grep -E '^mkey_ok=' "${META}" 2>/dev/null | cut -d= -f2- || true)"
         if [[ "${_meta_mkey_ok}" != "${MKEY_OK}" ]]; then
+            regen=1
+        fi
+        _meta_cfg_version="$(grep -E '^config_version=' "${META}" 2>/dev/null | cut -d= -f2- || true)"
+        if [[ "${_meta_cfg_version}" != "${cfg_version}" ]]; then
             regen=1
         fi
     fi
@@ -489,6 +496,7 @@ provision() {
             printf 'server_fqdn=%s\n' "${server_fqdn}"
             printf 'alt_fqdn=%s\n' "${alt_fqdn}"
             printf 'mkey_ok=%s\n' "${MKEY_OK}"
+            printf 'config_version=%s\n' "${cfg_version}"
             printf 'provisioned_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         } >"${META}"
         chmod 600 "${META}"

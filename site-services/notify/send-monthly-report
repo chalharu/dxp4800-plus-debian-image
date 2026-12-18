@@ -263,6 +263,14 @@ check_notify_queue() {
     if [[ "${oldest:-0}" -gt 86400 ]]; then
         warn_flags+=("notify queue oldest message age ${oldest}s (>24h)")
     fi
+    if [[ "${queued:-0}" =~ ^[0-9]+$ && "${max_messages:-0}" =~ ^[0-9]+$ && "${max_messages}" -gt 0 ]] \
+        && (( queued * 10 >= max_messages * 9 )); then
+        warn_flags+=("notify queue near capacity (${queued}/${max_messages} messages)")
+    fi
+    if [[ "${queued_bytes:-0}" =~ ^[0-9]+$ && "${max_bytes:-0}" =~ ^[0-9]+$ && "${max_bytes}" -gt 0 ]] \
+        && (( queued_bytes * 10 >= max_bytes * 9 )); then
+        warn_flags+=("notify queue near capacity (${queued_bytes}/${max_bytes} bytes)")
+    fi
 }
 
 check_ntp() {
