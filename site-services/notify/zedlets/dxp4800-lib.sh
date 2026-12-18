@@ -29,6 +29,8 @@
 #   DXP4800_THROTTLE_DIR override for the throttle marker dir.
 #   DXP4800_SPOOL_DIR override for the spool dir.
 
+DXP4800_NOTIFY_ENQUEUE="${DXP4800_NOTIFY_ENQUEUE:-/usr/libexec/dxp4800/notify-enqueue}"
+DXP4800_NOTIFY_SOCKET="${DXP4800_NOTIFY_SOCKET:-/run/dxp4800/notify.sock}"
 DXP4800_NOTIFY_SEND="${DXP4800_NOTIFY_SEND:-/usr/libexec/dxp4800/notify-send}"
 DXP4800_THROTTLE_DIR="${DXP4800_THROTTLE_DIR:-/run/dxp4800-zed-throttle}"
 DXP4800_SPOOL_DIR="${DXP4800_SPOOL_DIR:-/persist/dxp4800-notify/zed-spool}"
@@ -88,19 +90,22 @@ dxp4800_led_refresh() {
     fi
     return 0
 }
+# dxp4800_notify <subject> <body> [dedup_key] [correlation_group] [event_kind]
+# Primary route is the notification queue (notify-enqueue, durable ack).
+# The old notify-send path remains only as a fallback when the queue
+# helper is absent (test/upgrade fixtures).
 dxp4800_notify() {
-    _subject="$1"; _body="$2"
+    _subject="$1"; _body="$2"; _dedup="${3:-}"; _corr="${4:-}"; _kind="${5:-}"
     dxp4800_led_refresh
     _host="$(hostname 2>/dev/null || echo unknown)"
     _full_subject="DXP4800 ${_host}: ${_subject}"
     _spool=""
     mkdir -p "${DXP4800_SPOOL_DIR}" 2>/dev/null || true
-    # Filename from the subject (sanitized like the outbox): retries of the
-    # same notice overwrite one file, so replay sends it exactly once.
     _safe="$(printf '%s' "${_full_subject}" | tr -c 'A-Za-z0-9-_.' '_' 2>/dev/null || echo notice)"
     _spool="${DXP4800_SPOOL_DIR}/${_safe}.spool"
-    # Spool first (crash-safe): if the sender dies pre-enqueue, this file
-    # is the only copy — the replay path picks it up after reboot/fix.
+    if [ -z "${_dedup}" ]; then
+        _dedup="zed:${_safe}"
+    fi
     if {
         printf '%s\n' "zedlet"
         printf '%s\n' "${_full_subject}"
@@ -111,6 +116,26 @@ dxp4800_notify() {
         rm -f "${_spool}.tmp" 2>/dev/null
         _spool=""
     fi
+    if [ -x "${DXP4800_NOTIFY_ENQUEUE}" ]; then
+        set -- --socket "${DXP4800_NOTIFY_SOCKET}" --subject "${_full_subject}" \
+            --body "${_body}" --severity 3 --dedup-key "${_dedup}" --ack-timeout 30
+        [ -n "${_corr}" ] && set -- "$@" --correlation-group "${_corr}"
+        [ -n "${_kind}" ] && set -- "$@" --event-kind "${_kind}"
+        if "${DXP4800_NOTIFY_ENQUEUE}" "$@" >/dev/null 2>&1; then
+            _rc=0
+        else
+            _rc=$?
+        fi
+        case "${_rc}" in
+            0)
+                [ -n "${_spool}" ] && rm -f "${_spool}" 2>/dev/null
+                return 0
+                ;;
+            *)
+                return "${_rc}"
+                ;;
+        esac
+    fi
     if "${DXP4800_NOTIFY_SEND}" send --subject "${_full_subject}" \
         --body "${_body}" --tag "zedlet"; then
         _rc=0
@@ -119,14 +144,10 @@ dxp4800_notify() {
     fi
     case "${_rc}" in
         0|1)
-            # Enqueued (1 = flush incomplete, outbox owns it): the spool
-            # copy is redundant now.
             [ -n "${_spool}" ] && rm -f "${_spool}" 2>/dev/null
             return 0
             ;;
         *)
-            # Pre-enqueue death: keep the spool for replay; report failure
-            # so zed logs it (and the caller skips the throttle mark).
             return "${_rc}"
             ;;
     esac

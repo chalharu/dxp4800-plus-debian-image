@@ -403,10 +403,97 @@ fn probe_app(
     }
 }
 
+fn app_error_owner(e: &str) -> Option<String> {
+    let rest = e.strip_prefix("app ")?;
+    let (name, _) = rest.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn held_datasets(user_persist: &Path, state_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(state_dir.join("datasets-held.json"))
+        && let Ok(v) = serde_json::from_str::<Value>(&text)
+        && let Some(list) = v.get("datasets").and_then(Value::as_array)
+    {
+        out.extend(list.iter().filter_map(Value::as_str).map(str::to_string));
+    }
+    // Also scan datasets declaration? Held state is the authoritative list.
+    let _ = user_persist;
+    out
+}
+
+fn entry_probe_target(data: &Value, plan: &AppPlan, host_param: Option<&str>) -> String {
+    let lan = crate::entry::lan_ips(data);
+    if plan.contract.get("entry").is_some() {
+        if let Some(ip) = lan.first() {
+            return ip.clone();
+        }
+        if let Some(vip) = plan.contract.pointer("/entry/vip").and_then(Value::as_str) {
+            return vip.to_string();
+        }
+    }
+    host_param
+        .and_then(|p| plan.params.get(p))
+        .and_then(Value::as_str)
+        .unwrap_or(&plan.name)
+        .to_string()
+}
+
+fn app_plan_block_reasons(
+    data: &Value,
+    plans: &[AppPlan],
+    user_persist: &Path,
+    state_dir: &Path,
+) -> (BTreeMap<String, Vec<String>>, Vec<String>) {
+    let pools_declared = data
+        .pointer("/storage/pools")
+        .and_then(Value::as_array)
+        .is_some_and(|l| !l.is_empty());
+    let mut mount_errors = if pools_declared {
+        verify_mounts(plans, user_persist)
+    } else {
+        Vec::new()
+    };
+    mount_errors.extend(verify_host_paths(plans));
+    let held = held_datasets(user_persist, state_dir);
+    let mut by_app: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for e in mount_errors {
+        if let Some(owner) = app_error_owner(&e) {
+            by_app.entry(owner).or_default().push(e);
+        } else {
+            // Dataset declaration unreadable has no app owner: block every
+            // app that requires a dataset (and jobs that read mounts).
+            for p in plans {
+                if !p.required_datasets.is_empty() {
+                    by_app.entry(p.name.clone()).or_default().push(e.clone());
+                }
+            }
+        }
+    }
+    for p in plans {
+        for ds in &p.required_datasets {
+            if held.iter().any(|h| h == ds) {
+                by_app.entry(p.name.clone()).or_default().push(format!(
+                    "app {}: dataset {ds} is held (datasets-apply degraded); refusing to start",
+                    p.name
+                ));
+            }
+        }
+    }
+    (by_app, Vec::new())
+}
+
 /// Converge-owned startup: enforce mount readback + ownership, then start
 /// services in dependency order and gate dependents on a real ready probe.
-/// Returns loud errors; callers keep successful apps running and end the
-/// convergence degraded (never silent success).
+/// Failures are dependency-scoped: an app with a mount/ownership/hold
+/// failure is not started, and its dependents are blocked, while unrelated
+/// apps still converge. Returns loud errors; callers keep successful apps
+/// running and end the convergence degraded (never silent success).
 pub fn start_enabled_apps(
     paths: &crate::converge::Paths,
     data: &Value,
@@ -416,20 +503,8 @@ pub fn start_enabled_apps(
     receipt: &mut serde_json::Map<String, Value>,
 ) -> Vec<String> {
     let plans = resolve_plans(data);
-    // Schema semantics: an empty storage.pools list "gates nothing". A
-    // fixture/test site with no ZFS pools therefore has no ZFS dataset
-    // mounts to read back; production sites declare their pools and get
-    // strict findmnt SOURCE verification.
-    let pools_declared = data
-        .pointer("/storage/pools")
-        .and_then(Value::as_array)
-        .is_some_and(|l| !l.is_empty());
-    let mut errors = if pools_declared {
-        verify_mounts(&plans, user_persist)
-    } else {
-        Vec::new()
-    };
-    errors.extend(verify_host_paths(&plans));
+    let (mut blocked, mut errors) =
+        app_plan_block_reasons(data, &plans, user_persist, &paths.state_dir);
     let order = match startup_order(&plans) {
         Ok(o) => o,
         Err(e) => {
@@ -439,8 +514,20 @@ pub fn start_enabled_apps(
     };
     let by_name: BTreeMap<&str, &AppPlan> = plans.iter().map(|p| (p.name.as_str(), p)).collect();
     let mut failed: BTreeSet<String> = BTreeSet::new();
+    for (name, reasons) in &blocked {
+        for r in reasons {
+            crate::converge::err(r);
+            errors.push(r.clone());
+        }
+        failed.insert(name.clone());
+    }
     for name in order {
         let Some(plan) = by_name.get(name.as_str()) else {
+            // Contract failed for this enabled app: already loud in
+            // app_errors; do not start it and do not stop an old unit.
+            if want_enabled.iter().any(|n| n == &name) {
+                failed.insert(name.clone());
+            }
             continue;
         };
         if !want_enabled.iter().any(|n| n == &name) {
@@ -450,6 +537,13 @@ pub fn start_enabled_apps(
             let msg = format!("app {name}: dependency {dep} failed; refusing to start");
             crate::converge::err(&msg);
             errors.push(msg);
+            failed.insert(name.clone());
+            if let Some(list) = blocked.get_mut(&name) {
+                list.push(format!("dependency {dep} failed"));
+            }
+            continue;
+        }
+        if blocked.contains_key(&name) {
             failed.insert(name.clone());
             continue;
         }
@@ -485,15 +579,12 @@ pub fn start_enabled_apps(
                 continue;
             }
         }
-        // Probe is the dependency gate (active is not enough).
+        // Probe is the dependency gate (active is not enough). Entry-bound
+        // apps probe through the host LAN entry address (DNAT) so an
+        // unreachable LAN cell never counts as converged.
         let (kind, port, host_param) = probe_spec(&plan.contract);
         if !kind.is_empty() {
-            let target = host_param
-                .as_deref()
-                .and_then(|p| plan.params.get(p))
-                .and_then(Value::as_str)
-                .unwrap_or(&plan.name)
-                .to_string();
+            let target = entry_probe_target(data, plan, host_param.as_deref());
             if let Err(e) = probe_app(&paths.podman, plan, &target, port, &kind) {
                 crate::converge::err(&format!("app {name}: {e}"));
                 errors.push(format!("app {name}: {e}"));
@@ -504,6 +595,50 @@ pub fn start_enabled_apps(
             receipt,
             &format!("lifecycle: app {name} started and probed"),
         );
+    }
+    errors
+}
+
+/// Quiescent re-verification for the no-change fast path: mount source
+/// readback, host-path ownership, held datasets, and real ready probes are
+/// re-evaluated every cycle (never `is-active` alone), and certificate
+/// monitoring is re-run by the caller. Returns loud errors (fast path must
+/// then fail/degrade, not write a silent success receipt).
+pub fn verify_quiescent(
+    paths: &crate::converge::Paths,
+    data: &Value,
+    user_persist: &Path,
+    want_enabled: &[String],
+) -> Vec<String> {
+    if !lifecycle_enforced() {
+        return Vec::new();
+    }
+    let plans = resolve_plans(data);
+    let (blocked, mut errors) =
+        app_plan_block_reasons(data, &plans, user_persist, &paths.state_dir);
+    for reasons in blocked.values() {
+        for r in reasons {
+            if !errors.contains(r) {
+                errors.push(r.clone());
+            }
+        }
+    }
+    let by_name: BTreeMap<&str, &AppPlan> = plans.iter().map(|p| (p.name.as_str(), p)).collect();
+    for name in want_enabled {
+        let Some(plan) = by_name.get(name.as_str()) else {
+            errors.push(format!("app {name}: contract unavailable on fast path"));
+            continue;
+        };
+        if blocked.contains_key(name) || !plan.service {
+            continue;
+        }
+        let (kind, port, host_param) = probe_spec(&plan.contract);
+        if !kind.is_empty() {
+            let target = entry_probe_target(data, plan, host_param.as_deref());
+            if let Err(e) = probe_app(&paths.podman, plan, &target, port, &kind) {
+                errors.push(format!("app {name}: {e}"));
+            }
+        }
     }
     errors
 }

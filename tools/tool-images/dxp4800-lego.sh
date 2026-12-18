@@ -392,8 +392,15 @@ run_lego() {
         if [[ "${pass_ok}" -eq 1 ]]; then
             delay="${max_delay}"
         else
-            delay=$(( delay * 2 ))
-            (( delay > max_delay )) && delay="${max_delay}"
+            # Renewal failure: do not wait a fixed 24h before retrying.
+            # After a successful 24h cycle, reset to the base retry delay
+            # (300s) and back off exponentially up to max_delay.
+            if (( delay >= max_delay )); then
+                delay=300
+            else
+                delay=$(( delay * 2 ))
+                (( delay > max_delay )) && delay="${max_delay}"
+            fi
             log "renewal pass had failures; next backoff ${delay}s"
         fi
     done

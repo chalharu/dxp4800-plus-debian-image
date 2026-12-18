@@ -20,16 +20,24 @@ log() { echo "dxp4800-boot-order-repair: $*"; echo "dxp4800-boot-order-repair: $
 loud() {
     log "ERROR: $*"
     if [[ -x "${NOTIFY_ENQUEUE}" ]]; then
-        "${NOTIFY_ENQUEUE}" --socket "${NOTIFY_SOCKET}" --ack-timeout 3 \
+        if ! "${NOTIFY_ENQUEUE}" --socket "${NOTIFY_SOCKET}" --ack-timeout 5 \
             --subject "dxp4800 BootOrder repair failed" \
             --body "BootOrder repair did not take effect: $*" \
             --severity 4 --dedup-key "boot:bootorder:repair-failed" \
-            >/dev/null 2>&1 || true
+            >/dev/null 2>&1; then
+            log "ERROR: notify-enqueue failed while reporting BootOrder failure (loud at console)"
+        fi
     fi
 }
 
-command -v "${EFIBOOTMGR}" >/dev/null 2>&1 || { log "efibootmgr unavailable; nothing to assert"; exit 0; }
-out="$("${EFIBOOTMGR}" -v 2>/dev/null)" || { log "efibootmgr read failed; nothing changed"; exit 0; }
+if ! command -v "${EFIBOOTMGR}" >/dev/null 2>&1; then
+    log "efibootmgr unavailable; nothing to assert"
+    exit 0
+fi
+if ! out="$("${EFIBOOTMGR}" -v 2>/dev/null)"; then
+    log "efibootmgr read failed; nothing changed"
+    exit 1
+fi
 current="$(awk -F': *' '/^BootCurrent:/ {print $2; exit}' <<<"${out}")"
 order="$(awk -F': *' '/^BootOrder:/ {print $2; exit}' <<<"${out}")"
 [[ -n "${current}" && -n "${order}" ]] || { log "no BootCurrent/BootOrder; nothing to assert"; exit 0; }
@@ -63,6 +71,7 @@ first="${order%%,*}"
 first_line="$(entry_line "${first}")"
 [[ -n "${first_line}" ]] || { log "BootOrder first ${first} not found; nothing to assert"; exit 0; }
 if [[ "$(label_of "${first_line}" | tr '[:upper:]' '[:lower:]')" != "debian" ]]; then
+    log "BootOrder first entry Boot${first} is not labelled debian; nothing to repair"
     exit 0
 fi
 first_dev="$(device_path_of "${first_line}")"
@@ -112,6 +121,10 @@ first2="${order2%%,*}"
 line2="$(awk -v id="${first2}" '$1 == "Boot" id || $1 == "Boot" id "*" {print; exit}' <<<"${out2}")"
 label2="$(label_of "${line2}" 2>/dev/null | tr '[:upper:]' '[:lower:]')"
 dev2="$(device_path_of "${line2}" 2>/dev/null || true)"
+if [[ -z "${order2}" || -z "${line2}" ]]; then
+    loud "BootOrder readback unavailable after delete/recreate (cannot prove repair; previous first entry Boot${first})"
+    exit 1
+fi
 if [[ "${label2}" == "debian" && "${dev2}" == "${cur_dev}" ]]; then
     loud "BootOrder still starts with debian after delete/recreate (Boot${first2}); repair ineffective"
     exit 1

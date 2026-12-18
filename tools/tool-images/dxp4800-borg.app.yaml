@@ -77,3 +77,9 @@ job_env:
 requires_mounts_for: [source_dirs]
 host_paths: []
 required_datasets: [tank/backup-src, tank/containers-data]
+
+entry:
+  vip: 10.89.0.40
+  ip_octet: 40
+  switch: none
+  ports: []

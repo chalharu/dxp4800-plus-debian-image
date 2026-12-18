@@ -97,11 +97,21 @@ impl Default for QueueConfig {
 }
 
 impl QueueConfig {
-    pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<QueueConfig>(&t).ok())
-            .unwrap_or_default()
+    /// Load generated queue policy. A present but unreadable/malformed
+    /// file fails LOUD (never silently falls back to defaults: that would
+    /// fail open on expiry/capacity/rate limits).
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("notify config unreadable {}: {e}", path.display()))?;
+        let cfg: QueueConfig = serde_json::from_str(&text)
+            .map_err(|e| format!("notify config invalid {}: {e}", path.display()))?;
+        if cfg.spool_max_messages == 0 || cfg.spool_max_bytes == 0 {
+            return Err(format!(
+                "notify config {}: spool limits must be positive",
+                path.display()
+            ));
+        }
+        Ok(cfg)
     }
 
     pub fn is_critical(&self, severity: u8) -> bool {

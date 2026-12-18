@@ -41,8 +41,24 @@ fn snake_re() -> Regex {
 }
 
 fn repo_tree_contract_dir() -> Option<PathBuf> {
-    if std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1")
-        && let Ok(dir) = std::env::var("DXP4800_CONTRACT_DIR")
+    // Production MUST resolve contracts only from the digest-pinned image.
+    // A repo-tree/cwd lookup is a test/development hook and is therefore
+    // gated behind DXP4800_ALLOW_ENV=1 (or the cargo test-harness binary
+    // living under target/.../deps); an installed host carrying a stray
+    // `tools/tool-images` directory can never override the image contract
+    // (digest pin stays authoritative).
+    let allow_env = std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1");
+    let test_harness = std::env::current_exe()
+        .ok()
+        .map(|p| {
+            let s = p.to_string_lossy();
+            s.contains("/target/") && (s.contains("/deps/") || s.contains("/build/"))
+        })
+        .unwrap_or(false);
+    if !allow_env && !test_harness {
+        return None;
+    }
+    if let Ok(dir) = std::env::var("DXP4800_CONTRACT_DIR")
         && !dir.is_empty()
         && Path::new(&dir).is_dir()
     {
@@ -288,6 +304,39 @@ fn validate_contract_decl(app: &str, decl: &Value) -> Result<(), String> {
         }
     }
     validate_host_guest_separation(app, decl, map)?;
+    // Quadlet add_hosts dependency declarations: each entry maps a site
+    // param FQDN to another enabled app's stable entry VIP (contract
+    // expression, no app-name literal in the site engine). Validate
+    // shape here; the generator resolves the target app's entry.vip.
+    if let Some(list) = decl.pointer("/quadlet/add_hosts") {
+        let Some(arr) = list.as_array() else {
+            return Err(format!("app {app:?}: quadlet.add_hosts must be a list"));
+        };
+        for item in arr {
+            let Some(obj) = item.as_object() else {
+                return Err(format!(
+                    "app {app:?}: quadlet.add_hosts entry must be a map"
+                ));
+            };
+            let param = obj.get("param").and_then(Value::as_str).unwrap_or("");
+            let target = obj.get("app").and_then(Value::as_str).unwrap_or("");
+            if param.is_empty()
+                || target.is_empty()
+                || !target
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+            {
+                return Err(format!(
+                    "app {app:?}: quadlet.add_hosts needs param and app"
+                ));
+            }
+            for k in obj.keys() {
+                if k != "param" && k != "app" {
+                    return Err(format!("app {app:?}: quadlet.add_hosts unknown key {k:?}"));
+                }
+            }
+        }
+    }
     // Entry drain declaration schema (defaults are applied by resolver).
     if let Some(d) = decl.pointer("/entry/drain") {
         let obj = d
@@ -562,13 +611,15 @@ pub fn validate_param_value(decl_name: &str, entry: &Value, value: &Value) -> Op
                 _ => return Some(format!("param {ename:?}: must be a list of strings")),
             };
             if let Some(Value::String(pat)) = entry_map.get("item_pattern") {
-                let rx = match Regex::new(&format!("(?:{pat})")) {
+                let rx = match Regex::new(&format!("^(?:{pat})$")) {
                     Ok(r) => r,
                     Err(e) => return Some(format!("param {ename:?}: bad item_pattern: {e}")),
                 };
                 for item in list {
                     let s = item.as_str().unwrap_or("");
-                    if rx.find_at(s, 0).map(|m| m.start() != 0).unwrap_or(true) {
+                    // Full-string match: a pattern without an explicit `$`
+                    // must not accept a valid prefix followed by junk.
+                    if !rx.is_match(s) {
                         return Some(format!("param {ename:?}: entry {s:?} outside {pat}"));
                     }
                 }
@@ -587,10 +638,10 @@ pub fn validate_param_value(decl_name: &str, entry: &Value, value: &Value) -> Op
             return Some(format!("param {ename:?}: must be one of {enums:?}"));
         }
         if let (Some(Value::String(pat)), Value::String(s)) = (entry_map.get("pattern"), value) {
-            let anchored = format!("(?:{pat})");
+            let anchored = format!("^(?:{pat})$");
             match Regex::new(&anchored) {
                 Ok(rx) => {
-                    if rx.find_at(s, 0).map(|m| m.start() != 0).unwrap_or(true) {
+                    if !rx.is_match(s) {
                         return Some(format!("param {ename:?}: outside {pat}"));
                     }
                 }

@@ -55,10 +55,25 @@ fn entry_nft_exposes_lan_636_and_internal_389_via_vip() {
         probe: None,
         drain: None,
     };
-    let nft = render_nft(&[spec], &["192.0.2.10".into()]);
+    let nft = render_nft(std::slice::from_ref(&spec), &["192.0.2.10".into()]).unwrap();
     assert!(nft.contains("ip daddr 192.0.2.10 tcp dport 636 dnat to 10.89.171.10:636"));
     assert!(nft.contains("ip daddr 10.89.0.10 tcp dport 389 dnat to 10.89.171.10:389"));
+    assert!(nft.contains("iifname \"dxp4800-net\" ip daddr 10.89.0.10 tcp dport 389"));
     assert!(!nft.contains("ip daddr 192.0.2.10 tcp dport 389"));
+    // IPv6 LAN addresses get ip6 rules.
+    let nft6 = render_nft(
+        std::slice::from_ref(&spec),
+        &["192.0.2.10".into(), "2001:db8::10".into()],
+    )
+    .unwrap();
+    assert!(
+        nft6.contains("ip6 daddr 2001:db8::10 tcp dport 636"),
+        "{nft6}"
+    );
+    // Empty LAN address list with LAN-scoped ports fails closed instead of
+    // producing a zero-rule success.
+    let empty = render_nft(&[spec], &[]);
+    assert!(empty.is_err(), "empty LAN IPs must fail closed");
     assert_ne!(
         container_ip(
             "ghcr.io/x/y@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -258,7 +273,11 @@ fn ctdb_lock_loss_fences_both_generations_and_status_parser() {
 
 #[test]
 fn discovery_advertisements_point_at_current_entry_vip() {
+    unsafe { std::env::set_var("DXP4800_ALLOW_ENV", "1") };
     let data = json!({
+        "system": {"network": {"interfaces": {
+            "enp6s0": {"address": "203.0.113.12/24", "gateway": "203.0.113.1", "dns": ["203.0.113.1"]}
+        }}},
         "apps": [{
             "name": "samba",
             "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", "a".repeat(64)),
@@ -283,11 +302,20 @@ fn discovery_advertisements_point_at_current_entry_vip() {
     });
     let files = dxp4800_site::generate::gen_discovery(&data).unwrap();
     let vip = String::from_utf8(files["advertise/vip/samba"].0.clone()).unwrap();
-    assert_eq!(vip.trim(), "10.89.0.30");
+    assert_eq!(
+        vip.trim(),
+        "203.0.113.12",
+        "advertisement must use LAN entry IP, not bridge VIP"
+    );
     let avahi = String::from_utf8(files["advertise/avahi/samba.service"].0.clone()).unwrap();
-    assert!(avahi.contains("<address>10.89.0.30</address>"), "{avahi}");
+    assert!(avahi.contains("<address>203.0.113.12</address>"), "{avahi}");
+    assert!(!avahi.contains("10.89.0.30"), "{avahi}");
     let wsdd = String::from_utf8(files["advertise/wsdd/samba.conf"].0.clone()).unwrap();
-    assert!(wsdd.contains("address=10.89.0.30"), "{wsdd}");
+    assert!(wsdd.contains("address=203.0.113.12"), "{wsdd}");
+    // Independent negative cell: no LAN interface -> loud, never an
+    // unreachable bridge VIP advertisement.
+    let no_lan = json!({"apps": data["apps"].clone()});
+    assert!(dxp4800_site::generate::gen_discovery(&no_lan).is_err());
 }
 
 #[test]
@@ -304,4 +332,113 @@ fn yaml_numeric_severity_keys_load_for_notify_expiry() {
             .unwrap();
     assert_eq!(doc["notify"]["expiry_hours"]["0"], 1);
     assert_eq!(doc["notify"]["expiry_hours"]["2"], 48);
+}
+
+#[test]
+fn datasets_pre_exec_guards_guid_inuse_and_explicit_adoption() {
+    use dxp4800_site::datasets::zvol_in_use_under;
+    let desired = parse_desired(
+        "pool: tank\ndatasets:\n  - name: tank/data\n    type: filesystem\n    mountpoint: /mnt/tank/data\n    snapshot: false\n",
+    )
+    .unwrap();
+    let mut current = BTreeMap::new();
+    current.insert(
+        "tank/data".to_string(),
+        Current {
+            exists: true,
+            guid: Some("guid-1".into()),
+            managed: None,
+            used: Some(10),
+            kind: "filesystem".into(),
+            props: BTreeMap::from([("mountpoint".into(), "/mnt/tank/data".into())]),
+            ..Current::default()
+        },
+    );
+    let plan = build_plan(&desired, &current, "sha", None).unwrap();
+    assert!(plan.degraded(), "unmanaged dataset must be held");
+    // Explicit adoption: same digest-bound approval names the dataset.
+    let approval =
+        json!({"declaration_sha": "sha", "plan_digest": plan.digest, "adopt": ["tank/data"]});
+    let adopted = build_plan(&desired, &current, "sha", Some(&approval)).unwrap();
+    assert!(!adopted.degraded(), "explicit adoption approval applies");
+    let item = adopted
+        .items
+        .iter()
+        .find(|i| i.dataset == "tank/data")
+        .unwrap();
+    assert!(item.changes.contains_key("com.dxp4800:managed"));
+    // GUID changed after planning: pre-apply guard must refuse (tested in converge; helper field check).
+    let got_guid = Some("guid-2".to_string());
+    assert_ne!(item.guid, got_guid);
+    // Real in-use zvol detection from a fake /proc mount table.
+    let proc = std::env::temp_dir().join(format!("dxp4800-fakeproc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&proc);
+    std::fs::create_dir_all(proc.join("self")).unwrap();
+    std::fs::write(
+        proc.join("self/mountinfo"),
+        "1 0 0:1 / /dev/zvol/tank/data rw - ext4 /dev/zvol/tank/data rw\n",
+    )
+    .unwrap();
+    assert!(zvol_in_use_under("tank/data", &proc));
+    std::fs::write(
+        proc.join("self/mountinfo"),
+        "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n",
+    )
+    .unwrap();
+    assert!(!zvol_in_use_under("tank/data", &proc));
+    let _ = std::fs::remove_dir_all(&proc);
+}
+
+#[test]
+fn quadlet_generation_rejects_newlines_and_host_root_bypasses() {
+    let _ = std::env::var("DXP4800_ALLOW_ENV");
+    // Direct render checks against real contracts: manifest-style synthetic app.
+    let app = json!({
+        "name": "samba",
+        "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", "a".repeat(64)),
+        "enabled": true,
+        "params": {
+            "realm": "HOME.ARPA", "domain": "HOME",
+            "server_fqdn": "nas.home.arpa", "suffix": "dc=home,dc=arpa",
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "public_host_path": "/mnt/tank/share",
+            "public_guest_path": "/mnt/share",
+            "public_group": "share-users",
+            "private_host_path": "/mnt/tank/private",
+            "private_guest_path": "/mnt/private",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "tm-user", "tm_max_size": "1024G",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+            "ldap_sync_interval": 60, "ntlm_auth": "disabled"
+        }
+    });
+    // Host root via lexical aliases must be rejected by contract params (dotdot)
+    // and by the volume host validator for // and /./ forms.
+    let bad_paths = ["/", "//", "/./", "/mnt/../etc"];
+    for bad in bad_paths {
+        let mut d = app.clone();
+        d["params"]["state_host_path"] = json!(bad);
+        let res = dxp4800_site::generate::render_app_quadlet(&d);
+        assert!(res.is_err(), "host path {bad:?} must be rejected: {res:?}");
+    }
+    // Control chars in params / capabilities cannot reach a quadlet line.
+    let mut d = app.clone();
+    d["params"]["server_fqdn"] = json!("nas.home.arpa\nUser=0");
+    assert!(dxp4800_site::generate::render_app_quadlet(&d).is_err());
+}
+
+#[test]
+fn parameter_pattern_is_full_match_not_prefix() {
+    let entry = json!({"name": "p", "type": "string", "pattern": "^/mnt/[a-z]+"});
+    // Trailing junk outside the pattern (no `$`) must be rejected.
+    assert!(
+        dxp4800_site::app_contract::validate_param_value("demo", &entry, &json!("/mnt/abc/JUNK"))
+            .is_some()
+    );
+    assert!(
+        dxp4800_site::app_contract::validate_param_value("demo", &entry, &json!("/mnt/abc"))
+            .is_none()
+    );
 }

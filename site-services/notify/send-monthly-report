@@ -24,8 +24,8 @@ set -euo pipefail
 DRY_RUN=0
 [[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
 
-SECRET_ENV="${DXP4800_SECRET_ENV:-/run/dxp4800/secrets/notify.env}"
-SENDER="${DXP4800_SENDER:-/usr/libexec/dxp4800/notify-send}"
+ENQUEUE="${DXP4800_NOTIFY_ENQUEUE:-/usr/libexec/dxp4800/notify-enqueue}"
+SOCKET="${DXP4800_NOTIFY_SOCKET:-/run/dxp4800/notify.sock}"
 GATE_WATCH="${DXP4800_GATE_WATCH:-/usr/libexec/dxp4800/gate-watch}"
 # Test hook (same DXP4800_* family): DXP4800_CACHE_DIR overrides the cache
 # dir so the static gate proves the collector->report round trip against a
@@ -336,6 +336,21 @@ check_converge() {
     fi
 }
 
+check_datasets_held() {
+    local f="${DXP4800_STATE_DIR:-/persist/dxp4800-converge}/datasets-held.json"
+    if [[ ! -f "${f}" ]]; then
+        echo "datasets-apply: no held state recorded"
+        return 0
+    fi
+    local count
+    count="$(sed -n 's/.*"held":\([0-9]*\).*/\1/p' "${f}" | head -n 1)"
+    count="${count:-0}"
+    echo "datasets-apply: held=${count}"
+    if [[ "${count}" =~ ^[0-9]+$ && "${count}" -gt 0 ]]; then
+        warn_flags+=("datasets-apply has ${count} held item(s) (approval/guard)")
+    fi
+}
+
 {
     echo "DXP4800 monthly status ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
     echo "--- pools ---"
@@ -356,6 +371,8 @@ check_converge() {
     check_ntp
     echo "--- converge receipts ---"
     check_converge
+    echo "--- datasets-apply ---"
+    check_datasets_held
     echo "--- warnings: ${#warn_flags[@]} ---"
     printf '%s\n' "${warn_flags[@]}"
 } > "${REPORT}" 2>&1 || true
@@ -364,21 +381,18 @@ cat "${REPORT}"
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "[dry-run] freshness vocabulary: MISSING (cache absent — producer never ran) /"
     echo "[dry-run]   STALE (SMART/scrub older than ${SMART_STALE_DAYS}d, Borg older than ${BORG_STALE_HOURS}h)"
-    echo "[dry-run] deliver via ${SENDER} send (stdlib mail + LINE push, outbox-backed)"
+    echo "[dry-run] deliver via ${ENQUEUE} (notification queue, channel plugins own secrets)"
     echo "[dry-run] no mail sent, no push sent, report not deleted yet (trap cleans up)"
     exit 0
 fi
 
-[[ -f "${SECRET_ENV}" ]] || { echo "error: secret env missing: ${SECRET_ENV} (decrypt secrets/notify.sops.yaml on the machine)" >&2; exit 2; }
-[[ -x "${SENDER}" ]] || { echo "error: sender missing: ${SENDER} (run services/notify/notify-apply.sh on the machine)" >&2; exit 2; }
-
-# Delivery through the single stdlib-only sender: the report is queued
-# first (at-least-once), then everything queued is attempted. A failed
-# flush keeps the report in the outbox for the boot-time and next
-# monthly flush — never silently dropped.
-"${SENDER}" send --subject "DXP4800 monthly status $(date -u +%Y-%m-%d)" \
-    --body-file "${REPORT}" --tag monthly || {
-    echo "warning: monthly send incomplete (report stays queued in the outbox)" >&2
+[[ -x "${ENQUEUE}" ]] || { echo "error: notify-enqueue missing: ${ENQUEUE}" >&2; exit 2; }
+MONTH="$(date -u +%Y-%m)"
+ENQUEUE_OUT="$("${ENQUEUE}" --socket "${SOCKET}" \
+    --subject "DXP4800 monthly status $(date -u +%Y-%m-%d)" \
+    --body-file "${REPORT}" --severity 2 --dedup-key "monthly:${MONTH}" \
+    --correlation-group "monthly:${MONTH}" --ack-timeout 30)" || {
+    echo "error: monthly report enqueue failed (no durable ack; report not lost?)" >&2
     exit 1
 }
-echo "monthly report sent (mail + LINE push)"
+echo "monthly report enqueued: ${ENQUEUE_OUT}"

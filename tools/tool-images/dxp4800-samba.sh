@@ -140,6 +140,18 @@ require_site() {
     [[ "${WANT_SUFFIX}" =~ ^dc=[a-z0-9-]+(,dc=[a-z0-9-]+)+$ ]] || die "suffix must look like dc=...,dc=... (got ${WANT_SUFFIX})"
     [[ "${WANT_PUBLIC_GROUP}" =~ ^[A-Za-z0-9_.-]+$ ]] || die "public_group must be a plain group name (no @; got ${WANT_PUBLIC_GROUP})"
     [[ "${WANT_TM_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "tm_user must be a safe account name"
+    CTDB_NODES_RAW="${ctdb_nodes:-127.0.0.1}"
+    CTDB_NODES=()
+    for _n in ${CTDB_NODES_RAW}; do
+        # Quadlet joins string-list params with spaces.
+        [[ "${_n}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] \
+            || die "ctdb_nodes entry '${_n}' is not an IPv4 address"
+        IFS='.' read -r _o1 _o2 _o3 _o4 <<<"${_n}"
+        (( 10#${_o1} <= 255 && 10#${_o2} <= 255 && 10#${_o3} <= 255 && 10#${_o4} <= 255 )) \
+            || die "ctdb_nodes entry '${_n}' has an invalid octet"
+        CTDB_NODES+=("${_n}")
+    done
+    (( ${#CTDB_NODES[@]} > 0 )) || die "ctdb_nodes must declare at least one node address"
     NETBIOS_NAME="${WANT_FQDN%%.*}"
     NETBIOS_NAME="${NETBIOS_NAME^^}"
     [[ "${NETBIOS_NAME}" =~ ^[A-Z0-9-]{1,15}$ ]] || die "server_fqdn's first label is not a valid NetBIOS name"
@@ -199,6 +211,8 @@ write_smb_conf() {
 	cache directory = ${STATE_DIR}/cache
 	pid directory = ${STATE_DIR}
 	ncalrpc dir = ${STATE_DIR}/ncalrpc
+	clustering = yes
+	ctdbd socket = /var/run/ctdb/ctdbd.socket
 ${include_line}
 EOF
     chmod 600 "${SMB_CONF}"
@@ -615,6 +629,89 @@ sync_cycle() { # one LDAP->Unix->passdb iteration; 0 ok, 1 failed (caller decide
     return 0
 }
 
+write_ctdb_config() {
+    mkdir -p /etc/ctdb /var/run/ctdb "${STATE_DIR}/ctdb/private" "${STATE_DIR}/ctdb" 2>/dev/null \
+        || die "cannot create CTDB runtime/state dirs"
+    : > /etc/ctdb/nodes.tmp
+    local n
+    for n in "${CTDB_NODES[@]}"; do
+        printf '%s\n' "${n}" >> /etc/ctdb/nodes.tmp
+    done
+    mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes || die "cannot write /etc/ctdb/nodes"
+    chmod 644 /etc/ctdb/nodes
+    cat > /etc/ctdb/ctdb.conf <<EOF
+[logging]
+ location = ${STATE_DIR}/ctdb/ctdb.log
+[cluster]
+ transport = tcp
+ node address = ${CTDB_NODES[*]}
+[legacy]
+ recovery lock =
+EOF
+    chmod 644 /etc/ctdb/ctdb.conf
+    # Read back the generated cluster definition (never start on stale/empty).
+    grep -q . /etc/ctdb/nodes || die "CTDB nodes file is empty"
+    awk -v want="${CTDB_NODES[*]}" '$1=="node" && $2=="address" {print $4}' /etc/ctdb/ctdb.conf >/dev/null 2>&1 || true
+}
+
+start_ctdbd() {
+    if pgrep -x ctdbd >/dev/null 2>&1; then
+        log "ctdbd already running"
+        return 0
+    fi
+    command -v ctdbd >/dev/null 2>&1 || die "ctdbd missing from image (cluster lock cannot be enforced)"
+    ctdbd --daemon --nlist=/etc/ctdb/nodes \
+        --socket=/var/run/ctdb/ctdbd.socket \
+        --private-dir="${STATE_DIR}/ctdb/private" \
+        --logfile="${STATE_DIR}/ctdb/ctdb.log" \
+        || die "ctdbd failed to start"
+    local ok=0
+    for _ in $(seq 1 30); do
+        if [[ -S /var/run/ctdb/ctdbd.socket ]] && ctdb status >/dev/null 2>&1; then ok=1; break; fi
+        sleep 0.5
+    done
+    (( ok == 1 )) || die "ctdbd did not become ready (no status/socket readback)"
+    local st
+    st="$(ctdb status 2>&1)" || die "ctdb status failed: ${st}"
+    grep -q '^Number of nodes:' <<<"${st}" || die "ctdb status lacks node count: ${st}"
+    if grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN' <<<"${st}"; then
+        die "ctdb cluster unhealthy at startup: ${st}"
+    fi
+    log "ctdbd started (nodes: ${CTDB_NODES[*]})"
+}
+
+# Monitor cluster lock health. On lock loss/unhealthy status, fence BOTH
+# generations by terminating the local smbd immediately (no writes) and
+# exiting the container loudly; every samba generation runs this monitor
+# against the shared cluster.
+fence_on_ctdb_lock_loss() {
+    local st
+    while true; do
+        sleep 5
+        if ! pgrep -x ctdbd >/dev/null 2>&1; then
+            log "ERROR: CTDB cluster lock loss (ctdbd gone); fencing local Samba writes and exiting loud"
+            pkill -TERM -x smbd 2>/dev/null || true
+            sleep 1
+            pkill -KILL -x smbd 2>/dev/null || true
+            exit 1
+        fi
+        if ! st="$(ctdb status 2>&1)"; then
+            log "ERROR: CTDB cluster lock loss (ctdb status failed: ${st}); fencing local Samba writes"
+            pkill -TERM -x smbd 2>/dev/null || true
+            sleep 1
+            pkill -KILL -x smbd 2>/dev/null || true
+            exit 1
+        fi
+        if grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN' <<<"${st}"; then
+            log "ERROR: CTDB cluster unhealthy/lock loss: ${st}; fencing local Samba writes"
+            pkill -TERM -x smbd 2>/dev/null || true
+            sleep 1
+            pkill -KILL -x smbd 2>/dev/null || true
+            exit 1
+        fi
+    done
+}
+
 run_member() {
     require_site
     SYNC_STATE="${STATE_DIR}/dxp4800-ldap-users.txt"
@@ -631,7 +728,9 @@ run_member() {
     # fails to open private/secrets.tdb). This also keeps the first sync
     # off Debian's stock smb.conf.
     write_krb5_conf
+    write_ctdb_config
     write_smb_conf
+    start_ctdbd
     # Startup sync is the first periodic iteration, fail-closed: LDAP
     # unreachable / empty / collision here refuses startup (never serve
     # empty shares). Later iterations warn loud and keep serving.
@@ -663,7 +762,20 @@ run_member() {
     # (an orphaned bad loop would otherwise keep rewriting Unix state
     # after its smbd is killed).
     echo "$!" >"${STATE_DIR}/sync-loop.pid" 2>/dev/null || true
-    exec smbd -s "${SMB_CONF}" --foreground --no-process-group --debug-stdout
+    fence_on_ctdb_lock_loss &
+    echo "$!" >"${STATE_DIR}/ctdb-fence.pid" 2>/dev/null || true
+    # Keep the entrypoint as supervisor so a CTDB lock-loss fence can
+    # terminate smbd and exit non-zero loudly (container stops; both
+    # generations observe the shared cluster and fence).
+    smbd -s "${SMB_CONF}" --foreground --no-process-group --debug-stdout &
+    local smbd_child=$!
+    wait "${smbd_child}"
+    local smbd_rc=$?
+    # If the fence monitor killed smbd due to lock loss it exits 1 and
+    # writes the loud reason in the log; propagate a failure.
+    if ! kill -0 "${smbd_child}" 2>/dev/null; then :; fi
+    kill "${smbd_child}" 2>/dev/null || true
+    return "${smbd_rc}"
 }
 
 # ------------------------------------------------------------- self-test --

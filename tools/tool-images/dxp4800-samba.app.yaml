@@ -159,6 +159,11 @@ params:
     default: 1024G
     pattern: "^[0-9]+[GMKT]$"
     description: "fruit:time machine max size"
+  - name: ctdb_nodes
+    type: string-list
+    default: ["127.0.0.1"]
+    item_pattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}$"
+    description: "CTDB cluster node addresses written to /etc/ctdb/nodes (default single-node loopback)"
 # Build-time proof: provisions a throwaway MIT KDC + keytab INSIDE the
 # build container and proves kinit + Kerberos-only SMB + NTLM refusal +
 # a fruit/streams_xattr read/write + discovery binds. Destructive, so
@@ -205,6 +210,10 @@ requires_mounts_for: [public_host_path, private_host_path, tm_host_path, state_h
 quadlet:
   hostname_from: server_fqdn
   hostname_short: true
+  # Bridge container reaches the directory through ldap's stable entry
+  # VIP (internal DNAT); server_fqdn resolves there for ldaps.
+  add_hosts:
+    - {param: server_fqdn, app: ldap}
 requires_match:
   - {app: ldap, param: realm}
   - {app: heimdal, param: realm}
@@ -255,12 +264,14 @@ entry:
     host_param: server_fqdn
     port: 445
     command: >-
-      timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}' &&
-      if [ -e /etc/ctdb/nodes ]; then
-        st="$(ctdb status 2>&1)" || exit 1;
-        grep -q '^Number of nodes:' <<<"$st" || exit 1;
-        ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN' <<<"$st" || exit 1;
-      fi
+      test -s /etc/ctdb/nodes &&
+      st="$(ctdb status 2>&1)" || exit 1;
+      grep -q '^Number of nodes:' <<<"$st" || exit 1;
+      ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN' <<<"$st" || exit 1;
+      test -S /var/run/ctdb/ctdbd.socket &&
+      export KRB5CCNAME=/tmp/dxp4800-probe.ccache &&
+      kinit -k -t /etc/samba/keytab/nas.keytab 'cifs/{server_fqdn}@{realm}' >/dev/null &&
+      timeout 5 smbclient -L //{server_fqdn} -I {host} -k -N >/dev/null
 advertise:
   mdns: {service: _smb._tcp, port: 445, param: server_fqdn}
   wsdd: {port: 445, param: server_fqdn}

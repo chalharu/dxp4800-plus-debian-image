@@ -397,7 +397,7 @@ early boot populates `/run` from it, services read `/run` only):
 | `fetch` | fetch timer schedule + snapshot source |
 | `apps` | quadlets (service, from declaration + validated params), env files (job), image pulls |
 | `maintenance` | timers + `site-maintenance.env` readers |
-| `notify` | `notify.env` via notify-send (mail + LINE) |
+| `notify` | per-channel `notify-gmail.env` / `notify-line.env` + queue config (channels hold only their own secrets) |
 | `prune` | image GC under disk pressure, oldest-unused-first (one-by-one `rmi`, loud on failure) |
 
 Rollback: generations are content-named, so rolling the declaration back

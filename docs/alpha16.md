@@ -13,7 +13,13 @@ implemented surfaces and the acceptance/rollout boundaries.
   `app-declarations/`.
 - `dxp4800-site` reads contracts from the digest-pinned image, without
   running the app (`podman create --pull=never` + `podman cp` + `rm`).
-  Repo-tree resolution is limited to development/test checkouts.
+  Repo-tree resolution is gated behind `DXP4800_ALLOW_ENV=1` (or the
+  cargo test-harness binary under `target/.../{deps,build}`); production
+  never searches cwd for contracts.
+- App images are pulled before contract resolution (`pre-pull`), so a new
+  digest is not deadlocked by `--pull=never`. A per-app contract failure
+  stays loud for that app, keeps the old generation running, lets other
+  apps converge, and ends degraded (never writes the done marker).
 - Contract fields own secrets filtering/ownership, job timers/job env,
   templates, `requires_match`, `conflicts`, `notify_on_param`,
   `host_paths`, `required_datasets`, `data_dependencies`, `entry` and
@@ -33,11 +39,19 @@ implemented surfaces and the acceptance/rollout boundaries.
   are derived from the pinned image digest + contract octet, so old/new
   generations have distinct addresses.
 - Stable per-app VIPs are pinned by `AddHost=` (TLS SAN and Kerberos SPN
-  remain unchanged). `gen_entry` renders `entry/plan.json`, the nftables
-  DNAT rules (LAN scopes from host LAN IPs, internal/loopback scopes
-  from the VIP), and the bridge network definition.
-- Switch state machines make probe-before-DNAT and rollback explicit
-  (Appendix G G4); switching is serialized by the converge lock.
+  remain unchanged). Contract `quadlet.add_hosts` maps a dependency FQDN
+  to the dependency app's entry VIP (heimdal/samba ldaps point at ldap's
+  internal VIP); `gen_entry` renders `entry/plan.json`, the nftables
+  DNAT rules (IPv4 + IPv6 LAN scopes from host LAN IPs, internal scope
+  from inside `dxp4800-net` and host output; an empty LAN address list
+  with LAN-scoped ports fails closed), and the bridge network definition.
+- Converge applies the generated nftables file with `nft -f` after the
+  generation probe and re-probes through the entry (LAN); a failed entry
+  probe rolls DNAT back (or clears on first deploy) and ends degraded.
+  Switch state machines make probe-before-DNAT and rollback explicit
+  (Appendix G G4); switching is serialized by the converge lock. True
+  parallel old/new container orchestration is not implemented yet; the
+  restart-then-probe-then-DNAT path is used and documented honestly.
 - LDAP `listen=lan` transition is removed from the contract/site; the
   container listens on its bridge interface and host DNAT controls
   exposure (636 LAN, 389 internal VIP only).
@@ -70,18 +84,31 @@ implemented surfaces and the acceptance/rollout boundaries.
 - `lifecycle` verifies required datasets by `findmnt` SOURCE (never
   path existence), checks contract `host_paths` ownership/mode, orders
   startups by `data_dependencies`, and gates dependencies on real
-  probe commands rather than `is-active`.
+  probe commands rather than `is-active`. Mount/ownership/held-dataset
+  failures block only the affected app and its dependents; unrelated
+  apps still start. Entry-bound apps probe the LAN entry address.
 - `dxp4800-site-converge-periodic.timer` re-triggers convergence; the
   optional `healthchecks_url` site value pings an external dead-man on
-  each trigger (success/fail).
+  each trigger (success/fail). The fast path re-runs mount/ownership/
+  held readback, real ready probes, and certificate monitoring every
+  cycle; degraded runs write a marker and never become a quiet no-change
+  success (done markers are written only after full convergence).
 
 ## Layer 1-2 — fetch forward compatibility
 
 - Fetch validates only the bootstrap subset (`schema_version`,
   `base_image`, `fetch`), preserves unknown keys verbatim and raises a
-  loud notification. Full validation happens on the new Base/converge.
+  loud notification. Old Base stages a newer Base when unknown
+  top-level keys are present (warning, not applied/quarantined); full
+  validation happens on the new Base/converge.
 - Rejected declaration generations are quarantined in state and fetch
-  refuses to re-stage the same generation.
+  refuses to re-stage the same generation. Full validation/degraded
+  failures write a boot-gate-visible degraded marker so boot-complete
+  refuses to bless and a counted boot rolls back; done markers are
+  written only for fully validated/converged generations. Convergence
+  validation still is not a concurrent multi-generation transaction;
+  partial app work during a failed converge is left to the next run's
+  convergence.
 
 ## Layer 1-3 — datasets-apply integration
 
@@ -90,10 +117,13 @@ implemented surfaces and the acceptance/rollout boundaries.
   automatic; destructive changes (sync/readonly/canmount/mountpoint/
   quota/volsize/removal) are held unless a one-shot local approval
   matches the exact plan digest (items + target GUID + declaration sha).
-- Provenance (`com.dxp4800:managed`) mismatch is held (no implicit
-  adoption). Pre-apply guards re-check pool health, encryption key
-  status, zvol in-use shrink, and quota-vs-usage TOCTOU. Held items
-  produce a degraded terminal result and are reported.
+- Provenance (`com.dxp4800:managed`) is accepted only when locally set
+  (inherited values do not adopt). Adoption requires an explicit
+  `adopt: [dataset]` field in the digest-bound approval. Pre-apply
+  guards re-read GUID identity, pool/key, real zvol in-use (proc mount/
+  fd scan), and quota-vs-usage TOCTOU immediately before apply. Held
+  items write `datasets-held.json`, produce a degraded terminal result,
+  and are reported in the monthly report.
 
 ## Layer 3 — small items
 
@@ -101,12 +131,23 @@ implemented surfaces and the acceptance/rollout boundaries.
 - Idempotent `loader.conf` rewrite.
 - Six `systemd-pcrlock-*` units masked (TPM AES-128-CFB compatibility).
 - Lego: account-directory prefix validation, explicit `acme_server_url`
-  argument flow, exponential backoff retries.
+  argument flow; initial issuance fails loud/terminal (converge/systemd
+  retries) and post-startup renewal failures use exponential backoff
+  starting from the 24h renewal interval.
 - LDAP ldaps readback uses published CA/chain + system trust bundle.
 - GHCR digest writeback gate: `tools/verify-ghcr-digests.sh` (manifest
   HEAD 200 + Docker-Content-Digest + GET body hash).
 - BootOrder assert/repair helper with strict label + device-path match,
-  loud notification when repair is ineffective.
+  loud notification when repair is ineffective; non-debian first entry,
+  read failures, and unprovable readbacks are explicitly logged/loud.
+- LED policy distinguishes absent hardware (quiet QEMU no-op) from
+  present-but-partial/broken LED sysfs and propagates write failures
+  loudly; BootOrder/enqueue failures surface at console.
+- Declared certificate monitors with missing files are loud; monitors
+  with a `when_param`/`equals` condition skip only when the condition
+  does not hold (e.g. LE cert under site-ca).
+- `healthchecks_url` remains optional (dead-man ping skipped when
+  absent); no deadman failure is silent.
 - SSH multiple keys supported by authorizing every key line in
   `admin.pub`.
 
@@ -182,14 +223,21 @@ implemented surfaces and the acceptance/rollout boundaries.
   the contract explicitly declares it; site `apps[].drain` overrides are
   validated within the contract range. Grace exceedance state machines
   produce distinct abort and force steps.
-- CTDB lock loss fences both generations and ends loud degraded (never
-  split-brain writes); `ctdb status` read-back is part of the converge
-  probe (and the parser rejects DISCONNECTED/UNHEALTHY/INCONSISTENT/
-  SPLITBRAIN). Real-machine CTDB mixed-version measurement remains an
-  operator acceptance item.
-- Discovery is included in the enabled-app convergence set: its contract
-  top-level probe checks avahi/wsdd2 processes and verifies each
-  generated advertisement points at the current entry VIP marker.
+- CTDB materialization: Samba generates `/etc/ctdb/nodes` from the
+  contract `ctdb_nodes` string-list (default single-node loopback) and
+  `/etc/ctdb/ctdb.conf`, enables `clustering = yes` +
+  `ctdbd socket` in smb.conf, starts `ctdbd`, and the probe requires
+  nodes/socket/`ctdb status` healthy plus a Kerberos SMB login through
+  the entry. A monitor fences local smbd/ctdbd loudly on lock loss or
+  unhealthy status (both running generations observe the shared
+  cluster). Mixed-version AllowMixedVersions/CFL QEMU measurement is
+  NOT yet executed and remains an operator acceptance item.
+- Discovery advertisements use the LAN entry IP (not bridge VIP; empty
+  LAN interfaces fails loud), the entrypoint copies avahi files with
+  readback/loud failure and consumes every wsdd config via wsdd2 args
+  with an applied readback; the probe checks processes, copied avahi
+  files, applied wsdd values, and wsdd2 cmdline. Its contract entry is
+  included in the generated entry plan.
 
 ### Converge, certificates and rollback
 

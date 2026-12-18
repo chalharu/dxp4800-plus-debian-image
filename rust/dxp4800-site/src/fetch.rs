@@ -918,6 +918,47 @@ fn tempfile_dir(parent: &Path) -> Option<PathBuf> {
 }
 
 fn fetch_notify(subject: &str, body: &str) {
+    // Primary: notification queue (durable ack, dedup/correlation). The
+    // old notify-send sender is only a fallback for pre-queue upgrades.
+    let enqueue = if std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1") {
+        std::env::var("DXP4800_NOTIFY_ENQUEUE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/usr/libexec/dxp4800/notify-enqueue".to_string())
+    } else {
+        "/usr/libexec/dxp4800/notify-enqueue".to_string()
+    };
+    if Path::new(&enqueue).is_file() {
+        let out = std::process::Command::new(&enqueue)
+            .args([
+                "--socket",
+                "/run/dxp4800/notify.sock",
+                "--subject",
+                subject,
+                "--body",
+                body,
+                "--severity",
+                "2",
+                "--dedup-key",
+            ])
+            .arg(format!("fetch:{}", subject))
+            .args(["--correlation-group", "fetch", "--ack-timeout", "10"])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => return,
+            Ok(o) => {
+                err(&format!(
+                    "fetch notify enqueue failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ));
+                return;
+            }
+            Err(e) => {
+                err(&format!("fetch notify enqueue spawn failed: {e}"));
+                return;
+            }
+        }
+    }
     let sender = "/usr/libexec/dxp4800/notify-send";
     if !Path::new(sender).is_file() {
         return;

@@ -14,11 +14,16 @@ dxp4800_throttle_check "${ZEVENT_POOL}" "statechange" || exit 3
 
 STATE="${ZEVENT_VDEV_STATE_STR:-${ZEVENT_POOL_STATE_STR:-unknown}}"
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+KIND=""
+STATE_UC="$(printf '%s' "${STATE}" | tr '[:lower:]' '[:upper:]' 2>/dev/null || printf '%s' "${STATE}")"
+case "${STATE_UC}" in
+    ONLINE|HEALTHY|AVAIL) KIND="clear" ;;
+esac
 if dxp4800_notify "ZFS statechange: ${ZEVENT_POOL} -> ${STATE}" \
     "pool: ${ZEVENT_POOL}
 event: statechange
 state: ${STATE}
-time: ${TS}"; then
+time: ${TS}" "zed:${ZEVENT_POOL}:state" "zed:${ZEVENT_POOL}:state" "${KIND}"; then
     dxp4800_throttle_mark "${ZEVENT_POOL}" "statechange"
 else
     exit 2

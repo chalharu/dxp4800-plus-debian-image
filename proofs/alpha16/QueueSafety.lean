@@ -1,82 +1,153 @@
--- Alpha.16 notification queue safety model (abstract state machine).
+-- Alpha.16 Queue safety: general (quantified) proofs for the two
+-- acceptance properties: an acked/delivered message is never lost, and
+-- two workers can never claim the same message concurrently.
+
 inductive MsgState
-  | producerStart
   | spooled
   | claimed
   | delivered
   | dead
 deriving DecidableEq, Repr
 
-inductive Event
-  | enqueue | claim | ack | retry | dead
+structure Msg where
+  state : MsgState
+  owner : Option Nat
+  delivered : Bool
 deriving DecidableEq, Repr
 
-def step (s : MsgState) (event : Event) : MsgState :=
-  match s, event with
-  | .producerStart, .enqueue => .spooled
-  | .spooled, .claim => .claimed
-  | .claimed, .ack => .delivered
-  | .claimed, .retry => .spooled
-  | .claimed, .dead => .dead
-  | _, _ => s
+inductive Action
+  | claim (who : Nat)
+  | ack
+  | retry
+  | deadLetter
+deriving DecidableEq, Repr
 
-theorem acked_never_lost (s : MsgState) (event : Event)
-    (h : s = .spooled ∨ s = .claimed ∨ s = .delivered ∨ s = .dead) :
-    step s event = .spooled ∨ step s event = .claimed ∨
-    step s event = .delivered ∨ step s event = .dead := by
-  rcases h with rfl | rfl | rfl | rfl <;>
-    cases event <;> simp [step]
+def claimStep (who : Nat) (m : Msg) : Option Msg :=
+  match m.state, m.owner with
+  | .spooled, none =>
+      some { state := .claimed, owner := some who, delivered := m.delivered }
+  | _, _ => none
 
-theorem delivered_terminal (event : Event) : step .delivered event = .delivered := by
-  cases event <;> rfl
+def step (a : Action) (m : Msg) : Option Msg :=
+  match a, m.state with
+  | .claim who, .spooled => claimStep who m
+  | .ack, .claimed =>
+      some { state := .delivered, owner := none, delivered := true }
+  | .retry, .claimed =>
+      some { state := .spooled, owner := none, delivered := m.delivered }
+  | .deadLetter, .claimed =>
+      some { state := .dead, owner := none, delivered := m.delivered }
+  | .ack, .delivered => some m
+  | _, _ => none
 
-theorem retry_stays_spooled : step .claimed .retry = .spooled := rfl
-theorem exhausted_lands_dead : step .claimed .dead = .dead := rfl
+def run (acts : List Action) (m : Msg) : Option Msg :=
+  match acts with
+  | [] => some m
+  | a :: rest =>
+      match step a m with
+      | none => none
+      | some m' => run rest m'
 
-def claim (owner : Option Nat) (ch : Nat) : Option Nat :=
-  match owner with
-  | none => some ch
-  | some existing => some existing
+theorem delivered_preserved (m : Msg) (a : Action) (m' : Msg)
+    (hstep : step a m = some m') (hdel : m.delivered = true) :
+    m'.delivered = true := by
+  cases a with
+  | claim who =>
+      cases m with
+      | mk st ow dd =>
+          cases st
+          · cases ow with
+            | none =>
+                simp [step, claimStep] at hstep
+                cases hstep
+                exact hdel
+            | some o => simp [step, claimStep] at hstep
+          · simp [step] at hstep
+          · simp [step] at hstep
+          · simp [step] at hstep
+  | ack =>
+      cases m with
+      | mk st ow dd =>
+          cases st
+          · simp [step] at hstep
+          · simp [step] at hstep
+            cases hstep
+            simp
+          · simp [step] at hstep
+            cases hstep
+            exact hdel
+          · simp [step] at hstep
+  | retry =>
+      cases m with
+      | mk st ow dd =>
+          cases st
+          · simp [step] at hstep
+          · simp [step] at hstep
+            cases hstep
+            exact hdel
+          · simp [step] at hstep
+          · simp [step] at hstep
+  | deadLetter =>
+      cases m with
+      | mk st ow dd =>
+          cases st
+          · simp [step] at hstep
+          · simp [step] at hstep
+            cases hstep
+            exact hdel
+          · simp [step] at hstep
+          · simp [step] at hstep
 
-theorem claim_exclusive (owner : Option Nat) (ch : Nat)
-    (h : ∃ c, owner = some c) :
-    ∃ c, claim owner ch = some c := by
-  rcases h with ⟨c, rfl⟩
-  refine ⟨c, ?_⟩
-  simp [claim]
+theorem acked_never_lost (acts : List Action) (m m' : Msg)
+    (hdel : m.delivered = true) (h : run acts m = some m') :
+    m'.delivered = true := by
+  induction acts generalizing m with
+  | nil => cases h; exact hdel
+  | cons a rest ih =>
+      simp [run] at h
+      cases hs : step a m with
+      | none => simp [hs] at h
+      | some m1 =>
+          simp [hs] at h
+          exact ih m1 (delivered_preserved m a m1 hs hdel) h
 
-theorem claim_twice_same_owner (c ch1 ch2 : Nat) :
-    claim (claim (some c) ch1) ch2 = some c := by
-  simp [claim]
+theorem claim_sets_owner (m : Msg) (who : Nat) (m' : Msg)
+    (h : step (.claim who) m = some m') :
+    m'.owner = some who := by
+  cases m with
+  | mk st ow dd =>
+      cases st
+      · cases ow with
+        | none =>
+            simp [step, claimStep] at h
+            cases h
+            rfl
+        | some o => simp [step, claimStep] at h
+      · simp [step] at h
+      · simp [step] at h
+      · simp [step] at h
 
-theorem free_claim_takes_channel (ch : Nat) : claim none ch = some ch := rfl
+theorem claim_exclusive (m : Msg) (who other : Nat) (m1 m2 : Msg)
+    (h1 : step (.claim who) m = some m1)
+    (h2 : step (.claim other) m1 = some m2) :
+    False := by
+  have howner : m1.owner = some who := claim_sets_owner m who m1 h1
+  cases m1 with
+  | mk st ow dd =>
+      simp at howner
+      cases st
+      · cases ow with
+        | none =>
+            simp [step, claimStep] at h2
+            simp at howner
+        | some o =>
+            simp [step, claimStep] at h2
+      · simp [step] at h2
+      · simp [step] at h2
+      · simp [step] at h2
 
-structure Dedup where
-  suppressed : Bool
-  windowExpired : Bool
-  cleared : Bool
-deriving Repr
-def rearmWindowOnly (d : Dedup) : Dedup :=
-  { d with suppressed := d.suppressed && !d.windowExpired }
-def rearmClear (d : Dedup) : Dedup :=
-  { d with suppressed := d.suppressed && !d.cleared && !d.windowExpired }
-theorem window_only_drops_recurrence :
-    (rearmWindowOnly { suppressed := true, windowExpired := false, cleared := true }).suppressed = true := rfl
-theorem clear_rearms :
-    (rearmClear { suppressed := true, windowExpired := false, cleared := true }).suppressed = false := rfl
-def passes (suppressed severityUp : Bool) : Bool := !suppressed || severityUp
-theorem severity_up_passes : passes true true = true := rfl
-
-structure Lease where
-  claimed : Bool
-  delivered : Bool
-  recorded : Bool
-deriving Repr
-def expire (l : Lease) : Lease := { l with claimed := false }
-theorem lease_expiry_allows_redelivery :
-    (expire { claimed := true, delivered := true, recorded := false }).claimed = false := rfl
-def releaseAfterRecord (l : Lease) : Lease :=
-  if l.delivered && l.recorded then { l with claimed := false, delivered := true }
-  else l
-theorem recorded_success_blocks_resend :
-    (releaseAfterRecord { claimed := true, delivered := true, recorded := true }).claimed = false := rfl
+theorem no_double_claim_same_owner (m : Msg) (who : Nat) (m1 m2 : Msg)
+    (h1 : step (.claim who) m = some m1)
+    (h2 : step (.claim who) m1 = some m2) :
+    False := by
+  exact claim_exclusive m who who m1 m2 h1 h2

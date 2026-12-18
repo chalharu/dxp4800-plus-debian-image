@@ -14,7 +14,7 @@ TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
 if dxp4800_notify "ZFS resilver finished: ${ZEVENT_POOL}" \
     "pool: ${ZEVENT_POOL}
 event: resilver_finish
-time: ${TS}"; then
+time: ${TS}" "zed:${ZEVENT_POOL}:resilver_finish" "zed:${ZEVENT_POOL}:resilver_finish"; then
     dxp4800_throttle_mark "${ZEVENT_POOL}" "resilver_finish"
 else
     exit 2

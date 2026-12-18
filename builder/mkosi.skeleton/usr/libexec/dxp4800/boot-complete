@@ -499,6 +499,13 @@ if [[ "${GEN_OK}" -eq 0 && -f "${PERSIST_MNT}/user-persist/site.yaml" ]]; then
     fail "no usable system-persist generation with a declaration present (early-config degraded)"
 fi
 
+# Full validation/convergence failure on this boot must NOT bless the slot:
+# a counted boot then rolls back to the previous slot, and the rejected
+# declaration generation is quarantined by converge/fetch.
+if [[ -f "${PERSIST_MNT}/dxp4800-converge/last-converge-degraded.json" ]]; then
+    fail "boot-time converge ended degraded/full validation failed; refusing to bless (previous slot must be restored)"
+fi
+
 POOLS=""
 # GitOps order: the converged generation first (/run, written by
 # dxp4800-early-config from system-persist), then the legacy slot file

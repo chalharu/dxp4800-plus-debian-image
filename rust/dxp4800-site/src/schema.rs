@@ -529,6 +529,34 @@ pub fn validate_for_converge_with_store(
     validate_impl(data, store, true)
 }
 
+/// Top-level keys not known to this Base's schema. Used by converge's
+/// forward-compatibility path so a future declaration can still stage a
+/// newer Base instead of being quarantined before base deploy.
+pub fn unknown_top_level_keys(data: &Value) -> Vec<String> {
+    const ALLOWED: &[&str] = &[
+        "schema_version",
+        "pause",
+        "system",
+        "storage",
+        "base_image",
+        "reboot_policy",
+        "fetch",
+        "apps",
+        "maintenance",
+        "notify",
+        "prune",
+        "healthchecks_url",
+    ];
+    data.as_object()
+        .map(|m| {
+            m.keys()
+                .filter(|k| !ALLOWED.contains(&k.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn validate_impl(
     data: &Value,
     store: &super::app_contract::ContractStore,

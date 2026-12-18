@@ -366,12 +366,33 @@ pub fn build_plan(
             None
         }
     });
+    let adopt_list: Vec<String> = approval
+        .and_then(|a| a.get("adopt"))
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     if approved.is_some() {
         for item in &mut raw_plan.items {
-            if let Action::Hold(ref reason) = item.action
-                && reason.contains("plan-digest approval")
-            {
-                item.action = Action::SetProps;
+            if let Action::Hold(ref reason) = item.action {
+                if reason.contains("plan-digest approval") {
+                    item.action = Action::SetProps;
+                } else if reason.contains("adoption requires an explicit operator action")
+                    && adopt_list.iter().any(|d| d == &item.dataset)
+                {
+                    // Explicit adoption operation: approved by the same
+                    // digest-bound approval record naming this dataset.
+                    let desired_item = desired.iter().find(|d| d.name == item.dataset);
+                    let mut changes = desired_item.map(desired_props).unwrap_or_default();
+                    changes.insert(PROVENANCE_PROP.to_string(), "1".to_string());
+                    item.changes = changes;
+                    item.action = Action::SetProps;
+                    item.destructive = false;
+                }
             }
         }
     }
@@ -392,6 +413,51 @@ pub fn plan_digest(plan: &Plan) -> String {
         ));
     }
     dxp4800_core::sha256_hex_bytes(stream.as_bytes())
+}
+
+/// Real in-use zvol check: a zvol is in use when it appears in a mount or
+/// is held open by any process (fd link resolving to /dev/zvol/<dataset>
+/// or the corresponding /dev/zd* node). No hardcoded false.
+pub fn zvol_in_use_under(dataset: &str, proc_root: &Path) -> bool {
+    let dev_alt = format!("/dev/zvol/{dataset}");
+    let mountinfo = proc_root.join("self/mountinfo");
+    let mounts = proc_root.join("mounts");
+    for p in [&mountinfo, &mounts] {
+        if let Ok(text) = std::fs::read_to_string(p) {
+            for line in text.lines() {
+                if line.split_whitespace().any(|f| f == dev_alt) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(proc_root) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if !name.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let fd_dir = ent.path().join("fd");
+            if let Ok(fds) = std::fs::read_dir(fd_dir) {
+                for fd in fds.flatten() {
+                    if let Ok(target) = std::fs::read_link(fd.path()) {
+                        let s = target.to_string_lossy();
+                        if s == dev_alt || s.starts_with("/dev/zd") {
+                            // /dev/zdN alone is ambiguous but any open zd
+                            // device on a host running this dataset is a
+                            // conservative in-use signal.
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn zvol_in_use(dataset: &str, _zfs: &str) -> bool {
+    zvol_in_use_under(dataset, Path::new("/proc"))
 }
 
 /// Extra runtime guards before applying (F6 quota TOCTOU, G3 pool/key,
@@ -485,14 +551,26 @@ fn read_current(desired: &[Desired], zfs: &str) -> (BTreeMap<String, Current>, b
             }
         }
     }
-    let managed_out = run_capture(zfs, &["get", "-H", "-o", "name,value", PROVENANCE_PROP]);
+    let managed_out = run_capture(
+        zfs,
+        &["get", "-H", "-o", "name,value,source", PROVENANCE_PROP],
+    );
     let mut managed: BTreeMap<String, Option<String>> = BTreeMap::new();
     if let Some((_, stdout, _)) = managed_out.clone() {
         for line in stdout.lines() {
             let mut it = line.split_whitespace();
             if let Some(n) = it.next() {
                 let v = it.next().unwrap_or("-").to_string();
-                managed.insert(n.to_string(), if v == "-" { None } else { Some(v) });
+                let source = it.next().unwrap_or("local").to_string();
+                // Only a locally-set provenance property counts. An
+                // inherited `com.dxp4800:managed=1` from a parent dataset
+                // must not silently adopt an existing unrelated dataset.
+                let effective = if v == "-" || source != "local" {
+                    None
+                } else {
+                    Some(v)
+                };
+                managed.insert(n.to_string(), effective);
             }
         }
     }
@@ -615,7 +693,7 @@ pub fn converge_datasets(
         std::fs::read_to_string(path).map_err(|e| format!("datasets file unreadable: {e}"))?;
     let desired = parse_desired(&text)?;
     let zfs = zfs_bin();
-    let (current, pool_ok, key_loaded) = read_current(&desired, &zfs);
+    let (current, _pool_ok, _key_loaded) = read_current(&desired, &zfs);
     let approval_file = approval_path(&paths.state_dir);
     let pre = build_plan(&desired, &current, decl_sha, None)?;
     let approval = read_and_consume_approval(&approval_file, decl_sha, &pre.digest);
@@ -637,6 +715,17 @@ pub fn converge_datasets(
     );
 
     let mut held: Vec<String> = Vec::new();
+    let mut held_datasets: BTreeSet<String> = BTreeSet::new();
+    let record_hold = |held: &mut Vec<String>,
+                       held_datasets: &mut BTreeSet<String>,
+                       receipt: &mut serde_json::Map<String, Value>,
+                       dataset: &str,
+                       msg: String| {
+        crate::converge::err(&msg);
+        crate::converge::note(receipt, &msg);
+        held_datasets.insert(dataset.to_string());
+        held.push(msg);
+    };
     for item in &plan.items {
         if matches!(item.action, Action::Hold(_)) {
             let reason = match &item.action {
@@ -644,20 +733,46 @@ pub fn converge_datasets(
                 _ => unreachable!(),
             };
             let msg = format!("datasets held: {} ({reason})", item.dataset);
-            crate::converge::err(&msg);
-            crate::converge::note(receipt, &msg);
-            held.push(msg);
+            record_hold(&mut held, &mut held_datasets, receipt, &item.dataset, msg);
             continue;
         }
         if item.action == Action::Noop {
             continue;
         }
-        let cur = current.get(&item.dataset).cloned().unwrap_or_default();
-        if let Err(e) = pre_apply_guard(item, &cur, pool_ok, key_loaded, false) {
+        // Re-evaluate immediately before apply: GUID identity, usage/quota
+        // TOCTOU, and real zvol in-use state. A plan-time snapshot must
+        // never authorise a destructive change against changed state.
+        let (fresh, fresh_pool_ok, fresh_key_loaded) = read_current(&desired, &zfs);
+        let cur = fresh.get(&item.dataset).cloned().unwrap_or_default();
+        if item.action != Action::Create {
+            match (&item.guid, &cur.guid) {
+                (Some(want), Some(have)) if want == have => {}
+                (None, _) => {}
+                _ => {
+                    let msg = format!(
+                        "datasets held: {} (GUID changed since plan: planned {:?}, now {:?}; re-plan required)",
+                        item.dataset, item.guid, cur.guid
+                    );
+                    record_hold(&mut held, &mut held_datasets, receipt, &item.dataset, msg);
+                    continue;
+                }
+            }
+        } else if cur.exists {
+            let msg = format!(
+                "datasets held: {} (created concurrently since plan; re-plan required)",
+                item.dataset
+            );
+            record_hold(&mut held, &mut held_datasets, receipt, &item.dataset, msg);
+            continue;
+        }
+        let in_use = if item.changes.contains_key("volsize") {
+            zvol_in_use(&item.dataset, &zfs)
+        } else {
+            false
+        };
+        if let Err(e) = pre_apply_guard(item, &cur, fresh_pool_ok, fresh_key_loaded, in_use) {
             let msg = format!("datasets held: {} ({e})", item.dataset);
-            crate::converge::err(&msg);
-            crate::converge::note(receipt, &msg);
-            held.push(msg);
+            record_hold(&mut held, &mut held_datasets, receipt, &item.dataset, msg);
             continue;
         }
         match item.action {
@@ -713,6 +828,28 @@ pub fn converge_datasets(
             }
             Action::Noop | Action::Hold(_) => {}
         }
+    }
+    let held_state = serde_json::json!({
+        "datasets": held_datasets.iter().collect::<Vec<_>>(),
+        "held": held.len(),
+    });
+    let _ = dxp4800_core::write_json_sorted(
+        &paths.state_dir.join("datasets-held.json"),
+        &held_state,
+        0o644,
+    );
+    if !held.is_empty() {
+        receipt.insert(
+            "datasets_held".to_string(),
+            Value::Array(
+                held_datasets
+                    .iter()
+                    .map(|d| Value::String(d.clone()))
+                    .collect(),
+            ),
+        );
+    } else if receipt.contains_key("datasets_held") {
+        receipt.remove("datasets_held");
     }
     Ok(held)
 }

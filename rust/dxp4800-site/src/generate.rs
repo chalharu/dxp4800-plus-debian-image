@@ -64,6 +64,74 @@ fn require_safe_env(key: &str, value: &str, field: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn require_single_line(value: &str, what: &str) -> Result<(), String> {
+    if value.is_empty() || unsafe_quadlet_re().is_match(value) {
+        return Err(format!(
+            "{what}: control/newline or empty value is forbidden"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a rendered Volume= host side. Rejects host root (`/`, `//`,
+/// `/./`, `/../`, trailing slash-equivalent forms) and traversal so a
+/// contract cannot smuggle a root bind through lexical tricks.
+fn validate_volume_host(app: &str, rendered: &str) -> Result<(), String> {
+    let host = rendered.split(':').next().unwrap_or("");
+    if host.is_empty() || !host.starts_with('/') {
+        return Err(format!(
+            "apps[{app}]: volume {rendered:?} host path must be absolute"
+        ));
+    }
+    if host.contains('\\') {
+        return Err(format!(
+            "apps[{app}]: volume {rendered:?} host path contains backslash"
+        ));
+    }
+    let mut parts = host.split('/');
+    let _leading = parts.next();
+    for part in parts {
+        if part.is_empty() {
+            return Err(format!(
+                "apps[{app}]: volume {rendered:?} host root/empty path segment is forbidden"
+            ));
+        }
+        if part == "." || part == ".." {
+            return Err(format!(
+                "apps[{app}]: volume {rendered:?} host path traversal is forbidden"
+            ));
+        }
+    }
+    if host == "/" {
+        return Err(format!(
+            "apps[{app}]: host root mount is forbidden in contract"
+        ));
+    }
+    Ok(())
+}
+
+/// Single-pass placeholder substitution. Sequential String::replace lets a
+/// site param value containing `{volume_lines}` expand into another field;
+/// one pass over the template closes that injection.
+fn substitute_once(template: &str, values: &BTreeMap<&str, String>) -> String {
+    let re = Regex::new(r"\{([a-z_]+)\}").unwrap();
+    let mut out = String::with_capacity(template.len());
+    let mut last = 0;
+    for cap in re.captures_iter(template) {
+        let whole = cap.get(0).unwrap();
+        out.push_str(&template[last..whole.start()]);
+        let key = &cap[1];
+        if let Some(v) = values.get(key) {
+            out.push_str(v);
+        } else {
+            out.push_str(whole.as_str());
+        }
+        last = whole.end();
+    }
+    out.push_str(&template[last..]);
+    out
+}
+
 pub fn sops_binary() -> Option<String> {
     let bundled = "/usr/bin/sops";
     if Path::new(bundled).is_file() && is_executable(bundled) {
@@ -343,6 +411,10 @@ fn contract_for_app(app: &Value) -> Result<super::app_contract::Contract, String
     let name = app.get("name").and_then(Value::as_str).unwrap_or("?");
     let image = app.get("image").and_then(Value::as_str).unwrap_or("");
     super::app_contract::load_contract(name, image)
+}
+
+fn contract_for_app_entry(name: &str) -> Result<super::app_contract::Contract, String> {
+    super::app_contract::ContractStore::default().resolve(name, "")
 }
 
 /// Contract-derived classification helpers (site code never hardcodes app
@@ -673,6 +745,7 @@ fn render_templates(
         return Ok(out);
     };
     let leftover_re = Regex::new(r"@[A-Z][A-Z0-9_]*@").unwrap();
+    let var_re = Regex::new(r"@([A-Z][A-Z0-9_]*)@").unwrap();
     for t in templates {
         let source = t.get("source").and_then(Value::as_str).unwrap_or("");
         let dest = t.get("dest").and_then(Value::as_str).unwrap_or("");
@@ -692,6 +765,7 @@ fn render_templates(
         })?;
         let mut rendered = text;
         if let Some(vars) = t.get("vars").and_then(Value::as_object) {
+            let mut replacements: BTreeMap<String, String> = BTreeMap::new();
             for (var, spec) in vars {
                 let value = if let Some(param) = spec.get("param").and_then(Value::as_str) {
                     let raw = merged.get(param).ok_or_else(|| {
@@ -722,8 +796,24 @@ fn render_templates(
                         "apps[{app_name}]: template var {var} contains control characters"
                     ));
                 }
-                rendered = rendered.replace(&format!("@{var}@"), &value);
+                replacements.insert(var.clone(), value);
             }
+            // One-pass substitution: values cannot introduce another @VAR@.
+            let re = &var_re;
+            let mut out_text = String::with_capacity(rendered.len());
+            let mut last = 0;
+            for cap in re.captures_iter(&rendered) {
+                let whole = cap.get(0).unwrap();
+                out_text.push_str(&rendered[last..whole.start()]);
+                if let Some(v) = replacements.get(&cap[1]) {
+                    out_text.push_str(v);
+                } else {
+                    out_text.push_str(whole.as_str());
+                }
+                last = whole.end();
+            }
+            out_text.push_str(&rendered[last..]);
+            rendered = out_text;
         }
         let leftovers: Vec<String> = leftover_re
             .find_iter(&rendered)
@@ -746,6 +836,13 @@ fn render_templates(
 }
 
 pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
+    render_app_quadlet_with_vips(app, &BTreeMap::new())
+}
+
+pub fn render_app_quadlet_with_vips(
+    app: &Value,
+    vips: &BTreeMap<String, String>,
+) -> Result<String, String> {
     let name = app.get("name").and_then(Value::as_str).unwrap_or("?");
     let contract = contract_for_app(app)?;
     let decl = &contract.decl;
@@ -816,10 +913,16 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
         ));
     }
     let mut cap_lines = String::from("DropCapability=ALL\n");
+    let cap_re = Regex::new(r"^[A-Z][A-Z0-9_]*$").unwrap();
     for c in &caps {
-        if let Some(s) = c.as_str() {
-            cap_lines.push_str(&format!("AddCapability={s}\n"));
+        let Some(s) = c.as_str() else {
+            return Err(format!("apps[{name}]: capability entry must be a string"));
+        };
+        require_single_line(s, &format!("apps[{name}].capabilities_max"))?;
+        if !cap_re.is_match(s) {
+            return Err(format!("apps[{name}]: invalid capability {s:?}"));
         }
+        cap_lines.push_str(&format!("AddCapability={s}\n"));
     }
     let mut env_file = String::new();
     if let Some(path) = decl.get("environment_file").and_then(Value::as_str)
@@ -899,6 +1002,7 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
                 if unsafe_quadlet_re().is_match(&rendered) {
                     return Err(format!("apps[{name}]: unsafe volume {rendered:?}"));
                 }
+                validate_volume_host(name, &rendered)?;
                 volume_lines.push_str(&format!("Volume={rendered}\n"));
             }
         }
@@ -920,19 +1024,13 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
     if !hosts.is_empty() {
         requires_mounts_for = format!("RequiresMountsFor={}\n", hosts.join(" "));
     }
-    // Reject any attempted privileged/host-root escape in the contract.
-    for line in volume_lines.lines() {
-        let spec = line.strip_prefix("Volume=").unwrap_or("");
-        let host = spec.split(':').next().unwrap_or("");
-        if host == "/" || host.starts_with("/:/") {
-            return Err(format!(
-                "apps[{name}]: host root mount is forbidden in contract"
-            ));
-        }
-    }
     let user = match decl.get("user") {
         None | Some(Value::Null) => String::new(),
-        Some(v) => py_scalar_str(v),
+        Some(v) => {
+            let u = py_scalar_str(v);
+            require_single_line(&u, &format!("apps[{name}].user"))?;
+            u
+        }
     };
     let mut hostname_line = String::new();
     if let Some(param) = decl
@@ -954,7 +1052,7 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
         }
     }
     let mut hosts_line = String::new();
-    let add_host_ip = decl
+    let own_vip = decl
         .pointer("/entry/vip")
         .and_then(Value::as_str)
         .or_else(|| {
@@ -962,29 +1060,70 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
                 .and_then(Value::as_str)
         })
         .unwrap_or("127.0.0.1");
-    if let Some(params) = decl
+    let host_re = Regex::new(r"^[A-Za-z0-9_.:-]+$").unwrap();
+    let mut add_host_entry = |param: &str, ip: &str| -> Result<(), String> {
+        let Some(host) = merged.get(param).and_then(Value::as_str) else {
+            return Ok(());
+        };
+        if host.is_empty() {
+            return Ok(());
+        }
+        if unsafe_quadlet_re().is_match(host) || !host_re.is_match(host) {
+            return Err(format!(
+                "apps[{name}]: unsafe add_hosts value from param {param:?}"
+            ));
+        }
+        if ip.is_empty() || unsafe_quadlet_re().is_match(ip) || !host_re.is_match(ip) {
+            return Err(format!(
+                "apps[{name}]: unsafe add_hosts target VIP for param {param:?}"
+            ));
+        }
+        hosts_line.push_str(&format!("AddHost={host}:{ip}\n"));
+        Ok(())
+    };
+    // Contract-declared dependency FQDNs point at the dependency app's
+    // stable entry VIP (internal DNAT), not at this app's own VIP.
+    if let Some(entries) = decl.pointer("/quadlet/add_hosts").and_then(Value::as_array) {
+        for entry in entries {
+            let param = entry.get("param").and_then(Value::as_str).unwrap_or("");
+            let target = entry.get("app").and_then(Value::as_str).unwrap_or("");
+            let ip = vips.get(target).cloned().or_else(|| {
+                contract_for_app_entry(target).ok().and_then(|c| {
+                    c.decl
+                        .pointer("/entry/vip")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+            });
+            let Some(ip) = ip else {
+                return Err(format!(
+                    "apps[{name}]: quadlet.add_hosts dependency {target:?} has no enabled entry.vip"
+                ));
+            };
+            add_host_entry(param, &ip)?;
+        }
+    } else if let Some(params) = decl
         .pointer("/quadlet/add_hosts_from")
         .and_then(Value::as_array)
     {
-        let host_re = Regex::new(r"^[A-Za-z0-9_.:-]+$").unwrap();
         for p in params {
-            if let Some(p) = p.as_str()
-                && let Some(host) = merged.get(p).and_then(Value::as_str)
-                && !host.is_empty()
-            {
-                if unsafe_quadlet_re().is_match(host) || !host_re.is_match(host) {
-                    return Err(format!(
-                        "apps[{name}]: unsafe add_hosts value from param {p:?}"
-                    ));
-                }
-                hosts_line.push_str(&format!("AddHost={host}:{add_host_ip}\n"));
+            if let Some(p) = p.as_str() {
+                add_host_entry(p, own_vip)?;
             }
         }
     }
     let mut publish = String::new();
+    let port_re = Regex::new(r"^[0-9]+(:[0-9]+)?(/[a-z]+)?$").unwrap();
     if let Some(ports) = decl.get("ports").and_then(Value::as_array) {
         for p in ports {
-            publish.push_str(&format!("PublishPort={}\n", py_scalar_str(p)));
+            let rendered = py_scalar_str(p);
+            require_single_line(&rendered, &format!("apps[{name}].ports"))?;
+            if !port_re.is_match(&rendered) {
+                return Err(format!(
+                    "apps[{name}]: invalid PublishPort value {rendered:?}"
+                ));
+            }
+            publish.push_str(&format!("PublishPort={rendered}\n"));
         }
     }
     let exec = decl
@@ -992,6 +1131,9 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if !exec.is_empty() {
+        require_single_line(&exec, &format!("apps[{name}].exec"))?;
+    }
     let mut env_lines = String::new();
     for (key, value) in &merged {
         // Generation-side guard independent of schema validation: no
@@ -1029,42 +1171,39 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
         }
     }
     let container_name = name.to_string();
-    Ok(APP_CONTAINER_TEMPLATE
-        .replace("{name}", name)
-        .replace("{requires_mounts_for}", &requires_mounts_for)
-        .replace(
-            "{image}",
-            app.get("image").and_then(Value::as_str).unwrap_or(""),
-        )
-        .replace(
-            "{container_name}",
-            &format!("ContainerName={container_name}\n"),
-        )
-        .replace("{hostname_line}", &hostname_line)
-        .replace("{hosts_line}", &hosts_line)
-        .replace(
-            "{user}",
-            &if user.is_empty() {
-                String::new()
-            } else {
-                format!("User={user}\n")
-            },
-        )
-        .replace("{network_line}", &network_line)
-        .replace("{device_lines}", &device_lines)
-        .replace("{cap_lines}", &cap_lines)
-        .replace("{env_file}", &env_file)
-        .replace("{env_lines}", &env_lines)
-        .replace("{volume_lines}", &volume_lines)
-        .replace("{publish_lines}", &publish)
-        .replace(
-            "{exec_line}",
-            &if exec.is_empty() {
-                String::new()
-            } else {
-                format!("Exec={exec}\n")
-            },
-        ))
+    let image_ref = app.get("image").and_then(Value::as_str).unwrap_or("");
+    require_single_line(image_ref, &format!("apps[{name}].image"))?;
+    let user_line = if user.is_empty() {
+        String::new()
+    } else {
+        format!("User={user}\n")
+    };
+    let exec_line = if exec.is_empty() {
+        String::new()
+    } else {
+        format!("Exec={exec}\n")
+    };
+    let values: BTreeMap<&str, String> = BTreeMap::from([
+        ("name", name.to_string()),
+        ("requires_mounts_for", requires_mounts_for),
+        ("image", image_ref.to_string()),
+        (
+            "container_name",
+            format!("ContainerName={container_name}\n"),
+        ),
+        ("hostname_line", hostname_line),
+        ("hosts_line", hosts_line),
+        ("user", user_line),
+        ("network_line", network_line),
+        ("device_lines", device_lines),
+        ("cap_lines", cap_lines),
+        ("env_file", env_file),
+        ("env_lines", env_lines),
+        ("volume_lines", volume_lines),
+        ("publish_lines", publish),
+        ("exec_line", exec_line),
+    ]);
+    Ok(substitute_once(APP_CONTAINER_TEMPLATE, &values))
 }
 
 pub fn sh_quote(value: &str) -> String {
@@ -1174,6 +1313,16 @@ fn gen_apps_impl(
         .unwrap_or_default();
     let mut canonical_creds: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut secret_owners: Map<String, Value> = Map::new();
+    let mut app_vips: BTreeMap<String, String> = BTreeMap::new();
+    for app in &apps {
+        if app.get("enabled") == Some(&Value::Bool(true))
+            && let Some(name) = app.get("name").and_then(Value::as_str)
+            && let Ok(c) = contract_for_app(app)
+            && let Some(vip) = c.decl.pointer("/entry/vip").and_then(Value::as_str)
+        {
+            app_vips.insert(name.to_string(), vip.to_string());
+        }
+    }
     for app in &apps {
         if app.get("enabled") != Some(&Value::Bool(true)) {
             continue;
@@ -1279,7 +1428,10 @@ fn gen_apps_impl(
             Some("service") => {
                 out.insert(
                     format!("quadlets/dxp4800-app-{name}.container"),
-                    (render_app_quadlet(app)?.into_bytes(), 0o644),
+                    (
+                        render_app_quadlet_with_vips(app, &app_vips)?.into_bytes(),
+                        0o644,
+                    ),
                 );
                 let merged = merged_params_with_contract(decl, app)?;
                 for (dest, bytes) in render_templates(&contract, name, &merged)? {
@@ -1433,9 +1585,10 @@ pub fn gen_entry(data: &Value) -> Result<GenFiles, String> {
         (crate::entry::plan_json(&specs).into_bytes(), 0o644),
     );
     let lan = crate::entry::lan_ips(data);
+    let nft = crate::entry::render_nft(&specs, &lan)?;
     out.insert(
         "nftables/dxp4800-entry.nft".to_string(),
-        (crate::entry::render_nft(&specs, &lan).into_bytes(), 0o644),
+        (nft.into_bytes(), 0o644),
     );
     Ok(out)
 }
@@ -1443,11 +1596,20 @@ pub fn gen_entry(data: &Value) -> Result<GenFiles, String> {
 /// Advertisements generated from each app contract's
 /// `advertise` block and pointing at the stable entry VIP (mDNS/WS-D).
 pub fn gen_discovery(data: &Value) -> Result<GenFiles, String> {
+    let (files, errors) = gen_discovery_report(data)?;
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    Ok(files)
+}
+
+pub fn gen_discovery_report(data: &Value) -> Result<(GenFiles, Vec<String>), String> {
     let mut out = GenFiles::new();
+    let mut app_errors = Vec::new();
     out.insert("advertise/vip/.keep".to_string(), (Vec::new(), 0o644));
     let store = super::app_contract::ContractStore::default();
     let Some(apps) = data.get("apps").and_then(Value::as_array) else {
-        return Ok(out);
+        return Ok((out, app_errors));
     };
     for app in apps {
         if app.get("enabled") != Some(&Value::Bool(true)) {
@@ -1457,18 +1619,31 @@ pub fn gen_discovery(data: &Value) -> Result<GenFiles, String> {
             continue;
         };
         let image = app.get("image").and_then(Value::as_str).unwrap_or("");
-        let Ok(contract) = store.resolve(name, image) else {
-            continue;
+        let contract = match store.resolve(name, image) {
+            Ok(c) => c,
+            Err(e) => {
+                app_errors.push(format!("app {name}: {e}"));
+                continue;
+            }
         };
         let Some(disc) = contract.decl.get("advertise").and_then(Value::as_object) else {
             continue;
         };
-        let vip = contract
-            .decl
-            .pointer("/entry/vip")
-            .and_then(Value::as_str)
-            .unwrap_or("127.0.0.1");
-        // Current entry VIP marker read back by the advertisement probe: the
+        // Advertise the LAN-reachable entry address (the host LAN IP that
+        // nftables DNAT listens on), never the internal bridge VIP
+        // (10.89.0.0/16 is unreachable from LAN clients).
+        let lan = crate::entry::lan_ips(data);
+        let Some(vip) = lan.first().cloned() else {
+            return Err(format!(
+                "app {name}: advertisement needs a LAN entry address but system.network.interfaces has none"
+            ));
+        };
+        if crate::schema::parse_ip_addr(&vip).is_none() {
+            return Err(format!(
+                "app {name}: advertisement entry address {vip:?} is invalid"
+            ));
+        }
+        // Current entry IP marker read back by the advertisement probe: the
         // generated advertisement must point at this exact address.
         out.insert(
             format!("advertise/vip/{name}"),
@@ -1516,7 +1691,7 @@ pub fn gen_discovery(data: &Value) -> Result<GenFiles, String> {
             );
         }
     }
-    Ok(out)
+    Ok((out, app_errors))
 }
 
 /// Result of rendering: files for all healthy apps plus per-app loud
@@ -1528,7 +1703,9 @@ pub struct RenderReport {
 
 pub fn render_all_with_report(data: &Value, user_persist: &str) -> Result<RenderReport, String> {
     let mut merged: GenFiles = BTreeMap::new();
-    let (apps_files, app_errors) = gen_apps_impl(data, user_persist, true)?;
+    let (apps_files, mut app_errors) = gen_apps_impl(data, user_persist, true)?;
+    let (disc_files, disc_errors) = gen_discovery_report(data)?;
+    app_errors.extend(disc_errors);
     let parts: Vec<Result<GenFiles, String>> = vec![
         gen_network(data),
         gen_hostname(data),
@@ -1543,7 +1720,7 @@ pub fn render_all_with_report(data: &Value, user_persist: &str) -> Result<Render
         gen_maint(data),
         gen_deadman(data),
         gen_entry(data),
-        gen_discovery(data),
+        Ok(disc_files),
         gen_timers(data),
         Ok(apps_files),
         gen_notify(data, user_persist),
@@ -1578,52 +1755,66 @@ pub fn gen_notify(data: &Value, user_persist: &str) -> Result<GenFiles, String> 
             .unwrap_or(""),
     );
     let dotenv = sops_decrypt_to_dotenv(&sops_path, user_persist)?;
-    let required = [
-        "REPORT_EMAIL_FROM",
-        "REPORT_EMAIL_TO",
-        "GMAIL_CLIENT_ID",
-        "GMAIL_CLIENT_SECRET",
-        "GMAIL_REFRESH_TOKEN",
-        "LINE_CHANNEL_TOKEN",
-        "LINE_NOTIFY_ID",
+    // Per-channel secret separation: a channel plugin receives ONLY the
+    // keys its own channel owns (never a combined file carrying both
+    // Gmail and LINE credentials).
+    let channel_keys: [(&str, &[&str]); 2] = [
+        (
+            "gmail",
+            &[
+                "REPORT_EMAIL_FROM",
+                "REPORT_EMAIL_TO",
+                "GMAIL_CLIENT_ID",
+                "GMAIL_CLIENT_SECRET",
+                "GMAIL_REFRESH_TOKEN",
+            ],
+        ),
+        ("line", &["LINE_CHANNEL_TOKEN", "LINE_NOTIFY_ID"]),
     ];
-    let mut keys = std::collections::HashSet::new();
-    for line in dotenv.split('\n') {
-        let l = line;
-        if l.contains('=') && !l.starts_with('#') {
-            keys.insert(l.split('=').next().unwrap_or("").to_string());
+    let mut parsed: BTreeMap<String, String> = BTreeMap::new();
+    for line in dotenv.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
         }
-    }
-    let missing: Vec<&str> = required
-        .into_iter()
-        .filter(|k| !keys.contains(*k))
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!(
-            "notify secrets incomplete, missing: {}",
-            missing.join(", ")
-        ));
-    }
-    let mut empty = Vec::new();
-    for line in dotenv.split('\n') {
-        if line.contains('=') && !line.starts_with('#') {
-            let (k, v) = line.split_once('=').unwrap();
-            if v.trim().is_empty() {
-                empty.push(k.to_string());
-            }
+        if let Some((k, v)) = line.split_once('=') {
+            parsed.insert(
+                k.trim().to_string(),
+                v.trim().trim_matches('"').trim_matches('\'').to_string(),
+            );
         }
-    }
-    if !empty.is_empty() {
-        return Err(format!(
-            "notify secrets has empty values: {}",
-            empty.join(", ")
-        ));
     }
     let mut out = GenFiles::new();
-    out.insert(
-        "secrets/notify.env".to_string(),
-        (dotenv.into_bytes(), 0o600),
-    );
+    let mut all_missing: Vec<String> = Vec::new();
+    for (channel, keys) in channel_keys {
+        let missing: Vec<&str> = keys
+            .iter()
+            .copied()
+            .filter(|k| parsed.get(*k).map(|v| v.is_empty()).unwrap_or(true))
+            .collect();
+        if !missing.is_empty() {
+            all_missing.extend(missing.into_iter().map(|k| format!("{channel}.{k}")));
+        }
+    }
+    if !all_missing.is_empty() {
+        return Err(format!(
+            "notify secrets incomplete/empty, missing: {}",
+            all_missing.join(", ")
+        ));
+    }
+    for (channel, keys) in channel_keys {
+        let mut body = String::new();
+        for k in keys {
+            body.push_str(&format!(
+                "{k}={}\n",
+                parsed.get(*k).cloned().unwrap_or_default()
+            ));
+        }
+        out.insert(
+            format!("secrets/notify-{channel}.env"),
+            (body.into_bytes(), 0o600),
+        );
+    }
     let notify = get(data, "notify");
     let default_channels: Vec<Value> = notify
         .get("channels")
