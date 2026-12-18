@@ -645,3 +645,33 @@ impl Sha1 {
 fn hex20(bytes: &[u8; 20]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+#[test]
+fn quarantined_declaration_generation_is_not_staged() {
+    let env = Env::fresh("quarantine-decl");
+    let doc = staged_doc();
+    let yaml_sha = dxp4800_core::sha256_hex_bytes(doc.as_bytes());
+    let state = env.dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join(format!("quarantine-decl-{}.json", &yaml_sha[..12])),
+        "{\"reason\":\"full validation failed\"}",
+    )
+    .unwrap();
+    let tarball = make_tarball(&[("site.yaml", doc)]);
+    let git_sha = "b".repeat(40);
+    let stub = Stub::start(tarball, &git_sha);
+    let site_yaml = env.write_site_yaml("o/r", "main");
+    let (rc, out) = env.run(Some(&stub), &site_yaml);
+    assert_ne!(rc, 0, "quarantined declaration must not be staged: {out}");
+    assert!(out.contains("quarantined"), "{out}");
+    assert!(
+        !env.user.join("site.yaml").exists(),
+        "live declaration must not be replaced by quarantined generation"
+    );
+    assert!(
+        !env.user.join(".site-sha").exists(),
+        "fetch marker must not advance for quarantined generation"
+    );
+    let _ = std::fs::remove_dir_all(&env.dir);
+}

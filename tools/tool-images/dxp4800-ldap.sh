@@ -263,6 +263,9 @@ modulepath /usr/lib/ldap
 moduleload back_mdb
 moduleload smbk5pwd.so
 moduleload ppolicy.so
+# Replica readiness (alpha.16 addendum v2): provider-side syncprov only;
+# the NAS does not configure a consumer/syncrepl replica here.
+moduleload syncprov.so
 ${constraint_module}
 include /etc/ldap/schema/core.schema
 include /etc/ldap/schema/cosine.schema
@@ -289,6 +292,9 @@ smbk5pwd-enable krb5
 overlay ppolicy
 ppolicy_default "cn=default,ou=policies,${suffix}"
 ppolicy_use_lockout
+# Provider-side replication hook: allows a future consumer to syncrepl
+# from this directory; no syncrepl consumer directive is generated.
+overlay syncprov
 ${constraint_overlay}
 # Least privilege (review 2026-12-17 blocker-1): userPassword is
 # auth-only (plus write-only self for Password Modify and manage for
@@ -461,6 +467,21 @@ provision() {
         done
         [[ -n "$(ls -A "${CONF_DIR}/cn=config/cn=schema" 2>/dev/null)" ]] \
             || die "slaptest conversion incomplete (no schemas converted)"
+        # Replica readiness readback: provider overlay present; no consumer
+        # syncrepl directive may be generated on this host.
+        grep -qx 'moduleload syncprov.so' "${tmpconf}" \
+            || die "replica readiness: generated slapd.conf lacks moduleload syncprov.so"
+        grep -qx 'overlay syncprov' "${tmpconf}" \
+            || die "replica readiness: generated slapd.conf lacks overlay syncprov"
+        if grep -qE '^[[:space:]]*syncrepl[[:space:]]' "${tmpconf}"; then
+            die "replica readiness: unexpected syncrepl consumer directive in provider config"
+        fi
+        grep -q 'olcOverlay=.*syncprov' <(find "${CONF_DIR}" -name '*syncprov*.ldif' -print) 2>/dev/null \
+            || die "replica readiness: converted OLC tree lacks the syncprov overlay"
+        if grep -RqE '^olcSyncrepl:' "${CONF_DIR}/cn=config" 2>/dev/null; then
+            die "replica readiness: converted OLC tree unexpectedly configures a syncrepl consumer"
+        fi
+        log "replica readiness: syncprov provider present, no consumer configured"
         rm -f "${tmpconf}"
         {
             printf 'realm=%s\n' "${realm}"
@@ -805,17 +826,25 @@ smoke() {
     tmp="$(mktemp -d)"
     # shellcheck disable=SC2064
     trap "rm -rf '${tmp}'; pkill -f 'slapd -F ${tmp}' 2>/dev/null || true" EXIT
-    STATE_DIR="${tmp}/state"
+    MKEY_FILE="${tmp}/m-key"
+    SECRETS_FILE="${tmp}/secrets.env"
+    LDAP_PORT=1389
+    LDAPS_PORT=1636
+    if [[ "${DXP4800_LDAP_SMOKE_HOST_MOUNTS:-}" == "1" ]]; then
+        # Production-shaped host!=guest mount cells: state/ca dirs are
+        # mounted at container guest paths and the host verifies the
+        # created artifacts appear on the persistent side.
+        STATE_DIR="/var/lib/ldap"
+        CA_PUB_DIR="/ldap-ca"
+    else
+        STATE_DIR="${tmp}/state"
+        CA_PUB_DIR="${tmp}/ca-pub"
+    fi
     DATA_DIR="${STATE_DIR}/data"
     TLS_DIR="${STATE_DIR}/tls"
     BACKUP_DIR="${STATE_DIR}/backup"
     CONF_DIR="${STATE_DIR}/slapd.d"
     META="${STATE_DIR}/dxp4800-ldap.env"
-    CA_PUB_DIR="${tmp}/ca-pub"
-    MKEY_FILE="${tmp}/m-key"
-    SECRETS_FILE="${tmp}/secrets.env"
-    LDAP_PORT=1389
-    LDAPS_PORT=1636
     mkdir -p "${STATE_DIR}" "${DATA_DIR}" "${CA_PUB_DIR}"
     CA_PUB_FILE="${CA_PUB_DIR}/ca-cert.pem"
     _reader_pass="Smoke-Reader-Pass-9"
@@ -1051,6 +1080,13 @@ EOF
     wait "${slapd_pid}" 2>/dev/null || true
     log "seed + sync + negatives + ldaps + backup proven"
     smoke_missing_mkey "${tmp}" "${MKEY_FILE}" "${realm}" "${suffix}" "${pass}"
+    if [[ "${DXP4800_LDAP_SMOKE_HOST_MOUNTS:-}" == "1" ]]; then
+        for host_only in "${state_host_path:-}" "${ca_host_dir:-}"; do
+            [[ -z "${host_only}" ]] && continue
+            [[ ! -e "${host_only}" ]] \
+                || die "smoke: host-only path ${host_only} was created inside the container (host/guest mix-up)"
+        done
+    fi
     printf 'SMOKE-OK ldap %s\n' "$(slapd -V 2>&1 | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
 }
 

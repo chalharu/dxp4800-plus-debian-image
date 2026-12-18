@@ -22,6 +22,167 @@ pub struct ProbeSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrainPolicy {
+    pub grace_secs: u64,
+    pub max_grace_secs: u64,
+    pub overrun: String,
+    pub overrun_allowed: Vec<String>,
+}
+
+impl Default for DrainPolicy {
+    fn default() -> Self {
+        Self {
+            grace_secs: 300,
+            max_grace_secs: 3600,
+            overrun: "abort".to_string(),
+            overrun_allowed: vec!["abort".to_string()],
+        }
+    }
+}
+
+/// Resolve the per-app drain declaration and optional site override.
+/// The contract declares the allowed range and overrun policies; the site
+/// may only override within that declaration. Default overrun is abort;
+/// force is accepted only when the contract explicitly allows it.
+pub fn resolve_drain_policy(
+    app_name: &str,
+    decl: &Value,
+    app_drain: Option<&Value>,
+) -> Result<DrainPolicy, String> {
+    let contract_drain = decl.pointer("/entry/drain");
+    if app_drain.is_some() && contract_drain.is_none() {
+        return Err(format!(
+            "apps[{app_name}].drain: contract entry.drain declaration is absent (site may only override within declared range)"
+        ));
+    }
+    let mut policy = DrainPolicy::default();
+    if let Some(d) = contract_drain {
+        let object = d
+            .as_object()
+            .ok_or_else(|| format!("app {app_name}: contract entry.drain must be a map"))?;
+        for key in object.keys() {
+            if !["grace_secs", "max_grace_secs", "overrun", "overrun_allowed"]
+                .contains(&key.as_str())
+            {
+                return Err(format!(
+                    "app {app_name}: contract entry.drain unknown key {key:?}"
+                ));
+            }
+        }
+        let grace = object
+            .get("grace_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(policy.grace_secs);
+        let max_grace = object
+            .get("max_grace_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(grace);
+        let overrun = object
+            .get("overrun")
+            .and_then(Value::as_str)
+            .unwrap_or("abort")
+            .to_string();
+        let mut allowed: Vec<String> = match object.get("overrun_allowed") {
+            Some(Value::Array(l)) => l
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            Some(_) => {
+                return Err(format!(
+                    "app {app_name}: contract entry.drain.overrun_allowed must be a list"
+                ));
+            }
+            None => vec![overrun.clone()],
+        };
+        if allowed.is_empty() {
+            return Err(format!(
+                "app {app_name}: contract entry.drain.overrun_allowed must not be empty"
+            ));
+        }
+        for p in &allowed {
+            if p != "abort" && p != "force" {
+                return Err(format!(
+                    "app {app_name}: contract entry.drain policy {p:?} is unknown (abort|force)"
+                ));
+            }
+        }
+        if overrun != "abort" && overrun != "force" {
+            return Err(format!(
+                "app {app_name}: contract entry.drain overrun {overrun:?} is unknown (abort|force)"
+            ));
+        }
+        if overrun == "force" && !allowed.iter().any(|p| p == "force") {
+            return Err(format!(
+                "app {app_name}: contract entry.drain force overrun is not in overrun_allowed"
+            ));
+        }
+        if !allowed.iter().any(|p| p == &overrun) {
+            return Err(format!(
+                "app {app_name}: contract entry.drain default overrun {overrun:?} is not in overrun_allowed"
+            ));
+        }
+        if grace > max_grace {
+            return Err(format!(
+                "app {app_name}: contract entry.drain grace_secs {grace} exceeds max_grace_secs {max_grace}"
+            ));
+        }
+        allowed.sort();
+        allowed.dedup();
+        policy = DrainPolicy {
+            grace_secs: grace,
+            max_grace_secs: max_grace,
+            overrun,
+            overrun_allowed: allowed,
+        };
+    }
+    if let Some(override_value) = app_drain {
+        let object = override_value
+            .as_object()
+            .ok_or_else(|| format!("apps[{app_name}].drain: must be a map"))?;
+        for key in object.keys() {
+            if !["grace_secs", "overrun"].contains(&key.as_str()) {
+                return Err(format!("apps[{app_name}].drain: unknown key {key:?}"));
+            }
+        }
+        if let Some(grace) = object.get("grace_secs") {
+            let Some(n) = grace.as_u64() else {
+                return Err(format!(
+                    "apps[{app_name}].drain.grace_secs: must be a non-negative integer"
+                ));
+            };
+            if n > policy.max_grace_secs {
+                return Err(format!(
+                    "apps[{app_name}].drain.grace_secs: {n} exceeds contract max_grace_secs {}",
+                    policy.max_grace_secs
+                ));
+            }
+            policy.grace_secs = n;
+        }
+        if let Some(p) = object.get("overrun") {
+            let Some(s) = p.as_str() else {
+                return Err(format!(
+                    "apps[{app_name}].drain.overrun: must be abort or force"
+                ));
+            };
+            if s != "abort" && s != "force" {
+                return Err(format!(
+                    "apps[{app_name}].drain.overrun: must be abort or force (got {s:?})"
+                ));
+            }
+            if !policy.overrun_allowed.iter().any(|a| a == s) {
+                return Err(format!(
+                    "apps[{app_name}].drain.overrun: {s} is outside the contract overrun_allowed range {:?}",
+                    policy.overrun_allowed
+                ));
+            }
+            policy.overrun = s.to_string();
+        }
+    }
+    Ok(policy)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntrySpec {
     pub app: String,
     pub switch: String,
@@ -29,6 +190,8 @@ pub struct EntrySpec {
     pub container_ip: String,
     pub ports: Vec<PortSpec>,
     pub probe: Option<ProbeSpec>,
+    #[serde(default)]
+    pub drain: Option<DrainPolicy>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +212,11 @@ pub enum SwitchStep {
     DrainOldAfterGrace,
     StopNewOnFailure,
     KeepOld,
+    RollbackDnatOld,
+    ForceStopOld,
+    LoudSessionCut,
+    FenceBothGenerations,
+    LoudDegraded,
 }
 
 /// Single-writer: old stop -> new start -> probe -> only then DNAT;
@@ -86,6 +254,80 @@ pub fn ctdb_steps(probe_ok: bool) -> Vec<SwitchStep> {
         s.push(SwitchStep::KeepOld);
     }
     s
+}
+
+/// Pure drain-overrun policy machine (Appendix G G4 + addendum v2):
+/// - probe failure never switches DNAT and keeps old.
+/// - successful probe switches DNAT; if old generation drains within grace,
+///   old is stopped normally.
+/// - overrun=abort rolls DNAT back, keeps old, and marks converge degraded.
+/// - overrun=force stops old, loudly records session cut, and completes.
+pub fn drain_overrun_steps(
+    probe_ok: bool,
+    drained_within_grace: bool,
+    overrun: &str,
+) -> Vec<SwitchStep> {
+    if !probe_ok {
+        return vec![
+            SwitchStep::StartNew,
+            SwitchStep::Probe,
+            SwitchStep::StopNewOnFailure,
+            SwitchStep::KeepOld,
+        ];
+    }
+    let mut s = vec![
+        SwitchStep::StartNew,
+        SwitchStep::Probe,
+        SwitchStep::SwitchDnatNew,
+    ];
+    if drained_within_grace {
+        s.push(SwitchStep::DrainOldAfterGrace);
+        return s;
+    }
+    if overrun == "force" {
+        s.push(SwitchStep::ForceStopOld);
+        s.push(SwitchStep::LoudSessionCut);
+    } else {
+        s.push(SwitchStep::RollbackDnatOld);
+        s.push(SwitchStep::KeepOld);
+        s.push(SwitchStep::LoudDegraded);
+    }
+    s
+}
+
+/// CTDB cluster lock loss must stop writes on BOTH generations (fencing)
+/// or end loudly degraded; never continue writing on both (split-brain).
+pub fn ctdb_lock_steps(lock_ok: bool) -> Vec<SwitchStep> {
+    if lock_ok {
+        vec![
+            SwitchStep::StartNew,
+            SwitchStep::Probe,
+            SwitchStep::SwitchDnatNew,
+            SwitchStep::DrainOldAfterGrace,
+        ]
+    } else {
+        vec![SwitchStep::FenceBothGenerations, SwitchStep::LoudDegraded]
+    }
+}
+
+/// Parse `ctdb status` readback: healthy only when a node count is
+/// present and no node is disconnected/unhealthy/inconsistent/split.
+pub fn ctdb_status_healthy(output: &str) -> bool {
+    let mut has_count = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Number of nodes:") {
+            has_count = true;
+        }
+        if trimmed.contains("DISCONNECTED")
+            || trimmed.contains("UNHEALTHY")
+            || trimmed.contains("INCONSISTENT")
+            || trimmed.contains("SPLITBRAIN")
+        {
+            return false;
+        }
+    }
+    has_count
 }
 
 pub fn switch_steps(kind: SwitchKind, probe_ok: bool) -> Vec<SwitchStep> {
@@ -203,6 +445,7 @@ pub fn resolve_entry_specs(
         let probe = entry
             .get("probe")
             .and_then(|p| serde_json::from_value::<ProbeSpec>(p.clone()).ok());
+        let drain = Some(resolve_drain_policy(name, &contract, app.get("drain"))?);
         out.push(EntrySpec {
             app: name.to_string(),
             switch,
@@ -210,6 +453,7 @@ pub fn resolve_entry_specs(
             container_ip: container_ip(image, octet),
             ports,
             probe,
+            drain,
         });
     }
     out.sort_by(|a, b| a.app.cmp(&b.app));

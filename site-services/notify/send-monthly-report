@@ -236,26 +236,51 @@ check_notify_queue() {
         echo "notify-queue: notify-core unavailable (${bin})"
         return 0
     fi
-    local json queued oldest dead last rejected folded
-    json="$("${bin}" metrics ${DXP4800_NOTIFY_SPOOL:+--spool "${DXP4800_NOTIFY_SPOOL}"} 2>/dev/null || true)"
+    local json queued queued_bytes oldest dead expired last rejected folded max_messages max_bytes
+    json="$("${bin}" metrics --config "${DXP4800_NOTIFY_CONFIG:-/run/dxp4800/notify/config.json}" ${DXP4800_NOTIFY_SPOOL:+--spool "${DXP4800_NOTIFY_SPOOL}"} 2>/dev/null || true)"
     if [[ -z "${json}" ]]; then
         echo "notify-queue: metrics unavailable (spool unreadable?)"
         warn_flags+=("notify queue metrics unavailable")
         return 0
     fi
     queued="$(sed -n 's/.*"queued":\([0-9]*\).*/\1/p' <<<"${json}")"
+    queued_bytes="$(sed -n 's/.*"queued_bytes":\([0-9]*\).*/\1/p' <<<"${json}")"
     oldest="$(sed -n 's/.*"oldest_age_secs":\([0-9]*\).*/\1/p' <<<"${json}")"
     dead="$(sed -n 's/.*"dead":\([0-9]*\).*/\1/p' <<<"${json}")"
+    expired="$(sed -n 's/.*"expired":\([0-9]*\).*/\1/p' <<<"${json}")"
     rejected="$(sed -n 's/.*"rejected":\([0-9]*\).*/\1/p' <<<"${json}")"
     folded="$(sed -n 's/.*"folded":\([0-9]*\).*/\1/p' <<<"${json}")"
+    max_messages="$(sed -n 's/.*"spool_max_messages":\([0-9]*\).*/\1/p' <<<"${json}")"
+    max_bytes="$(sed -n 's/.*"spool_max_bytes":\([0-9]*\).*/\1/p' <<<"${json}")"
     last="$(sed -n 's/.*"last_delivery_success":\(null\|"[^"]*"\).*/\1/p' <<<"${json}")"
-    echo "notify-queue: queued=${queued:-?} oldest_age_secs=${oldest:-?} dead=${dead:-?} last_delivery_success=${last:-null} rejected=${rejected:-?} folded=${folded:-?}"
+    echo "notify-queue: queued=${queued:-?}/${max_messages:-?} queued_bytes=${queued_bytes:-?}/${max_bytes:-?} oldest_age_secs=${oldest:-?} dead=${dead:-?} expired=${expired:-?} last_delivery_success=${last:-null} rejected=${rejected:-?} folded=${folded:-?}"
     if [[ "${dead:-0}" -gt 0 ]]; then
         warn_flags+=("notify queue has ${dead} dead message(s)")
+    fi
+    if [[ "${expired:-0}" -gt 0 ]]; then
+        echo "notify-queue: ${expired} non-critical message(s) expired and retained in records"
     fi
     if [[ "${oldest:-0}" -gt 86400 ]]; then
         warn_flags+=("notify queue oldest message age ${oldest}s (>24h)")
     fi
+}
+
+check_ntp() {
+    # P4 (Premises): NTP synchronization is a monitoring item; critical
+    # notifications never expire so an unsynced clock cannot drop them.
+    local sync="unknown"
+    if command -v timedatectl >/dev/null 2>&1; then
+        sync="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)"
+        [[ -n "${sync}" ]] || sync="$(timedatectl show --property=NTPSynchronized --value 2>/dev/null || true)"
+    fi
+    if [[ -z "${sync}" ]]; then
+        sync="unavailable"
+    fi
+    echo "ntp: synchronized=${sync}"
+    case "${sync}" in
+        yes|true|1) : ;;
+        *) warn_flags+=("NTP not synchronized (${sync})") ;;
+    esac
 }
 
 check_converge() {
@@ -319,6 +344,8 @@ check_converge() {
     check_outbox
     echo "--- notify queue ---"
     check_notify_queue
+    echo "--- ntp ---"
+    check_ntp
     echo "--- converge receipts ---"
     check_converge
     echo "--- warnings: ${#warn_flags[@]} ---"

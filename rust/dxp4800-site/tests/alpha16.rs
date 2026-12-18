@@ -1,6 +1,8 @@
+use dxp4800_site::certmon::classify_failed_thresholds;
 use dxp4800_site::datasets::{Current, Desired, build_plan, parse_desired, pre_apply_guard};
 use dxp4800_site::entry::{
-    EntrySpec, PortSpec, SwitchStep, container_ip, drain_steps, render_nft, single_writer_steps,
+    EntrySpec, PortSpec, SwitchStep, container_ip, ctdb_lock_steps, ctdb_status_healthy,
+    drain_overrun_steps, drain_steps, render_nft, resolve_drain_policy, single_writer_steps,
 };
 use dxp4800_site::lifecycle::{AppPlan, dataset_mount_map, startup_order};
 use serde_json::json;
@@ -51,6 +53,7 @@ fn entry_nft_exposes_lan_636_and_internal_389_via_vip() {
             },
         ],
         probe: None,
+        drain: None,
     };
     let nft = render_nft(&[spec], &["192.0.2.10".into()]);
     assert!(nft.contains("ip daddr 192.0.2.10 tcp dport 636 dnat to 10.89.171.10:636"));
@@ -172,4 +175,124 @@ fn dataset_mount_map_parses_filesystems_and_ignores_zvols() {
     );
     assert!(!map.contains_key("tank/k8s"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn drain_overrun_abort_and_force_are_explicit_and_distinct() {
+    // Within grace: normal old drain for both policies.
+    for policy in ["abort", "force"] {
+        let steps = drain_overrun_steps(true, true, policy);
+        assert!(steps.contains(&SwitchStep::DrainOldAfterGrace));
+        assert!(!steps.contains(&SwitchStep::ForceStopOld));
+    }
+    // Abort overrun: roll DNAT back, keep old, degraded loud.
+    let abort = drain_overrun_steps(true, false, "abort");
+    assert!(abort.contains(&SwitchStep::RollbackDnatOld));
+    assert!(abort.contains(&SwitchStep::KeepOld));
+    assert!(abort.contains(&SwitchStep::LoudDegraded));
+    assert!(!abort.contains(&SwitchStep::ForceStopOld));
+    // Force overrun: stop old and loudly record the session cut.
+    let force = drain_overrun_steps(true, false, "force");
+    assert!(force.contains(&SwitchStep::ForceStopOld));
+    assert!(force.contains(&SwitchStep::LoudSessionCut));
+    assert!(!force.contains(&SwitchStep::DrainOldAfterGrace));
+    // Probe failure never switches DNAT regardless of policy.
+    for policy in ["abort", "force"] {
+        let bad = drain_overrun_steps(false, false, policy);
+        assert!(!bad.contains(&SwitchStep::SwitchDnatNew));
+        assert!(bad.contains(&SwitchStep::KeepOld));
+    }
+}
+
+#[test]
+fn drain_policy_contract_range_and_force_only_when_declared() {
+    let no_force = json!({"entry": {"drain": {
+        "grace_secs": 60, "max_grace_secs": 300,
+        "overrun": "abort", "overrun_allowed": ["abort"]
+    }}});
+    let p = resolve_drain_policy("demo", &no_force, None).unwrap();
+    assert_eq!(p.overrun, "abort");
+    assert_eq!(p.grace_secs, 60);
+    // Site may override grace inside range.
+    let p2 = resolve_drain_policy("demo", &no_force, Some(&json!({"grace_secs": 120}))).unwrap();
+    assert_eq!(p2.grace_secs, 120);
+    // Force is rejected when the contract does not declare it.
+    assert!(resolve_drain_policy("demo", &no_force, Some(&json!({"overrun": "force"}))).is_err());
+    // Grace beyond declared max is rejected.
+    assert!(resolve_drain_policy("demo", &no_force, Some(&json!({"grace_secs": 301}))).is_err());
+    // Contract-declared force is accepted (explicit opt-in).
+    let allow_force = json!({"entry": {"drain": {
+        "grace_secs": 30, "max_grace_secs": 120,
+        "overrun": "abort", "overrun_allowed": ["abort", "force"]
+    }}});
+    let p3 =
+        resolve_drain_policy("demo", &allow_force, Some(&json!({"overrun": "force"}))).unwrap();
+    assert_eq!(p3.overrun, "force");
+    // Without a contract drain block, site override is rejected.
+    let none = json!({"entry": {}});
+    assert!(resolve_drain_policy("demo", &none, Some(&json!({"grace_secs": 10}))).is_err());
+    // Default policy is abort.
+    assert_eq!(
+        resolve_drain_policy("demo", &none, None).unwrap().overrun,
+        "abort"
+    );
+}
+
+#[test]
+fn ctdb_lock_loss_fences_both_generations_and_status_parser() {
+    let lost = ctdb_lock_steps(false);
+    assert!(lost.contains(&SwitchStep::FenceBothGenerations));
+    assert!(lost.contains(&SwitchStep::LoudDegraded));
+    assert!(!lost.contains(&SwitchStep::StartNew));
+    assert!(ctdb_status_healthy(
+        "Number of nodes: 2\n0 127.0.0.1 OK\n1 127.0.0.2 OK"
+    ));
+    assert!(!ctdb_status_healthy(
+        "Number of nodes: 2\n0 127.0.0.1 DISCONNECTED"
+    ));
+    assert!(!ctdb_status_healthy(
+        "Number of nodes: 2\n1 127.0.0.2 UNHEALTHY"
+    ));
+    assert!(!ctdb_status_healthy("no status output"));
+}
+
+#[test]
+fn discovery_advertisements_point_at_current_entry_vip() {
+    let data = json!({
+        "apps": [{
+            "name": "samba",
+            "image": format!("ghcr.io/chalharu/dxp4800-samba@sha256:{}", "a".repeat(64)),
+            "enabled": true,
+            "params": {
+                "realm": "HOME.ARPA", "domain": "HOME",
+                "server_fqdn": "nas.home.arpa", "suffix": "dc=home,dc=arpa",
+                "state_host_path": "/mnt/tank/appdata/samba",
+                "keytab_host_dir": "/mnt/tank/appdata/krb5",
+                "public_host_path": "/mnt/tank/share",
+                "public_guest_path": "/mnt/share",
+                "public_group": "share-users",
+                "private_host_path": "/mnt/tank/private",
+                "private_guest_path": "/mnt/private",
+                "tm_host_path": "/mnt/tank/timemachine",
+                "tm_guest_path": "/mnt/timemachine",
+                "tm_user": "tm-user", "tm_max_size": "1024G",
+                "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+                "ldap_sync_interval": 60, "ntlm_auth": "disabled"
+            }
+        }]
+    });
+    let files = dxp4800_site::generate::gen_discovery(&data).unwrap();
+    let vip = String::from_utf8(files["advertise/vip/samba"].0.clone()).unwrap();
+    assert_eq!(vip.trim(), "10.89.0.30");
+    let avahi = String::from_utf8(files["advertise/avahi/samba.service"].0.clone()).unwrap();
+    assert!(avahi.contains("<address>10.89.0.30</address>"), "{avahi}");
+    let wsdd = String::from_utf8(files["advertise/wsdd/samba.conf"].0.clone()).unwrap();
+    assert!(wsdd.contains("address=10.89.0.30"), "{wsdd}");
+}
+
+#[test]
+fn cert_expiry_severity_escalates() {
+    assert_eq!(classify_failed_thresholds(&[30 * 86_400]), Some(1));
+    assert_eq!(classify_failed_thresholds(&[7 * 86_400]), Some(3));
+    assert_eq!(classify_failed_thresholds(&[0]), Some(4));
 }

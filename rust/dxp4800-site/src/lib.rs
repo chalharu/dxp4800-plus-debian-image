@@ -6,6 +6,7 @@
 //! CLI wrappers over them.
 
 pub mod app_contract;
+pub mod certmon;
 pub mod converge;
 pub mod datasets;
 pub mod entry;

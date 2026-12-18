@@ -22,7 +22,7 @@ fn if_escape_re() -> Regex {
     Regex::new(r"[^A-Za-z0-9_.\-]").unwrap()
 }
 fn unsafe_quadlet_re() -> Regex {
-    Regex::new(r"[\n\r]").unwrap()
+    Regex::new(r"[\x00-\x1f\x7f]").unwrap()
 }
 fn dev_path_re() -> Regex {
     Regex::new(r"^/dev/[A-Za-z0-9_.\-/]+$").unwrap()
@@ -717,9 +717,9 @@ fn render_templates(
                         "apps[{app_name}]: template var {var} rendered empty"
                     ));
                 }
-                if value.contains('\n') || value.contains('\r') {
+                if value.chars().any(char::is_control) {
                     return Err(format!(
-                        "apps[{app_name}]: template var {var} contains newline"
+                        "apps[{app_name}]: template var {var} contains control characters"
                     ));
                 }
                 rendered = rendered.replace(&format!("@{var}@"), &value);
@@ -833,32 +833,74 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
         let hole_re = Regex::new(r"\{\{([a-z_][a-z0-9_]*)\}\}").unwrap();
         for tmpl in volumes {
             let tmpl = tmpl.as_str().unwrap_or("");
-            let mut rendered = tmpl.to_string();
             let mut holes: Vec<String> = hole_re
                 .captures_iter(tmpl)
                 .map(|c| c[1].to_string())
                 .collect();
             holes.sort();
             holes.dedup();
-            for hole in holes {
+            let mut list_hole: Option<String> = None;
+            for hole in &holes {
                 let replacement = merged
-                    .get(&hole)
+                    .get(hole)
                     .ok_or_else(|| format!("apps[{name}]: volume template needs param {hole:?}"))?;
                 if replacement.is_array() {
+                    if list_hole.is_some() {
+                        return Err(format!(
+                            "apps[{name}]: volume template {tmpl:?} expands more than one list param"
+                        ));
+                    }
+                    list_hole = Some(hole.clone());
+                }
+            }
+            let rendered_templates: Vec<String> = if let Some(lh) = &list_hole {
+                let items = merged
+                    .get(lh)
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if items.is_empty() {
                     return Err(format!(
-                        "apps[{name}]: list param {hole:?} cannot fill a volume template"
+                        "apps[{name}]: list param {lh:?} is empty for volume template {tmpl:?}"
                     ));
                 }
-                rendered =
-                    rendered.replace(&format!("{{{{{hole}}}}}"), &py_scalar_str(replacement));
+                let mut out = Vec::new();
+                for item in items {
+                    if !item.is_string() {
+                        return Err(format!(
+                            "apps[{name}]: list param {lh:?} must contain strings for volume template"
+                        ));
+                    }
+                    let mut rendered = tmpl.to_string();
+                    for hole in &holes {
+                        let repl = if hole == lh {
+                            py_scalar_str(&item)
+                        } else {
+                            py_scalar_str(merged.get(hole).unwrap())
+                        };
+                        rendered = rendered.replace(&format!("{{{{{hole}}}}}"), &repl);
+                    }
+                    out.push(rendered);
+                }
+                out
+            } else {
+                let mut rendered = tmpl.to_string();
+                for hole in &holes {
+                    let replacement = merged.get(hole).unwrap();
+                    rendered =
+                        rendered.replace(&format!("{{{{{hole}}}}}"), &py_scalar_str(replacement));
+                }
+                vec![rendered]
+            };
+            for rendered in rendered_templates {
+                if rendered.contains("{{") || rendered.contains("}}") {
+                    return Err(format!("apps[{name}]: unfilled volume template {tmpl:?}"));
+                }
+                if unsafe_quadlet_re().is_match(&rendered) {
+                    return Err(format!("apps[{name}]: unsafe volume {rendered:?}"));
+                }
+                volume_lines.push_str(&format!("Volume={rendered}\n"));
             }
-            if rendered.contains("{{") || rendered.contains("}}") {
-                return Err(format!("apps[{name}]: unfilled volume template {tmpl:?}"));
-            }
-            if unsafe_quadlet_re().is_match(&rendered) {
-                return Err(format!("apps[{name}]: unsafe volume {rendered:?}"));
-            }
-            volume_lines.push_str(&format!("Volume={rendered}\n"));
         }
     }
     let mut requires_mounts_for = String::new();
@@ -924,14 +966,13 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
         .pointer("/quadlet/add_hosts_from")
         .and_then(Value::as_array)
     {
+        let host_re = Regex::new(r"^[A-Za-z0-9_.:-]+$").unwrap();
         for p in params {
             if let Some(p) = p.as_str()
                 && let Some(host) = merged.get(p).and_then(Value::as_str)
                 && !host.is_empty()
             {
-                if unsafe_quadlet_re().is_match(host)
-                    || !Regex::new(r"^[A-Za-z0-9_.:-]+$").unwrap().is_match(host)
-                {
+                if unsafe_quadlet_re().is_match(host) || !host_re.is_match(host) {
                     return Err(format!(
                         "apps[{name}]: unsafe add_hosts value from param {p:?}"
                     ));
@@ -953,6 +994,18 @@ pub fn render_app_quadlet(app: &Value) -> Result<String, String> {
         .to_string();
     let mut env_lines = String::new();
     for (key, value) in &merged {
+        // Generation-side guard independent of schema validation: no
+        // newline/control characters may reach a quadlet value.
+        let rendered_check = match value {
+            Value::Array(list) => list
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+            Value::String(s) => s.clone(),
+            other => py_scalar_str(other),
+        };
+        require_safe_env(key, &rendered_check, &format!("apps[{name}].quadlet"))?;
         match value {
             Value::Array(list) => {
                 if !list.iter().all(|v| v.is_string()) {
@@ -1042,6 +1095,16 @@ fn filter_secrets(
         })
         .unwrap_or_default();
     let require_keys = sec.get("require_keys") == Some(&Value::Bool(true));
+    let has_assignment = |text: &str| {
+        text.lines().any(|l| {
+            let t = l.trim();
+            !t.is_empty()
+                && !t.starts_with('#')
+                && !t.starts_with(';')
+                && t.split_once('=')
+                    .is_some_and(|(k, v)| !k.trim().is_empty() && !v.is_empty())
+        })
+    };
     for legacy in &forbidden {
         if dotenv.lines().any(|l| {
             let t = l.trim();
@@ -1053,6 +1116,11 @@ fn filter_secrets(
         }
     }
     let Some(keep) = keys else {
+        if !has_assignment(dotenv) {
+            return Err(format!(
+                "apps[{name}]: decrypted secrets envelope {secrets_ref} is empty (refusing to start with empty secrets)"
+            ));
+        }
         return Ok(dotenv.to_string());
     };
     let mut lines: Vec<String> = Vec::new();
@@ -1083,7 +1151,13 @@ fn filter_secrets(
             }
         }
     }
-    Ok(lines.join("\n") + "\n")
+    let rendered = lines.join("\n") + "\n";
+    if !has_assignment(&rendered) {
+        return Err(format!(
+            "apps[{name}]: filtered secrets secrets/{file} has no non-empty declared key (refusing to start with empty secrets)"
+        ));
+    }
+    Ok(rendered)
 }
 
 fn gen_apps_impl(
@@ -1129,8 +1203,27 @@ fn gen_apps_impl(
                 .ok_or_else(|| format!("apps[{name}]: contract secrets.file missing"))?;
             let uid = sec.get("uid").and_then(Value::as_u64).map(|u| u as u32);
             let sops_path = Path::new(user_persist).join(secrets_ref.as_str().unwrap_or(""));
-            let dotenv = sops_decrypt_to_dotenv(&sops_path, user_persist)?;
-            let rendered = filter_secrets(name, secrets_ref.as_str().unwrap_or("?"), sec, &dotenv)?;
+            let dotenv = match sops_decrypt_to_dotenv(&sops_path, user_persist) {
+                Ok(v) => v,
+                Err(e) => {
+                    if collect_app_errors {
+                        app_errors.push(format!("app {name}: {e}"));
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+            let rendered =
+                match filter_secrets(name, secrets_ref.as_str().unwrap_or("?"), sec, &dotenv) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if collect_app_errors {
+                            app_errors.push(format!("app {name}: {e}"));
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                };
             let rel = format!("secrets/{secret_file}");
             let keep: Vec<String> = sec
                 .get("keys")
@@ -1351,6 +1444,7 @@ pub fn gen_entry(data: &Value) -> Result<GenFiles, String> {
 /// `advertise` block and pointing at the stable entry VIP (mDNS/WS-D).
 pub fn gen_discovery(data: &Value) -> Result<GenFiles, String> {
     let mut out = GenFiles::new();
+    out.insert("advertise/vip/.keep".to_string(), (Vec::new(), 0o644));
     let store = super::app_contract::ContractStore::default();
     let Some(apps) = data.get("apps").and_then(Value::as_array) else {
         return Ok(out);
@@ -1374,6 +1468,12 @@ pub fn gen_discovery(data: &Value) -> Result<GenFiles, String> {
             .pointer("/entry/vip")
             .and_then(Value::as_str)
             .unwrap_or("127.0.0.1");
+        // Current entry VIP marker read back by the advertisement probe: the
+        // generated advertisement must point at this exact address.
+        out.insert(
+            format!("advertise/vip/{name}"),
+            (format!("{vip}\n").into_bytes(), 0o644),
+        );
         if let Some(mdns) = disc.get("mdns").and_then(Value::as_object) {
             let service = mdns
                 .get("service")
@@ -1429,25 +1529,35 @@ pub struct RenderReport {
 pub fn render_all_with_report(data: &Value, user_persist: &str) -> Result<RenderReport, String> {
     let mut merged: GenFiles = BTreeMap::new();
     let (apps_files, app_errors) = gen_apps_impl(data, user_persist, true)?;
-    for part in [
-        gen_network(data)?,
-        gen_hostname(data)?,
-        gen_timezone(data)?,
-        gen_mountpoints(data)?,
-        gen_datasets(data, user_persist)?,
-        gen_userdb(data, user_persist)?,
-        gen_keys(data, user_persist)?,
-        gen_gate(data)?,
-        gen_zram(data)?,
-        gen_modprobe(data)?,
-        gen_maint(data)?,
-        gen_deadman(data)?,
-        gen_entry(data)?,
-        gen_discovery(data)?,
-        gen_timers(data)?,
-        apps_files,
-        gen_notify(data, user_persist)?,
-    ] {
+    let parts: Vec<Result<GenFiles, String>> = vec![
+        gen_network(data),
+        gen_hostname(data),
+        gen_timezone(data),
+        gen_mountpoints(data),
+        gen_datasets(data, user_persist),
+        gen_userdb(data, user_persist),
+        gen_keys(data, user_persist),
+        gen_gate(data),
+        gen_zram(data),
+        gen_modprobe(data),
+        gen_maint(data),
+        gen_deadman(data),
+        gen_entry(data),
+        gen_discovery(data),
+        gen_timers(data),
+        Ok(apps_files),
+        gen_notify(data, user_persist),
+    ];
+    for part in parts {
+        let part = match part {
+            Ok(p) => p,
+            Err(e) => {
+                if !app_errors.is_empty() {
+                    return Err(format!("{e}; app errors: {}", app_errors.join("; ")));
+                }
+                return Err(e);
+            }
+        };
         for (path, value) in part {
             if merged.contains_key(&path) {
                 return Err(format!("renderer collision on {path}"));
@@ -1546,6 +1656,41 @@ pub fn gen_notify(data: &Value, user_persist: &str) -> Result<GenFiles, String> 
         "notify/routing.json".to_string(),
         (
             dxp4800_core::json_sorted_string(&Value::Object(routing)).into_bytes(),
+            0o644,
+        ),
+    );
+    // Alpha.16 addendum v2: queue policy (severity expiries, spool capacity,
+    // rate limits). Critical severity has no expiry.
+    let mut expiry: Map<String, Value> = Map::new();
+    for (sev, hours) in [("0", 24u64), ("1", 72u64), ("2", 168u64), ("3", 720u64)] {
+        expiry.insert(sev.to_string(), Value::from(hours * 3600));
+    }
+    if let Some(Value::Object(map)) = notify.get("expiry_hours") {
+        for (k, v) in map {
+            if let Some(h) = v.as_u64() {
+                expiry.insert(k.clone(), Value::from(h * 3600));
+            }
+        }
+    }
+    let int_or = |key: &str, default: u64| -> u64 {
+        notify.get(key).and_then(Value::as_u64).unwrap_or(default)
+    };
+    let qconfig = serde_json::json!({
+        "critical_severity": 4,
+        "expiry_secs": expiry,
+        "spool_max_messages": int_or("spool_max_messages", 5000),
+        "spool_max_bytes": int_or("spool_max_bytes", 67_108_864),
+        "rate_limit": {
+            "global_per_minute": int_or("rate_limit_global_per_minute", 120),
+            "per_source_per_minute": int_or("rate_limit_per_source_per_minute", 30),
+            "per_severity_per_minute": int_or("rate_limit_per_severity_per_minute", 60),
+            "critical_per_minute": int_or("rate_limit_critical_per_minute", 10),
+        }
+    });
+    out.insert(
+        "notify/config.json".to_string(),
+        (
+            dxp4800_core::json_sorted_string(&qconfig).into_bytes(),
             0o644,
         ),
     );

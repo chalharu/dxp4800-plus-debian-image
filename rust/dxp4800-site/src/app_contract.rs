@@ -152,6 +152,100 @@ impl ContractStore {
     }
 }
 
+fn has_control_char(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+fn validate_host_guest_separation(
+    app: &str,
+    _decl: &Value,
+    map: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    let params: Vec<&str> = map
+        .get("params")
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter_map(|p| p.get("name").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_host_param = |name: &str| name.contains("_host_");
+    let placeholder_re = Regex::new(r"\{\{([a-z_][a-z0-9_]*)\}\}").unwrap();
+    if let Some(volumes) = map.get("volumes").and_then(Value::as_array) {
+        for v in volumes {
+            let Some(tmpl) = v.as_str() else { continue };
+            let segments: Vec<&str> = tmpl.split(':').collect();
+            // Volume syntax: host[:guest[:options]]. A single segment is
+            // both sides (same path); host-only params are legal there only
+            // as the source, never as the in-container destination.
+            let guest_side = if segments.len() >= 2 {
+                Some(segments[1])
+            } else if segments.len() == 1 {
+                // If it contains a host param with no distinct guest path,
+                // it maps identically inside (still a container path).
+                Some(segments[0])
+            } else {
+                None
+            };
+            if let Some(guest) = guest_side {
+                for cap in placeholder_re.captures_iter(guest) {
+                    let param = &cap[1];
+                    if is_host_param(param) {
+                        return Err(format!(
+                            "app {app:?}: host_path param {{{{{param}}}}} is used as a container guest path in volume {tmpl:?} (declare a separate *_guest_* param)"
+                        ));
+                    }
+                }
+            }
+            for cap in placeholder_re.captures_iter(tmpl) {
+                let param = &cap[1];
+                if !params.contains(&param) {
+                    return Err(format!(
+                        "app {app:?}: volume {tmpl:?} references undeclared param {param:?}"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(templates) = map.get("templates").and_then(Value::as_array) {
+        for t in templates {
+            if let Some(vars) = t.get("vars").and_then(Value::as_object) {
+                for (var, spec) in vars {
+                    if let Some(param) = spec.get("param").and_then(Value::as_str)
+                        && is_host_param(param)
+                    {
+                        return Err(format!(
+                            "app {app:?}: container template var {var} must not take *_host_* param {param:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(paths) = map.get("host_paths") {
+        let Some(list) = paths.as_array() else {
+            return Err(format!("app {app:?}: host_paths must be a list"));
+        };
+        for entry in list {
+            let Some(param) = entry.get("param").and_then(Value::as_str) else {
+                return Err(format!("app {app:?}: host_paths entry lacks param"));
+            };
+            if !is_host_param(param) {
+                return Err(format!(
+                    "app {app:?}: host_paths param {param:?} must be a *_host_* parameter (separate from container paths)"
+                ));
+            }
+            if !params.contains(&param) {
+                return Err(format!(
+                    "app {app:?}: host_paths references undeclared param {param:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_contract_decl(app: &str, decl: &Value) -> Result<(), String> {
     let map = decl
         .as_object()
@@ -191,6 +285,20 @@ fn validate_contract_decl(app: &str, decl: &Value) -> Result<(), String> {
                 "app {app:?}: bad model {}",
                 dxp4800_core::py_repr(map.get("model").unwrap_or(&Value::Null))
             ));
+        }
+    }
+    validate_host_guest_separation(app, decl, map)?;
+    // Entry drain declaration schema (defaults are applied by resolver).
+    if let Some(d) = decl.pointer("/entry/drain") {
+        let obj = d
+            .as_object()
+            .ok_or_else(|| format!("app {app:?}: entry.drain must be a map"))?;
+        for key in obj.keys() {
+            if !["grace_secs", "max_grace_secs", "overrun", "overrun_allowed"]
+                .contains(&key.as_str())
+            {
+                return Err(format!("app {app:?}: entry.drain unknown key {key:?}"));
+            }
         }
     }
     Ok(())
@@ -521,8 +629,10 @@ pub fn validate_param_value(decl_name: &str, entry: &Value, value: &Value) -> Op
         _ => vec![],
     };
     for needle in needles {
-        if needle.contains('\n') || needle.contains('\r') {
-            return Some(format!("param {ename:?}: must not contain newlines"));
+        if has_control_char(needle) {
+            return Some(format!(
+                "param {ename:?}: must not contain control characters (including newline)"
+            ));
         }
         if has_dotdot(needle) {
             return Some(format!("param {ename:?}: must not contain '..'"));
@@ -605,4 +715,59 @@ pub fn site_defaults(app_name: &str) -> serde_json::Map<String, Value> {
         return serde_json::Map::new();
     };
     site_defaults_from_contract(&decl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn minimal_decl(extra: Value) -> Value {
+        let mut base = json!({
+            "contract_schema": 1,
+            "app": "demo",
+            "model": "service",
+            "user": 1000,
+            "network": {"allow": ["bridge"], "default": "bridge"},
+            "params": [
+                {"name": "state_host_path", "type": "string", "default": "/mnt/tank/state"},
+                {"name": "state_guest_path", "type": "string", "default": "/var/lib/demo"}
+            ],
+            "volumes": ["{{state_host_path}}:{{state_guest_path}}:z"],
+            "host_paths": [{"param": "state_host_path", "uid": 1000, "gid": 1000, "mode": "0700"}]
+        });
+        if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
+            for (k, v) in e {
+                b.insert(k.clone(), v.clone());
+            }
+        }
+        base
+    }
+
+    #[test]
+    fn host_param_as_guest_volume_path_is_rejected() {
+        let decl = minimal_decl(json!({
+            "volumes": ["{{state_host_path}}:{{state_host_path}}:z"]
+        }));
+        let err = validate_contract_decl("demo", &decl).unwrap_err();
+        assert!(err.contains("container guest path"), "{err}");
+    }
+
+    #[test]
+    fn host_paths_must_reference_host_param() {
+        let decl = minimal_decl(json!({
+            "host_paths": [{"param": "state_guest_path", "uid": 1000, "gid": 1000, "mode": "0700"}]
+        }));
+        let err = validate_contract_decl("demo", &decl).unwrap_err();
+        assert!(err.contains("*_host_* parameter"), "{err}");
+    }
+
+    #[test]
+    fn control_characters_in_params_are_rejected() {
+        let entry = json!({"name": "p", "type": "string"});
+        let err = validate_param_value("demo", &entry, &json!("good\tvalue")).unwrap();
+        assert!(err.contains("control"), "{err}");
+        let err = validate_param_value("demo", &entry, &json!("good\u{1b}value")).unwrap();
+        assert!(err.contains("control"), "{err}");
+    }
 }

@@ -441,6 +441,20 @@ smoke() {
     log "smoke: empty token refused loud"
     rm -rf "${_tmp}"
     trap - EXIT
+    if [[ "${DXP4800_LEGO_SMOKE_HOST_MOUNTS:-}" == "1" ]]; then
+        # Host!=guest mount readback: create a persistent-side proof in the
+        # guest paths (/var/lib/lego, /lego-out) and ensure no *_host_* path
+        # was created inside the container.
+        mkdir -p "${STATE_DIR}" "${OUT_DIR}"
+        printf 'state-write-proof\n' >"${STATE_DIR}/.smoke-write-proof"
+        printf 'output-write-proof\n' >"${OUT_DIR}/.smoke-write-proof"
+        for host_only in "${state_host_path:-}" "${output_host_dir:-}"; do
+            [[ -z "${host_only}" ]] && continue
+            [[ ! -e "${host_only}" ]] \
+                || die "smoke: host-only path ${host_only} was created inside the container (host/guest mix-up)"
+        done
+        log "smoke: host!=guest persistent mount readback proof written"
+    fi
     log "lego offline proof complete (version + SAN + P-384 + ARI + token)"
     printf 'SMOKE-OK lego %s\n' "$(lego --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
 }

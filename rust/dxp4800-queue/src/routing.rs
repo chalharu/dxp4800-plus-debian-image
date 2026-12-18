@@ -67,9 +67,8 @@ pub fn route_channels(routing: &Routing, msg: &Message) -> Vec<String> {
             return rule.channels.clone();
         }
     }
-    if routing.default_channels.is_empty() {
-        vec!["gmail".to_string(), "line".to_string()]
-    } else {
-        routing.default_channels.clone()
-    }
+    // No fallback channel is invented here: an empty routing result is
+    // rejected loudly by the core at ingress instead of parking notices
+    // forever in the spool.
+    routing.default_channels.clone()
 }

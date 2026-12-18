@@ -282,9 +282,7 @@ pub fn build_plan(
                             destructive = true;
                         }
                     }
-                    if DESTRUCTIVE_PROPS.contains(&k.as_str()) {
-                        destructive = true;
-                    } else if k == "mountpoint" {
+                    if DESTRUCTIVE_PROPS.contains(&k.as_str()) || k == "mountpoint" {
                         destructive = true;
                     } else if !SAFE_PROPS.contains(&k.as_str()) {
                         hold_reason = Some(format!("property {k} is not in the safe allowlist"));
@@ -411,10 +409,11 @@ pub fn pre_apply_guard(
     if !key_loaded {
         return Err("encryption key unavailable; refusing datasets apply".to_string());
     }
-    if let Some(want) = item.changes.get("volsize") {
-        if zvol_in_use && parse_size_bytes(want) < current.volsize {
-            return Err("zvol is in use; refusing shrink".to_string());
-        }
+    if let Some(want) = item.changes.get("volsize")
+        && zvol_in_use
+        && parse_size_bytes(want) < current.volsize
+    {
+        return Err("zvol is in use; refusing shrink".to_string());
     }
     if let Some(want) = item.changes.get("quota") {
         let want_b = parse_size_bytes(want).unwrap_or(u64::MAX);

@@ -34,7 +34,6 @@ smoke:
 healthcheck: none
 privileges: []
 scan_waivers: []
-
 secrets:
   file: versitygw.env
 environment_file: /run/dxp4800/secrets/versitygw.env

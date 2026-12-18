@@ -163,8 +163,8 @@ smoke_ldap() {
     work="$(mktemp -d)"
     # shellcheck disable=SC2064
     trap "rm -rf '${work}'" RETURN
-    mkdir -p "${work}/heimdal-state"
-    chmod 777 "${work}/heimdal-state"
+    mkdir -p "${work}/heimdal-state" "${work}/ldapstate" "${work}/ldap-ca"
+    chmod 777 "${work}/heimdal-state" "${work}/ldapstate" "${work}/ldap-ca"
     # Smoke identity (must match the entrypoint's throwaway smoke values).
     local realm="SMOKE.TEST" suffix="dc=smoke,dc=test" fqdn="ldap.smoke.test"
     kstash_mkey "${work}/heimdal-state" "${realm}" || return 1
@@ -173,8 +173,13 @@ smoke_ldap() {
         --add-host "ldap.smoke.test:127.0.0.1" \
         -v "${work}/heimdal-state:/heimdal-state:ro" \
         -v "${work}/heimdal-state/m-key:/mkey:ro" \
+        -v "${work}/ldapstate:/var/lib/ldap" \
+        -v "${work}/ldap-ca:/ldap-ca" \
         -e DXP4800_LDAP_SMOKE=1 \
         -e DXP4800_LDAP_MKEY_FILE=/mkey \
+        -e DXP4800_LDAP_SMOKE_HOST_MOUNTS=1 \
+        -e state_host_path=/mnt/tank/appdata/ldap \
+        -e ca_host_dir=/mnt/tank/appdata/ldap-ca \
         "${ldap_img}" --smoke 2>&1)" || rc=$?
     printf '%s\n' "${out}"
     if [[ "${rc}" -ne 0 ]]; then
@@ -190,6 +195,17 @@ smoke_ldap() {
             trap - RETURN
             return 1 ;;
     esac
+    # Host!=guest persistent readback: artifacts created at the guest
+    # mount paths must be visible on the host mount sources.
+    if [[ ! -f "${work}/ldapstate/slapd.d/cn=config.ldif" \
+        || ! -s "${work}/ldap-ca/ca-cert.pem" \
+        || ! -d "${work}/ldapstate/backup" ]]; then
+        echo "error: ldap host!=guest readback failed (guest artifacts not visible on host mounts)" >&2
+        rm -rf "${work}"
+        trap - RETURN
+        return 1
+    fi
+    echo "host!=guest readback OK: ldap state + CA created at guest paths persisted on host mounts"
     rm -rf "${work}"
     trap - RETURN
     echo "smoke OK: ${ldap_img} (sync + negatives + ldaps + backup)"
@@ -259,14 +275,19 @@ smoke_heimdal_via_ldap() {
     (( _ldap_ready == 1 )) \
         || { echo "error: LDAP did not seed ou=people" >&2; "${BUILDER}" logs "${ldap_name}" 2>&1 | tail -10 >&2; return 1; }
     echo "LDAP seeded (ou=people present)"
+    mkdir -p "${work}/shared" && chmod 777 "${work}/shared"
     out="$("${BUILDER}" run --rm --pod "${pod}" \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
         -v "${work}/heimdalstate:/var/lib/heimdal" \
+        -v "${work}/shared:/keytab" \
         -v "${work}/heimdalstate/m-key:/mkey:ro" \
         -v "${work}/castate:/etc/ldap-ca:ro" \
         -v "${work}/heimdal.env:/run/secrets/heimdal.env:ro" \
         -e DXP4800_HEIMDAL_SMOKE=1 \
+        -e DXP4800_HEIMDAL_SMOKE_HOST_MOUNTS=1 \
         -e DXP4800_HEIMDAL_MKEY_FILE=/mkey \
+        -e state_host_path=/mnt/tank/appdata/heimdal \
+        -e keytab_host_dir=/mnt/tank/appdata/krb5 \
         -e realm="${realm}" -e suffix="${suffix}" -e server_fqdn="${fqdn}" \
         -e DXP4800_HEIMDAL_CA_FILE=/etc/ldap-ca/ca-cert.pem \
         -e DXP4800_HEIMDAL_ADMIN_PASS="${pass}" \
@@ -289,6 +310,15 @@ smoke_heimdal_via_ldap() {
             trap - RETURN
             return 1 ;;
     esac
+    if [[ ! -s "${work}/shared/nas.keytab" \
+        || ! -f "${work}/heimdalstate/dxp4800-heimdal.env" ]]; then
+        echo "error: heimdal host!=guest readback failed (guest artifacts not visible on host mounts)" >&2
+        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+        rm -rf "${work}"
+        trap - RETURN
+        return 1
+    fi
+    echo "host!=guest readback OK: heimdal state + keytab created at guest paths persisted on host mounts"
     "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
     rm -rf "${work}"
     trap - RETURN
@@ -798,6 +828,43 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
     echo "smoke OK: ${samba_img} (production mount path via ldap+heimdal pod + :ro negative)"
 }
 
+# smoke_lego <lego-img>: offline proof plus host!=guest mount readback.
+smoke_lego() {
+    local lego_img="$1" out="" rc=0
+    local work
+    work="$(mktemp -d)"
+    # shellcheck disable=SC2064
+    trap "rm -rf '${work}'" RETURN
+    mkdir -p "${work}/state" "${work}/out"
+    chmod 777 "${work}/state" "${work}/out"
+    out="$("${BUILDER}" run --rm --cap-drop ALL \
+        -v "${work}/state:/var/lib/lego" \
+        -v "${work}/out:/lego-out" \
+        -e DXP4800_LEGO_SMOKE=1 \
+        -e DXP4800_LEGO_SMOKE_HOST_MOUNTS=1 \
+        -e state_host_path=/mnt/tank/appdata/lego \
+        -e output_host_dir=/mnt/tank/appdata/tls-le \
+        "${lego_img}" --smoke 2>&1)" || rc=$?
+    printf '%s\n' "${out}"
+    if [[ "${rc}" -ne 0 || "${out}" != *SMOKE-OK* ]]; then
+        echo "error: lego smoke failed (rc=${rc}, output above)" >&2
+        rm -rf "${work}"
+        trap - RETURN
+        return 1
+    fi
+    if [[ "$(cat "${work}/state/.smoke-write-proof" 2>/dev/null || true)" != "state-write-proof" \
+        || "$(cat "${work}/out/.smoke-write-proof" 2>/dev/null || true)" != "output-write-proof" ]]; then
+        echo "error: lego host!=guest readback failed (guest proof not visible on host mounts)" >&2
+        rm -rf "${work}"
+        trap - RETURN
+        return 1
+    fi
+    echo "host!=guest readback OK: lego state + output artifacts persisted on host mounts"
+    rm -rf "${work}"
+    trap - RETURN
+    echo "smoke OK: ${lego_img}"
+}
+
 smoke_probe() {
     local job="$1" img="$2" out="" rc=0
     local -a cap_args=()
@@ -845,8 +912,10 @@ smoke_probe() {
             ;;
         lego)
             # Offline proof only (no network issuance in CI): version +
-            # SAN render + P-384 + ARI + token-shape refusal.
-            out="$("${BUILDER}" run --rm "${cap_args[@]}" -e DXP4800_LEGO_SMOKE=1 "${img}" --smoke 2>&1)" || rc=$?
+            # SAN render + P-384 + ARI + token-shape refusal + host!=guest
+            # persistent mount readback.
+            smoke_lego "${img}"
+            return $?
             ;;
         discovery)
             out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --smoke 2>&1)" || rc=$?

@@ -25,6 +25,7 @@ LINE_CHANNEL_TOKEN=line
 LINE_NOTIFY_ID=nid
 LDAP_ADMIN_PASS=admin-pass-9
 LDAP_READ_PASS=reader-pass-9
+BORG_REPO=ssh://backup.invalid/repo
 ";
 
 fn bin() -> PathBuf {
@@ -4311,8 +4312,21 @@ fn rejected_base_not_retried() {
     )
     .unwrap();
     let (code, _, stderr) = fx.run_converge_env(&config, &[], &env);
-    assert_eq!(code, 0, "{stderr}");
+    assert_ne!(
+        code, 0,
+        "rejected base must end degraded loud, not silent success: {stderr}"
+    );
+    assert!(stderr.contains("gate fallback"), "{stderr}");
     assert!(!fx.calls().contains("update-slot"), "{}", fx.calls());
+    // The declaration generation is quarantined for fetch forward-compat C.
+    let raw = std::fs::read(&config).unwrap();
+    let sha = dxp4800_core::sha256_hex_bytes(&raw);
+    assert!(
+        fx.state
+            .join(format!("quarantine-decl-{}.json", &sha[..12]))
+            .is_file(),
+        "rejected rollback declaration generation must be quarantined"
+    );
 }
 
 #[test]
@@ -6089,6 +6103,7 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
         "heimdal",
         "lego",
         "versitygw",
+        "discovery",
     ];
     let mut expected_hosts: Vec<(&str, Vec<&str>)> = Vec::new();
     for name in service_apps {
@@ -6133,7 +6148,26 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
         "quadlet generator rejected generated units (status {}):\n{stderr}",
         output.status
     );
-    for name in ["ldap", "heimdal", "samba"] {
+    let allowed_keys = [
+        "Image",
+        "ContainerName",
+        "User",
+        "HostName",
+        "AddHost",
+        "Network",
+        "DropCapability",
+        "AddCapability",
+        "EnvironmentFile",
+        "Environment",
+        "Volume",
+        "PublishPort",
+        "Exec",
+    ];
+    for name in service_apps {
+        let decl = dxp4800_site::app_contract::load_declaration(name).unwrap();
+        if decl.get("model").and_then(Value::as_str) != Some("service") {
+            continue;
+        }
         let unit = out.join(format!("dxp4800-app-{name}.service"));
         assert!(
             unit.is_file(),
@@ -6146,8 +6180,116 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
                 units
                     .join(format!("dxp4800-app-{name}.container"))
                     .display()
-            )) || body.contains("ExecStart="),
-            "{name} service looks empty:\n{body}"
+            )),
+            "{name} service lacks SourcePath:\n{body}"
+        );
+        // Generated unit key set read-back: the [X-Container] projection
+        // must carry exactly the intended keys (no unsupported/extra key,
+        // no silently dropped option).
+        let mut section = "";
+        let mut xcontainer: Vec<(String, String)> = Vec::new();
+        for line in body.lines() {
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line;
+                continue;
+            }
+            if section == "[X-Container]"
+                && !line.trim().is_empty()
+                && let Some((k, v)) = line.split_once('=')
+            {
+                assert!(
+                    allowed_keys.contains(&k),
+                    "{name}: unexpected generated key {k} in:\n{body}"
+                );
+                xcontainer.push((k.to_string(), v.to_string()));
+            }
+        }
+        assert!(
+            !xcontainer.is_empty(),
+            "{name}: no X-Container keys:\n{body}"
+        );
+        let get = |key: &str| -> Vec<String> {
+            xcontainer
+                .iter()
+                .filter(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .collect()
+        };
+        assert_eq!(
+            get("Image"),
+            vec![
+                apps.iter()
+                    .find(|a| a["name"] == name)
+                    .map(|a| a["image"].as_str().unwrap().to_string())
+                    .unwrap_or_else(|| format!(
+                        "ghcr.io/chalharu/dxp4800-{name}@sha256:{}",
+                        "a".repeat(64)
+                    ))
+            ],
+            "{name}: Image mismatch:\n{body}"
+        );
+        assert_eq!(
+            get("ContainerName"),
+            vec![name.to_string()],
+            "{name}: ContainerName mismatch:\n{body}"
+        );
+        assert_eq!(
+            get("DropCapability"),
+            vec!["ALL".to_string()],
+            "{name}: must drop ALL caps:\n{body}"
+        );
+        let mut want_caps: Vec<String> = decl
+            .get("capabilities_max")
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        want_caps.sort();
+        let mut got_caps = get("AddCapability");
+        got_caps.sort();
+        assert_eq!(
+            want_caps, got_caps,
+            "{name}: capability set mismatch:\n{body}"
+        );
+        let want_user = decl
+            .get("user")
+            .and_then(Value::as_u64)
+            .map(|u| vec![u.to_string()])
+            .unwrap_or_default();
+        assert_eq!(get("User"), want_user, "{name}: User mismatch:\n{body}");
+        let network = decl
+            .pointer("/network/default")
+            .and_then(Value::as_str)
+            .unwrap_or("none");
+        let got_net = get("Network");
+        assert_eq!(got_net.len(), 1, "{name}: Network key count:\n{body}");
+        match network {
+            "host" => assert_eq!(got_net[0], "host", "{name}: network"),
+            "none" => assert_eq!(got_net[0], "none", "{name}: network"),
+            "pasta" => assert_eq!(got_net[0], "pasta", "{name}: network"),
+            "bridge" => {
+                assert!(
+                    got_net[0] == "dxp4800-net" || got_net[0].starts_with("dxp4800-net:ip=10.89."),
+                    "{name}: {}",
+                    got_net[0]
+                );
+            }
+            other => panic!("{name}: unexpected network {other}"),
+        }
+        let machines: Vec<&str> = xcontainer
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .filter(|k| !allowed_keys.contains(k))
+            .collect();
+        assert!(machines.is_empty(), "{name}: unknown keys {machines:?}");
+        assert!(
+            get("AddHost").iter().all(|h| h.contains(":10.89.")),
+            "{name}: AddHost must point at the VIP: {:?}",
+            get("AddHost")
         );
     }
     for (name, needles) in expected_hosts {
@@ -6398,5 +6540,158 @@ fn ldap_unknown_param_fails_closed() {
     assert!(
         stderr.contains("unknown param"),
         "want the contract error: {stderr}"
+    );
+}
+
+#[test]
+fn app_sops_decrypt_failure_is_loud_and_never_renders_empty_secret() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"][1]["enabled"] = json!(true);
+    doc["apps"][1]["secrets_ref"] = json!("secrets/borg.sops.yaml");
+    std::fs::write(fx.user.join("secrets/borg.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let script = format!(
+        "#!/usr/bin/env bash\ncase \"$*\" in *borg*) echo 'decrypt failed' >&2; exit 1;; esac\ncat <<'EOF'\n{ENV_DOTENV}EOF\n"
+    );
+    std::fs::write(fx.bin.join("sops"), script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(
+        code, 0,
+        "sops decrypt failure must be loud: {stdout}{stderr}"
+    );
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("sops decrypt failed") && combined.contains("borg"),
+        "decrypt failure must name the app/cause: {combined}"
+    );
+    if let Ok(gen_dir) = std::fs::read_link(fx.system.join("current")) {
+        let secret = fx.system.join(gen_dir).join("secrets/borg.env");
+        assert!(
+            !secret.exists(),
+            "a failed decrypt must not render an empty secret file: {}",
+            secret.display()
+        );
+    }
+}
+
+#[test]
+fn app_sops_empty_output_is_refused_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"][1]["enabled"] = json!(true);
+    doc["apps"][1]["secrets_ref"] = json!("secrets/borg.sops.yaml");
+    std::fs::write(fx.user.join("secrets/borg.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let script = format!(
+        "#!/usr/bin/env bash\ncase \"$*\" in *borg*) printf '';; *) cat <<'EOF'\n{ENV_DOTENV}EOF\n;; esac\n"
+    );
+    std::fs::write(fx.bin.join("sops"), script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(fx.bin.join("sops"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_ne!(
+        code, 0,
+        "empty decrypted secrets must fail loud: {stdout}{stderr}"
+    );
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("empty secrets") && combined.contains("borg"),
+        "empty secrets refusal must be loud: {combined}"
+    );
+    if let Ok(gen_dir) = std::fs::read_link(fx.system.join("current")) {
+        assert!(!fx.system.join(gen_dir).join("secrets/borg.env").exists());
+    }
+}
+
+#[test]
+fn ssh_multiple_keys_regenerate_exactly_and_removed_key_disappears() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let key1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKEYONEAAAAAAAAAAAAAAAAAAAAAAAAAAAA device1";
+    let key2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKEYTWOAAAAAAAAAAAAAAAAAAAAAAAAAAAA device2";
+    std::fs::write(fx.user.join("admin.pub"), format!("{key1}\n{key2}\n")).unwrap();
+    let config = fx.write_config(&base_doc());
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen1 = std::fs::read_link(fx.system.join("current")).unwrap();
+    let keys1 = std::fs::read_to_string(fx.system.join(&gen1).join("keys/siteadmin")).unwrap();
+    assert!(keys1.contains(key1) && keys1.contains(key2), "{keys1}");
+    // Remove one key: regeneration must replace the whole file, not append.
+    std::fs::write(fx.user.join("admin.pub"), format!("{key2}\n")).unwrap();
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen2 = std::fs::read_link(fx.system.join("current")).unwrap();
+    let keys2 = std::fs::read_to_string(fx.system.join(&gen2).join("keys/siteadmin")).unwrap();
+    assert!(keys2.contains(key2), "{keys2}");
+    assert!(
+        !keys2.contains("device1"),
+        "removed key must disappear: {keys2}"
+    );
+    let userdb =
+        std::fs::read_to_string(fx.system.join(&gen2).join("userdb/siteadmin.user")).unwrap();
+    assert!(!userdb.contains("device1"), "{userdb}");
+}
+
+#[test]
+fn discovery_app_is_included_in_lifecycle_and_probed_for_current_vip() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "discovery",
+        "image": format!("ghcr.io/chalharu/dxp4800-discovery@sha256:{DIGEST_B}"),
+        "enabled": true
+    }));
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen_dir = std::fs::read_link(fx.system.join("current")).unwrap();
+    assert!(
+        fx.system
+            .join(&gen_dir)
+            .join("quadlets/dxp4800-app-discovery.container")
+            .is_file()
+    );
+    let calls = fx.calls();
+    assert!(
+        calls.contains("podman exec dxp4800-app-discovery sh -c"),
+        "discovery must be started/probed as an enabled app: {calls}"
+    );
+    assert!(
+        calls.contains("advertise/vip"),
+        "discovery probe must read back current entry VIP advertisements: {calls}"
+    );
+}
+
+#[test]
+fn notify_policy_site_overrides_are_rendered_into_queue_config() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["notify"]["expiry_hours"] = json!({"0": 1, "2": 48});
+    doc["notify"]["spool_max_messages"] = json!(123);
+    doc["notify"]["spool_max_bytes"] = json!(456789);
+    doc["notify"]["rate_limit_critical_per_minute"] = json!(7);
+    let (code, stdout, stderr) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen_dir = std::fs::read_link(fx.system.join("current")).unwrap();
+    let cfg: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.system.join(gen_dir).join("notify/config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg["critical_severity"], 4);
+    assert_eq!(cfg["expiry_secs"]["0"], 3600);
+    assert_eq!(cfg["expiry_secs"]["2"], 172800);
+    assert_eq!(cfg["expiry_secs"]["1"], 72 * 3600);
+    assert_eq!(cfg["spool_max_messages"], 123);
+    assert_eq!(cfg["spool_max_bytes"], 456789);
+    assert_eq!(cfg["rate_limit"]["critical_per_minute"], 7);
+    assert!(
+        cfg["expiry_secs"].get("4").is_none(),
+        "critical has no expiry key"
     );
 }

@@ -34,3 +34,22 @@ privileges:
   - grant: capability NET_ADMIN
     reason: multicast/broadcast socket configuration for discovery only
 scan_waivers: []
+probe:
+  kind: command
+  command: >-
+    set -e;
+    pgrep -x avahi-daemon >/dev/null;
+    test -d /run/dxp4800/advertise/vip;
+    for f in /run/dxp4800/advertise/avahi/*.service; do
+      [ -e "$f" ] || continue;
+      app="$(basename "$f" .service)";
+      want="$(cat "/run/dxp4800/advertise/vip/$app")";
+      grep -q "<address>$want</address>" "$f";
+    done;
+    for f in /run/dxp4800/advertise/wsdd/*.conf; do
+      [ -e "$f" ] || continue;
+      app="$(basename "$f" .conf)";
+      want="$(cat "/run/dxp4800/advertise/vip/$app")";
+      grep -q "^address=$want$" "$f";
+      pgrep -x wsdd2 >/dev/null;
+    done

@@ -195,7 +195,6 @@ scan_waivers:
   # next base-pin bump; forky still 1:4.20.4-1 vulnerable, fixed in sid).
   - rule: CVE-2026-150246
     reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."
-
 secrets:
   file: samba.env
   uid: 1733
@@ -230,13 +229,24 @@ host_paths:
   - {param: state_host_path, uid: 0, gid: 0, mode: "0700"}
   - {param: ca_host_dir, uid: 1734, gid: 1735, mode: "0750"}
 required_datasets:
-  [tank/share, tank/private, tank/timemachine, tank/appdata/samba,
-   tank/appdata/krb5, tank/appdata/ldap-ca]
+  - tank/share
+  - tank/private
+  - tank/timemachine
+  - tank/appdata/samba
+  - tank/appdata/krb5
+  - tank/appdata/ldap-ca
 data_dependencies: [ldap, heimdal]
 entry:
   vip: 10.89.0.30
   ip_octet: 30
   switch: ctdb
+  # Drain overrun policy: default abort, site may override only within
+  # the declared grace range (force is not allowed for CTDB shares).
+  drain:
+    grace_secs: 300
+    max_grace_secs: 900
+    overrun: abort
+    overrun_allowed: [abort]
   ports:
     - {proto: tcp, port: 139, scope: lan}
     - {proto: tcp, port: 445, scope: lan}
@@ -244,7 +254,13 @@ entry:
     kind: command
     host_param: server_fqdn
     port: 445
-    command: "timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}'"
+    command: >-
+      timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}' &&
+      if [ -e /etc/ctdb/nodes ]; then
+        st="$(ctdb status 2>&1)" || exit 1;
+        grep -q '^Number of nodes:' <<<"$st" || exit 1;
+        ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN' <<<"$st" || exit 1;
+      fi
 advertise:
   mdns: {service: _smb._tcp, port: 445, param: server_fqdn}
   wsdd: {port: 445, param: server_fqdn}

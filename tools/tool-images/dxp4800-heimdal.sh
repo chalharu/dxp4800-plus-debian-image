@@ -111,6 +111,18 @@ ensure_hosts() {
     fi
 }
 
+assert_iprop_readiness() { # $1 = profile path; generated-config readback
+    local conf="$1"
+    [[ -s "${conf}" ]] || die "replica readiness: KDC profile ${conf} missing"
+    # Master-side iprop needs a writable per-realm update log in the kdc
+    # database stanza; do not accidentally disable propagation.
+    grep -qE '^[[:space:]]*log_file = .*/iprop\.log$' "${conf}" \
+        || die "replica readiness: KDC profile ${conf} lacks database log_file (*/iprop.log)"
+    if grep -qE '^[[:space:]]*(iprop_disable|no_iprop|disable_iprop)[[:space:]]*=' "${conf}"; then
+        die "replica readiness: KDC profile ${conf} explicitly disables iprop"
+    fi
+}
+
 write_profiles() { # $1 = structural object
     local structural="$1" dest="$2"
     cat >"${dest}" <<EOF
@@ -142,6 +154,7 @@ write_profiles() { # $1 = structural object
 	kdc = FILE:${STATE_DIR}/kdc.log
 EOF
     chmod 600 "${dest}"
+    assert_iprop_readiness "${dest}"
 }
 
 prepare_ldap_trust_bundle() {
@@ -463,18 +476,23 @@ smoke() {
     tmp="$(mktemp -d)"
     # shellcheck disable=SC2064
     trap "rm -rf '${tmp}'" EXIT
-    STATE_DIR="${tmp}/state"
-    SYNC_DIR="${STATE_DIR}/sync"
-    MKEY_FILE="${STATE_DIR}/m-key"
-    SECRET_FILE="${STATE_DIR}/kdc-ldap-secret"
+    MKEY_FILE="${tmp}/m-key"
     KRB5_CONF="${tmp}/krb5.conf"
     INIT_CONF="${tmp}/krb5-init.conf"
     LDAP_CONF="${tmp}/ldap.conf"
-    META="${STATE_DIR}/dxp4800-heimdal.env"
-    KEYTAB="${tmp}/keytab/nas.keytab"
     SECTMP="${tmp}/secrets.env"
     KDC_PORT=1088
-    mkdir -p "${STATE_DIR}" "${SYNC_DIR}" "${tmp}/keytab"
+    if [[ "${DXP4800_HEIMDAL_SMOKE_HOST_MOUNTS:-}" == "1" ]]; then
+        STATE_DIR="${DXP4800_HEIMDAL_STATE_DIR:-/var/lib/heimdal}"
+        KEYTAB="${DXP4800_HEIMDAL_KEYTAB:-/keytab/nas.keytab}"
+    else
+        STATE_DIR="${tmp}/state"
+        KEYTAB="${tmp}/keytab/nas.keytab"
+    fi
+    SYNC_DIR="${STATE_DIR}/sync"
+    SECRET_FILE="${STATE_DIR}/kdc-ldap-secret"
+    META="${STATE_DIR}/dxp4800-heimdal.env"
+    mkdir -p "${STATE_DIR}" "${SYNC_DIR}" "$(dirname "${KEYTAB}")"
     printf 'LDAP_ADMIN_PASS=%s\n' "${DXP4800_HEIMDAL_ADMIN_PASS}" >"${SECTMP}"
     SECRETS_FILE="${SECTMP}"
     CA_FILE="${DXP4800_HEIMDAL_CA_FILE}"
@@ -665,6 +683,13 @@ EOF
     fi
     log "smoke: empty secrets refused loud"
     log "realm + ldap-add + rotation + krb-warn + keytab + closed-admin proven"
+    if [[ "${DXP4800_HEIMDAL_SMOKE_HOST_MOUNTS:-}" == "1" ]]; then
+        for host_only in "${state_host_path:-}" "${keytab_host_dir:-}"; do
+            [[ -z "${host_only}" ]] && continue
+            [[ ! -e "${host_only}" ]] \
+                || die "smoke: host-only path ${host_only} was created inside the container (host/guest mix-up)"
+        done
+    fi
     printf 'SMOKE-OK heimdal %s\n' "$(/usr/lib/heimdal-servers/kdc --version 2>&1 | head -n 1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1)"
 }
 
