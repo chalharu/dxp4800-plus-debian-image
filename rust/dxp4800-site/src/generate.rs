@@ -1526,7 +1526,7 @@ pub fn gen_entry(data: &Value) -> Result<GenFiles, String> {
     Ok(out)
 }
 
-pub use crate::discovery::{gen_discovery, gen_discovery_report};
+pub use crate::advertisements::{gen_discovery, gen_discovery_report};
 
 /// Result of rendering: files for all healthy apps plus per-app loud
 /// errors (contract read/schema failures) that must degrade the run.
