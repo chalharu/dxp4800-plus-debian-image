@@ -1251,12 +1251,13 @@ EOF
     log "smoke: counterfactual anchored (bad keytab lacks cifs/${fqdn}; good keytab carries it)"
     bad_smbd_pid=""
     bad_cleanup() {
+        # SIGKILL only: a graceful smbd shutdown can signal its whole
+        # process group (the smoke shares it), which would kill the
+        # smoke shell itself.
         if [[ -n "${bad_smbd_pid}" ]]; then
-            kill -TERM "${bad_smbd_pid}" 2>/dev/null || true
-            sleep 0.2
             kill -KILL "${bad_smbd_pid}" 2>/dev/null || true
         fi
-        kill -TERM "${bad_pid}" 2>/dev/null || true
+        kill -KILL "${bad_pid}" 2>/dev/null || true
         wait "${bad_pid}" 2>/dev/null || true
         if [[ -s "${BAD_STATE}/sync-loop.pid" ]]; then
             kill -KILL "$(cat "${BAD_STATE}/sync-loop.pid")" 2>/dev/null || true
