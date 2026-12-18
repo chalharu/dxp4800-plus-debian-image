@@ -4,7 +4,7 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive DXP4800_CHANNEL=gmail
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates=20250419+deb13u1 curl=8.14.1-2+deb13u5 \
+        ca-certificates=20250419+deb13u1 curl=8.14.1-2+deb13u7 \
         libc-bin=2.41-12+deb13u6 libc6=2.41-12+deb13u6 \
         libssl3t64=3.5.10-1~deb13u1 libzstd1=1.5.7+dfsg-1+deb13u1 \
     && rm -rf /var/lib/apt/lists/* \
