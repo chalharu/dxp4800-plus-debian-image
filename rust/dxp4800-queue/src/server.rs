@@ -175,6 +175,7 @@ impl Core {
 
     fn reject(&mut self, message: &str) -> Value {
         self.spool.bump_counter("rejected", 1);
+        eprintln!("notify-core: rejected ingress: {message}");
         json!({"ack": false, "error": message})
     }
 

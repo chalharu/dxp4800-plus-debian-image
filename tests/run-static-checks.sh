@@ -3859,6 +3859,7 @@ check_grep tools/tool-images/dxp4800-ldap.sh 'moduleload syncprov.so' "LDAP gene
 check_grep tools/tool-images/dxp4800-ldap.sh 'overlay syncprov' "LDAP generator installs syncprov overlay"
 check_grep tools/tool-images/dxp4800-ldap.sh 'converted OLC tree lacks the syncprov overlay' "LDAP readback verifies syncprov conversion"
 check_grep tools/tool-images/dxp4800-ldap.sh 'no syncrepl consumer' "LDAP readback ensures no replica consumer configured"
+check_grep tools/tool-images/dxp4800-ldap.sh 'config_version=2' "LDAP state-volume upgrade regenerates OLC for syncprov readiness"
 check_grep tools/tool-images/dxp4800-heimdal.sh 'assert_iprop_readiness' "Heimdal generated profile has iprop readback"
 check_grep tools/tool-images/dxp4800-heimdal.sh 'iprop\.log' "Heimdal readback checks the iprop log file"
 check_grep rust/dxp4800-site/src/app_contract.rs 'host_path param' "contract validation rejects host params as guest paths"
