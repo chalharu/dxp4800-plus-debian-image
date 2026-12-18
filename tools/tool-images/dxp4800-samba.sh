@@ -668,7 +668,7 @@ start_ctdbd() {
     # daemonizes itself and reads /etc/ctdb/ctdb.conf + /etc/ctdb/nodes.
     ctdbd || die "ctdbd failed to start (config/log/nodes readback above)"
     local ok=0 _st_err=""
-    for _ in $(seq 1 60); do
+    for _ in $(seq 1 20); do
         if ctdb status >/dev/null 2>&1; then ok=1; break; fi
         _st_err="$(ctdb status 2>&1 || true)"
         sleep 0.5
