@@ -60,12 +60,12 @@ RUN chmod 0755 /usr/local/sbin/dxp4800-samba \
     && chmod 0700 /var/lib/samba
 # Samba's own privilege model: smbd must start as root to switch to each
 # share user's uid (a non-root start exits 1 even with SETUID/SETGID).
-# hadolint ignore=DL3002
 # Contract bundle (alpha.16 contract separation): the host reads this
 # from the digest-pinned image and generates units without hardcoding apps.
 COPY dxp4800-samba.app.yaml /app-contract/app.yaml
 COPY shares.conf.tmpl /app-contract/shares.conf.tmpl
 
+# hadolint ignore=DL3002
 USER 0
 EXPOSE 139 445
 # No in-container liveness probe: every observable is an authenticated
