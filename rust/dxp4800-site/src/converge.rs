@@ -35,6 +35,8 @@ pub const TZ_STATIC_WALLCLOCK_TIMERS: &[&str] = &[
     "zfs-snapshot-monthly.timer",
     "monthly-report.timer",
     "dxp4800-led.timer",
+    "dxp4800-notify-deliver.timer",
+    "dxp4800-site-converge-periodic.timer",
 ];
 
 pub const TZ_MONOTONIC_ONLY_TIMERS: &[(&str, &str)] = &[
@@ -71,23 +73,23 @@ pub const TZ_DISTRO_WALLCLOCK_TARGETS: &[&str] = &[
 pub const TZ_DISTRO_WALLCLOCK_KNOWN: &[(&str, &str)] = &[
     (
         "zfs-scrub-weekly@.timer",
-        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime discovery",
+        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime enumeration",
     ),
     (
         "zfs-scrub-monthly@.timer",
-        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime discovery",
+        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime enumeration",
     ),
     (
         "zfs-trim-weekly@.timer",
-        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime discovery",
+        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime enumeration",
     ),
     (
         "zfs-trim-monthly@.timer",
-        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime discovery",
+        "template (zfsutils-linux): per-pool instances only, none enabled by default; an enabled instance is nudged via runtime enumeration",
     ),
     (
         "mdadm-last-resort@.timer",
-        "mdadm companion template: no instance enabled by default; an enabled instance is nudged via runtime discovery",
+        "mdadm companion template: no instance enabled by default; an enabled instance is nudged via runtime enumeration",
     ),
     (
         "logrotate.timer",
@@ -519,7 +521,7 @@ pub fn run(config: &Path, dry_run: bool) -> i32 {
     converge(&paths, config, dry_run, &mut receipt, &stamp)
 }
 
-fn note(receipt: &mut Map<String, Value>, text: &str) {
+pub(crate) fn note(receipt: &mut Map<String, Value>, text: &str) {
     if let Some(Value::Array(notes)) = receipt.get_mut("notes") {
         notes.push(Value::String(text.to_string()));
     }
@@ -650,7 +652,10 @@ fn converge(
             return 2;
         }
     };
-    let schema_errors = crate::schema::validate(&data);
+    let raw_sha_for_quarantine = dxp4800_core::sha256_hex_bytes(&raw);
+    let contract_store = crate::app_contract::ContractStore::default();
+    let (schema_errors, initial_app_errors) =
+        crate::schema::validate_for_converge_with_store(&data, &contract_store);
     if !schema_errors.is_empty() {
         for item in &schema_errors {
             err(&format!("schema: {item}"));
@@ -658,6 +663,29 @@ fn converge(
         err("schema validation failed (fail-closed: nothing changed)");
         if dry_run {
             return 2;
+        }
+        // Quarantine this declaration generation so fetch never re-stages
+        // the same rejected snapshot until the declaration changes.
+        if !raw_sha_for_quarantine.is_empty() {
+            let q = json_obj_owned(&[
+                (
+                    "sha".to_string(),
+                    Value::String(raw_sha_for_quarantine.clone()),
+                ),
+                (
+                    "reason".to_string(),
+                    Value::String(schema_errors.join("; ")),
+                ),
+                (
+                    "quarantined_at".to_string(),
+                    Value::String(stamp.to_string()),
+                ),
+            ]);
+            write_state(
+                paths,
+                &format!("quarantine-decl-{}.json", &raw_sha_for_quarantine[..12]),
+                &q,
+            );
         }
         receipt.insert(
             "notify".to_string(),
@@ -1153,7 +1181,7 @@ fn converge(
             }
         }
     }
-    let want_enabled: Vec<String> = data
+    let mut want_enabled: Vec<String> = data
         .get("apps")
         .and_then(Value::as_array)
         .map(|l| {
@@ -1163,7 +1191,7 @@ fn converge(
                 .collect()
         })
         .unwrap_or_default();
-    let want_images: BTreeMap<String, String> = data
+    let mut want_images: BTreeMap<String, String> = data
         .get("apps")
         .and_then(Value::as_array)
         .map(|l| {
@@ -1178,9 +1206,17 @@ fn converge(
                 .collect()
         })
         .unwrap_or_default();
-    let long_running: std::collections::HashSet<&str> =
-        crate::generate::LONG_RUNNING_APPS.iter().cloned().collect();
-    let stopped: Vec<String> = apps_prev
+    let long_running: std::collections::HashSet<String> = data
+        .get("apps")
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter(|a| crate::generate::app_is_service(a))
+                .filter_map(|a| a.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut stopped: Vec<String> = apps_prev
         .iter()
         .filter(|n| !want_enabled.contains(n) && long_running.contains(n.as_str()))
         .cloned()
@@ -1190,29 +1226,52 @@ fn converge(
         Value::Array(stopped.iter().map(|s| Value::String(s.clone())).collect()),
     );
     // --- generate phase ---
-    let files = match crate::generate::render_all(&data, &paths.user_persist.to_string_lossy()) {
-        Ok(f) => f,
-        Err(e) => {
-            err(&format!("generation failed: {e} (old generation kept)"));
-            refuse(receipt, &format!("generation: {e}"));
-            if dry_run {
+    let report =
+        match crate::generate::render_all_with_report(&data, &paths.user_persist.to_string_lossy())
+        {
+            Ok(r) => r,
+            Err(e) => {
+                err(&format!("generation failed: {e} (old generation kept)"));
+                refuse(receipt, &format!("generation: {e}"));
+                if dry_run {
+                    return 1;
+                }
+                receipt.insert(
+                    "notify".to_string(),
+                    Value::String(notify_summary(
+                        paths,
+                        "dxp4800 converge failed (generation)",
+                        &dxp4800_core::json_sorted_compact(&json_obj(&[
+                            ("error", &e),
+                            ("config", &config.to_string_lossy()),
+                        ])),
+                    )),
+                );
+                write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
                 return 1;
             }
-            receipt.insert(
-                "notify".to_string(),
-                Value::String(notify_summary(
-                    paths,
-                    "dxp4800 converge failed (generation)",
-                    &dxp4800_core::json_sorted_compact(&json_obj(&[
-                        ("error", &e),
-                        ("config", &config.to_string_lossy()),
-                    ])),
-                )),
-            );
-            write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
-            return 1;
+        };
+    let files = report.files;
+    let mut app_errors = initial_app_errors;
+    app_errors.extend(report.app_errors);
+    let failed_apps: std::collections::HashSet<String> = app_errors
+        .iter()
+        .filter_map(|e| {
+            e.strip_prefix("app ")
+                .and_then(|r| r.split(':').next())
+                .map(|s| s.trim().to_string())
+        })
+        .collect();
+    if !failed_apps.is_empty() {
+        want_enabled.retain(|n| !failed_apps.contains(n));
+        for n in &failed_apps {
+            want_images.remove(n);
+            if apps_prev.contains(n) && !stopped.contains(n) {
+                stopped.push(n.clone());
+            }
         }
-    };
+        stopped.sort();
+    }
     let fingerprint = crate::generate::generation_fingerprint(&files);
     receipt.insert(
         "generation_fingerprint".to_string(),
@@ -1338,6 +1397,7 @@ fn converge(
         this_boot,
         &files,
         &fingerprint,
+        &app_errors,
     )
 }
 
@@ -1376,6 +1436,7 @@ fn converge_apply(
     this_boot: String,
     files: &crate::generate::GenFiles,
     fingerprint: &str,
+    app_errors: &[String],
 ) -> i32 {
     let allow_env = allow_env();
     let tz_etc_link: PathBuf = if allow_env {
@@ -1393,8 +1454,17 @@ fn converge_apply(
         .to_string();
     let want_link = format!("/usr/share/zoneinfo/{want_tz}");
     let want_target = want_link.clone();
-    let long_running: std::collections::HashSet<&str> =
-        crate::generate::LONG_RUNNING_APPS.iter().cloned().collect();
+    let long_running: std::collections::HashSet<String> = data
+        .get("apps")
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter(|a| crate::generate::app_is_service(a))
+                .filter_map(|a| a.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let decl_timers = crate::generate::declaration_timer_units(data, want_enabled);
 
     macro_rules! fail {
         ($note:expr, $subject:expr) => {{
@@ -1434,8 +1504,9 @@ fn converge_apply(
     // marker is armed (disabled posture never arms it).
     // Review7 item-2: the retry is for the enabled opt-in only; a
     // disabled app never resends.
-    let ntlm_resend_due = base::samba_enabled(data)
-        && base::samba_ntlm_auth(data) != "disabled"
+    let ntlm_resend_due = crate::generate::contract_optins(data)
+        .iter()
+        .any(|o| o.active)
         && paths.state_dir.join(NTLM_NOTIFY_FAILED_FILE).is_file();
     if last_decl_sha.as_deref() == Some(yaml_sha)
         && changed.is_empty()
@@ -1444,6 +1515,7 @@ fn converge_apply(
         && apps_start_long.is_empty()
         && pull_set.is_empty()
         && !ntlm_resend_due
+        && app_errors.is_empty()
     {
         // Review6 item-1: a post-reboot missing bake (cleared_hold) must
         // never take the quiet no-change receipt, even when the declaration
@@ -1477,7 +1549,7 @@ fn converge_apply(
         }
         let mut timer_drifted: Vec<String> = Vec::new();
         {
-            let mut expected = tz_expected_declaration_timers(want_enabled);
+            let mut expected = crate::generate::declaration_timer_units(data, want_enabled);
             expected.extend(TZ_STATIC_WALLCLOCK_TIMERS.iter().map(|s| s.to_string()));
             for unit in expected {
                 match std::process::Command::new(&paths.systemctl)
@@ -1629,12 +1701,13 @@ fn converge_apply(
                     }
                 }
                 if rebound
-                    && let Err(e) = tz_nudge_consumers(
+                    && let Err(e) = tz_nudge_consumers_with_timers(
                         paths,
                         receipt,
                         &want_tz,
                         hook,
                         Some(want_enabled.iter().cloned().collect()),
+                        Some(&decl_timers),
                     )
                 {
                     fail!(
@@ -1665,12 +1738,13 @@ fn converge_apply(
                     );
                 }
                 if !hook {
-                    if let Err(e) = tz_quiet_display_verify(
+                    if let Err(e) = tz_quiet_display_verify_with_timers(
                         paths,
                         receipt,
                         &want_tz,
                         false,
                         Some(want_enabled.iter().cloned().collect()),
+                        Some(&decl_timers),
                     ) {
                         fail!(
                             &format!("stale zone display on quiet path: {e}"),
@@ -1678,12 +1752,13 @@ fn converge_apply(
                         );
                     }
                     if tz_rezone_pending(paths) {
-                        if let Err(e) = tz_nudge_consumers(
+                        if let Err(e) = tz_nudge_consumers_with_timers(
                             paths,
                             receipt,
                             &want_tz,
                             false,
                             Some(want_enabled.iter().cloned().collect()),
+                            Some(&decl_timers),
                         ) {
                             fail!(
                                 &format!("pending timer re-zone on quiet path: {e}"),
@@ -1778,6 +1853,7 @@ fn converge_apply(
         &this_boot,
         files,
         fingerprint,
+        app_errors,
     )
 }
 

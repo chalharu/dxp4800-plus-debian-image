@@ -34,6 +34,10 @@ RUN chmod 0755 /usr/local/sbin/dxp4800-lego \
 # Least privilege: the issuer runs as uid 1736 (non-root, supplementary
 # group 1734 so the LDAP reader traverses the output dir). No
 # capabilities: DNS-01 binds nothing (outbound HTTPS only).
+# Contract bundle (alpha.16 contract separation): the host reads this
+# from the digest-pinned image and generates units without hardcoding apps.
+COPY dxp4800-lego.app.yaml /app-contract/app.yaml
+
 USER 1736
 # No ports: DNS-01 needs no inbound listener.
 # No in-container liveness probe: issuance state is file-based.

@@ -117,7 +117,6 @@ image with an in-image probe (`smartctl --version`, `borg --version`,
 `targetcli --version`; samba's destructive `--smoke` runs against a
 throwaway LDAP + Heimdal pod and proves kinit + Kerberos-only SMB +
 NTLM refusal + guest refusal + Private/%U isolation + fruit read/write;
-the MIT kdc's `--smoke` proves realm provisioning + kinit + keytab
 read-back; ldap's `--smoke` proves ldappasswd sync, negatives, ldaps,
 and slapcat; heimdal's `--smoke` proves rotation + drift + keytab — no
 network peer beyond loopback), and saves deterministic

@@ -42,6 +42,7 @@
 # lives ONLY in secrets/lego.sops.yaml (sops-encrypted, Private
 # repo) and is mounted ONLY into this container (uid 1736). No other
 # app receives it.
+contract_schema: 1
 app: lego
 version: 5.10.3-p1
 image: ghcr.io/chalharu/dxp4800-lego:5.10.3-p1
@@ -57,8 +58,8 @@ model: service
 user: 1736
 capabilities_max: []
 network:
-  allow: [host]
-  default: host
+  allow: [host, bridge]
+  default: bridge
 devices:
   patterns: []
 volumes:
@@ -142,3 +143,13 @@ scan_waivers:
   # next base-pin bump; forky still 1:4.20.4-1 vulnerable, fixed in sid).
   - rule: CVE-2026-150246
     reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."
+
+secrets:
+  file: lego.env
+  uid: 1736
+  keys: [CLOUDFLARE_DNS_API_TOKEN, LEGO_EMAIL]
+requires_mounts_for: [state_host_path, output_host_dir]
+host_paths:
+  - {param: state_host_path, uid: 1736, gid: 1736, mode: "0700"}
+  - {param: output_host_dir, uid: 1736, gid: 1734, mode: "0750"}
+required_datasets: [tank/appdata/lego, tank/appdata/tls-le]

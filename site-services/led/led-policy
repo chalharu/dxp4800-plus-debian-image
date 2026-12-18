@@ -59,7 +59,7 @@ if [[ -f "${MAINT_ENV}" ]]; then
     # shellcheck disable=SC1090
     source "${MAINT_ENV}"
 fi
-: "${SMART_WARN_PENDING:=1}"; : "${SMART_WARN_REALLOCATED:=1}"; : "${SMART_WARN_UNCORRECTABLE:=1}"
+: "${HEALTH_WARN_PENDING:=1}"; : "${HEALTH_WARN_REALLOCATED:=1}"; : "${HEALTH_WARN_UNCORRECTABLE:=1}"
 
 POOLS="${POOLS:-}"
 if [[ -z "${POOLS}" && -f /run/dxp4800/zfs-pools.conf ]]; then
@@ -149,9 +149,9 @@ smart_attention() { # <zpool leaf name> -> 0/1 (missing/stale cache = 0)
     p="$(grep -oE 'pending [0-9]+' <<< "${line}" | awk '{print $2}' || true)"
     r="$(grep -oE 'reallocated [0-9]+' <<< "${line}" | awk '{print $2}' || true)"
     u="$(grep -oE 'uncorrectable [0-9]+' <<< "${line}" | awk '{print $2}' || true)"
-    { [[ "${p:-0}" =~ ^[0-9]+$ && "${p}" -ge "${SMART_WARN_PENDING}" ]]; } \
-    || { [[ "${r:-0}" =~ ^[0-9]+$ && "${r}" -ge "${SMART_WARN_REALLOCATED}" ]]; } \
-    || { [[ "${u:-0}" =~ ^[0-9]+$ && "${u}" -ge "${SMART_WARN_UNCORRECTABLE}" ]]; }
+    { [[ "${p:-0}" =~ ^[0-9]+$ && "${p}" -ge "${HEALTH_WARN_PENDING}" ]]; } \
+    || { [[ "${r:-0}" =~ ^[0-9]+$ && "${r}" -ge "${HEALTH_WARN_REALLOCATED}" ]]; } \
+    || { [[ "${u:-0}" =~ ^[0-9]+$ && "${u}" -ge "${HEALTH_WARN_UNCORRECTABLE}" ]]; }
 }
 
 mkdir -p "$(dirname "${STATE_FILE}")"

@@ -11,6 +11,10 @@ name = "notify-send"
 path = "src/bin/notify_send.rs"
 
 [[bin]]
+name = "notify-channel"
+path = "src/bin/notify_channel.rs"
+
+[[bin]]
 name = "gmail-auth"
 path = "src/bin/gmail_auth.rs"
 

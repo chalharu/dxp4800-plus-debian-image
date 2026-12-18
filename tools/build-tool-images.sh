@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Build, smoke-test and save the tool images (smart/iscsi/borg/samba/kdc/ldap/heimdal/lego).
+# Build, smoke-test and save the tool images (smart/iscsi/borg/samba/ldap/heimdal/lego/discovery).
 #
 # Usage:
 #   tools/build-tool-images.sh [--version X.Y.Z[-suffix]] [--output-dir DIR]
 #                              [--builder podman|docker] [--roundtrip] [--dry-run]
-#                              [--only smart|iscsi|borg|samba|kdc] [--push]
+#                              [--only smart|iscsi|borg|samba|ldap|heimdal|lego] [--push]
 #
 # The Containerfiles live next to this script (tools/tool-images/); the
 # shared base pin (base.pin) is the digest anchor, except samba, which
@@ -94,11 +94,11 @@ case "${BUILDER}" in
     *) echo "error: --builder must be podman or docker" >&2; exit 2 ;;
 esac
 
-JOBS="smart iscsi borg samba kdc ldap heimdal lego"
+JOBS="smart iscsi borg samba ldap heimdal lego discovery"
 if [[ -n "${ONLY}" ]]; then
     case "${ONLY}" in
-        smart|iscsi|borg|samba|kdc|ldap|heimdal|lego) JOBS="${ONLY}" ;;
-        *) echo "error: --only must be smart, iscsi, borg, samba, kdc, ldap, heimdal or lego" >&2; exit 2 ;;
+        smart|iscsi|borg|samba|ldap|heimdal|lego|discovery) JOBS="${ONLY}" ;;
+        *) echo "error: --only must be smart, iscsi, borg, samba, ldap, heimdal, lego or discovery" >&2; exit 2 ;;
     esac
 fi
 
@@ -817,13 +817,12 @@ smoke_probe() {
     # samba (review-1 item-9): prove the measured minimal set, not the
     # host's default capability bundle. SYS_ADMIN is deliberately gone.
     [[ "${job}" == "samba" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN)
-    # kdc: only port 88 is privileged.
-    [[ "${job}" == "kdc" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE)
     # ldap/heimdal: only loopback 389/636 / port 88 are privileged.
     [[ "${job}" == "ldap" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE)
     [[ "${job}" == "heimdal" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE)
     # lego: DNS-01 binds nothing (outbound HTTPS only).
     [[ "${job}" == "lego" ]] && cap_args=(--cap-drop ALL)
+    [[ "${job}" == "discovery" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add NET_ADMIN)
     case "${job}" in
         smart) out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --version 2>&1)" || rc=$? ;;
         borg)  out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --version 2>&1)" || rc=$? ;;
@@ -835,10 +834,6 @@ smoke_probe() {
             # in-image keytab provisioning.
             smoke_samba_via_heimdal "${img}"
             return $?
-            ;;
-        kdc)
-            # Throwaway realm + kinit + TGT + service keytab read-back.
-            out="$("${BUILDER}" run --rm "${cap_args[@]}" -e DXP4800_KDC_SMOKE=1 "${img}" --smoke 2>&1)" || rc=$?
             ;;
         ldap)
             smoke_ldap "${img}"
@@ -853,6 +848,9 @@ smoke_probe() {
             # SAN render + P-384 + ARI + token-shape refusal.
             out="$("${BUILDER}" run --rm "${cap_args[@]}" -e DXP4800_LEGO_SMOKE=1 "${img}" --smoke 2>&1)" || rc=$?
             ;;
+        discovery)
+            out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --smoke 2>&1)" || rc=$?
+            ;;
     esac
     printf '%s\n' "${out}"
     if [[ "${rc}" -ne 0 ]]; then
@@ -864,10 +862,10 @@ smoke_probe() {
         borg:*borg*) : ;;
         iscsi:*targetcli*) : ;;
         samba:*SMOKE-OK*) : ;;
-        kdc:*SMOKE-OK*) : ;;
         ldap:*SMOKE-OK*) : ;;
         heimdal:*SMOKE-OK*) : ;;
         lego:*SMOKE-OK*) : ;;
+        discovery:*SMOKE-OK*) : ;;
         *) echo "error: smoke probe failed for ${img} (unexpected output above)" >&2; return 1 ;;
     esac
     echo "smoke OK: ${img}"
@@ -883,7 +881,7 @@ healthcheck_kept() {
     local job="$1" img="$2" inspect=""
     inspect="$("${BUILDER}" image inspect "${img}" 2>/dev/null || echo "")"
     case "${job}" in
-        smart|borg|samba|kdc|ldap|heimdal|lego)
+        smart|borg|samba|ldap|heimdal|lego|discovery)
             # explicit NONE: nothing to preserve
             echo "healthcheck: ${img} -> NONE by design (oneshot)"
             ;;
@@ -915,10 +913,10 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
             borg)  echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect borg)" ;;
             iscsi) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add DAC_OVERRIDE --cap-add SYS_ADMIN localhost/dxp4800-${job}:1 targetcli --version (expect targetcli; production caps for the lockfile)" ;;
             samba) echo "  [dry-run] pod smoke: ldap + heimdal containers provision the directory and export the keytab, samba consumes via :ro mount + KDC 127.0.0.1:88 (production distribution path; expect SMOKE-OK)" ;;
-            kdc) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE -e DXP4800_KDC_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (throwaway realm + kinit + keytab; expect SMOKE-OK)" ;;
             ldap) echo "  [dry-run] host kstash + single-container ldap smoke via on-demand heimdal image (sync + negatives + ldaps + backup; expect SMOKE-OK)" ;;
             heimdal) echo "  [dry-run] pod smoke: throwaway ldap container, heimdal --smoke provisions + rotates + drifts + keytab (expect SMOKE-OK)" ;;
             lego) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL -e DXP4800_LEGO_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (offline version + SAN + P-384 + ARI + token shape; expect SMOKE-OK)" ;;
+            discovery) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add NET_ADMIN localhost/dxp4800-${job}:1 --smoke (offline contract smoke; expect SMOKE-OK)" ;;
         esac
     done
     if [[ "${PUSH}" -eq 1 ]]; then
@@ -949,7 +947,7 @@ source "${IMG_DIR}/base-forky.pin"
 : "${DEBIAN_FORKY_IMAGE:?DEBIAN_FORKY_IMAGE missing in tools/tool-images/base-forky.pin}"
 expected_base() {
     case "$1" in
-        samba|kdc|ldap|heimdal|lego) printf '%s' "${DEBIAN_FORKY_IMAGE}" ;;
+        samba|ldap|heimdal|lego|discovery) printf '%s' "${DEBIAN_FORKY_IMAGE}" ;;
         *) printf '%s' "${DEBIAN_IMAGE}" ;;
     esac
 }

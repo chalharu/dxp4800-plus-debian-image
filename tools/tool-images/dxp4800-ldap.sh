@@ -44,7 +44,7 @@ realm="${realm:-}"
 suffix="${suffix:-}"
 server_fqdn="${server_fqdn:-}"
 alt_fqdn="${alt_fqdn:-}"
-listen="${listen:-loopback}"
+listen="${listen:-bridge}"
 tls_source="${tls_source:-site-ca}"
 LE_DIR="${DXP4800_LDAP_LE_DIR:-/tls-le/ldap}"
 
@@ -86,8 +86,8 @@ require_site() {
         [[ "${alt_fqdn}" == *.* ]] || die "alt_fqdn must be an FQDN"
     fi
     case "${listen}" in
-        loopback|lan) : ;;
-        *) die "listen must be loopback or lan (got ${listen})" ;;
+        bridge|loopback|lan) : ;;
+        *) die "listen must be bridge, loopback or lan (got ${listen})" ;;
     esac
     case "${tls_source}" in
         site-ca|letsencrypt) : ;;
@@ -126,6 +126,26 @@ assert_san_set() { # $1 = cert path; fails loud on any mismatch
         || die "leaf SAN set differs: got [${leaf_dns//$'\n'/,}] want [${want_dns//$'\n'/,}] (${cert})"
 }
 
+prepare_trust_bundle() {
+    # Alpha.16: LDAP's own ldaps read-back must verify the same way its
+    # clients do: the published CA/chain PLUS the system trust bundle
+    # (Let's Encrypt serves an intermediate chain; its root lives in the
+    # system bundle, while a site CA is self-signed in the published file).
+    # Trusting only the published file failed with tls_source=letsencrypt.
+    local bundle="${STATE_DIR}/ldap-trust-bundle.pem"
+    local tmp="${bundle}.tmp.$$"
+    [[ -s "${CA_PUB_FILE}" ]] || die "CA publish file ${CA_PUB_FILE} is missing"
+    local sysbundle="/etc/ssl/certs/ca-certificates.crt"
+    {
+        cat "${CA_PUB_FILE}"
+        printf '\n'
+        [[ -r "${sysbundle}" ]] && cat "${sysbundle}"
+    } >"${tmp}" || die "cannot build LDAP trust bundle"
+    chmod 644 "${tmp}"
+    mv -f -- "${tmp}" "${bundle}"
+    printf '%s' "${bundle}"
+}
+
 ldap_bind_urls() {
     # Declaration-selected scope: loopback binds 127.0.0.1 only
     # (fail-closed default); lan binds ldaps://0.0.0.0 (LAN) while
@@ -133,11 +153,20 @@ ldap_bind_urls() {
     # (review-2 major-1): opening 389 to the LAN would serve
     # unauthenticated plaintext binds; LAN clients must use ldaps
     # (636) only. 389 on the LAN stays refused in both modes.
-    if [[ "${listen}" == "lan" ]]; then
-        printf 'ldap://127.0.0.1:%s/ ldaps://0.0.0.0:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
-    else
-        printf 'ldap://127.0.0.1:%s/ ldaps://127.0.0.1:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
-    fi
+    case "${listen}" in
+        bridge)
+            # Alpha.16 bridge entry: the container listens on its own
+            # bridge interface; host nftables DNAT controls LAN/internal
+            # exposure (389 internal only, 636 LAN). No host-network bind.
+            printf 'ldap://0.0.0.0:%s/ ldaps://0.0.0.0:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
+            ;;
+        lan)
+            printf 'ldap://127.0.0.1:%s/ ldaps://0.0.0.0:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
+            ;;
+        *)
+            printf 'ldap://127.0.0.1:%s/ ldaps://127.0.0.1:%s/' "${LDAP_PORT}" "${LDAPS_PORT}"
+            ;;
+    esac
 }
 
 # Shell-safe secrets only (slapd.conf rootpw line cannot quote).
@@ -608,10 +637,11 @@ run_ldap() {
     # ldaps read-back over the FQDN (demand verification with hostname
     # check — the same URL the KDC binds; the Quadlet AddHost= line and
     # the pod --add-host point it at loopback). The failover name gets
-    # the same read-back when declared. Trust the published site CA
-    # (never fall back to system roots for the site-generated CA).
+    # the same read-back when declared. Trust the same anchor as clients:
+    # published CA/chain + system root bundle (LE chain needs the root).
     export LDAPCONF="${STATE_DIR}/ldap.conf"
-    printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${CA_PUB_FILE}" >"${LDAPCONF}"
+    _trust_bundle="$(prepare_trust_bundle)"
+    printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${_trust_bundle}" >"${LDAPCONF}"
     chmod 644 "${LDAPCONF}"
     ldap_wait "ldaps://${server_fqdn}:${LDAPS_PORT}/"
     if [[ -n "${alt_fqdn}" && "${alt_fqdn}" != "${server_fqdn}" ]]; then
@@ -992,7 +1022,8 @@ EOF
     log "smoke: empty secrets refused loud"
     # ldaps read-back with demand verification (the KDC's bind path).
     export LDAPCONF="${tmp}/ldap.conf"
-    printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${CA_PUB_FILE}" >"${LDAPCONF}"
+    _trust_bundle="$(prepare_trust_bundle)"
+    printf 'TLS_CACERT %s\nTLS_REQCERT demand\n' "${_trust_bundle}" >"${LDAPCONF}"
     ldap_wait "ldaps://${server_fqdn}:${LDAPS_PORT}/"
     log "smoke: ldaps demand-verified bind proven"
     # TLS-source negative: letsencrypt mode with no LE bundle must

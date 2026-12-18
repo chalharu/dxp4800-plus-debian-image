@@ -28,6 +28,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 1729 -g disk -d /nonexistent -s /usr/sbin/nologin smartmon
 # numeric uid: resolvable by the host, same identity as smartmon
+# Contract bundle (alpha.16 contract separation): the host reads this
+# from the digest-pinned image and generates units without hardcoding apps.
+COPY dxp4800-smart.app.yaml /app-contract/app.yaml
+
 USER 1729
 HEALTHCHECK NONE
 ENTRYPOINT ["smartctl"]

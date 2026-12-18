@@ -7,6 +7,8 @@
 # monotonic | known | fetch-default; @-templates keep their @. name)
 
 dxp4800-led.timer: static
+dxp4800-notify-deliver.timer: static
+dxp4800-site-converge-periodic.timer: static
 monthly-report.timer: static
 zfs-snapshot-daily.timer: static
 zfs-snapshot-hourly.timer: static

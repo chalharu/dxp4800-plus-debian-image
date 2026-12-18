@@ -75,7 +75,7 @@ apps:
     image: ghcr.io/chalharu/dxp4800-smart@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: true
     # No params: devices/network/caps are declaration-fixed; thresholds
-    # live under maintenance.smart.
+    # live under maintenance.disk.
   - name: iscsi
     image: ghcr.io/chalharu/dxp4800-iscsi@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: true
@@ -103,7 +103,6 @@ apps:
       suffix: dc=home,dc=arpa
       server_fqdn: nas.home.arpa
       alt_fqdn: ldap.home.arpa
-      listen: loopback
       tls_source: site-ca
       state_host_path: /mnt/tank/appdata/ldap
       ca_host_dir: /mnt/tank/appdata/ldap-ca
@@ -134,15 +133,6 @@ apps:
       state_host_path: /mnt/tank/appdata/lego
       output_host_dir: /mnt/tank/appdata/tls-le
     secrets_ref: secrets/lego.sops.yaml
-  - name: kdc
-    image: ghcr.io/chalharu/dxp4800-kdc@sha256:0000000000000000000000000000000000000000000000000000000000000000
-    enabled: false
-    params:
-      realm: HOME.ARPA
-      server_fqdn: nas.home.arpa
-      state_host_path: /mnt/tank/appdata/krb5kdc
-      keytab_host_dir: /mnt/tank/appdata/krb5
-    secrets_ref: secrets/samba.sops.yaml
   - name: samba
     image: ghcr.io/chalharu/dxp4800-samba@sha256:0000000000000000000000000000000000000000000000000000000000000000
     enabled: false
@@ -168,7 +158,7 @@ apps:
     secrets_ref: secrets/samba.sops.yaml
 maintenance:
   # Absorbs maintenance.conf (all items).
-  smart:
+  disk:
     on_calendar: daily
     on_boot: true
     # Alert when ANY of these is >= 1 (a single pending/reallocated sector

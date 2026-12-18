@@ -10,6 +10,7 @@
 # validation (the schema reads this flag), so the stub can never converge
 # onto a placeholder image. Flip to true only together with a real image,
 # model and params.
+contract_schema: 1
 app: versitygw
 version: 0.0.0-p0
 image: ghcr.io/chalharu/dxp4800-versitygw:0.0.0-p0
@@ -20,8 +21,8 @@ model: service
 user: 1732
 capabilities_max: []
 network:
-  allow: [host]
-  default: host
+  allow: [host, bridge]
+  default: bridge
 devices:
   patterns: []
 volumes: []
@@ -33,3 +34,9 @@ smoke:
 healthcheck: none
 privileges: []
 scan_waivers: []
+
+secrets:
+  file: versitygw.env
+environment_file: /run/dxp4800/secrets/versitygw.env
+host_paths: []
+required_datasets: []

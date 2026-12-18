@@ -73,7 +73,7 @@ fn base_doc() -> Value {
             }
         ],
         "maintenance": {
-            "smart": {
+            "disk": {
                 "on_calendar": "daily",
                 "on_boot": true,
                 "warn_pending": 16,
@@ -1525,7 +1525,7 @@ fn nudge_timer_probe_unexpected_rc_is_loud() {
     // rc 3 skips for non-static timers while static timers stay active.
     write_stub(
         &shaky,
-        "if [[ \"$1\" == \"is-active\" ]]; then\n  case \"$3\" in\n    dxp4800-led.timer|monthly-report.timer|zfs-snapshot-*.timer) exit 0;;\n    *) exit 3;;\n  esac\nfi\nexit 0\n",
+        "if [[ \"$1\" == \"is-active\" ]]; then\n  case \"$3\" in\n    dxp4800-led.timer|dxp4800-notify-deliver.timer|dxp4800-site-converge-periodic.timer|monthly-report.timer|zfs-snapshot-*.timer) exit 0;;\n    *) exit 3;;\n  esac\nfi\nexit 0\n",
     );
     let mut receipt = empty_receipt();
     conv::tz_nudge_consumers(&paths, &mut receipt, "Asia/Tokyo", false, None)
@@ -4771,7 +4771,7 @@ fn samba_renders_smb_conf() {
             .join("quadlets/dxp4800-app-samba.container"),
     )
     .unwrap();
-    assert!(quad.contains("Network=host"), "{quad}");
+    assert!(quad.contains("Network=dxp4800-net:ip=10.89."), "{quad}");
     assert!(quad.contains("HostName=nas\n"), "{quad}");
     assert!(
         quad.contains("Volume=/mnt/tank/appdata/samba:/var/lib/samba:z"),
@@ -4787,14 +4787,13 @@ fn samba_renders_smb_conf() {
         quad.contains("Volume=/run/dxp4800/secrets/samba.env:/run/secrets/samba.env:ro"),
         "{quad}"
     );
-    assert!(quad.contains("AddCapability=NET_ADMIN"), "{quad}");
     // Least privilege is production-effective: every service quadlet drops
     // the whole default set first and re-adds only the declared maximum.
     // DAC_OVERRIDE is granted (review-7: root with a dropped DAC_OVERRIDE
     // cannot read the 0600 KDC-owned samba.env — the pod smoke proved it);
     // the rest stay denied.
     assert!(quad.contains("DropCapability=ALL"), "{quad}");
-    for denied in ["NET_RAW", "SYS_ADMIN", "SYS_PTRACE", "FOWNER"] {
+    for denied in ["NET_RAW", "NET_ADMIN", "SYS_ADMIN", "SYS_PTRACE", "FOWNER"] {
         assert!(
             !quad.contains(&format!("AddCapability={denied}")),
             "{denied} must not be added to samba:\n{quad}"
@@ -4813,7 +4812,6 @@ fn samba_renders_smb_conf() {
         vec![
             "CHOWN",
             "DAC_OVERRIDE",
-            "NET_ADMIN",
             "NET_BIND_SERVICE",
             "SETGID",
             "SETUID"
@@ -5263,91 +5261,6 @@ fn secret_ownership_correct_or_loud() {
     }
 }
 
-#[test]
-fn kdc_alone_renders_shared_samba_env() {
-    // Review7 item-4: a lone KDC (samba disabled) renders the SHARED
-    // samba.env — never a kdc.env — and refuses loud without the samba
-    // secrets_ref. Root asserts the real file (owner 1733, mode 0600, no
-    // kdc.env); non-root asserts the loud ownership refusal (which proves
-    // the render passed the kdc validation first).
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let fx = Fixture::new();
-    let mut doc = base_doc();
-    doc["apps"].as_array_mut().unwrap().push(json!({
-        "name": "kdc",
-        "image": format!("ghcr.io/chalharu/dxp4800-kdc@sha256:{}", DIGEST_B),
-        "enabled": true,
-        "params": {
-            "realm": "HOME.ARPA",
-            "server_fqdn": "nas.home.arpa",
-            "state_host_path": "/mnt/tank/appdata/krb5kdc",
-            "keytab_host_dir": "/mnt/tank/appdata/krb5"
-        },
-        "secrets_ref": "secrets/samba.sops.yaml"
-    }));
-    std::fs::write(fx.user.join("secrets/samba.sops.yaml"), "ENC[DUMMY]\n").unwrap();
-    let config = fx.write_config(&doc);
-    let euid_root = std::process::Command::new("id")
-        .arg("-u")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
-        .unwrap_or(false);
-    if euid_root {
-        let (code, stdout, stderr) = fx.run_converge(&config, &[]);
-        assert_eq!(code, 0, "{stdout}{stderr}");
-        let gen_dir: PathBuf = std::fs::read_link(fx.system.join("current")).unwrap();
-        let base = fx.system.join(&gen_dir);
-        assert!(
-            !base.join("secrets/kdc.env").is_file(),
-            "the KDC must never own a kdc.env"
-        );
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::metadata(base.join("secrets/samba.env")).unwrap();
-        assert_eq!(m.uid(), 1733, "shared samba.env is owned by the KDC uid");
-        assert_eq!(m.mode() & 0o777, 0o600, "shared samba.env mode stays 0600");
-    } else {
-        let (code, stdout, stderr) = fx.run_converge(&config, &[]);
-        assert_ne!(code, 0, "non-root staging must fail loud: {stdout}{stderr}");
-        let body = format!("{stdout}{stderr}");
-        assert!(
-            body.contains("chown") && body.contains("1733"),
-            "refusal must name the failed chown and the KDC uid (render passed kdc validation): {body}"
-        );
-    }
-}
-
-#[test]
-fn kdc_without_secrets_ref_fails_loud() {
-    // Review7 item-4: a KDC with no account material must fail loud here,
-    // never start a realm with zero principals. Hermetic for every uid
-    // (no staging is reached).
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let fx = Fixture::new();
-    let mut doc = base_doc();
-    doc["apps"].as_array_mut().unwrap().push(json!({
-        "name": "kdc",
-        "image": format!("ghcr.io/chalharu/dxp4800-kdc@sha256:{}", DIGEST_B),
-        "enabled": true,
-        "params": {
-            "realm": "HOME.ARPA",
-            "server_fqdn": "nas.home.arpa",
-            "state_host_path": "/mnt/tank/appdata/krb5kdc",
-            "keytab_host_dir": "/mnt/tank/appdata/krb5"
-        }
-    }));
-    let config = fx.write_config(&doc);
-    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
-    assert_ne!(
-        code, 0,
-        "kdc without account material must fail loud: {stdout}{stderr}"
-    );
-    let body = format!("{stdout}{stderr}");
-    assert!(
-        body.contains("secrets/samba.env"),
-        "refusal must name the missing shared secret: {body}"
-    );
-}
-
 /// Review7 item-1 helper: a hermetic fixture whose update-slot entrypoint
 /// forwards converge's environment untouched into the REAL
 /// updater/update.sh (whole file, real mode, storage layer stubbed) and
@@ -5470,27 +5383,16 @@ fn hostname_single_chain_converge_to_slot() {
 
 #[test]
 fn samba_secret_is_owned_by_kdc_uid() {
-    // Review6 item-3: the generated samba.env must be readable by the KDC
-    // uid 1733 (non-root). The ownership table is the contract; the file
-    // mode stays 0600 and root (samba) still reads it.
-    let uid = dxp4800_site::generate::APP_SECRET_UID
-        .iter()
-        .find(|(name, _)| *name == "samba")
-        .map(|(_, uid)| *uid);
+    let decl = dxp4800_site::app_contract::load_declaration("samba").unwrap();
+    let uid = decl.pointer("/secrets/uid").and_then(Value::as_u64);
     assert_eq!(uid, Some(1733), "samba secret must be owned by the KDC uid");
 }
 
 #[test]
 fn ldap_heimdal_secrets_owned_by_service_uids() {
-    // The auth trio renders one owned copy each (per-uid 0600): ldap
-    // reads ldap.env as 1734, heimdal reads heimdal.env as 1735. The
-    // ownership table is the contract (no root-only staging needed to
-    // assert it).
     for (name, want) in [("samba", 1733), ("ldap", 1734), ("heimdal", 1735)] {
-        let uid = dxp4800_site::generate::APP_SECRET_UID
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, u)| *u);
+        let decl = dxp4800_site::app_contract::load_declaration(name).unwrap();
+        let uid = decl.pointer("/secrets/uid").and_then(Value::as_u64);
         assert_eq!(uid, Some(want), "{name} secret must be owned by uid {want}");
     }
 }
@@ -5940,7 +5842,7 @@ fn timer_probe_rc4_skips() {
     let shaky = fx.bin.join("systemctl-rc4");
     write_stub(
         &shaky,
-        "if [[ \"$1\" == \"is-active\" ]]; then\n  case \"$3\" in\n    dxp4800-led.timer|monthly-report.timer|zfs-snapshot-*.timer) exit 0;;\n    *) exit 4;;\n  esac\nfi\nexit 0\n",
+        "if [[ \"$1\" == \"is-active\" ]]; then\n  case \"$3\" in\n    dxp4800-led.timer|dxp4800-notify-deliver.timer|dxp4800-site-converge-periodic.timer|monthly-report.timer|zfs-snapshot-*.timer) exit 0;;\n    *) exit 4;;\n  esac\nfi\nexit 0\n",
     );
     let paths = helper_paths(&fx, &shaky, &fx.bin.join("timedatectl"));
     // rc 4 (no such unit) skips like rc 3 for non-static timers.
@@ -6104,8 +6006,9 @@ fn ldap_heimdal_render_quadlets_and_requires_mounts() {
     // writing /etc/hosts as non-root).
     for (app, quad) in [("ldap", &ldap), ("heimdal", &heimdal)] {
         assert!(
-            quad.contains("AddHost=nas.home.arpa:127.0.0.1"),
-            "{app} must pin the FQDN to loopback:\n{quad}"
+            quad.contains("AddHost=nas.home.arpa:10.89.0.10")
+                || quad.contains("AddHost=nas.home.arpa:10.89.0.20"),
+            "{app} must pin the FQDN to the internal VIP:\n{quad}"
         );
         assert!(
             !quad.contains("Hosts="),
@@ -6182,7 +6085,6 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
         "iscsi",
         "borg",
         "samba",
-        "kdc",
         "ldap",
         "heimdal",
         "lego",
@@ -6211,11 +6113,11 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
             "ldap" => expected_hosts.push((
                 name,
                 vec![
-                    "--add-host nas.home.arpa:127.0.0.1",
-                    "--add-host ldap.home.arpa:127.0.0.1",
+                    "--add-host nas.home.arpa:10.89.0.10",
+                    "--add-host ldap.home.arpa:10.89.0.10",
                 ],
             )),
-            "heimdal" => expected_hosts.push((name, vec!["--add-host nas.home.arpa:127.0.0.1"])),
+            "heimdal" => expected_hosts.push((name, vec!["--add-host nas.home.arpa:10.89.0.20"])),
             _ => {}
         }
     }

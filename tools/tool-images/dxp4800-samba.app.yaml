@@ -13,8 +13,11 @@
 # read-only and refuses to start if the keytab is missing (start/enable
 # the KDC first).
 #
-# Discovery (avahi mDNS/Finder + wsdd2 WS-Discovery/Windows) is part of
-# this image; Time Machine rides the same SMB shares with the fruit VFS.
+# Time Machine rides the same SMB shares with the fruit VFS. Discovery
+# (mDNS/WS-Discovery) is a separate host-network app generated from the
+# contract `discovery` declarations (alpha.16); this image carries no
+# avahi/wsdd2 and no NET_ADMIN.
+contract_schema: 1
 app: samba
 version: 4.25.3-p2
 image: ghcr.io/chalharu/dxp4800-samba:4.25.3-p2
@@ -35,10 +38,10 @@ user: 0
 # smoke failed loud without it — root with a dropped DAC_OVERRIDE cannot
 # read 1733-owned 0600), NET_ADMIN for wsdd2 multicast. SYS_ADMIN/NET_RAW/FOWNER were
 # dropped and Kerberos login + fruit/streams_xattr read-write still passed.
-capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE, NET_ADMIN]
+capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE]
 network:
-  allow: [host]
-  default: host
+  allow: [host, bridge]
+  default: bridge
 devices:
   patterns: []
 volumes:
@@ -180,8 +183,6 @@ privileges:
     reason: groupadd/useradd reconcile dynamic accounts at startup (measured - /etc/gshadow fails without it)
   - grant: capability DAC_OVERRIDE
     reason: read the 0600 KDC-owned samba.env (measured - pod smoke fails loud without it)
-  - grant: capability NET_ADMIN
-    reason: wsdd2 multicast discovery only; SMB/Kerberos work without it
   - grant: the state volume holds passdb/tdbsam
     reason: account data; 0700 on the host, backed up like other app data
 scan_waivers:
@@ -194,3 +195,56 @@ scan_waivers:
   # next base-pin bump; forky still 1:4.20.4-1 vulnerable, fixed in sid).
   - rule: CVE-2026-150246
     reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."
+
+secrets:
+  file: samba.env
+  uid: 1733
+  keys: [LDAP_READ_PASS]
+  forbidden_prefixes: [ACCOUNT_, UID_, GROUP_, GROUPS_]
+  require_keys: true
+requires_mounts_for: [public_host_path, private_host_path, tm_host_path, state_host_path, keytab_host_dir, ca_host_dir]
+quadlet:
+  hostname_from: server_fqdn
+  hostname_short: true
+requires_match:
+  - {app: ldap, param: realm}
+  - {app: heimdal, param: realm}
+notify_on_param:
+  param: ntlm_auth
+  when: ntlmv2-only
+  disabled: disabled
+  subject: "dxp4800 NTLM enabled (opt-in; Kerberos remains primary)"
+  event: "NTLM opt-in active"
+  note: "NTLM enabled (ntlm_auth={value} opt-in; Kerberos remains primary)"
+templates:
+  - source: shares.conf.tmpl
+    dest: samba/dxp4800-shares.conf
+    vars:
+      SMB_PUBLIC_PATH: {param: public_guest_path}
+      SMB_PUBLIC_USERS: {prefix: "@", param: public_group}
+      SMB_PRIVATE_PATH: {param: private_guest_path}
+      SMB_TM_PATH: {param: tm_guest_path}
+      SMB_TM_USER: {param: tm_user}
+      SMB_TM_MAX_SIZE: {param: tm_max_size}
+host_paths:
+  - {param: state_host_path, uid: 0, gid: 0, mode: "0700"}
+  - {param: ca_host_dir, uid: 1734, gid: 1735, mode: "0750"}
+required_datasets:
+  [tank/share, tank/private, tank/timemachine, tank/appdata/samba,
+   tank/appdata/krb5, tank/appdata/ldap-ca]
+data_dependencies: [ldap, heimdal]
+entry:
+  vip: 10.89.0.30
+  ip_octet: 30
+  switch: ctdb
+  ports:
+    - {proto: tcp, port: 139, scope: lan}
+    - {proto: tcp, port: 445, scope: lan}
+  probe:
+    kind: command
+    host_param: server_fqdn
+    port: 445
+    command: "timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}'"
+advertise:
+  mdns: {service: _smb._tcp, port: 445, param: server_fqdn}
+  wsdd: {port: 445, param: server_fqdn}

@@ -29,6 +29,7 @@
 # kpasswdd (464) are NOT started: administration is kadmin local-only
 # (master key + LDAP) and passwords change via LDAP. The smoke proves
 # both ports stay closed.
+contract_schema: 1
 app: heimdal
 version: 7.8-p1
 image: ghcr.io/chalharu/dxp4800-heimdal:7.8-p1
@@ -45,8 +46,8 @@ user: 1735
 # Only the KDC port is privileged; no NET_ADMIN/SYS_ADMIN.
 capabilities_max: [NET_BIND_SERVICE]
 network:
-  allow: [host]
-  default: host
+  allow: [host, bridge]
+  default: bridge
 devices:
   patterns: []
 volumes:
@@ -135,3 +136,39 @@ scan_waivers:
   # next base-pin bump; forky still 1:4.20.4-1 vulnerable, fixed in sid).
   - rule: CVE-2026-150246
     reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."
+
+secrets:
+  file: heimdal.env
+  uid: 1735
+  keys: [LDAP_ADMIN_PASS]
+  forbidden_prefixes: [ACCOUNT_, UID_, GROUP_, GROUPS_]
+  require_keys: true
+  required: true
+requires_mounts_for: [state_host_path, keytab_host_dir, ca_host_dir]
+quadlet:
+  add_hosts_from: [server_fqdn]
+requires_match:
+  - {app: ldap, param: realm}
+  - {app: ldap, param: suffix}
+  - {app: samba, param: realm}
+conflicts: [kdc]
+host_paths:
+  - {param: state_host_path, uid: 1735, gid: 1734, mode: "0750"}
+  - {param: keytab_host_dir, uid: 1735, gid: 1735, mode: "0700"}
+  - {param: ca_host_dir, uid: 1734, gid: 1735, mode: "0750"}
+required_datasets: [tank/appdata/heimdal, tank/appdata/krb5, tank/appdata/ldap-ca]
+data_dependencies: [ldap]
+entry:
+  vip: 10.89.0.20
+  ip_octet: 20
+  switch: single-writer
+  ports:
+    - {proto: tcp, port: 88, scope: lan}
+    - {proto: udp, port: 88, scope: lan}
+  probe:
+    kind: command
+    host_param: server_fqdn
+    port: 88
+    command: >-
+      KRB5CCNAME=/tmp/dxp4800-probe.ccache kinit -k -t /keytab/nas.keytab
+      'cifs/{server_fqdn}@{realm}' >/dev/null 2>&1

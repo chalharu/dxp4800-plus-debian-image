@@ -106,8 +106,9 @@ touch "${DXP4800_USR_LIB}/systemd/system/dxp4800-smart-collect.service"
 "${GENERATOR}" "${NORMAL}" || fail "generator exit"
 [[ -L "${NORMAL}/timers.target.wants/dxp4800-smart-collect.timer" ]] || fail "gen: timer want"
 [[ -L "${NORMAL}/multi-user.target.wants/dxp4800-smart-collect.service" ]] || fail "gen: boot-want"
-[[ -L "${NORMAL}/default.target.wants/dxp4800-app-iscsi.service" ]] || fail "gen: quadlet want"
-[[ "$(readlink "${NORMAL}/default.target.wants/dxp4800-app-iscsi.service")" == "/run/systemd/system/dxp4800-app-iscsi.service" ]] || fail "gen: quadlet want target"
+# Alpha.16: converge owns app startup; the generator stages the quadlet
+# definition but must NOT auto-enable it via default.target.wants.
+[[ ! -e "${NORMAL}/default.target.wants/dxp4800-app-iscsi.service" ]] || fail "gen: quadlet must not auto-start"
 [[ -L "${TMP}/containers/dxp4800-app-iscsi.container" ]] || fail "gen: quadlet source"
 
 # 3. last-good fallback when current dangles

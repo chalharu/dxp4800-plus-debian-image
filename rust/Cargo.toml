@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "dxp4800-core",
   "dxp4800-outbox",
+  "dxp4800-queue",
   "dxp4800-gate",
   "dxp4800-notify",
   "dxp4800-site",

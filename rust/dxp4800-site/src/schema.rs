@@ -13,23 +13,15 @@ use std::collections::HashSet;
 
 pub const SCHEMA_VERSION: u64 = 1;
 
-pub const KNOWN_APPS: &[&str] = &[
-    "smart",
-    "iscsi",
-    "borg",
-    "samba",
-    "kdc",
-    "versitygw",
-    "ldap",
-    "heimdal",
-    "lego",
-];
-pub const KNOWN_NETWORKS: &[&str] = &["none", "host", "pasta"];
+pub const KNOWN_NETWORKS: &[&str] = &["none", "host", "pasta", "bridge"];
 pub const ZERO_DIGEST: &str =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
 fn hostname_re() -> Regex {
     Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$").unwrap()
+}
+fn app_name_re() -> Regex {
+    Regex::new(r"^[a-z][a-z0-9_-]{0,31}$").unwrap()
 }
 fn user_re() -> Regex {
     Regex::new(r"^[a-z_][a-z0-9_-]{0,31}$").unwrap()
@@ -278,7 +270,33 @@ pub fn parse_ip_interface(s: &str) -> Option<(std::net::IpAddr, u8)> {
     Some((ip, bits))
 }
 
-fn validate_apps(apps: &Value, errors: &mut Vec<String>) {
+fn effective_param(contract: &Value, app: &Value, key: &str) -> Option<Value> {
+    if let Some(v) = app
+        .get("params")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(key))
+    {
+        return Some(v.clone());
+    }
+    super::app_contract::declared_param(contract, key)
+        .and_then(|entry| entry.get("default"))
+        .cloned()
+}
+
+fn enabled_app<'a>(apps: &'a Value, name: &str) -> Option<&'a Value> {
+    apps.as_array()?.iter().find(|a| {
+        a.get("name").and_then(Value::as_str) == Some(name)
+            && a.get("enabled") == Some(&Value::Bool(true))
+    })
+}
+
+fn validate_apps_with_store(
+    apps: &Value,
+    store: &super::app_contract::ContractStore,
+    errors: &mut Vec<String>,
+    collect_app_errors: bool,
+    app_errors: &mut Vec<String>,
+) {
     let list = match apps {
         Value::Array(l) => l,
         _ => {
@@ -286,7 +304,9 @@ fn validate_apps(apps: &Value, errors: &mut Vec<String>) {
             return;
         }
     };
-    let mut seen: HashSet<&str> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    // Per-app resolved contracts for generic cross-app checks.
+    let mut resolved: Vec<(String, Value, Value)> = Vec::new();
     for (index, app) in list.iter().enumerate() {
         let wh = format!("apps[{index}]");
         let map = match app {
@@ -309,29 +329,20 @@ fn validate_apps(apps: &Value, errors: &mut Vec<String>) {
         }
         let name = map.get("name").and_then(Value::as_str);
         match name {
-            Some(n) if KNOWN_APPS.contains(&n) => {
-                if !seen.insert(n) {
+            Some(n) if app_name_re().is_match(n) => {
+                if !seen.insert(n.to_string()) {
                     errors.push(format!("{wh}.name: duplicate app {n:?}"));
                 }
             }
-            _ => errors.push(format!("{wh}.name: must be one of {KNOWN_APPS:?}")),
+            _ => errors.push(format!(
+                "{wh}.name: must be a lowercase app name (contract-supplied, no hardcoded list)"
+            )),
         }
-        match map.get("image") {
-            Some(Value::String(image)) if digest_re().is_match(image) => {
-                if is_zero_digest(image) {
-                    if map.get("enabled") == Some(&Value::Bool(true)) {
-                        errors.push(format!("{wh}.image: placeholder digest is not deployable"));
-                    }
-                } else if let Some(n) = name
-                    && KNOWN_APPS.contains(&n)
-                    && let Ok(want) = super::app_contract::expected_image_repo(n)
-                {
-                    let have = image.split('@').next().unwrap_or("");
-                    if have != want {
-                        errors.push(format!(
-                                    "{wh}.image: repo must be {want} (declaration-fixed; only the digest is site-settable)"
-                                ));
-                    }
+        let image = map.get("image").and_then(Value::as_str);
+        match image {
+            Some(img) if digest_re().is_match(img) => {
+                if is_zero_digest(img) && map.get("enabled") == Some(&Value::Bool(true)) {
+                    errors.push(format!("{wh}.image: placeholder digest is not deployable"));
                 }
             }
             _ => errors.push(format!(
@@ -342,117 +353,188 @@ fn validate_apps(apps: &Value, errors: &mut Vec<String>) {
             Some(Value::Bool(_)) => {}
             _ => errors.push(format!("{wh}.enabled: must be a boolean")),
         }
-        if map.get("enabled") == Some(&Value::Bool(true))
-            && let Some(n) = name
-            && KNOWN_APPS.contains(&n)
-            && let Ok(decl) = super::app_contract::load_declaration(n)
-            && decl.get("enableable") == Some(&Value::Bool(false))
-        {
-            errors.push(format!("{wh}.enabled: {n} is a stub and cannot be enabled"));
-        }
+        // Resolve the image contract (production: digest-pinned image;
+        // repo checkout/tests: tools/tool-images). Unknown apps are now
+        // defined solely by the contract inside the image.
+        let mut app_contract: Option<Value> = None;
         if let Some(n) = name
-            && KNOWN_APPS.contains(&n)
+            && app_name_re().is_match(n)
         {
-            // `params = app.get("params", {}) or {}`: falsy values
-            // (null/false/0/""/[]/{}) all mean "no params".
-            let params = match map.get("params") {
-                Some(v) if !is_falsy(v) => v.clone(),
-                _ => Value::Object(Default::default()),
-            };
-            for problem in super::app_contract::validate_site_params(n, &params) {
-                errors.push(format!("{wh}.{problem}"));
-            }
-        }
-        if let Some(secrets_ref) = map.get("secrets_ref") {
-            match secrets_ref {
-                Value::String(s) if s.ends_with(".sops.yaml") => {
-                    if !s.starts_with("secrets/") {
+            let img = image.unwrap_or("");
+            let placeholder = is_zero_digest(img);
+            match store.resolve(n, img) {
+                Ok(c) => {
+                    if !placeholder
+                        && let Ok(want) =
+                            super::app_contract::expected_image_repo_from_contract(&c.decl)
+                    {
+                        let have = img.split('@').next().unwrap_or("");
+                        if have != want {
+                            errors.push(format!(
+                                "{wh}.image: repo must be {want} (contract-determined; only the digest is site-settable)"
+                            ));
+                        }
+                    }
+                    if map.get("enabled") == Some(&Value::Bool(true))
+                        && c.decl.get("enableable") == Some(&Value::Bool(false))
+                    {
+                        errors.push(format!("{wh}.enabled: {n} is a stub and cannot be enabled"));
+                    }
+                    let params = match map.get("params") {
+                        Some(v) if !is_falsy(v) => v.clone(),
+                        _ => Value::Object(Default::default()),
+                    };
+                    for problem in
+                        super::app_contract::validate_params_with_contract(n, &c.decl, &params)
+                    {
+                        errors.push(format!("{wh}.{problem}"));
+                    }
+                    if map.get("secrets_ref").is_some() && c.decl.get("secrets").is_none() {
                         errors.push(format!(
-                            "{wh}.secrets_ref: must live directly under secrets/"
+                            "{wh}.secrets_ref: {n} takes no secrets (contract has no secrets block)"
                         ));
-                    } else if s["secrets/".len()..].contains('/') {
-                        errors.push(format!(
-                            "{wh}.secrets_ref: no subdirectories (fetch allowlist)"
-                        ));
-                    } else {
-                        rel_path(secrets_ref, &format!("{wh}.secrets_ref"), errors);
+                    }
+                    if let Some(secrets_ref) = map.get("secrets_ref") {
+                        match secrets_ref {
+                            Value::String(s) if s.ends_with(".sops.yaml") => {
+                                if !s.starts_with("secrets/") {
+                                    errors.push(format!(
+                                        "{wh}.secrets_ref: must live directly under secrets/"
+                                    ));
+                                } else if s["secrets/".len()..].contains('/') {
+                                    errors.push(format!(
+                                        "{wh}.secrets_ref: no subdirectories (fetch allowlist)"
+                                    ));
+                                } else {
+                                    rel_path(secrets_ref, &format!("{wh}.secrets_ref"), errors);
+                                }
+                            }
+                            _ => errors
+                                .push(format!("{wh}.secrets_ref: must be a *.sops.yaml reference")),
+                        }
+                    }
+                    resolved.push((n.to_string(), app.clone(), c.decl.clone()));
+                    app_contract = Some(c.decl);
+                }
+                Err(e) => {
+                    // Per-app contract failures are loud but do not block
+                    // other apps during converge; strict validation keeps
+                    // them as errors. Disabled apps without an image need
+                    // no contract.
+                    if map.get("enabled") == Some(&Value::Bool(true)) {
+                        if collect_app_errors {
+                            app_errors.push(format!("app {n}: contract: {e}"));
+                        } else {
+                            errors.push(format!("{wh}: contract: {e}"));
+                        }
+                    } else if !placeholder && !collect_app_errors {
+                        errors.push(format!("{wh}: contract: {e}"));
                     }
                 }
-                _ => errors.push(format!("{wh}.secrets_ref: must be a *.sops.yaml reference")),
             }
-            if name == Some("smart") {
-                errors.push(format!("{wh}.secrets_ref: smart takes no secrets (thresholds live under maintenance.smart)"));
+        }
+        let _ = app_contract;
+    }
+    // Generic contract-driven cross-app coherence (requires_match and
+    // conflicts): no app names are hardcoded in the site engine.
+    let mut cross: Vec<String> = Vec::new();
+    for (app_name, app_doc, contract) in &resolved {
+        if app_doc.get("enabled") != Some(&Value::Bool(true)) {
+            continue;
+        }
+        if let Some(reqs) = contract.get("requires_match").and_then(Value::as_array) {
+            for req in reqs {
+                let other_name = req.get("app").and_then(Value::as_str).unwrap_or("");
+                let param = req.get("param").and_then(Value::as_str).unwrap_or("");
+                if other_name.is_empty() || param.is_empty() {
+                    continue;
+                }
+                let Some(other_doc) = enabled_app(apps, other_name) else {
+                    continue;
+                };
+                let Some((_, _, other_contract)) =
+                    resolved.iter().find(|(n, _, _)| n == other_name)
+                else {
+                    continue;
+                };
+                let a = effective_param(contract, app_doc, param);
+                let b = effective_param(other_contract, other_doc, param);
+                if let (Some(a), Some(b)) = (a, b)
+                    && a != b
+                {
+                    let msg = format!(
+                        "apps: {param} mismatch ({app_name}.{param}={a} vs {other_name}.{param}={b}; contract requires_match)"
+                    );
+                    if !cross.contains(&msg) {
+                        cross.push(msg);
+                    }
+                }
+            }
+        }
+        if let Some(conflicts) = contract.get("conflicts").and_then(Value::as_array) {
+            for c in conflicts {
+                if let Some(other) = c.as_str()
+                    && enabled_app(apps, other).is_some()
+                {
+                    cross.push(format!(
+                        "apps: {app_name} conflicts with {other} (contract conflicts)"
+                    ));
+                }
             }
         }
     }
-    // Cross-app identity coherence (fail closed at converge, not at 3am
-    // with a realm/suffix split-brain): the auth trio must agree on the
-    // realm, and ldap/heimdal must share the directory suffix.
-    {
-        let enabled_param = |app: &str, key: &str| -> Option<String> {
-            list.iter()
-                .filter_map(|a| a.as_object())
-                .find(|m| {
-                    m.get("name").and_then(Value::as_str) == Some(app)
-                        && m.get("enabled") == Some(&Value::Bool(true))
-                })
-                .and_then(|m| m.get("params"))
-                .and_then(|p| p.get(key))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        };
-        let realms: Vec<(&str, Option<String>)> = ["ldap", "heimdal", "samba"]
-            .iter()
-            .map(|a| (*a, enabled_param(a, "realm")))
-            .collect();
-        let present: Vec<(&str, String)> = realms
-            .iter()
-            .filter_map(|(a, r)| r.clone().map(|v| (*a, v)))
-            .collect();
-        for w in present.windows(2) {
-            if w[0].1 != w[1].1 {
-                errors.push(format!(
-                    "apps: realm mismatch ({}={:?} vs {}={:?}; the auth trio must share one realm)",
-                    w[0].0, w[0].1, w[1].0, w[1].1
-                ));
-            }
-        }
-        match (enabled_param("ldap", "suffix"), enabled_param("heimdal", "suffix")) {
-            (Some(l), Some(h)) if l != h => errors.push(format!(
-                "apps: suffix mismatch (ldap={l:?} vs heimdal={h:?}; directory and KDC must share one suffix)"
-            )),
-            _ => {}
-        }
-        // MIT kdc is legacy (alpha.15.1): it must never serve
-        // alongside the Heimdal KDC (split-brain realm). New
-        // deployments use heimdal; alpha.16 removes the kdc app.
-        let kdc_on = list.iter().filter_map(|a| a.as_object()).any(|m| {
-            m.get("name").and_then(Value::as_str) == Some("kdc")
-                && m.get("enabled") == Some(&Value::Bool(true))
-        });
-        let heimdal_on = list.iter().filter_map(|a| a.as_object()).any(|m| {
-            m.get("name").and_then(Value::as_str) == Some("heimdal")
-                && m.get("enabled") == Some(&Value::Bool(true))
-        });
-        if kdc_on && heimdal_on {
-            errors.push(
-                "apps: kdc (MIT legacy) must not be enabled together with heimdal (split-brain realm; use heimdal, removal in alpha.16)"
-                    .to_string(),
-            );
+    for e in cross {
+        if !errors.contains(&e) {
+            errors.push(e);
         }
     }
+}
+
+#[allow(dead_code)]
+fn validate_apps(apps: &Value, errors: &mut Vec<String>) {
+    let store = super::app_contract::ContractStore::default();
+    let mut app_errors = Vec::new();
+    validate_apps_with_store(apps, &store, errors, false, &mut app_errors);
 }
 
 fn is_zero_digest(image: &str) -> bool {
     image.contains(&ZERO_DIGEST["sha256:".len()..])
 }
 
-/// Validate a decoded site document. Returns error strings (empty = OK).
+/// Validate a decoded site document (default contract resolver).
 pub fn validate(data: &Value) -> Vec<String> {
+    let store = super::app_contract::ContractStore::default();
+    validate_with_store(data, &store)
+}
+
+/// Validate a decoded site document against an explicit resolver.
+pub fn validate_with_store(
+    data: &Value,
+    store: &super::app_contract::ContractStore,
+) -> Vec<String> {
+    validate_impl(data, store, false).0
+}
+
+/// Converge-time validation: structural errors are fatal, while contract
+/// resolution failures are returned per app so other apps can converge
+/// and the run ends degraded (never a silent success).
+pub fn validate_for_converge_with_store(
+    data: &Value,
+    store: &super::app_contract::ContractStore,
+) -> (Vec<String>, Vec<String>) {
+    validate_impl(data, store, true)
+}
+
+fn validate_impl(
+    data: &Value,
+    store: &super::app_contract::ContractStore,
+    collect_app_errors: bool,
+) -> (Vec<String>, Vec<String>) {
     let mut errors: Vec<String> = Vec::new();
+    let mut app_errors: Vec<String> = Vec::new();
     let top = match data {
         Value::Object(m) => m,
-        _ => return vec!["top level: must be a map".to_string()],
+        _ => return (vec!["top level: must be a map".to_string()], app_errors),
     };
     let allowed = [
         "schema_version",
@@ -466,6 +548,7 @@ pub fn validate(data: &Value) -> Vec<String> {
         "maintenance",
         "notify",
         "prune",
+        "healthchecks_url",
     ];
     for key in top.keys() {
         if !allowed.contains(&key.as_str()) {
@@ -473,12 +556,12 @@ pub fn validate(data: &Value) -> Vec<String> {
         }
     }
     for key in allowed {
-        if !top.contains_key(key) {
+        if key != "healthchecks_url" && !top.contains_key(key) {
             errors.push(format!("top level: missing key {key:?}"));
         }
     }
     if !errors.is_empty() {
-        return errors;
+        return (errors, app_errors);
     }
     if top.get("schema_version") != Some(&Value::from(SCHEMA_VERSION)) {
         errors.push(format!(
@@ -498,11 +581,97 @@ pub fn validate(data: &Value) -> Vec<String> {
             .push("reboot_policy: must be manual, maintenance-window or immediate".to_string()),
     }
     validate_fetch(top.get("fetch").unwrap_or(&Value::Null), &mut errors);
-    validate_apps(top.get("apps").unwrap_or(&Value::Null), &mut errors);
+    validate_apps_with_store(
+        top.get("apps").unwrap_or(&Value::Null),
+        store,
+        &mut errors,
+        collect_app_errors,
+        &mut app_errors,
+    );
     validate_maintenance(top.get("maintenance").unwrap_or(&Value::Null), &mut errors);
     validate_notify(top.get("notify").unwrap_or(&Value::Null), &mut errors);
     validate_prune(top.get("prune").unwrap_or(&Value::Null), &mut errors);
-    errors
+    if let Some(v) = top.get("healthchecks_url") {
+        match v {
+            Value::String(s) if s.starts_with("https://") && !s.contains('\n') => {}
+            _ => errors.push("healthchecks_url: must be an https:// URL".to_string()),
+        }
+    }
+    (errors, app_errors)
+}
+
+/// Fetch-time bootstrap validation (alpha.16 forward compatibility):
+/// verify only the immutable bootstrap subset (`schema_version`,
+/// `base_image`, `fetch`). Unknown top-level/app keys are preserved in
+/// the staged file and reported as loud warnings for the full validator
+/// after reboot; they never silently drop fields.
+pub fn validate_bootstrap(data: &Value) -> (Vec<String>, Vec<String>) {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let top = match data {
+        Value::Object(m) => m,
+        _ => return (vec!["top level: must be a map".to_string()], warnings),
+    };
+    if top.get("schema_version") != Some(&Value::from(SCHEMA_VERSION)) {
+        errors.push(format!(
+            "schema_version: must be {SCHEMA_VERSION}, got {}",
+            py_repr(top.get("schema_version").unwrap_or(&Value::Null))
+        ));
+    }
+    if !top.contains_key("base_image") {
+        errors.push("top level: missing key \"base_image\"".to_string());
+    } else {
+        validate_base_image(top.get("base_image").unwrap_or(&Value::Null), &mut errors);
+    }
+    if !top.contains_key("fetch") {
+        errors.push("top level: missing key \"fetch\"".to_string());
+    } else {
+        validate_fetch(top.get("fetch").unwrap_or(&Value::Null), &mut errors);
+    }
+    let bootstrap = ["schema_version", "base_image", "fetch"];
+    let known = [
+        "schema_version",
+        "pause",
+        "system",
+        "storage",
+        "base_image",
+        "reboot_policy",
+        "fetch",
+        "apps",
+        "maintenance",
+        "notify",
+        "prune",
+    ];
+    for key in top.keys() {
+        if !known.contains(&key.as_str()) {
+            warnings.push(format!(
+                "fetched declaration carries unknown top-level key {key:?}; preserved but not applied by the current bootstrap validator (full validation after reboot)"
+            ));
+        }
+    }
+    // Apps are intentionally not validated here: a new app, param or
+    // top-level key from a newer declaration must not block staging.
+    if let Some(apps) = top.get("apps") {
+        if !apps.is_array() {
+            errors.push("apps: must be a list".to_string());
+        } else if let Some(list) = apps.as_array() {
+            for (i, app) in list.iter().enumerate() {
+                if let Some(obj) = app.as_object() {
+                    for key in obj.keys() {
+                        if !["name", "image", "enabled", "params", "secrets_ref"]
+                            .contains(&key.as_str())
+                        {
+                            warnings.push(format!(
+                                "fetched apps[{i}] carries unknown key {key:?}; preserved, full validation after reboot"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = bootstrap;
+    (errors, warnings)
 }
 
 fn validate_system(system: &Value, errors: &mut Vec<String>) {
@@ -720,13 +889,13 @@ fn validate_maintenance(maintenance: &Value, errors: &mut Vec<String>) {
         }
     };
     for key in map.keys() {
-        if !["smart", "scrub", "tempmon", "backup", "fan_min_rpm"].contains(&key.as_str()) {
+        if !["disk", "scrub", "tempmon", "backup", "fan_min_rpm"].contains(&key.as_str()) {
             errors.push(format!("maintenance: unknown key {key:?}"));
         }
     }
-    match map.get("smart") {
-        Some(Value::Object(smart)) => {
-            for key in smart.keys() {
+    match map.get("disk") {
+        Some(Value::Object(disk)) => {
+            for key in disk.keys() {
                 if ![
                     "on_calendar",
                     "on_boot",
@@ -736,24 +905,24 @@ fn validate_maintenance(maintenance: &Value, errors: &mut Vec<String>) {
                 ]
                 .contains(&key.as_str())
                 {
-                    errors.push(format!("maintenance.smart: unknown key {key:?}"));
+                    errors.push(format!("maintenance.disk: unknown key {key:?}"));
                 }
             }
             check_schedule(
-                smart.get("on_calendar").unwrap_or(&Value::Null),
-                "maintenance.smart.on_calendar",
+                disk.get("on_calendar").unwrap_or(&Value::Null),
+                "maintenance.disk.on_calendar",
                 errors,
             );
-            if !smart.get("on_boot").map(is_bool).unwrap_or(false) {
-                errors.push("maintenance.smart.on_boot: must be a boolean".to_string());
+            if !disk.get("on_boot").map(is_bool).unwrap_or(false) {
+                errors.push("maintenance.disk.on_boot: must be a boolean".to_string());
             }
             for key in ["warn_pending", "warn_reallocated", "warn_uncorrectable"] {
-                if !smart.get(key).map(is_nonnegative_int).unwrap_or(false) {
-                    errors.push(format!("maintenance.smart.{key}: non-negative integer"));
+                if !disk.get(key).map(is_nonnegative_int).unwrap_or(false) {
+                    errors.push(format!("maintenance.disk.{key}: non-negative integer"));
                 }
             }
         }
-        _ => errors.push("maintenance.smart: must be a map".to_string()),
+        _ => errors.push("maintenance.disk: must be a map".to_string()),
     }
     match map.get("scrub") {
         Some(Value::Object(scrub)) => {
@@ -824,7 +993,7 @@ fn validate_notify(notify: &Value, errors: &mut Vec<String>) {
         }
     };
     for key in map.keys() {
-        if key != "secrets_ref" {
+        if !["secrets_ref", "routing", "dedup_window_hours", "channels"].contains(&key.as_str()) {
             errors.push(format!("notify: unknown key {key:?}"));
         }
     }
@@ -843,6 +1012,65 @@ fn validate_notify(notify: &Value, errors: &mut Vec<String>) {
             }
         }
         _ => errors.push("notify.secrets_ref: must be a *.sops.yaml reference".to_string()),
+    }
+    if let Some(hours) = map.get("dedup_window_hours")
+        && !is_positive_int(hours)
+    {
+        errors.push("notify.dedup_window_hours: must be a positive integer".to_string());
+    }
+    if let Some(channels) = map.get("channels") {
+        match channels {
+            Value::Array(list)
+                if !list.is_empty()
+                    && list
+                        .iter()
+                        .all(|c| matches!(c, Value::String(s) if !s.is_empty())) => {}
+            _ => errors
+                .push("notify.channels: must be a non-empty list of channel names".to_string()),
+        }
+    }
+    if let Some(routing) = map.get("routing") {
+        let list = match routing {
+            Value::Array(l) => l,
+            _ => {
+                errors.push("notify.routing: must be a list".to_string());
+                return;
+            }
+        };
+        for (i, rule) in list.iter().enumerate() {
+            let w = format!("notify.routing[{i}]");
+            let Some(rm) = rule.as_object() else {
+                errors.push(format!("{w}: must be a map"));
+                continue;
+            };
+            for k in rm.keys() {
+                if !["source", "severity_min", "severity_max", "channels"].contains(&k.as_str()) {
+                    errors.push(format!("{w}: unknown key {k:?}"));
+                }
+            }
+            if let Some(src) = rm.get("source")
+                && !matches!(src, Value::String(s) if !s.is_empty())
+            {
+                errors.push(format!("{w}.source: must be a non-empty string"));
+            }
+            for k in ["severity_min", "severity_max"] {
+                if let Some(v) = rm.get(k)
+                    && !is_nonnegative_int(v)
+                {
+                    errors.push(format!("{w}.{k}: non-negative integer"));
+                }
+            }
+            match rm.get("channels") {
+                Some(Value::Array(cs))
+                    if !cs.is_empty()
+                        && cs
+                            .iter()
+                            .all(|c| matches!(c, Value::String(s) if !s.is_empty())) => {}
+                _ => errors.push(format!(
+                    "{w}.channels: must be a non-empty list of channel names"
+                )),
+            }
+        }
     }
 }
 
@@ -875,8 +1103,5 @@ fn validate_prune(prune: &Value, errors: &mut Vec<String>) {
 /// Duplicate map keys are almost always operator typos; PyYAML would
 /// silently keep the last, so refuse them here.
 pub fn load_yaml_no_dup(text: &str) -> Result<Value, String> {
-    use serde_saphyr::Options;
-    let mut opts = Options::default();
-    opts.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::Error;
-    serde_saphyr::from_str_with_options::<Value>(text, opts).map_err(|e| format!("{e}"))
+    super::yaml::load_yaml_no_dup(text)
 }

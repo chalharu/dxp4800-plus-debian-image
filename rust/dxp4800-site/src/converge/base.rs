@@ -53,31 +53,9 @@ pub fn snapshot_generation(gen_dir: &Path) -> BTreeMap<String, Vec<u8>> {
     snap
 }
 
-/// Review7 item-2: every NTLM judgement keys on the samba app being
-/// ENABLED as well as `ntlm_auth != "disabled"`. Disabling the app while
-/// `ntlm_auth` stays `ntlmv2-only` is an opt-out, never an opt-in: it must
-/// not send the dedicated "NTLM enabled" mail.
-pub(super) fn samba_app(data: &Value) -> Option<&Value> {
-    data.get("apps")?
-        .as_array()?
-        .iter()
-        .find(|a| a.get("name").and_then(Value::as_str) == Some("samba"))
-}
-
-pub(super) fn samba_enabled(data: &Value) -> bool {
-    samba_app(data)
-        .and_then(|a| a.get("enabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-}
-
-pub(super) fn samba_ntlm_auth(data: &Value) -> String {
-    samba_app(data)
-        .and_then(|a| a.get("params"))
-        .and_then(|p| p.get("ntlm_auth"))
-        .and_then(Value::as_str)
-        .unwrap_or("disabled")
-        .to_string()
+/// Contract-declared parameter opt-ins (generic; no app name literals).
+fn optin_posture(data: &Value) -> Vec<crate::generate::ParamOptIn> {
+    crate::generate::contract_optins(data)
 }
 
 /// Review7 item-3: stage (or repair) one secrets file for its service uid.
@@ -160,12 +138,9 @@ pub fn write_generation(
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(*mode));
             }
-            for (app_name, uid) in crate::generate::APP_SECRET_UID {
-                if rel == &format!("secrets/{app_name}.env") {
-                    // Review7 item-3: a failed chown is loud (the `let _`
-                    // swallow is gone); the owner/mode read-back lives in
-                    // ensure_secret_ownership.
-                    ensure_secret_ownership(&dest, *uid)
+            for (secret_rel, uid) in crate::generate::secret_ownership_plan(files) {
+                if rel == &secret_rel {
+                    ensure_secret_ownership(&dest, uid)
                         .map_err(|e| format!("generation staging failed: {e}"))?;
                 }
             }
@@ -631,6 +606,7 @@ pub(super) fn phase_zero(
     this_boot: &str,
     files: &crate::generate::GenFiles,
     fingerprint: &str,
+    app_errors: &[String],
 ) -> i32 {
     macro_rules! fail {
         ($note:expr, $subject:expr) => {{
@@ -662,8 +638,7 @@ pub(super) fn phase_zero(
         PathBuf::from("/etc/localtime")
     };
     let hook = allow_env() && tz_etc_link != Path::new("/etc/localtime");
-    let _long_running: std::collections::HashSet<&str> =
-        crate::generate::LONG_RUNNING_APPS.iter().cloned().collect();
+    let mut degraded_errors: Vec<String> = app_errors.to_vec();
 
     // --- phase 0: runtime materialization FIRST ---
     // (files/fingerprint already rendered by the caller; the generation
@@ -954,25 +929,36 @@ pub(super) fn phase_zero(
             .get("reboot_policy")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let samba_ntlm = samba_ntlm_auth(data);
-        let samba_on = samba_enabled(data);
-        receipt.insert(
-            "samba_ntlm_auth".to_string(),
-            Value::String(samba_ntlm.clone()),
-        );
-        if samba_on && samba_ntlm != "disabled" {
-            let n =
-                format!("NTLM enabled (ntlm_auth={samba_ntlm} opt-in; Kerberos remains primary)");
-            log(&n);
-            note(receipt, &n);
+        let optins = optin_posture(data);
+        for o in &optins {
+            receipt.insert(o.receipt_key.clone(), Value::String(o.value.clone()));
+            if o.active {
+                log(&o.note);
+                note(receipt, &o.note);
+            }
         }
+        let posture_lines: Vec<String> = optins
+            .iter()
+            .map(|o| {
+                format!(
+                    "{}: {}{}",
+                    o.receipt_key,
+                    o.value,
+                    if o.active {
+                        format!(" ({})", o.note)
+                    } else {
+                        String::new()
+                    }
+                )
+            })
+            .collect();
         let stage_subject = if policy == "immediate" && !paths.no_reboot {
             format!("dxp4800 deploy staged: {want_release} (rebooting now)")
         } else {
             format!("dxp4800 deploy staged: {want_release} (reboot pending)")
         };
         let stage_body = format!(
-            "host: {host}\nevent: base deploy stage complete\nrelease: {from} -> {to}\ndeclaration_sha: {sha}\ntimezone: {tz}\nhostname: {hn}\nmountpoints: {mps}\nsamba_ntlm_auth: {ntlm}{ntlm_warn}\nboot_id: {boot}\npolicy: {policy}\n",
+            "host: {host}\nevent: base deploy stage complete\nrelease: {from} -> {to}\ndeclaration_sha: {sha}\ntimezone: {tz}\nhostname: {hn}\nmountpoints: {mps}\n{posture}\nboot_id: {boot}\npolicy: {policy}\n",
             host = std::fs::read_to_string("/proc/sys/kernel/hostname")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -999,12 +985,7 @@ pub(super) fn phase_zero(
                         .join(" ")
                 })
                 .unwrap_or_default(),
-            ntlm = samba_ntlm,
-            ntlm_warn = if samba_on && samba_ntlm != "disabled" {
-                " (NTLM enabled opt-in)"
-            } else {
-                ""
-            },
+            posture = posture_lines.join("\n"),
             boot = this_boot,
             policy = policy,
         );
@@ -1063,10 +1044,10 @@ pub(super) fn phase_zero(
         ) {
             Ok(_) => pulled.push(name.clone()),
             Err(e) => {
-                fail!(
-                    &format!("app {name}: pull failed ({e})"),
-                    "dxp4800 converge failed (app pull)"
-                );
+                let msg = format!("app {name}: pull failed ({e})");
+                err(&msg);
+                note(receipt, &msg);
+                degraded_errors.push(msg);
             }
         }
     }
@@ -1074,7 +1055,21 @@ pub(super) fn phase_zero(
         "apps_pulled".to_string(),
         Value::Array(pulled.into_iter().map(Value::String).collect()),
     );
-    // --- phase 3: runtime services ---
+    // --- phase 3: datasets-apply -> mounts -> apps -> probes ---
+    match crate::datasets::converge_datasets(paths, &paths.user_persist, yaml_sha, receipt) {
+        Ok(held) => {
+            for h in held {
+                degraded_errors.push(h);
+            }
+        }
+        Err(e) => {
+            let _ = &degraded_errors;
+            fail!(
+                &format!("datasets-apply failed: {e}"),
+                "dxp4800 converge failed (datasets)"
+            );
+        }
+    }
     if let Err(e) = phase_three(
         paths,
         receipt,
@@ -1251,106 +1246,93 @@ pub(super) fn phase_zero(
         apps_state.insert("images".to_string(), Value::Object(images));
         write_state(paths, APPS_FILE, &Value::Object(apps_state));
     }
-    // Review2 item 3: every success receipt names the NTLM posture; the
-    // deploy-stage mail above already warns on opt-in. A silent opt-in is
-    // forbidden: ntlmv2-only must read as an explicit note.
-    // Review7 item-2: the note also requires the app to be enabled.
-    let samba_ntlm_final = samba_ntlm_auth(data);
-    receipt.insert(
-        "samba_ntlm_auth".to_string(),
-        Value::String(samba_ntlm_final.clone()),
-    );
-    if samba_enabled(data)
-        && samba_ntlm_final != "disabled"
-        && !receipt
-            .get("notes")
-            .and_then(Value::as_array)
-            .map(|l| {
-                l.iter()
-                    .any(|n| n.as_str().unwrap_or("").contains("NTLM enabled"))
-            })
-            .unwrap_or(false)
-    {
-        note(
-            receipt,
-            &format!(
-                "NTLM enabled (ntlm_auth={samba_ntlm_final} opt-in; Kerberos remains primary)"
-            ),
-        );
+    // Contract-declared parameter opt-ins: explicit in every receipt and
+    // announced once through the normal notify route when active.
+    let optins_final = optin_posture(data);
+    for o in &optins_final {
+        receipt.insert(o.receipt_key.clone(), Value::String(o.value.clone()));
     }
-    // Review3 item-4: an app-param-only switch to ntlmv2-only (base_action
-    // none, so no deploy-stage mail) must still reach the normal notify
-    // route as an explicit exception to the silent-success policy.
-    // Review4 item-5: suppress resends (notify only when the samba
-    // generation changed this run), never notify when disabled, and
-    // record the sender outcome honestly (a FAILED send is a loud note,
-    // never a false "sent").
-    // Review5 item-4: a FAILED send must be retried on the next run even
-    // with no changes (the failed marker owns the resend); success or a
-    // disabled posture clears it. Disabled never notifies, never marks.
-    let ntlm_failed_pending = read_state(paths, crate::converge::NTLM_NOTIFY_FAILED_FILE)
+    let optin_failed_pending = read_state(paths, crate::converge::NTLM_NOTIFY_FAILED_FILE)
         .and_then(|v| v.get("failed").and_then(Value::as_bool))
         .unwrap_or(false);
-    let ntlm_switch_changed = changed.iter().any(|p| p.contains("samba"));
-    // Review7 item-2: the dedicated mail fires only while the samba app
-    // is enabled. Flipping enabled true->false with ntlmv2-only kept is
-    // an opt-out: no enable mail, marker cleared below.
-    if samba_enabled(data)
-        && samba_ntlm_final != "disabled"
-        && base_action == "none"
-        && receipt.get("deploy_notify").is_none()
-        && (ntlm_switch_changed || ntlm_failed_pending)
-    {
-        let ntlm_subject = "dxp4800 NTLM enabled (opt-in; Kerberos remains primary)";
-        let ntlm_body = format!(
-            "host: {host}\nevent: NTLM opt-in active\nsamba_ntlm_auth: {ntlm} (NTLM enabled opt-in; Kerberos remains primary)\nbase_action: none (app-param-only switch; no slot redeploy)\n",
-            host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "unknown".to_string()),
-            ntlm = samba_ntlm_final,
-        );
-        let ntlm_notify = notify_summary(paths, ntlm_subject, &ntlm_body);
-        receipt.insert(
-            "ntlm_notify".to_string(),
-            Value::String(ntlm_notify.clone()),
-        );
-        if ntlm_notify.starts_with("notify sent")
-            || ntlm_notify.starts_with("notify queued")
-            || ntlm_notify.starts_with("notify skipped")
-        {
-            note(
-                receipt,
-                &format!("NTLM opt-in notification ({ntlm_notify})"),
-            );
-            let _ = std::fs::remove_file(
-                paths
-                    .state_dir
-                    .join(crate::converge::NTLM_NOTIFY_FAILED_FILE),
-            );
-        } else {
-            note(
-                receipt,
-                &format!(
-                    "NTLM opt-in notification FAILED to send ({ntlm_notify}); posture stays ntlmv2-only in the receipt"
-                ),
-            );
-            write_state(
-                paths,
-                crate::converge::NTLM_NOTIFY_FAILED_FILE,
-                &Value::Object({
-                    let mut m = Map::new();
-                    m.insert("failed".to_string(), Value::Bool(true));
-                    m
-                }),
-            );
+    let any_active = optins_final.iter().any(|o| o.active);
+    for o in optins_final.iter().filter(|o| o.active) {
+        let already_noted = receipt
+            .get("notes")
+            .and_then(Value::as_array)
+            .map(|l| l.iter().any(|n| n.as_str().unwrap_or("") == o.note))
+            .unwrap_or(false);
+        if !already_noted {
+            note(receipt, &o.note);
         }
-    } else if samba_ntlm_final == "disabled" {
+        let optin_changed = changed.iter().any(|p| p.contains(&o.app));
+        if o.enabled
+            && base_action == "none"
+            && receipt.get("deploy_notify").is_none()
+            && (optin_changed || optin_failed_pending)
+        {
+            let body = format!(
+                "host: {host}\nevent: {event}\n{key}: {value} ({note})\nbase_action: none (app-param-only switch; no slot redeploy)\n",
+                host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                event = o.event,
+                key = o.receipt_key,
+                value = o.value,
+                note = o.note,
+            );
+            let outcome = notify_summary(paths, &o.subject, &body);
+            receipt.insert("optin_notify".to_string(), Value::String(outcome.clone()));
+            receipt.insert("ntlm_notify".to_string(), Value::String(outcome.clone()));
+            if outcome.starts_with("notify sent")
+                || outcome.starts_with("notify queued")
+                || outcome.starts_with("notify skipped")
+            {
+                note(receipt, &format!("opt-in notification ({outcome})"));
+                let _ = std::fs::remove_file(
+                    paths
+                        .state_dir
+                        .join(crate::converge::NTLM_NOTIFY_FAILED_FILE),
+                );
+            } else {
+                note(
+                    receipt,
+                    &format!(
+                        "opt-in notification FAILED to send ({outcome}); posture stays explicit in the receipt"
+                    ),
+                );
+                write_state(
+                    paths,
+                    crate::converge::NTLM_NOTIFY_FAILED_FILE,
+                    &Value::Object({
+                        let mut m = Map::new();
+                        m.insert("failed".to_string(), Value::Bool(true));
+                        m
+                    }),
+                );
+            }
+        }
+    }
+    if !any_active {
         let _ = std::fs::remove_file(
             paths
                 .state_dir
                 .join(crate::converge::NTLM_NOTIFY_FAILED_FILE),
+        );
+    }
+    if !degraded_errors.is_empty() {
+        for e in &degraded_errors {
+            err(e);
+        }
+        let joined = degraded_errors.join("; ");
+        fail!(
+            &format!(
+                "converge degraded: {} app(s) failed; other apps converged (no silent success): {joined}",
+                degraded_errors.len()
+            ),
+            "dxp4800 converge degraded (apps)"
         );
     }
     // Review-1 item-6: a successful convergence is silent. Only failures,
@@ -1401,7 +1383,7 @@ pub(super) fn json_obj_owned(pairs: &[(String, Value)]) -> Value {
 pub(super) fn phase_three(
     paths: &Paths,
     receipt: &mut Map<String, Value>,
-    _data: &Value,
+    data: &Value,
     changed: &[String],
     want_enabled: &[String],
     stopped: &[String],
@@ -1412,6 +1394,7 @@ pub(super) fn phase_three(
     tz_etc_link: &Path,
     hook: bool,
 ) -> Result<(), String> {
+    let decl_timers = crate::generate::declaration_timer_units(data, want_enabled);
     let gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator";
     let gen_changed = changed.iter().any(|p| {
         p.starts_with("quadlets/") || p.starts_with("timers/") || p.starts_with("services/")
@@ -1495,16 +1478,36 @@ pub(super) fn phase_three(
     }) {
         run_cmd(&[&paths.systemctl, "daemon-reload"], "daemon-reload", None)?;
     }
-    for name in apps_start_long {
-        run_cmd(
-            &[
-                &paths.systemctl,
-                "restart",
-                &format!("dxp4800-app-{name}.service"),
-            ],
-            &format!("start {name}"),
-            None,
-        )?;
+    if crate::lifecycle::lifecycle_enforced() {
+        // Alpha.16 B-plan: converge owns startup after mount readback,
+        // ownership checks, dependency ordering and ready probes.
+        let lifecycle_errors = crate::lifecycle::start_enabled_apps(
+            paths,
+            data,
+            &paths.user_persist,
+            changed,
+            want_enabled,
+            receipt,
+        );
+        if !lifecycle_errors.is_empty() {
+            return Err(format!(
+                "lifecycle: {} app(s) failed (degraded): {}",
+                lifecycle_errors.len(),
+                lifecycle_errors.join("; ")
+            ));
+        }
+    } else {
+        for name in apps_start_long {
+            run_cmd(
+                &[
+                    &paths.systemctl,
+                    "restart",
+                    &format!("dxp4800-app-{name}.service"),
+                ],
+                &format!("start {name}"),
+                None,
+            )?;
+        }
     }
     // Timezone canonical is the generation.
     let tz_link_ok = || -> bool {
@@ -1603,21 +1606,23 @@ pub(super) fn phase_three(
             return Err("btrfs root but booted slot not detectable (flag state unknown); refusing a possibly-writable success receipt".to_string());
         }
         if !hook_n {
-            tz_quiet_display_verify(
+            tz_quiet_display_verify_with_timers(
                 paths,
                 receipt,
                 want_tz,
                 false,
                 Some(want_enabled.iter().cloned().collect()),
+                Some(&decl_timers),
             )
             .map_err(|e| format!("stale zone display on normal path: {e}"))?;
             if tz_rezone_pending(paths) {
-                tz_nudge_consumers(
+                tz_nudge_consumers_with_timers(
                     paths,
                     receipt,
                     want_tz,
                     false,
                     Some(want_enabled.iter().cloned().collect()),
+                    Some(&decl_timers),
                 )
                 .map_err(|e| format!("pending timer re-zone on normal path: {e}"))?;
                 note(receipt, "pending timer re-zone completed on normal path");
@@ -1626,7 +1631,14 @@ pub(super) fn phase_three(
     }
     if tz_rebound {
         let want_set: BTreeSet<String> = want_enabled.iter().cloned().collect();
-        tz_nudge_consumers(paths, receipt, want_tz, hook, Some(want_set))?;
+        tz_nudge_consumers_with_timers(
+            paths,
+            receipt,
+            want_tz,
+            hook,
+            Some(want_set),
+            Some(&decl_timers),
+        )?;
     }
     // Changed timers take effect without a reboot: start the ones not active.
     let mut timer_units: Vec<String> = Vec::new();
@@ -1639,19 +1651,13 @@ pub(super) fn phase_three(
         }
     }
     if changed.is_empty() {
-        timer_units.extend(tz_expected_declaration_timers(want_enabled));
+        timer_units.extend(decl_timers.iter().cloned());
     }
     timer_units.extend(TZ_STATIC_WALLCLOCK_TIMERS.iter().map(|s| s.to_string()));
     let mut seen = std::collections::HashSet::new();
     timer_units.retain(|u| seen.insert(u.clone()));
     timer_units.sort();
     for unit in &timer_units {
-        if unit == "dxp4800-borg-backup.timer" && !want_enabled.iter().any(|n| n == "borg") {
-            continue;
-        }
-        if unit == "dxp4800-smart-collect.timer" && !want_enabled.iter().any(|n| n == "smart") {
-            continue;
-        }
         let en = std::process::Command::new(&paths.systemctl)
             .args(["is-enabled", "--quiet", unit])
             .output()
