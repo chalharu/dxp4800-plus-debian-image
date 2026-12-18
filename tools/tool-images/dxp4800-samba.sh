@@ -630,7 +630,7 @@ sync_cycle() { # one LDAP->Unix->passdb iteration; 0 ok, 1 failed (caller decide
 }
 
 write_ctdb_config() {
-    mkdir -p /etc/ctdb /var/run/ctdb "${STATE_DIR}/ctdb/private" "${STATE_DIR}/ctdb" 2>/dev/null \
+    mkdir -p /etc/ctdb /run/ctdb /run/samba/ctdb "${STATE_DIR}/ctdb/private" "${STATE_DIR}/ctdb" 2>/dev/null \
         || die "cannot create CTDB runtime/state dirs"
     : > /etc/ctdb/nodes.tmp
     local n
@@ -668,7 +668,7 @@ start_ctdbd() {
     # daemonizes itself and reads /etc/ctdb/ctdb.conf + /etc/ctdb/nodes.
     ctdbd || die "ctdbd failed to start (config/log/nodes readback above)"
     local ok=0 _st_err=""
-    for _ in $(seq 1 20); do
+    for _ in $(seq 1 60); do
         if ctdb status >/dev/null 2>&1; then ok=1; break; fi
         _st_err="$(ctdb status 2>&1 || true)"
         sleep 0.5
