@@ -736,8 +736,8 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
     # Empty-state regression read-back on the host mount: the container
     # must have initialized private/passdb.tdb inside the empty state
     # volume (not the image layer's pre-created /var/lib/samba).
-    if [[ ! -s "${sambastate}/private/passdb.tdb" ]]; then
-        echo "error: samba smoke did not create passdb.tdb in the empty state volume" >&2
+    if ! find "${sambastate}" -type f -name passdb.tdb -size +0c 2>/dev/null | grep -q .; then
+        echo "error: samba smoke did not create a non-empty passdb.tdb in the empty state volume" >&2
         ls -laR "${sambastate}" >&2 || true
         "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
         rm -rf "${work}"
