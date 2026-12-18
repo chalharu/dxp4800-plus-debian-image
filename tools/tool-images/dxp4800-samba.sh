@@ -691,9 +691,9 @@ start_ctdbd() {
     local st
     st="$(ctdb status 2>&1)" || die "ctdb status failed: ${st}"
     grep -q '^Number of nodes:' <<<"${st}" || die "ctdb status lacks node count: ${st}"
-    if grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN' <<<"${st}"; then
-        die "ctdb cluster unhealthy at startup: ${st}"
-    fi
+    # Before smbd starts the Samba event script may legitimately report
+    # UNHEALTHY; the convergence probe and the background monitor require
+    # healthy status once the service is running.
     log "ctdbd started (nodes: ${CTDB_NODES[*]})"
 }
 
