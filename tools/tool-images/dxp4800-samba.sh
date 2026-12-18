@@ -630,7 +630,9 @@ sync_cycle() { # one LDAP->Unix->passdb iteration; 0 ok, 1 failed (caller decide
 }
 
 write_ctdb_config() {
-    mkdir -p /etc/ctdb /run/ctdb /run/samba/ctdb "${STATE_DIR}/ctdb/private" "${STATE_DIR}/ctdb" 2>/dev/null \
+    mkdir -p /etc/ctdb /run/ctdb /run/samba/ctdb "${STATE_DIR}/ctdb/private" \
+        "${STATE_DIR}/ctdb/persistent" "${STATE_DIR}/ctdb/state" "${STATE_DIR}/ctdb/volatile" \
+        "${STATE_DIR}/ctdb" 2>/dev/null \
         || die "cannot create CTDB runtime/state dirs"
     : > /etc/ctdb/nodes.tmp
     local n
@@ -648,6 +650,10 @@ write_ctdb_config() {
  nodes list = /etc/ctdb/nodes
  node address = ${CTDB_NODES[0]}
  cluster lock = ${STATE_DIR}/ctdb/cluster.lock
+[database]
+ persistent database directory = ${STATE_DIR}/ctdb/persistent
+ state database directory = ${STATE_DIR}/ctdb/state
+ volatile database directory = ${STATE_DIR}/ctdb/volatile
 [legacy]
  # Containers run without CAP_SYS_NICE; CTDB must not abort on SCHED_FIFO.
  realtime scheduling = false
@@ -942,8 +948,13 @@ smoke() {
         sleep 1
     done
     (( ok == 1 )) || { cat "${tmp}/smbd.log" >&2; die "smoke: smbd did not bind :${SMB_PORT} via run_member"; }
-    [[ -s "${STATE_DIR}/private/passdb.tdb" ]] \
-        || { cat "${tmp}/smbd.log" >&2; die "smoke: fresh-state startup did not create STATE_DIR/private/passdb.tdb"; }
+    # With clustering = yes Samba's persistent databases live in the
+    # CTDB persistent directory (inside the state volume); accept either
+    # the clustered location or the legacy private dir, but it must be a
+    # non-empty file inside STATE_DIR.
+    passdb_file="$(find "${STATE_DIR}" -type f -name passdb.tdb -size +0c 2>/dev/null | head -n 1 || true)"
+    [[ -n "${passdb_file}" ]] \
+        || { ls -laR "${STATE_DIR}" >&2 || true; cat "${tmp}/smbd.log" >&2; die "smoke: fresh-state startup did not create a non-empty passdb.tdb in STATE_DIR"; }
     log "smoke: empty-state startup created smb.conf/private/passdb and bound SMB"
     _conf_ca="$(awk '$1 == "TLS_CACERT" {print $2}' "${STATE_DIR}/ldap.conf")"
     [[ -n "${_conf_ca}" && "${_conf_ca}" != "${CA_FILE}" && -s "${_conf_ca}" ]] \
