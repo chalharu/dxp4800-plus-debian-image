@@ -5,10 +5,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Deterministic interface name written into the generated Podman network
-/// unit (`InterfaceName=`). The runtime rule renderer still validates the
-/// live interface name read back from the network rather than trusting a
-/// bare network name.
+/// Deterministic bridge interface name written into the generated Podman
+/// network unit (`Options=com.docker.network.bridge.name=...`). The runtime
+/// rule renderer still validates the live interface name read back from the
+/// network rather than trusting a bare network name.
 pub const BRIDGE_INTERFACE_NAME: &str = "dxp4800br0";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -1574,7 +1574,7 @@ pub fn gen_entry(data: &Value) -> Result<GenFiles, String> {
         "quadlets/dxp4800-net.network".to_string(),
         (
             format!(
-                "[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\nInterfaceName={}\n",
+                "[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\nNetworkName=dxp4800-net\nOptions=com.docker.network.bridge.name={}\n",
                 crate::entry::BRIDGE_INTERFACE_NAME
             )
             .into_bytes(),

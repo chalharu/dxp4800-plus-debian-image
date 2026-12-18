@@ -40,9 +40,10 @@ implemented surfaces and the acceptance/rollout boundaries.
   (sha256 of image+instance plus the contract octet). Unit, container and
   quadlet names are `dxp4800-app-<name>-<instance>` so old and new
   generations run in parallel with distinct addresses and no name/port
-  collision. The bridge network is pinned to `InterfaceName=dxp4800br0`
-  and the runtime rule renderer reads the live `NetworkInterface` back
-  from `podman network inspect dxp4800-net` (env/fixture fallback only
+  collision. The bridge network unit sets `NetworkName=dxp4800-net` and
+  `Options=com.docker.network.bridge.name=dxp4800br0`, and the runtime
+  rule renderer reads the live `NetworkInterface` back from
+  `podman network inspect dxp4800-net` (env/fixture fallback only
   under `DXP4800_ALLOW_ENV=1`), refusing an empty/invalid name.
 - Stable per-app VIPs are pinned by `AddHost=` (TLS SAN and Kerberos SPN
   remain unchanged). Contract `quadlet.add_hosts` maps dependency FQDNs
@@ -111,8 +112,8 @@ implemented surfaces and the acceptance/rollout boundaries.
   periodic delivery (`dxp4800-notify-deliver.timer`), and a common
   retrying producer helper (`notify-enqueue`, stable id across retries,
   180s default/min ack timeout exceeding cold start). The core requires
-  the real `/persist` mount (`RequiresMountsFor=/persist` + runtime
-  mountinfo refusal with `ack:false`), reloads generated config/routing/
+  the real `/persist` mount (`ConditionPathIsMountPoint=/persist` plus
+  runtime mountinfo refusal with `ack:false`), reloads generated config/routing/
   uid-sources on generation change (invalid replacement refuses ingress
   loudly), propagates claim/ack/fail errors instead of claiming success,
   and is `WantedBy=multi-user.target` after `early-config`. The image

@@ -702,7 +702,7 @@ fn read_bridge_ifname(podman: &str) -> Result<String, String> {
     }
     if allow_env() {
         // Fixture/QEMU podman stub does not run a live network plugin; the
-        // generated .network unit pins nftables InterfaceName to this
+        // generated .network unit pins the bridge name option to this
         // constant and the production path above reads the live value.
         return Ok(crate::entry::BRIDGE_INTERFACE_NAME.to_string());
     }

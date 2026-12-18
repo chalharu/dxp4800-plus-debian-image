@@ -448,6 +448,13 @@ cat > "${WORK}/stubs/podman-guest" <<'GUEST_EOF'
 # and address are absent. The check is the generated network dir plus a
 # non-loopback address; failures are loud (nonzero exit fails converge).
 echo "podman $@" >> /persist/test-stubs/podman.log
+if [[ "${1:-}" == "network" && "${2:-}" == "inspect" ]]; then
+    _netf="/persist/system-persist/current/quadlets/dxp4800-net.network"
+    _iface="$(sed -n 's/^Options=.*com\.docker\.network\.bridge\.name=//p' "${_netf}" 2>/dev/null | head -n 1 | tr -d '\r\n')"
+    [[ -n "${_iface}" ]] || { echo "stub-network-inspect refused: missing bridge name in ${_netf}" >> /persist/test-stubs/podman.log; exit 1; }
+    printf '%s\n' "${_iface}"
+    exit 0
+fi
 if [[ "${1:-}" == "pull" ]]; then
     if ! compgen -G "/run/systemd/network/10-site-*.network" > /dev/null; then
         echo "stub-pull refused: no generated network yet (phase-0 order violated)" >> /persist/test-stubs/podman.log
