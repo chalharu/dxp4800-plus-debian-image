@@ -58,7 +58,6 @@ probe:
       pgrep -x wsdd2 >/dev/null;
       tr '\0' ' ' < "/proc/$(pgrep -x wsdd2 | head -n 1)/cmdline" | grep -q -- "-H $host";
     done
-
 entry:
   vip: 10.89.0.44
   ip_octet: 44

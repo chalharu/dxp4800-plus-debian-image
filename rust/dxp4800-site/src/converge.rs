@@ -1993,8 +1993,13 @@ fn converge_apply(
             // Fast path is not "is-active only": re-run mount/ownership/
             // held readback and real ready probes every cycle, plus
             // certificate monitoring, and end degraded if any re-detect.
-            let quiescent_errors =
-                crate::lifecycle::verify_quiescent(paths, data, &paths.user_persist, want_enabled);
+            let quiescent_errors = crate::lifecycle::verify_quiescent(
+                &paths.podman,
+                &paths.state_dir,
+                data,
+                &paths.user_persist,
+                want_enabled,
+            );
             if !quiescent_errors.is_empty() {
                 write_state(
                     paths,

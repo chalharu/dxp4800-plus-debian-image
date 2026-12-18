@@ -1131,7 +1131,8 @@ pub(super) fn phase_zero(
                     "entry DNAT rules applied after successful generation probe",
                 );
                 let entry_errors = crate::lifecycle::verify_quiescent(
-                    paths,
+                    &paths.podman,
+                    &paths.state_dir,
                     data,
                     &paths.user_persist,
                     want_enabled,
@@ -1600,7 +1601,9 @@ pub(super) fn phase_three(
         // Alpha.16 B-plan: converge owns startup after mount readback,
         // ownership checks, dependency ordering and ready probes.
         let lifecycle_errors = crate::lifecycle::start_enabled_apps(
-            paths,
+            &paths.systemctl,
+            &paths.podman,
+            &paths.state_dir,
             data,
             &paths.user_persist,
             changed,

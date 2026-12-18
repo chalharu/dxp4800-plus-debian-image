@@ -708,7 +708,27 @@ start_ctdbd() {
 # exiting the container loudly; every samba generation runs this monitor
 # against the shared cluster.
 fence_on_ctdb_lock_loss() {
-    local st
+    local st unhealthy=0 armed=0
+    # Wait for the first healthy status after smbd starts (Samba's event
+    # script legitimately reports UNHEALTHY during startup). Only then
+    # arm the fence; persistent lock loss still fences loudly.
+    for _ in $(seq 1 60); do
+        sleep 1
+        if pgrep -x ctdbd >/dev/null 2>&1 \
+            && st="$(ctdb status 2>&1)" \
+            && grep -q '^Number of nodes:' <<<"${st}" \
+            && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN' <<<"${st}"; then
+            armed=1
+            break
+        fi
+    done
+    if (( armed != 1 )); then
+        log "ERROR: CTDB did not reach healthy status within 60s; fencing local Samba writes"
+        pkill -TERM -x smbd 2>/dev/null || true
+        sleep 1
+        pkill -KILL -x smbd 2>/dev/null || true
+        exit 1
+    fi
     while true; do
         sleep 5
         if ! pgrep -x ctdbd >/dev/null 2>&1; then
@@ -719,14 +739,14 @@ fence_on_ctdb_lock_loss() {
             exit 1
         fi
         if ! st="$(ctdb status 2>&1)"; then
-            log "ERROR: CTDB cluster lock loss (ctdb status failed: ${st}); fencing local Samba writes"
-            pkill -TERM -x smbd 2>/dev/null || true
-            sleep 1
-            pkill -KILL -x smbd 2>/dev/null || true
-            exit 1
+            unhealthy=$((unhealthy + 1))
+        elif grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN' <<<"${st}"; then
+            unhealthy=$((unhealthy + 1))
+        else
+            unhealthy=0
         fi
-        if grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN' <<<"${st}"; then
-            log "ERROR: CTDB cluster unhealthy/lock loss: ${st}; fencing local Samba writes"
+        if (( unhealthy >= 3 )); then
+            log "ERROR: CTDB cluster unhealthy/lock loss persisted (${st}); fencing local Samba writes"
             pkill -TERM -x smbd 2>/dev/null || true
             sleep 1
             pkill -KILL -x smbd 2>/dev/null || true
