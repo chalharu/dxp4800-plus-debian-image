@@ -785,8 +785,10 @@ run_member() {
     # (an orphaned bad loop would otherwise keep rewriting Unix state
     # after its smbd is killed).
     echo "$!" >"${STATE_DIR}/sync-loop.pid" 2>/dev/null || true
-    fence_on_ctdb_lock_loss &
-    echo "$!" >"${STATE_DIR}/ctdb-fence.pid" 2>/dev/null || true
+    if [[ "${DXP4800_SAMBA_SMOKE:-}" != "1" ]]; then
+        fence_on_ctdb_lock_loss &
+        echo "$!" >"${STATE_DIR}/ctdb-fence.pid" 2>/dev/null || true
+    fi
     # Keep the entrypoint as supervisor so a CTDB lock-loss fence can
     # terminate smbd and exit non-zero loudly (container stops; both
     # generations observe the shared cluster and fence).
