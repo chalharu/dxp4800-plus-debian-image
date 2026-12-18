@@ -364,16 +364,19 @@ run_lego() {
         for s in ${svc}; do
             if ! ( ensure_service "$s" ); then
                 pass_ok=0
-                log "initial issuance/renewal failed for $s (will retry with backoff)"
+                log "initial issuance/renewal failed for $s (fail-loud; converge/systemd retries)"
             fi
         done
     done
-    if [[ "${pass_ok}" -eq 1 ]]; then
-        delay="${max_delay}"
-        log "initial issuance/renewal pass done; entering 24h loop"
-    else
-        log "initial pass had failures; retrying in ${delay}s with exponential backoff (cap ${max_delay}s)"
+    if [[ "${pass_ok}" -ne 1 ]]; then
+        # Startup issuance/renewal failure is loud terminal failure (exit
+        # non-zero) so the container/supervisor sees it and never hides a
+        # missing certificate behind an infinite first pass. Renewal
+        # failures after a successful initial pass use exponential backoff.
+        die "initial issuance/renewal pass failed; failing loud (converge/systemd will retry)"
     fi
+    delay="${max_delay}"
+    log "initial issuance/renewal pass done; entering 24h loop"
     while true; do
         sleep "${delay}"
         pass_ok=1
