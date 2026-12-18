@@ -2,11 +2,12 @@
 
 use serde_json::Value;
 
+pub type DiscoveryFiles = std::collections::BTreeMap<String, (Vec<u8>, u32)>;
+pub type DiscoveryReport = (DiscoveryFiles, Vec<String>);
+
 /// Advertisements generated from each app contract's
 /// `advertise` block and pointing at the stable entry VIP (mDNS/WS-D).
-pub fn gen_discovery(
-    data: &Value,
-) -> Result<std::collections::BTreeMap<String, (Vec<u8>, u32)>, String> {
+pub fn gen_discovery(data: &Value) -> Result<DiscoveryFiles, String> {
     let (files, errors) = gen_discovery_report(data)?;
     if !errors.is_empty() {
         return Err(errors.join("; "));

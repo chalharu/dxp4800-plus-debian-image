@@ -500,6 +500,7 @@ fn note_receipt(receipt: &mut serde_json::Map<String, Value>, text: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn start_enabled_apps(
     systemctl: &str,
     podman: &str,
