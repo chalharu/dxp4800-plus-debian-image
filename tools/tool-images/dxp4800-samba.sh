@@ -117,6 +117,13 @@ require_site() {
     need WANT_REALM "apps[samba].params.realm"
     need WANT_DOMAIN "apps[samba].params.domain"
     need WANT_FQDN "apps[samba].params.server_fqdn"
+    # Production always renders the contract parameter into the Quadlet
+    # environment (AddHost maps it to Heimdal's stable entry VIP; never
+    # loopback). Direct smoke/E2E container invocations that omit the env
+    # fall back to their own server FQDN so the writeback still uses a
+    # concrete KDC name rather than an unbound variable.
+    KDC_FQDN="${kdc_fqdn:-${WANT_FQDN}}"
+    [[ "${KDC_FQDN}" == *.* ]] || die "kdc_fqdn must be an FQDN"
     PRIVATE_GUEST_PATH="${private_guest_path:-}"
     need PRIVATE_GUEST_PATH "apps[samba].params.private_guest_path"
     WANT_SUFFIX="${suffix:-}"
