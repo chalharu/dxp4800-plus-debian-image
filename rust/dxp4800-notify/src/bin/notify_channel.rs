@@ -83,6 +83,12 @@ fn main() {
         Ok(()) => println!("{{\"ack\":true,\"channel\":\"{channel}\"}}"),
         Err(e) => {
             eprintln!("notify-channel {channel}: {e}");
+            // Exit 2 is the permanent/config classification the queue core
+            // uses to dead-letter permanently poisoned critical notices;
+            // transient network/5xx/429 failures stay on the retry path.
+            if e.permanent {
+                std::process::exit(2);
+            }
             std::process::exit(1);
         }
     }

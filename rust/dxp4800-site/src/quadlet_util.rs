@@ -16,6 +16,21 @@ pub(crate) fn require_single_line(value: &str, what: &str) -> Result<(), String>
     Ok(())
 }
 
+/// Validate a contract-declared `environment_file` path. It is emitted on
+/// its own quadlet line: newline/control injection, relative paths and
+/// traversal components must all fail closed (the contract is not site
+/// input, but a malicious contract must never smuggle a second directive).
+pub(crate) fn validate_environment_file_path(app: &str, path: &str) -> Result<(), String> {
+    require_single_line(path, &format!("apps[{app}].environment_file"))?;
+    let env_path_re = Regex::new(r"^/[A-Za-z0-9_./-]+$").unwrap();
+    if !env_path_re.is_match(path) || path.split('/').any(|p| p == ".." || p == ".") {
+        return Err(format!(
+            "apps[{app}].environment_file: unsafe path {path:?} (absolute normal path, no traversal/newline)"
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a rendered Volume= host side. Rejects host root (`/`, `//`,
 /// `/./`, `/../`, trailing slash-equivalent forms) and traversal so a
 /// contract cannot smuggle a root bind through lexical tricks.
@@ -29,6 +44,17 @@ pub(crate) fn validate_volume_host(app: &str, rendered: &str) -> Result<(), Stri
     if host.contains('\\') {
         return Err(format!(
             "apps[{app}]: volume {rendered:?} host path contains backslash"
+        ));
+    }
+    if host == "/" {
+        return Err(format!(
+            "apps[{app}]: host root mount is forbidden in contract"
+        ));
+    }
+    if host.contains("//") || host.contains("/./") || host.ends_with("/.") || host.ends_with("/..")
+    {
+        return Err(format!(
+            "apps[{app}]: volume {rendered:?} host root/empty/traversal segment is forbidden"
         ));
     }
     let mut parts = host.split('/');
@@ -45,10 +71,79 @@ pub(crate) fn validate_volume_host(app: &str, rendered: &str) -> Result<(), Stri
             ));
         }
     }
-    if host == "/" {
-        return Err(format!(
-            "apps[{app}]: host root mount is forbidden in contract"
-        ));
+    // Inspect symlink targets lexically first: canonicalize can fail on
+    // permission-denied `/proc/1/root` even though the symlink itself is
+    // readable, and a symlink into /proc must fail closed either way.
+    let path = std::path::Path::new(host);
+    let mut walk = std::path::PathBuf::from("/");
+    for comp in path.components().skip(1) {
+        walk.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&walk)
+            && meta.file_type().is_symlink()
+            && let Ok(target) = std::fs::read_link(&walk)
+        {
+            let target_s = target.to_string_lossy();
+            let norm = if target.is_absolute() {
+                target_s.to_string()
+            } else {
+                walk.parent()
+                    .unwrap_or(std::path::Path::new("/"))
+                    .join(&target)
+                    .to_string_lossy()
+                    .to_string()
+            };
+            if norm == "/"
+                || norm == "/proc/1/root"
+                || norm == "/proc"
+                || norm.starts_with("/proc/")
+            {
+                return Err(format!(
+                    "apps[{app}]: volume {rendered:?} symlink {} targets host root/proc ({norm}; forbidden)",
+                    walk.display()
+                ));
+            }
+            if host.starts_with("/mnt/") && !norm.starts_with("/mnt/") && norm != "/mnt" {
+                return Err(format!(
+                    "apps[{app}]: volume {rendered:?} symlink {} escapes /mnt ({norm}; forbidden)",
+                    walk.display()
+                ));
+            }
+        }
+    }
+    // Resolve the longest existing prefix (or the full path when present)
+    // and refuse symlink escapes: a `/mnt/...` volume whose symlink points
+    // at `/`, `/proc`, or `/proc/1/root` must fail closed. This catches
+    // the classic `/mnt/tank/link -> /proc/1/root` bind bypass even when
+    // the leaf itself does not exist yet.
+    let mut probe = path.to_path_buf();
+    let mut resolved: Option<std::path::PathBuf> = None;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&probe) {
+            resolved = Some(real);
+            break;
+        }
+        match probe.parent() {
+            Some(parent) if parent != probe => probe = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    if let Some(real) = resolved {
+        let real_s = real.to_string_lossy();
+        if real == std::path::Path::new("/") {
+            return Err(format!(
+                "apps[{app}]: volume {rendered:?} host path resolves to host root via symlink (forbidden)"
+            ));
+        }
+        if real_s == "/proc" || real_s.starts_with("/proc/") || real_s == "/proc/1/root" {
+            return Err(format!(
+                "apps[{app}]: volume {rendered:?} host symlink resolves into /proc (host-root bypass forbidden)"
+            ));
+        }
+        if host.starts_with("/mnt/") && real_s != "/mnt" && !real_s.starts_with("/mnt/") {
+            return Err(format!(
+                "apps[{app}]: volume {rendered:?} host symlink escapes /mnt (resolved to {real_s}; forbidden)"
+            ));
+        }
     }
     Ok(())
 }
@@ -73,4 +168,51 @@ pub(crate) fn substitute_once(template: &str, values: &BTreeMap<&str, String>) -
     }
     out.push_str(&template[last..]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn environment_file_rejects_newline_relative_and_traversal() {
+        assert!(validate_environment_file_path("a", "/run/dxp4800/secrets/a.env").is_ok());
+        for bad in [
+            "",
+            "relative.env",
+            "/run/dxp4800/secrets/a.env\nUser=0",
+            "/run/dxp4800/secrets/../a.env",
+            "/run/./dxp4800/a.env",
+            "/run/dxp4800/a.env\r\nExec=/bin/sh",
+        ] {
+            assert!(
+                validate_environment_file_path("a", bad).is_err(),
+                "unsafe environment_file path accepted: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn volume_host_rejects_symlink_root_and_proc_bypasses() {
+        let dir = std::env::temp_dir().join(format!(
+            "dxp4800-quadlet-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(validate_volume_host("a", &format!("{}:/x", dir.display())).is_ok());
+        let to_root = dir.join("to-root");
+        std::os::unix::fs::symlink("/", &to_root).unwrap();
+        assert!(validate_volume_host("a", &format!("{}:/x", to_root.display())).is_err());
+        let to_proc = dir.join("to-proc");
+        std::os::unix::fs::symlink("/proc/1/root", &to_proc).unwrap();
+        assert!(validate_volume_host("a", &format!("{}:/x", to_proc.display())).is_err());
+        // Canonical root is rejected even without a symlink.
+        assert!(validate_volume_host("a", "/:/x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -121,6 +121,15 @@ ssh_root() { # $* = remote command as root via the test-only sudo rule
     # (root itself stays locked with no key, like production)
     ssh_admin "sudo $*"
 }
+# Resolve the active generation's instance-suffixed app unit name on the
+# guest (app names are stable but the 8-hex instance suffix changes with
+# the app declaration/contract fingerprint).
+app_unit() { # $1 = app name
+    local stem
+    stem="$(ssh_root "basename /persist/system-persist/current/quadlets/dxp4800-app-$1-*.container .container" 2>/dev/null | head -n 1 | tr -d '\r\n')"
+    [[ -n "${stem}" && "${stem}" != *'*'* ]] || { echo "FAIL: no rendered quadlet for app $1" >&2; return 1; }
+    printf '%s.service\n' "${stem}"
+}
 ssh_admin() {
     ssh -i "${WORK}/admin" -p "${SSHPORT}" -o BatchMode=yes \
         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -393,6 +402,7 @@ storage:
   mountpoints: [/persist]
 base_image:
   release: {release}
+healthchecks_url: https://hc-ping.com/00000000-0000-0000-0000-000000000000
 reboot_policy: manual
 fetch:
   repo: example/dxp4800-plus-homelab
@@ -978,7 +988,8 @@ sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
 printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >/dev/null" \
     || { echo "FAIL: scenario 2b — cannot enable iscsi" >&2; exit 1; }
 wait_mutating_receipt "${BASE_2B_ENABLE}" 180 || exit 1
-ssh_root "grep -q 'Network=host' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
+ISCSI_UNIT="$(app_unit iscsi)" || exit 1
+ssh_root "grep -q 'Network=host' /persist/system-persist/current/quadlets/dxp4800-app-iscsi-*.container" \
     || { echo "FAIL: scenario 2b — iscsi quadlet not rendered (declaration-fixed Network)" >&2;
          echo "--- 2b triage:" >&2;
          ssh_root "ls /persist/system-persist/current/ 2>&1" >&2 || true;
@@ -1007,17 +1018,16 @@ for f in conv:
          ssh_root "tail -n 4 /persist/test-stubs/sops.log" >&2 || true;
          ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 25" >&2 || true;
          exit 1; }
-ssh_root "grep -q 'User=1731' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
+ssh_root "grep -q 'User=1731' /persist/system-persist/current/quadlets/dxp4800-app-iscsi-*.container" \
     || { echo "FAIL: scenario 2b — iscsi quadlet lacks the declaration user" >&2; exit 1; }
-ssh_root "grep -q 'EnvironmentFile=/run/dxp4800/secrets/iscsi.env' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
+ssh_root "grep -q 'EnvironmentFile=/run/dxp4800/secrets/iscsi.env' /persist/system-persist/current/quadlets/dxp4800-app-iscsi-*.container" \
     || { echo "FAIL: scenario 2b — iscsi quadlet lacks the secrets env file" >&2; exit 1; }
-ssh_root "grep -q 'AddCapability=DAC_OVERRIDE' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
+ssh_root "grep -q 'AddCapability=DAC_OVERRIDE' /persist/system-persist/current/quadlets/dxp4800-app-iscsi-*.container" \
     || { echo "FAIL: scenario 2b — iscsi quadlet lacks the declaration capability ceiling" >&2; exit 1; }
-# `systemctl is-enabled` reports `generated` for these units: enablement
-# comes from the site generator's default.target.wants symlink (never
-# `systemctl enable`, which refuses generated units). `generated` IS the
-# enabled state to assert.
-[[ "$(ssh_root "systemctl is-enabled dxp4800-app-iscsi.service" || true)" == *"generated"* ]] \
+# `systemctl is-enabled` reports `generated` for podman-generator units
+# (never `systemctl enable`, which refuses generated units); app startup
+# enablement is converge lifecycle + early-config quadlet queueing.
+[[ "$(ssh_root "systemctl is-enabled ${ISCSI_UNIT}" || true)" == *"generated"* ]] \
     || { echo "FAIL: scenario 2b — iscsi not enabled (generator wants) on real systemd" >&2;
          echo "--- last receipts:" >&2;
          guest_receipts | BEFORE_FILE="${BASE_2B_ENABLE}" python3 -c "import os, sys, json
@@ -1036,15 +1046,15 @@ assert fs, 'no NEW receipt beyond baseline'
 for f in fs:
     print('==', f); print(json.dumps(objs[f]))" >&2 || true;
          echo "--- is-enabled raw:" >&2;
-         ssh_root "systemctl is-enabled dxp4800-app-iscsi.service; echo rc=\$?" >&2 || true;
+         ssh_root "systemctl is-enabled ${ISCSI_UNIT}; echo rc=\$?" >&2 || true;
          echo "--- unit show:" >&2;
-         ssh_root "systemctl show dxp4800-app-iscsi.service -p ActiveState,SubState,Result,ExecMainStatus,UnitFileState,FragmentPath" >&2 || true;
+         ssh_root "systemctl show ${ISCSI_UNIT} -p ActiveState,SubState,Result,ExecMainStatus,UnitFileState,FragmentPath" >&2 || true;
          echo "--- podman stub tail:" >&2;
          ssh_root "tail -n 8 /persist/test-stubs/podman.log" >&2 || true;
          exit 1; }
-ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
+ssh_root "systemctl is-active ${ISCSI_UNIT} >/dev/null" \
     || { echo "FAIL: scenario 2b — iscsi not active after first converge" >&2;
-         ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true; exit 1; }
+         ssh_root "systemctl status ${ISCSI_UNIT} --no-pager" >&2 || true; exit 1; }
 echo "PASS: scenario 2b — iscsi enabled + active via real systemd (apps.json absent)"
 # PM-6: state loss must still stop a disabled long-running app. Disable
 # iscsi, wipe apps.json again: discovery finds the LIVE unit and stops it.
@@ -1062,7 +1072,7 @@ sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
 printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >/dev/null" \
     || { echo "FAIL: scenario 2b — cannot disable iscsi" >&2; exit 1; }
 wait_mutating_receipt "${BASE_2B_DISABLE}" 180 || exit 1
-if ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" 2>/dev/null; then
+if ssh_root "systemctl is-active --quiet ${ISCSI_UNIT}" 2>/dev/null; then
     echo "FAIL: scenario 2b (PM-6) — disabled iscsi still active after state loss" >&2; exit 1
 fi
 echo "PASS: scenario 2b (PM-6) — state loss still stops the disabled app"
@@ -1322,7 +1332,7 @@ ssh_root "/usr/libexec/dxp4800/site-converge" \
 ssh_root "systemctl start dxp4800-site-converge.path" \
     || { echo "FAIL: scenario 4 — cannot restart the path unit" >&2; exit 1; }
 wait_mutating_receipt "${BASE_SCEN4_REENABLE}" 180 || exit 1
-ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
+ssh_root "systemctl is-active ${ISCSI_UNIT} >/dev/null" \
     || { echo "FAIL: scenario 4 — iscsi not active before the reboot (triage:)" >&2;
          guest_receipts | BEFORE_FILE="${BASE_SCEN4_REENABLE}" python3 -c "import os, sys, json
 objs = {}
@@ -1343,7 +1353,7 @@ for f in fs:
     print(' refused:', d.get('refused'))
     print(' notes:', d.get('notes'))
     print(' base_action:', d.get('base_action'), 'changed:', d.get('changed'), 'pull:', d.get('apps_pulled'), 'start:', d.get('apps_start'))" >&2 || true;
-         ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true;
+         ssh_root "systemctl status ${ISCSI_UNIT} --no-pager" >&2 || true;
          ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 30" >&2 || true;
          ssh_root "ls -la /persist/system-persist/current/quadlets/ 2>&1" >&2 || true;
          exit 1; }
@@ -1406,17 +1416,17 @@ ssh_root "systemctl is-active dxp4800-smart-collect.timer >/dev/null" \
 # would mask a queued-start regression (alpha.14 §4), so its absence is
 # the assert: failure is loud, never repaired by hand.
 POLL_BY=$((SECONDS + 180))
-while ! ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" 2>/dev/null; do
+while ! ssh_root "systemctl is-active --quiet ${ISCSI_UNIT}" 2>/dev/null; do
     if (( SECONDS >= POLL_BY )); then break; fi
     sleep 5
 done
-ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" \
+ssh_root "systemctl is-active --quiet ${ISCSI_UNIT}" \
     || { echo "FAIL: scenario 4 (PB-1) — replayed iscsi not active after reboot (queued start regressed?)" >&2;
-         ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true;
+         ssh_root "systemctl status ${ISCSI_UNIT} --no-pager" >&2 || true;
          ssh_root "journalctl -u dxp4800-early-config.service --no-pager -n 20" >&2 || true;
          exit 1; }
 echo "PASS: scenario 4 (PB-1) — resident app live after reboot (queued start, zero hand runs)"
-[[ "$(ssh_root "systemctl is-enabled dxp4800-app-iscsi.service" || true)" == *"generated"* ]] \
+[[ "$(ssh_root "systemctl is-enabled ${ISCSI_UNIT}" || true)" == *"generated"* ]] \
     || { echo "FAIL: scenario 4 (PB-1) — resident iscsi not generator-enabled after reboot" >&2; exit 1; }
 # FragmentPath proves the loaded timer comes from the /run replay (the boot
 # generator + early-config), not from a stale slot file. Capture-then-grep
@@ -1617,7 +1627,7 @@ TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
 [[ "${TZ_NOW}" == "Asia/Tokyo" ]] \
     || { echo "FAIL: scenario 8 — timedatectl reports '${TZ_NOW}' after heal, want Asia/Tokyo" >&2; exit 1; }
 echo "PASS: scenario 8 — timedatectl reports Asia/Tokyo after boot-time heal (generation symlink, no base redeploy)"
-ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" \
+ssh_root "systemctl is-active --quiet ${ISCSI_UNIT}" \
     || { echo "FAIL: scenario 8 — resident iscsi not revived by the heal" >&2; exit 1; }
 echo "PASS: scenario 8 — first boot from a placed declaration converges generations, network (phase-0), timers + pull (no serial operation)"
 

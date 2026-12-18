@@ -232,6 +232,21 @@ if (( led_attrs == 0 )); then
     echo "led: ERROR: ${LED_SYSFS} has LED class directories but no writable attributes (broken/partial controller)" >&2
     exit 1
 fi
+# Split hardware absent (all paths missing -> handled above) from a
+# present-but-partial controller: every expected LED and each required
+# sysfs attribute must exist before any write, otherwise name the exact
+# missing node and fail loud.
+expect_missing=()
+expect_nodes=(power disk1 disk2 disk3 disk4)
+for exp in "${expect_nodes[@]}"; do
+    for attr in brightness color blink_type; do
+        [[ -e "${LED_SYSFS}/${exp}/${attr}" ]] || expect_missing+=("${exp}/${attr}")
+    done
+done
+if (( ${#expect_missing[@]} > 0 )); then
+    echo "led: ERROR: partial LED controller missing expected nodes: ${expect_missing[*]}" >&2
+    exit 1
+fi
 
 led_write power "${WHITE}" steady || { echo "led: ERROR: power LED write failed" >&2; exit 1; }
 for b in 1 2 3 4; do

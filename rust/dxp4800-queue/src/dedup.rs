@@ -19,6 +19,8 @@ struct Entry {
     folded: u64,
     targets: Vec<String>,
     first_seen: u64,
+    #[serde(default)]
+    last_delivered_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -47,10 +49,35 @@ impl DedupEngine {
         // the old monotonic values are meaningless, so re-arm everything.
         let current = boot_id();
         if engine.boot_id.as_deref() != Some(current.as_str()) {
-            engine.entries.clear();
+            // Persisted folded counts / target sets survive a reboot. The
+            // monotonic suppression horizon does not: re-arm it so the
+            // next report delivers (carrying the preserved folded count)
+            // instead of silently losing the accumulated history.
+            for entry in engine.entries.values_mut() {
+                entry.suppressed_until = 0;
+            }
             engine.boot_id = Some(current);
         }
         engine
+    }
+
+    /// Re-arm monotonic windows while preserving folded counters/targets
+    /// (called by the serving core when the boot id changes underneath it).
+    pub fn rebase_boot(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.suppressed_until = 0;
+        }
+        self.boot_id = Some(boot_id());
+    }
+
+    /// The message id of the active dedup entry's most recent delivered
+    /// report, if any. Used to distinguish "first report died" from a
+    /// stale dead-letter record that must not disable dedup forever.
+    pub fn active_delivered_id(&self, msg: &Message) -> Option<String> {
+        let key = Self::key_for(msg);
+        self.entries
+            .get(&key)
+            .and_then(|e| e.last_delivered_id.clone())
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -109,6 +136,7 @@ impl DedupEngine {
                 folded: 0,
                 targets: msg.targets.clone(),
                 first_seen: now,
+                last_delivered_id: Some(msg.id.clone()),
             },
         );
         folded
@@ -145,6 +173,7 @@ impl DedupEngine {
                         folded: 0,
                         targets: msg.targets.clone(),
                         first_seen: now,
+                        last_delivered_id: Some(msg.id.clone()),
                     },
                 );
                 DedupDecision::Deliver {
@@ -168,6 +197,7 @@ impl DedupEngine {
                             entry.targets.push(t.clone());
                         }
                     }
+                    entry.last_delivered_id = Some(msg.id.clone());
                     DedupDecision::Deliver {
                         folded_previous,
                         key,

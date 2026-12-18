@@ -82,3 +82,8 @@ entry:
   ip_octet: 40
   switch: none
   ports: []
+  drain:
+    grace_secs: 300
+    max_grace_secs: 900
+    overrun: abort
+    overrun_allowed: [abort]

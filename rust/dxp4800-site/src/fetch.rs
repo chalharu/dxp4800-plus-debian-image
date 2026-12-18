@@ -721,6 +721,8 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
         fetch_notify(
             "dxp4800 fetch skipped quarantined declaration",
             &format!("{repo}@{git_ref} -> {}", &sha[..12.min(sha.len())]),
+            &format!("quarantine-git:{}:{}", repo, &sha[..12.min(sha.len())]),
+            3,
         );
         return 1;
     }
@@ -784,6 +786,12 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
                     &sha[..12.min(sha.len())],
                     &staged_yaml_sha[..12.min(staged_yaml_sha.len())]
                 ),
+                &format!(
+                    "quarantine-decl:{}:{}",
+                    repo,
+                    &staged_yaml_sha[..12.min(staged_yaml_sha.len())]
+                ),
+                3,
             );
             return 1;
         }
@@ -805,6 +813,8 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
                         "{repo}@{git_ref} -> {} duplicate key",
                         &sha[..12.min(sha.len())]
                     ),
+                    &format!("reject-duplicate:{}:{}", repo, &sha[..12.min(sha.len())]),
+                    3,
                 );
                 return 1;
             }
@@ -818,6 +828,8 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
                         "{repo}@{git_ref} -> {} does not parse",
                         &sha[..12.min(sha.len())]
                     ),
+                    &format!("reject-parse:{}:{}", repo, &sha[..12.min(sha.len())]),
+                    3,
                 );
                 return 1;
             }
@@ -839,6 +851,8 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
                     "{repo}@{git_ref} -> {} failed bootstrap validation",
                     &sha[..12.min(sha.len())]
                 ),
+                &format!("reject-bootstrap:{}:{}", repo, &sha[..12.min(sha.len())]),
+                3,
             );
             return 1;
         }
@@ -853,6 +867,8 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
                     &sha[..12.min(sha.len())],
                     bootstrap_warnings.len()
                 ),
+                &format!("forward:{}:{}", repo, &sha[..12.min(sha.len())]),
+                2,
             );
         }
         let mut ordered: Vec<String> = placed
@@ -917,7 +933,7 @@ fn tempfile_dir(parent: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
-fn fetch_notify(subject: &str, body: &str) {
+fn fetch_notify(subject: &str, body: &str, event_key: &str, severity: u8) {
     // Primary: notification queue (durable ack, dedup/correlation). The
     // old notify-send sender is only a fallback for pre-queue upgrades.
     let enqueue = if std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1") {
@@ -938,11 +954,14 @@ fn fetch_notify(subject: &str, body: &str) {
                 "--body",
                 body,
                 "--severity",
-                "2",
+                &severity.to_string(),
                 "--dedup-key",
+                &format!("fetch:{event_key}"),
+                "--target",
+                event_key,
+                "--ack-timeout",
+                "180",
             ])
-            .arg(format!("fetch:{}", subject))
-            .args(["--correlation-group", "fetch", "--ack-timeout", "10"])
             .output();
         match out {
             Ok(o) if o.status.success() => return,

@@ -27,6 +27,7 @@ DRY_RUN=0
 ENQUEUE="${DXP4800_NOTIFY_ENQUEUE:-/usr/libexec/dxp4800/notify-enqueue}"
 SOCKET="${DXP4800_NOTIFY_SOCKET:-/run/dxp4800/notify.sock}"
 GATE_WATCH="${DXP4800_GATE_WATCH:-/usr/libexec/dxp4800/gate-watch}"
+JSON_BIN="${DXP4800_JSON_BIN:-/usr/libexec/dxp4800/dxp4800-json}"
 # Test hook (same DXP4800_* family): DXP4800_CACHE_DIR overrides the cache
 # dir so the static gate proves the collector->report round trip against a
 # golden cache without touching the host's live caches.
@@ -343,10 +344,23 @@ check_datasets_held() {
         return 0
     fi
     local count
-    count="$(sed -n 's/.*"held":\([0-9]*\).*/\1/p' "${f}" | head -n 1)"
-    count="${count:-0}"
+    if [[ ! -x "${JSON_BIN}" ]]; then
+        echo "datasets-apply: ERROR cannot parse ${f}: JSON helper missing at ${JSON_BIN}"
+        warn_flags+=("datasets-held state unreadable (JSON helper missing)")
+        return 0
+    fi
+    if ! count="$("${JSON_BIN}" int-field "${f}" held 2>&1)"; then
+        echo "datasets-apply: ERROR cannot parse held count from ${f}: ${count}"
+        warn_flags+=("datasets-held state unreadable/invalid")
+        return 0
+    fi
+    case "${count}" in ''|*[!0-9]*)
+        echo "datasets-apply: ERROR invalid held count '${count}' in ${f}"
+        warn_flags+=("datasets-held state invalid")
+        return 0 ;;
+    esac
     echo "datasets-apply: held=${count}"
-    if [[ "${count}" =~ ^[0-9]+$ && "${count}" -gt 0 ]]; then
+    if [[ "${count}" -gt 0 ]]; then
         warn_flags+=("datasets-apply has ${count} held item(s) (approval/guard)")
     fi
 }
@@ -388,10 +402,11 @@ fi
 
 [[ -x "${ENQUEUE}" ]] || { echo "error: notify-enqueue missing: ${ENQUEUE}" >&2; exit 2; }
 MONTH="$(date -u +%Y-%m)"
+REPORT_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 ENQUEUE_OUT="$("${ENQUEUE}" --socket "${SOCKET}" \
     --subject "DXP4800 monthly status $(date -u +%Y-%m-%d)" \
-    --body-file "${REPORT}" --severity 2 --dedup-key "monthly:${MONTH}" \
-    --correlation-group "monthly:${MONTH}" --ack-timeout 30)" || {
+    --body-file "${REPORT}" --severity 2 --dedup-key "monthly:${MONTH}:${REPORT_ID}" \
+    --correlation-group "monthly:${MONTH}:${REPORT_ID}" --ack-timeout 180)" || {
     echo "error: monthly report enqueue failed (no durable ack; report not lost?)" >&2
     exit 1
 }

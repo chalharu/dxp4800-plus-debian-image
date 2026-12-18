@@ -609,6 +609,7 @@ pub(super) fn phase_zero(
     app_errors: &[String],
     base_rejected_msg: Option<&str>,
     pre_pulled: &[String],
+    forward_base_only: bool,
 ) -> i32 {
     macro_rules! fail {
         ($note:expr, $subject:expr) => {{
@@ -675,22 +676,27 @@ pub(super) fn phase_zero(
     let mut effective_sha = yaml_sha.to_string();
     let mark_last_good = base_action == "none" || pending_cleared;
     meta.insert("mark_last_good".to_string(), Value::Bool(mark_last_good));
-    let old_entry_nft: Option<Vec<u8>> = current_generation(paths)
+    let old_gen_dir: Option<PathBuf> = current_generation(paths);
+    let old_entry_nft: Option<Vec<u8>> = old_gen_dir
+        .as_ref()
         .map(|g| g.join("nftables/dxp4800-entry.nft"))
         .filter(|p| p.is_file())
         .and_then(|p| std::fs::read(&p).ok());
-    let gen_dir = match write_generation(paths, files, &meta) {
-        Ok(d) => d,
-        Err(e) => {
-            fail!(
-                &format!("generation swap failed ({e})"),
-                "dxp4800 converge failed (generation)"
-            );
-        }
+    let gen_dir_opt: Option<PathBuf> = if forward_base_only {
+        None
+    } else {
+        Some(match write_generation(paths, files, &meta) {
+            Ok(d) => d,
+            Err(e) => {
+                fail!(
+                    &format!("generation swap failed ({e})"),
+                    "dxp4800 converge failed (generation)"
+                );
+            }
+        })
     };
-    let _ = gen_dir;
     // Boot-completeness replay: early-config into /run (gate recording suppressed).
-    if !changed.is_empty() {
+    if !forward_base_only && !changed.is_empty() {
         let env_clear = false;
         let _ = &env_clear;
         let out = std::process::Command::new(&paths.early_config)
@@ -717,7 +723,7 @@ pub(super) fn phase_zero(
         }
     }
     // Early network: restart networkd when network files changed, then wait.
-    if changed.iter().any(|p| p.starts_with("network/")) {
+    if !forward_base_only && changed.iter().any(|p| p.starts_with("network/")) {
         if let Err(e) = run_cmd(
             &[&paths.systemctl, "restart", "systemd-networkd.service"],
             "restart networkd",
@@ -1043,6 +1049,43 @@ pub(super) fn phase_zero(
         }
         let _ = std::fs::remove_dir_all(&workdir);
     }
+    if forward_base_only {
+        // Old Base applied nothing from the forward declaration: no
+        // generation swap, no apps/datasets/nft/cert touches, no done
+        // marker. The new Base validates and converges the full
+        // declaration after reboot; full validation failure there rolls
+        // back and quarantines.
+        if let Some(msg) = base_rejected_msg {
+            err(msg);
+            if let Some(Value::Array(refused)) = receipt.get_mut("refused") {
+                refused.push(Value::String(msg.to_string()));
+            }
+            write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
+            return 1;
+        }
+        if base_action != "deploy" {
+            fail!(
+                "forward-compatible declaration required a newer Base but no Base deploy action was taken (refusing to report success without staging)",
+                "dxp4800 converge failed (forward base)"
+            );
+        }
+        let body = dxp4800_core::json_sorted_compact(&Value::Object(receipt.clone()));
+        receipt.insert(
+            "notify".to_string(),
+            Value::String(notify_summary(
+                paths,
+                &format!("dxp4800 forward-compatible declaration: staged base {want_release} only"),
+                &body,
+            )),
+        );
+        let path = write_receipt(paths, &format!("converge-{stamp}.json"), receipt);
+        log(&format!(
+            "forward-compatible declaration staged base {want_release} only (old Base applied no app/generation changes; done marker waits for full validation on the new Base; receipt {})",
+            path.display()
+        ));
+        return 0;
+    }
+    let gen_dir = gen_dir_opt.expect("non-forward converge must have a generation dir");
     receipt.insert("reboot_pending".to_string(), Value::Bool(reboot_pending));
     // --- phase 2: apps pull ---
     // Images already pulled in the pre-contract phase are not pulled twice;
@@ -1086,6 +1129,15 @@ pub(super) fn phase_zero(
             );
         }
     }
+    // Production always applies nft. Fixture runs (DXP4800_ALLOW_ENV=1)
+    // apply only when an explicit nft stub hook is supplied so hermetic
+    // tests never touch host netfilter rules.
+    let apply_entry = !allow_env()
+        || (allow_env()
+            && std::env::var("DXP4800_NFT_BIN")
+                .ok()
+                .is_some_and(|v| !v.is_empty()));
+    let _ = old_entry_nft;
     if let Err(e) = phase_three(
         paths,
         receipt,
@@ -1099,64 +1151,17 @@ pub(super) fn phase_zero(
         &want_target,
         &tz_etc_link,
         hook,
+        old_gen_dir.as_deref(),
+        &gen_dir,
+        apply_entry,
     ) {
-        fail!(&e, "dxp4800 converge failed (services)");
-    }
-    // Entry DNAT runtime execution. Container-level probes already passed
-    // in phase_three; applying the new nftables rules is the DNAT switch.
-    // Then probe again through the real LAN entry; if that fails, restore
-    // the previous generation's rules (or clear) and end degraded.
-    let new_nft = gen_dir.join("nftables/dxp4800-entry.nft");
-    // Production always applies nft. Fixture runs (DXP4800_ALLOW_ENV=1)
-    // apply only when an explicit nft stub hook is supplied so hermetic
-    // tests never touch host netfilter rules.
-    let apply_entry = !allow_env()
-        || (allow_env()
-            && std::env::var("DXP4800_NFT_BIN")
-                .ok()
-                .is_some_and(|v| !v.is_empty()));
-    if apply_entry {
-        let old_tmp = paths.state_dir.join("entry-nft-old.nft");
-        let old_path: Option<PathBuf> = old_entry_nft.as_ref().map(|bytes| {
-            let _ = std::fs::write(&old_tmp, bytes);
-            old_tmp.clone()
-        });
-        if new_nft.is_file() {
-            if let Err(e) =
-                crate::entry::apply_entry_switch(&new_nft, old_path.as_deref(), true, "")
-            {
-                degraded_errors.push(e);
-            } else {
-                note(
-                    receipt,
-                    "entry DNAT rules applied after successful generation probe",
-                );
-                let entry_errors = crate::lifecycle::verify_quiescent(
-                    &paths.podman,
-                    &paths.state_dir,
-                    data,
-                    &paths.user_persist,
-                    want_enabled,
-                );
-                if !entry_errors.is_empty() {
-                    // Probe through the entry failed (e.g. LAN unreachable):
-                    // roll back DNAT before reporting degraded terminal.
-                    if let Some(old) = old_path.as_deref() {
-                        let _ = crate::entry::apply_entry_switch(old, None, true, "");
-                    } else {
-                        let _ = crate::entry::clear_nft_table();
-                    }
-                    degraded_errors.push(format!(
-                        "entry probe failed after DNAT switch; rolled back old DNAT: {}",
-                        entry_errors.join("; ")
-                    ));
-                }
-            }
-        } else if old_path.is_some()
-            && let Err(e) = crate::entry::clear_nft_table()
-        {
-            degraded_errors.push(e);
-        }
+        fail!(
+            &format!(
+                "{} (no silent success: lifecycle/entry switch rolled back or degraded)",
+                e
+            ),
+            "dxp4800 converge failed (services)"
+        );
     }
     // Certificate expiry monitoring (severity escalates near expiry; queue
     // dedup permits severity increases; unenqueueable warnings degrade loud).
@@ -1521,6 +1526,44 @@ pub(super) fn json_obj_owned(pairs: &[(String, Value)]) -> Value {
     Value::Object(m)
 }
 
+fn stopped_units_for_names(old_gen: Option<&Path>, names: &[String]) -> Vec<(String, String)> {
+    use std::collections::BTreeSet;
+    let mut out: BTreeSet<(String, String)> = BTreeSet::new();
+    if let Some(gen_dir_old) = old_gen
+        && let Ok(rd) = std::fs::read_dir(gen_dir_old.join("quadlets"))
+    {
+        for ent in rd.flatten() {
+            let Some(fname) = ent.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(stem) = fname
+                .strip_prefix("dxp4800-app-")
+                .and_then(|s| s.strip_suffix(".container"))
+            else {
+                continue;
+            };
+            let matched = names
+                .iter()
+                .filter(|n| {
+                    stem == n.as_str()
+                        || stem
+                            .strip_prefix(n.as_str())
+                            .is_some_and(|rest| rest.starts_with('-'))
+                })
+                .max_by_key(|n| n.len());
+            if let Some(name) = matched {
+                out.insert((name.clone(), format!("dxp4800-app-{stem}.service")));
+            }
+        }
+    }
+    for name in names {
+        if !out.iter().any(|(n, _)| n == name) {
+            out.insert((name.clone(), format!("dxp4800-app-{name}.service")));
+        }
+    }
+    out.into_iter().collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn phase_three(
     paths: &Paths,
@@ -1535,6 +1578,9 @@ pub(super) fn phase_three(
     want_target: &str,
     tz_etc_link: &Path,
     hook: bool,
+    old_gen_dir: Option<&Path>,
+    new_gen_dir: &Path,
+    apply_entry: bool,
 ) -> Result<(), String> {
     let decl_timers = crate::generate::declaration_timer_units(data, want_enabled);
     let gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator";
@@ -1573,10 +1619,15 @@ pub(super) fn phase_three(
             .map(|o| o.status.success())
             .unwrap_or(false)
     {
+        // During a blue/green transition the old generation's unit files
+        // must remain staged until the probe passes and old sessions drain;
+        // the generator prunes stale app links only on boot/after commit.
+        let mut gen_env = BTreeMap::new();
+        gen_env.insert("DXP4800_GENERATOR_KEEP_STALE".to_string(), "1".to_string());
         run_cmd(
             &[gen_script, "/run/systemd/system"],
             "runtime unit sync",
-            None,
+            Some(&gen_env),
         )?;
     }
     // PB-2: generated units are enabled BY the generator (its
@@ -1584,25 +1635,19 @@ pub(super) fn phase_three(
     // enable` refuses generated units with "transient or generated").
     // So: stop removed/disabled apps while their units are still
     // loaded, THEN reload, then restart starters. `enable/disable
-    // --runtime` must never touch generated units.
-    for name in stopped {
+    // --runtime` must never touch generated units. Instance-suffixed
+    // generation units are resolved from the old generation's quadlets
+    // (plus the legacy unsuffixed fallback), never guessed.
+    for (name, unit) in stopped_units_for_names(old_gen_dir, stopped) {
         match run_cmd(
-            &[
-                &paths.systemctl,
-                "stop",
-                &format!("dxp4800-app-{name}.service"),
-            ],
+            &[&paths.systemctl, "stop", &unit],
             &format!("stop disabled {name}"),
             None,
         ) {
             Ok(_) => {}
             Err(e) => {
                 let probe = std::process::Command::new(&paths.systemctl)
-                    .args([
-                        "is-active",
-                        "--quiet",
-                        &format!("dxp4800-app-{name}.service"),
-                    ])
+                    .args(["is-active", "--quiet", &unit])
                     .output();
                 match probe {
                     Ok(o) if o.status.success() => {
@@ -1627,11 +1672,15 @@ pub(super) fn phase_three(
             &paths.systemctl,
             &paths.podman,
             &paths.state_dir,
+            &paths.system_persist,
             data,
             &paths.user_persist,
             changed,
             want_enabled,
             receipt,
+            old_gen_dir,
+            new_gen_dir,
+            apply_entry,
         );
         if !lifecycle_errors.is_empty() {
             return Err(format!(
@@ -1652,6 +1701,29 @@ pub(super) fn phase_three(
                 None,
             )?;
         }
+    }
+    // Blue/green succeeded: prune the old generation's stale quadlet links
+    // that were intentionally kept staged through probes/drain, then reload
+    // so removed instances disappear from systemd.
+    if gen_changed
+        && Path::new(gen_script).is_file()
+        && std::process::Command::new("test")
+            .arg("-x")
+            .arg(gen_script)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    {
+        run_cmd(
+            &[gen_script, "/run/systemd/system"],
+            "runtime unit prune",
+            None,
+        )?;
+        run_cmd(
+            &[&paths.systemctl, "daemon-reload"],
+            "daemon-reload after blue/green commit",
+            None,
+        )?;
     }
     // Timezone canonical is the generation.
     let tz_link_ok = || -> bool {

@@ -16,7 +16,7 @@ if dxp4800_notify "ZFS I/O error: ${ZEVENT_POOL}" \
     "pool: ${ZEVENT_POOL}
 event: ereport.fs.zfs.io
 vdev: ${ZEVENT_VDEV_GUID:-unknown}
-time: ${TS}" "zed:${ZEVENT_POOL}:io" "zed:${ZEVENT_POOL}:io"; then
+time: ${TS}" "zed:${ZEVENT_POOL}:io" "" "" 4 "vdev:${ZEVENT_VDEV_GUID:-unknown}"; then
     dxp4800_throttle_mark "${ZEVENT_POOL}" "io"
 else
     exit 2

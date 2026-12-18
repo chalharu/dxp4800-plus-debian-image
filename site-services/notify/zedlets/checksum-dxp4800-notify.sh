@@ -17,7 +17,7 @@ if dxp4800_notify "ZFS checksum error: ${ZEVENT_POOL}" \
     "pool: ${ZEVENT_POOL}
 event: ereport.fs.zfs.checksum
 vdev: ${ZEVENT_VDEV_GUID:-unknown}
-time: ${TS}" "zed:${ZEVENT_POOL}:checksum" "zed:${ZEVENT_POOL}:checksum"; then
+time: ${TS}" "zed:${ZEVENT_POOL}:checksum" "" "" 4 "vdev:${ZEVENT_VDEV_GUID:-unknown}"; then
     dxp4800_throttle_mark "${ZEVENT_POOL}" "checksum"
 else
     exit 2

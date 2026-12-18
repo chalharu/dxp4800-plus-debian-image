@@ -34,7 +34,7 @@ if [[ -x /usr/libexec/dxp4800/notify-enqueue ]]; then
         --body-file "${DETAIL}" --severity 3 \
         --dedup-key "converge:unit-failed" \
         --correlation-group "converge:unit-failed" \
-        --ack-timeout 30 >/dev/null 2>&1 || rc=$?
+        --ack-timeout 180 >/dev/null 2>&1 || rc=$?
     if (( rc == 0 )); then
         NOTIFY="notify queued (durable ack)"
     else

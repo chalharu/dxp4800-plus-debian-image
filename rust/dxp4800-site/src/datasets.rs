@@ -57,6 +57,7 @@ pub struct Current {
 pub enum Action {
     Create,
     SetProps,
+    Destroy,
     Noop,
     Hold(String),
 }
@@ -223,6 +224,42 @@ pub fn build_plan(
     let mut items: Vec<PlanItem> = Vec::new();
     let desired_names: BTreeSet<&str> = desired.iter().map(|d| d.name.as_str()).collect();
 
+    let classify = |d: &Desired, c: &Current| -> (BTreeMap<String, String>, bool, Option<String>) {
+        let props = desired_props(d);
+        let mut changes = BTreeMap::new();
+        let mut destructive = false;
+        let mut hold_reason: Option<String> = None;
+        for (k, want) in &props {
+            let have = c.props.get(k).cloned().unwrap_or_default();
+            if have == *want {
+                continue;
+            }
+            if k == "quota" || k == "refquota" {
+                let want_b = parse_size_bytes(want).unwrap_or(u64::MAX);
+                let have_b = parse_size_bytes(&have).unwrap_or(u64::MAX);
+                if want_b < have_b || c.used.map(|u| want_b < u).unwrap_or(false) {
+                    destructive = true;
+                }
+            }
+            if k == "volsize" {
+                let want_b = parse_size_bytes(want);
+                let have_b = parse_size_bytes(&have);
+                if let (Some(w), Some(h)) = (want_b, have_b)
+                    && w < h
+                {
+                    destructive = true;
+                }
+            }
+            if DESTRUCTIVE_PROPS.contains(&k.as_str()) || k == "mountpoint" {
+                destructive = true;
+            } else if !SAFE_PROPS.contains(&k.as_str()) {
+                hold_reason = Some(format!("property {k} is not in the safe allowlist"));
+            }
+            changes.insert(k.clone(), want.clone());
+        }
+        (changes, destructive, hold_reason)
+    };
+
     // Parent-before-child order (creation ordering E3).
     let mut sorted: Vec<&Desired> = desired.iter().collect();
     sorted.sort_by_key(|d| d.name.matches('/').count());
@@ -243,51 +280,28 @@ pub fn build_plan(
                 });
             }
             Some(c) => {
+                let (changes, mut destructive, hold_reason) = classify(d, c);
                 if c.managed.as_deref() != Some("1") {
-                    let reason = if c.managed.is_none() {
-                        "provenance missing (adoption requires an explicit operator action)"
-                    } else {
-                        "provenance mismatch (adoption requires an explicit operator action)"
-                    };
+                    let reason = hold_reason.unwrap_or_else(|| {
+                        if c.managed.is_none() {
+                            "provenance missing (adoption requires an explicit operator action)"
+                                .to_string()
+                        } else {
+                            "provenance mismatch (adoption requires an explicit operator action)"
+                                .to_string()
+                        }
+                    });
+                    // Adoption still computes the exact target changes and
+                    // destructive classification, so the digest-bound
+                    // approval names what adopting this dataset will do.
                     items.push(PlanItem {
                         dataset: d.name.clone(),
                         guid: c.guid.clone(),
-                        action: Action::Hold(reason.to_string()),
-                        changes: BTreeMap::new(),
-                        destructive: false,
+                        action: Action::Hold(reason),
+                        changes,
+                        destructive,
                     });
                     continue;
-                }
-                let mut changes = BTreeMap::new();
-                let mut destructive = false;
-                let mut hold_reason: Option<String> = None;
-                for (k, want) in &props {
-                    let have = c.props.get(k).cloned().unwrap_or_default();
-                    if have == *want {
-                        continue;
-                    }
-                    if k == "quota" || k == "refquota" {
-                        let want_b = parse_size_bytes(want).unwrap_or(u64::MAX);
-                        let have_b = parse_size_bytes(&have).unwrap_or(u64::MAX);
-                        if want_b < have_b || c.used.map(|u| want_b < u).unwrap_or(false) {
-                            destructive = true;
-                        }
-                    }
-                    if k == "volsize" {
-                        let want_b = parse_size_bytes(want);
-                        let have_b = parse_size_bytes(&have);
-                        if let (Some(w), Some(h)) = (want_b, have_b)
-                            && w < h
-                        {
-                            destructive = true;
-                        }
-                    }
-                    if DESTRUCTIVE_PROPS.contains(&k.as_str()) || k == "mountpoint" {
-                        destructive = true;
-                    } else if !SAFE_PROPS.contains(&k.as_str()) {
-                        hold_reason = Some(format!("property {k} is not in the safe allowlist"));
-                    }
-                    changes.insert(k.clone(), want.clone());
                 }
                 if let Some(reason) = hold_reason {
                     items.push(PlanItem {
@@ -309,6 +323,9 @@ pub fn build_plan(
                     });
                     continue;
                 }
+                // Adoption of an unmanaged dataset is destructive when any
+                // managed property changes destructively; normal managed
+                // destructive changes are held as above.
                 if destructive {
                     items.push(PlanItem {
                         dataset: d.name.clone(),
@@ -328,6 +345,7 @@ pub fn build_plan(
                         destructive: false,
                     });
                 }
+                let _ = &mut destructive;
             }
         }
     }
@@ -338,7 +356,7 @@ pub fn build_plan(
                 dataset: name.clone(),
                 guid: c.guid.clone(),
                 action: Action::Hold(
-                    "declared dataset disappeared (destructive destroy requires explicit approval)"
+                    "declared dataset disappeared (destructive destroy requires explicit plan-digest approval)"
                         .to_string(),
                 ),
                 changes: BTreeMap::new(),
@@ -366,39 +384,52 @@ pub fn build_plan(
             None
         }
     });
-    let adopt_list: Vec<String> = approval
-        .and_then(|a| a.get("adopt"))
-        .and_then(Value::as_array)
-        .map(|l| {
-            l.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let string_list = |key: &str| -> Vec<String> {
+        approval
+            .and_then(|a| a.get(key))
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let adopt_list = string_list("adopt");
+    let approve_destructive = string_list("approve_destructive");
     if approved.is_some() {
         for item in &mut raw_plan.items {
-            if let Action::Hold(ref reason) = item.action {
-                if reason.contains("plan-digest approval") {
-                    item.action = Action::SetProps;
-                } else if reason.contains("adoption requires an explicit operator action")
-                    && adopt_list.iter().any(|d| d == &item.dataset)
-                {
-                    // Explicit adoption operation: approved by the same
-                    // digest-bound approval record naming this dataset.
-                    let desired_item = desired.iter().find(|d| d.name == item.dataset);
-                    let mut changes = desired_item.map(desired_props).unwrap_or_default();
-                    changes.insert(PROVENANCE_PROP.to_string(), "1".to_string());
-                    item.changes = changes;
-                    item.action = Action::SetProps;
-                    item.destructive = false;
+            let Action::Hold(ref reason) = item.action else {
+                continue;
+            };
+            if reason.contains("disappeared") {
+                item.action = Action::Destroy;
+            } else if reason.contains("plan-digest approval") {
+                item.action = Action::SetProps;
+            } else if reason.contains("adoption requires an explicit operator action")
+                && adopt_list.iter().any(|d| d == &item.dataset)
+            {
+                if item.destructive && !approve_destructive.iter().any(|d| d == &item.dataset) {
+                    // Double-key requirement: the digest-bound approval
+                    // must explicitly name both adoption and destructive
+                    // acknowledgement for a destructive adoption.
+                    item.action = Action::Hold(format!(
+                        "destructive adoption of {} requires both adopt and approve_destructive acknowledgement",
+                        item.dataset
+                    ));
+                    continue;
                 }
+                let desired_item = desired.iter().find(|d| d.name == item.dataset);
+                let mut changes = desired_item.map(desired_props).unwrap_or_default();
+                changes.insert(PROVENANCE_PROP.to_string(), "1".to_string());
+                item.changes = changes;
+                item.action = Action::SetProps;
             }
         }
     }
     Ok(raw_plan)
 }
-
 pub fn plan_digest(plan: &Plan) -> String {
     let mut stream = String::new();
     for item in &plan.items {
@@ -501,7 +532,9 @@ pub fn approval_path(state_dir: &Path) -> PathBuf {
     state_dir.join("datasets-approval.json")
 }
 
-pub fn read_and_consume_approval(path: &Path, decl_sha: &str, digest: &str) -> Option<Value> {
+/// Validate an approval record against the declaration/plan digest
+/// without consuming it. Consumption happens only at apply time.
+pub fn read_approval(path: &Path, decl_sha: &str, digest: &str) -> Option<Value> {
     let text = std::fs::read_to_string(path).ok()?;
     let val: Value = serde_json::from_str(&text).ok()?;
     if val.get("declaration_sha").and_then(Value::as_str) != Some(decl_sha)
@@ -509,8 +542,25 @@ pub fn read_and_consume_approval(path: &Path, decl_sha: &str, digest: &str) -> O
     {
         return None;
     }
-    // Approval is one-shot: consume after binding/verification.
-    let _ = std::fs::remove_file(path);
+    Some(val)
+}
+
+/// Consume a one-shot approval at execution time. Removal failure is loud
+/// (a consumed approval that cannot be deleted would replay next cycle).
+pub fn consume_approval(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "datasets approval {} consumed logically but cannot be removed: {e}",
+            path.display()
+        )),
+    }
+}
+
+pub fn read_and_consume_approval(path: &Path, decl_sha: &str, digest: &str) -> Option<Value> {
+    let val = read_approval(path, decl_sha, digest)?;
+    let _ = consume_approval(path);
     Some(val)
 }
 
@@ -687,6 +737,17 @@ pub fn converge_datasets(
         user_persist.join("datasets.yaml"),
     ];
     let Some(path) = candidates.iter().find(|p| p.is_file()) else {
+        // Clear stale held state: no declaration means nothing is held.
+        let held_path = paths.state_dir.join("datasets-held.json");
+        if held_path.exists()
+            && let Err(e) = std::fs::remove_file(&held_path)
+        {
+            return Err(format!(
+                "cannot clear stale datasets-held state {}: {e}",
+                held_path.display()
+            ));
+        }
+        receipt.remove("datasets_held");
         return Ok(Vec::new());
     };
     let text =
@@ -696,8 +757,23 @@ pub fn converge_datasets(
     let (current, _pool_ok, _key_loaded) = read_current(&desired, &zfs);
     let approval_file = approval_path(&paths.state_dir);
     let pre = build_plan(&desired, &current, decl_sha, None)?;
-    let approval = read_and_consume_approval(&approval_file, decl_sha, &pre.digest);
+    let approval = read_approval(&approval_file, decl_sha, &pre.digest);
     let plan = build_plan(&desired, &current, decl_sha, approval.as_ref())?;
+    let approved_datasets: BTreeSet<String> = if approval.is_some() {
+        pre.items
+            .iter()
+            .zip(plan.items.iter())
+            .filter(|(before, after)| {
+                matches!(before.action, Action::Hold(_))
+                    && !matches!(after.action, Action::Hold(_))
+                    && !matches!(after.action, Action::Noop)
+            })
+            .map(|(_, after)| after.dataset.clone())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let mut approval_consumed = false;
     // Persist the current plan for operator review/inspection.
     let plan_val = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
     let _ = dxp4800_core::write_json_sorted(
@@ -776,6 +852,14 @@ pub fn converge_datasets(
             continue;
         }
         match item.action {
+            Action::Destroy => {
+                if cur.exists
+                    && let Some((rc, _, stderr)) = run_capture(&zfs, &["destroy", &item.dataset])
+                    && rc != 0
+                {
+                    return Err(format!("zfs destroy failed for {}: {stderr}", item.dataset));
+                }
+            }
             Action::Create => {
                 let mut args: Vec<String> = vec!["create".to_string()];
                 let is_zvol =
@@ -828,16 +912,24 @@ pub fn converge_datasets(
             }
             Action::Noop | Action::Hold(_) => {}
         }
+        if !approval_consumed && approval.is_some() && approved_datasets.contains(&item.dataset) {
+            consume_approval(&approval_file)?;
+            approval_consumed = true;
+        }
     }
     let held_state = serde_json::json!({
         "datasets": held_datasets.iter().collect::<Vec<_>>(),
         "held": held.len(),
     });
-    let _ = dxp4800_core::write_json_sorted(
-        &paths.state_dir.join("datasets-held.json"),
-        &held_state,
-        0o644,
-    );
+    let held_path = paths.state_dir.join("datasets-held.json");
+    if let Err(e) = dxp4800_core::write_json_sorted(&held_path, &held_state, 0o644) {
+        // Never leave a stale held list in place when the new state could
+        // not be persisted; fail loud so callers hold all datasets.
+        let _ = std::fs::remove_file(&held_path);
+        return Err(format!(
+            "datasets-held state write failed (stale held state removed): {e}"
+        ));
+    }
     if !held.is_empty() {
         receipt.insert(
             "datasets_held".to_string(),

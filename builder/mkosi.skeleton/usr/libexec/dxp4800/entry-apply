@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Boot-time nftables DNAT apply (alpha.16 blue/green entry).
+# early-config copies the current generation's production entry rules to
+# /run/dxp4800/entry.nft; this unit applies them before generating any
+# probe/degraded report. A failed apply is loud (unit failed + console).
+set -u
+NFT_BIN="${DXP4800_NFT_BIN:-nft}"
+RULES="/run/dxp4800/entry.nft"
+log() { echo "dxp4800-entry: $*"; echo "dxp4800-entry: $*" > /dev/console 2>/dev/null || true; }
+if [[ "${DXP4800_ALLOW_ENV:-}" != "1" ]]; then
+    NFT_BIN="nft"
+fi
+if [[ ! -s "${RULES}" ]]; then
+    log "no generated entry rules (no entry apps); nothing to apply"
+    exit 0
+fi
+grep -q '^table inet dxp4800_entry {' "${RULES}" \
+    || { log "ERROR: ${RULES} does not carry a dxp4800_entry table; refusing blind apply"; exit 1; }
+if "${NFT_BIN}" -f "${RULES}"; then
+    log "applied generated entry rules (${RULES}) at boot"
+    exit 0
+fi
+log "ERROR: nft apply failed for ${RULES} at boot (DNAT unavailable; loud)"
+exit 1

@@ -20,7 +20,7 @@ log() { echo "dxp4800-boot-order-repair: $*"; echo "dxp4800-boot-order-repair: $
 loud() {
     log "ERROR: $*"
     if [[ -x "${NOTIFY_ENQUEUE}" ]]; then
-        if ! "${NOTIFY_ENQUEUE}" --socket "${NOTIFY_SOCKET}" --ack-timeout 5 \
+        if ! "${NOTIFY_ENQUEUE}" --socket "${NOTIFY_SOCKET}" --ack-timeout 180 \
             --subject "dxp4800 BootOrder repair failed" \
             --body "BootOrder repair did not take effect: $*" \
             --severity 4 --dedup-key "boot:bootorder:repair-failed" \
@@ -31,16 +31,17 @@ loud() {
 }
 
 if ! command -v "${EFIBOOTMGR}" >/dev/null 2>&1; then
-    log "efibootmgr unavailable; nothing to assert"
+    log "efibootmgr unavailable; cannot assert firmware BootOrder (loud, manual check needed)"
     exit 0
 fi
 if ! out="$("${EFIBOOTMGR}" -v 2>/dev/null)"; then
-    log "efibootmgr read failed; nothing changed"
+    loud "efibootmgr read failed; BootOrder assertion impossible (manual check needed)"
     exit 1
 fi
 current="$(awk -F': *' '/^BootCurrent:/ {print $2; exit}' <<<"${out}")"
 order="$(awk -F': *' '/^BootOrder:/ {print $2; exit}' <<<"${out}")"
-[[ -n "${current}" && -n "${order}" ]] || { log "no BootCurrent/BootOrder; nothing to assert"; exit 0; }
+[[ -n "${current}" && -n "${order}" ]] \
+    || { loud "no BootCurrent/BootOrder in efibootmgr output; BootOrder assertion impossible"; exit 1; }
 
 entry_line() { # $1 = boot id -> matching BootXXXX line
     awk -v id="$1" '$1 == "Boot" id || $1 == "Boot" id "*" || $1 == "Boot" id "*" {print; exit}' <<<"${out}"
@@ -63,13 +64,16 @@ loader_of() { # $1 = boot line -> File(...) path normalized to /EFI/...
 }
 
 cur_line="$(entry_line "${current}")"
-[[ -n "${cur_line}" ]] || { log "BootCurrent ${current} not found; nothing to assert"; exit 0; }
+[[ -n "${cur_line}" ]] \
+    || { loud "BootCurrent ${current} entry not found in efibootmgr output; BootOrder assertion impossible"; exit 1; }
 cur_dev="$(device_path_of "${cur_line}")"
-[[ -n "${cur_dev}" ]] || { log "BootCurrent ${current} has no HD() device path; refusing to guess target"; exit 0; }
+[[ -n "${cur_dev}" ]] \
+    || { loud "BootCurrent ${current} has no HD() device path; cannot assert/repair BootOrder (refusing to guess)"; exit 1; }
 
 first="${order%%,*}"
 first_line="$(entry_line "${first}")"
-[[ -n "${first_line}" ]] || { log "BootOrder first ${first} not found; nothing to assert"; exit 0; }
+[[ -n "${first_line}" ]] \
+    || { loud "BootOrder first ${first} not found in efibootmgr output; assertion impossible"; exit 1; }
 if [[ "$(label_of "${first_line}" | tr '[:upper:]' '[:lower:]')" != "debian" ]]; then
     log "BootOrder first entry Boot${first} is not labelled debian; nothing to repair"
     exit 0

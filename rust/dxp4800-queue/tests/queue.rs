@@ -683,4 +683,344 @@ fn dedup_clear_keeps_folded_count_and_dead_first_report_reopens() {
         r2.get("channels").is_some() && r2.get("folded").is_none(),
         "repeat after dead first report must deliver again: {r2}"
     );
+    // A third report in the same window folds normally: the historical
+    // dead record must NOT disable dedup forever.
+    let p3 = p1.replace("dead1", "dead1-third");
+    let r3 = core.handle_json(&p3, Some(0), 103, 1003);
+    assert_eq!(r3["ack"], true, "{r3}");
+    assert_eq!(
+        r3["folded"], true,
+        "only the active delivered report's dead status reopens the key: {r3}"
+    );
+}
+
+#[test]
+fn core_reloads_generated_config_routing_and_refuses_invalid_replacement() {
+    let root = tmp("reload-core");
+    let config_path = root.join("config.json");
+    let routing_path = root.join("routing.json");
+    let uid_path = root.join("uid-sources.json");
+    let cfg = QueueConfig::default();
+    std::fs::write(&config_path, serde_json::to_string(&cfg).unwrap()).unwrap();
+    std::fs::write(
+        &routing_path,
+        r#"{"default_channels":["gmail"],"rules":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(&uid_path, r#"{"0":"root"}"#).unwrap();
+    let mut core = Core::with_config_checked_path(
+        &root.join("spool"),
+        &routing_path,
+        &uid_path,
+        &config_path,
+        cfg.clone(),
+    )
+    .unwrap();
+    let r1 = core.handle_json(&payload("cfg1", 2, None), Some(0), 100, 1000);
+    assert_eq!(r1["ack"], true, "{r1}");
+    assert_eq!(core.routing.default_channels, vec!["gmail".to_string()]);
+    // A newer generation replaces routing + config while the core is live.
+    std::fs::write(
+        &routing_path,
+        r#"{"default_channels":["line"],"rules":[],"window_secs":5}"#,
+    )
+    .unwrap();
+    let new_cfg = QueueConfig {
+        spool_max_messages: 17,
+        ..Default::default()
+    };
+    std::fs::write(&config_path, serde_json::to_string(&new_cfg).unwrap()).unwrap();
+    let r2 = core.handle_json(&payload("cfg2", 2, None), Some(0), 101, 1001);
+    assert_eq!(r2["ack"], true, "{r2}");
+    assert_eq!(
+        core.routing.default_channels,
+        vec!["line".to_string()],
+        "routing change must be reloaded"
+    );
+    assert_eq!(
+        core.config.spool_max_messages, 17,
+        "policy reload must be applied"
+    );
+    assert_eq!(core.spool.limits.max_messages, 17, "spool limits updated");
+    let names: Vec<String> = std::fs::read_dir(core.spool.dir("new"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    assert!(names.iter().any(|n| n.contains("__line__")), "{names:?}");
+    // Invalid replacement must fail loud and refuse ingress (never serve
+    // stale policy with ack:true).
+    std::fs::write(&config_path, "{broken").unwrap();
+    let r3 = core.handle_json(&payload("cfg3", 2, None), Some(0), 102, 1002);
+    assert_eq!(r3["ack"], false, "{r3}");
+    assert!(
+        r3["error"].as_str().unwrap_or("").contains("reload failed"),
+        "{r3}"
+    );
+}
+
+#[test]
+fn dedup_folded_counts_survive_restart_and_enqueue_retries_same_id() {
+    let root = tmp("persist-folded");
+    let path = root.join("dedup.json");
+    let mut eng = DedupEngine::load(&path);
+    let mut m = msg("p1", 2, 1);
+    assert!(matches!(
+        eng.process(&m, 100),
+        DedupDecision::Deliver { .. }
+    ));
+    m.id = "p2".into();
+    assert!(matches!(eng.process(&m, 101), DedupDecision::Fold { .. }));
+    eng.save(&path).unwrap();
+    // Simulate the saved state coming from a previous boot: load must
+    // preserve folded counts while re-arming the monotonic window.
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    raw["boot_id"] = serde_json::json!("previous-boot-id");
+    std::fs::write(&path, serde_json::to_string(&raw).unwrap()).unwrap();
+    let mut reloaded = DedupEngine::load(&path);
+    m.id = "p3".into();
+    match reloaded.process(&m, 102) {
+        DedupDecision::Deliver {
+            folded_previous, ..
+        } => {
+            assert_eq!(folded_previous, 1, "folded count survives restart/reboot")
+        }
+        other => panic!("expected deliver carrying folded count, got {other:?}"),
+    }
+
+    // notify-enqueue retries the exact same message id across socket
+    // reconnects (first connection closes without ack).
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    let sock_dir = tmp("enqueue-retry");
+    let socket = sock_dir.join("notify.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen2 = seen.clone();
+    let server = std::thread::spawn(move || {
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            seen2
+                .lock()
+                .unwrap()
+                .push(v["id"].as_str().unwrap_or("").to_string());
+            if attempt == 1 {
+                let _ = stream.write_all(b"{\"ack\":true}\n");
+                let _ = stream.flush();
+            }
+        }
+    });
+    let enqueue_bin = env!("CARGO_BIN_EXE_notify-enqueue");
+    let out = std::process::Command::new(enqueue_bin)
+        .args([
+            "--socket",
+            &socket.to_string_lossy(),
+            "--subject",
+            "retry same id",
+            "--body",
+            "b",
+            "--dedup-key",
+            "retry:same:id",
+            "--ack-timeout",
+            "5",
+        ])
+        .env("DXP4800_ALLOW_ENV", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "enqueue retry failed: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+    let ids = seen.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(!ids[0].is_empty());
+    assert_eq!(ids[0], ids[1], "retry must resend the same id: {ids:?}");
+}
+
+#[test]
+fn mountinfo_persist_predicate_requires_real_mount() {
+    let mounted = "36 35 0:32 / /persist rw,relatime - btrfs /dev/vda1 rw\n";
+    let not_mounted = "36 35 0:32 / / rw,relatime - btrfs /dev/vda1 rw\n";
+    assert!(dxp4800_queue::server::mountinfo_has_persist(mounted));
+    assert!(!dxp4800_queue::server::mountinfo_has_persist(not_mounted));
+    assert!(!dxp4800_queue::server::mountinfo_has_persist(""));
+}
+
+#[test]
+fn deliver_plugin_uses_non_root_own_secret_and_permanent_failure_deadletters_critical() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp("plugin-deliver");
+    let spool_root = root.join("spool");
+    let spool = Spool::new(&spool_root).unwrap();
+    let mut m = msg("crit-plugin", 4, 1);
+    m.subject = "critical subject".into();
+    m.body = "critical body".into();
+    spool.enqueue(&m, "gmail", 100).unwrap();
+    let config = root.join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::to_string(&QueueConfig::default()).unwrap(),
+    )
+    .unwrap();
+    let routing = root.join("routing.json");
+    std::fs::write(&routing, r#"{"default_channels":["gmail"],"rules":[]}"#).unwrap();
+    let channels = root.join("channels.json");
+    std::fs::write(
+        &channels,
+        serde_json::json!({
+            "gmail": {
+                "image": format!("ghcr.io/chalharu/dxp4800-notify-gmail@sha256:{}", "a".repeat(64)),
+                "user": 1740,
+                "secrets_file": "/run/dxp4800/secrets/notify-gmail.env"
+            },
+            "line": {
+                "image": format!("ghcr.io/chalharu/dxp4800-notify-line@sha256:{}", "b".repeat(64)),
+                "user": 1741,
+                "secrets_file": "/run/dxp4800/secrets/notify-line.env"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let args_log = root.join("podman.args");
+    let podman = root.join("podman-stub");
+    std::fs::write(
+        &podman,
+        format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit \"${{PODMAN_RC:-0}}\"\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let core_bin = env!("CARGO_BIN_EXE_dxp4800-notify-core");
+    let run_deliver = |rc: &str, spool_dir: &std::path::Path| {
+        std::process::Command::new(core_bin)
+            .args([
+                "deliver",
+                "--spool",
+                &spool_dir.to_string_lossy(),
+                "--routing",
+                &routing.to_string_lossy(),
+                "--config",
+                &config.to_string_lossy(),
+                "--channels-config",
+                &channels.to_string_lossy(),
+                "--podman",
+                &podman.to_string_lossy(),
+                "--channel",
+                "gmail",
+            ])
+            .env("PODMAN_RC", rc)
+            .output()
+            .unwrap()
+    };
+    // Transient exit 1 retains the critical notice for retry.
+    let transient = run_deliver("1", &spool_root);
+    assert!(!transient.status.success(), "transient failure is loud");
+    assert!(
+        spool_root.join("new").read_dir().unwrap().next().is_some(),
+        "transient plugin failure must keep the queued notice"
+    );
+    let args = std::fs::read_to_string(&args_log).unwrap();
+    assert!(
+        args.contains("run --rm --network host --cap-drop ALL"),
+        "plugin must run with declared egress and no caps: {args}"
+    );
+    assert!(
+        args.contains("--user 1740:1740")
+            && args.contains("--read-only")
+            && args
+                .contains("-v /run/dxp4800/secrets/notify-gmail.env:/run/secrets/channel.env:ro"),
+        "plugin must run non-root, read-only, with only own secret: {args}"
+    );
+    assert!(
+        !args.contains("notify-line.env"),
+        "gmail plugin must never see the LINE secret: {args}"
+    );
+    assert!(
+        args.contains("--secrets /run/secrets/channel.env")
+            && args.contains("--subject critical subject")
+            && args.contains("--body critical body"),
+        "payload args missing: {args}"
+    );
+    assert!(
+        args.contains("dxp4800-notify-gmail@sha256:"),
+        "contract-pinned plugin image must be used: {args}"
+    );
+    // Permanent exit 2 dead-letters the critical poison instead of retrying
+    // forever. Use a fresh spool so the transient retry backoff (30s) does
+    // not delay the permanent classification cell.
+    let root2 = tmp("plugin-deliver-perm");
+    let spool2_root = root2.join("spool");
+    let spool2 = Spool::new(&spool2_root).unwrap();
+    spool2.enqueue(&m, "gmail", 100).unwrap();
+    let permanent = run_deliver("2", &spool2_root);
+    assert!(!permanent.status.success(), "permanent failure is loud");
+    let dead: Vec<_> = std::fs::read_dir(spool2_root.join("dead"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(
+        dead.len(),
+        1,
+        "critical permanent failure must land in dead"
+    );
+    assert!(
+        spool2_root.join("new").read_dir().unwrap().next().is_none(),
+        "permanently dead critical notice must leave the retry queue"
+    )
+}
+
+#[test]
+fn deliver_without_contract_pinned_channel_plugin_is_loud_and_retains_queue() {
+    let root = tmp("plugin-missing");
+    let spool_root = root.join("spool");
+    let spool = Spool::new(&spool_root).unwrap();
+    spool
+        .enqueue(&msg("missing-plugin", 3, 1), "gmail", 100)
+        .unwrap();
+    let config = root.join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::to_string(&QueueConfig::default()).unwrap(),
+    )
+    .unwrap();
+    let routing = root.join("routing.json");
+    std::fs::write(&routing, r#"{"default_channels":["gmail"],"rules":[]}"#).unwrap();
+    let channels = root.join("channels.json");
+    std::fs::write(&channels, "{}").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dxp4800-notify-core"))
+        .args([
+            "deliver",
+            "--spool",
+            &spool_root.to_string_lossy(),
+            "--routing",
+            &routing.to_string_lossy(),
+            "--config",
+            &config.to_string_lossy(),
+            "--channels-config",
+            &channels.to_string_lossy(),
+            "--channel",
+            "gmail",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "missing plugin must fail loud");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no contract-pinned plugin") || stderr.contains("queue retained"),
+        "{stderr}"
+    );
+    assert!(
+        spool_root.join("new").read_dir().unwrap().next().is_some(),
+        "missing plugin must not ack/drop the queued message"
+    );
 }

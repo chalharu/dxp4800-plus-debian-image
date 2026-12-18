@@ -171,6 +171,8 @@ entry:
     overrun: abort
     overrun_allowed: [abort, force]
   ports:
+    - {proto: tcp, port: 88, scope: internal}
+    - {proto: udp, port: 88, scope: internal}
     - {proto: tcp, port: 88, scope: lan}
     - {proto: udp, port: 88, scope: lan}
   probe:

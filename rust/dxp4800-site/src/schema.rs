@@ -398,6 +398,13 @@ fn validate_apps_with_store(
                             "{wh}.secrets_ref: {n} takes no secrets (contract has no secrets block)"
                         ));
                     }
+                    if map.get("secrets_ref").is_some()
+                        && c.decl.get("model").and_then(Value::as_str) == Some("plugin")
+                    {
+                        errors.push(format!(
+                            "{wh}.secrets_ref: plugin {n} takes no per-app envelope (global notify.secrets_ref owns the channel envelopes)"
+                        ));
+                    }
                     if let Some(secrets_ref) = map.get("secrets_ref") {
                         match secrets_ref {
                             Value::String(s) if s.ends_with(".sops.yaml") => {
@@ -532,6 +539,28 @@ pub fn validate_for_converge_with_store(
 /// Top-level keys not known to this Base's schema. Used by converge's
 /// forward-compatibility path so a future declaration can still stage a
 /// newer Base instead of being quarantined before base deploy.
+/// Errors that an old Base may hand off to a newer declared Base instead
+/// of failing/quarantining locally: unknown declaration keys (top-level
+/// or nested), future schema versions, and contract expressions this Base
+/// does not know. Type/range/semantic errors are NOT forward-compatible
+/// and must fail closed on the old Base.
+pub fn is_forward_compatible_error(data: &Value, error: &str) -> bool {
+    if error.starts_with("schema_version:") {
+        return data
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v > SCHEMA_VERSION);
+    }
+    if error.contains("unknown key")
+        || error.contains("unknown param")
+        || error.contains("contract:")
+        || error.contains("has no contract")
+    {
+        return true;
+    }
+    false
+}
+
 pub fn unknown_top_level_keys(data: &Value) -> Vec<String> {
     const ALLOWED: &[&str] = &[
         "schema_version",
@@ -588,7 +617,7 @@ fn validate_impl(
         }
     }
     for key in allowed {
-        if key != "healthchecks_url" && !top.contains_key(key) {
+        if !top.contains_key(key) {
             errors.push(format!("top level: missing key {key:?}"));
         }
     }
@@ -623,11 +652,12 @@ fn validate_impl(
     validate_maintenance(top.get("maintenance").unwrap_or(&Value::Null), &mut errors);
     validate_notify(top.get("notify").unwrap_or(&Value::Null), &mut errors);
     validate_prune(top.get("prune").unwrap_or(&Value::Null), &mut errors);
-    if let Some(v) = top.get("healthchecks_url") {
-        match v {
-            Value::String(s) if s.starts_with("https://") && !s.contains('\n') => {}
-            _ => errors.push("healthchecks_url: must be an https:// URL".to_string()),
-        }
+    match top.get("healthchecks_url") {
+        Some(Value::String(s)) if s.starts_with("https://") && !s.contains('\n') => {}
+        _ => errors.push(
+            "healthchecks_url: required non-empty https:// dead-man endpoint (external heartbeat is mandatory)"
+                .to_string(),
+        ),
     }
     (errors, app_errors)
 }
@@ -644,11 +674,16 @@ pub fn validate_bootstrap(data: &Value) -> (Vec<String>, Vec<String>) {
         Value::Object(m) => m,
         _ => return (vec!["top level: must be a map".to_string()], warnings),
     };
-    if top.get("schema_version") != Some(&Value::from(SCHEMA_VERSION)) {
-        errors.push(format!(
-            "schema_version: must be {SCHEMA_VERSION}, got {}",
+    // Bootstrap may see a newer declaration schema: the old Base must be
+    // allowed to stage the newer Base declared alongside it rather than
+    // quarantining a forward-compatible snapshot. The new Base performs
+    // the exact-version full validation after reboot.
+    match top.get("schema_version") {
+        Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v >= SCHEMA_VERSION) => {}
+        _ => errors.push(format!(
+            "schema_version: must be an integer >= {SCHEMA_VERSION}, got {}",
             py_repr(top.get("schema_version").unwrap_or(&Value::Null))
-        ));
+        )),
     }
     if !top.contains_key("base_image") {
         errors.push("top level: missing key \"base_image\"".to_string());
@@ -659,6 +694,12 @@ pub fn validate_bootstrap(data: &Value) -> (Vec<String>, Vec<String>) {
         errors.push("top level: missing key \"fetch\"".to_string());
     } else {
         validate_fetch(top.get("fetch").unwrap_or(&Value::Null), &mut errors);
+    }
+    if !top.contains_key("healthchecks_url") {
+        warnings.push(
+            "fetched declaration omits healthchecks_url (full validator requires the dead-man endpoint after reboot)"
+                .to_string(),
+        );
     }
     let bootstrap = ["schema_version", "base_image", "fetch"];
     let known = [

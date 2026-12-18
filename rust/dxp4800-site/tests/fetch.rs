@@ -226,6 +226,7 @@ system:
   zram_size_mb: 4096
 storage: {pools: [tank], mountpoints: [/mnt/tank]}
 base_image: {release: v0.1.0-alpha.13}
+healthchecks_url: https://hc-ping.com/00000000-0000-0000-0000-000000000000
 reboot_policy: manual
 fetch: {repo: o/r, ref: main, on_calendar: hourly, installation_id: 1, app_id: 2}
 apps: []
@@ -672,6 +673,41 @@ fn quarantined_declaration_generation_is_not_staged() {
     assert!(
         !env.user.join(".site-sha").exists(),
         "fetch marker must not advance for quarantined generation"
+    );
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn forward_compatible_schema_version_and_nested_unknown_is_staged() {
+    let env = Env::fresh("forward-schema");
+    let mut doc = staged_doc().replace("schema_version: 1", "schema_version: 2");
+    doc.push_str("\n# nested unknown key in future schema\n");
+    doc = doc.replace(
+        "  zfs_arc_max: 2147483648",
+        "  zfs_arc_max: 2147483648\n  future_nested_knob: {enabled: true}",
+    );
+    let tarball = make_tarball(&[("site.yaml", doc.as_str())]);
+    let mut hasher = Sha1::default();
+    hasher.update(&tarball);
+    let sha = hex20(&hasher.finalize());
+    let api = Stub::start(tarball, &sha);
+    let site_yaml = env.write_site_yaml("o/r", "main");
+    let (rc, out) = env.run(Some(&api), &site_yaml);
+    assert_eq!(
+        rc, 0,
+        "future schema + nested unknown must stage for newer Base: {out}"
+    );
+    assert!(env.user.join("site.yaml").is_file());
+    let staged = std::fs::read_to_string(env.user.join("site.yaml")).unwrap();
+    assert!(
+        staged.contains("future_nested_knob"),
+        "unknown nested key preserved verbatim: {staged}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.user.join(".site-sha"))
+            .unwrap()
+            .trim(),
+        sha
     );
     let _ = std::fs::remove_dir_all(&env.dir);
 }

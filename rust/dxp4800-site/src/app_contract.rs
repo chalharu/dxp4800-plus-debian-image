@@ -296,6 +296,21 @@ fn validate_contract_decl(app: &str, decl: &Value) -> Result<(), String> {
     }
     match map.get("model").and_then(Value::as_str) {
         Some("job") | Some("service") => {}
+        Some("plugin") => {
+            let channel = decl
+                .pointer("/plugin/channel")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if channel.is_empty()
+                || !channel
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            {
+                return Err(format!(
+                    "app {app:?}: model plugin requires plugin.channel (lowercase name)"
+                ));
+            }
+        }
         _ => {
             return Err(format!(
                 "app {app:?}: bad model {}",

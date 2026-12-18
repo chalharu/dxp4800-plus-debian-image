@@ -2,9 +2,11 @@
 //!
 //! Rust port of `site-services/notify/notify-send`. Same CLI
 //! (`send/queue/flush --subject/--body/--body-file/--tag/--dry-run`,
-//! `--secrets/--outbox` plus `NOTIFY_*` env), same stdout shapes,
-//! same exit-code contract (0 delivered, 1 queued-but-undrained,
-//! 2 pre-enqueue death).
+//! `--secrets/--outbox`), same stdout shapes, same exit-code contract
+//! (0 delivered, 1 queued-but-undrained, 2 pre-enqueue death). There is
+//! deliberately no NOTIFY_* environment override for secret/outbox paths:
+//! production callers use the fixed defaults or explicit CLI arguments
+//! from trusted unit/test harnesses.
 
 use std::path::PathBuf;
 
@@ -69,12 +71,8 @@ fn main() {
     if body.is_some() && body_file.is_some() {
         usage();
     }
-    let secrets_path = secrets
-        .or_else(|| std::env::var("NOTIFY_SECRETS_FILE").ok().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("/run/dxp4800/secrets/notify.env"));
-    let outbox_dir = outbox
-        .or_else(|| std::env::var("NOTIFY_OUTBOX_DIR").ok().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("/persist/dxp4800-notify/outbox"));
+    let secrets_path = secrets.unwrap_or_else(|| PathBuf::from("/run/dxp4800/secrets/notify.env"));
+    let outbox_dir = outbox.unwrap_or_else(|| PathBuf::from("/persist/dxp4800-notify/outbox"));
     let conf = load_config(&secrets_path).unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

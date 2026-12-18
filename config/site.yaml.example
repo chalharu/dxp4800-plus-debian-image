@@ -44,6 +44,9 @@ base_image:
   # converge warns while it is unset). Either mismatch aborts the deploy.
   release: v0.1.0-alpha.13
   # sha256: <64 lowercase hex>  # operator writes back post-release
+# Mandatory external dead-man heartbeat (RFC 5737/dummy UUID shape here):
+# site-converge pings <url>/0 on success and <url>/fail on failure.
+healthchecks_url: https://hc-ping.com/00000000-0000-0000-0000-000000000000
 # Base-image reboot policy: manual | maintenance-window | immediate.
 # manual/maintenance-window record a pending-reboot receipt and notify;
 # immediate reboots after a successful slot deploy.
@@ -156,6 +159,17 @@ apps:
       tm_max_size: 1024G
       ldap_sync_interval: 60
     secrets_ref: secrets/samba.sops.yaml
+  # Notification channel plugin images (disabled until the channel images
+  # are published and their digests are pinned; enable both to deliver
+  # through the contract-pinned non-root gmail/LINE senders using the
+  # per-channel secret files split from notify.sops.yaml). Plugin apps take
+  # no secrets_ref (the global `notify.secrets_ref` owns the envelope).
+  - name: notify-gmail
+    image: ghcr.io/chalharu/dxp4800-notify-gmail@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    enabled: false
+  - name: notify-line
+    image: ghcr.io/chalharu/dxp4800-notify-line@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    enabled: false
 maintenance:
   # Absorbs maintenance.conf (all items).
   disk:

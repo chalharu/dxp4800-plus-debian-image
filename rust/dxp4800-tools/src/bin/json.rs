@@ -30,7 +30,7 @@ use serde_json::json;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: dxp4800-json (validate-object FILE | escape | fsync FILE | record-gate LOGFILE)"
+        "usage: dxp4800-json (validate-object FILE | escape | fsync FILE | record-gate LOGFILE | int-field FILE KEY)"
     );
     std::process::exit(2);
 }
@@ -87,6 +87,40 @@ fn cmd_escape() -> i32 {
             1
         }
     }
+}
+
+fn cmd_int_field(file: &PathBuf, key: &str) -> i32 {
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {e}", file.display());
+            return 1;
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {} does not parse as JSON: {e}", file.display());
+            return 1;
+        }
+    };
+    let Some(obj) = value.as_object() else {
+        eprintln!("error: {} is not a JSON object", file.display());
+        return 1;
+    };
+    let Some(v) = obj.get(key) else {
+        eprintln!("error: {} has no field {key:?}", file.display());
+        return 1;
+    };
+    if let Some(n) = v.as_u64() {
+        println!("{n}");
+        return 0;
+    }
+    eprintln!(
+        "error: {} field {key:?} is not a non-negative integer",
+        file.display()
+    );
+    1
 }
 
 fn cmd_fsync(file: &PathBuf) -> i32 {
@@ -252,6 +286,10 @@ fn main() {
         "record-gate" => match argv.next() {
             Some(f) => cmd_record_gate(&PathBuf::from(f)),
             None => usage(),
+        },
+        "int-field" => match (argv.next(), argv.next()) {
+            (Some(f), Some(key)) => cmd_int_field(&PathBuf::from(f), &key),
+            _ => usage(),
         },
         _ => usage(),
     };

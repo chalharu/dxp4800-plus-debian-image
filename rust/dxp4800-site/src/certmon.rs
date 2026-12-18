@@ -228,7 +228,7 @@ pub fn run_monitors(
                 "--dedup-key",
                 &dedup_key,
                 "--ack-timeout",
-                "5",
+                "180",
             ])
             .output()
             .map_err(|e| {

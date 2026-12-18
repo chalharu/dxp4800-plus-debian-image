@@ -78,7 +78,14 @@ entry:
   vip: 10.89.0.41
   ip_octet: 41
   switch: none
-  ports: []
+  ports:
+    - {proto: tcp, port: 3260, scope: lan}
+  probe:
+    kind: command
+    port: 3260
+    command: >-
+      timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port}' &&
+      timeout 5 targetcli /iscsi ls >/dev/null
   drain:
     grace_secs: 300
     max_grace_secs: 900

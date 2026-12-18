@@ -43,4 +43,17 @@ entry:
   vip: 10.89.0.42
   ip_octet: 42
   switch: none
-  ports: []
+  drain:
+    grace_secs: 300
+    max_grace_secs: 900
+    overrun: abort
+    overrun_allowed: [abort]
+  ports:
+    - {proto: tcp, port: 7070, scope: lan}
+  probe:
+    kind: command
+    port: 7070
+    command: >-
+      timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port} &&
+      printf "HEAD / HTTP/1.0\r\nHost: {host}\r\n\r\n" >&3 &&
+      IFS= read -r line <&3 && [[ "$line" == HTTP/1.* ]]'

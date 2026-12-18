@@ -90,12 +90,15 @@ dxp4800_led_refresh() {
     fi
     return 0
 }
-# dxp4800_notify <subject> <body> [dedup_key] [correlation_group] [event_kind]
+# dxp4800_notify <subject> <body> [dedup_key] [correlation_group] [event_kind] [severity] [target]
 # Primary route is the notification queue (notify-enqueue, durable ack).
 # The old notify-send path remains only as a fallback when the queue
-# helper is absent (test/upgrade fixtures).
+# helper is absent (test/upgrade fixtures). Correlation keys are state
+# targets, not one coarse group: severity escalation and new targets pass
+# through the dedup window; clear events re-arm the state key.
 dxp4800_notify() {
     _subject="$1"; _body="$2"; _dedup="${3:-}"; _corr="${4:-}"; _kind="${5:-}"
+    _severity="${6:-3}"; _target="${7:-}"
     dxp4800_led_refresh
     _host="$(hostname 2>/dev/null || echo unknown)"
     _full_subject="DXP4800 ${_host}: ${_subject}"
@@ -118,9 +121,10 @@ dxp4800_notify() {
     fi
     if [ -x "${DXP4800_NOTIFY_ENQUEUE}" ]; then
         set -- --socket "${DXP4800_NOTIFY_SOCKET}" --subject "${_full_subject}" \
-            --body "${_body}" --severity 3 --dedup-key "${_dedup}" --ack-timeout 30
+            --body "${_body}" --severity "${_severity}" --dedup-key "${_dedup}" --ack-timeout 180
         [ -n "${_corr}" ] && set -- "$@" --correlation-group "${_corr}"
         [ -n "${_kind}" ] && set -- "$@" --event-kind "${_kind}"
+        [ -n "${_target}" ] && set -- "$@" --target "${_target}"
         if "${DXP4800_NOTIFY_ENQUEUE}" "$@" >/dev/null 2>&1; then
             _rc=0
         else

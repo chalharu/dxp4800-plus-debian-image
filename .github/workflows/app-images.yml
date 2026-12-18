@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       app:
-        description: "App to publish (smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, or all)"
+        description: "App name to publish (or all)"
         required: false
         default: all
 permissions:
@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        app: [smart, iscsi, borg, samba, ldap, heimdal, lego, discovery]
+        app: [smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, notify-gmail, notify-line]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -92,7 +92,7 @@ jobs:
           else
             echo "capabilities ceiling: $(grep -E '^capabilities_max:' "${DECL}")"
           fi
-          grep -qE '^model: (job|service)$' "${DECL}" \
+          grep -qE '^model: (job|service|plugin)$' "${DECL}" \
             || { echo "error: declaration has no model:" >&2; exit 1; }
           SRUN="$(grep -E '^  run: ' "${DECL}" | head -n 1 | sed 's/^  run: //')"
           SEXP="$(grep -E '^  expect: ' "${DECL}" | head -n 1 | sed 's/^  expect: //')"
