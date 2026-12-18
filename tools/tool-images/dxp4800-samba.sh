@@ -559,66 +559,6 @@ reconcile_passdb_from_ldap() {
     done
 }
 
-# ------------------------------------------------------------- discovery --
-
-start_discovery() {
-    local _out _tmp
-    mkdir -p /run/dbus /run/avahi-daemon
-    if ! pgrep -x dbus-daemon >/dev/null 2>&1; then
-        # A stale pid from a previous container life blocks startup.
-        rm -f /run/dbus/pid 2>/dev/null || true
-        _tmp="$(mktemp)"
-        if dbus-daemon --system --fork >"${_tmp}" 2>&1; then
-            rm -f "${_tmp}"
-        else
-            _out="$(cat "${_tmp}" 2>/dev/null || true)"
-            rm -f "${_tmp}"
-            log "ERROR: dbus-daemon failed to start: ${_out:-no output}"
-        fi
-    fi
-    if ! cat >/etc/avahi/services/dxp4800-samba.service <<EOF
-<?xml version="1.0" standalone='no'?>
-<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
-<service-group>
-  <name replace-wildcards="yes">%h</name>
-  <service><type>_smb._tcp</type><port>${SMB_PORT}</port></service>
-  <service><type>_device-info._tcp</type><port>0</port>
-    <txt-record>model=Xserve</txt-record></service>
-  <service><type>_adisk._tcp</type>
-    <txt-record>sys=waMa=0,adVF=0x100</txt-record>
-    <txt-record>dk0=adVN=TimeMachine,adVF=0x82</txt-record></service>
-</service-group>
-EOF
-    then
-        log "ERROR: failed to write avahi service file (mDNS discovery unavailable; SMB continues)"
-    fi
-    if ! pgrep -x avahi-daemon >/dev/null 2>&1; then
-        # Drop to the avahi user (SETUID/SETGID/CHOWN are declared): the
-        # service then owns its runtime/pid files and survives restarts
-        # without needing DAC_OVERRIDE.
-        _tmp="$(mktemp)"
-        if avahi-daemon --no-chroot --daemonize >"${_tmp}" 2>&1; then
-            rm -f "${_tmp}"
-            log "avahi advertising _smb._tcp (model Xserve)"
-        else
-            _out="$(cat "${_tmp}" 2>/dev/null || true)"
-            rm -f "${_tmp}"
-            log "ERROR: avahi-daemon failed: ${_out:-no output}; mDNS discovery unavailable (SMB continues)"
-        fi
-    fi
-    if ! pgrep -x wsdd2 >/dev/null 2>&1; then
-        _tmp="$(mktemp)"
-        if wsdd2 -d >"${_tmp}" 2>&1; then
-            rm -f "${_tmp}"
-            log "wsdd2 advertising WS-Discovery (netbios ${NETBIOS_NAME})"
-        else
-            _out="$(cat "${_tmp}" 2>/dev/null || true)"
-            rm -f "${_tmp}"
-            log "ERROR: wsdd2 failed: ${_out:-no output}; Windows discovery unavailable (SMB continues)"
-        fi
-    fi
-}
-
 # ------------------------------------------------- private dirs --
 # Private/%U base: every LDAP person owns exactly one directory, 0700.
 # Declaration-fixed paths, kernel-enforced isolation: a session can only
@@ -696,7 +636,6 @@ run_member() {
     # unreachable / empty / collision here refuses startup (never serve
     # empty shares). Later iterations warn loud and keep serving.
     sync_cycle || die "startup LDAP sync failed (see above; fix LDAP or the ledger)"
-    start_discovery
     log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth}, ldap-sync every ${ldap_sync_interval}s)"
     # Periodic LDAP sync in the background (the LDAP-first immediacy):
     # additions, group changes, disables and removals take effect within
@@ -1441,12 +1380,10 @@ memberUid: smokeuser2"
     fi
     log "smoke: LDAP deletion sweeps Unix+passdb, keeps Private, and KDC/SMB deny"
 
-    start_discovery
     sleep 2
-    grep -q ':5353 ' <<<"$(ss -lun 2>/dev/null)" || die "smoke: avahi did not bind mDNS 5353"
-    grep -q ':3702 ' <<<"$(ss -lun 2>/dev/null)" || die "smoke: wsdd2 did not bind WS-Discovery 3702"
+    # Discovery moved to the separate contract-driven discovery app.
 
-    log "Kerberos-only SMB + NTLM refusal + share read/write + discovery proven (production mount path)"
+    log "Kerberos-only SMB + NTLM refusal + share read/write proven (production mount path)"
     printf 'SMOKE-OK samba %s\n' "$(samba_version)"
 }
 

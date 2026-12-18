@@ -78,12 +78,18 @@ if compgen -G "${GEN_DIR}/services/*.boot-want" > /dev/null; then
 fi
 
 if compgen -G "${GEN_DIR}/quadlets/*.container" > /dev/null; then
+    # Alpha.16: app units are owned by converge (start/restart after mount
+    # readback + ready probes), so the generator only stages the quadlet
+    # definition and never links an auto-start wants symlink.
     for quad in "${GEN_DIR}"/quadlets/*.container; do
         base="$(basename "${quad}")"
-        svc="${base%.container}.service"
         ln -sf "${quad}" "${CONTAINERS_DIR}/${base}" 2>/dev/null || true
-        ln -sf "/run/systemd/system/${svc}" \
-            "${NORMAL_DIR}/default.target.wants/${svc}" 2>/dev/null || true
+    done
+fi
+if compgen -G "${GEN_DIR}/quadlets/*.network" > /dev/null; then
+    for net in "${GEN_DIR}"/quadlets/*.network; do
+        base="$(basename "${net}")"
+        ln -sf "${net}" "${CONTAINERS_DIR}/${base}" 2>/dev/null || true
     done
 fi
 

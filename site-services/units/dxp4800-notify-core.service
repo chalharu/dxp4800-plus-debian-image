@@ -1,0 +1,16 @@
+[Unit]
+Description=DXP4800 notification core (durable spool + dedup + routing)
+Documentation=file:/etc/dxp4800/README
+Requires=dxp4800-notify-core.socket
+After=dxp4800-notify-core.socket persist.mount
+RequiresMountsFor=/persist
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/dxp4800/notify-core serve
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -40,6 +40,10 @@ RUN chmod 0755 /usr/local/sbin/dxp4800-heimdal \
 # above) on a 0750 dataset. Port 88 is bound via NET_BIND_SERVICE, not
 # via root. The container runs DropCapability=ALL + NET_BIND_SERVICE
 # only (Quadlet). No DS-0002 waiver: the image no longer runs as root.
+# Contract bundle (alpha.16 contract separation): the host reads this
+# from the digest-pinned image and generates units without hardcoding apps.
+COPY dxp4800-heimdal.app.yaml /app-contract/app.yaml
+
 USER 1735
 EXPOSE 88
 # No in-container liveness probe: every observable is an authenticated

@@ -54,7 +54,7 @@ toward it; nothing else feeds site values.
 | update.conf | MOUNTPOINT_DIRS | storage.mountpoints |
 | image.pin | IMAGE_VERSION / RELEASE_TAG | base_image.release |
 | image.pin | TARBALL_SHA256 | base_image.sha256 (optional independent pin; Release SHA256SUMS always applies) |
-| maintenance.conf | SMART_* | maintenance.smart.* |
+| maintenance.conf | SMART_* | maintenance.disk.* |
 | maintenance.conf | SCRUB_ONCALENDAR | maintenance.scrub.on_calendar |
 | (borg timer, fixed daily) | — | maintenance.backup.on_calendar |
 | maintenance.conf | TEMP_* | maintenance.tempmon.* |
@@ -83,11 +83,10 @@ that looks like a plaintext secret (fail-closed: nothing changes).
 
 | app | model | site params (only these) |
 | --- | --- | --- |
-| smart | job | none (devices/network/caps fixed; thresholds under `maintenance.smart`) |
+| smart | job | none (devices/network/caps fixed; thresholds under `maintenance.disk`) |
 | iscsi | service | none (zvol path, user, exec, network fixed; IQN/ACL/CHAP via `secrets_ref`) |
 | borg | job | `source_dirs` (string-list under `/mnt/`) |
 | samba | service | `realm`, `domain`, `server_fqdn`, `suffix`, `ca_host_dir`, `ntlm_auth`, `state_host_path`, `keytab_host_dir`, `public_host_path`, `public_guest_path`, `public_group`, `private_host_path`, `private_guest_path`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size`, `ldap_sync_interval` |
-| kdc | service | `realm`, `server_fqdn`, `state_host_path`, `keytab_host_dir` (MIT LEGACY, deprecated: disabled by default, validator rejects kdc+heimdal, removal in alpha.16) |
 | ldap | service | `realm`, `suffix`, `server_fqdn`, `alt_fqdn`, `listen` (loopback\|lan), `tls_source` (site-ca\|letsencrypt), `state_host_path`, `ca_host_dir`, `heimdal_state_host_path`, `le_host_dir` |
 | heimdal | service | `realm`, `suffix`, `server_fqdn`, `state_host_path`, `keytab_host_dir`, `ca_host_dir` |
 | lego | service | `primary_fqdn`, `short_host`, `dns_zone`, `services` (e.g. [ldap]), `acme_email`, `acme_server`, `state_host_path`, `output_host_dir` (LE issuer: Cloudflare DNS-01, ARI, P-384; production disables only the recursive-NS propagation pre-check, keeps authoritative-NS with a 300s Cloudflare window, and recovers key-only accounts on accountDoesNotExist; token via secrets_ref lego.sops.yaml only) |
@@ -120,7 +119,6 @@ App-specific rendering (fail-closed when the app is enabled):
 identity台帳 and password source of truth; the independent `heimdal`
 app is the realm authority (hdb-ldap backend — principals live in the
 directory, not in a separate database). There is no AD DNS zone, SYSVOL
-or GPO. (The MIT `kdc` app is LEGACY and deprecated: new deployments
 use `heimdal`; enabling both fails closed; removal is alpha.16.)
 
 - LDAP listen scope is declaration-selected: `listen: loopback`

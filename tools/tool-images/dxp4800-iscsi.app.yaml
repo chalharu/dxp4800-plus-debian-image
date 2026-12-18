@@ -23,6 +23,7 @@
 # re-enables seccomp/labeling. HEALTHCHECK is genuine: this image stays
 # UP holding the Quadlet unit, so the probe exercises the LIO
 # management plane every interval.
+contract_schema: 1
 app: iscsi
 version: 2.1.53-p0
 image: ghcr.io/chalharu/dxp4800-iscsi:2.1.53-p0
@@ -68,3 +69,9 @@ scan_waivers:
   # next base-pin bump; forky still 1:4.20.4-1 vulnerable, fixed in sid).
   - rule: CVE-2026-150246
     reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."
+
+secrets:
+  file: iscsi.env
+environment_file: /run/dxp4800/secrets/iscsi.env
+host_paths: []
+required_datasets: [tank/k8s]

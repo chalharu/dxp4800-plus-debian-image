@@ -28,5 +28,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd -r -m -u 1731 -d /home/iscsi -s /usr/sbin/nologin iscsi
 # numeric uid: resolvable by the host, same identity as iscsi
 # (home dir owned by the user: targetcli reads its prefs/history there)
+# Contract bundle (alpha.16 contract separation): the host reads this
+# from the digest-pinned image and generates units without hardcoding apps.
+COPY dxp4800-iscsi.app.yaml /app-contract/app.yaml
+
 USER 1731
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 CMD ["targetcli", "/iscsi", "ls"]

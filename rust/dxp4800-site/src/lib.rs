@@ -7,7 +7,10 @@
 
 pub mod app_contract;
 pub mod converge;
+pub mod datasets;
+pub mod entry;
 pub mod fetch;
 pub mod generate;
+pub mod lifecycle;
 pub mod schema;
 pub mod yaml;

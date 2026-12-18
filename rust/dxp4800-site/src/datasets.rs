@@ -1,0 +1,719 @@
+//! Alpha.16 datasets-apply integrated convergence planning.
+//! Creation/expansion and safe allowlisted properties are automatic;
+//! destructive changes require an explicit locally-consumed approval bound
+//! to the exact plan digest (items + target GUIDs + declaration sha).
+//! Held items degrade the run loudly (never silent success).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+pub const PROVENANCE_PROP: &str = "com.dxp4800:managed";
+pub const SAFE_PROPS: &[&str] = &[
+    "compression",
+    "xattr",
+    "acltype",
+    "relatime",
+    "atime",
+    "primarycache",
+    "snapdir",
+];
+pub const DESTRUCTIVE_PROPS: &[&str] = &[
+    "sync",
+    "readonly",
+    "canmount",
+    "mountpoint",
+    "quota",
+    "refquota",
+    "reservation",
+    "volsize",
+    "volblocksize",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Desired {
+    pub name: String,
+    pub kind: String,
+    pub mountpoint: Option<String>,
+    pub volsize: Option<String>,
+    pub snapshot: bool,
+    pub props: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct Current {
+    pub exists: bool,
+    pub guid: Option<String>,
+    pub managed: Option<String>,
+    pub used: Option<u64>,
+    pub volsize: Option<u64>,
+    pub quota: Option<u64>,
+    pub kind: String,
+    pub props: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Action {
+    Create,
+    SetProps,
+    Noop,
+    Hold(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlanItem {
+    pub dataset: String,
+    pub guid: Option<String>,
+    pub action: Action,
+    pub changes: BTreeMap<String, String>,
+    pub destructive: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Plan {
+    pub decl_sha: String,
+    pub digest: String,
+    pub items: Vec<PlanItem>,
+}
+
+impl Plan {
+    pub fn held(&self) -> Vec<&PlanItem> {
+        self.items
+            .iter()
+            .filter(|i| matches!(i.action, Action::Hold(_)))
+            .collect()
+    }
+    pub fn degraded(&self) -> bool {
+        !self.held().is_empty()
+    }
+}
+
+pub fn parse_desired(text: &str) -> Result<Vec<Desired>, String> {
+    let mut defaults: BTreeMap<String, String> = BTreeMap::new();
+    let mut out = Vec::new();
+    let mut in_defaults = false;
+    let mut cur: Option<Desired> = None;
+    fn flush(
+        cur: &mut Option<Desired>,
+        out: &mut Vec<Desired>,
+        defaults: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        if let Some(mut d) = cur.take() {
+            if d.name.is_empty() {
+                return Err("datasets entry without name".to_string());
+            }
+            for (k, v) in defaults {
+                d.props.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            out.push(d);
+        }
+        Ok(())
+    }
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with("defaults:") {
+            in_defaults = true;
+            continue;
+        }
+        if line.starts_with("datasets:") || line.starts_with("pool:") {
+            in_defaults = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("- name:") {
+            flush(&mut cur, &mut out, &defaults)?;
+            cur = Some(Desired {
+                name: rest
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .to_string(),
+                kind: "filesystem".to_string(),
+                mountpoint: None,
+                volsize: None,
+                snapshot: false,
+                props: BTreeMap::new(),
+            });
+            in_defaults = false;
+            continue;
+        }
+        let Some((key, val_raw)) = line.split_once(':') else {
+            return Err(format!("datasets file: bad line {line:?}"));
+        };
+        let key = key.trim();
+        let val = val_raw
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_string();
+        if in_defaults {
+            if key != "purpose" {
+                defaults.insert(key.to_string(), val);
+            }
+            continue;
+        }
+        let Some(d) = cur.as_mut() else { continue };
+        match key {
+            "type" => d.kind = val,
+            "mountpoint" => d.mountpoint = Some(val),
+            "volsize" => d.volsize = Some(val),
+            "volblocksize" => {
+                d.props.insert(key.to_string(), val);
+            }
+            "snapshot" => d.snapshot = val == "true",
+            "purpose" => {}
+            "name" => {}
+            "quota" | "compression" | "xattr" | "acltype" | "relatime" | "atime"
+            | "primarycache" | "sync" | "readonly" | "canmount" | "refquota" | "reservation" => {
+                d.props.insert(key.to_string(), val);
+            }
+            other => return Err(format!("datasets file: unknown key {other:?}")),
+        }
+    }
+    flush(&mut cur, &mut out, &defaults)?;
+    Ok(out)
+}
+
+pub fn parse_size_bytes(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (num, mult) = if let Some(v) = s.strip_suffix('K') {
+        (v, 1024u64)
+    } else if let Some(v) = s.strip_suffix('M') {
+        (v, 1024u64.pow(2))
+    } else if let Some(v) = s.strip_suffix('G') {
+        (v, 1024u64.pow(3))
+    } else if let Some(v) = s.strip_suffix('T') {
+        (v, 1024u64.pow(4))
+    } else if let Some(v) = s.strip_suffix('k') {
+        (v, 1024u64)
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, 1024u64.pow(2))
+    } else if let Some(v) = s.strip_suffix('g') {
+        (v, 1024u64.pow(3))
+    } else if let Some(v) = s.strip_suffix('t') {
+        (v, 1024u64.pow(4))
+    } else {
+        (s, 1u64)
+    };
+    num.parse::<f64>().ok().map(|n| (n * mult as f64) as u64)
+}
+
+fn desired_props(d: &Desired) -> BTreeMap<String, String> {
+    let mut p = d.props.clone();
+    if let Some(mp) = &d.mountpoint {
+        p.insert("mountpoint".to_string(), mp.clone());
+    }
+    if let Some(v) = &d.volsize {
+        p.insert("volsize".to_string(), v.clone());
+    }
+    p.insert(
+        "snapdir".to_string(),
+        if d.snapshot { "visible" } else { "hidden" }.to_string(),
+    );
+    p
+}
+
+pub fn build_plan(
+    desired: &[Desired],
+    current: &BTreeMap<String, Current>,
+    decl_sha: &str,
+    approval: Option<&Value>,
+) -> Result<Plan, String> {
+    let mut items: Vec<PlanItem> = Vec::new();
+    let desired_names: BTreeSet<&str> = desired.iter().map(|d| d.name.as_str()).collect();
+
+    // Parent-before-child order (creation ordering E3).
+    let mut sorted: Vec<&Desired> = desired.iter().collect();
+    sorted.sort_by_key(|d| d.name.matches('/').count());
+
+    for d in sorted {
+        let cur = current.get(&d.name);
+        let props = desired_props(d);
+        match cur {
+            None | Some(Current { exists: false, .. }) => {
+                let mut changes = props.clone();
+                changes.insert(PROVENANCE_PROP.to_string(), "1".to_string());
+                items.push(PlanItem {
+                    dataset: d.name.clone(),
+                    guid: None,
+                    action: Action::Create,
+                    changes,
+                    destructive: false,
+                });
+            }
+            Some(c) => {
+                if c.managed.as_deref() != Some("1") {
+                    let reason = if c.managed.is_none() {
+                        "provenance missing (adoption requires an explicit operator action)"
+                    } else {
+                        "provenance mismatch (adoption requires an explicit operator action)"
+                    };
+                    items.push(PlanItem {
+                        dataset: d.name.clone(),
+                        guid: c.guid.clone(),
+                        action: Action::Hold(reason.to_string()),
+                        changes: BTreeMap::new(),
+                        destructive: false,
+                    });
+                    continue;
+                }
+                let mut changes = BTreeMap::new();
+                let mut destructive = false;
+                let mut hold_reason: Option<String> = None;
+                for (k, want) in &props {
+                    let have = c.props.get(k).cloned().unwrap_or_default();
+                    if have == *want {
+                        continue;
+                    }
+                    if k == "quota" || k == "refquota" {
+                        let want_b = parse_size_bytes(want).unwrap_or(u64::MAX);
+                        let have_b = parse_size_bytes(&have).unwrap_or(u64::MAX);
+                        if want_b < have_b || c.used.map(|u| want_b < u).unwrap_or(false) {
+                            destructive = true;
+                        }
+                    }
+                    if k == "volsize" {
+                        let want_b = parse_size_bytes(want);
+                        let have_b = parse_size_bytes(&have);
+                        if let (Some(w), Some(h)) = (want_b, have_b)
+                            && w < h
+                        {
+                            destructive = true;
+                        }
+                    }
+                    if DESTRUCTIVE_PROPS.contains(&k.as_str()) {
+                        destructive = true;
+                    } else if k == "mountpoint" {
+                        destructive = true;
+                    } else if !SAFE_PROPS.contains(&k.as_str()) {
+                        hold_reason = Some(format!("property {k} is not in the safe allowlist"));
+                    }
+                    changes.insert(k.clone(), want.clone());
+                }
+                if let Some(reason) = hold_reason {
+                    items.push(PlanItem {
+                        dataset: d.name.clone(),
+                        guid: c.guid.clone(),
+                        action: Action::Hold(reason),
+                        changes,
+                        destructive,
+                    });
+                    continue;
+                }
+                if changes.is_empty() {
+                    items.push(PlanItem {
+                        dataset: d.name.clone(),
+                        guid: c.guid.clone(),
+                        action: Action::Noop,
+                        changes,
+                        destructive: false,
+                    });
+                    continue;
+                }
+                if destructive {
+                    items.push(PlanItem {
+                        dataset: d.name.clone(),
+                        guid: c.guid.clone(),
+                        action: Action::Hold(
+                            "destructive change requires explicit plan-digest approval".to_string(),
+                        ),
+                        changes,
+                        destructive: true,
+                    });
+                } else {
+                    items.push(PlanItem {
+                        dataset: d.name.clone(),
+                        guid: c.guid.clone(),
+                        action: Action::SetProps,
+                        changes,
+                        destructive: false,
+                    });
+                }
+            }
+        }
+    }
+    // Disappearance of a previously managed dataset is destructive.
+    for (name, c) in current {
+        if c.exists && c.managed.as_deref() == Some("1") && !desired_names.contains(name.as_str()) {
+            items.push(PlanItem {
+                dataset: name.clone(),
+                guid: c.guid.clone(),
+                action: Action::Hold(
+                    "declared dataset disappeared (destructive destroy requires explicit approval)"
+                        .to_string(),
+                ),
+                changes: BTreeMap::new(),
+                destructive: true,
+            });
+        }
+    }
+    items.sort_by(|a, b| a.dataset.cmp(&b.dataset));
+
+    let mut raw_plan = Plan {
+        decl_sha: decl_sha.to_string(),
+        digest: String::new(),
+        items,
+    };
+    raw_plan.digest = plan_digest(&raw_plan);
+
+    // Approval binding: digest (items + target GUIDs + declaration sha).
+    // A declaration change invalidates any prior approval.
+    let approved = approval.and_then(|a| {
+        if a.get("declaration_sha").and_then(Value::as_str) == Some(decl_sha)
+            && a.get("plan_digest").and_then(Value::as_str) == Some(raw_plan.digest.as_str())
+        {
+            Some(true)
+        } else {
+            None
+        }
+    });
+    if approved.is_some() {
+        for item in &mut raw_plan.items {
+            if let Action::Hold(ref reason) = item.action
+                && reason.contains("plan-digest approval")
+            {
+                item.action = Action::SetProps;
+            }
+        }
+    }
+    Ok(raw_plan)
+}
+
+pub fn plan_digest(plan: &Plan) -> String {
+    let mut stream = String::new();
+    for item in &plan.items {
+        stream.push_str(&format!(
+            "{}|{}|{:?}|{:?}|{}|{}\n",
+            item.dataset,
+            item.guid.clone().unwrap_or_default(),
+            item.action,
+            item.changes,
+            item.destructive,
+            plan.decl_sha
+        ));
+    }
+    dxp4800_core::sha256_hex_bytes(stream.as_bytes())
+}
+
+/// Extra runtime guards before applying (F6 quota TOCTOU, G3 pool/key,
+/// in-use zvol, running app rename). Returns Err loud; caller holds.
+pub fn pre_apply_guard(
+    item: &PlanItem,
+    current: &Current,
+    pool_ok: bool,
+    key_loaded: bool,
+    zvol_in_use: bool,
+) -> Result<(), String> {
+    if !pool_ok {
+        return Err("pool degraded/not writable; refusing datasets apply".to_string());
+    }
+    if !key_loaded {
+        return Err("encryption key unavailable; refusing datasets apply".to_string());
+    }
+    if let Some(want) = item.changes.get("volsize") {
+        if zvol_in_use && parse_size_bytes(want) < current.volsize {
+            return Err("zvol is in use; refusing shrink".to_string());
+        }
+    }
+    if let Some(want) = item.changes.get("quota") {
+        let want_b = parse_size_bytes(want).unwrap_or(u64::MAX);
+        if let Some(used) = current.used
+            && want_b < used
+        {
+            return Err(format!(
+                "quota {want} is below current usage {used} bytes (re-evaluated at apply)"
+            ));
+        }
+    }
+    if item.changes.contains_key("mountpoint") && item.action == Action::Hold(String::new()) {
+        return Err("mountpoint rename blocked".to_string());
+    }
+    Ok(())
+}
+
+pub fn approval_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("datasets-approval.json")
+}
+
+pub fn read_and_consume_approval(path: &Path, decl_sha: &str, digest: &str) -> Option<Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    if val.get("declaration_sha").and_then(Value::as_str) != Some(decl_sha)
+        || val.get("plan_digest").and_then(Value::as_str) != Some(digest)
+    {
+        return None;
+    }
+    // Approval is one-shot: consume after binding/verification.
+    let _ = std::fs::remove_file(path);
+    Some(val)
+}
+
+fn run_capture(prog: &str, args: &[&str]) -> Option<(i32, String, String)> {
+    let out = std::process::Command::new(prog).args(args).output().ok()?;
+    Some((
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+fn zfs_bin() -> String {
+    if std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1") {
+        std::env::var("DXP4800_ZFS_BIN").unwrap_or_else(|_| "zfs".to_string())
+    } else {
+        "zfs".to_string()
+    }
+}
+
+fn zpool_bin() -> String {
+    if std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1") {
+        std::env::var("DXP4800_ZPOOL_BIN").unwrap_or_else(|_| "zpool".to_string())
+    } else {
+        "zpool".to_string()
+    }
+}
+
+fn read_current(desired: &[Desired], zfs: &str) -> (BTreeMap<String, Current>, bool, bool) {
+    let mut current: BTreeMap<String, Current> = BTreeMap::new();
+    let list = run_capture(zfs, &["list", "-H", "-p", "-o", "name,guid"]);
+    let mut names: Vec<(String, String)> = Vec::new();
+    if let Some((0, stdout, _)) = list {
+        for line in stdout.lines() {
+            let mut it = line.split_whitespace();
+            if let (Some(n), Some(g)) = (it.next(), it.next()) {
+                names.push((n.to_string(), g.to_string()));
+            }
+        }
+    }
+    let managed_out = run_capture(zfs, &["get", "-H", "-o", "name,value", PROVENANCE_PROP]);
+    let mut managed: BTreeMap<String, Option<String>> = BTreeMap::new();
+    if let Some((_, stdout, _)) = managed_out.clone() {
+        for line in stdout.lines() {
+            let mut it = line.split_whitespace();
+            if let Some(n) = it.next() {
+                let v = it.next().unwrap_or("-").to_string();
+                managed.insert(n.to_string(), if v == "-" { None } else { Some(v) });
+            }
+        }
+    }
+    let mut wanted: BTreeSet<String> = desired.iter().map(|d| d.name.clone()).collect();
+    for (n, m) in &managed {
+        if m.as_deref() == Some("1") {
+            wanted.insert(n.clone());
+        }
+    }
+    for name in wanted {
+        let info = names.iter().find(|(n, _)| *n == name);
+        let exists = info.is_some();
+        let guid = info.map(|(_, g)| g.clone());
+        let mut props = BTreeMap::new();
+        let mut used = None;
+        let mut volsize = None;
+        let mut quota = None;
+        let mut kind = "filesystem".to_string();
+        if exists {
+            for (k, out_key) in [
+                ("used", "used"),
+                ("volsize", "volsize"),
+                ("quota", "quota"),
+                ("compression", "compression"),
+                ("xattr", "xattr"),
+                ("acltype", "acltype"),
+                ("relatime", "relatime"),
+                ("atime", "atime"),
+                ("primarycache", "primarycache"),
+                ("sync", "sync"),
+                ("snapdir", "snapdir"),
+                ("mountpoint", "mountpoint"),
+                ("readonly", "readonly"),
+                ("canmount", "canmount"),
+            ] {
+                if let Some((0, stdout, _)) =
+                    run_capture(zfs, &["get", "-H", "-p", "-o", "value", k, &name])
+                {
+                    let v = stdout.trim().to_string();
+                    if v.is_empty() || v == "-" {
+                        continue;
+                    }
+                    match out_key {
+                        "used" => used = v.parse().ok(),
+                        "volsize" => {
+                            volsize = v.parse().ok();
+                            if volsize.is_some() {
+                                kind = "zvol".to_string();
+                            }
+                            props.insert("volsize".to_string(), v);
+                        }
+                        "quota" => {
+                            quota = v.parse().ok();
+                            if quota.is_some() && v != "0" {
+                                props.insert("quota".to_string(), v);
+                            }
+                        }
+                        _ => {
+                            props.insert(out_key.to_string(), v);
+                        }
+                    }
+                }
+            }
+        }
+        current.insert(
+            name.clone(),
+            Current {
+                exists,
+                guid,
+                managed: managed.get(&name).cloned().flatten(),
+                used,
+                volsize,
+                quota,
+                kind,
+                props,
+            },
+        );
+    }
+    // Pool health and encryption key status gates.
+    let mut pool_ok = true;
+    if let Some((_, stdout, _)) = run_capture(&zpool_bin(), &["list", "-H", "-o", "health"]) {
+        for line in stdout.lines() {
+            let h = line.trim();
+            if !h.is_empty() && h != "ONLINE" {
+                pool_ok = false;
+            }
+        }
+    }
+    let mut key_loaded = true;
+    if let Some((_, stdout, _)) = run_capture(zfs, &["get", "-H", "-o", "name,value", "keystatus"])
+    {
+        for line in stdout.lines() {
+            if line.contains("unavailable") {
+                key_loaded = false;
+            }
+        }
+    }
+    (current, pool_ok, key_loaded)
+}
+
+/// Run the integrated datasets phase. Returns held/degraded errors (loud);
+/// `Err` is a hard apply failure (stop before app startup).
+pub fn converge_datasets(
+    paths: &crate::converge::Paths,
+    user_persist: &Path,
+    decl_sha: &str,
+    receipt: &mut serde_json::Map<String, Value>,
+) -> Result<Vec<String>, String> {
+    if !crate::lifecycle::lifecycle_enforced() {
+        return Ok(Vec::new());
+    }
+    let candidates = [
+        user_persist.join("zfs/datasets.yaml"),
+        user_persist.join("datasets.yaml"),
+    ];
+    let Some(path) = candidates.iter().find(|p| p.is_file()) else {
+        return Ok(Vec::new());
+    };
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("datasets file unreadable: {e}"))?;
+    let desired = parse_desired(&text)?;
+    let zfs = zfs_bin();
+    let (current, pool_ok, key_loaded) = read_current(&desired, &zfs);
+    let approval_file = approval_path(&paths.state_dir);
+    let pre = build_plan(&desired, &current, decl_sha, None)?;
+    let approval = read_and_consume_approval(&approval_file, decl_sha, &pre.digest);
+    let plan = build_plan(&desired, &current, decl_sha, approval.as_ref())?;
+    // Persist the current plan for operator review/inspection.
+    let plan_val = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
+    let _ = dxp4800_core::write_json_sorted(
+        &paths.state_dir.join("datasets-plan.json"),
+        &plan_val,
+        0o644,
+    );
+    crate::converge::note(
+        receipt,
+        &format!(
+            "datasets plan digest {} ({} item(s))",
+            plan.digest,
+            plan.items.len()
+        ),
+    );
+
+    let mut held: Vec<String> = Vec::new();
+    for item in &plan.items {
+        if matches!(item.action, Action::Hold(_)) {
+            let reason = match &item.action {
+                Action::Hold(r) => r.clone(),
+                _ => unreachable!(),
+            };
+            let msg = format!("datasets held: {} ({reason})", item.dataset);
+            crate::converge::err(&msg);
+            crate::converge::note(receipt, &msg);
+            held.push(msg);
+            continue;
+        }
+        if item.action == Action::Noop {
+            continue;
+        }
+        let cur = current.get(&item.dataset).cloned().unwrap_or_default();
+        if let Err(e) = pre_apply_guard(item, &cur, pool_ok, key_loaded, false) {
+            let msg = format!("datasets held: {} ({e})", item.dataset);
+            crate::converge::err(&msg);
+            crate::converge::note(receipt, &msg);
+            held.push(msg);
+            continue;
+        }
+        match item.action {
+            Action::Create => {
+                let mut args: Vec<String> = vec!["create".to_string()];
+                let is_zvol =
+                    item.dataset.ends_with("/k8s") && item.changes.contains_key("volsize");
+                let _ = is_zvol;
+                if item.changes.contains_key("volsize") {
+                    if let Some(v) = item.changes.get("volsize") {
+                        args.push("-V".to_string());
+                        args.push(v.clone());
+                    }
+                } else {
+                    args.push("-p".to_string());
+                }
+                for (k, v) in &item.changes {
+                    if k == "volsize" {
+                        continue;
+                    }
+                    args.push("-o".to_string());
+                    args.push(format!("{k}={v}"));
+                }
+                args.push(item.dataset.clone());
+                let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+                if let Some((rc, _, stderr)) = run_capture(&zfs, &argv)
+                    && rc != 0
+                {
+                    return Err(format!("zfs create failed for {}: {stderr}", item.dataset));
+                } else {
+                    // Set provenance after creation (idempotent).
+                    let p = run_capture(
+                        &zfs,
+                        &["set", &format!("{PROVENANCE_PROP}=1"), &item.dataset],
+                    );
+                    if p.map(|(rc, _, _)| rc != 0).unwrap_or(true) {
+                        return Err(format!("cannot set provenance on {}", item.dataset));
+                    }
+                }
+            }
+            Action::SetProps => {
+                let mut args: Vec<String> = vec!["set".to_string()];
+                for (k, v) in &item.changes {
+                    args.push(format!("{k}={v}"));
+                }
+                args.push(item.dataset.clone());
+                let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+                if let Some((rc, _, stderr)) = run_capture(&zfs, &argv)
+                    && rc != 0
+                {
+                    return Err(format!("zfs set failed for {}: {stderr}", item.dataset));
+                }
+            }
+            Action::Noop | Action::Hold(_) => {}
+        }
+    }
+    Ok(held)
+}

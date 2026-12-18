@@ -636,12 +636,7 @@ pub mod fetch_lock {
     }
 }
 
-pub fn fetch_main(
-    site_yaml: &Path,
-    user_persist: &Path,
-    defaults: &Path,
-    _state_dir: &Path,
-) -> i32 {
+pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_dir: &Path) -> i32 {
     let params = match load_fetch_params(Some(site_yaml), defaults) {
         Ok(p) => p,
         Err(e) => {
@@ -714,6 +709,21 @@ pub fn fetch_main(
     let recorded = std::fs::read_to_string(&sha_file)
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
+    let quarantine = state_dir.join(format!(
+        "quarantine-decl-{}.json",
+        &sha[..12.min(sha.len())]
+    ));
+    if quarantine.is_file() {
+        err(&format!(
+            "{repo}@{git_ref} -> {} is a quarantined declaration generation (full validation failed; not re-staged)",
+            &sha[..12.min(sha.len())]
+        ));
+        fetch_notify(
+            "dxp4800 fetch skipped quarantined declaration",
+            &format!("{repo}@{git_ref} -> {}", &sha[..12.min(sha.len())]),
+        );
+        return 1;
+    }
     if recorded == sha && !snapshot_incomplete(user_persist, &manifest_file) {
         log(&format!(
             "{repo}@{git_ref} unchanged ({}); nothing to do",
@@ -792,20 +802,38 @@ pub fn fetch_main(
                 return 1;
             }
         };
-        let schema_errors = super::schema::validate(&staged_val);
-        if !schema_errors.is_empty() {
-            for item in &schema_errors {
-                err(&format!("fetched site.yaml schema: {item}"));
+        // Alpha.16 fetch forward compatibility (2-stage validation):
+        // fetch verifies only the bootstrap subset (schema_version /
+        // base_image / fetch), preserves unknown fields verbatim, and
+        // raises a loud warning; the new Base validates the whole
+        // declaration after reboot.
+        let (bootstrap_errors, bootstrap_warnings) = super::schema::validate_bootstrap(&staged_val);
+        if !bootstrap_errors.is_empty() {
+            for item in &bootstrap_errors {
+                err(&format!("fetched site.yaml bootstrap schema: {item}"));
             }
-            err("fetched declaration invalid (keeping live declaration)");
+            err("fetched declaration invalid bootstrap subset (keeping live declaration)");
             fetch_notify(
                 "dxp4800 fetch rejected invalid declaration",
                 &format!(
-                    "{repo}@{git_ref} -> {} failed schema validation",
+                    "{repo}@{git_ref} -> {} failed bootstrap validation",
                     &sha[..12.min(sha.len())]
                 ),
             );
             return 1;
+        }
+        for w in &bootstrap_warnings {
+            log(&format!("WARNING: {w}"));
+        }
+        if !bootstrap_warnings.is_empty() {
+            fetch_notify(
+                "dxp4800 fetch staged forward-compatible declaration",
+                &format!(
+                    "{repo}@{git_ref} -> {}: {} unknown field(s) preserved, full validation after reboot",
+                    &sha[..12.min(sha.len())],
+                    bootstrap_warnings.len()
+                ),
+            );
         }
         let mut ordered: Vec<String> = placed
             .iter()

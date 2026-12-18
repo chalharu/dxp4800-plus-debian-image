@@ -43,9 +43,9 @@ if [[ -f "${MAINT_ENV}" ]]; then
     # shellcheck disable=SC1090
     source "${MAINT_ENV}"
 fi
-: "${SMART_WARN_PENDING:=1}"
-: "${SMART_WARN_REALLOCATED:=1}"
-: "${SMART_WARN_UNCORRECTABLE:=1}"
+: "${HEALTH_WARN_PENDING:=1}"
+: "${HEALTH_WARN_REALLOCATED:=1}"
+: "${HEALTH_WARN_UNCORRECTABLE:=1}"
 # Freshness budgets: SMART/scrub run monthly (stale = a missed cycle + slack),
 # Borg runs daily (stale = today's run missing + timer jitter).
 SMART_STALE_DAYS=45
@@ -149,9 +149,9 @@ check_smart() {
             _val="$(grep -oE "${_field} [0-9]+" <<< "${rest}" | awk '{print $2}' || true)"
             _thr=1
             case "${_field}" in
-                pending) _thr="${SMART_WARN_PENDING}" ;;
-                reallocated) _thr="${SMART_WARN_REALLOCATED}" ;;
-                uncorrectable) _thr="${SMART_WARN_UNCORRECTABLE}" ;;
+                pending) _thr="${HEALTH_WARN_PENDING}" ;;
+                reallocated) _thr="${HEALTH_WARN_REALLOCATED}" ;;
+                uncorrectable) _thr="${HEALTH_WARN_UNCORRECTABLE}" ;;
             esac
             [[ "${_thr}" =~ ^[0-9]+$ ]] || _thr=1
             if [[ "${_val}" =~ ^[0-9]+$ && "${_val}" -ge "${_thr}" ]]; then
@@ -227,6 +227,37 @@ check_outbox() {
     fi
 }
 
+check_notify_queue() {
+    # Alpha.16 queue metrics: queued, oldest age, dead, last success,
+    # rejected ingress, folded dedup count. Missing binary/spool is loud
+    # only after the queue exists on the host.
+    local bin="${DXP4800_NOTIFY_CORE:-/usr/libexec/dxp4800/notify-core}"
+    if [[ ! -x "${bin}" ]]; then
+        echo "notify-queue: notify-core unavailable (${bin})"
+        return 0
+    fi
+    local json queued oldest dead last rejected folded
+    json="$("${bin}" metrics ${DXP4800_NOTIFY_SPOOL:+--spool "${DXP4800_NOTIFY_SPOOL}"} 2>/dev/null || true)"
+    if [[ -z "${json}" ]]; then
+        echo "notify-queue: metrics unavailable (spool unreadable?)"
+        warn_flags+=("notify queue metrics unavailable")
+        return 0
+    fi
+    queued="$(sed -n 's/.*"queued":\([0-9]*\).*/\1/p' <<<"${json}")"
+    oldest="$(sed -n 's/.*"oldest_age_secs":\([0-9]*\).*/\1/p' <<<"${json}")"
+    dead="$(sed -n 's/.*"dead":\([0-9]*\).*/\1/p' <<<"${json}")"
+    rejected="$(sed -n 's/.*"rejected":\([0-9]*\).*/\1/p' <<<"${json}")"
+    folded="$(sed -n 's/.*"folded":\([0-9]*\).*/\1/p' <<<"${json}")"
+    last="$(sed -n 's/.*"last_delivery_success":\(null\|"[^"]*"\).*/\1/p' <<<"${json}")"
+    echo "notify-queue: queued=${queued:-?} oldest_age_secs=${oldest:-?} dead=${dead:-?} last_delivery_success=${last:-null} rejected=${rejected:-?} folded=${folded:-?}"
+    if [[ "${dead:-0}" -gt 0 ]]; then
+        warn_flags+=("notify queue has ${dead} dead message(s)")
+    fi
+    if [[ "${oldest:-0}" -gt 86400 ]]; then
+        warn_flags+=("notify queue oldest message age ${oldest}s (>24h)")
+    fi
+}
+
 check_converge() {
     # PM-7: converge receipts are readable from the monthly report. Count
     # failed/invalid/nochange runs in the window and surface the latest
@@ -286,6 +317,8 @@ check_converge() {
     check_gate
     echo "--- notify outbox ---"
     check_outbox
+    echo "--- notify queue ---"
+    check_notify_queue
     echo "--- converge receipts ---"
     check_converge
     echo "--- warnings: ${#warn_flags[@]} ---"

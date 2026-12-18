@@ -547,6 +547,18 @@ else
     log "no declared datasets/mountpoints, skipping dataset verification"
 fi
 
+# BootOrder assert/repair (alpha.16): a matching `debian` entry placed
+# first is recreated at the end; failure stays loud (helper enqueues a
+# notification) but never blocks the boot gate itself.
+BOOT_ORDER_REPAIR="${DXP4800_BOOT_ORDER_REPAIR:-/usr/libexec/dxp4800/boot-order-repair}"
+if [[ -x "${BOOT_ORDER_REPAIR}" ]]; then
+    if bo_out="$("${BOOT_ORDER_REPAIR}" 2>&1)"; then
+        [[ -n "${bo_out}" ]] && log "${bo_out}"
+    else
+        log "BootOrder assert/repair failed: ${bo_out:-no output}"
+    fi
+fi
+
 # Persist state is informational (never a gate: the single-disk QEMU image
 # legitimately has no @persist subvolume). The deployed-slot QEMU test
 # asserts this line reads "mounted" — hardware must never need a manual

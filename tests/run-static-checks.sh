@@ -26,11 +26,11 @@ if command -v shellcheck >/dev/null 2>&1; then
     if shellcheck -S warning builder/build.sh builder/mkosi.build \
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
-            tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh \
+            tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh tools/verify-ghcr-digests.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
             tools/tool-images/dxp4800-lego.sh tools/pebble/run-e2e.sh \
             tools/pebble/exec-dns.sh \
-            tools/tool-images/dxp4800-samba.sh tools/tool-images/dxp4800-kdc.sh \
+            tools/tool-images/dxp4800-samba.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
@@ -41,6 +41,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/smart-collect-fixture.sh tests/gate-watch-fixture.sh \
             tests/dataset-gate-fixture.sh tests/emergency-reboot-fixture.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
+            builder/mkosi.skeleton/usr/libexec/dxp4800/boot-order-repair \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
             builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/zram-setup \
@@ -93,7 +94,7 @@ else
 fi
 # Every service implementation must be executable in the tree (the image
 # runs them by path; a missing +x only surfaces at boot).
-NONEXEC_SVC="$(find site-services builder/mkosi.skeleton/usr/libexec/dxp4800 builder/mkosi.skeleton/usr/lib/systemd/system-generators -type f -not -name '*.timer' -not -name '*.service' -not -name '*.path' -not -name '*.network' -not -name '*.defaults' -not -name '*.conf' -not -name '*.tmpl' -not -name '*.example' -not -perm -u+x -print || true)"
+NONEXEC_SVC="$(find site-services builder/mkosi.skeleton/usr/libexec/dxp4800 builder/mkosi.skeleton/usr/lib/systemd/system-generators -type f -not -name '*.timer' -not -name '*.service' -not -name '*.path' -not -name '*.network' -not -name '*.socket' -not -name '*.defaults' -not -name '*.conf' -not -name '*.tmpl' -not -name '*.example' -not -perm -u+x -print || true)"
 if [[ -z "${NONEXEC_SVC}" ]]; then
     ok "every service implementation is executable"
 else
@@ -730,7 +731,7 @@ gate_make_base() { # $1 = buildroot: classified wall-clock + monotonic wall-cloc
         "${_br}/usr/lib/systemd/system"
     # Every static + fetch-default timer must be enabled (the gate
     # enforces the skeleton set); each carries a wall-clock schedule.
-    for _t in dxp4800-led.timer monthly-report.timer \
+    for _t in dxp4800-led.timer dxp4800-notify-deliver.timer dxp4800-site-converge-periodic.timer monthly-report.timer \
             zfs-snapshot-hourly.timer zfs-snapshot-daily.timer \
             zfs-snapshot-weekly.timer zfs-snapshot-monthly.timer \
             dxp4800-site-fetch.timer; do
@@ -1531,7 +1532,7 @@ def has(path, *needles):
     text = open(path).read()
     return all(n in text for n in needles)
 problems = []
-for app in ["iscsi", "samba", "kdc", "smart", "borg", "ldap", "heimdal", "lego"]:
+for app in ["iscsi", "samba", "smart", "borg", "ldap", "heimdal", "lego", "discovery"]:
     declared = caps(app)
     if declared is None:
         problems.append(f"{app}: no capabilities_max")
@@ -1547,8 +1548,6 @@ for app in ["iscsi", "samba", "kdc", "smart", "borg", "ldap", "heimdal", "lego"]
                 problems.append(f"samba pod smoke lacks --cap-add {c}")
         if "--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN" not in open("tools/build-tool-images.sh").read():
             problems.append("samba smoke lacks the production drop-all set")
-    if app == "kdc" and not has("tools/build-tool-images.sh", "--cap-drop ALL --cap-add NET_BIND_SERVICE"):
-        problems.append("kdc smoke caps != declaration")
     if app in ("ldap", "heimdal"):
         if declared != ["NET_BIND_SERVICE"]:
             problems.append(f"{app} declaration drift (want [NET_BIND_SERVICE], got {declared})")
@@ -1576,40 +1575,40 @@ for app in ["iscsi", "samba", "kdc", "smart", "borg", "ldap", "heimdal", "lego"]
 if problems:
     print("cap drift:", "; ".join(problems))
     sys.exit(1)
-print("production caps match declarations (iscsi/samba/kdc/smart/borg/ldap/heimdal/lego)")
+print("production caps match declarations (iscsi/samba/smart/borg/ldap/heimdal/lego/discovery)")
 PYEOF
 then
     ok "production cap sets match declarations (review4 item-5)"
 else
     bad "production cap sets drift from declarations (review4 item-5)"
 fi
-echo "== kdc dedicated uid + capsh isolation (review5 item-4) =="
-# The KDC runs as the dedicated uid 1733 (non-root) with NET_BIND_SERVICE
+echo "== heimdal dedicated uid + capsh isolation (review5 item-4) =="
+# The Heimdal KDC runs as the dedicated uid 1735 (non-root) with NET_BIND_SERVICE
 # only. Pin the declaration, the image USER, and the exact cap set, then
 # execute the capsh isolation: the same privileged bind is denied without
 # the cap and allowed with it (never a comment-only claim).
-if grep -qE '^user: 1733$' tools/tool-images/dxp4800-kdc.app.yaml; then
-    ok "kdc declaration runs as the dedicated uid 1733 (non-root)"
+if grep -qE '^user: 1735$' tools/tool-images/dxp4800-heimdal.app.yaml; then
+    ok "heimdal declaration runs as the dedicated uid 1735 (non-root)"
 else
-    bad "kdc declaration user is not the dedicated 1733"
+    bad "heimdal declaration user is not the dedicated 1735"
 fi
-if grep -qE '^\s*\[NET_BIND_SERVICE\]\s*$|capabilities_max: \[NET_BIND_SERVICE\]' tools/tool-images/dxp4800-kdc.app.yaml; then
-    ok "kdc declaration grants only NET_BIND_SERVICE"
+if grep -qE '^\s*\[NET_BIND_SERVICE\]\s*$|capabilities_max: \[NET_BIND_SERVICE\]' tools/tool-images/dxp4800-heimdal.app.yaml; then
+    ok "heimdal declaration grants only NET_BIND_SERVICE"
 else
-    bad "kdc declaration capabilities_max drift (want [NET_BIND_SERVICE] only)"
+    bad "heimdal declaration capabilities_max drift (want [NET_BIND_SERVICE] only)"
 fi
-if grep -qE '^USER 1733$' tools/tool-images/dxp4800-kdc.Containerfile; then
-    ok "kdc image runs as USER 1733 (non-root)"
+if grep -qE '^USER 1735$' tools/tool-images/dxp4800-heimdal.Containerfile; then
+    ok "heimdal image runs as USER 1735 (non-root)"
 else
-    bad "kdc Containerfile USER is not 1733"
+    bad "heimdal Containerfile USER is not 1735"
 fi
-if grep -qE 'useradd.*-u 1733' tools/tool-images/dxp4800-kdc.Containerfile; then
-    ok "kdc image creates the dedicated uid 1733"
+if grep -qE 'useradd.*-u 1735' tools/tool-images/dxp4800-heimdal.Containerfile; then
+    ok "heimdal image creates the dedicated uid 1735"
 else
-    bad "kdc Containerfile does not create uid 1733"
+    bad "heimdal Containerfile does not create uid 1735"
 fi
 if command -v capsh >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    BIND_PY='import socket,sys; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 88)); print("bound"); s.close()'
+    BIND_PY='import socket,sys; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 791)); print("bound"); s.close()'
     if python3 -c "${BIND_PY}" >/dev/null 2>&1; then
         bad "unprivileged bind :88 unexpectedly succeeded (test env already privileged?)"
     else
@@ -1659,10 +1658,10 @@ if command -v capsh >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
         fi
         rm -rf "${PYCAP_DIR}"
     else
-        bad "setcap/sudo missing (kdc isolation sufficiency must execute, not skip)"
+        bad "setcap/sudo missing (heimdal isolation sufficiency must execute, not skip)"
     fi
 else
-    bad "capsh or python3 missing (kdc isolation must execute, not skip)"
+    bad "capsh or python3 missing (heimdal isolation must execute, not skip)"
 fi
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '\\"boot_id\\": ' "early-config gate records carry boot_id for per-boot degraded attribution (review2 item-6)"
 check_grep installer/install.sh 'DEV1.*!=.*DEV2' "installer compares resolved devices (alias rejection)"
@@ -1983,7 +1982,12 @@ check_grep rust/dxp4800-site/src/converge/tz.rs 'refusing to move through it' "p
 check_grep rust/dxp4800-site/src/converge/tz.rs 'refusing to clear through it' "pending clear refuses mounts (addendum16, minor)"
 check_grep rust/dxp4800-site/src/converge/base.rs '"runtime unit sync"' "a failed runtime unit sync fails loud (review 15, minor)"
 echo "== addendum16 (2026-12-13): no discovery shortcut, continuations, evac heal, static normal path, mask resolution, HOSTNAME =="
-check_grep rust/dxp4800-site/src/converge.rs 'tz_expected_declaration_timers' "guard and startup share one timer list (addendum16, minor)"
+check_grep rust/dxp4800-site/src/generate.rs 'fn declaration_timer_units' "guard and startup share one timer list (addendum16, minor)"
+if grep -rnwE 'smart|iscsi|borg|samba|kdc|versitygw|ldap|heimdal|lego|discovery' rust/dxp4800-site/src; then
+    bad "site engine still knows an app name (contract separation violated)"
+else
+    ok "site engine contains no app name (fully contract-driven)"
+fi
 check_grep rust/dxp4800-site/src/converge/tz.rs 'refusing to delete unknown' "clear path refuses non-empty marker dirs (addendum16, minor)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'unevacuable' "dir heal evacuates before replacing (addendum16, item-3)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'evac restore failed' "a failed replace restores the evacuated dir (addendum16, item-3)"
@@ -2916,18 +2920,14 @@ check_grep .github/workflows/app-images.yml 'matrix:' "app-images workflow build
 check_grep .github/workflows/app-images.yml 'packages: write' "app-images workflow can push to GHCR"
 check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
-check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba, kdc, ldap, heimdal, lego\]' "app-images builds ldap+heimdal+lego as normal app images"
+check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba, ldap, heimdal, lego, discovery\]' "app-images builds ldap+heimdal+lego as normal app images"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.3)"
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.3\+dfsg-1' "samba Containerfile pins the member suite exactly"
-check_grep tools/tool-images/dxp4800-kdc.Containerfile 'krb5-kdc=1.22.3-1' "kdc Containerfile pins the MIT krb5 suite exactly"
 check_grep tools/tool-images/base-forky.pin 'forky-slim@sha256:' "forky base pin is digest-anchored"
 check_grep tools/tool-images/dxp4800-samba.sh 'ntlm auth' "entrypoint manages the NTLM policy explicitly"
 check_grep tools/tool-images/dxp4800-samba.sh 'security = user' "samba is a standalone member (no AD DC)"
 check_grep tools/tool-images/dxp4800-samba.sh 'kerberos method = dedicated keytab' "samba trusts the KDC keytab (dedicated keytab method)"
-check_grep tools/tool-images/dxp4800-kdc.sh 'kdb5_util create' "kdc provisions a realm with MIT kdb5_util"
-check_grep tools/tool-images/dxp4800-kdc.sh 'ktadd' "kdc exports the cifs/host service keytab"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'expect: "SMOKE-OK"' "samba declares the Kerberos smoke"
-check_grep tools/tool-images/dxp4800-kdc.app.yaml 'expect: "SMOKE-OK"' "kdc declares the realm/kinit smoke"
 # LDAP directory gates (identity台帳 + password source of truth).
 check_grep tools/tool-images/dxp4800-ldap.app.yaml 'version: 2.6.14-p0' "ldap pins the forky OpenLDAP suite (2.6.14)"
 check_grep tools/tool-images/dxp4800-ldap.app.yaml 'user: 1734' "ldap runs as the dedicated non-root uid 1734"
@@ -3100,7 +3100,7 @@ check_grep tools/build-tool-images.sh '1735:1734:640' "pod smoke proves the prod
 check_grep tools/build-tool-images.sh 'entrypoint kstash' "host-side kstash bypasses the image entrypoint (args are not entrypoint commands)"
 check_grep tools/build-tool-images.sh 'kstash-krb5.conf' "orchestrator kstash runs with an explicit realm config (seal/unseal fail on realm mismatch)"
 check_grep tools/build-tool-images.sh 'DXP4800_HEIMDAL_MKEY_FILE' "heimdal smoke consumes the orchestrator master key (never mints a realm-less one)"
-check_grep rust/dxp4800-site/src/generate.rs "AddHost=" "ldap/heimdal quadlets pin the FQDN to loopback via AddHost (demand-verified ldaps)"
+check_grep rust/dxp4800-site/src/generate.rs "AddHost=" "ldap/heimdal quadlets pin the FQDN to the internal VIP via AddHost"
 if grep -q '"Hosts=' rust/dxp4800-site/src/generate.rs; then
     bad "generated quadlets must not use the unsupported Hosts= key"
 else
@@ -3110,9 +3110,7 @@ check_grep rust/dxp4800-site/tests/converge.rs 'podman-system-generator' "CI fee
 check_grep rust/dxp4800-site/tests/converge.rs 'DXP4800_QUADLET_GENERATOR' "generator test prefers the pinned real quadlet generator"
 check_grep .github/workflows/ci.yml 'QUADLET_DEB_SHA256' "CI pins and checksum-verifies the real quadlet generator (podman >= 5.3)"
 check_grep tools/tool-images/dxp4800-samba.sh '/etc/samba/keytab/nas.keytab' "samba consumes the production keytab path (KDC /keytab/nas.keytab via shared dir)"
-check_grep tools/tool-images/dxp4800-kdc.sh '/keytab/nas.keytab' "kdc exports to the production keytab path"
 check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/keytab:ro' "samba mounts the shared keytab dir read-only"
-check_grep tools/tool-images/dxp4800-kdc.app.yaml ':/keytab:z' "kdc writes the shared keytab dir"
 check_grep .github/workflows/app-images.yml 'ignore-unfixed' "app vuln gate blocks fixable HIGH/CRITICAL"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop"
 check_grep .github/workflows/ci.yml 'qemu-gitops' "publish waits for the GitOps loop"
@@ -3147,7 +3145,7 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # (alpha.13): declarations also carry model/capabilities_max/network/
 # devices/volumes/params — the declaration-fixed boundary the site
 # cannot override (docs/app-image-contract.md).
-BUILT_JOBS="smart iscsi borg samba kdc ldap heimdal lego"
+BUILT_JOBS="smart iscsi borg samba ldap heimdal lego discovery"
 for tool_job in ${BUILT_JOBS}; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     decl_version="$(grep -E '^version: ' "${decl}" | head -n 1 | sed 's/^version: //')"
@@ -3230,8 +3228,6 @@ fi
 # the build script. The KDC is a separate member-safe app.
 SAMBA_DECL="tools/tool-images/dxp4800-samba.app.yaml"
 SAMBA_CF="tools/tool-images/dxp4800-samba.Containerfile"
-KDC_DECL="tools/tool-images/dxp4800-kdc.app.yaml"
-KDC_CF="tools/tool-images/dxp4800-kdc.Containerfile"
 if grep -qE '^version: 4\.2[0-9]+\.[0-9]+-p[0-9]+$' "${SAMBA_DECL}" \
     && grep -qE '^containerfile: dxp4800-samba\.Containerfile$' "${SAMBA_DECL}" \
     && grep -qE '^base_pin: base-forky\.pin$' "${SAMBA_DECL}" \
@@ -3239,37 +3235,26 @@ if grep -qE '^version: 4\.2[0-9]+\.[0-9]+-p[0-9]+$' "${SAMBA_DECL}" \
     && grep -qE '^USER 0$' "${SAMBA_CF}" \
     && grep -qE '^HEALTHCHECK NONE$' "${SAMBA_CF}" \
     && grep -qF 'samba=2:4.25.3+dfsg-1' "${SAMBA_CF}" \
-    && grep -qF 'capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE, NET_ADMIN]' "${SAMBA_DECL}" \
-    && ! grep -qE '^capabilities_max:.*SYS_ADMIN' "${SAMBA_DECL}" \
+    && grep -qF 'capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE]' "${SAMBA_DECL}" \
+    && ! grep -qE '^capabilities_max:.*(SYS_ADMIN|NET_ADMIN)' "${SAMBA_DECL}" \
     && grep -qF 'DXP4800_SAMBA_SMOKE=1' tools/build-tool-images.sh \
     && grep -qF '*SMOKE-OK*)' tools/build-tool-images.sh; then
     ok "samba is a standalone member (forky base, measured caps, smoke proven)"
 else
     bad "samba declaration/Containerfile/build wiring is incomplete"
 fi
-if grep -qE '^version: 1\.2[0-9]+\.[0-9]+-p[0-9]+$' "${KDC_DECL}" \
-    && grep -qE '^containerfile: dxp4800-kdc\.Containerfile$' "${KDC_DECL}" \
-    && grep -qE '^base_pin: base-forky\.pin$' "${KDC_DECL}" \
-    && grep -qE '^user: 1733$' "${KDC_DECL}" \
-    && grep -qE '^USER 1733$' "${KDC_CF}" \
-    && grep -qE '^HEALTHCHECK NONE$' "${KDC_CF}" \
-    && grep -qE '^capabilities_max: \[NET_BIND_SERVICE\]$' "${KDC_DECL}" \
-    && grep -qF 'krb5-kdc=1.22.3-1' "${KDC_CF}" \
-    && grep -qF 'DXP4800_KDC_SMOKE=1' tools/build-tool-images.sh \
-    && grep -qF '*SMOKE-OK*)' tools/build-tool-images.sh; then
-    ok "kdc is an independent app (forky base, dedicated uid 1733, NET_BIND_SERVICE only, smoke proven)"
-else
-    bad "kdc declaration/Containerfile/build wiring is incomplete"
-fi
 if [[ "$(grep -E '^FROM ' "${SAMBA_CF}")" \
-    == "FROM $(grep -E '^DEBIAN_FORKY_IMAGE=' tools/tool-images/base-forky.pin | cut -d= -f2)" \
-    && "$(grep -E '^FROM ' "${KDC_CF}")" \
     == "FROM $(grep -E '^DEBIAN_FORKY_IMAGE=' tools/tool-images/base-forky.pin | cut -d= -f2)" ]]; then
-    ok "samba+kdc Containerfiles FROM equal the forky base pin"
+    ok "samba Containerfile FROM equals the forky base pin"
 else
-    bad "samba/kdc Containerfile FROM does not equal base-forky.pin"
+    bad "samba Containerfile FROM does not equal base-forky.pin"
 fi
-check_grep tools/tool-images/dxp4800-samba.Containerfile 'sha256sum -c' "wsdd2 deb is hash-verified before install"
+check_grep tools/tool-images/dxp4800-discovery.Containerfile 'sha256sum -c' "discovery image wsdd2 deb is hash-verified before install"
+if grep -qE 'avahi|wsdd2' tools/tool-images/dxp4800-samba.Containerfile; then
+    bad "samba image still co-locates avahi/wsdd2 (must move to discovery app)"
+else
+    ok "samba image no longer co-locates avahi/wsdd2"
+fi
 if grep -qE '^[[:space:]]+python3-samba([=[:space:]]|$)' tools/tool-images/dxp4800-samba.Containerfile; then
     bad "samba image installs python3-samba (member server must stay interpreter-free)"
 else
@@ -3566,7 +3551,7 @@ check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site
 check_grep rust/dxp4800-site/src/converge/base.rs 'transient or generated' "converge never enables generated units (generator owns the wants symlinks)"
 check_grep rust/dxp4800-site/src/converge.rs 'boot_id' "pending/rejected reconciles on boot_id (no premature rejected before reboot)"
 check_grep rust/dxp4800-site/src/converge.rs 'converge.lock' "converge serializes on a state lock (no concurrent runs)"
-check_grep rust/dxp4800-site/src/fetch.rs 'schema_errors' "fetcher validates the snapshot before install (last-known-good kept)"
+check_grep rust/dxp4800-site/src/fetch.rs 'validate_bootstrap' "fetcher validates the bootstrap snapshot before install (last-known-good kept)"
 check_grep rust/dxp4800-site/src/fetch.rs 'fetch.conf' "fetch source is bootstrap data outside the declaration (no self-reference)"
 check_grep rust/dxp4800-site/src/generate.rs 'require_safe' "generation re-validates timer/env/device values (injection defense in depth)"
 check_grep rust/dxp4800-site/src/schema.rs 'load_yaml_no_dup' "duplicate YAML keys are rejected (silent-override guard)"
@@ -3580,7 +3565,13 @@ check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.p
 # build loudly — never a silent guest). The declarations ride along in
 # app-declarations/ (same versioning).
 check_grep builder/mkosi.build 'dxp4800-site-converge' "image stages the site binaries (guest converge runs compiled code)"
-check_grep builder/mkosi.build 'app-declarations' "image stages the app declarations (guest generation needs them)"
+if grep -q 'app-declarations' builder/mkosi.build; then
+    bad "Base still stages app declarations (contracts belong in app images)"
+else
+    ok "Base no longer stages app declarations (contract separation)"
+fi
+check_grep tools/tool-images/dxp4800-ldap.Containerfile 'COPY dxp4800-ldap.app.yaml /app-contract/app.yaml' "ldap contract is baked into the app image"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'COPY shares.conf.tmpl /app-contract/shares.conf.tmpl' "samba template is baked into the app image"
 # Payload-list parity: builder/build.sh stages the Rust bins into
 # .site-payload while builder/mkosi.build installs them — the site-bin
 # loops name the same set on both sides (a bin missing from either
@@ -3592,7 +3583,11 @@ check_grep builder/build.sh 'for bin in dxp4800-site-converge dxp4800-site-fetch
 check_grep builder/mkosi.build 'for bin in dxp4800-site-converge dxp4800-site-fetch' "image installs the site binaries"
 check_grep builder/build.sh 'dxp4800-json' "build payload stages the JSON helper"
 check_grep builder/mkosi.build 'dxp4800-json' "image installs the JSON helper"
-check_grep builder/build.sh 'dxp4800-\*.app.yaml' "build payload carries the app declarations"
+if grep -qF 'dxp4800-*.app.yaml' builder/build.sh; then
+    bad "build payload still carries app declarations"
+else
+    ok "build payload carries no app declarations (contract separation)"
+fi
 check_grep builder/build.sh 'missing Rust bin' "build payload fails loud on a missing Rust bin (no silent guest gap)"
 check_grep builder/mkosi.build 'mkosi\.build\(site[a-z-]*\): missing' "image staging fails loud on a missing payload input (no silent guest gap)"
 if grep -nE 'Command::new\("git"\)|git clone|git fetch' rust/dxp4800-site/src/fetch.rs; then
@@ -3732,8 +3727,8 @@ fi
 
 echo "== review7 proofs (NTLM enabled gate, KDC perms, secrets loud, wrong-service, HOSTNAME chain, InRelease pin) =="
 # NTLM: every judgement keys on the app being ENABLED, not just the param.
-check_grep rust/dxp4800-site/src/converge/base.rs 'samba_enabled\(data\)' "NTLM judgements require the samba app enabled (deploy note, receipt note, dedicated mail)"
-check_grep rust/dxp4800-site/src/converge.rs 'base::samba_enabled\(data\)' "NTLM fast-path resend requires the samba app enabled"
+check_grep rust/dxp4800-site/src/converge/base.rs 'contract_optins\(data\)' "parameter opt-in judgements are contract-declared and require app enabled"
+check_grep rust/dxp4800-site/src/converge.rs 'contract_optins\(data\)' "parameter opt-in fast-path resend requires an active contract opt-in"
 # NTLM: disabling the app with ntlmv2-only kept sends no enable mail.
 check_grep rust/dxp4800-site/tests/converge.rs 'fn ntlm_disable_app_sends_no_enable_mail' "enabled:true->false with ntlmv2-only kept sends no NTLM enable mail"
 # KDC secrets: pod smoke uses production 1733:600 (no smoke-only chmod).
@@ -3746,18 +3741,12 @@ else
     ok "no smoke-only samba.env chmod (production 1733:600 travels)"
 fi
 # KDC: empty file, directory and zero-account secrets fail loud.
-check_grep tools/tool-images/dxp4800-kdc.sh 'is not a regular file' "KDC parse_secrets fails loud on a directory secrets file"
-check_grep tools/tool-images/dxp4800-kdc.sh 'holds no ACCOUNT_ entries' "KDC parse_secrets fails loud on zero accounts"
-check_grep tools/tool-images/dxp4800-kdc.sh 'secrets-empty.env' "KDC smoke proves the empty-secrets negative"
 # Samba (LDAP-canonical): reader credential required, legacy refused loud.
 check_grep tools/tool-images/dxp4800-samba.sh 'LDAP_READ_PASS.*is missing' "samba load_secrets requires the reader credential (fail loud when absent)"
 check_grep tools/tool-images/dxp4800-samba.sh 'holds legacy' "samba load_secrets refuses legacy ACCOUNT_ material loud (no dual ledger)"
 check_grep tools/tool-images/dxp4800-samba.sh 'LDAP_ADMIN_PASS.*must never reach Samba' "samba refuses the admin password (least privilege: reader only)"
 # KDC generation: the KDC consumes the shared samba.env, never a kdc.env;
 # a lone KDC without it fails loud.
-check_grep rust/dxp4800-site/src/generate.rs 'kdc enabled but secrets/samba.env is not rendered' "lone KDC without account material fails loud"
-check_grep rust/dxp4800-site/tests/converge.rs 'fn kdc_without_secrets_ref_fails_loud' "lone-KDC negative cell exists"
-check_grep rust/dxp4800-site/tests/converge.rs 'fn kdc_alone_renders_shared_samba_env' "lone-KDC shared-secret positive cell exists"
 # Generation ownership: real-file read-back + loud chown + reuse repair.
 check_grep rust/dxp4800-site/src/generate.rs 'fn secret_ownership_plan' "ownership plan is a pure function of the rendered files"
 check_grep rust/dxp4800-site/src/converge/base.rs 'generation staging failed: {e}' "staging chown failure is loud (no swallow)"
@@ -3817,9 +3806,7 @@ else
     bad "wrong-service effective read-back is not ordered after startup"
 fi
 # KDC: unreadable secrets fail loud (never silent empty accounts).
-check_grep tools/tool-images/dxp4800-kdc.sh 'is not readable by uid' "KDC parse_secrets fails loud on unreadable secrets"
 # KDC: production 644 export (no smoke-only chmod in the samba pod path).
-check_grep tools/tool-images/dxp4800-kdc.sh 'Production perms: 0644' "KDC exports the service keytab with production perms"
 # Standalone member, never AD: the old AD-bound wording is gone from the
 # shipped docs and declarations (this gate file names the rule, so it is
 # excluded from its own search).
@@ -3839,12 +3826,11 @@ else
     ok "no smoke-only keytab chmod (production perms travel)"
 fi
 # KDC: :88 bind proof inside the container.
-check_grep tools/tool-images/dxp4800-kdc.sh 'inside the container .bind proven' "KDC proves :88 bind inside the container (TCP+UDP via ss -ln)"
 # Production caps on every probe (smart/borg/iscsi).
 check_grep tools/build-tool-images.sh 'SYS_RAWIO --cap-add SYS_ADMIN' "smart probe runs with production caps"
 check_grep tools/build-tool-images.sh 'borg. cap_args=' "borg probe runs with production caps"
 # samba secret owned by the KDC uid.
-check_grep rust/dxp4800-site/src/generate.rs '"samba", 1733' "generated samba.env is owned by the KDC uid"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'uid: 1733' "samba secret contract declares the KDC uid 1733"
 # InRelease signature presence + keyring verification attempt.
 check_grep builder/build.sh 'BEGIN PGP SIGNATURE' "deb supply chain checks the InRelease signature block"
 

@@ -1078,12 +1078,18 @@ fi
 
 echo "==> refreshing loader.conf (no pinned default)"
 mkdir -p "${ESP}/loader"
+# Idempotent rewrite: strip any pinned default and our own marker before
+# ensuring the canonical lines exist once, so repeated deploys never grow
+# duplicate comments.
 if [[ -f "${ESP}/loader/loader.conf" ]]; then
-    grep -v '^default' "${ESP}/loader/loader.conf" > "${ESP}/loader/loader.conf.new" || true
+    grep -v -e '^default' -e '^# no default: newest generation-ordered entry auto-boots (fallback-safe)$' \
+        "${ESP}/loader/loader.conf" > "${ESP}/loader/loader.conf.new" || true
     mv "${ESP}/loader/loader.conf.new" "${ESP}/loader/loader.conf"
 else
-    printf 'timeout 5\nconsole-mode max\n' > "${ESP}/loader/loader.conf"
+    : > "${ESP}/loader/loader.conf"
 fi
+grep -q '^timeout ' "${ESP}/loader/loader.conf" || printf 'timeout 5\n' >> "${ESP}/loader/loader.conf"
+grep -q '^console-mode ' "${ESP}/loader/loader.conf" || printf 'console-mode max\n' >> "${ESP}/loader/loader.conf"
 # Deliberately NO `default` line: pinning a slot glob re-selects even a
 # counter-exhausted (bad) entry, so the loader would loop on the broken
 # slot instead of falling back. Generation-ordered UKI names make the

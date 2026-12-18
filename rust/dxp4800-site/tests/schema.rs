@@ -27,7 +27,7 @@ fn valid_doc() -> Value {
         "fetch": {{"repo": "example/dxp4800-plus-homelab", "ref": "main", "on_calendar": "hourly", "installation_id": 42}},
         "apps": [{{"name": "smart", "image": "{DIGEST}", "enabled": true}}],
         "maintenance": {{
-            "smart": {{"on_calendar": "daily", "on_boot": true, "warn_pending": 16, "warn_reallocated": 8, "warn_uncorrectable": 1}},
+            "disk": {{"on_calendar": "daily", "on_boot": true, "warn_pending": 16, "warn_reallocated": 8, "warn_uncorrectable": 1}},
             "scrub": {{"on_calendar": "Sun *-*-1..7 02:00:00"}},
             "backup": {{"on_calendar": "daily"}},
             "tempmon": {{"interval": "5min", "drive_warn_c": 50, "cpu_warn_c": 85}},
@@ -228,10 +228,10 @@ fn placeholder_digest_rejected_when_enabling() {
 }
 
 #[test]
-fn unknown_app_rejected() {
+fn unknown_app_without_contract_fails_loud() {
     let mut doc = valid_doc();
     doc["apps"][0]["name"] = json!("cryptominer");
-    assert_invalid(&doc, "apps[0].name");
+    assert_invalid(&doc, "contract");
 }
 
 #[test]
@@ -353,4 +353,113 @@ fn example_file_is_shape_valid_with_placeholder_digests_only() {
         errs.iter().all(|e| e.contains("placeholder digest")),
         "example has non-placeholder errors: {errs:?}"
     );
+}
+
+#[test]
+fn dummy_app_is_contract_defined_without_site_or_base_changes() {
+    // Contract separation acceptance: a brand-new app is declared by its
+    // image contract only; the site schema has no app-name allowlist.
+    let dir = std::env::temp_dir().join(format!(
+        "dxp4800-contract-dummy-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("dxp4800-dummy.app.yaml"),
+        r#"contract_schema: 1
+app: dummy
+version: 1.0.0-p0
+image: ghcr.io/example/dxp4800-dummy:1.0.0-p0
+model: service
+user: 1901
+capabilities_max: []
+network:
+  allow: [none]
+  default: none
+devices:
+  patterns: []
+volumes: []
+ports: []
+params:
+  - name: greeting
+    type: string
+    default: hello
+    pattern: "^[a-z]+$"
+smoke: {run: "--version", expect: "dummy"}
+healthcheck: none
+"#,
+    )
+    .unwrap();
+    let store = dxp4800_site::app_contract::ContractStore::local(&dir);
+    let digest = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let mut doc = valid_doc();
+    doc["apps"] = json!([{
+        "name": "dummy",
+        "image": format!("ghcr.io/example/dxp4800-dummy@{digest}"),
+        "enabled": true,
+        "params": {"greeting": "hi"}
+    }]);
+    assert_eq!(
+        schema::validate_with_store(&doc, &store),
+        Vec::<String>::new()
+    );
+    doc["apps"][0]["params"]["greeting"] = json!("OUT OF RANGE");
+    let errs = schema::validate_with_store(&doc, &store);
+    assert!(errs.iter().any(|e| e.contains("outside")), "{errs:?}");
+    // Unknown contract schema version is a loud failure.
+    std::fs::write(
+        dir.join("dxp4800-dummy.app.yaml"),
+        "contract_schema: 999\napp: dummy\nmodel: service\nuser: 1\nnetwork: {allow: [none], default: none}\nparams: []\n",
+    )
+    .unwrap();
+    let store_bad = dxp4800_site::app_contract::ContractStore::local(&dir);
+    let errs = schema::validate_with_store(&doc, &store_bad);
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("unsupported contract schema version")),
+        "{errs:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bootstrap_validation_keeps_unknown_keys_as_loud_warnings() {
+    let mut doc = valid_doc();
+    doc["future_top"] = json!({"x": 1});
+    doc["apps"][0]["future_field"] = json!(true);
+    let (errors, warnings) = schema::validate_bootstrap(&doc);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("future_top") && w.contains("preserved")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("future_field") && w.contains("preserved")),
+        "{warnings:?}"
+    );
+    // Bootstrap subset failure still fails closed.
+    let mut bad = valid_doc();
+    bad["base_image"]["release"] = json!("not-a-tag");
+    let (errors, _) = schema::validate_bootstrap(&bad);
+    assert!(errors.iter().any(|e| e.contains("base_image.release")));
+}
+
+#[test]
+fn thirty_three_consecutive_comment_lines_parse_with_explicit_budget() {
+    let mut text = String::new();
+    for i in 0..33 {
+        text.push_str(&format!("# comment line {i}\n"));
+    }
+    text.push_str("schema_version: 1\npause: false\n");
+    let doc = load_yaml_no_dup(&text).expect("33 consecutive comments are valid");
+    assert_eq!(doc["schema_version"], json!(1));
+    assert_eq!(doc["pause"], json!(false));
 }

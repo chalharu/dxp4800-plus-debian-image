@@ -381,7 +381,7 @@ apps:
     image: ghcr.io/chalharu/dxp4800-borg@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
     enabled: false
 maintenance:
-  smart:
+  disk:
     on_calendar: daily
     on_boot: true
     warn_pending: 16

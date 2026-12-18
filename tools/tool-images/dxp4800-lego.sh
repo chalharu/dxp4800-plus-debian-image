@@ -125,11 +125,20 @@ service_sans() { # $1 = service -> prints 3 SANs, one per line
 
 account_dir_for_current() {
     # Same layout lego v5 uses: accounts/<sanitized server host>/<account id>.
-    local host="${acme_server_url#*://}"
+    local server="${1:-${acme_server_url}}"
+    local host="${server#*://}"
     host="${host%%/*}"
     host="$(printf '%s' "${host}" | sed 's/[:/\\]/_/g')"
     local id="${LEGO_EMAIL:-noemail@example.com}"
     printf '%s/accounts/%s/%s' "${STATE_DIR}" "${host}" "${id}"
+}
+
+account_server_prefix() {
+    local server="${1:-${acme_server_url}}"
+    local host="${server#*://}"
+    host="${host%%/*}"
+    host="$(printf '%s' "${host}" | sed 's/[:/\\]/_/g')"
+    printf '%s/accounts/%s/' "${STATE_DIR}" "${host}"
 }
 
 account_locally_registered() { # $1 = account dir
@@ -140,6 +149,7 @@ account_locally_registered() { # $1 = account dir
 }
 
 account_marker_matches_current() {
+    local server="${1:-${acme_server_url}}"
     [[ -s "${ACCOUNT_MARKER}" ]] || return 1
     local m_server="" m_email="" key value
     while IFS='=' read -r key value; do
@@ -148,21 +158,23 @@ account_marker_matches_current() {
             email) m_email="${value}" ;;
         esac
     done <"${ACCOUNT_MARKER}"
-    [[ "${m_server}" == "${acme_server_url}" && "${m_email}" == "${LEGO_EMAIL}" ]]
+    [[ "${m_server}" == "${server}" && "${m_email}" == "${LEGO_EMAIL}" ]]
 }
 
 write_account_marker() {
+    local server="${1:-${acme_server_url}}"
     local tmp="${ACCOUNT_MARKER}.tmp.$$"
     printf 'server=%s\nemail=%s\nregistered_at=%s\n' \
-        "${acme_server_url}" "${LEGO_EMAIL}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"${tmp}"
+        "${server}" "${LEGO_EMAIL}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"${tmp}"
     chmod 600 "${tmp}"
     mv -f -- "${tmp}" "${ACCOUNT_MARKER}"
 }
 
 run_account_register() {
+    local server="${1:-${acme_server_url}}"
     local out
     if out="$(lego accounts register --accept-tos \
-        --path "${STATE_DIR}" --server "${acme_server_url}" \
+        --path "${STATE_DIR}" --server "${server}" \
         --email "${LEGO_EMAIL}" --key-type ec384 2>&1)"; then
         if [[ -n "${out}" ]]; then printf '%s\n' "${out}" >&2; fi
         ACCOUNT_REGISTER_OUTPUT="${out}"
@@ -174,25 +186,26 @@ run_account_register() {
 }
 
 ensure_account_registered() {
+    local server="${1:-${acme_server_url}}"
     local acct_dir err
-    acct_dir="$(account_dir_for_current)"
+    acct_dir="$(account_dir_for_current "${server}")"
 
-    if account_marker_matches_current && account_locally_registered "${acct_dir}"; then
-        log "ACME account marker matches ${acme_server_url} / ${LEGO_EMAIL}; skipping registration"
+    if account_marker_matches_current "${server}" && account_locally_registered "${acct_dir}"; then
+        log "ACME account marker matches ${server} / ${LEGO_EMAIL}; skipping registration"
         return 0
     fi
     if [[ -e "${ACCOUNT_MARKER}" ]]; then
-        log "ACME account marker mismatched for ${acme_server_url} / ${LEGO_EMAIL}; re-evaluating registration"
+        log "ACME account marker mismatched for ${server} / ${LEGO_EMAIL}; re-evaluating registration"
     else
-        log "ACME account marker absent; registering/checking ${LEGO_EMAIL} at ${acme_server_url}"
+        log "ACME account marker absent; registering/checking ${LEGO_EMAIL} at ${server}"
     fi
 
     # A: fresh state registers. B mismatch: lego no-ops for an already
     # registered local account. D: key + account.json already exist and
     # are registered server-side (crash before local save/marker), so
     # lego resolves the existing key and saves its account URL.
-    if run_account_register; then
-        write_account_marker
+    if run_account_register "${server}"; then
+        write_account_marker "${server}"
         return 0
     fi
 
@@ -200,19 +213,28 @@ ensure_account_registered() {
     if [[ "${err}" != *accountDoesNotExist* ]]; then
         # E: network/TOS/rate-limit/etc. Keep every state file and fail
         # loud; a later retry must not fall into the C removal path.
-        die "account registration failed for ${LEGO_EMAIL} at ${acme_server_url}; state preserved (error was not accountDoesNotExist)"
+        die "account registration failed for ${LEGO_EMAIL} at ${server}; state preserved (error was not accountDoesNotExist)"
     fi
 
     # C: the key/account.json was created locally but never registered
     # on this server. Remove ONLY this server/email account directory
     # (other servers/emails, certificates and the rest of state stay)
-    # and re-register exactly once.
-    log "accountDoesNotExist for ${LEGO_EMAIL} at ${acme_server_url}; removing only unregistered account directory ${acct_dir} (other accounts/certs preserved)"
+    # and re-register exactly once. Validate the prefix structurally so a
+    # malformed server/email can never widen rm -rf beyond its account dir.
+    local want_prefix
+    want_prefix="$(account_server_prefix "${server}")"
+    case "${acct_dir}" in
+        "${want_prefix}"*) ;;
+        *) die "refusing to remove account directory outside prefix ${want_prefix}: ${acct_dir}" ;;
+    esac
+    [[ "${acct_dir}" != "${want_prefix}" && "${acct_dir}" != "${want_prefix}."* && "${acct_dir}" != *".."* ]] \
+        || die "refusing unsafe account directory path: ${acct_dir}"
+    log "accountDoesNotExist for ${LEGO_EMAIL} at ${server}; removing only unregistered account directory ${acct_dir} (other accounts/certs preserved)"
     rm -rf -- "${acct_dir}"
-    if ! run_account_register; then
+    if ! run_account_register "${server}"; then
         die "account registration retry failed after removing unregistered account directory ${acct_dir}"
     fi
-    write_account_marker
+    write_account_marker "${server}"
 }
 
 ensure_service() { # $1 = service (issue when missing; renew when due)
@@ -290,7 +312,7 @@ ensure_service() { # $1 = service (issue when missing; renew when due)
     # match/mismatch, idempotent local re-check, accountDoesNotExist
     # recovery (only the current server/email directory), and
     # state-preserving loud failure for every other error.
-    ensure_account_registered
+    ensure_account_registered "${acme_server_url}"
     # lego v5: `run` obtains or renews (there is no `renew`
     # subcommand). ARI (renewalInfo) is consulted by default unless
     # --ari-disable is passed — which this entrypoint never does
@@ -335,23 +357,42 @@ ensure_service() { # $1 = service (issue when missing; renew when due)
 run_lego() {
     require_site
     load_secrets
-    local svc
+    local svc s delay=300 max_delay=86400 pass_ok=1
     for svc in ${services}; do
         # services arrives space-joined from Quadlet (string-list).
         # shellcheck disable=SC2086
         for s in ${svc}; do
-            ensure_service "$s"
+            if ! ( ensure_service "$s" ); then
+                pass_ok=0
+                log "initial issuance/renewal failed for $s (will retry with backoff)"
+            fi
         done
     done
-    log "initial issuance/renewal pass done; entering 24h loop"
+    if [[ "${pass_ok}" -eq 1 ]]; then
+        delay="${max_delay}"
+        log "initial issuance/renewal pass done; entering 24h loop"
+    else
+        log "initial pass had failures; retrying in ${delay}s with exponential backoff (cap ${max_delay}s)"
+    fi
     while true; do
-        sleep 86400
+        sleep "${delay}"
+        pass_ok=1
         for svc in ${services}; do
             # shellcheck disable=SC2086
             for s in ${svc}; do
-                ensure_service "$s" || log "renewal pass failed for $s (retry in 24h)"
+                if ! ( ensure_service "$s" ); then
+                    pass_ok=0
+                    log "renewal pass failed for $s (retry after backoff)"
+                fi
             done
         done
+        if [[ "${pass_ok}" -eq 1 ]]; then
+            delay="${max_delay}"
+        else
+            delay=$(( delay * 2 ))
+            (( delay > max_delay )) && delay="${max_delay}"
+            log "renewal pass had failures; next backoff ${delay}s"
+        fi
     done
 }
 
