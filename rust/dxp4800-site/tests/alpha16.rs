@@ -296,3 +296,12 @@ fn cert_expiry_severity_escalates() {
     assert_eq!(classify_failed_thresholds(&[7 * 86_400]), Some(3));
     assert_eq!(classify_failed_thresholds(&[0]), Some(4));
 }
+
+#[test]
+fn yaml_numeric_severity_keys_load_for_notify_expiry() {
+    let doc =
+        dxp4800_site::yaml::load_yaml_no_dup("notify:\n  expiry_hours:\n    0: 1\n    2: 48\n")
+            .unwrap();
+    assert_eq!(doc["notify"]["expiry_hours"]["0"], 1);
+    assert_eq!(doc["notify"]["expiry_hours"]["2"], 48);
+}

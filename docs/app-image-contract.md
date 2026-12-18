@@ -105,6 +105,13 @@ rejected, so an arbitrary image can never ride the declaration-fixed
 caps/devices. `versitygw` additionally pins `enableable: false`: the
 validator refuses `enabled: true` for the stub.
 
+The digest pin guarantees only "these are the intended image bytes".
+Contract authenticity (that the image was built from the reviewed Public
+contract and workflow) relies on CI and code review; a compromise of GHCR
+or CI is a premise collapse (P7 in `docs/alpha16.md`) and is documented as
+an accepted boundary. Signature verification (e.g. cosign) is a future
+decision, not an alpha.16 claim.
+
 Forbidden in `apps[]` (rejected with a migration hint):
 `network`, `devices`, `capabilities` (now declaration-fixed) and the
 old `config` structural keys (`volume`, `exec`, `user`, `publish`,
