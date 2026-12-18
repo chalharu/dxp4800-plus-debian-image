@@ -952,7 +952,7 @@ smoke() {
     # CTDB persistent directory (inside the state volume); accept either
     # the clustered location or the legacy private dir, but it must be a
     # non-empty file inside STATE_DIR.
-    passdb_file="$(find "${STATE_DIR}" -type f -name passdb.tdb -size +0c 2>/dev/null | head -n 1 || true)"
+    passdb_file="$(find "${STATE_DIR}" -type f -name 'passdb.tdb*' -size +0c 2>/dev/null | head -n 1 || true)"
     [[ -n "${passdb_file}" ]] \
         || { ls -laR "${STATE_DIR}" >&2 || true; cat "${tmp}/smbd.log" >&2; die "smoke: fresh-state startup did not create a non-empty passdb.tdb in STATE_DIR"; }
     log "smoke: empty-state startup created smb.conf/private/passdb and bound SMB"
