@@ -1157,7 +1157,17 @@ smoke() {
 printf 'smoke-injected smbpasswd failure reason\n' >&2
 exit 1
 EOF
-    chmod 755 "${tmp}/failbin-smbpasswd/smbpasswd"
+    # With clustering=yes the passdb is shared via CTDB, so the throwaway
+    # state dir still sees the good instance's users; present an empty
+    # listing here so the reconciliation path reaches smbpasswd -a.
+    cat >"${tmp}/failbin-smbpasswd/pdbedit" <<'EOF'
+#!/bin/sh
+case " $* " in
+    *" -L "*) exit 0 ;;
+esac
+exit 1
+EOF
+    chmod 755 "${tmp}/failbin-smbpasswd/smbpasswd" "${tmp}/failbin-smbpasswd/pdbedit"
     if ( PATH="${tmp}/failbin-smbpasswd:${PATH}" \
             STATE_DIR="${tmp}/failstate-smbpasswd" \
             DXP4800_SAMBA_STATE_DIR="${tmp}/failstate-smbpasswd" \
