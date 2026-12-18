@@ -18,7 +18,7 @@ Documentation=file:/etc/dxp4800/README
 StartLimitIntervalSec=300
 StartLimitBurst=5
 OnFailure=dxp4800-converge-onfailure.service
-After=local-fs.target persist.mount network-online.target dxp4800-early-config.service
+After=local-fs.target persist.mount network-online.target
 Wants=network-online.target
 
 [Service]
