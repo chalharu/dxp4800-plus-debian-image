@@ -57,7 +57,7 @@ env:
 jobs:
   lint:
     name: lint and static checks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Was 15: the gate now runs `cargo test --locked` (the Rust suites
     # replaced the Python ones) and builds the debug bins its fixtures
     # execute, on top of shellcheck/yamllint. Runners ship a stable
@@ -178,7 +178,7 @@ jobs:
   # release can never ship unlinted code.
   build:
     name: build and verify artifacts
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
       contents: read
@@ -1012,7 +1012,7 @@ jobs:
   # in minutes instead of sitting on a 25-minute deadline (seen twice).
   qemu-boot-md:
     name: QEMU boot and md-ESP bless tests
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     needs: [build]
     permissions:
@@ -1122,7 +1122,7 @@ jobs:
           retention-days: 14
   qemu-deployed:
     name: QEMU deployed-slot acceptance test
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     needs: [build]
     permissions:
@@ -1223,7 +1223,7 @@ jobs:
           retention-days: 14
   qemu-degraded-root:
     name: QEMU single-lung root boot (T2/T3)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     needs: [build]
     permissions:
@@ -1332,7 +1332,7 @@ jobs:
           retention-days: 14
   qemu-hostid:
     name: QEMU host identity (A/B) test
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     needs: [build]
     permissions:
@@ -1436,7 +1436,7 @@ jobs:
   # never waits behind a gate-failure regression and vice versa.
   qemu-rollback-gate:
     name: QEMU rollback on gate failure (scenario A)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     needs: [build]
     permissions:
@@ -1538,7 +1538,7 @@ jobs:
           retention-days: 14
   qemu-rollback-panic:
     name: QEMU rollback on kernel panic (scenario B)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 12
     needs: [build]
     permissions:
@@ -1623,7 +1623,7 @@ jobs:
           retention-days: 14
   qemu-rollback-samever:
     name: QEMU same-version redeploy (scenario C)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     needs: [build]
     permissions:
@@ -1708,7 +1708,7 @@ jobs:
           retention-days: 14
   qemu-gitops:
     name: QEMU GitOps loop acceptance test
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Empirical ceiling (see PR body): the loop took ~4-6 min on TCG
     # (measured, incl. the PB-1/PB-2/PB-6 scenario additions) and is
     # expected much faster on KVM (this workflow now asserts /dev/kvm
@@ -1819,7 +1819,7 @@ jobs:
           retention-days: 14
   qemu-gitops-9a:
     name: QEMU GitOps recovery scenario 9a (gate fail + repair)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Standalone shard of the GitOps loop (split for CI wall time): its own
     # disk + boots, parallel with the main loop, the sibling recovery shard
     # and the 9c shard (no shared state). The 9a (uncounted gate fail +
@@ -1904,7 +1904,7 @@ jobs:
           retention-days: 14
   qemu-gitops-9b:
     name: QEMU GitOps recovery scenario 9b (counted fallback)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Standalone shard of the GitOps loop (split for CI wall time): its own
     # disk + boots, parallel with the main loop, the sibling recovery shard
     # and the 9c shard (no shared state). The 9b (counted trial +
@@ -1990,7 +1990,7 @@ jobs:
           retention-days: 14
   qemu-gitops-9c:
     name: QEMU GitOps slot-specific unattended fallback (9c)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Standalone shard of the GitOps loop (split for CI wall time): its own
     # disk + boots, parallel with qemu-gitops (no shared state). Lean setup
     # (healthy slot-a + generation + SSH) then the M-2 unattended proof:
@@ -2082,7 +2082,7 @@ jobs:
   publish-release:
     name: publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     needs:
       - lint
