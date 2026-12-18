@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::quadlet_util::{require_single_line, substitute_once, validate_volume_host};
 use regex::Regex;
 use serde_json::{Map, Value};
 
@@ -62,74 +63,6 @@ fn require_safe_env(key: &str, value: &str, field: &str) -> Result<(), String> {
         return Err(format!("{field}: env value has newline {key:?}"));
     }
     Ok(())
-}
-
-fn require_single_line(value: &str, what: &str) -> Result<(), String> {
-    if value.is_empty() || unsafe_quadlet_re().is_match(value) {
-        return Err(format!(
-            "{what}: control/newline or empty value is forbidden"
-        ));
-    }
-    Ok(())
-}
-
-/// Validate a rendered Volume= host side. Rejects host root (`/`, `//`,
-/// `/./`, `/../`, trailing slash-equivalent forms) and traversal so a
-/// contract cannot smuggle a root bind through lexical tricks.
-fn validate_volume_host(app: &str, rendered: &str) -> Result<(), String> {
-    let host = rendered.split(':').next().unwrap_or("");
-    if host.is_empty() || !host.starts_with('/') {
-        return Err(format!(
-            "apps[{app}]: volume {rendered:?} host path must be absolute"
-        ));
-    }
-    if host.contains('\\') {
-        return Err(format!(
-            "apps[{app}]: volume {rendered:?} host path contains backslash"
-        ));
-    }
-    let mut parts = host.split('/');
-    let _leading = parts.next();
-    for part in parts {
-        if part.is_empty() {
-            return Err(format!(
-                "apps[{app}]: volume {rendered:?} host root/empty path segment is forbidden"
-            ));
-        }
-        if part == "." || part == ".." {
-            return Err(format!(
-                "apps[{app}]: volume {rendered:?} host path traversal is forbidden"
-            ));
-        }
-    }
-    if host == "/" {
-        return Err(format!(
-            "apps[{app}]: host root mount is forbidden in contract"
-        ));
-    }
-    Ok(())
-}
-
-/// Single-pass placeholder substitution. Sequential String::replace lets a
-/// site param value containing `{volume_lines}` expand into another field;
-/// one pass over the template closes that injection.
-fn substitute_once(template: &str, values: &BTreeMap<&str, String>) -> String {
-    let re = Regex::new(r"\{([a-z_]+)\}").unwrap();
-    let mut out = String::with_capacity(template.len());
-    let mut last = 0;
-    for cap in re.captures_iter(template) {
-        let whole = cap.get(0).unwrap();
-        out.push_str(&template[last..whole.start()]);
-        let key = &cap[1];
-        if let Some(v) = values.get(key) {
-            out.push_str(v);
-        } else {
-            out.push_str(whole.as_str());
-        }
-        last = whole.end();
-    }
-    out.push_str(&template[last..]);
-    out
 }
 
 pub fn sops_binary() -> Option<String> {
@@ -1593,106 +1526,7 @@ pub fn gen_entry(data: &Value) -> Result<GenFiles, String> {
     Ok(out)
 }
 
-/// Advertisements generated from each app contract's
-/// `advertise` block and pointing at the stable entry VIP (mDNS/WS-D).
-pub fn gen_discovery(data: &Value) -> Result<GenFiles, String> {
-    let (files, errors) = gen_discovery_report(data)?;
-    if !errors.is_empty() {
-        return Err(errors.join("; "));
-    }
-    Ok(files)
-}
-
-pub fn gen_discovery_report(data: &Value) -> Result<(GenFiles, Vec<String>), String> {
-    let mut out = GenFiles::new();
-    let mut app_errors = Vec::new();
-    out.insert("advertise/vip/.keep".to_string(), (Vec::new(), 0o644));
-    let store = super::app_contract::ContractStore::default();
-    let Some(apps) = data.get("apps").and_then(Value::as_array) else {
-        return Ok((out, app_errors));
-    };
-    for app in apps {
-        if app.get("enabled") != Some(&Value::Bool(true)) {
-            continue;
-        }
-        let Some(name) = app.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let image = app.get("image").and_then(Value::as_str).unwrap_or("");
-        let contract = match store.resolve(name, image) {
-            Ok(c) => c,
-            Err(e) => {
-                app_errors.push(format!("app {name}: {e}"));
-                continue;
-            }
-        };
-        let Some(disc) = contract.decl.get("advertise").and_then(Value::as_object) else {
-            continue;
-        };
-        // Advertise the LAN-reachable entry address (the host LAN IP that
-        // nftables DNAT listens on), never the internal bridge VIP
-        // (10.89.0.0/16 is unreachable from LAN clients).
-        let lan = crate::entry::lan_ips(data);
-        let Some(vip) = lan.first().cloned() else {
-            return Err(format!(
-                "app {name}: advertisement needs a LAN entry address but system.network.interfaces has none"
-            ));
-        };
-        if crate::schema::parse_ip_addr(&vip).is_none() {
-            return Err(format!(
-                "app {name}: advertisement entry address {vip:?} is invalid"
-            ));
-        }
-        // Current entry IP marker read back by the advertisement probe: the
-        // generated advertisement must point at this exact address.
-        out.insert(
-            format!("advertise/vip/{name}"),
-            (format!("{vip}\n").into_bytes(), 0o644),
-        );
-        if let Some(mdns) = disc.get("mdns").and_then(Value::as_object) {
-            let service = mdns
-                .get("service")
-                .and_then(Value::as_str)
-                .unwrap_or("_smb._tcp");
-            let port = mdns.get("port").and_then(Value::as_u64).unwrap_or(445);
-            let fqdn = mdns
-                .get("param")
-                .and_then(Value::as_str)
-                .and_then(|p| app.get("params").and_then(|v| v.get(p)))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{name}.local"));
-            let host = fqdn.split('.').next().unwrap_or(name);
-            let avahi = format!(
-                "<?xml version=\"1.0\" standalone='no'?>\n<!DOCTYPE service-group SYSTEM \"avahi-service.dtd\">\n<service-group>\n  <name replace-wildcards=\"yes\">%h - {name}</name>\n  <service>\n    <type>{service}</type>\n    <port>{port}</port>\n    <host-name>{host}</host-name>\n    <address>{vip}</address>\n  </service>\n</service-group>\n"
-            );
-            out.insert(
-                format!("advertise/avahi/{name}.service"),
-                (avahi.into_bytes(), 0o644),
-            );
-        }
-        if let Some(wsdd) = disc.get("wsdd").and_then(Value::as_object) {
-            let port = wsdd.get("port").and_then(Value::as_u64).unwrap_or(445);
-            let fqdn = wsdd
-                .get("param")
-                .and_then(Value::as_str)
-                .and_then(|p| app.get("params").and_then(|v| v.get(p)))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{name}.local"));
-            let host = fqdn.split('.').next().unwrap_or(name);
-            out.insert(
-                format!("advertise/wsdd/{name}.conf"),
-                (
-                    format!("hostname={host}\nworkgroup=WORKGROUP\nport={port}\naddress={vip}\n")
-                        .into_bytes(),
-                    0o644,
-                ),
-            );
-        }
-    }
-    Ok((out, app_errors))
-}
+pub use crate::discovery::{gen_discovery, gen_discovery_report};
 
 /// Result of rendering: files for all healthy apps plus per-app loud
 /// errors (contract read/schema failures) that must degrade the run.

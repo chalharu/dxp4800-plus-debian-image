@@ -494,8 +494,16 @@ fn app_plan_block_reasons(
 /// failure is not started, and its dependents are blocked, while unrelated
 /// apps still converge. Returns loud errors; callers keep successful apps
 /// running and end the convergence degraded (never silent success).
+fn note_receipt(receipt: &mut serde_json::Map<String, Value>, text: &str) {
+    if let Some(Value::Array(notes)) = receipt.get_mut("notes") {
+        notes.push(Value::String(text.to_string()));
+    }
+}
+
 pub fn start_enabled_apps(
-    paths: &crate::converge::Paths,
+    systemctl: &str,
+    podman: &str,
+    state_dir: &Path,
     data: &Value,
     user_persist: &Path,
     changed: &[String],
@@ -503,8 +511,7 @@ pub fn start_enabled_apps(
     receipt: &mut serde_json::Map<String, Value>,
 ) -> Vec<String> {
     let plans = resolve_plans(data);
-    let (mut blocked, mut errors) =
-        app_plan_block_reasons(data, &plans, user_persist, &paths.state_dir);
+    let (mut blocked, mut errors) = app_plan_block_reasons(data, &plans, user_persist, state_dir);
     let order = match startup_order(&plans) {
         Ok(o) => o,
         Err(e) => {
@@ -516,7 +523,7 @@ pub fn start_enabled_apps(
     let mut failed: BTreeSet<String> = BTreeSet::new();
     for (name, reasons) in &blocked {
         for r in reasons {
-            crate::converge::err(r);
+            eprintln!("site-converge: error: {r}");
             errors.push(r.clone());
         }
         failed.insert(name.clone());
@@ -535,7 +542,7 @@ pub fn start_enabled_apps(
         }
         if let Some(dep) = plan.deps.iter().find(|d| failed.contains(*d)) {
             let msg = format!("app {name}: dependency {dep} failed; refusing to start");
-            crate::converge::err(&msg);
+            eprintln!("site-converge: error: {msg}");
             errors.push(msg);
             failed.insert(name.clone());
             if let Some(list) = blocked.get_mut(&name) {
@@ -551,14 +558,14 @@ pub fn start_enabled_apps(
             continue; // job timers are started by the timer path
         }
         let unit = format!("dxp4800-app-{name}.service");
-        let active = std::process::Command::new(&paths.systemctl)
+        let active = std::process::Command::new(systemctl)
             .args(["is-active", "--quiet", &unit])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
         let need_restart = changed.iter().any(|p| p.contains(&name)) || !active;
         if need_restart {
-            let out = std::process::Command::new(&paths.systemctl)
+            let out = std::process::Command::new(systemctl)
                 .args(["restart", &unit])
                 .output();
             let ok = out.as_ref().map(|o| o.status.success()).unwrap_or(false);
@@ -573,7 +580,7 @@ pub fn start_enabled_apps(
                     })
                     .unwrap_or_else(|e| e.to_string());
                 let msg = format!("app {name}: start failed: {detail}");
-                crate::converge::err(&msg);
+                eprintln!("site-converge: error: {msg}");
                 errors.push(msg);
                 failed.insert(name.clone());
                 continue;
@@ -585,13 +592,13 @@ pub fn start_enabled_apps(
         let (kind, port, host_param) = probe_spec(&plan.contract);
         if !kind.is_empty() {
             let target = entry_probe_target(data, plan, host_param.as_deref());
-            if let Err(e) = probe_app(&paths.podman, plan, &target, port, &kind) {
-                crate::converge::err(&format!("app {name}: {e}"));
+            if let Err(e) = probe_app(podman, plan, &target, port, &kind) {
+                eprintln!("site-converge: error: app {name}: {e}");
                 errors.push(format!("app {name}: {e}"));
                 failed.insert(name.clone());
             }
         }
-        crate::converge::note(
+        note_receipt(
             receipt,
             &format!("lifecycle: app {name} started and probed"),
         );
@@ -605,7 +612,8 @@ pub fn start_enabled_apps(
 /// monitoring is re-run by the caller. Returns loud errors (fast path must
 /// then fail/degrade, not write a silent success receipt).
 pub fn verify_quiescent(
-    paths: &crate::converge::Paths,
+    podman: &str,
+    state_dir: &Path,
     data: &Value,
     user_persist: &Path,
     want_enabled: &[String],
@@ -614,8 +622,7 @@ pub fn verify_quiescent(
         return Vec::new();
     }
     let plans = resolve_plans(data);
-    let (blocked, mut errors) =
-        app_plan_block_reasons(data, &plans, user_persist, &paths.state_dir);
+    let (blocked, mut errors) = app_plan_block_reasons(data, &plans, user_persist, state_dir);
     for reasons in blocked.values() {
         for r in reasons {
             if !errors.contains(r) {
@@ -635,7 +642,7 @@ pub fn verify_quiescent(
         let (kind, port, host_param) = probe_spec(&plan.contract);
         if !kind.is_empty() {
             let target = entry_probe_target(data, plan, host_param.as_deref());
-            if let Err(e) = probe_app(&paths.podman, plan, &target, port, &kind) {
+            if let Err(e) = probe_app(podman, plan, &target, port, &kind) {
                 errors.push(format!("app {name}: {e}"));
             }
         }

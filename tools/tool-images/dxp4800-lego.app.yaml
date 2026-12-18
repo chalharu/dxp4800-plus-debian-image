@@ -152,7 +152,6 @@ host_paths:
   - {param: state_host_path, uid: 1736, gid: 1736, mode: "0700"}
   - {param: output_host_dir, uid: 1736, gid: 1734, mode: "0750"}
 required_datasets: [tank/appdata/lego, tank/appdata/tls-le]
-
 entry:
   vip: 10.89.0.43
   ip_octet: 43

@@ -39,7 +39,6 @@ secrets:
 environment_file: /run/dxp4800/secrets/versitygw.env
 host_paths: []
 required_datasets: []
-
 entry:
   vip: 10.89.0.42
   ip_octet: 42
