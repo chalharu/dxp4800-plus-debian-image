@@ -22,6 +22,6 @@ serde-saphyr = "=3.1.0"
 regex = "=1.13.2"
 ureq = { version = "=3.6.0", features = ["json"] }
 flate2 = "=1.1.11"
-tar = "=0.4.46"
+tar = "=0.4.47"
 libc = "=0.2.191"
 base64 = "=0.23.1"
