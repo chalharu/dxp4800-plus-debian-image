@@ -637,24 +637,24 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
                 _out=""
                 case "${_op}" in
                     add)
-                        _out="$("${BUILDER}" exec -i "${ldap_name}" ldapadd -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <"${_req}" 2>&1)" || _rc=$?
+                        _out="$(timeout -k 5 30 "${BUILDER}" exec -i "${ldap_name}" ldapadd -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <"${_req}" 2>&1)" || _rc=$?
                         ;;
                     modify)
-                        _out="$("${BUILDER}" exec -i "${ldap_name}" ldapmodify -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <"${_req}" 2>&1)" || _rc=$?
+                        _out="$(timeout -k 5 30 "${BUILDER}" exec -i "${ldap_name}" ldapmodify -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ <"${_req}" 2>&1)" || _rc=$?
                         ;;
                     delete)
                         _dn="$(head -n 1 "${_req}" 2>/dev/null || true)"
-                        _out="$("${BUILDER}" exec "${ldap_name}" ldapdelete -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ "${_dn}" 2>&1)" || _rc=$?
+                        _out="$(timeout -k 5 30 "${BUILDER}" exec "${ldap_name}" ldapdelete -x -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ "${_dn}" 2>&1)" || _rc=$?
                         ;;
                     stop)
-                        _out="$("${BUILDER}" stop -t 2 "${ldap_name}" 2>&1)" || _rc=$?
+                        _out="$(timeout -k 5 30 "${BUILDER}" stop -t 2 "${ldap_name}" 2>&1)" || _rc=$?
                         ;;
                     start)
-                        _out="$("${BUILDER}" start "${ldap_name}" 2>&1)" || _rc=$?
+                        _out="$(timeout -k 5 40 "${BUILDER}" start "${ldap_name}" 2>&1)" || _rc=$?
                         if (( _rc == 0 )); then
                             _ready=0
                             for _i in $(seq 1 30); do
-                                if "${BUILDER}" exec "${ldap_name}" ldapsearch -x \
+                                if timeout -k 5 10 "${BUILDER}" exec "${ldap_name}" ldapsearch -x \
                                     -D "cn=admin,${suffix}" -w "${pass}" \
                                     -H ldap://127.0.0.1:389/ \
                                     -b "ou=people,${suffix}" -s base dn >/dev/null 2>&1; then
@@ -685,7 +685,9 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
     # Samba side: consume via the :ro production mount, KDC via KRB5_CONFIG.
     # The entrypoint runs through run_member正経路 (backgrounded; execs
     # smbd) — no duplicated inline startup.
-    out="$("${BUILDER}" run --rm --pod "${pod}" \
+    local smoke_log="${work}/samba-smoke.out"
+    rc=0
+    timeout -k 10 300 "${BUILDER}" run --rm --pod "${pod}" \
         --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN \
         -v "${shared}:/etc/samba/keytab:ro" \
         -v "${castate}:/etc/ldap-ca:ro" \
@@ -714,7 +716,8 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         -e DXP4800_SAMBA_PORT=10445 \
         -e DXP4800_SAMBA_INTERFACES=lo -e DXP4800_SAMBA_HOST_IP=127.0.0.1 \
         -e DXP4800_SAMBA_BAD_KEYTAB=/etc/samba/keytab/nas.bad \
-        "${samba_img}" --smoke 2>&1)" || rc=$?
+        "${samba_img}" --smoke 2>&1 | tee "${smoke_log}" || rc=$?
+    out="$(cat "${smoke_log}")"
     printf '%s\n' "${out}"
     if [[ "${rc}" -ne 0 ]]; then
         echo "error: samba pod smoke container exited ${rc} (output above)" >&2
@@ -773,7 +776,7 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
     # The same smoke with the keytab on a writable (non-:ro) mount must
     # FAIL loud instead of silently passing.
     local neg_out="" neg_rc=0
-    neg_out="$("${BUILDER}" run --rm --pod "${pod}" \
+    neg_out="$(timeout -k 5 60 "${BUILDER}" run --rm --pod "${pod}" \
         --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN \
         -v "${shared}:/tmp/keytab-rw" \
         -v "${castate}:/etc/ldap-ca:ro" \
