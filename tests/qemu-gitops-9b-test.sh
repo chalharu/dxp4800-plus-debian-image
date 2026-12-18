@@ -700,7 +700,7 @@ echo "PASS: contract stubs bound (guest pulls/decrypts go through the stubs)"
 echo "==> scenario 9b: counted degraded boot must autoreboot, consume tries, fall back"
 # Baseline diff: notification/receipt asserts must prove NEW arrivals from
 # 9b, not re-count setup-boot leftovers. Capture the pre-9b sets now.
-ssh_root "cd /persist/dxp4800-notify/spool 2>/dev/null && find . -type f | sort || true" > /tmp/scen9b-outbox-before.log 2>/dev/null || { echo "FAIL: scenario 9b — cannot capture notify spool baseline" >&2; exit 1; }
+ssh_root "sh -c 'cd /persist/dxp4800-notify/spool 2>/dev/null && find . -type f | sort || true'" > /tmp/scen9b-outbox-before.log 2>/dev/null || { echo "FAIL: scenario 9b — cannot capture notify spool baseline" >&2; exit 1; }
 capture_receipt_baseline /tmp/scen9b-receipts-before.log || { echo "FAIL: scenario 9b — cannot capture receipts baseline" >&2; exit 1; }
 ssh_root "wc -l < /persist/dxp4800-boot-gate.jsonl 2>/dev/null || echo 0" > /tmp/scen9b-gatelines-before.log 2>/dev/null || { echo "FAIL: scenario 9b — cannot capture gate baseline" >&2; exit 1; }
 [[ -s /tmp/scen9b-gatelines-before.log ]] || { echo "FAIL: scenario 9b — gate baseline empty (capture failed)" >&2; exit 1; }
