@@ -141,18 +141,29 @@ require_site() {
     [[ "${WANT_SUFFIX}" =~ ^dc=[a-z0-9-]+(,dc=[a-z0-9-]+)+$ ]] || die "suffix must look like dc=...,dc=... (got ${WANT_SUFFIX})"
     [[ "${WANT_PUBLIC_GROUP}" =~ ^[A-Za-z0-9_.-]+$ ]] || die "public_group must be a plain group name (no @; got ${WANT_PUBLIC_GROUP})"
     [[ "${WANT_TM_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "tm_user must be a safe account name"
-    CTDB_NODES_RAW="${ctdb_nodes:-127.0.0.1}"
-    CTDB_NODES=()
-    for _n in ${CTDB_NODES_RAW}; do
-        # Quadlet joins string-list params with spaces.
+    CTDB_NODES_RAW="${ctdb_nodes:-}"
+    CTDB_CONFIGURED_NODES=()
+    validate_ctdb_ip() {
+        local _n="$1"
         [[ "${_n}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] \
             || die "ctdb_nodes entry '${_n}' is not an IPv4 address"
         IFS='.' read -r _o1 _o2 _o3 _o4 <<<"${_n}"
         (( 10#${_o1} <= 255 && 10#${_o2} <= 255 && 10#${_o3} <= 255 && 10#${_o4} <= 255 )) \
             || die "ctdb_nodes entry '${_n}' has an invalid octet"
-        CTDB_NODES+=("${_n}")
+    }
+    for _n in ${CTDB_NODES_RAW}; do
+        # Quadlet joins string-list params with spaces.
+        validate_ctdb_ip "${_n}"
+        CTDB_CONFIGURED_NODES+=("${_n}")
     done
-    (( ${#CTDB_NODES[@]} > 0 )) || die "ctdb_nodes must declare at least one node address"
+    CTDB_SELF_IP="${DXP4800_CTDB_SELF_IP:-}"
+    if [[ -z "${CTDB_SELF_IP}" ]]; then
+        CTDB_SELF_IP="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)"
+    fi
+    [[ -n "${CTDB_SELF_IP}" ]] \
+        || die "cannot determine this generation's bridge IP for CTDB (set DXP4800_CTDB_SELF_IP or attach dxp4800-net)"
+    validate_ctdb_ip "${CTDB_SELF_IP}"
+    CTDB_NODES=("${CTDB_SELF_IP}")
     NETBIOS_NAME="${WANT_FQDN%%.*}"
     NETBIOS_NAME="${NETBIOS_NAME^^}"
     [[ "${NETBIOS_NAME}" =~ ^[A-Z0-9-]{1,15}$ ]] || die "server_fqdn's first label is not a valid NetBIOS name"
@@ -615,7 +626,7 @@ write_krb5_conf() {
 	dns_lookup_kdc = false
 [realms]
 	${WANT_REALM} = {
-		kdc = 127.0.0.1:88
+		kdc = ${KDC_FQDN}:88
 	}
 EOF
     chmod 644 /etc/krb5.conf
@@ -631,11 +642,36 @@ sync_cycle() { # one LDAP->Unix->passdb iteration; 0 ok, 1 failed (caller decide
     return 0
 }
 
+desired_ctdb_nodes() {
+    # Self IP + declared additional peers + live generation peers exchanged
+    # through the shared state volume. Sorted unique; never loopback-only.
+    local candidates=() n seen=" "
+    candidates+=("${CTDB_SELF_IP}")
+    for n in "${CTDB_CONFIGURED_NODES[@]}"; do candidates+=("${n}"); done
+    if [[ -f "${STATE_DIR}/ctdb/peers" ]]; then
+        while IFS= read -r n || [[ -n "${n}" ]]; do
+            case "${n}" in \\#*|'') continue ;; esac
+            validate_ctdb_ip "${n}"
+            candidates+=("${n}")
+        done <"${STATE_DIR}/ctdb/peers"
+    fi
+    for n in $(printf '%s\n' "${candidates[@]}" | sort -u); do
+        case "${seen}" in *" ${n} "*) continue ;; esac
+        [[ -n "${n}" ]] || continue
+        seen="${seen}${n} "
+        printf '%s\n' "${n}"
+    done
+}
+
 write_ctdb_config() {
     mkdir -p /etc/ctdb /run/ctdb /run/samba/ctdb "${STATE_DIR}/ctdb/private" \
         "${STATE_DIR}/ctdb/persistent" "${STATE_DIR}/ctdb/state" "${STATE_DIR}/ctdb/volatile" \
         "${STATE_DIR}/ctdb" 2>/dev/null \
         || die "cannot create CTDB runtime/state dirs"
+    mapfile -t CTDB_NODES < <(desired_ctdb_nodes)
+    (( ${#CTDB_NODES[@]} > 0 )) || die "CTDB node list is empty"
+    [[ "${CTDB_NODES[0]}" == "${CTDB_SELF_IP}" || " ${CTDB_NODES[*]} " == *" ${CTDB_SELF_IP} "* ]] \
+        || die "CTDB node list lacks this generation's IP ${CTDB_SELF_IP}"
     : > /etc/ctdb/nodes.tmp
     local n
     for n in "${CTDB_NODES[@]}"; do
@@ -643,6 +679,13 @@ write_ctdb_config() {
     done
     mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes || die "cannot write /etc/ctdb/nodes"
     chmod 644 /etc/ctdb/nodes
+    # Mixed-version blue/green: CTDB would otherwise shut down the older
+    # generation on a major/minor mismatch. Enable the tunable at startup
+    # AND read it back in the probe/start path.
+    cat > /etc/ctdb/ctdb.tunables <<EOF
+AllowMixedVersions=1
+EOF
+    chmod 644 /etc/ctdb/ctdb.tunables
     cat > /etc/ctdb/ctdb.conf <<EOF
 [logging]
  location = file:${STATE_DIR}/ctdb/ctdb.log
@@ -650,7 +693,7 @@ write_ctdb_config() {
 [cluster]
  transport = tcp
  nodes list = /etc/ctdb/nodes
- node address = ${CTDB_NODES[0]}
+ node address = ${CTDB_SELF_IP}
  cluster lock = ${STATE_DIR}/ctdb/cluster.lock
 [database]
  persistent database directory = ${STATE_DIR}/ctdb/persistent
@@ -663,10 +706,44 @@ EOF
     chmod 644 /etc/ctdb/ctdb.conf
     # Read back the generated cluster definition (never start on stale/empty).
     grep -q . /etc/ctdb/nodes || die "CTDB nodes file is empty"
+    grep -qx "${CTDB_SELF_IP}" /etc/ctdb/nodes \
+        || die "CTDB nodes file lacks this generation IP ${CTDB_SELF_IP}"
     grep -q '^ nodes list = /etc/ctdb/nodes$' /etc/ctdb/ctdb.conf \
         || die "CTDB config readback lacks nodes list"
+    grep -q "^ node address = ${CTDB_SELF_IP}$" /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks generation node address"
     grep -q '^ cluster lock = ' /etc/ctdb/ctdb.conf \
         || die "CTDB config readback lacks cluster lock"
+    grep -q '^AllowMixedVersions=1$' /etc/ctdb/ctdb.tunables \
+        || die "CTDB tunables readback lacks AllowMixedVersions=1"
+}
+
+watch_ctdb_peers() {
+    # A generation started earlier must learn about the new peer through
+    # the shared state volume without being restarted; reloadnodes makes
+    # both CTDB daemons see the two-node cluster for the blue/green window.
+    local last="" cur
+    while true; do
+        sleep 2
+        cur="$(desired_ctdb_nodes 2>/dev/null || true)"
+        [[ -n "${cur}" ]] || continue
+        if [[ "${cur}" != "${last}" ]]; then
+            if ! cmp -s <(printf '%s\n' "${cur}") /etc/ctdb/nodes 2>/dev/null; then
+                printf '%s\n' "${cur}" > /etc/ctdb/nodes.tmp \
+                    && mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes \
+                    || { log "ERROR: CTDB peer node update write failed (shared peers file)"; continue; }
+                if timeout -k 5 10 ctdb reloadnodes >/dev/null 2>&1; then
+                    log "CTDB nodes reloaded from shared peers file: $(tr '\n' ' ' < /etc/ctdb/nodes)"
+                    last="${cur}"
+                else
+                    log "ERROR: CTDB reloadnodes failed after shared peers update (will retry)"
+                    continue
+                fi
+            else
+                last="${cur}"
+            fi
+        fi
+    done
 }
 
 start_ctdbd() {
@@ -697,6 +774,14 @@ start_ctdbd() {
         die "ctdbd did not become ready (no status/socket readback)"
     fi
     local st
+    # Mixed-version blue/green tunable read-back (ctdb.tunables is loaded
+    # at daemon start; ensure and verify the running value explicitly).
+    timeout -k 5 10 ctdb setvar AllowMixedVersions 1 >/dev/null 2>&1 || true
+    local mixed
+    mixed="$(timeout -k 5 10 ctdb getvar AllowMixedVersions 2>&1 || true)"
+    grep -Eq 'AllowMixedVersions[[:space:]]*=[[:space:]]*1' <<<"${mixed}" \
+        || die "CTDB AllowMixedVersions read-back is not 1 (${mixed:-no output}); refusing mixed-version blue/green"
+    log "CTDB AllowMixedVersions=1 read back (${mixed})"
     st="$(timeout -k 5 10 ctdb status 2>&1)" || die "ctdb status failed: ${st}"
     grep -q '^Number of nodes:' <<<"${st}" || die "ctdb status lacks node count: ${st}"
     # Before smbd starts the Samba event script may legitimately report
@@ -719,7 +804,7 @@ fence_on_ctdb_lock_loss() {
         if pgrep -x ctdbd >/dev/null 2>&1 \
             && st="$(timeout -k 5 10 ctdb status 2>&1)" \
             && grep -q '^Number of nodes:' <<<"${st}" \
-            && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN' <<<"${st}"; then
+            && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${st}"; then
             armed=1
             break
         fi
@@ -742,7 +827,7 @@ fence_on_ctdb_lock_loss() {
         fi
         if ! st="$(timeout -k 5 10 ctdb status 2>&1)"; then
             unhealthy=$((unhealthy + 1))
-        elif grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN' <<<"${st}"; then
+        elif grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${st}"; then
             unhealthy=$((unhealthy + 1))
         else
             unhealthy=0
@@ -808,6 +893,8 @@ run_member() {
     # after its smbd is killed).
     echo "$!" >"${STATE_DIR}/sync-loop.pid" 2>/dev/null || true
     if [[ "${DXP4800_SAMBA_SMOKE:-}" != "1" ]]; then
+        watch_ctdb_peers &
+        echo "$!" >"${STATE_DIR}/ctdb-peers.pid" 2>/dev/null || true
         fence_on_ctdb_lock_loss &
         echo "$!" >"${STATE_DIR}/ctdb-fence.pid" 2>/dev/null || true
     fi

@@ -134,6 +134,47 @@ pub struct Core {
     pub config: QueueConfig,
     limiter: RateLimiter,
     boot: String,
+    config_path: PathBuf,
+    routing_path: PathBuf,
+    uid_sources_path: PathBuf,
+    fingerprints: (String, String, String),
+}
+
+fn file_fingerprint(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => dxp4800_core::sha256_hex_bytes(&bytes),
+        Err(_) => "missing".to_string(),
+    }
+}
+
+fn fingerprints(paths: (&Path, &Path, &Path)) -> (String, String, String) {
+    (
+        file_fingerprint(paths.0),
+        file_fingerprint(paths.1),
+        file_fingerprint(paths.2),
+    )
+}
+
+/// Pure mountinfo predicate: `/persist` must appear as a mount point.
+pub fn mountinfo_has_persist(text: &str) -> bool {
+    for line in text.lines() {
+        let Some(mp) = line.split_whitespace().nth(4) else {
+            continue;
+        };
+        if mp == "/persist" {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `/persist` is a real mount point (the notification spool must
+/// never silently ack against a directory that is actually the read-only
+/// root filesystem fallback).
+pub fn persist_is_mounted() -> bool {
+    fs::read_to_string("/proc/self/mountinfo")
+        .map(|t| mountinfo_has_persist(&t))
+        .unwrap_or(false)
 }
 
 impl Core {
@@ -164,6 +205,23 @@ impl Core {
         uid_sources_path: &Path,
         config: QueueConfig,
     ) -> Result<Self, String> {
+        let config_path = routing_path.with_file_name("config.json");
+        Self::with_config_checked_path(
+            spool_root,
+            routing_path,
+            uid_sources_path,
+            &config_path,
+            config,
+        )
+    }
+
+    pub fn with_config_checked_path(
+        spool_root: &Path,
+        routing_path: &Path,
+        uid_sources_path: &Path,
+        config_path: &Path,
+        config: QueueConfig,
+    ) -> Result<Self, String> {
         let spool = Spool::new_with_limits(
             spool_root,
             SpoolLimits {
@@ -178,6 +236,7 @@ impl Core {
         // The generated routing file carries the declared dedup window;
         // apply it instead of silently ignoring the declaration.
         dedup.set_window_secs(routing.window_secs)?;
+        let fp = fingerprints((config_path, routing_path, uid_sources_path));
         Ok(Self {
             dedup,
             dedup_path,
@@ -187,7 +246,50 @@ impl Core {
             config,
             limiter: RateLimiter::default(),
             boot: boot_id(),
+            config_path: config_path.to_path_buf(),
+            routing_path: routing_path.to_path_buf(),
+            uid_sources_path: uid_sources_path.to_path_buf(),
+            fingerprints: fp,
         })
+    }
+
+    /// Reload generated queue policy/routing/uid map whenever a newer
+    /// generation replaces them. Invalid files fail loud (the caller
+    /// rejects ingress, never serving stale policy silently).
+    pub fn reload_if_changed(&mut self) -> Result<bool, String> {
+        let fp = fingerprints((
+            &self.config_path,
+            &self.routing_path,
+            &self.uid_sources_path,
+        ));
+        if fp == self.fingerprints {
+            return Ok(false);
+        }
+        let config = QueueConfig::load(&self.config_path)?;
+        let routing = Routing::try_load(&self.routing_path)?;
+        let mut dedup = DedupEngine::load(&self.dedup_path);
+        dedup.set_window_secs(routing.window_secs)?;
+        self.spool.limits = SpoolLimits {
+            max_messages: config.spool_max_messages.max(1),
+            max_bytes: config.spool_max_bytes.max(1),
+        };
+        self.config = config;
+        self.routing = routing;
+        self.dedup = dedup;
+        self.uid_sources = load_uid_sources(&self.uid_sources_path);
+        self.limiter = RateLimiter::default();
+        self.fingerprints = fp;
+        eprintln!("notify-core: reloaded queue config/routing/uid map after generation change");
+        Ok(true)
+    }
+
+    fn spool_mounted(&self) -> bool {
+        let root = self.spool.root.to_string_lossy();
+        if root.starts_with("/persist") {
+            persist_is_mounted()
+        } else {
+            true
+        }
     }
 
     fn reject(&mut self, message: &str) -> Value {
@@ -203,10 +305,22 @@ impl Core {
         now_mono: u64,
         now_wall: u64,
     ) -> Value {
+        if let Err(e) = self.reload_if_changed() {
+            return self.reject(&format!(
+                "queue config reload failed (refusing stale policy): {e}"
+            ));
+        }
+        // Never acknowledge a notice when /persist is not a mount: the
+        // spool would be a transient directory on the wrong filesystem.
+        if !self.spool_mounted() {
+            return self.reject(
+                "persist mount unavailable (refusing to acknowledge into an unmounted spool)",
+            );
+        }
         // A different boot id means stored monotonic intervals are stale.
         if self.boot != boot_id() {
             self.boot = boot_id();
-            self.dedup = DedupEngine::default();
+            self.dedup.rebase_boot();
             self.limiter = RateLimiter::default();
         }
         let value: Value = match serde_json::from_str(raw) {
@@ -284,10 +398,17 @@ impl Core {
         // only after the spool copies are durable, so a full spool never
         // suppresses the retry of a notice that was never saved.
         let mut candidate = self.dedup.clone();
+        let previous_delivered = candidate.active_delivered_id(&msg);
         let mut decision = candidate.process(&msg, now_mono);
-        if matches!(decision, DedupDecision::Fold { .. }) && self.spool.dead_for_message(&msg) {
-            // First report landed in dead: do not fold repeats forever;
-            // deliver again carrying the folded count.
+        if matches!(decision, DedupDecision::Fold { .. })
+            && previous_delivered
+                .as_deref()
+                .is_some_and(|id| self.spool.dead_for_id(id))
+        {
+            // The active entry's last delivered report landed in dead: do
+            // not fold repeats forever; deliver again carrying the folded
+            // count. Only that specific dead report reopens the key (a
+            // historical dead record must not disable dedup permanently).
             let folded = candidate.reopen(&msg, now_mono);
             let key = msg
                 .correlation_group

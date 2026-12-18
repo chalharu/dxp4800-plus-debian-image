@@ -285,8 +285,7 @@ NOTIFY="${DXP4800_NOTIFY_SEND_BIN:-${REPO_ROOT}/rust/target/debug/notify-send}"
 OUTBOX="${TMP}/outbox"
 : > "${TMP}/empty-notify.env"
 for _ in 1 2 3 4 5; do
-    NOTIFY_SECRETS_FILE="${TMP}/empty-notify.env" \
-        "${NOTIFY}" --outbox "${OUTBOX}" queue --subject "collision probe" --tag t >/dev/null \
+    "${NOTIFY}" --secrets "${TMP}/empty-notify.env" --outbox "${OUTBOX}" queue --subject "collision probe" --tag t >/dev/null \
         || fail "enqueue-collision: queue command failed"
 done
 mapfile -t _outbox_json < <(find "${OUTBOX}" -maxdepth 1 -name '*.json' -print 2>/dev/null)

@@ -24,7 +24,7 @@ fn main() {
     let mut event_kind: Option<String> = None;
     let mut targets: Vec<String> = Vec::new();
     let mut id: Option<String> = None;
-    let mut ack_timeout = 120u64;
+    let mut ack_timeout = 180u64;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -46,7 +46,7 @@ fn main() {
             "--target" => targets.push(args.next().unwrap_or_else(|| usage())),
             "--id" => id = args.next(),
             "--ack-timeout" => {
-                ack_timeout = args.next().and_then(|s| s.parse().ok()).unwrap_or(120)
+                ack_timeout = args.next().and_then(|s| s.parse().ok()).unwrap_or(180)
             }
             "-h" | "--help" => usage(),
             _ => usage(),
@@ -83,6 +83,12 @@ fn main() {
         "targets": targets,
     });
     let line = serde_json::to_string(&payload).unwrap();
+    // Socket activation can race a cold core start (and persist mount
+    // readiness). Production callers may not undercut the startup grace;
+    // the fixture harness may pass a shorter timeout for fast negatives.
+    if std::env::var("DXP4800_ALLOW_ENV").as_deref() != Ok("1") {
+        ack_timeout = ack_timeout.max(180);
+    }
     let deadline = Instant::now() + Duration::from_secs(ack_timeout);
     let mut last_err = String::from("no attempt");
     while Instant::now() < deadline {

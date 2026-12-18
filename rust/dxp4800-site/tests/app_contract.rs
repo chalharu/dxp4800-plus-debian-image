@@ -43,6 +43,7 @@ fn doc_with(apps: Vec<Value>) -> Value {
         }},
         "storage": {{"pools": ["tank"], "mountpoints": ["/mnt/tank"]}},
         "base_image": {{"release": "v0.1.0-alpha.13"}},
+        "healthchecks_url": "https://hc-ping.com/00000000-0000-0000-0000-000000000000",
         "reboot_policy": "manual",
         "fetch": {{"repo": "example/dxp4800-plus-homelab", "ref": "main", "on_calendar": "hourly", "installation_id": 12345678}},
         "apps": {apps},

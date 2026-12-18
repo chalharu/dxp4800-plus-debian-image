@@ -128,15 +128,24 @@ fi
 notified=1
 if (( should_send == 1 )); then
     kind_args=()
+    severity=3
+    target="tempmon:clear"
     if [[ "${new_state}" == OK ]]; then
-        kind_args=(--event-kind clear --correlation-group "tempmon:state")
+        kind_args=(--event-kind clear)
     else
-        kind_args=(--correlation-group "tempmon:state")
+        # State-target dedup key: a changed condition/new target or higher
+        # severity passes the window; identical ongoing state still folds.
+        target="tempmon:$(printf '%s\n' "${warns[@]}" | sort | tr '\n' ';')"
+        for _w in "${warns[@]}"; do
+            case "${_w}" in
+                *"0 rpm"*|*"cpu/sio"*) severity=4 ;;
+            esac
+        done
     fi
     if [[ -x "${NOTIFY_ENQUEUE}" ]]; then
         if ! "${NOTIFY_ENQUEUE}" --socket "${NOTIFY_SOCKET}" --subject "${subject}" \
-            --body "${body}" --severity 3 --dedup-key "tempmon:state" \
-            --ack-timeout 30 "${kind_args[@]}"; then
+            --body "${body}" --severity "${severity}" --dedup-key "tempmon:state" \
+            --target "${target}" --ack-timeout 180 "${kind_args[@]}"; then
             echo "tempmon: ERROR: notify-enqueue failed; state not advanced (will retry)" >&2
             notified=0
         fi

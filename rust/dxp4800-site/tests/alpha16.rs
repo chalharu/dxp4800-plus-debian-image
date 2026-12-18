@@ -49,16 +49,25 @@ fn entry_nft_exposes_lan_636_and_internal_389_via_vip() {
             PortSpec {
                 proto: "tcp".into(),
                 port: 636,
+                scope: "internal".into(),
+            },
+            PortSpec {
+                proto: "tcp".into(),
+                port: 636,
                 scope: "lan".into(),
             },
         ],
         probe: None,
         drain: None,
+        instance_id: String::new(),
+        host_network: false,
     };
     let nft = render_nft(std::slice::from_ref(&spec), &["192.0.2.10".into()]).unwrap();
     assert!(nft.contains("ip daddr 192.0.2.10 tcp dport 636 dnat to 10.89.171.10:636"));
     assert!(nft.contains("ip daddr 10.89.0.10 tcp dport 389 dnat to 10.89.171.10:389"));
-    assert!(nft.contains("iifname \"dxp4800-net\" ip daddr 10.89.0.10 tcp dport 389"));
+    assert!(nft.contains("ip daddr 10.89.0.10 tcp dport 636 dnat to 10.89.171.10:636"));
+    assert!(nft.contains("iifname \"dxp4800br0\" ip daddr 10.89.0.10 tcp dport 389"));
+    assert!(nft.contains("iifname \"dxp4800br0\" ip daddr 10.89.0.10 tcp dport 636"));
     assert!(!nft.contains("ip daddr 192.0.2.10 tcp dport 389"));
     // IPv6 LAN addresses get ip6 rules.
     let nft6 = render_nft(
@@ -158,6 +167,10 @@ fn lifecycle_startup_order_is_parent_before_child_and_cycle_is_loud() {
         deps: deps.iter().map(|s| s.to_string()).collect(),
         required_datasets: vec![],
         service: true,
+        instance_id: String::new(),
+        container: format!("dxp4800-app-{name}"),
+        unit: format!("dxp4800-app-{name}.service"),
+        drain: dxp4800_site::entry::DrainPolicy::default(),
     };
     let plans = vec![
         mk("ldap", &[]),
@@ -268,6 +281,20 @@ fn ctdb_lock_loss_fences_both_generations_and_status_parser() {
     assert!(!ctdb_status_healthy(
         "Number of nodes: 2\n1 127.0.0.2 UNHEALTHY"
     ));
+    for bad in [
+        "INACTIVE",
+        "BANNED",
+        "STOPPED",
+        "INCONSISTENT",
+        "SPLITBRAIN",
+        "DISCONNECTED",
+    ] {
+        let out = format!("Number of nodes: 2\n0 127.0.0.1 OK\n1 127.0.0.2 {bad}");
+        assert!(
+            !ctdb_status_healthy(&out),
+            "abnormal CTDB node state {bad} must fence/fail probe"
+        );
+    }
     assert!(!ctdb_status_healthy("no status output"));
 }
 
@@ -441,4 +468,258 @@ fn parameter_pattern_is_full_match_not_prefix() {
         dxp4800_site::app_contract::validate_param_value("demo", &entry, &json!("/mnt/abc"))
             .is_none()
     );
+}
+
+#[test]
+fn destructive_adoption_requires_double_key_and_disappeared_dataset_destroys() {
+    use dxp4800_site::datasets::{Action, approval_path, consume_approval, read_approval};
+    let desired = parse_desired(
+        "pool: tank\ndatasets:\n  - name: tank/data\n    type: filesystem\n    mountpoint: /mnt/tank/data\n    quota: 10G\n    snapshot: false\n",
+    )
+    .unwrap();
+    let mut current = BTreeMap::new();
+    current.insert(
+        "tank/data".to_string(),
+        Current {
+            exists: true,
+            guid: Some("guid-data".into()),
+            managed: None,
+            used: Some(1024),
+            quota: Some(20 * 1024 * 1024 * 1024),
+            kind: "filesystem".into(),
+            props: BTreeMap::from([
+                ("mountpoint".into(), "/mnt/tank/data".into()),
+                ("quota".into(), "20G".into()),
+            ]),
+            ..Current::default()
+        },
+    );
+    // A managed dataset outside the declaration must be destroyed only
+    // with an explicit digest-bound approval.
+    current.insert(
+        "tank/old".to_string(),
+        Current {
+            exists: true,
+            guid: Some("guid-old".into()),
+            managed: Some("1".into()),
+            kind: "filesystem".into(),
+            props: BTreeMap::from([("mountpoint".into(), "/mnt/tank/old".into())]),
+            ..Current::default()
+        },
+    );
+    let base_plan = build_plan(&desired, &current, "decl-sha", None).unwrap();
+    assert!(base_plan.degraded());
+    assert!(
+        base_plan
+            .items
+            .iter()
+            .any(|i| matches!(i.action, Action::Hold(_)))
+    );
+    // Adoption-only approval is not enough for the destructive quota
+    // shrink: both adopt and approve_destructive must name the dataset.
+    let adopt_only = json!({
+        "declaration_sha": "decl-sha",
+        "plan_digest": base_plan.digest,
+        "adopt": ["tank/data"]
+    });
+    let still_held = build_plan(&desired, &current, "decl-sha", Some(&adopt_only)).unwrap();
+    assert!(
+        still_held.degraded(),
+        "destructive adoption must stay held: {:?}",
+        still_held.items
+    );
+    assert!(
+        still_held
+            .items
+            .iter()
+            .any(|i| matches!(&i.action, Action::Hold(r) if r.contains("approve_destructive"))),
+        "{:?}",
+        still_held.items
+    );
+    let double_key = json!({
+        "declaration_sha": "decl-sha",
+        "plan_digest": base_plan.digest,
+        "adopt": ["tank/data"],
+        "approve_destructive": ["tank/data"]
+    });
+    let approved = build_plan(&desired, &current, "decl-sha", Some(&double_key)).unwrap();
+    assert!(!approved.degraded(), "{:?}", approved.items);
+    assert!(
+        approved
+            .items
+            .iter()
+            .any(|i| matches!(i.action, Action::SetProps) && i.dataset == "tank/data")
+    );
+    assert!(
+        approved
+            .items
+            .iter()
+            .any(|i| matches!(i.action, Action::Destroy) && i.dataset == "tank/old"),
+        "approved disappeared dataset must execute destroy: {:?}",
+        approved.items
+    );
+    // Approval file is validated at plan time without removal and consumed
+    // only when the caller explicitly consumes it at apply time.
+    let dir = std::env::temp_dir().join(format!("dxp4800-approval-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = approval_path(&dir);
+    std::fs::write(&path, serde_json::to_string(&double_key).unwrap()).unwrap();
+    let got = read_approval(&path, "decl-sha", &base_plan.digest).expect("matching approval");
+    assert_eq!(got["adopt"][0], "tank/data");
+    assert!(
+        path.is_file(),
+        "plan-time validation must not consume approval"
+    );
+    consume_approval(&path).unwrap();
+    assert!(
+        !path.exists(),
+        "explicit runtime consume removes the one-shot approval"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    // Admin JSON helper parses pretty-printed held count without whitespace
+    // assumptions (the monthly report calls this command).
+    let held = dir.join("held.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        &held,
+        "{\n  \"datasets\": [\"tank/a\", \"tank/b\"],\n  \"held\": 2\n}\n",
+    )
+    .unwrap();
+    let parsed = dxp4800_site::datasets::parse_desired(
+        "pool: tank\ndatasets:\n  - name: tank/a\n    type: filesystem\n    mountpoint: /mnt/tank/a\n",
+    );
+    assert!(parsed.is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn datasets_apply_consumes_approval_only_after_destroy_and_clears_stale_held() {
+    use dxp4800_site::converge::Paths;
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!(
+        "dxp4800-datasets-apply-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let user = root.join("user");
+    let state = root.join("state");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let log = root.join("zfs.log");
+    let fail_marker = root.join("fail-destroy");
+    let zfs = root.join("zfs-stub");
+    std::fs::write(
+        &zfs,
+        format!(
+            r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> "{log}"
+if [[ "$1" == list ]]; then
+    printf 'tank/old 111\n'
+elif [[ "$1" == get ]]; then
+    if [[ " $* " == *" com.dxp4800:managed "* ]]; then
+        printf 'tank/old 1 local\n'
+    fi
+elif [[ "$1" == destroy ]]; then
+    [[ -e "{fail}" ]] && exit 1
+    exit 0
+fi
+exit 0
+"#,
+            log = log.display(),
+            fail = fail_marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&zfs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let zpool = root.join("zpool-stub");
+    std::fs::write(&zpool, "#!/usr/bin/env bash\necho ONLINE\n").unwrap();
+    std::fs::set_permissions(&zpool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let paths = Paths {
+        user_persist: user.clone(),
+        system_persist: root.join("system"),
+        state_dir: state.clone(),
+        run_dir: root.join("run"),
+        version_file: root.join("version"),
+        update_sh: String::new(),
+        podman: String::new(),
+        systemctl: String::new(),
+        timedatectl: String::new(),
+        early_config: String::new(),
+        release_base: String::new(),
+        running_override: None,
+        notify_override: None,
+        no_reboot: false,
+        notify_send: String::new(),
+    };
+    unsafe {
+        std::env::set_var("DXP4800_ALLOW_ENV", "1");
+        std::env::set_var("DXP4800_ENFORCE_LIFECYCLE", "1");
+        std::env::set_var("DXP4800_ZFS_BIN", &zfs);
+        std::env::set_var("DXP4800_ZPOOL_BIN", &zpool);
+    }
+    std::fs::write(user.join("datasets.yaml"), "pool: tank\n").unwrap();
+    let mut receipt = serde_json::Map::new();
+    let held = dxp4800_site::datasets::converge_datasets(&paths, &user, "sha", &mut receipt)
+        .expect("plan-only run");
+    assert!(!held.is_empty(), "disappeared managed dataset must be held");
+    let plan: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("datasets-plan.json")).unwrap())
+            .unwrap();
+    let digest = plan["digest"].as_str().unwrap().to_string();
+    let approval = state.join("datasets-approval.json");
+    std::fs::write(
+        &approval,
+        serde_json::json!({"declaration_sha": "sha", "plan_digest": digest}).to_string(),
+    )
+    .unwrap();
+    // Apply attempt fails at zfs destroy: approval must NOT be consumed.
+    std::fs::write(&fail_marker, "fail\n").unwrap();
+    let err = dxp4800_site::datasets::converge_datasets(&paths, &user, "sha", &mut receipt)
+        .expect_err("destroy failure must be loud");
+    assert!(err.contains("zfs destroy failed"), "{err}");
+    assert!(
+        approval.is_file(),
+        "approval must remain on-disk when apply did not complete"
+    );
+    // Successful apply actually destroys the dataset and consumes approval.
+    std::fs::remove_file(&fail_marker).unwrap();
+    receipt.insert("datasets_held".into(), serde_json::json!(["tank/old"]));
+    let held2 = dxp4800_site::datasets::converge_datasets(&paths, &user, "sha", &mut receipt)
+        .expect("approved destroy applies");
+    assert!(held2.is_empty(), "{held2:?}");
+    assert!(
+        !approval.exists(),
+        "approval consumed after successful apply"
+    );
+    let log_text = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        log_text.lines().any(|l| l == "destroy tank/old"),
+        "approved disappeared dataset must actually call zfs destroy: {log_text}"
+    );
+    let held_state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("datasets-held.json")).unwrap())
+            .unwrap();
+    assert_eq!(held_state["held"], 0);
+    assert!(!receipt.contains_key("datasets_held"));
+    // No datasets declaration: stale held state is cleared loudly.
+    std::fs::write(state.join("datasets-held.json"), "{\"held\":3}\n").unwrap();
+    receipt.insert("datasets_held".into(), serde_json::json!(["stale"]));
+    std::fs::remove_file(user.join("datasets.yaml")).unwrap();
+    let cleared = dxp4800_site::datasets::converge_datasets(&paths, &user, "sha", &mut receipt)
+        .expect("no declaration clears stale held");
+    assert!(cleared.is_empty());
+    assert!(!state.join("datasets-held.json").exists());
+    assert!(!receipt.contains_key("datasets_held"));
+    unsafe {
+        std::env::remove_var("DXP4800_ZFS_BIN");
+        std::env::remove_var("DXP4800_ZPOOL_BIN");
+        std::env::remove_var("DXP4800_ENFORCE_LIFECYCLE");
+        std::env::remove_var("DXP4800_ALLOW_ENV");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -199,6 +199,7 @@ entry:
     overrun_allowed: [abort, force]
   ports:
     - {proto: tcp, port: 389, scope: internal}
+    - {proto: tcp, port: 636, scope: internal}
     - {proto: tcp, port: 636, scope: lan}
   probe:
     kind: command

@@ -357,24 +357,35 @@ ensure_service() { # $1 = service (issue when missing; renew when due)
 run_lego() {
     require_site
     load_secrets
-    local svc s delay=300 max_delay=86400 pass_ok=1
-    for svc in ${services}; do
-        # services arrives space-joined from Quadlet (string-list).
-        # shellcheck disable=SC2086
-        for s in ${svc}; do
-            if ! ( ensure_service "$s" ); then
-                pass_ok=0
-                log "initial issuance/renewal failed for $s (fail-loud; converge/systemd retries)"
-            fi
+    local svc s delay=300 max_delay=86400 pass_ok=1 initial_delay=300
+    while true; do
+        pass_ok=1
+        for svc in ${services}; do
+            # services arrives space-joined from Quadlet (string-list).
+            # shellcheck disable=SC2086
+            for s in ${svc}; do
+                if ! ( ensure_service "$s" ); then
+                    pass_ok=0
+                    log "initial issuance/renewal failed for $s (loud; exponential backoff before retry)"
+                fi
+            done
         done
+        if [[ "${pass_ok}" -eq 1 ]]; then
+            break
+        fi
+        if [[ "${DXP4800_LEGO_INITIAL_BACKOFF:-1}" == "0" ]]; then
+            # CI-only negative cell: keep the terminal exit-code contract.
+            die "initial issuance/renewal pass failed; failing loud (converge/systemd will retry)"
+        fi
+        log "initial issuance/renewal pass failed; retrying in ${initial_delay}s (loud exponential backoff, cap ${max_delay}s)"
+        sleep "${initial_delay}"
+        if (( initial_delay >= max_delay )); then
+            initial_delay="${max_delay}"
+        else
+            initial_delay=$(( initial_delay * 2 ))
+            (( initial_delay > max_delay )) && initial_delay="${max_delay}"
+        fi
     done
-    if [[ "${pass_ok}" -ne 1 ]]; then
-        # Startup issuance/renewal failure is loud terminal failure (exit
-        # non-zero) so the container/supervisor sees it and never hides a
-        # missing certificate behind an infinite first pass. Renewal
-        # failures after a successful initial pass use exponential backoff.
-        die "initial issuance/renewal pass failed; failing loud (converge/systemd will retry)"
-    fi
     delay="${max_delay}"
     log "initial issuance/renewal pass done; entering 24h loop"
     while true; do

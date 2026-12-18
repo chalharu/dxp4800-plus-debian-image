@@ -21,7 +21,7 @@ fi
 if dxp4800_notify "ZFS scrub finished: ${ZEVENT_POOL}" \
     "pool: ${ZEVENT_POOL}
 event: scrub_finish
-${EXTRA}time: ${TS}" "zed:${ZEVENT_POOL}:scrub_finish" "zed:${ZEVENT_POOL}:scrub_finish"; then
+${EXTRA}time: ${TS}" "zed:${ZEVENT_POOL}:scrub_finish" "" "" 2 "pool:${ZEVENT_POOL}"; then
     dxp4800_throttle_mark "${ZEVENT_POOL}" "scrub_finish"
 else
     exit 2

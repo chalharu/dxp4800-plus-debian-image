@@ -39,10 +39,11 @@ pub fn token_url(token_url_arg: Option<&str>) -> String {
     if let Some(v) = token_url_arg.filter(|v| !v.is_empty()) {
         return v.to_string();
     }
-    for key in ["GMAIL_TOKEN_URL", "NOTIFY_GMAIL_TOKEN_URL"] {
-        if let Some(v) = std::env::var(key).ok().filter(|v| !v.is_empty()) {
-            return v;
-        }
+    if let Some(v) = std::env::var("GMAIL_TOKEN_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        return v;
     }
     TOKEN_URL_DEFAULT.to_string()
 }

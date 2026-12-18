@@ -94,11 +94,11 @@ case "${BUILDER}" in
     *) echo "error: --builder must be podman or docker" >&2; exit 2 ;;
 esac
 
-JOBS="smart iscsi borg samba ldap heimdal lego discovery"
+JOBS="smart iscsi borg samba ldap heimdal lego discovery notify-gmail notify-line"
 if [[ -n "${ONLY}" ]]; then
     case "${ONLY}" in
-        smart|iscsi|borg|samba|ldap|heimdal|lego|discovery) JOBS="${ONLY}" ;;
-        *) echo "error: --only must be smart, iscsi, borg, samba, ldap, heimdal, lego or discovery" >&2; exit 2 ;;
+        smart|iscsi|borg|samba|ldap|heimdal|lego|discovery|notify-gmail|notify-line) JOBS="${ONLY}" ;;
+        *) echo "error: --only must be smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, notify-gmail or notify-line" >&2; exit 2 ;;
     esac
 fi
 
@@ -894,6 +894,7 @@ smoke_probe() {
     # lego: DNS-01 binds nothing (outbound HTTPS only).
     [[ "${job}" == "lego" ]] && cap_args=(--cap-drop ALL)
     [[ "${job}" == "discovery" ]] && cap_args=(--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add NET_ADMIN)
+    case "${job}" in notify-gmail|notify-line) cap_args=(--cap-drop ALL --network none --read-only --tmpfs /tmp) ;; esac
     case "${job}" in
         smart) out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --version 2>&1)" || rc=$? ;;
         borg)  out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --version 2>&1)" || rc=$? ;;
@@ -924,6 +925,9 @@ smoke_probe() {
         discovery)
             out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --smoke 2>&1)" || rc=$?
             ;;
+        notify-gmail|notify-line)
+            out="$("${BUILDER}" run --rm "${cap_args[@]}" "${img}" --version 2>&1)" || rc=$?
+            ;;
     esac
     printf '%s\n' "${out}"
     if [[ "${rc}" -ne 0 ]]; then
@@ -939,6 +943,8 @@ smoke_probe() {
         heimdal:*SMOKE-OK*) : ;;
         lego:*SMOKE-OK*) : ;;
         discovery:*SMOKE-OK*) : ;;
+        notify-gmail:*"SMOKE-OK notify-gmail"*) : ;;
+        notify-line:*"SMOKE-OK notify-line"*) : ;;
         *) echo "error: smoke probe failed for ${img} (unexpected output above)" >&2; return 1 ;;
     esac
     echo "smoke OK: ${img}"
@@ -954,7 +960,7 @@ healthcheck_kept() {
     local job="$1" img="$2" inspect=""
     inspect="$("${BUILDER}" image inspect "${img}" 2>/dev/null || echo "")"
     case "${job}" in
-        smart|borg|samba|ldap|heimdal|lego|discovery)
+        smart|borg|samba|ldap|heimdal|lego|discovery|notify-gmail|notify-line)
             # explicit NONE: nothing to preserve
             echo "healthcheck: ${img} -> NONE by design (oneshot)"
             ;;
@@ -990,6 +996,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
             heimdal) echo "  [dry-run] pod smoke: throwaway ldap container, heimdal --smoke provisions + rotates + drifts + keytab (expect SMOKE-OK)" ;;
             lego) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL -e DXP4800_LEGO_SMOKE=1 localhost/dxp4800-${job}:1 --smoke (offline version + SAN + P-384 + ARI + token shape; expect SMOKE-OK)" ;;
             discovery) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add NET_ADMIN localhost/dxp4800-${job}:1 --smoke (offline contract smoke; expect SMOKE-OK)" ;;
+            notify-gmail|notify-line) echo "  [dry-run] ${BUILDER} run --rm --cap-drop ALL --network none --read-only --tmpfs /tmp localhost/dxp4800-${job}:1 --version (expect SMOKE-OK ${job})" ;;
         esac
     done
     if [[ "${PUSH}" -eq 1 ]]; then

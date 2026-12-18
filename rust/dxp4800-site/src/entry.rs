@@ -5,6 +5,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Deterministic interface name written into the generated Podman network
+/// unit (`InterfaceName=`). The runtime rule renderer still validates the
+/// live interface name read back from the network rather than trusting a
+/// bare network name.
+pub const BRIDGE_INTERFACE_NAME: &str = "dxp4800br0";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PortSpec {
     pub proto: String,
@@ -192,6 +198,10 @@ pub struct EntrySpec {
     pub probe: Option<ProbeSpec>,
     #[serde(default)]
     pub drain: Option<DrainPolicy>,
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub host_network: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,6 +333,9 @@ pub fn ctdb_status_healthy(output: &str) -> bool {
             || trimmed.contains("UNHEALTHY")
             || trimmed.contains("INCONSISTENT")
             || trimmed.contains("SPLITBRAIN")
+            || trimmed
+                .split_whitespace()
+                .any(|w| matches!(w, "INACTIVE" | "BANNED" | "STOPPED"))
         {
             return false;
         }
@@ -348,15 +361,37 @@ pub fn parse_switch(s: &str) -> SwitchKind {
     }
 }
 
-/// Container-internal IP derived from the digest-pinned image (old/new
-/// generations of a patched image have different IPs) plus the contract's
-/// fixed octet. Never a guess from host state.
+/// Container-internal IP derived from the digest-pinned image plus the
+/// contract's fixed octet. Kept for pure tests/callers that only have the
+/// image reference; live generation uses `container_ip_for_instance`.
 pub fn container_ip(image: &str, octet: u8) -> String {
     let tail = image.rsplit("sha256:").next().unwrap_or("");
     let byte = tail
         .get(tail.len().saturating_sub(2)..)
         .and_then(|s| u8::from_str_radix(s, 16).ok())
         .unwrap_or(0);
+    let third = 1 + (byte % 223);
+    format!("10.89.{third}.{octet}")
+}
+
+/// Stable per-configuration instance id (8 hex) from the app declaration
+/// and its resolved contract. A config change yields a new unit/container
+/// name and IP so the old and new generations can run in parallel.
+pub fn instance_id(app: &Value, contract: &Value) -> String {
+    let blob = dxp4800_core::json_sorted_string(&serde_json::json!({
+        "app": app,
+        "contract": contract,
+    }));
+    let hash = dxp4800_core::sha256_hex_bytes(blob.as_bytes());
+    hash[..8].to_string()
+}
+
+/// Per-generation container IP: hash(image + instance id) picks the third
+/// octet so two configs/images never share an address within a bridge.
+pub fn container_ip_for_instance(image: &str, octet: u8, instance: &str) -> String {
+    let material = format!("{image}\0{instance}");
+    let hash = dxp4800_core::sha256_hex_bytes(material.as_bytes());
+    let byte = u8::from_str_radix(&hash[..2], 16).unwrap_or(0);
     let third = 1 + (byte % 254);
     format!("10.89.{third}.{octet}")
 }
@@ -446,14 +481,19 @@ pub fn resolve_entry_specs(
             .get("probe")
             .and_then(|p| serde_json::from_value::<ProbeSpec>(p.clone()).ok());
         let drain = Some(resolve_drain_policy(name, &contract, app.get("drain"))?);
+        let inst = instance_id(app, &contract);
+        let host_network =
+            contract.pointer("/network/default").and_then(Value::as_str) == Some("host");
         out.push(EntrySpec {
             app: name.to_string(),
             switch,
             vip,
-            container_ip: container_ip(image, octet),
+            container_ip: container_ip_for_instance(image, octet, &inst),
             ports,
             probe,
             drain,
+            instance_id: inst,
+            host_network,
         });
     }
     out.sort_by(|a, b| a.app.cmp(&b.app));
@@ -467,8 +507,41 @@ pub fn resolve_entry_specs(
 /// port exists without any LAN address the renderer fails closed (a zero
 /// rule table must never count as a successful deployment).
 pub fn render_nft(specs: &[EntrySpec], lan_ips: &[String]) -> Result<String, String> {
+    render_nft_with_ifname(specs, lan_ips, BRIDGE_INTERFACE_NAME)
+}
+
+fn valid_ifname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && !name.contains(['/', ' ', '\n', '\r', '\t', '"', '\\'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Render nftables DNAT rules for a specific table/priority. The probe
+/// table (priority -150) shadows the production table (-100) during a
+/// blue/green probe so production DNAT stays on the old generation until
+/// the new one passes a real entry probe; failure deletes only the probe
+/// table, success commits production rules and then deletes the probe.
+pub fn render_nft_table(
+    specs: &[EntrySpec],
+    lan_ips: &[String],
+    bridge_ifname: &str,
+    table: &str,
+    priority: i32,
+) -> Result<String, String> {
+    if !valid_ifname(bridge_ifname) {
+        return Err(format!(
+            "entry: invalid/empty bridge interface name {bridge_ifname:?} (live readback required)"
+        ));
+    }
+    if table.is_empty() || !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("entry: invalid nft table name {table:?}"));
+    }
     let has_lan = specs
         .iter()
+        .filter(|s| !s.host_network)
         .any(|s| s.ports.iter().any(|p| p.scope == "lan"));
     if has_lan && lan_ips.is_empty() {
         return Err(
@@ -492,13 +565,18 @@ pub fn render_nft(specs: &[EntrySpec], lan_ips: &[String]) -> Result<String, Str
     }
     let mut out = String::new();
     out.push_str("# Generated by site-converge (alpha.16 blue/green entry)\n");
-    out.push_str("add table inet dxp4800_entry\n");
-    out.push_str("flush table inet dxp4800_entry\n");
-    out.push_str("table inet dxp4800_entry {\n");
-    out.push_str(
-        "  chain prerouting {\n    type nat hook prerouting priority -100; policy accept;\n",
-    );
+    out.push_str(&format!("add table inet {table}\n"));
+    out.push_str(&format!("flush table inet {table}\n"));
+    out.push_str(&format!("table inet {table} {{\n"));
+    out.push_str(&format!(
+        "  chain prerouting {{\n    type nat hook prerouting priority {priority}; policy accept;\n"
+    ));
     for spec in specs {
+        if spec.host_network {
+            // Host-network apps listen directly in the host namespace; no
+            // DNAT rule is generated for their declared ports.
+            continue;
+        }
         for p in &spec.ports {
             match p.proto.as_str() {
                 "tcp" | "udp" => {}
@@ -526,9 +604,12 @@ pub fn render_nft(specs: &[EntrySpec], lan_ips: &[String]) -> Result<String, Str
                 }
                 "internal" => {
                     out.push_str(&format!(
-                        "    iifname \"dxp4800-net\" ip daddr {} {} dport {} dnat to {}:{}\n",
+                        "    iifname \"{bridge_ifname}\" ip daddr {} {} dport {} dnat to {}:{}\n",
                         spec.vip, p.proto, p.port, spec.container_ip, p.port
                     ));
+                    // IPv6 internal clients on the bridge use the same VIP
+                    // match via ip6 if the address is v6; the declared VIP
+                    // is IPv4 today, so LAN IPv6 is covered above.
                 }
                 "loopback" => {}
                 other => {
@@ -540,8 +621,13 @@ pub fn render_nft(specs: &[EntrySpec], lan_ips: &[String]) -> Result<String, Str
             }
         }
     }
-    out.push_str("  }\n  chain output {\n    type nat hook output priority -100; policy accept;\n");
+    out.push_str(&format!(
+        "  }}\n  chain output {{\n    type nat hook output priority {priority}; policy accept;\n"
+    ));
     for spec in specs {
+        if spec.host_network {
+            continue;
+        }
         for p in &spec.ports {
             if p.scope == "internal" || p.scope == "loopback" {
                 out.push_str(&format!(
@@ -555,6 +641,13 @@ pub fn render_nft(specs: &[EntrySpec], lan_ips: &[String]) -> Result<String, Str
     Ok(out)
 }
 
+pub fn render_nft_with_ifname(
+    specs: &[EntrySpec],
+    lan_ips: &[String],
+    bridge_ifname: &str,
+) -> Result<String, String> {
+    render_nft_table(specs, lan_ips, bridge_ifname, "dxp4800_entry", -100)
+}
 /// nft binary (env override only with DXP4800_ALLOW_ENV=1, like all host
 /// tool hooks).
 pub fn nft_bin() -> String {
@@ -586,13 +679,12 @@ pub fn apply_nft_file(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// Delete the generated table (used when rolling back to a generation with
-/// no entry apps and when probe-before-DNAT fails on a first deployment).
-pub fn clear_nft_table() -> Result<(), String> {
+/// Delete a named nft table; absent table is not an error (first boot).
+pub fn delete_nft_table(table: &str) -> Result<(), String> {
     let out = std::process::Command::new(nft_bin())
-        .args(["delete", "table", "inet", "dxp4800_entry"])
+        .args(["delete", "table", "inet", table])
         .output()
-        .map_err(|e| format!("nft clear: cannot run {}: {e}", nft_bin()))?;
+        .map_err(|e| format!("nft delete {table}: cannot run {}: {e}", nft_bin()))?;
     if out.status.success() {
         return Ok(());
     }
@@ -601,14 +693,24 @@ pub fn clear_nft_table() -> Result<(), String> {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    // Absent table on first boot is not an error.
     if text.to_ascii_lowercase().contains("no such file")
         || text.to_ascii_lowercase().contains("not found")
         || text.to_ascii_lowercase().contains("no such table")
     {
         return Ok(());
     }
-    Err(format!("nft clear failed: {}", text.trim()))
+    Err(format!("nft delete {table} failed: {}", text.trim()))
+}
+
+/// Delete the generated table (used when rolling back to a generation with
+/// no entry apps and when probe-before-DNAT fails on a first deployment).
+pub fn clear_nft_table() -> Result<(), String> {
+    delete_nft_table("dxp4800_entry")
+}
+
+/// Backwards-compatible wrapper for callers/tests of the old signature.
+pub fn clear_named_table(table: &str) -> Result<(), String> {
+    delete_nft_table(table)
 }
 
 /// Execute the probe-before-DNAT part of the switch: apply the new rules

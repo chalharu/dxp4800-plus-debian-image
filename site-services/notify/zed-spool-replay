@@ -52,7 +52,7 @@ for spool in "${SPOOL_DIR}"/*.spool; do
         _dedup="zed:$(printf '%s' "${subject}" | tr -c 'A-Za-z0-9-_.' '_')"
         if "${ENQUEUE}" --socket "${SOCKET}" --subject "${subject}" \
             --body-file "${body_file}" --severity 3 --dedup-key "${_dedup}" \
-            --ack-timeout 30 >/dev/null 2>&1; then
+            --ack-timeout 180 >/dev/null 2>&1; then
             _ok=1
         fi
     elif "${SENDER}" queue --subject "${subject}" --body-file "${body_file}" --tag "${tag:-zedlet}" >/dev/null 2>&1; then

@@ -9,7 +9,7 @@ site-mutable surface without a contract revision.
 
 ## 1. Execution models
 
-Two models, declared per app in `dxp4800-<name>.app.yaml` (`model:`):
+Three models, declared per app in `dxp4800-<name>.app.yaml` (`model:`):
 
 - `job` — run-to-completion oneshot. No listener, no ports.
   Triggered by a systemd timer + static oneshot service in the image,
@@ -25,6 +25,14 @@ Two models, declared per app in `dxp4800-<name>.app.yaml` (`model:`):
   loopback by default, LAN when declared), `heimdal` (KDC, host
   network for port 88), `lego` (ACME issuer, host network outbound
   only, no listener).
+
+- `plugin` — short-lived notification channel sender invoked by the
+  queue core (not a timer/quadlet), e.g. `notify-gmail`/`notify-line`.
+  Declares `plugin.channel`, its own secret file/uid, non-root runtime
+  and `capabilities_max: []`; the core runs the pinned image read-only,
+  cap-drop ALL, with only that channel's secret file mounted read-only
+  and no credential environment overrides. The image smoke is
+  `--version` (`SMOKE-OK notify-<channel>`), HEALTHCHECK NONE.
 
 A `job` MUST NOT gain ports or a listener; a `service` MUST declare
 every listen port and a genuine probe (or `none` with a reason when the
@@ -43,7 +51,7 @@ Each `tools/tool-images/dxp4800-<name>.app.yaml` declares:
 | Key | Meaning |
 | --- | --- |
 | `app` / `version` / `image` / `containerfile` / `base_pin` | identity (GHCR ref `<upstream>-p<patch>`) |
-| `model` | `job` or `service` |
+| `model` | `job`, `service`, or `plugin` |
 | `user` | numeric uid the image runs as (`USER <uid>` in the Containerfile, verified by CI; non-root except where the app’s own model requires root inside the container — the Samba member’s smbd switches users and exits 1 as non-root even with SETUID/SETGID) |
 | `capabilities_max` | closed upper bound; the runtime grants a subset, never more; `ALL` forbidden |
 | `network` | `{ allow: [...], default: ... }` — fixed set (e.g. smart `[none]`, borg/iscsi/samba `[host]`); the site does NOT choose |
@@ -223,13 +231,23 @@ Per-app params (alpha.13):
 
 The converger renders ONLY from declaration + validated site params:
 
-- service: `quadlets/dxp4800-app-<name>.container` — `Network=` from
-  declaration default, `AddCapability=` = declaration max subset,
-  `User=` = declaration user name, `AddDevice=` = declaration patterns
-  (jobs enumerate at run time; services use none), `Volume=` from
-  template + params, `PublishPort=` from declaration, `Exec=` from
-  declaration, `EnvironmentFile=` when `secrets_ref` is set,
-  `Environment=` = validated string params only.
+- service: `quadlets/dxp4800-app-<name>-<instance>.container` — the
+  instance id is sha256(app+contract) so old/new generations have
+  distinct unit/container names and container IPs; `ContainerName=`
+  `dxp4800-app-<name>-<instance>`, `Network=` from declaration default
+  (distinct IP per image+instance for bridge apps), `AddCapability=` =
+  declaration max subset, `User=` = declaration user name, `AddDevice=`
+  = declaration patterns (jobs enumerate at run time; services use
+  none), `Volume=` single-pass from template + params (host root/symlink
+  /proc escapes rejected), `PublishPort=` from declaration, `Exec=`
+  from declaration, `EnvironmentFile=` only from a contract-declared
+  absolute normal path when `secrets_ref` is set (newline/traversal
+  rejected), `Environment=` = validated string params only.
+- plugin: no quadlet/timer; `notify/channels.json` maps the channel to
+  its digest-pinned image, non-root uid and own secrets file, and each
+  enabled plugin contributes its own `secret-owners.json` entry. The
+  generated `secrets/notify-gmail.env` / `notify-line.env` are split so
+  no file carries both channels' credentials.
 - job: `services/<svc>.env` — `IMAGE`, `NETWORK`/`DEV_GLOBS`/`CAPS`
   from the declaration, thresholds from `maintenance.*`, `STATE_DIR`
   fixed, plus validated params.

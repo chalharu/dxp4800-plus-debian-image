@@ -77,6 +77,20 @@ if compgen -G "${GEN_DIR}/services/*.boot-want" > /dev/null; then
     done
 fi
 
+# Prune stale app/network quadlet links that are not part of the active
+# generation (boot and post-commit reload). During a blue/green converge the
+# caller sets DXP4800_GENERATOR_KEEP_STALE=1 so the old generation's
+# quadlet stays loaded until the entry probe passes and old sessions drain.
+if [[ "${DXP4800_GENERATOR_KEEP_STALE:-0}" != "1" ]]; then
+    for link in "${CONTAINERS_DIR}"/dxp4800-app-*.container "${CONTAINERS_DIR}"/dxp4800-net.network; do
+        [[ -e "${link}" || -L "${link}" ]] || continue
+        base="$(basename "${link}")"
+        if [[ ! -e "${GEN_DIR}/quadlets/${base}" ]]; then
+            rm -f "${link}" 2>/dev/null || true
+        fi
+    done
+fi
+
 if compgen -G "${GEN_DIR}/quadlets/*.container" > /dev/null; then
     # Alpha.16: app units are owned by converge (start/restart after mount
     # readback + ready probes), so the generator only stages the quadlet

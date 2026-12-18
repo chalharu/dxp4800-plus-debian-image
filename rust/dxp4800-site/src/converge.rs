@@ -398,7 +398,7 @@ pub fn notify_summary(paths: &Paths, subject: &str, body: &str) -> String {
                 "--dedup-key",
             ])
             .arg(format!("converge:{subject}"))
-            .args(["--ack-timeout", "30"])
+            .args(["--ack-timeout", "180"])
             .output();
         return match out {
             Err(e) => format!("notify FAILED ({e}; recorded, converge unaffected)"),
@@ -600,6 +600,153 @@ fn quarantine_declaration(paths: &Paths, yaml_sha: &str, reason: &str, stamp: &s
     }
 }
 
+/// Preserve the old generation's artifacts for enabled apps whose contract
+/// resolution failed on this run. The new generation must not silently
+/// drop the old quadlet/entry (which would stop healthy old containers and
+/// remove DNAT). Uses the old `apps-manifest.json` plus a filename
+/// fallback for generations written before the manifest existed.
+fn preserve_failed_app_artifacts(
+    paths: &Paths,
+    failed_apps: &BTreeSet<String>,
+    files: &mut crate::generate::GenFiles,
+    data: &Value,
+) -> Result<(), String> {
+    if failed_apps.is_empty() {
+        return Ok(());
+    }
+    let Some(old_gen) = current_generation(paths) else {
+        return Ok(());
+    };
+    let old_snap = snapshot_generation(&old_gen);
+    let old_manifest: Map<String, Value> = old_snap
+        .get("apps-manifest.json")
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    for app in failed_apps {
+        let mut owned: Vec<String> = old_manifest
+            .get(app)
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if owned.is_empty() {
+            // Legacy generation fallback: preserve the old app quadlet(s)
+            // and any file whose basename is app-scoped.
+            for rel in old_snap.keys() {
+                if rel.starts_with("quadlets/")
+                    && (rel.contains(&format!("dxp4800-app-{app}."))
+                        || rel.contains(&format!("dxp4800-app-{app}-")))
+                {
+                    owned.push(rel.clone());
+                }
+            }
+        }
+        for rel in owned {
+            if let Some(bytes) = old_snap.get(&rel) {
+                let mode = if rel.starts_with("secrets/") {
+                    0o600
+                } else {
+                    0o644
+                };
+                files.entry(rel).or_insert_with(|| (bytes.clone(), mode));
+            }
+        }
+    }
+    // Merge old secret ownership entries for any preserved secret file.
+    if let Some(old_owners) = old_snap
+        .get("secret-owners.json")
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .and_then(|v| v.as_object().cloned())
+    {
+        let mut owners = files
+            .get("secret-owners.json")
+            .and_then(|(b, _)| serde_json::from_slice::<Value>(b).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let mut changed = false;
+        for rel in files.keys() {
+            if rel.starts_with("secrets/")
+                && !owners.contains_key(rel)
+                && let Some(uid) = old_owners.get(rel)
+            {
+                owners.insert(rel.clone(), uid.clone());
+                changed = true;
+            }
+        }
+        if changed && !owners.is_empty() {
+            files.insert(
+                "secret-owners.json".to_string(),
+                (
+                    dxp4800_core::json_sorted_string(&Value::Object(owners)).into_bytes(),
+                    0o644,
+                ),
+            );
+        }
+    }
+    // Merge the failed app's old entry spec back into the new entry plan
+    // and re-render nftables so DNAT for the still-running old generation
+    // is preserved rather than dropped.
+    let old_plan: Option<Map<String, Value>> = old_snap
+        .get("entry/plan.json")
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .and_then(|v| v.as_object().cloned());
+    if let Some(old_map) = old_plan {
+        let mut merged: Map<String, Value> = files
+            .get("entry/plan.json")
+            .and_then(|(b, _)| serde_json::from_slice::<Value>(b).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let mut inserted = false;
+        for app in failed_apps {
+            if let Some(spec) = old_map.get(app) {
+                merged.insert(app.clone(), spec.clone());
+                inserted = true;
+            }
+        }
+        if inserted {
+            let mut specs: Vec<crate::entry::EntrySpec> = Vec::new();
+            for (_, spec) in &merged {
+                specs.push(
+                    serde_json::from_value(spec.clone())
+                        .map_err(|e| format!("preserve failed app entry spec: {e}"))?,
+                );
+            }
+            specs.sort_by(|a, b| a.app.cmp(&b.app));
+            files.entry("quadlets/dxp4800-net.network".to_string()).or_insert_with(|| {
+                if let Some(old_net) = old_snap.get("quadlets/dxp4800-net.network") {
+                    (old_net.clone(), 0o644)
+                } else {
+                    (
+                        b"[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\nInterfaceName=dxp4800br0\n"
+                            .to_vec(),
+                        0o644,
+                    )
+                }
+            });
+            files.insert(
+                "entry/plan.json".to_string(),
+                (crate::entry::plan_json(&specs).into_bytes(), 0o644),
+            );
+            let lan = crate::entry::lan_ips(data);
+            let nft = crate::entry::render_nft_with_ifname(
+                &specs,
+                &lan,
+                crate::entry::BRIDGE_INTERFACE_NAME,
+            )?;
+            files.insert(
+                "nftables/dxp4800-entry.nft".to_string(),
+                (nft.into_bytes(), 0o644),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn converge(
     paths: &Paths,
     config: &Path,
@@ -753,6 +900,7 @@ fn converge(
                     }
                 }
                 let mut prepulled: Vec<Value> = Vec::new();
+                let mut prepull_failed: Vec<Value> = Vec::new();
                 for app in list {
                     if app.get("enabled") != Some(&Value::Bool(true)) {
                         continue;
@@ -782,46 +930,77 @@ fn converge(
                                 .collect::<String>();
                             let msg = format!("app {name}: pre-pull failed ({detail})");
                             log(&msg);
+                            note(receipt, &msg);
+                            prepull_failed.push(json_obj_owned(&[
+                                ("app".to_string(), Value::String(name.to_string())),
+                                ("error".to_string(), Value::String(detail)),
+                            ]));
                         }
                         Err(e) => {
-                            log(&format!("app {name}: pre-pull failed ({e})"));
+                            let msg = format!("app {name}: pre-pull failed ({e})");
+                            log(&msg);
+                            note(receipt, &msg);
+                            prepull_failed.push(json_obj_owned(&[
+                                ("app".to_string(), Value::String(name.to_string())),
+                                ("error".to_string(), Value::String(e.to_string())),
+                            ]));
                         }
                     }
                 }
                 if !prepulled.is_empty() {
                     receipt.insert("apps_prepulled".to_string(), Value::Array(prepulled));
                 }
+                if !prepull_failed.is_empty() {
+                    receipt.insert(
+                        "apps_prepull_failed".to_string(),
+                        Value::Array(prepull_failed),
+                    );
+                }
             }
         }
     }
     let contract_store = crate::app_contract::ContractStore::default();
-    let (mut schema_errors, initial_app_errors) =
+    let (mut schema_errors, mut initial_app_errors) =
         crate::schema::validate_for_converge_with_store(&data, &contract_store);
-    // Forward-compatible schema evolution (C-case): a future declaration
-    // carrying unknown top-level keys must still be allowed to stage a
-    // newer Base image. Old Base does not apply the unknown keys; it
-    // raises a loud warning, preserves them verbatim, and proceeds to the
-    // base deployment (the new Base performs full validation). Without a
-    // pending newer Base the unknown key stays a fail-closed error, and
-    // the declaration generation is quarantined.
-    let unknown_top = crate::schema::unknown_top_level_keys(&data);
-    if !unknown_top.is_empty() {
-        let want_rel = data
-            .pointer("/base_image/release")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let running_rel = running_release(paths);
-        let newer_base = norm_release(Some(want_rel)) != norm_release(running_rel.as_deref());
-        if newer_base {
-            schema_errors.retain(|e| !e.starts_with("top level: unknown key"));
-            for k in &unknown_top {
-                let n = format!(
-                    "WARNING: declaration carries unknown top-level key {k:?} (preserved, not applied by this Base; staging declared base {want_rel} for full validation on the new Base)"
-                );
-                log(&n);
-                note(receipt, &n);
-            }
+    // Forward-compatible schema evolution (C-case, five requirements):
+    // when a newer Base is declared and every local validation failure is
+    // an unknown key/param, contract expression, or future schema_version,
+    // this Base stages ONLY the declared Base. It applies no app/unit/
+    // dataset/certificate portion, writes no done marker, preserves the
+    // unknown declaration bytes verbatim, and raises loud warnings. The
+    // new Base performs full validation; a failure there rolls back the
+    // slot and quarantines the declaration. Without a newer Base (or with
+    // any non-forward type/semantic error) validation fails closed here.
+    let mut forward_base_only = false;
+    let want_rel_schema = data
+        .pointer("/base_image/release")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let running_rel_schema = running_release(paths);
+    let newer_base_schema =
+        norm_release(Some(want_rel_schema)) != norm_release(running_rel_schema.as_deref());
+    let all_local_errors: Vec<String> = schema_errors
+        .iter()
+        .chain(initial_app_errors.iter())
+        .cloned()
+        .collect();
+    if newer_base_schema
+        && !all_local_errors.is_empty()
+        && all_local_errors
+            .iter()
+            .all(|e| crate::schema::is_forward_compatible_error(&data, e))
+    {
+        forward_base_only = true;
+        receipt.insert("forward_base_only".to_string(), Value::Bool(true));
+        for e in &all_local_errors {
+            let n = format!(
+                "WARNING: declaration requires a newer Base ({e}); preserved verbatim, not applied by this Base; staging declared base {want_rel_schema} for full validation on the new Base"
+            );
+            log(&n);
+            note(receipt, &n);
         }
+        schema_errors.clear();
+        initial_app_errors.clear();
     }
     if !schema_errors.is_empty() {
         for item in &schema_errors {
@@ -1344,34 +1523,45 @@ fn converge(
             }
         }
     } else {
-        // PM-6: state loss discovers live app units instead of assuming none.
-        let probe = std::process::Command::new(&paths.systemctl)
-            .args([
-                "list-units",
-                "dxp4800-app-*.service",
-                "--all",
-                "--no-legend",
-                "--plain",
-            ])
-            .output();
-        if let Ok(out) = probe {
-            let mut found = false;
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let unit = line.split_whitespace().next().unwrap_or("");
-                if unit.starts_with("dxp4800-app-") && unit.ends_with(".service") {
-                    apps_prev.push(
-                        unit["dxp4800-app-".len()..unit.len() - ".service".len()].to_string(),
-                    );
-                    found = true;
+        // PM-6: state loss discovers live apps instead of assuming none.
+        // Instance-suffixed live units are mapped back to their app names
+        // from the current generation manifest (the unit stem carries an
+        // 8-hex instance suffix that is not an app name). Legacy unsuffixed
+        // legacy unsuffixed unit enumeration remains as fallback when no generation exists.
+        if let Some(cur) = current_generation(paths)
+            && let Ok(Value::Object(m)) = std::fs::read_to_string(cur.join("apps-manifest.json"))
+                .map_err(|e| e.to_string())
+                .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()))
+        {
+            apps_prev = m.keys().cloned().collect();
+        }
+        if apps_prev.is_empty() {
+            let probe = std::process::Command::new(&paths.systemctl)
+                .args([
+                    "list-units",
+                    "dxp4800-app-*.service",
+                    "--all",
+                    "--no-legend",
+                    "--plain",
+                ])
+                .output();
+            if let Ok(out) = probe {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let unit = line.split_whitespace().next().unwrap_or("");
+                    if unit.starts_with("dxp4800-app-") && unit.ends_with(".service") {
+                        apps_prev.push(
+                            unit["dxp4800-app-".len()..unit.len() - ".service".len()].to_string(),
+                        );
+                    }
                 }
             }
-            if found {
-                apps_prev.sort();
-                note(
-                    receipt,
-                    &format!("state lost: discovered live app units {apps_prev:?}"),
-                );
-            }
+        }
+        if !apps_prev.is_empty() {
+            apps_prev.sort();
+            note(
+                receipt,
+                &format!("state lost: discovered live app units {apps_prev:?}"),
+            );
         }
     }
     let want_enabled: Vec<String> = data
@@ -1419,7 +1609,15 @@ fn converge(
         Value::Array(stopped.iter().map(|s| Value::String(s.clone())).collect()),
     );
     // --- generate phase ---
-    let report =
+    let report = if forward_base_only {
+        // No generation files are rendered/applied on the old Base for a
+        // forward-only declaration: the declared newer Base owns full
+        // validation and all app/dataset work after reboot.
+        crate::generate::RenderReport {
+            files: BTreeMap::new(),
+            app_errors: Vec::new(),
+        }
+    } else {
         match crate::generate::render_all_with_report(&data, &paths.user_persist.to_string_lossy())
         {
             Ok(r) => r,
@@ -1443,8 +1641,9 @@ fn converge(
                 write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
                 return 1;
             }
-        };
-    let files = report.files;
+        }
+    };
+    let mut files = report.files;
     let mut app_errors = initial_app_errors;
     app_errors.extend(report.app_errors);
     let base_rejected_msg = base_rejected.then(|| {
@@ -1456,7 +1655,7 @@ fn converge(
     // the enabled/pull/done accounting, never stop the running old
     // generation, and let unrelated apps continue converging. The run ends
     // degraded because app_errors is non-empty.
-    let failed_apps: std::collections::HashSet<String> = app_errors
+    let failed_apps: BTreeSet<String> = app_errors
         .iter()
         .filter_map(|e| {
             e.strip_prefix("app ")
@@ -1474,6 +1673,17 @@ fn converge(
                     .collect(),
             ),
         );
+        if let Err(e) = preserve_failed_app_artifacts(paths, &failed_apps, &mut files, &data) {
+            err(&format!(
+                "failed to preserve contract-failed app artifacts: {e} (old generation kept)"
+            ));
+            refuse(receipt, &format!("preserve failed app artifacts: {e}"));
+            if dry_run {
+                return 1;
+            }
+            write_receipt(paths, &format!("converge-{stamp}-failed.json"), receipt);
+            return 1;
+        }
     }
     let fingerprint = crate::generate::generation_fingerprint(&files);
     receipt.insert(
@@ -1603,6 +1813,7 @@ fn converge(
         &app_errors,
         base_rejected_msg.as_deref(),
         &prepulled_names,
+        forward_base_only,
     )
 }
 
@@ -1644,6 +1855,7 @@ fn converge_apply(
     app_errors: &[String],
     base_rejected_msg: Option<&str>,
     pre_pulled: &[String],
+    forward_base_only: bool,
 ) -> i32 {
     let allow_env = allow_env();
     let tz_etc_link: PathBuf = if allow_env {
@@ -1731,6 +1943,7 @@ fn converge_apply(
         && !last_degraded
         && app_errors.is_empty()
         && base_rejected_msg.is_none()
+        && !forward_base_only
     {
         // Review6 item-1: a post-reboot missing bake (cleared_hold) must
         // never take the quiet no-change receipt, even when the declaration
@@ -2124,7 +2337,7 @@ fn converge_apply(
     }
 
     // --- phase 0: runtime materialization FIRST ---
-    if let Err(e) = _resolve_data_refs(paths, data, receipt) {
+    if !forward_base_only && let Err(e) = _resolve_data_refs(paths, data, receipt) {
         return fail_with(
             paths,
             receipt,
@@ -2158,6 +2371,7 @@ fn converge_apply(
         app_errors,
         base_rejected_msg,
         pre_pulled,
+        forward_base_only,
     )
 }
 

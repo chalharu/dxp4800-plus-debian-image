@@ -621,7 +621,7 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
                 "--correlation-group",
                 &format!("gate:{}:{}", story.kind, story.pool),
                 "--ack-timeout",
-                "15",
+                "180",
             ])
             .output()
     } else {

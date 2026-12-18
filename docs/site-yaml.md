@@ -75,7 +75,8 @@ checked in addition (see "Base image pin").
 
 Canonical: `docs/app-image-contract.md` + `tools/tool-images/dxp4800-<name>.app.yaml`.
 The site holds ONLY `name`/`image`/`enabled`/`params` (+`secrets_ref` where
-the declaration needs secrets). Network, devices, capabilities, user,
+the declaration needs secrets, and optional per-app `drain` within the
+contract's declared range/policy). Network, devices, capabilities, user,
 volumes, ports and exec are declaration-fixed — the schema rejects any
 site-side `network`/`devices`/`capabilities`/`config` key with a
 migration hint, plus unknown params, out-of-range values and anything
@@ -393,11 +394,12 @@ early boot populates `/run` from it, services read `/run` only):
 | `storage.mountpoints` | converger `mkdir -p` + slot skeleton |
 | `storage.*_ref` | host appliers, fail-closed when missing |
 | `base_image` | slot deploy on release change |
+| `healthchecks_url` | REQUIRED external dead-man heartbeat ping on each converge trigger |
 | `reboot_policy` | pending-reboot receipt + notify |
 | `fetch` | fetch timer schedule + snapshot source |
 | `apps` | quadlets (service, from declaration + validated params), env files (job), image pulls |
 | `maintenance` | timers + `site-maintenance.env` readers |
-| `notify` | per-channel `notify-gmail.env` / `notify-line.env` + queue config (channels hold only their own secrets) |
+| `notify` | per-channel `notify-gmail.env` / `notify-line.env` + queue config + plugin channel map (each channel holds only its own secrets; no `notify.env`). Enable the `notify-gmail` / `notify-line` plugin apps with pinned digests to deliver; without an enabled plugin the core retains the queue loudly rather than using an env/legacy sender. |
 | `prune` | image GC under disk pressure, oldest-unused-first (one-by-one `rmi`, loud on failure) |
 
 Rollback: generations are content-named, so rolling the declaration back
@@ -493,20 +495,24 @@ touching `site.yaml` (the declaration is the only other trigger).
 
 Quadlet `.container` files live in `/run/containers/systemd` (never
 `/run/systemd/system`, where systemd would load the `.container` as
-a native unit); the podman generator turns them into
-`dxp4800-app-<name>.service` units. Enablement is generator-owned
-(the `default.target.wants` symlink the site generator links — never
-`systemctl enable`, which refuses generated units with "transient or
-generated"; `is-enabled` therefore reports `generated`). The systemd
+a native unit); the podman generator turns them into instance-suffixed
+`dxp4800-app-<name>-<instance>.service` units (deterministic 8-hex
+instance id from app+contract; the container name is
+`dxp4800-app-<name>-<instance>`). The site generator stages the active
+generation's quadlets and prunes stale instance links; app enablement is
+owned by converge's lifecycle (start/probe/drain) rather than a
+`default.target.wants` symlink, and never by `systemctl enable` (which
+refuses generated units with "transient or generated"). The systemd
 generator runs before `/persist` is mounted and so sees no generation
 on a real boot; `early-config` replays the same linking after
 `persist.mount` and runs `daemon-reload` (change-gated: reload only
 when links changed). Linking alone never starts anything late: after
-the reload, early-config explicitly starts every declaration timer,
+the reload, early-config explicitly starts every declaration timer and
 every boot-want service (`services/*.boot-want`, e.g. smart-collect
-with `on_boot`) and every quadlet want that is not already active —
-otherwise a late-mounted persist would leave the boot dark. The
-converger replays the same step live after swapping a generation (stop
-removed apps while loaded, reload, restart starters, start changed
-timers AND changed boot-want services), so a first-converged quadlet
-works without a reboot.
+with `on_boot`) — otherwise a late-mounted persist would leave the boot
+dark. The converger replays the same step live after swapping a
+generation, starts new-generation units in parallel while probes run
+through the shadow entry table, commits DNAT only after probes pass,
+drains old sessions by contract policy and only then stops old units
+(pruning stale links after commit), so a first-converged quadlet works
+without a reboot.

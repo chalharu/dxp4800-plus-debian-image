@@ -131,14 +131,17 @@ struct Env {
 }
 
 impl Env {
-    fn fresh(name: &str, _stub: &Stub) -> Self {
+    fn fresh(name: &str, stub: &Stub) -> Self {
         let dir = std::env::temp_dir().join(format!("notify-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let secrets = dir.join("notify.env");
         std::fs::write(
             &secrets,
-            "REPORT_EMAIL_FROM=a@example.invalid\nREPORT_EMAIL_TO=b@example.invalid\nGMAIL_CLIENT_ID=cid\nGMAIL_CLIENT_SECRET=sec\nGMAIL_REFRESH_TOKEN=tok\nLINE_CHANNEL_TOKEN=line\nLINE_NOTIFY_ID=nid\n",
+            format!(
+                "REPORT_EMAIL_FROM=a@example.invalid\nREPORT_EMAIL_TO=b@example.invalid\nGMAIL_CLIENT_ID=cid\nGMAIL_CLIENT_SECRET=sec\nGMAIL_REFRESH_TOKEN=tok\nLINE_CHANNEL_TOKEN=line\nLINE_NOTIFY_ID=nid\nGMAIL_TOKEN_URL={}token\nGMAIL_API_URL={}gmail\nLINE_PUSH_URL={}line\n",
+                stub.base, stub.base, stub.base
+            ),
         )
         .unwrap();
         Self {
@@ -148,16 +151,20 @@ impl Env {
         }
     }
 
-    fn run(&self, stub: &Stub, args: &[&str]) -> (i32, String) {
+    fn run(&self, _stub: &Stub, args: &[&str]) -> (i32, String) {
         let mut cmd = std::process::Command::new(bin());
         cmd.arg("--secrets")
             .arg(&self.secrets)
             .arg("--outbox")
             .arg(&self.outbox);
         cmd.args(args);
-        cmd.env("GMAIL_TOKEN_URL", format!("{}token", stub.base));
-        cmd.env("GMAIL_API_URL", format!("{}gmail", stub.base));
-        cmd.env("NOTIFY_LINE_URL", format!("{}line", stub.base));
+        // No environment override path: endpoints come from the per-channel
+        // secrets file only (tests write the localhost stub URLs there).
+        cmd.env_remove("GMAIL_TOKEN_URL");
+        cmd.env_remove("GMAIL_API_URL");
+        cmd.env_remove("NOTIFY_LINE_URL");
+        cmd.env_remove("NOTIFY_SECRETS_FILE");
+        cmd.env_remove("NOTIFY_OUTBOX_DIR");
         let out = cmd.output().unwrap();
         let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -392,5 +399,86 @@ fn gmail_auth_round_trip() {
     // The stub has no /exchange-token route: any 404 body without a
     // refresh_token is a refusal (exit 1), never a crash.
     assert_eq!(out.status.code(), Some(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn single_channel_plugin_ignores_env_overrides_and_classifies_permanent() {
+    let stub = Stub::start();
+    let dir = std::env::temp_dir().join(format!(
+        "notify-channel-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let secrets = dir.join("gmail.env");
+    std::fs::write(
+        &secrets,
+        format!(
+            "REPORT_EMAIL_FROM=a@example.invalid\nREPORT_EMAIL_TO=b@example.invalid\nGMAIL_CLIENT_ID=cid\nGMAIL_CLIENT_SECRET=sec\nGMAIL_REFRESH_TOKEN=tok\nGMAIL_TOKEN_URL={}token\nGMAIL_API_URL={}gmail\n",
+            stub.base, stub.base
+        ),
+    )
+    .unwrap();
+    let channel = PathBuf::from(env!("CARGO_BIN_EXE_notify-channel"));
+    let run = |mode: StubMode| -> (i32, String) {
+        stub.set(mode);
+        let mut child = std::process::Command::new(&channel)
+            .args([
+                "--channel",
+                "gmail",
+                "--secrets",
+                &secrets.to_string_lossy(),
+            ])
+            // Ambient env overrides must be ignored (only the file is read).
+            .env("GMAIL_TOKEN_URL", "http://127.0.0.1:9/evil-token")
+            .env("GMAIL_API_URL", "http://127.0.0.1:9/evil-api")
+            .env("NOTIFY_GMAIL_CLIENT_ID", "evil")
+            .env("NOTIFY_REPORT_EMAIL_TO", "evil@example.invalid")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(br#"{"subject":"S","body":"B"}"#)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        (out.status.code().unwrap_or(99), text)
+    };
+    // File URLs are used (ambient env URLs are ignored): success = 0.
+    let (rc, out) = run(StubMode::Ok);
+    assert_eq!(rc, 0, "{out}");
+    assert!(out.contains("\"ack\":true"), "{out}");
+    let sent = stub.bodies("/gmail");
+    assert_eq!(sent.len(), 1, "message must be sent via file endpoint");
+    let payload: serde_json::Value = serde_json::from_slice(&sent[0]).unwrap();
+    use base64::Engine as _;
+    let mime = String::from_utf8(
+        base64::engine::general_purpose::URL_SAFE
+            .decode(payload["raw"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        mime.contains("To: b@example.invalid") && !mime.contains("evil@example.invalid"),
+        "NOTIFY_* env override leaked into recipient: {mime}"
+    );
+    // 4xx invalid_grant = permanent (exit 2, queue may dead-letter poison).
+    let (rc, out) = run(StubMode::TokenRefused);
+    assert_eq!(rc, 2, "permanent token refusal must exit 2: {out}");
+    // 5xx = transient (exit 1, queue retries).
+    let (rc, out) = run(StubMode::TokenError);
+    assert_eq!(rc, 1, "transient token error must exit 1: {out}");
     let _ = std::fs::remove_dir_all(&dir);
 }

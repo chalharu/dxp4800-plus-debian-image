@@ -40,6 +40,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
             tests/smart-collect-fixture.sh tests/gate-watch-fixture.sh \
             tests/dataset-gate-fixture.sh tests/emergency-reboot-fixture.sh \
+            tests/alpha16-review2-fixture.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-order-repair \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
@@ -168,6 +169,12 @@ if ./tests/emergency-reboot-fixture.sh >/tmp/emergency-reboot-fixture.log 2>&1; 
 else
     bad "emergency reboot terminal fixtures fail (see /tmp/emergency-reboot-fixture.log)"
     tail -n 10 /tmp/emergency-reboot-fixture.log || true
+fi
+if ./tests/alpha16-review2-fixture.sh >/tmp/alpha16-review2-fixture.log 2>&1; then
+    ok "alpha.16 review2 shell fixtures pass (BootOrder loud, LED split, channel guard)"
+else
+    bad "alpha.16 review2 shell fixtures fail (see /tmp/alpha16-review2-fixture.log)"
+    tail -n 15 /tmp/alpha16-review2-fixture.log || true
 fi
 # NOTE: no separate check for the service binaries: the fixture above
 # executes the built gate-watch/notify-send, so a broken binary fails
@@ -1507,7 +1514,7 @@ fi
 
 echo "== review regression checks =="
 check_grep() { # <file> <pattern> <label>
-    if grep -qE "$2" "$1"; then
+    if grep -qE -- "$2" "$1"; then
         ok "$3"
     else
         bad "$3"
@@ -1532,7 +1539,7 @@ def has(path, *needles):
     text = open(path).read()
     return all(n in text for n in needles)
 problems = []
-for app in ["iscsi", "samba", "smart", "borg", "ldap", "heimdal", "lego", "discovery"]:
+for app in ["iscsi", "samba", "smart", "borg", "ldap", "heimdal", "lego", "discovery", "notify-gmail", "notify-line"]:
     declared = caps(app)
     if declared is None:
         problems.append(f"{app}: no capabilities_max")
@@ -1572,10 +1579,17 @@ for app in ["iscsi", "samba", "smart", "borg", "ldap", "heimdal", "lego", "disco
             problems.append("lego has no smoke entry in the build script")
         if "--cap-add" in open("tools/tool-images/dxp4800-lego.Containerfile").read().split("USER 1736")[0]:
             problems.append("lego Containerfile grants caps despite an empty declaration")
+    if app in ("notify-gmail", "notify-line"):
+        if declared != []:
+            problems.append(f"{app} declaration drift (want empty, got {declared})")
+        if not has("tools/build-tool-images.sh", app):
+            problems.append(f"{app} has no smoke entry in the build script")
+        if "--cap-add" in open(f"tools/tool-images/dxp4800-{app}.Containerfile").read():
+            problems.append(f"{app} Containerfile grants caps despite an empty declaration")
 if problems:
     print("cap drift:", "; ".join(problems))
     sys.exit(1)
-print("production caps match declarations (iscsi/samba/smart/borg/ldap/heimdal/lego/discovery)")
+print("production caps match declarations (all built apps incl notify channels)")
 PYEOF
 then
     ok "production cap sets match declarations (review4 item-5)"
@@ -2920,7 +2934,7 @@ check_grep .github/workflows/app-images.yml 'matrix:' "app-images workflow build
 check_grep .github/workflows/app-images.yml 'packages: write' "app-images workflow can push to GHCR"
 check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
-check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba, ldap, heimdal, lego, discovery\]' "app-images builds ldap+heimdal+lego as normal app images"
+check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, notify-gmail, notify-line\]' "app-images builds all apps incl notify channel images"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.3)"
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.3\+dfsg-1' "samba Containerfile pins the member suite exactly"
 check_grep tools/tool-images/base-forky.pin 'forky-slim@sha256:' "forky base pin is digest-anchored"
@@ -3145,7 +3159,7 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # (alpha.13): declarations also carry model/capabilities_max/network/
 # devices/volumes/params — the declaration-fixed boundary the site
 # cannot override (docs/app-image-contract.md).
-BUILT_JOBS="smart iscsi borg samba ldap heimdal lego discovery"
+BUILT_JOBS="smart iscsi borg samba ldap heimdal lego discovery notify-gmail notify-line"
 for tool_job in ${BUILT_JOBS}; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     decl_version="$(grep -E '^version: ' "${decl}" | head -n 1 | sed 's/^version: //')"
@@ -3162,7 +3176,7 @@ for tool_job in ${BUILT_JOBS}; do
         && grep -qE "^healthcheck: .+$" "${decl}" \
         && grep -qE "^privileges:$" "${decl}" && grep -qE "^[[:space:]]*- grant: .+$" "${decl}" \
         && grep -qE "^scan_waivers:" "${decl}" \
-        && grep -qE "^model: (job|service)$" "${decl}" \
+        && grep -qE "^model: (job|service|plugin)$" "${decl}" \
         && grep -qE "^capabilities_max: \[" "${decl}" \
         && grep -qE "^network:$" "${decl}" \
         && grep -qE "^devices:$" "${decl}" \
@@ -3208,19 +3222,19 @@ for tool_job in ${BUILT_JOBS}; do
     fi
     # The declared smoke expectation is what the build script probes.
     smoke_expect="$(grep -E '^  expect: ' "${decl}" | head -n 1 | sed 's/^  expect: //; s/"//g')"
-    if [[ -n "${smoke_expect}" ]] && grep -qF "*${smoke_expect}*)" tools/build-tool-images.sh; then
+    if [[ -n "${smoke_expect}" ]] && grep -qF -- "${smoke_expect}" tools/build-tool-images.sh; then
         ok "declared smoke is the built probe: ${tool_job} (${smoke_expect})"
     else
         bad "declared smoke not found in build probes: ${tool_job}"
     fi
 done
-# Declaration <-> Containerfile relation: eight built images
+# Declaration <-> Containerfile relation: ten built images
 # (bijection) plus one declared-only app (versitygw stub).
-if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 8 \
-    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 9 ]]; then
-    ok "eight Containerfiles, nine declarations (8 built + versitygw)"
+if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 10 \
+    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 11 ]]; then
+    ok "ten Containerfiles, eleven declarations (10 built + versitygw)"
 else
-    bad "Containerfile/declaration count broke (want 7 Containerfiles + 8 declarations)"
+    bad "Containerfile/declaration count broke (want 10 Containerfiles + 11 declarations)"
 fi
 # Samba is a standalone member (not an AD DC): root by upstream's smbd
 # model, a measured capability set (SYS_ADMIN removed), an explicit NONE
@@ -3899,7 +3913,66 @@ check_grep rust/dxp4800-site/src/converge.rs 'quarantine_declaration' "converge 
 check_grep docs/alpha16.md 'P1.*fsync' "premises table documents P1 fallback"
 check_grep docs/alpha16.md 'GHCR/CI compromise' "digest pin trust boundary documented"
 check_grep docs/alpha16.md 'Lean models referenced by appendices' "Lean model positioning documented"
-check_grep tools/tool-images/dxp4800-lego.sh 'initial issuance/renewal pass failed' "lego initial issuance failure is loud terminal, renewal retries keep backoff"
+check_grep tools/tool-images/dxp4800-lego.sh 'initial issuance/renewal pass failed' "lego initial issuance failures retry loudly with exponential backoff"
+if grep -qF 'initial_delay=$(( initial_delay * 2 ))' tools/tool-images/dxp4800-lego.sh; then
+    ok "lego initial backoff doubles"
+else
+    bad "lego initial backoff doubles"
+fi
+check_grep tools/tool-images/dxp4800-lego.sh 'DXP4800_LEGO_INITIAL_BACKOFF' "CI-only lego negative cell preserves terminal exit contract"
+
+echo "== alpha.16 second review (2026-12-19) =="
+check_grep rust/dxp4800-site/src/generate.rs 'let container_name = format!\("dxp4800-app-\{name\}-\{instance\}"\)' "unit/container names are instance-suffixed"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'dxp4800_entry_probe' "blue/green shadow probe DNAT table used"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'write_ctdb_peers_file' "CTDB shared two-generation peers file wired"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'stop_blocked' "active blocked apps are stopped (dependency scoped)"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'no declared probe and .* is not active after start' "probe-less immediate death fails convergence"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'read_bridge_ifname' "live bridge interface readback feeds nftables rules"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/entry-apply 'table inet dxp4800_entry' "boot-time entry apply validates/stages production table"
+[[ -L builder/mkosi.skeleton/etc/systemd/system/multi-user.target.wants/dxp4800-entry.service ]] \
+    && ok "boot entry apply unit is enabled" || bad "boot entry apply unit symlink missing"
+check_grep tools/tool-images/dxp4800-notify-gmail.app.yaml '^model: plugin$' "notify-gmail is a contract plugin image"
+check_grep tools/tool-images/dxp4800-notify-line.app.yaml '^user: 1741$' "notify-line runs as dedicated non-root uid"
+check_grep tools/tool-images/dxp4800-notify-gmail.app.yaml '^version: 0\.1\.0-p0$' "notify-gmail has a public version pin placeholder"
+check_grep tools/tool-images/dxp4800-notify-channel.sh 'foreign LINE credential' "channel image refuses foreign credentials"
+check_grep tools/tool-images/dxp4800-notify-channel.sh 'classify_http' "channel plugin classifies permanent vs transient HTTP status"
+check_grep rust/dxp4800-notify/src/sender.rs 'permanent_http_status' "Rust sender classifies permanent HTTP failures"
+check_grep rust/dxp4800-notify/src/bin/notify_channel.rs 'std::process::exit\(2\)' "notify-channel exits 2 on permanent failure"
+check_grep rust/dxp4800-notify/src/bin/notify_send.rs 'no NOTIFY_\* environment override' "legacy notify-send warns/closes env override path"
+if grep -RInE 'env::var\("NOTIFY_|NOTIFY_SECRETS_FILE|NOTIFY_OUTBOX_DIR|NOTIFY_GMAIL_TOKEN_URL|NOTIFY_LINE_URL' rust/dxp4800-notify/src 2>/dev/null >/dev/null; then
+    bad "notify sender still reads ambient NOTIFY_* env override paths"
+else
+    ok "notify sender has no ambient NOTIFY_* credential/path overrides"
+fi
+check_grep rust/dxp4800-queue/src/bin/notify_core.rs '--network", "host"' "channel plugin runs with declared host egress for outbound HTTPS"
+check_grep rust/dxp4800-queue/src/bin/notify_core.rs 'channels_config' "core loads contract-pinned channel plugin map"
+check_grep rust/dxp4800-queue/src/server.rs 'mountinfo_has_persist' "core refuses ingress when /persist is not a real mount"
+check_grep rust/dxp4800-queue/src/dedup.rs 'last_delivered_id' "dedup tracks active delivered id (dead history cannot disable dedup)"
+check_grep rust/dxp4800-queue/src/dedup.rs 'rebase_boot' "dedup bounds survive reboot without wiping folded history"
+check_grep rust/dxp4800-queue/tests/queue.rs 'deliver_plugin_uses_non_root_own_secret' "plugin dispatch + permanent critical dead-letter E2E test present"
+check_grep rust/dxp4800-queue/tests/queue.rs 'mountinfo_persist_predicate_requires_real_mount' "persist mount predicate negative test present"
+check_grep rust/dxp4800-site/tests/alpha16.rs 'datasets_apply_consumes_approval_only_after_destroy' "approval consumed at apply time + stale held clear E2E test present"
+check_grep rust/dxp4800-tools/tests/json_cli.rs 'int_field_reads_pretty_json_and_fails_loud' "JSON held-count helper parse/error test present"
+check_grep site-services/notify/send-monthly-report 'int-field' "monthly report parses held count via JSON helper"
+if grep -q "sed -n 's/.*\"held\"" site-services/notify/send-monthly-report; then
+    bad "monthly report still parses held count with sed"
+else
+    ok "monthly report no longer parses held count with sed"
+fi
+check_grep rust/dxp4800-site/src/quadlet_util.rs 'validate_environment_file_path' "environment_file path injection validation present"
+check_grep rust/dxp4800-site/src/quadlet_util.rs 'symlink .* targets host root/proc' "volume symlink root/proc lexical guard present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_parallel_start_probe_entry_then_dnat_commit_and_old_stop' "blue/green parallel entry-through negative test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_probe_failure_rolls_back_dnat_stops_new_keeps_old' "blue/green LAN-unreachable rollback test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_lifecycle_drain_abort_rolls_back_and_force_cuts_sessions_explicitly' "blue/green drain abort/force integration test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'ctdb_two_generation_peers_file_switches_and_prunes' "CTDB two-generation peers integration test present"
+check_grep tests/alpha16-review2-fixture.sh 'BootOrder unable-to-assert' "BootOrder unable-to-assert loud fixture present"
+check_grep tests/alpha16-review2-fixture.sh 'LED partial controller' "LED absent-vs-partial fixture present"
+check_grep proofs/alpha16/QueueSafety.lean 'theorem second_claim_fails' "Lean proof has real claim-exclusivity theorem"
+check_grep proofs/alpha16/QueueSafety.lean 'theorem stale_ack_rejected' "Lean proof has stale epoch ack rejection theorem"
+[[ -f lean-toolchain ]] && ok "Lean toolchain pinned in lean-toolchain" || bad "lean-toolchain pin missing"
+check_grep .github/workflows/ci.yml 'ELAN_INIT_SHA256' "CI pins elan installer by SHA256"
+check_grep rust/dxp4800-site/src/schema.rs 'healthchecks_url: required non-empty' "healthchecks_url is mandatory in full validation"
+check_grep docs/alpha16.md 'NOT been measured yet' "docs honestly report CTDB mixed-version unmeasured boundary"
 
 echo ""
 echo "static checks: ${PASS} passed, ${FAIL} failed"

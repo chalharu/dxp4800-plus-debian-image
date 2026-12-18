@@ -368,6 +368,7 @@ storage:
   mountpoints: [/persist]
 base_image:
   release: {release}
+healthchecks_url: https://hc-ping.com/00000000-0000-0000-0000-000000000000
 reboot_policy: manual
 fetch:
   repo: example/dxp4800-plus-homelab

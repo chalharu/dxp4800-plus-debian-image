@@ -776,6 +776,16 @@ pub fn render_app_quadlet_with_vips(
     app: &Value,
     vips: &BTreeMap<String, String>,
 ) -> Result<String, String> {
+    let __contract = contract_for_app(app)?;
+    let __instance = crate::entry::instance_id(app, &__contract.decl);
+    render_app_quadlet_with_vips_instance(app, vips, &__instance)
+}
+
+pub fn render_app_quadlet_with_vips_instance(
+    app: &Value,
+    vips: &BTreeMap<String, String>,
+    instance: &str,
+) -> Result<String, String> {
     let name = app.get("name").and_then(Value::as_str).unwrap_or("?");
     let contract = contract_for_app(app)?;
     let decl = &contract.decl;
@@ -807,9 +817,10 @@ pub fn render_app_quadlet_with_vips(
                     .pointer("/entry/ip_octet")
                     .and_then(Value::as_u64)
                     .unwrap_or(10) as u8;
-                let ip = crate::entry::container_ip(
+                let ip = crate::entry::container_ip_for_instance(
                     app.get("image").and_then(Value::as_str).unwrap_or(""),
                     octet,
+                    instance,
                 );
                 format!("Network=dxp4800-net:ip={ip}\n")
             }
@@ -862,11 +873,13 @@ pub fn render_app_quadlet_with_vips(
         && !path.is_empty()
         && app.get("secrets_ref").is_some()
     {
+        crate::quadlet_util::validate_environment_file_path(name, path)?;
         env_file = format!("EnvironmentFile={path}\n");
     }
     let mut volume_lines = String::new();
     if let Some(volumes) = decl.get("volumes").and_then(Value::as_array) {
         let hole_re = Regex::new(r"\{\{([a-z_][a-z0-9_]*)\}\}").unwrap();
+        let hole_any = Regex::new(r"\{\{([a-z_][a-z0-9_]*)\}\}").unwrap();
         for tmpl in volumes {
             let tmpl = tmpl.as_str().unwrap_or("");
             let mut holes: Vec<String> = hole_re
@@ -889,6 +902,26 @@ pub fn render_app_quadlet_with_vips(
                     list_hole = Some(hole.clone());
                 }
             }
+            let substitute_volume =
+                |tmpl: &str, list_item: Option<&Value>| -> Result<String, String> {
+                    let mut out_text = String::with_capacity(tmpl.len());
+                    let mut last = 0;
+                    for cap in hole_any.captures_iter(tmpl) {
+                        let whole = cap.get(0).unwrap();
+                        out_text.push_str(&tmpl[last..whole.start()]);
+                        let hole = &cap[1];
+                        let raw = match list_item {
+                            Some(item) if hole == list_hole.as_deref().unwrap_or("") => item,
+                            _ => merged.get(hole).ok_or_else(|| {
+                                format!("apps[{name}]: volume template needs param {hole:?}")
+                            })?,
+                        };
+                        out_text.push_str(&py_scalar_str(raw));
+                        last = whole.end();
+                    }
+                    out_text.push_str(&tmpl[last..]);
+                    Ok(out_text)
+                };
             let rendered_templates: Vec<String> = if let Some(lh) = &list_hole {
                 let items = merged
                     .get(lh)
@@ -907,26 +940,13 @@ pub fn render_app_quadlet_with_vips(
                             "apps[{name}]: list param {lh:?} must contain strings for volume template"
                         ));
                     }
-                    let mut rendered = tmpl.to_string();
-                    for hole in &holes {
-                        let repl = if hole == lh {
-                            py_scalar_str(&item)
-                        } else {
-                            py_scalar_str(merged.get(hole).unwrap())
-                        };
-                        rendered = rendered.replace(&format!("{{{{{hole}}}}}"), &repl);
-                    }
-                    out.push(rendered);
+                    // Single-pass substitution: braces in a param value can
+                    // never be reinterpreted as another placeholder.
+                    out.push(substitute_volume(tmpl, Some(&item))?);
                 }
                 out
             } else {
-                let mut rendered = tmpl.to_string();
-                for hole in &holes {
-                    let replacement = merged.get(hole).unwrap();
-                    rendered =
-                        rendered.replace(&format!("{{{{{hole}}}}}"), &py_scalar_str(replacement));
-                }
-                vec![rendered]
+                vec![substitute_volume(tmpl, None)?]
             };
             for rendered in rendered_templates {
                 if rendered.contains("{{") || rendered.contains("}}") {
@@ -1103,7 +1123,14 @@ pub fn render_app_quadlet_with_vips(
             }
         }
     }
-    let container_name = name.to_string();
+    if decl.pointer("/entry/switch").and_then(Value::as_str) == Some("ctdb")
+        && let Some(ip) = network_line
+            .lines()
+            .find_map(|l| l.strip_prefix("Network=dxp4800-net:ip="))
+    {
+        env_lines.push_str(&format!("Environment=DXP4800_CTDB_SELF_IP={}\n", ip.trim()));
+    }
+    let container_name = format!("dxp4800-app-{name}-{instance}");
     let image_ref = app.get("image").and_then(Value::as_str).unwrap_or("");
     require_single_line(image_ref, &format!("apps[{name}].image"))?;
     let user_line = if user.is_empty() {
@@ -1247,6 +1274,7 @@ fn gen_apps_impl(
     let mut canonical_creds: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut secret_owners: Map<String, Value> = Map::new();
     let mut app_vips: BTreeMap<String, String> = BTreeMap::new();
+    let mut apps_manifest: Map<String, Value> = Map::new();
     for app in &apps {
         if app.get("enabled") == Some(&Value::Bool(true))
             && let Some(name) = app.get("name").and_then(Value::as_str)
@@ -1272,6 +1300,14 @@ fn gen_apps_impl(
             }
         };
         let decl = &contract.decl;
+        let mut owned_paths: Vec<String> = Vec::new();
+        if decl.get("model").and_then(Value::as_str) == Some("plugin")
+            && app.get("secrets_ref").is_some()
+        {
+            return Err(format!(
+                "apps[{name}]: plugin app takes no per-app secrets_ref (global notify.secrets_ref owns channel envelopes)"
+            ));
+        }
         if let Some(secrets_ref) = app.get("secrets_ref") {
             let sec = decl
                 .get("secrets")
@@ -1345,8 +1381,9 @@ fn gen_apps_impl(
             } else {
                 out.insert(rel.clone(), (rendered.into_bytes(), 0o600));
                 if let Some(uid) = uid {
-                    secret_owners.insert(rel, Value::from(uid));
+                    secret_owners.insert(rel.clone(), Value::from(uid));
                 }
+                owned_paths.push(rel);
             }
         } else if decl.pointer("/secrets/required") == Some(&Value::Bool(true)) {
             let secret_file = decl
@@ -1359,15 +1396,20 @@ fn gen_apps_impl(
         }
         match decl.get("model").and_then(Value::as_str) {
             Some("service") => {
+                let instance = crate::entry::instance_id(app, decl);
+                let quadlet_rel = format!("quadlets/dxp4800-app-{name}-{instance}.container");
                 out.insert(
-                    format!("quadlets/dxp4800-app-{name}.container"),
+                    quadlet_rel.clone(),
                     (
-                        render_app_quadlet_with_vips(app, &app_vips)?.into_bytes(),
+                        render_app_quadlet_with_vips_instance(app, &app_vips, &instance)?
+                            .into_bytes(),
                         0o644,
                     ),
                 );
+                owned_paths.push(quadlet_rel);
                 let merged = merged_params_with_contract(decl, app)?;
                 for (dest, bytes) in render_templates(&contract, name, &merged)? {
+                    owned_paths.push(dest.clone());
                     out.insert(dest, (bytes, 0o644));
                 }
             }
@@ -1469,16 +1511,40 @@ fn gen_apps_impl(
                         }
                     }
                 }
+                let env_rel = format!("services/{unit}.env");
                 out.insert(
-                    format!("services/{unit}.env"),
+                    env_rel.clone(),
                     ((lines.join("\n") + "\n").into_bytes(), 0o644),
                 );
+                owned_paths.push(env_rel);
+                // Timer unit files come from gen_timers; record them in the
+                // app manifest so a contract-failed job keeps its old timer.
+                owned_paths.push(format!("timers/{unit}.timer"));
+                owned_paths.push(format!("services/{unit}.boot-want"));
+            }
+            Some("plugin") => {
+                // Notification-channel plugin image: invoked by the durable
+                // queue core as a short-lived non-root container, never
+                // auto-started as a long-running service or timer.
             }
             other => {
                 return Err(format!("apps[{name}]: unknown contract model {other:?}"));
             }
         }
+        owned_paths.sort();
+        owned_paths.dedup();
+        apps_manifest.insert(
+            name.to_string(),
+            Value::Array(owned_paths.into_iter().map(Value::String).collect()),
+        );
     }
+    out.insert(
+        "apps-manifest.json".to_string(),
+        (
+            dxp4800_core::json_sorted_string(&Value::Object(apps_manifest)).into_bytes(),
+            0o644,
+        ),
+    );
     if !secret_owners.is_empty() {
         out.insert(
             SECRET_OWNERS_FILE.to_string(),
@@ -1507,9 +1573,11 @@ pub fn gen_entry(data: &Value) -> Result<GenFiles, String> {
     out.insert(
         "quadlets/dxp4800-net.network".to_string(),
         (
-            "[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\n"
-                .as_bytes()
-                .to_vec(),
+            format!(
+                "[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\nInterfaceName={}\n",
+                crate::entry::BRIDGE_INTERFACE_NAME
+            )
+            .into_bytes(),
             0o644,
         ),
     );
@@ -1576,10 +1644,91 @@ pub fn render_all_with_report(data: &Value, user_persist: &str) -> Result<Render
             merged.insert(path, value);
         }
     }
+    apply_notify_secret_owners(&mut merged, data);
     Ok(RenderReport {
         files: merged,
         app_errors,
     })
+}
+
+fn notify_channel_plugins(data: &Value) -> Map<String, Value> {
+    let mut plugins = Map::new();
+    let Some(apps) = data.get("apps").and_then(Value::as_array) else {
+        return plugins;
+    };
+    for app in apps {
+        if app.get("enabled") != Some(&Value::Bool(true)) {
+            continue;
+        }
+        let Ok(contract) = contract_for_app(app) else {
+            continue;
+        };
+        if contract.decl.get("model").and_then(Value::as_str) != Some("plugin") {
+            continue;
+        }
+        let Some(channel) = contract
+            .decl
+            .pointer("/plugin/channel")
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Some(image) = app.get("image").and_then(Value::as_str) else {
+            continue;
+        };
+        let user = contract
+            .decl
+            .get("user")
+            .and_then(Value::as_u64)
+            .unwrap_or(65534);
+        let file = contract
+            .decl
+            .pointer("/secrets/file")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("notify-{channel}.env"));
+        plugins.insert(
+            channel.to_string(),
+            serde_json::json!({
+                "image": image,
+                "user": user,
+                "secrets_file": format!("/run/dxp4800/secrets/{file}"),
+            }),
+        );
+    }
+    plugins
+}
+
+fn apply_notify_secret_owners(files: &mut GenFiles, data: &Value) {
+    let plugins = notify_channel_plugins(data);
+    if plugins.is_empty() {
+        return;
+    }
+    let mut owners = files
+        .get(SECRET_OWNERS_FILE)
+        .and_then(|(b, _)| serde_json::from_slice::<Value>(b).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    for (_channel, spec) in plugins {
+        let Some(f) = spec.get("secrets_file").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(basename) = Path::new(f).file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(uid) = spec.get("user") {
+            owners.insert(format!("secrets/{basename}"), uid.clone());
+        }
+    }
+    if !owners.is_empty() {
+        files.insert(
+            SECRET_OWNERS_FILE.to_string(),
+            (
+                dxp4800_core::json_sorted_string(&Value::Object(owners)).into_bytes(),
+                0o644,
+            ),
+        );
+    }
 }
 
 pub fn gen_notify(data: &Value, user_persist: &str) -> Result<GenFiles, String> {
@@ -1605,6 +1754,20 @@ pub fn gen_notify(data: &Value, user_persist: &str) -> Result<GenFiles, String> 
         ),
         ("line", &["LINE_CHANNEL_TOKEN", "LINE_NOTIFY_ID"]),
     ];
+    let mut out = GenFiles::new();
+    let plugins = notify_channel_plugins(data);
+    if !plugins.is_empty() {
+        // When contract-pinned channel plugin apps are enabled, the plugin
+        // map is the delivery authority: each channel image runs non-root
+        // with only its own mounted secret file and no env override path.
+        out.insert(
+            "notify/channels.json".to_string(),
+            (
+                dxp4800_core::json_sorted_string(&Value::Object(plugins.clone())).into_bytes(),
+                0o644,
+            ),
+        );
+    }
     let mut parsed: BTreeMap<String, String> = BTreeMap::new();
     for line in dotenv.lines() {
         let t = line.trim();
@@ -1618,7 +1781,6 @@ pub fn gen_notify(data: &Value, user_persist: &str) -> Result<GenFiles, String> 
             );
         }
     }
-    let mut out = GenFiles::new();
     let mut all_missing: Vec<String> = Vec::new();
     for (channel, keys) in channel_keys {
         let missing: Vec<&str> = keys
@@ -1977,6 +2139,7 @@ pub fn render_all(data: &Value, user_persist: &str) -> Result<GenFiles, String> 
             merged.insert(path, value);
         }
     }
+    apply_notify_secret_owners(&mut merged, data);
     Ok(merged)
 }
 
@@ -2017,14 +2180,17 @@ pub fn gen_deadman(data: &Value) -> Result<GenFiles, String> {
         .get("healthchecks_url")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if !url.is_empty() {
-        if !url.starts_with("https://") || url.contains('\n') {
-            return Err("healthchecks_url: must be an https:// URL".to_string());
-        }
-        out.insert(
-            "deadman/healthchecks-url".to_string(),
-            (format!("{url}\n").into_bytes(), 0o644),
+    if url.is_empty() {
+        return Err(
+            "healthchecks_url: dead-man endpoint is required (non-empty https:// URL)".to_string(),
         );
     }
+    if !url.starts_with("https://") || url.contains('\n') {
+        return Err("healthchecks_url: must be an https:// URL".to_string());
+    }
+    out.insert(
+        "deadman/healthchecks-url".to_string(),
+        (format!("{url}\n").into_bytes(), 0o644),
+    );
     Ok(out)
 }

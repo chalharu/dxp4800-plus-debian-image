@@ -804,6 +804,10 @@ if compgen -G "${GEN_DIR}/modprobe/*.conf" > /dev/null; then
     cp_track -f "${GEN_DIR}"/modprobe/*.conf "${RUN}/modprobe.d/"
 fi
 
+if [[ -f "${GEN_DIR}/nftables/dxp4800-entry.nft" ]]; then
+    cp_track -f "${GEN_DIR}/nftables/dxp4800-entry.nft" "${RUN}/dxp4800/entry.nft"
+    chmod 644 "${RUN}/dxp4800/entry.nft" 2>/dev/null || true
+fi
 if [[ -f "${GEN_DIR}/deadman/healthchecks-url" ]]; then
     cp_track -f "${GEN_DIR}/deadman/healthchecks-url" "${RUN}/dxp4800/healthchecks-url"
     chmod 644 "${RUN}/dxp4800/healthchecks-url" 2>/dev/null || true

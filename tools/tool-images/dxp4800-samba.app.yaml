@@ -83,6 +83,11 @@ params:
     default: nas.home.arpa
     pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
     description: "SMB service FQDN (cifs/<fqdn> in the keytab; first label is NetBIOS)"
+  - name: kdc_fqdn
+    type: string
+    default: kdc.home.arpa
+    pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+    description: "KDC name resolved via AddHost to the heimdal app's stable entry VIP (never loopback)"
   - name: ntlm_auth
     type: string
     default: disabled
@@ -161,9 +166,9 @@ params:
     description: "fruit:time machine max size"
   - name: ctdb_nodes
     type: string-list
-    default: ["127.0.0.1"]
+    default: []
     item_pattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}$"
-    description: "CTDB cluster node addresses written to /etc/ctdb/nodes (default single-node loopback)"
+    description: "additional CTDB peer node addresses; each generation injects its own bridge IP, and live old/new peers are exchanged through the shared state volume (never loopback-only)"
 # Build-time proof: provisions a throwaway MIT KDC + keytab INSIDE the
 # build container and proves kinit + Kerberos-only SMB + NTLM refusal +
 # a fruit/streams_xattr read/write + discovery binds. Destructive, so
@@ -214,6 +219,7 @@ quadlet:
   # VIP (internal DNAT); server_fqdn resolves there for ldaps.
   add_hosts:
     - {param: server_fqdn, app: ldap}
+    - {param: kdc_fqdn, app: heimdal}
 requires_match:
   - {app: ldap, param: realm}
   - {app: heimdal, param: realm}
@@ -265,10 +271,12 @@ entry:
     port: 445
     command: >-
       test -s /etc/ctdb/nodes &&
+      grep -q '^AllowMixedVersions=1$' /etc/ctdb/ctdb.tunables &&
       st="$(ctdb status 2>&1)" || exit 1;
       grep -q '^Number of nodes:' <<<"$st" || exit 1;
-      ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN' <<<"$st" || exit 1;
+      ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"$st" || exit 1;
       test -S /var/run/ctdb/ctdbd.socket &&
+      grep -q "kdc = ${kdc_fqdn}:88" /etc/krb5.conf &&
       export KRB5CCNAME=/tmp/dxp4800-probe.ccache &&
       kinit -k -t /etc/samba/keytab/nas.keytab 'cifs/{server_fqdn}@{realm}' >/dev/null &&
       timeout 5 smbclient -L //{server_fqdn} -I {host} -k -N >/dev/null

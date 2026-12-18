@@ -601,27 +601,28 @@ impl Spool {
         Ok(())
     }
 
-    /// Has an earlier report for this dedup key / correlation group landed
-    /// in dead? If so a repeat must be delivered again instead of being
-    /// folded forever against a dead first report.
-    pub fn dead_for_message(&self, msg: &Message) -> bool {
-        let key = msg
-            .correlation_group
-            .as_ref()
-            .filter(|g| !g.is_empty())
-            .map(|g| format!("group:{g}"))
-            .unwrap_or_else(|| msg.dedup_key.clone());
+    /// Did the specific delivered report `base_id` land in dead? The core
+    /// tracks the active dedup entry's last delivered message id, so a
+    /// historical dead record does not disable dedup forever after a later
+    /// report was delivered successfully.
+    pub fn dead_for_id(&self, base_id: &str) -> bool {
         for (path, _meta) in self.walk_files("dead") {
-            if let Ok(m) = self.read_message(&path) {
-                let other = m
-                    .correlation_group
-                    .as_ref()
-                    .filter(|g| !g.is_empty())
-                    .map(|g| format!("group:{g}"))
-                    .unwrap_or_else(|| m.dedup_key.clone());
-                if other == key {
-                    return true;
-                }
+            if let Ok(m) = self.read_message(&path)
+                && m.id == base_id
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Backwards-compatible helper (matches the current key only).
+    pub fn dead_for_message(&self, msg: &Message) -> bool {
+        for (path, _meta) in self.walk_files("dead") {
+            if let Ok(m) = self.read_message(&path)
+                && m.id == msg.id
+            {
+                return true;
             }
         }
         false
