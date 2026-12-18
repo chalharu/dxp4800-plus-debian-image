@@ -2,8 +2,10 @@
 Description=DXP4800 notification core (durable spool + dedup + routing)
 Documentation=file:/etc/dxp4800/README
 Requires=dxp4800-notify-core.socket
-After=dxp4800-notify-core.socket persist.mount dxp4800-early-config.service
+After=dxp4800-notify-core.socket persist.mount
 RequiresMountsFor=/persist
+# Socket-activated only (no [Install]): enqueue connects to the socket and
+# systemd starts this service; it is not started at boot when unused.
 
 [Service]
 Type=simple
@@ -12,5 +14,3 @@ Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes
 
-[Install]
-WantedBy=multi-user.target
