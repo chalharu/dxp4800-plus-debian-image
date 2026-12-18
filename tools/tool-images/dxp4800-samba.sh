@@ -736,9 +736,11 @@ watch_ctdb_peers() {
         [[ -n "${cur}" ]] || continue
         if [[ "${cur}" != "${last}" ]]; then
             if ! cmp -s <(printf '%s\n' "${cur}") /etc/ctdb/nodes 2>/dev/null; then
-                printf '%s\n' "${cur}" > /etc/ctdb/nodes.tmp \
-                    && mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes \
-                    || { log "ERROR: CTDB peer node update write failed (shared peers file)"; continue; }
+                if ! { printf '%s\n' "${cur}" > /etc/ctdb/nodes.tmp \
+                    && mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes; }; then
+                    log "ERROR: CTDB peer node update write failed (shared peers file)"
+                    continue
+                fi
                 if timeout -k 5 10 ctdb reloadnodes >/dev/null 2>&1; then
                     log "CTDB nodes reloaded from shared peers file: $(tr '\n' ' ' < /etc/ctdb/nodes)"
                     last="${cur}"

@@ -1,5 +1,6 @@
 # Contract-pinned notification channel plugin image (alpha.16 finding 5).
-# Runs non-root, read-only rootfs, one own-secret file mount (image smoke is offline; the queue core launches it with --network host for outbound HTTPS only).
+# Runs non-root, read-only rootfs, one own-secret file mount; image smoke
+# is offline (the queue core launches it with --network host for HTTPS).
 contract_schema: 1
 app: notify-line
 version: 0.1.0-p0
@@ -21,16 +22,21 @@ ports: []
 params: []
 smoke:
   run: --version
-  expect: "SMOKE-OK notify-line"
+  expect: SMOKE-OK notify-line
 healthcheck: none
 privileges:
-  - grant: outbound HTTPS to the notification provider only (queue core launches the plugin as a non-root uid with --network host, cap-drop ALL, read-only rootfs and only its own secret file mounted read-only)
-    reason: channel image is a short-lived sender invoked by the queue core; secrets arrive only as its own 0600 read-only file
+  - grant: >-
+      outbound HTTPS to the notification provider only (queue core launches
+      the plugin as a non-root uid with --network host, cap-drop ALL,
+      read-only rootfs and only its own secret file mounted read-only)
+    reason: >-
+      channel image is a short-lived sender invoked by the queue core;
+      secrets arrive only as its own 0600 read-only file
 scan_waivers: []
 secrets:
   file: notify-line.env
   uid: 1741
   keys:
-  - LINE_CHANNEL_TOKEN
-  - LINE_NOTIFY_ID
+    - LINE_CHANNEL_TOKEN
+    - LINE_NOTIFY_ID
   require_keys: true
