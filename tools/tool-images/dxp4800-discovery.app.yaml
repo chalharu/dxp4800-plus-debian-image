@@ -39,17 +39,33 @@ probe:
   command: >-
     set -e;
     pgrep -x avahi-daemon >/dev/null;
+    test -s /run/dxp4800/discovery-applied;
     test -d /run/dxp4800/advertise/vip;
     for f in /run/dxp4800/advertise/avahi/*.service; do
       [ -e "$f" ] || continue;
       app="$(basename "$f" .service)";
       want="$(cat "/run/dxp4800/advertise/vip/$app")";
       grep -q "<address>$want</address>" "$f";
+      cmp -s "$f" "/etc/avahi/services/$(basename "$f")";
     done;
     for f in /run/dxp4800/advertise/wsdd/*.conf; do
       [ -e "$f" ] || continue;
       app="$(basename "$f" .conf)";
       want="$(cat "/run/dxp4800/advertise/vip/$app")";
+      host="$(awk -F= '$1=="hostname"{print $2; exit}' "$f")";
       grep -q "^address=$want$" "$f";
+      grep -q "wsdd hostname=$host .*address=$want$" /run/dxp4800/discovery-applied;
       pgrep -x wsdd2 >/dev/null;
+      tr '\0' ' ' < "/proc/$(pgrep -x wsdd2 | head -n 1)/cmdline" | grep -q -- "-H $host";
     done
+
+entry:
+  vip: 10.89.0.44
+  ip_octet: 44
+  switch: none
+  ports: []
+  drain:
+    grace_secs: 300
+    max_grace_secs: 900
+    overrun: abort
+    overrun_allowed: [abort]

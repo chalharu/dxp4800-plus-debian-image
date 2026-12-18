@@ -54,8 +54,9 @@ seed_generation() { # $1 = gen name
     printf '[Timer]\n' > "${gen}/timers/dxp4800-smart-collect.timer"
     : > "${gen}/services/dxp4800-smart-collect.boot-want"
     printf 'IMAGE=x\n' > "${gen}/services/dxp4800-smart-collect.env"
-    printf 'K=V\n' > "${gen}/secrets/notify.env"
-    chmod 600 "${gen}/secrets/notify.env"
+    printf 'REPORT_EMAIL_FROM=a@example.invalid\n' > "${gen}/secrets/notify-gmail.env"
+    printf 'LINE_NOTIFY_ID=nid\n' > "${gen}/secrets/notify-line.env"
+    chmod 600 "${gen}/secrets/notify-gmail.env" "${gen}/secrets/notify-line.env"
     printf '[Container]\n' > "${gen}/quadlets/dxp4800-app-iscsi.container"
     printf '{"yaml_sha":"aaa","fingerprint":"bbb"}\n' > "${gen}/generation.json"
     ln -sfn "$1" "${SYS_PERSIST}/current"
@@ -84,7 +85,8 @@ grep -q 'POOLS="tank"' "${RUN}/dxp4800/zfs-pools.conf" || fail "happy: gate"
 grep -q "ZRAM_SIZE_MB=8192" "${RUN}/dxp4800/dxp4800-zram" || fail "happy: zram"
 [[ -f "${RUN}/modprobe.d/99-site-zfs.conf" ]] || fail "happy: modprobe"
 grep -q "IMAGE=x" "${RUN}/dxp4800/services/dxp4800-smart-collect.env" || fail "happy: service env"
-[[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify.env")" == "600" ]] || fail "happy: secret env mode"
+[[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify-gmail.env")" == "600" ]] || fail "happy: gmail secret env mode"
+[[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify-line.env")" == "600" ]] || fail "happy: line secret env mode"
 grep -q '"degraded": false' "${GATE_LOG}" || fail "happy: gate log flag"
 grep -q '"generation": "gen-aaa"' "${GATE_LOG}" || fail "happy: gate log gen"
 # Review2 item-6: the gate record is per-boot attributable (a boot_id-scoped
@@ -152,20 +154,21 @@ rm -rf "${RUN}"
 mkdir -p "${RUN}"
 : > "${TMP}/calls"
 "${EARLY}" > "${TMP}/out5" 2>&1
-[[ -f "${RUN}/dxp4800/secrets/notify.env" ]] || fail "degraded-notify: env not provisioned"
-[[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify.env")" == "600" ]] || fail "degraded-notify: env not 0600"
-grep -q "REPORT_EMAIL_FROM" "${RUN}/dxp4800/secrets/notify.env" || fail "degraded-notify: env content"
+[[ -f "${RUN}/dxp4800/secrets/notify-gmail.env" ]] || fail "degraded-notify: gmail env not provisioned"
+[[ "$(stat -c %a "${RUN}/dxp4800/secrets/notify-gmail.env")" == "600" ]] || fail "degraded-notify: gmail env not 0600"
+grep -q "REPORT_EMAIL_FROM" "${RUN}/dxp4800/secrets/notify-gmail.env" || fail "degraded-notify: gmail env content"
+[[ ! -e "${RUN}/dxp4800/secrets/notify.env" ]] || fail "degraded-notify: combined env must not exist"
 # The degraded decrypt uses the same fixed operator-placed age key as the
 # converger (alpha.14 §2) — not whatever the environment happens to carry.
 grep -q "SOPS_AGE_KEY_FILE=${PERSIST}/user-persist/secrets/age-key.txt" "${TMP}/calls" \
     || fail "degraded-notify: fixed age key not passed"
 # No decryptor at all: still a healthy degraded boot, just no notify env.
-rm -f "${RUN}/dxp4800/secrets/notify.env" "${PERSIST}/deploy/tools/bin/sops"
+rm -f "${RUN}/dxp4800/secrets/notify-gmail.env" "${RUN}/dxp4800/secrets/notify-line.env" "${PERSIST}/deploy/tools/bin/sops"
 PATH_SAVED="${PATH}"
 PATH="/usr/bin:/bin"
 "${EARLY}" > "${TMP}/out6" 2>&1 || fail "degraded-notify: boot must not fail without sops"
 export PATH="${PATH_SAVED}"
-[[ ! -e "${RUN}/dxp4800/secrets/notify.env" ]] || fail "degraded-notify: env must be absent without sops"
+[[ ! -e "${RUN}/dxp4800/secrets/notify-gmail.env" ]] || fail "degraded-notify: env must be absent without sops"
 
 # 6. generator with no generation links nothing and exits 0
 rm -rf "${NORMAL}"

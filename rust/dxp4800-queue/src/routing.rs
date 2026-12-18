@@ -39,10 +39,25 @@ impl Default for Routing {
 
 impl Routing {
     pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        Self::try_load(path).unwrap_or_default()
+    }
+
+    /// Lossless load for the serving/deliver binaries: malformed routing
+    /// or a declared dedup window that cannot be honoured is loud.
+    pub fn try_load(path: &Path) -> Result<Self, String> {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("notify routing unreadable {}: {e}", path.display()))?;
+        let routing: Routing = serde_json::from_str(&text)
+            .map_err(|e| format!("notify routing invalid {}: {e}", path.display()))?;
+        if let Some(w) = routing.window_secs
+            && w == 0
+        {
+            return Err(format!(
+                "notify routing {}: dedup window_secs must be positive",
+                path.display()
+            ));
+        }
+        Ok(routing)
     }
 }
 

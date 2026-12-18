@@ -89,10 +89,9 @@ fn now_rfc3339() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
-fn fsync_dir(dir: &Path) {
-    if let Ok(fh) = File::open(dir) {
-        let _ = fh.sync_all();
-    }
+fn fsync_dir(dir: &Path) -> std::io::Result<()> {
+    let fh = File::open(dir)?;
+    fh.sync_all()
 }
 
 pub fn safe_id(id: &str) -> bool {
@@ -170,9 +169,9 @@ impl Spool {
             let p = root.join(d);
             fs::create_dir_all(&p)?;
             let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
-            fsync_dir(&p);
+            fsync_dir(&p)?;
         }
-        fsync_dir(&root);
+        fsync_dir(&root)?;
         let spool = Self { root, limits };
         spool.sync_boot_epoch()?;
         Ok(spool)
@@ -218,7 +217,7 @@ impl Spool {
         let tmp = self.dir("state").join(".clock-boot.tmp");
         dxp4800_core::fsync_write(&tmp, current.as_bytes(), 0o600)?;
         let _ = fs::rename(&tmp, &path);
-        fsync_dir(&self.dir("state"));
+        fsync_dir(&self.dir("state"))?;
         Ok(())
     }
 
@@ -278,21 +277,36 @@ impl Spool {
         let bytes = dxp4800_core::json_sorted_string(&value);
         let (queued_count, queued_bytes) = self.queued_files_and_bytes();
         let incoming = bytes.len() as u64;
-        if queued_count >= self.limits.max_messages {
+        // Critical messages keep a reserved slice of spool capacity so a
+        // non-critical flood can never block the notices that matter most.
+        let critical = copy.severity >= crate::config::CRITICAL_SEVERITY;
+        let reserve_msgs = self.limits.max_messages.div_ceil(10).max(1);
+        let reserve_bytes = self.limits.max_bytes.div_ceil(10).max(1);
+        let max_msgs = if critical {
+            self.limits.max_messages.saturating_add(reserve_msgs)
+        } else {
+            self.limits.max_messages
+        };
+        let max_bytes = if critical {
+            self.limits.max_bytes.saturating_add(reserve_bytes)
+        } else {
+            self.limits.max_bytes
+        };
+        if queued_count >= max_msgs {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::StorageFull,
                 format!(
                     "spool full: {} queued messages at limit {} (message {} not accepted)",
-                    queued_count, self.limits.max_messages, msg.id
+                    queued_count, max_msgs, msg.id
                 ),
             ));
         }
-        if queued_bytes.saturating_add(incoming) > self.limits.max_bytes {
+        if queued_bytes.saturating_add(incoming) > max_bytes {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::StorageFull,
                 format!(
                     "spool full: {} bytes + {} exceeds limit {} (message {} not accepted)",
-                    queued_bytes, incoming, self.limits.max_bytes, msg.id
+                    queued_bytes, incoming, max_bytes, msg.id
                 ),
             ));
         }
@@ -307,8 +321,8 @@ impl Spool {
             fh.sync_all()?;
         }
         fs::rename(&tmp, &new_path)?;
-        fsync_dir(&self.dir("tmp"));
-        fsync_dir(&self.dir("new"));
+        fsync_dir(&self.dir("tmp"))?;
+        fsync_dir(&self.dir("new"))?;
         Ok((full_id, true))
     }
 
@@ -361,7 +375,7 @@ impl Spool {
             }
             if self.delivered_record(&meta.id).is_file() {
                 let _ = fs::remove_file(&path);
-                fsync_dir(&self.dir("cur"));
+                fsync_dir(&self.dir("cur"))?;
                 continue;
             }
             let dst = self.dir("new").join(
@@ -375,8 +389,8 @@ impl Spool {
             meta.lease_until = 0;
             meta.next_attempt = 0;
             fs::rename(&path, &dst)?;
-            fsync_dir(&self.dir("cur"));
-            fsync_dir(&self.dir("new"));
+            fsync_dir(&self.dir("cur"))?;
+            fsync_dir(&self.dir("new"))?;
         }
         Ok(())
     }
@@ -417,14 +431,56 @@ impl Spool {
         {
             return Ok(None);
         }
+        // Corrupt/unparseable spool files must not silently stop the
+        // channel forever: move them to dead loudly and continue.
+        if let Ok(rd) = fs::read_dir(self.dir("new")) {
+            for ent in rd.flatten() {
+                let path = ent.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') || !name.ends_with(".json") {
+                    continue;
+                }
+                if Meta::parse(name).is_none() {
+                    eprintln!(
+                        "notify-spool: corrupt spool filename {name} moved to dead (not silently skipped)"
+                    );
+                    let dead = self.dir("dead").join(format!("corrupt-{name}"));
+                    let _ = fs::rename(&path, &dead);
+                    fsync_dir(&self.dir("new"))?;
+                    fsync_dir(&self.dir("dead"))?;
+                    self.bump_counter("rejected", 1);
+                }
+            }
+        }
         for (path, meta) in self.walk_files("new") {
             if meta.channel != channel {
                 continue;
             }
+            // Oldest-only: if the oldest message for this channel is in
+            // retry backoff, wait for it rather than delivering newer mail
+            // out of order.
             if meta.next_attempt > now_mono {
-                continue;
+                return Ok(None);
             }
-            let msg = self.read_message(&path)?;
+            let msg = match self.read_message(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!(
+                        "notify-spool: corrupt spool message {} moved to dead: {e}",
+                        path.display()
+                    );
+                    let dead = self
+                        .dir("dead")
+                        .join(format!("corrupt-{}", meta.filename()));
+                    let _ = fs::rename(&path, &dead);
+                    fsync_dir(&self.dir("new"))?;
+                    fsync_dir(&self.dir("dead"))?;
+                    self.bump_counter("rejected", 1);
+                    continue;
+                }
+            };
             // Critical never expires even if a malformed record somehow
             // carries expires_at; wall clock is compared only here.
             if msg.severity < crate::config::CRITICAL_SEVERITY
@@ -439,8 +495,8 @@ impl Spool {
                     .filename(),
                 );
                 fs::rename(&path, &expired)?;
-                fsync_dir(&self.dir("new"));
-                fsync_dir(&self.dir("expired"));
+                fsync_dir(&self.dir("new"))?;
+                fsync_dir(&self.dir("expired"))?;
                 self.bump_counter("expired", 1);
                 continue;
             }
@@ -452,12 +508,12 @@ impl Spool {
             let dst = self.dir("cur").join(claimed_meta.filename());
             if self.delivered_record(&meta.id).is_file() {
                 let _ = fs::remove_file(&path);
-                fsync_dir(&self.dir("new"));
+                fsync_dir(&self.dir("new"))?;
                 continue;
             }
             fs::rename(&path, &dst)?;
-            fsync_dir(&self.dir("new"));
-            fsync_dir(&self.dir("cur"));
+            fsync_dir(&self.dir("new"))?;
+            fsync_dir(&self.dir("cur"))?;
             return Ok(Some(Claimed {
                 path: dst,
                 message: msg,
@@ -493,9 +549,9 @@ impl Spool {
             fh.sync_all()?;
         }
         fs::rename(&tmp, &path)?;
-        fsync_dir(&self.dir("delivered"));
+        fsync_dir(&self.dir("delivered"))?;
         fs::remove_file(&claimed.path)?;
-        fsync_dir(&self.dir("cur"));
+        fsync_dir(&self.dir("cur"))?;
         Ok(())
     }
 
@@ -540,9 +596,35 @@ impl Spool {
         };
         let dst = self.dir(target_dir).join(new_meta.filename());
         fs::rename(&claimed.path, &dst)?;
-        fsync_dir(&self.dir("cur"));
-        fsync_dir(&self.dir(target_dir));
+        fsync_dir(&self.dir("cur"))?;
+        fsync_dir(&self.dir(target_dir))?;
         Ok(())
+    }
+
+    /// Has an earlier report for this dedup key / correlation group landed
+    /// in dead? If so a repeat must be delivered again instead of being
+    /// folded forever against a dead first report.
+    pub fn dead_for_message(&self, msg: &Message) -> bool {
+        let key = msg
+            .correlation_group
+            .as_ref()
+            .filter(|g| !g.is_empty())
+            .map(|g| format!("group:{g}"))
+            .unwrap_or_else(|| msg.dedup_key.clone());
+        for (path, _meta) in self.walk_files("dead") {
+            if let Ok(m) = self.read_message(&path) {
+                let other = m
+                    .correlation_group
+                    .as_ref()
+                    .filter(|g| !g.is_empty())
+                    .map(|g| format!("group:{g}"))
+                    .unwrap_or_else(|| m.dedup_key.clone());
+                if other == key {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn list_channels(&self) -> Vec<String> {
@@ -667,7 +749,7 @@ impl Spool {
             fh.sync_all()?;
         }
         fs::rename(&tmp, &dst)?;
-        fsync_dir(&self.dir("dead"));
+        fsync_dir(&self.dir("dead"))?;
         self.bump_counter("rejected", 1);
         Ok(())
     }

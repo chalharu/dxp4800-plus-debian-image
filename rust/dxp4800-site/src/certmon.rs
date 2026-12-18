@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 pub struct CertMonitor {
     pub id: String,
     pub app: String,
+    /// Optional site-param condition: only monitor when app.params/param
+    /// equals `equals` (e.g. LE cert only when tls_source=letsencrypt).
+    pub when_param: Option<String>,
+    pub equals: Option<String>,
     pub path: PathBuf,
 }
 
@@ -94,9 +98,31 @@ pub fn resolve_monitors(data: &Value, store: &ContractStore) -> Vec<CertMonitor>
             if !base_str.starts_with('/') || base_str.split('/').any(|p| p == "..") {
                 continue;
             }
+            let when_param = entry
+                .get("when_param")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let equals = entry
+                .get("equals")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if let Some(wp) = &when_param {
+                let actual = app
+                    .get("params")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(wp))
+                    .cloned()
+                    .or_else(|| defaults.get(wp).cloned());
+                let actual_s = actual.as_ref().and_then(Value::as_str).unwrap_or("");
+                if equals.as_deref() != Some(actual_s) {
+                    continue;
+                }
+            }
             out.push(CertMonitor {
                 id: id.to_string(),
                 app: name.to_string(),
+                when_param,
+                equals,
                 path: Path::new(&base_str).join(rel),
             });
         }
@@ -148,6 +174,15 @@ pub fn run_monitors(
     let mut notes: Vec<Value> = Vec::new();
     for monitor in resolve_monitors(data, store) {
         if !monitor.path.is_file() {
+            // A declared certificate monitor whose file is absent is loud
+            // (never a silent skip); conditional monitors are already
+            // filtered by when_param above.
+            errors.push(format!(
+                "cert monitor {} ({}): declared certificate path missing: {}",
+                monitor.id,
+                monitor.app,
+                monitor.path.display()
+            ));
             continue;
         }
         let Some((severity, expired)) = classify_file(openssl, &monitor.path)? else {
@@ -234,6 +269,88 @@ pub fn run_monitors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_declared_certificate_is_loud_and_conditional_monitor_skips() {
+        let dir = std::env::temp_dir().join(format!(
+            "dxp4800-certmon-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("dxp4800-demo.app.yaml"),
+            r#"contract_schema: 1
+app: demo
+model: service
+user: 1000
+network: {allow: [bridge], default: bridge}
+params:
+  - {name: state_host_path, type: string, default: /mnt/tank/state}
+  - {name: tls_source, type: string, default: site-ca, enum: [site-ca, letsencrypt]}
+cert_monitor:
+  - {id: state-cert, param: state_host_path, rel: cert.pem}
+  - {id: le-cert, param: state_host_path, rel: le.pem, when_param: tls_source, equals: letsencrypt}
+"#,
+        )
+        .unwrap();
+        let store = ContractStore::local(&dir);
+        let data = serde_json::json!({
+            "apps": [{
+                "name": "demo",
+                "image": format!("ghcr.io/chalharu/dxp4800-demo@sha256:{}", "a".repeat(64)),
+                "enabled": true
+            }]
+        });
+        let mut receipt = Map::new();
+        let errs = run_monitors(
+            &data,
+            &store,
+            "/nonexistent/notify-enqueue",
+            "openssl",
+            &mut receipt,
+        )
+        .unwrap();
+        assert_eq!(
+            errs.len(),
+            1,
+            "required missing cert must be loud: {errs:?}"
+        );
+        assert!(
+            errs[0].contains("state-cert") && errs[0].contains("missing"),
+            "{errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|e| e.contains("le-cert")),
+            "conditional monitor skipped: {errs:?}"
+        );
+        let data2 = serde_json::json!({
+            "apps": [{
+                "name": "demo",
+                "image": format!("ghcr.io/chalharu/dxp4800-demo@sha256:{}", "a".repeat(64)),
+                "enabled": true,
+                "params": {"tls_source": "letsencrypt"}
+            }]
+        });
+        let errs2 = run_monitors(
+            &data2,
+            &store,
+            "/nonexistent/notify-enqueue",
+            "openssl",
+            &mut receipt,
+        )
+        .unwrap();
+        assert_eq!(
+            errs2.len(),
+            2,
+            "enabled condition makes LE cert required/loud: {errs2:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn severity_rises_as_expiry_approaches() {

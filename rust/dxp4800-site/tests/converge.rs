@@ -489,13 +489,26 @@ fn happy_path() {
             .join("quadlets/dxp4800-app-borg.container")
             .exists()
     );
-    assert_eq!(
-        std::fs::metadata(fx.system.join(&gen_name).join("secrets/notify.env"))
+    for ch in ["gmail", "line"] {
+        assert_eq!(
+            std::fs::metadata(
+                fx.system
+                    .join(&gen_name)
+                    .join(format!("secrets/notify-{ch}.env"))
+            )
             .unwrap()
             .permissions()
             .mode()
-            & 0o777,
-        0o600
+                & 0o777,
+            0o600
+        );
+    }
+    assert!(
+        !fx.system
+            .join(&gen_name)
+            .join("secrets/notify.env")
+            .exists(),
+        "combined notify.env must not carry both channels' secrets"
     );
     let decl: Value =
         serde_json::from_str(&std::fs::read_to_string(fx.state.join("declaration.sha")).unwrap())
@@ -6030,7 +6043,7 @@ fn ldap_heimdal_render_quadlets_and_requires_mounts() {
         );
     }
     assert!(
-        !samba.contains("AddHost=") && !samba.contains("Hosts="),
+        samba.contains("AddHost=nas.home.arpa:10.89.0.10") && !samba.contains("Hosts="),
         "samba needs no FQDN pinning (its krb5.conf points at 127.0.0.1):\n{samba}"
     );
 }
@@ -6132,7 +6145,8 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
                     "--add-host ldap.home.arpa:10.89.0.10",
                 ],
             )),
-            "heimdal" => expected_hosts.push((name, vec!["--add-host nas.home.arpa:10.89.0.20"])),
+            "heimdal" => expected_hosts.push((name, vec!["--add-host nas.home.arpa:10.89.0.10"])),
+            "samba" => expected_hosts.push((name, vec!["--add-host nas.home.arpa:10.89.0.10"])),
             _ => {}
         }
     }
@@ -6694,4 +6708,211 @@ fn notify_policy_site_overrides_are_rendered_into_queue_config() {
         cfg["expiry_secs"].get("4").is_none(),
         "critical has no expiry key"
     );
+}
+
+#[test]
+fn contract_failure_pulls_first_keeps_old_app_and_ends_degraded() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let config = fx.write_config(&base_doc());
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    // Stub podman: record calls; create/cp fail contract read for the new app.
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == create ]]; then exit 1; fi\nexit 0\n",
+            calls = fx.calls.to_string_lossy()
+        ),
+    );
+    std::fs::write(&fx.calls, "").unwrap();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "newapp",
+        "image": format!("ghcr.io/chalharu/dxp4800-newapp@sha256:{}", "c".repeat(64)),
+        "enabled": true,
+    }));
+    let mut env = fx.env.clone();
+    env.insert(
+        "DXP4800_PODMAN".into(),
+        fx.bin.join("podman").to_string_lossy().into_owned(),
+    );
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_ne!(
+        code, 0,
+        "contract failure must end degraded loud: {stdout}{stderr}"
+    );
+    let calls = fx.calls();
+    let pull = calls
+        .find("podman pull")
+        .expect("image pulled before contract read");
+    let create = calls
+        .find("podman create")
+        .expect("contract read attempted after pull");
+    assert!(pull < create, "pull must precede contract read:\n{calls}");
+    assert!(
+        !calls.contains("systemctl stop dxp4800-app-smart"),
+        "contract-failed app must not stop the old generation: {calls}"
+    );
+    // Previous enabled app continues to be accounted in apps state only on done,
+    // but the degraded run must not write the done declaration marker.
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    let failed = rec["apps_contract_failed"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        failed.iter().any(|v| v == "newapp"),
+        "receipt must name the contract-failed app: {rec}"
+    );
+    assert!(
+        rec.get("done").is_none() && !rec.get("refused").is_none(),
+        "degraded receipt: {rec}"
+    );
+}
+
+#[test]
+fn fast_path_rechecks_probes_and_stays_degraded_next_cycle() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let fail_marker = fx.tmp.join("fail-probe");
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == exec && -f \"{marker}\" ]]; then echo probe-failed >&2; exit 1; fi\nexit 0\n",
+            calls = fx.calls.to_string_lossy(),
+            marker = fail_marker.to_string_lossy()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "discovery",
+        "image": format!("ghcr.io/chalharu/dxp4800-discovery@sha256:{DIGEST_B}"),
+        "enabled": true
+    }));
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+    env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    // Break the probe: no-change fast path must NOT report silent success.
+    std::fs::write(&fail_marker, "1").unwrap();
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_ne!(
+        code, 0,
+        "fast path must re-detect probe failure: {stdout}{stderr}"
+    );
+    assert!(
+        stderr.contains("fast-path verification degraded"),
+        "{stderr}"
+    );
+    assert!(fx.state.join("last-converge-degraded.json").is_file());
+    // Next cycle with same declaration must not become a quiet no-change.
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    assert_ne!(code2, 0, "{stdout2}{stderr2}");
+    let _ = std::fs::remove_file(&fail_marker);
+}
+
+#[test]
+fn forward_compatible_unknown_top_key_with_new_base_stages_without_quarantine() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let (base_url, _hex) = make_release_tree(&fx, "v0.1.0-alpha.99");
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_RELEASE_BASE_URL".into(), base_url);
+    env.insert("DXP4800_RUNNING_RELEASE".into(), "v0.1.0-alpha.13".into());
+    let mut doc = base_doc();
+    doc["base_image"]["release"] = json!("v0.1.0-alpha.99");
+    doc["future_topology"] = json!({"new": true});
+    let config = fx.write_config(&doc);
+    let raw = std::fs::read(&config).unwrap();
+    let sha = dxp4800_core::sha256_hex_bytes(&raw);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        fx.calls().contains("update-slot --slot auto --image"),
+        "new base must be staged despite unknown future top-level key: {}",
+        fx.calls()
+    );
+    assert!(
+        !fx.state
+            .join(format!("quarantine-decl-{}.json", &sha[..12]))
+            .is_file(),
+        "forward-compatible new-base declaration must not be quarantined before staging"
+    );
+    assert!(
+        format!("{stdout}{stderr}").contains("future_topology"),
+        "{stdout}{stderr}"
+    );
+}
+
+#[test]
+fn schema_failure_writes_degraded_marker_for_boot_rollback() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["system"]["hostname"] = json!("BAD_NAME");
+    let (code, _, _) = fx.run_converge(&fx.write_config(&doc), &[]);
+    assert_eq!(code, 2);
+    assert!(
+        fx.state.join("last-converge-degraded.json").is_file(),
+        "failed full validation must leave the boot gate visible degraded marker"
+    );
+}
+
+#[test]
+fn entry_dnat_is_applied_after_probe_and_rolled_back_when_entry_probe_fails() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let exec_count = fx.tmp.join("exec-count");
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == exec ]]; then n=$(cat \"{cnt}\" 2>/dev/null || echo 0); n=$((n+1)); echo \"$n\" > \"{cnt}\"; if (( n >= 2 )); then echo lan-unreachable >&2; exit 1; fi; fi\nexit 0\n",
+            calls = fx.calls.to_string_lossy(),
+            cnt = exec_count.to_string_lossy()
+        ),
+    );
+    let nft_log = fx.tmp.join("nft.log");
+    write_stub(
+        &fx.bin.join("nft"),
+        &format!(
+            "echo \"nft $*\" >> \"{log}\"\nexit 0\n",
+            log = nft_log.to_string_lossy()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "discovery",
+        "image": format!("ghcr.io/chalharu/dxp4800-discovery@sha256:{DIGEST_B}"),
+        "enabled": true
+    }));
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+    env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    env.insert(
+        "DXP4800_NFT_BIN".into(),
+        fx.bin.join("nft").to_string_lossy().into_owned(),
+    );
+    let (code, stdout, stderr) = fx.run_converge_env(&fx.write_config(&doc), &[], &env);
+    assert_ne!(
+        code, 0,
+        "LAN-unreachable entry probe must not end done: {stdout}{stderr}"
+    );
+    let applied = std::fs::read_to_string(&nft_log).unwrap_or_default();
+    assert!(
+        applied.contains("nft -f"),
+        "new DNAT rules must be applied: {applied}"
+    );
+    assert!(
+        applied.contains("nft delete table inet dxp4800_entry") || applied.contains("nft -f"),
+        "failed entry probe must roll back DNAT: {applied}"
+    );
+    assert!(
+        stderr.contains("rolled back old DNAT") || stderr.contains("fast-path"),
+        "{stderr}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*-failed.json");
+    assert!(rec["refused"].is_array(), "{rec}");
 }

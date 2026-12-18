@@ -39,7 +39,13 @@ fn main() {
             _ => usage(),
         }
     }
-    let config = QueueConfig::load(&config_path);
+    let config = match QueueConfig::load(&config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("notify-core: {e}");
+            std::process::exit(2);
+        }
+    };
     match mode.as_str() {
         "metrics" => {
             let spool = Spool::new_with_limits(
@@ -65,7 +71,13 @@ fn main() {
                 },
             )
             .expect("spool");
-            let routing = dxp4800_queue::Routing::load(&routing);
+            let routing = match dxp4800_queue::Routing::try_load(&routing) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("notify-core: {e}");
+                    std::process::exit(2);
+                }
+            };
             let channels: Vec<String> = match &only_channel {
                 Some(c) => vec![c.clone()],
                 None => {
@@ -106,12 +118,20 @@ fn main() {
                             }
                             child.wait()
                         });
-                    let ok = output.map(|s| s.success()).unwrap_or(false);
+                    let (ok, permanent) = match output {
+                        Ok(s) if s.success() => (true, false),
+                        Ok(s) => {
+                            // Plugin contract: exit 2 = permanent/config
+                            // failure (critical may dead-letter); exit 1 =
+                            // transient retry.
+                            (false, s.code() == Some(2))
+                        }
+                        Err(_) => (false, false),
+                    };
                     if ok {
                         let _ = spool.ack(&claimed);
                     } else {
                         any_failed = true;
-                        let permanent = false;
                         let _ = spool.fail(&claimed, permanent, 8, monotonic_now(), 30);
                     }
                 }
@@ -119,7 +139,14 @@ fn main() {
             std::process::exit(if any_failed { 1 } else { 0 });
         }
         _ => {
-            let mut core = Core::with_config(&spool_dir, &routing, &uid_sources, config);
+            let mut core =
+                match Core::with_config_checked(&spool_dir, &routing, &uid_sources, config) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("notify-core: {e}");
+                        std::process::exit(2);
+                    }
+                };
             if let Err(e) = serve(&mut core, &socket) {
                 eprintln!("notify-core: {e}");
                 std::process::exit(1);

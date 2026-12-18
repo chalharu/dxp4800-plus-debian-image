@@ -152,6 +152,18 @@ impl Core {
         uid_sources_path: &Path,
         config: QueueConfig,
     ) -> Self {
+        Self::with_config_checked(spool_root, routing_path, uid_sources_path, config)
+            .expect("queue core init")
+    }
+
+    /// Fallible constructor: malformed routing / a declared dedup window
+    /// that cannot be applied is loud, never fail-open.
+    pub fn with_config_checked(
+        spool_root: &Path,
+        routing_path: &Path,
+        uid_sources_path: &Path,
+        config: QueueConfig,
+    ) -> Result<Self, String> {
         let spool = Spool::new_with_limits(
             spool_root,
             SpoolLimits {
@@ -159,18 +171,23 @@ impl Core {
                 max_bytes: config.spool_max_bytes.max(1),
             },
         )
-        .expect("spool init");
+        .map_err(|e| format!("spool init failed: {e}"))?;
         let dedup_path = spool.dir("state").join("dedup.json");
-        Self {
-            dedup: DedupEngine::load(&dedup_path),
+        let routing = Routing::try_load(routing_path)?;
+        let mut dedup = DedupEngine::load(&dedup_path);
+        // The generated routing file carries the declared dedup window;
+        // apply it instead of silently ignoring the declaration.
+        dedup.set_window_secs(routing.window_secs)?;
+        Ok(Self {
+            dedup,
             dedup_path,
-            routing: Routing::load(routing_path),
+            routing,
             uid_sources: load_uid_sources(uid_sources_path),
             spool,
             config,
             limiter: RateLimiter::default(),
             boot: boot_id(),
-        }
+        })
     }
 
     fn reject(&mut self, message: &str) -> Value {
@@ -199,8 +216,15 @@ impl Core {
         let schema = value.get("schema_version").and_then(Value::as_u64);
         if schema != Some(SPOOL_SCHEMA as u64) {
             let hint = value.get("id").and_then(Value::as_str).unwrap_or("");
-            let _ = self.spool.record_dead_raw(hint, raw.as_bytes());
-            return json!({"ack": true, "dead": true, "error": "schema_version mismatch"});
+            // Ack only after the dead record is durably persisted; a failed
+            // dead write must be loud and must not acknowledge.
+            return match self.spool.record_dead_raw(hint, raw.as_bytes()) {
+                Ok(()) => json!({"ack": true, "dead": true, "error": "schema_version mismatch"}),
+                Err(e) => json!({
+                    "ack": false,
+                    "error": format!("schema mismatch dead record failed: {e}")
+                }),
+            };
         }
         let mut msg: Message = match serde_json::from_value(value) {
             Ok(m) => m,
@@ -213,7 +237,11 @@ impl Core {
             return self.reject("unsafe id");
         }
         // Source is derived from SO_PEERCRED, never trusted from payload.
-        let uid = uid.unwrap_or(0);
+        // If peer credentials are unavailable we must NOT default to root
+        // (that would let an unauthenticated producer spoof uid 0).
+        let Some(uid) = uid else {
+            return self.reject("SO_PEERCRED unavailable (refusing to attribute as root)");
+        };
         msg.source = self
             .uid_sources
             .get(&uid)
@@ -256,7 +284,22 @@ impl Core {
         // only after the spool copies are durable, so a full spool never
         // suppresses the retry of a notice that was never saved.
         let mut candidate = self.dedup.clone();
-        let decision = candidate.process(&msg, now_mono);
+        let mut decision = candidate.process(&msg, now_mono);
+        if matches!(decision, DedupDecision::Fold { .. }) && self.spool.dead_for_message(&msg) {
+            // First report landed in dead: do not fold repeats forever;
+            // deliver again carrying the folded count.
+            let folded = candidate.reopen(&msg, now_mono);
+            let key = msg
+                .correlation_group
+                .as_ref()
+                .filter(|g| !g.is_empty())
+                .map(|g| format!("group:{g}"))
+                .unwrap_or_else(|| msg.dedup_key.clone());
+            decision = DedupDecision::Deliver {
+                folded_previous: folded,
+                key,
+            };
+        }
         match decision {
             DedupDecision::Fold { folded, .. } => {
                 if let Err(e) = candidate.save(&self.dedup_path) {
@@ -298,16 +341,42 @@ impl Core {
 
     fn handle_stream(&mut self, mut stream: UnixStream) {
         let uid = peer_uid(&stream);
-        let mut buf = Vec::new();
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-        let _ = stream.read_to_end(&mut buf);
-        let raw = String::from_utf8_lossy(&buf);
-        if let Some(line) = raw.lines().find(|l| !l.trim().is_empty()) {
-            let r = self.handle_json(line, uid, monotonic_now(), wall_now());
-            let _ = stream.write_all(r.to_string().as_bytes());
-            let _ = stream.write_all(b"\n");
-            let _ = stream.flush();
+        // Newline-framed protocol: reply as soon as one JSON line arrives,
+        // never waiting for EOF (a producer that keeps the write side open
+        // used to deadlock until its ack timeout).
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.contains(&b'\n') || buf.len() > 1_048_576 {
+                        break;
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
         }
+        let raw = String::from_utf8_lossy(&buf);
+        let line = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        let r = if line.is_empty() {
+            self.reject("empty request")
+        } else if uid.is_none() {
+            json!({"ack": false, "error": "SO_PEERCRED unavailable (refusing ingress)"})
+        } else {
+            self.handle_json(line, uid, monotonic_now(), wall_now())
+        };
+        let _ = stream.write_all(r.to_string().as_bytes());
+        let _ = stream.write_all(b"\n");
+        let _ = stream.flush();
     }
 }
 

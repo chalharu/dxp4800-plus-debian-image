@@ -73,6 +73,18 @@ impl DedupEngine {
         self.window_secs.unwrap_or(DEFAULT_WINDOW_SECS)
     }
 
+    /// Honour a window declared in the generated routing file instead of
+    /// silently ignoring it.
+    pub fn set_window_secs(&mut self, secs: Option<u64>) -> Result<(), String> {
+        if let Some(w) = secs {
+            if w == 0 {
+                return Err("dedup window_secs must be positive".to_string());
+            }
+            self.window_secs = Some(w);
+        }
+        Ok(())
+    }
+
     fn key_for(msg: &Message) -> String {
         if let Some(g) = msg.correlation_group.as_ref().filter(|g| !g.is_empty()) {
             format!("group:{g}")
@@ -83,14 +95,42 @@ impl DedupEngine {
         }
     }
 
+    /// Re-open a dedup key whose earlier delivery landed in dead: the
+    /// next report is delivered again (carrying the folded count), never
+    /// folded forever against a dead first report.
+    pub fn reopen(&mut self, msg: &Message, now: u64) -> u64 {
+        let key = Self::key_for(msg);
+        let folded = self.entries.remove(&key).map(|e| e.folded).unwrap_or(0);
+        self.entries.insert(
+            key,
+            Entry {
+                suppressed_until: now.saturating_add(self.window_secs()),
+                max_severity: msg.severity,
+                folded: 0,
+                targets: msg.targets.clone(),
+                first_seen: now,
+            },
+        );
+        folded
+    }
+
     pub fn process(&mut self, msg: &Message, now: u64) -> DedupDecision {
         let key = Self::key_for(msg);
         // clear re-arms by state recovery (primary), not by time window.
+        // The folded count accumulated before the clear is carried into
+        // the clear delivery summary — never lost.
         if msg.event_kind.as_deref() == Some("clear") {
-            self.entries.remove(&msg.dedup_key);
-            self.entries.remove(&key);
+            let folded_previous = self.entries.remove(&key).map(|e| e.folded).unwrap_or(0)
+                + if key != msg.dedup_key {
+                    self.entries
+                        .remove(&msg.dedup_key)
+                        .map(|e| e.folded)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
             return DedupDecision::Deliver {
-                folded_previous: 0,
+                folded_previous,
                 key,
             };
         }

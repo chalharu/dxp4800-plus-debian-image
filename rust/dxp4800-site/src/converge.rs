@@ -27,6 +27,7 @@ pub const REJECTED_BASE_FILE: &str = "rejected-base.json";
 pub const MOUNTPOINTS_APPLIED_FILE: &str = "mountpoints-applied.json";
 pub const TZ_REZONE_PENDING_FILE: &str = "tz-rezone-pending.json";
 pub const NTLM_NOTIFY_FAILED_FILE: &str = "ntlm-notify-failed.json";
+pub const DEGRADED_MARKER_FILE: &str = "last-converge-degraded.json";
 
 pub const TZ_STATIC_WALLCLOCK_TIMERS: &[&str] = &[
     "zfs-snapshot-hourly.timer",
@@ -373,6 +374,44 @@ pub fn norm_release(value: Option<&str>) -> Option<String> {
 }
 
 pub fn notify_summary(paths: &Paths, subject: &str, body: &str) -> String {
+    // Primary: notification queue via notify-enqueue (durable ack, dedup).
+    // Legacy notify-send remains a fallback for fixtures/upgrades.
+    let enqueue = if allow_env() {
+        std::env::var("DXP4800_NOTIFY_ENQUEUE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/usr/libexec/dxp4800/notify-enqueue".to_string())
+    } else {
+        "/usr/libexec/dxp4800/notify-enqueue".to_string()
+    };
+    if Path::new(&enqueue).is_file() {
+        let out = std::process::Command::new(&enqueue)
+            .args([
+                "--socket",
+                &format!("{}/dxp4800/notify.sock", paths.run_dir.display()),
+                "--subject",
+                subject,
+                "--body",
+                body,
+                "--severity",
+                "3",
+                "--dedup-key",
+            ])
+            .arg(format!("converge:{subject}"))
+            .args(["--correlation-group", "converge", "--ack-timeout", "30"])
+            .output();
+        return match out {
+            Err(e) => format!("notify FAILED ({e}; recorded, converge unaffected)"),
+            Ok(o) if o.status.success() => "notify queued (durable ack)".to_string(),
+            Ok(o) => format!(
+                "notify FAILED (exit {}; recorded, converge unaffected)",
+                o.status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string())
+            ),
+        };
+    }
     if paths.notify_send.is_empty() || !Path::new(&paths.notify_send).is_file() {
         return "notify skipped (no sender configured)".to_string();
     }
@@ -681,9 +720,109 @@ fn converge(
         }
     };
     let raw_sha_for_quarantine = dxp4800_core::sha256_hex_bytes(&raw);
+    // Pull new/changed app images BEFORE contract resolution/render. The
+    // contract is read from the digest-pinned image with `--pull=never`;
+    // resolving first would deadlock every new digest (contract failure
+    // removes the app from the pull set forever). Network changes defer
+    // the pull to phase_zero (after networkd restart) and keep the image
+    // contract resolution failure loud/degraded until the next converge.
+    let mut prepulled_names: Vec<String> = Vec::new();
+    if !dry_run
+        && data.get("pause") != Some(&Value::Bool(true))
+        && !paths.run_dir.join(PAUSE_FILE).exists()
+        && let Ok(net_files) = crate::generate::gen_network(&data)
+    {
+        {
+            let cur_snap = current_generation(paths)
+                .map(|g| snapshot_generation(&g))
+                .unwrap_or_default();
+            let network_changed = net_files
+                .iter()
+                .any(|(k, (v, _))| cur_snap.get(k).map(Vec::as_slice) != Some(v.as_slice()));
+            if !network_changed && let Some(list) = data.get("apps").and_then(Value::as_array) {
+                let mut prev_images: BTreeMap<String, String> = BTreeMap::new();
+                if let Some(m) = read_state(paths, APPS_FILE)
+                    .as_ref()
+                    .and_then(|v| v.get("images"))
+                    .and_then(Value::as_object)
+                {
+                    for (k, v) in m {
+                        if let Some(s) = v.as_str() {
+                            prev_images.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+                let mut prepulled: Vec<Value> = Vec::new();
+                for app in list {
+                    if app.get("enabled") != Some(&Value::Bool(true)) {
+                        continue;
+                    }
+                    let Some(name) = app.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(image) = app.get("image").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if prev_images.get(name).map(String::as_str) == Some(image) {
+                        continue;
+                    }
+                    match std::process::Command::new(&paths.podman)
+                        .args(["pull", image])
+                        .output()
+                    {
+                        Ok(o) if o.status.success() => {
+                            prepulled.push(Value::String(name.to_string()));
+                            prepulled_names.push(name.to_string());
+                        }
+                        Ok(o) => {
+                            let detail = String::from_utf8_lossy(&o.stderr)
+                                .trim()
+                                .chars()
+                                .take(200)
+                                .collect::<String>();
+                            let msg = format!("app {name}: pre-pull failed ({detail})");
+                            log(&msg);
+                        }
+                        Err(e) => {
+                            log(&format!("app {name}: pre-pull failed ({e})"));
+                        }
+                    }
+                }
+                if !prepulled.is_empty() {
+                    receipt.insert("apps_prepulled".to_string(), Value::Array(prepulled));
+                }
+            }
+        }
+    }
     let contract_store = crate::app_contract::ContractStore::default();
-    let (schema_errors, initial_app_errors) =
+    let (mut schema_errors, initial_app_errors) =
         crate::schema::validate_for_converge_with_store(&data, &contract_store);
+    // Forward-compatible schema evolution (C-case): a future declaration
+    // carrying unknown top-level keys must still be allowed to stage a
+    // newer Base image. Old Base does not apply the unknown keys; it
+    // raises a loud warning, preserves them verbatim, and proceeds to the
+    // base deployment (the new Base performs full validation). Without a
+    // pending newer Base the unknown key stays a fail-closed error, and
+    // the declaration generation is quarantined.
+    let unknown_top = crate::schema::unknown_top_level_keys(&data);
+    if !unknown_top.is_empty() {
+        let want_rel = data
+            .pointer("/base_image/release")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let running_rel = running_release(paths);
+        let newer_base = norm_release(Some(want_rel)) != norm_release(running_rel.as_deref());
+        if newer_base {
+            schema_errors.retain(|e| !e.starts_with("top level: unknown key"));
+            for k in &unknown_top {
+                let n = format!(
+                    "WARNING: declaration carries unknown top-level key {k:?} (preserved, not applied by this Base; staging declared base {want_rel} for full validation on the new Base)"
+                );
+                log(&n);
+                note(receipt, &n);
+            }
+        }
+    }
     if !schema_errors.is_empty() {
         for item in &schema_errors {
             err(&format!("schema: {item}"));
@@ -692,6 +831,27 @@ fn converge(
         if dry_run {
             return 2;
         }
+        // Boot gate must see this as a degraded generation (never bless a
+        // slot whose full validation failed; counted boot rollback).
+        write_state(
+            paths,
+            DEGRADED_MARKER_FILE,
+            &json_obj_owned(&[
+                (
+                    "reason".to_string(),
+                    Value::String("full declaration validation failed".to_string()),
+                ),
+                (
+                    "errors".to_string(),
+                    Value::Array(
+                        schema_errors
+                            .iter()
+                            .map(|e| Value::String(e.clone()))
+                            .collect(),
+                    ),
+                ),
+            ]),
+        );
         // Quarantine this declaration generation so fetch never re-stages
         // the same rejected snapshot until the declaration changes.
         if !raw_sha_for_quarantine.is_empty() {
@@ -1214,7 +1374,7 @@ fn converge(
             }
         }
     }
-    let mut want_enabled: Vec<String> = data
+    let want_enabled: Vec<String> = data
         .get("apps")
         .and_then(Value::as_array)
         .map(|l| {
@@ -1224,7 +1384,7 @@ fn converge(
                 .collect()
         })
         .unwrap_or_default();
-    let mut want_images: BTreeMap<String, String> = data
+    let want_images: BTreeMap<String, String> = data
         .get("apps")
         .and_then(Value::as_array)
         .map(|l| {
@@ -1249,7 +1409,7 @@ fn converge(
                 .collect()
         })
         .unwrap_or_default();
-    let mut stopped: Vec<String> = apps_prev
+    let stopped: Vec<String> = apps_prev
         .iter()
         .filter(|n| !want_enabled.contains(n) && long_running.contains(n.as_str()))
         .cloned()
@@ -1292,6 +1452,10 @@ fn converge(
             "base {want_release}: gate fallback / counted rollback — declaration generation quarantined (no silent success)"
         ));
     }
+    // Per-app contract failures are loud for that app only: keep the app in
+    // the enabled/pull/done accounting, never stop the running old
+    // generation, and let unrelated apps continue converging. The run ends
+    // degraded because app_errors is non-empty.
     let failed_apps: std::collections::HashSet<String> = app_errors
         .iter()
         .filter_map(|e| {
@@ -1301,14 +1465,15 @@ fn converge(
         })
         .collect();
     if !failed_apps.is_empty() {
-        want_enabled.retain(|n| !failed_apps.contains(n));
-        for n in &failed_apps {
-            want_images.remove(n);
-            if apps_prev.contains(n) && !stopped.contains(n) {
-                stopped.push(n.clone());
-            }
-        }
-        stopped.sort();
+        receipt.insert(
+            "apps_contract_failed".to_string(),
+            Value::Array(
+                failed_apps
+                    .iter()
+                    .map(|n| Value::String(n.clone()))
+                    .collect(),
+            ),
+        );
     }
     let fingerprint = crate::generate::generation_fingerprint(&files);
     receipt.insert(
@@ -1436,6 +1601,7 @@ fn converge(
         &files,
         &fingerprint,
         &app_errors,
+        &prepulled_names,
     )
 }
 
@@ -1475,6 +1641,7 @@ fn converge_apply(
     files: &crate::generate::GenFiles,
     fingerprint: &str,
     app_errors: &[String],
+    pre_pulled: &[String],
 ) -> i32 {
     let allow_env = allow_env();
     let tz_etc_link: PathBuf = if allow_env {
@@ -1510,6 +1677,11 @@ fn converge_apply(
             if let Some(Value::Array(r)) = receipt.get_mut("refused") {
                 r.push(Value::String($note.to_string()));
             }
+            write_state(
+                paths,
+                DEGRADED_MARKER_FILE,
+                &json_obj_owned(&[("reason".to_string(), Value::String($note.to_string()))]),
+            );
             let body = dxp4800_core::json_sorted_compact(&Value::Object(receipt.clone()));
             receipt.insert(
                 "notify".to_string(),
@@ -1546,6 +1718,7 @@ fn converge_apply(
         .iter()
         .any(|o| o.active)
         && paths.state_dir.join(NTLM_NOTIFY_FAILED_FILE).is_file();
+    let last_degraded = paths.state_dir.join(DEGRADED_MARKER_FILE).is_file();
     if last_decl_sha.as_deref() == Some(yaml_sha)
         && changed.is_empty()
         && base_action == "none"
@@ -1553,6 +1726,7 @@ fn converge_apply(
         && apps_start_long.is_empty()
         && pull_set.is_empty()
         && !ntlm_resend_due
+        && !last_degraded
         && app_errors.is_empty()
     {
         // Review6 item-1: a post-reboot missing bake (cleared_hold) must
@@ -1816,6 +1990,88 @@ fn converge_apply(
                     "dxp4800 converge failed (stale mount)"
                 );
             }
+            // Fast path is not "is-active only": re-run mount/ownership/
+            // held readback and real ready probes every cycle, plus
+            // certificate monitoring, and end degraded if any re-detect.
+            let quiescent_errors =
+                crate::lifecycle::verify_quiescent(paths, data, &paths.user_persist, want_enabled);
+            if !quiescent_errors.is_empty() {
+                write_state(
+                    paths,
+                    DEGRADED_MARKER_FILE,
+                    &json_obj_owned(&[
+                        (
+                            "reason".to_string(),
+                            Value::String("fast-path quiescent verification failed".to_string()),
+                        ),
+                        (
+                            "errors".to_string(),
+                            Value::Array(
+                                quiescent_errors
+                                    .iter()
+                                    .map(|e| Value::String(e.clone()))
+                                    .collect(),
+                            ),
+                        ),
+                    ]),
+                );
+                fail!(
+                    &format!(
+                        "fast-path verification degraded: {}",
+                        quiescent_errors.join("; ")
+                    ),
+                    "dxp4800 converge degraded (fast path)"
+                );
+            }
+            let notify_enqueue = if allow_env {
+                std::env::var("DXP4800_NOTIFY_ENQUEUE")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "/usr/libexec/dxp4800/notify-enqueue".to_string())
+            } else {
+                "/usr/libexec/dxp4800/notify-enqueue".to_string()
+            };
+            let openssl = if allow_env {
+                std::env::var("DXP4800_OPENSSL")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "openssl".to_string())
+            } else {
+                "openssl".to_string()
+            };
+            let store = crate::app_contract::ContractStore::default();
+            match crate::certmon::run_monitors(data, &store, &notify_enqueue, &openssl, receipt) {
+                Ok(errs) if !errs.is_empty() => {
+                    write_state(
+                        paths,
+                        DEGRADED_MARKER_FILE,
+                        &json_obj_owned(&[(
+                            "reason".to_string(),
+                            Value::String("fast-path certificate monitor failed".to_string()),
+                        )]),
+                    );
+                    fail!(
+                        &format!(
+                            "fast-path certificate monitor degraded: {}",
+                            errs.join("; ")
+                        ),
+                        "dxp4800 converge degraded (cert monitor)"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    write_state(
+                        paths,
+                        DEGRADED_MARKER_FILE,
+                        &json_obj_owned(&[(
+                            "reason".to_string(),
+                            Value::String("fast-path certificate monitor failed".to_string()),
+                        )]),
+                    );
+                    fail!(&e, "dxp4800 converge failed (certificate monitor)");
+                }
+            }
+            let _ = std::fs::remove_file(paths.state_dir.join(DEGRADED_MARKER_FILE));
             log("no-change converge (declaration already applied)");
             if pending_cleared && let Some(cur_gen) = current_generation(paths) {
                 let base = cur_gen
@@ -1892,6 +2148,7 @@ fn converge_apply(
         files,
         fingerprint,
         app_errors,
+        pre_pulled,
     )
 }
 

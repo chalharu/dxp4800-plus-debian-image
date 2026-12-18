@@ -372,12 +372,25 @@ if [[ -z "${GEN_DIR}" ]]; then
                     SOPS_AGE_KEY_FILE="${PERSIST}/user-persist/secrets/age-key.txt" \
                     "${sops_bin}" --output-type dotenv -d \
                     "${PERSIST}/user-persist/secrets/notify.sops.yaml" \
-                    > "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null; then
-                chmod 600 "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null || true
-                mv -f "${RUN}/dxp4800/secrets/notify.env.tmp" \
-                    "${RUN}/dxp4800/secrets/notify.env" 2>/dev/null || true
+                    > "${RUN}/dxp4800/secrets/notify-env.tmp" 2>/dev/null; then
+                # Split per-channel so no file carries both channels'
+                # secrets (channel plugins read only their own file).
+                : > "${RUN}/dxp4800/secrets/notify-gmail.env.tmp"
+                : > "${RUN}/dxp4800/secrets/notify-line.env.tmp"
+                while IFS= read -r _line || [[ -n "${_line}" ]]; do
+                    case "${_line}" in
+                        REPORT_EMAIL_*|GMAIL_*) printf '%s\n' "${_line}" >> "${RUN}/dxp4800/secrets/notify-gmail.env.tmp" ;;
+                        LINE_*) printf '%s\n' "${_line}" >> "${RUN}/dxp4800/secrets/notify-line.env.tmp" ;;
+                    esac
+                done < "${RUN}/dxp4800/secrets/notify-env.tmp"
+                rm -f "${RUN}/dxp4800/secrets/notify-env.tmp" 2>/dev/null || true
+                for ch in gmail line; do
+                    chmod 600 "${RUN}/dxp4800/secrets/notify-${ch}.env.tmp" 2>/dev/null || true
+                    mv -f "${RUN}/dxp4800/secrets/notify-${ch}.env.tmp" \
+                        "${RUN}/dxp4800/secrets/notify-${ch}.env" 2>/dev/null || true
+                done
             else
-                rm -f "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null || true
+                rm -f "${RUN}/dxp4800/secrets/notify-env.tmp" 2>/dev/null || true
             fi
         fi
     fi

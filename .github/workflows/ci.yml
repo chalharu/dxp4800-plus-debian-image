@@ -95,6 +95,20 @@ jobs:
         run: |
           gh extension install github/gh-actions-lock
           gh actions-lock --no-fix
+      - name: Install Lean 4 (proof verification)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.elan/bin" >> "${GITHUB_PATH}"
+      - name: Lean proofs
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.elan/bin:$PATH"
+          lean --version
+          for f in proofs/alpha16/*.lean; do
+            echo "== lean ${f}"
+            lean "${f}"
+          done
       - name: Install linters
         run: |
           sudo apt-get update

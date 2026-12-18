@@ -18,6 +18,8 @@
 DRY_RUN=0
 if [ "${1:-}" = "--dry-run" ]; then DRY_RUN=1; fi
 
+ENQUEUE="${DXP4800_NOTIFY_ENQUEUE:-/usr/libexec/dxp4800/notify-enqueue}"
+SOCKET="${DXP4800_NOTIFY_SOCKET:-/run/dxp4800/notify.sock}"
 SENDER="${DXP4800_NOTIFY_SEND:-/usr/libexec/dxp4800/notify-send}"
 SPOOL_DIR="${DXP4800_SPOOL_DIR:-/persist/dxp4800-notify/zed-spool}"
 
@@ -45,7 +47,18 @@ for spool in "${SPOOL_DIR}"/*.spool; do
         rm -f "${body_file}" 2>/dev/null
         continue
     fi
-    if "${SENDER}" queue --subject "${subject}" --body-file "${body_file}" --tag "${tag:-zedlet}" >/dev/null 2>&1; then
+    _ok=0
+    if [ -x "${ENQUEUE}" ]; then
+        _dedup="zed:$(printf '%s' "${subject}" | tr -c 'A-Za-z0-9-_.' '_')"
+        if "${ENQUEUE}" --socket "${SOCKET}" --subject "${subject}" \
+            --body-file "${body_file}" --severity 3 --dedup-key "${_dedup}" \
+            --ack-timeout 30 >/dev/null 2>&1; then
+            _ok=1
+        fi
+    elif "${SENDER}" queue --subject "${subject}" --body-file "${body_file}" --tag "${tag:-zedlet}" >/dev/null 2>&1; then
+        _ok=1
+    fi
+    if [ "${_ok}" -eq 1 ]; then
         rm -f "${spool}" "${body_file}" 2>/dev/null
         replayed=$((replayed + 1))
     else

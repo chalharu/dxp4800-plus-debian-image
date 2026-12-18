@@ -648,9 +648,9 @@ echo "PASS: hostname converged (qemu-gitops1)"
 ssh_root "getent passwd gitopsadmin" >/dev/null \
     || { echo "FAIL: userdb record invisible to nss (getent)" >&2; exit 1; }
 echo "PASS: userdb record visible via nss (getent passwd)"
-ssh_root "test -f /run/dxp4800/secrets/notify.env" \
+ssh_root "test -f /run/dxp4800/secrets/notify-gmail.env && test -f /run/dxp4800/secrets/notify-line.env" \
     || { echo "FAIL: converged notify secret missing in guest" >&2; exit 1; }
-ssh_root "test \"\$(stat -c %a /run/dxp4800/secrets/notify.env)\" = 600" \
+ssh_root "test \"\$(stat -c %a /run/dxp4800/secrets/notify-gmail.env)\" = 600 && test \"\$(stat -c %a /run/dxp4800/secrets/notify-line.env)\" = 600" \
     || { echo "FAIL: notify secret not 0600 in guest" >&2; exit 1; }
 echo "PASS: secrets materialized 0600 from the generation"
 ssh_root "systemctl is-active dxp4800-site-converge.path" >/dev/null \

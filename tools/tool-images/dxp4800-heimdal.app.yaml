@@ -145,7 +145,11 @@ secrets:
   required: true
 requires_mounts_for: [state_host_path, keytab_host_dir, ca_host_dir]
 quadlet:
-  add_hosts_from: [server_fqdn]
+  # The KDC's ldaps bind uses server_fqdn with hostname verification:
+  # point it at the dependency directory's stable entry VIP (internal
+  # DNAT), never at this app's own VIP.
+  add_hosts:
+    - {param: server_fqdn, app: ldap}
 requires_match:
   - {app: ldap, param: realm}
   - {app: ldap, param: suffix}
@@ -161,6 +165,11 @@ entry:
   vip: 10.89.0.20
   ip_octet: 20
   switch: single-writer
+  drain:
+    grace_secs: 300
+    max_grace_secs: 900
+    overrun: abort
+    overrun_allowed: [abort, force]
   ports:
     - {proto: tcp, port: 88, scope: lan}
     - {proto: udp, port: 88, scope: lan}
@@ -169,5 +178,7 @@ entry:
     host_param: server_fqdn
     port: 88
     command: >-
-      KRB5CCNAME=/tmp/dxp4800-probe.ccache kinit -k -t /keytab/nas.keytab
-      'cifs/{server_fqdn}@{realm}' >/dev/null 2>&1
+      printf '[libdefaults]\n default_realm = {realm}\n[realms]\n {realm} = {{ kdc = {host}:{port} }}\n'
+      > /tmp/dxp4800-probe-krb5.conf &&
+      KRB5_CONFIG=/tmp/dxp4800-probe-krb5.conf KRB5CCNAME=/tmp/dxp4800-probe.ccache
+      kinit -k -t /keytab/nas.keytab 'cifs/{server_fqdn}@{realm}' >/dev/null 2>&1

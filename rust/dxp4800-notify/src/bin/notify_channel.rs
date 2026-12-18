@@ -11,18 +11,21 @@ fn usage() -> ! {
 
 fn main() {
     let mut channel = String::new();
-    let mut secrets = PathBuf::from("/run/dxp4800/secrets/notify.env");
+    let mut secrets: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--channel" => channel = args.next().unwrap_or_else(|| usage()),
-            "--secrets" => secrets = PathBuf::from(args.next().unwrap_or_else(|| usage())),
+            "--secrets" => secrets = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
             _ => usage(),
         }
     }
     if channel != "gmail" && channel != "line" {
         usage();
     }
+    // Each channel reads only its own secret file (never a combined env).
+    let secrets = secrets
+        .unwrap_or_else(|| PathBuf::from(format!("/run/dxp4800/secrets/notify-{channel}.env")));
     let mut raw = String::new();
     if std::io::stdin().read_to_string(&mut raw).is_err() {
         std::process::exit(1);
@@ -37,10 +40,34 @@ fn main() {
     let conf = match dxp4800_notify::load_config(&secrets) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("notify-channel: {e}");
-            std::process::exit(1);
+            eprintln!("notify-channel: permanent config error: {e}");
+            std::process::exit(2);
         }
     };
+    let required: &[&str] = if channel == "gmail" {
+        &[
+            "REPORT_EMAIL_FROM",
+            "REPORT_EMAIL_TO",
+            "GMAIL_CLIENT_ID",
+            "GMAIL_CLIENT_SECRET",
+            "GMAIL_REFRESH_TOKEN",
+        ]
+    } else {
+        &["LINE_CHANNEL_TOKEN", "LINE_NOTIFY_ID"]
+    };
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|k| conf.get(*k).is_none_or(|v| v.is_empty()))
+        .collect();
+    if !missing.is_empty() {
+        eprintln!(
+            "notify-channel {channel}: permanent config error: missing/empty {} in {}",
+            missing.join(", "),
+            secrets.display()
+        );
+        std::process::exit(2);
+    }
     let subject = msg
         .get("subject")
         .and_then(|v| v.as_str())

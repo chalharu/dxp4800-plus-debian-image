@@ -74,3 +74,14 @@ secrets:
 environment_file: /run/dxp4800/secrets/iscsi.env
 host_paths: []
 required_datasets: [tank/k8s]
+
+entry:
+  vip: 10.89.0.41
+  ip_octet: 41
+  switch: none
+  ports: []
+  drain:
+    grace_secs: 300
+    max_grace_secs: 900
+    overrun: abort
+    overrun_allowed: [abort]

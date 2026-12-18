@@ -607,6 +607,7 @@ pub(super) fn phase_zero(
     files: &crate::generate::GenFiles,
     fingerprint: &str,
     app_errors: &[String],
+    pre_pulled: &[String],
 ) -> i32 {
     macro_rules! fail {
         ($note:expr, $subject:expr) => {{
@@ -614,6 +615,11 @@ pub(super) fn phase_zero(
             if let Some(Value::Array(r)) = receipt.get_mut("refused") {
                 r.push(Value::String($note.to_string()));
             }
+            write_state(
+                paths,
+                crate::converge::DEGRADED_MARKER_FILE,
+                &json_obj_owned(&[("reason".to_string(), Value::String($note.to_string()))]),
+            );
             let body = dxp4800_core::json_sorted_compact(&Value::Object(receipt.clone()));
             receipt.insert(
                 "notify".to_string(),
@@ -668,6 +674,10 @@ pub(super) fn phase_zero(
     let mut effective_sha = yaml_sha.to_string();
     let mark_last_good = base_action == "none" || pending_cleared;
     meta.insert("mark_last_good".to_string(), Value::Bool(mark_last_good));
+    let old_entry_nft: Option<Vec<u8>> = current_generation(paths)
+        .map(|g| g.join("nftables/dxp4800-entry.nft"))
+        .filter(|p| p.is_file())
+        .and_then(|p| std::fs::read(&p).ok());
     let gen_dir = match write_generation(paths, files, &meta) {
         Ok(d) => d,
         Err(e) => {
@@ -1034,8 +1044,13 @@ pub(super) fn phase_zero(
     }
     receipt.insert("reboot_pending".to_string(), Value::Bool(reboot_pending));
     // --- phase 2: apps pull ---
-    let mut pulled: Vec<String> = Vec::new();
+    // Images already pulled in the pre-contract phase are not pulled twice;
+    // pulled list still records all successfully pulled apps.
+    let mut pulled: Vec<String> = pre_pulled.to_vec();
     for name in pull_set {
+        if pre_pulled.iter().any(|n| n == name) {
+            continue;
+        }
         let image = want_images.get(name).cloned().unwrap_or_default();
         match run_cmd(
             &[&paths.podman, "pull", &image],
@@ -1085,6 +1100,61 @@ pub(super) fn phase_zero(
         hook,
     ) {
         fail!(&e, "dxp4800 converge failed (services)");
+    }
+    // Entry DNAT runtime execution. Container-level probes already passed
+    // in phase_three; applying the new nftables rules is the DNAT switch.
+    // Then probe again through the real LAN entry; if that fails, restore
+    // the previous generation's rules (or clear) and end degraded.
+    let new_nft = gen_dir.join("nftables/dxp4800-entry.nft");
+    // Production always applies nft. Fixture runs (DXP4800_ALLOW_ENV=1)
+    // apply only when an explicit nft stub hook is supplied so hermetic
+    // tests never touch host netfilter rules.
+    let apply_entry = !allow_env()
+        || (allow_env()
+            && std::env::var("DXP4800_NFT_BIN")
+                .ok()
+                .is_some_and(|v| !v.is_empty()));
+    if apply_entry {
+        let old_tmp = paths.state_dir.join("entry-nft-old.nft");
+        let old_path: Option<PathBuf> = old_entry_nft.as_ref().map(|bytes| {
+            let _ = std::fs::write(&old_tmp, bytes);
+            old_tmp.clone()
+        });
+        if new_nft.is_file() {
+            if let Err(e) =
+                crate::entry::apply_entry_switch(&new_nft, old_path.as_deref(), true, "")
+            {
+                degraded_errors.push(e);
+            } else {
+                note(
+                    receipt,
+                    "entry DNAT rules applied after successful generation probe",
+                );
+                let entry_errors = crate::lifecycle::verify_quiescent(
+                    paths,
+                    data,
+                    &paths.user_persist,
+                    want_enabled,
+                );
+                if !entry_errors.is_empty() {
+                    // Probe through the entry failed (e.g. LAN unreachable):
+                    // roll back DNAT before reporting degraded terminal.
+                    if let Some(old) = old_path.as_deref() {
+                        let _ = crate::entry::apply_entry_switch(old, None, true, "");
+                    } else {
+                        let _ = crate::entry::clear_nft_table();
+                    }
+                    degraded_errors.push(format!(
+                        "entry probe failed after DNAT switch; rolled back old DNAT: {}",
+                        entry_errors.join("; ")
+                    ));
+                }
+            }
+        } else if old_path.is_some()
+            && let Err(e) = crate::entry::clear_nft_table()
+        {
+            degraded_errors.push(e);
+        }
     }
     // Certificate expiry monitoring (severity escalates near expiry; queue
     // dedup permits severity increases; unenqueueable warnings degrade loud).
@@ -1248,29 +1318,6 @@ pub(super) fn phase_zero(
             "dxp4800 converge failed (stale mount)"
         );
     }
-    write_state(
-        paths,
-        DECLARATION_FILE,
-        &json_obj_owned(&[("sha".to_string(), Value::String(yaml_sha.to_string()))]),
-    );
-    {
-        let mut apps_state = Map::new();
-        apps_state.insert(
-            "enabled".to_string(),
-            Value::Array(
-                want_enabled
-                    .iter()
-                    .map(|s| Value::String(s.clone()))
-                    .collect(),
-            ),
-        );
-        let mut images = Map::new();
-        for (k, v) in want_images {
-            images.insert(k.clone(), Value::String(v.clone()));
-        }
-        apps_state.insert("images".to_string(), Value::Object(images));
-        write_state(paths, APPS_FILE, &Value::Object(apps_state));
-    }
     // Contract-declared parameter opt-ins: explicit in every receipt and
     // announced once through the normal notify route when active.
     let optins_final = optin_posture(data);
@@ -1348,6 +1395,25 @@ pub(super) fn phase_zero(
         );
     }
     if !degraded_errors.is_empty() {
+        write_state(
+            paths,
+            crate::converge::DEGRADED_MARKER_FILE,
+            &json_obj_owned(&[
+                (
+                    "reason".to_string(),
+                    Value::String("converge ended degraded".to_string()),
+                ),
+                (
+                    "errors".to_string(),
+                    Value::Array(
+                        degraded_errors
+                            .iter()
+                            .map(|e| Value::String(e.clone()))
+                            .collect(),
+                    ),
+                ),
+            ]),
+        );
         for e in &degraded_errors {
             err(e);
         }
@@ -1360,6 +1426,33 @@ pub(super) fn phase_zero(
             "dxp4800 converge degraded (apps)"
         );
     }
+    // Done marker is written only after full convergence of every enabled
+    // app in the current generation (degraded runs never mark done and
+    // therefore cannot be taken as a fast-path success next cycle).
+    write_state(
+        paths,
+        DECLARATION_FILE,
+        &json_obj_owned(&[("sha".to_string(), Value::String(yaml_sha.to_string()))]),
+    );
+    {
+        let mut apps_state = Map::new();
+        apps_state.insert(
+            "enabled".to_string(),
+            Value::Array(
+                want_enabled
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        let mut images = Map::new();
+        for (k, v) in want_images {
+            images.insert(k.clone(), Value::String(v.clone()));
+        }
+        apps_state.insert("images".to_string(), Value::Object(images));
+        write_state(paths, APPS_FILE, &Value::Object(apps_state));
+    }
+    let _ = std::fs::remove_file(paths.state_dir.join(crate::converge::DEGRADED_MARKER_FILE));
     // Review-1 item-6: a successful convergence is silent. Only failures,
     // degraded results, the deploy-stage completion above, and the NTLM
     // opt-in exception just above notify.

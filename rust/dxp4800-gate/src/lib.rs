@@ -22,7 +22,7 @@ use serde_json::Value;
 
 pub const DEFAULT_LOG: &str = "/persist/dxp4800-boot-gate.jsonl";
 pub const DEFAULT_CURSOR: &str = "/persist/dxp4800-notify/gate-cursor.json";
-pub const DEFAULT_SENDER: &str = "/usr/libexec/dxp4800/notify-send";
+pub const DEFAULT_SENDER: &str = "/usr/libexec/dxp4800/notify-enqueue";
 
 /// Non-empty stripped lines of the gate log (missing file reads as empty).
 pub fn load_lines(path: &Path) -> Vec<String> {
@@ -600,17 +600,43 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
     }
     println!("gate-watch: determined {}; sending one mail", story.kind);
     console_echo(&format!("dxp4800-gate-watch: determined {}", story.kind));
-    let proc = Command::new(&args.sender)
-        .args([
-            "send",
-            "--subject",
-            &subject,
-            "--body",
-            &body,
-            "--tag",
-            "gate-watch",
-        ])
-        .output();
+    let queue_sender = Path::new(&args.sender)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n == "notify-enqueue")
+        .unwrap_or(false);
+    let proc = if queue_sender {
+        Command::new(&args.sender)
+            .args([
+                "--socket",
+                "/run/dxp4800/notify.sock",
+                "--subject",
+                &subject,
+                "--body",
+                &body,
+                "--severity",
+                "3",
+                "--dedup-key",
+                &format!("gate:{}:{}", story.kind, story.pool),
+                "--correlation-group",
+                &format!("gate:{}:{}", story.kind, story.pool),
+                "--ack-timeout",
+                "15",
+            ])
+            .output()
+    } else {
+        Command::new(&args.sender)
+            .args([
+                "send",
+                "--subject",
+                &subject,
+                "--body",
+                &body,
+                "--tag",
+                "gate-watch",
+            ])
+            .output()
+    };
     let out = match proc {
         Err(e) => {
             println!("gate-watch: sender did not run ({e:?}); cursor held for retry");

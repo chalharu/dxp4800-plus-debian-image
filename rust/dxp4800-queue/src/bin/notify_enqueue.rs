@@ -93,8 +93,25 @@ fn main() {
                 let _ = stream.write_all(line.as_bytes());
                 let _ = stream.write_all(b"\n");
                 let _ = stream.flush();
+                // Half-close the write side so even an older core that
+                // waits for EOF can answer immediately; the new core
+                // replies on the first newline.
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let mut buf = [0u8; 4096];
                 let mut reply = String::new();
-                if stream.read_to_string(&mut reply).is_ok() {
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            reply.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            if reply.contains('\n') {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if !reply.trim().is_empty() {
                     if let Some(first) = reply.lines().next()
                         && let Ok(v) = serde_json::from_str::<serde_json::Value>(first)
                         && v.get("ack") == Some(&json!(true))
