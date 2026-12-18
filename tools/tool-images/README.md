@@ -1,6 +1,7 @@
 # Tool images (apps of the NAS OS)
 
-Each tool image (smart/iscsi/borg/samba/ldap/heimdal/lego/discovery) is an **app** with a declaration:
+Each tool image (smart/iscsi/borg/samba/ldap/heimdal/lego/discovery) is an
+**app** with a declaration:
 `dxp4800-<job>.app.yaml` next to its Containerfile. The declaration is
 the canonical source for everything about the app — identity, smoke
 proof, privileges, and scan waivers:
@@ -8,7 +9,8 @@ proof, privileges, and scan waivers:
 - `app` / `version` / `image` / `containerfile` / `base_pin` — identity
   (the GHCR ref `ghcr.io/chalharu/dxp4800-<job>:<version>` at the app's
   own version `<upstream>-p<patch>`; the shared `base.pin` digest anchor
-  pins every `FROM` line — except samba, ldap, heimdal, lego and discovery, which pin
+  pins every `FROM` line — except samba, ldap, heimdal, lego and discovery,
+  which pin
   `base-forky.pin` because Samba 4.25.3 and MIT krb5 1.22.3 are packaged
   in Debian forky, not trixie). The site pins the published digest in
   site.yaml; the converger pulls it (no auth needed, public package).

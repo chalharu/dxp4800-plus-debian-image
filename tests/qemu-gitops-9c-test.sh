@@ -460,6 +460,47 @@ if [[ "${1:-}" == "pull" ]]; then
     fi
 fi
 if [[ "${1:-}" == "run" ]]; then systemd-notify --ready 2>/dev/null || true; exec sleep infinity; fi
+if [[ "${1:-}" == "create" ]]; then
+    shift
+    _cid=""; _image=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --pull=*) shift ;;
+            --name) _cid="${2:-}"; shift 2 ;;
+            -*) shift ;;
+            *) _image="$1"; shift ;;
+        esac
+    done
+    _app="${_image##*/dxp4800-}"
+    _app="${_app%%@*}"
+    _src="/persist/test-stubs/contracts/dxp4800-${_app}.app.yaml"
+    if [[ -z "${_cid}" || ! -f "${_src}" ]]; then
+        echo "stub-contract-create refused: image ${_image} (${_src})" >> /persist/test-stubs/podman.log
+        exit 1
+    fi
+    mkdir -p "/persist/test-stubs/containers/${_cid}/app-contract"
+    cp -f "${_src}" "/persist/test-stubs/containers/${_cid}/app-contract/app.yaml"
+    if [[ -f /persist/test-stubs/contracts/shares.conf.tmpl ]]; then
+        cp -f /persist/test-stubs/contracts/shares.conf.tmpl "/persist/test-stubs/containers/${_cid}/app-contract/shares.conf.tmpl"
+    fi
+    exit 0
+fi
+if [[ "${1:-}" == "cp" ]]; then
+    _src="${2:-}"; _dst="${3:-}"; _cid="${_src%%:*}"
+    if [[ "${_src}" != "${_cid}:/app-contract/." || ! -d "/persist/test-stubs/containers/${_cid}/app-contract" ]]; then
+        echo "stub-contract-cp refused: ${_src} -> ${_dst}" >> /persist/test-stubs/podman.log
+        exit 1
+    fi
+    mkdir -p "${_dst}"
+    cp -a "/persist/test-stubs/containers/${_cid}/app-contract/." "${_dst}/"
+    exit $?
+fi
+if [[ "${1:-}" == "rm" ]]; then
+    _cid="${2:-}"
+    [[ "${_cid}" == "-f" ]] && _cid="${3:-}"
+    rm -rf "/persist/test-stubs/containers/${_cid}"
+    exit 0
+fi
 exit 0
 GUEST_EOF
 # Guest sops twin: same fixed dotenv as the operator-path stub above.
@@ -489,6 +530,11 @@ chmod +x "${WORK}/stubs"/podman "${WORK}/stubs/systemctl" "${WORK}/stubs/podman-
 # shipped /usr/bin/sops is shadowed while CI proves the shipped bytes
 # execute). Logs are guest-admin-writable (the stubs append as root after
 # the bind; pre-boot seeding runs as the harness user via sudo).
+"${SUDO[@]}" mkdir -p "${PPERSIST}/test-stubs/contracts"
+"${SUDO[@]}" cp "${REPO_ROOT}"/tools/tool-images/dxp4800-*.app.yaml "${PPERSIST}/test-stubs/contracts/"
+"${SUDO[@]}" cp "${REPO_ROOT}/tools/tool-images/shares.conf.tmpl" "${PPERSIST}/test-stubs/contracts/"
+"${SUDO[@]}" chmod 644 "${PPERSIST}"/test-stubs/contracts/*
+"${SUDO[@]}" mkdir -p "${PPERSIST}/test-stubs/containers"
 "${SUDO[@]}" mkdir -p "${PPERSIST}/test-stubs"
 "${SUDO[@]}" cp "${WORK}/stubs/podman-guest" "${PPERSIST}/test-stubs/podman"
 "${SUDO[@]}" cp "${WORK}/stubs/sops-guest" "${PPERSIST}/test-stubs/sops"

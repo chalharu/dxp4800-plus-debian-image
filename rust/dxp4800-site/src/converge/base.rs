@@ -1086,6 +1086,31 @@ pub(super) fn phase_zero(
     ) {
         fail!(&e, "dxp4800 converge failed (services)");
     }
+    // Certificate expiry monitoring (severity escalates near expiry; queue
+    // dedup permits severity increases; unenqueueable warnings degrade loud).
+    {
+        let notify_enqueue = if allow_env() {
+            std::env::var("DXP4800_NOTIFY_ENQUEUE")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/usr/libexec/dxp4800/notify-enqueue".to_string())
+        } else {
+            "/usr/libexec/dxp4800/notify-enqueue".to_string()
+        };
+        let openssl = if allow_env() {
+            std::env::var("DXP4800_OPENSSL")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "openssl".to_string())
+        } else {
+            "openssl".to_string()
+        };
+        let store = crate::app_contract::ContractStore::default();
+        match crate::certmon::run_monitors(data, &store, &notify_enqueue, &openssl, receipt) {
+            Ok(errs) => degraded_errors.extend(errs),
+            Err(e) => fail!(&e, "dxp4800 converge failed (certificate monitor)"),
+        }
+    }
     // --- prune under disk pressure ---
     {
         let threshold = data

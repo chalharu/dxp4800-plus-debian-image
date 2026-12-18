@@ -313,12 +313,11 @@ pub fn verify_host_paths(plans: &[AppPlan]) -> Vec<String> {
 }
 
 fn probe_timeout() -> Duration {
-    if allow_env() {
-        if let Ok(s) = std::env::var("DXP4800_PROBE_TIMEOUT_SECS") {
-            if let Ok(v) = s.parse::<u64>() {
-                return Duration::from_secs(v.max(1));
-            }
-        }
+    if allow_env()
+        && let Ok(s) = std::env::var("DXP4800_PROBE_TIMEOUT_SECS")
+        && let Ok(v) = s.parse::<u64>()
+    {
+        return Duration::from_secs(v.max(1));
     }
     Duration::from_secs(120)
 }
@@ -334,6 +333,7 @@ fn probe_once(
     let template = plan
         .contract
         .pointer("/entry/probe/command")
+        .or_else(|| plan.contract.pointer("/probe/command"))
         .and_then(Value::as_str);
     let script = if let Some(t) = template {
         let mut s = t
@@ -372,21 +372,21 @@ fn probe_app(
     port: u64,
     kind: &str,
 ) -> Result<(), String> {
-    if allow_env() {
-        if let Ok(stub) = std::env::var("DXP4800_PROBE_STUB") {
-            if stub == "ok" {
-                return Ok(());
+    if allow_env()
+        && let Ok(stub) = std::env::var("DXP4800_PROBE_STUB")
+    {
+        if stub == "ok" {
+            return Ok(());
+        }
+        if let Some(app) = stub.strip_prefix("fail:") {
+            if app == plan.name {
+                return Err(format!("probe stub failed for {}", plan.name));
             }
-            if let Some(app) = stub.strip_prefix("fail:") {
-                if app == plan.name {
-                    return Err(format!("probe stub failed for {}", plan.name));
-                }
-                return Ok(());
-            }
+            return Ok(());
         }
     }
     let deadline = Instant::now() + probe_timeout();
-    let mut last = String::new();
+    let mut last;
     loop {
         match probe_once(podman, plan, target, port, kind) {
             Ok(()) => return Ok(()),
@@ -497,7 +497,9 @@ pub fn start_enabled_apps(
 }
 
 fn probe_spec(contract: &Value) -> (String, u64, Option<String>) {
-    let probe = contract.pointer("/entry/probe");
+    let probe = contract
+        .pointer("/entry/probe")
+        .or_else(|| contract.pointer("/probe"));
     let kind = probe
         .and_then(|p| p.get("kind"))
         .and_then(Value::as_str)

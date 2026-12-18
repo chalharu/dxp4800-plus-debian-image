@@ -318,7 +318,7 @@ fn validate_apps_with_store(
         };
         for key in map.keys() {
             match key.as_str() {
-                "name" | "image" | "enabled" | "params" | "secrets_ref" => {}
+                "name" | "image" | "enabled" | "params" | "secrets_ref" | "drain" => {}
                 "network" | "devices" | "capabilities" | "config" => {
                     errors.push(format!(
                         "{wh}.{key}: removed (declaration-fixed; see docs/app-image-contract.md §4)"
@@ -388,6 +388,10 @@ fn validate_apps_with_store(
                         super::app_contract::validate_params_with_contract(n, &c.decl, &params)
                     {
                         errors.push(format!("{wh}.{problem}"));
+                    }
+                    if let Err(e) = crate::entry::resolve_drain_policy(n, &c.decl, map.get("drain"))
+                    {
+                        errors.push(format!("{wh}.drain: {e}"));
                     }
                     if map.get("secrets_ref").is_some() && c.decl.get("secrets").is_none() {
                         errors.push(format!(
@@ -993,7 +997,21 @@ fn validate_notify(notify: &Value, errors: &mut Vec<String>) {
         }
     };
     for key in map.keys() {
-        if !["secrets_ref", "routing", "dedup_window_hours", "channels"].contains(&key.as_str()) {
+        if ![
+            "secrets_ref",
+            "routing",
+            "dedup_window_hours",
+            "channels",
+            "expiry_hours",
+            "spool_max_messages",
+            "spool_max_bytes",
+            "rate_limit_global_per_minute",
+            "rate_limit_per_source_per_minute",
+            "rate_limit_per_severity_per_minute",
+            "rate_limit_critical_per_minute",
+        ]
+        .contains(&key.as_str())
+        {
             errors.push(format!("notify: unknown key {key:?}"));
         }
     }
@@ -1017,6 +1035,46 @@ fn validate_notify(notify: &Value, errors: &mut Vec<String>) {
         && !is_positive_int(hours)
     {
         errors.push("notify.dedup_window_hours: must be a positive integer".to_string());
+    }
+    for key in [
+        "spool_max_messages",
+        "spool_max_bytes",
+        "rate_limit_global_per_minute",
+        "rate_limit_per_source_per_minute",
+        "rate_limit_per_severity_per_minute",
+        "rate_limit_critical_per_minute",
+    ] {
+        if let Some(v) = map.get(key)
+            && !is_positive_int(v)
+        {
+            errors.push(format!("notify.{key}: must be a positive integer"));
+        }
+    }
+    if let Some(expiry) = map.get("expiry_hours") {
+        match expiry {
+            Value::Object(m) => {
+                for (k, v) in m {
+                    let Ok(sev) = k.parse::<u8>() else {
+                        errors.push(format!(
+                            "notify.expiry_hours: severity key {k:?} must be an integer 0..3"
+                        ));
+                        continue;
+                    };
+                    if sev >= 4 {
+                        errors.push(format!(
+                            "notify.expiry_hours: severity {sev} is critical and has no expiry (only 0..3 are configurable)"
+                        ));
+                        continue;
+                    }
+                    if !is_positive_int(v) {
+                        errors.push(format!(
+                            "notify.expiry_hours.{k}: must be a positive integer (hours)"
+                        ));
+                    }
+                }
+            }
+            _ => errors.push("notify.expiry_hours: must be a severity -> hours map".to_string()),
+        }
     }
     if let Some(channels) = map.get("channels") {
         match channels {

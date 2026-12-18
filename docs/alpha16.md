@@ -116,3 +116,150 @@ implemented surfaces and the acceptance/rollout boundaries.
   images and write back new digests), deployment, real-machine Gate 4
   acceptance, metrics measurements (RSS / SMB 2.5GbE / KDC UDP
   conntrack), and rollback remain operator actions.
+
+## Addendum v2 (2026-12-18)
+
+### Authentication replica readiness (no replica deployment)
+
+- LDAP generates provider-side replication support: `moduleload syncprov.so`
+  and `overlay syncprov` on the mdb database. The conversion read-back
+  asserts the OLC tree contains the syncprov overlay and no `syncrepl`
+  consumer directive. No replica is configured or enabled.
+- Heimdal generates the per-realm `log_file = <state>/iprop.log` in the
+  `[kdc] database` stanza and asserts that read-back (`assert_iprop_readiness`),
+  refusing config that removes the iprop log or disables propagation.
+- The replica placement itself remains out of scope (network/service layer).
+
+### Generated artifact verification and path separation
+
+- Every service contract quadlet (including `discovery`) is rendered and
+  fed to the pinned real Podman quadlet generator in CI. The test reads
+  back the generated `[X-Container]` key set and values (Image,
+  ContainerName, User, Network, DropCapability/AddCapability, AddHost,
+  volumes/exec) rather than asserting a string form alone.
+- Quadlet generation rejects newline/control characters in values on its
+  own, independently of schema validation.
+- Contract declarations separate `*_host_*` parameters from container
+  paths: a host parameter used as a volume guest path, template var, or
+  non-host `host_paths` entry is rejected at contract load.
+- Host!=guest smoke read-back is present for the applicable apps:
+  Samba (Private/state/guest), LDAP (state + CA), Heimdal (state + keytab),
+  and Lego (state + output). Each writes at the guest path and the host
+  harness verifies the artifact on the persistent mount; a container-local
+  creation of the host path fails the smoke.
+
+### Notification queue policy
+
+- Severity expiry: critical (severity >= 4) has no expiry and keeps its
+  no-expiry invariant even if a producer sends `expires_at`. Non-critical
+  defaults are 24h (0), 72h (1), 7d (2), 30d (3), chosen to survive a
+  weekend/holiday network outage without unbounded spool growth; sites
+  can override via `notify.expiry_hours` (severity 0..3 only; critical
+  keys are rejected).
+- Expired items move to `expired/` (the record is kept), increment the
+  expired counter, are included in queue metrics, and are reported by
+  the monthly report. They are not a delivery failure dead-letter.
+- Spool capacity: defaults 5000 messages / 64 MiB, site-tunable via
+  `notify.spool_max_messages` / `notify.spool_max_bytes`. Full spool
+  rejects at ingress with `ack:false` (never ack an unsaved notice) and
+  increments rejected metrics.
+- Unroutable severity/source ingress (no channels) is rejected loudly at
+  ingress, not parked forever.
+- Rate limits split non-critical global, per-severity, and per-source
+  buckets; critical has its own reserved bucket and is never refused by
+  non-critical flood. Defaults: 120 global/min, 60 per severity/min, 30
+  per source/min, 10 critical/min; all configurable in site.yaml.
+- Lease, backoff, dedup window, and spool age use `CLOCK_MONOTONIC`;
+  interval state resets on a new boot id. Wall clock is used only for
+  `expires_at` and human timestamps. The monthly report includes NTP
+  synchronization status.
+
+### Blue/green switching, CTDB and discovery
+
+- Per-app drain policy lives in the contract (`entry.drain`: grace_secs,
+  max_grace_secs, overrun, overrun_allowed). Default overrun is `abort`
+  (roll DNAT back, keep old, degraded loud). `force` is allowed only when
+  the contract explicitly declares it; site `apps[].drain` overrides are
+  validated within the contract range. Grace exceedance state machines
+  produce distinct abort and force steps.
+- CTDB lock loss fences both generations and ends loud degraded (never
+  split-brain writes); `ctdb status` read-back is part of the converge
+  probe (and the parser rejects DISCONNECTED/UNHEALTHY/INCONSISTENT/
+  SPLITBRAIN). Real-machine CTDB mixed-version measurement remains an
+  operator acceptance item.
+- Discovery is included in the enabled-app convergence set: its contract
+  top-level probe checks avahi/wsdd2 processes and verifies each
+  generated advertisement points at the current entry VIP marker.
+
+### Converge, certificates and rollback
+
+- sops decrypt failures and empty decrypted/filtered secrets fail loud;
+  no empty secret file is rendered and the app is not started.
+- SSH multi-key `authorized_keys` is regenerated wholesale from
+  `admin.pub` on every converge; removed keys disappear (tested).
+- Certificate expiry monitoring uses contract `cert_monitor` entries:
+  severity rises at 30d/14d/7d/24h/expired and is enqueued with a stable
+  dedup key so queue dedup permits severity escalation. LDAP's ready
+  probe does a TLS-verified bind plus openssl expiry check; an expired
+  certificate fails the new generation probe and keeps the old generation
+  serving, loudly.
+- Counted boot rollback/rejected base: convergence writes quarantine
+  records for the declaration generation (YAML sha and fetched source sha),
+  fetch refuses to re-stage a quarantined generation, and the run ends
+  degraded with a failed receipt rather than silent success.
+
+### SSH PQC key exchange
+
+- Explicit `KexAlgorithms
+  mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com`
+  in `20-kex-pqc.conf` removes the non-PQC fallback. The image's OpenSSH
+  version read-back from the pinned Debian trixie snapshot is
+  `OpenSSH_10.0p1` (package `1:10.0p1-7+deb13u4`), which supports both
+  methods; `sshd -T` effective `kexalgorithms` must equal that exact
+  two-item list. QEMU acceptance asserts `sshd -T`, connects a
+  sntrup-only client (OCI005 9.6 compatibility), and rejects a
+  non-PQC-only client. Host/user key types are read back only (currently
+  ssh-ed25519 / ssh-rsa host keys and ssh-ed25519 admin key); no ML-DSA
+  change is made pending maturity.
+
+### Premises and acceptance boundaries
+
+| # | Premise | Detection | Fallback |
+| --- | --- | --- | --- |
+| P1 | fsync effectiveness | post-power-loss read-back (acceptance, not yet run) | external dead-man + missing monthly report |
+| P2 | rename atomicity | startup scan for partial files | partial file -> dead + loud |
+| P3 | monotonic clock | implementation tests | leases/windows use monotonic only |
+| P4 | NTP sync | monthly report item | critical has no expiry |
+| P5 | CTDB cluster consistency | ctdb status read-back in probe (real behavior = acceptance test) | fence both + loud |
+| P6 | quadlet parser interpretation | real generator regression + key-set read-back | mismatch fails converge loud |
+| P7 | CI/review authenticity | digest read-back | mismatch not staged; GHCR/CI compromise accepted boundary documented |
+| P8 | firmware BootOrder regeneration | converge read-back assert | auto-repair + loud |
+| P9 | ZFS mount read-back | findmnt SOURCE check in converge | mismatch refuses app start loudly |
+| P10 | external dead-man | healthchecks.io ping absence | absence is the notice (self-reference limit documented) |
+| P11 | certificate issuance path | expiry severity escalation | expired probe fails new generation + old kept loud |
+| P12 | approval authenticity | plan digest binding + one-shot consumption | mismatch held + loud |
+
+Hidden premises: power (Power On restore configured), network reachability
+(unestablished cells held in spool), disk capacity (spool cap), and operator
+review of the monthly report (the human fallback for P10; if review stops,
+the dead-man fallback disappears). Weak fallbacks are P1 (post-power-loss
+measurement not yet executed), P5 (real CTDB behavior not yet measured),
+and P7 (acceptance bounds documented only); P1/P5 remain operator
+real-machine acceptance items and P7 requires the documented boundary.
+
+### Digest pins, appendices and Lean model positioning
+
+- Digest pins guarantee "the intended image bytes", not contract
+  authenticity: authenticity relies on CI and review of the Public repo;
+  GHCR/CI compromise is treated as premise collapse (P7) and is an
+  accepted documented boundary. Cosign/signature verification remains a
+  future decision.
+- Where appendices A/B/D use old "design draft"/"pending operator
+  confirmation" wording, the body's confirmed decisions take precedence.
+  Digest pins continue.
+- The Lean models referenced by appendices C-F are not shipped in the
+  instruction; proof obligations are judged by the requirement text and
+  acceptance is by read-back, negative tests, and real-machine
+  measurements, not by Lean alone. ModelGaps3/4 and Premises Lean files
+  (if added later) enumerate requirements/cells, not empirical proof;
+  acceptance read-back and negative tests remain authoritative.

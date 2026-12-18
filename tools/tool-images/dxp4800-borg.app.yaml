@@ -40,7 +40,7 @@ network:
 devices:
   patterns: []
 volumes:
-  - "{{source}}:{{source}}:ro"
+  - "{{source_dirs}}:{{source_dirs}}:ro"
 params:
   - name: source_dirs
     type: string-list
@@ -64,7 +64,6 @@ scan_waivers:
   # next base-pin bump; forky still 1:4.20.4-1 vulnerable, fixed in sid).
   - rule: CVE-2026-150246
     reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."
-
 secrets:
   file: borg.env
   uid: 1730

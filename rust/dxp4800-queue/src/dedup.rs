@@ -1,7 +1,9 @@
 //! State-key dedup with correlation groups, clear re-arm, time-window
 //! fallback, severity/target expansion pass-through, and no silent loss
-//! of folded counts (Appendix G G1/H1).
+//! of folded counts (Appendix G G1/H1). Windows are measured on the
+//! monotonic clock and reset on a new boot id.
 
+use crate::clock::boot_id;
 use crate::spool::Message;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -24,6 +26,8 @@ pub struct DedupEngine {
     #[serde(default)]
     window_secs: Option<u64>,
     #[serde(default)]
+    boot_id: Option<String>,
+    #[serde(default)]
     entries: BTreeMap<String, Entry>,
 }
 
@@ -35,14 +39,24 @@ pub enum DedupDecision {
 
 impl DedupEngine {
     pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
+        let mut engine: Self = fs::read_to_string(path)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Dedup suppression windows are monotonic intervals; on a new boot
+        // the old monotonic values are meaningless, so re-arm everything.
+        let current = boot_id();
+        if engine.boot_id.as_deref() != Some(current.as_str()) {
+            engine.entries.clear();
+            engine.boot_id = Some(current);
+        }
+        engine
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let value = serde_json::to_value(self).map_err(std::io::Error::other)?;
+        let mut copy = self.clone();
+        copy.boot_id = Some(boot_id());
+        let value = serde_json::to_value(&copy).map_err(std::io::Error::other)?;
         let body = dxp4800_core::json_sorted_string(&value);
         let tmp = path.with_extension("tmp");
         dxp4800_core::fsync_write(&tmp, body.as_bytes(), 0o600)?;

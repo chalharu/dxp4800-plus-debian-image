@@ -18,6 +18,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY dxp4800-discovery.sh /usr/local/sbin/dxp4800-discovery
 COPY dxp4800-discovery.app.yaml /app-contract/app.yaml
 RUN chmod 0755 /usr/local/sbin/dxp4800-discovery
+# Hadolint DL3002: discovery runs as root for host-network avahi/wsdd2
+# sockets with the declared minimal capability set only (no share serving).
+# hadolint ignore=DL3002
 USER 0
 HEALTHCHECK NONE
 ENTRYPOINT ["/usr/local/sbin/dxp4800-discovery"]

@@ -533,6 +533,34 @@ fn refuse(receipt: &mut Map<String, Value>, text: &str) {
     }
 }
 
+/// Record a rejected declaration generation (both the YAML sha and the
+/// fetched git source sha when available) so fetch forward-compat option C
+/// quarantines it instead of silently re-staging the same generation.
+fn quarantine_declaration(paths: &Paths, yaml_sha: &str, reason: &str, stamp: &str) {
+    let source_sha = std::fs::read_to_string(paths.user_persist.join(".site-sha"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()));
+    let mut hashes = vec![yaml_sha.to_string()];
+    if let Some(s) = source_sha {
+        hashes.push(s);
+    }
+    for h in hashes {
+        if h.len() < 12 {
+            continue;
+        }
+        let q = json_obj_owned(&[
+            ("sha".to_string(), Value::String(h.clone())),
+            ("reason".to_string(), Value::String(reason.to_string())),
+            (
+                "quarantined_at".to_string(),
+                Value::String(stamp.to_string()),
+            ),
+        ]);
+        write_state(paths, &format!("quarantine-decl-{}.json", &h[..12]), &q);
+    }
+}
+
 fn converge(
     paths: &Paths,
     config: &Path,
@@ -667,24 +695,11 @@ fn converge(
         // Quarantine this declaration generation so fetch never re-stages
         // the same rejected snapshot until the declaration changes.
         if !raw_sha_for_quarantine.is_empty() {
-            let q = json_obj_owned(&[
-                (
-                    "sha".to_string(),
-                    Value::String(raw_sha_for_quarantine.clone()),
-                ),
-                (
-                    "reason".to_string(),
-                    Value::String(schema_errors.join("; ")),
-                ),
-                (
-                    "quarantined_at".to_string(),
-                    Value::String(stamp.to_string()),
-                ),
-            ]);
-            write_state(
+            quarantine_declaration(
                 paths,
-                &format!("quarantine-decl-{}.json", &raw_sha_for_quarantine[..12]),
-                &q,
+                &raw_sha_for_quarantine,
+                &schema_errors.join("; "),
+                stamp,
             );
         }
         receipt.insert(
@@ -777,6 +792,7 @@ fn converge(
     // Reconcile an in-flight base update.
     let pending = read_state(paths, PENDING_BASE_FILE);
     let running = running_release(paths);
+    let mut base_rejected = false;
     receipt.insert(
         "running_release".to_string(),
         running.clone().map(Value::String).unwrap_or(Value::Null),
@@ -935,7 +951,14 @@ fn converge(
             );
             write_state(paths, REJECTED_BASE_FILE, &Value::Object(rec));
             let _ = std::fs::remove_file(paths.state_dir.join(PENDING_BASE_FILE));
+            quarantine_declaration(
+                paths,
+                &yaml_sha,
+                "counted boot rollback / gate rejected the declared base generation",
+                stamp,
+            );
         }
+        base_rejected = true;
     }
     let _last_decl_sha = read_state(paths, DECLARATION_FILE)
         .and_then(|v| v.get("sha").and_then(Value::as_str).map(str::to_string));
@@ -1105,13 +1128,23 @@ fn converge(
         }
         if rejected_same {
             let n = format!(
-                "base {want_release} was rejected by the gate and the declaration is unchanged; not retrying"
+                "base {want_release} was rejected by the gate and the declaration is unchanged; not retrying (declaration generation quarantined; converge ends degraded)"
             );
             log(&n);
+            note(receipt, &n);
             refuse(
                 receipt,
                 &format!("base {want_release}: rejected, unchanged"),
             );
+            base_rejected = true;
+            if !dry_run {
+                quarantine_declaration(
+                    paths,
+                    &yaml_sha,
+                    "counted boot rollback / gate rejected the declared base generation",
+                    stamp,
+                );
+            }
         } else {
             base_action = "deploy";
         }
@@ -1254,6 +1287,11 @@ fn converge(
     let files = report.files;
     let mut app_errors = initial_app_errors;
     app_errors.extend(report.app_errors);
+    if base_rejected {
+        app_errors.push(format!(
+            "base {want_release}: gate fallback / counted rollback — declaration generation quarantined (no silent success)"
+        ));
+    }
     let failed_apps: std::collections::HashSet<String> = app_errors
         .iter()
         .filter_map(|e| {

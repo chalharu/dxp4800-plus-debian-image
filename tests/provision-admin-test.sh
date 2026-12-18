@@ -85,6 +85,17 @@ chmod 640 "${SLOT}/etc/shadow"
 cp builder/mkosi.skeleton/etc/ssh/sshd_config.d/10-persist-hostkeys.conf \
    builder/mkosi.skeleton/etc/ssh/sshd_config.d/99-dxp4800.conf \
    "${SLOT}/etc/ssh/sshd_config.d/"
+# PQC KEX drop-in: include when the local test sshd understands mlkem
+# (OpenSSH >= 9.9). CI's Ubuntu 24.04 fixture is 9.6p1 (sntrup only); the
+# shipped Debian trixie image is 10.0p1, whose QEMU guest test asserts the
+# effective KexAlgorithms and connects/refuses accordingly.
+HAVE_MLKEM=0
+_LOCAL_KEX="$(ssh -Q kex 2>/dev/null || true)"
+if grep -qx 'mlkem768x25519-sha256' <<<"${_LOCAL_KEX}"; then
+    HAVE_MLKEM=1
+    cp builder/mkosi.skeleton/etc/ssh/sshd_config.d/20-kex-pqc.conf \
+       "${SLOT}/etc/ssh/sshd_config.d/"
+fi
 
 KEY="${FAKE}/admin.pub"
 echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDUMMY-KEY-DO-NOT-USE" > "${KEY}"
@@ -253,6 +264,17 @@ for u in admin bob; do
     fi
 done
 
+if [[ "${HAVE_MLKEM}" == "1" ]]; then
+    KEX_GOT="$(sshd -T -f "${MAIN}" -C user=admin,host=x,addr=127.0.0.1 2>/dev/null | awk '/^kexalgorithms / {print $2}')"
+    if [[ "${KEX_GOT}" == "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com" ]]; then
+        ok "sshd -T kexalgorithms is PQC-only (mlkem + sntrup)"
+    else
+        bad "sshd -T kexalgorithms is '${KEX_GOT}' (want mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com)"
+    fi
+else
+    echo "note - local fixture sshd lacks mlkem768 support (CI Ubuntu 24.04 9.6p1); production Debian trixie 10.0p1 PQC proof runs in QEMU guest"
+fi
+
 echo "== live sshd key-auth (StrictModes proof) =="
 # sshd -T only parses; the hardware regression (bad ownership/modes) passed
 # parsing. This section boots a real fixture sshd and logs into it.
@@ -290,6 +312,10 @@ EOF
 cp builder/mkosi.skeleton/etc/ssh/sshd_config.d/10-persist-hostkeys.conf \
    builder/mkosi.skeleton/etc/ssh/sshd_config.d/99-dxp4800.conf \
    "${SLOT2}/etc/ssh/sshd_config.d/"
+if [[ "${HAVE_MLKEM}" == "1" ]]; then
+    cp builder/mkosi.skeleton/etc/ssh/sshd_config.d/20-kex-pqc.conf \
+       "${SLOT2}/etc/ssh/sshd_config.d/"
+fi
 ssh-keygen -t ed25519 -N "" -f "${FAKE}/authkey" -q
 if "${SUDO[@]}" ./updater/provision-admin.sh --root "${SLOT2}" --user "${TESTU}" --ssh-key "${FAKE}/authkey.pub"; then
     ok "provision-admin converges for the live-auth user ${TESTU}"

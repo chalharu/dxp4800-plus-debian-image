@@ -767,6 +767,26 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
         }
         let staged_yaml = staging.join("site.yaml");
         let staged_text = std::fs::read_to_string(&staged_yaml).unwrap_or_default();
+        let staged_yaml_sha = dxp4800_core::sha256_hex_bytes(staged_text.as_bytes());
+        let q_yaml = state_dir.join(format!(
+            "quarantine-decl-{}.json",
+            &staged_yaml_sha[..12.min(staged_yaml_sha.len())]
+        ));
+        if q_yaml.is_file() {
+            err(&format!(
+                "fetched site.yaml generation {} is quarantined (full validation failed on the running Base; not staged)",
+                &staged_yaml_sha[..12.min(staged_yaml_sha.len())]
+            ));
+            fetch_notify(
+                "dxp4800 fetch skipped quarantined declaration",
+                &format!(
+                    "{repo}@{git_ref} -> {} (declaration {} quarantined)",
+                    &sha[..12.min(sha.len())],
+                    &staged_yaml_sha[..12.min(staged_yaml_sha.len())]
+                ),
+            );
+            return 1;
+        }
         // Validate the fetched declaration before it replaces the live
         // one. A broken commit must never destroy the last-known-good.
         let staged_val = match super::yaml::load_yaml_no_dup(&staged_text) {

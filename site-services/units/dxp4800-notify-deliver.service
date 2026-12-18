@@ -6,5 +6,5 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/libexec/dxp4800/notify-core deliver
+ExecStart=/usr/libexec/dxp4800/notify-core deliver --config /run/dxp4800/notify/config.json
 TimeoutStartSec=90

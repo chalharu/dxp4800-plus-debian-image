@@ -7,7 +7,7 @@ RequiresMountsFor=/persist
 
 [Service]
 Type=simple
-ExecStart=/usr/libexec/dxp4800/notify-core serve
+ExecStart=/usr/libexec/dxp4800/notify-core serve --config /run/dxp4800/notify/config.json
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes
