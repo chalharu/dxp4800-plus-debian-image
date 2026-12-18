@@ -641,17 +641,21 @@ write_ctdb_config() {
     chmod 644 /etc/ctdb/nodes
     cat > /etc/ctdb/ctdb.conf <<EOF
 [logging]
- location = ${STATE_DIR}/ctdb/ctdb.log
+ location = file:${STATE_DIR}/ctdb/ctdb.log
+ log level = NOTICE
 [cluster]
  transport = tcp
- node address = ${CTDB_NODES[*]}
-[legacy]
- recovery lock =
+ nodes list = /etc/ctdb/nodes
+ node address = ${CTDB_NODES[0]}
+ cluster lock = ${STATE_DIR}/ctdb/cluster.lock
 EOF
     chmod 644 /etc/ctdb/ctdb.conf
     # Read back the generated cluster definition (never start on stale/empty).
     grep -q . /etc/ctdb/nodes || die "CTDB nodes file is empty"
-    awk -v want="${CTDB_NODES[*]}" '$1=="node" && $2=="address" {print $4}' /etc/ctdb/ctdb.conf >/dev/null 2>&1 || true
+    grep -q '^ nodes list = /etc/ctdb/nodes$' /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks nodes list"
+    grep -q '^ cluster lock = ' /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks cluster lock"
 }
 
 start_ctdbd() {
@@ -660,11 +664,9 @@ start_ctdbd() {
         return 0
     fi
     command -v ctdbd >/dev/null 2>&1 || die "ctdbd missing from image (cluster lock cannot be enforced)"
-    ctdbd --daemon --nlist=/etc/ctdb/nodes \
-        --socket=/var/run/ctdb/ctdbd.socket \
-        --private-dir="${STATE_DIR}/ctdb/private" \
-        --logfile="${STATE_DIR}/ctdb/ctdb.log" \
-        || die "ctdbd failed to start"
+    # ctdbd has no command-line cluster options in modern CTDB: it
+    # daemonizes itself and reads /etc/ctdb/ctdb.conf + /etc/ctdb/nodes.
+    ctdbd || die "ctdbd failed to start (config/log/nodes readback above)"
     local ok=0
     for _ in $(seq 1 30); do
         if [[ -S /var/run/ctdb/ctdbd.socket ]] && ctdb status >/dev/null 2>&1; then ok=1; break; fi
