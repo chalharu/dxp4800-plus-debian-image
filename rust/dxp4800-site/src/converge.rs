@@ -722,7 +722,7 @@ fn preserve_failed_app_artifacts(
                     (old_net.clone(), 0o644)
                 } else {
                     (
-                        b"[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\nInterfaceName=dxp4800br0\n"
+                        b"[Network]\nDriver=bridge\nSubnet=10.89.0.0/16\nGateway=10.89.0.1\nNetworkName=dxp4800-net\nOptions=com.docker.network.bridge.name=dxp4800br0\n"
                             .to_vec(),
                         0o644,
                     )
