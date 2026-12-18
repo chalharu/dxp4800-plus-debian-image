@@ -3895,6 +3895,7 @@ check_grep rust/dxp4800-site/src/converge.rs 'quarantine_declaration' "converge 
 check_grep docs/alpha16.md 'P1.*fsync' "premises table documents P1 fallback"
 check_grep docs/alpha16.md 'GHCR/CI compromise' "digest pin trust boundary documented"
 check_grep docs/alpha16.md 'Lean models referenced by appendices' "Lean model positioning documented"
+check_grep tools/tool-images/dxp4800-lego.sh 'initial issuance/renewal pass failed' "lego initial issuance failure is loud terminal, renewal retries keep backoff"
 
 echo ""
 echo "static checks: ${PASS} passed, ${FAIL} failed"
