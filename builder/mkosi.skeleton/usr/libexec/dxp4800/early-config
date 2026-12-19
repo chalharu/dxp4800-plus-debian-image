@@ -7,6 +7,9 @@ JSON_BIN="${DXP4800_JSON_BIN:-/usr/libexec/dxp4800/dxp4800-json}"
 #
 # Layout contract (written by the converger, read here):
 #   <system-persist>/current -> gen-NNN/  (or last-good when current dangles)
+#   early-config --generation-dir <gen>  transition replay: materialize /run
+#     from the candidate generation before current flips; never replay unit
+#     links or queue app starts (converger phase_three/lifecycle owns them).
 #   gen/network/*.network      -> /run/systemd/network/
 #   gen/hostname               -> transient hostname
 #   `gen/timezone`               -> /etc/localtime direct symlink
@@ -926,7 +929,11 @@ fi
 # only genuinely new links reload, and only still-inactive timers are
 # started (timers.target pulls the rest; a late persist that missed the
 # target is covered by the explicit starts).
-if [[ -x /usr/lib/systemd/system-generators/dxp4800-site-generator ]]; then
+# Transition-time replay (--generation-dir from the converger) only
+# materializes /run files: phase_three runtime staging and the lifecycle
+# own unit links and app start/stop/probes, so do not queue app units
+# here (would bypass single-writer stop-old -> start-new ordering).
+if [[ -z "${GEN_OVERRIDE}" && -x /usr/lib/systemd/system-generators/dxp4800-site-generator ]]; then
     links_snapshot() {
         ls -la /run/systemd/system/timers.target.wants \
             /run/systemd/system/multi-user.target.wants \

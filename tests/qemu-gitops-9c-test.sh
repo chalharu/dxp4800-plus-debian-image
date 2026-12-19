@@ -450,7 +450,8 @@ cat > "${WORK}/stubs/podman-guest" <<'GUEST_EOF'
 # non-loopback address; failures are loud (nonzero exit fails converge).
 echo "podman $@" >> /persist/test-stubs/podman.log
 if [[ "${1:-}" == "network" && "${2:-}" == "inspect" ]]; then
-    _netf="/persist/system-persist/current/quadlets/dxp4800-net.network"
+    _netf="/run/containers/systemd/dxp4800-net.network"
+    [[ -f "${_netf}" ]] || _netf="/persist/system-persist/current/quadlets/dxp4800-net.network"
     _iface="$(sed -n 's/^Options=.*com\.docker\.network\.bridge\.name=//p' "${_netf}" 2>/dev/null | head -n 1 | tr -d '\r\n')"
     [[ -n "${_iface}" ]] || { echo "stub-network-inspect refused: missing bridge name in ${_netf}" >> /persist/test-stubs/podman.log; exit 1; }
     printf '%s\n' "${_iface}"
