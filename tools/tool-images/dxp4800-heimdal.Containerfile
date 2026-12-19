@@ -12,7 +12,7 @@
 # supported). kdc/kadmind/kpasswdd come from heimdal-kdc; kadmin/kinit/
 # ktutil/klist from heimdal-clients; ldap-utils gives the ldappasswd/
 # ldapadd read-backs. The suite is pinned exactly.
-FROM docker.io/library/debian:forky-slim@sha256:d337dc50fa1d5493005d8356c64244e64ec221f72204033e93a62845f2358b05
+FROM docker.io/library/debian:forky-slim@sha256:6bd3e4bd2fb4da3eb182c2771284c8435312ca9c723ac0890c722337115ed7b3
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
 # hadolint ignore=DL3008
