@@ -792,6 +792,34 @@ pub fn render_nft_table(
     // nothing outside the committed entry flows is affected. The chain
     // runs ahead of the runtime filter hook so its accepts precede any
     // default drop; its policy accepts (falls through) for the rest.
+    // Hairpin source NAT for the same committed flows. DNAT rewrites only
+    // the destination, so a container-to-VIP hairpin returns to the bridge
+    // carrying the container's own source MAC; the bridge then relearns
+    // that MAC on its local port and reflects the frame instead of
+    // delivering it to the container veth (MAC flap). Masquerading
+    // bridge-to-bridge hairpins to the bridge address keeps the source
+    // MAC stable (the bridge's own) so delivery is exact, and conntrack
+    // restores both translations on the reply path. Scoped to committed
+    // container IPs and declared ports (iif == oif == bridge is exactly
+    // the hairpin shape); external clients keep their source address.
+    out.push_str(
+        "  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n",
+    );
+    for spec in specs {
+        if spec.host_network {
+            continue;
+        }
+        for p in &spec.ports {
+            if p.scope != "internal" && p.scope != "lan" {
+                continue;
+            }
+            out.push_str(&format!(
+                "    iifname \"{bridge_ifname}\" oifname \"{bridge_ifname}\" ip daddr {} {} dport {} masquerade\n",
+                spec.container_ip, p.proto, p.port
+            ));
+        }
+    }
+    out.push_str("  }\n");
     out.push_str(
         "  chain forward {\n    type filter hook forward priority filter - 10; policy accept;\n",
     );

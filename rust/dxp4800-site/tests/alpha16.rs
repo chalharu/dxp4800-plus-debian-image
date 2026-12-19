@@ -106,6 +106,14 @@ fn entry_nft_exposes_lan_636_and_internal_389_via_vip() {
             )),
             "reverse accept missing for {port}"
         );
+        // Hairpin SNAT: iif == oif == bridge, masqueraded so the bridge
+        // never relearns a container MAC on its local port (MAC flap).
+        assert!(
+            nft.contains(&format!(
+                "iifname \"dxp4800br0\" oifname \"dxp4800br0\" ip daddr 10.89.171.10 tcp dport {port} masquerade"
+            )),
+            "hairpin masquerade missing for {port}"
+        );
     }
     // IPv6 LAN address with an IPv4 container target is an address-family
     // mismatch: refuse it loudly instead of emitting a broken ip6 DNAT.

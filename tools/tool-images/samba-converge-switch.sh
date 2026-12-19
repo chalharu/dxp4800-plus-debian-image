@@ -438,18 +438,10 @@ for _pri in "filter" "filter - 10" "5"; do
     "${NFT_BIN}" add chain inet diag "fwd_${_tag}" "{ type filter hook forward priority ${_pri}; policy accept; }" 2>&1 || log "warning: diag fwd chain with priority [${_pri}] rejected"
     "${NFT_BIN}" add rule inet diag "fwd_${_tag}" 'oifname "dxp4800br0" ip daddr 10.89.218.10 tcp dport 636 counter' 2>&1 || log "warning: diag fwd rule with priority [${_pri}] rejected"
 done
-# DIAGNOSTIC catch-all: forward accept with NO match constraints except the
-# container IP (no proto/ports/ct-state/oif). If VIP traffic flows with
-# this but not with the constrained rules, one match field is wrong; if it
-# still hangs, accept verdicts in a separate chain do not take effect here.
-"${NFT_BIN}" add chain inet diag fwdopen '{ type filter hook forward priority filter - 10; policy accept; }' 2>&1 || log "warning: diag fwdopen chain rejected"
-"${NFT_BIN}" add rule inet diag fwdopen 'ip daddr 10.89.218.10 counter accept' 2>&1 || log "warning: diag fwdopen rule rejected"
-# DIAGNOSTIC same-chain accept: an accept inside netavark's own FORWARD
-# base chain (the chain carrying the default drop). Docker port publishing
-# relies on exactly this shape, so if traffic flows with this insert but
-# not with separate-chain accepts, cross-chain accept verdicts do not
-# take effect on this host. TEMPORARY diagnostic: removed in cleanup.
-"${NFT_BIN}" insert rule ip filter FORWARD index 0 'ip daddr 10.89.218.10 tcp dport 636 counter accept' 2>&1 || log "warning: same-chain diag accept rejected"
+# (Diagnostic mutating inserts — catch-all accepts and same-chain
+# accepts — were removed: production entry-commit now owns the hairpin
+# path via its forward chain plus masquerade. The diag table keeps
+# counter-only rules, which never change packet fate.)
 # Entry VIPs are claimed by production entry-commit (lifecycle), not here:
 # the harness only observes (see the sampler's addr show below).
 

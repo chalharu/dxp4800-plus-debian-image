@@ -170,9 +170,13 @@ implemented surfaces and the acceptance/rollout boundaries.
   address and the hairpin dies at L2) and the table carries a forward
   chain (`priority filter - 10`, ahead of the runtime default drop)
   accepting exactly the committed flows plus their established replies;
-  everything else falls through to the runtime firewall unchanged. The
-  VIP is only reachable via host output or from inside the bridge (not
-  exposed to LAN). The manifest/static assertions pin the single bridge
+  everything else falls through to the runtime firewall unchanged. A
+  postrouting chain masquerades bridge-to-bridge hairpins of committed
+  flows: DNAT rewrites only the destination, so without SNAT the bridge
+  relearns the container MAC on its local port and reflects the frame
+  (MAC flap) instead of delivering it. The VIP is only reachable via
+  host output or from inside the bridge (not exposed to LAN). The
+  manifest/static assertions pin the single bridge
   name across the network unit, generated table and boot apply path,
   and assert no probe table exists. Known gap: boot replay
   (`entry-apply`) replays the nft table but does not yet reclaim VIPs,

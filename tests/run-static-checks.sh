@@ -3910,6 +3910,7 @@ check_grep rust/dxp4800-site/src/entry.rs 'drain_overrun_steps' "drain abort/for
 check_grep rust/dxp4800-site/src/entry.rs 'FenceBothGenerations' "CTDB lock loss fences both generations"
 check_grep rust/dxp4800-site/src/entry.rs 'ctdb_status_healthy' "CTDB status parser present"
 check_grep rust/dxp4800-site/src/entry.rs 'chain forward' "entry table carries forward filter accepts for committed DNAT flows"
+check_grep rust/dxp4800-site/src/entry.rs 'masquerade' "entry table masquerades bridge hairpins so no MAC flap hides the DNAT target"
 check_grep rust/dxp4800-site/src/entry.rs 'ensure_entry_vips' "entry VIPs are claimed on the bridge for ARP before DNAT commit"
 check_grep rust/dxp4800-queue/src/config.rs 'CRITICAL_SEVERITY' "queue critical severity constant present"
 check_grep rust/dxp4800-queue/src/config.rs 'critical has no expiry|never expires|never expired' "queue config documents critical no-expiry"
