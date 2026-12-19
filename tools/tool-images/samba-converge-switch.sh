@@ -220,8 +220,8 @@ start_app() {
         return 1
     fi
     printf '%s\n' "${cname}" >"${ACTIVE}/${unit}"
-    printf 'started app=%s unit=%s container=%s declared=%s local=%s\n' \
-        "${app}" "${unit}" "${cname}" "${declared}" "${image}" >>"${LOGF}"
+    printf 'started app=%s unit=%s container=%s declared=%s local=%s at=%s\n' \
+        "${app}" "${unit}" "${cname}" "${declared}" "${image}" "$(date -u +%FT%TZ)" >>"${LOGF}"
     return 0
 }
 stop_app() {
@@ -269,6 +269,7 @@ case "${cmd}" in
         done
         case "${unit}" in
             dxp4800-app-ldap-*|dxp4800-app-heimdal-*|dxp4800-app-samba-*)
+                printf 'systemctl start %s\n' "${unit}" >>"${LOGF}"
                 start_app "${unit}"
                 ;;
             *) exit 0 ;;
@@ -284,6 +285,7 @@ case "${cmd}" in
         done
         case "${unit}" in
             dxp4800-app-ldap-*|dxp4800-app-heimdal-*|dxp4800-app-samba-*)
+                printf 'systemctl stop %s\n' "${unit}" >>"${LOGF}"
                 stop_app "${unit}"
                 ;;
             *) exit 0 ;;
@@ -500,6 +502,7 @@ net_sampler() { # background: sample bridge/container/nft state, keep VIPs claim
             printf '%s\n' "--- sample ${tag} $(date -u +%FT%TZ) ---"
             ip -o link show dxp4800br0 2>&1 || true
             ip -o addr show dxp4800br0 2>&1 || true
+            ip neigh show dev dxp4800br0 2>&1 || true
             if command -v bridge >/dev/null 2>&1; then bridge link 2>&1 || true; fi
             "${REAL_PODMAN}" ps --format '{{.Names}} {{.Status}}' 2>&1 || true
             "${NFT_BIN}" list table inet dxp4800_entry 2>&1 | head -n 30 || true
@@ -508,7 +511,9 @@ net_sampler() { # background: sample bridge/container/nft state, keep VIPs claim
             if ip link show dxp4800br0 >/dev/null 2>&1; then
                 for _v in 10.89.0.10 10.89.0.20 10.89.0.30; do
                     if ! ip -o addr show dxp4800br0 2>/dev/null | grep -q "${_v}/"; then
-                        ip addr add "${_v}/32" dev dxp4800br0 2>&1 || true
+                        if ip addr add "${_v}/32" dev dxp4800br0 2>&1; then
+                            printf '%s\n' "--- claimed ${_v}/32 on dxp4800br0 ---"
+                        fi || true
                     fi
                 done
             fi
@@ -543,8 +548,8 @@ dump_switch_debug() { # $1 = label (diagnostic-only; never fails the run)
     done || true
     ip addr >&2 || true
     "${NFT_BIN}" list table inet dxp4800_entry >&2 || true
-    log "--- mid-run network samples ---"
-    tail -n 300 "${WORK}/net-sample.log" >&2 || true
+    log "--- mid-run network samples (full) ---"
+    cat "${WORK}/net-sample.log" >&2 || true
     log "--- systemctl call record (tail) ---"
     tail -n 100 "${WORK}/calls.log" >&2 || true
     if [[ -f "${WORK}/state/last-converge-degraded.json" ]]; then
