@@ -628,7 +628,9 @@ Key boundaries kept honest:
   and early-config replay take the explicit candidate generation
   (`--generation-dir`) so
   they stage the new generation before `current` flips; boot-time calls
-  resolve the links normally.
+  resolve the links normally. Transition-time early-config replay only
+  materializes `/run` from the candidate and never replays unit links or
+  queues app starts (phase_three/lifecycle owns staging and startup).
 - Datasets: approved destroy targets are destroyed non-recursively
   deepest-first after preflight; declared children/unapproved descendants
   and snapshots block and hold loudly (approval retained, no `destroy -r`).
