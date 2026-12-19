@@ -515,6 +515,16 @@ net_sampler() { # background: sample bridge/container/nft state, keep VIPs claim
             if command -v bridge >/dev/null 2>&1; then bridge link 2>&1 || true; fi
             "${REAL_PODMAN}" ps --format '{{.Names}} {{.Status}}' 2>&1 || true
             "${NFT_BIN}" list table inet dxp4800_entry 2>&1 | head -n 30 || true
+            ip -s link show dxp4800br0 2>&1 | head -n 12 || true
+            for _rf in net.ipv4.conf.dxp4800br0.rp_filter net.ipv4.conf.all.rp_filter net.ipv4.conf.dxp4800br0.forwarding; do
+                sysctl -n "${_rf}" 2>&1 || true
+            done
+            if command -v conntrack >/dev/null 2>&1; then
+                conntrack -L -d 10.89.0.10 2>&1 | head -n 20 || true
+            fi
+            if command -v iptables >/dev/null 2>&1; then
+                iptables -S 2>&1 | head -n 40 || true
+            fi
             # In-container reachability: VIP (DNAT hairpin path) vs the
             # container's own bridge IP (control: no DNAT involved).
             _cprobe="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null | grep '^dxp4800-app-ldap-' | head -n 1 || true)"
@@ -575,6 +585,8 @@ dump_switch_debug() { # $1 = label (diagnostic-only; never fails the run)
     done || true
     ip addr >&2 || true
     "${NFT_BIN}" list table inet dxp4800_entry >&2 || true
+    log "--- full host ruleset (tables, chains, policies) ---"
+    "${NFT_BIN}" list ruleset >&2 || true
     log "--- mid-run network samples (full) ---"
     cat "${WORK}/net-sample.log" >&2 || true
     log "--- systemctl call record (tail) ---"
