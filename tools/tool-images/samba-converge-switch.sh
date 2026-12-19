@@ -438,6 +438,12 @@ for _pri in "filter" "filter - 10" "5"; do
     "${NFT_BIN}" add chain inet diag "fwd_${_tag}" "{ type filter hook forward priority ${_pri}; policy accept; }" 2>&1 || log "warning: diag fwd chain with priority [${_pri}] rejected"
     "${NFT_BIN}" add rule inet diag "fwd_${_tag}" 'oifname "dxp4800br0" ip daddr 10.89.218.10 tcp dport 636 counter' 2>&1 || log "warning: diag fwd rule with priority [${_pri}] rejected"
 done
+# DIAGNOSTIC catch-all: forward accept with NO match constraints except the
+# container IP (no proto/ports/ct-state/oif). If VIP traffic flows with
+# this but not with the constrained rules, one match field is wrong; if it
+# still hangs, accept verdicts in a separate chain do not take effect here.
+"${NFT_BIN}" add chain inet diag fwdopen '{ type filter hook forward priority filter - 10; policy accept; }' 2>&1 || log "warning: diag fwdopen chain rejected"
+"${NFT_BIN}" add rule inet diag fwdopen 'ip daddr 10.89.218.10 counter accept' 2>&1 || log "warning: diag fwdopen rule rejected"
 # Entry VIPs are claimed by production entry-commit (lifecycle), not here:
 # the harness only observes (see the sampler's addr show below).
 
