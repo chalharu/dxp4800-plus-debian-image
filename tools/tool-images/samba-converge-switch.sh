@@ -412,6 +412,17 @@ if ! ip link show dxp4800br0 >/dev/null 2>&1; then
     _live_if="$("${REAL_PODMAN}" network inspect dxp4800-net --format '{{.NetworkInterface}}' 2>/dev/null || true)"
     log "warning: dxp4800br0 not present right after network create (live inspect: '${_live_if:-unknown}'); continuing — bridge appears on first container attach on netavark backends"
 fi
+# DIAGNOSTIC HYPOTHESIS TEST (not the fix): entry VIPs (10.89.0.10/.20/.30)
+# are DNAT-only addresses nothing answers ARP for on the bridge, so
+# container-to-VIP traffic may die at L2 before nft DNAT ever sees it.
+# Claim each VIP/32 on the bridge so the host answers ARP and hairpin DNAT
+# can work. If gen1 passes WITH this claim, the production fix belongs in
+# lifecycle entry-commit (claim VIPs there with tests); this block goes away.
+for _vip in 10.89.0.10 10.89.0.20 10.89.0.30; do
+    if ! ip -o addr show dxp4800br0 2>/dev/null | grep -q "${_vip}/"; then
+        ip addr add "${_vip}/32" dev dxp4800br0 2>&1 || log "warning: cannot claim ${_vip}/32 on dxp4800br0 (continuing without VIP ARP answer)"
+    fi
+done
 
 : >"${WORK}/calls.log"
 : >"${WORK}/conntrack"
@@ -482,18 +493,27 @@ instance_id_for() { # $1 = full unit name
     printf '%s\n' "${u##*-}"
 }
 
-net_sampler() { # background: record bridge/container/nft state every 10s
-    local tag="$1"
+net_sampler() { # background: sample bridge/container/nft state, keep VIPs claimed
+    local tag="$1" _v
     while true; do
         {
-            printf '--- sample %s %s ---\n' "${tag}" "$(date -u +%FT%TZ)"
+            printf '%s\n' "--- sample ${tag} $(date -u +%FT%TZ) ---"
             ip -o link show dxp4800br0 2>&1 || true
             ip -o addr show dxp4800br0 2>&1 || true
             if command -v bridge >/dev/null 2>&1; then bridge link 2>&1 || true; fi
             "${REAL_PODMAN}" ps --format '{{.Names}} {{.Status}}' 2>&1 || true
             "${NFT_BIN}" list table inet dxp4800_entry 2>&1 | head -n 30 || true
+            # Re-claim entry VIPs whenever the (lazily created/torn-down)
+            # netavark bridge exists without them; see DIAGNOSTIC note above.
+            if ip link show dxp4800br0 >/dev/null 2>&1; then
+                for _v in 10.89.0.10 10.89.0.20 10.89.0.30; do
+                    if ! ip -o addr show dxp4800br0 2>/dev/null | grep -q "${_v}/"; then
+                        ip addr add "${_v}/32" dev dxp4800br0 2>&1 || true
+                    fi
+                done
+            fi
         } >>"${WORK}/net-sample.log" 2>&1 || true
-        sleep 10 || break
+        sleep 5 || break
     done
 }
 
@@ -524,7 +544,7 @@ dump_switch_debug() { # $1 = label (diagnostic-only; never fails the run)
     ip addr >&2 || true
     "${NFT_BIN}" list table inet dxp4800_entry >&2 || true
     log "--- mid-run network samples ---"
-    tail -n 120 "${WORK}/net-sample.log" >&2 || true
+    tail -n 300 "${WORK}/net-sample.log" >&2 || true
     log "--- systemctl call record (tail) ---"
     tail -n 100 "${WORK}/calls.log" >&2 || true
     if [[ -f "${WORK}/state/last-converge-degraded.json" ]]; then
