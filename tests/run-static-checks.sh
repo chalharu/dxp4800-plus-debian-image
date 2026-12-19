@@ -4060,6 +4060,7 @@ check_grep rust/dxp4800-queue/src/spool.rs 'fn bump_counter_locked' "spool count
 check_grep rust/dxp4800-queue/src/spool.rs 'sync_boot_epoch' "spool boot epoch sync locked"
 check_grep site-services/led/led-policy 'printf .absent' "LED absent hardware records explicit absent state"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'requires --stage-dir' "transition early-config is stage-only and refuses apply without stage dir"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'materialize-production' "converge promotion materializes production runtime without boot PB-1 replay deadlock"
 check_grep rust/dxp4800-site/src/converge/base.rs 'prepare_transition_candidate' "candidate runtime root staged before probes"
 check_grep rust/dxp4800-site/src/converge/base.rs 'restore_production_runtime' "candidate failure restores production runtime/units"
 check_grep tests/early-config-fixture.sh 'stage-only replay applied candidate hostname' "fixture proves stage-only early-config never mutates host"

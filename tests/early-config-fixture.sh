@@ -100,6 +100,28 @@ else
     grep -q '"boot_id": null' "${GATE_LOG}" || fail "happy: gate log lacks null boot_id"
 fi
 
+# 1b. converge promotion mode: materializes production /run from current
+# while skipping boot-only PB-1 replay/unit queue (converge owns generator
+# and daemon-reload; a synchronous daemon-reload from inside the converge
+# service deadlocks boot-time convergence).
+rm -rf "${RUN}"
+mkdir -p "${RUN}"
+: > "${TMP}/calls"
+"${EARLY}" --materialize-production > "${TMP}/out1b" 2>&1 \
+    || fail "promote-runtime: materialize-production failed"
+grep -q "applied generation gen-aaa" "${TMP}/out1b" \
+    || fail "promote-runtime: did not materialize production runtime"
+grep -q "hostname nas102" "${TMP}/calls" \
+    || fail "promote-runtime: did not apply runtime state"
+[[ -f "${RUN}/dxp4800/secrets/notify-gmail.env" ]] \
+    || fail "promote-runtime: secrets not materialized"
+# Mode combinations are refused before any host mutation.
+if "${EARLY}" --materialize-production --generation-dir "${SYS_PERSIST}/gen-aaa" > "${TMP}/out1b-bad" 2>&1; then
+    fail "promote-runtime: combined mode must be refused"
+fi
+grep -q "cannot be combined" "${TMP}/out1b-bad" \
+    || fail "promote-runtime: combined-mode refusal lacks reason"
+
 # 2. generator links
 NORMAL="${TMP}/normal"
 export DXP4800_USR_LIB="${TMP}/usr-lib"
