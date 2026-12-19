@@ -533,6 +533,14 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
                         printf '%s\n' "--- in-container ${_cprobe}: own ${_cip}:636 UNREACHABLE (rc=$?) ---"
                     fi
                 fi
+                # Control: LAN-side DNAT rule has no iifname constraint, so it
+                # exercises DNAT+forward while bypassing the bridge-iifname
+                # question entirely.
+                if timeout 5 "${REAL_PODMAN}" exec "${_cprobe}" bash -c 'exec 3<>/dev/tcp/203.0.113.12/636' 2>&1; then
+                    printf '%s\n' "--- in-container ${_cprobe}: LAN 203.0.113.12:636 REACHABLE ---"
+                else
+                    printf '%s\n' "--- in-container ${_cprobe}: LAN 203.0.113.12:636 UNREACHABLE (rc=$?) ---"
+                fi
                 for _diag in "cat /proc/net/route" "cat /proc/net/arp" "cat /sys/class/net/eth0/address /sys/class/net/eth0/operstate" "cat /proc/net/fib_trie"; do
                     printf '%s\n' "--- in-container ${_cprobe}: ${_diag} => $("${REAL_PODMAN}" exec "${_cprobe}" bash -c "${_diag}" 2>&1 | head -n 12 | tr '\n' '|')"
                 done
