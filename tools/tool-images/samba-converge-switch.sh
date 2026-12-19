@@ -444,6 +444,12 @@ done
 # still hangs, accept verdicts in a separate chain do not take effect here.
 "${NFT_BIN}" add chain inet diag fwdopen '{ type filter hook forward priority filter - 10; policy accept; }' 2>&1 || log "warning: diag fwdopen chain rejected"
 "${NFT_BIN}" add rule inet diag fwdopen 'ip daddr 10.89.218.10 counter accept' 2>&1 || log "warning: diag fwdopen rule rejected"
+# DIAGNOSTIC same-chain accept: an accept inside netavark's own FORWARD
+# base chain (the chain carrying the default drop). Docker port publishing
+# relies on exactly this shape, so if traffic flows with this insert but
+# not with separate-chain accepts, cross-chain accept verdicts do not
+# take effect on this host. TEMPORARY diagnostic: removed in cleanup.
+"${NFT_BIN}" insert rule ip filter FORWARD index 0 'ip daddr 10.89.218.10 tcp dport 636 counter accept' 2>&1 || log "warning: same-chain diag accept rejected"
 # Entry VIPs are claimed by production entry-commit (lifecycle), not here:
 # the harness only observes (see the sampler's addr show below).
 
@@ -526,6 +532,7 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
             ip neigh show dev dxp4800br0 2>&1 || true
             sysctl -n net.ipv4.ip_forward 2>&1 || true
             if command -v bridge >/dev/null 2>&1; then bridge link 2>&1 || true; fi
+            if command -v ebtables >/dev/null 2>&1; then ebtables -L FORWARD 2>&1 | head -n 10 || true; fi
             "${REAL_PODMAN}" ps --format '{{.Names}} {{.Status}}' 2>&1 || true
             "${NFT_BIN}" list table inet dxp4800_entry 2>&1 | head -n 30 || true
             "${NFT_BIN}" list table inet diag 2>&1 || true
