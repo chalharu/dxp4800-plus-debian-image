@@ -76,6 +76,43 @@ else
     NOTIFY_DEFAULTS="/usr/share/dxp4800/notify-defaults"
 fi
 
+# CLI parsing happens before any host mutation. --generation-dir selects an
+# explicit candidate generation; --stage-dir makes the transition replay
+# stage-only (materialize runtime files under that candidate root and exit
+# without touching /run, hostname, timezone, persist perms, gate log, or
+# systemd links). Boot-time calls pass neither and resolve current/last-good.
+GEN_OVERRIDE=""
+STAGE_ROOT=""
+_early_args=("$@")
+_early_i=0
+while (( _early_i < ${#_early_args[@]} )); do
+    _early_arg="${_early_args[${_early_i}]}"
+    case "${_early_arg}" in
+        --generation-dir)
+            _early_i=$((_early_i + 1))
+            GEN_OVERRIDE="${_early_args[${_early_i}]:-}"
+            ;;
+        --stage-dir)
+            _early_i=$((_early_i + 1))
+            STAGE_ROOT="${_early_args[${_early_i}]:-}"
+            ;;
+        *) ;;
+    esac
+    _early_i=$((_early_i + 1))
+done
+# Transition replay is stage-only by contract: refuse an explicit
+# --generation-dir without --stage-dir BEFORE any host mutation (hostname,
+# timezone, /run copies, persist chmod, slot heal, gate log). Promotion and
+# recovery call early-config with no arguments and resolve current normally.
+if [[ -n "${GEN_OVERRIDE}" && -z "${STAGE_ROOT}" ]]; then
+    echo "dxp4800-early-config: FAILED --generation-dir requires --stage-dir (transition replay is stage-only)" >&2
+    exit 1
+fi
+if [[ -n "${STAGE_ROOT}" && -z "${GEN_OVERRIDE}" ]]; then
+    echo "dxp4800-early-config: FAILED --stage-dir requires --generation-dir" >&2
+    exit 1
+fi
+
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
 # Review2 item-6: per-boot attribution. boot-complete records carry
 # boot_id (dxp4800-json record-gate); early-config records historically
@@ -94,16 +131,18 @@ COPY_FAILS=0
 # between creation and the next boot.)
 _persist_failed=0
 _persist_detail=""
-for _pdir in "${SYS_PERSIST}" "${PERSIST}/user-persist"; do
-    if [[ -d "${_pdir}" ]]; then
-        if ! chmod 700 "${_pdir}" 2>/dev/null; then
-            _persist_failed=1
-            _persist_detail="cannot restrict ${_pdir} to 0700"
-            echo "dxp4800-early-config: FAILED ${_persist_detail}"
-            echo "dxp4800-early-config: FAILED ${_persist_detail}" > /dev/console 2>/dev/null || true
+if [[ -z "${STAGE_ROOT}" ]]; then
+    for _pdir in "${SYS_PERSIST}" "${PERSIST}/user-persist"; do
+        if [[ -d "${_pdir}" ]]; then
+            if ! chmod 700 "${_pdir}" 2>/dev/null; then
+                _persist_failed=1
+                _persist_detail="cannot restrict ${_pdir} to 0700"
+                echo "dxp4800-early-config: FAILED ${_persist_detail}"
+                echo "dxp4800-early-config: FAILED ${_persist_detail}" > /dev/console 2>/dev/null || true
+            fi
         fi
-    fi
-done
+    done
+fi
 # Item-3: 1 while a slot ro-flag heal is failing keeps the final gate
 # record degraded (gate-visible). Set in the TZ heal block below.
 _heal_failed=0
@@ -149,14 +188,11 @@ gen_json_valid() { # $1 = candidate dir: generation.json exists, non-empty, pars
     [[ -f "${_gf}" && -s "${_gf}" ]] || return 1
     "${JSON_BIN}" validate-object "${_gf}" 2>/dev/null
 }
-# Transition-time override: converge replays the new candidate generation
-# into /run BEFORE flipping current (the flip happens only after entry
-# probes succeed); boot-time calls carry no override and resolve links.
-# Explicit CLI argument only: production environment never redirects paths.
-GEN_OVERRIDE=""
-if [[ "${1:-}" == "--generation-dir" && -n "${2:-}" ]]; then
-    GEN_OVERRIDE="$2"
-fi
+# Transition-time override: converge stages the new candidate generation
+# under a candidate root BEFORE flipping current (the flip happens only
+# after entry probes succeed); boot-time calls carry no override and
+# resolve links. Explicit CLI argument only: production environment never
+# redirects paths.
 if [[ -n "${GEN_OVERRIDE}" ]] && gen_json_valid "${GEN_OVERRIDE}"; then
     GEN_DIR="${GEN_OVERRIDE}"
     GEN_NAME="$(basename "${GEN_DIR}")"
@@ -176,6 +212,80 @@ if [[ -z "${GEN_DIR}" ]]; then
             fi
         fi
     done
+fi
+
+# Stage-only transition mode: materialize the candidate generation's
+# runtime files under STAGE_ROOT (layout mirrors RUN) and stop before any
+# production surface or host state is touched. Nothing is copied to /run,
+# no hostname/timezone/slot/persist/gate action runs, and no unit links are
+# staged here (phase_three stages only candidate quadlets in the candidate
+# root). On success/failure converge explicitly promotes or restores /run.
+if [[ -n "${STAGE_ROOT}" ]]; then
+    if [[ -z "${GEN_DIR}" ]]; then
+        echo "dxp4800-early-config: FAILED stage-only replay requires a valid --generation-dir" >&2
+        exit 1
+    fi
+    mkdir -p "${STAGE_ROOT}/dxp4800/keys" "${STAGE_ROOT}/dxp4800/services"         "${STAGE_ROOT}/dxp4800/samba" "${STAGE_ROOT}/dxp4800/notify"         "${STAGE_ROOT}/dxp4800/advertise" "${STAGE_ROOT}/dxp4800/secrets"         "${STAGE_ROOT}/systemd/network" "${STAGE_ROOT}/userdb"         "${STAGE_ROOT}/modprobe.d" 2>/dev/null || true
+    if compgen -G "${GEN_DIR}/network/*.network" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/network/*.network "${STAGE_ROOT}/systemd/network/"
+    fi
+    if compgen -G "${GEN_DIR}/userdb/*.user" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/userdb/*.user "${STAGE_ROOT}/userdb/"
+        if compgen -G "${GEN_DIR}/userdb/*.group" > /dev/null; then
+            cp_track -f "${GEN_DIR}"/userdb/*.group "${STAGE_ROOT}/userdb/"
+        fi
+    fi
+    if compgen -G "${GEN_DIR}/keys/*" > /dev/null; then
+        if ! cp -fp "${GEN_DIR}"/keys/* "${STAGE_ROOT}/dxp4800/keys/" 2>/dev/null; then
+            cp_track -f "${GEN_DIR}"/keys/* "${STAGE_ROOT}/dxp4800/keys/"
+        fi
+    fi
+    if [[ -f "${GEN_DIR}/gate/zfs-pools.conf" ]]; then
+        cp_track -f "${GEN_DIR}/gate/zfs-pools.conf" "${STAGE_ROOT}/dxp4800/zfs-pools.conf"
+    fi
+    if [[ -f "${GEN_DIR}/datasets" ]]; then
+        cp_track -f "${GEN_DIR}/datasets" "${STAGE_ROOT}/dxp4800/datasets"
+    fi
+    if [[ -f "${GEN_DIR}/mountpoints" ]]; then
+        cp_track -f "${GEN_DIR}/mountpoints" "${STAGE_ROOT}/dxp4800/mountpoints"
+    fi
+    if [[ -f "${GEN_DIR}/defaults/dxp4800-zram" ]]; then
+        cp_track -f "${GEN_DIR}/defaults/dxp4800-zram" "${STAGE_ROOT}/dxp4800/dxp4800-zram"
+    fi
+    if compgen -G "${GEN_DIR}/modprobe/*.conf" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/modprobe/*.conf "${STAGE_ROOT}/modprobe.d/"
+    fi
+    if [[ -f "${GEN_DIR}/nftables/dxp4800-entry.nft" ]]; then
+        cp_track -f "${GEN_DIR}/nftables/dxp4800-entry.nft" "${STAGE_ROOT}/dxp4800/entry.nft"
+    fi
+    if [[ -f "${GEN_DIR}/deadman/healthchecks-url" ]]; then
+        cp_track -f "${GEN_DIR}/deadman/healthchecks-url" "${STAGE_ROOT}/dxp4800/healthchecks-url"
+    fi
+    if [[ -d "${GEN_DIR}/advertise" ]]; then
+        cp_track -a "${GEN_DIR}/advertise/." "${STAGE_ROOT}/dxp4800/advertise/" 2>/dev/null || true
+    fi
+    if compgen -G "${GEN_DIR}/notify/*.json" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/notify/*.json "${STAGE_ROOT}/dxp4800/notify/"
+    fi
+    if compgen -G "${GEN_DIR}/samba/*" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/samba/* "${STAGE_ROOT}/dxp4800/samba/"
+    fi
+    if compgen -G "${GEN_DIR}/services/*.env" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/services/*.env "${STAGE_ROOT}/dxp4800/services/"
+    fi
+    if compgen -G "${GEN_DIR}/secrets/*.env" > /dev/null; then
+        if ! cp -fp "${GEN_DIR}"/secrets/*.env "${STAGE_ROOT}/dxp4800/secrets/" 2>/dev/null; then
+            cp_track -f "${GEN_DIR}"/secrets/*.env "${STAGE_ROOT}/dxp4800/secrets/"
+        fi
+        chmod 600 "${STAGE_ROOT}"/dxp4800/secrets/*.env 2>/dev/null || true
+    fi
+    chmod 600 "${STAGE_ROOT}"/dxp4800/keys/* 2>/dev/null || true
+    if [[ "${COPY_FAILS}" -gt 0 ]]; then
+        echo "dxp4800-early-config: FAILED staged generation ${GEN_NAME} had ${COPY_FAILS} copy failure(s)" >&2
+        exit 1
+    fi
+    echo "dxp4800-early-config: staged generation ${GEN_NAME} into ${STAGE_ROOT}"
+    exit 0
 fi
 
 # Flag self-heal, ALWAYS-ON (review 5): the ro flag is independent of
@@ -933,7 +1043,7 @@ fi
 # materializes /run files: phase_three runtime staging and the lifecycle
 # own unit links and app start/stop/probes, so do not queue app units
 # here (would bypass single-writer stop-old -> start-new ordering).
-if [[ -z "${GEN_OVERRIDE}" && -x /usr/lib/systemd/system-generators/dxp4800-site-generator ]]; then
+if [[ -x /usr/lib/systemd/system-generators/dxp4800-site-generator ]]; then
     links_snapshot() {
         ls -la /run/systemd/system/timers.target.wants \
             /run/systemd/system/multi-user.target.wants \

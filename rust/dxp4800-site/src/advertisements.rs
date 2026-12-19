@@ -44,7 +44,7 @@ pub fn gen_discovery_report(data: &Value) -> Result<DiscoveryReport, String> {
         // Advertise the LAN-reachable entry address (the host LAN IP that
         // nftables DNAT listens on), never the internal bridge VIP
         // (10.89.0.0/16 is unreachable from LAN clients).
-        let lan = crate::entry::lan_ips(data);
+        let lan = crate::entry::lan_ipv4_ips(data);
         let Some(vip) = lan.first().cloned() else {
             return Err(format!(
                 "app {name}: advertisement needs a LAN entry address but system.network.interfaces has none"

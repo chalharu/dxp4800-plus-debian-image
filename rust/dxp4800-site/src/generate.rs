@@ -6,7 +6,7 @@
 //! user-persist files, image defaults), except the sops decryptor lookup.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::quadlet_util::{require_single_line, substitute_once, validate_volume_host};
 use regex::Regex;
@@ -713,6 +713,87 @@ pub fn safe_staging_dest(staging: &Path, rel: &str) -> Result<std::path::PathBuf
     Ok(dest)
 }
 
+/// Generation namespaces owned by the renderer itself (or by another
+/// security-sensitive surface such as entry/nftables, quadlets, secrets,
+/// keys, timers/services). A contract template must never be able to
+/// overwrite any of these.
+fn reserved_template_dest(rel: &str) -> bool {
+    const RESERVED_PREFIXES: &[&str] = &[
+        "quadlets/",
+        "secrets/",
+        "entry/",
+        "nftables/",
+        "network/",
+        "timers/",
+        "services/",
+        "advertise/",
+        "keys/",
+        "notify/",
+        "userdb/",
+        "gate/",
+        "defaults/",
+        "modprobe/",
+        "deadman/",
+    ];
+    const RESERVED_EXACT: &[&str] = &[
+        "generation.json",
+        "apps-manifest.json",
+        "secret-owners.json",
+        "hostname",
+        "timezone",
+        "datasets",
+        "mountpoints",
+    ];
+    RESERVED_EXACT.contains(&rel)
+        || RESERVED_PREFIXES
+            .iter()
+            .any(|p| rel == p.trim_end_matches('/') || rel.starts_with(p))
+}
+
+fn validate_template_dest(app: &str, dest: &str) -> Result<(), String> {
+    validate_generation_rel_path(dest).map_err(|e| format!("apps[{app}]: template dest {e}"))?;
+    if reserved_template_dest(dest) {
+        return Err(format!(
+            "apps[{app}]: template dest {dest:?} targets a reserved generation namespace (quadlets/secrets/entry/nftables/network/timers/services/advertise/keys/notify/userdb/gate/defaults/modprobe/deadman are renderer-owned)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_template_source(
+    contract: &super::app_contract::Contract,
+    app_name: &str,
+    source: &str,
+) -> Result<std::path::PathBuf, String> {
+    validate_generation_rel_path(source)
+        .map_err(|e| format!("apps[{app_name}]: template source {e}"))?;
+    let bundle = contract.bundle_dir.as_ref().ok_or_else(|| {
+        format!(
+            "apps[{app_name}]: template source {source:?} has no contract bundle directory to confine reads"
+        )
+    })?;
+    let bundle_canon = std::fs::canonicalize(bundle).map_err(|e| {
+        format!(
+            "apps[{app_name}]: contract bundle {} unreadable for template confinement: {e}",
+            bundle.display()
+        )
+    })?;
+    let source_path = bundle_canon.join(source);
+    let source_canon = std::fs::canonicalize(&source_path).map_err(|e| {
+        format!(
+            "apps[{app_name}]: contract template {} unreadable: {e}",
+            source_path.display()
+        )
+    })?;
+    if !source_canon.starts_with(&bundle_canon) {
+        return Err(format!(
+            "apps[{app_name}]: template source {source:?} resolves outside the contract bundle ({})",
+            source_canon.display()
+        ));
+    }
+    Ok(source_canon)
+}
+
 fn render_templates(
     contract: &super::app_contract::Contract,
     app_name: &str,
@@ -730,13 +811,8 @@ fn render_templates(
         if source.is_empty() || dest.is_empty() {
             return Err(format!("apps[{app_name}]: template needs source and dest"));
         }
-        validate_generation_rel_path(dest)
-            .map_err(|e| format!("apps[{app_name}]: template dest {e}"))?;
-        let source_path = contract
-            .bundle_dir
-            .as_ref()
-            .map(|d| d.join(source))
-            .unwrap_or_else(|| PathBuf::from(source));
+        validate_template_dest(app_name, dest)?;
+        let source_path = validate_template_source(contract, app_name, source)?;
         let text = std::fs::read_to_string(&source_path).map_err(|e| {
             format!(
                 "apps[{app_name}]: contract template {} unreadable: {e}",
@@ -2358,4 +2434,106 @@ pub fn gen_deadman(data: &Value) -> Result<GenFiles, String> {
         (format!("{url}\n").into_bytes(), 0o644),
     );
     Ok(out)
+}
+
+#[cfg(test)]
+mod template_bound_tests {
+    use super::*;
+    use crate::app_contract::Contract;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "dxp4800-tmpl-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn contract_with(root: &Path, templates: serde_json::Value) -> Contract {
+        Contract {
+            decl: json!({"templates": templates}),
+            bundle_dir: Some(root.join("bundle")),
+            source: "test".into(),
+        }
+    }
+
+    #[test]
+    fn template_dest_reserved_namespaces_and_source_escape_are_rejected() {
+        let root = temp_root("bounds");
+        let bundle = root.join("bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("shares.conf.tmpl"), "ok = configured\n").unwrap();
+        let mut params = BTreeMap::new();
+        params.insert("VALUE".to_string(), json!("x"));
+        let ok_contract = contract_with(
+            &root,
+            json!([{"source": "shares.conf.tmpl", "dest": "appx/dxp4800-shares.conf"}]),
+        );
+        let rendered = render_templates(&ok_contract, "appx", &params).unwrap();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0].0, "appx/dxp4800-shares.conf");
+        for dest in [
+            "quadlets/dxp4800-net.network",
+            "secrets/appx.env",
+            "entry/plan.json",
+            "nftables/dxp4800-entry.nft",
+            "network/10-site.network",
+            "timers/x.timer",
+            "services/x.env",
+            "advertise/vip/x",
+            "keys/siteadmin",
+            "notify/config.json",
+            "userdb/x.user",
+            "gate/zfs-pools.conf",
+            "defaults/dxp4800-zram",
+            "modprobe/x.conf",
+            "deadman/healthchecks-url",
+            "generation.json",
+            "apps-manifest.json",
+            "secret-owners.json",
+            "hostname",
+            "timezone",
+        ] {
+            let c = contract_with(&root, json!([{"source": "shares.conf.tmpl", "dest": dest}]));
+            let err = render_templates(&c, "appx", &params)
+                .expect_err(&format!("reserved template dest {dest} accepted"));
+            assert!(
+                err.contains("reserved generation namespace"),
+                "{dest}: {err}"
+            );
+        }
+        // Source traversal/absolute is rejected by relative-path validation.
+        for src in ["../outside", "/etc/passwd", "sub/../../outside"] {
+            let c = contract_with(
+                &root,
+                json!([{"source": src, "dest": "appx/dxp4800-shares.conf"}]),
+            );
+            let err = render_templates(&c, "appx", &params)
+                .expect_err(&format!("unsafe template source {src} accepted"));
+            assert!(err.contains("template source"), "{src}: {err}");
+        }
+        // Symlink inside bundle resolving outside the bundle is rejected.
+        let outside = root.join("outside.conf");
+        std::fs::write(&outside, "outside-secret\n").unwrap();
+        std::os::unix::fs::symlink(&outside, bundle.join("escape.conf")).unwrap();
+        let c = contract_with(
+            &root,
+            json!([{"source": "escape.conf", "dest": "appx/dxp4800-shares.conf"}]),
+        );
+        let err = render_templates(&c, "appx", &params)
+            .expect_err("bundle-escaping template source accepted");
+        assert!(
+            err.contains("resolves outside the contract bundle"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

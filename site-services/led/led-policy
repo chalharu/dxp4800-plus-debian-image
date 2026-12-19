@@ -239,8 +239,11 @@ fi
 led_dirs="$({ find "${LED_SYSFS}" -maxdepth 1 -mindepth 1 2>/dev/null || true; } | grep -c . || true)"
 led_attrs="$(find -L "${LED_SYSFS}" -maxdepth 2 \( -name brightness -o -name color -o -name blink_type \) 2>/dev/null | grep -c . || true)"
 if (( led_dirs == 0 )); then
-    echo "led: no LED device under ${LED_SYSFS} (QEMU?) — recording map only"
-    printf '%s\n' "${new_map}" > "${STATE_FILE}"
+    # Record absence explicitly (never the applied map): if a controller
+    # appears later within the same boot, old_map != new_map so sysfs is
+    # written; keeping the applied map here would skip it as "no change".
+    echo "led: no LED device under ${LED_SYSFS} (QEMU?) — recording absent state"
+    printf 'absent\n' > "${STATE_FILE}"
     printf '%s\n' "${current_boot}" > "${BOOT_FILE}"
     exit 0
 fi

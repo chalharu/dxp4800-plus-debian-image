@@ -2,6 +2,8 @@
 
 use regex::Regex;
 use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 
 fn unsafe_quadlet_re() -> Regex {
@@ -35,6 +37,77 @@ pub(crate) fn validate_environment_file_path(app: &str, path: &str) -> Result<()
         return Err(format!(
             "apps[{app}].environment_file: unsafe path {path:?} (only /run/dxp4800/secrets/<name>.env is permitted; no arbitrary absolute path/traversal/newline)"
         ));
+    }
+    Ok(())
+}
+
+/// Walk every host-path component with `openat(..., O_PATH|O_NOFOLLOW)`
+/// and `fstat` the opened descriptor, rejecting symlinks before they can be
+/// swapped in between a path check and a later canonicalize/mount. A
+/// missing suffix is allowed (contracts may point at state created later),
+/// but every existing prefix component must be a real directory (or the
+/// final non-directory leaf) under the allowlisted root.
+fn walk_host_nofollow(app: &str, rendered: &str, host: &str) -> Result<(), String> {
+    let root = CString::new("/").unwrap();
+    let fd = unsafe {
+        libc::open(
+            root.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "apps[{app}]: volume {rendered:?} host root unreadable for symlink-safe walk: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut cur = unsafe { OwnedFd::from_raw_fd(fd) };
+    let comps: Vec<&str> = host.split('/').skip(1).collect();
+    let total = comps.len();
+    for (idx, comp) in comps.into_iter().enumerate() {
+        if comp.is_empty() {
+            return Err(format!(
+                "apps[{app}]: volume {rendered:?} host root/empty path segment is forbidden"
+            ));
+        }
+        let c = CString::new(comp)
+            .map_err(|_| format!("apps[{app}]: volume {rendered:?} host path contains NUL"))?;
+        let next = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next < 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ENOENT) | Some(libc::ENOTDIR) => Ok(()),
+                _ => Err(format!(
+                    "apps[{app}]: volume {rendered:?} host path {host:?} could not be walked without following symlinks: {err}"
+                )),
+            };
+        }
+        let next = unsafe { OwnedFd::from_raw_fd(next) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(next.as_raw_fd(), &mut st) } != 0 {
+            return Err(format!(
+                "apps[{app}]: volume {rendered:?} host path {host:?} fstat failed during symlink-safe walk: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFLNK {
+            return Err(format!(
+                "apps[{app}]: volume {rendered:?} traverses symlink component {comp:?} in a restricted contract root (TOCTOU escape forbidden)"
+            ));
+        }
+        if idx + 1 < total && kind != libc::S_IFDIR {
+            return Err(format!(
+                "apps[{app}]: volume {rendered:?} host path component {comp:?} is not a directory"
+            ));
+        }
+        cur = next;
     }
     Ok(())
 }
@@ -104,6 +177,9 @@ fn validate_volume_host_inner(
             ));
         }
     }
+    // TOCTOU-hardened descriptor walk: reject symlinks at every component
+    // opened with O_NOFOLLOW (no path re-resolution race inside validation).
+    walk_host_nofollow(app, rendered, host)?;
     // Inspect symlink targets lexically first: canonicalize can fail on
     // permission-denied `/proc/1/root` even though the symlink itself is
     // readable, and a symlink into /proc must fail closed either way.
@@ -281,8 +357,19 @@ mod tests {
         );
         let to_proc = dir.join("to-proc");
         std::os::unix::fs::symlink("/proc/1/root", &to_proc).unwrap();
+        let err = validate_volume_host_inner("a", &format!("{}:/x", to_proc.display()), false)
+            .expect_err("symlink component must be refused by descriptor walk");
         assert!(
-            validate_volume_host_inner("a", &format!("{}:/x", to_proc.display()), false).is_err()
+            err.contains("TOCTOU escape forbidden") || err.contains("symlink"),
+            "{err}"
+        );
+        // Every symlink component is refused, not only root/proc targets.
+        let real = dir.join("real-dir");
+        std::fs::create_dir_all(&real).unwrap();
+        let benign = dir.join("benign-link");
+        std::os::unix::fs::symlink(&real, &benign).unwrap();
+        assert!(
+            validate_volume_host_inner("a", &format!("{}:/x", benign.display()), false).is_err()
         );
         // Canonical root is rejected even without a symlink.
         assert!(validate_volume_host("a", "/:/x").is_err());

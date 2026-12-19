@@ -878,22 +878,40 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
             let staged_release = staged_val
                 .pointer("/base_image/release")
                 .and_then(Value::as_str);
-            if let (Some(live_rel), Some(staged_rel)) = (live_release, staged_release)
-                && crate::schema::release_is_downgrade(staged_rel, live_rel)
-            {
-                err(&format!(
-                    "fetched base_image.release {staged_rel} is older than live {live_rel} (release downgrade rejected; keeping live declaration)"
-                ));
-                fetch_notify(
-                    "dxp4800 fetch rejected downgrade declaration",
-                    &format!(
-                        "{repo}@{git_ref} -> {} targets older base {staged_rel} < {live_rel}",
-                        &sha[..12.min(sha.len())]
-                    ),
-                    &format!("reject-downgrade:{}:{}", repo, &sha[..12.min(sha.len())]),
-                    3,
-                );
-                return 1;
+            if let (Some(live_rel), Some(staged_rel)) = (live_release, staged_release) {
+                match crate::schema::compare_releases(staged_rel, live_rel) {
+                    Some(std::cmp::Ordering::Less) => {
+                        err(&format!(
+                            "fetched base_image.release {staged_rel} is older than live {live_rel} (release downgrade rejected; keeping live declaration)"
+                        ));
+                        fetch_notify(
+                            "dxp4800 fetch rejected downgrade declaration",
+                            &format!(
+                                "{repo}@{git_ref} -> {} targets older base {staged_rel} < {live_rel}",
+                                &sha[..12.min(sha.len())]
+                            ),
+                            &format!("reject-downgrade:{}:{}", repo, &sha[..12.min(sha.len())]),
+                            3,
+                        );
+                        return 1;
+                    }
+                    None => {
+                        err(&format!(
+                            "fetched base_image.release {staged_rel} cannot be compared with live {live_rel} (release comparison unknown/downgrade-indeterminate rejected; keeping live declaration)"
+                        ));
+                        fetch_notify(
+                            "dxp4800 fetch rejected incomparable declaration",
+                            &format!(
+                                "{repo}@{git_ref} -> {} targets incomparable base {staged_rel} vs {live_rel}",
+                                &sha[..12.min(sha.len())]
+                            ),
+                            &format!("reject-downgrade:{}:{}", repo, &sha[..12.min(sha.len())]),
+                            3,
+                        );
+                        return 1;
+                    }
+                    Some(_) => {}
+                }
             }
         }
         // Alpha.16 fetch forward compatibility (2-stage validation):
@@ -982,6 +1000,13 @@ fn fsync_dir_best(dir: &Path) {
     if let Ok(fh) = std::fs::File::open(dir) {
         let _ = fh.sync_all();
     }
+}
+
+fn fsync_file_best(path: &Path) -> Result<(), String> {
+    let fh = std::fs::File::open(path)
+        .map_err(|e| format!("fsync open {} failed: {e}", path.display()))?;
+    fh.sync_all()
+        .map_err(|e| format!("fsync {} failed: {e}", path.display()))
 }
 
 fn copy_file_fsync(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1225,6 +1250,7 @@ fn install_snapshot_transaction(
     let mut moved = 0usize;
     for rel in ordered {
         let dest = user_persist.join(rel);
+        let src = staging.join(rel);
         if let Some(dir) = dest.parent()
             && let Err(e) = std::fs::create_dir_all(dir)
         {
@@ -1233,8 +1259,17 @@ fn install_snapshot_transaction(
                 user_persist,
             );
         }
-        if let Err(e) = std::fs::rename(staging.join(rel), &dest) {
+        // Durability order: fsync staged file bytes -> rename into place ->
+        // fsync parent directory (and again after each entry) before the
+        // manifest/.site-sha commit can reference the new bytes.
+        if let Err(e) = fsync_file_best(&src) {
+            return fail(format!("install fsync for {rel} failed: {e}"), user_persist);
+        }
+        if let Err(e) = std::fs::rename(&src, &dest) {
             return fail(format!("install failed for {rel}: {e}"), user_persist);
+        }
+        if let Some(dir) = dest.parent() {
+            fsync_dir_best(dir);
         }
         moved += 1;
         if crash_after == Some(moved) {
@@ -1260,6 +1295,9 @@ fn install_snapshot_transaction(
                 user_persist,
             );
         }
+        if let Some(dir) = dest.parent() {
+            fsync_dir_best(dir);
+        }
         log(&format!("removed repo-deleted file: {rel}"));
     }
     let placed_vec: Vec<String> = placed_set.iter().cloned().collect();
@@ -1277,6 +1315,9 @@ fn install_snapshot_transaction(
             let _ = fh.sync_all();
         }
         std::fs::rename(&tmp_sha, sha_file).map_err(|e| format!(".site-sha rename failed: {e}"))?;
+        if let Some(dir) = sha_file.parent() {
+            fsync_dir_best(dir);
+        }
         Ok(())
     })();
     if let Err(e) = sha_res {
@@ -1288,5 +1329,6 @@ fn install_snapshot_transaction(
     let _ = std::fs::remove_file(&journal);
     fsync_dir_best(&txn);
     let _ = std::fs::remove_dir_all(&txn);
+    fsync_dir_best(user_persist);
     Ok(())
 }
