@@ -197,6 +197,26 @@ impl Spool {
         self.root.join(name)
     }
 
+    /// Cross-process spool mutation lock: epoch check -> delivered record ->
+    /// claim removal (and every claim/reclaim/enqueue/fail) is serialized so
+    /// a lease reclaim can never interleave inside an ack.
+    fn state_lock(&self) -> std::io::Result<File> {
+        use std::os::unix::io::AsRawFd;
+        let path = self.dir("state").join("spool.lock");
+        let fh = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)?;
+        let rc = unsafe { libc::flock(fh.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(fh)
+    }
+
     /// Monotonic intervals are meaningful only within one boot. On a new
     /// boot id, clear old leases/backoffs so no stale monotonic value can
     /// pin a message for the uptime of a previous boot.
@@ -265,6 +285,7 @@ impl Spool {
         channel: &str,
         now_mono: u64,
     ) -> std::io::Result<(String, bool)> {
+        let _lock = self.state_lock()?;
         if !safe_id(&msg.id) || !safe_channel(channel) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -399,6 +420,11 @@ impl Spool {
     /// Recover expired `cur` leases back to `new` (or finish when a
     /// durable success record already exists). `now` is monotonic.
     pub fn expire_leases(&self, now: u64) -> std::io::Result<()> {
+        let _lock = self.state_lock()?;
+        self.expire_leases_locked(now)
+    }
+
+    fn expire_leases_locked(&self, now: u64) -> std::io::Result<()> {
         for (path, mut meta) in self.walk_files("cur") {
             if meta.lease_until > now {
                 continue;
@@ -447,13 +473,14 @@ impl Spool {
         now_mono: u64,
         now_wall: u64,
     ) -> std::io::Result<Option<Claimed>> {
+        let _lock = self.state_lock()?;
         if !safe_channel(channel) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "bad channel",
             ));
         }
-        self.expire_leases(now_mono)?;
+        self.expire_leases_locked(now_mono)?;
         if self
             .walk_files("cur")
             .iter()
@@ -575,8 +602,17 @@ impl Spool {
     /// This is the G2 idempotency guard against lease-expiry redelivery and
     /// the claim-epoch guard against a stale worker's ack.
     pub fn ack(&self, claimed: &Claimed) -> std::io::Result<()> {
+        let _lock = self.state_lock()?;
         let full_id = format!("{}--{}", claimed.message.id, claimed.channel);
         self.verify_claim_current(claimed, &full_id)?;
+        if std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1")
+            && let Ok(ms) = std::env::var("DXP4800_SPOOL_ACK_DELAY_MS")
+            && let Ok(ms) = ms.parse::<u64>()
+        {
+            // Test hook: widen the verify->commit window to prove the lock
+            // makes epoch check + delivered write + claim removal atomic.
+            std::thread::sleep(std::time::Duration::from_millis(ms.min(2000)));
+        }
         let rec = serde_json::json!({
             "id": full_id,
             "channel": claimed.channel,
@@ -613,6 +649,7 @@ impl Spool {
         now_mono: u64,
         backoff_secs: u64,
     ) -> std::io::Result<()> {
+        let _lock = self.state_lock()?;
         let full_id = format!("{}--{}", claimed.message.id, claimed.channel);
         self.verify_claim_current(claimed, &full_id)?;
         let meta = Meta::parse(
@@ -648,6 +685,18 @@ impl Spool {
         fs::rename(&claimed.path, &dst)?;
         fsync_dir(&self.dir("cur"))?;
         fsync_dir(&self.dir(target_dir))?;
+        if target_dir == "dead" {
+            eprintln!(
+                "notify-spool: message {}--{} dead-lettered ({})",
+                claimed.message.id,
+                claimed.channel,
+                if permanent {
+                    "permanent channel/config failure"
+                } else {
+                    "max attempts exhausted"
+                }
+            );
+        }
         Ok(())
     }
 
@@ -770,6 +819,7 @@ impl Spool {
     /// Record a rejected/unknown-version raw message in dead and bump the
     /// rejected counter (never silently discarded).
     pub fn record_dead_raw(&self, id_hint: &str, raw: &[u8]) -> std::io::Result<()> {
+        let _lock = self.state_lock()?;
         let safe: String = id_hint
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')

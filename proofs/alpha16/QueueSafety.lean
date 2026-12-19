@@ -189,3 +189,206 @@ theorem stale_ack_rejected (m m1 m2 m3 : Msg) (w1 w2 : Nat)
     subst hst3
     subst hep3
     simp [step]
+
+-- ---------------------------------------------------------------------------
+-- Two-stage ack model (review 4 U6): an ack is split into a claim-epoch
+-- verification step (`ackCheck`, acquires the spool mutex and records the
+-- checked status) and a commit step (`ackCommit`, writes the durable
+-- delivered record and removes the claim). Every other spool mutation
+-- (claim, lease expiry/reclaim, retry, dead-letter, enqueue) is disabled
+-- while the mutex is held, so a lease reclaim can never interleave between
+-- epoch verification and claim removal. A crash/abort inside the checked
+-- window releases the mutex without writing a delivered record (message
+-- remains claimed/undelivered); a stale worker can never commit after a
+-- reclaim because the epoch/owner guard is re-checked at commit.
+-- ---------------------------------------------------------------------------
+
+inductive AckStatus
+  | absent
+  | spooled
+  | claimed (owner : Nat)
+  | checked (owner : Nat) (token : Nat)
+  | delivered
+  | dead
+deriving DecidableEq, Repr
+
+structure AckMsg where
+  status : AckStatus
+  epoch : Nat
+  locked : Bool
+  deliveredRecord : Bool
+deriving DecidableEq, Repr
+
+inductive AckAction
+  | enqueue
+  | claim (who : Nat)
+  | ackCheck (who : Nat) (token : Nat)
+  | ackCommit (who : Nat) (token : Nat)
+  | ackAbort
+  | workerCrash (who : Nat)
+  | leaseExpire
+  | retry (who : Nat)
+  | deadLetter (who : Nat)
+  | restart
+deriving DecidableEq, Repr
+
+def ackStep : AckAction → AckMsg → Option AckMsg
+  | .enqueue, ⟨.absent, ep, false, dr⟩ => some ⟨.spooled, ep, false, dr⟩
+  | .enqueue, ⟨st, ep, false, dr⟩ => some ⟨st, ep, false, dr⟩
+  | .claim who, ⟨.spooled, ep, false, dr⟩ =>
+      some ⟨.claimed who, ep + 1, false, dr⟩
+  | .ackCheck who token, ⟨.claimed owner, ep, false, dr⟩ =>
+      if owner = who ∧ token = ep then
+        some ⟨.checked who token, ep, true, dr⟩
+      else none
+  | .ackCommit who token, ⟨.checked owner tok, ep, true, dr⟩ =>
+      if owner = who ∧ tok = token ∧ token = ep then
+        some ⟨.delivered, ep, false, true⟩
+      else none
+  | .ackAbort, ⟨.checked owner tok, ep, true, dr⟩ =>
+      some ⟨.claimed owner, ep, false, dr⟩
+  | .workerCrash who, ⟨.checked owner tok, ep, true, dr⟩ =>
+      if owner = who then some ⟨.claimed owner, ep, false, dr⟩ else none
+  | .workerCrash who, ⟨.claimed owner, ep, false, dr⟩ =>
+      if owner = who then some ⟨.spooled, ep, false, dr⟩ else none
+  | .workerCrash who, ⟨st, ep, false, dr⟩ => some ⟨st, ep, false, dr⟩
+  | .leaseExpire, ⟨.claimed owner, ep, false, dr⟩ =>
+      some ⟨.spooled, ep, false, dr⟩
+  | .leaseExpire, ⟨st, ep, false, dr⟩ => some ⟨st, ep, false, dr⟩
+  | .retry who, ⟨.claimed owner, ep, false, dr⟩ =>
+      if owner = who then some ⟨.spooled, ep, false, dr⟩ else none
+  | .deadLetter who, ⟨.claimed owner, ep, false, dr⟩ =>
+      if owner = who then some ⟨.dead, ep, false, dr⟩ else none
+  | .restart, ⟨.checked owner tok, ep, true, dr⟩ =>
+      some ⟨.claimed owner, ep, false, dr⟩
+  | .restart, ⟨st, ep, false, dr⟩ => some ⟨st, ep, false, dr⟩
+  | _, _ => none
+
+def ackRun (acts : List AckAction) (m : AckMsg) : Option AckMsg :=
+  match acts with
+  | [] => some m
+  | a :: rest =>
+      match ackStep a m with
+      | none => none
+      | some m' => ackRun rest m'
+
+def AckInv (m : AckMsg) : Prop :=
+  (m.deliveredRecord = true → m.status = .delivered) ∧
+  (m.locked = true → ∃ o t, m.status = .checked o t)
+
+def ackInitial : AckMsg :=
+  { status := .absent, epoch := 0, locked := false, deliveredRecord := false }
+
+theorem ack_initial_inv : AckInv ackInitial := by
+  constructor <;> intro h <;> simp [ackInitial] at h
+
+-- Helper: delivered/absent/spooled/claimed/dead statuses can never coexist
+-- with a true lock flag or carry a delivered record outside delivered.
+theorem ack_step_preserves_inv (m : AckMsg) (a : AckAction) (m' : AckMsg)
+    (hstep : ackStep a m = some m') (hinv : AckInv m) : AckInv m' := by
+  obtain ⟨hrec, hlock⟩ := hinv
+  cases m with
+  | mk st ep lk dr =>
+    cases a <;> (cases lk <;> cases st <;> simp [ackStep] at hstep) <;>
+      (first
+       | (subst m'; simp_all [AckInv])
+       | (rcases hstep with ⟨hcond, hm⟩; subst m'; simp_all [AckInv]))
+        <;> try contradiction
+
+theorem ack_run_preserves_inv (acts : List AckAction) (m m' : AckMsg)
+    (h : ackRun acts m = some m') (hinv : AckInv m) : AckInv m' := by
+  induction acts generalizing m with
+  | nil =>
+      simp [ackRun] at h
+      cases h
+      exact hinv
+  | cons a rest ih =>
+      simp [ackRun] at h
+      cases hs : ackStep a m with
+      | none => simp [hs] at h
+      | some m1 =>
+          simp [hs] at h
+          exact ih m1 h (ack_step_preserves_inv m a m1 hs hinv)
+
+theorem no_undelivered_delivered_record (acts : List AckAction) (m' : AckMsg)
+    (h : ackRun acts ackInitial = some m') :
+    m'.deliveredRecord = true → m'.status = .delivered := by
+  have hinv := ack_run_preserves_inv acts ackInitial m' h ack_initial_inv
+  exact hinv.1
+
+-- While checked (mutex held), lease expiry/claim/reclaim cannot interleave.
+theorem checked_blocks_reclaim (m : AckMsg) (who token : Nat) (m1 : AckMsg)
+    (h : ackStep (.ackCheck who token) m = some m1) :
+    m1.locked = true ∧
+    ackStep .leaseExpire m1 = none ∧
+    ackStep (.claim (who + 1)) m1 = none := by
+  cases m with
+  | mk st ep lk dr =>
+    cases lk <;> cases st <;> simp [ackStep] at h
+    all_goals try contradiction
+    all_goals
+      (first
+       | (subst m1; simp [ackStep])
+       | (rcases h with ⟨hcond, hm⟩; subst m1; simp [ackStep]))
+
+-- A crash inside the checked window releases the mutex WITHOUT writing a
+-- durable delivered record; the message becomes a claim again.
+theorem crash_in_checked_keeps_undelivered (m : AckMsg) (who : Nat) (m1 m2 : AckMsg)
+    (hinv : AckInv m)
+    (hcheck : ackStep (.ackCheck who m.epoch) m = some m1)
+    (hcrash : ackStep (.workerCrash who) m1 = some m2) :
+    m2.deliveredRecord = false ∧ m2.locked = false ∧
+    (∃ o, m2.status = .claimed o) := by
+  cases m with
+  | mk st ep lk dr =>
+    cases lk <;> cases st <;> simp [ackStep] at hcheck
+    all_goals try contradiction
+    all_goals
+      (rcases hcheck with ⟨howner, hm⟩
+       subst m1
+       simp [ackStep, howner] at hcrash
+       first
+       | (rcases hcrash with ⟨_, hm2⟩; subst m2; simp_all [AckInv])
+       | (subst m2; simp_all [AckInv]))
+
+-- Commit writes the durable delivered record and clears the claim.
+theorem ack_commit_sets_delivered (m : AckMsg) (who token : Nat) (m' : AckMsg)
+    (h : ackStep (.ackCommit who token) m = some m') :
+    m'.status = .delivered ∧ m'.deliveredRecord = true ∧ m'.locked = false := by
+  cases m with
+  | mk st ep lk dr =>
+    cases lk <;> cases st <;> simp [ackStep] at h
+    all_goals try contradiction
+    all_goals
+      (first
+       | (subst m'; simp)
+       | (rcases h with ⟨hcond, hm⟩; subst m'; simp))
+
+-- Stale worker after crash + lease expiry + a second claim: both the old
+-- worker's check and direct commit are rejected by the epoch/owner guards.
+theorem stale_two_stage_ack_rejected (m m1 m2 m3 m4 m5 : AckMsg) (w1 w2 : Nat)
+    (hclaim1 : ackStep (.claim w1) m = some m1)
+    (hcheck : ackStep (.ackCheck w1 m1.epoch) m1 = some m2)
+    (hcrash : ackStep (.workerCrash w1) m2 = some m3)
+    (hexp : ackStep .leaseExpire m3 = some m4)
+    (hclaim2 : ackStep (.claim w2) m4 = some m5)
+    : ackStep (.ackCheck w1 m1.epoch) m5 = none
+      ∧ ackStep (.ackCommit w1 m1.epoch) m5 = none := by
+  cases m with
+  | mk st ep lk dr =>
+    cases lk <;> cases st <;> simp [ackStep] at hclaim1
+    all_goals try contradiction
+    all_goals
+      (subst m1
+       simp [ackStep] at hcheck
+       first
+       | (rcases hcheck with ⟨hcond, hm⟩; subst m2)
+       | (subst m2)
+       simp [ackStep] at hcrash
+       subst m3
+       simp [ackStep] at hexp
+       subst m4
+       simp [ackStep] at hclaim2
+       subst m5
+       simp [ackStep]
+       try omega)

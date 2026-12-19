@@ -1187,3 +1187,76 @@ fn channels_contract_validation_rejects_bad_fields_and_retains_queue() {
         );
     }
 }
+
+#[test]
+fn ack_lock_prevents_reclaim_toctou_discard() {
+    let root = tmp("ack-lock-toctou");
+    let spool = Spool::new(&root).unwrap();
+    spool.enqueue(&msg("race1", 4, 1), "gmail", 100).unwrap();
+    let claimed = spool.claim_oldest("gmail", 10, 100, 100).unwrap().unwrap();
+    assert_eq!(claimed.epoch, 1);
+    unsafe {
+        std::env::set_var("DXP4800_ALLOW_ENV", "1");
+        std::env::set_var("DXP4800_SPOOL_ACK_DELAY_MS", "250");
+    }
+    let spool_a = spool.clone();
+    let ack_thread = std::thread::spawn(move || spool_a.ack(&claimed));
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    // Reclaim attempt races the in-flight ack: the spool mutex serializes
+    // it after ack completion, so it observes the delivered message (no
+    // claim of an undelivered copy and no discarded delivered record).
+    let second = spool.claim_oldest("gmail", 10, 500, 500).unwrap();
+    let ack_res = ack_thread.join().unwrap();
+    unsafe {
+        std::env::remove_var("DXP4800_SPOOL_ACK_DELAY_MS");
+        std::env::remove_var("DXP4800_ALLOW_ENV");
+    }
+    assert!(ack_res.is_ok(), "ack must succeed: {ack_res:?}");
+    assert!(
+        second.is_none(),
+        "reclaim racing ack must not obtain a stale/duplicate claim: {second:?}"
+    );
+    assert!(
+        spool.is_delivered("race1--gmail"),
+        "durable delivered record must exist after atomic ack"
+    );
+    assert!(
+        spool.dir("new").read_dir().unwrap().next().is_none()
+            && spool.dir("cur").read_dir().unwrap().next().is_none(),
+        "delivered message must not remain queued/claimed"
+    );
+}
+
+#[test]
+fn notify_enqueue_honors_explicit_bounded_ack_timeout_in_production_env() {
+    use std::process::Command;
+    let root = tmp("enqueue-timeout");
+    let start = std::time::Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_notify-enqueue"))
+        .args([
+            "--socket",
+            &root.join("no-such.sock").to_string_lossy(),
+            "--subject",
+            "bounded timeout",
+            "--body",
+            "b",
+            "--dedup-key",
+            "bounded:timeout",
+            "--ack-timeout",
+            "1",
+        ])
+        .env_remove("DXP4800_ALLOW_ENV")
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(!out.status.success(), "missing socket must fail loud");
+    assert!(
+        elapsed < std::time::Duration::from_secs(8),
+        "explicit --ack-timeout 1 must not be clamped to 180s in production: {elapsed:?}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("within 1s"),
+        "failure must report the effective 1s budget: {err}"
+    );
+}
