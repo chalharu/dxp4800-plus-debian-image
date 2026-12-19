@@ -550,6 +550,7 @@ fn quarantine_declaration(paths: &Paths, yaml_sha: &str, reason: &str, stamp: &s
 fn preserve_failed_app_artifacts(
     paths: &Paths,
     preserve_apps: &BTreeSet<String>,
+    entry_closed_apps: &BTreeSet<String>,
     files: &mut crate::generate::GenFiles,
     data: &Value,
 ) -> Result<(), String> {
@@ -582,13 +583,7 @@ fn preserve_failed_app_artifacts(
     for app in preserve_apps {
         if let Some(Value::Array(list)) = new_manifest.remove(app) {
             for rel in list.iter().filter_map(Value::as_str) {
-                if rel.starts_with("quadlets/")
-                    || rel.starts_with("services/")
-                    || rel.starts_with("timers/")
-                    || rel.starts_with("secrets/")
-                {
-                    files.remove(rel);
-                }
+                files.remove(rel);
             }
         }
     }
@@ -604,12 +599,22 @@ fn preserve_failed_app_artifacts(
             })
             .unwrap_or_default();
         if owned.is_empty() {
-            // Legacy generation fallback: preserve the old app quadlet(s)
-            // and any file whose basename is app-scoped.
+            // Legacy generation fallback: preserve every old artifact whose
+            // filename is app-scoped (quadlets/timers/services/advertise and
+            // the per-app secrets file), not just quadlets.
             for rel in old_snap.keys() {
-                if rel.starts_with("quadlets/")
-                    && (rel.contains(&format!("dxp4800-app-{app}."))
-                        || rel.contains(&format!("dxp4800-app-{app}-")))
+                let app_scoped = rel.contains(&format!("dxp4800-app-{app}."))
+                    || rel.contains(&format!("dxp4800-app-{app}-"))
+                    || rel == &format!("advertise/vip/{app}")
+                    || rel == &format!("advertise/avahi/{app}.service")
+                    || rel == &format!("advertise/wsdd/{app}.conf")
+                    || rel == &format!("secrets/{app}.env");
+                if app_scoped
+                    && (rel.starts_with("quadlets/")
+                        || rel.starts_with("services/")
+                        || rel.starts_with("timers/")
+                        || rel.starts_with("secrets/")
+                        || rel.starts_with("advertise/"))
                 {
                     owned.push(rel.clone());
                 }
@@ -711,6 +716,14 @@ fn preserve_failed_app_artifacts(
     let mut merged = new_plan_map;
     let mut entry_changed = false;
     for app in preserve_apps {
+        if entry_closed_apps.contains(app) {
+            // Blocked apps had their old unit stopped: never preserve an old
+            // DNAT spec pointing at the dead IP; close the entry explicitly.
+            if merged.remove(app).is_some() {
+                entry_changed = true;
+            }
+            continue;
+        }
         match old_plan.as_ref().and_then(|m| m.get(app)) {
             Some(spec) => {
                 merged.insert(app.clone(), spec.clone());
@@ -900,8 +913,22 @@ fn converge(
         .and_then(Value::as_str)
         .unwrap_or("");
     let running_rel_schema = running_release(paths);
-    let newer_base_schema =
-        norm_release(Some(want_rel_schema)) != norm_release(running_rel_schema.as_deref());
+    let release_cmp = match (
+        norm_release(Some(want_rel_schema)),
+        running_rel_schema.as_deref(),
+    ) {
+        (Some(w), Some(r)) => crate::schema::compare_releases(&w, r),
+        _ => None,
+    };
+    let newer_base_schema = release_cmp == Some(std::cmp::Ordering::Greater);
+    let downgrade_error = if release_cmp == Some(std::cmp::Ordering::Less) {
+        Some(format!(
+            "base_image.release {want_rel_schema} is older than the running release {} (release downgrade rejected)",
+            running_rel_schema.as_deref().unwrap_or("?")
+        ))
+    } else {
+        None
+    };
     let probe_store = crate::app_contract::ContractStore::forward_probe();
     let (probe_schema, probe_app) = crate::schema::validate_for_converge_diags(&data, &probe_store);
     let probe_diags: Vec<&crate::schema::Diag> =
@@ -917,7 +944,11 @@ fn converge(
         d.is_forward_compatible(&data)
             && !matches!(d.kind, crate::schema::DiagKind::ContractExpression)
     });
-    if newer_base_schema && probe_all_forward && probe_structural_forward {
+    if newer_base_schema
+        && downgrade_error.is_none()
+        && probe_all_forward
+        && probe_structural_forward
+    {
         forward_base_only = true;
         receipt.insert("forward_base_only".to_string(), Value::Bool(true));
         for d in &probe_diags {
@@ -930,9 +961,12 @@ fn converge(
         }
     }
     let mut schema_errors: Vec<String> = Vec::new();
+    if let Some(msg) = &downgrade_error {
+        schema_errors.push(msg.clone());
+    }
     let mut initial_app_errors: Vec<String> = Vec::new();
     let mut prepulled_names: Vec<String> = Vec::new();
-    if !forward_base_only {
+    if !forward_base_only && downgrade_error.is_none() {
         // Pull new/changed app images BEFORE the real contract resolution /
         // render. The contract is read from the digest-pinned image with
         // `--pull=never`; resolving first would deadlock every new digest.
@@ -1027,7 +1061,7 @@ fn converge(
         // Once the probe has decided this is NOT a forward-only stage, all
         // remaining diagnostics (including forward-looking ones) fail closed
         // normally: no swallowing of corrupt contracts or downgrades.
-        schema_errors = schema_diags.iter().map(|d| d.message.clone()).collect();
+        schema_errors.extend(schema_diags.iter().map(|d| d.message.clone()));
         initial_app_errors = app_diags.iter().map(|d| d.message.clone()).collect();
     }
     if !schema_errors.is_empty() {
@@ -1719,7 +1753,13 @@ fn converge(
                     .collect(),
             ),
         );
-        if let Err(e) = preserve_failed_app_artifacts(paths, &preserve_apps, &mut files, &data) {
+        if let Err(e) = preserve_failed_app_artifacts(
+            paths,
+            &preserve_apps,
+            &lifecycle_blocked,
+            &mut files,
+            &data,
+        ) {
             err(&format!(
                 "failed to preserve old app artifacts: {e} (old generation kept)"
             ));

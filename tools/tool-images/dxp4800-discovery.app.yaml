@@ -61,7 +61,7 @@ probe:
 entry:
   vip: 10.89.0.44
   ip_octet: 44
-  switch: none
+  switch: single-writer
   ports: []
   drain:
     grace_secs: 300

@@ -126,11 +126,14 @@ pub fn write_generation(
     std::fs::create_dir_all(&staging).map_err(|e| format!("generation staging failed: {e}"))?;
     let result: Result<(), String> = (|| {
         for (rel, (content, mode)) in files {
-            let dest = staging.join(rel);
+            let dest = crate::generate::safe_staging_dest(&staging, rel)?;
             if let Some(dir) = dest.parent() {
                 std::fs::create_dir_all(dir)
                     .map_err(|e| format!("generation staging failed: {e}"))?;
             }
+            // Re-check after mkdir so a pre-existing symlink component can
+            // never redirect the write outside staging.
+            let dest = crate::generate::safe_staging_dest(&staging, rel)?;
             std::fs::write(&dest, content)
                 .map_err(|e| format!("generation staging failed: {e}"))?;
             #[cfg(unix)]
@@ -215,20 +218,11 @@ pub fn write_generation(
             let _ = std::fs::rename(&staging, &final_dir);
         }
         let _ = std::fs::remove_dir_all(&staging);
-        // current always flips for materialization; last-good is advanced
-        // ONLY after the switch's entry probe succeeds (lifecycle) or after
-        // the full convergence completes (phase_three fallback when the
-        // lifecycle gate is disabled in fixtures). Never before probes.
-        let current = paths.system_persist.join("current");
-        let tmp_link = paths
-            .system_persist
-            .join(format!(".current-{}", std::process::id()));
-        let _ = std::fs::remove_file(&tmp_link);
-        #[cfg(unix)]
-        let _ = std::os::unix::fs::symlink(&gen_name, &tmp_link);
-        #[cfg(not(unix))]
-        let _ = std::fs::write(&tmp_link, gen_name.as_bytes());
-        let _ = std::fs::rename(&tmp_link, &current);
+        // Materialize the generation directory only. `current` and
+        // `last-good` are flipped AFTER the switch's entry probe succeeds
+        // (lifecycle) or after the full convergence completes (phase_three
+        // fallback when the lifecycle gate is disabled in fixtures). A
+        // crash before probes can never boot-replay an unprobed generation.
         prune_generations(paths, 5);
         Ok(final_dir)
     })
@@ -1696,6 +1690,8 @@ pub(super) fn phase_three(
             )?;
         }
     }
+    crate::lifecycle::flip_current_link(&paths.system_persist, new_gen_dir)
+        .map_err(|e| format!("current flip failed after entry probes: {e}"))?;
     crate::lifecycle::advance_last_good(&paths.system_persist, new_gen_dir)
         .map_err(|e| format!("last-good advance failed after successful convergence: {e}"))?;
     // Blue/green succeeded: prune the old generation's stale quadlet links

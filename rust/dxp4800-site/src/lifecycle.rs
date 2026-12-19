@@ -466,19 +466,6 @@ fn probe_app(
     port: u64,
     kind: &str,
 ) -> Result<(), String> {
-    if allow_env()
-        && let Ok(stub) = std::env::var("DXP4800_PROBE_STUB")
-    {
-        if stub == "ok" {
-            return Ok(());
-        }
-        if let Some(app) = stub.strip_prefix("fail:") {
-            if app == plan.name {
-                return Err(format!("probe stub failed for {}", plan.name));
-            }
-            return Ok(());
-        }
-    }
     let deadline = Instant::now() + probe_timeout();
     let mut last;
     loop {
@@ -619,7 +606,7 @@ fn note_receipt(receipt: &mut serde_json::Map<String, Value>, text: &str) {
 #[derive(Debug, Clone)]
 struct OldUnit {
     unit: String,
-    _container: String,
+    container: String,
     instance_id: String,
     container_ip: Option<String>,
 }
@@ -639,7 +626,7 @@ fn parse_quadlet_old(path: &Path, unit_stem: &str, instance_id: &str) -> OldUnit
     });
     OldUnit {
         unit: format!("{unit_stem}.service"),
-        _container: container,
+        container,
         instance_id: instance_id.to_string(),
         container_ip,
     }
@@ -831,30 +818,47 @@ fn drain_wait(
     }
 }
 
-fn set_current_link(system_persist: &Path, target: Option<&Path>) -> Result<(), String> {
-    let link = system_persist.join("current");
-    let tmp = system_persist.join(format!(".current-rollback-{}", std::process::id()));
+fn set_named_link(system_persist: &Path, name: &str, target: Option<&Path>) -> Result<(), String> {
+    let link = system_persist.join(name);
+    let tmp = system_persist.join(format!(".{name}-rollback-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     match target {
-        Some(target_gen) => {
-            let name = target_gen.file_name().ok_or_else(|| {
-                format!("old generation {} has no basename", target_gen.display())
-            })?;
+        Some(target) => {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(name, &tmp)
-                .map_err(|e| format!("cannot create rollback current symlink: {e}"))?;
+            std::os::unix::fs::symlink(target, &tmp)
+                .map_err(|e| format!("cannot create rollback {name} symlink: {e}"))?;
             #[cfg(not(unix))]
-            std::fs::write(&tmp, name.to_string_lossy().as_bytes())
-                .map_err(|e| format!("cannot create rollback current symlink: {e}"))?;
+            std::fs::write(&tmp, target.to_string_lossy().as_bytes())
+                .map_err(|e| format!("cannot create rollback {name} symlink: {e}"))?;
             std::fs::rename(&tmp, &link)
-                .map_err(|e| format!("cannot restore current symlink: {e}"))?;
+                .map_err(|e| format!("cannot restore {name} symlink: {e}"))?;
         }
         None => {
             let _ = std::fs::remove_file(&link);
-            let _ = std::fs::remove_file(system_persist.join("last-good"));
         }
     }
     Ok(())
+}
+
+pub(crate) fn flip_current_link(system_persist: &Path, new_gen: &Path) -> Result<(), String> {
+    let base = new_gen
+        .file_name()
+        .ok_or_else(|| format!("new generation {} has no basename", new_gen.display()))?;
+    set_named_link(system_persist, "current", Some(Path::new(base)))?;
+    let readback = std::fs::read_link(system_persist.join("current"))
+        .ok()
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string));
+    let want = base.to_str().unwrap_or("");
+    if readback.as_deref() != Some(want) {
+        return Err(format!(
+            "current flip readback mismatch: want {want}, got {readback:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn read_link_raw(system_persist: &Path, name: &str) -> Option<PathBuf> {
+    std::fs::read_link(system_persist.join(name)).ok()
 }
 
 fn run_systemctl_ok(systemctl: &str, args: &[&str]) -> Result<(), String> {
@@ -895,15 +899,6 @@ fn stop_unit_checked(systemctl: &str, name: &str, unit: &str) -> Result<(), Stri
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stop_units(systemctl: &str, units: &[(String, String)], errors: &mut Vec<String>) {
-    for (name, unit) in units {
-        if let Err(e) = stop_unit_checked(systemctl, name, unit) {
-            errors.push(e);
-        }
-    }
-}
-
 fn apply_old_production_nft(old_nft: Option<&Path>) -> Result<(), String> {
     if let Some(old) = old_nft {
         crate::entry::apply_nft_file(old)
@@ -941,41 +936,110 @@ pub(crate) fn advance_last_good(system_persist: &Path, new_gen: &Path) -> Result
     Ok(())
 }
 
-/// Roll back a blue/green switch at any point:
-/// 1. if production DNAT was committed, restore old traffic first;
-/// 2. stop started candidate units (non-zero stop is loud);
-/// 3. restart every old unit that was stopped (single-writer or already
-///    drained) and verify reachability/active readback;
-/// 4. restore `current` to the old generation.
-///
-/// Never leaves both generations stopped.
+#[derive(Debug, Clone)]
+struct StoppedOld {
+    name: String,
+    unit: String,
+    container_ip: Option<String>,
+}
+
+/// Roll back a blue/green switch atomically:
+/// 1. If production DNAT was committed, restore the old table FIRST. If
+///    that restore fails, abort rollback without stopping new units or
+///    restarting old ones (never strand traffic or double-write).
+/// 2. Stop every started candidate unit. If ANY nonzero stop fails, DO NOT
+///    restart old units (that would risk two writers).
+/// 3. Restart stopped old units in dependency order and confirm each with a
+///    real ready probe (or active readback for probe-less services).
+/// 4. Restore current + last-good links (and drop staged candidate links).
 #[allow(clippy::too_many_arguments)]
 fn rollback_switch(
     systemctl: &str,
+    podman: &str,
     system_persist: &Path,
     old_gen: Option<&Path>,
+    old_last_good: Option<&Path>,
     started: &[(String, String)],
     dnat_committed: bool,
     old_nft: Option<&Path>,
-    old_restarts: &[(String, String)],
+    old_restarts: &[StoppedOld],
+    order: &[String],
+    plans: &[AppPlan],
     errors: &mut Vec<String>,
 ) {
     if dnat_committed && let Err(e) = apply_old_production_nft(old_nft) {
-        errors.push(format!("rollback restore old DNAT failed: {e}"));
+        errors.push(format!(
+            "rollback restore old DNAT failed: {e}; aborting rollback before stopping new generation (no traffic-stranding stop/restart)"
+        ));
+        return;
     }
-    stop_units(systemctl, started, errors);
-    for (name, old_unit) in old_restarts {
-        if let Err(e) = run_systemctl_ok(systemctl, &["start", old_unit]) {
-            errors.push(format!(
-                "rollback failed to restore old generation app {name} ({old_unit}): {e}"
-            ));
-        } else if !unit_is_active(systemctl, old_unit) {
-            errors.push(format!(
-                "rollback old generation app {name} ({old_unit}) is not active after start"
-            ));
+    let mut stop_failed = false;
+    for (name, unit) in started {
+        if let Err(e) = stop_unit_checked(systemctl, name, unit) {
+            errors.push(e);
+            stop_failed = true;
         }
     }
-    if let Err(e) = set_current_link(system_persist, old_gen) {
+    if stop_failed {
+        errors.push(
+            "rollback: new-generation stop failed; refusing to restart old generation (would create two writers)"
+                .to_string(),
+        );
+    } else {
+        let mut restarts: Vec<&StoppedOld> = old_restarts.iter().collect();
+        restarts.sort_by_key(|r| {
+            order
+                .iter()
+                .position(|n| n == &r.name)
+                .unwrap_or(usize::MAX)
+        });
+        for r in restarts {
+            if let Err(e) = run_systemctl_ok(systemctl, &["start", &r.unit]) {
+                errors.push(format!(
+                    "rollback failed to restore old generation app {} ({}): {e}",
+                    r.name, r.unit
+                ));
+                continue;
+            }
+            let Some(plan) = plans.iter().find(|p| p.name == r.name) else {
+                if !unit_is_active(systemctl, &r.unit) {
+                    errors.push(format!(
+                        "rollback old generation app {} ({}) is not active after start",
+                        r.name, r.unit
+                    ));
+                }
+                continue;
+            };
+            let (kind, port, _) = probe_spec(&plan.contract);
+            if !kind.is_empty() {
+                if let Some(ip) = r.container_ip.as_deref().filter(|s| !s.is_empty()) {
+                    if let Err(e) = probe_app(podman, plan, ip, port, &kind) {
+                        errors.push(format!(
+                            "rollback old generation app {} ({} at {ip}) ready probe failed: {e}",
+                            r.name, r.unit
+                        ));
+                    }
+                } else {
+                    errors.push(format!(
+                        "rollback old generation app {} ({}) has no container IP for ready probe",
+                        r.name, r.unit
+                    ));
+                }
+            } else if !unit_is_active(systemctl, &r.unit) {
+                errors.push(format!(
+                    "rollback old generation app {} ({}) is not active after start",
+                    r.name, r.unit
+                ));
+            }
+        }
+    }
+    // Always restore the old generation links unless the old DNAT restore
+    // above failed (we returned early keeping the consistent new state).
+    let old_target = old_gen.map(|p| Path::new(p.file_name().unwrap_or_default()));
+    if let Err(e) = set_named_link(system_persist, "current", old_target) {
+        errors.push(e);
+    }
+    if let Err(e) = set_named_link(system_persist, "last-good", old_last_good) {
         errors.push(e);
     }
     // Best-effort cleanup of candidate quadlet symlinks staged for the
@@ -988,6 +1052,7 @@ fn rollback_switch(
             }
         }
     }
+    let _ = order;
 }
 
 /// Write the shared live-peer list for a CTDB app before/after a
@@ -1160,26 +1225,242 @@ fn quadlet_ip(generation: &Path, plan: &AppPlan) -> Option<String> {
     })
 }
 
+/// Compare new-generation container IPs against every still-known old
+/// generation IP. A hash collision between old and new (same app or a
+/// different app) would make the two generations indistinguishable on the
+/// bridge and can never be switched safely.
+pub fn check_generation_ip_collisions(
+    new_specs: &BTreeMap<String, EntrySpec>,
+    old_specs: &BTreeMap<String, EntrySpec>,
+    old_units: &BTreeMap<String, (String, Option<String>)>,
+) -> Result<(), String> {
+    let mut old_owner: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (app, spec) in old_specs {
+        if spec.host_network {
+            continue;
+        }
+        old_owner.insert(
+            spec.container_ip.clone(),
+            (app.clone(), spec.instance_id.clone()),
+        );
+    }
+    for (app, (unit, ip)) in old_units {
+        if let Some(ip) = ip.as_deref().filter(|s| !s.is_empty()) {
+            old_owner
+                .entry(ip.to_string())
+                .or_insert((app.clone(), format!("unit:{unit}")));
+        }
+    }
+    for (app, spec) in new_specs {
+        if spec.host_network {
+            continue;
+        }
+        if let Some((old_app, _old_inst)) = old_owner.get(&spec.container_ip) {
+            if old_app != app {
+                return Err(format!(
+                    "entry: container IP collision {} between old app {old_app} and new app {app} (refusing ambiguous blue/green bridge address)",
+                    spec.container_ip
+                ));
+            }
+            return Err(format!(
+                "entry: old/new generation container IP collision {} for app {app} (hash collision between generations; refusing same bridge address)",
+                spec.container_ip
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Render the rollback-safe old production table: the old generation's
+/// specs minus closed apps (blocked / stopped units) and disabled apps.
+/// Returns None when the safe table is empty (rollback clears the table).
+#[allow(clippy::too_many_arguments)]
+fn build_rollback_old_nft(
+    old_nft_path: Option<&Path>,
+    old_specs: &BTreeMap<String, EntrySpec>,
+    old_app_names: &BTreeSet<String>,
+    closed: &BTreeSet<String>,
+    data: &Value,
+    state_dir: &Path,
+    errors: &mut Vec<String>,
+) -> Option<PathBuf> {
+    let old_nft = old_nft_path?;
+    if closed.is_empty() && old_specs.keys().all(|a| old_app_names.contains(a)) {
+        return Some(old_nft.to_path_buf());
+    }
+    let closed_for_rollback: BTreeSet<String> = closed
+        .iter()
+        .chain(
+            old_app_names
+                .iter()
+                .filter(|a| !closed.contains(*a) && !old_specs.contains_key(*a)),
+        )
+        .cloned()
+        .collect();
+    let mut specs: Vec<EntrySpec> = old_specs
+        .iter()
+        .filter(|(a, s)| {
+            old_app_names.contains(*a) && !closed_for_rollback.contains(*a) && !s.host_network
+        })
+        .map(|(_, s)| s.clone())
+        .collect();
+    specs.sort_by(|a, b| a.app.cmp(&b.app));
+    if specs.is_empty() {
+        return None;
+    }
+    let lan = crate::entry::lan_ips(data);
+    match crate::entry::render_nft_with_ifname(&specs, &lan, crate::entry::BRIDGE_INTERFACE_NAME) {
+        Ok(bytes) => {
+            let p = state_dir.join("entry-rollback-old.nft");
+            match std::fs::write(&p, bytes.as_bytes()) {
+                Ok(()) => Some(p),
+                Err(e) => {
+                    errors.push(format!("rollback old-entry table staging failed: {e}"));
+                    Some(old_nft.to_path_buf())
+                }
+            }
+        }
+        Err(e) => {
+            errors.push(format!("rollback old-entry table render failed: {e}"));
+            Some(old_nft.to_path_buf())
+        }
+    }
+}
+
+/// Persist the closed-entry view into the current/last-old generation dir
+/// so boot replay also cannot resurrect a blocked/dead target.
+fn close_generation_entries(
+    old_gen: Option<&Path>,
+    old_specs: &BTreeMap<String, EntrySpec>,
+    closed: &BTreeSet<String>,
+    data: &Value,
+) {
+    let Some(gdir) = old_gen else {
+        return;
+    };
+    if closed.is_empty() {
+        return;
+    }
+    let mut specs: Vec<EntrySpec> = old_specs
+        .iter()
+        .filter(|(a, s)| !closed.contains(*a) && !s.host_network)
+        .map(|(_, s)| s.clone())
+        .collect();
+    specs.sort_by(|a, b| a.app.cmp(&b.app));
+    if specs.is_empty() {
+        let _ = std::fs::remove_file(gdir.join("entry/plan.json"));
+        let _ = std::fs::remove_file(gdir.join("nftables/dxp4800-entry.nft"));
+        return;
+    }
+    let lan = crate::entry::lan_ips(data);
+    if let Ok(nft) =
+        crate::entry::render_nft_with_ifname(&specs, &lan, crate::entry::BRIDGE_INTERFACE_NAME)
+    {
+        let _ = std::fs::create_dir_all(gdir.join("entry"));
+        let _ = std::fs::create_dir_all(gdir.join("nftables"));
+        let _ = std::fs::write(
+            gdir.join("entry/plan.json"),
+            crate::entry::plan_json(&specs).as_bytes(),
+        );
+        let _ = std::fs::write(gdir.join("nftables/dxp4800-entry.nft"), nft.as_bytes());
+    }
+}
+
+/// Effective production DNAT specs for a progress or final commit.
+/// `closed_apps` are blocked/failed apps whose old units were stopped: they
+/// are omitted entirely (no DNAT retained to a dead old IP; entry closed).
+/// `committed_new` holds apps whose direct probe passed in dependency order;
+/// their new spec is active while not-yet-probed apps keep their old spec.
 fn effective_commit_specs(
     new_specs: &BTreeMap<String, EntrySpec>,
     old_specs: &BTreeMap<String, EntrySpec>,
-    excluded: &BTreeSet<String>,
+    closed_apps: &BTreeSet<String>,
+    committed_new: &BTreeSet<String>,
+    final_all_new: bool,
 ) -> Vec<EntrySpec> {
     let mut out: Vec<EntrySpec> = Vec::new();
-    for (app, spec) in new_specs {
-        if excluded.contains(app) {
-            // A blocked/failed app's new-generation IP must never enter the
-            // committed production plan; keep the still-running old spec
-            // when there is one, otherwise omit it entirely.
-            if let Some(old) = old_specs.get(app) {
+    if final_all_new {
+        for (app, spec) in new_specs {
+            if !closed_apps.contains(app) {
+                out.push(spec.clone());
+            }
+        }
+    } else {
+        let mut apps: BTreeSet<String> = BTreeSet::new();
+        apps.extend(new_specs.keys().cloned());
+        apps.extend(old_specs.keys().cloned());
+        for app in apps {
+            if closed_apps.contains(&app) {
+                continue;
+            }
+            if committed_new.contains(&app) {
+                if let Some(spec) = new_specs.get(&app) {
+                    out.push(spec.clone());
+                }
+            } else if let Some(old) = old_specs.get(&app) {
                 out.push(old.clone());
             }
-        } else {
-            out.push(spec.clone());
         }
     }
     out.sort_by(|a, b| a.app.cmp(&b.app));
     out
+}
+
+fn commit_entry_specs(
+    podman: &str,
+    data: &Value,
+    new_gen: &Path,
+    state_dir: &Path,
+    specs: &[EntrySpec],
+    final_write: bool,
+) -> Result<Option<Vec<String>>, String> {
+    if specs.is_empty() {
+        crate::entry::clear_nft_table()?;
+        if final_write {
+            let _ = std::fs::remove_file(new_gen.join("entry/plan.json"));
+            let _ = std::fs::remove_file(new_gen.join("nftables/dxp4800-entry.nft"));
+        }
+        return Ok(None);
+    }
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    for spec in specs {
+        if let Some(prev) = seen.insert(spec.container_ip.clone(), spec.app.clone()) {
+            return Err(format!(
+                "entry commit: container IP collision {} between apps {} and {}",
+                spec.container_ip, prev, spec.app
+            ));
+        }
+    }
+    let bridge_ifname = read_bridge_ifname(podman)?;
+    if bridge_ifname != crate::entry::BRIDGE_INTERFACE_NAME {
+        return Err(format!(
+            "entry: live bridge interface {bridge_ifname:?} differs from pinned network-unit bridge {:?} (refusing inconsistent probe/commit/boot table names)",
+            crate::entry::BRIDGE_INTERFACE_NAME
+        ));
+    }
+    let lan = crate::entry::lan_ips(data);
+    let nft = crate::entry::render_nft_with_ifname(specs, &lan, &bridge_ifname)?;
+    std::fs::create_dir_all(state_dir)
+        .map_err(|e| format!("entry commit staging dir failed: {e}"))?;
+    if final_write {
+        std::fs::create_dir_all(new_gen.join("nftables"))
+            .map_err(|e| format!("entry commit nftables dir failed: {e}"))?;
+        std::fs::create_dir_all(new_gen.join("entry"))
+            .map_err(|e| format!("entry commit plan dir failed: {e}"))?;
+        std::fs::write(new_gen.join("nftables/dxp4800-entry.nft"), nft.as_bytes())
+            .map_err(|e| format!("entry commit nft write failed: {e}"))?;
+        std::fs::write(
+            new_gen.join("entry/plan.json"),
+            crate::entry::plan_json(specs).as_bytes(),
+        )
+        .map_err(|e| format!("entry commit plan write failed: {e}"))?;
+    }
+    let commit_file = state_dir.join("entry-commit.nft");
+    std::fs::write(&commit_file, nft.as_bytes())
+        .map_err(|e| format!("entry commit staging write failed: {e}"))?;
+    crate::entry::apply_nft_file(&commit_file)?;
+    verify_nft_table_present()?;
+    Ok(Some(specs.iter().map(|s| s.app.clone()).collect()))
 }
 
 fn verify_nft_table_present() -> Result<(), String> {
@@ -1218,10 +1499,10 @@ pub fn start_enabled_apps(
 ) -> Vec<String> {
     let plans = resolve_plans(data);
     let (blocked, mut errors) = app_plan_block_reasons(data, &plans, user_persist, state_dir);
-    let by_name: BTreeMap<&str, &AppPlan> = plans.iter().map(|p| (p.name.as_str(), p)).collect();
+    let plan_map: BTreeMap<String, &AppPlan> = plans.iter().map(|p| (p.name.clone(), p)).collect();
     let unresolved: BTreeSet<String> = want_enabled
         .iter()
-        .filter(|n| !by_name.contains_key(n.as_str()))
+        .filter(|n| !plan_map.contains_key(n.as_str()))
         .cloned()
         .collect();
     let order = match startup_order_with_unresolved(&plans, &unresolved) {
@@ -1232,6 +1513,32 @@ pub fn start_enabled_apps(
         }
     };
     let old_units = old_app_units(old_gen, &plans);
+    let old_last_good = read_link_raw(system_persist, "last-good");
+    let new_specs: BTreeMap<String, EntrySpec> = entry_specs_from(new_gen);
+    let old_specs: BTreeMap<String, EntrySpec> = old_gen.map(entry_specs_from).unwrap_or_default();
+    // Old/new generation IP hash collision is fatal before any stop/start.
+    let old_unit_ips: BTreeMap<String, (String, Option<String>)> = old_units
+        .iter()
+        .map(|(app, u)| {
+            (
+                app.clone(),
+                (
+                    u.unit.clone(),
+                    u.container_ip
+                        .clone()
+                        .or_else(|| old_specs.get(app).map(|s| s.container_ip.clone())),
+                ),
+            )
+        })
+        .collect();
+    if let Err(e) = check_generation_ip_collisions(&new_specs, &old_specs, &old_unit_ips) {
+        eprintln!("site-converge: error: {e}");
+        errors.push(e);
+        return errors;
+    }
+    let old_nft_path: Option<PathBuf> = old_gen
+        .map(|g| g.join("nftables/dxp4800-entry.nft"))
+        .filter(|p| p.is_file());
     let mut failed: BTreeSet<String> = unresolved.clone();
     for (name, reasons) in &blocked {
         for r in reasons {
@@ -1242,7 +1549,7 @@ pub fn start_enabled_apps(
     }
     for name in want_enabled {
         if blocked.contains_key(name)
-            && let Some(plan) = by_name.get(name.as_str())
+            && let Some(plan) = plan_map.get(name.as_str())
         {
             stop_blocked_app(
                 systemctl,
@@ -1254,25 +1561,92 @@ pub fn start_enabled_apps(
             );
         }
     }
-
-    let new_specs: BTreeMap<String, EntrySpec> = entry_specs_from(new_gen);
-    let old_specs: BTreeMap<String, EntrySpec> = old_gen.map(entry_specs_from).unwrap_or_default();
-    let old_nft_path: Option<PathBuf> = old_gen
-        .map(|g| g.join("nftables/dxp4800-entry.nft"))
-        .filter(|p| p.is_file());
+    // Closed apps: blocked apps and apps earlier blocked by dependency
+    // failure. Their old unit is stopped, so their DNAT entry is omitted
+    // (never left pointing at a dead old IP).
+    let mut closed_apps: BTreeSet<String> = blocked.keys().cloned().collect();
     let mut started: Vec<(String, String)> = Vec::new();
-    let mut old_restarts: Vec<(String, String)> = Vec::new();
+    let mut old_restarts: Vec<StoppedOld> = Vec::new();
     type SwitchedOld = (String, String, String, Option<String>, Option<String>);
     let mut switched_old: Vec<SwitchedOld> = Vec::new();
     let mut switched_names: Vec<String> = Vec::new();
+    let mut committed_new: BTreeSet<String> = BTreeSet::new();
     let mut production_committed = false;
+    let mut final_committed = false;
+    // Use a rollback-safe old production table that already excludes old
+    // entries whose units are stopped (blocked apps / disabled apps).
+    let old_app_names: BTreeSet<String> = old_specs
+        .keys()
+        .filter(|a| want_enabled.iter().any(|n| n == *a))
+        .cloned()
+        .collect();
+    let mut rollback_old_nft: Option<PathBuf> = build_rollback_old_nft(
+        old_nft_path.as_deref(),
+        &old_specs,
+        &old_app_names,
+        &closed_apps,
+        data,
+        state_dir,
+        &mut errors,
+    );
+    let early_commit_apps: BTreeSet<String> = plans
+        .iter()
+        .filter(|p| want_enabled.iter().any(|n| n == &p.name) && !blocked.contains_key(&p.name))
+        .flat_map(|p| p.deps.iter().cloned())
+        .collect();
+    let commit_progress = |podman: &str,
+                           data: &Value,
+                           new_gen: &Path,
+                           state_dir: &Path,
+                           new_specs: &BTreeMap<String, EntrySpec>,
+                           old_specs: &BTreeMap<String, EntrySpec>,
+                           closed: &BTreeSet<String>,
+                           committed_new: &BTreeSet<String>,
+                           errors: &mut Vec<String>,
+                           receipt: &mut serde_json::Map<String, Value>|
+     -> Result<(), String> {
+        let specs = effective_commit_specs(new_specs, old_specs, closed, committed_new, false);
+        let apps = commit_entry_specs(podman, data, new_gen, state_dir, &specs, false)?;
+        if let Some(apps) = apps {
+            let targets: Vec<Value> = specs
+                .iter()
+                .map(|spec| {
+                    serde_json::json!({
+                        "app": spec.app,
+                        "container_ip": spec.container_ip,
+                        "switch": spec.switch,
+                    })
+                })
+                .collect();
+            push_switch_trace(
+                receipt,
+                "*",
+                "CommitDnat",
+                Some(serde_json::json!({
+                    "single_nft_transaction": true,
+                    "partial_dependency_commit": true,
+                    "apps": apps,
+                    "targets": targets,
+                    "readback": "nft list table inet dxp4800_entry",
+                })),
+            );
+            note_receipt(
+                receipt,
+                &format!(
+                    "entry DNAT dependency-ordered commit applied in one transaction (apps {apps:?})"
+                ),
+            );
+            let _ = errors;
+        }
+        Ok(())
+    };
 
-    // Start new-generation units. Single-writer apps (contracts declaring
-    // entry.switch=single-writer) serialize old stop ->
-    // new start so at most one writer exists; drain-switched apps start the
-    // new generation alongside the old one.
+    // Start each app in dependency order and IMMEDIATELY direct-probe it
+    // against its own new container IP. Dependencies are committed before
+    // their dependents start/probe so the dependent's VIP resolution never
+    // points at a stopped old generation during the switch window.
     for name in &order {
-        let Some(plan) = by_name.get(name.as_str()) else {
+        let Some(plan) = plan_map.get(name.as_str()).copied() else {
             continue;
         };
         if !want_enabled.iter().any(|n| n == name) {
@@ -1283,6 +1657,16 @@ pub fn start_enabled_apps(
             eprintln!("site-converge: error: {msg}");
             errors.push(msg);
             failed.insert(name.clone());
+            closed_apps.insert(name.clone());
+            rollback_old_nft = build_rollback_old_nft(
+                old_nft_path.as_deref(),
+                &old_specs,
+                &old_app_names,
+                &closed_apps,
+                data,
+                state_dir,
+                &mut errors,
+            );
             if plan.service {
                 stop_blocked_app(
                     systemctl,
@@ -1298,6 +1682,7 @@ pub fn start_enabled_apps(
         if blocked.contains_key(name) || !plan.service {
             if blocked.contains_key(name) {
                 failed.insert(name.clone());
+                closed_apps.insert(name.clone());
             }
             continue;
         }
@@ -1324,18 +1709,30 @@ pub fn start_enabled_apps(
                 failed.insert(name.clone());
                 rollback_switch(
                     systemctl,
+                    podman,
                     system_persist,
                     old_gen,
+                    old_last_good.as_deref(),
                     &started,
                     production_committed,
-                    old_nft_path.as_deref(),
+                    rollback_old_nft.as_deref(),
                     &old_restarts,
+                    &order,
+                    &plans,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
                 return errors;
             }
-            old_restarts.push((name.clone(), old.unit.clone()));
+            let old_ip = old
+                .container_ip
+                .clone()
+                .or_else(|| old_specs.get(name).map(|s| s.container_ip.clone()));
+            old_restarts.push(StoppedOld {
+                name: name.clone(),
+                unit: old.unit.clone(),
+                container_ip: old_ip,
+            });
             push_switch_trace(
                 receipt,
                 name,
@@ -1364,12 +1761,16 @@ pub fn start_enabled_apps(
                 failed.insert(name.clone());
                 rollback_switch(
                     systemctl,
+                    podman,
                     system_persist,
                     old_gen,
+                    old_last_good.as_deref(),
                     &started,
                     production_committed,
-                    old_nft_path.as_deref(),
+                    rollback_old_nft.as_deref(),
                     &old_restarts,
+                    &order,
+                    &plans,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1385,12 +1786,16 @@ pub fn start_enabled_apps(
                 failed.insert(name.clone());
                 rollback_switch(
                     systemctl,
+                    podman,
                     system_persist,
                     old_gen,
+                    old_last_good.as_deref(),
                     &started,
                     production_committed,
-                    old_nft_path.as_deref(),
+                    rollback_old_nft.as_deref(),
                     &old_restarts,
+                    &order,
+                    &plans,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1402,53 +1807,15 @@ pub fn start_enabled_apps(
             receipt,
             name,
             "StartNew",
-            Some(
-                serde_json::json!({"unit": plan.unit, "parallel": !(old_active && !old_same && single_writer)}),
-            ),
+            Some(serde_json::json!({
+                "unit": plan.unit,
+                "parallel": !(old_active && !old_same && single_writer),
+                "dependency_ordered": true
+            })),
         );
-        if let Some(old) = old {
-            if old_active && !old_same && !single_writer {
-                let old_ip = old.container_ip.clone().or_else(|| {
-                    old_gen.and_then(|g| {
-                        std::fs::read_to_string(g.join("entry/plan.json"))
-                            .ok()
-                            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                            .and_then(|v| {
-                                v.get(name)
-                                    .and_then(|s| s.get("container_ip"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string)
-                            })
-                    })
-                });
-                switched_old.push((
-                    name.clone(),
-                    plan.unit.clone(),
-                    old.unit.clone(),
-                    old.container_ip.clone().or(old_ip),
-                    Some(old._container.clone()),
-                ));
-            }
-            if !old_same {
-                switched_names.push(name.clone());
-            }
-        } else {
-            switched_names.push(name.clone());
-        }
-    }
-
-    // Stage 1: direct probe to the new generation IP, with production DNAT
-    // untouched. No shadow/probe table is ever installed.
-    for (name, unit) in &started {
-        let Some(plan) = by_name.get(name.as_str()) else {
-            continue;
-        };
-        if !want_enabled.iter().any(|n| n == name)
-            || failed.contains(name)
-            || blocked.contains_key(name)
-        {
-            continue;
-        }
+        // Direct probe to the new generation container IP (no production
+        // DNAT change for this app yet; upstream dependencies may already
+        // be committed in their own direct-probe/commit step).
         let (kind, port, _host_param) = probe_spec(&plan.contract);
         if !kind.is_empty() {
             let direct_ip = new_specs
@@ -1464,12 +1831,16 @@ pub fn start_enabled_apps(
                 failed.insert(name.clone());
                 rollback_switch(
                     systemctl,
+                    podman,
                     system_persist,
                     old_gen,
+                    old_last_good.as_deref(),
                     &started,
                     production_committed,
-                    old_nft_path.as_deref(),
+                    rollback_old_nft.as_deref(),
                     &old_restarts,
+                    &order,
+                    &plans,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1484,12 +1855,16 @@ pub fn start_enabled_apps(
                 failed.insert(name.clone());
                 rollback_switch(
                     systemctl,
+                    podman,
                     system_persist,
                     old_gen,
+                    old_last_good.as_deref(),
                     &started,
                     production_committed,
-                    old_nft_path.as_deref(),
+                    rollback_old_nft.as_deref(),
                     &old_restarts,
+                    &order,
+                    &plans,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1500,25 +1875,33 @@ pub fn start_enabled_apps(
                 receipt,
                 name,
                 "DirectProbe",
-                Some(serde_json::json!({"target": direct_ip, "port": port, "via_dnat": false})),
+                Some(serde_json::json!({
+                    "target": direct_ip, "port": port, "via_dnat": false,
+                    "dependency_ordered": true
+                })),
             );
         } else {
             std::thread::sleep(Duration::from_millis(100));
-            if !unit_is_active(systemctl, unit) {
+            if !unit_is_active(systemctl, &plan.unit) {
                 let msg = format!(
-                    "app {name}: service has no declared probe and {unit} is not active after start (immediate death; converge failed)"
+                    "app {name}: service has no declared probe and {} is not active after start (immediate death; converge failed)",
+                    plan.unit
                 );
                 eprintln!("site-converge: error: {msg}");
                 errors.push(msg);
                 failed.insert(name.clone());
                 rollback_switch(
                     systemctl,
+                    podman,
                     system_persist,
                     old_gen,
+                    old_last_good.as_deref(),
                     &started,
                     production_committed,
-                    old_nft_path.as_deref(),
+                    rollback_old_nft.as_deref(),
                     &old_restarts,
+                    &order,
+                    &plans,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1531,96 +1914,131 @@ pub fn start_enabled_apps(
                 Some(serde_json::json!({"active": true, "via_dnat": false, "probe_less": true})),
             );
         }
+        if new_specs.contains_key(name) {
+            committed_new.insert(name.clone());
+        }
+        if let Some(old) = old {
+            if old_active && !old_same && !single_writer {
+                let old_ip = old
+                    .container_ip
+                    .clone()
+                    .or_else(|| old_specs.get(name).map(|s| s.container_ip.clone()));
+                switched_old.push((
+                    name.clone(),
+                    plan.unit.clone(),
+                    old.unit.clone(),
+                    old_ip,
+                    Some(old.container.clone()),
+                ));
+            }
+            if !old_same {
+                switched_names.push(name.clone());
+            }
+        } else {
+            switched_names.push(name.clone());
+        }
+        // Commit this dependency's new target before any dependent starts
+        // its own container/probe (dependency VIP must not point at the
+        // stopped old generation). Apps without dependents still commit in
+        // one final transaction below.
+        if apply_entry && early_commit_apps.contains(name) {
+            if let Err(e) = commit_progress(
+                podman,
+                data,
+                new_gen,
+                state_dir,
+                &new_specs,
+                &old_specs,
+                &closed_apps,
+                &committed_new,
+                &mut errors,
+                receipt,
+            ) {
+                errors.push(format!("entry DNAT dependency commit failed: {e}"));
+                production_committed = true;
+                rollback_switch(
+                    systemctl,
+                    podman,
+                    system_persist,
+                    old_gen,
+                    old_last_good.as_deref(),
+                    &started,
+                    production_committed,
+                    rollback_old_nft.as_deref(),
+                    &old_restarts,
+                    &order,
+                    &plans,
+                    &mut errors,
+                );
+                restore_ctdb_old_peers(&plans, &old_units);
+                return errors;
+            }
+            production_committed = true;
+        }
     }
 
-    // Stage 2: commit production DNAT in ONE nft transaction after every
-    // direct probe succeeded. Blocked/failed apps never contribute their
-    // new-generation IP to this commit.
+    // Final production DNAT commit: every healthy enabled entry app now
+    // targets its new-generation IP (blocked/failed apps are omitted so
+    // their entry closes instead of pointing at a dead old IP).
     if apply_entry {
-        let excluded: BTreeSet<String> = failed
-            .iter()
-            .chain(blocked.keys())
-            .chain(unresolved.iter())
-            .cloned()
-            .collect();
-        let commit_specs = effective_commit_specs(&new_specs, &old_specs, &excluded);
-        let commit_result: Result<Option<Vec<String>>, String> = (|| {
-            if commit_specs.is_empty() {
-                crate::entry::clear_nft_table()?;
-                Ok(None)
-            } else {
-                let bridge_ifname = read_bridge_ifname(podman)?;
-                if bridge_ifname != crate::entry::BRIDGE_INTERFACE_NAME {
-                    return Err(format!(
-                        "entry: live bridge interface {bridge_ifname:?} differs from pinned network-unit bridge {:?} (refusing inconsistent probe/commit/boot table names)",
-                        crate::entry::BRIDGE_INTERFACE_NAME
-                    ));
-                }
-                let lan = crate::entry::lan_ips(data);
-                let nft =
-                    crate::entry::render_nft_with_ifname(&commit_specs, &lan, &bridge_ifname)?;
-                std::fs::create_dir_all(new_gen.join("nftables"))
-                    .map_err(|e| format!("entry commit nftables dir failed: {e}"))?;
-                std::fs::create_dir_all(new_gen.join("entry"))
-                    .map_err(|e| format!("entry commit plan dir failed: {e}"))?;
-                std::fs::write(new_gen.join("nftables/dxp4800-entry.nft"), nft.as_bytes())
-                    .map_err(|e| format!("entry commit nft write failed: {e}"))?;
-                std::fs::write(
-                    new_gen.join("entry/plan.json"),
-                    crate::entry::plan_json(&commit_specs).as_bytes(),
-                )
-                .map_err(|e| format!("entry commit plan write failed: {e}"))?;
-                let commit_file = state_dir.join("entry-commit.nft");
-                std::fs::write(&commit_file, nft.as_bytes())
-                    .map_err(|e| format!("entry commit staging write failed: {e}"))?;
-                crate::entry::apply_nft_file(&commit_file)?;
-                verify_nft_table_present()?;
-                Ok(Some(commit_specs.iter().map(|s| s.app.clone()).collect()))
+        let final_specs =
+            effective_commit_specs(&new_specs, &old_specs, &closed_apps, &committed_new, true);
+        match commit_entry_specs(podman, data, new_gen, state_dir, &final_specs, true) {
+            Ok(committed_apps) => {
+                production_committed = true;
+                final_committed = true;
+                let apps: Vec<String> = final_specs.iter().map(|s| s.app.clone()).collect();
+                let targets: Vec<Value> = final_specs
+                    .iter()
+                    .map(|spec| {
+                        serde_json::json!({
+                            "app": spec.app,
+                            "container_ip": spec.container_ip,
+                            "switch": spec.switch,
+                        })
+                    })
+                    .collect();
+                let _ = committed_apps;
+                push_switch_trace(
+                    receipt,
+                    "*",
+                    "CommitDnat",
+                    Some(serde_json::json!({
+                        "single_nft_transaction": true,
+                        "apps": apps,
+                        "targets": targets,
+                        "closed_apps": closed_apps.iter().collect::<Vec<_>>(),
+                        "readback": "nft list table inet dxp4800_entry",
+                    })),
+                );
+                note_receipt(
+                    receipt,
+                    &format!(
+                        "entry DNAT production table committed in one transaction after direct probes (apps {apps:?}; closed {closed_apps:?})"
+                    ),
+                );
             }
-        })();
-        if let Err(e) = commit_result {
-            production_committed = apply_entry;
-            errors.push(format!("entry DNAT commit failed: {e}"));
-            rollback_switch(
-                systemctl,
-                system_persist,
-                old_gen,
-                &started,
-                production_committed,
-                old_nft_path.as_deref(),
-                &old_restarts,
-                &mut errors,
-            );
-            restore_ctdb_old_peers(&plans, &old_units);
-            return errors;
+            Err(e) => {
+                production_committed = true;
+                errors.push(format!("entry DNAT commit failed: {e}"));
+                rollback_switch(
+                    systemctl,
+                    podman,
+                    system_persist,
+                    old_gen,
+                    old_last_good.as_deref(),
+                    &started,
+                    production_committed,
+                    rollback_old_nft.as_deref(),
+                    &old_restarts,
+                    &order,
+                    &plans,
+                    &mut errors,
+                );
+                restore_ctdb_old_peers(&plans, &old_units);
+                return errors;
+            }
         }
-        production_committed = apply_entry;
-        let apps: Vec<String> = commit_specs.iter().map(|s| s.app.clone()).collect();
-        let mut targets: Vec<Value> = Vec::new();
-        for spec in &commit_specs {
-            targets.push(serde_json::json!({
-                "app": spec.app,
-                "container_ip": spec.container_ip,
-                "switch": spec.switch,
-            }));
-        }
-        push_switch_trace(
-            receipt,
-            "*",
-            "CommitDnat",
-            Some(serde_json::json!({
-                "single_nft_transaction": true,
-                "apps": apps,
-                "targets": targets,
-                "readback": "nft list table inet dxp4800_entry",
-            })),
-        );
-        note_receipt(
-            receipt,
-            &format!(
-                "entry DNAT production table committed in one transaction after direct probes (apps {apps:?})"
-            ),
-        );
     }
 
     // Stage 3: real entry probes through the committed production DNAT.
@@ -1628,7 +2046,7 @@ pub fn start_enabled_apps(
     // generation (so a degraded marker cannot be masked by a no-start
     // mutating cycle: steady-state converge proves real reachability).
     for name in &order {
-        let Some(plan) = by_name.get(name.as_str()) else {
+        let Some(plan) = plan_map.get(name.as_str()).copied() else {
             continue;
         };
         if !want_enabled.iter().any(|n| n == name)
@@ -1648,12 +2066,16 @@ pub fn start_enabled_apps(
                 failed.insert(name.clone());
                 rollback_switch(
                     systemctl,
+                    podman,
                     system_persist,
                     old_gen,
+                    old_last_good.as_deref(),
                     &started,
                     production_committed,
-                    old_nft_path.as_deref(),
+                    rollback_old_nft.as_deref(),
                     &old_restarts,
+                    &order,
+                    &plans,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1677,12 +2099,16 @@ pub fn start_enabled_apps(
                 failed.insert(name.clone());
                 rollback_switch(
                     systemctl,
+                    podman,
                     system_persist,
                     old_gen,
+                    old_last_good.as_deref(),
                     &started,
                     production_committed,
-                    old_nft_path.as_deref(),
+                    rollback_old_nft.as_deref(),
                     &old_restarts,
+                    &order,
+                    &plans,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1691,9 +2117,77 @@ pub fn start_enabled_apps(
         }
     }
 
+    // Degraded terminal: if an old generation existed, roll the healthy
+    // switches back so the host never ends in committed/old-stopped/
+    // last-good-unflipped state. A first-deployment degraded run keeps the
+    // healthy new apps serving (no old generation to restore), flips current
+    // for boot replay, and never writes last-good.
+    if !errors.is_empty() {
+        if old_gen.is_some() {
+            let before = errors.len();
+            rollback_switch(
+                systemctl,
+                podman,
+                system_persist,
+                old_gen,
+                old_last_good.as_deref(),
+                &started,
+                production_committed,
+                rollback_old_nft.as_deref(),
+                &old_restarts,
+                &order,
+                &plans,
+                &mut errors,
+            );
+            restore_ctdb_old_peers(&plans, &old_units);
+            close_generation_entries(old_gen, &old_specs, &closed_apps, data);
+            let _ = before;
+            errors.push(
+                "degraded terminal: switched healthy apps rolled back to old generation; blocked/closed apps have no DNAT entry"
+                    .to_string(),
+            );
+        } else if let Err(e) = flip_current_link(system_persist, new_gen) {
+            errors.push(format!("degraded first-deploy current flip failed: {e}"));
+        }
+        return errors;
+    }
+
+    // Success: current + last-good flip AFTER the entry probe succeeded,
+    // BEFORE stopping/draining old units. Thus a crash/drain failure can
+    // never leave committed + old-stopped + last-good-unflipped.
+    if let Err(e) = flip_current_link(system_persist, new_gen)
+        .and_then(|_| advance_last_good(system_persist, new_gen))
+    {
+        errors.push(format!("generation link flip failed: {e}"));
+        rollback_switch(
+            systemctl,
+            podman,
+            system_persist,
+            old_gen,
+            old_last_good.as_deref(),
+            &started,
+            production_committed,
+            rollback_old_nft.as_deref(),
+            &old_restarts,
+            &order,
+            &plans,
+            &mut errors,
+        );
+        restore_ctdb_old_peers(&plans, &old_units);
+        return errors;
+    }
+    push_switch_trace(
+        receipt,
+        "*",
+        "LastGoodFlip",
+        Some(serde_json::json!({
+            "generation": new_gen.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+        })),
+    );
+
     // Drain old-generation sessions per contract policy, then stop old.
     for (name, new_unit, old_unit, old_ip, old_container) in &switched_old {
-        let Some(plan) = by_name.get(name.as_str()) else {
+        let Some(plan) = plan_map.get(name.as_str()).copied() else {
             continue;
         };
         let old_ip = old_ip.as_deref().unwrap_or("");
@@ -1704,12 +2198,16 @@ pub fn start_enabled_apps(
                 errors.push(format!("app {name}: {e}"));
                 rollback_switch(
                     systemctl,
+                    podman,
                     system_persist,
                     old_gen,
+                    old_last_good.as_deref(),
                     &started,
                     production_committed,
-                    old_nft_path.as_deref(),
+                    rollback_old_nft.as_deref(),
                     &old_restarts,
+                    &order,
+                    &plans,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1722,18 +2220,26 @@ pub fn start_enabled_apps(
                     errors.push(format!("app {name}: force drain stop old failed: {e}"));
                     rollback_switch(
                         systemctl,
+                        podman,
                         system_persist,
                         old_gen,
+                        old_last_good.as_deref(),
                         &started,
                         production_committed,
-                        old_nft_path.as_deref(),
+                        rollback_old_nft.as_deref(),
                         &old_restarts,
+                        &order,
+                        &plans,
                         &mut errors,
                     );
                     restore_ctdb_old_peers(&plans, &old_units);
                     return errors;
                 }
-                old_restarts.push((name.clone(), old_unit.clone()));
+                old_restarts.push(StoppedOld {
+                    name: name.clone(),
+                    unit: old_unit.clone(),
+                    container_ip: Some(old_ip.to_string()),
+                });
                 let msg = format!(
                     "app {name}: drain grace {}s exceeded; force policy explicitly stopped old session (session cut loud)",
                     plan.drain.grace_secs
@@ -1753,12 +2259,16 @@ pub fn start_enabled_apps(
                 ));
                 rollback_switch(
                     systemctl,
+                    podman,
                     system_persist,
                     old_gen,
+                    old_last_good.as_deref(),
                     &started,
                     production_committed,
-                    old_nft_path.as_deref(),
+                    rollback_old_nft.as_deref(),
                     &old_restarts,
+                    &order,
+                    &plans,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1767,21 +2277,33 @@ pub fn start_enabled_apps(
         } else {
             if let Err(e) = stop_unit_checked(systemctl, name, old_unit) {
                 errors.push(format!("app {name}: old generation stop failed: {e}"));
-                old_restarts.push((name.clone(), old_unit.clone()));
+                old_restarts.push(StoppedOld {
+                    name: name.clone(),
+                    unit: old_unit.clone(),
+                    container_ip: Some(old_ip.to_string()),
+                });
                 rollback_switch(
                     systemctl,
+                    podman,
                     system_persist,
                     old_gen,
+                    old_last_good.as_deref(),
                     &started,
                     production_committed,
-                    old_nft_path.as_deref(),
+                    rollback_old_nft.as_deref(),
                     &old_restarts,
+                    &order,
+                    &plans,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
                 return errors;
             }
-            old_restarts.push((name.clone(), old_unit.clone()));
+            old_restarts.push(StoppedOld {
+                name: name.clone(),
+                unit: old_unit.clone(),
+                container_ip: Some(old_ip.to_string()),
+            });
             push_switch_trace(
                 receipt,
                 name,
@@ -1804,12 +2326,16 @@ pub fn start_enabled_apps(
                 errors.push(e);
                 rollback_switch(
                     systemctl,
+                    podman,
                     system_persist,
                     old_gen,
+                    old_last_good.as_deref(),
                     &started,
                     production_committed,
-                    old_nft_path.as_deref(),
+                    rollback_old_nft.as_deref(),
                     &old_restarts,
+                    &order,
+                    &plans,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1822,20 +2348,6 @@ pub fn start_enabled_apps(
         );
     }
 
-    if errors.is_empty() {
-        if let Err(e) = advance_last_good(system_persist, new_gen) {
-            errors.push(e);
-        } else {
-            push_switch_trace(
-                receipt,
-                "*",
-                "LastGoodFlip",
-                Some(serde_json::json!({
-                    "generation": new_gen.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-                })),
-            );
-        }
-    }
     if !production_committed && !switched_names.is_empty() {
         note_receipt(
             receipt,
@@ -1843,7 +2355,7 @@ pub fn start_enabled_apps(
         );
     }
     for name in order {
-        let Some(plan) = by_name.get(name.as_str()) else {
+        let Some(plan) = plan_map.get(name.as_str()) else {
             continue;
         };
         if want_enabled.iter().any(|n| n == &name) && !failed.contains(&name) && plan.service {
@@ -1861,6 +2373,7 @@ pub fn start_enabled_apps(
             }
         }
     }
+    let _ = final_committed;
     errors
 }
 
