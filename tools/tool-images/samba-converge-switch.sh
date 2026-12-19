@@ -631,6 +631,7 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
             _hsamba="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null | grep '^dxp4800-app-samba-' | head -n 1 || true)"
             if [[ -n "${_hsamba}" ]]; then
                 timeout 25 "${REAL_PODMAN}" exec "${_hsamba}" bash -c "export KRB5CCNAME=/tmp/dxp4800-diag-smb.ccache; kinit -k -t /etc/samba/keytab/nas.keytab 'cifs/${FQDN}@${REALM}' 2>&1; echo diag-smb-kinit-rc=\$?; kvno 'cifs/${FQDN}@${REALM}' 2>&1; echo diag-smb-kvno-rc=\$?" 2>&1 || printf '%s\n' "--- samba ${_hsamba}: diag kvno exec failed ---"
+                timeout 10 "${REAL_PODMAN}" exec "${_hsamba}" sh -c 'grep -c "^LDAP_READ_PASS=" /run/secrets/samba.env 2>&1; sed -n "s/^LDAP_READ_PASS=//p" /run/secrets/samba.env 2>&1 | head -n 1 | od -c 2>&1 | head -n 4' 2>&1 || true
             fi
             # Entry VIPs are claimed by production entry-commit; the harness
             # only observes them (see the addr show above).
