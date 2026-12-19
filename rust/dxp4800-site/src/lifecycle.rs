@@ -1823,6 +1823,9 @@ fn commit_entry_specs(
     }
     let lan = crate::entry::lan_ips(data);
     let nft = crate::entry::render_nft_with_ifname(specs, &lan, &bridge_ifname)?;
+    // Claim entry VIPs on the live bridge before committing DNAT that
+    // hairpins through them (fails loud; no silent unanswerable VIP).
+    crate::entry::ensure_entry_vips(&bridge_ifname, specs)?;
     std::fs::create_dir_all(state_dir)
         .map_err(|e| format!("entry commit staging dir failed: {e}"))?;
     if final_write {

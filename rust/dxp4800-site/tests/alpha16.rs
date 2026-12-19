@@ -2,7 +2,8 @@ use dxp4800_site::certmon::classify_failed_thresholds;
 use dxp4800_site::datasets::{Current, Desired, build_plan, parse_desired, pre_apply_guard};
 use dxp4800_site::entry::{
     EntrySpec, PortSpec, SwitchStep, container_ip, ctdb_lock_steps, ctdb_status_healthy,
-    drain_overrun_steps, drain_steps, render_nft, resolve_drain_policy, single_writer_steps,
+    drain_overrun_steps, drain_steps, ensure_entry_vips_with, render_nft, resolve_drain_policy,
+    single_writer_steps,
 };
 use dxp4800_site::lifecycle::{AppPlan, dataset_mount_map, startup_order};
 use dxp4800_site::lifecycle::{conntrack_reply_sessions, render_probe_script};
@@ -86,6 +87,26 @@ fn entry_nft_exposes_lan_636_and_internal_389_via_vip() {
     assert!(nft.contains("iifname \"dxp4800br0\" ip daddr 10.89.0.10 tcp dport 389"));
     assert!(nft.contains("iifname \"dxp4800br0\" ip daddr 10.89.0.10 tcp dport 636"));
     assert!(!nft.contains("ip daddr 192.0.2.10 tcp dport 389"));
+    // Forward filter: the forward hook sees post-DNAT destinations, so
+    // accepts match the container IP (not the VIP/LAN address), scoped to
+    // declared ports; replies match the reverse direction, established
+    // only. The chain runs ahead of the runtime filter hook.
+    assert!(nft.contains("chain forward"));
+    assert!(nft.contains("type filter hook forward priority filter - 10; policy accept;"));
+    for port in [389, 636] {
+        assert!(
+            nft.contains(&format!(
+                "oifname \"dxp4800br0\" ip daddr 10.89.171.10 tcp dport {port} ct state established,related,new accept"
+            )),
+            "forward accept missing for {port}"
+        );
+        assert!(
+            nft.contains(&format!(
+                "iifname \"dxp4800br0\" ip saddr 10.89.171.10 tcp sport {port} ct state established,related accept"
+            )),
+            "reverse accept missing for {port}"
+        );
+    }
     // IPv6 LAN address with an IPv4 container target is an address-family
     // mismatch: refuse it loudly instead of emitting a broken ip6 DNAT.
     let nft6 = render_nft(
@@ -1391,4 +1412,84 @@ fn ipv6_lan_never_hijacks_ipv4_probe_or_advertisement_selection() {
         }}}
     });
     assert!(lan_ipv4_ips(&v6_only).is_empty());
+}
+
+#[test]
+fn entry_vip_claim_skips_without_bridge_and_fails_loud_on_claim_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("dxp-vipclaim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let calls = dir.join("calls.log");
+    let stub = dir.join("ip");
+    let body = format!(
+        r#"#!/bin/bash
+echo "ip $*" >> "{calls}"
+if [[ "$1 $2" == "link show" ]]; then
+    if [[ -f "{state}/bridge" ]]; then exit 0; else exit 1; fi
+fi
+if [[ "$1 $2 $3" == "-o addr show" ]]; then
+    cat "{state}/addrs" 2>/dev/null || true
+    exit 0
+fi
+if [[ "$1 $2" == "addr add" ]]; then
+    if [[ -f "{state}/add-fail" ]]; then echo "RTNETLINK answers: Operation not permitted" >&2; exit 1; fi
+    echo "$3" >> "{state}/addrs"
+    exit 0
+fi
+exit 0
+"#,
+        calls = calls.to_string_lossy(),
+        state = state.to_string_lossy()
+    );
+    std::fs::write(&stub, body).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stub = stub.to_string_lossy().into_owned();
+    let spec = || EntrySpec {
+        app: "dir".into(),
+        switch: "single-writer".into(),
+        vip: "10.89.0.10".into(),
+        container_ip: "10.89.171.10".into(),
+        ports: vec![PortSpec {
+            proto: "tcp".into(),
+            port: 636,
+            scope: "internal".into(),
+        }],
+        probe: None,
+        drain: None,
+        instance_id: String::new(),
+        host_network: false,
+    };
+    // No bridge device: skip silently, no claim attempted.
+    ensure_entry_vips_with(&stub, "dxp4800br0", &[spec()]).unwrap();
+    let logged = std::fs::read_to_string(&calls).unwrap();
+    assert!(!logged.contains("addr add"), "{logged}");
+    // Bridge appears, VIP absent: claim recorded exactly once.
+    std::fs::write(state.join("bridge"), "").unwrap();
+    ensure_entry_vips_with(&stub, "dxp4800br0", &[spec()]).unwrap();
+    let logged = std::fs::read_to_string(&calls).unwrap();
+    assert!(
+        logged.contains("addr add 10.89.0.10/32 dev dxp4800br0"),
+        "{logged}"
+    );
+    let adds = logged.matches("addr add").count();
+    ensure_entry_vips_with(&stub, "dxp4800br0", &[spec()]).unwrap();
+    let logged = std::fs::read_to_string(&calls).unwrap();
+    assert_eq!(logged.matches("addr add").count(), adds);
+    // Claim failure is loud, never a silent unanswerable VIP.
+    std::fs::write(state.join("addrs"), "").unwrap();
+    std::fs::write(state.join("add-fail"), "").unwrap();
+    let err = ensure_entry_vips_with(&stub, "dxp4800br0", &[spec()])
+        .expect_err("claim failure must be loud");
+    assert!(err.contains("cannot claim VIP 10.89.0.10/32"), "{err}");
+    std::fs::remove_file(state.join("add-fail")).unwrap();
+    // Host-network apps own no VIP: nothing claimed.
+    let mut hn = spec();
+    hn.host_network = true;
+    hn.vip = "10.89.0.99".into();
+    ensure_entry_vips_with(&stub, "dxp4800br0", &[hn]).unwrap();
+    let logged = std::fs::read_to_string(&calls).unwrap();
+    assert!(!logged.contains("10.89.0.99"), "{logged}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

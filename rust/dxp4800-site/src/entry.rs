@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Deterministic bridge interface name written into the generated Podman
 /// network unit (`Options=com.docker.network.bridge.name=...`). The runtime
@@ -781,6 +781,43 @@ pub fn render_nft_table(
             }
         }
     }
+    out.push_str("  }\n");
+    // Forward filter for exactly the committed DNAT flows. DNAT above
+    // rewrites the destination, but the packet still has to be forwarded
+    // (bridge in, bridge out for hairpins; uplink in, bridge out for LAN
+    // entry), and container runtimes drop forwarded traffic by default.
+    // Without these accepts the rewritten packets never reach the
+    // container. Matches use the post-DNAT destination (the container IP,
+    // which is what the forward hook sees), scoped to declared ports, so
+    // nothing outside the committed entry flows is affected. The chain
+    // runs ahead of the runtime filter hook so its accepts precede any
+    // default drop; its policy accepts (falls through) for the rest.
+    out.push_str(
+        "  chain forward {\n    type filter hook forward priority filter - 10; policy accept;\n",
+    );
+    for spec in specs {
+        if spec.host_network {
+            continue;
+        }
+        for p in &spec.ports {
+            // Proto/scope were validated while rendering the nat chains
+            // above; only scopes with a DNAT rule need a forward accept.
+            if p.scope != "internal" && p.scope != "lan" {
+                continue;
+            }
+            out.push_str(&format!(
+                "    oifname \"{bridge_ifname}\" ip daddr {} {} dport {} ct state established,related,new accept\n",
+                spec.container_ip, p.proto, p.port
+            ));
+            // Return path of the same committed flow (the container
+            // service replying to its clients). Replies are never new
+            // connections, so established/related only.
+            out.push_str(&format!(
+                "    iifname \"{bridge_ifname}\" ip saddr {} {} sport {} ct state established,related accept\n",
+                spec.container_ip, p.proto, p.port
+            ));
+        }
+    }
     out.push_str("  }\n}\n");
     Ok(out)
 }
@@ -803,6 +840,85 @@ pub fn nft_bin() -> String {
     } else {
         "nft".to_string()
     }
+}
+
+/// `ip` binary (env override only with DXP4800_ALLOW_ENV=1, like all host
+/// tool hooks).
+pub fn ip_bin() -> String {
+    if std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1") {
+        std::env::var("DXP4800_IP_BIN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ip".to_string())
+    } else {
+        "ip".to_string()
+    }
+}
+
+/// Claim each distinct entry VIP (/32) on the bridge interface so the host
+/// answers ARP for DNAT-only addresses nothing else owns. Without the
+/// claim, same-subnet container-to-VIP traffic dies at L2 before nft DNAT
+/// ever sees it, even with the forward accepts rendered above.
+/// Skips silently when the bridge device does not exist (fixture/no-op
+/// converges run without a bridge); fails loud when the bridge exists but
+/// a VIP cannot be claimed. `binary` is the `ip` tool to invoke (tests
+/// inject a stub; production passes [`ip_bin`]).
+pub fn ensure_entry_vips_with(
+    binary: &str,
+    bridge_ifname: &str,
+    specs: &[EntrySpec],
+) -> Result<(), String> {
+    let mut vips: BTreeSet<&str> = BTreeSet::new();
+    for spec in specs {
+        if !spec.host_network {
+            vips.insert(spec.vip.as_str());
+        }
+    }
+    if vips.is_empty() {
+        return Ok(());
+    }
+    let link = std::process::Command::new(binary)
+        .args(["link", "show", bridge_ifname])
+        .output()
+        .map_err(|e| format!("entry: cannot run {binary} link show: {e}"))?;
+    if !link.status.success() {
+        // No live bridge: fixture converge or a generation with no
+        // bridge-attached apps. Nothing to claim on.
+        return Ok(());
+    }
+    for vip in vips {
+        let show = std::process::Command::new(binary)
+            .args(["-o", "addr", "show", "dev", bridge_ifname])
+            .output()
+            .map_err(|e| format!("entry: cannot run {binary} addr show: {e}"))?;
+        let want = format!("{vip}/32");
+        let present = show.status.success()
+            && String::from_utf8_lossy(&show.stdout)
+                .split_whitespace()
+                .any(|tok| tok == want);
+        if present {
+            continue;
+        }
+        let add = std::process::Command::new(binary)
+            .args(["addr", "add", &want, "dev", bridge_ifname])
+            .output()
+            .map_err(|e| format!("entry: cannot run {binary} addr add: {e}"))?;
+        if !add.status.success() {
+            let detail: String = String::from_utf8_lossy(&add.stderr)
+                .trim()
+                .chars()
+                .take(200)
+                .collect();
+            return Err(format!(
+                "entry: cannot claim VIP {want} on {bridge_ifname} ({binary} addr add failed): {detail}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn ensure_entry_vips(bridge_ifname: &str, specs: &[EntrySpec]) -> Result<(), String> {
+    ensure_entry_vips_with(&ip_bin(), bridge_ifname, specs)
 }
 
 /// Apply a generated nftables file. Fails loud on any nonzero exit.

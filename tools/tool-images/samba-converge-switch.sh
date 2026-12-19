@@ -422,17 +422,8 @@ for _sys in net.ipv4.ip_forward net.ipv4.conf.all.forwarding net.ipv4.conf.defau
 done
 sysctl -w net.ipv4.ip_forward=1 2>&1 || log "warning: cannot enable net.ipv4.ip_forward"
 sysctl -w net.ipv4.conf.all.forwarding=1 2>&1 || log "warning: cannot enable net.ipv4.conf.all.forwarding"
-# DIAGNOSTIC HYPOTHESIS TEST (not the fix): entry VIPs (10.89.0.10/.20/.30)
-# are DNAT-only addresses nothing answers ARP for on the bridge, so
-# container-to-VIP traffic may die at L2 before nft DNAT ever sees it.
-# Claim each VIP/32 on the bridge so the host answers ARP and hairpin DNAT
-# can work. If gen1 passes WITH this claim, the production fix belongs in
-# lifecycle entry-commit (claim VIPs there with tests); this block goes away.
-for _vip in 10.89.0.10 10.89.0.20 10.89.0.30; do
-    if ! ip -o addr show dxp4800br0 2>/dev/null | grep -q "${_vip}/"; then
-        ip addr add "${_vip}/32" dev dxp4800br0 2>&1 || log "warning: cannot claim ${_vip}/32 on dxp4800br0 (continuing without VIP ARP answer)"
-    fi
-done
+# Entry VIPs are claimed by production entry-commit (lifecycle), not here:
+# the harness only observes (see the sampler's addr show below).
 
 : >"${WORK}/calls.log"
 : >"${WORK}/conntrack"
@@ -503,8 +494,8 @@ instance_id_for() { # $1 = full unit name
     printf '%s\n' "${u##*-}"
 }
 
-net_sampler() { # background: sample bridge/container/nft state, keep VIPs claimed
-    local tag="$1" _v _cprobe _cip
+net_sampler() { # background: sample bridge/container/nft/in-container reachability
+    local tag="$1" _cprobe _cip
     while true; do
         {
             printf '%s\n' "--- sample ${tag} $(date -u +%FT%TZ) ---"
@@ -543,17 +534,8 @@ net_sampler() { # background: sample bridge/container/nft state, keep VIPs claim
                     fi
                 fi
             fi
-            # Re-claim entry VIPs whenever the (lazily created/torn-down)
-            # netavark bridge exists without them; see DIAGNOSTIC note above.
-            if ip link show dxp4800br0 >/dev/null 2>&1; then
-                for _v in 10.89.0.10 10.89.0.20 10.89.0.30; do
-                    if ! ip -o addr show dxp4800br0 2>/dev/null | grep -q "${_v}/"; then
-                        if ip addr add "${_v}/32" dev dxp4800br0 2>&1; then
-                            printf '%s\n' "--- claimed ${_v}/32 on dxp4800br0 ---"
-                        fi || true
-                    fi
-                done
-            fi
+            # Entry VIPs are claimed by production entry-commit; the harness
+            # only observes them (see the addr show above).
         } >>"${WORK}/net-sample.log" 2>&1 || true
         sleep 5 || break
     done

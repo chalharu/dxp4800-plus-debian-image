@@ -165,11 +165,19 @@ implemented surfaces and the acceptance/rollout boundaries.
   separate and our rules match only LAN host addresses / internal VIP
   with the live bridge `iifname`, so LAN clients reach the host IP and
   container-to-container VIP traffic (hairpin via the bridge prerouting
-  hook) is translated to the generation IP; the VIP is not assigned to
-  any host interface and is only reachable via host output or from
-  inside the bridge (not exposed to LAN). The manifest/static assertions
-  pin the single bridge name across the network unit, generated table
-  and boot apply path, and assert no probe table exists.
+  hook) is translated to the generation IP. Entry commit claims each
+  VIP/32 on the bridge (otherwise nothing answers ARP for the DNAT-only
+  address and the hairpin dies at L2) and the table carries a forward
+  chain (`priority filter - 10`, ahead of the runtime default drop)
+  accepting exactly the committed flows plus their established replies;
+  everything else falls through to the runtime firewall unchanged. The
+  VIP is only reachable via host output or from inside the bridge (not
+  exposed to LAN). The manifest/static assertions pin the single bridge
+  name across the network unit, generated table and boot apply path,
+  and assert no probe table exists. Known gap: boot replay
+  (`entry-apply`) replays the nft table but does not yet reclaim VIPs,
+  so post-reboot VIP traffic waits for the next converge commit; the
+  reboot-ordered VIP claim is Gate 4 follow-up work.
 - LDAP `listen=lan` transition is removed from the contract/site; the
   container listens on its bridge interface and host DNAT controls
   exposure (636 LAN, 389 internal VIP only).
