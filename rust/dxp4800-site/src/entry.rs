@@ -529,6 +529,16 @@ pub fn lan_ips(data: &Value) -> Vec<String> {
     out
 }
 
+/// IPv4 LAN addresses only. Entry DNAT targets are IPv4; probes and
+/// Site advertisements must never pick an IPv6 LAN address merely
+/// because lexical sorting places it first (mixed IPv4+IPv6 interfaces).
+pub fn lan_ipv4_ips(data: &Value) -> Vec<String> {
+    lan_ips(data)
+        .into_iter()
+        .filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
+        .collect()
+}
+
 fn valid_ipv4(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
     parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())

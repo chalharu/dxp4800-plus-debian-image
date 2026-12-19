@@ -221,6 +221,7 @@ impl Spool {
     /// boot id, clear old leases/backoffs so no stale monotonic value can
     /// pin a message for the uptime of a previous boot.
     fn sync_boot_epoch(&self) -> std::io::Result<()> {
+        let _lock = self.state_lock()?;
         let current = boot_id();
         let path = self.dir("state").join("clock-boot");
         let previous = fs::read_to_string(&path).unwrap_or_default();
@@ -507,7 +508,7 @@ impl Spool {
                     let _ = fs::rename(&path, &dead);
                     fsync_dir(&self.dir("new"))?;
                     fsync_dir(&self.dir("dead"))?;
-                    self.bump_counter("rejected", 1);
+                    self.bump_counter_locked("rejected", 1);
                 }
             }
         }
@@ -534,7 +535,7 @@ impl Spool {
                     let _ = fs::rename(&path, &dead);
                     fsync_dir(&self.dir("new"))?;
                     fsync_dir(&self.dir("dead"))?;
-                    self.bump_counter("rejected", 1);
+                    self.bump_counter_locked("rejected", 1);
                     continue;
                 }
             };
@@ -554,7 +555,7 @@ impl Spool {
                 fs::rename(&path, &expired)?;
                 fsync_dir(&self.dir("new"))?;
                 fsync_dir(&self.dir("expired"))?;
-                self.bump_counter("expired", 1);
+                self.bump_counter_locked("expired", 1);
                 continue;
             }
             let lease_until = now_mono.saturating_add(lease_secs);
@@ -797,15 +798,26 @@ impl Spool {
         }
     }
 
-    pub fn bump_counter(&self, name: &str, delta: u64) {
+    fn bump_counter_locked(&self, name: &str, delta: u64) {
         let path = self.dir("state").join(format!("{name}.count"));
         let cur: u64 = fs::read_to_string(&path)
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0);
         let tmp = self.dir("state").join(format!(".{name}.tmp"));
-        if dxp4800_core::fsync_write(&tmp, format!("{}\n", cur + delta).as_bytes(), 0o600).is_ok() {
-            let _ = fs::rename(&tmp, &path);
+        if dxp4800_core::fsync_write(&tmp, format!("{}\n", cur + delta).as_bytes(), 0o600).is_ok()
+            && fs::rename(&tmp, &path).is_ok()
+        {
+            let _ = fsync_dir(&self.dir("state"));
+        }
+    }
+
+    /// Counter updates are spool mutations too: serialize them under the
+    /// same cross-process lock and fsync the state directory after rename
+    /// so a concurrent ack/claim cannot lose a metric update.
+    pub fn bump_counter(&self, name: &str, delta: u64) {
+        if let Ok(_lock) = self.state_lock() {
+            self.bump_counter_locked(name, delta);
         }
     }
 
@@ -852,7 +864,7 @@ impl Spool {
         }
         fs::rename(&tmp, &dst)?;
         fsync_dir(&self.dir("dead"))?;
-        self.bump_counter("rejected", 1);
+        self.bump_counter_locked("rejected", 1);
         Ok(())
     }
 }

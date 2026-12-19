@@ -497,6 +497,15 @@ pub fn run(config: &Path, dry_run: bool) -> i32 {
         return 1;
     };
     let _hold = lockfh;
+    // A crash-interrupted fetch transaction must be recovered BEFORE any
+    // converge read of the live snapshot: never parse a partial old/new
+    // mix of site.yaml/.site-files/.site-sha.
+    if let Err(e) = crate::fetch::recover_interrupted_transaction(&paths.user_persist) {
+        err(&format!(
+            "cannot recover interrupted snapshot transaction before read: {e} (nothing changed)"
+        ));
+        return 1;
+    }
     converge(&paths, config, dry_run, &mut receipt, &stamp)
 }
 
@@ -913,17 +922,21 @@ fn converge(
         .and_then(Value::as_str)
         .unwrap_or("");
     let running_rel_schema = running_release(paths);
-    let release_cmp = match (
-        norm_release(Some(want_rel_schema)),
-        running_rel_schema.as_deref(),
-    ) {
-        (Some(w), Some(r)) => crate::schema::compare_releases(&w, r),
+    let want_rel_norm = norm_release(Some(want_rel_schema));
+    let release_cmp = match (&want_rel_norm, running_rel_schema.as_deref()) {
+        (Some(w), Some(r)) => crate::schema::compare_releases(w, r),
         _ => None,
     };
     let newer_base_schema = release_cmp == Some(std::cmp::Ordering::Greater);
     let downgrade_error = if release_cmp == Some(std::cmp::Ordering::Less) {
         Some(format!(
             "base_image.release {want_rel_schema} is older than the running release {} (release downgrade rejected)",
+            running_rel_schema.as_deref().unwrap_or("?")
+        ))
+    } else if want_rel_norm.is_some() && running_rel_schema.is_some() && release_cmp.is_none() {
+        // Missing/incomparable comparison can never waive a downgrade.
+        Some(format!(
+            "base_image.release {want_rel_schema} cannot be compared with running release {} (release comparison unknown; refusing downgrade/incomparable declaration)",
             running_rel_schema.as_deref().unwrap_or("?")
         ))
     } else {

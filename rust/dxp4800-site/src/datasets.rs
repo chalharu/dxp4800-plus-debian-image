@@ -760,10 +760,7 @@ fn zfs_list_names(zfs: &str, args: &[&str]) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn destroy_preflight(
-    zfs: &str,
-    targets: &BTreeSet<String>,
-) -> Result<BTreeMap<String, String>, String> {
+fn destroy_preflight(zfs: &str, targets: &BTreeSet<String>) -> BTreeMap<String, String> {
     let mut blocked: BTreeMap<String, String> = BTreeMap::new();
     let mut deepest_first: Vec<String> = targets.iter().cloned().collect();
     deepest_first.sort_by(|a, b| {
@@ -774,12 +771,23 @@ fn destroy_preflight(
     });
     let mut allowed: BTreeSet<String> = BTreeSet::new();
     for ds in deepest_first {
-        let snaps = zfs_list_names(
+        let snaps = match zfs_list_names(
             zfs,
             &[
                 "list", "-H", "-p", "-o", "name", "-t", "snapshot", "-r", &ds,
             ],
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                blocked.insert(
+                    ds.clone(),
+                    format!(
+                        "destroy preflight could not list snapshots: {e} (held; approval retained, no destroy attempted)"
+                    ),
+                );
+                continue;
+            }
+        };
         let snaps: Vec<String> = snaps
             .into_iter()
             .filter(|n| n.contains('@') && (n.starts_with(&format!("{ds}@"))))
@@ -794,7 +802,7 @@ fn destroy_preflight(
             );
             continue;
         }
-        let all = zfs_list_names(
+        let all = match zfs_list_names(
             zfs,
             &[
                 "list",
@@ -807,7 +815,18 @@ fn destroy_preflight(
                 "-r",
                 &ds,
             ],
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                blocked.insert(
+                    ds.clone(),
+                    format!(
+                        "destroy preflight could not list descendants: {e} (held; approval retained, no destroy attempted)"
+                    ),
+                );
+                continue;
+            }
+        };
         let prefix = format!("{ds}/");
         let children: Vec<String> = all
             .into_iter()
@@ -830,7 +849,7 @@ fn destroy_preflight(
         }
         allowed.insert(ds);
     }
-    Ok(blocked)
+    blocked
 }
 
 /// Run the integrated datasets phase. Returns held/degraded errors (loud);
@@ -926,7 +945,7 @@ pub fn converge_datasets(
     let blocked_destroy = if destroy_targets.is_empty() {
         BTreeMap::new()
     } else {
-        destroy_preflight(&zfs, &destroy_targets)?
+        destroy_preflight(&zfs, &destroy_targets)
     };
     // Apply order: destroys deepest-first (approved children before their
     // approved parent; no -r), then creates/sets parent-before-child.

@@ -434,17 +434,17 @@ pub fn render_probe_script(
     }
 }
 
-fn probe_once(
+fn probe_once_in(
     podman: &str,
+    container: &str,
     plan: &AppPlan,
     target: &str,
     port: u64,
     probe_kind: &str,
 ) -> Result<(), String> {
-    let container = plan.container.clone();
     let script = render_probe_script(&plan.contract, &plan.params, target, port, probe_kind)?;
     let out = std::process::Command::new(podman)
-        .args(["exec", &container, "sh", "-c", &script])
+        .args(["exec", container, "sh", "-c", &script])
         .output()
         .map_err(|e| format!("probe exec failed: {e}"))?;
     if out.status.success() {
@@ -459,8 +459,9 @@ fn probe_once(
     }
 }
 
-fn probe_app(
+fn probe_app_in(
     podman: &str,
+    container: &str,
     plan: &AppPlan,
     target: &str,
     port: u64,
@@ -469,19 +470,36 @@ fn probe_app(
     let deadline = Instant::now() + probe_timeout();
     let mut last;
     loop {
-        match probe_once(podman, plan, target, port, kind) {
+        match probe_once_in(podman, container, plan, target, port, kind) {
             Ok(()) => return Ok(()),
             Err(e) => last = e,
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "app {} ready probe did not pass within {}s: {last}",
+                "app {} ready probe did not pass within {}s (container {container}): {last}",
                 plan.name,
                 probe_timeout().as_secs()
             ));
         }
         std::thread::sleep(Duration::from_secs(2));
     }
+}
+
+fn probe_app(
+    podman: &str,
+    plan: &AppPlan,
+    target: &str,
+    port: u64,
+    kind: &str,
+) -> Result<(), String> {
+    probe_app_in(podman, &plan.container, plan, target, port, kind)
+}
+
+fn probe_targets(plan: &AppPlan) -> bool {
+    plan.contract
+        .pointer("/network/default")
+        .and_then(Value::as_str)
+        == Some("host")
 }
 
 fn app_error_owner(e: &str) -> Option<String> {
@@ -509,7 +527,20 @@ fn held_datasets(user_persist: &Path, state_dir: &Path) -> Vec<String> {
 }
 
 fn entry_probe_target(data: &Value, plan: &AppPlan, host_param: Option<&str>) -> String {
-    let lan = crate::entry::lan_ips(data);
+    let lan6 = crate::entry::lan_ips(data);
+    let lan4 = crate::entry::lan_ipv4_ips(data);
+    let lan = if lan4.is_empty() { &lan6 } else { &lan4 };
+    if probe_targets(plan) {
+        // Host-network apps listen in the host namespace: there is no
+        // bridge container IP and the DNS-only VIP is not a host address.
+        // Prefer the declared IPv4 LAN address; on DHCP deployments (no
+        // declared address) reach the listener via host loopback. IPv6 is
+        // never selected for the IPv4 entry contract.
+        return lan4
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+    }
     if plan.contract.get("entry").is_some() {
         let ports = plan
             .contract
@@ -754,11 +785,80 @@ pub fn conntrack_reply_sessions(text: &str, old_ip: &str) -> usize {
     count
 }
 
+/// Count only live sessions belonging to the app's declared entry ports
+/// (proto + reply service port). Connection-tracking peer chatter (e.g.
+/// CTDB cluster TCP/UDP 4379 between old/new generations) must never keep
+/// a drained app alive.
+pub fn conntrack_reply_sessions_for_ports(
+    text: &str,
+    old_ip: &str,
+    ports: &[(String, u16)],
+) -> usize {
+    if old_ip.is_empty() || ports.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 4 {
+            continue;
+        }
+        let proto = fields[2];
+        if proto != "tcp" && proto != "udp" {
+            continue;
+        }
+        let srcs: Vec<&str> = fields
+            .iter()
+            .filter_map(|f| f.strip_prefix("src="))
+            .collect();
+        if srcs.len() < 2 || srcs[1] != old_ip {
+            continue;
+        }
+        // The reply tuple's sport is the old-generation service port.
+        let sports: Vec<&str> = fields
+            .iter()
+            .filter_map(|f| f.strip_prefix("sport="))
+            .collect();
+        if sports.len() < 2 {
+            continue;
+        }
+        let Ok(sport) = sports[1].parse::<u16>() else {
+            continue;
+        };
+        if ports.iter().any(|(p, port)| p == proto && *port == sport) {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn entry_port_filter(plan: &AppPlan) -> Vec<(String, u16)> {
+    let mut out = Vec::new();
+    if let Some(ports) = plan
+        .contract
+        .pointer("/entry/ports")
+        .and_then(Value::as_array)
+    {
+        for p in ports {
+            if let (Some(proto), Some(port)) = (
+                p.get("proto").and_then(Value::as_str),
+                p.get("port").and_then(Value::as_u64),
+            ) {
+                out.push((proto.to_string(), port as u16));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn drain_has_sessions(
     podman: &str,
     policy: &DrainPolicy,
     old_ip: &str,
     old_container: &str,
+    ports: &[(String, u16)],
 ) -> Result<bool, String> {
     match policy.detect.as_str() {
         "app-layer" => {
@@ -792,7 +892,7 @@ fn drain_has_sessions(
             let path = conntrack_path();
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| format!("drain probe cannot read {}: {e}", path.display()))?;
-            Ok(conntrack_reply_sessions(&text, old_ip) > 0)
+            Ok(conntrack_reply_sessions_for_ports(&text, old_ip, ports) > 0)
         }
         other => Err(format!(
             "unknown drain detector {other:?} (conntrack-reply|app-layer)"
@@ -805,10 +905,11 @@ fn drain_wait(
     policy: &DrainPolicy,
     old_ip: &str,
     old_container: &str,
+    ports: &[(String, u16)],
 ) -> Result<bool, String> {
     let deadline = Instant::now() + Duration::from_secs(policy.grace_secs);
     loop {
-        if !drain_has_sessions(podman, policy, old_ip, old_container)? {
+        if !drain_has_sessions(podman, policy, old_ip, old_container, ports)? {
             return Ok(true);
         }
         if Instant::now() >= deadline {
@@ -940,6 +1041,7 @@ pub(crate) fn advance_last_good(system_persist: &Path, new_gen: &Path) -> Result
 struct StoppedOld {
     name: String,
     unit: String,
+    container: String,
     container_ip: Option<String>,
 }
 
@@ -961,16 +1063,23 @@ fn rollback_switch(
     old_last_good: Option<&Path>,
     started: &[(String, String)],
     dnat_committed: bool,
+    entry_dirty: bool,
     old_nft: Option<&Path>,
     old_restarts: &[StoppedOld],
     order: &[String],
     plans: &[AppPlan],
+    data: &Value,
+    old_specs: &BTreeMap<String, EntrySpec>,
+    closed_apps: &BTreeSet<String>,
     errors: &mut Vec<String>,
 ) {
-    if dnat_committed && let Err(e) = apply_old_production_nft(old_nft) {
+    if (dnat_committed || entry_dirty)
+        && let Err(e) = apply_old_production_nft(old_nft)
+    {
         errors.push(format!(
             "rollback restore old DNAT failed: {e}; aborting rollback before stopping new generation (no traffic-stranding stop/restart)"
         ));
+        close_generation_entries(old_gen, old_specs, closed_apps, data);
         return;
     }
     let mut stop_failed = false;
@@ -1010,13 +1119,21 @@ fn rollback_switch(
                 }
                 continue;
             };
-            let (kind, port, _) = probe_spec(&plan.contract);
+            let (kind, port, host_param) = probe_spec(&plan.contract);
             if !kind.is_empty() {
-                if let Some(ip) = r.container_ip.as_deref().filter(|s| !s.is_empty()) {
-                    if let Err(e) = probe_app(podman, plan, ip, port, &kind) {
+                let target = if probe_targets(plan) {
+                    Some(entry_probe_target(data, plan, host_param.as_deref()))
+                } else {
+                    r.container_ip
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                if let Some(ip) = target {
+                    if let Err(e) = probe_app_in(podman, &r.container, plan, &ip, port, &kind) {
                         errors.push(format!(
-                            "rollback old generation app {} ({} at {ip}) ready probe failed: {e}",
-                            r.name, r.unit
+                            "rollback old generation app {} ({} container {} at {ip}) ready probe failed: {e}",
+                            r.name, r.unit, r.container
                         ));
                     }
                 } else {
@@ -1052,6 +1169,7 @@ fn rollback_switch(
             }
         }
     }
+    close_generation_entries(old_gen, old_specs, closed_apps, data);
     let _ = order;
 }
 
@@ -1245,17 +1363,28 @@ pub fn check_generation_ip_collisions(
         );
     }
     for (app, (unit, ip)) in old_units {
+        let _ = unit;
         if let Some(ip) = ip.as_deref().filter(|s| !s.is_empty()) {
+            let old_inst = old_specs
+                .get(app)
+                .map(|s| s.instance_id.clone())
+                .unwrap_or_default();
             old_owner
                 .entry(ip.to_string())
-                .or_insert((app.clone(), format!("unit:{unit}")));
+                .or_insert((app.clone(), old_inst));
         }
     }
     for (app, spec) in new_specs {
         if spec.host_network {
             continue;
         }
-        if let Some((old_app, _old_inst)) = old_owner.get(&spec.container_ip) {
+        if let Some((old_app, old_inst)) = old_owner.get(&spec.container_ip) {
+            // An unchanged app keeps the same instance id and IPv4 in both
+            // generations; that is the expected partial-update shape, not a
+            // bridge collision. Any other reuse is ambiguous and fatal.
+            if old_app == app && !spec.instance_id.is_empty() && old_inst == &spec.instance_id {
+                continue;
+            }
             if old_app != app {
                 return Err(format!(
                     "entry: container IP collision {} between old app {old_app} and new app {app} (refusing ambiguous blue/green bridge address)",
@@ -1573,6 +1702,10 @@ pub fn start_enabled_apps(
     let mut committed_new: BTreeSet<String> = BTreeSet::new();
     let mut production_committed = false;
     let mut final_committed = false;
+    // True when blocked/closed old units were stopped before any DNAT
+    // commit: early rollback must still apply the filtered old table so a
+    // dead old IP entry is closed even when production was never touched.
+    let mut entry_dirty = old_gen.is_some() && !closed_apps.is_empty();
     // Use a rollback-safe old production table that already excludes old
     // entries whose units are stopped (blocked apps / disabled apps).
     let old_app_names: BTreeSet<String> = old_specs
@@ -1658,6 +1791,7 @@ pub fn start_enabled_apps(
             errors.push(msg);
             failed.insert(name.clone());
             closed_apps.insert(name.clone());
+            entry_dirty = old_gen.is_some();
             rollback_old_nft = build_rollback_old_nft(
                 old_nft_path.as_deref(),
                 &old_specs,
@@ -1683,6 +1817,7 @@ pub fn start_enabled_apps(
             if blocked.contains_key(name) {
                 failed.insert(name.clone());
                 closed_apps.insert(name.clone());
+                entry_dirty = old_gen.is_some();
             }
             continue;
         }
@@ -1715,10 +1850,14 @@ pub fn start_enabled_apps(
                     old_last_good.as_deref(),
                     &started,
                     production_committed,
+                    entry_dirty,
                     rollback_old_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1731,6 +1870,7 @@ pub fn start_enabled_apps(
             old_restarts.push(StoppedOld {
                 name: name.clone(),
                 unit: old.unit.clone(),
+                container: old.container.clone(),
                 container_ip: old_ip,
             });
             push_switch_trace(
@@ -1767,10 +1907,14 @@ pub fn start_enabled_apps(
                     old_last_good.as_deref(),
                     &started,
                     production_committed,
+                    entry_dirty,
                     rollback_old_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1792,10 +1936,14 @@ pub fn start_enabled_apps(
                     old_last_good.as_deref(),
                     &started,
                     production_committed,
+                    entry_dirty,
                     rollback_old_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1816,13 +1964,24 @@ pub fn start_enabled_apps(
         // Direct probe to the new generation container IP (no production
         // DNAT change for this app yet; upstream dependencies may already
         // be committed in their own direct-probe/commit step).
-        let (kind, port, _host_param) = probe_spec(&plan.contract);
+        let (kind, port, host_param) = probe_spec(&plan.contract);
         if !kind.is_empty() {
-            let direct_ip = new_specs
+            let host_network = new_specs
                 .get(name)
-                .map(|s| s.container_ip.clone())
-                .or_else(|| quadlet_ip(new_gen, plan))
-                .unwrap_or_default();
+                .map(|s| s.host_network)
+                .unwrap_or_else(|| probe_targets(plan));
+            let direct_ip = if host_network {
+                // Host-network apps listen in the host namespace (no
+                // bridge container IP); probe the host LAN entry like
+                // production does, never an unreachable 10.89 bridge IP.
+                entry_probe_target(data, plan, host_param.as_deref())
+            } else {
+                new_specs
+                    .get(name)
+                    .map(|s| s.container_ip.clone())
+                    .or_else(|| quadlet_ip(new_gen, plan))
+                    .unwrap_or_default()
+            };
             if direct_ip.is_empty() {
                 let msg =
                     format!("app {name}: direct probe requires a new-generation container IP");
@@ -1837,10 +1996,14 @@ pub fn start_enabled_apps(
                     old_last_good.as_deref(),
                     &started,
                     production_committed,
+                    entry_dirty,
                     rollback_old_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1861,10 +2024,14 @@ pub fn start_enabled_apps(
                     old_last_good.as_deref(),
                     &started,
                     production_committed,
+                    entry_dirty,
                     rollback_old_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1898,10 +2065,14 @@ pub fn start_enabled_apps(
                     old_last_good.as_deref(),
                     &started,
                     production_committed,
+                    entry_dirty,
                     rollback_old_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -1964,10 +2135,14 @@ pub fn start_enabled_apps(
                     old_last_good.as_deref(),
                     &started,
                     production_committed,
+                    entry_dirty,
                     rollback_old_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -2029,10 +2204,14 @@ pub fn start_enabled_apps(
                     old_last_good.as_deref(),
                     &started,
                     production_committed,
+                    entry_dirty,
                     rollback_old_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -2072,10 +2251,14 @@ pub fn start_enabled_apps(
                     old_last_good.as_deref(),
                     &started,
                     production_committed,
+                    entry_dirty,
                     rollback_old_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -2105,10 +2288,14 @@ pub fn start_enabled_apps(
                     old_last_good.as_deref(),
                     &started,
                     production_committed,
+                    entry_dirty,
                     rollback_old_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -2133,10 +2320,14 @@ pub fn start_enabled_apps(
                 old_last_good.as_deref(),
                 &started,
                 production_committed,
+                entry_dirty,
                 rollback_old_nft.as_deref(),
                 &old_restarts,
                 &order,
                 &plans,
+                data,
+                &old_specs,
+                &closed_apps,
                 &mut errors,
             );
             restore_ctdb_old_peers(&plans, &old_units);
@@ -2167,10 +2358,14 @@ pub fn start_enabled_apps(
             old_last_good.as_deref(),
             &started,
             production_committed,
+            entry_dirty,
             rollback_old_nft.as_deref(),
             &old_restarts,
             &order,
             &plans,
+            data,
+            &old_specs,
+            &closed_apps,
             &mut errors,
         );
         restore_ctdb_old_peers(&plans, &old_units);
@@ -2192,7 +2387,8 @@ pub fn start_enabled_apps(
         };
         let old_ip = old_ip.as_deref().unwrap_or("");
         let old_container = old_container.as_deref().unwrap_or("");
-        let drained = match drain_wait(podman, &plan.drain, old_ip, old_container) {
+        let ports = entry_port_filter(plan);
+        let drained = match drain_wait(podman, &plan.drain, old_ip, old_container, &ports) {
             Ok(v) => v,
             Err(e) => {
                 errors.push(format!("app {name}: {e}"));
@@ -2204,10 +2400,14 @@ pub fn start_enabled_apps(
                     old_last_good.as_deref(),
                     &started,
                     production_committed,
+                    entry_dirty,
                     rollback_old_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -2226,10 +2426,14 @@ pub fn start_enabled_apps(
                         old_last_good.as_deref(),
                         &started,
                         production_committed,
+                        entry_dirty,
                         rollback_old_nft.as_deref(),
                         &old_restarts,
                         &order,
                         &plans,
+                        data,
+                        &old_specs,
+                        &closed_apps,
                         &mut errors,
                     );
                     restore_ctdb_old_peers(&plans, &old_units);
@@ -2238,6 +2442,7 @@ pub fn start_enabled_apps(
                 old_restarts.push(StoppedOld {
                     name: name.clone(),
                     unit: old_unit.clone(),
+                    container: old_container.to_string(),
                     container_ip: Some(old_ip.to_string()),
                 });
                 let msg = format!(
@@ -2265,10 +2470,14 @@ pub fn start_enabled_apps(
                     old_last_good.as_deref(),
                     &started,
                     production_committed,
+                    entry_dirty,
                     rollback_old_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -2280,6 +2489,7 @@ pub fn start_enabled_apps(
                 old_restarts.push(StoppedOld {
                     name: name.clone(),
                     unit: old_unit.clone(),
+                    container: old_container.to_string(),
                     container_ip: Some(old_ip.to_string()),
                 });
                 rollback_switch(
@@ -2290,10 +2500,14 @@ pub fn start_enabled_apps(
                     old_last_good.as_deref(),
                     &started,
                     production_committed,
+                    entry_dirty,
                     rollback_old_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
@@ -2302,6 +2516,7 @@ pub fn start_enabled_apps(
             old_restarts.push(StoppedOld {
                 name: name.clone(),
                 unit: old_unit.clone(),
+                container: old_container.to_string(),
                 container_ip: Some(old_ip.to_string()),
             });
             push_switch_trace(
@@ -2332,10 +2547,14 @@ pub fn start_enabled_apps(
                     old_last_good.as_deref(),
                     &started,
                     production_committed,
+                    entry_dirty,
                     rollback_old_nft.as_deref(),
                     &old_restarts,
                     &order,
                     &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
                     &mut errors,
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
