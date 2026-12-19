@@ -83,12 +83,11 @@ fn main() {
         "targets": targets,
     });
     let line = serde_json::to_string(&payload).unwrap();
-    // Socket activation can race a cold core start (and persist mount
-    // readiness). Production callers may not undercut the startup grace;
-    // the fixture harness may pass a shorter timeout for fast negatives.
-    if std::env::var("DXP4800_ALLOW_ENV").as_deref() != Ok("1") {
-        ack_timeout = ack_timeout.max(180);
-    }
+    // Default ack-wait is 180s (exceeding cold core start + persist mount
+    // readiness). Production callers that explicitly pass a shorter,
+    // deliberately bounded timeout (BootOrder: --ack-timeout 10 inside its
+    // outer timeout 15) get exactly that aligned budget; an unavailable
+    // core never silently upgrades it to 180s behind the outer bound.
     let deadline = Instant::now() + Duration::from_secs(ack_timeout);
     let mut last_err = String::from("no attempt");
     while Instant::now() < deadline {
