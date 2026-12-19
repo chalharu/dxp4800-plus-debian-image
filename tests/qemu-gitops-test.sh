@@ -126,7 +126,9 @@ ssh_root() { # $* = remote command as root via the test-only sudo rule
 # the app declaration/contract fingerprint).
 app_unit() { # $1 = app name
     local stem
-    stem="$(ssh_root "basename /persist/system-persist/current/quadlets/dxp4800-app-$1-*.container .container" 2>/dev/null | head -n 1 | tr -d '\r\n')"
+    # Expand the glob inside root's shell: /persist/system-persist is 0700
+    # root, so the unprivileged login shell cannot expand it before sudo.
+    stem="$(ssh_root "sh -c 'for f in /persist/system-persist/current/quadlets/dxp4800-app-$1-*.container; do [ -e \"\$f\" ] || continue; basename \"\$f\" .container; break; done'" 2>/dev/null | head -n 1 | tr -d '\r\n')"
     [[ -n "${stem}" && "${stem}" != *'*'* ]] || { echo "FAIL: no rendered quadlet for app $1" >&2; return 1; }
     printf '%s.service\n' "${stem}"
 }
@@ -996,7 +998,8 @@ printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >
     || { echo "FAIL: scenario 2b — cannot enable iscsi" >&2; exit 1; }
 wait_mutating_receipt "${BASE_2B_ENABLE}" 180 || exit 1
 ISCSI_UNIT="$(app_unit iscsi)" || exit 1
-ssh_root "grep -q 'Network=host' /persist/system-persist/current/quadlets/dxp4800-app-iscsi-*.container" \
+ISCSI_QUADLET="/persist/system-persist/current/quadlets/${ISCSI_UNIT%.service}.container"
+ssh_root "grep -q 'Network=host' ${ISCSI_QUADLET}" \
     || { echo "FAIL: scenario 2b — iscsi quadlet not rendered (declaration-fixed Network)" >&2;
          echo "--- 2b triage:" >&2;
          ssh_root "ls /persist/system-persist/current/ 2>&1" >&2 || true;
@@ -1025,11 +1028,11 @@ for f in conv:
          ssh_root "tail -n 4 /persist/test-stubs/sops.log" >&2 || true;
          ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 25" >&2 || true;
          exit 1; }
-ssh_root "grep -q 'User=1731' /persist/system-persist/current/quadlets/dxp4800-app-iscsi-*.container" \
+ssh_root "grep -q 'User=1731' ${ISCSI_QUADLET}" \
     || { echo "FAIL: scenario 2b — iscsi quadlet lacks the declaration user" >&2; exit 1; }
-ssh_root "grep -q 'EnvironmentFile=/run/dxp4800/secrets/iscsi.env' /persist/system-persist/current/quadlets/dxp4800-app-iscsi-*.container" \
+ssh_root "grep -q 'EnvironmentFile=/run/dxp4800/secrets/iscsi.env' ${ISCSI_QUADLET}" \
     || { echo "FAIL: scenario 2b — iscsi quadlet lacks the secrets env file" >&2; exit 1; }
-ssh_root "grep -q 'AddCapability=DAC_OVERRIDE' /persist/system-persist/current/quadlets/dxp4800-app-iscsi-*.container" \
+ssh_root "grep -q 'AddCapability=DAC_OVERRIDE' ${ISCSI_QUADLET}" \
     || { echo "FAIL: scenario 2b — iscsi quadlet lacks the declaration capability ceiling" >&2; exit 1; }
 # `systemctl is-enabled` reports `generated` for podman-generator units
 # (never `systemctl enable`, which refuses generated units); app startup

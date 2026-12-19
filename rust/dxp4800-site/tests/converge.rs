@@ -6179,6 +6179,16 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
         }
     }
 
+    // The bridge network unit must also be accepted by the real
+    // generator: Podman 5.4 .network rejects unsupported keys (the old
+    // InterfaceName= emitted a warning and no unit). Assert the generator
+    // readback carries NetworkName + the bridge-name option.
+    let entry_files = dxp4800_site::generate::gen_entry(&doc).unwrap();
+    let net_unit = entry_files
+        .get("quadlets/dxp4800-net.network")
+        .expect("entry apps must render the bridge network unit");
+    std::fs::write(units.join("dxp4800-net.network"), &net_unit.0).unwrap();
+
     let output = Command::new(&generator)
         .arg(&out)
         .env("QUADLET_UNIT_DIRS", &units)
@@ -6189,6 +6199,15 @@ fn generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator() {
         output.status.success() && !stderr.contains("unsupported key") && !stderr.contains("error"),
         "quadlet generator rejected generated units (status {}):\n{stderr}",
         output.status
+    );
+    let net_service = out.join("dxp4800-net-network.service");
+    let net_body = std::fs::read_to_string(&net_service).unwrap_or_else(|e| {
+        panic!("quadlet generator emitted no network service: {e}; stderr:\n{stderr}")
+    });
+    assert!(
+        net_body.contains("--opt com.docker.network.bridge.name=dxp4800br0")
+            && net_body.contains("dxp4800-net"),
+        "generated network service lacks bridge name/name option:\n{net_body}"
     );
     let allowed_keys = [
         "Image",
