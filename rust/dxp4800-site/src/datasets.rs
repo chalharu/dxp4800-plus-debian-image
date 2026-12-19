@@ -745,6 +745,94 @@ fn read_current(
     Ok((current, pool_ok, key_loaded))
 }
 
+fn zfs_list_names(zfs: &str, args: &[&str]) -> Result<Vec<String>, String> {
+    let (rc, out, err) = run_capture_checked(zfs, args)?;
+    if rc != 0 {
+        return Err(format!(
+            "zfs {} failed (rc={rc}): {}",
+            args.join(" "),
+            err.trim().chars().take(300).collect::<String>()
+        ));
+    }
+    Ok(out
+        .lines()
+        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+        .collect())
+}
+
+fn destroy_preflight(
+    zfs: &str,
+    targets: &BTreeSet<String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut blocked: BTreeMap<String, String> = BTreeMap::new();
+    let mut deepest_first: Vec<String> = targets.iter().cloned().collect();
+    deepest_first.sort_by(|a, b| {
+        b.matches('/')
+            .count()
+            .cmp(&a.matches('/').count())
+            .then_with(|| a.cmp(b))
+    });
+    let mut allowed: BTreeSet<String> = BTreeSet::new();
+    for ds in deepest_first {
+        let snaps = zfs_list_names(
+            zfs,
+            &[
+                "list", "-H", "-p", "-o", "name", "-t", "snapshot", "-r", &ds,
+            ],
+        )?;
+        let snaps: Vec<String> = snaps
+            .into_iter()
+            .filter(|n| n.contains('@') && (n.starts_with(&format!("{ds}@"))))
+            .collect();
+        if !snaps.is_empty() {
+            blocked.insert(
+                ds.clone(),
+                format!(
+                    "snapshot(s) {:?} exist; destructive snapshot removal requires explicit approval (refusing zfs destroy -r)",
+                    snaps
+                ),
+            );
+            continue;
+        }
+        let all = zfs_list_names(
+            zfs,
+            &[
+                "list",
+                "-H",
+                "-p",
+                "-o",
+                "name",
+                "-t",
+                "filesystem,volume",
+                "-r",
+                &ds,
+            ],
+        )?;
+        let prefix = format!("{ds}/");
+        let children: Vec<String> = all
+            .into_iter()
+            .filter(|n| n.starts_with(&prefix) && n != &ds)
+            .collect();
+        let unapproved: Vec<String> = children
+            .iter()
+            .filter(|c| !allowed.contains(*c))
+            .cloned()
+            .collect();
+        if !unapproved.is_empty() {
+            blocked.insert(
+                ds.clone(),
+                format!(
+                    "declared/unapproved descendant(s) {:?} would be destroyed by recursive removal (approval names only the plan targets)",
+                    unapproved
+                ),
+            );
+            continue;
+        }
+        allowed.insert(ds);
+    }
+    Ok(blocked)
+}
+
 /// Run the integrated datasets phase. Returns held/degraded errors (loud);
 /// `Err` is a hard apply failure (stop before app startup).
 pub fn converge_datasets(
@@ -825,9 +913,23 @@ pub fn converge_datasets(
         held_datasets.insert(dataset.to_string());
         held.push(msg);
     };
-    // Apply order: destroys deepest-first (so a parent destroy -r handles
-    // snapshots/remaining children after approved child destroys), then
-    // creates/sets parent-before-child.
+    // Destructive preflight: only plan-approved Destroy targets may be
+    // removed, non-recursively. Any live snapshot or descendant that is not
+    // itself an allowed approved target holds the destroy (and its parent)
+    // loudly instead of zfs destroy -r wiping out-of-scope datasets.
+    let destroy_targets: BTreeSet<String> = plan
+        .items
+        .iter()
+        .filter(|i| matches!(i.action, Action::Destroy))
+        .map(|i| i.dataset.clone())
+        .collect();
+    let blocked_destroy = if destroy_targets.is_empty() {
+        BTreeMap::new()
+    } else {
+        destroy_preflight(&zfs, &destroy_targets)?
+    };
+    // Apply order: destroys deepest-first (approved children before their
+    // approved parent; no -r), then creates/sets parent-before-child.
     let mut apply_order: Vec<&PlanItem> = plan.items.iter().collect();
     apply_order.sort_by(|a, b| {
         let ad = matches!(a.action, Action::Destroy);
@@ -855,6 +957,13 @@ pub fn converge_datasets(
             continue;
         }
         if item.action == Action::Noop {
+            continue;
+        }
+        if item.action == Action::Destroy
+            && let Some(reason) = blocked_destroy.get(&item.dataset)
+        {
+            let msg = format!("datasets held: {} ({reason})", item.dataset);
+            record_hold(&mut held, &mut held_datasets, receipt, &item.dataset, msg);
             continue;
         }
         let (fresh, fresh_pool_ok, fresh_key_loaded) = read_current(&desired, &zfs)?;
@@ -898,10 +1007,10 @@ pub fn converge_datasets(
                         item.dataset
                     ));
                 }
-                // -r destroys the dataset's snapshots/remaining descendants
-                // (approved disappeared datasets may carry snapshots).
-                let (rc, _out, stderr) =
-                    run_capture_checked(&zfs, &["destroy", "-r", &item.dataset])?;
+                // Non-recursive destroy only: preflight proved this target
+                // has no snapshot/unapproved descendant, and approved child
+                // targets were already destroyed deepest-first.
+                let (rc, _out, stderr) = run_capture_checked(&zfs, &["destroy", &item.dataset])?;
                 if rc != 0 {
                     return Err(format!("zfs destroy failed for {}: {stderr}", item.dataset));
                 }

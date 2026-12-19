@@ -652,6 +652,67 @@ fn validate_merged_params(
     Ok(())
 }
 
+/// Validate a generated-file destination relative path (template dest,
+/// secrets file, keys, ...): never absolute, no `..`/`.`/empty segments, no
+/// backslash/control characters. This is the single policy used by the
+/// renderer and the generation stager.
+pub fn validate_generation_rel_path(rel: &str) -> Result<(), String> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || unsafe_quadlet_re().is_match(rel)
+    {
+        return Err(format!(
+            "generation path {rel:?} is unsafe (must be a relative path without control/backslash)"
+        ));
+    }
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!(
+                "generation path {rel:?} has an empty/traversal segment (absolute paths and '..' are forbidden)"
+            ));
+        }
+    }
+    if rel.len() > 512 {
+        return Err(format!("generation path {rel:?} is too long"));
+    }
+    Ok(())
+}
+
+/// Confine a generated-file relative path under `staging` and refuse ANY
+/// existing symlink component on the way (no symlink-based staging escape).
+pub fn safe_staging_dest(staging: &Path, rel: &str) -> Result<std::path::PathBuf, String> {
+    validate_generation_rel_path(rel)?;
+    match std::fs::symlink_metadata(staging) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!(
+                "staging root {} is a symlink (refusing out-of-staging write)",
+                staging.display()
+            ));
+        }
+        Ok(m) if !m.is_dir() => {
+            return Err(format!(
+                "staging root {} is not a directory",
+                staging.display()
+            ));
+        }
+        _ => {}
+    }
+    let mut dest = staging.to_path_buf();
+    for part in rel.split('/') {
+        dest.push(part);
+        if let Ok(m) = std::fs::symlink_metadata(&dest)
+            && m.file_type().is_symlink()
+        {
+            return Err(format!(
+                "generation path {rel:?} traverses symlink {} (staging escape forbidden)",
+                dest.display()
+            ));
+        }
+    }
+    Ok(dest)
+}
+
 fn render_templates(
     contract: &super::app_contract::Contract,
     app_name: &str,
@@ -669,6 +730,8 @@ fn render_templates(
         if source.is_empty() || dest.is_empty() {
             return Err(format!("apps[{app_name}]: template needs source and dest"));
         }
+        validate_generation_rel_path(dest)
+            .map_err(|e| format!("apps[{app_name}]: template dest {e}"))?;
         let source_path = contract
             .bundle_dir
             .as_ref()
@@ -1303,6 +1366,16 @@ fn gen_apps_impl(
                 .get("file")
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("apps[{name}]: contract secrets.file missing"))?;
+            if secret_file.is_empty()
+                || secret_file.contains('/')
+                || secret_file == "."
+                || secret_file == ".."
+                || unsafe_quadlet_re().is_match(secret_file)
+            {
+                return Err(format!(
+                    "apps[{name}]: contract secrets.file {secret_file:?} must be a safe basename (no path traversal/absolute/symlink target)"
+                ));
+            }
             let uid = sec.get("uid").and_then(Value::as_u64).map(|u| u as u32);
             let sops_path = Path::new(user_persist).join(secrets_ref.as_str().unwrap_or(""));
             let dotenv = match sops_decrypt_to_dotenv(&sops_path, user_persist) {
@@ -1327,6 +1400,7 @@ fn gen_apps_impl(
                     }
                 };
             let rel = format!("secrets/{secret_file}");
+            validate_generation_rel_path(&rel).map_err(|e| format!("apps[{name}]: secrets {e}"))?;
             let keep: Vec<String> = sec
                 .get("keys")
                 .and_then(Value::as_array)

@@ -69,7 +69,9 @@ impl std::fmt::Display for SendError {
 impl std::error::Error for SendError {}
 
 fn permanent_http_status(code: u16) -> bool {
-    (400..=499).contains(&code) && code != 408 && code != 429
+    // Any redirect is an endpoint/config misconfiguration (the hardcoded API
+    // endpoints never redirect legitimately), not a transient network fault.
+    (300..=399).contains(&code) || ((400..=499).contains(&code) && code != 408 && code != 429)
 }
 
 fn http_error(e: &ureq::Error) -> SendError {

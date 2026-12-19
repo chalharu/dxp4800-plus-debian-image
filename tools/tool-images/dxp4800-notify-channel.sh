@@ -72,6 +72,10 @@ classify_http() {
     local code="$1"
     if [[ "${code}" =~ ^2[0-9][0-9]$ ]]; then return 0; fi
     if [[ "${code}" =~ ^000$ || "${code}" == "408" || "${code}" == "429" ]]; then return 1; fi
+    # Any 3xx is an endpoint/config misconfiguration (hardcoded API URLs must
+    # never redirect); 4xx except 408/429 is a permanent credential/request
+    # failure. Only 000/408/429/5xx/network remain transient retries.
+    if [[ "${code}" =~ ^3[0-9][0-9]$ ]]; then return 2; fi
     if [[ "${code}" =~ ^4[0-9][0-9]$ ]]; then return 2; fi
     return 1
 }
