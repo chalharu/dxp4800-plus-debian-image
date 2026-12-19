@@ -818,7 +818,7 @@ KRB5CCNAME="$tmp/service.ccache" timeout 15 klist -s
 printf "%s\n" "$user_pass" | KRB5CCNAME="$tmp/user.ccache" timeout 15 kinit "smokeuser@${realm}"
 KRB5CCNAME="$tmp/user.ccache" timeout 15 klist -s
 printf "switch-%s\n" "$label" >"$tmp/put.txt"
-KRB5CCNAME="$tmp/user.ccache" timeout 25 smbclient -k -I "$lan_ip" \
+KRB5CCNAME="$tmp/user.ccache" timeout 25 smbclient -k --use-krb5-ccache="$tmp/user.ccache" -I "$lan_ip" \
     "//${fqdn}/Public" \
     -c "put $tmp/put.txt switch-put.txt; get switch-put.txt $tmp/got.txt" >/dev/null
 cmp -s "$tmp/put.txt" "$tmp/got.txt"

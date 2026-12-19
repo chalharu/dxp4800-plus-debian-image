@@ -286,7 +286,7 @@ entry:
       grep -q "kdc = {kdc_fqdn}:88" /etc/krb5.conf &&
       export KRB5CCNAME=/tmp/dxp4800-probe.ccache &&
       if kinit -k -t /etc/samba/keytab/nas.keytab 'cifs/{server_fqdn}@{realm}' 2>/tmp/dxp4800-probe-kinit.err >/dev/null; then
-      if timeout 5 smbclient -L //{server_fqdn} -I {host} -k -N 2>/tmp/dxp4800-probe-smb.err >/dev/null; then exit 0; fi;
+      if timeout 5 smbclient -L //{server_fqdn} -I {host} -k -N --use-krb5-ccache="$KRB5CCNAME" 2>/tmp/dxp4800-probe-smb.err >/dev/null; then exit 0; fi;
       cat /tmp/dxp4800-probe-smb.err >&2; echo smbclient-probe-failed >&2; exit 1; fi;
       cat /tmp/dxp4800-probe-kinit.err >&2; echo samba-probe-kinit-failed >&2; exit 1
 advertise:
