@@ -155,7 +155,7 @@ required_datasets: [tank/appdata/lego, tank/appdata/tls-le]
 entry:
   vip: 10.89.0.43
   ip_octet: 43
-  switch: none
+  switch: single-writer
   ports: []
   drain:
     grace_secs: 300

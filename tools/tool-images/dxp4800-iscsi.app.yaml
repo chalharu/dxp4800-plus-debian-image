@@ -77,7 +77,7 @@ required_datasets: [tank/k8s]
 entry:
   vip: 10.89.0.41
   ip_octet: 41
-  switch: none
+  switch: single-writer
   ports:
     - {proto: tcp, port: 3260, scope: lan}
   probe:

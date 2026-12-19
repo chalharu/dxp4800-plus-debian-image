@@ -212,7 +212,13 @@ entry:
     command: >-
       timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port}' &&
       . /run/secrets/ldap.env &&
-      LDAPCONF=/var/lib/ldap/ldap.conf ldapwhoami -x -H 'ldaps://{server_fqdn}:{port}'
+      _ca=/tmp/dxp4800-probe-ca.pem &&
+      { cat /var/lib/ldap/tls/ca-cert.pem /etc/ssl/certs/ca-certificates.crt > "$_ca"; } &&
+      timeout 10 openssl s_client -connect {host}:{port}
+      -servername {server_fqdn} -verify_hostname {server_fqdn}
+      -verify_return_error -CAfile "$_ca" </dev/null >/dev/null 2>&1 &&
+      LDAPCONF=/var/lib/ldap/ldap.conf LDAPTLS_REQCERT=never LDAPTLS_CACERT="$_ca"
+      ldapwhoami -x -H 'ldaps://{host}:{port}'
       -D 'cn=admin,{suffix}' -w "$LDAP_ADMIN_PASS" >/dev/null &&
       openssl x509 -in /var/lib/ldap/tls/srv-cert.pem -noout -checkend 0 >/dev/null
 # Certificate expiry monitoring: severity rises as expiry approaches and
