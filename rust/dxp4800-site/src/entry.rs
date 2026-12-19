@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Deterministic bridge interface name written into the generated Podman
 /// network unit (`Options=com.docker.network.bridge.name=...`). The runtime
@@ -33,6 +34,18 @@ pub struct DrainPolicy {
     pub max_grace_secs: u64,
     pub overrun: String,
     pub overrun_allowed: Vec<String>,
+    /// Session detector: default `conntrack-reply` (count entries whose
+    /// reply tuple source is the old container IP). A contract may declare
+    /// `app-layer` plus `app_session_command` when the application exposes
+    /// a more precise session count.
+    #[serde(default = "default_drain_detect")]
+    pub detect: String,
+    #[serde(default)]
+    pub app_session_command: Option<String>,
+}
+
+fn default_drain_detect() -> String {
+    "conntrack-reply".to_string()
 }
 
 impl Default for DrainPolicy {
@@ -42,6 +55,8 @@ impl Default for DrainPolicy {
             max_grace_secs: 3600,
             overrun: "abort".to_string(),
             overrun_allowed: vec!["abort".to_string()],
+            detect: default_drain_detect(),
+            app_session_command: None,
         }
     }
 }
@@ -67,8 +82,15 @@ pub fn resolve_drain_policy(
             .as_object()
             .ok_or_else(|| format!("app {app_name}: contract entry.drain must be a map"))?;
         for key in object.keys() {
-            if !["grace_secs", "max_grace_secs", "overrun", "overrun_allowed"]
-                .contains(&key.as_str())
+            if ![
+                "grace_secs",
+                "max_grace_secs",
+                "overrun",
+                "overrun_allowed",
+                "detect",
+                "app_session_command",
+            ]
+            .contains(&key.as_str())
             {
                 return Err(format!(
                     "app {app_name}: contract entry.drain unknown key {key:?}"
@@ -135,11 +157,47 @@ pub fn resolve_drain_policy(
         }
         allowed.sort();
         allowed.dedup();
+        let detect = object
+            .get("detect")
+            .and_then(Value::as_str)
+            .unwrap_or("conntrack-reply")
+            .to_string();
+        if detect != "conntrack-reply" && detect != "app-layer" {
+            return Err(format!(
+                "app {app_name}: contract entry.drain.detect {detect:?} is unknown (conntrack-reply|app-layer)"
+            ));
+        }
+        let app_session_command = match object.get("app_session_command") {
+            Some(Value::String(cmd)) if !cmd.trim().is_empty() => Some(cmd.clone()),
+            Some(Value::String(_)) => {
+                return Err(format!(
+                    "app {app_name}: contract entry.drain.app_session_command must not be empty"
+                ));
+            }
+            Some(_) => {
+                return Err(format!(
+                    "app {app_name}: contract entry.drain.app_session_command must be a string"
+                ));
+            }
+            None => None,
+        };
+        if detect == "app-layer" && app_session_command.is_none() {
+            return Err(format!(
+                "app {app_name}: contract entry.drain.detect=app-layer requires app_session_command"
+            ));
+        }
+        if detect == "conntrack-reply" && app_session_command.is_some() {
+            return Err(format!(
+                "app {app_name}: contract entry.drain.app_session_command is only valid with detect=app-layer"
+            ));
+        }
         policy = DrainPolicy {
             grace_secs: grace,
             max_grace_secs: max_grace,
             overrun,
             overrun_allowed: allowed,
+            detect,
+            app_session_command,
         };
     }
     if let Some(override_value) = app_drain {
@@ -216,9 +274,19 @@ pub enum SwitchKind {
 pub enum SwitchStep {
     StopOld,
     StartNew,
+    /// Direct probe to the new generation container IP (no DNAT).
+    DirectProbe,
+    /// One nft transaction committing production DNAT to the new generation.
+    CommitDnat,
+    /// Real entry probe through the committed production DNAT.
+    EntryProbe,
+    /// Advance last-good only after the entry probe succeeded.
+    LastGoodFlip,
+    Done,
     Probe,
     SwitchDnatNew,
     RollbackOld,
+    RestoreOld,
     DrainOldAfterGrace,
     StopNewOnFailure,
     KeepOld,
@@ -229,39 +297,73 @@ pub enum SwitchStep {
     LoudDegraded,
 }
 
-/// Single-writer: old stop -> new start -> probe -> only then DNAT;
-/// probe failure restores old (never switch before probe).
+/// Two-stage switch semantics (operator decision 2026-12-19):
+/// old running -> new start -> direct probe (new IP, no DNAT) -> one
+/// production DNAT commit -> entry probe -> last-good flip -> drain old ->
+/// done. Single-writer serializes old stop before new start.
 pub fn single_writer_steps(probe_ok: bool) -> Vec<SwitchStep> {
-    let mut s = vec![SwitchStep::StopOld, SwitchStep::StartNew, SwitchStep::Probe];
+    let mut s = vec![
+        SwitchStep::StopOld,
+        SwitchStep::StartNew,
+        SwitchStep::DirectProbe,
+    ];
     if probe_ok {
-        s.push(SwitchStep::SwitchDnatNew);
+        s.extend([
+            SwitchStep::CommitDnat,
+            SwitchStep::EntryProbe,
+            SwitchStep::LastGoodFlip,
+            SwitchStep::DrainOldAfterGrace,
+            SwitchStep::Done,
+        ]);
     } else {
-        s.push(SwitchStep::StartNew); // restore old instance (start old)
-        s.push(SwitchStep::RollbackOld);
+        s.extend([
+            SwitchStep::RollbackDnatOld,
+            SwitchStep::StopNewOnFailure,
+            SwitchStep::RestoreOld,
+            SwitchStep::LoudDegraded,
+        ]);
     }
     s
 }
 
 pub fn drain_steps(probe_ok: bool) -> Vec<SwitchStep> {
-    let mut s = vec![SwitchStep::StartNew, SwitchStep::Probe];
+    let mut s = vec![SwitchStep::StartNew, SwitchStep::DirectProbe];
     if probe_ok {
-        s.push(SwitchStep::SwitchDnatNew);
-        s.push(SwitchStep::DrainOldAfterGrace);
+        s.extend([
+            SwitchStep::CommitDnat,
+            SwitchStep::EntryProbe,
+            SwitchStep::LastGoodFlip,
+            SwitchStep::DrainOldAfterGrace,
+            SwitchStep::Done,
+        ]);
     } else {
-        s.push(SwitchStep::StopNewOnFailure);
-        s.push(SwitchStep::KeepOld);
+        s.extend([
+            SwitchStep::RollbackDnatOld,
+            SwitchStep::StopNewOnFailure,
+            SwitchStep::KeepOld,
+            SwitchStep::LoudDegraded,
+        ]);
     }
     s
 }
 
 pub fn ctdb_steps(probe_ok: bool) -> Vec<SwitchStep> {
-    let mut s = vec![SwitchStep::StartNew, SwitchStep::Probe];
+    let mut s = vec![SwitchStep::StartNew, SwitchStep::DirectProbe];
     if probe_ok {
-        s.push(SwitchStep::SwitchDnatNew);
-        s.push(SwitchStep::DrainOldAfterGrace);
+        s.extend([
+            SwitchStep::CommitDnat,
+            SwitchStep::EntryProbe,
+            SwitchStep::LastGoodFlip,
+            SwitchStep::DrainOldAfterGrace,
+            SwitchStep::Done,
+        ]);
     } else {
-        s.push(SwitchStep::StopNewOnFailure);
-        s.push(SwitchStep::KeepOld);
+        s.extend([
+            SwitchStep::RollbackDnatOld,
+            SwitchStep::StopNewOnFailure,
+            SwitchStep::KeepOld,
+            SwitchStep::LoudDegraded,
+        ]);
     }
     s
 }
@@ -280,26 +382,35 @@ pub fn drain_overrun_steps(
     if !probe_ok {
         return vec![
             SwitchStep::StartNew,
-            SwitchStep::Probe,
+            SwitchStep::DirectProbe,
+            SwitchStep::RollbackDnatOld,
             SwitchStep::StopNewOnFailure,
             SwitchStep::KeepOld,
+            SwitchStep::LoudDegraded,
         ];
     }
     let mut s = vec![
         SwitchStep::StartNew,
-        SwitchStep::Probe,
-        SwitchStep::SwitchDnatNew,
+        SwitchStep::DirectProbe,
+        SwitchStep::CommitDnat,
+        SwitchStep::EntryProbe,
+        SwitchStep::LastGoodFlip,
     ];
     if drained_within_grace {
         s.push(SwitchStep::DrainOldAfterGrace);
+        s.push(SwitchStep::Done);
         return s;
     }
     if overrun == "force" {
         s.push(SwitchStep::ForceStopOld);
         s.push(SwitchStep::LoudSessionCut);
+        s.push(SwitchStep::Done);
     } else {
+        // Abort after commit: traffic returns to old and old reachability
+        // is restored before the degraded terminal state.
         s.push(SwitchStep::RollbackDnatOld);
-        s.push(SwitchStep::KeepOld);
+        s.push(SwitchStep::StopNewOnFailure);
+        s.push(SwitchStep::RestoreOld);
         s.push(SwitchStep::LoudDegraded);
     }
     s
@@ -311,9 +422,12 @@ pub fn ctdb_lock_steps(lock_ok: bool) -> Vec<SwitchStep> {
     if lock_ok {
         vec![
             SwitchStep::StartNew,
-            SwitchStep::Probe,
-            SwitchStep::SwitchDnatNew,
+            SwitchStep::DirectProbe,
+            SwitchStep::CommitDnat,
+            SwitchStep::EntryProbe,
+            SwitchStep::LastGoodFlip,
             SwitchStep::DrainOldAfterGrace,
+            SwitchStep::Done,
         ]
     } else {
         vec![SwitchStep::FenceBothGenerations, SwitchStep::LoudDegraded]
@@ -497,6 +611,17 @@ pub fn resolve_entry_specs(
         });
     }
     out.sort_by(|a, b| a.app.cmp(&b.app));
+    // Generation IP collisions are fatal: two apps must never share one
+    // container address (the bridge routes traffic to a single endpoint).
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    for spec in &out {
+        if let Some(prev) = seen.insert(spec.container_ip.clone(), spec.app.clone()) {
+            return Err(format!(
+                "entry: container IP collision {} between apps {} and {} (refusing ambiguous DNAT)",
+                spec.container_ip, prev, spec.app
+            ));
+        }
+    }
     Ok(out)
 }
 
@@ -519,11 +644,10 @@ fn valid_ifname(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-/// Render nftables DNAT rules for a specific table/priority. The probe
-/// table (priority -150) shadows the production table (-100) during a
-/// blue/green probe so production DNAT stays on the old generation until
-/// the new one passes a real entry probe; failure deletes only the probe
-/// table, success commits production rules and then deletes the probe.
+/// Render nftables DNAT rules for a specific table/priority. Production
+/// switching never uses a shadow/probe table: the new generation is
+/// direct-probed before one atomic production-table commit, and the entry
+/// probe runs afterwards through the committed production DNAT.
 pub fn render_nft_table(
     specs: &[EntrySpec],
     lan_ips: &[String],
@@ -595,10 +719,10 @@ pub fn render_nft_table(
                             p.proto, p.port, spec.container_ip, p.port
                         ));
                     }
-                    for ip in &lan6 {
-                        out.push_str(&format!(
-                            "    ip6 daddr {ip} {} dport {} dnat to [{}]:{}\n",
-                            p.proto, p.port, spec.container_ip, p.port
+                    if !lan6.is_empty() {
+                        return Err(format!(
+                            "entry {}: LAN IPv6 address(es) {:?} cannot DNAT to IPv4 container target {} (address-family mismatch; refusing an invalid ip6 rule)",
+                            spec.app, lan6, spec.container_ip
                         ));
                     }
                 }

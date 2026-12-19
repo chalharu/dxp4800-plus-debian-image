@@ -876,14 +876,18 @@ fn deliver_plugin_uses_non_root_own_secret_and_permanent_failure_deadletters_cri
         &channels,
         serde_json::json!({
             "gmail": {
+                "channel": "gmail",
                 "image": format!("ghcr.io/chalharu/dxp4800-notify-gmail@sha256:{}", "a".repeat(64)),
                 "user": 1740,
-                "secrets_file": "/run/dxp4800/secrets/notify-gmail.env"
+                "secrets_file": "/run/dxp4800/secrets/notify-gmail.env",
+                "network": "host"
             },
             "line": {
+                "channel": "line",
                 "image": format!("ghcr.io/chalharu/dxp4800-notify-line@sha256:{}", "b".repeat(64)),
                 "user": 1741,
-                "secrets_file": "/run/dxp4800/secrets/notify-line.env"
+                "secrets_file": "/run/dxp4800/secrets/notify-line.env",
+                "network": "host"
             }
         })
         .to_string(),
@@ -1023,4 +1027,163 @@ fn deliver_without_contract_pinned_channel_plugin_is_loud_and_retains_queue() {
         spool_root.join("new").read_dir().unwrap().next().is_some(),
         "missing plugin must not ack/drop the queued message"
     );
+}
+
+#[test]
+fn stale_ack_after_lease_reclaim_is_rejected_without_delivery() {
+    let root = tmp("stale-ack");
+    let spool = Spool::new(&root).unwrap();
+    spool.enqueue(&msg("epoch1", 3, 1), "gmail", 100).unwrap();
+    let first = spool.claim_oldest("gmail", 10, 100, 100).unwrap().unwrap();
+    assert_eq!(first.epoch, 1);
+    spool.expire_leases(200).unwrap();
+    let second = spool.claim_oldest("gmail", 10, 200, 200).unwrap().unwrap();
+    assert_eq!(second.epoch, 2, "reclaim increments claim epoch");
+    let stale = spool.ack(&first);
+    assert!(
+        stale.is_err(),
+        "stale epoch ack must be rejected: {stale:?}"
+    );
+    assert!(
+        !spool.is_delivered("epoch1--gmail"),
+        "stale ack must not write a delivered record"
+    );
+    // The current owner's ack still succeeds.
+    spool.ack(&second).unwrap();
+    assert!(spool.is_delivered("epoch1--gmail"));
+}
+
+#[test]
+fn resend_same_id_after_dead_is_loud_not_silent_ack() {
+    let root = tmp("dead-resend");
+    let spool = Spool::new(&root).unwrap();
+    spool.enqueue(&msg("poison", 4, 1), "gmail", 100).unwrap();
+    let c = spool.claim_oldest("gmail", 10, 100, 100).unwrap().unwrap();
+    spool.fail(&c, true, 8, 100, 30).unwrap();
+    let err = spool
+        .enqueue(&msg("poison", 4, 1), "gmail", 110)
+        .expect_err("resend of a dead id must not be silently acked");
+    assert!(err.to_string().contains("dead-lettered"), "{err}");
+    // Through the core: ack must be false (producer sees failure).
+    let (mut core, _spool) = core_fixture(
+        "dead-resend-core",
+        r#"{"default_channels":["gmail"],"rules":[]}"#,
+        QueueConfig::default(),
+    );
+    let p = payload("dead-id", 4, None);
+    assert_eq!(core.handle_json(&p, Some(0), 100, 1000)["ack"], true);
+    let c = core
+        .spool
+        .claim_oldest("gmail", 10, 100, 1000)
+        .unwrap()
+        .unwrap();
+    core.spool.fail(&c, true, 8, 100, 30).unwrap();
+    let r = core.handle_json(&p, Some(0), 110, 1010);
+    assert_eq!(r["ack"], false, "dead-id resend must not silently ack: {r}");
+    assert!(
+        r["error"].as_str().unwrap_or("").contains("dead-lettered"),
+        "{r}"
+    );
+}
+
+#[test]
+fn corrupt_dedup_state_is_loud_not_silently_reset() {
+    let root = tmp("dedup-corrupt");
+    let routing = root.join("routing.json");
+    std::fs::write(&routing, r#"{"default_channels":["gmail"],"rules":[]}"#).unwrap();
+    let uid_sources = root.join("uid-sources.json");
+    std::fs::write(&uid_sources, r#"{"0":"root"}"#).unwrap();
+    let spool = root.join("spool");
+    std::fs::create_dir_all(spool.join("state")).unwrap();
+    std::fs::write(spool.join("state/dedup.json"), "{corrupt").unwrap();
+    let err = Core::with_config_checked_path(
+        &spool,
+        &routing,
+        &uid_sources,
+        &root.join("config.json"),
+        QueueConfig::default(),
+    )
+    .err()
+    .expect("corrupt dedup state must fail closed loudly");
+    assert!(err.contains("corrupt"), "{err}");
+}
+
+#[test]
+fn channels_contract_validation_rejects_bad_fields_and_retains_queue() {
+    let root = tmp("channels-invalid");
+    let spool_root = root.join("spool");
+    let spool = Spool::new(&spool_root).unwrap();
+    spool.enqueue(&msg("retain", 3, 1), "gmail", 100).unwrap();
+    let config = root.join("config.json");
+    std::fs::write(
+        &config,
+        serde_json::to_string(&QueueConfig::default()).unwrap(),
+    )
+    .unwrap();
+    let routing = root.join("routing.json");
+    std::fs::write(&routing, r#"{"default_channels":["gmail"],"rules":[]}"#).unwrap();
+    let base = serde_json::json!({
+        "gmail": {
+            "channel": "gmail",
+            "image": format!("ghcr.io/chalharu/dxp4800-notify-gmail@sha256:{}", "a".repeat(64)),
+            "user": 1740,
+            "secrets_file": "/run/dxp4800/secrets/notify-gmail.env",
+            "network": "host"
+        }
+    });
+    let cases = [
+        ("user0", {
+            let mut v = base.clone();
+            v["gmail"]["user"] = serde_json::json!(0);
+            v
+        }),
+        ("foreign-secret", {
+            let mut v = base.clone();
+            v["gmail"]["secrets_file"] = serde_json::json!("/run/dxp4800/secrets/notify-line.env");
+            v
+        }),
+        ("missing-network", {
+            let mut v = base.clone();
+            v["gmail"].as_object_mut().unwrap().remove("network");
+            v
+        }),
+        ("bad-network", {
+            let mut v = base.clone();
+            v["gmail"]["network"] = serde_json::json!("pasta");
+            v
+        }),
+        ("unpinned-image", {
+            let mut v = base.clone();
+            v["gmail"]["image"] = serde_json::json!("ghcr.io/chalharu/dxp4800-notify-gmail:latest");
+            v
+        }),
+    ];
+    for (name, doc) in cases {
+        let channels = root.join(format!("channels-{name}.json"));
+        std::fs::write(&channels, doc.to_string()).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_dxp4800-notify-core"))
+            .args([
+                "deliver",
+                "--spool",
+                &spool_root.to_string_lossy(),
+                "--routing",
+                &routing.to_string_lossy(),
+                "--config",
+                &config.to_string_lossy(),
+                "--channels-config",
+                &channels.to_string_lossy(),
+                "--channel",
+                "gmail",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "{name}: invalid channels map must fail loud"
+        );
+        assert!(
+            spool_root.join("new").read_dir().unwrap().next().is_some(),
+            "{name}: invalid channels map must retain queue"
+        );
+    }
 }

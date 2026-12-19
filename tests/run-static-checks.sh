@@ -1735,7 +1735,7 @@ check_grep rust/dxp4800-site/tests/converge.rs 'current must stay on the good ge
 check_grep rust/dxp4800-site/tests/converge.rs 'write_back_base_pin_surgery' "pin write-back test proves comment-preserving idempotent surgery (alpha.15 item-7)"
 check_grep rust/dxp4800-site/tests/converge.rs 'base_pin_written_back_on_deploy' "deploy test proves the verified pin is written back (alpha.15 item-7)"
 check_grep rust/dxp4800-site/tests/converge.rs 'persist_dirs_clamped_invisible' "converge test proves persist roots clamp to 0700 (alpha.15 item-7)"
-check_grep tests/gate-watch-fixture.sh 'enqueue-collision' "fixture proves rapid enqueues never collide (alpha.15 item-6)"
+check_grep rust/dxp4800-queue/tests/queue.rs 'dedup_folded_counts_survive_restart_and_enqueue_retries_same_id' "same-id enqueue retry loop proof present (alpha.15 item-6)"
 check_grep tests/early-config-fixture.sh 'persist-perms' "fixture proves persist roots clamp to 0700 on boot (alpha.15 item-7)"
 check_grep tests/qemu-gitops-test.sh "timedatectl show -p Timezone" "gitops test proves timedatectl reports the declared zone after boot and heal"
 check_grep updater/update.sh 'content-match fallback' "updater documents why no bind/content-match is used (v257 single-readlink proof)"
@@ -3919,7 +3919,12 @@ check_grep tools/tool-images/dxp4800-lego.sh 'DXP4800_LEGO_INITIAL_BACKOFF' "CI-
 
 echo "== alpha.16 second review (2026-12-19) =="
 check_grep rust/dxp4800-site/src/generate.rs 'let container_name = format!\("dxp4800-app-\{name\}-\{instance\}"\)' "unit/container names are instance-suffixed"
-check_grep rust/dxp4800-site/src/lifecycle.rs 'dxp4800_entry_probe' "blue/green shadow probe DNAT table used"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'DirectProbe' "blue/green direct-probe stage present"
+if grep -q 'dxp4800_entry_probe' rust/dxp4800-site/src/lifecycle.rs rust/dxp4800-site/src/entry.rs; then
+    bad "probe shadow DNAT table still present (two-stage semantics requires direct probe before commit)"
+else
+    ok "probe shadow DNAT table removed (two-stage probe semantics)"
+fi
 check_grep rust/dxp4800-site/src/lifecycle.rs 'write_ctdb_peers_file' "CTDB shared two-generation peers file wired"
 check_grep rust/dxp4800-site/src/lifecycle.rs 'stop_blocked' "active blocked apps are stopped (dependency scoped)"
 check_grep rust/dxp4800-site/src/lifecycle.rs 'no declared probe and .* is not active after start' "probe-less immediate death fails convergence"
@@ -3937,13 +3942,18 @@ check_grep tools/tool-images/dxp4800-notify-channel.sh 'foreign LINE credential'
 check_grep tools/tool-images/dxp4800-notify-channel.sh 'classify_http' "channel plugin classifies permanent vs transient HTTP status"
 check_grep rust/dxp4800-notify/src/sender.rs 'permanent_http_status' "Rust sender classifies permanent HTTP failures"
 check_grep rust/dxp4800-notify/src/bin/notify_channel.rs 'std::process::exit\(2\)' "notify-channel exits 2 on permanent failure"
-check_grep rust/dxp4800-notify/src/bin/notify_send.rs 'no NOTIFY_\* environment override' "legacy notify-send warns/closes env override path"
+if [[ -e rust/dxp4800-notify/src/bin/notify_send.rs || -e site-services/units/notify-flush.service ]]; then
+    bad "legacy notify-send route/notify-flush unit still present"
+else
+    ok "legacy notify-send route and notify-flush removed"
+fi
 if grep -RInE 'env::var\("NOTIFY_|NOTIFY_SECRETS_FILE|NOTIFY_OUTBOX_DIR|NOTIFY_GMAIL_TOKEN_URL|NOTIFY_LINE_URL' rust/dxp4800-notify/src 2>/dev/null >/dev/null; then
     bad "notify sender still reads ambient NOTIFY_* env override paths"
 else
     ok "notify sender has no ambient NOTIFY_* credential/path overrides"
 fi
-check_grep rust/dxp4800-queue/src/bin/notify_core.rs '--network", "host"' "channel plugin runs with declared host egress for outbound HTTPS"
+check_grep rust/dxp4800-queue/src/bin/notify_core.rs '--network", network' "channel plugin runs with contract-declared network"
+check_grep rust/dxp4800-queue/src/bin/notify_core.rs '--pull=never' "channel plugin runs digest-pinned image with --pull=never"
 check_grep rust/dxp4800-queue/src/bin/notify_core.rs 'channels_config' "core loads contract-pinned channel plugin map"
 check_grep rust/dxp4800-queue/src/server.rs 'mountinfo_has_persist' "core refuses ingress when /persist is not a real mount"
 check_grep rust/dxp4800-queue/src/dedup.rs 'last_delivered_id' "dedup tracks active delivered id (dead history cannot disable dedup)"
@@ -3960,8 +3970,8 @@ else
 fi
 check_grep rust/dxp4800-site/src/quadlet_util.rs 'validate_environment_file_path' "environment_file path injection validation present"
 check_grep rust/dxp4800-site/src/quadlet_util.rs 'symlink .* targets host root/proc' "volume symlink root/proc lexical guard present"
-check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_parallel_start_probe_entry_then_dnat_commit_and_old_stop' "blue/green parallel entry-through negative test present"
-check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_probe_failure_rolls_back_dnat_stops_new_keeps_old' "blue/green LAN-unreachable rollback test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_parallel_start_direct_probe_then_single_dnat_commit_entry_probe_and_old_stop' "blue/green parallel entry-through negative test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_direct_probe_failure_never_touches_dnat_stops_new_keeps_old' "blue/green LAN-unreachable rollback test present"
 check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_lifecycle_drain_abort_rolls_back_and_force_cuts_sessions_explicitly' "blue/green drain abort/force integration test present"
 check_grep rust/dxp4800-site/tests/converge.rs 'ctdb_two_generation_peers_file_switches_and_prunes' "CTDB two-generation peers integration test present"
 check_grep tests/alpha16-review2-fixture.sh 'BootOrder unable-to-assert' "BootOrder unable-to-assert loud fixture present"

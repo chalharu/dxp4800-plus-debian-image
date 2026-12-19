@@ -511,8 +511,9 @@ the reload, early-config explicitly starts every declaration timer and
 every boot-want service (`services/*.boot-want`, e.g. smart-collect
 with `on_boot`) — otherwise a late-mounted persist would leave the boot
 dark. The converger replays the same step live after swapping a
-generation, starts new-generation units in parallel while probes run
-through the shadow entry table, commits DNAT only after probes pass,
-drains old sessions by contract policy and only then stops old units
+generation, direct-probes the new container IP before touching DNAT,
+commits production DNAT in one transaction, runs the entry probe through
+the committed entry, drains old sessions by contract policy and only then
+stops old units
 (pruning stale links after commit), so a first-converged quadlet works
 without a reboot.

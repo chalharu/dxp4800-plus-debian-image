@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Temperature / fan watch: reads /sys/class/hwmon (coretemp +
 # it87) plus drive temperatures from the SMART cache, compares against the
-# site declaration thresholds (site-maintenance.env), and notifies via notify-send on state
-# CHANGES only (warn-in / recover). A still-bad condition re-notifies at
+# site declaration thresholds (site-maintenance.env), and notifies via the
+# durable queue (notify-enqueue) on state CHANGES only (warn-in / recover). A still-bad condition re-notifies at
 # most every 24h (state file carries the last send time).
 #
 # Design notes (operator decisions 2026-12-09):
@@ -26,7 +26,6 @@ set -euo pipefail
 HWMON_ROOT="${HWMON_ROOT:-/sys/class/hwmon}"
 SMART_CACHE="${SMART_CACHE:-/persist/dxp4800-smart/smart-summary.txt}"
 STATE_FILE="${STATE_FILE:-/persist/dxp4800-tempmon/state}"
-NOTIFY_SEND="${NOTIFY_SEND:-/usr/libexec/dxp4800/notify-send}"
 NOTIFY_ENQUEUE="${NOTIFY_ENQUEUE:-/usr/libexec/dxp4800/notify-enqueue}"
 NOTIFY_SOCKET="${NOTIFY_SOCKET:-/run/dxp4800/notify.sock}"
 MAINT_ENV="${MAINT_ENV:-/run/dxp4800/services/site-maintenance.env}"
@@ -149,13 +148,8 @@ if (( should_send == 1 )); then
             echo "tempmon: ERROR: notify-enqueue failed; state not advanced (will retry)" >&2
             notified=0
         fi
-    elif [[ -x "${NOTIFY_SEND}" ]]; then
-        if ! "${NOTIFY_SEND}" send --subject "${subject}" --body "${body}" --tag tempmon; then
-            echo "tempmon: ERROR: notify-send failed; state not advanced (will retry)" >&2
-            notified=0
-        fi
     else
-        echo "tempmon: ERROR: no notify helper available; state not advanced (loud)" >&2
+        echo "tempmon: ERROR: notify-enqueue helper missing (${NOTIFY_ENQUEUE}); state not advanced (loud)" >&2
         notified=0
     fi
     if (( notified == 1 )); then

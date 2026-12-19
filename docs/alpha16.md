@@ -33,49 +33,91 @@ implemented surfaces and the acceptance/rollout boundaries.
 - The new `discovery` app is the host-network mDNS/WS-Discovery owner;
   Samba no longer ships avahi/wsdd2 or requests `NET_ADMIN`.
 
-## Layer 2-2 — blue/green entry
+## Layer 2-2 — blue/green entry (two-stage probe semantics)
 
 - App declarations/contracts derive a deterministic per-generation
   `instance_id` (sha256 of app+contract) and a distinct container IP
   (sha256 of image+instance plus the contract octet). Unit, container and
   quadlet names are `dxp4800-app-<name>-<instance>` so old and new
-  generations run in parallel with distinct addresses and no name/port
-  collision. The bridge network unit sets `NetworkName=dxp4800-net` and
-  `Options=com.docker.network.bridge.name=dxp4800br0`, and the runtime
-  rule renderer reads the live `NetworkInterface` back from
-  `podman network inspect dxp4800-net` (env/fixture fallback only
-  under `DXP4800_ALLOW_ENV=1`), refusing an empty/invalid name.
+  generations have distinct addresses/no name collision. `gen_entry`
+  rejects duplicate container IPs loudly. Generation IP hash collisions
+  are checked at resolve time (duplicate-IP error) and old/new specs are
+  compared during switching.
+- The bridge network unit sets `NetworkName=dxp4800-net` and
+  `Options=com.docker.network.bridge.name=dxp4800br0`; runtime reads the
+  live `NetworkInterface` back from `podman network inspect dxp4800-net`
+  (env/fixture fallback only under `DXP4800_ALLOW_ENV=1`) and refuses a
+  value that differs from the pinned bridge name, so probe/direct,
+  production and boot-time tables all name the same bridge.
 - Stable per-app VIPs are pinned by `AddHost=` (TLS SAN and Kerberos SPN
   remain unchanged). Contract `quadlet.add_hosts` maps dependency FQDNs
   to dependency entry VIPs: Samba pins `server_fqdn` and `kdc_fqdn` to
   the LDAP/Heimdal internal VIPs; Heimdal/ldap pin their own FQDN.
   `gen_entry` renders `entry/plan.json`, the production nftables table
-  `dxp4800_entry` (priority -100; IPv4 + IPv6 LAN scopes from host LAN
-  IPs, internal-scope 389/636 and Heimdal 88 via the stable VIP from
-  inside the bridge and host output; LAN 636; empty LAN address list
-  with LAN-scoped ports fails closed), and the bridge network definition.
-- Converge starts the new generation while the old generation remains
-  active, applies a shadow nftables probe table `dxp4800_entry_probe`
-  (priority -150, shadows production without touching it), then runs
-  the contract's real entry probes through the entry (LDAP ldaps bind +
+  `dxp4800_entry` (inet priority -100: IPv4 LAN scopes from host LAN IP
+  addresses plus internal-scope ports via the stable VIP from inside the
+  bridge and host output), and the bridge network definition. An IPv6 LAN
+  address with an IPv4 container target is an address-family mismatch and
+  fails closed (never a broken ip6 DNAT rule); an empty LAN address list
+  with LAN-scoped ports also fails closed.
+- Switch order (operator decision 2026-12-19, matching the proven Lean
+  transition model) is strict: old running -> new generation starts ->
+  direct probe to the new container IP (never through DNAT; production
+  table untouched) -> one atomic production-DNAT `nft` transaction ->
+  real entry probe through the committed entry -> drain/stop old ->
+  last-good flip -> done. There is NO shadow/probe nft table: production
+  traffic can reach the new generation only after the direct probe and
+  one-transaction commit. Single-writer contracts (`entry.switch:
+  single-writer`) execute old-stop -> new-start serially (old stop
+  non-zero is never treated as success) so at most one writer exists;
+  drain/CTDB contracts keep old and new in parallel for the probe/commit
+  window. Services without a declared probe must remain active after
+  start (immediate death fails convergence).
+- Probe commands are contract-owned real checks: LDAP ldaps bind +
   TLS/expiry read-back, Heimdal `kinit` via its VIP, Samba `kinit` +
-  Kerberos `smbclient -L` via LAN and CTDB/KDC read-back, versitygw HTTP
-  HEAD, iscsi LIO probe; services without a declared probe must remain
-  active after start or convergence fails). Only after every probe passes
-  does it commit the candidate production DNAT table and remove the
-  shadow table; only then does it drain old-generation sessions per
-  contract policy (`abort` default rolls DNAT back and keeps old,
-  `force` is explicit contract opt-in and records the session cut loud)
-  and stop old units. Any probe/commit/start failure rolls production
-  DNAT back to the old generation, deletes the shadow table, stops the
-  started new units, restores the old `current` link and ends degraded
-  loud. Switch state machines also model abort/force steps explicitly
-  (Appendix G G4) and switching is serialized by the converge lock.
+  Kerberos `smbclient -L` via LAN plus CTDB/KDC read-back, versitygw HTTP
+  HEAD, iscsi LIO probe. Template substitution only replaces real
+  `{placeholder}` tokens (never shell `${param}` forms, fixing the
+  `$kdc.home.arpa` mangling) and the Heimdal probe emits single-brace
+  `krb5.conf`; Samba's probe is POSIX-sh compatible (no bash here-strings)
+  so steady-state convergence with Samba enabled succeeds. The full
+  auth three-point E2E (LDAP ldaps bind, Heimdal kinit, Kerberos SMB login/
+  read-write) runs on real built images in the app-images pod smoke
+  (`tools/build-tool-images.sh`).
+- Rollback is valid at any point: direct-probe failure touches no DNAT
+  at all (old production table untouched); entry-probe/commit/drain
+  failure restores the old production DNAT first, stops every started
+  new unit (non-zero stop loud), restarts every old unit that had been
+  stopped (single-writer or already drained) and verifies it active, and
+  restores the old `current` link; last-good is never advanced on a
+  rollback. A partially drained switch with two old apps restarts the
+  already-stopped old app on rollback (never both generations stopped).
+  The committed plan excludes blocked/failed/unresolved apps' new IPs
+  (their old spec is preserved when one exists), and the generation's
+  `entry/plan.json`/`nftables/dxp4800-entry.nft` are rewritten to the
+  effective plan so boot-time replay cannot resurrect a blocked new IP.
+- Drain detection defaults to the conntrack reply tuple (`reply src =
+  old container IP`, second `src=` on a conntrack line; original `dst`
+  is never used). Contracts may override with `entry.drain.detect:
+  app-layer` + `app_session_command` (integer session count). Grace,
+  abort default/force explicit contract opt-in are enforced in the
+  execution path; overrun force records the session cut loudly.
 - Boot-time entry replay: `early-config` copies the current generation's
   production rules to `/run/dxp4800/entry.nft`; the enabled oneshot
   `dxp4800-entry.service` (`usr/libexec/dxp4800/entry-apply`) validates
   the table marker and applies them with `nft -f` before boot completes,
   failing loud if the rules cannot be applied.
+- Real-host preconditions/assumptions documented for Gate 4:
+  `dxp4800-net` uses no published container ports; netavark's bridge
+  filter/NAT tables and the host's `inet dxp4800_entry` DNAT table are
+  separate and our rules match only LAN host addresses / internal VIP
+  with the live bridge `iifname`, so LAN clients reach the host IP and
+  container-to-container VIP traffic (hairpin via the bridge prerouting
+  hook) is translated to the generation IP; the VIP is not assigned to
+  any host interface and is only reachable via host output or from
+  inside the bridge (not exposed to LAN). The manifest/static assertions
+  pin the single bridge name across the network unit, generated table
+  and boot apply path, and assert no probe table exists.
 - LDAP `listen=lan` transition is removed from the contract/site; the
   container listens on its bridge interface and host DNAT controls
   exposure (636 LAN, 389 internal VIP only).
@@ -99,19 +141,38 @@ implemented surfaces and the acceptance/rollout boundaries.
   group, and clear events stay broad.
 - Delivery channels are contract-pinned plugin images
   (`notify-gmail`, `notify-line`; `model: plugin`, non-root uids 1740/
-  1741, read-only rootfs, cap-drop ALL, `--network host` for outbound
-  HTTPS only). Each plugin mounts ONLY its own 0600 read-only secret
-  file (`notify-gmail.env` or `notify-line.env`, generated split from
-  the sops envelope; no combined `notify.env`); ambient `NOTIFY_*` and
+  1741, read-only rootfs, cap-drop ALL). Contracts declare their network
+  (`network.default: host`, allow host) and the core starts each plugin
+  with exactly that declared network, `--pull=never` (digest-pinned image
+  only), `--security-opt no-new-privileges`, `--read-only`, `--tmpfs /tmp`,
+  and only the channel's own 0600 read-only secret file
+  (`notify-gmail.env` or `notify-line.env`, generated split from the sops
+  envelope; no combined `notify.env`); ambient `NOTIFY_*` and
   endpoint/credential environment overrides are deliberately ignored
-  (endpoints are file keys only for local test stubs). The plugin exits
-  0 sent, 1 transient (retry), 2 permanent/config (critical poison
-  dead-letters loudly instead of retrying forever). Legacy
-  `--channel-cmd` remains fixture-only.
+  (endpoints are file keys only for local test stubs). `channels.json`
+  generation validates image digest pin, non-root user, own secret path,
+  unique secret ownership and network declaration; core re-validates the
+  map and fails loud retaining the queue on any invalid entry. A plugin
+  contract failure preserves the old `channels.json` (and its manifest
+  entry) across generations. The plugin exits 0 sent, 1 transient
+  (retry), 2 permanent/config (critical poison dead-letters loudly
+  instead of retrying forever). Legacy `--channel-cmd` remains
+  fixture-only; the old `notify-send` sender route and broken
+  `notify-flush` boot unit are removed.
 - Socket-activated core (`dxp4800-notify-core.socket`/`.service`),
   periodic delivery (`dxp4800-notify-deliver.timer`), and a common
   retrying producer helper (`notify-enqueue`, stable id across retries,
-  180s default/min ack timeout exceeding cold start). The core requires
+  bounded per-attempt ack read so a connected-but-silent core cannot
+  consume the whole retry budget, 180s default/min ack timeout exceeding
+  cold start; BootOrder uses `--ack-timeout 10` inside an outer
+  `timeout 15` so the inner timeout is aligned below the outer bound).
+  Dedup state corruption/malformed JSON is loaded fail-closed loudly
+  (never silently reset); same-id resend after that id dead-lettered is
+  rejected loudly (never a silent ack); zedlet throttles are severity-
+  aware so a higher severity passes within the hour and clear events
+  always pass; certificate monitors enqueue a `clear` event with state
+  marker removal when a previously alerted cert recovers; tempmon/state
+  producers carry clear events. The core requires
   the real `/persist` mount (`ConditionPathIsMountPoint=/persist` plus
   runtime mountinfo refusal with `ack:false`), reloads generated config/routing/
   uid-sources on generation change (invalid replacement refuses ingress
@@ -128,9 +189,11 @@ implemented surfaces and the acceptance/rollout boundaries.
   actions) proving `acked_never_lost`, immediate/trace claim
   exclusivity (`second_claim_fails`), claim owner/epoch increment, and
   stale-worker ack rejection after lease expiry/reclaim
-  (`stale_ack_rejected`). CI pins the elan installer release + SHA256
-  and the Lean toolchain via `lean-toolchain` (`v4.37.1`); no proof
-  claims encode definitions as empirical evidence.
+  (`stale_ack_rejected`). The implementation carries the matching claim
+  epoch in spool metadata and rejects stale ack/fail tokens before any
+  delivered record is written (tested). CI pins the elan installer
+  release + SHA256 and the Lean toolchain via `lean-toolchain`
+  (`v4.37.1`); no proof claims encode definitions as empirical evidence.
 
 ## Layer 1-1 — unattended recovery
 
@@ -154,14 +217,26 @@ implemented surfaces and the acceptance/rollout boundaries.
 
 - Fetch validates only the bootstrap subset (`base_image`, `fetch`, and
   an integer `schema_version >= current`), preserves unknown keys
-  verbatim, and raises a loud notification. Old Base handles forward
-  schema evolution strictly: when a newer Base is declared and every
-  local validation failure is only an unknown key/param/contract
-  expression/future `schema_version`, it stages ONLY the declared newer
-  Base (no generation swap, no apps/datasets/nft/certificate work, no
-  done marker, no partial apply), preserves the declaration bytes
-  verbatim and warns loudly with the offending keys/version. Type,
-  range and other semantic errors still fail closed immediately.
+  verbatim, allows future key-deletion (`fetch` omission warning) without
+  deadlock, and raises a loud notification. Snapshot install is a
+  transaction: every replaced/pruned file and the manifest/`.site-sha`
+  are backed up and restored on ANY failure (no partial apply; failed
+  `.site-sha` leaves the old live snapshot and marker intact). Old Base
+  classifies forward schema evolution with structured `DiagKind`
+  diagnostics (never error-string substring matching): it probes with a
+  local-only resolver BEFORE any pre-pull or live generation swap, and
+  when a newer Base is declared and every probe diagnostic is a forward
+  compatible structural class (unknown key/param, missing key under a
+  future schema, future `schema_version`, unreached local contract
+  expression) it stages ONLY the declared newer Base (no generation
+  swap, no apps/datasets/nft/certificate work, no done marker, no
+  partial apply), preserving the declaration bytes verbatim and warning
+  loudly. Corrupt/unsupported contracts and schema downgrades are Fatal
+  (never swallowed); after the forward decision the normal path
+  pre-pulls changed images BEFORE real contract resolution/render, and
+  any remaining diagnostic (including forward-looking ones) fails
+  normally without partial done. Done markers are written only for
+  fully validated/converged generations.
 - The new Base performs full validation; a full-validation failure there
   rolls back the slot, writes the boot-gate-visible degraded marker and
   quarantines the declaration generation (fetch refuses to re-stage the
@@ -182,12 +257,16 @@ implemented surfaces and the acceptance/rollout boundaries.
   `adopt: [dataset]` field in the digest-bound approval; destructive
   adoption additionally requires `approve_destructive: [dataset]`
   (double key). A declared managed dataset that disappeared requires
-  digest-bound approval and actually executes `zfs destroy`. Approvals
+  digest-bound approval and executes `zfs destroy -r` (snapshots/
+  descendants handled; destroys run deepest-first so approved parent+child
+  disappearance plans succeed). ZFS spawn failure is always an error
+  (never treated as success) and the approval is not consumed. Approvals
   are validated at plan time WITHOUT consuming them; they are consumed
-  only after the approved action applies successfully (removal failure
-  is loud), so a failed apply keeps the one-shot approval. Pre-apply
-  guards re-read GUID identity, pool/key, real zvol in-use (proc mount/
-  fd scan), and quota-vs-usage TOCTOU immediately before apply. Held
+  only after the ENTIRE plan applies successfully with no remaining held
+  items, so a failed/partial/spawn-failed apply keeps the one-shot
+  approval. Pre-apply guards re-read GUID identity, pool/key, real zvol
+  in-use (proc mount/fd scan), and quota-vs-usage TOCTOU immediately
+  before apply. Held
   items write `datasets-held.json` loudly (write failure removes stale
   state and fails loud; no-declaration clears stale held state), produce
   a degraded terminal result, and are reported via JSON (`int-field`)
@@ -210,18 +289,28 @@ implemented surfaces and the acceptance/rollout boundaries.
 - BootOrder assert/repair helper with strict label + device-path match,
   loud notification when repair is ineffective; non-debian first entry,
   read failures, and unprovable readbacks are explicitly logged/loud.
-- LED policy distinguishes absent hardware (quiet QEMU no-op) from
-  present-but-partial/broken LED sysfs and propagates write failures
-  loudly; BootOrder/enqueue failures surface at console and the enqueue
-  is bounded (15s wrapper) so an unavailable queue core never stalls the
-  boot gate on its 180s ack timeout.
+- LED policy counts real sysfs LED entries including symlinks (no
+  silent absent-hardware bypass), distinguishes absent hardware (quiet
+  QEMU no-op) from present-but-partial/broken LED sysfs and propagates
+  write failures loudly; BootOrder/enqueue failures surface at console
+  and the enqueue uses `--ack-timeout 10` inside an outer 15s timeout so
+  an unavailable queue core never stalls the boot gate on the 180s ack
+  timeout.
 - Declared certificate monitors with missing files are loud; monitors
   with a `when_param`/`equals` condition skip only when the condition
   does not hold (e.g. LE cert under site-ca).
 - `healthchecks_url` is mandatory in full validation and generation
-  (the external dead-man ping is never silently skipped); bootstrap
-  warns when a forward-compatible fetch omits it before the new Base's
-  full validator rejects it.
+  (the external dead-man ping is never silently skipped) and validated
+  as a strict `https://host[:port][/path]` URL (no query/fragment/
+  credentials/shell-hostile chars/traversal); bootstrap warns when a
+  forward-compatible fetch omits it before the new Base's full validator
+  rejects it. Quadlet `environment_file` is restricted to
+  `/run/dxp4800/secrets/<name>.env`, volume host roots are allowlisted
+  (`/mnt`, `/run/dxp4800`, `/usr/libexec/dxp4800`, `/dev/zvol`,
+  `/sys/kernel/config`) with symlink-escape checks, and single-pass
+  substitution/injection tests remain. Dependency-blocked active apps
+  are stopped (non-zero stop loud); delivery permanent/transient classes
+  and argv passing are covered by plugin E2E tests.
 - SSH multiple keys supported by authorizing every key line in
   `admin.pub`.
 
@@ -314,7 +403,11 @@ implemented surfaces and the acceptance/rollout boundaries.
   smbd/ctdbd loudly on lock loss or unhealthy status (both generations
   observe the shared cluster).
 - CTDB mixed-version `AllowMixedVersions`/CFL behavior in real QEMU with
-  two different Samba/CTDB image versions has NOT been measured yet; the
+  two different Samba/CTDB image versions has NOT been measured yet
+  (decision material if materialization is unavailable: classify the
+  Samba contract's switch back from `ctdb` to `drain` rather than claim
+  unmeasured mixed-version/CFL guarantees; the contract currently stays
+  `ctdb` pending operator decision); the
   implementation/readbacks and unit state-machine tests are present, but
   the real two-generation cluster measurement remains an operator
   acceptance item (reported honestly as unverified; no measurement is
@@ -403,17 +496,44 @@ real-machine acceptance items and P7 requires the documented boundary.
   Other proof files/appendices that enumerate requirements/cells do not
   claim empirical proof.
 
+## Third review remediation (2026-12-19)
+
+- Two-stage probe semantics (direct probe new IP -> one production DNAT
+  commit -> entry probe -> last-good flip -> done), removal of the shadow
+  probe table, single-writer serialization, blocked-app exclusion from
+  the committed plan, rollback restoration of old DNAT + old units, POSIX
+  Samba probe / template substitution fixes, conntrack reply-tuple drain
+  with contract app-layer override, real-image auth pod smoke, structured
+  forward diagnostics with no pre-pull before forward, atomic fetch
+  transaction, channel contract validation/old channels preservation,
+  legacy notify-send/notify-flush removal, queue retry/epoch/dead-id/
+  dedup-corrupt/throttle/clear fixes, datasets spawn/destroy/whole-plan
+  approval fixes, multi-generation contract-failure preservation, strict
+  dead-man URL, quadlet path/root allowlists and LED symlink detection.
+- QEMU evidence: existing CI QEMU shards exercise the real booted image,
+  PQC `sshd -T` positive/non-PQC refusal, GitOps generation swap/render/
+  rollback, and notification spool path; unit/integration fixtures prove
+  the exact two-stage switch readback order (no production nft call before
+  direct probe; one commit; no probe table; last-good only after entry
+  probe; rollback keeps old). Real built-image auth three-point E2E runs
+  in the app-images Samba pod smoke (LDAP ldaps bind + Heimdal kinit +
+  Kerberos SMB login/write/read). Explicit unverified boundaries remain:
+  real-machine conntrack reply-tuple session measurement, real CTDB mixed-
+  version QEMU measurement, real-host Gate 4/entry probes/performance.
+
 ## Second review remediation (2026-12-19)
 
 The findings 1–12 are implemented in code with entry-through/negative
 tests and readback checks; the PR body carries the item-by-item mapping.
 Key boundaries kept honest:
 
-- Blue/green old/new unit orchestration, shadow-table probes, DNAT
-  rollback and boot-time `entry-apply` are implemented and covered by
-  fixture tests; real-image SMB login / kinit / ldaps bind / S3 HEAD
-  probes through a real built-image entry have not been executed on a
-  real host in this environment (operator/Gate 4 item).
+- Blue/green old/new unit orchestration (two-stage direct probe ->
+  single DNAT commit -> entry probe -> last-good flip; no shadow table),
+  DNAT rollback, single-writer serialization, and boot-time `entry-apply`
+  are implemented and covered by fixture tests and QEMU generation-switch
+  assertions; real-image SMB login / kinit / ldaps bind run in the
+  app-images Samba pod smoke on built images (real-host entry probe/Gate
+  4 remains operator).
 - CTDB per-generation peers and `AllowMixedVersions` readback exist;
   mixed-version two-generation CTDB behavior was not measured in QEMU
   here (drain-classification/acceptance evidence not claimed).

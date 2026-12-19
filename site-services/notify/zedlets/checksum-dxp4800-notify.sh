@@ -10,7 +10,7 @@ ZEDLET_DIR="${ZED_ZEDLET_DIR:-/etc/zfs/zed.d}"
 # Check first, mark only AFTER the notice is confirmed enqueued (a
 # pre-enqueue death keeps the spool and must not consume the throttle,
 # or the retry would be suppressed as a "duplicate").
-dxp4800_throttle_check "${ZEVENT_POOL}" "checksum" || exit 3
+dxp4800_throttle_check "${ZEVENT_POOL}" "checksum" "4" || exit 3
 
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
 if dxp4800_notify "ZFS checksum error: ${ZEVENT_POOL}" \
@@ -18,7 +18,7 @@ if dxp4800_notify "ZFS checksum error: ${ZEVENT_POOL}" \
 event: ereport.fs.zfs.checksum
 vdev: ${ZEVENT_VDEV_GUID:-unknown}
 time: ${TS}" "zed:${ZEVENT_POOL}:checksum" "" "" 4 "vdev:${ZEVENT_VDEV_GUID:-unknown}"; then
-    dxp4800_throttle_mark "${ZEVENT_POOL}" "checksum"
+    dxp4800_throttle_mark "${ZEVENT_POOL}" "checksum" "4"
 else
     exit 2
 fi

@@ -20,10 +20,12 @@ log() { echo "dxp4800-boot-order-repair: $*"; echo "dxp4800-boot-order-repair: $
 loud() {
     log "ERROR: $*"
     if [[ -x "${NOTIFY_ENQUEUE}" ]]; then
-        # Bounded enqueue: this helper must stay loud and durable, but it
-        # must never hold the boot gate waiting on a 180s ack timeout when
-        # the queue core is unavailable (e.g. persist-less raw image).
-        if ! timeout 15 "${NOTIFY_ENQUEUE}" --socket "${NOTIFY_SOCKET}" --ack-timeout 180 \
+        # Bounded enqueue: inner ack timeout (10s) is strictly below the
+        # outer timeout (15s), so the helper cannot hold the boot gate for
+        # the production 180s ack wait when the queue core is unavailable
+        # (e.g. persist-less raw image), while still returning a clear
+        # "timed out" status instead of being killed without a message.
+        if ! timeout 15 "${NOTIFY_ENQUEUE}" --socket "${NOTIFY_SOCKET}" --ack-timeout 10 \
             --subject "dxp4800 BootOrder repair failed" \
             --body "BootOrder repair did not take effect: $*" \
             --severity 4 --dedup-key "boot:bootorder:repair-failed" \

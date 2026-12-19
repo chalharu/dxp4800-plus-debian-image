@@ -572,6 +572,86 @@ fn unparseable_snapshot_is_refused_and_live_declaration_kept() {
 }
 
 // Minimal SHA-1 (test-only helper; production uses SHA-256).
+#[test]
+fn forward_key_deletion_with_future_schema_is_staged_without_deadlock() {
+    let env = Env::fresh("forward-key-delete");
+    let mut doc = staged_doc().replace("schema_version: 1", "schema_version: 2");
+    doc = doc.replace("prune: {disk_pressure_threshold_percent: 85}\n", "");
+    let tarball = make_tarball(&[("site.yaml", doc.as_str())]);
+    let mut hasher = Sha1::default();
+    hasher.update(&tarball);
+    let sha = hex20(&hasher.finalize());
+    let api = Stub::start(tarball, &sha);
+    let site_yaml = env.write_site_yaml("o/r", "main");
+    let (rc, out) = env.run(Some(&api), &site_yaml);
+    assert_eq!(
+        rc, 0,
+        "key-deletion evolution must not deadlock fetch: {out}"
+    );
+    let staged = std::fs::read_to_string(env.user.join("site.yaml")).unwrap();
+    assert!(
+        !staged.contains("prune:"),
+        "deleted key stays deleted: {staged}"
+    );
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn partial_install_failure_rolls_back_every_file_and_sha_marker() {
+    let env = Env::fresh("txn-rollback");
+    let old_doc = staged_doc();
+    let old_members = [
+        ("site.yaml", old_doc.to_string()),
+        ("admin.pub", "ssh-ed25519 OLDKEY\n".to_string()),
+        ("secrets/notify.sops.yaml", "ENC[OLD]\n".to_string()),
+    ];
+    let old_refs: Vec<(&str, &str)> = old_members.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    let old_tar = make_tarball(&old_refs);
+    let mut h = Sha1::default();
+    h.update(&old_tar);
+    let old_sha = hex20(&h.finalize());
+    let api1 = Stub::start(old_tar, &old_sha);
+    let site_yaml = env.write_site_yaml("o/r", "main");
+    assert_eq!(env.run(Some(&api1), &site_yaml).0, 0);
+    let old_site = std::fs::read(env.user.join("site.yaml")).unwrap();
+    let old_key = std::fs::read(env.user.join("admin.pub")).unwrap();
+    // Block creation of zfs/ (a file at that path): zfs/datasets.yaml is
+    // last in sorted install order, so earlier files would already have
+    // been replaced if the transaction did not roll back.
+    std::fs::write(env.user.join("zfs"), "not a directory\n").unwrap();
+    let new_doc = staged_doc().replace("hostname: sitehost01", "hostname: sitehost02");
+    let new_tar = make_tarball(&[
+        ("site.yaml", new_doc.as_str()),
+        ("admin.pub", "ssh-ed25519 NEWKEY\n"),
+        ("secrets/notify.sops.yaml", "ENC[NEW]\n"),
+        ("zfs/datasets.yaml", "pool: tank\n"),
+    ]);
+    let mut h = Sha1::default();
+    h.update(&new_tar);
+    let new_sha = hex20(&h.finalize());
+    let api2 = Stub::start(new_tar, &new_sha);
+    let (rc, out) = env.run(Some(&api2), &site_yaml);
+    assert_ne!(rc, 0, "install failure must fail loud: {out}");
+    assert!(
+        out.contains("rolled back"),
+        "rollback must be reported: {out}"
+    );
+    assert_eq!(std::fs::read(env.user.join("site.yaml")).unwrap(), old_site);
+    assert_eq!(std::fs::read(env.user.join("admin.pub")).unwrap(), old_key);
+    assert_eq!(
+        std::fs::read_to_string(env.user.join("secrets/notify.sops.yaml")).unwrap(),
+        "ENC[OLD]\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.user.join(".site-sha"))
+            .unwrap()
+            .trim(),
+        old_sha,
+        "failed transaction must not advance .site-sha"
+    );
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
 struct Sha1 {
     h: [u32; 5],
     buf: Vec<u8>,

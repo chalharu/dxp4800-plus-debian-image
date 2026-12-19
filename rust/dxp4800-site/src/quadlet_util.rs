@@ -2,6 +2,7 @@
 
 use regex::Regex;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 fn unsafe_quadlet_re() -> Regex {
     Regex::new(r"[\x00-\x1f\x7f]").unwrap()
@@ -22,10 +23,17 @@ pub(crate) fn require_single_line(value: &str, what: &str) -> Result<(), String>
 /// input, but a malicious contract must never smuggle a second directive).
 pub(crate) fn validate_environment_file_path(app: &str, path: &str) -> Result<(), String> {
     require_single_line(path, &format!("apps[{app}].environment_file"))?;
-    let env_path_re = Regex::new(r"^/[A-Za-z0-9_./-]+$").unwrap();
-    if !env_path_re.is_match(path) || path.split('/').any(|p| p == ".." || p == ".") {
+    let env_path_re = Regex::new(r"^/run/dxp4800/secrets/[A-Za-z0-9_.-]+\.env$").unwrap();
+    if !env_path_re.is_match(path)
+        || path.split('/').any(|p| p == ".." || p == ".")
+        || Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.contains(".."))
+            .unwrap_or(true)
+    {
         return Err(format!(
-            "apps[{app}].environment_file: unsafe path {path:?} (absolute normal path, no traversal/newline)"
+            "apps[{app}].environment_file: unsafe path {path:?} (only /run/dxp4800/secrets/<name>.env is permitted; no arbitrary absolute path/traversal/newline)"
         ));
     }
     Ok(())
@@ -35,6 +43,14 @@ pub(crate) fn validate_environment_file_path(app: &str, path: &str) -> Result<()
 /// `/./`, `/../`, trailing slash-equivalent forms) and traversal so a
 /// contract cannot smuggle a root bind through lexical tricks.
 pub(crate) fn validate_volume_host(app: &str, rendered: &str) -> Result<(), String> {
+    validate_volume_host_inner(app, rendered, true)
+}
+
+fn validate_volume_host_inner(
+    app: &str,
+    rendered: &str,
+    enforce_roots: bool,
+) -> Result<(), String> {
     let host = rendered.split(':').next().unwrap_or("");
     if host.is_empty() || !host.starts_with('/') {
         return Err(format!(
@@ -68,6 +84,23 @@ pub(crate) fn validate_volume_host(app: &str, rendered: &str) -> Result<(), Stri
         if part == "." || part == ".." {
             return Err(format!(
                 "apps[{app}]: volume {rendered:?} host path traversal is forbidden"
+            ));
+        }
+    }
+    // Only explicit contract volume roots are allowed: an arbitrary
+    // absolute host path (e.g. /etc, /usr, /tmp) must never reach a
+    // generated quadlet even if a malicious contract requests it.
+    if enforce_roots {
+        let allowed = host.starts_with("/mnt/")
+            || host.starts_with("/run/dxp4800/")
+            || host.starts_with("/usr/libexec/dxp4800/")
+            || host == "/dev/zvol"
+            || host.starts_with("/dev/zvol/")
+            || host == "/sys/kernel/config"
+            || host.starts_with("/sys/kernel/config/");
+        if !allowed {
+            return Err(format!(
+                "apps[{app}]: volume {rendered:?} host path is outside the allowed contract roots (/mnt, /run/dxp4800, /usr/libexec/dxp4800, /dev/zvol, /sys/kernel/config)"
             ));
         }
     }
@@ -139,10 +172,32 @@ pub(crate) fn validate_volume_host(app: &str, rendered: &str) -> Result<(), Stri
                 "apps[{app}]: volume {rendered:?} host symlink resolves into /proc (host-root bypass forbidden)"
             ));
         }
-        if host.starts_with("/mnt/") && real_s != "/mnt" && !real_s.starts_with("/mnt/") {
-            return Err(format!(
-                "apps[{app}]: volume {rendered:?} host symlink escapes /mnt (resolved to {real_s}; forbidden)"
-            ));
+        let root_prefix = if host.starts_with("/mnt/") {
+            Some("/mnt")
+        } else if host.starts_with("/run/dxp4800/") {
+            Some("/run/dxp4800")
+        } else if host.starts_with("/usr/libexec/dxp4800/") {
+            Some("/usr/libexec/dxp4800")
+        } else if host.starts_with("/dev/zvol") {
+            Some("/dev/zvol")
+        } else if host.starts_with("/sys/kernel/config") {
+            Some("/sys/kernel/config")
+        } else {
+            None
+        };
+        if let Some(root) = root_prefix {
+            // When the leaf does not exist yet, canonicalize resolves the
+            // longest existing ancestor (e.g. /mnt or /usr/libexec), which
+            // is an ancestor of the allowed root and safe. Anything outside
+            // the root (or a resolved symlink escaping it) is refused.
+            let within_root = real_s == root || real_s.starts_with(&format!("{root}/"));
+            let ancestor_of_root =
+                root.starts_with(&format!("{real_s}/")) || real_s == "/" && false;
+            if !within_root && !ancestor_of_root {
+                return Err(format!(
+                    "apps[{app}]: volume {rendered:?} host symlink escapes {root} (resolved to {real_s}; forbidden)"
+                ));
+            }
         }
     }
     Ok(())
@@ -181,9 +236,11 @@ mod tests {
             "",
             "relative.env",
             "/run/dxp4800/secrets/a.env\nUser=0",
+            "/etc/shadow",
+            "/proc/1/root/etc/passwd",
             "/run/dxp4800/secrets/../a.env",
             "/run/./dxp4800/a.env",
-            "/run/dxp4800/a.env\r\nExec=/bin/sh",
+            "/run/dxp4800/secrets/a.env\r\nExec=/bin/sh",
         ] {
             assert!(
                 validate_environment_file_path("a", bad).is_err(),
@@ -204,15 +261,26 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(validate_volume_host("a", &format!("{}:/x", dir.display())).is_ok());
+        assert!(validate_volume_host_inner("a", &format!("{}:/x", dir.display()), false).is_ok());
         let to_root = dir.join("to-root");
         std::os::unix::fs::symlink("/", &to_root).unwrap();
-        assert!(validate_volume_host("a", &format!("{}:/x", to_root.display())).is_err());
+        assert!(
+            validate_volume_host_inner("a", &format!("{}:/x", to_root.display()), false).is_err()
+        );
         let to_proc = dir.join("to-proc");
         std::os::unix::fs::symlink("/proc/1/root", &to_proc).unwrap();
-        assert!(validate_volume_host("a", &format!("{}:/x", to_proc.display())).is_err());
+        assert!(
+            validate_volume_host_inner("a", &format!("{}:/x", to_proc.display()), false).is_err()
+        );
         // Canonical root is rejected even without a symlink.
         assert!(validate_volume_host("a", "/:/x").is_err());
+        // Arbitrary absolute host paths are refused; allowed contract roots pass.
+        assert!(validate_volume_host("a", "/etc:/x").is_err());
+        assert!(validate_volume_host("a", "/tmp:/x").is_err());
+        assert!(validate_volume_host("a", "/mnt/tank/share:/mnt/share").is_ok());
+        assert!(
+            validate_volume_host("a", "/run/dxp4800/secrets/a.env:/run/secrets/a.env:ro").is_ok()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

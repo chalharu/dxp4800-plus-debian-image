@@ -3,16 +3,15 @@
 # this filename matches no zevent class, so zed never invokes it).
 #
 # The zed environment is locked down (restricted PATH, no python3
-# guarantee): only POSIX shell + coreutils here. Sending itself goes
-# through /usr/libexec/dxp4800/notify-send (single sender, outbox-backed).
+# guarantee): only POSIX shell + coreutils here. Sending goes through the
+# durable notification queue helper /usr/libexec/dxp4800/notify-enqueue
+# (the legacy notify-send route is removed).
 #
-# At-least-once contract (same exit-code split as gate-watch.py; see
-# notify-send.py docstring): sender exit 0/1 means the notice reached the
-# outbox (queued), so the spool entry may go and the throttle may mark.
-# Any other exit (2 = pre-enqueue death: secrets unreadable, keys missing;
-# anything else = never ran) means the notice is ONLY in the spool: keep
-# the spool file and do NOT mark the throttle, so the next event — or the
-# boot/monthly replay — resends it instead of being suppressed.
+# At-least-once contract: notify-enqueue exit 0 means a durable ack was
+# returned, so the spool entry may go and the throttle may mark. Any other
+# exit means the notice is ONLY in the spool: keep the spool file and do
+# NOT mark the throttle, so the next event — or the monthly replay —
+# resends it instead of being suppressed.
 #
 # Spool layout (survives reboot; replayed by zed-spool-replay at boot and
 # monthly, then flushed from the outbox):
@@ -25,41 +24,53 @@
 # replay sends it once, never once per attempt.
 #
 # Test hooks (never set on hardware):
-#   DXP4800_NOTIFY_SEND override for the sender path.
 #   DXP4800_THROTTLE_DIR override for the throttle marker dir.
 #   DXP4800_SPOOL_DIR override for the spool dir.
 
 DXP4800_NOTIFY_ENQUEUE="${DXP4800_NOTIFY_ENQUEUE:-/usr/libexec/dxp4800/notify-enqueue}"
 DXP4800_NOTIFY_SOCKET="${DXP4800_NOTIFY_SOCKET:-/run/dxp4800/notify.sock}"
-DXP4800_NOTIFY_SEND="${DXP4800_NOTIFY_SEND:-/usr/libexec/dxp4800/notify-send}"
 DXP4800_THROTTLE_DIR="${DXP4800_THROTTLE_DIR:-/run/dxp4800-zed-throttle}"
 DXP4800_SPOOL_DIR="${DXP4800_SPOOL_DIR:-/persist/dxp4800-notify/zed-spool}"
 
-# dxp4800_throttle_check <pool> <class> : 0 = allowed (no mark written),
-# 1 = throttled (an identical notice fired within the last hour).
+# dxp4800_throttle_check <pool> <class> [severity] [event_kind]:
+# 0 = allowed (no mark written), 1 = throttled (an identical or lower/equal
+# severity notice fired within the last hour). Severity escalation passes
+# the throttle; clear events always pass (recovery must not be suppressed).
 dxp4800_throttle_check() {
-    _pool="$1"; _cls="$2"; _now=0; _last=0
+    _pool="$1"; _cls="$2"; _sev="${3:-0}"; _kind="${4:-}"
+    _now=0; _last=0; _last_sev=0
+    if [ "${_kind}" = "clear" ]; then
+        return 0
+    fi
+    case "${_sev}" in ''|*[!0-9]*) _sev=0 ;; esac
     _now="$(date -u +%s 2>/dev/null || echo 0)"
     _mark="${DXP4800_THROTTLE_DIR}/${_pool}-${_cls}"
     if [ -f "${_mark}" ]; then
-        _last="$(cat "${_mark}" 2>/dev/null || echo 0)"
+        read -r _last _last_sev < "${_mark}" 2>/dev/null || true
     fi
     case "${_now}" in ''|*[!0-9]*) return 0 ;; esac
     case "${_last}" in ''|*[!0-9]*) _last=0 ;; esac
+    case "${_last_sev}" in ''|*[!0-9]*) _last_sev=0 ;; esac
     if [ "$((_now - _last))" -lt 3600 ]; then
+        if [ "${_sev}" -gt "${_last_sev}" ]; then
+            return 0
+        fi
         return 1
     fi
     return 0
 }
 
-# dxp4800_throttle_mark <pool> <class> : record this notice (only call
-# AFTER the notice is confirmed enqueued — exit 0/1 from the sender).
+# dxp4800_throttle_mark <pool> <class> [severity]:
+# record this notice AFTER the notice is confirmed enqueued (exit 0 from
+# notify-enqueue). Marker stores epoch + severity so a later escalation
+# within the hour is not throttled.
 dxp4800_throttle_mark() {
-    _pool="$1"; _cls="$2"; _now=0
+    _pool="$1"; _cls="$2"; _sev="${3:-0}"; _now=0
+    case "${_sev}" in ''|*[!0-9]*) _sev=0 ;; esac
     _now="$(date -u +%s 2>/dev/null || echo 0)"
     case "${_now}" in ''|*[!0-9]*) return 0 ;; esac
     mkdir -p "${DXP4800_THROTTLE_DIR}" 2>/dev/null || return 0
-    printf '%s' "${_now}" > "${DXP4800_THROTTLE_DIR}/${_pool}-${_cls}" 2>/dev/null || true
+    printf '%s %s' "${_now}" "${_sev}" > "${DXP4800_THROTTLE_DIR}/${_pool}-${_cls}" 2>/dev/null || true
     return 0
 }
 
@@ -91,11 +102,10 @@ dxp4800_led_refresh() {
     return 0
 }
 # dxp4800_notify <subject> <body> [dedup_key] [correlation_group] [event_kind] [severity] [target]
-# Primary route is the notification queue (notify-enqueue, durable ack).
-# The old notify-send path remains only as a fallback when the queue
-# helper is absent (test/upgrade fixtures). Correlation keys are state
-# targets, not one coarse group: severity escalation and new targets pass
-# through the dedup window; clear events re-arm the state key.
+# Route is the notification queue (notify-enqueue, durable ack); the
+# legacy notify-send path is removed. Correlation keys are state targets,
+# not one coarse group: severity escalation and new targets pass through
+# the dedup window; clear events re-arm the state key.
 dxp4800_notify() {
     _subject="$1"; _body="$2"; _dedup="${3:-}"; _corr="${4:-}"; _kind="${5:-}"
     _severity="${6:-3}"; _target="${7:-}"
@@ -119,40 +129,19 @@ dxp4800_notify() {
         rm -f "${_spool}.tmp" 2>/dev/null
         _spool=""
     fi
-    if [ -x "${DXP4800_NOTIFY_ENQUEUE}" ]; then
-        set -- --socket "${DXP4800_NOTIFY_SOCKET}" --subject "${_full_subject}" \
-            --body "${_body}" --severity "${_severity}" --dedup-key "${_dedup}" --ack-timeout 180
-        [ -n "${_corr}" ] && set -- "$@" --correlation-group "${_corr}"
-        [ -n "${_kind}" ] && set -- "$@" --event-kind "${_kind}"
-        [ -n "${_target}" ] && set -- "$@" --target "${_target}"
-        if "${DXP4800_NOTIFY_ENQUEUE}" "$@" >/dev/null 2>&1; then
-            _rc=0
-        else
-            _rc=$?
-        fi
-        case "${_rc}" in
-            0)
-                [ -n "${_spool}" ] && rm -f "${_spool}" 2>/dev/null
-                return 0
-                ;;
-            *)
-                return "${_rc}"
-                ;;
-        esac
+    if [ ! -x "${DXP4800_NOTIFY_ENQUEUE}" ]; then
+        return 2
     fi
-    if "${DXP4800_NOTIFY_SEND}" send --subject "${_full_subject}" \
-        --body "${_body}" --tag "zedlet"; then
-        _rc=0
+    set -- --socket "${DXP4800_NOTIFY_SOCKET}" --subject "${_full_subject}" \
+        --body "${_body}" --severity "${_severity}" --dedup-key "${_dedup}" --ack-timeout 180
+    [ -n "${_corr}" ] && set -- "$@" --correlation-group "${_corr}"
+    [ -n "${_kind}" ] && set -- "$@" --event-kind "${_kind}"
+    [ -n "${_target}" ] && set -- "$@" --target "${_target}"
+    if "${DXP4800_NOTIFY_ENQUEUE}" "$@" >/dev/null 2>&1; then
+        [ -n "${_spool}" ] && rm -f "${_spool}" 2>/dev/null
+        return 0
     else
         _rc=$?
+        return "${_rc}"
     fi
-    case "${_rc}" in
-        0|1)
-            [ -n "${_spool}" ] && rm -f "${_spool}" 2>/dev/null
-            return 0
-            ;;
-        *)
-            return "${_rc}"
-            ;;
-    esac
 }

@@ -600,43 +600,24 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
     }
     println!("gate-watch: determined {}; sending one mail", story.kind);
     console_echo(&format!("dxp4800-gate-watch: determined {}", story.kind));
-    let queue_sender = Path::new(&args.sender)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| n == "notify-enqueue")
-        .unwrap_or(false);
-    let proc = if queue_sender {
-        Command::new(&args.sender)
-            .args([
-                "--socket",
-                "/run/dxp4800/notify.sock",
-                "--subject",
-                &subject,
-                "--body",
-                &body,
-                "--severity",
-                "3",
-                "--dedup-key",
-                &format!("gate:{}:{}", story.kind, story.pool),
-                "--correlation-group",
-                &format!("gate:{}:{}", story.kind, story.pool),
-                "--ack-timeout",
-                "180",
-            ])
-            .output()
-    } else {
-        Command::new(&args.sender)
-            .args([
-                "send",
-                "--subject",
-                &subject,
-                "--body",
-                &body,
-                "--tag",
-                "gate-watch",
-            ])
-            .output()
-    };
+    let proc = Command::new(&args.sender)
+        .args([
+            "--socket",
+            "/run/dxp4800/notify.sock",
+            "--subject",
+            &subject,
+            "--body",
+            &body,
+            "--severity",
+            "3",
+            "--dedup-key",
+            &format!("gate:{}:{}", story.kind, story.pool),
+            "--correlation-group",
+            &format!("gate:{}:{}", story.kind, story.pool),
+            "--ack-timeout",
+            "180",
+        ])
+        .output();
     let out = match proc {
         Err(e) => {
             println!("gate-watch: sender did not run ({e:?}); cursor held for retry");
@@ -667,27 +648,6 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
             save_cursor(&args.cursor, &cursor);
         }
         println!("gate-watch: sender delivered (cursor advanced)");
-        true
-    } else if out.status.code() == Some(1) {
-        if !transient {
-            cursor.insert(
-                "index".to_string(),
-                Value::from(advance_to.unwrap_or(lines.len()) as u64),
-            );
-            cursor.insert("pending".to_string(), Value::Bool(false));
-            cursor.remove("degraded_mailed_to");
-            cursor.remove("mount_mailed_to");
-            if let Some(marker) = rescue_marker {
-                cursor.insert("pending".to_string(), Value::Bool(true));
-                cursor.insert("degraded_mailed_to".to_string(), Value::from(marker as u64));
-            }
-            if let Some(marker) = mount_marker {
-                cursor.insert("pending".to_string(), Value::Bool(true));
-                cursor.insert("mount_mailed_to".to_string(), Value::from(marker as u64));
-            }
-            save_cursor(&args.cursor, &cursor);
-        }
-        println!("gate-watch: sender queued (flush incomplete, outbox owns it; cursor advanced)");
         true
     } else {
         println!(

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Monthly status + heartbeat report: ZFS pool/scrub status, SMART summary,
-# boot/gate-event summary, outbox status, backup outcome — mailed AND
-# pushed via LINE Messaging API.
+# boot/gate-event summary, queue metrics, backup outcome — queued via
+# notify-enqueue and delivered through the contract-pinned channel plugins.
 #
 # Runs monthly from monthly-report.timer (1st 06:00, AFTER the SMART
 # collector at 00:30). The mail itself IS the dead-man's heartbeat
@@ -12,8 +12,8 @@
 # send-monthly-report.sh [--dry-run]
 #
 # Collection (zpool, cache files, gate JSONL) runs on the host; delivery
-# runs through the single stdlib-only sender notify-send
-# (ships in the image at /usr/libexec/dxp4800/notify-send). Cache
+# runs through the durable notification queue helper notify-enqueue
+# (ships in the image at /usr/libexec/dxp4800/notify-enqueue). Cache
 # freshness is explicit: a missing or
 # outdated cache is reported as MISSING / STALE and raises a warning —
 # never a silent blank. The gate-event digest comes from
@@ -212,22 +212,6 @@ check_gate() {
     fi
 }
 
-check_outbox() {
-    # Undelivered notifications still waiting in the @persist outbox.
-    local outbox="${NOTIFY_OUTBOX_DIR:-/persist/dxp4800-notify/outbox}" count
-    if [[ ! -d "${outbox}" ]]; then
-        echo "outbox: none yet (no queued notifications)"
-        return 0
-    fi
-    count="$(find "${outbox}" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l)"
-    if [[ "${count}" -gt 0 ]]; then
-        echo "outbox: ${count} notification(s) still queued (delivery failing? see services/notify/README.md)"
-        warn_flags+=("${count} notification(s) stuck in outbox")
-    else
-        echo "outbox: empty (all delivered)"
-    fi
-}
-
 check_notify_queue() {
     # Alpha.16 queue metrics: queued, oldest age, dead, last success,
     # rejected ingress, folded dedup count. Missing binary/spool is loud
@@ -377,8 +361,6 @@ check_datasets_held() {
     check_backup
     echo "--- boot/gate events ---"
     check_gate
-    echo "--- notify outbox ---"
-    check_outbox
     echo "--- notify queue ---"
     check_notify_queue
     echo "--- ntp ---"

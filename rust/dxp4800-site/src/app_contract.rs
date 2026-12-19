@@ -90,12 +90,48 @@ pub struct Contract {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractErrorKind {
+    NotFound,
+    Corrupt,
+    UnsupportedSchema,
+    ImageUnavailable,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContractError {
+    pub kind: ContractErrorKind,
+    pub message: String,
+}
+
+impl ContractError {
+    fn new(kind: ContractErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamDiagKind {
+    UnknownParam,
+    InvalidValue,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParamDiag {
+    pub kind: ParamDiagKind,
+    pub message: String,
+}
+
 /// Resolver for contracts. Production uses `Default` (image bundle);
 /// tests may pin a local contract directory without touching process env.
 pub struct ContractStore {
     local_dir: Option<PathBuf>,
     allow_image: bool,
-    cache: RefCell<HashMap<String, Result<Contract, String>>>,
+    cache: RefCell<HashMap<String, Result<Contract, ContractError>>>,
 }
 
 impl Default for ContractStore {
@@ -109,6 +145,19 @@ impl ContractStore {
         Self {
             local_dir: repo_tree_contract_dir(),
             allow_image: true,
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Forward-compatibility probe resolver: uses only locally staged
+    /// contracts (no image read/podman create/pre-pull), so a newer
+    /// declaration can be classified before any pre-pull. In production
+    /// with no local tree, contract resolution reports NotFound, which is
+    /// classified as an unresolved contract expression, never corruption.
+    pub fn forward_probe() -> Self {
+        Self {
+            local_dir: repo_tree_contract_dir(),
+            allow_image: false,
             cache: RefCell::new(HashMap::new()),
         }
     }
@@ -137,6 +186,13 @@ impl ContractStore {
     /// local development directory). Unsupported contract schemas fail
     /// loud. The result is cached for this process.
     pub fn resolve(&self, app: &str, image: &str) -> Result<Contract, String> {
+        self.resolve_diag(app, image).map_err(|e| e.message)
+    }
+
+    /// Structured contract resolution used by validation/forward-compat
+    /// classification: corruption / unsupported schema are never confused
+    /// with "contract not available yet".
+    pub fn resolve_diag(&self, app: &str, image: &str) -> Result<Contract, ContractError> {
         let key = Self::cache_key(app, image);
         if let Some(hit) = self.cache.borrow().get(&key) {
             return hit.clone();
@@ -146,7 +202,7 @@ impl ContractStore {
         result
     }
 
-    fn local_resolve(&self, app: &str) -> Option<Result<Contract, String>> {
+    fn local_resolve(&self, app: &str) -> Option<Result<Contract, ContractError>> {
         let dir = self.local_dir.as_ref()?;
         let path = dir.join(format!("dxp4800-{app}.app.yaml"));
         if !path.is_file() {
@@ -155,15 +211,18 @@ impl ContractStore {
         Some(load_contract_file(app, &path, Some(dir.clone())))
     }
 
-    fn resolve_uncached(&self, app: &str, image: &str) -> Result<Contract, String> {
+    fn resolve_uncached(&self, app: &str, image: &str) -> Result<Contract, ContractError> {
         if let Some(local) = self.local_resolve(app) {
             return local;
         }
         if self.allow_image && !image.is_empty() {
             return load_contract_from_image(app, image);
         }
-        Err(format!(
-            "app {app:?}: contract not found (no local contract directory and image contract loading disabled)"
+        Err(ContractError::new(
+            ContractErrorKind::NotFound,
+            format!(
+                "app {app:?}: contract not found (no local contract directory and image contract loading disabled)"
+            ),
         ))
     }
 }
@@ -358,8 +417,15 @@ fn validate_contract_decl(app: &str, decl: &Value) -> Result<(), String> {
             .as_object()
             .ok_or_else(|| format!("app {app:?}: entry.drain must be a map"))?;
         for key in obj.keys() {
-            if !["grace_secs", "max_grace_secs", "overrun", "overrun_allowed"]
-                .contains(&key.as_str())
+            if ![
+                "grace_secs",
+                "max_grace_secs",
+                "overrun",
+                "overrun_allowed",
+                "detect",
+                "app_session_command",
+            ]
+            .contains(&key.as_str())
             {
                 return Err(format!("app {app:?}: entry.drain unknown key {key:?}"));
             }
@@ -372,12 +438,34 @@ fn load_contract_file(
     app: &str,
     path: &Path,
     bundle_dir: Option<PathBuf>,
-) -> Result<Contract, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("app {app:?}: cannot read contract {}: {e}", path.display()))?;
-    let decl: Value =
-        parse_yaml_map(&text).map_err(|e| format!("app {app:?}: bad contract YAML: {e}"))?;
-    validate_contract_decl(app, &decl)?;
+) -> Result<Contract, ContractError> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        ContractError::new(
+            ContractErrorKind::Corrupt,
+            format!("app {app:?}: cannot read contract {}: {e}", path.display()),
+        )
+    })?;
+    let decl: Value = parse_yaml_map(&text).map_err(|e| {
+        ContractError::new(
+            ContractErrorKind::Corrupt,
+            format!("app {app:?}: bad contract YAML: {e}"),
+        )
+    })?;
+    if let Some(Value::Number(n)) = decl
+        .get("contract_schema")
+        .or_else(|| decl.get("schema_version"))
+        && n.as_u64().is_some_and(|v| v > CONTRACT_SCHEMA_VERSION)
+    {
+        return Err(ContractError::new(
+            ContractErrorKind::UnsupportedSchema,
+            format!(
+                "app {app:?}: unsupported contract schema version {} (this host supports {CONTRACT_SCHEMA_VERSION})",
+                dxp4800_core::py_repr(&Value::Number(n.clone()))
+            ),
+        ));
+    }
+    validate_contract_decl(app, &decl)
+        .map_err(|e| ContractError::new(ContractErrorKind::Corrupt, e))?;
     Ok(Contract {
         decl,
         bundle_dir,
@@ -388,7 +476,7 @@ fn load_contract_file(
 /// Copy `/app-contract` out of a digest-pinned image without running it
 /// (`podman create --pull=never` + `podman cp` + `rm`). A missing image or
 /// read failure is a loud error for this app only.
-pub fn load_contract_from_image(app: &str, image: &str) -> Result<Contract, String> {
+pub fn load_contract_from_image(app: &str, image: &str) -> Result<Contract, ContractError> {
     let podman = if std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1") {
         std::env::var("DXP4800_PODMAN")
             .ok()
@@ -400,8 +488,12 @@ pub fn load_contract_from_image(app: &str, image: &str) -> Result<Contract, Stri
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = std::env::temp_dir().join(format!("dxp4800-contract-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp)
-        .map_err(|e| format!("app {app:?}: cannot create contract temp dir: {e}"))?;
+    std::fs::create_dir_all(&tmp).map_err(|e| {
+        ContractError::new(
+            ContractErrorKind::Other,
+            format!("app {app:?}: cannot create contract temp dir: {e}"),
+        )
+    })?;
     let cid = format!("dxp4800-contract-{}-{seq}", std::process::id());
     let cleanup = |tmp: &Path| {
         let _ = std::fs::remove_dir_all(tmp);
@@ -418,14 +510,20 @@ pub fn load_contract_from_image(app: &str, image: &str) -> Result<Contract, Stri
                 .take(300)
                 .collect::<String>();
             cleanup(&tmp);
-            return Err(format!(
-                "app {app:?}: contract read failed for image {image} (image not pulled or podman create failed: {detail})"
+            return Err(ContractError::new(
+                ContractErrorKind::ImageUnavailable,
+                format!(
+                    "app {app:?}: contract read failed for image {image} (image not pulled or podman create failed: {detail})"
+                ),
             ));
         }
         Err(e) => {
             cleanup(&tmp);
-            return Err(format!(
-                "app {app:?}: contract read failed for image {image} (cannot run {podman}: {e})"
+            return Err(ContractError::new(
+                ContractErrorKind::Other,
+                format!(
+                    "app {app:?}: contract read failed for image {image} (cannot run {podman}: {e})"
+                ),
             ));
         }
     }
@@ -448,41 +546,70 @@ pub fn load_contract_from_image(app: &str, image: &str) -> Result<Contract, Stri
                 .take(300)
                 .collect::<String>();
             cleanup(&tmp);
-            return Err(format!(
-                "app {app:?}: contract read failed for image {image} (image has no {IMAGE_CONTRACT_PATH} or podman cp failed: {detail})"
+            return Err(ContractError::new(
+                ContractErrorKind::Corrupt,
+                format!(
+                    "app {app:?}: contract read failed for image {image} (image has no {IMAGE_CONTRACT_PATH} or podman cp failed: {detail})"
+                ),
             ));
         }
         Err(e) => {
             cleanup(&tmp);
-            return Err(format!(
-                "app {app:?}: contract read failed for image {image} (podman cp failed: {e})"
+            return Err(ContractError::new(
+                ContractErrorKind::Other,
+                format!(
+                    "app {app:?}: contract read failed for image {image} (podman cp failed: {e})"
+                ),
             ));
         }
     }
     let path = tmp.join("app.yaml");
     if !path.is_file() {
         cleanup(&tmp);
-        return Err(format!(
-            "app {app:?}: contract read failed for image {image} ({IMAGE_CONTRACT_PATH} missing in image bundle)"
+        return Err(ContractError::new(
+            ContractErrorKind::Corrupt,
+            format!(
+                "app {app:?}: contract read failed for image {image} ({IMAGE_CONTRACT_PATH} missing in image bundle)"
+            ),
         ));
     }
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) => {
             cleanup(&tmp);
-            return Err(format!("app {app:?}: cannot read image contract: {e}"));
+            return Err(ContractError::new(
+                ContractErrorKind::Corrupt,
+                format!("app {app:?}: cannot read image contract: {e}"),
+            ));
         }
     };
     let decl = match parse_yaml_map(&text) {
         Ok(d) => d,
         Err(e) => {
             cleanup(&tmp);
-            return Err(format!("app {app:?}: bad contract YAML: {e}"));
+            return Err(ContractError::new(
+                ContractErrorKind::Corrupt,
+                format!("app {app:?}: bad contract YAML: {e}"),
+            ));
         }
     };
+    if let Some(Value::Number(n)) = decl
+        .get("contract_schema")
+        .or_else(|| decl.get("schema_version"))
+        && n.as_u64().is_some_and(|v| v > CONTRACT_SCHEMA_VERSION)
+    {
+        cleanup(&tmp);
+        return Err(ContractError::new(
+            ContractErrorKind::UnsupportedSchema,
+            format!(
+                "app {app:?}: unsupported contract schema version {} (this host supports {CONTRACT_SCHEMA_VERSION})",
+                dxp4800_core::py_repr(&Value::Number(n.clone()))
+            ),
+        ));
+    }
     if let Err(e) = validate_contract_decl(app, &decl) {
         cleanup(&tmp);
-        return Err(e);
+        return Err(ContractError::new(ContractErrorKind::Corrupt, e));
     }
     Ok(Contract {
         decl,
@@ -496,7 +623,7 @@ pub fn load_contract_from_image(app: &str, image: &str) -> Result<Contract, Stri
 pub fn load_declaration(app: &str) -> Result<Value, String> {
     let store = ContractStore::default();
     if let Some(local) = store.local_resolve(app) {
-        return local.map(|c| c.decl);
+        return local.map(|c| c.decl).map_err(|e| e.message);
     }
     Err(format!(
         "app {app:?}: no local contract at {}",
@@ -708,22 +835,33 @@ pub fn validate_param_value(decl_name: &str, entry: &Value, value: &Value) -> Op
     None
 }
 
-/// Validate a site apps[].params map against a resolved contract.
-pub fn validate_params_with_contract(app_name: &str, decl: &Value, params: &Value) -> Vec<String> {
+/// Structured param validation: unknown params are a distinct class from
+/// invalid values (forward evolution vs fail-closed semantic errors).
+pub fn validate_params_with_contract_diags(
+    app_name: &str,
+    decl: &Value,
+    params: &Value,
+) -> Vec<ParamDiag> {
     let params = match params {
         Value::Null => &Value::Object(Default::default()),
         v => v,
     };
     let map = match params.as_object() {
         Some(m) => m,
-        None => return vec![format!("apps[{app_name}].params: must be a map")],
+        None => {
+            return vec![ParamDiag {
+                kind: ParamDiagKind::InvalidValue,
+                message: format!("apps[{app_name}].params: must be a map"),
+            }];
+        }
     };
     let mut errors = Vec::new();
     for key in map.keys() {
         if !snake_re().is_match(key) {
-            errors.push(format!(
-                "apps[{app_name}].params: bad key {key:?} (snake_case)"
-            ));
+            errors.push(ParamDiag {
+                kind: ParamDiagKind::InvalidValue,
+                message: format!("apps[{app_name}].params: bad key {key:?} (snake_case)"),
+            });
         }
     }
     let decl_names: Vec<String> = decl
@@ -738,16 +876,30 @@ pub fn validate_params_with_contract(app_name: &str, decl: &Value, params: &Valu
     for (key, value) in map {
         let entry = declared_param(decl, key);
         let Some(entry) = entry else {
-            errors.push(format!(
-                "apps[{app_name}].params: unknown param {key:?} (declaration allows {decl_names:?})"
-            ));
+            errors.push(ParamDiag {
+                kind: ParamDiagKind::UnknownParam,
+                message: format!(
+                    "apps[{app_name}].params: unknown param {key:?} (declaration allows {decl_names:?})"
+                ),
+            });
             continue;
         };
         if let Some(problem) = validate_param_value(app_name, entry, value) {
-            errors.push(format!("apps[{app_name}].{problem}"));
+            errors.push(ParamDiag {
+                kind: ParamDiagKind::InvalidValue,
+                message: format!("apps[{app_name}].{problem}"),
+            });
         }
     }
     errors
+}
+
+/// Validate a site apps[].params map against a resolved contract.
+pub fn validate_params_with_contract(app_name: &str, decl: &Value, params: &Value) -> Vec<String> {
+    validate_params_with_contract_diags(app_name, decl, params)
+        .into_iter()
+        .map(|d| d.message)
+        .collect()
 }
 
 /// Validate a site apps[].params map against the local declaration (compat).

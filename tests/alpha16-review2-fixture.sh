@@ -88,6 +88,74 @@ fi
 [[ "$(cat "${TMP}/led-full/disk1/color")" == "255 255 255" ]] || fail "LED healthy disk color"
 [[ "$(cat "${TMP}/led-full/disk1/blink_type")" == none ]] || fail "LED healthy disk steady"
 
+# --- BootOrder healthy/non-debian-first success cell (exit 0, no notify) ---
+cat >"${TMP}/efibootmgr-ok" <<'EOF'
+#!/usr/bin/env bash
+cat <<'OUT'
+BootCurrent: 0001
+BootOrder: 0002,0001
+Boot0001* debian	HD(1,GPT,11111111-1111-1111-1111-111111111111,0x800,0x100000)/File(\EFI\debian\shimx64.efi)
+Boot0002* ubuntu	HD(1,GPT,11111111-1111-1111-1111-111111111111,0x800,0x100000)/File(\EFI\ubuntu\shimx64.efi)
+OUT
+EOF
+chmod +x "${TMP}/efibootmgr-ok"
+: >"${TMP}/notify.calls"
+if ! DXP4800_ALLOW_ENV=1 DXP4800_EFIBOOTMGR="${TMP}/efibootmgr-ok" \
+    DXP4800_NOTIFY_ENQUEUE="${TMP}/notify-enqueue" DXP4800_NOTIFY_SOCKET="${TMP}/nope.sock" \
+    "${BOOT_ORDER}" >"${TMP}/bo-ok.out" 2>&1; then
+    fail "BootOrder healthy non-debian-first cell must exit 0: $(cat "${TMP}/bo-ok.out")"
+fi
+grep -q "not labelled debian; nothing to repair" "${TMP}/bo-ok.out" \
+    || fail "BootOrder success cell lacked quiet reason"
+if grep -q "BootOrder repair failed" "${TMP}/notify.calls"; then
+    fail "BootOrder healthy cell must not notify"
+fi
+
+# --- LED real-sysfs symlink layout must be detected (no absent bypass) ---
+mkdir -p "${TMP}/led-targets" "${TMP}/led-symlink"
+for d in power disk1 disk2 disk3 disk4; do
+    mkdir -p "${TMP}/led-targets/${d}"
+    for a in brightness color blink_type; do : >"${TMP}/led-targets/${d}/${a}"; done
+    ln -s "${TMP}/led-targets/${d}" "${TMP}/led-symlink/${d}"
+done
+rm -f "${TMP}/led-state"
+if ! env "${COMMON_ENV[@]}" LED_SYSFS="${TMP}/led-symlink" "${LED_POLICY}" >"${TMP}/led-symlink.out" 2>&1; then
+    fail "LED symlink sysfs layout must succeed: $(cat "${TMP}/led-symlink.out")"
+fi
+grep -q "led: applied" "${TMP}/led-symlink.out" || fail "LED symlink layout was bypassed as absent"
+
+# --- zedlet throttle: severity escalation and clear pass within the hour ---
+cat >"${TMP}/zed-enqueue" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${TMP}/zed.calls"
+exit 0
+EOF
+chmod +x "${TMP}/zed-enqueue"
+: >"${TMP}/zed.calls"
+ZED_COMMON=(ZED_ZEDLET_DIR="${REPO_ROOT}/site-services/notify/zedlets"
+    DXP4800_NOTIFY_ENQUEUE="${TMP}/zed-enqueue" DXP4800_NOTIFY_SOCKET="${TMP}/zed.sock"
+    DXP4800_THROTTLE_DIR="${TMP}/zed-throttle" DXP4800_SPOOL_DIR="${TMP}/zed-spool"
+    ZEVENT_POOL=tank)
+env "${ZED_COMMON[@]}" ZEVENT_VDEV_STATE_STR=DEGRADED \
+    "${REPO_ROOT}/site-services/notify/zedlets/statechange-dxp4800-notify.sh" \
+    || fail "zedlet DEGRADED should enqueue"
+env "${ZED_COMMON[@]}" ZEVENT_VDEV_STATE_STR=FAULTED \
+    "${REPO_ROOT}/site-services/notify/zedlets/statechange-dxp4800-notify.sh" \
+    || fail "zedlet severity escalation FAULTED must pass throttle"
+set +e
+env "${ZED_COMMON[@]}" ZEVENT_VDEV_STATE_STR=FAULTED \
+    "${REPO_ROOT}/site-services/notify/zedlets/statechange-dxp4800-notify.sh"
+rc=$?
+set -e
+[[ "${rc}" == 3 ]] || fail "zedlet same-severity within hour must throttle (got ${rc})"
+env "${ZED_COMMON[@]}" ZEVENT_VDEV_STATE_STR=ONLINE \
+    "${REPO_ROOT}/site-services/notify/zedlets/statechange-dxp4800-notify.sh" \
+    || fail "zedlet clear recovery must pass throttle"
+[[ "$(grep -c -- '--severity 4' "${TMP}/zed.calls")" == "1" ]] \
+    || fail "zedlet severity-4 escalation missing: $(cat "${TMP}/zed.calls")"
+grep -q -- '--event-kind clear' "${TMP}/zed.calls" \
+    || fail "zedlet recovery clear event missing: $(cat "${TMP}/zed.calls")"
+
 # --- notify channel shell plugin: own-channel guard + version ---
 OUT="$(DXP4800_CHANNEL=gmail "${CHANNEL_SH}" --version)" \
     || fail "notify-channel gmail --version failed"

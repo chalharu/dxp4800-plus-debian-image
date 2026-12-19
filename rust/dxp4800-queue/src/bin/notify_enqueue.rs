@@ -94,7 +94,13 @@ fn main() {
     while Instant::now() < deadline {
         match UnixStream::connect(&socket) {
             Ok(mut stream) => {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(ack_timeout.max(1))));
+                // Bound each ack read so a connected-but-silent core cannot
+                // consume the whole retry budget: the same id is re-sent
+                // until deadline (idempotent enqueue on the core).
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let per_attempt =
+                    remaining.clamp(Duration::from_millis(200), Duration::from_secs(5));
+                let _ = stream.set_read_timeout(Some(per_attempt.max(Duration::from_millis(50))));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                 let _ = stream.write_all(line.as_bytes());
                 let _ = stream.write_all(b"\n");

@@ -829,6 +829,7 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
     echo "python OK: no interpreter in ${samba_img}"
     "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
     rm -rf "${work}"
+    echo "auth three-point E2E OK (ldaps bind + kinit + SMB login/write/read) on real images: ${ldap_img}, ${heimdal_img}, ${samba_img}"
     echo "smoke OK: ${samba_img} (production mount path via ldap+heimdal pod + :ro negative)"
 }
 

@@ -40,19 +40,7 @@ if [[ -x /usr/libexec/dxp4800/notify-enqueue ]]; then
     else
         NOTIFY="notify FAILED (exit ${rc}; recorded, converge unaffected)"
     fi
-elif [[ -x /usr/libexec/dxp4800/notify-send ]]; then
-    rc=0
-    /usr/libexec/dxp4800/notify-send send \
-        --subject "dxp4800 converge start failed/refused" \
-        --body-file "${DETAIL}" --tag converge-onfailure >/dev/null 2>&1 || rc=$?
-    if (( rc == 0 )); then
-        NOTIFY="notify sent"
-    elif (( rc == 1 )); then
-        # Legacy sender contract: exit 1 = queued, outbox owns redelivery.
-        NOTIFY="notify queued (outbox owns redelivery)"
-    else
-        NOTIFY="notify FAILED (recorded, converge unaffected)"
-    fi
+
 fi
 BODY="$(cat "${DETAIL}" 2>/dev/null || echo unavailable)"
 # Minimal JSON escaping for the captured status text.

@@ -276,10 +276,10 @@ entry:
       test -s /etc/ctdb/nodes &&
       grep -q '^AllowMixedVersions=1$' /etc/ctdb/ctdb.tunables &&
       st="$(ctdb status 2>&1)" || exit 1;
-      grep -q '^Number of nodes:' <<<"$st" || exit 1;
-      ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"$st" || exit 1;
+      printf '%s\n' "$st" | grep -q '^Number of nodes:' || exit 1;
+      printf '%s\n' "$st" | grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' && exit 1;
       test -S /var/run/ctdb/ctdbd.socket &&
-      grep -q "kdc = ${kdc_fqdn}:88" /etc/krb5.conf &&
+      grep -q "kdc = {kdc_fqdn}:88" /etc/krb5.conf &&
       export KRB5CCNAME=/tmp/dxp4800-probe.ccache &&
       kinit -k -t /etc/samba/keytab/nas.keytab 'cifs/{server_fqdn}@{realm}' >/dev/null &&
       timeout 5 smbclient -L //{server_fqdn} -I {host} -k -N >/dev/null
