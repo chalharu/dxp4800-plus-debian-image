@@ -285,8 +285,10 @@ entry:
       test -S /var/run/ctdb/ctdbd.socket &&
       grep -q "kdc = {kdc_fqdn}:88" /etc/krb5.conf &&
       export KRB5CCNAME=/tmp/dxp4800-probe.ccache &&
-      kinit -k -t /etc/samba/keytab/nas.keytab 'cifs/{server_fqdn}@{realm}' >/dev/null &&
-      timeout 5 smbclient -L //{server_fqdn} -I {host} -k -N >/dev/null
+      if kinit -k -t /etc/samba/keytab/nas.keytab 'cifs/{server_fqdn}@{realm}' 2>/tmp/dxp4800-probe-kinit.err >/dev/null; then
+      if timeout 5 smbclient -L //{server_fqdn} -I {host} -k -N 2>/tmp/dxp4800-probe-smb.err >/dev/null; then exit 0; fi;
+      cat /tmp/dxp4800-probe-smb.err >&2; echo smbclient-probe-failed >&2; exit 1; fi;
+      cat /tmp/dxp4800-probe-kinit.err >&2; echo samba-probe-kinit-failed >&2; exit 1
 advertise:
   mdns: {service: _smb._tcp, port: 445, param: server_fqdn}
   wsdd: {port: 445, param: server_fqdn}
