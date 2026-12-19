@@ -1995,6 +1995,15 @@ check_grep rust/dxp4800-site/src/converge.rs 'no realpath dedupe' "runtime docum
 check_grep rust/dxp4800-site/src/converge/tz.rs 'refusing to move through it' "pending dir heal refuses mounts (addendum16, item-3)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'refusing to clear through it' "pending clear refuses mounts (addendum16, minor)"
 check_grep rust/dxp4800-site/src/converge/base.rs '"runtime unit sync"' "a failed runtime unit sync fails loud (review 15, minor)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '--generation-dir' "early-config accepts an explicit candidate generation before current flips"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator '--generation-dir' "site generator stages an explicit candidate generation before current flips"
+check_grep rust/dxp4800-site/src/converge/base.rs '"--generation-dir"' "converge passes the candidate generation to runtime sync/replay (fourth review)"
+check_grep tests/early-config-fixture.sh 'override: generator linked from the wrong generation' "fixture proves candidate generation staging without flipping current"
+if grep -q 'DXP4800_GENERATION_DIR' builder/mkosi.skeleton/usr/libexec/dxp4800/early-config builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator rust/dxp4800-site/src/converge/base.rs tests/early-config-fixture.sh; then
+    bad "candidate generation must use an explicit argument, never a production env override"
+else
+    ok "candidate generation is an explicit argument (no production env override)"
+fi
 echo "== addendum16 (2026-12-13): no discovery shortcut, continuations, evac heal, static normal path, mask resolution, HOSTNAME =="
 check_grep rust/dxp4800-site/src/generate.rs 'fn declaration_timer_units' "guard and startup share one timer list (addendum16, minor)"
 if grep -rnwE 'smart|iscsi|borg|samba|kdc|versitygw|ldap|heimdal|lego|discovery' rust/dxp4800-site/src; then

@@ -29,16 +29,29 @@ SYS_PERSIST="${DXP4800_SYS_PERSIST:-/persist/system-persist}"
 USR_LIB="${DXP4800_USR_LIB:-/usr/lib}"
 
 GEN_DIR=""
-for link in current last-good; do
-    if [[ -L "${SYS_PERSIST}/${link}" ]]; then
-        target="$(readlink "${SYS_PERSIST}/${link}" 2>/dev/null || true)"
-        case "${target}" in
-            /*) candidate="${target}" ;;
-            *) candidate="${SYS_PERSIST}/${target}" ;;
-        esac
-        [[ -d "${candidate}" ]] && { GEN_DIR="${candidate}"; break; }
-    fi
-done
+# Transition-time override: converge stages runtime units from the new
+# candidate generation BEFORE flipping current (current/last-good flip
+# only after entry probes succeed). Boot-time systemd calls pass three
+# fixed dirs (never --generation-dir), so production resolves links only.
+CANDIDATE_DIR=""
+if [[ "${2:-}" == "--generation-dir" && -n "${3:-}" ]]; then
+    CANDIDATE_DIR="$3"
+fi
+if [[ -n "${CANDIDATE_DIR}" && -d "${CANDIDATE_DIR}" ]]; then
+    GEN_DIR="${CANDIDATE_DIR}"
+fi
+if [[ -z "${GEN_DIR}" ]]; then
+    for link in current last-good; do
+        if [[ -L "${SYS_PERSIST}/${link}" ]]; then
+            target="$(readlink "${SYS_PERSIST}/${link}" 2>/dev/null || true)"
+            case "${target}" in
+                /*) candidate="${target}" ;;
+                *) candidate="${SYS_PERSIST}/${target}" ;;
+            esac
+            [[ -d "${candidate}" ]] && { GEN_DIR="${candidate}"; break; }
+        fi
+    done
+fi
 [[ -n "${GEN_DIR}" ]] || exit 0
 
 mkdir -p "${NORMAL_DIR}/timers.target.wants" \

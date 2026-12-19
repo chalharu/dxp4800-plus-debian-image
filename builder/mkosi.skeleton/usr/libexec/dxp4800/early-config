@@ -146,20 +146,34 @@ gen_json_valid() { # $1 = candidate dir: generation.json exists, non-empty, pars
     [[ -f "${_gf}" && -s "${_gf}" ]] || return 1
     "${JSON_BIN}" validate-object "${_gf}" 2>/dev/null
 }
-for link in current last-good; do
-    if [[ -L "${SYS_PERSIST}/${link}" ]]; then
-        target="$(readlink "${SYS_PERSIST}/${link}" 2>/dev/null || true)"
-        case "${target}" in
-            /*) candidate="${target}" ;;
-            *) candidate="${SYS_PERSIST}/${target}" ;;
-        esac
-        if gen_json_valid "${candidate}"; then
-            GEN_DIR="${candidate}"
-            GEN_NAME="$(basename "${candidate}")"
-            break
+# Transition-time override: converge replays the new candidate generation
+# into /run BEFORE flipping current (the flip happens only after entry
+# probes succeed); boot-time calls carry no override and resolve links.
+# Explicit CLI argument only: production environment never redirects paths.
+GEN_OVERRIDE=""
+if [[ "${1:-}" == "--generation-dir" && -n "${2:-}" ]]; then
+    GEN_OVERRIDE="$2"
+fi
+if [[ -n "${GEN_OVERRIDE}" ]] && gen_json_valid "${GEN_OVERRIDE}"; then
+    GEN_DIR="${GEN_OVERRIDE}"
+    GEN_NAME="$(basename "${GEN_DIR}")"
+fi
+if [[ -z "${GEN_DIR}" ]]; then
+    for link in current last-good; do
+        if [[ -L "${SYS_PERSIST}/${link}" ]]; then
+            target="$(readlink "${SYS_PERSIST}/${link}" 2>/dev/null || true)"
+            case "${target}" in
+                /*) candidate="${target}" ;;
+                *) candidate="${SYS_PERSIST}/${target}" ;;
+            esac
+            if gen_json_valid "${candidate}"; then
+                GEN_DIR="${candidate}"
+                GEN_NAME="$(basename "${candidate}")"
+                break
+            fi
         fi
-    fi
-done
+    done
+fi
 
 # Flag self-heal, ALWAYS-ON (review 5): the ro flag is independent of
 # the timezone state — a cleared flag (power cut inside a toggle
