@@ -433,8 +433,11 @@ sysctl -w net.ipv4.conf.all.forwarding=1 2>&1 || log "warning: cannot enable net
 "${NFT_BIN}" add rule inet diag pre 'ip daddr 10.89.0.10 tcp dport 636 counter' >/dev/null 2>&1 || true
 "${NFT_BIN}" add chain inet diag post '{ type filter hook prerouting priority -50; policy accept; }' >/dev/null 2>&1 || true
 "${NFT_BIN}" add rule inet diag post 'ip daddr 10.89.218.10 tcp dport 636 counter' >/dev/null 2>&1 || true
-"${NFT_BIN}" add chain inet diag fwd '{ type filter hook forward priority 5; policy accept; }' >/dev/null 2>&1 || true
-"${NFT_BIN}" add rule inet diag fwd 'oifname "dxp4800br0" ip daddr 10.89.218.10 tcp dport 636 counter' >/dev/null 2>&1 || true
+for _pri in "filter" "filter - 10" "5"; do
+    _tag="$(printf '%s' "${_pri}" | tr ' ' '_')"
+    "${NFT_BIN}" add chain inet diag "fwd_${_tag}" "{ type filter hook forward priority ${_pri}; policy accept; }" 2>&1 || log "warning: diag fwd chain with priority [${_pri}] rejected"
+    "${NFT_BIN}" add rule inet diag "fwd_${_tag}" 'oifname "dxp4800br0" ip daddr 10.89.218.10 tcp dport 636 counter' 2>&1 || log "warning: diag fwd rule with priority [${_pri}] rejected"
+done
 # Entry VIPs are claimed by production entry-commit (lifecycle), not here:
 # the harness only observes (see the sampler's addr show below).
 
