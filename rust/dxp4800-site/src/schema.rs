@@ -13,6 +13,60 @@ use std::collections::HashSet;
 
 pub const SCHEMA_VERSION: u64 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagKind {
+    Fatal,
+    UnknownKey,
+    MissingKey,
+    UnknownParam,
+    ContractExpression,
+    FutureSchemaVersion,
+}
+
+#[derive(Debug, Clone)]
+pub struct Diag {
+    pub kind: DiagKind,
+    pub message: String,
+}
+
+impl Diag {
+    pub fn is_forward_compatible(&self, data: &Value) -> bool {
+        let future_schema = data
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v > SCHEMA_VERSION);
+        match self.kind {
+            DiagKind::Fatal => false,
+            DiagKind::FutureSchemaVersion => future_schema,
+            DiagKind::MissingKey => future_schema,
+            DiagKind::UnknownKey | DiagKind::UnknownParam | DiagKind::ContractExpression => true,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Errors {
+    pub items: Vec<Diag>,
+}
+
+impl Errors {
+    pub fn push(&mut self, message: String) {
+        self.items.push(Diag {
+            kind: DiagKind::Fatal,
+            message,
+        });
+    }
+    pub fn forward(&mut self, kind: DiagKind, message: String) {
+        self.items.push(Diag { kind, message });
+    }
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    fn into_messages(self) -> Vec<String> {
+        self.items.into_iter().map(|d| d.message).collect()
+    }
+}
+
 pub const KNOWN_NETWORKS: &[&str] = &["none", "host", "pasta", "bridge"];
 pub const ZERO_DIGEST: &str =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
@@ -89,7 +143,7 @@ fn is_nonnegative_int(value: &Value) -> bool {
     }
 }
 
-fn rel_path(value: &Value, field: &str, errors: &mut Vec<String>) {
+fn rel_path(value: &Value, field: &str, errors: &mut Errors) {
     match value {
         Value::String(s)
             if !s.is_empty() && !s.starts_with(['/', '~']) && !s.split('/').any(|p| p == "..") =>
@@ -104,7 +158,7 @@ fn is_bool(value: &Value) -> bool {
     matches!(value, Value::Bool(_))
 }
 
-fn check_schedule(value: &Value, field: &str, errors: &mut Vec<String>) {
+fn check_schedule(value: &Value, field: &str, errors: &mut Errors) {
     let s = match value {
         Value::String(s) if !s.trim().is_empty() => s,
         _ => {
@@ -123,7 +177,7 @@ fn check_schedule(value: &Value, field: &str, errors: &mut Vec<String>) {
     }
 }
 
-fn check_duration(value: &Value, field: &str, errors: &mut Vec<String>) {
+fn check_duration(value: &Value, field: &str, errors: &mut Errors) {
     let s = match value {
         Value::String(s) if !s.trim().is_empty() => s,
         _ => {
@@ -140,7 +194,7 @@ fn check_duration(value: &Value, field: &str, errors: &mut Vec<String>) {
     }
 }
 
-fn validate_network(interfaces: &Value, errors: &mut Vec<String>) {
+fn validate_network(interfaces: &Value, errors: &mut Errors) {
     let map = match interfaces {
         Value::Object(m) if !m.is_empty() => m,
         _ => {
@@ -164,9 +218,10 @@ fn validate_network(interfaces: &Value, errors: &mut Vec<String>) {
         };
         for key in cfgmap.keys() {
             if !["dhcp", "address", "gateway", "dns"].contains(&key.as_str()) {
-                errors.push(format!(
-                    "system.network.interfaces.{name}: unknown key {key:?}"
-                ));
+                errors.forward(
+                    DiagKind::UnknownKey,
+                    format!("system.network.interfaces.{name}: unknown key {key:?}"),
+                );
             }
         }
         let dhcp_val = cfgmap.get("dhcp").unwrap_or(&Value::Bool(false));
@@ -293,9 +348,9 @@ fn enabled_app<'a>(apps: &'a Value, name: &str) -> Option<&'a Value> {
 fn validate_apps_with_store(
     apps: &Value,
     store: &super::app_contract::ContractStore,
-    errors: &mut Vec<String>,
+    errors: &mut Errors,
     collect_app_errors: bool,
-    app_errors: &mut Vec<String>,
+    app_errors: &mut Errors,
 ) {
     let list = match apps {
         Value::Array(l) => l,
@@ -324,7 +379,7 @@ fn validate_apps_with_store(
                         "{wh}.{key}: removed (declaration-fixed; see docs/app-image-contract.md §4)"
                     ));
                 }
-                _ => errors.push(format!("{wh}: unknown key {key:?}")),
+                _ => errors.forward(DiagKind::UnknownKey, format!("{wh}: unknown key {key:?}")),
             }
         }
         let name = map.get("name").and_then(Value::as_str);
@@ -362,7 +417,7 @@ fn validate_apps_with_store(
         {
             let img = image.unwrap_or("");
             let placeholder = is_zero_digest(img);
-            match store.resolve(n, img) {
+            match store.resolve_diag(n, img) {
                 Ok(c) => {
                     if !placeholder
                         && let Ok(want) =
@@ -384,10 +439,16 @@ fn validate_apps_with_store(
                         Some(v) if !is_falsy(v) => v.clone(),
                         _ => Value::Object(Default::default()),
                     };
-                    for problem in
-                        super::app_contract::validate_params_with_contract(n, &c.decl, &params)
-                    {
-                        errors.push(format!("{wh}.{problem}"));
+                    for diag in super::app_contract::validate_params_with_contract_diags(
+                        n, &c.decl, &params,
+                    ) {
+                        match diag.kind {
+                            super::app_contract::ParamDiagKind::UnknownParam => errors
+                                .forward(DiagKind::UnknownParam, format!("{wh}.{}", diag.message)),
+                            super::app_contract::ParamDiagKind::InvalidValue => {
+                                errors.push(format!("{wh}.{}", diag.message));
+                            }
+                        }
                     }
                     if let Err(e) = crate::entry::resolve_drain_policy(n, &c.decl, map.get("drain"))
                     {
@@ -430,16 +491,42 @@ fn validate_apps_with_store(
                 Err(e) => {
                     // Per-app contract failures are loud but do not block
                     // other apps during converge; strict validation keeps
-                    // them as errors. Disabled apps without an image need
-                    // no contract.
+                    // them as errors. Corrupt/unsupported contracts are
+                    // Fatal; only an unavailable contract is forward-
+                    // compatible (a newer declaration may reference a new
+                    // app/contract expression before pre-pull).
+                    use super::app_contract::ContractErrorKind;
+                    let forward = matches!(
+                        e.kind,
+                        ContractErrorKind::NotFound | ContractErrorKind::ImageUnavailable
+                    );
                     if map.get("enabled") == Some(&Value::Bool(true)) {
                         if collect_app_errors {
-                            app_errors.push(format!("app {n}: contract: {e}"));
+                            if forward {
+                                app_errors.forward(
+                                    DiagKind::ContractExpression,
+                                    format!("app {n}: contract: {}", e.message),
+                                );
+                            } else {
+                                app_errors.push(format!("app {n}: contract: {}", e.message));
+                            }
+                        } else if forward {
+                            errors.forward(
+                                DiagKind::ContractExpression,
+                                format!("{wh}: contract: {}", e.message),
+                            );
                         } else {
-                            errors.push(format!("{wh}: contract: {e}"));
+                            errors.push(format!("{wh}: contract: {}", e.message));
                         }
                     } else if !placeholder && !collect_app_errors {
-                        errors.push(format!("{wh}: contract: {e}"));
+                        if forward {
+                            errors.forward(
+                                DiagKind::ContractExpression,
+                                format!("{wh}: contract: {}", e.message),
+                            );
+                        } else {
+                            errors.push(format!("{wh}: contract: {}", e.message));
+                        }
                     }
                 }
             }
@@ -495,16 +582,16 @@ fn validate_apps_with_store(
         }
     }
     for e in cross {
-        if !errors.contains(&e) {
+        if !errors.items.iter().any(|d| d.message == e) {
             errors.push(e);
         }
     }
 }
 
 #[allow(dead_code)]
-fn validate_apps(apps: &Value, errors: &mut Vec<String>) {
+fn validate_apps(apps: &Value, errors: &mut Errors) {
     let store = super::app_contract::ContractStore::default();
-    let mut app_errors = Vec::new();
+    let mut app_errors = Errors::default();
     validate_apps_with_store(apps, &store, errors, false, &mut app_errors);
 }
 
@@ -512,7 +599,7 @@ fn is_zero_digest(image: &str) -> bool {
     image.contains(&ZERO_DIGEST["sha256:".len()..])
 }
 
-/// Validate a decoded site document (default contract resolver).
+/// Validate a decoded site document against an explicit resolver.
 pub fn validate(data: &Value) -> Vec<String> {
     let store = super::app_contract::ContractStore::default();
     validate_with_store(data, &store)
@@ -523,7 +610,7 @@ pub fn validate_with_store(
     data: &Value,
     store: &super::app_contract::ContractStore,
 ) -> Vec<String> {
-    validate_impl(data, store, false).0
+    validate_impl(data, store, false).0.into_messages()
 }
 
 /// Converge-time validation: structural errors are fatal, while contract
@@ -533,34 +620,21 @@ pub fn validate_for_converge_with_store(
     data: &Value,
     store: &super::app_contract::ContractStore,
 ) -> (Vec<String>, Vec<String>) {
-    validate_impl(data, store, true)
+    let (e, a) = validate_impl(data, store, true);
+    (e.into_messages(), a.into_messages())
 }
 
-/// Top-level keys not known to this Base's schema. Used by converge's
-/// forward-compatibility path so a future declaration can still stage a
-/// newer Base instead of being quarantined before base deploy.
-/// Errors that an old Base may hand off to a newer declared Base instead
-/// of failing/quarantining locally: unknown declaration keys (top-level
-/// or nested), future schema versions, and contract expressions this Base
-/// does not know. Type/range/semantic errors are NOT forward-compatible
-/// and must fail closed on the old Base.
-pub fn is_forward_compatible_error(data: &Value, error: &str) -> bool {
-    if error.starts_with("schema_version:") {
-        return data
-            .get("schema_version")
-            .and_then(Value::as_u64)
-            .is_some_and(|v| v > SCHEMA_VERSION);
-    }
-    if error.contains("unknown key")
-        || error.contains("unknown param")
-        || error.contains("contract:")
-        || error.contains("has no contract")
-    {
-        return true;
-    }
-    false
+/// Structured converge-time diagnostics: forward compatibility checks use
+/// DiagKind, never error-string substring matching.
+pub fn validate_for_converge_diags(
+    data: &Value,
+    store: &super::app_contract::ContractStore,
+) -> (Vec<Diag>, Vec<Diag>) {
+    let (e, a) = validate_impl(data, store, true);
+    (e.items, a.items)
 }
 
+/// Top-level keys not known to this Base's schema.
 pub fn unknown_top_level_keys(data: &Value) -> Vec<String> {
     const ALLOWED: &[&str] = &[
         "schema_version",
@@ -590,12 +664,15 @@ fn validate_impl(
     data: &Value,
     store: &super::app_contract::ContractStore,
     collect_app_errors: bool,
-) -> (Vec<String>, Vec<String>) {
-    let mut errors: Vec<String> = Vec::new();
-    let mut app_errors: Vec<String> = Vec::new();
+) -> (Errors, Errors) {
+    let mut errors = Errors::default();
+    let mut app_errors = Errors::default();
     let top = match data {
         Value::Object(m) => m,
-        _ => return (vec!["top level: must be a map".to_string()], app_errors),
+        _ => {
+            errors.push("top level: must be a map".to_string());
+            return (errors, app_errors);
+        }
     };
     let allowed = [
         "schema_version",
@@ -613,22 +690,37 @@ fn validate_impl(
     ];
     for key in top.keys() {
         if !allowed.contains(&key.as_str()) {
-            errors.push(format!("top level: unknown key {key:?}"));
+            errors.forward(
+                DiagKind::UnknownKey,
+                format!("top level: unknown key {key:?}"),
+            );
         }
     }
     for key in allowed {
         if !top.contains_key(key) {
-            errors.push(format!("top level: missing key {key:?}"));
+            errors.forward(
+                DiagKind::MissingKey,
+                format!("top level: missing key {key:?}"),
+            );
         }
     }
     if !errors.is_empty() {
         return (errors, app_errors);
     }
     if top.get("schema_version") != Some(&Value::from(SCHEMA_VERSION)) {
-        errors.push(format!(
+        let msg = format!(
             "schema_version: must be {SCHEMA_VERSION}, got {}",
             py_repr(top.get("schema_version").unwrap_or(&Value::Null))
-        ));
+        );
+        if top
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v > SCHEMA_VERSION)
+        {
+            errors.forward(DiagKind::FutureSchemaVersion, msg);
+        } else {
+            errors.push(msg);
+        }
     }
     if !top.get("pause").map(is_bool).unwrap_or(false) {
         errors.push("pause: must be a boolean".to_string());
@@ -653,7 +745,13 @@ fn validate_impl(
     validate_notify(top.get("notify").unwrap_or(&Value::Null), &mut errors);
     validate_prune(top.get("prune").unwrap_or(&Value::Null), &mut errors);
     match top.get("healthchecks_url") {
-        Some(Value::String(s)) if s.starts_with("https://") && !s.contains('\n') => {}
+        Some(Value::String(s)) => {
+            if let Err(e) = validate_healthchecks_url(s) {
+                errors.push(format!(
+                    "healthchecks_url: required non-empty https:// dead-man endpoint (external heartbeat is mandatory): {e}"
+                ));
+            }
+        }
         _ => errors.push(
             "healthchecks_url: required non-empty https:// dead-man endpoint (external heartbeat is mandatory)"
                 .to_string(),
@@ -668,12 +766,16 @@ fn validate_impl(
 /// the staged file and reported as loud warnings for the full validator
 /// after reboot; they never silently drop fields.
 pub fn validate_bootstrap(data: &Value) -> (Vec<String>, Vec<String>) {
-    let mut errors = Vec::new();
+    let mut errors = Errors::default();
     let mut warnings = Vec::new();
     let top = match data {
         Value::Object(m) => m,
         _ => return (vec!["top level: must be a map".to_string()], warnings),
     };
+    let future_schema = top
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .is_some_and(|v| v > SCHEMA_VERSION);
     // Bootstrap may see a newer declaration schema: the old Base must be
     // allowed to stage the newer Base declared alongside it rather than
     // quarantining a forward-compatible snapshot. The new Base performs
@@ -691,7 +793,14 @@ pub fn validate_bootstrap(data: &Value) -> (Vec<String>, Vec<String>) {
         validate_base_image(top.get("base_image").unwrap_or(&Value::Null), &mut errors);
     }
     if !top.contains_key("fetch") {
-        errors.push("top level: missing key \"fetch\"".to_string());
+        if future_schema {
+            warnings.push(
+                "fetched declaration omits fetch (schema evolution may delete the key; full validation after reboot)"
+                    .to_string(),
+            );
+        } else {
+            errors.push("top level: missing key \"fetch\"".to_string());
+        }
     } else {
         validate_fetch(top.get("fetch").unwrap_or(&Value::Null), &mut errors);
     }
@@ -744,10 +853,10 @@ pub fn validate_bootstrap(data: &Value) -> (Vec<String>, Vec<String>) {
         }
     }
     let _ = bootstrap;
-    (errors, warnings)
+    (errors.into_messages(), warnings)
 }
 
-fn validate_system(system: &Value, errors: &mut Vec<String>) {
+fn validate_system(system: &Value, errors: &mut Errors) {
     let map = match system {
         Value::Object(m) => m,
         _ => {
@@ -766,7 +875,7 @@ fn validate_system(system: &Value, errors: &mut Vec<String>) {
         ]
         .contains(&key.as_str())
         {
-            errors.push(format!("system: unknown key {key:?}"));
+            errors.forward(DiagKind::UnknownKey, format!("system: unknown key {key:?}"));
         }
     }
     match map.get("hostname") {
@@ -782,7 +891,10 @@ fn validate_system(system: &Value, errors: &mut Vec<String>) {
         Some(Value::Object(admin)) => {
             for key in admin.keys() {
                 if key != "user" && key != "ssh_key_ref" {
-                    errors.push(format!("system.admin: unknown key {key:?}"));
+                    errors.forward(
+                        DiagKind::UnknownKey,
+                        format!("system.admin: unknown key {key:?}"),
+                    );
                 }
             }
             match admin.get("user") {
@@ -806,7 +918,10 @@ fn validate_system(system: &Value, errors: &mut Vec<String>) {
         Some(Value::Object(net)) => {
             for key in net.keys() {
                 if key != "interfaces" {
-                    errors.push(format!("system.network: unknown key {key:?}"));
+                    errors.forward(
+                        DiagKind::UnknownKey,
+                        format!("system.network: unknown key {key:?}"),
+                    );
                 }
             }
             validate_network(net.get("interfaces").unwrap_or(&Value::Null), errors);
@@ -820,7 +935,7 @@ fn validate_system(system: &Value, errors: &mut Vec<String>) {
     }
 }
 
-fn validate_storage(storage: &Value, errors: &mut Vec<String>) {
+fn validate_storage(storage: &Value, errors: &mut Errors) {
     let map = match storage {
         Value::Object(m) => m,
         _ => {
@@ -837,7 +952,10 @@ fn validate_storage(storage: &Value, errors: &mut Vec<String>) {
         ]
         .contains(&key.as_str())
         {
-            errors.push(format!("storage: unknown key {key:?}"));
+            errors.forward(
+                DiagKind::UnknownKey,
+                format!("storage: unknown key {key:?}"),
+            );
         }
     }
     match map.get("pools") {
@@ -878,7 +996,7 @@ fn validate_storage(storage: &Value, errors: &mut Vec<String>) {
     }
 }
 
-fn validate_base_image(base: &Value, errors: &mut Vec<String>) {
+fn validate_base_image(base: &Value, errors: &mut Errors) {
     let map = match base {
         Value::Object(m) => m,
         _ => {
@@ -888,7 +1006,10 @@ fn validate_base_image(base: &Value, errors: &mut Vec<String>) {
     };
     for key in map.keys() {
         if key != "release" && key != "sha256" {
-            errors.push(format!("base_image: unknown key {key:?}"));
+            errors.forward(
+                DiagKind::UnknownKey,
+                format!("base_image: unknown key {key:?}"),
+            );
         }
     }
     match map.get("release") {
@@ -903,7 +1024,7 @@ fn validate_base_image(base: &Value, errors: &mut Vec<String>) {
     }
 }
 
-fn validate_fetch(fetch: &Value, errors: &mut Vec<String>) {
+fn validate_fetch(fetch: &Value, errors: &mut Errors) {
     let map = match fetch {
         Value::Object(m) => m,
         _ => {
@@ -922,7 +1043,7 @@ fn validate_fetch(fetch: &Value, errors: &mut Vec<String>) {
         ]
         .contains(&key.as_str())
         {
-            errors.push(format!("fetch: unknown key {key:?}"));
+            errors.forward(DiagKind::UnknownKey, format!("fetch: unknown key {key:?}"));
         }
     }
     match map.get("repo") {
@@ -953,7 +1074,7 @@ fn validate_fetch(fetch: &Value, errors: &mut Vec<String>) {
     }
 }
 
-fn validate_maintenance(maintenance: &Value, errors: &mut Vec<String>) {
+fn validate_maintenance(maintenance: &Value, errors: &mut Errors) {
     let map = match maintenance {
         Value::Object(m) => m,
         _ => {
@@ -963,7 +1084,10 @@ fn validate_maintenance(maintenance: &Value, errors: &mut Vec<String>) {
     };
     for key in map.keys() {
         if !["disk", "scrub", "tempmon", "backup", "fan_min_rpm"].contains(&key.as_str()) {
-            errors.push(format!("maintenance: unknown key {key:?}"));
+            errors.forward(
+                DiagKind::UnknownKey,
+                format!("maintenance: unknown key {key:?}"),
+            );
         }
     }
     match map.get("disk") {
@@ -978,7 +1102,10 @@ fn validate_maintenance(maintenance: &Value, errors: &mut Vec<String>) {
                 ]
                 .contains(&key.as_str())
                 {
-                    errors.push(format!("maintenance.disk: unknown key {key:?}"));
+                    errors.forward(
+                        DiagKind::UnknownKey,
+                        format!("maintenance.disk: unknown key {key:?}"),
+                    );
                 }
             }
             check_schedule(
@@ -1001,7 +1128,10 @@ fn validate_maintenance(maintenance: &Value, errors: &mut Vec<String>) {
         Some(Value::Object(scrub)) => {
             for key in scrub.keys() {
                 if key != "on_calendar" {
-                    errors.push(format!("maintenance.scrub: unknown key {key:?}"));
+                    errors.forward(
+                        DiagKind::UnknownKey,
+                        format!("maintenance.scrub: unknown key {key:?}"),
+                    );
                 }
             }
             check_schedule(
@@ -1016,7 +1146,10 @@ fn validate_maintenance(maintenance: &Value, errors: &mut Vec<String>) {
         Some(Value::Object(backup)) => {
             for key in backup.keys() {
                 if key != "on_calendar" {
-                    errors.push(format!("maintenance.backup: unknown key {key:?}"));
+                    errors.forward(
+                        DiagKind::UnknownKey,
+                        format!("maintenance.backup: unknown key {key:?}"),
+                    );
                 }
             }
             check_schedule(
@@ -1031,7 +1164,10 @@ fn validate_maintenance(maintenance: &Value, errors: &mut Vec<String>) {
         Some(Value::Object(tempmon)) => {
             for key in tempmon.keys() {
                 if !["interval", "drive_warn_c", "cpu_warn_c"].contains(&key.as_str()) {
-                    errors.push(format!("maintenance.tempmon: unknown key {key:?}"));
+                    errors.forward(
+                        DiagKind::UnknownKey,
+                        format!("maintenance.tempmon: unknown key {key:?}"),
+                    );
                 }
             }
             check_duration(
@@ -1057,7 +1193,7 @@ fn validate_maintenance(maintenance: &Value, errors: &mut Vec<String>) {
     }
 }
 
-fn validate_notify(notify: &Value, errors: &mut Vec<String>) {
+fn validate_notify(notify: &Value, errors: &mut Errors) {
     let map = match notify {
         Value::Object(m) => m,
         _ => {
@@ -1081,7 +1217,7 @@ fn validate_notify(notify: &Value, errors: &mut Vec<String>) {
         ]
         .contains(&key.as_str())
         {
-            errors.push(format!("notify: unknown key {key:?}"));
+            errors.forward(DiagKind::UnknownKey, format!("notify: unknown key {key:?}"));
         }
     }
     match map.get("secrets_ref") {
@@ -1172,7 +1308,7 @@ fn validate_notify(notify: &Value, errors: &mut Vec<String>) {
             };
             for k in rm.keys() {
                 if !["source", "severity_min", "severity_max", "channels"].contains(&k.as_str()) {
-                    errors.push(format!("{w}: unknown key {k:?}"));
+                    errors.forward(DiagKind::UnknownKey, format!("{w}: unknown key {k:?}"));
                 }
             }
             if let Some(src) = rm.get("source")
@@ -1201,7 +1337,7 @@ fn validate_notify(notify: &Value, errors: &mut Vec<String>) {
     }
 }
 
-fn validate_prune(prune: &Value, errors: &mut Vec<String>) {
+fn validate_prune(prune: &Value, errors: &mut Errors) {
     let map = match prune {
         Value::Object(m) => m,
         _ => {
@@ -1211,7 +1347,7 @@ fn validate_prune(prune: &Value, errors: &mut Vec<String>) {
     };
     for key in map.keys() {
         if key != "disk_pressure_threshold_percent" {
-            errors.push(format!("prune: unknown key {key:?}"));
+            errors.forward(DiagKind::UnknownKey, format!("prune: unknown key {key:?}"));
         }
     }
     match map.get("disk_pressure_threshold_percent") {
@@ -1229,6 +1365,80 @@ fn validate_prune(prune: &Value, errors: &mut Vec<String>) {
 /// Load YAML with duplicate-key rejection (fail-closed on dup keys).
 /// Duplicate map keys are almost always operator typos; PyYAML would
 /// silently keep the last, so refuse them here.
+/// Strict dead-man heartbeat URL validation (https://host[:port][/path]).
+/// Rejects whitespace/control/query/fragment/credentials and shell-hostile
+/// URL characters; the generated URL is also handed to curl as an argv.
+pub fn validate_healthchecks_url(url: &str) -> Result<(), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "healthchecks_url: must be an https:// URL".to_string())?;
+    if rest.is_empty() || rest.len() > 2048 {
+        return Err("healthchecks_url: must be an https:// URL with a host".to_string());
+    }
+    if rest.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '`'
+                    | '$'
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '\\'
+                    | '@'
+                    | '?'
+                    | '#'
+                    | '['
+                    | ']'
+                    | '!'
+                    | '*'
+                    | ','
+            )
+    }) {
+        return Err(
+            "healthchecks_url: invalid character in URL (query/fragment/credentials/shell chars forbidden)"
+                .to_string(),
+        );
+    }
+    let (host, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, Some(p)),
+        None => (rest, None),
+    };
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return Err("healthchecks_url: invalid/empty host".to_string());
+    }
+    let host_ok = host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':'))
+        && host
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+    if !host_ok {
+        return Err(format!("healthchecks_url: invalid host {host:?}"));
+    }
+    if let Some(p) = path
+        && (p.is_empty()
+            || p.split('/').any(|seg| seg == ".." || seg == ".")
+            || !p
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '/')))
+    {
+        return Err(
+            "healthchecks_url: invalid path (only [A-Za-z0-9._~/-], no traversal)".to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub fn load_yaml_no_dup(text: &str) -> Result<Value, String> {
     super::yaml::load_yaml_no_dup(text)
 }

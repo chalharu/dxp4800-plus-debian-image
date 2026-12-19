@@ -8,6 +8,137 @@ use std::process::{Command, Stdio};
 use dxp4800_queue::server::{Core, serve};
 use dxp4800_queue::{QueueConfig, Spool, SpoolLimits, monotonic_now, wall_now};
 
+fn valid_plugin_image(image: &str) -> bool {
+    let Some((repo, digest)) = image.split_once('@') else {
+        return false;
+    };
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    repo.starts_with("ghcr.io/")
+        && hex.len() == 64
+        && hex.chars().all(|c| c.is_ascii_hexdigit())
+        && hex != "0".repeat(64)
+}
+
+fn valid_channel_secret_path(channel: &str, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/run/dxp4800/secrets/") else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains('/') || rest.contains("..") {
+        return false;
+    }
+    if !rest.ends_with(".env")
+        || !rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return false;
+    }
+    // Each plugin must carry its OWN channel secret file, never the other
+    // channel's envelope or a combined legacy notify.env.
+    rest == format!("notify-{channel}.env")
+}
+
+fn validate_channels_map(
+    text: &str,
+    source: &std::path::Path,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let v: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| format!("channels config {} invalid JSON: {e}", source.display()))?;
+    let map = v
+        .as_object()
+        .ok_or_else(|| format!("channels config {} must be a JSON object", source.display()))?;
+    let mut seen_secrets: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for (channel, raw) in map {
+        if channel.is_empty()
+            || !channel
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            return Err(format!(
+                "channels config {}: invalid channel key {channel:?}",
+                source.display()
+            ));
+        }
+        let spec = raw.as_object().ok_or_else(|| {
+            format!(
+                "channels config {}: channel {channel} entry must be an object",
+                source.display()
+            )
+        })?;
+        if let Some(decl_ch) = spec.get("channel").and_then(|v| v.as_str())
+            && decl_ch != channel
+        {
+            return Err(format!(
+                "channels config {}: channel {channel} contract channel mismatch {decl_ch:?}",
+                source.display()
+            ));
+        }
+        let image = spec.get("image").and_then(|v| v.as_str()).ok_or_else(|| {
+            format!(
+                "channels config {}: channel {channel} image missing",
+                source.display()
+            )
+        })?;
+        if !valid_plugin_image(image) {
+            return Err(format!(
+                "channels config {}: channel {channel} image must be digest-pinned ghcr.io ref (got {image:?})",
+                source.display()
+            ));
+        }
+        let user = spec
+            .get("user")
+            .and_then(|v| v.as_u64())
+            .filter(|u| (1..=u32::MAX as u64).contains(u))
+            .ok_or_else(|| {
+                format!(
+                    "channels config {}: channel {channel} user must be a non-root numeric uid",
+                    source.display()
+                )
+            })?;
+        let _ = user;
+        let secrets = spec
+            .get("secrets_file")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!(
+                    "channels config {}: channel {channel} secrets_file missing",
+                    source.display()
+                )
+            })?;
+        if !valid_channel_secret_path(channel, secrets) {
+            return Err(format!(
+                "channels config {}: channel {channel} secrets_file {secrets:?} must be its own 0600 file /run/dxp4800/secrets/notify-{channel}.env (no foreign/combined secret)",
+                source.display()
+            ));
+        }
+        if let Some(prev) = seen_secrets.insert(secrets.to_string(), channel.clone()) {
+            return Err(format!(
+                "channels config {}: channels {prev} and {channel} share secrets_file {secrets:?}",
+                source.display()
+            ));
+        }
+        let network = spec
+            .get("network")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!(
+                    "channels config {}: channel {channel} network declaration missing",
+                    source.display()
+                )
+            })?;
+        if !["host", "none", "bridge"].contains(&network) {
+            return Err(format!(
+                "channels config {}: channel {channel} network {network:?} unsupported (host|none|bridge)",
+                source.display()
+            ));
+        }
+    }
+    Ok(map.clone())
+}
+
 fn usage() -> ! {
     eprintln!(
         "usage: dxp4800-notify-core [serve|deliver|metrics] [--spool DIR] [--socket PATH] [--routing FILE] [--config FILE] [--uid-sources FILE] [--channel-cmd PATH] [--channel NAME]"
@@ -111,12 +242,27 @@ fn main() {
                     c
                 }
             };
-            let plugin_map: serde_json::Map<String, serde_json::Value> =
-                std::fs::read_to_string(&channels_config)
-                    .ok()
-                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                    .and_then(|v| v.as_object().cloned())
-                    .unwrap_or_default();
+            let plugin_map: serde_json::Map<String, serde_json::Value> = if channel_cmd.is_some() {
+                serde_json::Map::new()
+            } else {
+                match std::fs::read_to_string(&channels_config)
+                    .map_err(|e| {
+                        format!(
+                            "channels config {} unreadable: {e}",
+                            channels_config.display()
+                        )
+                    })
+                    .and_then(|t| validate_channels_map(&t, &channels_config))
+                {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!(
+                            "notify-core: {e} (queue retained; contract-pinned plugin map invalid)"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            };
             let mut any_failed = false;
             for ch in channels {
                 if channel_cmd.is_none() && !plugin_map.contains_key(&ch) {
@@ -173,26 +319,37 @@ fn main() {
                         let user = spec
                             .get("user")
                             .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(65534);
+                            .unwrap_or(0);
                         let secret_file = spec
                             .get("secrets_file")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("");
+                        let network = spec
+                            .get("network")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        if image.is_empty()
+                            || user == 0
+                            || secret_file.is_empty()
+                            || network.is_empty()
+                        {
+                            eprintln!(
+                                "notify-core: channel {ch} plugin map incomplete (queue retained; loud)"
+                            );
+                            any_failed = true;
+                            break;
+                        }
                         let subject = claimed.message.subject.as_str();
                         let body = claimed.message.body.as_str();
                         Command::new(&podman)
-                            // The channel image is a non-root, no-cap, read-only sender that
-                            // needs outbound HTTPS; host networking is the
-                            // declared supported egress mode on this
-                            // netavark-free thin host.
-                            .args(["run", "--rm", "--network", "host", "--cap-drop", "ALL"])
-                            .args([
-                                "--security-opt",
-                                "no-new-privileges",
-                                "--read-only",
-                                "--tmpfs",
-                                "/tmp",
-                            ])
+                            // Start exactly with the contract-declared
+                            // network (host egress for the channel images),
+                            // pinned image only (--pull=never), non-root,
+                            // read-only rootfs, cap-drop ALL, and only its
+                            // own secret file mounted.
+                            .args(["run", "--rm", "--network", network, "--cap-drop", "ALL"])
+                            .args(["--pull=never", "--security-opt", "no-new-privileges"])
+                            .args(["--read-only", "--tmpfs", "/tmp"])
                             .args(["--user", &format!("{user}:{user}")])
                             .args(["-v", &format!("{secret_file}:/run/secrets/channel.env:ro")])
                             .args([

@@ -51,6 +51,10 @@ pub struct Claimed {
     pub channel: String,
     pub attempts: u32,
     pub lease_until: u64,
+    /// Claim epoch (incremented on every successful claim/reclaim). An ack
+    /// or fail carrying a stale epoch is rejected without writing a success
+    /// record, closing the lease-reclaim stale-ack race.
+    pub epoch: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -119,20 +123,27 @@ struct Meta {
     attempts: u32,
     next_attempt: u64,
     lease_until: u64,
+    epoch: u64,
 }
 
 impl Meta {
     fn filename(&self) -> String {
         format!(
-            "{:010}__{}__{}__a{}__n{}__l{}.json",
-            self.created, self.id, self.channel, self.attempts, self.next_attempt, self.lease_until
+            "{:010}__{}__{}__a{}__n{}__l{}__e{}.json",
+            self.created,
+            self.id,
+            self.channel,
+            self.attempts,
+            self.next_attempt,
+            self.lease_until,
+            self.epoch
         )
     }
 
     fn parse(name: &str) -> Option<Self> {
         let stem = name.strip_suffix(".json")?;
         let parts: Vec<&str> = stem.split("__").collect();
-        if parts.len() != 6 {
+        if parts.len() != 6 && parts.len() != 7 {
             return None;
         }
         let created = parts[0].parse().ok()?;
@@ -141,6 +152,10 @@ impl Meta {
         let attempts = parts[3].strip_prefix('a')?.parse().ok()?;
         let next_attempt = parts[4].strip_prefix('n')?.parse().ok()?;
         let lease_until = parts[5].strip_prefix('l')?.parse().ok()?;
+        let epoch = match parts.get(6) {
+            Some(part) => part.strip_prefix('e')?.parse().ok()?,
+            None => 0,
+        };
         Some(Meta {
             created,
             id,
@@ -148,6 +163,7 @@ impl Meta {
             attempts,
             next_attempt,
             lease_until,
+            epoch,
         })
     }
 }
@@ -256,6 +272,15 @@ impl Spool {
             ));
         }
         let full_id = format!("{}--{}", msg.id, channel);
+        // Same-id retries are idempotent while queued/claimed/delivered,
+        // but a resend of an id already dead-lettered must NOT return a
+        // silent successful ack (the notice would be lost): fail loud so
+        // the producer knows the id is permanently poisoned.
+        if self.id_in_dead(&full_id)? {
+            return Err(std::io::Error::other(format!(
+                "message id {full_id} is already dead-lettered; refusing a silent ack (use a new id)"
+            )));
+        }
         if self.id_exists(&full_id)? {
             return Ok((full_id, false));
         }
@@ -270,6 +295,7 @@ impl Spool {
             attempts: 0,
             next_attempt: 0,
             lease_until: 0,
+            epoch: 0,
         };
         let tmp = self.dir("tmp").join(format!(".{}.tmp", meta.filename()));
         let new_path = self.dir("new").join(meta.filename());
@@ -346,6 +372,10 @@ impl Spool {
         }
         out.sort_by_key(|a| a.1.filename());
         out
+    }
+
+    fn id_in_dead(&self, full_id: &str) -> std::io::Result<bool> {
+        Ok(self.walk_files("dead").iter().any(|(_, m)| m.id == full_id))
     }
 
     fn id_exists(&self, full_id: &str) -> std::io::Result<bool> {
@@ -501,8 +531,10 @@ impl Spool {
                 continue;
             }
             let lease_until = now_mono.saturating_add(lease_secs);
+            let claim_epoch = meta.epoch.saturating_add(1);
             let claimed_meta = Meta {
                 lease_until,
+                epoch: claim_epoch,
                 ..meta.clone()
             };
             let dst = self.dir("cur").join(claimed_meta.filename());
@@ -520,15 +552,31 @@ impl Spool {
                 channel: channel.to_string(),
                 attempts: meta.attempts,
                 lease_until,
+                epoch: claim_epoch,
             }));
         }
         Ok(None)
     }
 
+    fn verify_claim_current(&self, claimed: &Claimed, full_id: &str) -> std::io::Result<()> {
+        let current = self.walk_files("cur").into_iter().any(|(path, meta)| {
+            path == claimed.path && meta.id == full_id && meta.epoch == claimed.epoch
+        });
+        if !current || !claimed.path.exists() {
+            return Err(std::io::Error::other(format!(
+                "stale claim token (epoch {}) for {full_id}: lease was reclaimed or a newer claim took ownership; refusing",
+                claimed.epoch
+            )));
+        }
+        Ok(())
+    }
+
     /// Persist the success record (fsynced) BEFORE releasing the claim.
-    /// This is the G2 idempotency guard against lease-expiry redelivery.
+    /// This is the G2 idempotency guard against lease-expiry redelivery and
+    /// the claim-epoch guard against a stale worker's ack.
     pub fn ack(&self, claimed: &Claimed) -> std::io::Result<()> {
         let full_id = format!("{}--{}", claimed.message.id, claimed.channel);
+        self.verify_claim_current(claimed, &full_id)?;
         let rec = serde_json::json!({
             "id": full_id,
             "channel": claimed.channel,
@@ -565,6 +613,8 @@ impl Spool {
         now_mono: u64,
         backoff_secs: u64,
     ) -> std::io::Result<()> {
+        let full_id = format!("{}--{}", claimed.message.id, claimed.channel);
+        self.verify_claim_current(claimed, &full_id)?;
         let meta = Meta::parse(
             claimed
                 .path
@@ -737,6 +787,7 @@ impl Spool {
             attempts: 0,
             next_attempt: 0,
             lease_until: 0,
+            epoch: 0,
         };
         let tmp = self.dir("tmp").join(format!(".{}.tmp", meta.filename()));
         let dst = self.dir("dead").join(meta.filename());

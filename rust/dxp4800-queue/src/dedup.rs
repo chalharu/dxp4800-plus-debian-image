@@ -40,11 +40,25 @@ pub enum DedupDecision {
 }
 
 impl DedupEngine {
-    pub fn load(path: &Path) -> Self {
-        let mut engine: Self = fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+    /// Loud loader: a missing file is a fresh engine, but an unreadable or
+    /// corrupt persisted dedup file fails closed (silently resetting it
+    /// would forget folded counts/windows and re-deliver or suppress).
+    pub fn load_checked(path: &Path) -> Result<Self, String> {
+        let mut engine: Self = match fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| {
+                format!(
+                    "dedup state {} is corrupt: {e} (refusing silent reset; repair or remove explicitly)",
+                    path.display()
+                )
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                return Err(format!(
+                    "dedup state {} unreadable: {e} (refusing silent reset)",
+                    path.display()
+                ));
+            }
+        };
         // Dedup suppression windows are monotonic intervals; on a new boot
         // the old monotonic values are meaningless, so re-arm everything.
         let current = boot_id();
@@ -58,7 +72,11 @@ impl DedupEngine {
             }
             engine.boot_id = Some(current);
         }
-        engine
+        Ok(engine)
+    }
+
+    pub fn load(path: &Path) -> Self {
+        Self::load_checked(path).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Re-arm monotonic windows while preserving folded counters/targets

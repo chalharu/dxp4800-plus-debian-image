@@ -105,8 +105,8 @@ PYEOF
       || fail "uncounted-other: story not mailed for ${_reason}"
   grep -qF "${_reason}" "${CALLS}" \
       || fail "uncounted-other: mail body lacks the fail reason"
-  grep -q "send --subject" "${CALLS}" || fail "uncounted-other: no send verb (enqueue reality)"
-  grep -q -- "--tag gate-watch" "${CALLS}" || fail "uncounted-other: missing gate-watch tag"
+  grep -q -- "--subject" "${CALLS}" || fail "uncounted-other: no subject arg"
+  grep -q -- "--dedup-key gate:" "${CALLS}" || fail "uncounted-other: missing queue dedup key"
   [[ "$(cursor_index)" == "1" ]] \
       || fail "uncounted-other: cursor must advance (got $(cursor_index))"
 done
@@ -153,8 +153,8 @@ grep -q "storage mount failure (uncounted boot" "${CALLS}" \
     || fail "uncounted-mount: story not mailed"
 grep -q "reason: dxp4800-dataset-gate: declared dataset/mountpoint failure: dataset tank/share" "${CALLS}" \
     || fail "uncounted-mount: mail body lacks the fail reason"
-grep -q "send --subject" "${CALLS}" || fail "uncounted-mount: sender not invoked with send verb"
-grep -q -- "--tag gate-watch" "${CALLS}" || fail "uncounted-mount: sender missing gate-watch tag"
+grep -q -- "--subject" "${CALLS}" || fail "uncounted-mount: sender not invoked with queue args"
+grep -q -- "--dedup-key gate:" "${CALLS}" || fail "uncounted-mount: sender missing queue dedup key"
 [[ "$(cursor_index)" == "1" ]] \
     || fail "uncounted-mount: cursor must advance after the mail (got $(cursor_index))"
 
@@ -275,23 +275,11 @@ grep -q "failed boots: 2" "${CALLS}" \
 [[ "$(cursor_index)" == "4" ]] \
     || fail "pre-fail: cursor must reach end after rollback (got $(cursor_index))"
 
-# 7. same-second same-tag enqueues never collide (alpha.15 item-6):
-# five rapid queue-only enqueues must leave five records. The old
-# {time}-{pid}-{tag} id shape let the second os.replace silently
-# overwrite the first — an at-least-once hole in both implementations
-# (the Rust outbox crate carries the same per-process sequence).
-NOTIFY="${DXP4800_NOTIFY_SEND_BIN:-${REPO_ROOT}/rust/target/debug/notify-send}"
-[[ -x "${NOTIFY}" ]] || { echo "GATE-WATCH-FIXTURE FAIL: missing ${NOTIFY} (cargo build -p dxp4800-notify)" >&2; exit 1; }
-OUTBOX="${TMP}/outbox"
-: > "${TMP}/empty-notify.env"
-for _ in 1 2 3 4 5; do
-    "${NOTIFY}" --secrets "${TMP}/empty-notify.env" --outbox "${OUTBOX}" queue --subject "collision probe" --tag t >/dev/null \
-        || fail "enqueue-collision: queue command failed"
-done
-mapfile -t _outbox_json < <(find "${OUTBOX}" -maxdepth 1 -name '*.json' -print 2>/dev/null)
-mapfile -t _outbox_all < <(find "${OUTBOX}" -maxdepth 1 -mindepth 1 -print 2>/dev/null)
-[[ "${#_outbox_json[@]}" == "5" ]] \
-    || fail "enqueue-collision: rapid enqueues collapsed (want 5 records, got ${#_outbox_all[@]})"
+# 7. legacy notify-send route is removed; the queue helper is the sender.
+ENQ="${DXP4800_NOTIFY_ENQUEUE_BIN:-${REPO_ROOT}/rust/target/debug/notify-enqueue}"
+[[ -x "${ENQ}" ]] || { echo "GATE-WATCH-FIXTURE FAIL: missing ${ENQ} (cargo build -p dxp4800-queue)" >&2; exit 1; }
+[[ ! -e "${REPO_ROOT}/site-services/units/notify-flush.service" ]] || fail "legacy notify-flush unit still present"
+[[ ! -e "${REPO_ROOT}/builder/mkosi.skeleton/etc/systemd/system/multi-user.target.wants/notify-flush.service" ]] || fail "legacy notify-flush enablement still present"
 
 # 8. limping-mirror degraded record mails the mirror subject
 # (alpha.15 item-1): on a converged host the degraded story is the

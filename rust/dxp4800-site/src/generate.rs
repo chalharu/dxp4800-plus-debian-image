@@ -1525,7 +1525,10 @@ fn gen_apps_impl(
             Some("plugin") => {
                 // Notification-channel plugin image: invoked by the durable
                 // queue core as a short-lived non-root container, never
-                // auto-started as a long-running service or timer.
+                // auto-started as a long-running service or timer. The
+                // shared channels.json is owned by every plugin app so a
+                // contract failure preserves the old map across generations.
+                owned_paths.push("notify/channels.json".to_string());
             }
             other => {
                 return Err(format!("apps[{name}]: unknown contract model {other:?}"));
@@ -1608,6 +1611,8 @@ pub fn render_all_with_report(data: &Value, user_persist: &str) -> Result<Render
     let (apps_files, mut app_errors) = gen_apps_impl(data, user_persist, true)?;
     let (disc_files, disc_errors) = gen_discovery_report(data)?;
     app_errors.extend(disc_errors);
+    let (plugin_map, plugin_errors) = notify_channel_plugins_report(data);
+    app_errors.extend(plugin_errors.clone());
     let parts: Vec<Result<GenFiles, String>> = vec![
         gen_network(data),
         gen_hostname(data),
@@ -1625,7 +1630,7 @@ pub fn render_all_with_report(data: &Value, user_persist: &str) -> Result<Render
         Ok(disc_files),
         gen_timers(data),
         Ok(apps_files),
-        gen_notify(data, user_persist),
+        gen_notify_with_plugins(data, user_persist, &plugin_map, plugin_errors.is_empty()),
     ];
     for part in parts {
         let part = match part {
@@ -1651,52 +1656,142 @@ pub fn render_all_with_report(data: &Value, user_persist: &str) -> Result<Render
     })
 }
 
-fn notify_channel_plugins(data: &Value) -> Map<String, Value> {
-    let mut plugins = Map::new();
-    let Some(apps) = data.get("apps").and_then(Value::as_array) else {
-        return plugins;
+fn valid_plugin_image(image: &str) -> bool {
+    let Some((repo, digest)) = image.split_once('@') else {
+        return false;
     };
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    repo.starts_with("ghcr.io/")
+        && hex.len() == 64
+        && hex.chars().all(|c| c.is_ascii_hexdigit())
+        && hex != "0".repeat(64)
+}
+
+fn notify_channel_plugins_report(data: &Value) -> (Map<String, Value>, Vec<String>) {
+    let mut plugins = Map::new();
+    let mut errors = Vec::new();
+    let Some(apps) = data.get("apps").and_then(Value::as_array) else {
+        return (plugins, errors);
+    };
+    let store = super::app_contract::ContractStore::default();
     for app in apps {
         if app.get("enabled") != Some(&Value::Bool(true)) {
             continue;
         }
-        let Ok(contract) = contract_for_app(app) else {
+        let Some(name) = app.get("name").and_then(Value::as_str) else {
             continue;
+        };
+        let image = app.get("image").and_then(Value::as_str).unwrap_or("");
+        let contract = match store.resolve_diag(name, image) {
+            Ok(c) => c,
+            Err(e) => {
+                errors.push(format!("app {name}: contract: {}", e.message));
+                continue;
+            }
         };
         if contract.decl.get("model").and_then(Value::as_str) != Some("plugin") {
             continue;
         }
-        let Some(channel) = contract
+        let channel = match contract
             .decl
             .pointer("/plugin/channel")
             .and_then(Value::as_str)
-        else {
-            continue;
+        {
+            Some(c)
+                if !c.is_empty()
+                    && c.chars()
+                        .all(|x| x.is_ascii_lowercase() || x.is_ascii_digit() || x == '-') =>
+            {
+                c.to_string()
+            }
+            _ => {
+                errors.push(format!(
+                    "app {name}: plugin contract has missing/invalid plugin.channel"
+                ));
+                continue;
+            }
         };
-        let Some(image) = app.get("image").and_then(Value::as_str) else {
+        if !valid_plugin_image(image) {
+            errors.push(format!(
+                "app {name}: plugin image must be a digest-pinned ghcr.io ref (got {image:?})"
+            ));
             continue;
+        }
+        let user = match contract.decl.get("user").and_then(Value::as_u64) {
+            Some(u) if (1..=u32::MAX as u64).contains(&u) => u,
+            other => {
+                errors.push(format!(
+                    "app {name}: plugin contract user must be a non-root numeric uid (got {other:?})"
+                ));
+                continue;
+            }
         };
-        let user = contract
-            .decl
-            .get("user")
-            .and_then(Value::as_u64)
-            .unwrap_or(65534);
-        let file = contract
+        let file = match contract
             .decl
             .pointer("/secrets/file")
             .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("notify-{channel}.env"));
+        {
+            Some(f)
+                if !f.is_empty()
+                    && !f.contains('/')
+                    && !f.contains("..")
+                    && f.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) =>
+            {
+                f.to_string()
+            }
+            _ => {
+                errors.push(format!(
+                    "app {name}: plugin contract secrets.file must be a safe basename"
+                ));
+                continue;
+            }
+        };
+        let network = match contract
+            .decl
+            .pointer("/network/default")
+            .and_then(Value::as_str)
+        {
+            Some(net) => {
+                let allowed = contract
+                    .decl
+                    .pointer("/network/allow")
+                    .and_then(Value::as_array)
+                    .map(|l| l.iter().filter_map(Value::as_str).any(|x| x == net))
+                    .unwrap_or(false);
+                if !allowed || !["host", "none", "bridge"].contains(&net) {
+                    errors.push(format!(
+                        "app {name}: plugin network default {net:?} is not declared/allowed by the contract"
+                    ));
+                    continue;
+                }
+                net.to_string()
+            }
+            None => {
+                errors.push(format!(
+                    "app {name}: plugin contract network.default missing"
+                ));
+                continue;
+            }
+        };
         plugins.insert(
-            channel.to_string(),
+            channel.clone(),
             serde_json::json!({
+                "channel": channel,
                 "image": image,
                 "user": user,
                 "secrets_file": format!("/run/dxp4800/secrets/{file}"),
+                "network": network,
             }),
         );
     }
-    plugins
+    (plugins, errors)
+}
+
+fn notify_channel_plugins(data: &Value) -> Map<String, Value> {
+    notify_channel_plugins_report(data).0
 }
 
 fn apply_notify_secret_owners(files: &mut GenFiles, data: &Value) {
@@ -1732,6 +1827,19 @@ fn apply_notify_secret_owners(files: &mut GenFiles, data: &Value) {
 }
 
 pub fn gen_notify(data: &Value, user_persist: &str) -> Result<GenFiles, String> {
+    let (plugins, errors) = notify_channel_plugins_report(data);
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    gen_notify_with_plugins(data, user_persist, &plugins, true)
+}
+
+fn gen_notify_with_plugins(
+    data: &Value,
+    user_persist: &str,
+    plugins: &Map<String, Value>,
+    write_channels: bool,
+) -> Result<GenFiles, String> {
     let sops_path = Path::new(user_persist).join(
         get(get(data, "notify"), "secrets_ref")
             .as_str()
@@ -1755,11 +1863,12 @@ pub fn gen_notify(data: &Value, user_persist: &str) -> Result<GenFiles, String> 
         ("line", &["LINE_CHANNEL_TOKEN", "LINE_NOTIFY_ID"]),
     ];
     let mut out = GenFiles::new();
-    let plugins = notify_channel_plugins(data);
-    if !plugins.is_empty() {
+    if write_channels && !plugins.is_empty() {
         // When contract-pinned channel plugin apps are enabled, the plugin
         // map is the delivery authority: each channel image runs non-root
-        // with only its own mounted secret file and no env override path.
+        // with only its own mounted secret file, its declared network, and
+        // no env override path. On a contract failure the old channels.json
+        // is preserved by generation artifact preservation instead.
         out.insert(
             "notify/channels.json".to_string(),
             (
@@ -2185,9 +2294,7 @@ pub fn gen_deadman(data: &Value) -> Result<GenFiles, String> {
             "healthchecks_url: dead-man endpoint is required (non-empty https:// URL)".to_string(),
         );
     }
-    if !url.starts_with("https://") || url.contains('\n') {
-        return Err("healthchecks_url: must be an https:// URL".to_string());
-    }
+    crate::schema::validate_healthchecks_url(url)?;
     out.insert(
         "deadman/healthchecks-url".to_string(),
         (format!("{url}\n").into_bytes(), 0o644),

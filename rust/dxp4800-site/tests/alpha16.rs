@@ -5,32 +5,49 @@ use dxp4800_site::entry::{
     drain_overrun_steps, drain_steps, render_nft, resolve_drain_policy, single_writer_steps,
 };
 use dxp4800_site::lifecycle::{AppPlan, dataset_mount_map, startup_order};
+use dxp4800_site::lifecycle::{conntrack_reply_sessions, render_probe_script};
 use serde_json::json;
 use std::collections::BTreeMap;
 
+static DATASET_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
-fn single_writer_never_switches_dnat_before_probe_and_rolls_back() {
+fn single_writer_never_switches_dnat_before_direct_probe_and_rolls_back() {
     let ok = single_writer_steps(true);
-    let probe_pos = ok.iter().position(|s| *s == SwitchStep::Probe).unwrap();
-    let dnat_pos = ok
-        .iter()
-        .position(|s| *s == SwitchStep::SwitchDnatNew)
-        .unwrap();
-    let stop_pos = ok.iter().position(|s| *s == SwitchStep::StopOld).unwrap();
-    let start_pos = ok.iter().position(|s| *s == SwitchStep::StartNew).unwrap();
-    assert!(stop_pos < start_pos && start_pos < probe_pos && probe_pos < dnat_pos);
+    let pos = |step: SwitchStep| ok.iter().position(|s| *s == step).unwrap();
+    assert!(pos(SwitchStep::StopOld) < pos(SwitchStep::StartNew));
+    assert!(pos(SwitchStep::StartNew) < pos(SwitchStep::DirectProbe));
+    assert!(pos(SwitchStep::DirectProbe) < pos(SwitchStep::CommitDnat));
+    assert!(pos(SwitchStep::CommitDnat) < pos(SwitchStep::EntryProbe));
+    assert!(pos(SwitchStep::EntryProbe) < pos(SwitchStep::LastGoodFlip));
+    assert!(pos(SwitchStep::LastGoodFlip) < pos(SwitchStep::DrainOldAfterGrace));
+    assert!(pos(SwitchStep::DrainOldAfterGrace) < pos(SwitchStep::Done));
     let fail = single_writer_steps(false);
-    assert!(fail.contains(&SwitchStep::RollbackOld));
-    assert!(!fail.contains(&SwitchStep::SwitchDnatNew));
+    assert!(fail.contains(&SwitchStep::RestoreOld));
+    assert!(fail.contains(&SwitchStep::LoudDegraded));
+    assert!(!fail.contains(&SwitchStep::CommitDnat));
+    assert!(!fail.contains(&SwitchStep::LastGoodFlip));
 }
 
 #[test]
 fn drain_probe_failure_keeps_old_and_success_drains_old() {
     let fail = drain_steps(false);
     assert!(fail.contains(&SwitchStep::KeepOld));
-    assert!(!fail.contains(&SwitchStep::SwitchDnatNew));
+    assert!(!fail.contains(&SwitchStep::CommitDnat));
+    assert!(!fail.contains(&SwitchStep::LastGoodFlip));
     let ok = drain_steps(true);
+    assert!(ok.contains(&SwitchStep::DirectProbe));
+    assert!(
+        ok.iter()
+            .position(|s| *s == SwitchStep::DirectProbe)
+            .unwrap()
+            < ok.iter()
+                .position(|s| *s == SwitchStep::CommitDnat)
+                .unwrap()
+    );
+    assert!(ok.contains(&SwitchStep::EntryProbe));
     assert!(ok.contains(&SwitchStep::DrainOldAfterGrace));
+    assert!(ok.contains(&SwitchStep::Done));
 }
 
 #[test]
@@ -69,16 +86,14 @@ fn entry_nft_exposes_lan_636_and_internal_389_via_vip() {
     assert!(nft.contains("iifname \"dxp4800br0\" ip daddr 10.89.0.10 tcp dport 389"));
     assert!(nft.contains("iifname \"dxp4800br0\" ip daddr 10.89.0.10 tcp dport 636"));
     assert!(!nft.contains("ip daddr 192.0.2.10 tcp dport 389"));
-    // IPv6 LAN addresses get ip6 rules.
+    // IPv6 LAN address with an IPv4 container target is an address-family
+    // mismatch: refuse it loudly instead of emitting a broken ip6 DNAT.
     let nft6 = render_nft(
         std::slice::from_ref(&spec),
         &["192.0.2.10".into(), "2001:db8::10".into()],
-    )
-    .unwrap();
-    assert!(
-        nft6.contains("ip6 daddr 2001:db8::10 tcp dport 636"),
-        "{nft6}"
     );
+    let err = nft6.expect_err("IPv6 LAN target family mismatch must fail closed");
+    assert!(err.contains("address-family mismatch"), "{err}");
     // Empty LAN address list with LAN-scoped ports fails closed instead of
     // producing a zero-rule success.
     let empty = render_nft(&[spec], &[]);
@@ -213,21 +228,25 @@ fn drain_overrun_abort_and_force_are_explicit_and_distinct() {
         assert!(steps.contains(&SwitchStep::DrainOldAfterGrace));
         assert!(!steps.contains(&SwitchStep::ForceStopOld));
     }
-    // Abort overrun: roll DNAT back, keep old, degraded loud.
+    // Abort overrun: roll DNAT back, stop new, restore old reachability,
+    // degraded loud.
     let abort = drain_overrun_steps(true, false, "abort");
     assert!(abort.contains(&SwitchStep::RollbackDnatOld));
-    assert!(abort.contains(&SwitchStep::KeepOld));
+    assert!(abort.contains(&SwitchStep::StopNewOnFailure));
+    assert!(abort.contains(&SwitchStep::RestoreOld));
     assert!(abort.contains(&SwitchStep::LoudDegraded));
     assert!(!abort.contains(&SwitchStep::ForceStopOld));
+    assert!(!abort.contains(&SwitchStep::Done));
     // Force overrun: stop old and loudly record the session cut.
     let force = drain_overrun_steps(true, false, "force");
     assert!(force.contains(&SwitchStep::ForceStopOld));
     assert!(force.contains(&SwitchStep::LoudSessionCut));
     assert!(!force.contains(&SwitchStep::DrainOldAfterGrace));
-    // Probe failure never switches DNAT regardless of policy.
+    // Direct-probe failure never switches DNAT regardless of policy.
     for policy in ["abort", "force"] {
         let bad = drain_overrun_steps(false, false, policy);
-        assert!(!bad.contains(&SwitchStep::SwitchDnatNew));
+        assert!(!bad.contains(&SwitchStep::CommitDnat));
+        assert!(!bad.contains(&SwitchStep::LastGoodFlip));
         assert!(bad.contains(&SwitchStep::KeepOld));
     }
 }
@@ -259,11 +278,29 @@ fn drain_policy_contract_range_and_force_only_when_declared() {
     // Without a contract drain block, site override is rejected.
     let none = json!({"entry": {}});
     assert!(resolve_drain_policy("demo", &none, Some(&json!({"grace_secs": 10}))).is_err());
-    // Default policy is abort.
-    assert_eq!(
-        resolve_drain_policy("demo", &none, None).unwrap().overrun,
-        "abort"
-    );
+    // Default policy is abort with conntrack reply-tuple detection.
+    let dflt = resolve_drain_policy("demo", &none, None).unwrap();
+    assert_eq!(dflt.overrun, "abort");
+    assert_eq!(dflt.detect, "conntrack-reply");
+    // Contract-declared app-layer override requires its session command.
+    let app_layer = json!({"entry": {"drain": {
+        "grace_secs": 10, "max_grace_secs": 60,
+        "overrun": "abort", "overrun_allowed": ["abort"],
+        "detect": "app-layer", "app_session_command": "wc -l < /tmp/sessions"
+    }}});
+    let p4 = resolve_drain_policy("demo", &app_layer, None).unwrap();
+    assert_eq!(p4.detect, "app-layer");
+    assert!(p4.app_session_command.is_some());
+    let bad_layer = json!({"entry": {"drain": {
+        "grace_secs": 10, "max_grace_secs": 60,
+        "overrun": "abort", "overrun_allowed": ["abort"], "detect": "app-layer"
+    }}});
+    assert!(resolve_drain_policy("demo", &bad_layer, None).is_err());
+    let bad_detect = json!({"entry": {"drain": {
+        "grace_secs": 10, "max_grace_secs": 60,
+        "overrun": "abort", "overrun_allowed": ["abort"], "detect": "original-dst"
+    }}});
+    assert!(resolve_drain_policy("demo", &bad_detect, None).is_err());
 }
 
 #[test]
@@ -595,6 +632,7 @@ fn destructive_adoption_requires_double_key_and_disappeared_dataset_destroys() {
 
 #[test]
 fn datasets_apply_consumes_approval_only_after_destroy_and_clears_stale_held() {
+    let _env_guard = DATASET_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use dxp4800_site::converge::Paths;
     use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!(
@@ -698,7 +736,7 @@ exit 0
     );
     let log_text = std::fs::read_to_string(&log).unwrap();
     assert!(
-        log_text.lines().any(|l| l == "destroy tank/old"),
+        log_text.lines().any(|l| l == "destroy -r tank/old"),
         "approved disappeared dataset must actually call zfs destroy: {log_text}"
     );
     let held_state: serde_json::Value =
@@ -715,6 +753,249 @@ exit 0
     assert!(cleared.is_empty());
     assert!(!state.join("datasets-held.json").exists());
     assert!(!receipt.contains_key("datasets_held"));
+    unsafe {
+        std::env::remove_var("DXP4800_ZFS_BIN");
+        std::env::remove_var("DXP4800_ZPOOL_BIN");
+        std::env::remove_var("DXP4800_ENFORCE_LIFECYCLE");
+        std::env::remove_var("DXP4800_ALLOW_ENV");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn conntrack_drain_uses_reply_src_not_original_dst() {
+    let old = "10.89.7.10";
+    // Original destination equals old IP but the reply source is a different
+    // address: this must NOT count as an old-generation session.
+    let original_dst_only = "ipv4 2 tcp 6 300 ESTABLISHED src=203.0.113.5 dst=10.89.7.10 sport=55000 dport=22 src=198.51.100.9 dst=203.0.113.5 sport=22 dport=55000 [ASSURED] mark=0 zone=0 use=2\n";
+    assert_eq!(conntrack_reply_sessions(original_dst_only, old), 0);
+    // Reply tuple src == old container IP reveals a live old-generation session.
+    let reply_old = "ipv4 2 tcp 6 300 ESTABLISHED src=203.0.113.5 dst=203.0.113.12 sport=55000 dport=445 src=10.89.7.10 dst=203.0.113.5 sport=445 dport=55000 [ASSURED] mark=0 zone=0 use=2\n";
+    assert_eq!(conntrack_reply_sessions(reply_old, old), 1);
+    let both = format!("{original_dst_only}{reply_old}");
+    assert_eq!(conntrack_reply_sessions(&both, old), 1);
+}
+
+#[test]
+fn probe_templates_render_samba_and_heimdal_without_mangling() {
+    let samba = dxp4800_site::app_contract::load_declaration("samba").unwrap();
+    let params: BTreeMap<String, serde_json::Value> =
+        dxp4800_site::app_contract::site_defaults_from_contract(&samba)
+            .into_iter()
+            .collect();
+    let script = render_probe_script(&samba, &params, "203.0.113.12", 445, "command").unwrap();
+    assert!(
+        !script.contains("$kdc.home.arpa"),
+        "shell-parameter placeholder was mangled: {script}"
+    );
+    assert!(
+        script.contains("kdc = kdc.home.arpa:88"),
+        "samba probe lacks resolved KDC line: {script}"
+    );
+    assert!(
+        !script.contains("<<<"),
+        "samba probe must be POSIX sh compatible: {script}"
+    );
+    // Render the Heimdal probe through the same path and verify single braces.
+    let heimdal = dxp4800_site::app_contract::load_declaration("heimdal").unwrap();
+    let hparams: BTreeMap<String, serde_json::Value> =
+        dxp4800_site::app_contract::site_defaults_from_contract(&heimdal)
+            .into_iter()
+            .collect();
+    let hscript = render_probe_script(&heimdal, &hparams, "10.89.0.20", 88, "command").unwrap();
+    assert!(
+        hscript.contains("= { kdc = %s:%s }") && hscript.contains("'10.89.0.20' '88'"),
+        "heimdal probe krb5.conf printf template/args wrong: {hscript}"
+    );
+    assert!(!hscript.contains("{{"), "double braces remain: {hscript}");
+}
+
+#[test]
+fn drain_app_layer_contract_override_is_declared_and_validated() {
+    let decl = json!({"entry": {"drain": {
+        "grace_secs": 5, "max_grace_secs": 30,
+        "overrun": "abort", "overrun_allowed": ["abort"],
+        "detect": "app-layer", "app_session_command": "printf '1\\n'"
+    }}});
+    let p = resolve_drain_policy("demo", &decl, None).unwrap();
+    assert_eq!(p.detect, "app-layer");
+    assert_eq!(p.app_session_command.as_deref(), Some("printf '1\\n'"));
+}
+
+#[test]
+fn deadman_url_validation_rejects_shell_hostile_and_graphql_like_urls() {
+    use dxp4800_site::schema::validate_healthchecks_url;
+    assert!(
+        validate_healthchecks_url("https://hc-ping.com/00000000-0000-0000-0000-000000000000")
+            .is_ok()
+    );
+    for bad in [
+        "http://hc-ping.com/uuid",
+        "https://hc-ping.com/uuid?x=1",
+        "https://user:pass@hc-ping.com/uuid",
+        "https://hc-ping.com/uuid;rm -rf /",
+        "https://hc-ping.com/uuid\nhttps://evil",
+        "https://",
+        "https:///path",
+        "https://hc-ping.com/../other",
+    ] {
+        assert!(
+            validate_healthchecks_url(bad).is_err(),
+            "dead-man URL accepted: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn datasets_destroy_handles_parent_child_and_snapshots_and_keeps_approval_on_spawn_failure() {
+    let _env_guard = DATASET_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use dxp4800_site::converge::Paths;
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!(
+        "dxp4800-datasets-tree-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let user = root.join("user");
+    let state = root.join("state");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let log = root.join("zfs.log");
+    let zfs = root.join("zfs-stub");
+    let counter = root.join("keystatus-count");
+    std::fs::write(
+        &zfs,
+        format!(
+            r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> "{log}"
+if [[ "$1" == list ]]; then
+    printf 'tank/old 101\ntank/old/child 202\n'
+elif [[ "$1" == get ]]; then
+    if [[ " $* " == *" com.dxp4800:managed "* ]]; then
+        printf 'tank/old 1 local\ntank/old/child 1 local\n'
+    elif [[ "$*" == *" keystatus"* ]]; then
+        n=0; [[ -f "{count}" ]] && n="$(cat "{count}")"
+        n=$((n+1)); echo "$n" > "{count}"
+        if (( n >= 2 )); then rm -f "$0"; fi
+    fi
+fi
+exit 0
+"#,
+            log = log.display(),
+            count = counter.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&zfs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let zpool = root.join("zpool-stub");
+    std::fs::write(&zpool, "#!/usr/bin/env bash\necho ONLINE\n").unwrap();
+    std::fs::set_permissions(&zpool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let paths = Paths {
+        user_persist: user.clone(),
+        system_persist: root.join("system"),
+        state_dir: state.clone(),
+        run_dir: root.join("run"),
+        version_file: root.join("version"),
+        update_sh: String::new(),
+        podman: String::new(),
+        systemctl: String::new(),
+        timedatectl: String::new(),
+        early_config: String::new(),
+        release_base: String::new(),
+        running_override: None,
+        notify_override: None,
+        no_reboot: false,
+        notify_send: String::new(),
+    };
+    unsafe {
+        std::env::set_var("DXP4800_ALLOW_ENV", "1");
+        std::env::set_var("DXP4800_ENFORCE_LIFECYCLE", "1");
+        std::env::set_var("DXP4800_ZFS_BIN", &zfs);
+        std::env::set_var("DXP4800_ZPOOL_BIN", &zpool);
+    }
+    std::fs::write(user.join("datasets.yaml"), "pool: tank\n").unwrap();
+    let mut receipt = serde_json::Map::new();
+    let held = dxp4800_site::datasets::converge_datasets(&paths, &user, "sha-tree", &mut receipt)
+        .expect("plan-only run");
+    assert_eq!(
+        held.len(),
+        2,
+        "parent+child disappeared must both be held: {held:?}"
+    );
+    let plan: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("datasets-plan.json")).unwrap())
+            .unwrap();
+    let approval = state.join("datasets-approval.json");
+    std::fs::write(
+        &approval,
+        serde_json::json!({
+            "declaration_sha": "sha-tree",
+            "plan_digest": plan["digest"].as_str().unwrap(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // The zfs stub deletes itself after the fresh read (second keystatus):
+    // the destroy spawn must fail loudly and NOT consume the approval.
+    let err = dxp4800_site::datasets::converge_datasets(&paths, &user, "sha-tree", &mut receipt)
+        .expect_err("zfs spawn failure during apply must be loud");
+    assert!(
+        err.contains("cannot run"),
+        "spawn error not surfaced: {err}"
+    );
+    assert!(
+        approval.is_file(),
+        "spawn failure must keep the one-shot approval"
+    );
+    // Recreate stub; approved apply destroys child before parent with -r.
+    std::fs::write(
+        &zfs,
+        format!(
+            r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> "{log}"
+if [[ "$1" == list ]]; then
+    printf 'tank/old 101\ntank/old/child 202\n'
+elif [[ "$1" == get ]]; then
+    if [[ " $* " == *" com.dxp4800:managed "* ]]; then
+        printf 'tank/old 1 local\ntank/old/child 1 local\n'
+    fi
+fi
+exit 0
+"#,
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&zfs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&log, "").unwrap();
+    let held2 = dxp4800_site::datasets::converge_datasets(&paths, &user, "sha-tree", &mut receipt)
+        .expect("approved tree destroy applies");
+    assert!(held2.is_empty(), "{held2:?}");
+    assert!(
+        !approval.exists(),
+        "approval consumed after whole plan succeeds"
+    );
+    let lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let child = lines
+        .iter()
+        .position(|l| l == "destroy -r tank/old/child")
+        .expect("child destroy");
+    let parent = lines
+        .iter()
+        .position(|l| l == "destroy -r tank/old")
+        .expect("parent destroy");
+    assert!(
+        child < parent,
+        "child must be destroyed before parent: {lines:?}"
+    );
     unsafe {
         std::env::remove_var("DXP4800_ZFS_BIN");
         std::env::remove_var("DXP4800_ZPOOL_BIN");

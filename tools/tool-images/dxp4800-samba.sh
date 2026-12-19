@@ -1142,6 +1142,14 @@ smoke() {
         -c "put ${tmp}/probe probe.txt; get probe.txt ${tmp}/probe.out" >"${tmp}/smb-rw.out" 2>&1 \
         || { cat "${tmp}/smb-rw.out" >&2; die "smoke: Kerberos share write/read failed"; }
     cmp -s "${tmp}/probe" "${tmp}/probe.out" || die "smoke: share read-back differs"
+    # Explicit three-point authentication E2E on real built images:
+    # 1) LDAP ldaps reader bind (demand-verified CA/chain), 2) kinit TGT
+    # above, 3) Kerberos SMB login/write/read above.
+    if ! LDAPCONF="${LDAP_CONF}" timeout -k 5 20 ldapwhoami -x \
+        -D "${READER_DN}" -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" >/dev/null 2>&1; then
+        die "smoke: ldaps reader bind failed (auth three-point point 1)"
+    fi
+    log "smoke: auth three-point E2E OK (ldaps bind + kinit TGT + Kerberos SMB login/write/read)"
 
     if timeout -k 5 20 smbclient -p "${SMB_PORT}" -s "${SMB_CONF}" -U "SMOKE\\smokeuser%${pass}" "//${fqdn}/smoke" -c 'ls' >"${tmp}/ntlm.out" 2>&1; then
         die "smoke: NTLM session SUCCEEDED although ntlm auth = disabled"

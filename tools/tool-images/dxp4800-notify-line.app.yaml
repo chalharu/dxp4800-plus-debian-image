@@ -13,8 +13,8 @@ plugin:
 user: 1741
 capabilities_max: []
 network:
-  allow: [none]
-  default: none
+  allow: [host]
+  default: host
 devices:
   patterns: []
 volumes: []

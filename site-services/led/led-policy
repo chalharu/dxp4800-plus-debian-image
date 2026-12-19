@@ -221,8 +221,12 @@ fi
 # Distinguish absent hardware (QEMU: no LED class at all under this
 # root) from a partial/misbound controller (some LEDs exist, expected
 # sysfs attributes missing => loud failure, never silent success).
-led_dirs="$({ find "${LED_SYSFS}" -maxdepth 1 -mindepth 1 -type d 2>/dev/null || true; } | grep -c . || true)"
-led_attrs="$(find "${LED_SYSFS}" -maxdepth 2 \( -name brightness -o -name color -o -name blink_type \) 2>/dev/null | grep -c . || true)"
+# Real /sys/class/leds entries are symlinks to device dirs: count any
+# child entry (including symlinks) as present hardware, and follow
+# symlinks when finding the attributes so a real controller can never be
+# mistaken for absent QEMU hardware (no silent bypass).
+led_dirs="$({ find "${LED_SYSFS}" -maxdepth 1 -mindepth 1 2>/dev/null || true; } | grep -c . || true)"
+led_attrs="$(find -L "${LED_SYSFS}" -maxdepth 2 \( -name brightness -o -name color -o -name blink_type \) 2>/dev/null | grep -c . || true)"
 if (( led_dirs == 0 )); then
     echo "led: no LED device under ${LED_SYSFS} (QEMU?) — recording map only"
     printf '%s\n' "${new_map}" > "${STATE_FILE}"

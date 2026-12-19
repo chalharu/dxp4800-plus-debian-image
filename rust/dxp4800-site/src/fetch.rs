@@ -545,12 +545,16 @@ pub fn snapshot_incomplete(user_persist: &Path, manifest_file: &Path) -> bool {
     false
 }
 
-pub fn write_manifest(manifest_file: &Path, placed: &[String], user_persist: &Path) {
+pub fn write_manifest(
+    manifest_file: &Path,
+    placed: &[String],
+    user_persist: &Path,
+) -> Result<(), String> {
     let mut files = BTreeMap::new();
     for rel in placed {
-        if let Some(digest) = file_sha256(&user_persist.join(rel)) {
-            files.insert(rel.clone(), digest);
-        }
+        let digest = file_sha256(&user_persist.join(rel))
+            .ok_or_else(|| format!("installed file {rel} unreadable for manifest"))?;
+        files.insert(rel.clone(), digest);
     }
     let mut map = serde_json::Map::new();
     map.insert(
@@ -562,15 +566,30 @@ pub fn write_manifest(manifest_file: &Path, placed: &[String], user_persist: &Pa
                 .collect(),
         ),
     );
-    if dxp4800_core::fsync_write(
-        manifest_file,
+    let face = manifest_file
+        .parent()
+        .ok_or_else(|| format!("manifest path {} has no parent", manifest_file.display()))?;
+    let parent = face;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("manifest parent {} create failed: {e}", parent.display()))?;
+    let tmp = manifest_file.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = dxp4800_core::fsync_write(
+        &tmp,
         dxp4800_core::json_sorted_string(&Value::Object(map)).as_bytes(),
         0o644,
-    )
-    .is_err()
-    {
-        let _ = std::fs::remove_file(manifest_file.with_extension("tmp"));
+    ) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("manifest write failed: {e}"));
     }
+    std::fs::rename(&tmp, manifest_file).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("manifest rename failed: {e}")
+    })?;
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 pub fn prune_snapshot_gone(user_persist: &Path, manifest_file: &Path, placed: &BTreeSet<String>) {
@@ -880,39 +899,20 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
         if placed.iter().any(|r| r == "site.yaml") {
             ordered.push("site.yaml".to_string());
         }
-        for rel in &ordered {
-            let dest = user_persist.join(rel);
-            if let Some(dir) = dest.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if std::fs::rename(staging.join(rel), &dest).is_err() {
-                err(&format!("install failed for {rel} (nothing changed)"));
-                return 1;
-            }
-        }
         let placed_set: std::collections::BTreeSet<String> = placed.into_iter().collect();
-        prune_snapshot_gone(user_persist, &manifest_file, &placed_set);
-        write_manifest(
-            &manifest_file,
-            &placed_set.into_iter().collect::<Vec<_>>(),
+        let backup_root = tmpdir.join("backup");
+        if let Err(e) = install_snapshot_transaction(
+            &staging,
             user_persist,
-        );
-        if let Ok(dir) = std::fs::File::open(user_persist) {
-            let _ = dir.sync_all();
-        }
-        let tmp_sha = user_persist.join(".site-sha.tmp");
-        if let Err(e) = std::fs::write(&tmp_sha, format!("{sha}\n")) {
+            &ordered,
+            &manifest_file,
+            &placed_set,
+            &backup_root,
+            &sha,
+            &sha_file,
+        ) {
             err(&format!(
-                ".site-sha write failed: {e} (snapshot installed, marker not advanced; next fetch re-verifies)"
-            ));
-            return 1;
-        }
-        if let Ok(fh) = std::fs::File::open(&tmp_sha) {
-            let _ = fh.sync_all();
-        }
-        if let Err(e) = std::fs::rename(&tmp_sha, &sha_file) {
-            err(&format!(
-                ".site-sha rename failed: {e} (snapshot installed, marker not advanced)"
+                "install failed: {e} (transaction rolled back; live snapshot unchanged)"
             ));
             return 1;
         }
@@ -925,6 +925,185 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
     })();
     let _ = std::fs::remove_dir_all(&tmpdir);
     code
+}
+
+fn backup_path(backup_root: &Path, rel: &str) -> PathBuf {
+    backup_root.join(rel)
+}
+
+fn move_existing_to_backup(
+    dest_root: &Path,
+    backup_root: &Path,
+    rel: &str,
+) -> Result<bool, String> {
+    let dest = dest_root.join(rel);
+    if std::fs::symlink_metadata(&dest).is_err() {
+        return Ok(false);
+    }
+    let backup = backup_path(backup_root, rel);
+    if let Some(parent) = backup.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("backup dir for {rel} failed: {e}"))?;
+    }
+    std::fs::rename(&dest, &backup).map_err(|e| format!("backup of {rel} failed: {e}"))?;
+    Ok(true)
+}
+
+fn restore_from_backup(dest_root: &Path, backup_root: &Path, rel: &str) -> Result<(), String> {
+    let backup = backup_path(backup_root, rel);
+    let dest = dest_root.join(rel);
+    if std::fs::symlink_metadata(&backup).is_err() {
+        // No prior file: remove whatever the failed transaction put there.
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            let _ = std::fs::remove_file(&dest);
+        }
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("restore dir for {rel} failed: {e}"))?;
+    }
+    if std::fs::symlink_metadata(&dest).is_ok() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    std::fs::rename(&backup, &dest).map_err(|e| format!("restore of {rel} failed: {e}"))?;
+    Ok(())
+}
+
+/// Install a staged snapshot transactionally: back up every replaced or
+/// pruned live file, replace all files, persist manifest + .site-sha, and
+/// restore the complete previous snapshot on ANY failure (no partial
+/// apply). Manifest and `.site-sha` advance only after every file moved.
+#[allow(clippy::too_many_arguments)]
+fn install_snapshot_transaction(
+    staging: &Path,
+    user_persist: &Path,
+    ordered: &[String],
+    manifest_file: &Path,
+    placed_set: &std::collections::BTreeSet<String>,
+    backup_root: &Path,
+    sha: &str,
+    sha_file: &Path,
+) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(backup_root);
+    std::fs::create_dir_all(backup_root).map_err(|e| format!("backup root create failed: {e}"))?;
+    let old_manifest_files = read_manifest(manifest_file);
+    let mut installed: Vec<String> = Vec::new();
+    let mut pruned: Vec<String> = Vec::new();
+    let rollback = |installed: &[String], pruned: &[String]| -> Result<(), String> {
+        let mut errs = Vec::new();
+        for rel in installed.iter().rev() {
+            if let Err(e) = restore_from_backup(user_persist, backup_root, rel) {
+                errs.push(e);
+            }
+        }
+        for rel in pruned.iter().rev() {
+            if let Err(e) = restore_from_backup(user_persist, backup_root, rel) {
+                errs.push(e);
+            }
+        }
+        if let Some(name) = manifest_file.file_name().and_then(|n| n.to_str())
+            && let Err(e) = restore_from_backup(
+                manifest_file.parent().unwrap_or(user_persist),
+                backup_root,
+                name,
+            )
+        {
+            errs.push(e);
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
+    };
+    // Back up the old manifest (if any) under a relative key distinct from
+    // snapshot files.
+    if manifest_file.exists() {
+        let mname = manifest_file
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let b = backup_path(backup_root, &mname);
+        if let Some(parent) = b.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("manifest backup dir failed: {e}"))?;
+        }
+        std::fs::rename(manifest_file, &b).map_err(|e| format!("manifest backup failed: {e}"))?;
+    }
+    let fail = |msg: String, installed: &[String], pruned: &[String]| -> Result<(), String> {
+        let rb = rollback(installed, pruned);
+        Err(match rb {
+            Ok(()) => msg,
+            Err(re) => format!("{msg}; rollback also failed: {re}"),
+        })
+    };
+    for rel in ordered {
+        let dest = user_persist.join(rel);
+        if let Some(dir) = dest.parent()
+            && let Err(e) = std::fs::create_dir_all(dir)
+        {
+            return fail(
+                format!("install parent for {rel} failed: {e}"),
+                &installed,
+                &pruned,
+            );
+        }
+        if let Err(e) = move_existing_to_backup(user_persist, backup_root, rel) {
+            return fail(e, &installed, &pruned);
+        }
+        if let Err(e) = std::fs::rename(staging.join(rel), &dest) {
+            let _ = restore_from_backup(user_persist, backup_root, rel);
+            return fail(
+                format!("install failed for {rel}: {e}"),
+                &installed,
+                &pruned,
+            );
+        }
+        installed.push(rel.clone());
+    }
+    // Prune repo-deleted allowlisted files from the old manifest, with
+    // backups so a later failure restores them.
+    for rel in old_manifest_files.keys() {
+        if placed_set.contains(rel.as_str()) {
+            continue;
+        }
+        if allowed_member(&format!("x/{rel}")).is_none() || rel == "site.yaml" {
+            continue;
+        }
+        let dest = user_persist.join(rel);
+        if std::fs::symlink_metadata(&dest).is_err() {
+            continue;
+        }
+        if let Err(e) = move_existing_to_backup(user_persist, backup_root, rel) {
+            return fail(e, &installed, &pruned);
+        }
+        pruned.push(rel.clone());
+        log(&format!("removed repo-deleted file: {rel}"));
+    }
+    let placed_vec: Vec<String> = placed_set.iter().cloned().collect();
+    if let Err(e) = write_manifest(manifest_file, &placed_vec, user_persist) {
+        return fail(e, &installed, &pruned);
+    }
+    if let Ok(dir) = std::fs::File::open(user_persist) {
+        let _ = dir.sync_all();
+    }
+    let tmp_sha = user_persist.join(".site-sha.tmp");
+    let sha_res = (|| -> Result<(), String> {
+        std::fs::write(&tmp_sha, format!("{sha}\n"))
+            .map_err(|e| format!(".site-sha write failed: {e}"))?;
+        if let Ok(fh) = std::fs::File::open(&tmp_sha) {
+            let _ = fh.sync_all();
+        }
+        std::fs::rename(&tmp_sha, sha_file).map_err(|e| format!(".site-sha rename failed: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = sha_res {
+        let _ = std::fs::remove_file(&tmp_sha);
+        // rollback restores files + old manifest from backup.
+        return fail(e, &installed, &pruned);
+    }
+    Ok(())
 }
 
 fn tempfile_dir(parent: &Path) -> Option<PathBuf> {
@@ -978,23 +1157,7 @@ fn fetch_notify(subject: &str, body: &str, event_key: &str, severity: u8) {
             }
         }
     }
-    let sender = "/usr/libexec/dxp4800/notify-send";
-    if !Path::new(sender).is_file() {
-        return;
-    }
-    use std::io::Write as _;
-    let mut child = match std::process::Command::new(sender)
-        .args(["send", "--subject", subject])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    if let Some(stdin) = child.stdin.as_mut() {
-        let _ = stdin.write_all(body.as_bytes());
-    }
-    let _ = child.wait();
+    err(
+        "notify-enqueue helper missing; notification queue unavailable (no legacy notify-send fallback)",
+    );
 }

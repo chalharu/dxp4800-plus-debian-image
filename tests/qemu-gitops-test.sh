@@ -577,6 +577,46 @@ chmod +x "${WORK}/stubs"/podman "${WORK}/stubs/systemctl" "${WORK}/stubs/podman-
 "${SUDO[@]}" mkdir -p "${PPERSIST}/test-stubs/contracts"
 "${SUDO[@]}" cp "${REPO_ROOT}"/tools/tool-images/dxp4800-*.app.yaml "${PPERSIST}/test-stubs/contracts/"
 "${SUDO[@]}" cp "${REPO_ROOT}/tools/tool-images/shares.conf.tmpl" "${PPERSIST}/test-stubs/contracts/"
+# Test-only bridge entry contract for the generation-switch DNAT readback
+# (the shipped service apps require full identity/dataset state or are
+# host-network). Only the container runtime is stubbed; converge/lifecycle
+# and nft are production code on the booted image.
+"${SUDO[@]}" tee "${PPERSIST}/test-stubs/contracts/dxp4800-qswitch.app.yaml" >/dev/null <<'QSWITCH_EOF'
+contract_schema: 1
+app: qswitch
+version: 0.1.0-p0
+image: ghcr.io/chalharu/dxp4800-qswitch:0.1.0-p0
+containerfile: dxp4800-qswitch.Containerfile
+base_pin: base.pin
+model: service
+user: 1000
+capabilities_max: []
+network: {allow: [bridge], default: bridge}
+devices: {patterns: []}
+volumes: []
+ports: []
+params: []
+smoke: {run: --version, expect: qswitch}
+healthcheck: none
+privileges: []
+scan_waivers: []
+exec: /bin/true
+entry:
+  vip: 10.89.0.99
+  ip_octet: 99
+  switch: drain
+  drain:
+    grace_secs: 0
+    max_grace_secs: 0
+    overrun: abort
+    overrun_allowed: [abort]
+  ports:
+    - {proto: tcp, port: 1234, scope: internal}
+  probe:
+    kind: command
+    port: 1234
+    command: 'test "{host}" != ""'
+QSWITCH_EOF
 "${SUDO[@]}" chmod 644 "${PPERSIST}"/test-stubs/contracts/*
 "${SUDO[@]}" mkdir -p "${PPERSIST}/test-stubs/containers"
 "${SUDO[@]}" mkdir -p "${PPERSIST}/test-stubs"
@@ -992,6 +1032,7 @@ ssh_root "rm -f /persist/dxp4800-converge/apps.json"
 EDITED_YAML="$(ssh_root "cat /persist/user-persist/site.yaml" | python3 -c "import sys, yaml
 doc = yaml.safe_load(sys.stdin)
 doc['apps'].append({'name': 'iscsi', 'image': 'ghcr.io/chalharu/dxp4800-iscsi@sha256:' + 'e' * 64, 'enabled': True, 'secrets_ref': 'secrets/iscsi.sops.yaml'})
+doc['apps'].append({'name': 'qswitch', 'image': 'ghcr.io/chalharu/dxp4800-qswitch@sha256:' + '9' * 64, 'enabled': True})
 sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
     || { echo "FAIL: scenario 2b — cannot enable iscsi" >&2; exit 1; }
 printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >/dev/null" \
@@ -1066,6 +1107,86 @@ ssh_root "systemctl is-active ${ISCSI_UNIT} >/dev/null" \
     || { echo "FAIL: scenario 2b — iscsi not active after first converge" >&2;
          ssh_root "systemctl status ${ISCSI_UNIT} --no-pager" >&2 || true; exit 1; }
 echo "PASS: scenario 2b — iscsi enabled + active via real systemd (apps.json absent)"
+QSWITCH_UNIT="$(app_unit qswitch)" || { echo "FAIL: scenario 2b — qswitch unit missing" >&2; exit 1; }
+QSWITCH_QUADLET="/persist/system-persist/current/quadlets/${QSWITCH_UNIT%.service}.container"
+ssh_root "systemctl is-active --quiet ${QSWITCH_UNIT}" \
+    || { echo "FAIL: scenario 2b — qswitch not active after first converge" >&2; exit 1; }
+# Blue/green generation switch readback on the booted image (alpha.16
+# third-review semantics): first generation's entry DNAT targets its
+# container IP, no probe/shadow table exists, and the generation-switch
+# receipt records direct-probe -> single commit -> entry-probe ->
+# last-good ordering, with the old unit stopped only after the switch.
+QSWITCH_IP="$(ssh_root "sed -n 's/^Network=dxp4800-net:ip=//p' ${QSWITCH_QUADLET}" 2>/dev/null | head -n 1 | tr -d '\r\n')"
+[[ -n "${QSWITCH_IP}" ]] || { echo "FAIL: scenario 2b-switch — qswitch quadlet has no container IP" >&2; exit 1; }
+ssh_root "nft list table inet dxp4800_entry" > /tmp/scen2b-nft1.log 2>/dev/null \
+    || { echo "FAIL: scenario 2b-switch — entry nft table unreadable (real nft readback failed)" >&2; exit 1; }
+grep -q "dnat to ${QSWITCH_IP}:" /tmp/scen2b-nft1.log \
+    || { echo "FAIL: scenario 2b-switch — entry DNAT table does not target qswitch IP ${QSWITCH_IP}" >&2; cat /tmp/scen2b-nft1.log >&2; exit 1; }
+if ssh_root "nft list table inet dxp4800_entry_probe" >/dev/null 2>&1; then
+    echo "FAIL: scenario 2b-switch — shadow/probe nft table exists (two-stage semantics violated)" >&2; exit 1
+fi
+# Ensure the default conntrack reply-tuple detector has a readable table
+# on the booted image (module load never masks a missing/unreadable file:
+# converge itself still fails loud if /proc/net/nf_conntrack is absent).
+ssh_root "modprobe nf_conntrack >/dev/null 2>&1 || true"
+BASE_2B_SWITCH="/tmp/scen2b-switch-receipts-before.log"
+capture_receipt_baseline "${BASE_2B_SWITCH}" || exit 1
+NEW_QSWITCH_DIGEST="8888$(printf '8%.0s' {1..60})"
+EDITED_YAML="$(ssh_root "cat /persist/user-persist/site.yaml" | python3 -c "import sys, yaml
+doc = yaml.safe_load(sys.stdin)
+for a in doc['apps']:
+    if a.get('name') == 'qswitch':
+        a['image'] = 'ghcr.io/chalharu/dxp4800-qswitch@sha256:${NEW_QSWITCH_DIGEST}'
+sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
+    || { echo "FAIL: scenario 2b-switch — cannot change qswitch digest" >&2; exit 1; }
+printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >/dev/null" \
+    || { echo "FAIL: scenario 2b-switch — cannot write qswitch digest change" >&2; exit 1; }
+wait_mutating_receipt "${BASE_2B_SWITCH}" 240 || exit 1
+NEW_QSWITCH_UNIT="$(app_unit qswitch)" || exit 1
+[[ "${NEW_QSWITCH_UNIT}" != "${QSWITCH_UNIT}" ]] \
+    || { echo "FAIL: scenario 2b-switch — digest change reused the old unit ${QSWITCH_UNIT}" >&2; exit 1; }
+NEW_QSWITCH_QUADLET="/persist/system-persist/current/quadlets/${NEW_QSWITCH_UNIT%.service}.container"
+NEW_QSWITCH_IP="$(ssh_root "sed -n 's/^Network=dxp4800-net:ip=//p' ${NEW_QSWITCH_QUADLET}" 2>/dev/null | head -n 1 | tr -d '\r\n')"
+[[ -n "${NEW_QSWITCH_IP}" && "${NEW_QSWITCH_IP}" != "${QSWITCH_IP}" ]] \
+    || { echo "FAIL: scenario 2b-switch — new generation IP did not change (${QSWITCH_IP} -> ${NEW_QSWITCH_IP})" >&2; exit 1; }
+ssh_root "systemctl is-active --quiet ${NEW_QSWITCH_UNIT}" \
+    || { echo "FAIL: scenario 2b-switch — new qswitch unit not active after switch" >&2; exit 1; }
+if ssh_root "systemctl is-active --quiet ${QSWITCH_UNIT}" 2>/dev/null; then
+    echo "FAIL: scenario 2b-switch — old qswitch unit still active after switch/drain" >&2; exit 1
+fi
+ssh_root "nft list table inet dxp4800_entry" > /tmp/scen2b-nft2.log 2>/dev/null \
+    || { echo "FAIL: scenario 2b-switch — entry nft table unreadable after switch" >&2; exit 1; }
+grep -q "dnat to ${NEW_QSWITCH_IP}:" /tmp/scen2b-nft2.log \
+    || { echo "FAIL: scenario 2b-switch — committed DNAT does not target new IP ${NEW_QSWITCH_IP}" >&2; cat /tmp/scen2b-nft2.log >&2; exit 1; }
+if grep -q "dnat to ${QSWITCH_IP}:" /tmp/scen2b-nft2.log; then
+    echo "FAIL: scenario 2b-switch — committed DNAT still targets old IP ${QSWITCH_IP}" >&2; exit 1
+fi
+guest_receipts | BEFORE_FILE="${BASE_2B_SWITCH}" python3 -c "import os, sys, json
+objs = {}; cur = None
+for line in sys.stdin:
+    if line.startswith('== '):
+        cur = line[3:].strip(); objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(''.join(b)) for p, b in objs.items() if ''.join(b).strip()}
+before = set(l.strip() for l in open(os.environ['BEFORE_FILE'], encoding='utf-8') if l.strip())
+rows = [(os.path.basename(f), d) for f, d in objs.items() if os.path.basename(f) not in before and 'unit-failed' not in f and 'switch_traces' in d]
+assert rows, 'no NEW switch receipt with switch_traces beyond baseline'
+_, d = sorted(rows)[-1]
+ev = [(t.get('app'), t.get('event')) for t in d.get('switch_traces', []) if t.get('event')]
+assert ('qswitch', 'StartNew') in ev, ev
+assert ('qswitch', 'DirectProbe') in ev, ev
+assert any(e == 'CommitDnat' for _, e in ev), ev
+assert ('qswitch', 'EntryProbe') in ev, ev
+assert any(e == 'LastGoodFlip' for _, e in ev), ev
+order = [e for _, e in ev]
+def idx(name): return order.index(name)
+assert idx('StartNew') < idx('DirectProbe') < idx('CommitDnat') < idx('EntryProbe') < idx('LastGoodFlip'), order
+print('switch readback receipt OK:', d.get('changed', [])[:3])" \
+    || { echo "FAIL: scenario 2b-switch — switch transition readback receipt missing/wrong order" >&2; exit 1; }
+echo "PASS: scenario 2b-switch — two-stage direct probe/commit/entry/last-good readback + old stop on real image"
+QSWITCH_UNIT="${NEW_QSWITCH_UNIT}"
+QSWITCH_QUADLET="${NEW_QSWITCH_QUADLET}"
 # PM-6: state loss must still stop a disabled long-running app. Disable
 # iscsi, wipe apps.json again: discovery finds the LIVE unit and stops it.
 # (rm before the edit, as above: no rm/startup race.)
@@ -1075,7 +1196,7 @@ ssh_root "rm -f /persist/dxp4800-converge/apps.json"
 EDITED_YAML="$(ssh_root "cat /persist/user-persist/site.yaml" | python3 -c "import sys, yaml
 doc = yaml.safe_load(sys.stdin)
 for a in doc['apps']:
-    if a.get('name') == 'iscsi':
+    if a.get('name') in ('iscsi', 'qswitch'):
         a['enabled'] = False
 sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
     || { echo "FAIL: scenario 2b — cannot disable iscsi" >&2; exit 1; }
@@ -1084,6 +1205,9 @@ printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >
 wait_mutating_receipt "${BASE_2B_DISABLE}" 180 || exit 1
 if ssh_root "systemctl is-active --quiet ${ISCSI_UNIT}" 2>/dev/null; then
     echo "FAIL: scenario 2b (PM-6) — disabled iscsi still active after state loss" >&2; exit 1
+fi
+if ssh_root "systemctl is-active --quiet ${QSWITCH_UNIT}" 2>/dev/null; then
+    echo "FAIL: scenario 2b (PM-6) — disabled qswitch still active after state loss" >&2; exit 1
 fi
 echo "PASS: scenario 2b (PM-6) — state loss still stops the disabled app"
 

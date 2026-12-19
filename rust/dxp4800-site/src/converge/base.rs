@@ -215,7 +215,10 @@ pub fn write_generation(
             let _ = std::fs::rename(&staging, &final_dir);
         }
         let _ = std::fs::remove_dir_all(&staging);
-        // current always flips; last-good follows only when no base reboot is pending.
+        // current always flips for materialization; last-good is advanced
+        // ONLY after the switch's entry probe succeeds (lifecycle) or after
+        // the full convergence completes (phase_three fallback when the
+        // lifecycle gate is disabled in fixtures). Never before probes.
         let current = paths.system_persist.join("current");
         let tmp_link = paths
             .system_persist
@@ -226,22 +229,6 @@ pub fn write_generation(
         #[cfg(not(unix))]
         let _ = std::fs::write(&tmp_link, gen_name.as_bytes());
         let _ = std::fs::rename(&tmp_link, &current);
-        let mark_last_good = meta
-            .get("mark_last_good")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        if mark_last_good {
-            let last_good = paths.system_persist.join("last-good");
-            let tmp_good = paths
-                .system_persist
-                .join(format!(".last-good-{}", std::process::id()));
-            let _ = std::fs::remove_file(&tmp_good);
-            #[cfg(unix)]
-            let _ = std::os::unix::fs::symlink(&gen_name, &tmp_good);
-            #[cfg(not(unix))]
-            let _ = std::fs::write(&tmp_good, gen_name.as_bytes());
-            let _ = std::fs::rename(&tmp_good, last_good);
-        }
         prune_generations(paths, 5);
         Ok(final_dir)
     })
@@ -1183,7 +1170,14 @@ pub(super) fn phase_zero(
             "openssl".to_string()
         };
         let store = crate::app_contract::ContractStore::default();
-        match crate::certmon::run_monitors(data, &store, &notify_enqueue, &openssl, receipt) {
+        match crate::certmon::run_monitors(
+            data,
+            &store,
+            &notify_enqueue,
+            &openssl,
+            &paths.state_dir,
+            receipt,
+        ) {
             Ok(errs) => degraded_errors.extend(errs),
             Err(e) => fail!(&e, "dxp4800 converge failed (certificate monitor)"),
         }
@@ -1702,6 +1696,8 @@ pub(super) fn phase_three(
             )?;
         }
     }
+    crate::lifecycle::advance_last_good(&paths.system_persist, new_gen_dir)
+        .map_err(|e| format!("last-good advance failed after successful convergence: {e}"))?;
     // Blue/green succeeded: prune the old generation's stale quadlet links
     // that were intentionally kept staged through probes/drain, then reload
     // so removed instances disappear from systemd.

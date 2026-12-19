@@ -343,7 +343,7 @@ jobs:
           # on any missing one (a silent gap only surfaces inside mkosi).
           for bin in dxp4800-site-converge dxp4800-site-fetch dxp4800-json \
                      dxp4800-repack-initrd dxp4800-check-image-prereqs \
-                     dxp4800-sbom-generate gate-watch notify-send gmail-auth; do
+                     dxp4800-sbom-generate gate-watch gmail-auth; do
             [[ -x "rust/target/release/${bin}" ]] \
               || { echo "error: missing release bin ${bin}" >&2; exit 1; }
             echo "built: ${bin}"
@@ -600,7 +600,6 @@ jobs:
                    usr/libexec/dxp4800/site/dxp4800-site-fetch \
                    usr/libexec/dxp4800/dxp4800-json \
                    usr/libexec/dxp4800/gate-watch \
-                   usr/libexec/dxp4800/notify-send \
                    etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf \
                    etc/systemd/system/zfs-import-cache.service \
                    etc/systemd/system/zfs-import-scan.service; do

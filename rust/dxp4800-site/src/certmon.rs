@@ -168,6 +168,7 @@ pub fn run_monitors(
     store: &ContractStore,
     notify_enqueue: &str,
     openssl: &str,
+    state_dir: &Path,
     receipt: &mut Map<String, Value>,
 ) -> Result<Vec<String>, String> {
     let mut errors = Vec::new();
@@ -185,7 +186,89 @@ pub fn run_monitors(
             ));
             continue;
         }
+        let safe_id: String = monitor
+            .id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let alert_marker = state_dir.join("certmon").join(format!("{safe_id}.alert"));
         let Some((severity, expired)) = classify_file(openssl, &monitor.path)? else {
+            // State recovery: a monitor that previously alerted (marker
+            // exists) must enqueue a clear event so the state-based dedup
+            // key re-arms instead of staying suppressed forever.
+            if alert_marker.is_file() {
+                let dedup_key = format!("cert:{}", monitor.id);
+                let subject = format!("dxp4800 certificate OK: {} ({})", monitor.id, monitor.app);
+                let body = format!(
+                    "app: {}\ncert: {}\npath: {}\nstatus: valid beyond 30d\n",
+                    monitor.app,
+                    monitor.id,
+                    monitor.path.display()
+                );
+                if !Path::new(notify_enqueue).is_file() {
+                    errors.push(format!(
+                        "cert monitor {}: clear event needs notify-enqueue at {}",
+                        monitor.id, notify_enqueue
+                    ));
+                    continue;
+                }
+                let out = std::process::Command::new(notify_enqueue)
+                    .args([
+                        "--socket",
+                        "/run/dxp4800/notify.sock",
+                        "--subject",
+                        &subject,
+                        "--body",
+                        &body,
+                        "--severity",
+                        "2",
+                        "--dedup-key",
+                        &dedup_key,
+                        "--event-kind",
+                        "clear",
+                        "--ack-timeout",
+                        "180",
+                    ])
+                    .output()
+                    .map_err(|e| {
+                        format!(
+                            "cert monitor {}: cannot run notify-enqueue clear: {e}",
+                            monitor.id
+                        )
+                    })?;
+                if !out.status.success() {
+                    let detail = String::from_utf8_lossy(&out.stderr)
+                        .trim()
+                        .chars()
+                        .take(200)
+                        .collect::<String>();
+                    errors.push(format!(
+                        "cert monitor {}: notify-enqueue clear failed: {detail}",
+                        monitor.id
+                    ));
+                    continue;
+                }
+                if let Err(e) = std::fs::remove_file(&alert_marker) {
+                    errors.push(format!(
+                        "cert monitor {}: clear enqueued but state marker {} removal failed: {e}",
+                        monitor.id,
+                        alert_marker.display()
+                    ));
+                }
+                let note = format!(
+                    "cert monitor {}: recovery clear enqueued (marker cleared)",
+                    monitor.id
+                );
+                if let Some(Value::Array(n)) = receipt.get_mut("notes") {
+                    n.push(Value::String(note));
+                }
+            }
             continue;
         };
         let subject = if expired {
@@ -246,6 +329,28 @@ pub fn run_monitors(
             errors.push(format!(
                 "cert monitor {}: notify-enqueue failed (severity {severity}): {detail}",
                 monitor.id
+            ));
+            continue;
+        }
+        if let Some(parent) = alert_marker.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            errors.push(format!(
+                "cert monitor {}: cannot create state dir {}: {e}",
+                monitor.id,
+                parent.display()
+            ));
+            continue;
+        }
+        if let Err(e) = dxp4800_core::fsync_write(
+            &alert_marker,
+            format!("severity={severity}\nexpired={expired}\n").as_bytes(),
+            0o644,
+        ) {
+            errors.push(format!(
+                "cert monitor {}: cannot persist alert state marker {}: {e}",
+                monitor.id,
+                alert_marker.display()
             ));
             continue;
         }
@@ -312,6 +417,7 @@ cert_monitor:
             &store,
             "/nonexistent/notify-enqueue",
             "openssl",
+            &dir.join("state"),
             &mut receipt,
         )
         .unwrap();
@@ -341,6 +447,7 @@ cert_monitor:
             &store,
             "/nonexistent/notify-enqueue",
             "openssl",
+            &dir.join("state"),
             &mut receipt,
         )
         .unwrap();
@@ -365,5 +472,107 @@ cert_monitor:
         assert_eq!(classify_failed_thresholds(&[7 * 86_400]), Some(3));
         assert_eq!(classify_failed_thresholds(&[14 * 86_400]), Some(2));
         assert_eq!(classify_failed_thresholds(&[30 * 86_400]), Some(1));
+    }
+
+    #[test]
+    fn certmon_clear_is_enqueued_after_recovery_and_marker_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "dxp4800-certmon-clear-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("certs")).unwrap();
+        std::fs::write(
+            root.join("dxp4800-demo.app.yaml"),
+            r#"contract_schema: 1
+app: demo
+model: service
+user: 1000
+network: {allow: [bridge], default: bridge}
+params:
+  - {name: state_host_path, type: string, default: /mnt/tank/state}
+cert_monitor:
+  - {id: state-cert, param: state_host_path, rel: cert.pem}
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("certs/cert.pem"), "dummy").unwrap();
+        let calls = root.join("calls.log");
+        let enqueue = root.join("notify-enqueue");
+        std::fs::write(
+            &enqueue,
+            format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&enqueue, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mode_file = root.join("openssl-ok");
+        let openssl = root.join("openssl-stub");
+        std::fs::write(
+            &openssl,
+            format!(
+                "#!/usr/bin/env bash\n[[ -f \"{}\" ]] && exit 0\nexit 1\n",
+                mode_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&openssl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = ContractStore::local(&root);
+        let data = serde_json::json!({
+            "apps": [{
+                "name": "demo",
+                "image": format!("ghcr.io/chalharu/dxp4800-demo@sha256:{}", "a".repeat(64)),
+                "enabled": true,
+                "params": {"state_host_path": root.join("certs").to_string_lossy()}
+            }]
+        });
+        let mut receipt = Map::new();
+        let errs = run_monitors(
+            &data,
+            &store,
+            enqueue.to_string_lossy().as_ref(),
+            openssl.to_string_lossy().as_ref(),
+            &root.join("state"),
+            &mut receipt,
+        )
+        .unwrap();
+        assert!(errs.is_empty(), "{errs:?}");
+        let alert_calls = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            alert_calls.contains("--subject dxp4800 certificate EXPIRED"),
+            "{alert_calls}"
+        );
+        assert!(root.join("state/certmon/state-cert.alert").is_file());
+        // Recover: openssl succeeds; marker triggers a clear event.
+        std::fs::write(&mode_file, "ok").unwrap();
+        std::fs::write(&calls, "").unwrap();
+        let errs2 = run_monitors(
+            &data,
+            &store,
+            enqueue.to_string_lossy().as_ref(),
+            openssl.to_string_lossy().as_ref(),
+            &root.join("state"),
+            &mut receipt,
+        )
+        .unwrap();
+        assert!(errs2.is_empty(), "{errs2:?}");
+        let clear_calls = std::fs::read_to_string(&calls).unwrap();
+        assert!(clear_calls.contains("--event-kind clear"), "{clear_calls}");
+        assert!(
+            clear_calls.contains("--dedup-key cert:state-cert"),
+            "{clear_calls}"
+        );
+        assert!(
+            !root.join("state/certmon/state-cert.alert").exists(),
+            "clear must remove alert marker"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

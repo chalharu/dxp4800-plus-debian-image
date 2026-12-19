@@ -232,7 +232,7 @@ impl Core {
         .map_err(|e| format!("spool init failed: {e}"))?;
         let dedup_path = spool.dir("state").join("dedup.json");
         let routing = Routing::try_load(routing_path)?;
-        let mut dedup = DedupEngine::load(&dedup_path);
+        let mut dedup = DedupEngine::load_checked(&dedup_path)?;
         // The generated routing file carries the declared dedup window;
         // apply it instead of silently ignoring the declaration.
         dedup.set_window_secs(routing.window_secs)?;
@@ -267,7 +267,7 @@ impl Core {
         }
         let config = QueueConfig::load(&self.config_path)?;
         let routing = Routing::try_load(&self.routing_path)?;
-        let mut dedup = DedupEngine::load(&self.dedup_path);
+        let mut dedup = DedupEngine::load_checked(&self.dedup_path)?;
         dedup.set_window_secs(routing.window_secs)?;
         self.spool.limits = SpoolLimits {
             max_messages: config.spool_max_messages.max(1),

@@ -564,9 +564,12 @@ pub fn read_and_consume_approval(path: &Path, decl_sha: &str, digest: &str) -> O
     Some(val)
 }
 
-fn run_capture(prog: &str, args: &[&str]) -> Option<(i32, String, String)> {
-    let out = std::process::Command::new(prog).args(args).output().ok()?;
-    Some((
+fn run_capture_checked(prog: &str, args: &[&str]) -> Result<(i32, String, String), String> {
+    let out = std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .map_err(|e| format!("cannot run {prog} {}: {e}", args.join(" ")))?;
+    Ok((
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -589,39 +592,47 @@ fn zpool_bin() -> String {
     }
 }
 
-fn read_current(desired: &[Desired], zfs: &str) -> (BTreeMap<String, Current>, bool, bool) {
+fn read_current(
+    desired: &[Desired],
+    zfs: &str,
+) -> Result<(BTreeMap<String, Current>, bool, bool), String> {
     let mut current: BTreeMap<String, Current> = BTreeMap::new();
-    let list = run_capture(zfs, &["list", "-H", "-p", "-o", "name,guid"]);
+    let (rc, stdout, stderr) = run_capture_checked(zfs, &["list", "-H", "-p", "-o", "name,guid"])?;
+    if rc != 0 {
+        return Err(format!(
+            "zfs list failed (rc={rc}): {}",
+            stderr.trim().chars().take(300).collect::<String>()
+        ));
+    }
     let mut names: Vec<(String, String)> = Vec::new();
-    if let Some((0, stdout, _)) = list {
-        for line in stdout.lines() {
-            let mut it = line.split_whitespace();
-            if let (Some(n), Some(g)) = (it.next(), it.next()) {
-                names.push((n.to_string(), g.to_string()));
-            }
+    for line in stdout.lines() {
+        let mut it = line.split_whitespace();
+        if let (Some(n), Some(g)) = (it.next(), it.next()) {
+            names.push((n.to_string(), g.to_string()));
         }
     }
-    let managed_out = run_capture(
+    let (rc, managed_stdout, managed_stderr) = run_capture_checked(
         zfs,
         &["get", "-H", "-o", "name,value,source", PROVENANCE_PROP],
-    );
+    )?;
+    if rc != 0 {
+        return Err(format!(
+            "zfs get provenance failed (rc={rc}): {}",
+            managed_stderr.trim().chars().take(300).collect::<String>()
+        ));
+    }
     let mut managed: BTreeMap<String, Option<String>> = BTreeMap::new();
-    if let Some((_, stdout, _)) = managed_out.clone() {
-        for line in stdout.lines() {
-            let mut it = line.split_whitespace();
-            if let Some(n) = it.next() {
-                let v = it.next().unwrap_or("-").to_string();
-                let source = it.next().unwrap_or("local").to_string();
-                // Only a locally-set provenance property counts. An
-                // inherited `com.dxp4800:managed=1` from a parent dataset
-                // must not silently adopt an existing unrelated dataset.
-                let effective = if v == "-" || source != "local" {
-                    None
-                } else {
-                    Some(v)
-                };
-                managed.insert(n.to_string(), effective);
-            }
+    for line in managed_stdout.lines() {
+        let mut it = line.split_whitespace();
+        if let Some(n) = it.next() {
+            let v = it.next().unwrap_or("-").to_string();
+            let source = it.next().unwrap_or("local").to_string();
+            let effective = if v == "-" || source != "local" {
+                None
+            } else {
+                Some(v)
+            };
+            managed.insert(n.to_string(), effective);
         }
     }
     let mut wanted: BTreeSet<String> = desired.iter().map(|d| d.name.clone()).collect();
@@ -656,31 +667,35 @@ fn read_current(desired: &[Desired], zfs: &str) -> (BTreeMap<String, Current>, b
                 ("readonly", "readonly"),
                 ("canmount", "canmount"),
             ] {
-                if let Some((0, stdout, _)) =
-                    run_capture(zfs, &["get", "-H", "-p", "-o", "value", k, &name])
-                {
-                    let v = stdout.trim().to_string();
-                    if v.is_empty() || v == "-" {
-                        continue;
+                let (rc, gout, gerr) =
+                    run_capture_checked(zfs, &["get", "-H", "-p", "-o", "value", k, &name])?;
+                if rc != 0 {
+                    return Err(format!(
+                        "zfs get {k} {name} failed (rc={rc}): {}",
+                        gerr.trim().chars().take(300).collect::<String>()
+                    ));
+                }
+                let v = gout.trim().to_string();
+                if v.is_empty() || v == "-" {
+                    continue;
+                }
+                match out_key {
+                    "used" => used = v.parse().ok(),
+                    "volsize" => {
+                        volsize = v.parse().ok();
+                        if volsize.is_some() {
+                            kind = "zvol".to_string();
+                        }
+                        props.insert("volsize".to_string(), v);
                     }
-                    match out_key {
-                        "used" => used = v.parse().ok(),
-                        "volsize" => {
-                            volsize = v.parse().ok();
-                            if volsize.is_some() {
-                                kind = "zvol".to_string();
-                            }
-                            props.insert("volsize".to_string(), v);
+                    "quota" => {
+                        quota = v.parse().ok();
+                        if quota.is_some() && v != "0" {
+                            props.insert("quota".to_string(), v);
                         }
-                        "quota" => {
-                            quota = v.parse().ok();
-                            if quota.is_some() && v != "0" {
-                                props.insert("quota".to_string(), v);
-                            }
-                        }
-                        _ => {
-                            props.insert(out_key.to_string(), v);
-                        }
+                    }
+                    _ => {
+                        props.insert(out_key.to_string(), v);
                     }
                 }
             }
@@ -699,26 +714,35 @@ fn read_current(desired: &[Desired], zfs: &str) -> (BTreeMap<String, Current>, b
             },
         );
     }
-    // Pool health and encryption key status gates.
     let mut pool_ok = true;
-    if let Some((_, stdout, _)) = run_capture(&zpool_bin(), &["list", "-H", "-o", "health"]) {
-        for line in stdout.lines() {
-            let h = line.trim();
-            if !h.is_empty() && h != "ONLINE" {
-                pool_ok = false;
-            }
+    let (rc, pout, perr) = run_capture_checked(&zpool_bin(), &["list", "-H", "-o", "health"])?;
+    if rc != 0 {
+        return Err(format!(
+            "zpool list health failed (rc={rc}): {}",
+            perr.trim().chars().take(300).collect::<String>()
+        ));
+    }
+    for line in pout.lines() {
+        let h = line.trim();
+        if !h.is_empty() && h != "ONLINE" {
+            pool_ok = false;
         }
     }
     let mut key_loaded = true;
-    if let Some((_, stdout, _)) = run_capture(zfs, &["get", "-H", "-o", "name,value", "keystatus"])
-    {
-        for line in stdout.lines() {
-            if line.contains("unavailable") {
-                key_loaded = false;
-            }
+    let (rc, kout, kerr) =
+        run_capture_checked(zfs, &["get", "-H", "-o", "name,value", "keystatus"])?;
+    if rc != 0 {
+        return Err(format!(
+            "zfs get keystatus failed (rc={rc}): {}",
+            kerr.trim().chars().take(300).collect::<String>()
+        ));
+    }
+    for line in kout.lines() {
+        if line.contains("unavailable") {
+            key_loaded = false;
         }
     }
-    (current, pool_ok, key_loaded)
+    Ok((current, pool_ok, key_loaded))
 }
 
 /// Run the integrated datasets phase. Returns held/degraded errors (loud);
@@ -754,7 +778,7 @@ pub fn converge_datasets(
         std::fs::read_to_string(path).map_err(|e| format!("datasets file unreadable: {e}"))?;
     let desired = parse_desired(&text)?;
     let zfs = zfs_bin();
-    let (current, _pool_ok, _key_loaded) = read_current(&desired, &zfs);
+    let (current, _pool_ok, _key_loaded) = read_current(&desired, &zfs)?;
     let approval_file = approval_path(&paths.state_dir);
     let pre = build_plan(&desired, &current, decl_sha, None)?;
     let approval = read_approval(&approval_file, decl_sha, &pre.digest);
@@ -773,7 +797,6 @@ pub fn converge_datasets(
     } else {
         BTreeSet::new()
     };
-    let mut approval_consumed = false;
     // Persist the current plan for operator review/inspection.
     let plan_val = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
     let _ = dxp4800_core::write_json_sorted(
@@ -802,7 +825,26 @@ pub fn converge_datasets(
         held_datasets.insert(dataset.to_string());
         held.push(msg);
     };
-    for item in &plan.items {
+    // Apply order: destroys deepest-first (so a parent destroy -r handles
+    // snapshots/remaining children after approved child destroys), then
+    // creates/sets parent-before-child.
+    let mut apply_order: Vec<&PlanItem> = plan.items.iter().collect();
+    apply_order.sort_by(|a, b| {
+        let ad = matches!(a.action, Action::Destroy);
+        let bd = matches!(b.action, Action::Destroy);
+        match (ad, bd) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (true, true) => b
+                .dataset
+                .matches('/')
+                .count()
+                .cmp(&a.dataset.matches('/').count())
+                .then_with(|| a.dataset.cmp(&b.dataset)),
+            (false, false) => a.dataset.cmp(&b.dataset),
+        }
+    });
+    for item in apply_order {
         if matches!(item.action, Action::Hold(_)) {
             let reason = match &item.action {
                 Action::Hold(r) => r.clone(),
@@ -815,10 +857,7 @@ pub fn converge_datasets(
         if item.action == Action::Noop {
             continue;
         }
-        // Re-evaluate immediately before apply: GUID identity, usage/quota
-        // TOCTOU, and real zvol in-use state. A plan-time snapshot must
-        // never authorise a destructive change against changed state.
-        let (fresh, fresh_pool_ok, fresh_key_loaded) = read_current(&desired, &zfs);
+        let (fresh, fresh_pool_ok, fresh_key_loaded) = read_current(&desired, &zfs)?;
         let cur = fresh.get(&item.dataset).cloned().unwrap_or_default();
         if item.action != Action::Create {
             match (&item.guid, &cur.guid) {
@@ -853,18 +892,22 @@ pub fn converge_datasets(
         }
         match item.action {
             Action::Destroy => {
-                if cur.exists
-                    && let Some((rc, _, stderr)) = run_capture(&zfs, &["destroy", &item.dataset])
-                    && rc != 0
-                {
+                if !cur.exists {
+                    return Err(format!(
+                        "zfs destroy target {} disappeared between plan and apply (re-plan required; approval not consumed)",
+                        item.dataset
+                    ));
+                }
+                // -r destroys the dataset's snapshots/remaining descendants
+                // (approved disappeared datasets may carry snapshots).
+                let (rc, _out, stderr) =
+                    run_capture_checked(&zfs, &["destroy", "-r", &item.dataset])?;
+                if rc != 0 {
                     return Err(format!("zfs destroy failed for {}: {stderr}", item.dataset));
                 }
             }
             Action::Create => {
                 let mut args: Vec<String> = vec!["create".to_string()];
-                let is_zvol =
-                    item.dataset.ends_with("/k8s") && item.changes.contains_key("volsize");
-                let _ = is_zvol;
                 if item.changes.contains_key("volsize") {
                     if let Some(v) = item.changes.get("volsize") {
                         args.push("-V".to_string());
@@ -882,19 +925,19 @@ pub fn converge_datasets(
                 }
                 args.push(item.dataset.clone());
                 let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-                if let Some((rc, _, stderr)) = run_capture(&zfs, &argv)
-                    && rc != 0
-                {
+                let (rc, _out, stderr) = run_capture_checked(&zfs, &argv)?;
+                if rc != 0 {
                     return Err(format!("zfs create failed for {}: {stderr}", item.dataset));
-                } else {
-                    // Set provenance after creation (idempotent).
-                    let p = run_capture(
-                        &zfs,
-                        &["set", &format!("{PROVENANCE_PROP}=1"), &item.dataset],
-                    );
-                    if p.map(|(rc, _, _)| rc != 0).unwrap_or(true) {
-                        return Err(format!("cannot set provenance on {}", item.dataset));
-                    }
+                }
+                let (rc, _out, stderr) = run_capture_checked(
+                    &zfs,
+                    &["set", &format!("{PROVENANCE_PROP}=1"), &item.dataset],
+                )?;
+                if rc != 0 {
+                    return Err(format!(
+                        "cannot set provenance on {}: {stderr}",
+                        item.dataset
+                    ));
                 }
             }
             Action::SetProps => {
@@ -904,18 +947,19 @@ pub fn converge_datasets(
                 }
                 args.push(item.dataset.clone());
                 let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-                if let Some((rc, _, stderr)) = run_capture(&zfs, &argv)
-                    && rc != 0
-                {
+                let (rc, _out, stderr) = run_capture_checked(&zfs, &argv)?;
+                if rc != 0 {
                     return Err(format!("zfs set failed for {}: {stderr}", item.dataset));
                 }
             }
             Action::Noop | Action::Hold(_) => {}
         }
-        if !approval_consumed && approval.is_some() && approved_datasets.contains(&item.dataset) {
-            consume_approval(&approval_file)?;
-            approval_consumed = true;
-        }
+    }
+    // One-shot approval is consumed only after the ENTIRE plan applied
+    // successfully with no remaining held items (a failed or partial apply
+    // keeps the approval).
+    if approval.is_some() && !approved_datasets.is_empty() && held.is_empty() {
+        consume_approval(&approval_file)?;
     }
     let held_state = serde_json::json!({
         "datasets": held_datasets.iter().collect::<Vec<_>>(),

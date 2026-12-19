@@ -7,10 +7,6 @@ description = "Single notify sender + Gmail OAuth helper (Rust port of site-serv
 license = "Apache-2.0"
 
 [[bin]]
-name = "notify-send"
-path = "src/bin/notify_send.rs"
-
-[[bin]]
 name = "notify-channel"
 path = "src/bin/notify_channel.rs"
 
