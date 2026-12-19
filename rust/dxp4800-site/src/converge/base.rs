@@ -676,13 +676,19 @@ pub(super) fn phase_zero(
             }
         })
     };
-    // Boot-completeness replay: early-config into /run (gate recording suppressed).
+    // Boot-completeness replay: early-config into /run (gate recording
+    // suppressed). The replay targets the candidate generation explicitly:
+    // `current` stays on the old generation until entry probes succeed, so
+    // resolving the link here would replay stale files/runtime secrets.
     if !forward_base_only && !changed.is_empty() {
         let env_clear = false;
         let _ = &env_clear;
-        let out = std::process::Command::new(&paths.early_config)
-            .env("DXP4800_GATE_LOG", "/dev/null")
-            .output();
+        let mut replay = std::process::Command::new(&paths.early_config);
+        replay.env("DXP4800_GATE_LOG", "/dev/null");
+        if let Some(gdir) = gen_dir_opt.as_deref() {
+            replay.arg("--generation-dir").arg(gdir);
+        }
+        let out = replay.output();
         match out {
             Ok(o) => {
                 let tail = String::from_utf8_lossy(&o.stdout)
@@ -1613,7 +1619,12 @@ pub(super) fn phase_three(
         let mut gen_env = BTreeMap::new();
         gen_env.insert("DXP4800_GENERATOR_KEEP_STALE".to_string(), "1".to_string());
         run_cmd(
-            &[gen_script, "/run/systemd/system"],
+            &[
+                gen_script,
+                "/run/systemd/system",
+                "--generation-dir",
+                &new_gen_dir.to_string_lossy(),
+            ],
             "runtime unit sync",
             Some(&gen_env),
         )?;
@@ -1671,6 +1682,13 @@ pub(super) fn phase_three(
             apply_entry,
         );
         if !lifecycle_errors.is_empty() {
+            // Rollback restored current/last-good to the old generation (or
+            // kept a degraded first-deploy candidate current). Re-materialize
+            // /run from whatever current now points at so runtime secrets,
+            // network, keys and dead-man data never stay on a rolled-back view.
+            let _ = std::process::Command::new(&paths.early_config)
+                .env("DXP4800_GATE_LOG", "/dev/null")
+                .output();
             return Err(format!(
                 "lifecycle: {} app(s) failed (degraded): {}",
                 lifecycle_errors.len(),

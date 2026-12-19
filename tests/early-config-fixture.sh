@@ -114,6 +114,34 @@ touch "${DXP4800_USR_LIB}/systemd/system/dxp4800-smart-collect.service"
 [[ ! -e "${NORMAL}/default.target.wants/dxp4800-app-iscsi.service" ]] || fail "gen: quadlet must not auto-start"
 [[ -L "${TMP}/containers/dxp4800-app-iscsi.container" ]] || fail "gen: quadlet source"
 
+# 2b. transition-time candidate override: converge replays/stages the new
+# generation BEFORE flipping current (current flips only after entry probe
+# success), so both scripts must honor the explicit candidate argument while
+# current still points at the old generation.
+cp -a "${SYS_PERSIST}/gen-aaa" "${SYS_PERSIST}/gen-cand"
+printf 'candidate\n' > "${SYS_PERSIST}/gen-cand/hostname"
+printf '[Timer]\nOnCalendar=*-*-* 03:15:00\n' > "${SYS_PERSIST}/gen-cand/timers/dxp4800-candidate.timer"
+rm -rf "${RUN}" "${NORMAL}" "${DXP4800_CONTAINERS_DIR}"
+mkdir -p "${RUN}" "${NORMAL}" "${DXP4800_CONTAINERS_DIR}"
+ln -sfn gen-aaa "${SYS_PERSIST}/current"
+: > "${TMP}/calls"
+"${EARLY}" --generation-dir "${SYS_PERSIST}/gen-cand" > "${TMP}/out2b" 2>&1 \
+    || fail "override: early-config failed"
+grep -q "applied generation gen-cand" "${TMP}/out2b" \
+    || fail "override: early-config did not apply the candidate generation"
+grep -q "hostname candidate" "${TMP}/calls" \
+    || fail "override: early-config ignored the candidate argument"
+[[ "$(readlink "${SYS_PERSIST}/current")" == "gen-aaa" ]] \
+    || fail "override: early-config flipped current prematurely"
+"${GENERATOR}" "${NORMAL}" --generation-dir "${SYS_PERSIST}/gen-cand" \
+    || fail "override: generator exit"
+[[ -L "${NORMAL}/timers.target.wants/dxp4800-candidate.timer" ]] \
+    || fail "override: generator did not stage the candidate generation"
+[[ "$(readlink "${NORMAL}/dxp4800-candidate.timer")" == "${SYS_PERSIST}/gen-cand/timers/dxp4800-candidate.timer" ]] \
+    || fail "override: generator linked from the wrong generation"
+[[ "$(readlink "${SYS_PERSIST}/current")" == "gen-aaa" ]] \
+    || fail "override: generator flipped current prematurely"
+
 # 3. last-good fallback when current dangles
 rm -f "${SYS_PERSIST}/current"
 mkdir -p "${SYS_PERSIST}/gen-bbb"
