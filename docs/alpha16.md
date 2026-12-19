@@ -833,8 +833,10 @@ Key boundaries kept honest:
   with published CA + demand/hostname verification, does kinit against
   the KDC VIP and SMB login/write/read through the LAN entry DNAT, and
   reads back the real nftables production table (new IPs present, old
-  IPs absent). It also asserts both per-generation CTDB state dirs/logs,
-  the new runtime ctdb.conf per-generation paths, and peer-file pruning. The pod smoke pod is removed
+  IPs absent), waits for the surviving CTDB generation to converge to a
+  healthy single-node cluster after the old unit stops, and checks both
+  per-generation CTDB state dirs/logs, the new runtime ctdb.conf
+  per-generation paths, and peer-file pruning. The pod smoke pod is removed
   loudly before state copy so the volumes are quiescent. The old wording
   that implied dependency order on the stop side is corrected: stop side
   is single-writer serialized per app (old stop before new start); the
