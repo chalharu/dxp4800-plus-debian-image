@@ -801,16 +801,17 @@ LDAPCONF="$tmp/ldap.conf" timeout 15 ldapwhoami -x \
         # exists. Localhost-OK + VIP-fail means the VIP reaches the wrong
         # server; both-fail means entry/password skew in the directory.
         # shellcheck disable=SC2016 # script must expand inside the container
-        out="${out}; ldap-side contrast: $(_lc_ip="$("${REAL_PODMAN}" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${lc}" 2>/dev/null || true)"; "${REAL_PODMAN}" exec "${lc}" sh -c '
+        out="${out}; ldap-side contrast: $("${REAL_PODMAN}" exec "${lc}" sh -c '
 set -eu
-suffix="$1"; lcip="$2"
+fqdn="$1"; suffix="$2"
 pw="$(sed -n "s/^LDAP_READ_PASS=//p" /run/secrets/ldap.env | head -n 1)"
 [ -n "$pw" ]
-if LDAPCONF=/var/lib/ldap/ldap.conf timeout 10 ldapwhoami -x -H "ldaps://${lcip}:636/" -D "cn=samba-reader,ou=services,${suffix}" -w "$pw" 2>&1; then echo READER_BRIDGE_OK; else echo READER_BRIDGE_FAIL; fi
+echo "pw_lines=$(grep -c "^LDAP_READ_PASS=" /run/secrets/ldap.env) pw_len=$(printf "%s" "$pw" | wc -c)"
+if LDAPCONF=/var/lib/ldap/ldap.conf timeout 10 ldapwhoami -x -H "ldaps://${fqdn}:636/" -D "cn=samba-reader,ou=services,${suffix}" -w "$pw" 2>&1; then echo READER_VIP_OK; else echo READER_VIP_FAIL; fi
 admin_pw="$(sed -n "s/^LDAP_ADMIN_PASS=//p" /run/secrets/ldap.env | head -n 1)"
 [ -n "$admin_pw" ]
-LDAPCONF=/var/lib/ldap/ldap.conf timeout 10 ldapsearch -x -H "ldaps://${lcip}:636/" -D "cn=admin,${suffix}" -w "$admin_pw" -LLL -b "cn=samba-reader,ou=services,${suffix}" dn pwdChangedTime pwdAccountLockedTime pwdFailureTime 2>&1 || echo ADMIN_SEARCH_FAIL
-' sh "${SUFFIX}" "${_lc_ip}" 2>&1 || true)"
+LDAPCONF=/var/lib/ldap/ldap.conf timeout 10 ldapsearch -x -H "ldaps://${fqdn}:636/" -D "cn=admin,${suffix}" -w "$admin_pw" -LLL -b "cn=samba-reader,ou=services,${suffix}" dn pwdChangedTime pwdAccountLockedTime pwdFailureTime 2>&1 || echo ADMIN_SEARCH_FAIL
+' sh "${FQDN}" "${SUFFIX}" 2>&1 || true)"
         die "${label}: real ldaps bind readback failed (${FQDN}:636 CA-verified): ${out}"
     fi
     log "${label}: ldaps bind OK (VIP ${FQDN}:636, CA/hostname verified): ${out}"
