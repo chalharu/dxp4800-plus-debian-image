@@ -736,7 +736,7 @@ exit 0
     );
     let log_text = std::fs::read_to_string(&log).unwrap();
     assert!(
-        log_text.lines().any(|l| l == "destroy -r tank/old"),
+        log_text.lines().any(|l| l == "destroy tank/old"),
         "approved disappeared dataset must actually call zfs destroy: {log_text}"
     );
     let held_state: serde_json::Value =
@@ -829,6 +829,7 @@ fn deadman_url_validation_rejects_shell_hostile_and_graphql_like_urls() {
         validate_healthchecks_url("https://hc-ping.com/00000000-0000-0000-0000-000000000000")
             .is_ok()
     );
+    assert!(validate_healthchecks_url("https://hc-ping.com:8443/report-0/check").is_ok());
     for bad in [
         "http://hc-ping.com/uuid",
         "https://hc-ping.com/uuid?x=1",
@@ -838,6 +839,15 @@ fn deadman_url_validation_rejects_shell_hostile_and_graphql_like_urls() {
         "https://",
         "https:///path",
         "https://hc-ping.com/../other",
+        "https://hc-ping.com:abc/x",
+        "https://hc-ping.com:/x",
+        "https://hc-ping.com:99999/x",
+        "https://-bad.example/x",
+        "https://bad-.example/x",
+        "https://hc-ping.com//x",
+        "https://hc-ping.com/x//y",
+        "https://hc-ping.com/",
+        "ftp://hc-ping.com/x",
     ] {
         assert!(
             validate_healthchecks_url(bad).is_err(),
@@ -873,7 +883,15 @@ fn datasets_destroy_handles_parent_child_and_snapshots_and_keeps_approval_on_spa
             r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >> "{log}"
 if [[ "$1" == list ]]; then
-    printf 'tank/old 101\ntank/old/child 202\n'
+    if [[ " $* " == *" -t snapshot "* ]]; then
+        exit 0
+    elif [[ " $* " == *" -r tank/old/child "* ]]; then
+        printf 'tank/old/child\n'
+    elif [[ " $* " == *" -r tank/old "* ]]; then
+        printf 'tank/old\ntank/old/child\n'
+    else
+        printf 'tank/old 101\ntank/old/child 202\n'
+    fi
 elif [[ "$1" == get ]]; then
     if [[ " $* " == *" com.dxp4800:managed "* ]]; then
         printf 'tank/old 1 local\ntank/old/child 1 local\n'
@@ -951,14 +969,22 @@ exit 0
         approval.is_file(),
         "spawn failure must keep the one-shot approval"
     );
-    // Recreate stub; approved apply destroys child before parent with -r.
+    // Recreate stub; approved apply destroys child before parent non-recursively.
     std::fs::write(
         &zfs,
         format!(
             r#"#!/usr/bin/env bash
 printf '%s\n' "$*" >> "{log}"
 if [[ "$1" == list ]]; then
-    printf 'tank/old 101\ntank/old/child 202\n'
+    if [[ " $* " == *" -t snapshot "* ]]; then
+        exit 0
+    elif [[ " $* " == *" -r tank/old/child "* ]]; then
+        printf 'tank/old/child\n'
+    elif [[ " $* " == *" -r tank/old "* ]]; then
+        printf 'tank/old\ntank/old/child\n'
+    else
+        printf 'tank/old 101\ntank/old/child 202\n'
+    fi
 elif [[ "$1" == get ]]; then
     if [[ " $* " == *" com.dxp4800:managed "* ]]; then
         printf 'tank/old 1 local\ntank/old/child 1 local\n'
@@ -986,16 +1012,270 @@ exit 0
         .collect();
     let child = lines
         .iter()
-        .position(|l| l == "destroy -r tank/old/child")
+        .position(|l| l == "destroy tank/old/child")
         .expect("child destroy");
     let parent = lines
         .iter()
-        .position(|l| l == "destroy -r tank/old")
+        .position(|l| l == "destroy tank/old")
         .expect("parent destroy");
     assert!(
         child < parent,
         "child must be destroyed before parent: {lines:?}"
     );
+    unsafe {
+        std::env::remove_var("DXP4800_ZFS_BIN");
+        std::env::remove_var("DXP4800_ZPOOL_BIN");
+        std::env::remove_var("DXP4800_ENFORCE_LIFECYCLE");
+        std::env::remove_var("DXP4800_ALLOW_ENV");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ldap_probe_binds_direct_new_ip_and_verifies_tls_hostname() {
+    let ldap = dxp4800_site::app_contract::load_declaration("ldap").unwrap();
+    let params: BTreeMap<String, serde_json::Value> =
+        dxp4800_site::app_contract::site_defaults_from_contract(&ldap)
+            .into_iter()
+            .collect();
+    let script = render_probe_script(&ldap, &params, "10.89.7.10", 636, "command").unwrap();
+    assert!(
+        script.contains("-connect 10.89.7.10:636"),
+        "LDAP direct probe must connect to the new container IP, not the VIP FQDN pin: {script}"
+    );
+    assert!(
+        script.contains("ldaps://10.89.7.10:636"),
+        "LDAP bind URL must use the direct target: {script}"
+    );
+    assert!(
+        script.contains("-servername nas.home.arpa")
+            && script.contains("-verify_hostname nas.home.arpa"),
+        "TLS hostname verification must use server_fqdn against the direct endpoint: {script}"
+    );
+    assert!(
+        !script.contains("ldaps://nas.home.arpa"),
+        "LDAP probe must not bind through the dependency/VIP FQDN: {script}"
+    );
+}
+
+#[test]
+fn discovery_iscsi_lego_contracts_are_single_writer() {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/tool-images");
+    for app in ["discovery", "iscsi", "lego"] {
+        let text = std::fs::read_to_string(base.join(format!("dxp4800-{app}.app.yaml"))).unwrap();
+        assert!(
+            text.lines().any(|l| l.trim() == "switch: single-writer"),
+            "{app} contract must classify entry.switch as single-writer"
+        );
+    }
+}
+
+#[test]
+fn generation_ip_collision_checks_old_vs_new_generations() {
+    use dxp4800_site::entry::{EntrySpec, PortSpec};
+    use dxp4800_site::lifecycle::check_generation_ip_collisions;
+    let spec = |app: &str, ip: &str, inst: &str| EntrySpec {
+        app: app.into(),
+        switch: "drain".into(),
+        vip: "10.89.0.10".into(),
+        container_ip: ip.into(),
+        ports: vec![PortSpec {
+            proto: "tcp".into(),
+            port: 80,
+            scope: "lan".into(),
+        }],
+        probe: None,
+        drain: None,
+        instance_id: inst.into(),
+        host_network: false,
+    };
+    let mut old = BTreeMap::new();
+    old.insert("a".to_string(), spec("a", "10.89.7.10", "oldinst"));
+    let mut new = BTreeMap::new();
+    new.insert("a".to_string(), spec("a", "10.89.7.10", "newinst"));
+    let old_units = BTreeMap::new();
+    let err = check_generation_ip_collisions(&new, &old, &old_units)
+        .expect_err("same-app old/new IP hash collision must be rejected");
+    assert!(err.contains("collision"), "{err}");
+    let mut new2 = BTreeMap::new();
+    new2.insert("b".to_string(), spec("b", "10.89.7.10", "newinst"));
+    let err2 = check_generation_ip_collisions(&new2, &old, &old_units)
+        .expect_err("cross-app old/new IP collision must be rejected");
+    assert!(err2.contains("collision"), "{err2}");
+    let mut new3 = BTreeMap::new();
+    new3.insert("a".to_string(), spec("a", "10.89.7.11", "newinst"));
+    check_generation_ip_collisions(&new3, &old, &old_units).unwrap();
+}
+
+#[test]
+fn template_and_secrets_generation_paths_reject_escape_and_symlink() {
+    use dxp4800_site::generate::{safe_staging_dest, validate_generation_rel_path};
+    for bad in [
+        "",
+        "/tmp/evil",
+        "../evil",
+        "a/../../evil",
+        "a//b",
+        "a/./b",
+        "secrets/../x",
+        "a\\b",
+        "a\nb",
+    ] {
+        assert!(
+            validate_generation_rel_path(bad).is_err(),
+            "unsafe generation dest accepted: {bad:?}"
+        );
+    }
+    assert!(validate_generation_rel_path("samba/dxp4800-shares.conf").is_ok());
+    assert!(validate_generation_rel_path("secrets/ldap.env").is_ok());
+    let root = std::env::temp_dir().join(format!(
+        "dxp4800-genpath-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let staging = root.join("staging");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, staging.join("linked")).unwrap();
+    let err = safe_staging_dest(&staging, "linked/pwn").expect_err("symlink component must fail");
+    assert!(err.contains("symlink"), "{err}");
+    let ok = safe_staging_dest(&staging, "secrets/ldap.env").unwrap();
+    assert_eq!(ok, staging.join("secrets/ldap.env"));
+    let linked_staging = root.join("staging-link");
+    std::os::unix::fs::symlink(&outside, &linked_staging).unwrap();
+    assert!(
+        safe_staging_dest(&linked_staging, "secrets/ldap.env").is_err(),
+        "symlinked staging root must be rejected"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn datasets_approved_destroy_never_removes_declared_child_or_snapshot() {
+    let _env_guard = DATASET_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use dxp4800_site::converge::Paths;
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!(
+        "dxp4800-datasets-scope-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let user = root.join("user");
+    let state = root.join("state");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let log = root.join("zfs.log");
+    let zfs = root.join("zfs-stub");
+    std::fs::write(
+        &zfs,
+        format!(
+            r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> "{log}"
+if [[ "$1" == list ]]; then
+    if [[ " $* " == *" -t snapshot "* && " $* " == *" tank/snap "* ]]; then
+        printf 'tank/snap@keep\n'
+    elif [[ " $* " == *" -t snapshot "* ]]; then
+        exit 0
+    elif [[ " $* " == *" -r tank/old "* ]]; then
+        printf 'tank/old\ntank/old/keep\n'
+    elif [[ " $* " == *" -r tank/snap "* ]]; then
+        printf 'tank/snap\n'
+    else
+        printf 'tank/old 101\ntank/old/keep 202\ntank/snap 303\ntank/ok 404\n'
+    fi
+elif [[ "$1" == get ]]; then
+    if [[ " $* " == *" com.dxp4800:managed "* ]]; then
+        printf 'tank/old 1 local\ntank/old/keep 1 local\ntank/snap 1 local\ntank/ok 1 local\n'
+    elif [[ " $* " == *" keystatus"* ]]; then
+        printf 'tank/old online\ntank/old/keep online\ntank/snap online\ntank/ok online\n'
+    fi
+fi
+exit 0
+"#,
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&zfs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let zpool = root.join("zpool-stub");
+    std::fs::write(&zpool, "#!/usr/bin/env bash\necho ONLINE\n").unwrap();
+    std::fs::set_permissions(&zpool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let paths = Paths {
+        user_persist: user.clone(),
+        system_persist: root.join("system"),
+        state_dir: state.clone(),
+        run_dir: root.join("run"),
+        version_file: root.join("version"),
+        update_sh: String::new(),
+        podman: String::new(),
+        systemctl: String::new(),
+        timedatectl: String::new(),
+        early_config: String::new(),
+        release_base: String::new(),
+        running_override: None,
+        notify_override: None,
+        no_reboot: false,
+        notify_send: String::new(),
+    };
+    unsafe {
+        std::env::set_var("DXP4800_ALLOW_ENV", "1");
+        std::env::set_var("DXP4800_ENFORCE_LIFECYCLE", "1");
+        std::env::set_var("DXP4800_ZFS_BIN", &zfs);
+        std::env::set_var("DXP4800_ZPOOL_BIN", &zpool);
+    }
+    // tank/old/keep is a DECLARED managed dataset (must survive parent destroy);
+    // the parent itself disappeared and is approved for destroy.
+    std::fs::write(
+        user.join("datasets.yaml"),
+        "pool: tank\ndatasets:\n  - name: tank/old/keep\n    type: filesystem\n    mountpoint: /mnt/tank/old/keep\n    snapshot: false\n",
+    )
+    .unwrap();
+    let mut receipt = serde_json::Map::new();
+    let _ = dxp4800_site::datasets::converge_datasets(&paths, &user, "sha-scope", &mut receipt)
+        .expect("plan-only");
+    let plan: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("datasets-plan.json")).unwrap())
+            .unwrap();
+    let approval = state.join("datasets-approval.json");
+    std::fs::write(
+        &approval,
+        serde_json::json!({
+            "declaration_sha": "sha-scope",
+            "plan_digest": plan["digest"].as_str().unwrap(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let held = dxp4800_site::datasets::converge_datasets(&paths, &user, "sha-scope", &mut receipt)
+        .expect("scoped apply holds parent/snapshot");
+    assert!(
+        held.iter()
+            .any(|h| h.contains("tank/old") && h.contains("descendant")),
+        "declared child must block recursive parent destroy: {held:?}"
+    );
+    assert!(
+        held.iter()
+            .any(|h| h.contains("tank/snap") && h.contains("snapshot")),
+        "snapshot must block destroy without approval: {held:?}"
+    );
+    let log_text = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        !log_text.lines().any(|l| l == "destroy tank/old"
+            || l == "destroy tank/snap"
+            || l == "destroy -r tank/old"
+            || l == "destroy -r tank/snap"),
+        "no destroy may run for out-of-approval child/snapshot: {log_text}"
+    );
+    assert!(approval.is_file(), "held plan must not consume approval");
     unsafe {
         std::env::remove_var("DXP4800_ZFS_BIN");
         std::env::remove_var("DXP4800_ZPOOL_BIN");

@@ -61,20 +61,35 @@ implemented surfaces and the acceptance/rollout boundaries.
   fails closed (never a broken ip6 DNAT rule); an empty LAN address list
   with LAN-scoped ports also fails closed.
 - Switch order (operator decision 2026-12-19, matching the proven Lean
-  transition model) is strict: old running -> new generation starts ->
+  transition model) is strict and dependency-aware: apps are started and
+  direct-probed in topological dependency order. For each switching app:
+  old stays active (parallel) or single-writer stops old -> new starts ->
   direct probe to the new container IP (never through DNAT; production
-  table untouched) -> one atomic production-DNAT `nft` transaction ->
-  real entry probe through the committed entry -> drain/stop old ->
-  last-good flip -> done. There is NO shadow/probe nft table: production
-  traffic can reach the new generation only after the direct probe and
-  one-transaction commit. Single-writer contracts (`entry.switch:
-  single-writer`) execute old-stop -> new-start serially (old stop
-  non-zero is never treated as success) so at most one writer exists;
-  drain/CTDB contracts keep old and new in parallel for the probe/commit
-  window. Services without a declared probe must remain active after
-  start (immediate death fails convergence).
-- Probe commands are contract-owned real checks: LDAP ldaps bind +
-  TLS/expiry read-back, Heimdal `kinit` via its VIP, Samba `kinit` +
+  table untouched for that app yet). A dependency app's new target is
+  committed in one production-DNAT `nft` transaction before any dependent
+  starts/probes, so LDAP's VIP already points at the new provider while
+  Heimdal starts/probes and Heimdal's VIP points at the new KDC while
+  Samba starts/probes. After all direct probes, the remaining healthy
+  apps commit in one final production-DNAT transaction; then real entry
+  probes run through the committed entry, and only after they succeed are
+  `current` and `last-good` flipped, followed by drain/stop of old units.
+  There is NO shadow/probe nft table: production traffic reaches a new
+  generation only after its direct probe and production commit.
+  Single-writer contracts (`entry.switch: single-writer`, including
+  discovery/iscsi/lego plus ldap/heimdal) execute old-stop -> new-start
+  serially (old stop non-zero is never treated as success; the new unit is
+  never started) so at most one writer exists; drain/CTDB contracts keep
+  old and new in parallel for the probe/commit window. Services without a
+  declared probe must remain active after start (immediate death fails
+  convergence). LDAP's probe binds `ldaps://{host}` to the direct target
+  (new container IP for direct probe, LAN entry IP for entry probe) with
+  an explicit `openssl s_client -connect {host} -servername {server_fqdn}
+  -verify_hostname {server_fqdn}` check, never the URL pinned to a
+  dependency VIP.
+- Probe commands are contract-owned real checks: LDAP ldaps bind to
+  `{host}` (direct new container IP or LAN entry IP) with openssl
+  hostname/chain verification + TLS/expiry read-back, Heimdal `kinit`
+  with `kdc = {host}:{port}` (direct target), Samba `kinit` +
   Kerberos `smbclient -L` via LAN plus CTDB/KDC read-back, versitygw HTTP
   HEAD, iscsi LIO probe. Template substitution only replaces real
   `{placeholder}` tokens (never shell `${param}` forms, fixing the
@@ -84,18 +99,31 @@ implemented surfaces and the acceptance/rollout boundaries.
   auth three-point E2E (LDAP ldaps bind, Heimdal kinit, Kerberos SMB login/
   read-write) runs on real built images in the app-images pod smoke
   (`tools/build-tool-images.sh`).
-- Rollback is valid at any point: direct-probe failure touches no DNAT
-  at all (old production table untouched); entry-probe/commit/drain
-  failure restores the old production DNAT first, stops every started
-  new unit (non-zero stop loud), restarts every old unit that had been
-  stopped (single-writer or already drained) and verifies it active, and
-  restores the old `current` link; last-good is never advanced on a
-  rollback. A partially drained switch with two old apps restarts the
-  already-stopped old app on rollback (never both generations stopped).
-  The committed plan excludes blocked/failed/unresolved apps' new IPs
-  (their old spec is preserved when one exists), and the generation's
-  `entry/plan.json`/`nftables/dxp4800-entry.nft` are rewritten to the
-  effective plan so boot-time replay cannot resurrect a blocked new IP.
+- Rollback is atomic: direct-probe failure touches no DNAT at all (old
+  production table untouched for that app; already-committed dependency
+  entries are restored). On commit/entry-probe/drain failure the old
+  production DNAT is restored FIRST; if that restore fails, rollback
+  aborts without stopping new units or restarting old ones (never strands
+  traffic or double-writes). Next every started new unit is stopped
+  loudly; if ANY nonzero stop fails, old units are NOT restarted (no
+  double writer). Otherwise stopped old units restart in dependency order
+  and each is confirmed by a real ready probe to its old container IP
+  (or active readback for probe-less services). `current` and `last-good`
+  are restored to their pre-switch targets and the degraded run ends
+  loudly; a rollback never leaves the old generation stopped without
+  reachable old traffic. A partially drained switch with two old apps
+  restarts the already-stopped old app on rollback. The committed plan
+  excludes blocked/failed apps entirely (entry explicitly closed, no DNAT
+  retained to a dead old IP) and the generation's `entry/plan.json`/
+  `nftables/dxp4800-entry.nft` are rewritten to the effective plan so
+  boot-time replay cannot resurrect a blocked/dead target. Old-generation
+  preserved artifacts keep their old entry spec only for still-running
+  contract-failed apps; blocked apps whose old unit was stopped have their
+  entry removed. Generation IP hash collisions are checked between old
+  and new specs/units, not only within one generation. `current` and
+  `last-good` flip only AFTER all entry probes succeed and BEFORE old
+  units are drained/stopped, so a failure cannot end in
+  committed+old-stopped+last-good-unflipped state.
 - Drain detection defaults to the conntrack reply tuple (`reply src =
   old container IP`, second `src=` on a conntrack line; original `dst`
   is never used). Contracts may override with `entry.drain.detect:
@@ -189,10 +217,19 @@ implemented surfaces and the acceptance/rollout boundaries.
   actions) proving `acked_never_lost`, immediate/trace claim
   exclusivity (`second_claim_fails`), claim owner/epoch increment, and
   stale-worker ack rejection after lease expiry/reclaim
-  (`stale_ack_rejected`). The implementation carries the matching claim
-  epoch in spool metadata and rejects stale ack/fail tokens before any
-  delivered record is written (tested). CI pins the elan installer
-  release + SHA256 and the Lean toolchain via `lean-toolchain`
+  (`stale_ack_rejected`). A second two-stage ack model adds the checked
+  in-flight state + spool mutex: `ackCheck` acquires the lock and
+  records the epoch/owner check, `ackCommit` writes the durable delivered
+  record and clears the lock, crash/abort inside checked releases without
+  writing a record; arbitrary-trace theorems prove
+  `no_undelivered_delivered_record` (a delivered record never exists for
+  an undelivered message), checked blocks lease-expiry/reclaim
+  (`checked_blocks_reclaim`), crash-in-checked stays undelivered, commit
+  sets delivered, and `stale_two_stage_ack_rejected`. The Rust spool
+  serializes enqueue/claim/reclaim/ack/fail under a cross-process spool
+  lock (`state/spool.lock`) so epoch verification through claim removal is
+  atomic (tested with a widened-window race test). CI pins the elan
+  installer release + SHA256 and the Lean toolchain via `lean-toolchain`
   (`v4.37.1`); no proof claims encode definitions as empirical evidence.
 
 ## Layer 1-1 — unattended recovery
@@ -218,10 +255,16 @@ implemented surfaces and the acceptance/rollout boundaries.
 - Fetch validates only the bootstrap subset (`base_image`, `fetch`, and
   an integer `schema_version >= current`), preserves unknown keys
   verbatim, allows future key-deletion (`fetch` omission warning) without
-  deadlock, and raises a loud notification. Snapshot install is a
-  transaction: every replaced/pruned file and the manifest/`.site-sha`
-  are backed up and restored on ANY failure (no partial apply; failed
-  `.site-sha` leaves the old live snapshot and marker intact). Old Base
+  deadlock, and raises a loud notification. `schema_version` and
+  `base_image` are ALWAYS validated even when unknown keys are present,
+  and a fetched `base_image.release` older than the live declaration is
+  rejected as a downgrade. Snapshot install is crash-safe transactional:
+  backups are fsynced copies under `.fetch-txn/` and a durable journal is
+  written before the first live path changes; any in-process failure
+  restores immediately and an abrupt crash/power loss is recovered at the
+  start of the next fetch (`recover_interrupted_transaction`, idempotent),
+  restoring the complete old snapshot/manifest/`.site-sha` or completing
+  to the new snapshot — never a partial mix. Old Base
   classifies forward schema evolution with structured `DiagKind`
   diagnostics (never error-string substring matching): it probes with a
   local-only resolver BEFORE any pre-pull or live generation swap, and
@@ -231,7 +274,9 @@ implemented surfaces and the acceptance/rollout boundaries.
   expression) it stages ONLY the declared newer Base (no generation
   swap, no apps/datasets/nft/certificate work, no done marker, no
   partial apply), preserving the declaration bytes verbatim and warning
-  loudly. Corrupt/unsupported contracts and schema downgrades are Fatal
+  loudly. Structural unknown-key diagnostics do NOT skip full validation
+  of present schema/base_image/apps/contracts; corrupt/unsupported
+  contracts and release/schema downgrades are Fatal
   (never swallowed); after the forward decision the normal path
   pre-pulls changed images BEFORE real contract resolution/render, and
   any remaining diagnostic (including forward-looking ones) fails
@@ -257,9 +302,11 @@ implemented surfaces and the acceptance/rollout boundaries.
   `adopt: [dataset]` field in the digest-bound approval; destructive
   adoption additionally requires `approve_destructive: [dataset]`
   (double key). A declared managed dataset that disappeared requires
-  digest-bound approval and executes `zfs destroy -r` (snapshots/
-  descendants handled; destroys run deepest-first so approved parent+child
-  disappearance plans succeed). ZFS spawn failure is always an error
+  digest-bound approval and is destroyed NON-recursively deepest-first
+  among approved plan targets only: preflight refuses a target that has
+  any live descendant not itself an allowed approved target or any
+  snapshot (snapshots/declared children are never wiped by `zfs destroy
+  -r`), holds the item loudly and keeps the approval. ZFS spawn failure is always an error
   (never treated as success) and the approval is not consumed. Approvals
   are validated at plan time WITHOUT consuming them; they are consumed
   only after the ENTIRE plan applies successfully with no remaining held
@@ -292,25 +339,36 @@ implemented surfaces and the acceptance/rollout boundaries.
 - LED policy counts real sysfs LED entries including symlinks (no
   silent absent-hardware bypass), distinguishes absent hardware (quiet
   QEMU no-op) from present-but-partial/broken LED sysfs and propagates
-  write failures loudly; BootOrder/enqueue failures surface at console
-  and the enqueue uses `--ack-timeout 10` inside an outer 15s timeout so
-  an unavailable queue core never stalls the boot gate on the 180s ack
-  timeout.
+  write failures loudly; it records the boot id so the same persisted
+  map is forcibly re-written to sysfs after every reboot (sysfs LED
+  state resets on boot) while unchanged maps still skip redundant writes
+  within one boot. BootOrder/enqueue failures surface at console and the
+  enqueue honors explicit `--ack-timeout 10` inside the outer 15s timeout
+  in production too (no hidden 180s clamp), so an unavailable queue core
+  never stalls the boot gate.
 - Declared certificate monitors with missing files are loud; monitors
   with a `when_param`/`equals` condition skip only when the condition
   does not hold (e.g. LE cert under site-ca).
 - `healthchecks_url` is mandatory in full validation and generation
   (the external dead-man ping is never silently skipped) and validated
-  as a strict `https://host[:port][/path]` URL (no query/fragment/
-  credentials/shell-hostile chars/traversal); bootstrap warns when a
-  forward-compatible fetch omits it before the new Base's full validator
-  rejects it. Quadlet `environment_file` is restricted to
-  `/run/dxp4800/secrets/<name>.env`, volume host roots are allowlisted
-  (`/mnt`, `/run/dxp4800`, `/usr/libexec/dxp4800`, `/dev/zvol`,
-  `/sys/kernel/config`) with symlink-escape checks, and single-pass
-  substitution/injection tests remain. Dependency-blocked active apps
-  are stopped (non-zero stop loud); delivery permanent/transient classes
-  and argv passing are covered by plugin E2E tests.
+  as a strict `https://host[:port][/path]` URL (host labels, port
+  1..65535, no query/fragment/credentials/shell-hostile chars/empty
+  segments/traversal); bootstrap warns when a forward-compatible fetch
+  omits it before the new Base's full validator rejects it. Generated
+  paths (template dest, secrets file, renderer keys) reject absolute
+  paths, traversal, empty/control segments and symlink components outside
+  staging (`safe_staging_dest` re-checks after mkdir). Quadlet
+  `environment_file` is restricted to `/run/dxp4800/secrets/<name>.env`,
+  volume host roots are allowlisted (`/mnt`, `/run/dxp4800`,
+  `/usr/libexec/dxp4800`, `/dev/zvol`, `/sys/kernel/config`) and
+  symlink components inside restricted roots are refused (TOCTOU escape
+  hardening); single-pass substitution/injection tests remain.
+  Dependency-blocked active apps are stopped (non-zero stop loud);
+  delivery HTTP 3xx and 4xx (except 408/429) are permanent, 000/408/429/
+  5xx/network transient, critical permanent failures dead-letter loudly,
+  and argv passing is covered by plugin E2E tests. IPv6 LAN addresses on
+  an entry-bound deployment fail closed for every DNAT rule set (never a
+  silent IPv4-only bypass or broken ip6 rule).
 - SSH multiple keys supported by authorizing every key line in
   `admin.pub`.
 
@@ -403,15 +461,15 @@ implemented surfaces and the acceptance/rollout boundaries.
   smbd/ctdbd loudly on lock loss or unhealthy status (both generations
   observe the shared cluster).
 - CTDB mixed-version `AllowMixedVersions`/CFL behavior in real QEMU with
-  two different Samba/CTDB image versions has NOT been measured yet
-  (decision material if materialization is unavailable: classify the
-  Samba contract's switch back from `ctdb` to `drain` rather than claim
-  unmeasured mixed-version/CFL guarantees; the contract currently stays
-  `ctdb` pending operator decision); the
-  implementation/readbacks and unit state-machine tests are present, but
-  the real two-generation cluster measurement remains an operator
-  acceptance item (reported honestly as unverified; no measurement is
-  claimed).
+  two different Samba/CTDB image versions has NOT been measured yet in
+  this environment (QEMU image build/root/loop/netns cannot be
+  materialized here). Decision material: (a) run the real two-version
+  QEMU cell proving shared TDB, stable PNN, expected probe node count,
+  stale-peers rollback, `reloadnodes`, and fence stopping passdb writes;
+  or (b) reclassify the Samba contract's switch from `ctdb` to `drain`
+  and drop mixed-version CTDB claims. The contract stays `ctdb` pending
+  operator decision; this is an explicit stop point and no CTDB
+  measurement/acceptance claim is made.
 - Discovery advertisements use the LAN entry IP (not bridge VIP; empty
   LAN interfaces fails loud), the entrypoint copies avahi files with
   readback/loud failure and consumes every wsdd config via wsdd2 args
@@ -498,8 +556,10 @@ real-machine acceptance items and P7 requires the documented boundary.
 
 ## Third review remediation (2026-12-19)
 
-- Two-stage probe semantics (direct probe new IP -> one production DNAT
-  commit -> entry probe -> last-good flip -> done), removal of the shadow
+- Two-stage dependency-ordered probe semantics (direct probe new IP ->
+  dependency-ordered production DNAT commits (final one transaction for
+  remaining apps) -> entry probe -> current+last-good flip -> drain/stop
+  old -> done), removal of the shadow
   probe table, single-writer serialization, blocked-app exclusion from
   the committed plan, rollback restoration of old DNAT + old units, POSIX
   Samba probe / template substitution fixes, conntrack reply-tuple drain
@@ -513,9 +573,10 @@ real-machine acceptance items and P7 requires the documented boundary.
 - QEMU evidence: existing CI QEMU shards exercise the real booted image,
   PQC `sshd -T` positive/non-PQC refusal, GitOps generation swap/render/
   rollback, and notification spool path; unit/integration fixtures prove
-  the exact two-stage switch readback order (no production nft call before
-  direct probe; one commit; no probe table; last-good only after entry
-  probe; rollback keeps old). Real built-image auth three-point E2E runs
+  the two-stage switch readback order (no production nft call before
+  direct probe; dependency-ordered commits plus final commit; no probe
+  table; current/last-good only after entry probe; rollback keeps old).
+  Real built-image auth three-point E2E runs
   in the app-images Samba pod smoke (LDAP ldaps bind + Heimdal kinit +
   Kerberos SMB login/write/read). Explicit unverified boundaries remain:
   real-machine conntrack reply-tuple session measurement, real CTDB mixed-
@@ -528,7 +589,8 @@ tests and readback checks; the PR body carries the item-by-item mapping.
 Key boundaries kept honest:
 
 - Blue/green old/new unit orchestration (two-stage direct probe ->
-  single DNAT commit -> entry probe -> last-good flip; no shadow table),
+  dependency-ordered production DNAT commits/final commit -> entry probe
+  -> current+last-good flip -> drain old; no shadow table),
   DNAT rollback, single-writer serialization, and boot-time `entry-apply`
   are implemented and covered by fixture tests and QEMU generation-switch
   assertions; real-image SMB login / kinit / ldaps bind run in the
@@ -543,3 +605,42 @@ Key boundaries kept honest:
   operator action (no public digest pin was fabricated).
 - `sshd -T` effective KEX and the non-PQC-only refusal remain proven by
   the existing QEMU acceptance cells (unchanged by this remediation).
+
+
+## Fourth review remediation (2026-12-19)
+
+- Direct probe target/dependency ordering: LDAP probe uses `{host}`
+  (direct new container IP in direct probe, LAN entry IP in entry probe)
+  with explicit openssl hostname verification; lifecycle starts/direct-
+  probes in dependency order and commits each dependency VIP before its
+  dependents start/probe (three-point LDAP/Heimdal/Samba switch test),
+  then final production commit, entry probes, current+last-good flip
+  before drain/stop. Discovery/iscsi/lego contracts are single-writer;
+  old-stop nonzero refuses the new start.
+- Blocked/dead DNAT and preservation: blocked/failed apps are omitted from
+  committed plan/nft (entry closed) and blocked preserved old entry specs
+  are removed; rollback restores a filtered old table; generation IP
+  collisions are compared old-vs-new.
+- Rollback atomicity: old DNAT restore failure aborts before stopping new;
+  new stop nonzero refuses old restart; old restart requires a real ready
+  probe; current never flips before entry-probe success; degraded old
+  generation rollback restores current/last-good; no intermediate
+  committed+old-stopped+last-good-unflipped terminal.
+- Datasets: approved destroy targets are destroyed non-recursively
+  deepest-first after preflight; declared children/unapproved descendants
+  and snapshots block and hold loudly (approval retained, no `destroy -r`).
+- Paths/fetch/queue: generation template/secrets destinations reject
+  absolute/traversal/control/symlink staging escape; fetch validates
+  schema/base even with unknown keys, rejects release downgrades, and uses
+  a durable `.fetch-txn` journal with startup crash recovery; spool lock
+  makes epoch-check -> delivered-record -> claim-removal atomic, with a
+  two-stage Lean model (`checked` state + lock) proving general trace
+  invariants; 3xx is permanent delivery failure and dead-letters loudly.
+- BootOrder production notify honors explicit 10s ack timeout inside 15s
+  outer timeout; LED policy re-writes sysfs once per boot id after reboot.
+- QEMU scenario 2b-switch additionally asserts the new generation
+  `apps-manifest.json` replaces the old qswitch quadlet. Real CTDB
+  mixed-version measurement remains unmeasured/stopped with decision
+  material above; real-machine conntrack reply-tuple measurement, Gate 4,
+  and Private CI/base sha writeback remain explicit unverified operator
+  boundaries.

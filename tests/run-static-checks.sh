@@ -3987,6 +3987,44 @@ check_grep .github/workflows/ci.yml 'ELAN_INIT_SHA256' "CI pins elan installer b
 check_grep rust/dxp4800-site/src/schema.rs 'healthchecks_url: required non-empty' "healthchecks_url is mandatory in full validation"
 check_grep docs/alpha16.md 'NOT been measured yet' "docs honestly report CTDB mixed-version unmeasured boundary"
 
+
+echo "== alpha.16 fourth review (2026-12-19) =="
+check_grep tools/tool-images/dxp4800-discovery.app.yaml 'switch: single-writer' "discovery contract is single-writer"
+check_grep tools/tool-images/dxp4800-iscsi.app.yaml 'switch: single-writer' "iscsi contract is single-writer"
+check_grep tools/tool-images/dxp4800-lego.app.yaml 'switch: single-writer' "lego contract is single-writer"
+check_grep tools/tool-images/dxp4800-ldap.app.yaml "ldaps://\{host\}:\{port\}" "LDAP probe binds the direct target host"
+check_grep tools/tool-images/dxp4800-ldap.app.yaml 'verify_hostname \{server_fqdn\}' "LDAP direct probe verifies TLS hostname against server_fqdn"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'dependency_ordered' "dependency-ordered direct probe/commit wiring present"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'check_generation_ip_collisions' "old-vs-new generation IP collision check present"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'refusing to restart old generation' "new-stop nonzero refuses old restart (no double writer)"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'aborting rollback before stopping new' "old DNAT restore failure aborts before new stop"
+if grep -qE '"destroy", "-r"' rust/dxp4800-site/src/datasets.rs; then
+    bad "datasets still uses recursive zfs destroy -r"
+else
+    ok "datasets destroy is non-recursive and plan-scoped"
+fi
+check_grep rust/dxp4800-site/src/datasets.rs 'snapshots? .*explicit approval|snapshot\(s\)' "datasets preflight blocks unapproved snapshot destroy"
+check_grep rust/dxp4800-site/src/generate.rs 'safe_staging_dest' "generation staging path/symlink escape validation present"
+check_grep rust/dxp4800-site/src/fetch.rs 'recover_interrupted_transaction' "fetch durable crash journal recovery present"
+check_grep rust/dxp4800-site/src/fetch.rs 'release_is_downgrade' "fetch rejects release downgrade"
+check_grep rust/dxp4800-queue/src/spool.rs 'state_lock' "spool mutex serializes epoch check through ack removal"
+check_grep rust/dxp4800-queue/tests/queue.rs 'ack_lock_prevents_reclaim_toctou_discard' "ack lock TOCTOU negative race test present"
+check_grep proofs/alpha16/QueueSafety.lean 'theorem no_undelivered_delivered_record' "Lean two-stage general trace invariant proved"
+check_grep proofs/alpha16/QueueSafety.lean 'theorem stale_two_stage_ack_rejected' "Lean two-stage stale ack rejection proved"
+check_grep site-services/led/led-policy 'current_boot' "LED policy forces sysfs rewrite on a new boot id"
+check_grep tools/tool-images/dxp4800-notify-channel.sh '\^3\[0-9\]\[0-9\]\$' "channel plugin classifies 3xx as permanent"
+check_grep rust/dxp4800-notify/src/sender.rs '300\.\.=399' "Rust sender classifies 3xx as permanent"
+if grep -q 'ack_timeout.max(180)' rust/dxp4800-queue/src/bin/notify_enqueue.rs; then
+    bad "notify-enqueue still clamps explicit BootOrder ack timeout to 180s"
+else
+    ok "notify-enqueue honors explicit bounded ack timeout (BootOrder 10s/15s aligned)"
+fi
+check_grep tests/qemu-gitops-test.sh 'apps-manifest' "QEMU switch scenario asserts generation apps-manifest readback"
+check_grep rust/dxp4800-site/tests/converge.rs 'auth_chain_dependency_ordered_rollout' "auth three-point dependency-ordered switch E2E present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blocked_old_generation_stops_old_unit_and_closes_dnat_entry' "blocked old generation closes DNAT test present"
+check_grep rust/dxp4800-site/tests/alpha16.rs 'datasets_approved_destroy_never_removes_declared_child_or_snapshot' "datasets approval-scope negative test present"
+check_grep rust/dxp4800-site/tests/fetch.rs 'crash_mid_install_recovers_old_snapshot' "fetch crash recovery E2E test present"
+check_grep docs/alpha16.md 'Fourth review remediation' "docs record fourth-review remediation and boundaries"
 echo ""
 echo "static checks: ${PASS} passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]]

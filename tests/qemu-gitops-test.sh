@@ -1154,6 +1154,13 @@ ssh_root "systemctl is-active --quiet ${NEW_QSWITCH_UNIT}" \
 if ssh_root "systemctl is-active --quiet ${QSWITCH_UNIT}" 2>/dev/null; then
     echo "FAIL: scenario 2b-switch — old qswitch unit still active after switch/drain" >&2; exit 1
 fi
+ssh_root "cat /persist/system-persist/current/apps-manifest.json" > /tmp/scen2b-manifest.json 2>/dev/null \
+    || { echo "FAIL: scenario 2b-switch — generation apps-manifest unreadable" >&2; exit 1; }
+grep -q "${NEW_QSWITCH_UNIT%.service}.container" /tmp/scen2b-manifest.json \
+    || { echo "FAIL: scenario 2b-switch — new qswitch quadlet missing from apps-manifest" >&2; cat /tmp/scen2b-manifest.json >&2; exit 1; }
+if grep -q "${QSWITCH_UNIT%.service}.container" /tmp/scen2b-manifest.json; then
+    echo "FAIL: scenario 2b-switch — old qswitch quadlet still in apps-manifest" >&2; exit 1
+fi
 ssh_root "nft list table inet dxp4800_entry" > /tmp/scen2b-nft2.log 2>/dev/null \
     || { echo "FAIL: scenario 2b-switch — entry nft table unreadable after switch" >&2; exit 1; }
 grep -Eq "dnat (ip )?to ${NEW_QSWITCH_IP}:" /tmp/scen2b-nft2.log \

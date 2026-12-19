@@ -8423,3 +8423,975 @@ fn channel_contract_failure_preserves_old_channels_json_across_generation() {
         "preserved manifest entry must continue to own channels.json: {manifest}"
     );
 }
+
+#[allow(clippy::too_many_arguments)]
+fn write_chain_contract(
+    dir: &Path,
+    app: &str,
+    vip: &str,
+    octet: u8,
+    switch: &str,
+    deps: &[&str],
+    ports: &str,
+    probe_port: u16,
+    required_dataset: Option<&str>,
+) -> String {
+    let cdir = dir.join(format!("contracts-{app}"));
+    std::fs::create_dir_all(&cdir).unwrap();
+    let deps_yaml = if deps.is_empty() {
+        "[]".to_string()
+    } else {
+        format!("[{}]", deps.join(", "))
+    };
+    let req = required_dataset
+        .map(|d| format!("required_datasets: [{d}]\n"))
+        .unwrap_or_default();
+    let body = format!(
+        r#"contract_schema: 1
+app: {app}
+version: 0.1.0-p0
+image: ghcr.io/chalharu/dxp4800-{app}:0.1.0-p0
+containerfile: dxp4800-{app}.Containerfile
+base_pin: base.pin
+model: service
+user: 1000
+capabilities_max: []
+network: {{allow: [bridge], default: bridge}}
+devices: {{patterns: []}}
+volumes: []
+ports: []
+params: []
+smoke: {{run: --version, expect: {app}}}
+healthcheck: none
+privileges: []
+scan_waivers: []
+exec: /bin/true
+data_dependencies: {deps_yaml}
+{req}entry:
+  vip: {vip}
+  ip_octet: {octet}
+  switch: {switch}
+  drain:
+    grace_secs: 0
+    max_grace_secs: 0
+    overrun: abort
+    overrun_allowed: [abort]
+  ports:
+{ports}
+  probe:
+    kind: command
+    port: {probe_port}
+    command: 'echo probe-{app}={{host}}:{{port}}'
+"#
+    );
+    std::fs::write(cdir.join(format!("dxp4800-{app}.app.yaml")), body).unwrap();
+    cdir.to_string_lossy().into_owned()
+}
+
+fn write_nft_tracking_stub(path: &Path, calls: &Path, applied: &Path) {
+    let body = r#"echo "nft $*" >> "__CALLS__"
+if [[ "$1" == -f ]]; then
+    cp "$2" "__APPLIED__"
+elif [[ "$1" == delete ]]; then
+    : > "__APPLIED__"
+fi
+exit 0
+"#
+    .replace("__CALLS__", &calls.to_string_lossy())
+    .replace("__APPLIED__", &applied.to_string_lossy());
+    write_stub(path, &body);
+}
+
+#[test]
+fn auth_chain_dependency_ordered_rollout_commits_dependencies_before_dependent_probes() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("chain-contracts");
+    std::fs::create_dir_all(&cdir).unwrap();
+    // Three-point auth chain (LDAP provider -> Heimdal KDC -> Samba),
+    // collective switch in dependency order.
+    let _ = write_chain_contract(
+        &cdir,
+        "ldap",
+        "10.89.0.10",
+        10,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 389, scope: internal}\n    - {proto: tcp, port: 636, scope: lan}",
+        636,
+        None,
+    );
+    let _ = write_chain_contract(
+        &cdir,
+        "heimdal",
+        "10.89.0.20",
+        20,
+        "single-writer",
+        &["ldap"],
+        "    - {proto: tcp, port: 88, scope: internal}\n    - {proto: tcp, port: 88, scope: lan}",
+        88,
+        None,
+    );
+    let _ = write_chain_contract(
+        &cdir,
+        "samba",
+        "10.89.0.30",
+        30,
+        "drain",
+        &["ldap", "heimdal"],
+        "    - {proto: tcp, port: 445, scope: lan}",
+        445,
+        None,
+    );
+    // Contract loader expects one directory root containing all files.
+    let all = fx.tmp.join("chain-all");
+    std::fs::create_dir_all(&all).unwrap();
+    for sub in ["contracts-ldap", "contracts-heimdal", "contracts-samba"] {
+        for ent in std::fs::read_dir(cdir.join(sub)).unwrap() {
+            let ent = ent.unwrap();
+            std::fs::copy(ent.path(), all.join(ent.file_name())).unwrap();
+        }
+    }
+    let applied = fx.tmp.join("applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    write_nft_tracking_stub(&fx.tmp.join("nft"), &fx.calls, &applied);
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!("echo \"podman $*\" >> \"{}\"\nexit 0\n", fx.calls.display()),
+    );
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{}\"\nexit 0\n",
+            fx.calls.display()
+        ),
+    );
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+    env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    env.insert(
+        "DXP4800_CONTRACT_DIR".into(),
+        all.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "DXP4800_NFT_BIN".into(),
+        fx.tmp.join("nft").to_string_lossy().into_owned(),
+    );
+    let conntrack = fx.tmp.join("chain-conntrack");
+    std::fs::write(&conntrack, "").unwrap();
+    env.insert(
+        "DXP4800_CONNTRACK_FILE".into(),
+        conntrack.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"ldap","image":format!("ghcr.io/chalharu/dxp4800-ldap@sha256:{DIGEST_A}"),"enabled":true},
+        {"name":"heimdal","image":format!("ghcr.io/chalharu/dxp4800-heimdal@sha256:{DIGEST_A}"),"enabled":true},
+        {"name":"samba","image":format!("ghcr.io/chalharu/dxp4800-samba@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    let mut old_ip = HashMap::new();
+    let mut old_unit = HashMap::new();
+    for app in ["ldap", "heimdal", "samba"] {
+        let q = gen_quadlet(&fx, old_gen.to_str().unwrap(), app);
+        old_ip.insert(app.to_string(), unit_ip(&q));
+        old_unit.insert(
+            app.to_string(),
+            format!("{}.service", q.file_stem().unwrap().to_str().unwrap()),
+        );
+    }
+    // Strict second-generation probe stub: direct probes must target the
+    // new container IP (never the old/VIP pin), dependency VIP DNAT must
+    // already point at the new dependency before the dependent direct
+    // probe, and entry probes only pass after the final all-new commit.
+    let strict = r#"calls="__CALLS__"
+sys="__SYSTEM__"
+oldgen="__OLDGEN__"
+applied="__APPLIED__"
+echo "podman $*" >> "$calls"
+if [[ "$1" != exec ]]; then exit 0; fi
+container="$2"; script="$5"
+case "$script" in
+  *probe-ldap=*) app=ldap; old="__OLD_LDAP__" ;;
+  *probe-heimdal=*) app=heimdal; old="__OLD_HEIMDAL__" ;;
+  *probe-samba=*) app=samba; old="__OLD_SAMBA__" ;;
+  *) echo "unknown probe $script" >&2; exit 3 ;;
+esac
+new_ip() {
+  local a="$1" d f
+  for d in "$sys"/gen-*; do
+    [ -d "$d" ] || continue
+    [ "$(basename "$d")" = "$oldgen" ] && continue
+    f="$(ls "$d"/quadlets/dxp4800-app-"$a"-*.container 2>/dev/null | head -n1)"
+    if [[ -n "$f" ]]; then
+      sed -n 's/^Network=dxp4800-net:ip=//p' "$f" | head -n1
+      return 0
+    fi
+  done
+  return 1
+}
+nip="$(new_ip "$app")" || { echo "no new IP for $app" >&2; exit 4; }
+target="$(sed -n "s/.*probe-$app=\([^:]*\):.*/\1/p" <<<"$script" | head -n1)"
+if [[ "$target" == "203.0.113.12" ]]; then
+  for a in ldap heimdal samba; do
+    n="$(new_ip "$a")"
+    grep -q "dnat to ${n}:" "$applied" || { echo "entry $app before final commit of $a (${n})" >&2; exit 5; }
+  done
+  echo "PROBE $app entry $target" >> "$calls"
+  exit 0
+fi
+if [[ "$target" == "$old" || "$target" != "$nip" ]]; then
+  echo "direct probe $app target $target != new IP $nip (old $old)" >&2
+  exit 6
+fi
+if grep -q "dnat to ${nip}:" "$applied"; then
+  echo "production traffic to new $app ($nip) exists before its direct probe" >&2
+  exit 9
+fi
+if [[ "$app" == "heimdal" ]]; then
+  nldap="$(new_ip ldap)"
+  grep -q "dnat to ${nldap}:389" "$applied" || { echo "heimdal direct probe before ldap VIP commit ($nldap)" >&2; exit 7; }
+fi
+if [[ "$app" == "samba" ]]; then
+  nheim="$(new_ip heimdal)"
+  grep -q "dnat to ${nheim}:88" "$applied" || { echo "samba direct probe before heimdal VIP commit ($nheim)" >&2; exit 8; }
+fi
+echo "PROBE $app direct $target" >> "$calls"
+exit 0
+"#
+    .replace("__CALLS__", &fx.calls.to_string_lossy())
+    .replace("__SYSTEM__", &fx.system.to_string_lossy())
+    .replace("__OLDGEN__", &old_gen.to_string_lossy())
+    .replace("__APPLIED__", &applied.to_string_lossy())
+    .replace("__OLD_LDAP__", &old_ip["ldap"])
+    .replace("__OLD_HEIMDAL__", &old_ip["heimdal"])
+    .replace("__OLD_SAMBA__", &old_ip["samba"]);
+    write_stub(&fx.bin.join("podman"), &strict);
+    std::fs::write(&fx.calls, "").unwrap();
+    std::fs::write(&applied, "").unwrap();
+    for app in ["ldap", "heimdal", "samba"] {
+        for a in doc["apps"].as_array_mut().unwrap() {
+            if a["name"] == app {
+                a["image"] = json!(format!("ghcr.io/chalharu/dxp4800-{app}@sha256:{DIGEST_B}"));
+            }
+        }
+    }
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    let new_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    assert_ne!(new_gen, old_gen);
+    let mut new_ip = HashMap::new();
+    let mut new_unit = HashMap::new();
+    for app in ["ldap", "heimdal", "samba"] {
+        let q = gen_quadlet(&fx, new_gen.to_str().unwrap(), app);
+        new_ip.insert(app.to_string(), unit_ip(&q));
+        new_unit.insert(
+            app.to_string(),
+            format!("{}.service", q.file_stem().unwrap().to_str().unwrap()),
+        );
+    }
+    let calls = fx.calls();
+    let pos = |needle: &str| -> usize {
+        calls
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing call {needle:?} in:\n{calls}"))
+    };
+    assert!(
+        pos(&format!("systemctl stop {}", old_unit["ldap"]))
+            < pos(&format!("systemctl start {}", new_unit["ldap"])),
+        "ldap single-writer must stop old before starting new:\n{calls}"
+    );
+    assert!(
+        pos(&format!("systemctl stop {}", old_unit["heimdal"]))
+            < pos(&format!("systemctl start {}", new_unit["heimdal"])),
+        "heimdal single-writer must stop old before starting new:\n{calls}"
+    );
+    let p_ldap_start = pos(&format!("systemctl start {}", new_unit["ldap"]));
+    let p_ldap_direct = pos(&format!("PROBE ldap direct {}", new_ip["ldap"]));
+    let p_heim_start = pos(&format!("systemctl start {}", new_unit["heimdal"]));
+    let p_heim_direct = pos(&format!("PROBE heimdal direct {}", new_ip["heimdal"]));
+    let p_samba_start = pos(&format!("systemctl start {}", new_unit["samba"]));
+    let p_samba_direct = pos(&format!("PROBE samba direct {}", new_ip["samba"]));
+    let p_entry = pos("PROBE ldap entry 203.0.113.12");
+    let commits: Vec<usize> = calls.match_indices("nft -f").map(|(i, _)| i).collect();
+    assert_eq!(
+        commits.len(),
+        3,
+        "ldap + heimdal dependency commits + final commit expected:\n{calls}"
+    );
+    assert!(
+        p_ldap_start < p_ldap_direct
+            && p_ldap_direct < commits[0]
+            && commits[0] < p_heim_start
+            && p_heim_start < p_heim_direct
+            && p_heim_direct < commits[1]
+            && commits[1] < p_samba_start
+            && p_samba_start < p_samba_direct
+            && p_samba_direct < commits[2]
+            && commits[2] < p_entry,
+        "dependency-ordered rollout order wrong:\n{calls}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    let ev: Vec<(String, String)> = rec["switch_traces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["app"].as_str().unwrap_or("").to_string(),
+                t["event"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    let idx = |app: &str, evname: &str| {
+        ev.iter()
+            .position(|(a, e)| a == app && e == evname)
+            .unwrap_or_else(|| panic!("missing trace {app}/{evname}: {ev:?}"))
+    };
+    assert!(idx("ldap", "DirectProbe") < idx("heimdal", "DirectProbe"));
+    assert!(idx("heimdal", "DirectProbe") < idx("samba", "DirectProbe"));
+    let lg = ev.iter().position(|(_, e)| e == "LastGoodFlip").unwrap();
+    assert!(
+        idx("samba", "DirectProbe") < lg,
+        "last-good flips after all direct probes: {ev:?}"
+    );
+    let last_samba_stop = calls
+        .rfind(&format!("systemctl stop {}", old_unit["samba"]))
+        .unwrap_or_else(|| panic!("old samba unit never stopped:\n{calls}"));
+    assert!(
+        calls.find("nft -f").unwrap() < last_samba_stop,
+        "old samba stopped only after commit: {calls}"
+    );
+    let final_table = std::fs::read_to_string(&applied).unwrap();
+    for app in ["ldap", "heimdal", "samba"] {
+        assert!(
+            final_table.contains(&format!("dnat to {}:", new_ip[app])),
+            "final production table lacks new {app} target:\n{final_table}"
+        );
+        assert!(
+            !final_table.contains(&format!("dnat to {}:", old_ip[app])),
+            "final production table still targets old {app} IP:\n{final_table}"
+        );
+    }
+}
+
+#[test]
+fn single_writer_old_stop_nonzero_refuses_new_start_and_degrades() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("sw-contracts");
+    let _ = write_chain_contract(
+        &cdir,
+        "swapp",
+        "10.89.0.66",
+        66,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1666, scope: lan}",
+        1666,
+        None,
+    );
+    let all = fx.tmp.join("sw-all");
+    std::fs::create_dir_all(&all).unwrap();
+    for ent in std::fs::read_dir(cdir.join("contracts-swapp")).unwrap() {
+        let ent = ent.unwrap();
+        std::fs::copy(ent.path(), all.join(ent.file_name())).unwrap();
+    }
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+    env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    env.insert(
+        "DXP4800_CONTRACT_DIR".into(),
+        all.to_string_lossy().into_owned(),
+    );
+    let ct = fx.tmp.join("sw-conntrack");
+    std::fs::write(&ct, "").unwrap();
+    env.insert(
+        "DXP4800_CONNTRACK_FILE".into(),
+        ct.to_string_lossy().into_owned(),
+    );
+    let applied = fx.tmp.join("sw-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    write_nft_tracking_stub(&fx.tmp.join("nft"), &fx.calls, &applied);
+    env.insert(
+        "DXP4800_NFT_BIN".into(),
+        fx.tmp.join("nft").to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"swapp","image":format!("ghcr.io/chalharu/dxp4800-swapp@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    let old_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "swapp");
+    let old_unit = format!("{}.service", old_q.file_stem().unwrap().to_str().unwrap());
+    std::fs::write(&fx.calls, "").unwrap();
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{}\"\nif [[ \"$1\" == stop && \"$2\" == \"{}\" ]]; then exit 5; fi\nexit 0\n",
+            fx.calls.display(),
+            old_unit
+        ),
+    );
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!("echo \"podman $*\" >> \"{}\"\nexit 0\n", fx.calls.display()),
+    );
+    doc["apps"][0]["image"] = json!(format!("ghcr.io/chalharu/dxp4800-swapp@sha256:{DIGEST_B}"));
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_ne!(
+        code2, 0,
+        "old stop nonzero must fail loud: {stdout2}{stderr2}"
+    );
+    let combined = format!("{stdout2}{stderr2}");
+    assert!(
+        combined.contains("stop of") && combined.contains("failed non-zero"),
+        "loud stop failure missing: {combined}"
+    );
+    let calls = fx.calls();
+    assert!(
+        !calls
+            .lines()
+            .any(|l| l.starts_with("systemctl start dxp4800-app-swapp-")
+                && l != format!("systemctl start {old_unit}")),
+        "must never start the new single-writer unit after old stop failed:\n{calls}"
+    );
+    assert_eq!(
+        std::fs::read_link(fx.system.join("current")).unwrap(),
+        old_gen
+    );
+}
+
+#[test]
+fn rollback_old_dnat_failure_does_not_stop_new_and_old_ready_probe_is_required() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Cell A: old production DNAT restore fails during rollback -> no stop
+    // of new generation, no old restart (avoids stranding traffic / double
+    // writer).
+    {
+        let fx = Fixture::new();
+        let cdir = fx.tmp.join("rb-dnat-contracts");
+        let _ = write_chain_contract(
+            &cdir,
+            "rbdnat",
+            "10.89.0.77",
+            77,
+            "single-writer",
+            &[],
+            "    - {proto: tcp, port: 1777, scope: lan}",
+            1777,
+            None,
+        );
+        let all = fx.tmp.join("rb-dnat-all");
+        std::fs::create_dir_all(&all).unwrap();
+        for ent in std::fs::read_dir(cdir.join("contracts-rbdnat")).unwrap() {
+            let ent = ent.unwrap();
+            std::fs::copy(ent.path(), all.join(ent.file_name())).unwrap();
+        }
+        let applied = fx.tmp.join("rbdnat-applied.nft");
+        std::fs::write(&applied, "").unwrap();
+        write_nft_tracking_stub(&fx.tmp.join("nft"), &fx.calls, &applied);
+        write_stub(
+            &fx.bin.join("podman"),
+            &format!("echo \"podman $*\" >> \"{}\"\nexit 0\n", fx.calls.display()),
+        );
+        write_stub(
+            &fx.bin.join("systemctl"),
+            &format!(
+                "echo \"systemctl $*\" >> \"{}\"\nexit 0\n",
+                fx.calls.display()
+            ),
+        );
+        let mut env = fx.env.clone();
+        env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+        env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+        env.insert(
+            "DXP4800_CONTRACT_DIR".into(),
+            all.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "DXP4800_NFT_BIN".into(),
+            fx.tmp.join("nft").to_string_lossy().into_owned(),
+        );
+        let ct = fx.tmp.join("rbdnat-ct");
+        std::fs::write(&ct, "").unwrap();
+        env.insert(
+            "DXP4800_CONNTRACK_FILE".into(),
+            ct.to_string_lossy().into_owned(),
+        );
+        let mut doc = base_doc();
+        doc["apps"] = json!([
+            {"name":"rbdnat","image":format!("ghcr.io/chalharu/dxp4800-rbdnat@sha256:{DIGEST_A}"),"enabled":true}
+        ]);
+        let config = fx.write_config(&doc);
+        assert_eq!(fx.run_converge_env(&config, &[], &env).0, 0);
+        let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+        let old_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "rbdnat");
+        let old_unit = format!("{}.service", old_q.file_stem().unwrap().to_str().unwrap());
+        let old_nft = fx.system.join(&old_gen).join("nftables/dxp4800-entry.nft");
+        std::fs::write(&fx.calls, "").unwrap();
+        // nft stub: commit succeeds, restoring the OLD table fails.
+        let nft_body = format!(
+            "echo \"nft $*\" >> \"{calls}\"\nif [[ \"$1\" == -f ]]; then\n  if [[ \"$2\" == \"{old_nft}\" ]]; then echo restore-failed >&2; exit 1; fi\n  cp \"$2\" \"{applied}\"\nfi\nexit 0\n",
+            calls = fx.calls.display(),
+            old_nft = old_nft.display(),
+            applied = applied.display()
+        );
+        write_stub(&fx.tmp.join("nft"), &nft_body);
+        // direct probe passes; entry probe fails -> triggers rollback.
+        write_stub(
+            &fx.bin.join("podman"),
+            &format!(
+                "echo \"podman $*\" >> \"{}\"\nif [[ \"$1\" == exec && \"$*\" == *203.0.113.12* ]]; then echo entry-fail >&2; exit 1; fi\nexit 0\n",
+                fx.calls.display()
+            ),
+        );
+        doc["apps"][0]["image"] =
+            json!(format!("ghcr.io/chalharu/dxp4800-rbdnat@sha256:{DIGEST_B}"));
+        let config2 = fx.write_config(&doc);
+        let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+        assert_ne!(code2, 0, "{stdout2}{stderr2}");
+        let combined = format!("{stdout2}{stderr2}");
+        assert!(
+            combined.contains("rollback restore old DNAT failed"),
+            "rollback DNAT failure not loud: {combined}"
+        );
+        let calls = fx.calls();
+        assert!(
+            !calls
+                .lines()
+                .any(|l| l.starts_with("systemctl stop dxp4800-app-rbdnat-")
+                    && l != format!("systemctl stop {old_unit}")),
+            "rollback must not stop new after old DNAT restore failure:\n{calls}"
+        );
+        // Old unit was stopped at switch start; it must not be restarted
+        // while the new unit was left running (would double-write).
+        let old_start_count = calls
+            .lines()
+            .filter(|l| **l == format!("systemctl start {old_unit}"))
+            .count();
+        assert_eq!(
+            old_start_count, 0,
+            "old unit must not be restarted after aborted rollback:\n{calls}"
+        );
+    }
+    // Cell B: old DNAT restore succeeds, but old ready probe fails after
+    // restart -> rollback is loud and never claims old is healthy.
+    {
+        let fx = Fixture::new();
+        let cdir = fx.tmp.join("rb-probe-contracts");
+        let _ = write_chain_contract(
+            &cdir,
+            "rbprobe",
+            "10.89.0.78",
+            78,
+            "single-writer",
+            &[],
+            "    - {proto: tcp, port: 1778, scope: lan}",
+            1778,
+            None,
+        );
+        let all = fx.tmp.join("rb-probe-all");
+        std::fs::create_dir_all(&all).unwrap();
+        for ent in std::fs::read_dir(cdir.join("contracts-rbprobe")).unwrap() {
+            let ent = ent.unwrap();
+            std::fs::copy(ent.path(), all.join(ent.file_name())).unwrap();
+        }
+        let applied = fx.tmp.join("rbprobe-applied.nft");
+        std::fs::write(&applied, "").unwrap();
+        write_nft_tracking_stub(&fx.tmp.join("nft"), &fx.calls, &applied);
+        write_stub(
+            &fx.bin.join("podman"),
+            &format!("echo \"podman $*\" >> \"{}\"\nexit 0\n", fx.calls.display()),
+        );
+        write_stub(
+            &fx.bin.join("systemctl"),
+            &format!(
+                "echo \"systemctl $*\" >> \"{}\"\nexit 0\n",
+                fx.calls.display()
+            ),
+        );
+        let mut env = fx.env.clone();
+        env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+        env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+        env.insert(
+            "DXP4800_CONTRACT_DIR".into(),
+            all.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "DXP4800_NFT_BIN".into(),
+            fx.tmp.join("nft").to_string_lossy().into_owned(),
+        );
+        let ct = fx.tmp.join("rbprobe-ct");
+        std::fs::write(&ct, "").unwrap();
+        env.insert(
+            "DXP4800_CONNTRACK_FILE".into(),
+            ct.to_string_lossy().into_owned(),
+        );
+        let mut doc = base_doc();
+        doc["apps"] = json!([
+            {"name":"rbprobe","image":format!("ghcr.io/chalharu/dxp4800-rbprobe@sha256:{DIGEST_A}"),"enabled":true}
+        ]);
+        let config = fx.write_config(&doc);
+        assert_eq!(fx.run_converge_env(&config, &[], &env).0, 0);
+        let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+        let old_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "rbprobe");
+        let old_ip = unit_ip(&old_q);
+        let old_unit = format!("{}.service", old_q.file_stem().unwrap().to_str().unwrap());
+        std::fs::write(&fx.calls, "").unwrap();
+        // New direct probe passes, entry probe fails, old restarted probe
+        // (target == old IP) fails.
+        write_stub(
+            &fx.bin.join("podman"),
+            &format!(
+                "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == exec ]]; then\n  if [[ \"$*\" == *203.0.113.12* ]]; then echo \"ENTRY-CURRENT=$(readlink \"{sys}/current\")\" >> \"{calls}\"; echo entry-fail >&2; exit 1; fi\n  if [[ \"$*\" == *{old_ip}* ]]; then echo old-not-ready >&2; exit 1; fi\nfi\nexit 0\n",
+                calls = fx.calls.display(),
+                sys = fx.system.display(),
+                old_ip = old_ip
+            ),
+        );
+        doc["apps"][0]["image"] = json!(format!(
+            "ghcr.io/chalharu/dxp4800-rbprobe@sha256:{DIGEST_B}"
+        ));
+        let config2 = fx.write_config(&doc);
+        let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+        assert_ne!(code2, 0, "{stdout2}{stderr2}");
+        let combined = format!("{stdout2}{stderr2}");
+        assert!(
+            combined.contains("rollback old generation app rbprobe")
+                && combined.contains("ready probe failed"),
+            "old restart must be confirmed by ready probe: {combined}"
+        );
+        let calls = fx.calls();
+        assert!(
+            calls.contains(&format!("ENTRY-CURRENT={}", old_gen.display())),
+            "current must not flip before the entry probe succeeds:\n{calls}"
+        );
+        assert!(
+            calls.contains(&format!("systemctl start {old_unit}")),
+            "old unit should have been restarted before its probe failed:\n{calls}"
+        );
+        assert_eq!(
+            std::fs::read_link(fx.system.join("current")).unwrap(),
+            old_gen,
+            "entry-probe failure concatenation generated by rollback did not keep old current: {calls}"
+        );
+        assert_eq!(
+            std::fs::read_link(fx.system.join("last-good")).unwrap(),
+            old_gen,
+            "rollback restores old last-good"
+        );
+    }
+}
+
+#[test]
+fn blocked_old_generation_stops_old_unit_and_closes_dnat_entry_not_dead_old_ip() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("blocked-old-contracts");
+    let _ = write_chain_contract(
+        &cdir,
+        "holdapp",
+        "10.89.0.88",
+        88,
+        "drain",
+        &[],
+        "    - {proto: tcp, port: 1888, scope: lan}",
+        1888,
+        None,
+    );
+    let host_path = PathBuf::from(format!("/tmp/dxp-hp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&host_path);
+    std::fs::create_dir_all(&host_path).unwrap();
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    std::fs::set_permissions(&host_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let meta = std::fs::metadata(&host_path).unwrap();
+    let contract_file = cdir.join("contracts-holdapp/dxp4800-holdapp.app.yaml");
+    let mut ctext = std::fs::read_to_string(&contract_file).unwrap();
+    ctext = ctext.replace(
+        "params: []",
+        &format!(
+            "params:\n  - name: probe_host_path\n    type: string\n    default: {}\n    pattern: \"^/[A-Za-z0-9_./-]+$\"",
+            host_path.display()
+        ),
+    );
+    ctext = ctext.replace(
+        "entry:",
+        &format!(
+            "host_paths:\n  - {{param: probe_host_path, uid: {}, gid: {}, mode: \"0700\"}}\nentry:",
+            meta.uid(),
+            meta.gid()
+        ),
+    );
+    std::fs::write(&contract_file, ctext).unwrap();
+    let all = fx.tmp.join("blocked-old-all");
+    std::fs::create_dir_all(&all).unwrap();
+    for ent in std::fs::read_dir(cdir.join("contracts-holdapp")).unwrap() {
+        let ent = ent.unwrap();
+        std::fs::copy(ent.path(), all.join(ent.file_name())).unwrap();
+    }
+    let applied = fx.tmp.join("blocked-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    write_nft_tracking_stub(&fx.tmp.join("nft"), &fx.calls, &applied);
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!("echo \"podman $*\" >> \"{}\"\nexit 0\n", fx.calls.display()),
+    );
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{}\"\nexit 0\n",
+            fx.calls.display()
+        ),
+    );
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+    env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    env.insert(
+        "DXP4800_CONTRACT_DIR".into(),
+        all.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "DXP4800_NFT_BIN".into(),
+        fx.tmp.join("nft").to_string_lossy().into_owned(),
+    );
+    let ct = fx.tmp.join("blocked-ct");
+    std::fs::write(&ct, "").unwrap();
+    env.insert(
+        "DXP4800_CONNTRACK_FILE".into(),
+        ct.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    // Empty pools disables mount verification in the first generation so
+    // the app starts cleanly; the held-dataset state then blocks it.
+    doc["storage"] = json!({"pools": [], "mountpoints": ["/mnt/tank"]});
+    doc["apps"] = json!([
+        {"name":"holdapp","image":format!("ghcr.io/chalharu/dxp4800-holdapp@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    let old_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "holdapp");
+    let old_ip = unit_ip(&old_q);
+    let old_unit = format!("{}.service", old_q.file_stem().unwrap().to_str().unwrap());
+    assert!(
+        std::fs::read_to_string(&applied)
+            .unwrap()
+            .contains(&format!("dnat to {old_ip}:")),
+        "first generation must commit old target"
+    );
+    std::fs::set_permissions(&host_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    std::fs::write(&applied, "").unwrap();
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config, &[], &env);
+    assert_ne!(
+        code2, 0,
+        "ownership mismatch must degrade loudly: {stdout2}{stderr2}"
+    );
+    let combined = format!("{stdout2}{stderr2}");
+    assert!(
+        combined.contains("ownership mismatch") || combined.contains("blocked"),
+        "{combined}"
+    );
+    let calls = fx.calls();
+    assert!(
+        calls.contains(&format!("systemctl stop {old_unit}")),
+        "blocked old unit must be stopped:\n{calls}"
+    );
+    assert!(
+        !calls
+            .lines()
+            .any(|l| l.starts_with("systemctl start dxp4800-app-holdapp-")
+                && l != format!("systemctl start {old_unit}")),
+        "blocked app new unit must not start:\n{calls}"
+    );
+    let runtime_table = std::fs::read_to_string(&applied).unwrap();
+    assert!(
+        !runtime_table.contains(&format!("dnat to {old_ip}:")),
+        "runtime DNAT must not retain the dead blocked old IP:\n{runtime_table}"
+    );
+    // New degraded generation entry plan must also have closed the blocked
+    // entry (no old spec merged back in).
+    let gens: Vec<PathBuf> = std::fs::read_dir(&fx.system)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name().unwrap().to_string_lossy().starts_with("gen-")
+                && p.file_name() != old_gen.file_name()
+        })
+        .collect();
+    assert!(!gens.is_empty(), "degraded generation should materialize");
+    for g in gens {
+        let plan = g.join("entry/plan.json");
+        if plan.is_file() {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&plan).unwrap()).unwrap();
+            assert!(
+                v.get("holdapp").is_none(),
+                "blocked app spec must be absent from generation entry plan: {v}"
+            );
+        }
+        let nft = g.join("nftables/dxp4800-entry.nft");
+        if nft.is_file() {
+            let body = std::fs::read_to_string(&nft).unwrap();
+            assert!(
+                !body.contains(&format!("dnat to {old_ip}:")),
+                "degraded generation nft must not target blocked old IP:\n{body}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&host_path);
+}
+
+#[test]
+fn rollback_new_stop_nonzero_refuses_to_restart_old_double_writer() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("rb-stop-contracts");
+    let _ = write_chain_contract(
+        &cdir,
+        "rbstop",
+        "10.89.0.79",
+        79,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1779, scope: lan}",
+        1779,
+        None,
+    );
+    let all = fx.tmp.join("rb-stop-all");
+    std::fs::create_dir_all(&all).unwrap();
+    for ent in std::fs::read_dir(cdir.join("contracts-rbstop")).unwrap() {
+        let ent = ent.unwrap();
+        std::fs::copy(ent.path(), all.join(ent.file_name())).unwrap();
+    }
+    let applied = fx.tmp.join("rbstop-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    write_nft_tracking_stub(&fx.tmp.join("nft"), &fx.calls, &applied);
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!("echo \"podman $*\" >> \"{}\"\nexit 0\n", fx.calls.display()),
+    );
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{}\"\nexit 0\n",
+            fx.calls.display()
+        ),
+    );
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+    env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    env.insert(
+        "DXP4800_CONTRACT_DIR".into(),
+        all.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "DXP4800_NFT_BIN".into(),
+        fx.tmp.join("nft").to_string_lossy().into_owned(),
+    );
+    let ct = fx.tmp.join("rbstop-ct");
+    std::fs::write(&ct, "").unwrap();
+    env.insert(
+        "DXP4800_CONNTRACK_FILE".into(),
+        ct.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"rbstop","image":format!("ghcr.io/chalharu/dxp4800-rbstop@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    assert_eq!(fx.run_converge_env(&config, &[], &env).0, 0);
+    let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    let old_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "rbstop");
+    let old_unit = format!("{}.service", old_q.file_stem().unwrap().to_str().unwrap());
+    std::fs::write(&fx.calls, "").unwrap();
+    // Stop of any unit other than the old unit (i.e. the new candidate
+    // during rollback) fails nonzero.
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$1\" == stop && \"$2\" != \"{old_unit}\" ]]; then exit 5; fi\nexit 0\n",
+            calls = fx.calls.display(),
+            old_unit = old_unit
+        ),
+    );
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == exec && \"$*\" == *203.0.113.12* ]]; then echo entry-fail >&2; exit 1; fi\nexit 0\n",
+            calls = fx.calls.display()
+        ),
+    );
+    doc["apps"][0]["image"] = json!(format!("ghcr.io/chalharu/dxp4800-rbstop@sha256:{DIGEST_B}"));
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_ne!(code2, 0, "{stdout2}{stderr2}");
+    let combined = format!("{stdout2}{stderr2}");
+    assert!(
+        combined.contains("refusing to restart old generation"),
+        "new-stop nonzero must refuse old restart: {combined}"
+    );
+    let calls = fx.calls();
+    assert!(
+        calls
+            .lines()
+            .any(|l| l.starts_with("systemctl stop dxp4800-app-rbstop-")
+                && l != format!("systemctl stop {old_unit}"))
+            && calls.contains("systemctl stop"),
+        "rollback stop of new unit must have run and failed:\n{calls}"
+    );
+    assert!(
+        !calls.contains(&format!("systemctl start {old_unit}")),
+        "old unit must not be restarted after new stop failed (double writer):\n{calls}"
+    );
+}
+
+#[test]
+fn forward_unknown_key_with_invalid_base_or_downgrade_is_not_forwarded() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, release, expect_refused) in [
+        ("invalid", "not-a-release", "base_image.release"),
+        ("downgrade", "v0.1.0-alpha.12", "downgrade"),
+    ] {
+        let fx = Fixture::new();
+        let mut doc = base_doc();
+        doc["future_top_key"] = json!(true);
+        doc["schema_version"] = json!(2);
+        doc["base_image"]["release"] = json!(release);
+        let config = fx.write_config(&doc);
+        std::fs::write(&fx.calls, "").unwrap();
+        let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+        assert_ne!(code, 0, "{label}: must fail closed: {stdout}{stderr}");
+        let combined = format!("{stdout}{stderr}");
+        let calls = fx.calls();
+        assert!(
+            !calls.contains("podman pull"),
+            "{label}: no pre-pull may happen for rejected declaration: {calls}"
+        );
+        assert!(
+            !fx.system.join("current").exists(),
+            "{label}: rejected declaration must not swap current"
+        );
+        let rec = latest_receipt(&fx.state, "converge-*-invalid.json");
+        assert_eq!(
+            rec.get("forward_base_only"),
+            None,
+            "{label}: invalid base/downgrade must not take forward-only path: {rec}"
+        );
+        let refused = format!("{:?}", rec.get("refused"));
+        assert!(
+            combined.contains(expect_refused) || refused.contains(expect_refused),
+            "{label}: reason missing ({expect_refused}): {combined} / {refused}"
+        );
+    }
+}
