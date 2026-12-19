@@ -1120,7 +1120,7 @@ QSWITCH_IP="$(ssh_root "sed -n 's/^Network=dxp4800-net:ip=//p' ${QSWITCH_QUADLET
 [[ -n "${QSWITCH_IP}" ]] || { echo "FAIL: scenario 2b-switch — qswitch quadlet has no container IP" >&2; exit 1; }
 ssh_root "nft list table inet dxp4800_entry" > /tmp/scen2b-nft1.log 2>/dev/null \
     || { echo "FAIL: scenario 2b-switch — entry nft table unreadable (real nft readback failed)" >&2; exit 1; }
-grep -q "dnat to ${QSWITCH_IP}:" /tmp/scen2b-nft1.log \
+grep -Eq "dnat (ip )?to ${QSWITCH_IP}:" /tmp/scen2b-nft1.log \
     || { echo "FAIL: scenario 2b-switch — entry DNAT table does not target qswitch IP ${QSWITCH_IP}" >&2; cat /tmp/scen2b-nft1.log >&2; exit 1; }
 if ssh_root "nft list table inet dxp4800_entry_probe" >/dev/null 2>&1; then
     echo "FAIL: scenario 2b-switch — shadow/probe nft table exists (two-stage semantics violated)" >&2; exit 1
@@ -1156,9 +1156,9 @@ if ssh_root "systemctl is-active --quiet ${QSWITCH_UNIT}" 2>/dev/null; then
 fi
 ssh_root "nft list table inet dxp4800_entry" > /tmp/scen2b-nft2.log 2>/dev/null \
     || { echo "FAIL: scenario 2b-switch — entry nft table unreadable after switch" >&2; exit 1; }
-grep -q "dnat to ${NEW_QSWITCH_IP}:" /tmp/scen2b-nft2.log \
+grep -Eq "dnat (ip )?to ${NEW_QSWITCH_IP}:" /tmp/scen2b-nft2.log \
     || { echo "FAIL: scenario 2b-switch — committed DNAT does not target new IP ${NEW_QSWITCH_IP}" >&2; cat /tmp/scen2b-nft2.log >&2; exit 1; }
-if grep -q "dnat to ${QSWITCH_IP}:" /tmp/scen2b-nft2.log; then
+if grep -Eq "dnat (ip )?to ${QSWITCH_IP}:" /tmp/scen2b-nft2.log; then
     echo "FAIL: scenario 2b-switch — committed DNAT still targets old IP ${QSWITCH_IP}" >&2; exit 1
 fi
 guest_receipts | BEFORE_FILE="${BASE_2B_SWITCH}" python3 -c "import os, sys, json
