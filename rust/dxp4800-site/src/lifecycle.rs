@@ -453,7 +453,7 @@ fn probe_once_in(
         let detail = String::from_utf8_lossy(&out.stderr)
             .trim()
             .chars()
-            .take(200)
+            .take(2000)
             .collect::<String>();
         Err(format!("ready probe {probe_kind} failed: {detail}"))
     }
@@ -989,7 +989,7 @@ fn run_systemctl_ok(systemctl: &str, args: &[&str]) -> Result<(), String> {
         let detail = String::from_utf8_lossy(&out.stderr)
             .trim()
             .chars()
-            .take(200)
+            .take(2000)
             .collect::<String>();
         Err(format!(
             "{systemctl} {} exited {}: {detail}",
@@ -1860,7 +1860,7 @@ fn verify_nft_table_present() -> Result<(), String> {
         let detail = String::from_utf8_lossy(&out.stderr)
             .trim()
             .chars()
-            .take(200)
+            .take(2000)
             .collect::<String>();
         Err(format!(
             "nft list table inet dxp4800_entry readback failed: {detail}"
