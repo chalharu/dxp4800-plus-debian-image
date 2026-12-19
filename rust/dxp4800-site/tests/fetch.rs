@@ -191,6 +191,34 @@ impl Env {
         path
     }
 
+    fn run_with_env(
+        &self,
+        stub: Option<&Stub>,
+        site_yaml: &Path,
+        extra: &[(&str, &str)],
+    ) -> (i32, String) {
+        let mut cmd = std::process::Command::new(bin());
+        cmd.arg("--site-yaml")
+            .arg(site_yaml)
+            .arg("--user-persist")
+            .arg(&self.user)
+            .arg("--defaults")
+            .arg(self.dir.join("nope"))
+            .arg("--state-dir")
+            .arg(self.dir.join("state"));
+        cmd.env("DXP4800_ALLOW_ENV", "1");
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        if let Some(s) = stub {
+            cmd.env("DXP4800_GITHUB_API", &s.base);
+        }
+        let out = cmd.output().unwrap();
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        (out.status.code().unwrap_or(99), text)
+    }
+
     fn run(&self, stub: Option<&Stub>, site_yaml: &Path) -> (i32, String) {
         let mut cmd = std::process::Command::new(bin());
         cmd.arg("--site-yaml")
@@ -788,6 +816,152 @@ fn forward_compatible_schema_version_and_nested_unknown_is_staged() {
             .unwrap()
             .trim(),
         sha
+    );
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn unknown_key_does_not_hide_schema_or_base_image_corruption() {
+    let env = Env::fresh("forward-corrupt-base");
+    let site_yaml = env.write_site_yaml("o/r", "main");
+    for bad_doc in [
+        staged_doc().replace(
+            "base_image: {release: v0.1.0-alpha.13}",
+            "base_image: {release: not-a-release}",
+        ) + "future_top_key: true\n",
+        staged_doc().replace("schema_version: 1", "schema_version: 0") + "future_top_key: true\n",
+        staged_doc().replace(
+            "base_image: {release: v0.1.0-alpha.13}",
+            "base_image: {release: v0.1.0-alpha.13, sha256: nothex}",
+        ) + "future_top_key: true\n",
+    ] {
+        let tarball = make_tarball(&[("site.yaml", bad_doc.as_str())]);
+        let mut hasher = Sha1::default();
+        hasher.update(&tarball);
+        let sha = hex20(&hasher.finalize());
+        let api = Stub::start(tarball, &sha);
+        let (rc, out) = env.run(Some(&api), &site_yaml);
+        assert_ne!(rc, 0, "invalid bootstrap with unknown key must fail: {out}");
+        assert!(
+            out.contains("bootstrap schema") || out.contains("schema_version"),
+            "failure must name the bootstrap/schema error, not swallow it: {out}"
+        );
+        assert!(
+            !env.user.join("site.yaml").exists(),
+            "rejected forward snapshot must not replace live declaration"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn fetch_rejects_release_downgrade_even_with_unknown_key() {
+    let env = Env::fresh("downgrade");
+    let site_yaml = env.write_site_yaml("o/r", "main");
+    let old = make_tarball(&[("site.yaml", staged_doc())]);
+    let mut h = Sha1::default();
+    h.update(&old);
+    let sha_old = hex20(&h.finalize());
+    let api_old = Stub::start(old, &sha_old);
+    assert_eq!(env.run(Some(&api_old), &site_yaml).0, 0);
+    let live_before = std::fs::read(env.user.join("site.yaml")).unwrap();
+    let mut down = staged_doc()
+        .replace(
+            "base_image: {release: v0.1.0-alpha.13}",
+            "base_image: {release: v0.1.0-alpha.12}",
+        )
+        .replace("schema_version: 1", "schema_version: 2");
+    down.push_str("future_top_key: true\n");
+    let tar_down = make_tarball(&[("site.yaml", down.as_str())]);
+    let mut h = Sha1::default();
+    h.update(&tar_down);
+    let sha_down = hex20(&h.finalize());
+    let api_down = Stub::start(tar_down, &sha_down);
+    let (rc, out) = env.run(Some(&api_down), &site_yaml);
+    assert_ne!(rc, 0, "downgrade must be rejected: {out}");
+    assert!(out.contains("downgrade"), "downgrade reason missing: {out}");
+    assert_eq!(
+        std::fs::read(env.user.join("site.yaml")).unwrap(),
+        live_before,
+        "downgrade must keep live declaration"
+    );
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn crash_mid_install_recovers_old_snapshot_then_applies_new_completely() {
+    let env = Env::fresh("crash-txn");
+    let site_yaml = env.write_site_yaml("o/r", "main");
+    let old_doc = staged_doc();
+    let old_tar = make_tarball(&[
+        ("site.yaml", old_doc),
+        ("admin.pub", "ssh-ed25519 OLDKEY crash\n"),
+        ("zfs/datasets.yaml", "pool: tank\n# old\n"),
+    ]);
+    let mut h = Sha1::default();
+    h.update(&old_tar);
+    let old_sha = hex20(&h.finalize());
+    let api_old = Stub::start(old_tar, &old_sha);
+    assert_eq!(env.run(Some(&api_old), &site_yaml).0, 0);
+    let new_doc = staged_doc().replace("hostname: sitehost01", "hostname: sitehost02");
+    let new_tar = make_tarball(&[
+        ("site.yaml", new_doc.as_str()),
+        ("admin.pub", "ssh-ed25519 NEWKEY crash\n"),
+        ("zfs/datasets.yaml", "pool: tank\n# new\n"),
+    ]);
+    let mut h = Sha1::default();
+    h.update(&new_tar);
+    let new_sha = hex20(&h.finalize());
+    let api_new = Stub::start(new_tar, &new_sha);
+    // Abrupt crash after the first live file rename: no in-process rollback.
+    let (rc, _out) = env.run_with_env(
+        Some(&api_new),
+        &site_yaml,
+        &[("DXP4800_FETCH_CRASH_AFTER_FILE", "1")],
+    );
+    assert_eq!(rc, 99, "simulated crash hook must exit 99");
+    assert!(
+        env.user.join(".fetch-txn/journal.json").is_file(),
+        "durable journal must survive crash"
+    );
+    // Next startup recovery restores the COMPLETE old snapshot (no partial
+    // mix); prove it before doing another fetch.
+    dxp4800_site::fetch::recover_interrupted_transaction(&env.user).unwrap();
+    assert_eq!(
+        std::fs::read(env.user.join("site.yaml")).unwrap(),
+        old_doc.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.user.join("admin.pub")).unwrap(),
+        "ssh-ed25519 OLDKEY crash\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.user.join("zfs/datasets.yaml")).unwrap(),
+        "pool: tank\n# old\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.user.join(".site-sha"))
+            .unwrap()
+            .trim(),
+        old_sha
+    );
+    assert!(!env.user.join(".fetch-txn").exists());
+    // A later normal fetch applies the new snapshot completely.
+    let (rc2, out2) = env.run(Some(&api_new), &site_yaml);
+    assert_eq!(rc2, 0, "{out2}");
+    assert_eq!(
+        std::fs::read_to_string(env.user.join("admin.pub")).unwrap(),
+        "ssh-ed25519 NEWKEY crash\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.user.join("zfs/datasets.yaml")).unwrap(),
+        "pool: tank\n# new\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.user.join(".site-sha"))
+            .unwrap()
+            .trim(),
+        new_sha
     );
     let _ = std::fs::remove_dir_all(&env.dir);
 }

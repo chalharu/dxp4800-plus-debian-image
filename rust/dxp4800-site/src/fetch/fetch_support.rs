@@ -1,56 +1,9 @@
-//! Support helpers for the site snapshot fetcher: transactional backup /
-//! restore primitives, staging directory creation, and durable queue
-//! notification enqueue.
+//! Support helpers for the site snapshot fetcher: staging directory
+//! creation and durable queue notification enqueue.
 
 use std::path::{Path, PathBuf};
 
 use super::err;
-
-pub(super) fn backup_path(backup_root: &Path, rel: &str) -> PathBuf {
-    backup_root.join(rel)
-}
-
-pub(super) fn move_existing_to_backup(
-    dest_root: &Path,
-    backup_root: &Path,
-    rel: &str,
-) -> Result<bool, String> {
-    let dest = dest_root.join(rel);
-    if std::fs::symlink_metadata(&dest).is_err() {
-        return Ok(false);
-    }
-    let backup = backup_path(backup_root, rel);
-    if let Some(parent) = backup.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("backup dir for {rel} failed: {e}"))?;
-    }
-    std::fs::rename(&dest, &backup).map_err(|e| format!("backup of {rel} failed: {e}"))?;
-    Ok(true)
-}
-
-pub(super) fn restore_from_backup(
-    dest_root: &Path,
-    backup_root: &Path,
-    rel: &str,
-) -> Result<(), String> {
-    let backup = backup_path(backup_root, rel);
-    let dest = dest_root.join(rel);
-    if std::fs::symlink_metadata(&backup).is_err() {
-        // No prior file: remove whatever the failed transaction put there.
-        if std::fs::symlink_metadata(&dest).is_ok() {
-            let _ = std::fs::remove_file(&dest);
-        }
-        return Ok(());
-    }
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("restore dir for {rel} failed: {e}"))?;
-    }
-    if std::fs::symlink_metadata(&dest).is_ok() {
-        let _ = std::fs::remove_file(&dest);
-    }
-    std::fs::rename(&backup, &dest).map_err(|e| format!("restore of {rel} failed: {e}"))?;
-    Ok(())
-}
 
 pub(super) fn tempfile_dir(parent: &Path) -> Option<PathBuf> {
     let dir = parent.join(format!("site-fetch-{}.tmp", std::process::id()));

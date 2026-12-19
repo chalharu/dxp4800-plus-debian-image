@@ -11,9 +11,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 mod fetch_support;
-use fetch_support::{
-    backup_path, fetch_notify, move_existing_to_backup, restore_from_backup, tempfile_dir,
-};
+use fetch_support::{fetch_notify, tempfile_dir};
 
 pub const API_DEFAULT: &str = "https://api.github.com";
 pub const MAX_TARBALL_BYTES: u64 = 256 * 1024 * 1024;
@@ -661,6 +659,12 @@ pub mod fetch_lock {
 }
 
 pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_dir: &Path) -> i32 {
+    if let Err(e) = recover_interrupted_transaction(user_persist) {
+        err(&format!(
+            "cannot recover interrupted snapshot transaction: {e} (nothing changed)"
+        ));
+        return 1;
+    }
     let params = match load_fetch_params(Some(site_yaml), defaults) {
         Ok(p) => p,
         Err(e) => {
@@ -858,6 +862,40 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
                 return 1;
             }
         };
+        // Release downgrade rejection against the live declaration (when
+        // the live file is readable): a fetch snapshot must not roll the
+        // declared Base backwards even if it carries unknown keys.
+        if let Some(Value::String(live_text)) =
+            std::fs::read_to_string(user_persist.join("site.yaml"))
+                .ok()
+                .map(Value::String)
+            && let Ok(Value::Object(live_map)) = super::yaml::load_yaml_no_dup(&live_text)
+        {
+            let live_release = live_map
+                .get("base_image")
+                .and_then(|b| b.get("release"))
+                .and_then(Value::as_str);
+            let staged_release = staged_val
+                .pointer("/base_image/release")
+                .and_then(Value::as_str);
+            if let (Some(live_rel), Some(staged_rel)) = (live_release, staged_release)
+                && crate::schema::release_is_downgrade(staged_rel, live_rel)
+            {
+                err(&format!(
+                    "fetched base_image.release {staged_rel} is older than live {live_rel} (release downgrade rejected; keeping live declaration)"
+                ));
+                fetch_notify(
+                    "dxp4800 fetch rejected downgrade declaration",
+                    &format!(
+                        "{repo}@{git_ref} -> {} targets older base {staged_rel} < {live_rel}",
+                        &sha[..12.min(sha.len())]
+                    ),
+                    &format!("reject-downgrade:{}:{}", repo, &sha[..12.min(sha.len())]),
+                    3,
+                );
+                return 1;
+            }
+        }
         // Alpha.16 fetch forward compatibility (2-stage validation):
         // fetch verifies only the bootstrap subset (schema_version /
         // base_image / fetch), preserves unknown fields verbatim, and
@@ -932,10 +970,158 @@ pub fn fetch_main(site_yaml: &Path, user_persist: &Path, defaults: &Path, state_
     code
 }
 
-/// Install a staged snapshot transactionally: back up every replaced or
-/// pruned live file, replace all files, persist manifest + .site-sha, and
-/// restore the complete previous snapshot on ANY failure (no partial
-/// apply). Manifest and `.site-sha` advance only after every file moved.
+fn txn_dir(user_persist: &Path) -> PathBuf {
+    user_persist.join(".fetch-txn")
+}
+
+fn txn_journal_path(user_persist: &Path) -> PathBuf {
+    txn_dir(user_persist).join("journal.json")
+}
+
+fn fsync_dir_best(dir: &Path) {
+    if let Ok(fh) = std::fs::File::open(dir) {
+        let _ = fh.sync_all();
+    }
+}
+
+fn copy_file_fsync(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("txn backup dir {} failed: {e}", parent.display()))?;
+    }
+    let tmp = dst.with_file_name(format!(
+        ".{}.tmp.{}",
+        dst.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::copy(src, &tmp)
+        .map_err(|e| format!("txn backup copy {} failed: {e}", src.display()))?;
+    if let Ok(fh) = std::fs::File::open(&tmp) {
+        let _ = fh.sync_all();
+    }
+    std::fs::rename(&tmp, dst)
+        .map_err(|e| format!("txn backup rename {} failed: {e}", dst.display()))?;
+    if let Some(parent) = dst.parent() {
+        fsync_dir_best(parent);
+    }
+    Ok(())
+}
+
+fn backup_rel(user_persist: &Path, rel: &str) -> Result<(), String> {
+    let src = user_persist.join(rel);
+    let Ok(meta) = std::fs::symlink_metadata(&src) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || meta.is_dir() {
+        return Err(format!(
+            "refusing to replace non-regular live snapshot path {rel} (symlink/dir)"
+        ));
+    }
+    let dst = txn_dir(user_persist).join("backup").join(rel);
+    copy_file_fsync(&src, &dst)
+}
+
+fn restore_rel(user_persist: &Path, rel: &str) -> Result<(), String> {
+    let backup = txn_dir(user_persist).join("backup").join(rel);
+    let dest = user_persist.join(rel);
+    if backup.is_file() {
+        let tmp = dest.with_file_name(format!(
+            ".{}.restore.{}",
+            dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+            std::process::id()
+        ));
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("txn restore dir for {rel} failed: {e}"))?;
+        }
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::copy(&backup, &tmp).map_err(|e| format!("txn restore copy {rel} failed: {e}"))?;
+        if let Ok(fh) = std::fs::File::open(&tmp) {
+            let _ = fh.sync_all();
+        }
+        std::fs::rename(&tmp, &dest)
+            .map_err(|e| format!("txn restore rename {rel} failed: {e}"))?;
+    } else {
+        match std::fs::symlink_metadata(&dest) {
+            Ok(meta) if meta.is_dir() => {
+                return Err(format!(
+                    "txn restore found directory at {rel} where a file was expected"
+                ));
+            }
+            Ok(_) => {
+                std::fs::remove_file(&dest)
+                    .map_err(|e| format!("txn restore remove {rel} failed: {e}"))?;
+            }
+            Err(_) => {}
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        fsync_dir_best(parent);
+    }
+    Ok(())
+}
+
+fn read_txn_files(user_persist: &Path) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(txn_journal_path(user_persist))
+        .map_err(|e| format!("txn journal unreadable: {e}"))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("txn journal corrupt: {e}"))?;
+    let files = v
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "txn journal has no files list".to_string())?;
+    let mut out = Vec::new();
+    for f in files {
+        let rel = f
+            .as_str()
+            .ok_or_else(|| "txn journal path is not a string".to_string())?;
+        join_staging(user_persist, rel)
+            .ok_or_else(|| format!("txn journal unsafe path {rel:?}"))?;
+        out.push(rel.to_string());
+    }
+    Ok(out)
+}
+
+/// Recover a fetch snapshot transaction interrupted by a crash/power loss.
+/// The durable journal exists before the first live-file mutation, and
+/// backups are copies (not renames), so recovery is idempotent: every path
+/// in the journal is restored to its pre-transaction bytes (or removed if it
+/// did not exist). No partial old/new snapshot is ever accepted.
+pub fn recover_interrupted_transaction(user_persist: &Path) -> Result<(), String> {
+    let txn = txn_dir(user_persist);
+    if !txn.exists() {
+        return Ok(());
+    }
+    let journal = txn_journal_path(user_persist);
+    if !journal.is_file() {
+        // Crash happened before the journal committed: live files untouched.
+        let _ = std::fs::remove_dir_all(&txn);
+        return Ok(());
+    }
+    let rels = read_txn_files(user_persist)?;
+    log(&format!(
+        "recovering interrupted snapshot transaction ({} path(s)); restoring pre-transaction snapshot",
+        rels.len()
+    ));
+    for rel in &rels {
+        restore_rel(user_persist, rel)?;
+    }
+    fsync_dir_best(user_persist);
+    let _ = std::fs::remove_file(&journal);
+    fsync_dir_best(&txn);
+    let _ = std::fs::remove_dir_all(&txn);
+    log("recovered interrupted snapshot transaction (old snapshot restored completely)");
+    Ok(())
+}
+
+/// Install a staged snapshot transactionally with a crash-safe durable
+/// journal: backups of every replaced/pruned user-persist file plus manifest
+/// and `.site-sha` are copied under `.fetch-txn/` and fsynced BEFORE the
+/// journal is written and before any live path changes. ANY in-process
+/// failure rolls back immediately; an abrupt crash is rolled back at the
+/// start of the next fetch (recover_interrupted_transaction), so a partial
+/// old/new snapshot is never accepted. Manifest and `.site-sha` advance only
+/// after every file moved and fsynced.
 #[allow(clippy::too_many_arguments)]
 fn install_snapshot_transaction(
     staging: &Path,
@@ -943,64 +1129,100 @@ fn install_snapshot_transaction(
     ordered: &[String],
     manifest_file: &Path,
     placed_set: &std::collections::BTreeSet<String>,
-    backup_root: &Path,
+    _backup_root: &Path,
     sha: &str,
     sha_file: &Path,
 ) -> Result<(), String> {
-    let _ = std::fs::remove_dir_all(backup_root);
-    std::fs::create_dir_all(backup_root).map_err(|e| format!("backup root create failed: {e}"))?;
+    let txn = txn_dir(user_persist);
+    let _ = std::fs::remove_dir_all(&txn);
+    std::fs::create_dir_all(txn.join("backup"))
+        .map_err(|e| format!("txn dir create failed: {e}"))?;
     let old_manifest_files = read_manifest(manifest_file);
-    let mut installed: Vec<String> = Vec::new();
-    let mut pruned: Vec<String> = Vec::new();
-    let rollback = |installed: &[String], pruned: &[String]| -> Result<(), String> {
+    let manifest_rel = manifest_file
+        .strip_prefix(user_persist)
+        .ok()
+        .and_then(|p| p.to_str())
+        .unwrap_or(".site-files")
+        .to_string();
+    let sha_rel = sha_file
+        .strip_prefix(user_persist)
+        .ok()
+        .and_then(|p| p.to_str())
+        .unwrap_or(".site-sha")
+        .to_string();
+    let mut touched: BTreeSet<String> = BTreeSet::new();
+    for rel in ordered {
+        touched.insert(rel.clone());
+    }
+    for rel in old_manifest_files.keys() {
+        if placed_set.contains(rel.as_str()) {
+            continue;
+        }
+        if allowed_member(&format!("x/{rel}")).is_none() || rel == "site.yaml" {
+            continue;
+        }
+        touched.insert(rel.clone());
+    }
+    touched.insert(manifest_rel);
+    touched.insert(sha_rel);
+    let touched_vec: Vec<String> = touched.iter().cloned().collect();
+    // 1. Copy every potentially touched live file into the durable txn dir.
+    for rel in &touched_vec {
+        backup_rel(user_persist, rel)?;
+    }
+    fsync_dir_best(&txn.join("backup"));
+    // 2. Write the durable journal; this is the commit-to-rollback point.
+    let journal = txn.join("journal.json");
+    let journal_body = dxp4800_core::json_sorted_string(&serde_json::json!({
+        "version": 1,
+        "files": touched_vec,
+        "target_sha": sha,
+    }));
+    let jtmp = txn.join("journal.json.tmp");
+    {
+        use std::io::Write as _;
+        let mut fh =
+            std::fs::File::create(&jtmp).map_err(|e| format!("txn journal create failed: {e}"))?;
+        fh.write_all(journal_body.as_bytes())
+            .map_err(|e| format!("txn journal write failed: {e}"))?;
+        fh.sync_all()
+            .map_err(|e| format!("txn journal fsync failed: {e}"))?;
+    }
+    std::fs::rename(&jtmp, &journal).map_err(|e| format!("txn journal rename failed: {e}"))?;
+    fsync_dir_best(&txn);
+    let rollback_all = |user_persist: &Path| -> Result<(), String> {
         let mut errs = Vec::new();
-        for rel in installed.iter().rev() {
-            if let Err(e) = restore_from_backup(user_persist, backup_root, rel) {
+        for rel in &touched_vec {
+            if let Err(e) = restore_rel(user_persist, rel) {
                 errs.push(e);
             }
         }
-        for rel in pruned.iter().rev() {
-            if let Err(e) = restore_from_backup(user_persist, backup_root, rel) {
-                errs.push(e);
-            }
-        }
-        if let Some(name) = manifest_file.file_name().and_then(|n| n.to_str())
-            && let Err(e) = restore_from_backup(
-                manifest_file.parent().unwrap_or(user_persist),
-                backup_root,
-                name,
-            )
-        {
-            errs.push(e);
-        }
+        fsync_dir_best(user_persist);
         if errs.is_empty() {
             Ok(())
         } else {
             Err(errs.join("; "))
         }
     };
-    // Back up the old manifest (if any) under a relative key distinct from
-    // snapshot files.
-    if manifest_file.exists() {
-        let mname = manifest_file
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        let b = backup_path(backup_root, &mname);
-        if let Some(parent) = b.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("manifest backup dir failed: {e}"))?;
+    let fail = |msg: String, user_persist: &Path| -> Result<(), String> {
+        match rollback_all(user_persist) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&journal);
+                let _ = std::fs::remove_dir_all(&txn);
+                Err(msg)
+            }
+            Err(e) => Err(format!("{msg}; rollback also failed: {e}")),
         }
-        std::fs::rename(manifest_file, &b).map_err(|e| format!("manifest backup failed: {e}"))?;
-    }
-    let fail = |msg: String, installed: &[String], pruned: &[String]| -> Result<(), String> {
-        let rb = rollback(installed, pruned);
-        Err(match rb {
-            Ok(()) => msg,
-            Err(re) => format!("{msg}; rollback also failed: {re}"),
-        })
     };
+    // 3. Install every staged file (rename replaces atomically).
+    let crash_after = if std::env::var("DXP4800_ALLOW_ENV").as_deref() == Ok("1") {
+        std::env::var("DXP4800_FETCH_CRASH_AFTER_FILE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+    } else {
+        None
+    };
+    let mut moved = 0usize;
     for rel in ordered {
         let dest = user_persist.join(rel);
         if let Some(dir) = dest.parent()
@@ -1008,25 +1230,19 @@ fn install_snapshot_transaction(
         {
             return fail(
                 format!("install parent for {rel} failed: {e}"),
-                &installed,
-                &pruned,
+                user_persist,
             );
-        }
-        if let Err(e) = move_existing_to_backup(user_persist, backup_root, rel) {
-            return fail(e, &installed, &pruned);
         }
         if let Err(e) = std::fs::rename(staging.join(rel), &dest) {
-            let _ = restore_from_backup(user_persist, backup_root, rel);
-            return fail(
-                format!("install failed for {rel}: {e}"),
-                &installed,
-                &pruned,
-            );
+            return fail(format!("install failed for {rel}: {e}"), user_persist);
         }
-        installed.push(rel.clone());
+        moved += 1;
+        if crash_after == Some(moved) {
+            // Simulated abrupt crash (test-only): no in-process rollback.
+            std::process::exit(99);
+        }
     }
-    // Prune repo-deleted allowlisted files from the old manifest, with
-    // backups so a later failure restores them.
+    // 4. Prune repo-deleted allowlisted files from the old manifest.
     for rel in old_manifest_files.keys() {
         if placed_set.contains(rel.as_str()) {
             continue;
@@ -1038,15 +1254,17 @@ fn install_snapshot_transaction(
         if std::fs::symlink_metadata(&dest).is_err() {
             continue;
         }
-        if let Err(e) = move_existing_to_backup(user_persist, backup_root, rel) {
-            return fail(e, &installed, &pruned);
+        if let Err(e) = std::fs::remove_file(&dest) {
+            return fail(
+                format!("prune of repo-deleted {rel} failed: {e}"),
+                user_persist,
+            );
         }
-        pruned.push(rel.clone());
         log(&format!("removed repo-deleted file: {rel}"));
     }
     let placed_vec: Vec<String> = placed_set.iter().cloned().collect();
     if let Err(e) = write_manifest(manifest_file, &placed_vec, user_persist) {
-        return fail(e, &installed, &pruned);
+        return fail(e, user_persist);
     }
     if let Ok(dir) = std::fs::File::open(user_persist) {
         let _ = dir.sync_all();
@@ -1063,8 +1281,12 @@ fn install_snapshot_transaction(
     })();
     if let Err(e) = sha_res {
         let _ = std::fs::remove_file(&tmp_sha);
-        // rollback restores files + old manifest from backup.
-        return fail(e, &installed, &pruned);
+        return fail(e, user_persist);
     }
+    fsync_dir_best(user_persist);
+    // 5. Commit point: remove journal first, then backup directory.
+    let _ = std::fs::remove_file(&journal);
+    fsync_dir_best(&txn);
+    let _ = std::fs::remove_dir_all(&txn);
     Ok(())
 }
