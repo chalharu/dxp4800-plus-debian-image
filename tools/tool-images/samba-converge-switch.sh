@@ -595,7 +595,7 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
                     *ldap*) _aport=636 ;;
                 esac
                 _aip="$("${REAL_PODMAN}" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${_ac}" 2>/dev/null || true)"
-                printf '%s\n' "--- in-container ${_ac}: ip=${_aip} local-addrs => $("${REAL_PODMAN}" exec "${_ac}" bash -c 'grep -A1 "LOCAL" /proc/net/fib_trie' 2>&1 | head -n 8 | tr '\n' '|')"
+                printf '%s\n' "--- in-container ${_ac}: ip=${_aip} local-addrs => $("${REAL_PODMAN}" exec "${_ac}" bash -c 'grep -B1 "LOCAL" /proc/net/fib_trie' 2>&1 | head -n 8 | tr '\n' '|')"
                 if [[ -n "${_aip}" ]]; then
                     if timeout 5 "${REAL_PODMAN}" exec "${_ac}" bash -c "exec 3<>/dev/tcp/${_aip}/${_aport}" 2>&1; then
                         printf '%s\n' "--- in-container ${_ac}: own ${_aip}:${_aport} REACHABLE ---"
