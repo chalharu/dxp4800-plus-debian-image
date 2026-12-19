@@ -1055,8 +1055,18 @@ smoke() {
     # volume is empty (no private dir), unlike the image layer's
     # package-created /var/lib/samba/private. Assert the smoke really
     # starts from an empty state; startup must create private/passdb.
-    [[ ! -e "${STATE_DIR}/private" && ! -e "${STATE_DIR}/passdb.tdb" ]] \
-        || die "smoke: STATE_DIR is not empty (fresh-state regression requires an empty state volume with no private dir/passdb)"
+    # The real-image three-point switch leg sets REUSE_STATE=1 to prove
+    # the next generation starts on the retained production state volume
+    # (existing passdb) instead of silently returning to image defaults.
+    local reuse_state="${DXP4800_SAMBA_SMOKE_REUSE_STATE:-0}"
+    if [[ "${reuse_state}" == "1" ]]; then
+        passdb_pre="$(find "${STATE_DIR}" -type f -name 'passdb.tdb*' -size +0c 2>/dev/null | head -n 1 || true)"
+        [[ -n "${passdb_pre}" ]] \
+            || die "smoke: REUSE_STATE=1 requires an existing non-empty passdb.tdb in ${STATE_DIR}"
+    else
+        [[ ! -e "${STATE_DIR}/private" && ! -e "${STATE_DIR}/passdb.tdb" ]] \
+            || die "smoke: STATE_DIR is not empty (fresh-state regression requires an empty state volume with no private dir/passdb)"
+    fi
     # Start Samba through the run_member正経路 (backgrounded subshell; it
     # execs smbd). A duplicated inline startup would hide entrypoint drift.
     ( run_member ) >"${tmp}/smbd.log" 2>&1 &
@@ -1075,7 +1085,11 @@ smoke() {
     passdb_file="$(find "${STATE_DIR}" -type f -name 'passdb.tdb*' -size +0c 2>/dev/null | head -n 1 || true)"
     [[ -n "${passdb_file}" ]] \
         || { ls -laR "${STATE_DIR}" >&2 || true; cat "${tmp}/smbd.log" >&2; die "smoke: fresh-state startup did not create a non-empty passdb.tdb in STATE_DIR"; }
-    log "smoke: empty-state startup created smb.conf/private/passdb and bound SMB"
+    if [[ "${reuse_state}" == "1" ]]; then
+        log "smoke: existing-state startup retained private/passdb and bound SMB"
+    else
+        log "smoke: empty-state startup created smb.conf/private/passdb and bound SMB"
+    fi
     _conf_ca="$(awk '$1 == "TLS_CACERT" {print $2}' "${STATE_DIR}/ldap.conf")"
     [[ -n "${_conf_ca}" && "${_conf_ca}" != "${CA_FILE}" && -s "${_conf_ca}" ]] \
         || die "smoke: TLS_CACERT does not point at the temporary trust bundle (${_conf_ca:-empty})"

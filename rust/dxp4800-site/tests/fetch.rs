@@ -965,3 +965,39 @@ fn crash_mid_install_recovers_old_snapshot_then_applies_new_completely() {
     );
     let _ = std::fs::remove_dir_all(&env.dir);
 }
+
+#[test]
+fn fetch_rejects_incomparable_release_comparison_cell() {
+    let env = Env::fresh("incomparable");
+    let site_yaml = env.write_site_yaml("o/r", "main");
+    // Live declaration has a malformed/unparseable release; the fetched
+    // staged declaration must not silently bypass downgrade protection
+    // just because compare_releases returns None.
+    let live = staged_doc().replace(
+        "base_image: {release: v0.1.0-alpha.13}",
+        "base_image: {release: v0.1.x}",
+    );
+    std::fs::write(env.user.join("site.yaml"), &live).unwrap();
+    let staged = staged_doc();
+    let tarball = make_tarball(&[("site.yaml", staged)]);
+    let mut h = Sha1::default();
+    h.update(&tarball);
+    let sha = hex20(&h.finalize());
+    let api = Stub::start(tarball, &sha);
+    let (rc, out) = env.run(Some(&api), &site_yaml);
+    assert_ne!(rc, 0, "incomparable release must be rejected: {out}");
+    assert!(
+        out.contains("cannot be compared") || out.contains("incomparable"),
+        "reason must name the comparison failure: {out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.user.join("site.yaml")).unwrap(),
+        live,
+        "incomparable snapshot must keep the live declaration"
+    );
+    assert!(
+        !env.user.join(".site-sha").exists(),
+        "incomparable snapshot must not advance .site-sha"
+    );
+    let _ = std::fs::remove_dir_all(&env.dir);
+}

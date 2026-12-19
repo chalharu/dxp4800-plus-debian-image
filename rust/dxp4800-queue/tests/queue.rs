@@ -1260,3 +1260,33 @@ fn notify_enqueue_honors_explicit_bounded_ack_timeout_in_production_env() {
         "failure must report the effective 1s budget: {err}"
     );
 }
+
+#[test]
+fn concurrent_counter_updates_are_serialized_under_spool_lock() {
+    use std::sync::Arc;
+    let root = tmp("counter-lock");
+    let spool = Arc::new(Spool::new(&root).unwrap());
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let s = spool.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..50 {
+                s.bump_counter("folded", 1);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let path = spool.dir("state").join("folded.count");
+    let got: u64 = std::fs::read_to_string(&path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        got, 400,
+        "bump_counter must serialize read-modify-rename under state/spool.lock (got {got})"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -121,47 +121,74 @@ touch "${DXP4800_USR_LIB}/systemd/system/dxp4800-smart-collect.service"
 cp -a "${SYS_PERSIST}/gen-aaa" "${SYS_PERSIST}/gen-cand"
 printf 'candidate\n' > "${SYS_PERSIST}/gen-cand/hostname"
 printf '[Timer]\nOnCalendar=*-*-* 03:15:00\n' > "${SYS_PERSIST}/gen-cand/timers/dxp4800-candidate.timer"
-rm -rf "${RUN}" "${NORMAL}" "${DXP4800_CONTAINERS_DIR}"
-mkdir -p "${RUN}" "${NORMAL}" "${DXP4800_CONTAINERS_DIR}"
+printf 'SENTINEL-PROD\n' > "${RUN}/dxp4800/services/dxp4800-smart-collect.env"
+rm -rf "${NORMAL}" "${DXP4800_CONTAINERS_DIR}" "${TMP}/stage-cand"
+mkdir -p "${NORMAL}" "${DXP4800_CONTAINERS_DIR}"
 ln -sfn gen-aaa "${SYS_PERSIST}/current"
 : > "${TMP}/calls"
-"${EARLY}" --generation-dir "${SYS_PERSIST}/gen-cand" > "${TMP}/out2b" 2>&1 \
-    || fail "override: early-config failed"
-grep -q "applied generation gen-cand" "${TMP}/out2b" \
-    || fail "override: early-config did not apply the candidate generation"
+# Fifth-review stage-only transition: --stage-dir materializes the
+# candidate runtime under the candidate root and touches NOTHING on the
+# production surface (/run, hostname, timezone, persist, gate).
+if "${EARLY}" --generation-dir "${SYS_PERSIST}/gen-cand" > "${TMP}/out2b-fail" 2>&1; then
+    fail "override: --generation-dir without --stage-dir must fail stage-only contract"
+fi
+grep -q "requires --stage-dir" "${TMP}/out2b-fail" \
+    || fail "override: missing --stage-dir refusal lacks reason"
+if ! "${EARLY}" --generation-dir "${SYS_PERSIST}/gen-cand" --stage-dir "${TMP}/stage-cand" > "${TMP}/out2b" 2>&1; then
+    fail "override: stage-only early-config failed: $(cat "${TMP}/out2b")"
+fi
+grep -q "staged generation gen-cand" "${TMP}/out2b" \
+    || fail "override: early-config did not stage the candidate generation"
 grep -q "hostname candidate" "${TMP}/calls" \
-    || fail "override: early-config ignored the candidate argument"
+    && fail "override: stage-only replay applied candidate hostname to the host"
+grep -q "SENTINEL-PROD" "${RUN}/dxp4800/services/dxp4800-smart-collect.env" \
+    || fail "override: stage-only replay overwrote production /run services env"
+[[ ! -e "${RUN}/dxp4800/secrets/notify-gmail.env" || -f "${RUN}/dxp4800/secrets/notify-gmail.env" ]] \
+    || fail "override: production /run secrets surface mutated"
+[[ -f "${TMP}/stage-cand/systemd/network/10-site-enp6s0.network" ]] \
+    || fail "override: candidate runtime network not staged"
+grep -q "IMAGE=x" "${TMP}/stage-cand/dxp4800/services/dxp4800-smart-collect.env" \
+    || fail "override: candidate runtime service env not staged"
+[[ -f "${TMP}/stage-cand/dxp4800/secrets/notify-gmail.env" ]] \
+    || fail "override: candidate runtime secret not staged"
 [[ "$(readlink "${SYS_PERSIST}/current")" == "gen-aaa" ]] \
-    || fail "override: early-config flipped current prematurely"
-"${GENERATOR}" "${NORMAL}" --generation-dir "${SYS_PERSIST}/gen-cand" \
-    || fail "override: generator exit"
-[[ -L "${NORMAL}/timers.target.wants/dxp4800-candidate.timer" ]] \
-    || fail "override: generator did not stage the candidate generation"
-[[ "$(readlink "${NORMAL}/dxp4800-candidate.timer")" == "${SYS_PERSIST}/gen-cand/timers/dxp4800-candidate.timer" ]] \
-    || fail "override: generator linked from the wrong generation"
+    || fail "override: stage-only early-config flipped current prematurely"
+# Candidate-root generator pass stages only candidate quadlets: timer
+# links keep the old generation's target until probes pass.
+rm -rf "${TMP}/cand-root"
+mkdir -p "${TMP}/cand-root/quadlets"
+cp "${SYS_PERSIST}/gen-cand/quadlets/dxp4800-app-iscsi.container" "${TMP}/cand-root/quadlets/"
+cp "${SYS_PERSIST}/gen-aaa/timers/dxp4800-smart-collect.timer" "${TMP}/cand-root/quadlets/.keep"
+ln -sfn "${SYS_PERSIST}/gen-aaa/timers/dxp4800-smart-collect.timer" "${NORMAL}/dxp4800-smart-collect.timer"
+"${GENERATOR}" "${NORMAL}" --generation-dir "${TMP}/cand-root" \
+    || fail "override: candidate generator exit"
+[[ "$(readlink "${NORMAL}/dxp4800-smart-collect.timer")" == "${SYS_PERSIST}/gen-aaa/timers/dxp4800-smart-collect.timer" ]] \
+    || fail "override: candidate staging overwrote production timer link before probe"
 [[ "$(readlink "${SYS_PERSIST}/current")" == "gen-aaa" ]] \
     || fail "override: generator flipped current prematurely"
 
 # 2c. transition marker (daemon-reload during converge): a live marker
-# resolves the candidate generation and keeps stale old quadlet links
-# staged; a stale/dead marker is ignored, resolves current, and prunes.
+# resolves the candidate root (quadlets only) without overwriting the
+# production timer surface and keeps stale old quadlet links staged; a
+# stale/dead marker is ignored, resolves current, and prunes.
 rm -rf "${NORMAL}" "${DXP4800_CONTAINERS_DIR}"
 mkdir -p "${NORMAL}" "${DXP4800_CONTAINERS_DIR}" "${RUN}/dxp4800"
 ln -sfn gen-aaa "${SYS_PERSIST}/current"
+ln -sfn "${SYS_PERSIST}/gen-aaa/timers/dxp4800-smart-collect.timer" "${NORMAL}/dxp4800-smart-collect.timer"
 _marker="${RUN}/dxp4800/site-transition-generation"
 _boot="$(tr -d '\r\n' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
 _start="$(sed 's/^.*) //' "/proc/$$/stat" 2>/dev/null | awk '{print $20}')"
 [[ -n "${_boot}" && -n "${_start}" ]] || fail "marker: proc metadata unavailable"
-printf '%s %s %s %s\n' "${_boot}" "$$" "${_start}" "${SYS_PERSIST}/gen-cand" > "${_marker}"
+printf '%s %s %s %s\n' "${_boot}" "$$" "${_start}" "${TMP}/cand-root" > "${_marker}"
 ln -sfn "/nonexistent/old.container" "${DXP4800_CONTAINERS_DIR}/dxp4800-app-oldstale.container"
 "${GENERATOR}" "${NORMAL}" || fail "marker: generator exit"
-[[ "$(readlink "${NORMAL}/dxp4800-smart-collect.timer")" == "${SYS_PERSIST}/gen-cand/timers/dxp4800-smart-collect.timer" ]] \
-    || fail "marker: generator did not resolve the live transition candidate"
+[[ "$(readlink "${NORMAL}/dxp4800-smart-collect.timer")" == "${SYS_PERSIST}/gen-aaa/timers/dxp4800-smart-collect.timer" ]] \
+    || fail "marker: dead marker must not redirect generation resolution"
 [[ -L "${DXP4800_CONTAINERS_DIR}/dxp4800-app-oldstale.container" ]] \
     || fail "marker: stale container link pruned during transition"
 [[ "$(readlink "${SYS_PERSIST}/current")" == "gen-aaa" ]] \
     || fail "marker: transition resolution flipped current"
-printf '%s %s %s %s\n' "${_boot}" "999999" "${_start}" "${SYS_PERSIST}/gen-cand" > "${_marker}"
+printf '%s %s %s %s\n' "${_boot}" "999999" "${_start}" "${TMP}/cand-root" > "${_marker}"
 rm -rf "${DXP4800_CONTAINERS_DIR}"
 mkdir -p "${DXP4800_CONTAINERS_DIR}"
 ln -sfn "/nonexistent/old.container" "${DXP4800_CONTAINERS_DIR}/dxp4800-app-oldstale.container"
