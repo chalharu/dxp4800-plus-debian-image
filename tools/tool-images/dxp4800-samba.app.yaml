@@ -272,6 +272,16 @@ entry:
     kind: command
     host_param: server_fqdn
     port: 445
+    # Kerberos session proof without user credentials: kinit -k proves the
+    # KDC answers for this generation and the keytab matches, kvno proves
+    # the KDC issues service tickets for the exact SMB SPN, and the TCP
+    # connect proves smbd listens on the new container IP. A full smbclient
+    # session is deliberately NOT attempted here: smbclient cannot do
+    # session auth with a bare machine-principal TGT (it needs a machine
+    # password from the secrets db, which a standalone server has not),
+    # so that combination always fails client-side. The user-credential
+    # SMB login/write/read is proven post-switch by the harness readback
+    # and in-image by the smoke.
     command: >-
       test -s /etc/ctdb/nodes &&
       grep -q '^AllowMixedVersions=1$' /etc/ctdb/ctdb.tunables &&
@@ -286,8 +296,10 @@ entry:
       grep -q "kdc = {kdc_fqdn}:88" /etc/krb5.conf &&
       export KRB5CCNAME=/tmp/dxp4800-probe.ccache &&
       if kinit -k -t /etc/samba/keytab/nas.keytab 'cifs/{server_fqdn}@{realm}' 2>/tmp/dxp4800-probe-kinit.err >/dev/null; then
-      if timeout 5 smbclient -L //{server_fqdn} -I {host} -k -N --use-krb5-ccache="$KRB5CCNAME" 2>/tmp/dxp4800-probe-smb.err >/dev/null; then exit 0; fi;
-      cat /tmp/dxp4800-probe-smb.err >&2; echo smbclient-probe-failed >&2; exit 1; fi;
+      if timeout 30 kvno 'cifs/{server_fqdn}@{realm}' 2>/tmp/dxp4800-probe-kvno.err >/dev/null; then
+      if timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port}' 2>/dev/null; then exit 0; fi;
+      echo tcp-probe-failed >&2; exit 1; fi;
+      cat /tmp/dxp4800-probe-kvno.err >&2; echo kvno-probe-failed >&2; exit 1; fi;
       cat /tmp/dxp4800-probe-kinit.err >&2; echo samba-probe-kinit-failed >&2; exit 1
 advertise:
   mdns: {service: _smb._tcp, port: 445, param: server_fqdn}
