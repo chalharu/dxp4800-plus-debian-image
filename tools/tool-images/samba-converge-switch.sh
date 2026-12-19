@@ -634,7 +634,7 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
             if [[ -n "${_hsamba}" ]]; then
                 _sip="$("${REAL_PODMAN}" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${_hsamba}" 2>/dev/null || true)"
                 if [[ -n "${_sip}" ]]; then
-                    timeout 40 "${REAL_PODMAN}" exec "${_hsamba}" bash -c "export KRB5CCNAME=/tmp/dxp4800-diag-smb.ccache; kinit -k -t /etc/samba/keytab/nas.keytab 'cifs/${FQDN}@${REALM}' 2>&1; echo diag-smb-kinit-rc=\$?; klist 2>&1; echo diag-smb-klist-rc=\$?; timeout 10 smbclient -L //${FQDN} -I ${_sip} -k -N -d1 2>&1 | head -n 40; echo diag-smb-client-rc=\${PIPESTATUS[0]}" 2>&1 || printf '%s\n' "--- samba ${_hsamba}: diag smbclient matrix exec failed ---"
+                    timeout 60 "${REAL_PODMAN}" exec "${_hsamba}" bash -c "export KRB5CCNAME=/tmp/dxp4800-diag-smb.ccache; kinit -k -t /etc/samba/keytab/nas.keytab 'cifs/${FQDN}@${REALM}' 2>&1; echo diag-smb-kinit-rc=\$?; klist 2>&1; echo diag-smb-klist-rc=\$?; kvno 'cifs/${FQDN}@${REALM}' 2>&1; echo diag-smb-kvno-rc=\$?; timeout 10 smbclient -L //${FQDN} -I ${_sip} -k -N -d3 2>&1 | head -n 60; echo diag-smb-client-rc=\${PIPESTATUS[0]}" 2>&1 || printf '%s\n' "--- samba ${_hsamba}: diag smbclient matrix exec failed ---"
                 fi
             fi
             # Entry VIPs are claimed by production entry-commit; the harness
