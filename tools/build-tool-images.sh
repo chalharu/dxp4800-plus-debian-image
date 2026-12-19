@@ -836,93 +836,18 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
         return 1
     fi
     echo "python OK: no interpreter in ${samba_img}"
-    # Real-image auth three-point simultaneous switch proof: replace the
-    # LDAP and Heimdal containers with NEW generation container IDs
-    # (old-generation containers stopped first, dependency order) on the
-    # same production-shaped state volumes, then start a NEW Samba
-    # generation container on the retained state volume (fresh Samba
-    # namespace, existing passdb/Private state) and re-run the complete
-    # real LDAP/Heimdal/Samba authentication E2E. This proves the switch
-    # path, not a first-deploy-only path; no old+new CTDB pair is claimed
-    # (mixed-version CTDB remains an explicit unmeasured operator stop).
-    echo "==> real-image auth three-point switch: new LDAP + Heimdal containers, then new Samba generation"
-    ldap_old_id="$("${BUILDER}" inspect -f '{{.Id}}' "${ldap_name}" 2>/dev/null || true)"
-    heimdal_old_id="$("${BUILDER}" inspect -f '{{.Id}}' "${heimdal_name}" 2>/dev/null || true)"
-    if [[ -z "${ldap_old_id}" || -z "${heimdal_old_id}" ]]; then
-        echo "error: cannot read old-generation LDAP/Heimdal container IDs" >&2
-        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
-        rm -rf "${work}"
-        return 1
-    fi
-    "${BUILDER}" stop -t 2 "${ldap_name}" "${heimdal_name}" >/dev/null 2>&1 \
-        || { echo "error: failed to stop old-generation LDAP/Heimdal" >&2;
-             "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true; rm -rf "${work}"; return 1; }
-    "${BUILDER}" rm -f "${ldap_name}" "${heimdal_name}" >/dev/null 2>&1 \
-        || { echo "error: failed to remove old-generation LDAP/Heimdal containers" >&2;
-             "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true; rm -rf "${work}"; return 1; }
-    "${BUILDER}" run -d --pod "${pod}" --name "${ldap_name}" \
-        -v "${ldapstate}:/var/lib/ldap" \
-        -v "${castate}:/ldap-ca" \
-        -v "${heimdalstate}:/heimdal-state:ro" \
-        -v "${work}/ldap.env:/run/secrets/ldap.env:ro" \
-        -e realm="${realm}" -e suffix="${suffix}" -e server_fqdn="${fqdn}" \
-        --cap-drop ALL --cap-add NET_BIND_SERVICE \
-        "${ldap_img}" >/dev/null \
-        || { echo "error: new-generation LDAP container failed to start" >&2;
-             "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true; rm -rf "${work}"; return 1; }
-    _ldap_ready=0
-    for _ in $(seq 1 45); do
-        if "${BUILDER}" exec "${ldap_name}" ldapsearch -x \
-                -D "cn=admin,${suffix}" -w "${pass}" -H ldap://127.0.0.1:389/ \
-                -b "ou=people,${suffix}" -s base dn >/dev/null 2>&1; then
-            _ldap_ready=1
-            break
-        fi
-        sleep 1
-    done
-    if (( _ldap_ready != 1 )); then
-        echo "error: new-generation LDAP did not become ready" >&2
-        "${BUILDER}" logs "${ldap_name}" 2>&1 | tail -20 >&2 || true
-        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
-        rm -rf "${work}"
-        return 1
-    fi
-    "${BUILDER}" run -d --pod "${pod}" --name "${heimdal_name}" \
-        -v "${heimdalstate}:/var/lib/heimdal" \
-        -v "${shared}:/keytab" \
-        -v "${castate}:/etc/ldap-ca:ro" \
-        -v "${work}/heimdal.env:/run/secrets/heimdal.env:ro" \
-        -e realm="${realm}" -e suffix="${suffix}" -e server_fqdn="${fqdn}" \
-        --cap-drop ALL --cap-add NET_BIND_SERVICE \
-        "${heimdal_img}" >/dev/null \
-        || { echo "error: new-generation Heimdal container failed to start" >&2;
-             "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true; rm -rf "${work}"; return 1; }
-    _kdc_ready=0
-    for _ in $(seq 1 60); do
-        if "${BUILDER}" exec -e LDAPCONF=/var/lib/heimdal/ldap.conf -e KRB5_CONFIG=/etc/krb5.conf "${heimdal_name}" \
-                kadmin.heimdal -l get "smokeuser@${realm}" >/dev/null 2>&1; then
-            _kdc_ready=1
-            break
-        fi
-        sleep 1
-    done
-    if (( _kdc_ready != 1 )); then
-        echo "error: new-generation Heimdal did not become ready" >&2
-        "${BUILDER}" logs "${heimdal_name}" 2>&1 | tail -20 >&2 || true
-        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
-        rm -rf "${work}"
-        return 1
-    fi
-    ldap_new_id="$("${BUILDER}" inspect -f '{{.Id}}' "${ldap_name}" 2>/dev/null || true)"
-    heimdal_new_id="$("${BUILDER}" inspect -f '{{.Id}}' "${heimdal_name}" 2>/dev/null || true)"
-    if [[ -z "${ldap_new_id}" || -z "${heimdal_new_id}" || "${ldap_new_id}" == "${ldap_old_id}" || "${heimdal_new_id}" == "${heimdal_old_id}" ]]; then
-        echo "error: switch did not replace LDAP/Heimdal with new generation containers" >&2
-        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
-        rm -rf "${work}"
-        return 1
-    fi
+    # Real-image auth three-point switch through the production
+    # converge/lifecycle path: the converger owns dependency order
+    # (single-writer LDAP/Heimdal, CTDB Samba), direct probe -> DNAT commit
+    # -> entry probe -> last-good -> drain/stop, and the switch updates all
+    # three apps simultaneously on the retained production-shaped state.
+    # Only the host/converge boundaries (systemctl->container mapping,
+    # early-config, sops) are stubbed; probes and auth readbacks are real
+    # podman execs against real built images on the dxp4800-net bridge with
+    # real nftables DNAT.
+    echo "==> real-image auth three-point switch via converge/lifecycle/DNAT"
     # Re-seed the departing smokeuser2 person/group membership for the
-    # second full auth smoke (the first smoke intentionally deleted it).
+    # switch auth readbacks (the first smoke intentionally deleted it).
     _switch_seed_out="$("${BUILDER}" exec "${ldap_name}" sh -c "ldapadd -x -D 'cn=admin,${suffix}' -w '${pass}' -H ldap://127.0.0.1:389/ <<'SWITCHSEEDEOF' 2>&1 || exit 1
 dn: uid=smokeuser2,ou=people,${suffix}
 objectClass: top
@@ -965,37 +890,49 @@ memberUid: smokeuser2
 SWITCHGRPEOF" 2>&1)" \
         || { printf '%s\n' "${_switch_grp_out}" >&2; echo "error: switch restore group membership failed" >&2;
              "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true; rm -rf "${work}"; return 1; }
-    local smoke_log_switch="${work}/samba-smoke-switch.out"
-    rc=0
-    run_samba_smoke 1 "${smoke_log_switch}" || rc=$?
-    out="$(cat "${smoke_log_switch}")"
-    printf '%s\n' "${out}"
-    if [[ "${rc}" -ne 0 ]]; then
-        echo "error: switched samba pod smoke exited ${rc} (output above)" >&2
-        "${BUILDER}" logs "${heimdal_name}" 2>&1 | tail -20 >&2 || true
-        "${BUILDER}" logs "${ldap_name}" 2>&1 | tail -20 >&2 || true
-        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+    "${BUILDER}" stop -t 5 "${ldap_name}" "${heimdal_name}" >/dev/null 2>&1 \
+        || { echo "error: failed to stop old-generation LDAP/Heimdal before converge switch" >&2;
+             "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true; rm -rf "${work}"; return 1; }
+    "${BUILDER}" rm -f "${ldap_name}" "${heimdal_name}" >/dev/null 2>&1 \
+        || { echo "error: failed to remove old-generation LDAP/Heimdal before converge switch" >&2;
+             "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true; rm -rf "${work}"; return 1; }
+    # The converge switch copies these state volumes; all smoke containers
+    # (including the pod and any samba smoke process) must be gone first.
+    if ! "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1; then
+        echo "error: failed to remove smoke pod before converge switch (state volume must be quiescent)" >&2
         rm -rf "${work}"
         return 1
     fi
-    case "${out}" in
-        *SMOKE-OK*) : ;;
-        *) echo "error: switched samba pod smoke failed (unexpected output above)" >&2
-           "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
-           rm -rf "${work}"
-           return 1 ;;
-    esac
-    if ! grep -q "existing-state startup retained private/passdb" "${smoke_log_switch}"; then
-        echo "error: switched Samba did not prove retained-state startup" >&2
-        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+    local converge_bin="${DXP4800_SITE_CONVERGE_BIN:-${REPO_ROOT}/rust/target/debug/dxp4800-site-converge}"
+    if [[ ! -x "${converge_bin}" ]]; then
+        if command -v cargo >/dev/null 2>&1; then
+            echo "==> building dxp4800-site-converge for the real-image converge switch proof"
+            ( cd "${REPO_ROOT}" && cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site ) >&2 \
+                || { echo "error: cargo build failed for dxp4800-site-converge" >&2; rm -rf "${work}"; return 1; }
+            converge_bin="${REPO_ROOT}/rust/target/debug/dxp4800-site-converge"
+        fi
+    fi
+    if [[ ! -x "${converge_bin}" ]]; then
+        echo "error: dxp4800-site-converge binary missing (${converge_bin}); build rust/dxp4800-site before the Samba converge switch smoke" >&2
         rm -rf "${work}"
         return 1
     fi
-    echo "auth three-point switch E2E OK: new LDAP ${ldap_new_id:0:12} + new Heimdal ${heimdal_new_id:0:12} + new Samba generation on retained state (ldaps bind + kinit + SMB login/write/read)"
+    local switch_out="" switch_rc=0
+    switch_out="$(bash "${IMG_DIR}/samba-converge-switch.sh" \
+        "${BUILDER}" "${samba_img}" "${ldap_img}" "${heimdal_img}" \
+        "${work}" "${ldapstate}" "${heimdalstate}" "${castate}" "${shared}" \
+        "${sambastate}" "${privateguest}" "${realm}" "${suffix}" "${fqdn}" \
+        "${pass}" "${pass2}" "${converge_bin}" "${reader_pass}" 2>&1)" || switch_rc=$?
+    printf '%s\n' "${switch_out}"
+    if [[ "${switch_rc}" -ne 0 ]]; then
+        echo "error: real-image converge switch smoke failed (rc=${switch_rc})" >&2
+        rm -rf "${work}"
+        return 1
+    fi
     "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
     rm -rf "${work}"
     echo "auth three-point E2E OK (ldaps bind + kinit + SMB login/write/read) on real images: ${ldap_img}, ${heimdal_img}, ${samba_img}"
-    echo "smoke OK: ${samba_img} (production mount path via ldap+heimdal pod + :ro negative + three-point switch)"
+    echo "smoke OK: ${samba_img} (production mount path via ldap+heimdal pod + :ro negative + converge-path three-point switch)"
 }
 
 # smoke_lego <lego-img>: offline proof plus host!=guest mount readback.

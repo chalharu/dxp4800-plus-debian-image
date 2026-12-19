@@ -377,11 +377,10 @@ pub fn download_tarball(repo: &str, sha: &str, token: &str, dest: &Path) -> Resu
         fh.write_all(&buf[..n])
             .map_err(|_| "snapshot download failed".to_string())?;
     }
-    let _ = fh.sync_all();
+    fh.sync_all()
+        .map_err(|e| format!("snapshot download fsync failed: {e}"))?;
     drop(fh);
-    if let Ok(dir) = std::fs::File::open(dest.parent().unwrap_or(Path::new("."))) {
-        let _ = dir.sync_all();
-    }
+    fsync_dir(dest.parent().unwrap_or(Path::new(".")))?;
     Ok(())
 }
 
@@ -478,15 +477,12 @@ pub fn extract_allowlisted(tarball: &Path, staging: &Path) -> Result<Vec<String>
         }
         placed.push(dest_rel);
     }
-    // fsync the staging tree.
+    // fsync the staging tree; durability failures are loud (never accept
+    // an unconfirmed snapshot).
     for entry in walk_files(staging) {
-        if let Ok(fh) = std::fs::File::open(&entry) {
-            let _ = fh.sync_all();
-        }
+        fsync_file(&entry)?;
     }
-    if let Ok(dir) = std::fs::File::open(staging) {
-        let _ = dir.sync_all();
-    }
+    fsync_dir(staging)?;
     Ok(placed)
 }
 
@@ -589,9 +585,7 @@ pub fn write_manifest(
         let _ = std::fs::remove_file(&tmp);
         format!("manifest rename failed: {e}")
     })?;
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    fsync_dir(parent)?;
     Ok(())
 }
 
@@ -996,13 +990,74 @@ fn txn_journal_path(user_persist: &Path) -> PathBuf {
     txn_dir(user_persist).join("journal.json")
 }
 
-fn fsync_dir_best(dir: &Path) {
-    if let Ok(fh) = std::fs::File::open(dir) {
-        let _ = fh.sync_all();
-    }
+/// Whether a pending fetch transaction/journal needs recovery or cleanup.
+pub fn transaction_recovery_pending(user_persist: &Path) -> bool {
+    txn_dir(user_persist).exists()
 }
 
-fn fsync_file_best(path: &Path) -> Result<(), String> {
+/// Test-only fsync fault injection (honored only with DXP4800_ALLOW_ENV=1).
+/// DXP4800_FETCH_FSYNC_FAIL=<substring> (optional dir:/file: prefix) and
+/// DXP4800_FETCH_FSYNC_FAIL_SKIP=<n> skip the first n matching calls.
+fn fsync_fault(path: &Path, kind: &str) -> Result<(), String> {
+    if std::env::var("DXP4800_ALLOW_ENV").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let Ok(spec) = std::env::var("DXP4800_FETCH_FSYNC_FAIL") else {
+        return Ok(());
+    };
+    if spec.is_empty() {
+        return Ok(());
+    }
+    let (want_kind, rest) = if let Some(rest) = spec.strip_prefix("dir:") {
+        ("dir", rest)
+    } else if let Some(rest) = spec.strip_prefix("file:") {
+        ("file", rest)
+    } else {
+        ("", spec.as_str())
+    };
+    if !want_kind.is_empty() && want_kind != kind {
+        return Ok(());
+    }
+    let (exact, needle) = if let Some(rest) = rest.strip_prefix("exact:") {
+        (true, rest)
+    } else {
+        (false, rest)
+    };
+    let path_s = path.to_string_lossy();
+    let matched = if exact {
+        path_s == needle
+    } else {
+        path_s.contains(needle)
+    };
+    if !matched {
+        return Ok(());
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static MATCHES: AtomicUsize = AtomicUsize::new(0);
+    let skip = std::env::var("DXP4800_FETCH_FSYNC_FAIL_SKIP")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let n = MATCHES.fetch_add(1, Ordering::SeqCst);
+    if n < skip {
+        return Ok(());
+    }
+    Err(format!(
+        "injected fsync failure ({kind}) for {}",
+        path.display()
+    ))
+}
+
+fn fsync_dir(dir: &Path) -> Result<(), String> {
+    let fh = std::fs::File::open(dir)
+        .map_err(|e| format!("fsync dir open {} failed: {e}", dir.display()))?;
+    fsync_fault(dir, "dir")?;
+    fh.sync_all()
+        .map_err(|e| format!("fsync dir {} failed: {e}", dir.display()))
+}
+
+fn fsync_file(path: &Path) -> Result<(), String> {
+    fsync_fault(path, "file")?;
     let fh = std::fs::File::open(path)
         .map_err(|e| format!("fsync open {} failed: {e}", path.display()))?;
     fh.sync_all()
@@ -1022,13 +1077,11 @@ fn copy_file_fsync(src: &Path, dst: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(&tmp);
     std::fs::copy(src, &tmp)
         .map_err(|e| format!("txn backup copy {} failed: {e}", src.display()))?;
-    if let Ok(fh) = std::fs::File::open(&tmp) {
-        let _ = fh.sync_all();
-    }
+    fsync_file(&tmp)?;
     std::fs::rename(&tmp, dst)
         .map_err(|e| format!("txn backup rename {} failed: {e}", dst.display()))?;
     if let Some(parent) = dst.parent() {
-        fsync_dir_best(parent);
+        fsync_dir(parent)?;
     }
     Ok(())
 }
@@ -1062,9 +1115,7 @@ fn restore_rel(user_persist: &Path, rel: &str) -> Result<(), String> {
         }
         let _ = std::fs::remove_file(&tmp);
         std::fs::copy(&backup, &tmp).map_err(|e| format!("txn restore copy {rel} failed: {e}"))?;
-        if let Ok(fh) = std::fs::File::open(&tmp) {
-            let _ = fh.sync_all();
-        }
+        fsync_file(&tmp)?;
         std::fs::rename(&tmp, &dest)
             .map_err(|e| format!("txn restore rename {rel} failed: {e}"))?;
     } else {
@@ -1082,7 +1133,7 @@ fn restore_rel(user_persist: &Path, rel: &str) -> Result<(), String> {
         }
     }
     if let Some(parent) = dest.parent() {
-        fsync_dir_best(parent);
+        fsync_dir(parent)?;
     }
     Ok(())
 }
@@ -1120,7 +1171,12 @@ pub fn recover_interrupted_transaction(user_persist: &Path) -> Result<(), String
     let journal = txn_journal_path(user_persist);
     if !journal.is_file() {
         // Crash happened before the journal committed: live files untouched.
-        let _ = std::fs::remove_dir_all(&txn);
+        if let Err(e) = std::fs::remove_dir_all(&txn)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("recovery cleanup of {} failed: {e}", txn.display()));
+        }
+        fsync_dir(user_persist)?;
         return Ok(());
     }
     let rels = read_txn_files(user_persist)?;
@@ -1131,10 +1187,22 @@ pub fn recover_interrupted_transaction(user_persist: &Path) -> Result<(), String
     for rel in &rels {
         restore_rel(user_persist, rel)?;
     }
-    fsync_dir_best(user_persist);
-    let _ = std::fs::remove_file(&journal);
-    fsync_dir_best(&txn);
-    let _ = std::fs::remove_dir_all(&txn);
+    fsync_dir(user_persist)?;
+    match std::fs::remove_file(&journal) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("recovery journal remove failed: {e}")),
+    }
+    fsync_dir(&txn)?;
+    if let Err(e) = std::fs::remove_dir_all(&txn)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!(
+            "recovery txn cleanup of {} failed: {e}",
+            txn.display()
+        ));
+    }
+    fsync_dir(user_persist)?;
     log("recovered interrupted snapshot transaction (old snapshot restored completely)");
     Ok(())
 }
@@ -1195,7 +1263,7 @@ fn install_snapshot_transaction(
     for rel in &touched_vec {
         backup_rel(user_persist, rel)?;
     }
-    fsync_dir_best(&txn.join("backup"));
+    fsync_dir(&txn.join("backup"))?;
     // 2. Write the durable journal; this is the commit-to-rollback point.
     let journal = txn.join("journal.json");
     let journal_body = dxp4800_core::json_sorted_string(&serde_json::json!({
@@ -1214,7 +1282,16 @@ fn install_snapshot_transaction(
             .map_err(|e| format!("txn journal fsync failed: {e}"))?;
     }
     std::fs::rename(&jtmp, &journal).map_err(|e| format!("txn journal rename failed: {e}"))?;
-    fsync_dir_best(&txn);
+    // Journal durability is the rollback guarantee: if this fsync fails the
+    // journal may be lost across power loss while live files are mutated,
+    // accepting a partial snapshot. Refuse acceptance loudly.
+    if let Err(e) = fsync_dir(&txn) {
+        let _ = std::fs::remove_file(&journal);
+        let _ = std::fs::remove_dir_all(&txn);
+        return Err(format!(
+            "txn journal durability unconfirmed ({e}); refusing snapshot acceptance (live snapshot unchanged)"
+        ));
+    }
     let rollback_all = |user_persist: &Path| -> Result<(), String> {
         let mut errs = Vec::new();
         for rel in &touched_vec {
@@ -1222,7 +1299,9 @@ fn install_snapshot_transaction(
                 errs.push(e);
             }
         }
-        fsync_dir_best(user_persist);
+        if let Err(e) = fsync_dir(user_persist) {
+            errs.push(e);
+        }
         if errs.is_empty() {
             Ok(())
         } else {
@@ -1232,8 +1311,19 @@ fn install_snapshot_transaction(
     let fail = |msg: String, user_persist: &Path| -> Result<(), String> {
         match rollback_all(user_persist) {
             Ok(()) => {
-                let _ = std::fs::remove_file(&journal);
-                let _ = std::fs::remove_dir_all(&txn);
+                if let Err(e) = std::fs::remove_file(&journal)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(format!("{msg}; rollback journal cleanup failed: {e}"));
+                }
+                if let Err(e) = std::fs::remove_dir_all(&txn)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(format!("{msg}; rollback txn cleanup failed: {e}"));
+                }
+                if let Err(e) = fsync_dir(user_persist) {
+                    return Err(format!("{msg}; rollback cleanup durability failed: {e}"));
+                }
                 Err(msg)
             }
             Err(e) => Err(format!("{msg}; rollback also failed: {e}")),
@@ -1262,14 +1352,19 @@ fn install_snapshot_transaction(
         // Durability order: fsync staged file bytes -> rename into place ->
         // fsync parent directory (and again after each entry) before the
         // manifest/.site-sha commit can reference the new bytes.
-        if let Err(e) = fsync_file_best(&src) {
+        if let Err(e) = fsync_file(&src) {
             return fail(format!("install fsync for {rel} failed: {e}"), user_persist);
         }
         if let Err(e) = std::fs::rename(&src, &dest) {
             return fail(format!("install failed for {rel}: {e}"), user_persist);
         }
-        if let Some(dir) = dest.parent() {
-            fsync_dir_best(dir);
+        if let Some(dir) = dest.parent()
+            && let Err(e) = fsync_dir(dir)
+        {
+            return fail(
+                format!("install parent fsync for {rel} failed: {e}"),
+                user_persist,
+            );
         }
         moved += 1;
         if crash_after == Some(moved) {
@@ -1295,8 +1390,13 @@ fn install_snapshot_transaction(
                 user_persist,
             );
         }
-        if let Some(dir) = dest.parent() {
-            fsync_dir_best(dir);
+        if let Some(dir) = dest.parent()
+            && let Err(e) = fsync_dir(dir)
+        {
+            return fail(
+                format!("prune parent fsync for {rel} failed: {e}"),
+                user_persist,
+            );
         }
         log(&format!("removed repo-deleted file: {rel}"));
     }
@@ -1304,19 +1404,17 @@ fn install_snapshot_transaction(
     if let Err(e) = write_manifest(manifest_file, &placed_vec, user_persist) {
         return fail(e, user_persist);
     }
-    if let Ok(dir) = std::fs::File::open(user_persist) {
-        let _ = dir.sync_all();
+    if let Err(e) = fsync_dir(user_persist) {
+        return fail(format!("manifest parent fsync failed: {e}"), user_persist);
     }
     let tmp_sha = user_persist.join(".site-sha.tmp");
     let sha_res = (|| -> Result<(), String> {
         std::fs::write(&tmp_sha, format!("{sha}\n"))
             .map_err(|e| format!(".site-sha write failed: {e}"))?;
-        if let Ok(fh) = std::fs::File::open(&tmp_sha) {
-            let _ = fh.sync_all();
-        }
+        fsync_file(&tmp_sha)?;
         std::fs::rename(&tmp_sha, sha_file).map_err(|e| format!(".site-sha rename failed: {e}"))?;
         if let Some(dir) = sha_file.parent() {
-            fsync_dir_best(dir);
+            fsync_dir(dir)?;
         }
         Ok(())
     })();
@@ -1324,11 +1422,21 @@ fn install_snapshot_transaction(
         let _ = std::fs::remove_file(&tmp_sha);
         return fail(e, user_persist);
     }
-    fsync_dir_best(user_persist);
+    if let Err(e) = fsync_dir(user_persist) {
+        return fail(format!(".site-sha parent fsync failed: {e}"), user_persist);
+    }
     // 5. Commit point: remove journal first, then backup directory.
-    let _ = std::fs::remove_file(&journal);
-    fsync_dir_best(&txn);
-    let _ = std::fs::remove_dir_all(&txn);
-    fsync_dir_best(user_persist);
+    match std::fs::remove_file(&journal) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("commit journal remove failed: {e}")),
+    }
+    fsync_dir(&txn)?;
+    if let Err(e) = std::fs::remove_dir_all(&txn)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("commit txn cleanup failed: {e}"));
+    }
+    fsync_dir(user_persist)?;
     Ok(())
 }

@@ -170,6 +170,12 @@ require_site() {
     [[ -n "${CTDB_SELF_IP}" ]] \
         || die "cannot determine this generation's bridge IP for CTDB (set DXP4800_CTDB_SELF_IP or attach dxp4800-net)"
     validate_ctdb_ip "${CTDB_SELF_IP}"
+    CTDB_GEN_ID="${DXP4800_CTDB_GEN_ID:-${CTDB_SELF_IP}}"
+    [[ "${CTDB_GEN_ID}" =~ ^[A-Za-z0-9._-]+$ ]] \
+        || die "DXP4800_CTDB_GEN_ID '${CTDB_GEN_ID}' is not a safe generation id (allowed: A-Za-z0-9._-)"
+    CTDB_BASE="${STATE_DIR}/ctdb"
+    CTDB_GEN_DIR="${CTDB_BASE}/nodes/${CTDB_GEN_ID}"
+    CTDB_FENCE_FLAG="${CTDB_GEN_DIR}/fenced"
     CTDB_NODES=("${CTDB_SELF_IP}")
     NETBIOS_NAME="${WANT_FQDN%%.*}"
     NETBIOS_NAME="${NETBIOS_NAME^^}"
@@ -232,6 +238,11 @@ write_smb_conf() {
 	ncalrpc dir = ${STATE_DIR}/ncalrpc
 	clustering = yes
 	ctdbd socket = /var/run/ctdb/ctdbd.socket
+	# CTDB blue/green overlap: explicitly opt into running two smbd
+	# generations at once. smbd refuses to start when another version is
+	# already in the cluster unless this global parameter is set (smb.conf
+	# (5)); AllowMixedVersions in ctdb.tunables covers ctdbd itself.
+	allow unsafe cluster upgrade = true
 ${include_line}
 EOF
     chmod 600 "${SMB_CONF}"
@@ -650,19 +661,21 @@ sync_cycle() { # one LDAP->Unix->passdb iteration; 0 ok, 1 failed (caller decide
 }
 
 desired_ctdb_nodes() {
-    # Self IP + declared additional peers + live generation peers exchanged
-    # through the shared state volume. Sorted unique; never loopback-only.
+    # Order-preserving union: shared peers file order (old generation first,
+    # new appended by lifecycle) is authoritative so BOTH generations assign
+    # the same stable PNN (line index in /etc/ctdb/nodes). Never sort/reorder
+    # existing nodes; configured peers and self are appended only if absent.
     local candidates=() n seen=" "
-    candidates+=("${CTDB_SELF_IP}")
-    for n in "${CTDB_CONFIGURED_NODES[@]}"; do candidates+=("${n}"); done
-    if [[ -f "${STATE_DIR}/ctdb/peers" ]]; then
+    if [[ -f "${CTDB_BASE}/peers" ]]; then
         while IFS= read -r n || [[ -n "${n}" ]]; do
-            case "${n}" in \\#*|'') continue ;; esac
+            case "${n}" in \#*|'') continue ;; esac
             validate_ctdb_ip "${n}"
             candidates+=("${n}")
-        done <"${STATE_DIR}/ctdb/peers"
+        done <"${CTDB_BASE}/peers"
     fi
-    for n in $(printf '%s\n' "${candidates[@]}" | sort -u); do
+    for n in "${CTDB_CONFIGURED_NODES[@]}"; do candidates+=("${n}"); done
+    candidates+=("${CTDB_SELF_IP}")
+    for n in "${candidates[@]}"; do
         case "${seen}" in *" ${n} "*) continue ;; esac
         [[ -n "${n}" ]] || continue
         seen="${seen}${n} "
@@ -671,13 +684,17 @@ desired_ctdb_nodes() {
 }
 
 write_ctdb_config() {
-    mkdir -p /etc/ctdb /run/ctdb /run/samba/ctdb "${STATE_DIR}/ctdb/private" \
-        "${STATE_DIR}/ctdb/persistent" "${STATE_DIR}/ctdb/state" "${STATE_DIR}/ctdb/volatile" \
-        "${STATE_DIR}/ctdb" 2>/dev/null \
-        || die "cannot create CTDB runtime/state dirs"
+    # Both generations run on the same host/state volume: every writable
+    # CTDB database/log/lock directory is per generation (CTDB_GEN_ID) so
+    # simultaneous daemons never share TDB files. The shared peers file is
+    # the only cross-generation coordination input.
+    mkdir -p /etc/ctdb /run/ctdb /run/samba/ctdb "${CTDB_GEN_DIR}/private" \
+        "${CTDB_GEN_DIR}/persistent" "${CTDB_GEN_DIR}/state" "${CTDB_GEN_DIR}/volatile" \
+        "${CTDB_GEN_DIR}" 2>/dev/null \
+        || die "cannot create CTDB runtime/state dirs for generation ${CTDB_GEN_ID}"
     mapfile -t CTDB_NODES < <(desired_ctdb_nodes)
     (( ${#CTDB_NODES[@]} > 0 )) || die "CTDB node list is empty"
-    [[ "${CTDB_NODES[0]}" == "${CTDB_SELF_IP}" || " ${CTDB_NODES[*]} " == *" ${CTDB_SELF_IP} "* ]] \
+    [[ " ${CTDB_NODES[*]} " == *" ${CTDB_SELF_IP} "* ]] \
         || die "CTDB node list lacks this generation's IP ${CTDB_SELF_IP}"
     : > /etc/ctdb/nodes.tmp
     local n
@@ -686,26 +703,29 @@ write_ctdb_config() {
     done
     mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes || die "cannot write /etc/ctdb/nodes"
     chmod 644 /etc/ctdb/nodes
-    # Mixed-version blue/green: CTDB would otherwise shut down the older
-    # generation on a major/minor mismatch. Enable the tunable at startup
-    # AND read it back in the probe/start path.
+    # Mixed-version blue/green policy: explicitly opt into mixed ctdbd
+    # versions (ctdb.tunables) and the smbd startup safety bypass (written
+    # into smb.conf [global] by write_smb_conf) before starting any daemon
+    # so a minor upgrade never silently lets the loser shut down. Both are
+    # read back in start/probe; docs retain the full-cluster-stop fallback
+    # whenever parallel mixed-version switch is not accepted.
     cat > /etc/ctdb/ctdb.tunables <<EOF
 AllowMixedVersions=1
 EOF
     chmod 644 /etc/ctdb/ctdb.tunables
     cat > /etc/ctdb/ctdb.conf <<EOF
 [logging]
- location = file:${STATE_DIR}/ctdb/ctdb.log
+ location = file:${CTDB_GEN_DIR}/ctdb.log
  log level = NOTICE
 [cluster]
  transport = tcp
  nodes list = /etc/ctdb/nodes
  node address = ${CTDB_SELF_IP}
- cluster lock = ${STATE_DIR}/ctdb/cluster.lock
+ cluster lock = ${CTDB_GEN_DIR}/cluster.lock
 [database]
- persistent database directory = ${STATE_DIR}/ctdb/persistent
- state database directory = ${STATE_DIR}/ctdb/state
- volatile database directory = ${STATE_DIR}/ctdb/volatile
+ persistent database directory = ${CTDB_GEN_DIR}/persistent
+ state database directory = ${CTDB_GEN_DIR}/state
+ volatile database directory = ${CTDB_GEN_DIR}/volatile
 [legacy]
  # Containers run without CAP_SYS_NICE; CTDB must not abort on SCHED_FIFO.
  realtime scheduling = false
@@ -719,8 +739,14 @@ EOF
         || die "CTDB config readback lacks nodes list"
     grep -q "^ node address = ${CTDB_SELF_IP}$" /etc/ctdb/ctdb.conf \
         || die "CTDB config readback lacks generation node address"
-    grep -q '^ cluster lock = ' /etc/ctdb/ctdb.conf \
-        || die "CTDB config readback lacks cluster lock"
+    grep -q "^ cluster lock = ${CTDB_GEN_DIR}/cluster.lock$" /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks per-generation cluster lock"
+    grep -q "^ persistent database directory = ${CTDB_GEN_DIR}/persistent$" /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks per-generation persistent TDB dir"
+    grep -q "^ state database directory = ${CTDB_GEN_DIR}/state$" /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks per-generation state TDB dir"
+    grep -q "^ volatile database directory = ${CTDB_GEN_DIR}/volatile$" /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks per-generation volatile TDB dir"
     grep -q '^AllowMixedVersions=1$' /etc/ctdb/ctdb.tunables \
         || die "CTDB tunables readback lacks AllowMixedVersions=1"
 }
@@ -772,9 +798,9 @@ start_ctdbd() {
     done
     if (( ok != 1 )); then
         log "ctdb status probe error: ${_st_err:-<none>}"
-        if [[ -f "${STATE_DIR}/ctdb/ctdb.log" ]]; then
+        if [[ -f "${CTDB_GEN_DIR}/ctdb.log" ]]; then
             log "--- ctdb.log tail ---"
-            tail -30 "${STATE_DIR}/ctdb/ctdb.log" >&2 || true
+            tail -30 "${CTDB_GEN_DIR}/ctdb.log" >&2 || true
         fi
         if [[ -f /var/log/ctdb/log.ctdb ]]; then
             log "--- /var/log/ctdb/log.ctdb tail ---"
@@ -790,19 +816,46 @@ start_ctdbd() {
     mixed="$(timeout -k 5 10 ctdb getvar AllowMixedVersions 2>&1 || true)"
     grep -Eq 'AllowMixedVersions[[:space:]]*=[[:space:]]*1' <<<"${mixed}" \
         || die "CTDB AllowMixedVersions read-back is not 1 (${mixed:-no output}); refusing mixed-version blue/green"
-    log "CTDB AllowMixedVersions=1 read back (${mixed})"
+    grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' "${SMB_CONF}" \
+        || die "smb.conf allow unsafe cluster upgrade opt-in missing from readback"
+    log "CTDB AllowMixedVersions=1 + allow unsafe cluster upgrade read back (${mixed})"
     st="$(timeout -k 5 10 ctdb status 2>&1)" || die "ctdb status failed: ${st}"
     grep -q '^Number of nodes:' <<<"${st}" || die "ctdb status lacks node count: ${st}"
+    local got_nodes expected_nodes
+    got_nodes="$(awk -F: '/^Number of nodes:/{gsub(/[[:space:]]/,"",$2); print $2; exit}' <<<"${st}")"
+    expected_nodes="$(grep -c . /etc/ctdb/nodes)"
+    [[ "${got_nodes}" =~ ^[0-9]+$ && "${got_nodes}" -eq "${expected_nodes}" ]] \
+        || die "ctdb status node count (${got_nodes:-missing}) differs from /etc/ctdb/nodes (${expected_nodes}); refusing partial cluster view: ${st}"
     # Before smbd starts the Samba event script may legitimately report
     # UNHEALTHY; the convergence probe and the background monitor require
     # healthy status once the service is running.
-    log "ctdbd started (nodes: ${CTDB_NODES[*]})"
+    log "ctdbd started (nodes=${expected_nodes}: ${CTDB_NODES[*]})"
 }
 
 # Monitor cluster lock health. On lock loss/unhealthy status, fence BOTH
 # generations by terminating the local smbd immediately (no writes) and
 # exiting the container loudly; every samba generation runs this monitor
 # against the shared cluster.
+fence_local_samba_writes() {
+    # Fence BOTH smbd and the periodic passdb/Unix sync loop: killing smbd
+    # alone would leave the sync loop writing passdb.tdb against the shared
+    # state after the cluster lock is lost.
+    mkdir -p "${CTDB_GEN_DIR}" 2>/dev/null || true
+    : > "${CTDB_FENCE_FLAG}" 2>/dev/null || true
+    local _sync_pid_file="${CTDB_GEN_DIR}/sync-loop.pid" _p
+    if [[ -s "${_sync_pid_file}" ]]; then
+        _p="$(cat "${_sync_pid_file}" 2>/dev/null || true)"
+        if [[ "${_p}" =~ ^[0-9]+$ ]]; then
+            kill -TERM "${_p}" 2>/dev/null || true
+            sleep 0.5
+            kill -KILL "${_p}" 2>/dev/null || true
+        fi
+    fi
+    pkill -TERM -x smbd 2>/dev/null || true
+    sleep 1
+    pkill -KILL -x smbd 2>/dev/null || true
+}
+
 fence_on_ctdb_lock_loss() {
     local st unhealthy=0 armed=0
     # Wait for the first healthy status after smbd starts (Samba's event
@@ -819,19 +872,15 @@ fence_on_ctdb_lock_loss() {
         fi
     done
     if (( armed != 1 )); then
-        log "ERROR: CTDB did not reach healthy status within 60s; fencing local Samba writes"
-        pkill -TERM -x smbd 2>/dev/null || true
-        sleep 1
-        pkill -KILL -x smbd 2>/dev/null || true
+        log "ERROR: CTDB did not reach healthy status within 60s; fencing local Samba writes + passdb sync"
+        fence_local_samba_writes
         exit 1
     fi
     while true; do
         sleep 5
         if ! pgrep -x ctdbd >/dev/null 2>&1; then
-            log "ERROR: CTDB cluster lock loss (ctdbd gone); fencing local Samba writes and exiting loud"
-            pkill -TERM -x smbd 2>/dev/null || true
-            sleep 1
-            pkill -KILL -x smbd 2>/dev/null || true
+            log "ERROR: CTDB cluster lock loss (ctdbd gone); fencing local Samba writes + passdb sync and exiting loud"
+            fence_local_samba_writes
             exit 1
         fi
         if ! st="$(timeout -k 5 10 ctdb status 2>&1)"; then
@@ -842,10 +891,8 @@ fence_on_ctdb_lock_loss() {
             unhealthy=0
         fi
         if (( unhealthy >= 3 )); then
-            log "ERROR: CTDB cluster unhealthy/lock loss persisted (${st}); fencing local Samba writes"
-            pkill -TERM -x smbd 2>/dev/null || true
-            sleep 1
-            pkill -KILL -x smbd 2>/dev/null || true
+            log "ERROR: CTDB cluster unhealthy/lock loss persisted (${st}); fencing local Samba writes + passdb sync"
+            fence_local_samba_writes
             exit 1
         fi
     done
@@ -868,6 +915,7 @@ run_member() {
     # off Debian's stock smb.conf.
     write_krb5_conf
     write_ctdb_config
+    rm -f "${CTDB_FENCE_FLAG}" 2>/dev/null || true
     write_smb_conf
     start_ctdbd
     # Startup sync is the first periodic iteration, fail-closed: LDAP
@@ -883,6 +931,10 @@ run_member() {
     # proves the bad conf via the live cmdline).
     ( while true; do
         sleep "${ldap_sync_interval}"
+        if [[ -e "${CTDB_FENCE_FLAG}" ]]; then
+            log "ERROR: CTDB fence flag present; stopping periodic passdb sync"
+            break
+        fi
         # Each iteration runs in its own subshell with errexit active
         # (the outer `set +e` allows capturing the status instead of
         # exiting the loop): a die/exit or unguarded failure kills only
@@ -900,12 +952,12 @@ run_member() {
     # Track the sync loop so the smoke can reap it with the bad cell
     # (an orphaned bad loop would otherwise keep rewriting Unix state
     # after its smbd is killed).
-    echo "$!" >"${STATE_DIR}/sync-loop.pid" 2>/dev/null || true
+    echo "$!" >"${CTDB_GEN_DIR}/sync-loop.pid" 2>/dev/null || true
     if [[ "${DXP4800_SAMBA_SMOKE:-}" != "1" ]]; then
         watch_ctdb_peers &
-        echo "$!" >"${STATE_DIR}/ctdb-peers.pid" 2>/dev/null || true
+        echo "$!" >"${CTDB_GEN_DIR}/ctdb-peers.pid" 2>/dev/null || true
         fence_on_ctdb_lock_loss &
-        echo "$!" >"${STATE_DIR}/ctdb-fence.pid" 2>/dev/null || true
+        echo "$!" >"${CTDB_GEN_DIR}/ctdb-fence.pid" 2>/dev/null || true
     fi
     # Keep the entrypoint as supervisor so a CTDB lock-loss fence can
     # terminate smbd and exit non-zero loudly (container stops; both
@@ -966,6 +1018,151 @@ smoke_ldap_admin() { # $1 = add|modify|delete, $2 = LDIF/DN payload
         sleep 0.2
     done
     die "smoke: LDAP operator ${op} timed out (no response from host proxy)"
+}
+
+# CTDB blue/green script contract fixture (runs inside the throwaway smoke
+# container): PNN order stability, per-generation state separation, the
+# explicit smb.conf/tunables opt-ins, expected-node-count mismatch
+# rejection, and the fence stopping the passdb sync loop.
+smoke_ctdb_contract_checks() { # $1 = tmp dir
+    local tmp="$1" base out cfg20 cfg21 ip fakebin syncpid dead
+    local orig="${tmp}/orig-ctdb"
+    # Establish the production globals (validate_ctdb_ip, CONFIGURED_NODES,
+    # STATE_DIR/CTDB_BASE...) in this shell; run_member ran in a child.
+    require_site
+    mkdir -p "${orig}"
+    for _f in ctdb.conf nodes ctdb.tunables; do
+        [[ -e "/etc/ctdb/${_f}" ]] && cp -a "/etc/ctdb/${_f}" "${orig}/${_f}"
+    done
+
+    # 1) PNN order: peers file order first (never sorted), then configured,
+    # then self, deduplicated while preserving first occurrence.
+    base="${tmp}/ctdb-order"
+    mkdir -p "${base}/ctdb"
+    printf '10.89.200.30\n10.89.200.10\n' >"${base}/ctdb/peers"
+    out="$(CTDB_BASE="${base}/ctdb"
+        CTDB_CONFIGURED_NODES=("10.89.200.20" "10.89.200.30")
+        CTDB_SELF_IP="10.89.200.20"
+        desired_ctdb_nodes)"
+    [[ "${out}" == $'10.89.200.30\n10.89.200.10\n10.89.200.20' ]] \
+        || die "smoke: desired_ctdb_nodes reordered/dropped peers (${out//$'\n'/,})"
+
+    # 2) Both-generation state separation + stable shared nodes file.
+    base="${tmp}/ctdb-state"
+    mkdir -p "${base}/ctdb"
+    printf '10.89.200.20\n10.89.200.21\n' >"${base}/ctdb/peers"
+    for ip in 10.89.200.20 10.89.200.21; do
+        (
+            CTDB_BASE="${base}/ctdb"
+            CTDB_GEN_ID="${ip}"
+            CTDB_GEN_DIR="${base}/ctdb/nodes/${ip}"
+            CTDB_SELF_IP="${ip}"
+            CTDB_CONFIGURED_NODES=()
+            write_ctdb_config
+        ) || die "smoke: write_ctdb_config failed for generation ${ip}"
+        [[ "$(cat /etc/ctdb/nodes)" == $'10.89.200.20\n10.89.200.21' ]] \
+            || die "smoke: /etc/ctdb/nodes order changed for generation ${ip}"
+        for _d in private persistent state volatile; do
+            [[ -d "${base}/ctdb/nodes/${ip}/${_d}" ]] \
+                || die "smoke: generation ${ip} missing CTDB dir ${_d}"
+        done
+        grep -q "^ node address = ${ip}$" /etc/ctdb/ctdb.conf \
+            || die "smoke: ctdb.conf lacks node address for ${ip}"
+        grep -q "^ persistent database directory = ${base}/ctdb/nodes/${ip}/persistent$" /etc/ctdb/ctdb.conf \
+            || die "smoke: ctdb.conf persistent dir not per-generation for ${ip}"
+        if grep -q 'unsafe cluster upgrade' /etc/ctdb/ctdb.conf; then
+            die "smoke: allow unsafe cluster upgrade must be in smb.conf [global], not ctdb.conf"
+        fi
+        [[ "$(cat /etc/ctdb/ctdb.tunables)" == "AllowMixedVersions=1" ]] \
+            || die "smoke: ctdb.tunables missing AllowMixedVersions=1"
+        cp -a /etc/ctdb/ctdb.conf "${tmp}/ctdb-${ip}.conf"
+    done
+    cfg20="$(cat "${tmp}/ctdb-10.89.200.20.conf")"
+    cfg21="$(cat "${tmp}/ctdb-10.89.200.21.conf")"
+    [[ "${cfg20}" != "${cfg21}" ]] \
+        || die "smoke: generation ctdb.conf files are identical"
+    grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' "${SMB_CONF}" \
+        || die "smoke: production smb.conf lacks allow unsafe cluster upgrade = true"
+
+    # 3) Expected node count mismatch is loud; matching count succeeds.
+    printf '10.89.200.20\n10.89.200.21\n' >/etc/ctdb/nodes
+    fakebin="${tmp}/fake-ctdb-bin"
+    mkdir -p "${fakebin}"
+    cat >"${fakebin}/pgrep" <<'PGREP_EOF'
+#!/usr/bin/env bash
+exit 1
+PGREP_EOF
+    cat >"${fakebin}/ctdbd" <<'CTDBD_EOF'
+#!/usr/bin/env bash
+exit 0
+CTDBD_EOF
+    cat >"${fakebin}/ctdb" <<'CTDB_EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    status) printf 'Number of nodes:%s\n' "${FAKE_CTDB_NODES:-1}" ;;
+    getvar) printf 'AllowMixedVersions = 1\n' ;;
+    setvar) exit 0 ;;
+    *) exit 1 ;;
+esac
+CTDB_EOF
+    chmod 0755 "${fakebin}/pgrep" "${fakebin}/ctdbd" "${fakebin}/ctdb"
+    if ( PATH="${fakebin}:${PATH}" FAKE_CTDB_NODES=1 \
+        CTDB_GEN_ID="10.89.200.20" CTDB_GEN_DIR="${tmp}/ctdb-mismatch" \
+        CTDB_SELF_IP="10.89.200.20" start_ctdbd ) \
+        >"${tmp}/ctdb-mismatch.out" 2>&1; then
+        die "smoke: start_ctdbd accepted ctdb status node count != /etc/ctdb/nodes"
+    fi
+    grep -q 'differs from /etc/ctdb/nodes' "${tmp}/ctdb-mismatch.out" \
+        || { cat "${tmp}/ctdb-mismatch.out" >&2; die "smoke: node-count mismatch failed for the wrong reason"; }
+    if ! ( PATH="${fakebin}:${PATH}" FAKE_CTDB_NODES=2 \
+        CTDB_GEN_ID="10.89.200.20" CTDB_GEN_DIR="${tmp}/ctdb-match" \
+        CTDB_SELF_IP="10.89.200.20" start_ctdbd ) \
+        >"${tmp}/ctdb-match.out" 2>&1; then
+        cat "${tmp}/ctdb-match.out" >&2
+        die "smoke: start_ctdbd rejected matching ctdb status node count"
+    fi
+    grep -q 'ctdbd started (nodes=2:' "${tmp}/ctdb-match.out" \
+        || { cat "${tmp}/ctdb-match.out" >&2; die "smoke: matching node-count start lacked readback log"; }
+
+    # 4) Fence stops the periodic passdb sync loop and sets the fence flag.
+    fakebin="${tmp}/fake-fence-bin"
+    mkdir -p "${fakebin}" "${tmp}/ctdb-fence"
+    cat >"${fakebin}/pkill" <<PKILL_EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${tmp}/fence-pkill.log"
+exit 0
+PKILL_EOF
+    chmod 0755 "${fakebin}/pkill"
+    sleep 60 &
+    syncpid=$!
+    printf '%s\n' "${syncpid}" >"${tmp}/ctdb-fence/sync-loop.pid"
+    ( PATH="${fakebin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-fence" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-fence/fenced" fence_local_samba_writes )
+    dead=0
+    for _try in $(seq 1 40); do
+        if [[ ! -e "/proc/${syncpid}" ]] \
+            || [[ "$(awk '{print $3}' "/proc/${syncpid}/stat" 2>/dev/null || true)" == "Z" ]]; then
+            dead=1
+            break
+        fi
+        sleep 0.1
+    done
+    [[ "${dead}" == "1" ]] \
+        || die "smoke: fence did not terminate the periodic passdb sync loop"
+    wait "${syncpid}" 2>/dev/null || true
+    [[ -e "${tmp}/ctdb-fence/fenced" ]] \
+        || die "smoke: fence did not write the fence flag"
+    grep -q -- '-TERM -x smbd' "${tmp}/fence-pkill.log" \
+        || die "smoke: fence did not signal smbd"
+    log "smoke: CTDB PNN order/state separation/node-count/fence fixture OK"
+
+    for _f in ctdb.conf nodes ctdb.tunables; do
+        if [[ -e "${orig}/${_f}" ]]; then
+            cp -a "${orig}/${_f}" "/etc/ctdb/${_f}"
+        else
+            rm -f "/etc/ctdb/${_f}"
+        fi
+    done
 }
 
 smoke() {
@@ -1378,9 +1575,9 @@ EOF
         fi
         kill -KILL "${bad_pid}" 2>/dev/null || true
         wait "${bad_pid}" 2>/dev/null || true
-        if [[ -s "${BAD_STATE}/sync-loop.pid" ]]; then
-            kill -KILL "$(cat "${BAD_STATE}/sync-loop.pid")" 2>/dev/null || true
-        fi
+        while IFS= read -r _pidf; do
+            [[ -n "${_pidf}" ]] && kill -KILL "$(cat "${_pidf}")" 2>/dev/null || true
+        done < <(find "${BAD_STATE}" -name sync-loop.pid -type f 2>/dev/null)
     }
     ( SMB_CONF="${BAD_CONF}" SMB_PORT="${BAD_PORT}" \
         STATE_DIR="${BAD_STATE}" DXP4800_SAMBA_STATE_DIR="${BAD_STATE}" \
@@ -1686,6 +1883,7 @@ memberUid: smokeuser2"
 
     sleep 2
     # Discovery moved to the separate contract-driven discovery app.
+    smoke_ctdb_contract_checks "${tmp}"
 
     log "Kerberos-only SMB + NTLM refusal + share read/write proven (production mount path)"
     printf 'SMOKE-OK samba %s\n' "$(samba_version)"

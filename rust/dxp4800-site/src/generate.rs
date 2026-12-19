@@ -721,6 +721,7 @@ fn render_templates(
     merged: &BTreeMap<String, Value>,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut out = Vec::new();
+    let mut seen_dests: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let Some(templates) = contract.decl.get("templates").and_then(Value::as_array) else {
         return Ok(out);
     };
@@ -733,6 +734,11 @@ fn render_templates(
             return Err(format!("apps[{app_name}]: template needs source and dest"));
         }
         validate_template_dest(app_name, dest)?;
+        if !seen_dests.insert(dest.to_string()) {
+            return Err(format!(
+                "apps[{app_name}]: duplicate template dest {dest:?} (one destination per rendered file)"
+            ));
+        }
         let source_path = validate_template_source(contract, app_name, source)?;
         let text = std::fs::read_to_string(&source_path).map_err(|e| {
             format!(
@@ -1173,6 +1179,11 @@ pub fn render_app_quadlet_with_vips_instance(
             .find_map(|l| l.strip_prefix("Network=dxp4800-net:ip="))
     {
         env_lines.push_str(&format!("Environment=DXP4800_CTDB_SELF_IP={}\n", ip.trim()));
+        // Per-generation CTDB state namespace (both generations run on the
+        // same host/state volume: TDB/state/volatile/private dirs must be
+        // separated per generation; the container IP is unique per
+        // generation and stable across restarts of that generation).
+        env_lines.push_str(&format!("Environment=DXP4800_CTDB_GEN_ID={}\n", ip.trim()));
     }
     let container_name = format!("dxp4800-app-{name}-{instance}");
     let image_ref = app.get("image").and_then(Value::as_str).unwrap_or("");
@@ -1463,7 +1474,23 @@ fn gen_apps_impl(
                 );
                 owned_paths.push(quadlet_rel);
                 let merged = merged_params_with_contract(decl, app)?;
+                // Persist the resolved contract + params in the generation
+                // so rollback ready probes run the OLD contract's probe
+                // script/params (never the new contract's).
+                let persisted = dxp4800_core::json_sorted_string(&serde_json::json!({
+                    "contract": decl,
+                    "params": merged,
+                }));
+                out.insert(
+                    format!("contracts/{name}.json"),
+                    (persisted.into_bytes(), 0o600),
+                );
                 for (dest, bytes) in render_templates(&contract, name, &merged)? {
+                    if out.contains_key(&dest) {
+                        return Err(format!(
+                            "apps[{name}]: template dest {dest:?} collides with another rendered file in this generation"
+                        ));
+                    }
                     owned_paths.push(dest.clone());
                     out.insert(dest, (bytes, 0o644));
                 }

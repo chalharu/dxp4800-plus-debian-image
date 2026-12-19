@@ -404,6 +404,13 @@ early boot populates `/run` from it, services read `/run` only):
 | `notify` | per-channel `notify-gmail.env` / `notify-line.env` + queue config + plugin channel map (each channel holds only its own secrets; no `notify.env`). Enable the `notify-gmail` / `notify-line` plugin apps with pinned digests to deliver; without an enabled plugin the core retains the queue loudly rather than using an env/legacy sender. |
 | `prune` | image GC under disk pressure, oldest-unused-first (one-by-one `rmi`, loud on failure) |
 
+> Early declared-network apply (alpha.16): when network files changed,
+> converge materializes the declared network and restarts networkd before
+> base fetch, pulls and probes because those steps require the declared
+> address. This can interrupt existing sessions during a network change;
+> schedule such changes deliberately. The failure-path guard restores the
+> previous production network from `current` when a later step fails.
+
 Rollback: generations are content-named, so rolling the declaration back
 reuses the older directory by fingerprint — `current`/`last-good` are
 re-pointed only after the switch's entry probes succeed (a reused directory

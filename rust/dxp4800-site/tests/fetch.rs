@@ -1001,3 +1001,66 @@ fn fetch_rejects_incomparable_release_comparison_cell() {
     );
     let _ = std::fs::remove_dir_all(&env.dir);
 }
+
+#[test]
+fn journal_fsync_failure_refuses_partial_snapshot_acceptance() {
+    let env = Env::fresh("fsync");
+    let members1 = [
+        ("site.yaml", staged_doc()),
+        ("admin.pub", "ssh-ed25519 AAA old\n"),
+    ];
+    let tarball1 = make_tarball(&members1);
+    let mut h1 = Sha1::default();
+    h1.update(&tarball1);
+    let sha1 = hex20(&h1.finalize());
+    let api1 = Stub::start(tarball1, &sha1);
+    let site_yaml = env.write_site_yaml("o/r", "main");
+    let (rc, out) = env.run(Some(&api1), &site_yaml);
+    assert_eq!(rc, 0, "{out}");
+    let old_site = std::fs::read_to_string(env.user.join("site.yaml")).unwrap();
+    let old_sha = std::fs::read_to_string(env.user.join(".site-sha")).unwrap();
+    assert_eq!(old_sha.trim(), sha1);
+
+    let new_doc = staged_doc().replace("sitehost01", "sitehost02");
+    let members2 = [
+        ("site.yaml", new_doc.as_str()),
+        ("admin.pub", "ssh-ed25519 AAA new\n"),
+    ];
+    let tarball2 = make_tarball(&members2);
+    let mut h2 = Sha1::default();
+    h2.update(&tarball2);
+    let sha2 = hex20(&h2.finalize());
+    let api2 = Stub::start(tarball2, &sha2);
+    let txn = env.user.join(".fetch-txn");
+    let fail_spec = format!("dir:exact:{}", txn.display());
+    let (rc2, out2) = env.run_with_env(
+        Some(&api2),
+        &site_yaml,
+        &[("DXP4800_FETCH_FSYNC_FAIL", fail_spec.as_str())],
+    );
+    assert_ne!(
+        rc2, 0,
+        "journal durability failure must be non-success: {out2}"
+    );
+    assert!(
+        out2.contains("journal durability unconfirmed")
+            || out2.contains("refusing snapshot acceptance"),
+        "fsync failure not loud: {out2}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.user.join("site.yaml")).unwrap(),
+        old_site,
+        "partial new snapshot must not be accepted when journal durability is unconfirmed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.user.join(".site-sha")).unwrap(),
+        old_sha,
+        ".site-sha must remain on the old snapshot"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.user.join("admin.pub")).unwrap(),
+        "ssh-ed25519 AAA old\n"
+    );
+    assert!(!txn.exists(), "unconfirmed transaction dir must be cleaned");
+    let _ = std::fs::remove_dir_all(&env.dir);
+}

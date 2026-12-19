@@ -853,6 +853,22 @@ fn entry_port_filter(plan: &AppPlan) -> Vec<(String, u16)> {
     out
 }
 
+/// Drain filter is the union of the old and new generation entry ports:
+/// an in-flight session is identified by the old generation's reply sport;
+/// if the new contract changes/removes a port, counting only the new ports
+/// would miss live old sessions and stop the old generation under them.
+fn drain_port_filter(plan: &AppPlan, old_spec: Option<&EntrySpec>) -> Vec<(String, u16)> {
+    let mut out = entry_port_filter(plan);
+    if let Some(spec) = old_spec {
+        for p in &spec.ports {
+            out.push((p.proto.clone(), p.port));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn drain_has_sessions(
     podman: &str,
     policy: &DrainPolicy,
@@ -1037,12 +1053,205 @@ pub(crate) fn advance_last_good(system_persist: &Path, new_gen: &Path) -> Result
     Ok(())
 }
 
+pub(crate) const ROLLBACK_INCOMPLETE_FILE: &str = ".rollback-incomplete.json";
+
+pub(crate) fn rollback_incomplete_present(system_persist: &Path) -> bool {
+    system_persist.join(ROLLBACK_INCOMPLETE_FILE).is_file()
+}
+
+pub(crate) fn clear_rollback_incomplete(system_persist: &Path) -> Result<(), String> {
+    match std::fs::remove_file(system_persist.join(ROLLBACK_INCOMPLETE_FILE)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("clear rollback-incomplete marker failed: {e}")),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RollbackIncompleteMarker {
+    pub reason: String,
+    pub running_new_units: Vec<(String, String)>,
+    pub old_restarts: Vec<(String, String)>,
+}
+
+pub(crate) fn read_rollback_incomplete(
+    system_persist: &Path,
+) -> Result<RollbackIncompleteMarker, String> {
+    let path = system_persist.join(ROLLBACK_INCOMPLETE_FILE);
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "rollback-incomplete marker {} unreadable: {e}",
+            path.display()
+        )
+    })?;
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("rollback-incomplete marker {} corrupt: {e}", path.display()))?;
+    let pairs = |key: &str| -> Vec<(String, String)> {
+        v.get(key)
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(|u| {
+                        Some((
+                            u.get("app")?.as_str()?.to_string(),
+                            u.get("unit")?.as_str()?.to_string(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Ok(RollbackIncompleteMarker {
+        reason: v
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("rollback incomplete")
+            .to_string(),
+        running_new_units: pairs("running_new_units"),
+        old_restarts: pairs("old_restarts"),
+    })
+}
+
+fn mark_rollback_incomplete(
+    system_persist: &Path,
+    started: &[(String, String)],
+    old_restarts: &[StoppedOld],
+    reason: &str,
+) -> Result<(), String> {
+    let units: Vec<Value> = started
+        .iter()
+        .map(|(n, u)| serde_json::json!({"app": n, "unit": u}))
+        .collect();
+    let mut restarts: Vec<Value> = old_restarts
+        .iter()
+        .map(|r| serde_json::json!({"app": r.name, "unit": r.unit}))
+        .collect();
+    restarts.dedup_by(|a, b| a.get("unit") == b.get("unit"));
+    let body = dxp4800_core::json_sorted_string(&serde_json::json!({
+        "schema": 2,
+        "reason": reason,
+        "running_new_units": units,
+        "old_restarts": restarts,
+        "candidate_links_retained": true,
+    }));
+    let path = system_persist.join(ROLLBACK_INCOMPLETE_FILE);
+    let tmp = system_persist.join(format!(".rollback-incomplete.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, body.as_bytes())
+        .map_err(|e| format!("write rollback-incomplete marker failed: {e}"))?;
+    if let Ok(fh) = std::fs::File::open(&tmp) {
+        let _ = fh.sync_all();
+    }
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| format!("rename rollback-incomplete marker failed: {e}"))?;
+    if let Ok(dir) = std::fs::File::open(system_persist) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 struct StoppedOld {
     name: String,
     unit: String,
     container: String,
     container_ip: Option<String>,
+}
+
+/// Load the old generation's persisted contract + merged params so rollback
+/// probes execute the OLD probe command, never the new contract's script.
+fn load_old_app_plan(old_gen: Option<&Path>, app: &str) -> Result<AppPlan, String> {
+    let old_dir = old_gen.ok_or_else(|| {
+        format!(
+            "rollback old generation app {app}: no old generation dir for persisted old contract"
+        )
+    })?;
+    let path = old_dir.join("contracts").join(format!("{app}.json"));
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "rollback old generation app {app}: persisted old contract {} unreadable: {e}",
+            path.display()
+        )
+    })?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "rollback old generation app {app}: persisted old contract {} corrupt: {e}",
+            path.display()
+        )
+    })?;
+    let contract = v.get("contract").cloned().ok_or_else(|| {
+        format!("rollback old generation app {app}: persisted contract lacks contract")
+    })?;
+    let mut params: BTreeMap<String, Value> = BTreeMap::new();
+    if let Some(m) = v.get("params").and_then(Value::as_object) {
+        for (k, val) in m {
+            params.insert(k.clone(), val.clone());
+        }
+    }
+    let deps = contract
+        .get("data_dependencies")
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let required_datasets = contract
+        .get("required_datasets")
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let drain = crate::entry::resolve_drain_policy(app, &contract, None).unwrap_or_default();
+    Ok(AppPlan {
+        name: app.to_string(),
+        service: contract.get("model").and_then(Value::as_str) == Some("service"),
+        container: String::new(),
+        unit: String::new(),
+        instance_id: String::new(),
+        deps,
+        required_datasets,
+        drain,
+        params,
+        contract,
+    })
+}
+
+/// Revalidate every Volume= host path in a generated quadlet immediately
+/// before the unit is started (TOCTOU: a generation-time check is stale if
+/// a path component is swapped to a symlink while the switch is running).
+fn revalidate_quadlet_volumes_before_start(
+    gen_dir: Option<&Path>,
+    app: &str,
+    unit: &str,
+) -> Result<(), String> {
+    let gen_root = gen_dir.ok_or_else(|| {
+        format!("app {app}: no generation directory for unit {unit} volume revalidation")
+    })?;
+    let stem = unit.strip_suffix(".service").unwrap_or(unit);
+    let path = gen_root.join("quadlets").join(format!("{stem}.container"));
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "app {app}: quadlet {} unreadable for pre-start volume revalidation: {e}",
+            path.display()
+        )
+    })?;
+    for line in text.lines() {
+        if let Some(rendered) = line.strip_prefix("Volume=") {
+            crate::quadlet_util::validate_volume_host(app, rendered.trim()).map_err(|e| {
+                format!(
+                    "app {app}: quadlet {} volume revalidation failed before start: {e}",
+                    path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Roll back a blue/green switch atomically:
@@ -1077,9 +1286,19 @@ fn rollback_switch(
         && let Err(e) = apply_old_production_nft(old_nft)
     {
         errors.push(format!(
-            "rollback restore old DNAT failed: {e}; aborting rollback before stopping new generation (no traffic-stranding stop/restart)"
+            "rollback restore old DNAT failed: {e}; aborting rollback before stopping new generation (no traffic-stranding stop/restart; candidate links retained for the running new generation and next converge recovery)"
         ));
-        close_generation_entries(old_gen, old_specs, closed_apps, data);
+        if let Err(me) = mark_rollback_incomplete(
+            system_persist,
+            started,
+            old_restarts,
+            "old DNAT restore failed; new generation left running",
+        ) {
+            errors.push(me);
+        }
+        if let Err(ce) = close_generation_entries(old_gen, old_specs, closed_apps, data) {
+            errors.push(format!("close old generation entries failed: {ce}"));
+        }
         return;
     }
     let mut stop_failed = false;
@@ -1091,9 +1310,17 @@ fn rollback_switch(
     }
     if stop_failed {
         errors.push(
-            "rollback: new-generation stop failed; refusing to restart old generation (would create two writers)"
+            "rollback: new-generation stop failed; refusing to restart old generation (would create two writers); candidate links retained for still-running new generation and next converge recovery"
                 .to_string(),
         );
+        if let Err(me) = mark_rollback_incomplete(
+            system_persist,
+            started,
+            old_restarts,
+            "new generation stop failed; new may still be running",
+        ) {
+            errors.push(me);
+        }
     } else {
         let mut restarts: Vec<&StoppedOld> = old_restarts.iter().collect();
         restarts.sort_by_key(|r| {
@@ -1103,6 +1330,13 @@ fn rollback_switch(
                 .unwrap_or(usize::MAX)
         });
         for r in restarts {
+            if let Err(e) = revalidate_quadlet_volumes_before_start(old_gen, &r.name, &r.unit) {
+                errors.push(format!(
+                    "rollback old generation app {} ({}): volume revalidation before start failed: {e}",
+                    r.name, r.unit
+                ));
+                continue;
+            }
             if let Err(e) = run_systemctl_ok(systemctl, &["start", &r.unit]) {
                 errors.push(format!(
                     "rollback failed to restore old generation app {} ({}): {e}",
@@ -1110,19 +1344,21 @@ fn rollback_switch(
                 ));
                 continue;
             }
-            let Some(plan) = plans.iter().find(|p| p.name == r.name) else {
-                if !unit_is_active(systemctl, &r.unit) {
+            let _ = plans;
+            let old_plan = match load_old_app_plan(old_gen, &r.name) {
+                Ok(p) => p,
+                Err(e) => {
                     errors.push(format!(
-                        "rollback old generation app {} ({}) is not active after start",
+                        "rollback old generation app {} ({}): cannot generate old-contract ready probe: {e}",
                         r.name, r.unit
                     ));
+                    continue;
                 }
-                continue;
             };
-            let (kind, port, host_param) = probe_spec(&plan.contract);
+            let (kind, port, host_param) = probe_spec(&old_plan.contract);
             if !kind.is_empty() {
-                let target = if probe_targets(plan) {
-                    Some(entry_probe_target(data, plan, host_param.as_deref()))
+                let target = if probe_targets(&old_plan) {
+                    Some(entry_probe_target(data, &old_plan, host_param.as_deref()))
                 } else {
                     r.container_ip
                         .as_deref()
@@ -1130,7 +1366,8 @@ fn rollback_switch(
                         .map(str::to_string)
                 };
                 if let Some(ip) = target {
-                    if let Err(e) = probe_app_in(podman, &r.container, plan, &ip, port, &kind) {
+                    if let Err(e) = probe_app_in(podman, &r.container, &old_plan, &ip, port, &kind)
+                    {
                         errors.push(format!(
                             "rollback old generation app {} ({} container {} at {ip}) ready probe failed: {e}",
                             r.name, r.unit, r.container
@@ -1159,17 +1396,25 @@ fn rollback_switch(
     if let Err(e) = set_named_link(system_persist, "last-good", old_last_good) {
         errors.push(e);
     }
-    // Best-effort cleanup of candidate quadlet symlinks staged for the
-    // rolled-back units (production generator prunes them on reload too).
-    for (_, unit) in started {
-        if let Some(stem) = unit.strip_suffix(".service") {
-            let p = PathBuf::from("/run/containers/systemd").join(format!("{stem}.container"));
-            if p.symlink_metadata().is_ok() {
-                let _ = std::fs::remove_file(p);
+    if !stop_failed {
+        // New generation stop was confirmed: remove candidate-only quadlet
+        // links and clear any prior incomplete marker (production restore
+        // reloads consistent links from current).
+        for (_, unit) in started {
+            if let Some(stem) = unit.strip_suffix(".service") {
+                let p = PathBuf::from("/run/containers/systemd").join(format!("{stem}.container"));
+                if p.symlink_metadata().is_ok() {
+                    let _ = std::fs::remove_file(p);
+                }
             }
         }
+        if let Err(e) = clear_rollback_incomplete(system_persist) {
+            errors.push(e);
+        }
     }
-    close_generation_entries(old_gen, old_specs, closed_apps, data);
+    if let Err(e) = close_generation_entries(old_gen, old_specs, closed_apps, data) {
+        errors.push(format!("close old generation entries failed: {e}"));
+    }
     let _ = order;
 }
 
@@ -1201,13 +1446,16 @@ fn write_ctdb_peers_file(plan: &AppPlan, ips: &[String]) -> Result<(), String> {
             dir.display()
         )
     })?;
-    let mut list: Vec<String> = ips
-        .iter()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().to_string())
-        .collect();
-    list.sort();
-    list.dedup();
+    // Preserve caller order (old generation first, new appended) so CTDB
+    // PNN (line index in /etc/ctdb/nodes) stays stable for both generations
+    // across the overlap window; never sort/reorder existing node indexes.
+    let mut list: Vec<String> = Vec::new();
+    for ip in ips {
+        let ip = ip.trim();
+        if !ip.is_empty() && !list.iter().any(|x| x == ip) {
+            list.push(ip.to_string());
+        }
+    }
     let body = if list.is_empty() {
         String::new()
     } else {
@@ -1411,11 +1659,12 @@ fn build_rollback_old_nft(
     closed: &BTreeSet<String>,
     data: &Value,
     state_dir: &Path,
-    errors: &mut Vec<String>,
-) -> Option<PathBuf> {
-    let old_nft = old_nft_path?;
+) -> Result<Option<PathBuf>, String> {
+    let Some(old_nft) = old_nft_path else {
+        return Ok(None);
+    };
     if closed.is_empty() && old_specs.keys().all(|a| old_app_names.contains(a)) {
-        return Some(old_nft.to_path_buf());
+        return Ok(Some(old_nft.to_path_buf()));
     }
     let closed_for_rollback: BTreeSet<String> = closed
         .iter()
@@ -1435,40 +1684,41 @@ fn build_rollback_old_nft(
         .collect();
     specs.sort_by(|a, b| a.app.cmp(&b.app));
     if specs.is_empty() {
-        return None;
+        return Ok(None);
     }
     let lan = crate::entry::lan_ips(data);
-    match crate::entry::render_nft_with_ifname(&specs, &lan, crate::entry::BRIDGE_INTERFACE_NAME) {
-        Ok(bytes) => {
-            let p = state_dir.join("entry-rollback-old.nft");
-            match std::fs::write(&p, bytes.as_bytes()) {
-                Ok(()) => Some(p),
-                Err(e) => {
-                    errors.push(format!("rollback old-entry table staging failed: {e}"));
-                    Some(old_nft.to_path_buf())
-                }
-            }
-        }
-        Err(e) => {
-            errors.push(format!("rollback old-entry table render failed: {e}"));
-            Some(old_nft.to_path_buf())
-        }
-    }
+    // Never fall back to the full old table (it can target a stopped/dead
+    // old IP): render failure is loud and aborts the switch before changes.
+    let bytes =
+        crate::entry::render_nft_with_ifname(&specs, &lan, crate::entry::BRIDGE_INTERFACE_NAME)
+            .map_err(|e| format!("rollback old-entry table render failed: {e}"))?;
+    let p = state_dir.join("entry-rollback-old.nft");
+    std::fs::write(&p, bytes.as_bytes())
+        .map_err(|e| format!("rollback old-entry table staging failed: {e}"))?;
+    Ok(Some(p))
 }
 
 /// Persist the closed-entry view into the current/last-old generation dir
 /// so boot replay also cannot resurrect a blocked/dead target.
+fn remove_entry_file(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {} failed: {e}", path.display())),
+    }
+}
+
 fn close_generation_entries(
     old_gen: Option<&Path>,
     old_specs: &BTreeMap<String, EntrySpec>,
     closed: &BTreeSet<String>,
     data: &Value,
-) {
+) -> Result<(), String> {
     let Some(gdir) = old_gen else {
-        return;
+        return Ok(());
     };
     if closed.is_empty() {
-        return;
+        return Ok(());
     }
     let mut specs: Vec<EntrySpec> = old_specs
         .iter()
@@ -1477,22 +1727,26 @@ fn close_generation_entries(
         .collect();
     specs.sort_by(|a, b| a.app.cmp(&b.app));
     if specs.is_empty() {
-        let _ = std::fs::remove_file(gdir.join("entry/plan.json"));
-        let _ = std::fs::remove_file(gdir.join("nftables/dxp4800-entry.nft"));
-        return;
+        remove_entry_file(&gdir.join("entry/plan.json"))?;
+        remove_entry_file(&gdir.join("nftables/dxp4800-entry.nft"))?;
+        return Ok(());
     }
     let lan = crate::entry::lan_ips(data);
-    if let Ok(nft) =
+    let nft =
         crate::entry::render_nft_with_ifname(&specs, &lan, crate::entry::BRIDGE_INTERFACE_NAME)
-    {
-        let _ = std::fs::create_dir_all(gdir.join("entry"));
-        let _ = std::fs::create_dir_all(gdir.join("nftables"));
-        let _ = std::fs::write(
-            gdir.join("entry/plan.json"),
-            crate::entry::plan_json(&specs).as_bytes(),
-        );
-        let _ = std::fs::write(gdir.join("nftables/dxp4800-entry.nft"), nft.as_bytes());
-    }
+            .map_err(|e| format!("close generation entries render failed: {e}"))?;
+    std::fs::create_dir_all(gdir.join("entry"))
+        .map_err(|e| format!("close generation entries create entry dir failed: {e}"))?;
+    std::fs::create_dir_all(gdir.join("nftables"))
+        .map_err(|e| format!("close generation entries create nftables dir failed: {e}"))?;
+    std::fs::write(
+        gdir.join("entry/plan.json"),
+        crate::entry::plan_json(&specs).as_bytes(),
+    )
+    .map_err(|e| format!("close generation entries write plan failed: {e}"))?;
+    std::fs::write(gdir.join("nftables/dxp4800-entry.nft"), nft.as_bytes())
+        .map_err(|e| format!("close generation entries write nft failed: {e}"))?;
+    Ok(())
 }
 
 /// Effective production DNAT specs for a progress or final commit.
@@ -1676,20 +1930,6 @@ pub fn start_enabled_apps(
         }
         failed.insert(name.clone());
     }
-    for name in want_enabled {
-        if blocked.contains_key(name)
-            && let Some(plan) = plan_map.get(name.as_str())
-        {
-            stop_blocked_app(
-                systemctl,
-                plan,
-                old_units.get(name).map(|o| o.unit.as_str()),
-                "mount/host-path/held-dataset verification failed",
-                &mut errors,
-                receipt,
-            );
-        }
-    }
     // Closed apps: blocked apps and apps earlier blocked by dependency
     // failure. Their old unit is stopped, so their DNAT entry is omitted
     // (never left pointing at a dead old IP).
@@ -1713,15 +1953,38 @@ pub fn start_enabled_apps(
         .filter(|a| want_enabled.iter().any(|n| n == *a))
         .cloned()
         .collect();
-    let mut rollback_old_nft: Option<PathBuf> = build_rollback_old_nft(
+    let mut rollback_old_nft: Option<PathBuf> = match build_rollback_old_nft(
         old_nft_path.as_deref(),
         &old_specs,
         &old_app_names,
         &closed_apps,
         data,
         state_dir,
-        &mut errors,
-    );
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!(
+                "rollback old-entry table cannot be built ({e}); refusing to stop/switch any app without a safe rollback table"
+            );
+            eprintln!("site-converge: error: {msg}");
+            errors.push(msg);
+            return errors;
+        }
+    };
+    for name in want_enabled {
+        if blocked.contains_key(name)
+            && let Some(plan) = plan_map.get(name.as_str())
+        {
+            stop_blocked_app(
+                systemctl,
+                plan,
+                old_units.get(name).map(|o| o.unit.as_str()),
+                "mount/host-path/held-dataset verification failed",
+                &mut errors,
+                receipt,
+            );
+        }
+    }
     let early_commit_apps: BTreeSet<String> = plans
         .iter()
         .filter(|p| want_enabled.iter().any(|n| n == &p.name) && !blocked.contains_key(&p.name))
@@ -1792,24 +2055,36 @@ pub fn start_enabled_apps(
             failed.insert(name.clone());
             closed_apps.insert(name.clone());
             entry_dirty = old_gen.is_some();
-            rollback_old_nft = build_rollback_old_nft(
+            match build_rollback_old_nft(
                 old_nft_path.as_deref(),
                 &old_specs,
                 &old_app_names,
                 &closed_apps,
                 data,
                 state_dir,
-                &mut errors,
-            );
-            if plan.service {
-                stop_blocked_app(
-                    systemctl,
-                    plan,
-                    old_units.get(name).map(|o| o.unit.as_str()),
-                    &format!("dependency {dep} failed"),
-                    &mut errors,
-                    receipt,
-                );
+            ) {
+                Ok(v) => {
+                    rollback_old_nft = v;
+                    if plan.service {
+                        stop_blocked_app(
+                            systemctl,
+                            plan,
+                            old_units.get(name).map(|o| o.unit.as_str()),
+                            &format!("dependency {dep} failed"),
+                            &mut errors,
+                            receipt,
+                        );
+                    }
+                }
+                Err(e) => {
+                    // Keep the old unit running and recorded in the rollback
+                    // table: a table that cannot exclude the dead target must
+                    // never be deployed or paired with stopping its old unit.
+                    errors.push(format!(
+                        "app {name}: rollback table rebuild failed after dependency {dep} failed ({e}); keeping old unit/target for degraded rollback"
+                    ));
+                    closed_apps.remove(name);
+                }
             }
             continue;
         }
@@ -1887,13 +2162,15 @@ pub fn start_enabled_apps(
             == Some("ctdb")
         {
             let mut peers: Vec<String> = Vec::new();
-            if let Some(spec) = new_specs.get(name) {
-                peers.push(spec.container_ip.clone());
-            }
+            // Old generation first keeps its PNN (index 0); the new
+            // generation is appended at PNN 1 for the overlap window.
             if let Some(old) = old
                 && let Some(ip) = old.container_ip.clone()
             {
                 peers.push(ip);
+            }
+            if let Some(spec) = new_specs.get(name) {
+                peers.push(spec.container_ip.clone());
             }
             if let Err(e) = write_ctdb_peers_file(plan, &peers) {
                 eprintln!("site-converge: error: {e}");
@@ -1920,6 +2197,32 @@ pub fn start_enabled_apps(
                 restore_ctdb_old_peers(&plans, &old_units);
                 return errors;
             }
+        }
+        if let Err(e) = revalidate_quadlet_volumes_before_start(Some(new_gen), name, &plan.unit) {
+            let msg = format!("app {name}: volume revalidation before start failed: {e}");
+            eprintln!("site-converge: error: {msg}");
+            errors.push(msg);
+            failed.insert(name.clone());
+            rollback_switch(
+                systemctl,
+                podman,
+                system_persist,
+                old_gen,
+                old_last_good.as_deref(),
+                &started,
+                production_committed,
+                entry_dirty,
+                rollback_old_nft.as_deref(),
+                &old_restarts,
+                &order,
+                &plans,
+                data,
+                &old_specs,
+                &closed_apps,
+                &mut errors,
+            );
+            restore_ctdb_old_peers(&plans, &old_units);
+            return errors;
         }
         match run_systemctl_ok(systemctl, &["start", &plan.unit]) {
             Ok(()) => {}
@@ -2331,7 +2634,9 @@ pub fn start_enabled_apps(
                 &mut errors,
             );
             restore_ctdb_old_peers(&plans, &old_units);
-            close_generation_entries(old_gen, &old_specs, &closed_apps, data);
+            if let Err(e) = close_generation_entries(old_gen, &old_specs, &closed_apps, data) {
+                errors.push(format!("close old generation entries failed: {e}"));
+            }
             let _ = before;
             errors.push(
                 "degraded terminal: switched healthy apps rolled back to old generation; blocked/closed apps have no DNAT entry"
@@ -2387,7 +2692,7 @@ pub fn start_enabled_apps(
         };
         let old_ip = old_ip.as_deref().unwrap_or("");
         let old_container = old_container.as_deref().unwrap_or("");
-        let ports = entry_port_filter(plan);
+        let ports = drain_port_filter(plan, old_specs.get(name));
         let drained = match drain_wait(podman, &plan.drain, old_ip, old_container, &ports) {
             Ok(v) => v,
             Err(e) => {
@@ -2658,4 +2963,56 @@ fn probe_spec(contract: &Value) -> (String, u64, Option<String>) {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     (kind, port, host_param)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_start_volume_revalidation_rejects_post_generation_change() {
+        let root = std::env::temp_dir().join(format!(
+            "dxp4800-lifecycle-vol-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let gen_root = root.join("gen-test");
+        let qdir = gen_root.join("quadlets");
+        std::fs::create_dir_all(&qdir).unwrap();
+        let q = qdir.join("dxp4800-app-appx-abc.container");
+        std::fs::write(&q, "Volume=/mnt/tank/share:/mnt/share:z\n").unwrap();
+        assert!(
+            revalidate_quadlet_volumes_before_start(
+                Some(&gen_root),
+                "appx",
+                "dxp4800-app-appx-abc.service"
+            )
+            .is_ok()
+        );
+        // Simulate a generation-time valid path being replaced with an
+        // out-of-roots path before start.
+        std::fs::write(&q, "Volume=/etc:/mnt/etc\n").unwrap();
+        let err = revalidate_quadlet_volumes_before_start(
+            Some(&gen_root),
+            "appx",
+            "dxp4800-app-appx-abc.service",
+        )
+        .expect_err("invalid post-generation volume must be rejected before start");
+        assert!(
+            err.contains("volume revalidation failed before start"),
+            "{err}"
+        );
+        // Missing unit quadlet is loud too (never silently skip validation).
+        let err =
+            revalidate_quadlet_volumes_before_start(Some(&gen_root), "appx", "missing.service")
+                .expect_err("missing quadlet must fail validation");
+        assert!(
+            err.contains("unreadable for pre-start volume revalidation"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

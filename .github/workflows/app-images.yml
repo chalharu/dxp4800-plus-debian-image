@@ -6,12 +6,18 @@ on:
       - tools/tool-images/**
       - tools/build-tool-images.sh
       - .github/workflows/app-images.yml
+      - rust/dxp4800-site/**
+      - rust/Cargo.toml
+      - rust/Cargo.lock
   pull_request:
     branches: [main]
     paths:
       - tools/tool-images/**
       - tools/build-tool-images.sh
       - .github/workflows/app-images.yml
+      - rust/dxp4800-site/**
+      - rust/Cargo.toml
+      - rust/Cargo.lock
   # Out-of-band app publish without an OS release (e.g. CVE rebuild):
   # publishes only the selected app at its declared version.
   workflow_dispatch:
@@ -108,12 +114,21 @@ jobs:
               || { echo "error: declaration promises a probe but image has none" >&2; exit 1; }
           fi
           echo "healthcheck OK: ${DHEALTH}"
+      - name: Build converge binary for the Samba converge-path switch smoke
+        if: matrix.app == 'samba' && env.SKIP_APP != '1'
+        run: |
+          set -euo pipefail
+          cargo --version
+          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          test -x rust/target/debug/dxp4800-site-converge
       - name: Build, smoke and save (load-back proof)
         if: env.SKIP_APP != '1'
         run: |
           set -euo pipefail
           command -v podman >/dev/null \
             || { sudo apt-get update; sudo apt-get install -y podman; }
+          command -v nft >/dev/null \
+            || { sudo apt-get update; sudo apt-get install -y nftables; }
           sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only "${{ matrix.app }}" \
             --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
