@@ -66,12 +66,20 @@ COMMON_ENV=(ZPOOL="${TMP}/zpool" SMART_CACHE="${TMP}/no-smart-cache" STATE_FILE=
 run_led() {
     env "${COMMON_ENV[@]}" LED_SYSFS="$1" "${LED_POLICY}" >"${TMP}/led.out" 2>&1
 }
-# Absent hardware (empty sysfs root): quiet success, state recorded.
-if ! run_led "${TMP}/led-empty"; then
+# Absent hardware (empty sysfs root): quiet success, explicit absent
+# record (never the applied map) so a controller appearing later in the
+# same boot is not skipped as "no change".
+if ! DXP4800_BOOT_ID=boot-absent run_led "${TMP}/led-empty"; then
     fail "LED absent hardware must be a quiet no-op: $(cat "${TMP}/led.out")"
 fi
 grep -q "no LED device" "${TMP}/led.out" || fail "LED absent lacks quiet note"
-grep -q "pool=present" "${TMP}/led-state" || fail "LED absent did not record map"
+[[ "$(cat "${TMP}/led-state")" == "absent" ]] || fail "LED absent did not record absent state"
+# Hardware appears later in the SAME boot: applies sysfs (not skipped).
+if ! DXP4800_BOOT_ID=boot-absent run_led "${TMP}/led-full"; then
+    fail "LED hardware appearing after absent record must apply: $(cat "${TMP}/led.out")"
+fi
+grep -q "led: applied" "${TMP}/led.out" || fail "LED absent record masked same-boot hardware appearance"
+[[ "$(cat "${TMP}/led-full/power/brightness")" == 255 ]] || fail "LED after-absent brightness"
 # Present but partial controller (power dir only): loud failure.
 rm -f "${TMP}/led-state"
 if run_led "${TMP}/led-partial"; then

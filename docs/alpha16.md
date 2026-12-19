@@ -91,14 +91,22 @@ implemented surfaces and the acceptance/rollout boundaries.
   hostname/chain verification + TLS/expiry read-back, Heimdal `kinit`
   with `kdc = {host}:{port}` (direct target), Samba `kinit` +
   Kerberos `smbclient -L` via LAN plus CTDB/KDC read-back, versitygw HTTP
-  HEAD, iscsi LIO probe. Template substitution only replaces real
-  `{placeholder}` tokens (never shell `${param}` forms, fixing the
-  `$kdc.home.arpa` mangling) and the Heimdal probe emits single-brace
-  `krb5.conf`; Samba's probe is POSIX-sh compatible (no bash here-strings)
-  so steady-state convergence with Samba enabled succeeds. The full
-  auth three-point E2E (LDAP ldaps bind, Heimdal kinit, Kerberos SMB login/
-  read-write) runs on real built images in the app-images pod smoke
-  (`tools/build-tool-images.sh`).
+  HEAD, iscsi LIO probe. Host-network apps (iscsi) direct-probe and
+  entry-probe the host listener target (declared IPv4 LAN address, or
+  host loopback `127.0.0.1` when a DHCP declaration has no static LAN
+  address), never an unreachable `10.89` bridge/VIP address. Template
+  substitution only replaces real `{placeholder}` tokens (never shell
+  `${param}` forms, fixing the `$kdc.home.arpa` mangling) and the Heimdal
+  probe emits single-brace `krb5.conf`; Samba's probe is POSIX-sh
+  compatible (no bash here-strings) so steady-state convergence with
+  Samba enabled succeeds. The full auth three-point E2E (LDAP ldaps bind,
+  Heimdal kinit, Kerberos SMB login/read-write) runs on real built images
+  in the app-images pod smoke (`tools/build-tool-images.sh`), including a
+  switch leg that stops the old LDAP/Heimdal containers, starts new
+  container IDs on the production-shaped state volumes, re-seeds the
+  departing identity, and starts a new Samba generation on the retained
+  state volume before repeating the full auth proof. It does not run a
+  live old+new Samba CTDB pair (see the CTDB stop point below).
 - Rollback is atomic: direct-probe failure touches no DNAT at all (old
   production table untouched for that app; already-committed dependency
   entries are restored). On commit/entry-probe/drain failure the old
@@ -107,8 +115,9 @@ implemented surfaces and the acceptance/rollout boundaries.
   traffic or double-writes). Next every started new unit is stopped
   loudly; if ANY nonzero stop fails, old units are NOT restarted (no
   double writer). Otherwise stopped old units restart in dependency order
-  and each is confirmed by a real ready probe to its old container IP
-  (or active readback for probe-less services). `current` and `last-good`
+  and each is confirmed by a real ready probe to its old container IP via
+  that old generation's container name (or active readback for
+  probe-less services). `current` and `last-good`
   are restored to their pre-switch targets and the degraded run ends
   loudly; a rollback never leaves the old generation stopped without
   reachable old traffic. A partially drained switch with two old apps
@@ -120,16 +129,25 @@ implemented surfaces and the acceptance/rollout boundaries.
   preserved artifacts keep their old entry spec only for still-running
   contract-failed apps; blocked apps whose old unit was stopped have their
   entry removed. Generation IP hash collisions are checked between old
-  and new specs/units, not only within one generation. `current` and
+  and new specs/units, not only within one generation; an unchanged app
+  keeping the same non-empty instance id and same IP across generations
+  is allowed for partial updates, while cross-app or changed-instance IP
+  reuse is fatal. `current` and
   `last-good` flip only AFTER all entry probes succeed and BEFORE old
   units are drained/stopped, so a failure cannot end in
   committed+old-stopped+last-good-unflipped state.
-- Drain detection defaults to the conntrack reply tuple (`reply src =
-  old container IP`, second `src=` on a conntrack line; original `dst`
-  is never used). Contracts may override with `entry.drain.detect:
+- Drain detection defaults to the conntrack reply tuple filtered to the
+  app's declared entry ports: production protocol plus the reply service
+  port (`sport=`), with reply `src=` equal to the old container IP
+  (second `src=` on the line; original `dst` is never used). CTDB peer
+  chatter (tcp/udp 4379) or other-port noise therefore never keeps a
+  drained app alive. Contracts may override with `entry.drain.detect:
   app-layer` + `app_session_command` (integer session count). Grace,
   abort default/force explicit contract opt-in are enforced in the
-  execution path; overrun force records the session cut loudly.
+  execution path; overrun force records the session cut loudly. The
+  conntrack parser/filter is proven with synthetic conntrack lines and
+  QEMU only checks table readability; real-machine conntrack reply-tuple
+  session measurement remains an operator acceptance boundary.
 - Boot-time entry replay: `early-config` copies the current generation's
   production rules to `/run/dxp4800/entry.nft`; the enabled oneshot
   `dxp4800-entry.service` (`usr/libexec/dxp4800/entry-apply`) validates
@@ -358,10 +376,14 @@ implemented surfaces and the acceptance/rollout boundaries.
   paths (template dest, secrets file, renderer keys) reject absolute
   paths, traversal, empty/control segments and symlink components outside
   staging (`safe_staging_dest` re-checks after mkdir). Quadlet
-  `environment_file` is restricted to `/run/dxp4800/secrets/<name>.env`,
-  volume host roots are allowlisted (`/mnt`, `/run/dxp4800`,
-  `/usr/libexec/dxp4800`, `/dev/zvol`, `/sys/kernel/config`) and
-  symlink components inside restricted roots are refused (TOCTOU escape
+  `environment_file` is restricted to `/run/dxp4800/secrets/<name>.env`;
+  template destinations reject renderer-owned reserved namespaces
+  (`quadlets/`, `secrets/`, `entry/`, `nftables/`, etc.) and template
+  sources are canonicalized and confined inside the contract bundle.
+  Volume host roots are allowlisted (`/mnt`, `/run/dxp4800`,
+  `/usr/libexec/dxp4800`, `/dev/zvol`, `/sys/kernel/config`) and every
+  component is walked through `openat(O_PATH|O_NOFOLLOW)+fstat` so any
+  symlink component is refused before path re-resolution (TOCTOU
   hardening); single-pass substitution/injection tests remain.
   Dependency-blocked active apps are stopped (non-zero stop loud);
   delivery HTTP 3xx and 4xx (except 408/429) are permanent, 000/408/429/
@@ -377,7 +399,9 @@ implemented surfaces and the acceptance/rollout boundaries.
 - Merging, tagging, app-image republish (to bake contracts into GHCR
   images and write back new digests), deployment, real-machine Gate 4
   acceptance, metrics measurements (RSS / SMB 2.5GbE / KDC UDP
-  conntrack), and rollback remain operator actions.
+  conntrack), real-machine conntrack reply-tuple drain measurement,
+  mixed-version CTDB cluster measurement, and rollback remain operator
+  actions.
 
 ## Addendum v2 (2026-12-18)
 
@@ -653,3 +677,72 @@ Key boundaries kept honest:
   material above; real-machine conntrack reply-tuple measurement, Gate 4,
   and Private CI/base sha writeback remain explicit unverified operator
   boundaries.
+
+## Fifth review remediation (2026-12-19)
+
+- Partial updates/collisions: `check_generation_ip_collisions` allows an
+  unchanged app with the same non-empty instance id and IPv4 while still
+  rejecting cross-app or changed-instance old-IP reuse; converge E2E
+  updates one app beside an unchanged app and verifies its instance/IP
+  survives.
+- Rollback readiness: stopped old containers carry the old container
+  name; rollback probes through that old container (`probe_app_in`) and
+  never through the new/stopped container. Host-network rollback probes
+  use the host listener target. Covered by stubbed podman rejecting any
+  name other than the old container.
+- Early failures and boot replay: blocked/stopped old entries mark the
+  old DNAT table dirty before any production commit; rollback applies
+  the filtered old table (closing blocked old IPs, keeping healthy old
+  targets) and rewrites old-generation `entry/plan.json` /
+  `nftables/dxp4800-entry.nft` closed so boot replay cannot resurrect a
+  dead target. Covered by an ownership-blocked + direct-probe-failure
+  converge test.
+- Conntrack drain: filter by protocol + reply service port against the
+  declared entry ports (CTDB 4379 peer connections excluded); contract
+  `app-layer` override retained. Synthetic conntrack lines test both
+  filtering and CTDB exclusion. Real-machine conntrack evidence is still
+  an explicit unverified operator boundary, not claimed.
+- CTDB mixed-version stop point (explicit): the Samba contract stays
+  `switch: ctdb`; the code materializes per-generation peers,
+  `AllowMixedVersions=1` and health fencing, but no real two-version
+  QEMU/CTDB measurement (stable PNN, shared TDB separation, expected
+  probe node count, fence stopping passdb sync, reloadnodes/rollback) has
+  been executed here. Operator decision remains (a) run that two-version
+  QEMU cell, or (b) reclassify Samba `switch` from `ctdb` to `drain` and
+  drop mixed-version CTDB claims. No completion or measurement claim is
+  made.
+- Fetch/converge durability: converge recovers an interrupted
+  `.fetch-txn` before reading `site.yaml`; fetch rejects incomparable
+  release comparisons as well as downgrades; install fsyncs each staged
+  file before rename, fsyncs affected parent directories after rename/
+  prune, and fsyncs `.site-sha` and transaction cleanup. Unit/E2E tests
+  cover incomparable rejection and converge recovery-before-read; fsync
+  ordering is checked statically/code-reviewed (power-loss premise P1
+  remains acceptance, not measured).
+- Template bounds: `dest` rejects reserved renderer-owned generation
+  namespaces and absolute/traversal forms; `source` canonicalizes inside
+  the contract bundle and rejects traversal/absolute/symlink escapes.
+- Candidate staging/restore (finding 9): transition-time early-config is
+  stage-only (`--generation-dir` requires `--stage-dir`) and materializes
+  runtime files under `/run/dxp4800/candidate/<gen>`; converge stages
+  remapped candidate quadlets there, leaves production `/run` and
+  systemd links untouched until probes/drain succeed, then promotes via
+  normal early-config + generator + daemon-reload. Failure/rollback
+  drops the marker, removes candidate links/root, and restores production
+  runtime/units from `current`; fixture and converge tests prove the
+  production sentinel and cleanup behavior.
+- Auth/iscsi real-image evidence: iscsi host-network direct/entry probes
+  target LAN IPv4 or loopback under DHCP, and QEMU scenario 2b asserts
+  both direct+entry probes log loopback rather than a 10.89 address.
+  The app-images Samba pod smoke now also runs a three-point switch leg
+  (new LDAP and Heimdal container IDs stopped/started in dependency
+  order on production-shaped state, then a new Samba generation on
+  retained passdb/Private state repeating full ldaps+kinit+SMB auth);
+  the CI app-images run is the acceptance evidence. It does not measure
+  overlapping old+new Samba CTDB generations.
+- Hardening: datasets destroy-preflight spawn/read failures hold targets
+  and retain approval; spool boot-epoch and counter updates serialize
+  under the state lock with fsync; LED absent hardware records `absent`
+  so same-boot hardware appearance still applies; IPv6 LAN addresses
+  never displace IPv4 for probes/advertisements; quadlet volume host
+  paths use the descriptor `O_NOFOLLOW` walk.

@@ -54,7 +54,7 @@ Each `tools/tool-images/dxp4800-<name>.app.yaml` declares:
 | `model` | `job`, `service`, or `plugin` |
 | `user` | numeric uid the image runs as (`USER <uid>` in the Containerfile, verified by CI; non-root except where the app’s own model requires root inside the container — the Samba member’s smbd switches users and exits 1 as non-root even with SETUID/SETGID) |
 | `capabilities_max` | closed upper bound; the runtime grants a subset, never more; `ALL` forbidden |
-| `network` | `{ allow: [...], default: ... }` — fixed set (e.g. smart `[none]`, borg/iscsi/samba `[host]`); the site does NOT choose |
+| `network` | `{ allow: [...], default: ... }` — fixed set (e.g. smart `[none]`, borg `[host]`, ldap/heimdal/samba `[host, bridge]` default `bridge`, iscsi `[host]`; discovery host network); the site does NOT choose |
 | `devices` | `{ patterns: [...] }` — fixed host-enumerated globs (smart by-id); the site does NOT list devices |
 | `volumes` | fixed mount templates with `{{param}}` holes (paths come from site params, never raw volume strings) |
 | `ports` | (service only) fixed `PublishPort=` lines; empty for host-network services (samba/ldap/heimdal: documented in `privileges`) |

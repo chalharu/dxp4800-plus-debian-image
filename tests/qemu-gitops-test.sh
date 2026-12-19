@@ -1107,7 +1107,21 @@ for f in fs:
 ssh_root "systemctl is-active ${ISCSI_UNIT} >/dev/null" \
     || { echo "FAIL: scenario 2b — iscsi not active after first converge" >&2;
          ssh_root "systemctl status ${ISCSI_UNIT} --no-pager" >&2 || true; exit 1; }
-echo "PASS: scenario 2b — iscsi enabled + active via real systemd (apps.json absent)"
+# Host-network direct/entry probe reality: iscsi listens in the host
+# namespace (Network=host), so the probe must never target an unreachable
+# 10.89 bridge/VIP address. This QEMU declaration uses DHCP with no static
+# LAN address; the lifecycle fallback is host loopback and both the direct
+# probe and the post-commit entry probe must execute through it.
+if ssh_root "grep -E '^podman exec dxp4800-app-iscsi-[^ ]+ sh -c .*10\\.89\\.' /persist/test-stubs/podman.log" >/dev/null 2>&1; then
+    echo "FAIL: scenario 2b — iscsi host-network probe targeted bridge/VIP 10.89 address" >&2
+    ssh_root "grep -E '^podman exec dxp4800-app-iscsi-' /persist/test-stubs/podman.log" >&2 || true
+    exit 1
+fi
+ISCSI_LOOPBACK_PROBES="$(ssh_root "grep -Ec '^podman exec dxp4800-app-iscsi-[^ ]+ sh -c .*127\\.0\\.0\\.1/3260' /persist/test-stubs/podman.log || true" 2>/dev/null | tr -d '\r\n')"
+[[ "${ISCSI_LOOPBACK_PROBES}" =~ ^[0-9]+$ && "${ISCSI_LOOPBACK_PROBES}" -ge 2 ]] \
+    || { echo "FAIL: scenario 2b — iscsi host-network direct+entry probes did not target host loopback (count '${ISCSI_LOOPBACK_PROBES}')" >&2;
+         ssh_root "grep -E '^podman exec dxp4800-app-iscsi-' /persist/test-stubs/podman.log" >&2 || true; exit 1; }
+echo "PASS: scenario 2b — iscsi enabled + active via real systemd (apps.json absent; host-network direct+entry probe via loopback, count ${ISCSI_LOOPBACK_PROBES})"
 QSWITCH_UNIT="$(app_unit qswitch)" || { echo "FAIL: scenario 2b — qswitch unit missing" >&2; exit 1; }
 QSWITCH_QUADLET="/persist/system-persist/current/quadlets/${QSWITCH_UNIT%.service}.container"
 ssh_root "systemctl is-active --quiet ${QSWITCH_UNIT}" \

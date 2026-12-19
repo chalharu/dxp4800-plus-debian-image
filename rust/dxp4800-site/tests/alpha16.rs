@@ -774,6 +774,28 @@ fn conntrack_drain_uses_reply_src_not_original_dst() {
     assert_eq!(conntrack_reply_sessions(reply_old, old), 1);
     let both = format!("{original_dst_only}{reply_old}");
     assert_eq!(conntrack_reply_sessions(&both, old), 1);
+    // Filtered drain detector: declared service port/proto counts; CTDB
+    // peer connections (tcp/udp 4379) and other ports are never counted.
+    use dxp4800_site::lifecycle::conntrack_reply_sessions_for_ports;
+    let ports = vec![("tcp".to_string(), 445u16)];
+    let ctdb_peer = "ipv4 2 tcp 6 300 ESTABLISHED src=10.89.7.11 dst=10.89.7.10 sport=43790 dport=4379 src=10.89.7.10 dst=10.89.7.11 sport=4379 dport=43790 [ASSURED] mark=0 zone=0 use=2\n";
+    let wrong_proto = "ipv4 2 udp 17 300 ESTABLISHED src=203.0.113.5 dst=10.89.7.10 sport=55000 dport=445 src=10.89.7.10 dst=203.0.113.5 sport=445 dport=55000 [ASSURED] mark=0 zone=0 use=2\n";
+    assert_eq!(
+        conntrack_reply_sessions_for_ports(ctdb_peer, old, &ports),
+        0
+    );
+    assert_eq!(
+        conntrack_reply_sessions_for_ports(wrong_proto, old, &ports),
+        0
+    );
+    assert_eq!(
+        conntrack_reply_sessions_for_ports(reply_old, old, &ports),
+        1
+    );
+    assert_eq!(
+        conntrack_reply_sessions_for_ports(&format!("{ctdb_peer}{reply_old}"), old, &ports),
+        1
+    );
 }
 
 #[test]
@@ -958,16 +980,27 @@ exit 0
     )
     .unwrap();
     // The zfs stub deletes itself after the fresh read (second keystatus):
-    // the destroy spawn must fail loudly and NOT consume the approval.
-    let err = dxp4800_site::datasets::converge_datasets(&paths, &user, "sha-tree", &mut receipt)
-        .expect_err("zfs spawn failure during apply must be loud");
+    // destroy preflight cannot spawn -> the destroy targets are HELD loudly
+    // (not a hard crash) and the approval is NOT consumed.
+    let held_fail =
+        dxp4800_site::datasets::converge_datasets(&paths, &user, "sha-tree", &mut receipt)
+            .expect("preflight failure must hold destroys, not hard-fail apply");
     assert!(
-        err.contains("cannot run"),
-        "spawn error not surfaced: {err}"
+        held_fail
+            .iter()
+            .any(|h| h.contains("destroy preflight could not list")),
+        "preflight failure must be reported as held: {held_fail:?}"
     );
     assert!(
         approval.is_file(),
-        "spawn failure must keep the one-shot approval"
+        "preflight hold must keep the one-shot approval"
+    );
+    assert!(
+        !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.starts_with("destroy ")),
+        "no destroy may run when preflight could not verify scope"
     );
     // Recreate stub; approved apply destroys child before parent non-recursively.
     std::fs::write(
@@ -1283,4 +1316,79 @@ exit 0
         std::env::remove_var("DXP4800_ALLOW_ENV");
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn generation_ip_collision_allows_unchanged_same_instance_same_ip() {
+    use dxp4800_site::entry::EntrySpec;
+    use dxp4800_site::lifecycle::check_generation_ip_collisions;
+    let spec = |app: &str, ip: &str, inst: &str| EntrySpec {
+        app: app.into(),
+        switch: "drain".into(),
+        vip: "10.89.0.10".into(),
+        container_ip: ip.into(),
+        ports: vec![PortSpec {
+            proto: "tcp".into(),
+            port: 80,
+            scope: "lan".into(),
+        }],
+        probe: None,
+        drain: None,
+        instance_id: inst.into(),
+        host_network: false,
+    };
+    let mut old = BTreeMap::new();
+    old.insert("keep".to_string(), spec("keep", "10.89.7.10", "inst-keep"));
+    old.insert(
+        "change".to_string(),
+        spec("change", "10.89.7.20", "inst-old"),
+    );
+    let old_units = BTreeMap::new();
+    // Unchanged app keeps the same instance id and IP (partial update).
+    let mut new = BTreeMap::new();
+    new.insert("keep".to_string(), spec("keep", "10.89.7.10", "inst-keep"));
+    new.insert(
+        "change".to_string(),
+        spec("change", "10.89.9.20", "inst-new"),
+    );
+    check_generation_ip_collisions(&new, &old, &old_units)
+        .expect("unchanged app same instance+IP is not a collision");
+    // Same app with a different instance still reusing the old IP is fatal.
+    let mut clash = BTreeMap::new();
+    clash.insert("keep".to_string(), spec("keep", "10.89.7.10", "inst-new"));
+    let err = check_generation_ip_collisions(&clash, &old, &old_units)
+        .expect_err("same-app different-instance IP reuse must be rejected");
+    assert!(err.contains("collision"), "{err}");
+    // Different app reusing the IP is fatal across generations.
+    let mut cross = BTreeMap::new();
+    cross.insert(
+        "other".to_string(),
+        spec("other", "10.89.7.10", "inst-other"),
+    );
+    let err = check_generation_ip_collisions(&cross, &old, &old_units)
+        .expect_err("cross-app IP reuse must be rejected");
+    assert!(err.contains("collision"), "{err}");
+}
+
+#[test]
+fn ipv6_lan_never_hijacks_ipv4_probe_or_advertisement_selection() {
+    use dxp4800_site::entry::{lan_ips, lan_ipv4_ips};
+    let data = json!({
+        "system": {"network": {"interfaces": {
+            "enp1s0": {"address": "2001:db8::12/64"},
+            "enp2s0": {"address": "203.0.113.12/24"}
+        }}}
+    });
+    let all = lan_ips(&data);
+    assert!(all.iter().any(|ip| ip == "2001:db8::12"), "{all:?}");
+    assert!(all.iter().any(|ip| ip == "203.0.113.12"), "{all:?}");
+    // Lexical ordering places 2001: before 203.0.113.12; IPv4 selection
+    // must still pick the DNAT-reachable IPv4 LAN address.
+    assert_eq!(lan_ipv4_ips(&data), vec!["203.0.113.12".to_string()]);
+    let v6_only = json!({
+        "system": {"network": {"interfaces": {
+            "enp1s0": {"address": "2001:db8::12/64"}
+        }}}
+    });
+    assert!(lan_ipv4_ips(&v6_only).is_empty());
 }
