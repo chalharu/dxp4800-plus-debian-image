@@ -414,6 +414,14 @@ if ! ip link show dxp4800br0 >/dev/null 2>&1; then
     _live_if="$("${REAL_PODMAN}" network inspect dxp4800-net --format '{{.NetworkInterface}}' 2>/dev/null || true)"
     log "warning: dxp4800br0 not present right after network create (live inspect: '${_live_if:-unknown}'); continuing — bridge appears on first container attach on netavark backends"
 fi
+# Container-to-VIP DNAT hairpins are host-forwarded traffic (bridge in,
+# bridge out). The runner must forward: record and ensure it. This is
+# environment preparation for a DNAT test, not a behavior under test.
+for _sys in net.ipv4.ip_forward net.ipv4.conf.all.forwarding net.ipv4.conf.default.forwarding; do
+    log "sysctl ${_sys} = $(sysctl -n "${_sys}" 2>&1 || echo MISSING)"
+done
+sysctl -w net.ipv4.ip_forward=1 2>&1 || log "warning: cannot enable net.ipv4.ip_forward"
+sysctl -w net.ipv4.conf.all.forwarding=1 2>&1 || log "warning: cannot enable net.ipv4.conf.all.forwarding"
 # DIAGNOSTIC HYPOTHESIS TEST (not the fix): entry VIPs (10.89.0.10/.20/.30)
 # are DNAT-only addresses nothing answers ARP for on the bridge, so
 # container-to-VIP traffic may die at L2 before nft DNAT ever sees it.
@@ -503,6 +511,7 @@ net_sampler() { # background: sample bridge/container/nft state, keep VIPs claim
             ip -o link show dxp4800br0 2>&1 || true
             ip -o addr show dxp4800br0 2>&1 || true
             ip neigh show dev dxp4800br0 2>&1 || true
+            sysctl -n net.ipv4.ip_forward 2>&1 || true
             if command -v bridge >/dev/null 2>&1; then bridge link 2>&1 || true; fi
             "${REAL_PODMAN}" ps --format '{{.Names}} {{.Status}}' 2>&1 || true
             "${NFT_BIN}" list table inet dxp4800_entry 2>&1 | head -n 30 || true
