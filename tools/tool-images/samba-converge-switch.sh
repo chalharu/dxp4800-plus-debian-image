@@ -495,7 +495,7 @@ instance_id_for() { # $1 = full unit name
 }
 
 net_sampler() { # background: sample bridge/container/nft/in-container reachability
-    local tag="$1" _cprobe _cip
+    local tag="$1" _cprobe _cip _hcip
     while true; do
         {
             printf '%s\n' "--- sample ${tag} $(date -u +%FT%TZ) ---"
@@ -540,6 +540,20 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
                     printf '%s\n' "--- in-container ${_cprobe}: LAN 203.0.113.12:636 REACHABLE ---"
                 else
                     printf '%s\n' "--- in-container ${_cprobe}: LAN 203.0.113.12:636 UNREACHABLE (rc=$?) ---"
+                fi
+                # Host-originated controls (no container stack involved):
+                # direct to container IP (no DNAT, no FORWARD) and via VIP
+                # (OUTPUT DNAT, no FORWARD).
+                _hcip="${_cip:-10.89.218.10}"
+                if timeout 5 bash -c "exec 3<>/dev/tcp/${_hcip}/636" 2>&1; then
+                    printf '%s\n' "--- host: direct ${_hcip}:636 REACHABLE ---"
+                else
+                    printf '%s\n' "--- host: direct ${_hcip}:636 UNREACHABLE (rc=$?) ---"
+                fi
+                if timeout 5 bash -c 'exec 3<>/dev/tcp/10.89.0.10/636' 2>&1; then
+                    printf '%s\n' "--- host: VIP 10.89.0.10:636 REACHABLE (OUTPUT DNAT) ---"
+                else
+                    printf '%s\n' "--- host: VIP 10.89.0.10:636 UNREACHABLE (rc=$?) ---"
                 fi
                 for _diag in "cat /proc/net/route" "cat /proc/net/arp" "cat /sys/class/net/eth0/address /sys/class/net/eth0/operstate" "cat /proc/net/fib_trie"; do
                     printf '%s\n' "--- in-container ${_cprobe}: ${_diag} => $("${REAL_PODMAN}" exec "${_cprobe}" bash -c "${_diag}" 2>&1 | head -n 12 | tr '\n' '|')"
