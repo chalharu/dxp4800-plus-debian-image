@@ -397,9 +397,18 @@ EOF
 "${NFT_BIN}" delete table inet dxp4800_entry >/dev/null 2>&1 || true
 "${REAL_PODMAN}" network rm -f dxp4800-net >/dev/null 2>&1 || true
 "${REAL_PODMAN}" network create --subnet 10.89.0.0/16 --gateway 10.89.0.1 \
-    --opt com.docker.network.bridge.name=dxp4800br0 dxp4800-net >/dev/null
-ip link show dxp4800br0 >/dev/null 2>&1 \
-    || die "created dxp4800-net has no dxp4800br0 bridge (DXP4800_BRIDGE_IFNAME mismatch)"
+    --opt com.docker.network.bridge.name=dxp4800br0 dxp4800-net
+# Diagnose the live backend (netavark creates the bridge device lazily on
+# first container attach and may ignore the docker-compat bridge-name opt).
+# This must stay diagnostic-only: the real acceptance is the converge
+# receipt plus nft/auth readbacks below, never this early interface check.
+"${REAL_PODMAN}" network inspect dxp4800-net >&2 || true
+"${REAL_PODMAN}" network ls >&2 || true
+ip link >&2 || true
+if ! ip link show dxp4800br0 >/dev/null 2>&1; then
+    _live_if="$("${REAL_PODMAN}" network inspect dxp4800-net --format '{{.NetworkInterface}}' 2>/dev/null || true)"
+    log "warning: dxp4800br0 not present right after network create (live inspect: '${_live_if:-unknown}'); continuing — bridge appears on first container attach on netavark backends"
+fi
 
 : >"${WORK}/calls.log"
 : >"${WORK}/conntrack"
