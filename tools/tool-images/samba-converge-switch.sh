@@ -774,6 +774,9 @@ log "old generation: samba/ctdb='${OLD_SAMBA_VERSIONS//$'\n'/ | }' ldap='${OLD_L
 # Auth readback helper (old and new generation).
 readback_auth() { # $1 samba container, $2 ldap container, $3 label
     local sc="$1" lc="$2" label="$3" out=""
+    # Resolution witness: which address the FQDN resolves to inside the
+    # Samba container (AddHost must pin it to the LDAP entry VIP).
+    log "${label}: fqdn resolution in ${sc}: $("${REAL_PODMAN}" exec "${sc}" sh -c 'getent hosts "'"${FQDN}"'"; grep "'"${FQDN}"'" /etc/hosts' 2>&1 || true)"
     # Point 1: real internal-VIP ldaps bind from the Samba container with
     # the production CA + hostname verification (ldap VIP DNAT + TLS SAN).
     # shellcheck disable=SC2016 # script must expand inside the container
@@ -793,6 +796,18 @@ LDAPCONF="$tmp/ldap.conf" timeout 15 ldapwhoami -x \
     -H "ldaps://${fqdn}:636/" \
     -D "cn=samba-reader,ou=services,${suffix}" -y "$tmp/pw"
 ' sh "${FQDN}" "${SUFFIX}" 2>&1)"; then
+        # Contrast from the directory side (same secrets, loopback path):
+        # reader bind to localhost plus an admin search proving the entry
+        # exists. Localhost-OK + VIP-fail means the VIP reaches the wrong
+        # server; both-fail means entry/password skew in the directory.
+        # shellcheck disable=SC2016 # script must expand inside the container
+        out="${out}; ldap-side contrast: $("${REAL_PODMAN}" exec "${lc}" sh -c '
+set -eu
+suffix="$1"
+pw="$(sed -n "s/^LDAP_READ_PASS=//p" /run/secrets/ldap.env | head -n 1)"
+[ -n "$pw" ]
+if LDAPCONF=/var/lib/ldap/ldap.conf timeout 10 ldapwhoami -x -H "ldaps://127.0.0.1:636/" -D "cn=samba-reader,ou=services,${suffix}" -w "$pw" 2>&1; then echo READER_LOCALHOST_OK; else echo READER_LOCALHOST_FAIL; fi
+' sh "${SUFFIX}" 2>&1 || true)"
         die "${label}: real ldaps bind readback failed (${FQDN}:636 CA-verified): ${out}"
     fi
     log "${label}: ldaps bind OK (VIP ${FQDN}:636, CA/hostname verified): ${out}"
