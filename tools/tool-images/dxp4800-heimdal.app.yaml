@@ -180,7 +180,7 @@ entry:
     host_param: server_fqdn
     port: 88
     command: >-
-      printf '[libdefaults]\n default_realm = %s\n[realms]\n %s = { kdc = %s:%s }\n'
+      printf '[libdefaults]\n\tdefault_realm = %s\n[realms]\n\t%s = {\n\t\tkdc = %s:%s\n\t}\n'
       '{realm}' '{realm}' '{host}' '{port}' > /tmp/dxp4800-probe-krb5.conf &&
       export KRB5_CONFIG=/tmp/dxp4800-probe-krb5.conf KRB5CCNAME=/tmp/dxp4800-probe.ccache;
       if timeout 30 kinit -k -t /keytab/nas.keytab 'cifs/{server_fqdn}@{realm}' 2>/tmp/dxp4800-probe-kinit.err >/dev/null; then exit 0; fi;

@@ -623,7 +623,7 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
                         printf '%s\n' "--- heimdal ${_hheim}: ldap-direct ${_hlip}:636 UNREACHABLE (rc=$?) ---"
                     fi
                 fi
-                timeout 20 "${REAL_PODMAN}" exec "${_hheim}" sh -c "printf '[libdefaults]\n default_realm = %s\n[realms]\n %s = { kdc = %s:%s }\n' '${REALM}' '${REALM}' '127.0.0.1' '88' > /tmp/dxp4800-diag-krb5.conf && KRB5_CONFIG=/tmp/dxp4800-diag-krb5.conf KRB5CCNAME=/tmp/dxp4800-diag-loop.ccache kinit -k -t /keytab/nas.keytab 'cifs/${FQDN}@${REALM}' 2>&1; echo diag-kinit-127-rc=\$?" 2>&1 || printf '%s\n' "--- heimdal ${_hheim}: diag loopback kinit exec failed ---"
+                timeout 20 "${REAL_PODMAN}" exec "${_hheim}" sh -c "printf '[libdefaults]\n\tdefault_realm = %s\n[realms]\n\t%s = {\n\t\tkdc = %s:%s\n\t}\n' '${REALM}' '${REALM}' '127.0.0.1' '88' > /tmp/dxp4800-diag-krb5.conf && KRB5_CONFIG=/tmp/dxp4800-diag-krb5.conf KRB5CCNAME=/tmp/dxp4800-diag-loop.ccache kinit -k -t /keytab/nas.keytab 'cifs/${FQDN}@${REALM}' 2>&1; echo diag-kinit-127-rc=\$?" 2>&1 || printf '%s\n' "--- heimdal ${_hheim}: diag loopback kinit exec failed ---"
                 timeout 5 "${REAL_PODMAN}" exec "${_hheim}" sh -c 'tail -n 15 /var/lib/heimdal/kdc.log 2>&1' 2>&1 || true
             fi
             # Entry VIPs are claimed by production entry-commit; the harness
