@@ -37,8 +37,37 @@ CANDIDATE_DIR=""
 if [[ "${2:-}" == "--generation-dir" && -n "${3:-}" ]]; then
     CANDIDATE_DIR="$3"
 fi
+# A daemon-reload during a blue/green transition invokes the generator
+# too (systemd passes three fixed dirs, no arguments). Converge therefore
+# publishes the live candidate via a /run marker (boot_id + PID +
+# proc starttime + generation dir): only a live converge process on this
+# boot can redirect generator resolution, and a stale/dead marker is
+# ignored (crash-safe: current stays authoritative across boot).
+RUN_ROOT="/run"
+if [[ "${DXP4800_ALLOW_ENV:-}" == "1" && -n "${DXP4800_RUN_ROOT:-}" ]]; then
+    RUN_ROOT="${DXP4800_RUN_ROOT}"
+fi
+TRANSITION_DIR=""
+TRANSITION_FILE="${RUN_ROOT}/dxp4800/site-transition-generation"
+if [[ -f "${TRANSITION_FILE}" ]]; then
+    _tline=""
+    IFS= read -r _tline < "${TRANSITION_FILE}" || true
+    read -r _tboot _tpid _tstart _tdir <<< "${_tline}" || true
+    _cur_boot="$(tr -d '\r\n' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+    _cur_start=""
+    if [[ -n "${_tpid:-}" && -r "/proc/${_tpid}/stat" ]]; then
+        _cur_start="$(sed 's/^.*) //' "/proc/${_tpid}/stat" 2>/dev/null | awk '{print $20}' || true)"
+    fi
+    if [[ -n "${_tdir:-}" && -d "${_tdir}" && -n "${_cur_boot}" \
+        && "${_tboot:-}" == "${_cur_boot}" && -n "${_cur_start}" \
+        && "${_cur_start}" == "${_tstart:-}" ]]; then
+        TRANSITION_DIR="${_tdir}"
+    fi
+fi
 if [[ -n "${CANDIDATE_DIR}" && -d "${CANDIDATE_DIR}" ]]; then
     GEN_DIR="${CANDIDATE_DIR}"
+elif [[ -n "${TRANSITION_DIR}" && -d "${TRANSITION_DIR}" ]]; then
+    GEN_DIR="${TRANSITION_DIR}"
 fi
 if [[ -z "${GEN_DIR}" ]]; then
     for link in current last-good; do
@@ -94,7 +123,8 @@ fi
 # generation (boot and post-commit reload). During a blue/green converge the
 # caller sets DXP4800_GENERATOR_KEEP_STALE=1 so the old generation's
 # quadlet stays loaded until the entry probe passes and old sessions drain.
-if [[ "${DXP4800_GENERATOR_KEEP_STALE:-0}" != "1" ]]; then
+if [[ "${DXP4800_GENERATOR_KEEP_STALE:-0}" != "1" \
+    && -z "${CANDIDATE_DIR}" && -z "${TRANSITION_DIR}" ]]; then
     for link in "${CONTAINERS_DIR}"/dxp4800-app-*.container "${CONTAINERS_DIR}"/dxp4800-net.network; do
         [[ -e "${link}" || -L "${link}" ]] || continue
         base="$(basename "${link}")"

@@ -8933,6 +8933,10 @@ fn rollback_old_dnat_failure_does_not_stop_new_and_old_ready_probe_is_required()
         ]);
         let config = fx.write_config(&doc);
         assert_eq!(fx.run_converge_env(&config, &[], &env).0, 0);
+        assert!(
+            !fx.run.join("dxp4800/site-transition-generation").exists(),
+            "transition marker must be removed after successful converge"
+        );
         let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
         let old_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "rbdnat");
         let old_unit = format!("{}.service", old_q.file_stem().unwrap().to_str().unwrap());
@@ -8959,6 +8963,10 @@ fn rollback_old_dnat_failure_does_not_stop_new_and_old_ready_probe_is_required()
         let config2 = fx.write_config(&doc);
         let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
         assert_ne!(code2, 0, "{stdout2}{stderr2}");
+        assert!(
+            !fx.run.join("dxp4800/site-transition-generation").exists(),
+            "transition marker must be removed after rollback/failure"
+        );
         let combined = format!("{stdout2}{stderr2}");
         assert!(
             combined.contains("rollback restore old DNAT failed"),
