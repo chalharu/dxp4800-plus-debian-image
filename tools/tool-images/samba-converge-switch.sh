@@ -588,6 +588,9 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
                 for _diag in "cat /proc/net/route" "cat /proc/net/arp" "cat /sys/class/net/eth0/address /sys/class/net/eth0/operstate" "cat /proc/net/fib_trie"; do
                     printf '%s\n' "--- in-container ${_cprobe}: ${_diag} => $("${REAL_PODMAN}" exec "${_cprobe}" bash -c "${_diag}" 2>&1 | head -n 12 | tr '\n' '|')"
                 done
+                # Socket-level proof of SYN arrival: a stuck handshake piles
+                # SYN-RECV entries (03) and ListenDrops/Overflows in netstat.
+                printf '%s\n' "--- in-container ${_cprobe}: syn-recv count => $("${REAL_PODMAN}" exec "${_cprobe}" bash -c 'grep -c " 03 " /proc/net/tcp /proc/net/tcp6 2>/dev/null; grep -E "ListenDrops|ListenOverflows|SyncCookiesSent" /proc/net/netstat 2>/dev/null | head -n 4' 2>&1 | tr '\n' '|')"
             fi
             # Entry VIPs are claimed by production entry-commit; the harness
             # only observes them (see the addr show above).
