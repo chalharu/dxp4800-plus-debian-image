@@ -584,6 +584,26 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
                 # SYN-RECV entries (03) and ListenDrops/Overflows in netstat.
                 printf '%s\n' "--- in-container ${_cprobe}: syn-recv count => $("${REAL_PODMAN}" exec "${_cprobe}" bash -c 'grep -c " 03 " /proc/net/tcp /proc/net/tcp6 2>/dev/null; grep -E "ListenDrops|ListenOverflows|SyncCookiesSent" /proc/net/netstat 2>/dev/null | head -n 4' 2>&1 | tr '\n' '|')"
             fi
+            # Every other app container: does it hold the IP inspect
+            # reports, and is its own service port reachable locally?
+            # (Answers whether a probe target is local at all.)
+            for _ac in $("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null | grep '^dxp4800-app-' || true); do
+                [[ "${_ac}" == "${_cprobe}" ]] && continue
+                _aport=88
+                case "${_ac}" in
+                    *samba*) _aport=445 ;;
+                    *ldap*) _aport=636 ;;
+                esac
+                _aip="$("${REAL_PODMAN}" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${_ac}" 2>/dev/null || true)"
+                printf '%s\n' "--- in-container ${_ac}: ip=${_aip} local-addrs => $("${REAL_PODMAN}" exec "${_ac}" bash -c 'grep -A1 "LOCAL" /proc/net/fib_trie' 2>&1 | head -n 8 | tr '\n' '|')"
+                if [[ -n "${_aip}" ]]; then
+                    if timeout 5 "${REAL_PODMAN}" exec "${_ac}" bash -c "exec 3<>/dev/tcp/${_aip}/${_aport}" 2>&1; then
+                        printf '%s\n' "--- in-container ${_ac}: own ${_aip}:${_aport} REACHABLE ---"
+                    else
+                        printf '%s\n' "--- in-container ${_ac}: own ${_aip}:${_aport} UNREACHABLE (rc=$?) ---"
+                    fi
+                fi
+            done || true
             # Entry VIPs are claimed by production entry-commit; the harness
             # only observes them (see the addr show above).
         } >>"${WORK}/net-sample.log" 2>&1 || true
