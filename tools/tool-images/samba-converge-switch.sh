@@ -604,6 +604,28 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
                     fi
                 fi
             done || true
+            # Heimdal KDC drill-down: loopback kinit bypasses the bridge
+            # (proves KDC+hdb-LDAP vs bridge delivery), and the two TCP
+            # checks split VIP DNAT hairpin vs direct container reachability.
+            _hheim="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null | grep '^dxp4800-app-heimdal-' | head -n 1 || true)"
+            _hldap="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null | grep '^dxp4800-app-ldap-' | head -n 1 || true)"
+            if [[ -n "${_hheim}" ]]; then
+                _hlip="$("${REAL_PODMAN}" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${_hldap}" 2>/dev/null || true)"
+                if timeout 5 "${REAL_PODMAN}" exec "${_hheim}" bash -c 'exec 3<>/dev/tcp/10.89.0.10/636' 2>&1; then
+                    printf '%s\n' "--- heimdal ${_hheim}: VIP 10.89.0.10:636 REACHABLE ---"
+                else
+                    printf '%s\n' "--- heimdal ${_hheim}: VIP 10.89.0.10:636 UNREACHABLE (rc=$?) ---"
+                fi
+                if [[ -n "${_hlip}" ]]; then
+                    if timeout 5 "${REAL_PODMAN}" exec "${_hheim}" bash -c "exec 3<>/dev/tcp/${_hlip}/636" 2>&1; then
+                        printf '%s\n' "--- heimdal ${_hheim}: ldap-direct ${_hlip}:636 REACHABLE ---"
+                    else
+                        printf '%s\n' "--- heimdal ${_hheim}: ldap-direct ${_hlip}:636 UNREACHABLE (rc=$?) ---"
+                    fi
+                fi
+                timeout 20 "${REAL_PODMAN}" exec "${_hheim}" sh -c "printf '[libdefaults]\n default_realm = %s\n[realms]\n %s = { kdc = %s:%s }\n' '${REALM}' '${REALM}' '127.0.0.1' '88' > /tmp/dxp4800-diag-krb5.conf && KRB5_CONFIG=/tmp/dxp4800-diag-krb5.conf KRB5CCNAME=/tmp/dxp4800-diag-loop.ccache kinit -k -t /keytab/nas.keytab 'cifs/${FQDN}@${REALM}' 2>&1; echo diag-kinit-127-rc=\$?" 2>&1 || printf '%s\n' "--- heimdal ${_hheim}: diag loopback kinit exec failed ---"
+                timeout 5 "${REAL_PODMAN}" exec "${_hheim}" sh -c 'tail -n 15 /var/lib/heimdal/kdc.log 2>&1' 2>&1 || true
+            fi
             # Entry VIPs are claimed by production entry-commit; the harness
             # only observes them (see the addr show above).
         } >>"${WORK}/net-sample.log" 2>&1 || true
