@@ -438,6 +438,7 @@ EOF
         -v "${heimdalstate}:/heimdal-state:ro" \
         -v "${work}/ldap.env:/run/secrets/ldap.env:ro" \
         -e realm="${realm}" -e suffix="${suffix}" -e server_fqdn="${fqdn}" \
+        -e alt_fqdn=ldap.smoke.test \
         --cap-drop ALL --cap-add NET_BIND_SERVICE \
         "${ldap_img}" >/dev/null \
         || { echo "error: ldap container failed to start" >&2; return 1; }

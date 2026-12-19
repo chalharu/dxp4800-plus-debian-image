@@ -481,6 +481,21 @@ container_ip() {
     "${REAL_PODMAN}" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"
 }
 
+wait_new_ctdb_healthy() { # $1 samba container, $2 surviving IP
+    local c="$1" want_ip="$2" nodes st
+    for _try in $(seq 1 90); do
+        nodes="$("${REAL_PODMAN}" exec "${c}" cat /etc/ctdb/nodes 2>/dev/null || true)"
+        st="$("${REAL_PODMAN}" exec "${c}" sh -c 'ctdb status 2>&1' 2>/dev/null || true)"
+        if [[ "${nodes}" == "${want_ip}" ]] \
+            && grep -Eq '^Number of nodes:[[:space:]]*1$' <<<"${st}" \
+            && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${st}"; then
+            return 0
+        fi
+        sleep 1
+    done
+    die "new Samba CTDB did not become healthy single-node after old stop (nodes='${nodes}' status='${st}')"
+}
+
 # ---- first generation (existing populated state) -------------------------
 log "converge generation 1 (baseline ldap+heimdal+samba on retained state)"
 run_converge gen1 || die "baseline converge failed"
@@ -861,6 +876,9 @@ grep -q "^ state database directory = /var/lib/samba/ctdb/nodes/${new_samba_ip}/
     || die "new generation runtime CTDB config does not use its per-generation state dir"
 grep -q "^ node address = ${new_samba_ip}$" <<<"${_new_ctdb_conf}" \
     || die "new generation runtime CTDB config has wrong node address"
+log "waiting for surviving CTDB generation to converge to healthy single-node after old stop"
+wait_new_ctdb_healthy "${new_samba_c}" "${new_samba_ip}"
+log "surviving CTDB generation healthy with only ${new_samba_ip} in /etc/ctdb/nodes"
 readback_auth "${new_samba_c}" "${new_ldap_c}" gen2
 
 # Verify the switch actually used real nft DNAT and real lifecycle stops/starts.
