@@ -790,7 +790,10 @@ cat /etc/ldap-ca/ca-cert.pem /etc/ssl/certs/ca-certificates.crt >"$tmp/ca.pem"
 printf "TLS_CACERT %s\nTLS_REQCERT demand\n" "$tmp/ca.pem" >"$tmp/ldap.conf"
 pw="$(sed -n "s/^LDAP_READ_PASS=//p" /run/secrets/samba.env | head -n 1)"
 [ -n "$pw" ]
-printf "%s\n" "$pw" >"$tmp/pw"
+# No trailing newline: ldapwhoami -y reads the file raw and a trailing
+# newline becomes part of the password (Invalid credentials), while -w
+# callers elsewhere pass the exact string.
+printf "%s" "$pw" >"$tmp/pw"
 chmod 600 "$tmp/pw"
 LDAPCONF="$tmp/ldap.conf" timeout 15 ldapwhoami -x \
     -H "ldaps://${fqdn}:636/" \
