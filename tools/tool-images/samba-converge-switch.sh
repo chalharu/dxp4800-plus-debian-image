@@ -496,7 +496,7 @@ instance_id_for() { # $1 = full unit name
 }
 
 net_sampler() { # background: sample bridge/container/nft state, keep VIPs claimed
-    local tag="$1" _v
+    local tag="$1" _v _cprobe _cip
     while true; do
         {
             printf '%s\n' "--- sample ${tag} $(date -u +%FT%TZ) ---"
@@ -506,6 +506,24 @@ net_sampler() { # background: sample bridge/container/nft state, keep VIPs claim
             if command -v bridge >/dev/null 2>&1; then bridge link 2>&1 || true; fi
             "${REAL_PODMAN}" ps --format '{{.Names}} {{.Status}}' 2>&1 || true
             "${NFT_BIN}" list table inet dxp4800_entry 2>&1 | head -n 30 || true
+            # In-container reachability: VIP (DNAT hairpin path) vs the
+            # container's own bridge IP (control: no DNAT involved).
+            _cprobe="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null | grep '^dxp4800-app-ldap-' | head -n 1 || true)"
+            if [[ -n "${_cprobe}" ]]; then
+                _cip="$("${REAL_PODMAN}" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${_cprobe}" 2>/dev/null || true)"
+                if timeout 5 "${REAL_PODMAN}" exec "${_cprobe}" bash -c 'exec 3<>/dev/tcp/10.89.0.10/636' 2>&1; then
+                    printf '%s\n' "--- in-container ${_cprobe}: VIP 10.89.0.10:636 REACHABLE ---"
+                else
+                    printf '%s\n' "--- in-container ${_cprobe}: VIP 10.89.0.10:636 UNREACHABLE (rc=$?) ---"
+                fi
+                if [[ -n "${_cip}" ]]; then
+                    if timeout 5 "${REAL_PODMAN}" exec "${_cprobe}" bash -c "exec 3<>/dev/tcp/${_cip}/636" 2>&1; then
+                        printf '%s\n' "--- in-container ${_cprobe}: own ${_cip}:636 REACHABLE ---"
+                    else
+                        printf '%s\n' "--- in-container ${_cprobe}: own ${_cip}:636 UNREACHABLE (rc=$?) ---"
+                    fi
+                fi
+            fi
             # Re-claim entry VIPs whenever the (lazily created/torn-down)
             # netavark bridge exists without them; see DIAGNOSTIC note above.
             if ip link show dxp4800br0 >/dev/null 2>&1; then
