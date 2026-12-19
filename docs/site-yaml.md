@@ -16,8 +16,10 @@ toward it; nothing else feeds site values.
   at boot instead of waiting for a change event that never comes. A
   boot-time run that finds declaration == generation fast-paths to a
   quiet no-change receipt; a boot-time failure is loud (receipt +
-  notify + failed unit, the boot itself continues). No time-based
-  reconverge.
+  notify + failed unit, the boot itself continues). A periodic timer
+  (`dxp4800-site-converge-periodic.timer`) re-triggers convergence for
+  quiescent readback/probe/certificate checks, in addition to the path
+  trigger and boot run.
   Start frequency is bounded by StartLimitIntervalSec/Burst; hitting the
   limit refuses starts, and each refusal is recorded + notified through
   `OnFailure=dxp4800-converge-onfailure.service` (unit-failed receipt).
@@ -88,7 +90,7 @@ that looks like a plaintext secret (fail-closed: nothing changes).
 | iscsi | service | none (zvol path, user, exec, network fixed; IQN/ACL/CHAP via `secrets_ref`) |
 | borg | job | `source_dirs` (string-list under `/mnt/`) |
 | samba | service | `realm`, `domain`, `server_fqdn`, `suffix`, `ca_host_dir`, `ntlm_auth`, `state_host_path`, `keytab_host_dir`, `public_host_path`, `public_guest_path`, `public_group`, `private_host_path`, `private_guest_path`, `tm_host_path`, `tm_guest_path`, `tm_user`, `tm_max_size`, `ldap_sync_interval` |
-| ldap | service | `realm`, `suffix`, `server_fqdn`, `alt_fqdn`, `listen` (loopback\|lan), `tls_source` (site-ca\|letsencrypt), `state_host_path`, `ca_host_dir`, `heimdal_state_host_path`, `le_host_dir` |
+| ldap | service | `realm`, `suffix`, `server_fqdn`, `alt_fqdn`, `tls_source` (site-ca\|letsencrypt), `state_host_path`, `ca_host_dir`, `heimdal_state_host_path`, `le_host_dir` |
 | heimdal | service | `realm`, `suffix`, `server_fqdn`, `state_host_path`, `keytab_host_dir`, `ca_host_dir` |
 | lego | service | `primary_fqdn`, `short_host`, `dns_zone`, `services` (e.g. [ldap]), `acme_email`, `acme_server`, `state_host_path`, `output_host_dir` (LE issuer: Cloudflare DNS-01, ARI, P-384; production disables only the recursive-NS propagation pre-check, keeps authoritative-NS with a 300s Cloudflare window, and recovers key-only accounts on accountDoesNotExist; token via secrets_ref lego.sops.yaml only) |
 
@@ -122,14 +124,14 @@ app is the realm authority (hdb-ldap backend — principals live in the
 directory, not in a separate database). There is no AD DNS zone, SYSVOL
 use `heimdal`; enabling both fails closed; removal is alpha.16.)
 
-- LDAP listen scope is declaration-selected: `listen: loopback`
-  (default, fail-closed — LAN connects are refused and the smoke
-  proves the negative) vs `listen: lan` (plaintext `ldap` stays on
-  127.0.0.1, `ldaps` binds 0.0.0.0 — ldaps-only LAN). The directory
-  serves ldaps under `server_fqdn` (e.g. nas102.example.test), the
-  failover `alt_fqdn` (e.g. ldap.example.test) and
-  `ldap.<server_fqdn>` (e.g. ldap.nas102.example.test); all three
-  ride the leaf SAN (exact-set assert) and the AddHost= pin.
+- LDAP runs on the bridge entry model (the old host-network `listen=lan`
+  transition is removed): the container listens on its bridge interface
+  and host nftables DNAT exposes 636 to the LAN and 389 only on the
+  internal VIP. The directory serves ldaps under `server_fqdn` (e.g.
+  nas102.example.test), the failover `alt_fqdn` (e.g.
+  ldap.example.test) and `ldap.<server_fqdn>` (e.g.
+  ldap.nas102.example.test); all three ride the leaf SAN (exact-set
+  assert) and the AddHost= pin.
 - Certificates: server certificates are Let's Encrypt by principle
   (the `lego` app: per-app key, ECDSA P-384, SAN triple, Cloudflare
   DNS-01 with least-privilege CNAME token, ARI + dynamic-clock
@@ -216,8 +218,8 @@ unloading is capacity GC only (`prune` threshold).
 │   └── secrets/      # age-key, app key, *.sops.yaml
 ├── system-persist/   # GENERATED (re-creatable)
 │   ├── <gen>/        # network, userdb, gate, ...
-│   ├── current -> <gen>   # atomic switch
-│   └── last-good -> <gen> # fallback
+│   ├── current -> <gen>   # flipped after entry probes succeed
+│   └── last-good -> <gen> # fallback (flipped with current)
 ├── dxp4800-converge/ # receipts, rejected-base
 ├── dxp4800-smart/    # cache (off the ro root)
 ├── dxp4800-notify/   # outbox, cursor, spool
@@ -266,9 +268,9 @@ the image).
 Plaintext credentials never appear in YAML. `*_ref` fields point at files
 under user-persist; `*.sops.yaml` references additionally require the
 suffix (validator rejects anything else). Decryption uses the
-image-shipped `sops` binary (`command -v sops`, else the legacy
-`/persist/deploy/tools/bin/sops`, else `$SOPS_BIN` test hook) with the
-fixed operator-placed age key
+image-shipped `sops` binary first (`/usr/bin/sops`), then `$SOPS_BIN`
+test hook, then `sops` on PATH, then the legacy
+`/persist/deploy/tools/bin/sops`, with the fixed operator-placed age key
 `<user-persist>/secrets/age-key.txt` (`SOPS_AGE_KEY_FILE`, never an
 environment hook); when referenced secrets cannot be decrypted,
 generation fails closed on the old generation and the failure is loud
@@ -404,10 +406,13 @@ early boot populates `/run` from it, services read `/run` only):
 
 Rollback: generations are content-named, so rolling the declaration back
 reuses the older directory by fingerprint — `current`/`last-good` are
-ALWAYS re-pointed (a reused directory without the relink would silently
-keep the newer generation). After a base bless, even a quiet no-change
-converge advances `last-good` to the blessed generation, so a later
-fallback lands on the blessed build, not its predecessor.
+re-pointed only after the switch's entry probes succeed (a reused directory
+without the relink would silently keep the newer generation); a failed
+rollback restores the pre-switch `current`/`last-good` targets. On a
+degraded blocked/failed run `last-good` is not advanced. After a base
+bless, even a quiet no-change converge advances `last-good` to the
+blessed generation, so a later fallback lands on the blessed build, not
+its predecessor.
 
 Degradation kinds (2026-12-12 review mapping — what heals unmanned,
 what stays loud, what is unproven):
@@ -476,12 +481,11 @@ touching `site.yaml` (the declaration is the only other trigger).
   paused and dry-run converges stay silent (nothing to say). The receipt
   `notify` field records arrival, not just wiring: `notify queued
   (durable ack)` (the notification queue accepted and fsynced the notice
-  into its spool; `dxp4800-notify-deliver.timer` owns delivery),
-  legacy `notify sent` / `notify queued (outbox owns redelivery)` when
-  only the old sender is present, `notify FAILED ...` (enqueue/sender
-  died before durable acceptance), `notify skipped ...` (no sender). A
-  bare "notify ..." prefix proves nothing — arrival asserts check the
-  value and the notify spool.
+  into its spool; `dxp4800-notify-deliver.timer` owns delivery) or
+  `notify FAILED ...` (enqueue died before durable acceptance / helper
+  missing; there is no legacy notify-send fallback). A bare "notify ..."
+  prefix proves nothing — arrival asserts check the value and the notify
+  spool.
   A refused start (notably a StartLimit trip, which never runs the
   converger) notifies through `OnFailure=dxp4800-converge-onfailure.service`
   (unit-failed receipt + notify), so refused runs are recorded too.
@@ -510,10 +514,13 @@ when links changed). Linking alone never starts anything late: after
 the reload, early-config explicitly starts every declaration timer and
 every boot-want service (`services/*.boot-want`, e.g. smart-collect
 with `on_boot`) — otherwise a late-mounted persist would leave the boot
-dark. The converger replays the same step live after swapping a
-generation, direct-probes the new container IP before touching DNAT,
-commits production DNAT in one transaction, runs the entry probe through
-the committed entry, drains old sessions by contract policy and only then
-stops old units
-(pruning stale links after commit), so a first-converged quadlet works
-without a reboot.
+dark. The converger materializes the generation directory without flipping
+`current`, replays the unit sync live, starts/probes apps in dependency
+order (direct probe to each new container IP before its own DNAT change;
+dependency VIPs are committed before dependents start/probe, remaining
+apps in one final production DNAT transaction), runs the entry probe
+through the committed entry, flips `current`+`last-good` only after entry
+probes succeed, then drains old sessions by contract policy and stops old
+units (pruning stale links after commit), so a first-converged quadlet
+works without a reboot and a crash/probe failure can never boot-replay an
+unprobed generation.
