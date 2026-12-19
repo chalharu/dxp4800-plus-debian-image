@@ -230,7 +230,7 @@ stop_app() {
         cname="$(cat "${ACTIVE}/${unit}")"
         logs_dir="$(dirname "${ACTIVE}")/container-logs"
         mkdir -p "${logs_dir}" 2>/dev/null || true
-        "${GPOD}" logs --tail 100 "${cname}" >"${logs_dir}/${unit}.log" 2>&1 || true
+        "${GPOD}" logs --tail 100 --timestamps "${cname}" >"${logs_dir}/${unit}.log" 2>&1 || true
         if ! "${GPOD}" stop -t 15 "${cname}" >/dev/null 2>>"${LOGF}.stderr"; then
             echo "systemctl: podman stop failed for ${unit} (${cname})" >&2
             return 1
@@ -482,9 +482,29 @@ instance_id_for() { # $1 = full unit name
     printf '%s\n' "${u##*-}"
 }
 
+net_sampler() { # background: record bridge/container/nft state every 10s
+    local tag="$1"
+    while true; do
+        {
+            printf '--- sample %s %s ---\n' "${tag}" "$(date -u +%FT%TZ)"
+            ip -o link show dxp4800br0 2>&1 || true
+            ip -o addr show dxp4800br0 2>&1 || true
+            if command -v bridge >/dev/null 2>&1; then bridge link 2>&1 || true; fi
+            "${REAL_PODMAN}" ps --format '{{.Names}} {{.Status}}' 2>&1 || true
+            "${NFT_BIN}" list table inet dxp4800_entry 2>&1 | head -n 30 || true
+        } >>"${WORK}/net-sample.log" 2>&1 || true
+        sleep 10 || break
+    done
+}
+
 run_converge() { # $1 = label
-    local label="$1" rc=0
+    local label="$1" rc=0 sampler_pid=""
+    : >"${WORK}/net-sample.log"
+    net_sampler "${label}" &
+    sampler_pid="$!"
     "${CONVERGE_BIN}" --config "${WORK}/user/site.yaml" >"${WORK}/${label}.out" 2>"${WORK}/${label}.err" || rc=$?
+    kill "${sampler_pid}" 2>/dev/null || true
+    wait "${sampler_pid}" 2>/dev/null || true
     cat "${WORK}/${label}.out" "${WORK}/${label}.err" >&2
     if [[ "${rc}" -ne 0 ]]; then
         dump_switch_debug "${label}"
@@ -503,6 +523,8 @@ dump_switch_debug() { # $1 = label (diagnostic-only; never fails the run)
     done || true
     ip addr >&2 || true
     "${NFT_BIN}" list table inet dxp4800_entry >&2 || true
+    log "--- mid-run network samples ---"
+    tail -n 120 "${WORK}/net-sample.log" >&2 || true
     log "--- systemctl call record (tail) ---"
     tail -n 100 "${WORK}/calls.log" >&2 || true
     if [[ -f "${WORK}/state/last-converge-degraded.json" ]]; then
