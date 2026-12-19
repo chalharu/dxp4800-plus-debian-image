@@ -4787,6 +4787,49 @@ fn long_running_app_renders_quadlet() {
 }
 
 #[test]
+fn fast_path_probes_instance_suffixed_service_unit() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let mut doc = base_doc();
+    doc["apps"].as_array_mut().unwrap().push(json!({
+        "name": "iscsi",
+        "image": format!("ghcr.io/chalharu/dxp4800-iscsi@sha256:{}", DIGEST_B),
+        "enabled": true,
+        "secrets_ref": "secrets/iscsi.sops.yaml",
+    }));
+    std::fs::write(fx.user.join("secrets/iscsi.sops.yaml"), "ENC[DUMMY]\n").unwrap();
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen_name = read_link(&fx.system);
+    let quad = gen_quadlet(&fx, &gen_name, "iscsi");
+    let stem = quad.file_stem().unwrap().to_string_lossy().into_owned();
+    assert!(stem.starts_with("dxp4800-app-iscsi-"), "{stem}");
+    let inst_unit = format!("{stem}.service");
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code, stdout, stderr) = fx.run_converge(&config, &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let calls = fx.calls();
+    assert!(
+        calls.contains(&format!("systemctl is-active {inst_unit}")),
+        "fast path did not probe instance-suffixed unit: {calls}"
+    );
+    assert!(
+        !calls.contains("systemctl is-active dxp4800-app-iscsi.service"),
+        "fast path probed legacy unsuffixed unit: {calls}"
+    );
+    let newest = newest_receipt_path(&fx.state, "converge-*.json");
+    assert!(
+        newest
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-nochange.json"),
+        "{newest:?}"
+    );
+}
+
+#[test]
 fn samba_renders_smb_conf() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();

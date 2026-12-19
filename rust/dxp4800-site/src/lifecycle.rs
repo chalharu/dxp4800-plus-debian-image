@@ -130,7 +130,7 @@ pub fn dataset_mount_map(user_persist: &Path) -> Result<BTreeMap<String, String>
     Ok(out)
 }
 
-fn resolve_plans(data: &Value) -> Vec<AppPlan> {
+pub(crate) fn resolve_plans(data: &Value) -> Vec<AppPlan> {
     let store = ContractStore::default();
     let mut out = Vec::new();
     let Some(apps) = data.get("apps").and_then(Value::as_array) else {

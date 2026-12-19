@@ -201,8 +201,8 @@ implemented surfaces and the acceptance/rollout boundaries.
 - Lego: account-directory prefix validation, explicit `acme_server_url`
   argument flow; initial issuance failures stay loud and retry with
   exponential backoff (300s doubling to 86400s cap; CI-only negative
-  cell `DXP4800_LEGO_INITIAL_BACKOFF=0` preserves the terminal exit
-  contract), and post-startup renewal failures use exponential backoff
+  cells `DXP4800_LEGO_INITIAL_BACKOFF=0` in PN/P9 preserve the terminal
+  exit contract), and post-startup renewal failures use exponential backoff
   starting from the 24h renewal interval.
 - LDAP ldaps readback uses published CA/chain + system trust bundle.
 - GHCR digest writeback gate: `tools/verify-ghcr-digests.sh` (manifest

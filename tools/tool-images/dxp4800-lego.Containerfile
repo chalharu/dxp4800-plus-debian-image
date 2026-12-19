@@ -15,7 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         procps \
     && rm -rf /var/lib/apt/lists/* \
     && LEGO_VERSION="v5.10.3" \
-    && curl -fsSL -o /tmp/lego.tar.gz \
+    && curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+        -o /tmp/lego.tar.gz \
         "https://github.com/go-acme/lego/releases/download/${LEGO_VERSION}/lego_${LEGO_VERSION}_linux_amd64.tar.gz" \
     && tar -xzf /tmp/lego.tar.gz -C /tmp lego \
     && install -m 0755 /tmp/lego /usr/local/bin/lego \

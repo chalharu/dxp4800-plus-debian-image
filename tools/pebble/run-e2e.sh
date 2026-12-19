@@ -886,6 +886,9 @@ while (( E_IDX < ${#LEGO_BASE_ENV[@]} )); do
     fi
 done
 E_ENV+=(-e "DXP4800_LEGO_ACME_SERVER=${E_SERVER}")
+# CI-only negative cell: this call is one retry attempt; keep the terminal
+# exit-code contract instead of sleeping the 300s production first retry.
+E_ENV+=(-e "DXP4800_LEGO_INITIAL_BACKOFF=0")
 for attempt in 1 2; do
     set +e
     "${BUILDER}" run --rm --pod "${POD}" --name "e2e-lego-e${attempt}" \

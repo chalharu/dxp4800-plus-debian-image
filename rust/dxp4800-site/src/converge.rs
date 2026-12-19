@@ -1883,6 +1883,10 @@ fn converge_apply(
                 .collect()
         })
         .unwrap_or_default();
+    let plan_units: BTreeMap<String, String> = crate::lifecycle::resolve_plans(data)
+        .into_iter()
+        .map(|p| (p.name, p.unit))
+        .collect();
     let decl_timers = crate::generate::declaration_timer_units(data, want_enabled);
 
     macro_rules! fail {
@@ -1961,8 +1965,16 @@ fn converge_apply(
             if !long_running.contains(name.as_str()) {
                 continue;
             }
+            let unit = if let Some(unit) = plan_units.get(name) {
+                unit.clone()
+            } else {
+                fail!(
+                    &format!("service probe unit unresolved for enabled app {name}"),
+                    "dxp4800 converge failed (services)"
+                );
+            };
             match std::process::Command::new(&paths.systemctl)
-                .args(["is-active", &format!("dxp4800-app-{name}.service")])
+                .args(["is-active", &unit])
                 .output()
             {
                 Ok(o) if o.status.success() => {}
