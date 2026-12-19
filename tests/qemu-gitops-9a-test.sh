@@ -365,6 +365,7 @@ storage:
   mountpoints: [/persist]
 base_image:
   release: {release}
+healthchecks_url: https://hc-ping.com/00000000-0000-0000-0000-000000000000
 reboot_policy: manual
 fetch:
   repo: example/dxp4800-plus-homelab
@@ -379,7 +380,7 @@ apps:
     image: ghcr.io/chalharu/dxp4800-borg@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
     enabled: false
 maintenance:
-  smart:
+  disk:
     on_calendar: daily
     on_boot: true
     warn_pending: 16
@@ -445,6 +446,14 @@ cat > "${WORK}/stubs/podman-guest" <<'GUEST_EOF'
 # and address are absent. The check is the generated network dir plus a
 # non-loopback address; failures are loud (nonzero exit fails converge).
 echo "podman $@" >> /persist/test-stubs/podman.log
+if [[ "${1:-}" == "network" && "${2:-}" == "inspect" ]]; then
+    _netf="/run/containers/systemd/dxp4800-net.network"
+    [[ -f "${_netf}" ]] || _netf="/persist/system-persist/current/quadlets/dxp4800-net.network"
+    _iface="$(sed -n 's/^Options=.*com\.docker\.network\.bridge\.name=//p' "${_netf}" 2>/dev/null | head -n 1 | tr -d '\r\n')"
+    [[ -n "${_iface}" ]] || { echo "stub-network-inspect refused: missing bridge name in ${_netf}" >> /persist/test-stubs/podman.log; exit 1; }
+    printf '%s\n' "${_iface}"
+    exit 0
+fi
 if [[ "${1:-}" == "pull" ]]; then
     if ! compgen -G "/run/systemd/network/10-site-*.network" > /dev/null; then
         echo "stub-pull refused: no generated network yet (phase-0 order violated)" >> /persist/test-stubs/podman.log
@@ -457,6 +466,47 @@ if [[ "${1:-}" == "pull" ]]; then
     fi
 fi
 if [[ "${1:-}" == "run" ]]; then systemd-notify --ready 2>/dev/null || true; exec sleep infinity; fi
+if [[ "${1:-}" == "create" ]]; then
+    shift
+    _cid=""; _image=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --pull=*) shift ;;
+            --name) _cid="${2:-}"; shift 2 ;;
+            -*) shift ;;
+            *) _image="$1"; shift ;;
+        esac
+    done
+    _app="${_image##*/dxp4800-}"
+    _app="${_app%%@*}"
+    _src="/persist/test-stubs/contracts/dxp4800-${_app}.app.yaml"
+    if [[ -z "${_cid}" || ! -f "${_src}" ]]; then
+        echo "stub-contract-create refused: image ${_image} (${_src})" >> /persist/test-stubs/podman.log
+        exit 1
+    fi
+    mkdir -p "/persist/test-stubs/containers/${_cid}/app-contract"
+    cp -f "${_src}" "/persist/test-stubs/containers/${_cid}/app-contract/app.yaml"
+    if [[ -f /persist/test-stubs/contracts/shares.conf.tmpl ]]; then
+        cp -f /persist/test-stubs/contracts/shares.conf.tmpl "/persist/test-stubs/containers/${_cid}/app-contract/shares.conf.tmpl"
+    fi
+    exit 0
+fi
+if [[ "${1:-}" == "cp" ]]; then
+    _src="${2:-}"; _dst="${3:-}"; _cid="${_src%%:*}"
+    if [[ "${_src}" != "${_cid}:/app-contract/." || ! -d "/persist/test-stubs/containers/${_cid}/app-contract" ]]; then
+        echo "stub-contract-cp refused: ${_src} -> ${_dst}" >> /persist/test-stubs/podman.log
+        exit 1
+    fi
+    mkdir -p "${_dst}"
+    cp -a "/persist/test-stubs/containers/${_cid}/app-contract/." "${_dst}/"
+    exit $?
+fi
+if [[ "${1:-}" == "rm" ]]; then
+    _cid="${2:-}"
+    [[ "${_cid}" == "-f" ]] && _cid="${3:-}"
+    rm -rf "/persist/test-stubs/containers/${_cid}"
+    exit 0
+fi
 exit 0
 GUEST_EOF
 # Guest sops twin: same fixed dotenv as the operator-path stub above.
@@ -486,6 +536,11 @@ chmod +x "${WORK}/stubs"/podman "${WORK}/stubs/systemctl" "${WORK}/stubs/podman-
 # shipped /usr/bin/sops is shadowed while CI proves the shipped bytes
 # execute). Logs are guest-admin-writable (the stubs append as root after
 # the bind; pre-boot seeding runs as the harness user via sudo).
+"${SUDO[@]}" mkdir -p "${PPERSIST}/test-stubs/contracts"
+"${SUDO[@]}" cp "${REPO_ROOT}"/tools/tool-images/dxp4800-*.app.yaml "${PPERSIST}/test-stubs/contracts/"
+"${SUDO[@]}" cp "${REPO_ROOT}/tools/tool-images/shares.conf.tmpl" "${PPERSIST}/test-stubs/contracts/"
+"${SUDO[@]}" chmod 644 "${PPERSIST}"/test-stubs/contracts/*
+"${SUDO[@]}" mkdir -p "${PPERSIST}/test-stubs/containers"
 "${SUDO[@]}" mkdir -p "${PPERSIST}/test-stubs"
 "${SUDO[@]}" cp "${WORK}/stubs/podman-guest" "${PPERSIST}/test-stubs/podman"
 "${SUDO[@]}" cp "${WORK}/stubs/sops-guest" "${PPERSIST}/test-stubs/sops"
@@ -602,9 +657,9 @@ echo "PASS: hostname converged (qemu-gitops1)"
 ssh_root "getent passwd gitopsadmin" >/dev/null \
     || { echo "FAIL: userdb record invisible to nss (getent)" >&2; exit 1; }
 echo "PASS: userdb record visible via nss (getent passwd)"
-ssh_root "test -f /run/dxp4800/secrets/notify.env" \
+ssh_root "test -f /run/dxp4800/secrets/notify-gmail.env && test -f /run/dxp4800/secrets/notify-line.env" \
     || { echo "FAIL: converged notify secret missing in guest" >&2; exit 1; }
-ssh_root "test \"\$(stat -c %a /run/dxp4800/secrets/notify.env)\" = 600" \
+ssh_root "test \"\$(stat -c %a /run/dxp4800/secrets/notify-gmail.env)\" = 600 && test \"\$(stat -c %a /run/dxp4800/secrets/notify-line.env)\" = 600" \
     || { echo "FAIL: notify secret not 0600 in guest" >&2; exit 1; }
 echo "PASS: secrets materialized 0600 from the generation"
 ssh_root "systemctl is-active dxp4800-site-converge.path" >/dev/null \
@@ -740,13 +795,13 @@ for f in fs[-4:]:
           "changed:", d.get("changed"), "refused:", d.get("refused"),
           "notify:", d.get("notify"), "kind:", d.get("kind", "converge"))
 PYEOF
-echo "SCEN9-STOPPED-DISK-TRIAGE outbox:" || true
-"${SUDO[@]}" ls "${WORK}/mnt9/@persist/dxp4800-notify/outbox/" 2>&1 | tail -n 10 || true
-echo "SCEN9-STOPPED-DISK-TRIAGE outbox subjects (frozen, guest dead):" || true
-"${SUDO[@]}" python3 - "${WORK}/mnt9/@persist/dxp4800-notify/outbox" 2>&1 <<'PYEOF9' || true
+echo "SCEN9-STOPPED-DISK-TRIAGE notify spool:" || true
+"${SUDO[@]}" find "${WORK}/mnt9/@persist/dxp4800-notify/spool" -type f 2>&1 | sort | tail -n 10 || true
+echo "SCEN9-STOPPED-DISK-TRIAGE notify subjects (frozen, guest dead):" || true
+"${SUDO[@]}" python3 - "${WORK}/mnt9/@persist/dxp4800-notify/spool" 2>&1 <<'PYEOF9' || true
 import glob, json, os, sys
 box = sys.argv[1]
-fs = sorted(glob.glob(os.path.join(box, "*.json")))
+fs = sorted(glob.glob(os.path.join(box, "**", "*.json"), recursive=True))
 print("FROZEN-OUTBOX total:", len(fs))
 for f in fs[-8:]:
     try:
@@ -759,8 +814,8 @@ PYEOF9
 # Frozen arrival proof (guest dead): the invalid receipt NEW beyond the
 # pre-9a baseline carries refused=parse-error + a sent-or-queued notify.
 # Receipts are fsynced at write time and never flushed, so unlike the
-# outbox tail (a SIGTERM-killed mid-commit reads 0-byte) they survive the
-# stopped disk intact. The outbox dump above stays diagnosis-only.
+# spool tail (a SIGTERM-killed mid-commit reads 0-byte) they survive the
+# stopped disk intact. The spool dump above stays diagnosis-only.
 if ! "${SUDO[@]}" python3 - "${WORK}/mnt9/@persist/dxp4800-converge/receipts" /tmp/scen9-receipts-before.log 2>&1 <<'PYEOF9F'; then
 import glob, json, os, sys
 fs = sorted(glob.glob(os.path.join(sys.argv[1], "*.json")))
@@ -771,7 +826,7 @@ assert invalid, "no NEW invalid receipt beyond baseline"
 matched = []
 for f in invalid:
     d = json.load(open(f, encoding="utf-8"))
-    if d.get("refused") and d.get("notify") in ("notify sent", "notify queued (outbox owns redelivery)"):
+    if d.get("refused") and d.get("notify") in ("notify sent", "notify queued (outbox owns redelivery)", "notify queued (durable ack)"):
         matched.append((f, d))
 assert matched, "NEW invalid receipt lacks refused + notify"
 for f, d in matched:
@@ -820,19 +875,19 @@ wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
 echo "PASS: scenario 9 — repaired boot healthy again (SSH up)"
 # Persisted proofs over SSH (post-repair): the gate log still carries
 # the boot-4 fail record (fail-closed verdict survived the repair), the
-# degraded mail reached the outbox (PB-6 arrival), the boot-time converge
-# failure left its loud notify (receipt + outbox), and the cursor
+# degraded mail reached the notify spool (PB-6 arrival), the boot-time
+# converge failure left its loud notify (receipt + spool), and the cursor
 # advanced (no re-mail).
 ssh_root "grep -qF 'no usable system-persist generation' /persist/dxp4800-boot-gate.jsonl" \
     || { echo "FAIL: scenario 9 — gate fail record missing from the log" >&2; exit 1; }
 echo "PASS: scenario 9 — gate fail verdict persisted in the boot-gate log"
 # Capture-then-grep (never `ssh ... | grep -q`: grep -q quitting early
 # kills the producer with SIGPIPE under pipefail — SC2337).
-ssh_root "grep -rlF 'degraded boot (image defaults' /persist/dxp4800-notify/outbox/ 2>/dev/null || true" > /tmp/scen9-outbox.log 2>/dev/null || true
+ssh_root "grep -rlF 'degraded boot (image defaults' /persist/dxp4800-notify/spool/ 2>/dev/null || true" > /tmp/scen9-outbox.log 2>/dev/null || true
 grep -q . /tmp/scen9-outbox.log \
-    || { echo "FAIL: scenario 9 (PB-6) — degraded mail never reached the outbox" >&2;
+    || { echo "FAIL: scenario 9 (PB-6) — degraded mail never reached the notify spool" >&2;
          ssh_root "ls -laR /persist/dxp4800-notify/ 2>&1 | head -30" >&2 || true; exit 1; }
-echo "PASS: scenario 9 (PB-6) — degraded mail queued in the notify outbox"
+echo "PASS: scenario 9 (PB-6) — degraded mail queued in the notify spool"
 # The converge-failed ARRIVAL was already proven on the frozen
 # stopped disk (receipt notify + frozen diff above): the live outbox is
 # flush-owned (a successful send DELETES the file), so asserting its
@@ -859,7 +914,7 @@ before = set(l.strip().split('/')[-1] for l in os.environ.get('BEFORE_SCEN9', ''
 new = [f for f in fs if f.split('/')[-1] not in before]
 invalid = [f for f in new if '-invalid.json' in f.split('/')[-1]]
 assert invalid, 'no NEW invalid receipt beyond the pre-9a baseline'
-matched = [f for f in invalid if objs[f].get('refused') and objs[f].get('notify') in ('notify sent', 'notify queued (outbox owns redelivery)')]
+matched = [f for f in invalid if objs[f].get('refused') and objs[f].get('notify') in ('notify sent', 'notify queued (outbox owns redelivery)', 'notify queued (durable ack)')]
 assert matched, 'NEW invalid receipt lacks refused + notify'
 for f in matched:
     print('INVALID-RECEIPT-NEW', f, 'notify:', objs[f].get('notify'))"

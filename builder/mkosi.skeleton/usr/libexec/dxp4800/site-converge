@@ -1,7 +1,23 @@
 #!/usr/bin/env bash
 # Site converger entry (GitOps): the ONLY accepted input is the config path.
 # Extra args (e.g. --dry-run for hand runs) pass through to the converger;
-# the systemd unit calls this with no args.
+# the systemd unit calls this with no args. The periodic trigger itself is
+# also an external dead-man target (healthchecks.io compatible URL).
 set -euo pipefail
-exec /usr/libexec/dxp4800/site/dxp4800-site-converge \
-    --config /persist/user-persist/site.yaml "$@"
+rc=0
+/usr/libexec/dxp4800/site/dxp4800-site-converge \
+    --config /persist/user-persist/site.yaml "$@" || rc=$?
+hc_file="/run/dxp4800/healthchecks-url"
+if [[ -r "${hc_file}" ]]; then
+    url="$(tr -d ' \t\r\n' < "${hc_file}")"
+    if [[ "${url}" == https://* ]]; then
+        if [[ "${rc}" -eq 0 ]]; then
+            ping="${url%/}/0"
+        else
+            ping="${url%/}/fail"
+        fi
+        curl -fsS --max-time 5 --retry 2 -o /dev/null "${ping}" 2>/dev/null \
+            || echo "dxp4800-site-converge: external dead-man ping failed" >&2
+    fi
+fi
+exit "${rc}"

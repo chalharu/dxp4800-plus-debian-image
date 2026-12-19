@@ -22,7 +22,7 @@ use serde_json::Value;
 
 pub const DEFAULT_LOG: &str = "/persist/dxp4800-boot-gate.jsonl";
 pub const DEFAULT_CURSOR: &str = "/persist/dxp4800-notify/gate-cursor.json";
-pub const DEFAULT_SENDER: &str = "/usr/libexec/dxp4800/notify-send";
+pub const DEFAULT_SENDER: &str = "/usr/libexec/dxp4800/notify-enqueue";
 
 /// Non-empty stripped lines of the gate log (missing file reads as empty).
 pub fn load_lines(path: &Path) -> Vec<String> {
@@ -602,13 +602,20 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
     console_echo(&format!("dxp4800-gate-watch: determined {}", story.kind));
     let proc = Command::new(&args.sender)
         .args([
-            "send",
+            "--socket",
+            "/run/dxp4800/notify.sock",
             "--subject",
             &subject,
             "--body",
             &body,
-            "--tag",
-            "gate-watch",
+            "--severity",
+            "3",
+            "--dedup-key",
+            &format!("gate:{}:{}", story.kind, story.pool),
+            "--correlation-group",
+            &format!("gate:{}:{}", story.kind, story.pool),
+            "--ack-timeout",
+            "180",
         ])
         .output();
     let out = match proc {
@@ -641,27 +648,6 @@ pub fn cmd_watch(args: &WatchArgs) -> i32 {
             save_cursor(&args.cursor, &cursor);
         }
         println!("gate-watch: sender delivered (cursor advanced)");
-        true
-    } else if out.status.code() == Some(1) {
-        if !transient {
-            cursor.insert(
-                "index".to_string(),
-                Value::from(advance_to.unwrap_or(lines.len()) as u64),
-            );
-            cursor.insert("pending".to_string(), Value::Bool(false));
-            cursor.remove("degraded_mailed_to");
-            cursor.remove("mount_mailed_to");
-            if let Some(marker) = rescue_marker {
-                cursor.insert("pending".to_string(), Value::Bool(true));
-                cursor.insert("degraded_mailed_to".to_string(), Value::from(marker as u64));
-            }
-            if let Some(marker) = mount_marker {
-                cursor.insert("pending".to_string(), Value::Bool(true));
-                cursor.insert("mount_mailed_to".to_string(), Value::from(marker as u64));
-            }
-            save_cursor(&args.cursor, &cursor);
-        }
-        println!("gate-watch: sender queued (flush incomplete, outbox owns it; cursor advanced)");
         true
     } else {
         println!(

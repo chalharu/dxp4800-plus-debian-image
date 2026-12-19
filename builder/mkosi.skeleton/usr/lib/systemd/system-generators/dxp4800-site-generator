@@ -29,16 +29,58 @@ SYS_PERSIST="${DXP4800_SYS_PERSIST:-/persist/system-persist}"
 USR_LIB="${DXP4800_USR_LIB:-/usr/lib}"
 
 GEN_DIR=""
-for link in current last-good; do
-    if [[ -L "${SYS_PERSIST}/${link}" ]]; then
-        target="$(readlink "${SYS_PERSIST}/${link}" 2>/dev/null || true)"
-        case "${target}" in
-            /*) candidate="${target}" ;;
-            *) candidate="${SYS_PERSIST}/${target}" ;;
-        esac
-        [[ -d "${candidate}" ]] && { GEN_DIR="${candidate}"; break; }
+# Transition-time override: converge stages runtime units from the new
+# candidate generation BEFORE flipping current (current/last-good flip
+# only after entry probes succeed). Boot-time systemd calls pass three
+# fixed dirs (never --generation-dir), so production resolves links only.
+CANDIDATE_DIR=""
+if [[ "${2:-}" == "--generation-dir" && -n "${3:-}" ]]; then
+    CANDIDATE_DIR="$3"
+fi
+# A daemon-reload during a blue/green transition invokes the generator
+# too (systemd passes three fixed dirs, no arguments). Converge therefore
+# publishes the live candidate via a /run marker (boot_id + PID +
+# proc starttime + generation dir): only a live converge process on this
+# boot can redirect generator resolution, and a stale/dead marker is
+# ignored (crash-safe: current stays authoritative across boot).
+RUN_ROOT="/run"
+if [[ "${DXP4800_ALLOW_ENV:-}" == "1" && -n "${DXP4800_RUN_ROOT:-}" ]]; then
+    RUN_ROOT="${DXP4800_RUN_ROOT}"
+fi
+TRANSITION_DIR=""
+TRANSITION_FILE="${RUN_ROOT}/dxp4800/site-transition-generation"
+if [[ -f "${TRANSITION_FILE}" ]]; then
+    _tline=""
+    IFS= read -r _tline < "${TRANSITION_FILE}" || true
+    read -r _tboot _tpid _tstart _tdir <<< "${_tline}" || true
+    _cur_boot="$(tr -d '\r\n' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+    _cur_start=""
+    if [[ -n "${_tpid:-}" && -r "/proc/${_tpid}/stat" ]]; then
+        _cur_start="$(sed 's/^.*) //' "/proc/${_tpid}/stat" 2>/dev/null | awk '{print $20}' || true)"
     fi
-done
+    if [[ -n "${_tdir:-}" && -d "${_tdir}" && -n "${_cur_boot}" \
+        && "${_tboot:-}" == "${_cur_boot}" && -n "${_cur_start}" \
+        && "${_cur_start}" == "${_tstart:-}" ]]; then
+        TRANSITION_DIR="${_tdir}"
+    fi
+fi
+if [[ -n "${CANDIDATE_DIR}" && -d "${CANDIDATE_DIR}" ]]; then
+    GEN_DIR="${CANDIDATE_DIR}"
+elif [[ -n "${TRANSITION_DIR}" && -d "${TRANSITION_DIR}" ]]; then
+    GEN_DIR="${TRANSITION_DIR}"
+fi
+if [[ -z "${GEN_DIR}" ]]; then
+    for link in current last-good; do
+        if [[ -L "${SYS_PERSIST}/${link}" ]]; then
+            target="$(readlink "${SYS_PERSIST}/${link}" 2>/dev/null || true)"
+            case "${target}" in
+                /*) candidate="${target}" ;;
+                *) candidate="${SYS_PERSIST}/${target}" ;;
+            esac
+            [[ -d "${candidate}" ]] && { GEN_DIR="${candidate}"; break; }
+        fi
+    done
+fi
 [[ -n "${GEN_DIR}" ]] || exit 0
 
 mkdir -p "${NORMAL_DIR}/timers.target.wants" \
@@ -77,13 +119,34 @@ if compgen -G "${GEN_DIR}/services/*.boot-want" > /dev/null; then
     done
 fi
 
+# Prune stale app/network quadlet links that are not part of the active
+# generation (boot and post-commit reload). During a blue/green converge the
+# caller sets DXP4800_GENERATOR_KEEP_STALE=1 so the old generation's
+# quadlet stays loaded until the entry probe passes and old sessions drain.
+if [[ "${DXP4800_GENERATOR_KEEP_STALE:-0}" != "1" \
+    && -z "${CANDIDATE_DIR}" && -z "${TRANSITION_DIR}" ]]; then
+    for link in "${CONTAINERS_DIR}"/dxp4800-app-*.container "${CONTAINERS_DIR}"/dxp4800-net.network; do
+        [[ -e "${link}" || -L "${link}" ]] || continue
+        base="$(basename "${link}")"
+        if [[ ! -e "${GEN_DIR}/quadlets/${base}" ]]; then
+            rm -f "${link}" 2>/dev/null || true
+        fi
+    done
+fi
+
 if compgen -G "${GEN_DIR}/quadlets/*.container" > /dev/null; then
+    # Alpha.16: app units are owned by converge (start/restart after mount
+    # readback + ready probes), so the generator only stages the quadlet
+    # definition and never links an auto-start wants symlink.
     for quad in "${GEN_DIR}"/quadlets/*.container; do
         base="$(basename "${quad}")"
-        svc="${base%.container}.service"
         ln -sf "${quad}" "${CONTAINERS_DIR}/${base}" 2>/dev/null || true
-        ln -sf "/run/systemd/system/${svc}" \
-            "${NORMAL_DIR}/default.target.wants/${svc}" 2>/dev/null || true
+    done
+fi
+if compgen -G "${GEN_DIR}/quadlets/*.network" > /dev/null; then
+    for net in "${GEN_DIR}"/quadlets/*.network; do
+        base="$(basename "${net}")"
+        ln -sf "${net}" "${CONTAINERS_DIR}/${base}" 2>/dev/null || true
     done
 fi
 

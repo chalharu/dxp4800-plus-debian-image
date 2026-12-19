@@ -1,0 +1,914 @@
+#!/usr/bin/env bash
+# Real-image auth switch through the production converge/lifecycle path.
+#
+# Reuses the populated production-shaped state directories from the Samba
+# pod smoke, runs the real dxp4800-site-converge binary with lifecycle
+# enforcement, real containers on the dxp4800-net bridge, real ldaps/kinit/
+# SMB probes and real nftables DNAT, then switches LDAP+Heimdal+Samba to a
+# new generation (new image digests/instance ids, same minor/patch version)
+# and repeats the auth readbacks.
+#
+# Honest stub boundary (only host/converge edges are stubbed):
+#   - systemctl -> real podman container start/stop (the generated Quadlet
+#     is parsed for ContainerName/Image/Environment/Volume/AddHost/
+#     AddCapability/Network/HostName; the local built image tag is used
+#     because the synthetic generation digests are not pullable);
+#   - podman pull -> records the pull and succeeds (digests synthetic);
+#   - early-config -> no-op (mounts are explicit in this harness);
+#   - sops -> fixed throwaway test credentials matching the pod smoke.
+# Everything else is real: dxp4800-site-converge, lifecycle switch/rollback,
+# ready probes via podman exec, nftables DNAT, containers, bridge, and the
+# ldaps/kinit/SMB readbacks.
+#
+# Usage: samba-converge-switch.sh <args...>
+set -euo pipefail
+
+BUILDER="$1"; SAMBA_IMG="$2"; LDAP_IMG="$3"; HEIMDAL_IMG="$4"
+WORK_SMOKE="$5"; LDAPSTATE="$6"; HEIMDALSTATE="$7"; CASTATE="$8"; SHARED="$9"
+SAMBASTATE="${10}"; PRIVATEGUEST="${11}"; REALM="${12}"; SUFFIX="${13}"
+FQDN="${14}"; PASS="${15}"; PASS2="${16}"; CONVERGE_BIN="${17}"
+READER_PASS="${18}"
+
+: "${WORK_SMOKE}" "${PASS2}" "${READER_PASS}"
+LAN_IP="203.0.113.12"
+log() { printf 'converge-switch: %s\n' "$*" >&2; }
+die() { printf 'converge-switch: error: %s\n' "$*" >&2; exit 1; }
+
+[[ -x "${CONVERGE_BIN}" ]] || die "converge binary missing/not executable: ${CONVERGE_BIN}"
+[[ "${REALM}" =~ ^[A-Z0-9][A-Z0-9.-]*$ ]] || die "bad realm: ${REALM}"
+[[ "${SUFFIX}" =~ ^dc=[a-z0-9-]+(,dc=[a-z0-9-]+)+$ ]] || die "bad suffix: ${SUFFIX}"
+[[ "${FQDN}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] \
+    || die "bad server FQDN: ${FQDN}"
+command -v nft >/dev/null || die "nft missing (real DNAT requires nftables)"
+command -v python3 >/dev/null || die "python3 missing"
+command -v ip >/dev/null || die "ip missing"
+command -v "${BUILDER}" >/dev/null || die "builder missing: ${BUILDER}"
+REAL_PODMAN="$(command -v podman || true)"
+[[ -n "${REAL_PODMAN}" ]] || die "podman missing"
+NFT_BIN="$(command -v nft)"
+
+WORK="$(mktemp -d)"
+cleanup() {
+    local _u _c
+    if [[ -d "${WORK}/active" ]]; then
+        for _u in "${WORK}"/active/*; do
+            [[ -f "${_u}" ]] || continue
+            _c="$(cat "${_u}" 2>/dev/null || true)"
+            [[ -n "${_c}" ]] && "${REAL_PODMAN}" rm -f "${_c}" >/dev/null 2>&1 || true
+        done
+    fi
+    "${NFT_BIN}" delete table inet dxp4800_entry >/dev/null 2>&1 || true
+    "${REAL_PODMAN}" network rm -f dxp4800-net >/dev/null 2>&1 || true
+    rm -rf "${WORK}"
+}
+trap cleanup EXIT
+
+# ---- production-shaped mounts under /mnt/tank -----------------------------
+rm -rf /mnt/tank/appdata /mnt/tank/share /mnt/tank/private /mnt/tank/timemachine
+mkdir -p /mnt/tank/appdata/ldap /mnt/tank/appdata/ldap-ca /mnt/tank/appdata/tls-le \
+    /mnt/tank/appdata/heimdal /mnt/tank/appdata/krb5 /mnt/tank/appdata/samba \
+    /mnt/tank/share /mnt/tank/private /mnt/tank/timemachine "${WORK}/bin" \
+    "${WORK}/user/secrets" "${WORK}/system" "${WORK}/state" "${WORK}/run" \
+    "${WORK}/active" "${WORK}/wants"
+cp -a "${LDAPSTATE}/." /mnt/tank/appdata/ldap/
+cp -a "${CASTATE}/." /mnt/tank/appdata/ldap-ca/
+cp -a "${HEIMDALSTATE}/." /mnt/tank/appdata/heimdal/
+cp -a "${SHARED}/." /mnt/tank/appdata/krb5/
+cp -a "${SAMBASTATE}/." /mnt/tank/appdata/samba/
+cp -a "${PRIVATEGUEST}/." /mnt/tank/private/
+chown -R 1734:1734 /mnt/tank/appdata/ldap
+chmod 0700 /mnt/tank/appdata/ldap
+chown -R 1734:1735 /mnt/tank/appdata/ldap-ca
+chmod 0750 /mnt/tank/appdata/ldap-ca
+chown 1736:1734 /mnt/tank/appdata/tls-le
+chmod 0750 /mnt/tank/appdata/tls-le
+chown -R 1735:1734 /mnt/tank/appdata/heimdal
+chmod 0750 /mnt/tank/appdata/heimdal
+chown -R 1735:1735 /mnt/tank/appdata/krb5
+chmod 0700 /mnt/tank/appdata/krb5
+chown -R 0:0 /mnt/tank/appdata/samba
+chmod 0700 /mnt/tank/appdata/samba
+chmod 0777 /mnt/tank/share /mnt/tank/private /mnt/tank/timemachine
+
+# ---- stub helpers (only host/converge contract boundaries are stubbed) ----
+cat >"${WORK}/bin/sops" <<SOPS_EOF
+#!/usr/bin/env bash
+cat <<'DOTENV_EOF'
+REPORT_EMAIL_FROM=a@example.invalid
+REPORT_EMAIL_TO=b@example.invalid
+GMAIL_CLIENT_ID=cid
+GMAIL_CLIENT_SECRET=sec
+GMAIL_REFRESH_TOKEN=tok
+LINE_CHANNEL_TOKEN=line
+LINE_NOTIFY_ID=nid
+LDAP_ADMIN_PASS=${PASS}
+LDAP_READ_PASS=${READER_PASS}
+DOTENV_EOF
+SOPS_EOF
+chmod 0755 "${WORK}/bin/sops"
+
+cat >"${WORK}/bin/early-config" <<'EARLY_EOF'
+#!/usr/bin/env bash
+# Converge runtime/network materialization is exercised in QEMU; this
+# container harness makes every mount explicit on the generated quadlets.
+exit 0
+EARLY_EOF
+chmod 0755 "${WORK}/bin/early-config"
+
+cat >"${WORK}/bin/podman" <<PODMAN_EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "pull" ]]; then
+    printf 'pull %s\n' "\${*:2}" >>"${WORK}/podman-wrapper.log"
+    exit 0
+fi
+exec "${REAL_PODMAN}" "\$@"
+PODMAN_EOF
+chmod 0755 "${WORK}/bin/podman"
+
+cat >"${WORK}/bin/systemctl" <<'SYSCTL_EOF'
+#!/usr/bin/env bash
+set -u
+ACTIVE="${SMOKE_ACTIVE_DIR}"
+GPOD="${SMOKE_GEN_PODMAN}"
+LOGF="${SMOKE_CALLS}"
+find_quadlet() {
+    local stem="$1" f first=""
+    [[ "${stem}" =~ ^dxp4800-app-(ldap|heimdal|samba)-[0-9a-f]{8}$ ]] || return 1
+    for f in "${SMOKE_SYSTEM_PERSIST}"/gen-*/quadlets/"${stem}".container; do
+        [[ -f "${f}" ]] || continue
+        if [[ -z "${first}" ]]; then
+            first="${f}"
+        elif ! cmp -s "${first}" "${f}"; then
+            echo "systemctl: ambiguous generated quadlet for ${stem}: ${first} vs ${f}" >&2
+            return 2
+        fi
+    done
+    [[ -n "${first}" ]] || return 1
+    printf '%s\n' "${first}"
+}
+start_app() {
+    local unit="$1" stem="${1%.service}" qf image cname app line val rest guest host opts p
+    local suffix declared expected_re
+    local -a envs=() vols=() hosts=() caps=() net=() hostname_args=()
+    if ! qf="$(find_quadlet "${stem}")"; then
+        echo "systemctl: no generated quadlet for ${unit}" >&2
+        return 1
+    fi
+    cname="$(sed -n 's/^ContainerName=//p' "${qf}" | head -n 1)"
+    [[ -n "${cname}" ]] || { echo "systemctl: quadlet ${qf} has no ContainerName" >&2; return 1; }
+    declared="$(sed -n 's/^Image=//p' "${qf}" | head -n 1)"
+    case "${stem}" in
+        dxp4800-app-ldap-*) app=ldap; image="${SMOKE_LDAP_IMG}"; expected_re='^ghcr\.io/chalharu/dxp4800-ldap@sha256:[0-9a-f]{64}$' ;;
+        dxp4800-app-heimdal-*) app=heimdal; image="${SMOKE_HEIMDAL_IMG}"; expected_re='^ghcr\.io/chalharu/dxp4800-heimdal@sha256:[0-9a-f]{64}$' ;;
+        dxp4800-app-samba-*) app=samba; image="${SMOKE_SAMBA_IMG}"; expected_re='^ghcr\.io/chalharu/dxp4800-samba@sha256:[0-9a-f]{64}$' ;;
+        *) echo "systemctl: unexpected app unit ${unit}" >&2; return 1 ;;
+    esac
+    [[ "${declared}" =~ ${expected_re} ]] \
+        || { echo "systemctl: ${unit} declares unexpected Image=${declared}" >&2; return 1; }
+    while IFS= read -r line; do
+        case "${line}" in
+            Environment=*)
+                envs+=( -e "${line#Environment=}" )
+                ;;
+            Volume=*)
+                val="${line#Volume=}"
+                host="${val%%:*}"; rest="${val#*:}"
+                if [[ "${rest}" == *:* ]]; then
+                    guest="${rest%%:*}"; opts="${rest#*:}"
+                    suffix=""
+                    IFS=',' read -r -a _parts <<<"${opts}"
+                    for p in "${_parts[@]}"; do
+                        case "${p}" in
+                            ''|z|Z) ;;
+                            *) suffix="${suffix:+${suffix},}${p}" ;;
+                        esac
+                    done
+                    suffix="${suffix:+:${suffix}}"
+                else
+                    guest="${rest}"; suffix=""
+                fi
+                case "${host}" in
+                    /run/dxp4800/secrets/*)
+                        host="$(dirname "${qf}")/../secrets/$(basename "${host}")"
+                        ;;
+                    /run/dxp4800/samba/*)
+                        host="$(dirname "${qf}")/../samba/$(basename "${host}")"
+                        ;;
+                esac
+                vols+=( -v "${host}:${guest}${suffix}" )
+                ;;
+            AddHost=*)
+                hosts+=( --add-host "${line#AddHost=}" )
+                ;;
+            HostName=*)
+                hostname_args=( --hostname "${line#HostName=}" )
+                ;;
+            AddCapability=*)
+                caps+=( --cap-add "${line#AddCapability=}" )
+                ;;
+            Network=dxp4800-net:ip=*)
+                net=( --network "dxp4800-net:ip=${line#Network=dxp4800-net:ip=}" )
+                ;;
+        esac
+    done <"${qf}"
+    [[ ${#net[@]} -gt 0 ]] || { echo "systemctl: ${unit} has no bridge IP assignment" >&2; return 1; }
+    "${GPOD}" rm -f "${cname}" >/dev/null 2>&1 || true
+    if ! "${GPOD}" run -d --name "${cname}" --pull=never "${hostname_args[@]}" \
+        --cap-drop ALL "${caps[@]}" "${net[@]}" "${hosts[@]}" "${vols[@]}" "${envs[@]}" \
+        "${image}" >/dev/null 2>>"${LOGF}.stderr"; then
+        echo "systemctl: podman run failed for ${unit} (${cname})" >&2
+        return 1
+    fi
+    printf '%s\n' "${cname}" >"${ACTIVE}/${unit}"
+    printf 'started app=%s unit=%s container=%s declared=%s local=%s\n' \
+        "${app}" "${unit}" "${cname}" "${declared}" "${image}" >>"${LOGF}"
+    return 0
+}
+stop_app() {
+    local unit="$1" cname=""
+    if [[ -f "${ACTIVE}/${unit}" ]]; then
+        cname="$(cat "${ACTIVE}/${unit}")"
+        if ! "${GPOD}" stop -t 15 "${cname}" >/dev/null 2>>"${LOGF}.stderr"; then
+            echo "systemctl: podman stop failed for ${unit} (${cname})" >&2
+            return 1
+        fi
+        "${GPOD}" rm -f "${cname}" >/dev/null 2>&1 || true
+        rm -f "${ACTIVE}/${unit}"
+    fi
+    return 0
+}
+cmd="${1:-}"; shift || true
+case "${cmd}" in
+    daemon-reload|restart)
+        if [[ "${cmd}" == "restart" && "${1:-}" == "systemd-networkd.service" ]]; then exit 0; fi
+        exit 0
+        ;;
+    is-active)
+        quiet=0; unit=""
+        for a in "$@"; do if [[ "${a}" == "--quiet" ]]; then quiet=1; else unit="${a}"; fi; done
+        case "${unit}" in
+            dxp4800-app-*) [[ -f "${ACTIVE}/${unit}" ]] && exit 0 || exit 3 ;;
+            *) exit 3 ;;
+        esac
+        ;;
+    is-enabled)
+        # Timer enablement checks: report enabled so phase_three does not
+        # attempt unrelated host timer start side effects.
+        exit 0
+        ;;
+    start)
+        unit=""
+        for a in "$@"; do
+            case "${a}" in
+                --no-block|--quiet) ;;
+                *) unit="${a}" ;;
+            esac
+        done
+        case "${unit}" in
+            dxp4800-app-ldap-*|dxp4800-app-heimdal-*|dxp4800-app-samba-*)
+                start_app "${unit}"
+                ;;
+            *) exit 0 ;;
+        esac
+        ;;
+    stop)
+        unit=""
+        for a in "$@"; do
+            case "${a}" in
+                --quiet) ;;
+                *) unit="${a}" ;;
+            esac
+        done
+        case "${unit}" in
+            dxp4800-app-ldap-*|dxp4800-app-heimdal-*|dxp4800-app-samba-*)
+                stop_app "${unit}"
+                ;;
+            *) exit 0 ;;
+        esac
+        ;;
+    *) exit 0 ;;
+esac
+SYSCTL_EOF
+chmod 0755 "${WORK}/bin/systemctl"
+
+# ---- site.yaml -----------------------------------------------------------
+cat >"${WORK}/user/admin.pub" <<'KEY_EOF'
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 test@example.invalid
+KEY_EOF
+# Throwaway test envelope: the sops stub above returns the fixed fixture
+# credentials; no real key material or production secret enters this repo.
+printf 'ENC[DUMMY]\n' >"${WORK}/user/secrets/auth.sops.yaml"
+cat >"${WORK}/user/site.yaml" <<EOF
+schema_version: 1
+pause: false
+system:
+  hostname: smoke-converge
+  timezone: Asia/Tokyo
+  admin:
+    user: smokeadmin
+    ssh_key_ref: admin.pub
+  network:
+    interfaces:
+      enp6s0:
+        address: ${LAN_IP}/24
+        gateway: 203.0.113.1
+        dns: [203.0.113.1]
+  zfs_arc_max: 1073741824
+  zram_size_mb: 1024
+storage:
+  pools: []
+  mountpoints: [/mnt/tank]
+base_image:
+  release: v0.1.0-alpha.13
+healthchecks_url: https://hc-ping.com/00000000-0000-0000-0000-000000000000
+reboot_policy: manual
+fetch:
+  repo: example/dxp4800-plus-homelab
+  ref: main
+  on_calendar: hourly
+  installation_id: 42
+apps:
+  - name: ldap
+    image: ghcr.io/chalharu/dxp4800-ldap@sha256:1111111111111111111111111111111111111111111111111111111111111111
+    enabled: true
+    secrets_ref: secrets/auth.sops.yaml
+    params:
+      realm: ${REALM}
+      suffix: ${SUFFIX}
+      server_fqdn: ${FQDN}
+      alt_fqdn: ldap.smoke.test
+      state_host_path: /mnt/tank/appdata/ldap
+      ca_host_dir: /mnt/tank/appdata/ldap-ca
+      heimdal_state_host_path: /mnt/tank/appdata/heimdal
+      le_host_dir: /mnt/tank/appdata/tls-le
+  - name: heimdal
+    image: ghcr.io/chalharu/dxp4800-heimdal@sha256:2222222222222222222222222222222222222222222222222222222222222222
+    enabled: true
+    secrets_ref: secrets/auth.sops.yaml
+    params:
+      realm: ${REALM}
+      suffix: ${SUFFIX}
+      server_fqdn: ${FQDN}
+      state_host_path: /mnt/tank/appdata/heimdal
+      keytab_host_dir: /mnt/tank/appdata/krb5
+      ca_host_dir: /mnt/tank/appdata/ldap-ca
+  - name: samba
+    image: ghcr.io/chalharu/dxp4800-samba@sha256:3333333333333333333333333333333333333333333333333333333333333333
+    enabled: true
+    secrets_ref: secrets/auth.sops.yaml
+    params:
+      realm: ${REALM}
+      domain: SMOKE
+      server_fqdn: ${FQDN}
+      kdc_fqdn: kdc.smoke.test
+      suffix: ${SUFFIX}
+      state_host_path: /mnt/tank/appdata/samba
+      keytab_host_dir: /mnt/tank/appdata/krb5
+      public_host_path: /mnt/tank/share
+      public_guest_path: /mnt/share
+      public_group: smoke
+      ldap_sync_interval: 10
+      ntlm_auth: disabled
+      private_host_path: /mnt/tank/private
+      private_guest_path: /mnt/private
+      tm_host_path: /mnt/tank/timemachine
+      tm_guest_path: /mnt/timemachine
+      tm_user: smokeuser
+      tm_max_size: 1024G
+      ca_host_dir: /mnt/tank/appdata/ldap-ca
+maintenance:
+  disk:
+    on_calendar: daily
+    on_boot: true
+    warn_pending: 16
+    warn_reallocated: 8
+    warn_uncorrectable: 1
+  scrub: {on_calendar: "Sun *-*-1..7 02:00:00"}
+  backup: {on_calendar: daily}
+  tempmon: {interval: 5min, drive_warn_c: 50, cpu_warn_c: 85}
+  fan_min_rpm: 0
+notify:
+  secrets_ref: secrets/auth.sops.yaml
+prune:
+  disk_pressure_threshold_percent: 85
+EOF
+
+# ---- network + converge env ----------------------------------------------
+"${NFT_BIN}" delete table inet dxp4800_entry >/dev/null 2>&1 || true
+"${REAL_PODMAN}" network rm -f dxp4800-net >/dev/null 2>&1 || true
+"${REAL_PODMAN}" network create --subnet 10.89.0.0/16 --gateway 10.89.0.1 \
+    --opt com.docker.network.bridge.name=dxp4800br0 dxp4800-net >/dev/null
+ip link show dxp4800br0 >/dev/null 2>&1 \
+    || die "created dxp4800-net has no dxp4800br0 bridge (DXP4800_BRIDGE_IFNAME mismatch)"
+
+: >"${WORK}/calls.log"
+: >"${WORK}/conntrack"
+: >"${WORK}/podman-wrapper.log"
+cat >"${WORK}/bin/notify-enqueue" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod 0755 "${WORK}/bin/notify-enqueue"
+ln -sfn /usr/share/zoneinfo/Asia/Tokyo "${WORK}/etc-localtime"
+[[ -f /usr/share/zoneinfo/Asia/Tokyo ]] || die "host zoneinfo Asia/Tokyo missing for hermetic TZ hook"
+printf 'IMAGE_VERSION=v0.1.0-alpha.13\n' >"${WORK}/version"
+
+export DXP4800_ALLOW_ENV=1
+export DXP4800_ENFORCE_LIFECYCLE=1
+export DXP4800_USER_PERSIST="${WORK}/user"
+export DXP4800_SYSTEM_PERSIST="${WORK}/system"
+export DXP4800_STATE_DIR="${WORK}/state"
+export DXP4800_RUN_DIR="${WORK}/run"
+export DXP4800_IMAGE_VERSION_FILE="${WORK}/version"
+export DXP4800_RUNNING_RELEASE=v0.1.0-alpha.13
+export DXP4800_ETC_LOCALTIME="${WORK}/etc-localtime"
+export DXP4800_WANTS_DIRS="${WORK}/wants"
+export DXP4800_NO_REBOOT=1
+_contract_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export DXP4800_CONTRACT_DIR="${_contract_dir}"
+export DXP4800_EARLY_CONFIG_BIN="${WORK}/bin/early-config"
+export DXP4800_PODMAN_BIN="${WORK}/bin/podman"
+export DXP4800_SYSTEMCTL_BIN="${WORK}/bin/systemctl"
+export DXP4800_TIMEDATECTL_BIN=/usr/bin/timedatectl
+export DXP4800_NFT_BIN="${NFT_BIN}"
+export DXP4800_CONNTRACK_FILE="${WORK}/conntrack"
+export DXP4800_NOTIFY_ENQUEUE="${WORK}/bin/notify-enqueue"
+export SOPS_BIN="${WORK}/bin/sops"
+export DXP4800_PROBE_TIMEOUT_SECS=120
+export DXP4800_BRIDGE_IFNAME=dxp4800br0
+export SMOKE_ACTIVE_DIR="${WORK}/active"
+export SMOKE_GEN_PODMAN="${WORK}/bin/podman"
+export SMOKE_CALLS="${WORK}/calls.log"
+export SMOKE_SYSTEM_PERSIST="${WORK}/system"
+export SMOKE_LDAP_IMG="${LDAP_IMG}"
+export SMOKE_HEIMDAL_IMG="${HEIMDAL_IMG}"
+export SMOKE_SAMBA_IMG="${SAMBA_IMG}"
+
+latest_receipt() {
+    python3 - "${WORK}/state/receipts" "$1" <<'PY'
+import glob, os, sys
+d, pat = sys.argv[1], sys.argv[2]
+fs = sorted(glob.glob(os.path.join(d, pat)), key=os.path.getmtime)
+print(fs[-1] if fs else "")
+PY
+}
+
+active_unit() { # $1 = app
+    local app="$1" f
+    for f in "${WORK}/active/dxp4800-app-${app}-"*; do
+        [[ -f "${f}" ]] || continue
+        basename "${f}"
+        return 0
+    done
+    return 1
+}
+
+instance_id_for() { # $1 = full unit name
+    local u="$1"
+    u="${u#dxp4800-app-}"
+    u="${u%.service}"
+    printf '%s\n' "${u##*-}"
+}
+
+run_converge() { # $1 = label
+    local label="$1" rc=0
+    "${CONVERGE_BIN}" --config "${WORK}/user/site.yaml" >"${WORK}/${label}.out" 2>"${WORK}/${label}.err" || rc=$?
+    cat "${WORK}/${label}.out" "${WORK}/${label}.err" >&2
+    return "${rc}"
+}
+
+container_ip() {
+    "${REAL_PODMAN}" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"
+}
+
+wait_new_ctdb_healthy() { # $1 samba container, $2 surviving IP
+    local c="$1" want_ip="$2" nodes st
+    for _try in $(seq 1 90); do
+        nodes="$("${REAL_PODMAN}" exec "${c}" cat /etc/ctdb/nodes 2>/dev/null || true)"
+        st="$("${REAL_PODMAN}" exec "${c}" sh -c 'ctdb status 2>&1' 2>/dev/null || true)"
+        if [[ "${nodes}" == "${want_ip}" ]] \
+            && grep -Eq '^Number of nodes:[[:space:]]*1$' <<<"${st}" \
+            && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${st}"; then
+            return 0
+        fi
+        sleep 1
+    done
+    die "new Samba CTDB did not become healthy single-node after old stop (nodes='${nodes}' status='${st}')"
+}
+
+# ---- first generation (existing populated state) -------------------------
+log "converge generation 1 (baseline ldap+heimdal+samba on retained state)"
+run_converge gen1 || die "baseline converge failed"
+REC1="$(latest_receipt 'converge-*Z-[0-9]*.json')"
+[[ -n "${REC1}" ]] || die "baseline converge wrote no success receipt"
+python3 - "${REC1}" "${WORK}/state/last-converge-degraded.json" <<'PY' || die "baseline receipt is not a successful non-degraded convergence"
+import json, os, sys
+r = json.load(open(sys.argv[1]))
+assert not r.get("dry_run"), r
+assert r.get("reboot_pending", False) in (False,), r
+assert r.get("refused", []) == [], r
+assert not os.path.exists(sys.argv[2]), "degraded marker present after baseline converge"
+print("baseline receipt:", r.get("apps_pulled"), "notes:", len(r.get("notes", [])))
+PY
+
+# Locate the running generation unit/container names from active state.
+old_ldap_unit="$(active_unit ldap || true)"
+old_heimdal_unit="$(active_unit heimdal || true)"
+old_samba_unit="$(active_unit samba || true)"
+[[ -n "${old_ldap_unit}" && -n "${old_heimdal_unit}" && -n "${old_samba_unit}" ]] \
+    || die "baseline generation did not activate all three units"
+old_samba_c="$(cat "${WORK}/active/${old_samba_unit}")"
+old_ldap_c="$(cat "${WORK}/active/${old_ldap_unit}")"
+old_heimdal_c="$(cat "${WORK}/active/${old_heimdal_unit}")"
+old_ldap_ip="$(container_ip "${old_ldap_c}")"
+old_heimdal_ip="$(container_ip "${old_heimdal_c}")"
+old_samba_ip="$(container_ip "${old_samba_c}")"
+[[ -n "${old_ldap_ip}" && -n "${old_heimdal_ip}" && -n "${old_samba_ip}" ]] \
+    || die "old generation containers lack bridge IPs"
+
+samba_version_bundle() { # $1 container
+    "${REAL_PODMAN}" exec "$1" sh -c \
+        'LC_ALL=C dpkg-query -W samba ctdb samba-common-bin smbclient; smbd --version' \
+        2>/dev/null
+}
+ldap_version_bundle() { # $1 container
+    "${REAL_PODMAN}" exec "$1" sh -c \
+        'LC_ALL=C dpkg-query -W slapd slapd-contrib ldap-utils' 2>/dev/null
+}
+heimdal_version_bundle() { # $1 container
+    "${REAL_PODMAN}" exec "$1" sh -c \
+        'LC_ALL=C dpkg-query -W heimdal-kdc heimdal-clients ldap-utils' 2>/dev/null
+}
+OLD_SAMBA_VERSIONS="$(samba_version_bundle "${old_samba_c}")" \
+    || die "old generation Samba/CTDB package version readback failed"
+[[ -n "${OLD_SAMBA_VERSIONS}" ]] || die "old generation Samba/CTDB package version readback empty"
+OLD_LDAP_VERSIONS="$(ldap_version_bundle "${old_ldap_c}")" \
+    || die "old generation LDAP package version readback failed"
+OLD_HEIMDAL_VERSIONS="$(heimdal_version_bundle "${old_heimdal_c}")" \
+    || die "old generation Heimdal package version readback failed"
+[[ -n "${OLD_LDAP_VERSIONS}" && -n "${OLD_HEIMDAL_VERSIONS}" ]] \
+    || die "old generation package version readback empty"
+log "old generation: samba/ctdb='${OLD_SAMBA_VERSIONS//$'\n'/ | }' ldap='${OLD_LDAP_VERSIONS//$'\n'/ | }' heimdal='${OLD_HEIMDAL_VERSIONS//$'\n'/ | }' ip(ldap/heimdal/samba)=${old_ldap_ip}/${old_heimdal_ip}/${old_samba_ip}"
+
+# Auth readback helper (old and new generation).
+readback_auth() { # $1 samba container, $2 ldap container, $3 label
+    local sc="$1" lc="$2" label="$3" out=""
+    # Point 1: real internal-VIP ldaps bind from the Samba container with
+    # the production CA + hostname verification (ldap VIP DNAT + TLS SAN).
+    # shellcheck disable=SC2016 # script must expand inside the container
+    if ! out="$("${REAL_PODMAN}" exec -i "${sc}" sh -c '
+set -eu
+fqdn="$1"; suffix="$2"
+umask 077
+tmp="$(mktemp -d)"
+trap "rm -rf \"$tmp\"" EXIT
+cat /etc/ldap-ca/ca-cert.pem /etc/ssl/certs/ca-certificates.crt >"$tmp/ca.pem"
+printf "TLS_CACERT %s\nTLS_REQCERT demand\n" "$tmp/ca.pem" >"$tmp/ldap.conf"
+pw="$(sed -n "s/^LDAP_READ_PASS=//p" /run/secrets/samba.env | head -n 1)"
+[ -n "$pw" ]
+printf "%s\n" "$pw" >"$tmp/pw"
+chmod 600 "$tmp/pw"
+LDAPCONF="$tmp/ldap.conf" timeout 15 ldapwhoami -x \
+    -H "ldaps://${fqdn}:636/" \
+    -D "cn=samba-reader,ou=services,${suffix}" -y "$tmp/pw"
+' sh "${FQDN}" "${SUFFIX}" 2>&1)"; then
+        die "${label}: real ldaps bind readback failed (${FQDN}:636 CA-verified): ${out}"
+    fi
+    log "${label}: ldaps bind OK (VIP ${FQDN}:636, CA/hostname verified): ${out}"
+    # Points 2 + 3: real kinit service+user against the KDC VIP, then
+    # Kerberos SMB login/write/read through the LAN entry DNAT (the same
+    # target family the contract's entry probe uses). Password arrives on
+    # stdin, never in the repo or process arguments.
+    # shellcheck disable=SC2016 # script must expand inside the container
+    if ! out="$(printf '%s\n' "${PASS}" | "${REAL_PODMAN}" exec -i "${sc}" sh -c '
+set -eu
+label="$1"; fqdn="$2"; realm="$3"; lan_ip="$4"
+IFS= read -r user_pass || exit 1
+umask 077
+tmp="$(mktemp -d)"
+trap "rm -rf \"$tmp\"" EXIT
+KRB5CCNAME="$tmp/service.ccache" timeout 15 kinit -k \
+    -t /etc/samba/keytab/nas.keytab "cifs/${fqdn}@${realm}"
+KRB5CCNAME="$tmp/service.ccache" timeout 15 klist -s
+printf "%s\n" "$user_pass" | KRB5CCNAME="$tmp/user.ccache" timeout 15 kinit "smokeuser@${realm}"
+KRB5CCNAME="$tmp/user.ccache" timeout 15 klist -s
+printf "switch-%s\n" "$label" >"$tmp/put.txt"
+KRB5CCNAME="$tmp/user.ccache" timeout 25 smbclient -k -I "$lan_ip" \
+    "//${fqdn}/Public" \
+    -c "put $tmp/put.txt switch-put.txt; get switch-put.txt $tmp/got.txt" >/dev/null
+cmp -s "$tmp/put.txt" "$tmp/got.txt"
+' sh "${label}" "${FQDN}" "${REALM}" "${LAN_IP}" 2>&1)"; then
+        die "${label}: real kinit/SMB login/write/read readback failed: ${out}"
+    fi
+    log "${label}: kinit + Kerberos SMB login/write/read OK (LAN DNAT ${LAN_IP}->VIP)"
+    # The LDAP container argument remains part of the signature for callers;
+    # confirm it is running as expected.
+    [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${lc}" 2>/dev/null)" == "true" ]] \
+        || die "${label}: LDAP container ${lc} is not running"
+}
+readback_auth "${old_samba_c}" "${old_ldap_c}" gen1
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${old_samba_ip}" ]] \
+    || die "baseline CTDB peers file is not the single old generation IP"
+
+# ---- pick collision-free gen2 digests and verify the IP prediction --------
+# Compute new instance ids/container IPs exactly as the Rust generator does
+# (json_sorted_string + sha256) from the persisted gen1 contracts and the
+# app declarations, and prove the model against the live old-generation
+# unit ids/IPs before touching site.yaml.
+python3 - "${WORK}" "${REALM}" "${SUFFIX}" "${FQDN}" \
+    "${old_ldap_unit}" "${old_heimdal_unit}" "${old_samba_unit}" \
+    "${old_ldap_ip}" "${old_heimdal_ip}" "${old_samba_ip}" \
+    "${WORK}/gen2-meta.env" <<'PY' || die "gen2 instance/IP model did not match the live old generation"
+import hashlib, json, os, sys
+work, realm, suffix, fqdn, old_ldap_unit, old_heimdal_unit, old_samba_unit, \
+    old_ldap_ip, old_heimdal_ip, old_samba_ip, meta_path = sys.argv[1:12]
+contracts_dir = os.path.join(work, "system", "current", "contracts")
+def sorted_pretty(v):
+    return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+def instance_id(app, contract):
+    return sha(sorted_pretty({"app": app, "contract": contract}))[:8]
+def container_ip(image, octet, inst):
+    b = int(sha(image + "\0" + inst)[:2], 16)
+    return f"10.89.{1 + (b % 254)}.{octet}"
+def app_decl(name, image):
+    if name == "ldap":
+        params = {
+            "realm": realm, "suffix": suffix, "server_fqdn": fqdn,
+            "alt_fqdn": "ldap.smoke.test",
+            "state_host_path": "/mnt/tank/appdata/ldap",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+            "heimdal_state_host_path": "/mnt/tank/appdata/heimdal",
+            "le_host_dir": "/mnt/tank/appdata/tls-le",
+        }
+    elif name == "heimdal":
+        params = {
+            "realm": realm, "suffix": suffix, "server_fqdn": fqdn,
+            "state_host_path": "/mnt/tank/appdata/heimdal",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+        }
+    elif name == "samba":
+        params = {
+            "realm": realm, "domain": "SMOKE", "server_fqdn": fqdn,
+            "kdc_fqdn": "kdc.smoke.test", "suffix": suffix,
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "public_host_path": "/mnt/tank/share",
+            "public_guest_path": "/mnt/share",
+            "public_group": "smoke", "ldap_sync_interval": 10,
+            "ntlm_auth": "disabled",
+            "private_host_path": "/mnt/tank/private",
+            "private_guest_path": "/mnt/private",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "smokeuser", "tm_max_size": "1024G",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+        }
+    else:
+        raise SystemExit(f"unknown app {name}")
+    return {
+        "name": name, "image": image, "enabled": True,
+        "secrets_ref": "secrets/auth.sops.yaml", "params": params,
+    }
+old_images = {
+    "ldap": "ghcr.io/chalharu/dxp4800-ldap@sha256:" + "1" * 64,
+    "heimdal": "ghcr.io/chalharu/dxp4800-heimdal@sha256:" + "2" * 64,
+    "samba": "ghcr.io/chalharu/dxp4800-samba@sha256:" + "3" * 64,
+}
+octets = {"ldap": 10, "heimdal": 20, "samba": 30}
+old_units = {"ldap": old_ldap_unit, "heimdal": old_heimdal_unit, "samba": old_samba_unit}
+old_ips = {"ldap": old_ldap_ip, "heimdal": old_heimdal_ip, "samba": old_samba_ip}
+contracts = {}
+old_inst = {}
+for app in ("ldap", "heimdal", "samba"):
+    path = os.path.join(contracts_dir, f"{app}.json")
+    blob = json.load(open(path))
+    contract = blob["contract"]
+    contracts[app] = contract
+    obj = app_decl(app, old_images[app])
+    inst = instance_id(obj, contract)
+    want_unit = f"dxp4800-app-{app}-{inst}.service"
+    if old_units[app] != want_unit:
+        raise SystemExit(
+            f"old-generation model mismatch for {app}: predicted unit {want_unit}, "
+            f"active unit {old_units[app]} (persisted {path})")
+    ip = container_ip(old_images[app], octets[app], inst)
+    if old_ips[app] != ip:
+        raise SystemExit(
+            f"old-generation model mismatch for {app}: predicted IP {ip}, "
+            f"live IP {old_ips[app]}")
+    old_inst[app] = inst
+new = {}
+for trial in range(1, 10000):
+    cand = {}
+    for app in ("ldap", "heimdal", "samba"):
+        digest = sha(f"dxp4800-converge-switch-{app}-{trial}")
+        image = f"ghcr.io/chalharu/dxp4800-{app}@sha256:{digest}"
+        obj = app_decl(app, image)
+        inst = instance_id(obj, contracts[app])
+        ip = container_ip(image, octets[app], inst)
+        cand[app] = {"image": image, "instance": inst, "ip": ip}
+    if any(cand[a]["ip"] == old_ips[a] for a in cand):
+        continue
+    if any(cand[a]["instance"] == old_inst[a] for a in cand):
+        continue
+    if len({cand[a]["ip"] for a in cand}) != 3:
+        continue
+    new = cand
+    break
+if not new:
+    raise SystemExit("could not choose collision-free gen2 digests")
+lines = []
+for app in ("ldap", "heimdal", "samba"):
+    d = new[app]
+    lines.append(f"NEW_{app.upper()}_IMAGE={d['image']}")
+    lines.append(f"NEW_{app.upper()}_INSTANCE={d['instance']}")
+    lines.append(f"NEW_{app.upper()}_IP={d['ip']}")
+lines.append(f"OLD_LDAP_IMAGE={old_images['ldap']}")
+lines.append(f"OLD_HEIMDAL_IMAGE={old_images['heimdal']}")
+lines.append(f"OLD_SAMBA_IMAGE={old_images['samba']}")
+open(meta_path, "w").write("\n".join(lines) + "\n")
+PY
+while IFS='=' read -r _k _v; do
+    [[ -n "${_k}" && -n "${_v}" ]] || continue
+    case "${_k}" in
+        NEW_LDAP_IMAGE|NEW_LDAP_INSTANCE|NEW_LDAP_IP|\
+        NEW_HEIMDAL_IMAGE|NEW_HEIMDAL_INSTANCE|NEW_HEIMDAL_IP|\
+        NEW_SAMBA_IMAGE|NEW_SAMBA_INSTANCE|NEW_SAMBA_IP|\
+        OLD_LDAP_IMAGE|OLD_HEIMDAL_IMAGE|OLD_SAMBA_IMAGE)
+            printf -v "${_k}" '%s' "${_v}" ;;
+        *) die "unexpected gen2 metadata key: ${_k}" ;;
+    esac
+done <"${WORK}/gen2-meta.env"
+# shellcheck disable=SC2153 # assigned dynamically above from gen2-meta.env
+log "gen2 predicted: ldap=${NEW_LDAP_INSTANCE}@${NEW_LDAP_IP} heimdal=${NEW_HEIMDAL_INSTANCE}@${NEW_HEIMDAL_IP} samba=${NEW_SAMBA_INSTANCE}@${NEW_SAMBA_IP}"
+
+# ---- second generation: simultaneous LDAP+Heimdal+Samba switch -----------
+python3 - "${WORK}/user/site.yaml" "${OLD_LDAP_IMAGE}" "${NEW_LDAP_IMAGE}" \
+    "${OLD_HEIMDAL_IMAGE}" "${NEW_HEIMDAL_IMAGE}" \
+    "${OLD_SAMBA_IMAGE}" "${NEW_SAMBA_IMAGE}" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+for old, new in zip(sys.argv[2::2], sys.argv[3::2]):
+    assert s.count(old) == 1, f"expected exactly one {old} in site.yaml"
+    s = s.replace(old, new)
+open(path, "w").write(s)
+PY
+: >"${WORK}/podman-wrapper.log"
+log "converge generation 2 (simultaneous LDAP+Heimdal+Samba switch)"
+run_converge gen2 || die "switch converge failed"
+REC2="$(latest_receipt 'converge-*Z-[0-9]*.json')"
+[[ -n "${REC2}" ]] || die "switch converge wrote no success receipt"
+python3 - "${REC2}" "${WORK}/state/last-converge-degraded.json" <<'PY' || die "switch receipt did not prove direct-probe -> commit -> entry-probe transitions"
+import json, os, sys
+r = json.load(open(sys.argv[1]))
+assert r.get("reboot_pending", False) is False, r
+assert not r.get("dry_run"), r
+assert r.get("refused", []) == [], r
+assert not os.path.exists(sys.argv[2]), "degraded marker present after switch converge"
+pulled = r.get("apps_pulled") or []
+for app in ("ldap", "heimdal", "samba"):
+    assert app in pulled, (app, pulled)
+traces = r.get("switch_traces") or []
+events = [(t.get("app"), t.get("event")) for t in traces]
+def idx(app, ev):
+    for i, (a, e) in enumerate(events):
+        if a in (app, "*") and e == ev:
+            return i
+    raise AssertionError(f"missing trace {app}/{ev}: {events}")
+assert idx("ldap", "DirectProbe") < idx("*", "CommitDnat")
+assert idx("ldap", "DirectProbe") < idx("heimdal", "DirectProbe") < idx("samba", "DirectProbe")
+max_commit = max(i for i, e in enumerate(events) if e[1] == "CommitDnat")
+min_entry = min(i for i, e in enumerate(events) if e[1] == "EntryProbe")
+assert idx("samba", "DirectProbe") < min_entry, events
+assert max_commit < min_entry, events
+assert max_commit < idx("*", "LastGoodFlip"), events
+assert events[-1][1] == "Done", events
+for app in ("ldap", "heimdal", "samba"):
+    assert idx(app, "DirectProbe") < idx(app, "EntryProbe"), (app, events)
+assert any(e == "StartNew" for _, e in events), events
+assert any(e == "StopOld" for _, e in events), events
+assert any(e == "EntryProbe" for _, e in events), events
+print("switch trace order OK:", events)
+PY
+
+old_ldap_unit2="$(active_unit ldap || true)"
+old_heimdal_unit2="$(active_unit heimdal || true)"
+old_samba_unit2="$(active_unit samba || true)"
+new_samba_c="$(cat "${WORK}/active/${old_samba_unit2}")"
+new_ldap_c="$(cat "${WORK}/active/${old_ldap_unit2}")"
+new_heimdal_c="$(cat "${WORK}/active/${old_heimdal_unit2}")"
+[[ "${new_samba_c}" != "${old_samba_c}" ]] || die "Samba did not switch to a new container"
+[[ "${new_ldap_c}" != "${old_ldap_c}" ]] || die "LDAP did not switch to a new container"
+[[ "${new_heimdal_c}" != "${old_heimdal_c}" ]] || die "Heimdal did not switch to a new container"
+[[ "${old_ldap_unit2}" == "dxp4800-app-ldap-${NEW_LDAP_INSTANCE}.service" ]] \
+    || die "LDAP unit/instance mismatch after switch (got ${old_ldap_unit2}, want ${NEW_LDAP_INSTANCE})"
+[[ "${old_heimdal_unit2}" == "dxp4800-app-heimdal-${NEW_HEIMDAL_INSTANCE}.service" ]] \
+    || die "Heimdal unit/instance mismatch after switch (got ${old_heimdal_unit2}, want ${NEW_HEIMDAL_INSTANCE})"
+[[ "${old_samba_unit2}" == "dxp4800-app-samba-${NEW_SAMBA_INSTANCE}.service" ]] \
+    || die "Samba unit/instance mismatch after switch (got ${old_samba_unit2}, want ${NEW_SAMBA_INSTANCE})"
+for app in ldap heimdal samba; do
+    case "${app}" in
+        ldap) want_img="${NEW_LDAP_IMAGE}" ;;
+        heimdal) want_img="${NEW_HEIMDAL_IMAGE}" ;;
+        samba) want_img="${NEW_SAMBA_IMAGE}" ;;
+    esac
+    grep -q "^started app=${app} .* declared=${want_img} " "${WORK}/calls.log" \
+        || die "${app}: converge never started the declared gen2 image (${want_img})"
+done
+new_ldap_ip="$(container_ip "${new_ldap_c}")"
+new_heimdal_ip="$(container_ip "${new_heimdal_c}")"
+new_samba_ip="$(container_ip "${new_samba_c}")"
+[[ "${new_ldap_ip}" == "${NEW_LDAP_IP}" ]] \
+    || die "actual LDAP IP ${new_ldap_ip} differs from collision-checked prediction ${NEW_LDAP_IP}"
+[[ "${new_heimdal_ip}" == "${NEW_HEIMDAL_IP}" ]] \
+    || die "actual Heimdal IP ${new_heimdal_ip} differs from collision-checked prediction ${NEW_HEIMDAL_IP}"
+[[ "${new_samba_ip}" == "${NEW_SAMBA_IP}" ]] \
+    || die "actual Samba IP ${new_samba_ip} differs from collision-checked prediction ${NEW_SAMBA_IP}"
+[[ "${new_samba_ip}" != "${old_samba_ip}" && "${new_ldap_ip}" != "${old_ldap_ip}" && "${new_heimdal_ip}" != "${old_heimdal_ip}" ]] \
+    || die "old/new generation container IP collision"
+grep -q '^pull ghcr.io/chalharu/dxp4800-ldap@sha256:' "${WORK}/podman-wrapper.log" \
+    || die "converge did not issue the new LDAP pull"
+grep -q '^pull ghcr.io/chalharu/dxp4800-heimdal@sha256:' "${WORK}/podman-wrapper.log" \
+    || die "converge did not issue the new Heimdal pull"
+grep -q '^pull ghcr.io/chalharu/dxp4800-samba@sha256:' "${WORK}/podman-wrapper.log" \
+    || die "converge did not issue the new Samba pull"
+
+NEW_SAMBA_VERSIONS="$(samba_version_bundle "${new_samba_c}")" \
+    || die "new generation Samba/CTDB package version readback failed"
+[[ "${NEW_SAMBA_VERSIONS}" == "${OLD_SAMBA_VERSIONS}" ]] \
+    || die "same-minor/patch switch Samba/CTDB version mismatch: old='${OLD_SAMBA_VERSIONS}' new='${NEW_SAMBA_VERSIONS}'"
+NEW_LDAP_VERSIONS="$(ldap_version_bundle "${new_ldap_c}")" \
+    || die "new generation LDAP package version readback failed"
+[[ "${NEW_LDAP_VERSIONS}" == "${OLD_LDAP_VERSIONS}" ]] \
+    || die "same-minor/patch switch LDAP version mismatch: old='${OLD_LDAP_VERSIONS}' new='${NEW_LDAP_VERSIONS}'"
+NEW_HEIMDAL_VERSIONS="$(heimdal_version_bundle "${new_heimdal_c}")" \
+    || die "new generation Heimdal package version readback failed"
+[[ "${NEW_HEIMDAL_VERSIONS}" == "${OLD_HEIMDAL_VERSIONS}" ]] \
+    || die "same-minor/patch switch Heimdal version mismatch: old='${OLD_HEIMDAL_VERSIONS}' new='${NEW_HEIMDAL_VERSIONS}'"
+log "same-minor/patch packages read back on both generations: samba/ctdb='${NEW_SAMBA_VERSIONS//$'\n'/ | }' ldap='${NEW_LDAP_VERSIONS//$'\n'/ | }' heimdal='${NEW_HEIMDAL_VERSIONS//$'\n'/ | }'"
+
+# Shared two-generation CTDB peer file must have contained old then new and
+# pruned back to the surviving generation.
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${new_samba_ip}" ]] \
+    || die "CTDB peers file did not prune to surviving generation"
+# Per-generation CTDB TDB/state dirs must be separate for old/new IPs and
+# both daemons must have written logs/TDB state during the switch.
+for _ip_role in "old:${old_samba_ip}" "new:${new_samba_ip}"; do
+    _role="${_ip_role%%:*}"; _ip="${_ip_role#*:}"
+    _gen_dir="/mnt/tank/appdata/samba/ctdb/nodes/${_ip}"
+    for _sub in persistent state volatile; do
+        [[ -d "${_gen_dir}/${_sub}" ]] \
+            || die "${_role} generation CTDB ${_sub} dir missing (${_gen_dir}/${_sub})"
+    done
+    [[ -s "${_gen_dir}/ctdb.log" ]] \
+        || die "${_role} generation CTDB daemon wrote no log (${_gen_dir}/ctdb.log)"
+done
+[[ "${new_samba_ip}" != "${old_samba_ip}" ]] || die "old/new Samba shared a container IP"
+_new_ctdb_conf="$("${REAL_PODMAN}" exec "${new_samba_c}" cat /etc/ctdb/ctdb.conf 2>/dev/null)" \
+    || die "cannot read new generation /etc/ctdb/ctdb.conf"
+grep -q "^ persistent database directory = /var/lib/samba/ctdb/nodes/${new_samba_ip}/persistent$" <<<"${_new_ctdb_conf}" \
+    || die "new generation runtime CTDB config does not use its per-generation persistent dir"
+grep -q "^ state database directory = /var/lib/samba/ctdb/nodes/${new_samba_ip}/state$" <<<"${_new_ctdb_conf}" \
+    || die "new generation runtime CTDB config does not use its per-generation state dir"
+grep -q "^ node address = ${new_samba_ip}$" <<<"${_new_ctdb_conf}" \
+    || die "new generation runtime CTDB config has wrong node address"
+log "waiting for surviving CTDB generation to converge to healthy single-node after old stop"
+wait_new_ctdb_healthy "${new_samba_c}" "${new_samba_ip}"
+log "surviving CTDB generation healthy with only ${new_samba_ip} in /etc/ctdb/nodes"
+readback_auth "${new_samba_c}" "${new_ldap_c}" gen2
+
+# Verify the switch actually used real nft DNAT and real lifecycle stops/starts.
+python3 - "${WORK}/calls.log" "${NEW_LDAP_INSTANCE}" "${NEW_HEIMDAL_INSTANCE}" "${NEW_SAMBA_INSTANCE}" <<'PY' \
+    || die "converge switch calls lack lifecycle start/stop/DNAT evidence"
+import sys
+lines = open(sys.argv[1]).read().splitlines()
+ldap_i, heimdal_i, samba_i = sys.argv[2:5]
+def has(prefix):
+    return any(l.startswith(prefix) for l in lines)
+assert has(f"systemctl start dxp4800-app-ldap-{ldap_i}.service"), lines
+assert has(f"systemctl start dxp4800-app-heimdal-{heimdal_i}.service"), lines
+assert has(f"systemctl start dxp4800-app-samba-{samba_i}.service"), lines
+assert has("systemctl stop dxp4800-app-ldap-"), lines
+assert has("systemctl stop dxp4800-app-heimdal-"), lines
+assert has("systemctl stop dxp4800-app-samba-"), lines
+print("lifecycle start/stop calls OK")
+PY
+# Real nftables production table must now target the new generation IPs.
+NFT_TABLE="$("${NFT_BIN}" list table inet dxp4800_entry 2>&1)" \
+    || die "nft table inet dxp4800_entry missing after switch"
+for _ip in "${new_ldap_ip}" "${new_heimdal_ip}" "${new_samba_ip}"; do
+    grep -q "dnat to ${_ip}:" <<<"${NFT_TABLE}" \
+        || die "nft production table lacks DNAT to new generation IP ${_ip}"
+done
+for _ip in "${old_ldap_ip}" "${old_heimdal_ip}" "${old_samba_ip}"; do
+    if grep -q "dnat to ${_ip}:" <<<"${NFT_TABLE}"; then
+        die "nft production table still targets stopped old generation IP ${_ip}"
+    fi
+done
+log "real nftables DNAT readback OK: production table targets new IPs ${new_ldap_ip}/${new_heimdal_ip}/${new_samba_ip} and no old IPs"
+log "real-image auth switch E2E OK: converge/lifecycle/DNAT single-writer LDAP/Heimdal + CTDB same-minor Samba, new LDAP ${new_ldap_c} + new Heimdal ${new_heimdal_c} + new Samba ${new_samba_c} (ldaps VIP bind + kinit + SMB login/write/read through LAN DNAT)"
+echo "auth three-point switch E2E OK (converge path): new LDAP ${new_ldap_c} + new Heimdal ${new_heimdal_c} + new Samba ${new_samba_c} (same-minor packages, ldaps bind + kinit + SMB login/write/read)"

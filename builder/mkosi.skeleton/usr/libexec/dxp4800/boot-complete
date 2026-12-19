@@ -499,6 +499,13 @@ if [[ "${GEN_OK}" -eq 0 && -f "${PERSIST_MNT}/user-persist/site.yaml" ]]; then
     fail "no usable system-persist generation with a declaration present (early-config degraded)"
 fi
 
+# Full validation/convergence failure on this boot must NOT bless the slot:
+# a counted boot then rolls back to the previous slot, and the rejected
+# declaration generation is quarantined by converge/fetch.
+if [[ -f "${PERSIST_MNT}/dxp4800-converge/last-converge-degraded.json" ]]; then
+    fail "boot-time converge ended degraded/full validation failed; refusing to bless (previous slot must be restored)"
+fi
+
 POOLS=""
 # GitOps order: the converged generation first (/run, written by
 # dxp4800-early-config from system-persist), then the legacy slot file
@@ -545,6 +552,18 @@ if [[ -f /run/dxp4800/datasets || -f /run/dxp4800/mountpoints ]]; then
     fi
 else
     log "no declared datasets/mountpoints, skipping dataset verification"
+fi
+
+# BootOrder assert/repair (alpha.16): a matching `debian` entry placed
+# first is recreated at the end; failure stays loud (helper enqueues a
+# notification) but never blocks the boot gate itself.
+BOOT_ORDER_REPAIR="${DXP4800_BOOT_ORDER_REPAIR:-/usr/libexec/dxp4800/boot-order-repair}"
+if [[ -x "${BOOT_ORDER_REPAIR}" ]]; then
+    if bo_out="$("${BOOT_ORDER_REPAIR}" 2>&1)"; then
+        [[ -n "${bo_out}" ]] && log "${bo_out}"
+    else
+        log "BootOrder assert/repair failed: ${bo_out:-no output}"
+    fi
 fi
 
 # Persist state is informational (never a gate: the single-disk QEMU image

@@ -121,6 +121,17 @@ ssh_root() { # $* = remote command as root via the test-only sudo rule
     # (root itself stays locked with no key, like production)
     ssh_admin "sudo $*"
 }
+# Resolve the active generation's instance-suffixed app unit name on the
+# guest (app names are stable but the 8-hex instance suffix changes with
+# the app declaration/contract fingerprint).
+app_unit() { # $1 = app name
+    local stem
+    # Expand the glob inside root's shell: /persist/system-persist is 0700
+    # root, so the unprivileged login shell cannot expand it before sudo.
+    stem="$(ssh_root "sh -c 'for f in /persist/system-persist/current/quadlets/dxp4800-app-$1-*.container; do [ -e \"\$f\" ] || continue; basename \"\$f\" .container; break; done'" 2>/dev/null | head -n 1 | tr -d '\r\n')"
+    [[ -n "${stem}" && "${stem}" != *'*'* ]] || { echo "FAIL: no rendered quadlet for app $1" >&2; return 1; }
+    printf '%s.service\n' "${stem}"
+}
 ssh_admin() {
     ssh -i "${WORK}/admin" -p "${SSHPORT}" -o BatchMode=yes \
         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -393,6 +404,7 @@ storage:
   mountpoints: [/persist]
 base_image:
   release: {release}
+healthchecks_url: https://hc-ping.com/00000000-0000-0000-0000-000000000000
 reboot_policy: manual
 fetch:
   repo: example/dxp4800-plus-homelab
@@ -407,7 +419,7 @@ apps:
     image: ghcr.io/chalharu/dxp4800-borg@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
     enabled: false
 maintenance:
-  smart:
+  disk:
     on_calendar: daily
     on_boot: true
     warn_pending: 16
@@ -473,6 +485,14 @@ cat > "${WORK}/stubs/podman-guest" <<'GUEST_EOF'
 # and address are absent. The check is the generated network dir plus a
 # non-loopback address; failures are loud (nonzero exit fails converge).
 echo "podman $@" >> /persist/test-stubs/podman.log
+if [[ "${1:-}" == "network" && "${2:-}" == "inspect" ]]; then
+    _netf="/run/containers/systemd/dxp4800-net.network"
+    [[ -f "${_netf}" ]] || _netf="/persist/system-persist/current/quadlets/dxp4800-net.network"
+    _iface="$(sed -n 's/^Options=.*com\.docker\.network\.bridge\.name=//p' "${_netf}" 2>/dev/null | head -n 1 | tr -d '\r\n')"
+    [[ -n "${_iface}" ]] || { echo "stub-network-inspect refused: missing bridge name in ${_netf}" >> /persist/test-stubs/podman.log; exit 1; }
+    printf '%s\n' "${_iface}"
+    exit 0
+fi
 if [[ "${1:-}" == "pull" ]]; then
     if ! compgen -G "/run/systemd/network/10-site-*.network" > /dev/null; then
         echo "stub-pull refused: no generated network yet (phase-0 order violated)" >> /persist/test-stubs/podman.log
@@ -485,6 +505,47 @@ if [[ "${1:-}" == "pull" ]]; then
     fi
 fi
 if [[ "${1:-}" == "run" ]]; then systemd-notify --ready 2>/dev/null || true; exec sleep infinity; fi
+if [[ "${1:-}" == "create" ]]; then
+    shift
+    _cid=""; _image=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --pull=*) shift ;;
+            --name) _cid="${2:-}"; shift 2 ;;
+            -*) shift ;;
+            *) _image="$1"; shift ;;
+        esac
+    done
+    _app="${_image##*/dxp4800-}"
+    _app="${_app%%@*}"
+    _src="/persist/test-stubs/contracts/dxp4800-${_app}.app.yaml"
+    if [[ -z "${_cid}" || ! -f "${_src}" ]]; then
+        echo "stub-contract-create refused: image ${_image} (${_src})" >> /persist/test-stubs/podman.log
+        exit 1
+    fi
+    mkdir -p "/persist/test-stubs/containers/${_cid}/app-contract"
+    cp -f "${_src}" "/persist/test-stubs/containers/${_cid}/app-contract/app.yaml"
+    if [[ -f /persist/test-stubs/contracts/shares.conf.tmpl ]]; then
+        cp -f /persist/test-stubs/contracts/shares.conf.tmpl "/persist/test-stubs/containers/${_cid}/app-contract/shares.conf.tmpl"
+    fi
+    exit 0
+fi
+if [[ "${1:-}" == "cp" ]]; then
+    _src="${2:-}"; _dst="${3:-}"; _cid="${_src%%:*}"
+    if [[ "${_src}" != "${_cid}:/app-contract/." || ! -d "/persist/test-stubs/containers/${_cid}/app-contract" ]]; then
+        echo "stub-contract-cp refused: ${_src} -> ${_dst}" >> /persist/test-stubs/podman.log
+        exit 1
+    fi
+    mkdir -p "${_dst}"
+    cp -a "/persist/test-stubs/containers/${_cid}/app-contract/." "${_dst}/"
+    exit $?
+fi
+if [[ "${1:-}" == "rm" ]]; then
+    _cid="${2:-}"
+    [[ "${_cid}" == "-f" ]] && _cid="${3:-}"
+    rm -rf "/persist/test-stubs/containers/${_cid}"
+    exit 0
+fi
 exit 0
 GUEST_EOF
 # Guest sops twin: same fixed dotenv as the operator-path stub above.
@@ -514,6 +575,51 @@ chmod +x "${WORK}/stubs"/podman "${WORK}/stubs/systemctl" "${WORK}/stubs/podman-
 # shipped /usr/bin/sops is shadowed while CI proves the shipped bytes
 # execute). Logs are guest-admin-writable (the stubs append as root after
 # the bind; pre-boot seeding runs as the harness user via sudo).
+"${SUDO[@]}" mkdir -p "${PPERSIST}/test-stubs/contracts"
+"${SUDO[@]}" cp "${REPO_ROOT}"/tools/tool-images/dxp4800-*.app.yaml "${PPERSIST}/test-stubs/contracts/"
+"${SUDO[@]}" cp "${REPO_ROOT}/tools/tool-images/shares.conf.tmpl" "${PPERSIST}/test-stubs/contracts/"
+# Test-only bridge entry contract for the generation-switch DNAT readback
+# (the shipped service apps require full identity/dataset state or are
+# host-network). Only the container runtime is stubbed; converge/lifecycle
+# and nft are production code on the booted image.
+"${SUDO[@]}" tee "${PPERSIST}/test-stubs/contracts/dxp4800-qswitch.app.yaml" >/dev/null <<'QSWITCH_EOF'
+contract_schema: 1
+app: qswitch
+version: 0.1.0-p0
+image: ghcr.io/chalharu/dxp4800-qswitch:0.1.0-p0
+containerfile: dxp4800-qswitch.Containerfile
+base_pin: base.pin
+model: service
+user: 1000
+capabilities_max: []
+network: {allow: [bridge], default: bridge}
+devices: {patterns: []}
+volumes: []
+ports: []
+params: []
+smoke: {run: --version, expect: qswitch}
+healthcheck: none
+privileges: []
+scan_waivers: []
+exec: /bin/true
+entry:
+  vip: 10.89.0.99
+  ip_octet: 99
+  switch: drain
+  drain:
+    grace_secs: 0
+    max_grace_secs: 0
+    overrun: abort
+    overrun_allowed: [abort]
+  ports:
+    - {proto: tcp, port: 1234, scope: internal}
+  probe:
+    kind: command
+    port: 1234
+    command: 'test "{host}" != ""'
+QSWITCH_EOF
+"${SUDO[@]}" chmod 644 "${PPERSIST}"/test-stubs/contracts/*
+"${SUDO[@]}" mkdir -p "${PPERSIST}/test-stubs/containers"
 "${SUDO[@]}" mkdir -p "${PPERSIST}/test-stubs"
 "${SUDO[@]}" cp "${WORK}/stubs/podman-guest" "${PPERSIST}/test-stubs/podman"
 "${SUDO[@]}" cp "${WORK}/stubs/sops-guest" "${PPERSIST}/test-stubs/sops"
@@ -618,6 +724,34 @@ if grep -qF "rdering cycle" "${SERIAL_LOG}"; then
 fi
 echo "PASS: no ordering cycle on serial"
 wait_ssh_admin 300 || { debug_ssh_once; exit 1; }
+# SSH PQC hybrid only (addendum v2 §7): the booted image's real sshd -T
+# must expose exactly the two hybrid KEX methods; sntrup-only client
+# connects (OCI005 9.6 path), non-PQC-only client is rejected (negative).
+PQC_KEX="$(ssh_root "sshd -T | awk '/^kexalgorithms /{print \$2}'" || true)"
+if [[ "${PQC_KEX}" == "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com" ]]; then
+    echo "PASS: sshd -T kexalgorithms is PQC-only (${PQC_KEX})"
+else
+    echo "FAIL: sshd -T kexalgorithms is '${PQC_KEX}' (want mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com)" >&2
+    exit 1
+fi
+SNTRUP_OUT="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+    -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o ConnectTimeout=10 -o KexAlgorithms=sntrup761x25519-sha512@openssh.com \
+    "gitopsadmin@127.0.0.1" "echo SNTRUP_PQC_OK" 2>/dev/null || true)"
+[[ "${SNTRUP_OUT}" == "SNTRUP_PQC_OK" ]] \
+    || { echo "FAIL: sntrup-only client could not connect (OCI005 compatibility broken)" >&2; exit 1; }
+echo "PASS: sntrup761-only client connects"
+NONPQC_OUT="$(ssh -i "${WORK}/admin" -p "${SSHPORT}" \
+    -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o ConnectTimeout=10 -o KexAlgorithms=curve25519-sha256 \
+    "gitopsadmin@127.0.0.1" "echo NONPQC_MUST_FAIL" 2>&1 || true)"
+if grep -q 'NONPQC_MUST_FAIL' <<<"${NONPQC_OUT}"; then
+    echo "FAIL: non-PQC-only client connected (PQC-only posture not enforced)" >&2
+    exit 1
+fi
+grep -qiE 'no matching key exchange|no common algorithm' <<<"${NONPQC_OUT}" \
+    || { echo "FAIL: non-PQC client refused for the wrong reason: ${NONPQC_OUT}" >&2; exit 1; }
+echo "PASS: non-PQC-only client rejected (negative)"
 # Sudo must work for the userdb admin (all privileged steps below ride it).
 # Diagnose loudly here: a later silent failure would be undebuggable.
 # (Remote stderr is merged into stdout: the helper drops local stderr.)
@@ -641,9 +775,9 @@ echo "PASS: hostname converged (qemu-gitops1)"
 ssh_root "getent passwd gitopsadmin" >/dev/null \
     || { echo "FAIL: userdb record invisible to nss (getent)" >&2; exit 1; }
 echo "PASS: userdb record visible via nss (getent passwd)"
-ssh_root "test -f /run/dxp4800/secrets/notify.env" \
+ssh_root "test -f /run/dxp4800/secrets/notify-gmail.env && test -f /run/dxp4800/secrets/notify-line.env" \
     || { echo "FAIL: converged notify secret missing in guest" >&2; exit 1; }
-ssh_root "test \"\$(stat -c %a /run/dxp4800/secrets/notify.env)\" = 600" \
+ssh_root "test \"\$(stat -c %a /run/dxp4800/secrets/notify-gmail.env)\" = 600 && test \"\$(stat -c %a /run/dxp4800/secrets/notify-line.env)\" = 600" \
     || { echo "FAIL: notify secret not 0600 in guest" >&2; exit 1; }
 echo "PASS: secrets materialized 0600 from the generation"
 ssh_root "systemctl is-active dxp4800-site-converge.path" >/dev/null \
@@ -899,12 +1033,15 @@ ssh_root "rm -f /persist/dxp4800-converge/apps.json"
 EDITED_YAML="$(ssh_root "cat /persist/user-persist/site.yaml" | python3 -c "import sys, yaml
 doc = yaml.safe_load(sys.stdin)
 doc['apps'].append({'name': 'iscsi', 'image': 'ghcr.io/chalharu/dxp4800-iscsi@sha256:' + 'e' * 64, 'enabled': True, 'secrets_ref': 'secrets/iscsi.sops.yaml'})
+doc['apps'].append({'name': 'qswitch', 'image': 'ghcr.io/chalharu/dxp4800-qswitch@sha256:' + '9' * 64, 'enabled': True})
 sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
     || { echo "FAIL: scenario 2b — cannot enable iscsi" >&2; exit 1; }
 printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >/dev/null" \
     || { echo "FAIL: scenario 2b — cannot enable iscsi" >&2; exit 1; }
 wait_mutating_receipt "${BASE_2B_ENABLE}" 180 || exit 1
-ssh_root "grep -q 'Network=host' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
+ISCSI_UNIT="$(app_unit iscsi)" || exit 1
+ISCSI_QUADLET="/persist/system-persist/current/quadlets/${ISCSI_UNIT%.service}.container"
+ssh_root "grep -q 'Network=host' ${ISCSI_QUADLET}" \
     || { echo "FAIL: scenario 2b — iscsi quadlet not rendered (declaration-fixed Network)" >&2;
          echo "--- 2b triage:" >&2;
          ssh_root "ls /persist/system-persist/current/ 2>&1" >&2 || true;
@@ -933,17 +1070,16 @@ for f in conv:
          ssh_root "tail -n 4 /persist/test-stubs/sops.log" >&2 || true;
          ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 25" >&2 || true;
          exit 1; }
-ssh_root "grep -q 'User=1731' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
+ssh_root "grep -q 'User=1731' ${ISCSI_QUADLET}" \
     || { echo "FAIL: scenario 2b — iscsi quadlet lacks the declaration user" >&2; exit 1; }
-ssh_root "grep -q 'EnvironmentFile=/run/dxp4800/secrets/iscsi.env' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
+ssh_root "grep -q 'EnvironmentFile=/run/dxp4800/secrets/iscsi.env' ${ISCSI_QUADLET}" \
     || { echo "FAIL: scenario 2b — iscsi quadlet lacks the secrets env file" >&2; exit 1; }
-ssh_root "grep -q 'AddCapability=DAC_OVERRIDE' /persist/system-persist/current/quadlets/dxp4800-app-iscsi.container" \
+ssh_root "grep -q 'AddCapability=DAC_OVERRIDE' ${ISCSI_QUADLET}" \
     || { echo "FAIL: scenario 2b — iscsi quadlet lacks the declaration capability ceiling" >&2; exit 1; }
-# `systemctl is-enabled` reports `generated` for these units: enablement
-# comes from the site generator's default.target.wants symlink (never
-# `systemctl enable`, which refuses generated units). `generated` IS the
-# enabled state to assert.
-[[ "$(ssh_root "systemctl is-enabled dxp4800-app-iscsi.service" || true)" == *"generated"* ]] \
+# `systemctl is-enabled` reports `generated` for podman-generator units
+# (never `systemctl enable`, which refuses generated units); app startup
+# enablement is converge lifecycle + early-config quadlet queueing.
+[[ "$(ssh_root "systemctl is-enabled ${ISCSI_UNIT}" || true)" == *"generated"* ]] \
     || { echo "FAIL: scenario 2b — iscsi not enabled (generator wants) on real systemd" >&2;
          echo "--- last receipts:" >&2;
          guest_receipts | BEFORE_FILE="${BASE_2B_ENABLE}" python3 -c "import os, sys, json
@@ -962,16 +1098,117 @@ assert fs, 'no NEW receipt beyond baseline'
 for f in fs:
     print('==', f); print(json.dumps(objs[f]))" >&2 || true;
          echo "--- is-enabled raw:" >&2;
-         ssh_root "systemctl is-enabled dxp4800-app-iscsi.service; echo rc=\$?" >&2 || true;
+         ssh_root "systemctl is-enabled ${ISCSI_UNIT}; echo rc=\$?" >&2 || true;
          echo "--- unit show:" >&2;
-         ssh_root "systemctl show dxp4800-app-iscsi.service -p ActiveState,SubState,Result,ExecMainStatus,UnitFileState,FragmentPath" >&2 || true;
+         ssh_root "systemctl show ${ISCSI_UNIT} -p ActiveState,SubState,Result,ExecMainStatus,UnitFileState,FragmentPath" >&2 || true;
          echo "--- podman stub tail:" >&2;
          ssh_root "tail -n 8 /persist/test-stubs/podman.log" >&2 || true;
          exit 1; }
-ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
+ssh_root "systemctl is-active ${ISCSI_UNIT} >/dev/null" \
     || { echo "FAIL: scenario 2b — iscsi not active after first converge" >&2;
-         ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true; exit 1; }
-echo "PASS: scenario 2b — iscsi enabled + active via real systemd (apps.json absent)"
+         ssh_root "systemctl status ${ISCSI_UNIT} --no-pager" >&2 || true; exit 1; }
+# Host-network direct/entry probe reality: iscsi listens in the host
+# namespace (Network=host), so the probe must never target an unreachable
+# 10.89 bridge/VIP address. This QEMU declaration uses DHCP with no static
+# LAN address; the lifecycle fallback is host loopback and both the direct
+# probe and the post-commit entry probe must execute through it.
+if ssh_root "grep -E '^podman exec dxp4800-app-iscsi-[^ ]+ sh -c .*10\\.89\\.' /persist/test-stubs/podman.log" >/dev/null 2>&1; then
+    echo "FAIL: scenario 2b — iscsi host-network probe targeted bridge/VIP 10.89 address" >&2
+    ssh_root "grep -E '^podman exec dxp4800-app-iscsi-' /persist/test-stubs/podman.log" >&2 || true
+    exit 1
+fi
+ISCSI_LOOPBACK_PROBES="$(ssh_root "grep -Ec '^podman exec dxp4800-app-iscsi-[^ ]+ sh -c .*127\\.0\\.0\\.1/3260' /persist/test-stubs/podman.log || true" 2>/dev/null | tr -d '\r\n')"
+[[ "${ISCSI_LOOPBACK_PROBES}" =~ ^[0-9]+$ && "${ISCSI_LOOPBACK_PROBES}" -ge 2 ]] \
+    || { echo "FAIL: scenario 2b — iscsi host-network direct+entry probes did not target host loopback (count '${ISCSI_LOOPBACK_PROBES}')" >&2;
+         ssh_root "grep -E '^podman exec dxp4800-app-iscsi-' /persist/test-stubs/podman.log" >&2 || true; exit 1; }
+echo "PASS: scenario 2b — iscsi enabled + active via real systemd (apps.json absent; host-network direct+entry probe via loopback, count ${ISCSI_LOOPBACK_PROBES})"
+QSWITCH_UNIT="$(app_unit qswitch)" || { echo "FAIL: scenario 2b — qswitch unit missing" >&2; exit 1; }
+QSWITCH_QUADLET="/persist/system-persist/current/quadlets/${QSWITCH_UNIT%.service}.container"
+ssh_root "systemctl is-active --quiet ${QSWITCH_UNIT}" \
+    || { echo "FAIL: scenario 2b — qswitch not active after first converge" >&2; exit 1; }
+# Blue/green generation switch readback on the booted image (alpha.16
+# third-review semantics): first generation's entry DNAT targets its
+# container IP, no probe/shadow table exists, and the generation-switch
+# receipt records direct-probe -> single commit -> entry-probe ->
+# last-good ordering, with the old unit stopped only after the switch.
+QSWITCH_IP="$(ssh_root "sed -n 's/^Network=dxp4800-net:ip=//p' ${QSWITCH_QUADLET}" 2>/dev/null | head -n 1 | tr -d '\r\n')"
+[[ -n "${QSWITCH_IP}" ]] || { echo "FAIL: scenario 2b-switch — qswitch quadlet has no container IP" >&2; exit 1; }
+ssh_root "nft list table inet dxp4800_entry" > /tmp/scen2b-nft1.log 2>/dev/null \
+    || { echo "FAIL: scenario 2b-switch — entry nft table unreadable (real nft readback failed)" >&2; exit 1; }
+grep -Eq "dnat (ip )?to ${QSWITCH_IP}:" /tmp/scen2b-nft1.log \
+    || { echo "FAIL: scenario 2b-switch — entry DNAT table does not target qswitch IP ${QSWITCH_IP}" >&2; cat /tmp/scen2b-nft1.log >&2; exit 1; }
+if ssh_root "nft list table inet dxp4800_entry_probe" >/dev/null 2>&1; then
+    echo "FAIL: scenario 2b-switch — shadow/probe nft table exists (two-stage semantics violated)" >&2; exit 1
+fi
+# Ensure the default conntrack reply-tuple detector has a readable table
+# on the booted image (module load never masks a missing/unreadable file:
+# converge itself still fails loud if /proc/net/nf_conntrack is absent).
+ssh_root "modprobe nf_conntrack >/dev/null 2>&1 || true"
+BASE_2B_SWITCH="/tmp/scen2b-switch-receipts-before.log"
+capture_receipt_baseline "${BASE_2B_SWITCH}" || exit 1
+NEW_QSWITCH_DIGEST="8888$(printf '8%.0s' {1..60})"
+EDITED_YAML="$(ssh_root "cat /persist/user-persist/site.yaml" | python3 -c "import sys, yaml
+doc = yaml.safe_load(sys.stdin)
+for a in doc['apps']:
+    if a.get('name') == 'qswitch':
+        a['image'] = 'ghcr.io/chalharu/dxp4800-qswitch@sha256:${NEW_QSWITCH_DIGEST}'
+sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
+    || { echo "FAIL: scenario 2b-switch — cannot change qswitch digest" >&2; exit 1; }
+printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >/dev/null" \
+    || { echo "FAIL: scenario 2b-switch — cannot write qswitch digest change" >&2; exit 1; }
+wait_mutating_receipt "${BASE_2B_SWITCH}" 240 || exit 1
+NEW_QSWITCH_UNIT="$(app_unit qswitch)" || exit 1
+[[ "${NEW_QSWITCH_UNIT}" != "${QSWITCH_UNIT}" ]] \
+    || { echo "FAIL: scenario 2b-switch — digest change reused the old unit ${QSWITCH_UNIT}" >&2; exit 1; }
+NEW_QSWITCH_QUADLET="/persist/system-persist/current/quadlets/${NEW_QSWITCH_UNIT%.service}.container"
+NEW_QSWITCH_IP="$(ssh_root "sed -n 's/^Network=dxp4800-net:ip=//p' ${NEW_QSWITCH_QUADLET}" 2>/dev/null | head -n 1 | tr -d '\r\n')"
+[[ -n "${NEW_QSWITCH_IP}" && "${NEW_QSWITCH_IP}" != "${QSWITCH_IP}" ]] \
+    || { echo "FAIL: scenario 2b-switch — new generation IP did not change (${QSWITCH_IP} -> ${NEW_QSWITCH_IP})" >&2; exit 1; }
+ssh_root "systemctl is-active --quiet ${NEW_QSWITCH_UNIT}" \
+    || { echo "FAIL: scenario 2b-switch — new qswitch unit not active after switch" >&2; exit 1; }
+if ssh_root "systemctl is-active --quiet ${QSWITCH_UNIT}" 2>/dev/null; then
+    echo "FAIL: scenario 2b-switch — old qswitch unit still active after switch/drain" >&2; exit 1
+fi
+ssh_root "cat /persist/system-persist/current/apps-manifest.json" > /tmp/scen2b-manifest.json 2>/dev/null \
+    || { echo "FAIL: scenario 2b-switch — generation apps-manifest unreadable" >&2; exit 1; }
+grep -q "${NEW_QSWITCH_UNIT%.service}.container" /tmp/scen2b-manifest.json \
+    || { echo "FAIL: scenario 2b-switch — new qswitch quadlet missing from apps-manifest" >&2; cat /tmp/scen2b-manifest.json >&2; exit 1; }
+if grep -q "${QSWITCH_UNIT%.service}.container" /tmp/scen2b-manifest.json; then
+    echo "FAIL: scenario 2b-switch — old qswitch quadlet still in apps-manifest" >&2; exit 1
+fi
+ssh_root "nft list table inet dxp4800_entry" > /tmp/scen2b-nft2.log 2>/dev/null \
+    || { echo "FAIL: scenario 2b-switch — entry nft table unreadable after switch" >&2; exit 1; }
+grep -Eq "dnat (ip )?to ${NEW_QSWITCH_IP}:" /tmp/scen2b-nft2.log \
+    || { echo "FAIL: scenario 2b-switch — committed DNAT does not target new IP ${NEW_QSWITCH_IP}" >&2; cat /tmp/scen2b-nft2.log >&2; exit 1; }
+if grep -Eq "dnat (ip )?to ${QSWITCH_IP}:" /tmp/scen2b-nft2.log; then
+    echo "FAIL: scenario 2b-switch — committed DNAT still targets old IP ${QSWITCH_IP}" >&2; exit 1
+fi
+guest_receipts | BEFORE_FILE="${BASE_2B_SWITCH}" python3 -c "import os, sys, json
+objs = {}; cur = None
+for line in sys.stdin:
+    if line.startswith('== '):
+        cur = line[3:].strip(); objs[cur] = []
+    elif cur is not None:
+        objs[cur].append(line)
+objs = {p: json.loads(''.join(b)) for p, b in objs.items() if ''.join(b).strip()}
+before = set(l.strip() for l in open(os.environ['BEFORE_FILE'], encoding='utf-8') if l.strip())
+rows = [(os.path.basename(f), d) for f, d in objs.items() if os.path.basename(f) not in before and 'unit-failed' not in f and 'switch_traces' in d]
+assert rows, 'no NEW switch receipt with switch_traces beyond baseline'
+_, d = sorted(rows)[-1]
+ev = [(t.get('app'), t.get('event')) for t in d.get('switch_traces', []) if t.get('event')]
+assert ('qswitch', 'StartNew') in ev, ev
+assert ('qswitch', 'DirectProbe') in ev, ev
+assert any(e == 'CommitDnat' for _, e in ev), ev
+assert ('qswitch', 'EntryProbe') in ev, ev
+assert any(e == 'LastGoodFlip' for _, e in ev), ev
+order = [e for _, e in ev]
+def idx(name): return order.index(name)
+assert idx('StartNew') < idx('DirectProbe') < idx('CommitDnat') < idx('EntryProbe') < idx('LastGoodFlip'), order
+print('switch readback receipt OK:', d.get('changed', [])[:3])" \
+    || { echo "FAIL: scenario 2b-switch — switch transition readback receipt missing/wrong order" >&2; exit 1; }
+echo "PASS: scenario 2b-switch — two-stage direct probe/commit/entry/last-good readback + old stop on real image"
+QSWITCH_UNIT="${NEW_QSWITCH_UNIT}"
+QSWITCH_QUADLET="${NEW_QSWITCH_QUADLET}"
 # PM-6: state loss must still stop a disabled long-running app. Disable
 # iscsi, wipe apps.json again: discovery finds the LIVE unit and stops it.
 # (rm before the edit, as above: no rm/startup race.)
@@ -981,15 +1218,18 @@ ssh_root "rm -f /persist/dxp4800-converge/apps.json"
 EDITED_YAML="$(ssh_root "cat /persist/user-persist/site.yaml" | python3 -c "import sys, yaml
 doc = yaml.safe_load(sys.stdin)
 for a in doc['apps']:
-    if a.get('name') == 'iscsi':
+    if a.get('name') in ('iscsi', 'qswitch'):
         a['enabled'] = False
 sys.stdout.write(yaml.safe_dump(doc, sort_keys=False))")" \
     || { echo "FAIL: scenario 2b — cannot disable iscsi" >&2; exit 1; }
 printf '%s\n' "${EDITED_YAML}" | ssh_root "tee /persist/user-persist/site.yaml >/dev/null" \
     || { echo "FAIL: scenario 2b — cannot disable iscsi" >&2; exit 1; }
 wait_mutating_receipt "${BASE_2B_DISABLE}" 180 || exit 1
-if ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" 2>/dev/null; then
+if ssh_root "systemctl is-active --quiet ${ISCSI_UNIT}" 2>/dev/null; then
     echo "FAIL: scenario 2b (PM-6) — disabled iscsi still active after state loss" >&2; exit 1
+fi
+if ssh_root "systemctl is-active --quiet ${QSWITCH_UNIT}" 2>/dev/null; then
+    echo "FAIL: scenario 2b (PM-6) — disabled qswitch still active after state loss" >&2; exit 1
 fi
 echo "PASS: scenario 2b (PM-6) — state loss still stops the disabled app"
 
@@ -1135,18 +1375,18 @@ for f in fs:
     d = objs[f]
     n = str(d.get('notify', ''))
     assert d.get('kind') == 'unit-failure', d
-    assert n in ('notify sent', 'notify queued (outbox owns redelivery)'), n
+    assert n in ('notify sent', 'notify queued (outbox owns redelivery)', 'notify queued (durable ack)'), n
     print('ONFAILURE-WIRED:', os.path.basename(f), n)" >&2
 (( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 )) \
     || { echo "FAIL: scenario 7 (PB-6) — unit-failed receipt lacks the notify arrival record" >&2; exit 1; }
-# Arrival, not wiring: the onfailure mail must sit in the notify outbox
-# (exit 1 = queued, outbox owns redelivery). A receipt string alone also
+# Arrival, not wiring: the onfailure mail must sit in the notify spool
+# (durable ack; legacy exit 1 also queued). A receipt string alone also
 # passes when the sender was skipped or died pre-enqueue. Capture-then-grep
 # (never `ssh ... | grep -q`: grep -q quitting early kills the producer
 # with SIGPIPE under pipefail — see SC2337).
-ONFAILURE_OUTBOX="$(ssh_root "grep -rlF 'converge start failed/refused' /persist/dxp4800-notify/outbox/ || true")"
+ONFAILURE_OUTBOX="$(ssh_root "grep -rlF 'converge start failed/refused' /persist/dxp4800-notify/spool/ || true")"
 grep -q . <<< "${ONFAILURE_OUTBOX}" \
-    || { echo "FAIL: scenario 7 (PB-6) — onfailure mail never reached the outbox" >&2; exit 1; }
+    || { echo "FAIL: scenario 7 (PB-6) — onfailure mail never reached the notify spool" >&2; exit 1; }
 echo "PASS: scenario 7 (PB-6) — refused starts recorded + notified via OnFailure"
 ssh_root "systemctl reset-failed dxp4800-site-converge.service dxp4800-site-converge.path" || true
 ssh_root "systemctl restart dxp4800-site-converge.path" \
@@ -1187,7 +1427,7 @@ for f in fs:
 while IFS= read -r _rcpt; do
     [[ -n "${_rcpt}" ]] || continue
     SUCCESS_STAMP="${_rcpt%.json}"; SUCCESS_STAMP="${SUCCESS_STAMP#converge-}"
-    if ssh_root "grep -rlF 'dxp4800 converge ${SUCCESS_STAMP}' /persist/dxp4800-notify/outbox/ 2>/dev/null" >/tmp/scen7-success-outbox.log 2>/dev/null; then
+    if ssh_root "grep -rlF 'dxp4800 converge ${SUCCESS_STAMP}' /persist/dxp4800-notify/spool/ 2>/dev/null" >/tmp/scen7-success-outbox.log 2>/dev/null; then
         echo "FAIL: scenario 7 (item-6) — success convergence enqueued a mail (${_rcpt})" >&2
         cat /tmp/scen7-success-outbox.log >&2 || true
         exit 1
@@ -1248,7 +1488,7 @@ ssh_root "/usr/libexec/dxp4800/site-converge" \
 ssh_root "systemctl start dxp4800-site-converge.path" \
     || { echo "FAIL: scenario 4 — cannot restart the path unit" >&2; exit 1; }
 wait_mutating_receipt "${BASE_SCEN4_REENABLE}" 180 || exit 1
-ssh_root "systemctl is-active dxp4800-app-iscsi.service >/dev/null" \
+ssh_root "systemctl is-active ${ISCSI_UNIT} >/dev/null" \
     || { echo "FAIL: scenario 4 — iscsi not active before the reboot (triage:)" >&2;
          guest_receipts | BEFORE_FILE="${BASE_SCEN4_REENABLE}" python3 -c "import os, sys, json
 objs = {}
@@ -1269,7 +1509,7 @@ for f in fs:
     print(' refused:', d.get('refused'))
     print(' notes:', d.get('notes'))
     print(' base_action:', d.get('base_action'), 'changed:', d.get('changed'), 'pull:', d.get('apps_pulled'), 'start:', d.get('apps_start'))" >&2 || true;
-         ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true;
+         ssh_root "systemctl status ${ISCSI_UNIT} --no-pager" >&2 || true;
          ssh_root "journalctl -u dxp4800-site-converge.service --no-pager -n 30" >&2 || true;
          ssh_root "ls -la /persist/system-persist/current/quadlets/ 2>&1" >&2 || true;
          exit 1; }
@@ -1332,17 +1572,17 @@ ssh_root "systemctl is-active dxp4800-smart-collect.timer >/dev/null" \
 # would mask a queued-start regression (alpha.14 §4), so its absence is
 # the assert: failure is loud, never repaired by hand.
 POLL_BY=$((SECONDS + 180))
-while ! ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" 2>/dev/null; do
+while ! ssh_root "systemctl is-active --quiet ${ISCSI_UNIT}" 2>/dev/null; do
     if (( SECONDS >= POLL_BY )); then break; fi
     sleep 5
 done
-ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" \
+ssh_root "systemctl is-active --quiet ${ISCSI_UNIT}" \
     || { echo "FAIL: scenario 4 (PB-1) — replayed iscsi not active after reboot (queued start regressed?)" >&2;
-         ssh_root "systemctl status dxp4800-app-iscsi.service --no-pager" >&2 || true;
+         ssh_root "systemctl status ${ISCSI_UNIT} --no-pager" >&2 || true;
          ssh_root "journalctl -u dxp4800-early-config.service --no-pager -n 20" >&2 || true;
          exit 1; }
 echo "PASS: scenario 4 (PB-1) — resident app live after reboot (queued start, zero hand runs)"
-[[ "$(ssh_root "systemctl is-enabled dxp4800-app-iscsi.service" || true)" == *"generated"* ]] \
+[[ "$(ssh_root "systemctl is-enabled ${ISCSI_UNIT}" || true)" == *"generated"* ]] \
     || { echo "FAIL: scenario 4 (PB-1) — resident iscsi not generator-enabled after reboot" >&2; exit 1; }
 # FragmentPath proves the loaded timer comes from the /run replay (the boot
 # generator + early-config), not from a stale slot file. Capture-then-grep
@@ -1543,7 +1783,7 @@ TZ_NOW="$(ssh_root "timedatectl show -p Timezone --value" || true)"
 [[ "${TZ_NOW}" == "Asia/Tokyo" ]] \
     || { echo "FAIL: scenario 8 — timedatectl reports '${TZ_NOW}' after heal, want Asia/Tokyo" >&2; exit 1; }
 echo "PASS: scenario 8 — timedatectl reports Asia/Tokyo after boot-time heal (generation symlink, no base redeploy)"
-ssh_root "systemctl is-active --quiet dxp4800-app-iscsi.service" \
+ssh_root "systemctl is-active --quiet ${ISCSI_UNIT}" \
     || { echo "FAIL: scenario 8 — resident iscsi not revived by the heal" >&2; exit 1; }
 echo "PASS: scenario 8 — first boot from a placed declaration converges generations, network (phase-0), timers + pull (no serial operation)"
 

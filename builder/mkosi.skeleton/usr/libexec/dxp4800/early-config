@@ -7,6 +7,9 @@ JSON_BIN="${DXP4800_JSON_BIN:-/usr/libexec/dxp4800/dxp4800-json}"
 #
 # Layout contract (written by the converger, read here):
 #   <system-persist>/current -> gen-NNN/  (or last-good when current dangles)
+#   early-config --generation-dir <gen>  transition replay: materialize /run
+#     from the candidate generation before current flips; never replay unit
+#     links or queue app starts (converger phase_three/lifecycle owns them).
 #   gen/network/*.network      -> /run/systemd/network/
 #   gen/hostname               -> transient hostname
 #   `gen/timezone`               -> /etc/localtime direct symlink
@@ -23,6 +26,7 @@ JSON_BIN="${DXP4800_JSON_BIN:-/usr/libexec/dxp4800/dxp4800-json}"
 #   gen/modprobe/*.conf        -> /run/modprobe.d/ (modprobe native path)
 #   gen/services/*.env         -> /run/dxp4800/services/ (service params)
 #   gen/secrets/*.env (0600)   -> /run/dxp4800/secrets/ (service secrets)
+#   gen/notify/*.json         -> /run/dxp4800/notify/ (queue routing/uid map)
 #   gen/samba/*.conf           -> /run/dxp4800/samba/ (share include; the AD
 #     smb.conf itself is provisioned into the DC state volume, not here)
 #   gen/timers/*, gen/quadlets/*, gen/services/*.boot-want -> linked by the
@@ -60,6 +64,7 @@ if [[ "${DXP4800_ALLOW_ENV:-}" == "1" ]]; then
     HOSTNAME_BIN="${DXP4800_HOSTNAME_BIN:-hostname}"
     ETC_OVERRIDE="${DXP4800_ETC_LOCALTIME:-}"
     MOUNTS_FILE="${DXP4800_PROC_MOUNTS:-/proc/mounts}"
+    NOTIFY_DEFAULTS="${DXP4800_NOTIFY_DEFAULTS:-/usr/share/dxp4800/notify-defaults}"
 else
     SYS_PERSIST="/persist/system-persist"
     PERSIST="/persist"
@@ -68,6 +73,73 @@ else
     HOSTNAME_BIN="hostname"
     ETC_OVERRIDE=""
     MOUNTS_FILE="/proc/mounts"
+    NOTIFY_DEFAULTS="/usr/share/dxp4800/notify-defaults"
+fi
+
+# CLI parsing happens before any host mutation. --generation-dir selects an
+# explicit candidate generation; --stage-dir makes the transition replay
+# stage-only (materialize runtime files under that candidate root and exit
+# without touching /run, hostname, timezone, persist perms, gate log, or
+# systemd links). --materialize-network applies only the generation's
+# /run/systemd/network declaration (needed before probes/pulls) without
+# touching hostname/timezone/persist/gate/runtime secrets or unit links;
+# converge restores it from current on failure/rollback. --materialize-
+# production materializes production /run from current for converge
+# promotion/rollback and SKIPS the boot-only PB-1 replay/unit queue (converge
+# owns generator + daemon-reload there; running PB-1's synchronous
+# daemon-reload from inside the converge service deadlocks at boot).
+# Boot-time calls pass none of these and resolve current/last-good.
+GEN_OVERRIDE=""
+STAGE_ROOT=""
+MATERIALIZE_ONLY=0
+NETWORK_ONLY=0
+_early_args=("$@")
+_early_i=0
+while (( _early_i < ${#_early_args[@]} )); do
+    _early_arg="${_early_args[${_early_i}]}"
+    case "${_early_arg}" in
+        --generation-dir)
+            _early_i=$((_early_i + 1))
+            GEN_OVERRIDE="${_early_args[${_early_i}]:-}"
+            ;;
+        --stage-dir)
+            _early_i=$((_early_i + 1))
+            STAGE_ROOT="${_early_args[${_early_i}]:-}"
+            ;;
+        --materialize-production)
+            MATERIALIZE_ONLY=1
+            ;;
+        --materialize-network)
+            NETWORK_ONLY=1
+            ;;
+        *) ;;
+    esac
+    _early_i=$((_early_i + 1))
+done
+# Transition replay is stage-only by contract: refuse an explicit
+# --generation-dir without --stage-dir BEFORE any host mutation (hostname,
+# timezone, /run copies, persist chmod, slot heal, gate log). Promotion and
+# recovery call early-config with --materialize-production and resolve
+# current normally.
+if [[ "${MATERIALIZE_ONLY}" == "1" && ( -n "${GEN_OVERRIDE}" || -n "${STAGE_ROOT}" ) ]]; then
+    echo "dxp4800-early-config: FAILED --materialize-production cannot be combined with --generation-dir/--stage-dir" >&2
+    exit 1
+fi
+if [[ "${NETWORK_ONLY}" == "1" && ( "${MATERIALIZE_ONLY}" == "1" || -n "${STAGE_ROOT}" ) ]]; then
+    echo "dxp4800-early-config: FAILED --materialize-network cannot be combined with --stage-dir/--materialize-production" >&2
+    exit 1
+fi
+if [[ "${NETWORK_ONLY}" == "1" && -z "${GEN_OVERRIDE}" ]]; then
+    echo "dxp4800-early-config: FAILED --materialize-network requires --generation-dir" >&2
+    exit 1
+fi
+if [[ -n "${GEN_OVERRIDE}" && -z "${STAGE_ROOT}" && "${NETWORK_ONLY}" != "1" ]]; then
+    echo "dxp4800-early-config: FAILED --generation-dir requires --stage-dir (transition replay is stage-only)" >&2
+    exit 1
+fi
+if [[ -n "${STAGE_ROOT}" && -z "${GEN_OVERRIDE}" ]]; then
+    echo "dxp4800-early-config: FAILED --stage-dir requires --generation-dir" >&2
+    exit 1
 fi
 
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
@@ -88,16 +160,18 @@ COPY_FAILS=0
 # between creation and the next boot.)
 _persist_failed=0
 _persist_detail=""
-for _pdir in "${SYS_PERSIST}" "${PERSIST}/user-persist"; do
-    if [[ -d "${_pdir}" ]]; then
-        if ! chmod 700 "${_pdir}" 2>/dev/null; then
-            _persist_failed=1
-            _persist_detail="cannot restrict ${_pdir} to 0700"
-            echo "dxp4800-early-config: FAILED ${_persist_detail}"
-            echo "dxp4800-early-config: FAILED ${_persist_detail}" > /dev/console 2>/dev/null || true
+if [[ -z "${STAGE_ROOT}" ]]; then
+    for _pdir in "${SYS_PERSIST}" "${PERSIST}/user-persist"; do
+        if [[ -d "${_pdir}" ]]; then
+            if ! chmod 700 "${_pdir}" 2>/dev/null; then
+                _persist_failed=1
+                _persist_detail="cannot restrict ${_pdir} to 0700"
+                echo "dxp4800-early-config: FAILED ${_persist_detail}"
+                echo "dxp4800-early-config: FAILED ${_persist_detail}" > /dev/console 2>/dev/null || true
+            fi
         fi
-    fi
-done
+    done
+fi
 # Item-3: 1 while a slot ro-flag heal is failing keeps the final gate
 # record degraded (gate-visible). Set in the TZ heal block below.
 _heal_failed=0
@@ -143,20 +217,131 @@ gen_json_valid() { # $1 = candidate dir: generation.json exists, non-empty, pars
     [[ -f "${_gf}" && -s "${_gf}" ]] || return 1
     "${JSON_BIN}" validate-object "${_gf}" 2>/dev/null
 }
-for link in current last-good; do
-    if [[ -L "${SYS_PERSIST}/${link}" ]]; then
-        target="$(readlink "${SYS_PERSIST}/${link}" 2>/dev/null || true)"
-        case "${target}" in
-            /*) candidate="${target}" ;;
-            *) candidate="${SYS_PERSIST}/${target}" ;;
-        esac
-        if gen_json_valid "${candidate}"; then
-            GEN_DIR="${candidate}"
-            GEN_NAME="$(basename "${candidate}")"
-            break
+# Transition-time override: converge stages the new candidate generation
+# under a candidate root BEFORE flipping current (the flip happens only
+# after entry probes succeed); boot-time calls carry no override and
+# resolve links. Explicit CLI argument only: production environment never
+# redirects paths.
+if [[ -n "${GEN_OVERRIDE}" ]] && gen_json_valid "${GEN_OVERRIDE}"; then
+    GEN_DIR="${GEN_OVERRIDE}"
+    GEN_NAME="$(basename "${GEN_DIR}")"
+fi
+if [[ -z "${GEN_DIR}" ]]; then
+    for link in current last-good; do
+        if [[ -L "${SYS_PERSIST}/${link}" ]]; then
+            target="$(readlink "${SYS_PERSIST}/${link}" 2>/dev/null || true)"
+            case "${target}" in
+                /*) candidate="${target}" ;;
+                *) candidate="${SYS_PERSIST}/${target}" ;;
+            esac
+            if gen_json_valid "${candidate}"; then
+                GEN_DIR="${candidate}"
+                GEN_NAME="$(basename "${candidate}")"
+                break
+            fi
+        fi
+    done
+fi
+
+# Stage-only transition mode: materialize the candidate generation's
+# runtime files under STAGE_ROOT (layout mirrors RUN) and stop before any
+# production surface or host state is touched. Nothing is copied to /run,
+# no hostname/timezone/slot/persist/gate action runs, and no unit links are
+# staged here (phase_three stages only candidate quadlets in the candidate
+# root). On success/failure converge explicitly promotes or restores /run.
+if [[ -n "${STAGE_ROOT}" ]]; then
+    if [[ -z "${GEN_DIR}" ]]; then
+        echo "dxp4800-early-config: FAILED stage-only replay requires a valid --generation-dir" >&2
+        exit 1
+    fi
+    mkdir -p "${STAGE_ROOT}/dxp4800/keys" "${STAGE_ROOT}/dxp4800/services"         "${STAGE_ROOT}/dxp4800/samba" "${STAGE_ROOT}/dxp4800/notify"         "${STAGE_ROOT}/dxp4800/advertise" "${STAGE_ROOT}/dxp4800/secrets"         "${STAGE_ROOT}/systemd/network" "${STAGE_ROOT}/userdb"         "${STAGE_ROOT}/modprobe.d" 2>/dev/null || true
+    if compgen -G "${GEN_DIR}/network/*.network" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/network/*.network "${STAGE_ROOT}/systemd/network/"
+    fi
+    if compgen -G "${GEN_DIR}/userdb/*.user" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/userdb/*.user "${STAGE_ROOT}/userdb/"
+        if compgen -G "${GEN_DIR}/userdb/*.group" > /dev/null; then
+            cp_track -f "${GEN_DIR}"/userdb/*.group "${STAGE_ROOT}/userdb/"
         fi
     fi
-done
+    if compgen -G "${GEN_DIR}/keys/*" > /dev/null; then
+        if ! cp -fp "${GEN_DIR}"/keys/* "${STAGE_ROOT}/dxp4800/keys/" 2>/dev/null; then
+            cp_track -f "${GEN_DIR}"/keys/* "${STAGE_ROOT}/dxp4800/keys/"
+        fi
+    fi
+    if [[ -f "${GEN_DIR}/gate/zfs-pools.conf" ]]; then
+        cp_track -f "${GEN_DIR}/gate/zfs-pools.conf" "${STAGE_ROOT}/dxp4800/zfs-pools.conf"
+    fi
+    if [[ -f "${GEN_DIR}/datasets" ]]; then
+        cp_track -f "${GEN_DIR}/datasets" "${STAGE_ROOT}/dxp4800/datasets"
+    fi
+    if [[ -f "${GEN_DIR}/mountpoints" ]]; then
+        cp_track -f "${GEN_DIR}/mountpoints" "${STAGE_ROOT}/dxp4800/mountpoints"
+    fi
+    if [[ -f "${GEN_DIR}/defaults/dxp4800-zram" ]]; then
+        cp_track -f "${GEN_DIR}/defaults/dxp4800-zram" "${STAGE_ROOT}/dxp4800/dxp4800-zram"
+    fi
+    if compgen -G "${GEN_DIR}/modprobe/*.conf" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/modprobe/*.conf "${STAGE_ROOT}/modprobe.d/"
+    fi
+    if [[ -f "${GEN_DIR}/nftables/dxp4800-entry.nft" ]]; then
+        cp_track -f "${GEN_DIR}/nftables/dxp4800-entry.nft" "${STAGE_ROOT}/dxp4800/entry.nft"
+    fi
+    if [[ -f "${GEN_DIR}/deadman/healthchecks-url" ]]; then
+        cp_track -f "${GEN_DIR}/deadman/healthchecks-url" "${STAGE_ROOT}/dxp4800/healthchecks-url"
+    fi
+    if [[ -d "${GEN_DIR}/advertise" ]]; then
+        cp_track -a "${GEN_DIR}/advertise/." "${STAGE_ROOT}/dxp4800/advertise/" 2>/dev/null || true
+    fi
+    if compgen -G "${GEN_DIR}/notify/*.json" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/notify/*.json "${STAGE_ROOT}/dxp4800/notify/"
+    fi
+    if compgen -G "${GEN_DIR}/samba/*" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/samba/* "${STAGE_ROOT}/dxp4800/samba/"
+    fi
+    if compgen -G "${GEN_DIR}/services/*.env" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/services/*.env "${STAGE_ROOT}/dxp4800/services/"
+    fi
+    if compgen -G "${GEN_DIR}/secrets/*.env" > /dev/null; then
+        if ! cp -fp "${GEN_DIR}"/secrets/*.env "${STAGE_ROOT}/dxp4800/secrets/" 2>/dev/null; then
+            cp_track -f "${GEN_DIR}"/secrets/*.env "${STAGE_ROOT}/dxp4800/secrets/"
+        fi
+        chmod 600 "${STAGE_ROOT}"/dxp4800/secrets/*.env 2>/dev/null || true
+    fi
+    chmod 600 "${STAGE_ROOT}"/dxp4800/keys/* 2>/dev/null || true
+    if [[ "${COPY_FAILS}" -gt 0 ]]; then
+        echo "dxp4800-early-config: FAILED staged generation ${GEN_NAME} had ${COPY_FAILS} copy failure(s)" >&2
+        exit 1
+    fi
+    echo "dxp4800-early-config: staged generation ${GEN_NAME} into ${STAGE_ROOT}"
+    exit 0
+fi
+
+# Network-only early apply: probes/pulls need the declared network live
+# before the candidate is probed/promoted. This touches ONLY
+# /run/systemd/network/10-site-*.network; hostname/timezone/persist/gate/
+# secrets/unit links stay untouched, and converge restores current's
+# network on failure/rollback.
+if [[ "${NETWORK_ONLY}" == "1" ]]; then
+    if [[ -z "${GEN_DIR}" ]]; then
+        echo "dxp4800-early-config: FAILED --materialize-network requires a valid --generation-dir" >&2
+        exit 1
+    fi
+    mkdir -p "${RUN}/systemd/network" 2>/dev/null || {
+        echo "dxp4800-early-config: FAILED cannot create ${RUN}/systemd/network" >&2
+        exit 1
+    }
+    rm -f "${RUN}"/systemd/network/10-site-*.network 2>/dev/null || true
+    if compgen -G "${GEN_DIR}/network/*.network" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/network/*.network "${RUN}/systemd/network/"
+    fi
+    if [[ "${COPY_FAILS}" -gt 0 ]]; then
+        echo "dxp4800-early-config: FAILED network materialization had ${COPY_FAILS} copy failure(s)" >&2
+        exit 1
+    fi
+    echo "dxp4800-early-config: materialized network generation ${GEN_NAME}"
+    exit 0
+fi
 
 # Flag self-heal, ALWAYS-ON (review 5): the ro flag is independent of
 # the timezone state — a cleared flag (power cut inside a toggle
@@ -333,18 +518,34 @@ else
     fi
 fi
 
+# Queue defaults for the degraded/early window: notify-core/notify-enqueue
+# must be able to durably spool the degraded-boot and converge-failure
+# notices even when no generation exists to provide /run/dxp4800/notify.
+# The generation's notify/*.json files overwrite these below on a healthy
+# boot; the image ships these defaults so missing files are a build bug
+# (cp_track counts it -> degraded/loud), never a silent fail-open.
+mkdir -p "${RUN}/dxp4800/notify" 2>/dev/null || COPY_FAILS=$((COPY_FAILS + 1))
+for _nf in config.json routing.json uid-sources.json; do
+    if [[ ! -e "${RUN}/dxp4800/notify/${_nf}" ]]; then
+        cp_track -f "${NOTIFY_DEFAULTS}/${_nf}" "${RUN}/dxp4800/notify/${_nf}" 2>/dev/null || true
+    fi
+done
+
 if [[ -z "${GEN_DIR}" ]]; then
+    # No generation: image-default networking must not inherit a stale
+    # declared site network left by a failed first-deploy/converge.
+    rm -f "${RUN}"/systemd/network/10-site-*.network 2>/dev/null || true
     if [[ "${_heal_failed}" == "1" ]]; then
         record_event true "no usable system-persist generation; image defaults active (slot ro flag restore FAILED — root left writable)"
     else
         record_event true "no usable system-persist generation; image defaults active"
     fi
-    # PB-6 degraded-notify enabler: gate-watch mails this degraded story
-    # through notify-send, which needs the decrypted notify.env — but no
-    # generation exists to provide it. Decrypt the envelope directly here
-    # (best effort, never fatal): without this the degraded mail could
-    # never even be queued (the sender dies pre-enqueue with exit 2 and
-    # the gate cursor never advances). Secrets land 0600 in tmpfs /run,
+    # PB-6 degraded-notify enabler: gate-watch queues this degraded story
+    # through notify-enqueue/channel plugins, which need the per-channel
+    # decrypted env files — but no generation exists to provide them.
+    # Decrypt the envelope directly here (best effort, never fatal):
+    # without this the degraded mail could never be delivered and the
+    # gate cursor would never advance. Secrets land 0600 in tmpfs /run,
     # same handling as the generated path.
     # sops lookup mirrors rust/dxp4800-site generate.rs (bundled-first supply
     # chain, alpha.14 §2): the image ships /usr/bin/sops (pinned upstream
@@ -371,12 +572,25 @@ if [[ -z "${GEN_DIR}" ]]; then
                     SOPS_AGE_KEY_FILE="${PERSIST}/user-persist/secrets/age-key.txt" \
                     "${sops_bin}" --output-type dotenv -d \
                     "${PERSIST}/user-persist/secrets/notify.sops.yaml" \
-                    > "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null; then
-                chmod 600 "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null || true
-                mv -f "${RUN}/dxp4800/secrets/notify.env.tmp" \
-                    "${RUN}/dxp4800/secrets/notify.env" 2>/dev/null || true
+                    > "${RUN}/dxp4800/secrets/notify-env.tmp" 2>/dev/null; then
+                # Split per-channel so no file carries both channels'
+                # secrets (channel plugins read only their own file).
+                : > "${RUN}/dxp4800/secrets/notify-gmail.env.tmp"
+                : > "${RUN}/dxp4800/secrets/notify-line.env.tmp"
+                while IFS= read -r _line || [[ -n "${_line}" ]]; do
+                    case "${_line}" in
+                        REPORT_EMAIL_*|GMAIL_*) printf '%s\n' "${_line}" >> "${RUN}/dxp4800/secrets/notify-gmail.env.tmp" ;;
+                        LINE_*) printf '%s\n' "${_line}" >> "${RUN}/dxp4800/secrets/notify-line.env.tmp" ;;
+                    esac
+                done < "${RUN}/dxp4800/secrets/notify-env.tmp"
+                rm -f "${RUN}/dxp4800/secrets/notify-env.tmp" 2>/dev/null || true
+                for ch in gmail line; do
+                    chmod 600 "${RUN}/dxp4800/secrets/notify-${ch}.env.tmp" 2>/dev/null || true
+                    mv -f "${RUN}/dxp4800/secrets/notify-${ch}.env.tmp" \
+                        "${RUN}/dxp4800/secrets/notify-${ch}.env" 2>/dev/null || true
+                done
             else
-                rm -f "${RUN}/dxp4800/secrets/notify.env.tmp" 2>/dev/null || true
+                rm -f "${RUN}/dxp4800/secrets/notify-env.tmp" 2>/dev/null || true
             fi
         fi
     fi
@@ -387,9 +601,10 @@ fi
 #     (runtime reads /run only; never system-persist directly)
 mkdir -p "${RUN}/systemd/network" "${RUN}/userdb" \
     "${RUN}/dxp4800/keys" "${RUN}/dxp4800/services" \
-    "${RUN}/dxp4800/samba" \
+    "${RUN}/dxp4800/samba" "${RUN}/dxp4800/notify" "${RUN}/dxp4800/advertise" \
     "${RUN}/dxp4800/secrets" "${RUN}/modprobe.d" 2>/dev/null || true
 
+rm -f "${RUN}"/systemd/network/10-site-*.network 2>/dev/null || true
 if compgen -G "${GEN_DIR}/network/*.network" > /dev/null; then
     cp_track -f "${GEN_DIR}"/network/*.network "${RUN}/systemd/network/"
 fi
@@ -775,6 +990,24 @@ if compgen -G "${GEN_DIR}/modprobe/*.conf" > /dev/null; then
     cp_track -f "${GEN_DIR}"/modprobe/*.conf "${RUN}/modprobe.d/"
 fi
 
+if [[ -f "${GEN_DIR}/nftables/dxp4800-entry.nft" ]]; then
+    cp_track -f "${GEN_DIR}/nftables/dxp4800-entry.nft" "${RUN}/dxp4800/entry.nft"
+    chmod 644 "${RUN}/dxp4800/entry.nft" 2>/dev/null || true
+fi
+if [[ -f "${GEN_DIR}/deadman/healthchecks-url" ]]; then
+    cp_track -f "${GEN_DIR}/deadman/healthchecks-url" "${RUN}/dxp4800/healthchecks-url"
+    chmod 644 "${RUN}/dxp4800/healthchecks-url" 2>/dev/null || true
+fi
+
+if [[ -d "${GEN_DIR}/advertise" ]]; then
+    cp_track -a "${GEN_DIR}/advertise/." "${RUN}/dxp4800/advertise/" 2>/dev/null || true
+fi
+
+if compgen -G "${GEN_DIR}/notify/*.json" > /dev/null; then
+    cp_track -f "${GEN_DIR}"/notify/*.json "${RUN}/dxp4800/notify/"
+    chmod 644 "${RUN}"/dxp4800/notify/*.json 2>/dev/null || true
+fi
+
 if compgen -G "${GEN_DIR}/samba/*" > /dev/null; then
     cp_track -f "${GEN_DIR}"/samba/* "${RUN}/dxp4800/samba/"
     chmod 644 "${RUN}"/dxp4800/samba/* 2>/dev/null || true
@@ -865,7 +1098,11 @@ fi
 # only genuinely new links reload, and only still-inactive timers are
 # started (timers.target pulls the rest; a late persist that missed the
 # target is covered by the explicit starts).
-if [[ -x /usr/lib/systemd/system-generators/dxp4800-site-generator ]]; then
+# Transition-time replay (--generation-dir from the converger) only
+# materializes /run files: phase_three runtime staging and the lifecycle
+# own unit links and app start/stop/probes, so do not queue app units
+# here (would bypass single-writer stop-old -> start-new ordering).
+if [[ "${MATERIALIZE_ONLY}" != "1" && -x /usr/lib/systemd/system-generators/dxp4800-site-generator ]]; then
     links_snapshot() {
         ls -la /run/systemd/system/timers.target.wants \
             /run/systemd/system/multi-user.target.wants \

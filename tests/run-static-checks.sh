@@ -26,11 +26,12 @@ if command -v shellcheck >/dev/null 2>&1; then
     if shellcheck -S warning builder/build.sh builder/mkosi.build \
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
-            tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh \
+            tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh tools/verify-ghcr-digests.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
             tools/tool-images/dxp4800-lego.sh tools/pebble/run-e2e.sh \
             tools/pebble/exec-dns.sh \
-            tools/tool-images/dxp4800-samba.sh tools/tool-images/dxp4800-kdc.sh \
+            tools/tool-images/dxp4800-samba.sh \
+            tools/tool-images/samba-converge-switch.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
@@ -40,7 +41,9 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
             tests/smart-collect-fixture.sh tests/gate-watch-fixture.sh \
             tests/dataset-gate-fixture.sh tests/emergency-reboot-fixture.sh \
+            tests/alpha16-review2-fixture.sh \
             builder/mkosi.skeleton/usr/libexec/dxp4800/firstboot \
+            builder/mkosi.skeleton/usr/libexec/dxp4800/boot-order-repair \
             builder/mkosi.skeleton/usr/libexec/dxp4800/boot-complete \
             builder/mkosi.skeleton/usr/libexec/dxp4800/autoreboot \
             builder/mkosi.skeleton/usr/libexec/dxp4800/zram-setup \
@@ -93,7 +96,7 @@ else
 fi
 # Every service implementation must be executable in the tree (the image
 # runs them by path; a missing +x only surfaces at boot).
-NONEXEC_SVC="$(find site-services builder/mkosi.skeleton/usr/libexec/dxp4800 builder/mkosi.skeleton/usr/lib/systemd/system-generators -type f -not -name '*.timer' -not -name '*.service' -not -name '*.path' -not -name '*.network' -not -name '*.defaults' -not -name '*.conf' -not -name '*.tmpl' -not -name '*.example' -not -perm -u+x -print || true)"
+NONEXEC_SVC="$(find site-services builder/mkosi.skeleton/usr/libexec/dxp4800 builder/mkosi.skeleton/usr/lib/systemd/system-generators -type f -not -name '*.timer' -not -name '*.service' -not -name '*.path' -not -name '*.network' -not -name '*.socket' -not -name '*.defaults' -not -name '*.conf' -not -name '*.tmpl' -not -name '*.example' -not -perm -u+x -print || true)"
 if [[ -z "${NONEXEC_SVC}" ]]; then
     ok "every service implementation is executable"
 else
@@ -167,6 +170,12 @@ if ./tests/emergency-reboot-fixture.sh >/tmp/emergency-reboot-fixture.log 2>&1; 
 else
     bad "emergency reboot terminal fixtures fail (see /tmp/emergency-reboot-fixture.log)"
     tail -n 10 /tmp/emergency-reboot-fixture.log || true
+fi
+if ./tests/alpha16-review2-fixture.sh >/tmp/alpha16-review2-fixture.log 2>&1; then
+    ok "alpha.16 review2 shell fixtures pass (BootOrder loud, LED split, channel guard)"
+else
+    bad "alpha.16 review2 shell fixtures fail (see /tmp/alpha16-review2-fixture.log)"
+    tail -n 15 /tmp/alpha16-review2-fixture.log || true
 fi
 # NOTE: no separate check for the service binaries: the fixture above
 # executes the built gate-watch/notify-send, so a broken binary fails
@@ -730,7 +739,7 @@ gate_make_base() { # $1 = buildroot: classified wall-clock + monotonic wall-cloc
         "${_br}/usr/lib/systemd/system"
     # Every static + fetch-default timer must be enabled (the gate
     # enforces the skeleton set); each carries a wall-clock schedule.
-    for _t in dxp4800-led.timer monthly-report.timer \
+    for _t in dxp4800-led.timer dxp4800-notify-deliver.timer dxp4800-site-converge-periodic.timer monthly-report.timer \
             zfs-snapshot-hourly.timer zfs-snapshot-daily.timer \
             zfs-snapshot-weekly.timer zfs-snapshot-monthly.timer \
             dxp4800-site-fetch.timer; do
@@ -1506,7 +1515,7 @@ fi
 
 echo "== review regression checks =="
 check_grep() { # <file> <pattern> <label>
-    if grep -qE "$2" "$1"; then
+    if grep -qE -- "$2" "$1"; then
         ok "$3"
     else
         bad "$3"
@@ -1531,7 +1540,7 @@ def has(path, *needles):
     text = open(path).read()
     return all(n in text for n in needles)
 problems = []
-for app in ["iscsi", "samba", "kdc", "smart", "borg", "ldap", "heimdal", "lego"]:
+for app in ["iscsi", "samba", "smart", "borg", "ldap", "heimdal", "lego", "discovery", "notify-gmail", "notify-line"]:
     declared = caps(app)
     if declared is None:
         problems.append(f"{app}: no capabilities_max")
@@ -1547,8 +1556,6 @@ for app in ["iscsi", "samba", "kdc", "smart", "borg", "ldap", "heimdal", "lego"]
                 problems.append(f"samba pod smoke lacks --cap-add {c}")
         if "--cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add NET_ADMIN" not in open("tools/build-tool-images.sh").read():
             problems.append("samba smoke lacks the production drop-all set")
-    if app == "kdc" and not has("tools/build-tool-images.sh", "--cap-drop ALL --cap-add NET_BIND_SERVICE"):
-        problems.append("kdc smoke caps != declaration")
     if app in ("ldap", "heimdal"):
         if declared != ["NET_BIND_SERVICE"]:
             problems.append(f"{app} declaration drift (want [NET_BIND_SERVICE], got {declared})")
@@ -1573,43 +1580,50 @@ for app in ["iscsi", "samba", "kdc", "smart", "borg", "ldap", "heimdal", "lego"]
             problems.append("lego has no smoke entry in the build script")
         if "--cap-add" in open("tools/tool-images/dxp4800-lego.Containerfile").read().split("USER 1736")[0]:
             problems.append("lego Containerfile grants caps despite an empty declaration")
+    if app in ("notify-gmail", "notify-line"):
+        if declared != []:
+            problems.append(f"{app} declaration drift (want empty, got {declared})")
+        if not has("tools/build-tool-images.sh", app):
+            problems.append(f"{app} has no smoke entry in the build script")
+        if "--cap-add" in open(f"tools/tool-images/dxp4800-{app}.Containerfile").read():
+            problems.append(f"{app} Containerfile grants caps despite an empty declaration")
 if problems:
     print("cap drift:", "; ".join(problems))
     sys.exit(1)
-print("production caps match declarations (iscsi/samba/kdc/smart/borg/ldap/heimdal/lego)")
+print("production caps match declarations (all built apps incl notify channels)")
 PYEOF
 then
     ok "production cap sets match declarations (review4 item-5)"
 else
     bad "production cap sets drift from declarations (review4 item-5)"
 fi
-echo "== kdc dedicated uid + capsh isolation (review5 item-4) =="
-# The KDC runs as the dedicated uid 1733 (non-root) with NET_BIND_SERVICE
+echo "== heimdal dedicated uid + capsh isolation (review5 item-4) =="
+# The Heimdal KDC runs as the dedicated uid 1735 (non-root) with NET_BIND_SERVICE
 # only. Pin the declaration, the image USER, and the exact cap set, then
 # execute the capsh isolation: the same privileged bind is denied without
 # the cap and allowed with it (never a comment-only claim).
-if grep -qE '^user: 1733$' tools/tool-images/dxp4800-kdc.app.yaml; then
-    ok "kdc declaration runs as the dedicated uid 1733 (non-root)"
+if grep -qE '^user: 1735$' tools/tool-images/dxp4800-heimdal.app.yaml; then
+    ok "heimdal declaration runs as the dedicated uid 1735 (non-root)"
 else
-    bad "kdc declaration user is not the dedicated 1733"
+    bad "heimdal declaration user is not the dedicated 1735"
 fi
-if grep -qE '^\s*\[NET_BIND_SERVICE\]\s*$|capabilities_max: \[NET_BIND_SERVICE\]' tools/tool-images/dxp4800-kdc.app.yaml; then
-    ok "kdc declaration grants only NET_BIND_SERVICE"
+if grep -qE '^\s*\[NET_BIND_SERVICE\]\s*$|capabilities_max: \[NET_BIND_SERVICE\]' tools/tool-images/dxp4800-heimdal.app.yaml; then
+    ok "heimdal declaration grants only NET_BIND_SERVICE"
 else
-    bad "kdc declaration capabilities_max drift (want [NET_BIND_SERVICE] only)"
+    bad "heimdal declaration capabilities_max drift (want [NET_BIND_SERVICE] only)"
 fi
-if grep -qE '^USER 1733$' tools/tool-images/dxp4800-kdc.Containerfile; then
-    ok "kdc image runs as USER 1733 (non-root)"
+if grep -qE '^USER 1735$' tools/tool-images/dxp4800-heimdal.Containerfile; then
+    ok "heimdal image runs as USER 1735 (non-root)"
 else
-    bad "kdc Containerfile USER is not 1733"
+    bad "heimdal Containerfile USER is not 1735"
 fi
-if grep -qE 'useradd.*-u 1733' tools/tool-images/dxp4800-kdc.Containerfile; then
-    ok "kdc image creates the dedicated uid 1733"
+if grep -qE 'useradd.*-u 1735' tools/tool-images/dxp4800-heimdal.Containerfile; then
+    ok "heimdal image creates the dedicated uid 1735"
 else
-    bad "kdc Containerfile does not create uid 1733"
+    bad "heimdal Containerfile does not create uid 1735"
 fi
 if command -v capsh >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    BIND_PY='import socket,sys; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 88)); print("bound"); s.close()'
+    BIND_PY='import socket,sys; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 791)); print("bound"); s.close()'
     if python3 -c "${BIND_PY}" >/dev/null 2>&1; then
         bad "unprivileged bind :88 unexpectedly succeeded (test env already privileged?)"
     else
@@ -1659,10 +1673,10 @@ if command -v capsh >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
         fi
         rm -rf "${PYCAP_DIR}"
     else
-        bad "setcap/sudo missing (kdc isolation sufficiency must execute, not skip)"
+        bad "setcap/sudo missing (heimdal isolation sufficiency must execute, not skip)"
     fi
 else
-    bad "capsh or python3 missing (kdc isolation must execute, not skip)"
+    bad "capsh or python3 missing (heimdal isolation must execute, not skip)"
 fi
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '\\"boot_id\\": ' "early-config gate records carry boot_id for per-boot degraded attribution (review2 item-6)"
 check_grep installer/install.sh 'DEV1.*!=.*DEV2' "installer compares resolved devices (alias rejection)"
@@ -1722,7 +1736,7 @@ check_grep rust/dxp4800-site/tests/converge.rs 'current must stay on the good ge
 check_grep rust/dxp4800-site/tests/converge.rs 'write_back_base_pin_surgery' "pin write-back test proves comment-preserving idempotent surgery (alpha.15 item-7)"
 check_grep rust/dxp4800-site/tests/converge.rs 'base_pin_written_back_on_deploy' "deploy test proves the verified pin is written back (alpha.15 item-7)"
 check_grep rust/dxp4800-site/tests/converge.rs 'persist_dirs_clamped_invisible' "converge test proves persist roots clamp to 0700 (alpha.15 item-7)"
-check_grep tests/gate-watch-fixture.sh 'enqueue-collision' "fixture proves rapid enqueues never collide (alpha.15 item-6)"
+check_grep rust/dxp4800-queue/tests/queue.rs 'dedup_folded_counts_survive_restart_and_enqueue_retries_same_id' "same-id enqueue retry loop proof present (alpha.15 item-6)"
 check_grep tests/early-config-fixture.sh 'persist-perms' "fixture proves persist roots clamp to 0700 on boot (alpha.15 item-7)"
 check_grep tests/qemu-gitops-test.sh "timedatectl show -p Timezone" "gitops test proves timedatectl reports the declared zone after boot and heal"
 check_grep updater/update.sh 'content-match fallback' "updater documents why no bind/content-match is used (v257 single-readlink proof)"
@@ -1982,8 +1996,26 @@ check_grep rust/dxp4800-site/src/converge.rs 'no realpath dedupe' "runtime docum
 check_grep rust/dxp4800-site/src/converge/tz.rs 'refusing to move through it' "pending dir heal refuses mounts (addendum16, item-3)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'refusing to clear through it' "pending clear refuses mounts (addendum16, minor)"
 check_grep rust/dxp4800-site/src/converge/base.rs '"runtime unit sync"' "a failed runtime unit sync fails loud (review 15, minor)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '--generation-dir' "early-config accepts an explicit candidate generation before current flips"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator '--generation-dir' "site generator stages an explicit candidate generation before current flips"
+check_grep rust/dxp4800-site/src/converge/base.rs '"--generation-dir"' "converge passes the candidate generation to runtime sync/replay (fourth review)"
+check_grep tests/early-config-fixture.sh 'stage-only replay applied candidate hostname' "fixture proves candidate generation staging without flipping current"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'requires --stage-dir' "transition replay never queues app starts before lifecycle probes (fourth review)"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator 'site-transition-generation' "generator resolves live transition candidate on systemd daemon-reload"
+check_grep rust/dxp4800-site/src/converge/base.rs 'site-transition-generation' "converge publishes boot/pid/start-bound transition marker"
+check_grep tests/early-config-fixture.sh 'marker-stale: dead marker must not redirect' "fixture proves live transition marker and stale-marker rejection"
+if grep -q 'DXP4800_GENERATION_DIR' builder/mkosi.skeleton/usr/libexec/dxp4800/early-config builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator rust/dxp4800-site/src/converge/base.rs tests/early-config-fixture.sh; then
+    bad "candidate generation must use an explicit argument, never a production env override"
+else
+    ok "candidate generation is an explicit argument (no production env override)"
+fi
 echo "== addendum16 (2026-12-13): no discovery shortcut, continuations, evac heal, static normal path, mask resolution, HOSTNAME =="
-check_grep rust/dxp4800-site/src/converge.rs 'tz_expected_declaration_timers' "guard and startup share one timer list (addendum16, minor)"
+check_grep rust/dxp4800-site/src/generate.rs 'fn declaration_timer_units' "guard and startup share one timer list (addendum16, minor)"
+if grep -rnwE 'smart|iscsi|borg|samba|kdc|versitygw|ldap|heimdal|lego|discovery' rust/dxp4800-site/src; then
+    bad "site engine still knows an app name (contract separation violated)"
+else
+    ok "site engine contains no app name (fully contract-driven)"
+fi
 check_grep rust/dxp4800-site/src/converge/tz.rs 'refusing to delete unknown' "clear path refuses non-empty marker dirs (addendum16, minor)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'unevacuable' "dir heal evacuates before replacing (addendum16, item-3)"
 check_grep rust/dxp4800-site/src/converge/tz.rs 'evac restore failed' "a failed replace restores the evacuated dir (addendum16, item-3)"
@@ -2916,18 +2948,14 @@ check_grep .github/workflows/app-images.yml 'matrix:' "app-images workflow build
 check_grep .github/workflows/app-images.yml 'packages: write' "app-images workflow can push to GHCR"
 check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
-check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba, kdc, ldap, heimdal, lego\]' "app-images builds ldap+heimdal+lego as normal app images"
+check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, notify-gmail, notify-line\]' "app-images builds all apps incl notify channel images"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.3)"
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.3\+dfsg-1' "samba Containerfile pins the member suite exactly"
-check_grep tools/tool-images/dxp4800-kdc.Containerfile 'krb5-kdc=1.22.3-1' "kdc Containerfile pins the MIT krb5 suite exactly"
 check_grep tools/tool-images/base-forky.pin 'forky-slim@sha256:' "forky base pin is digest-anchored"
 check_grep tools/tool-images/dxp4800-samba.sh 'ntlm auth' "entrypoint manages the NTLM policy explicitly"
 check_grep tools/tool-images/dxp4800-samba.sh 'security = user' "samba is a standalone member (no AD DC)"
 check_grep tools/tool-images/dxp4800-samba.sh 'kerberos method = dedicated keytab' "samba trusts the KDC keytab (dedicated keytab method)"
-check_grep tools/tool-images/dxp4800-kdc.sh 'kdb5_util create' "kdc provisions a realm with MIT kdb5_util"
-check_grep tools/tool-images/dxp4800-kdc.sh 'ktadd' "kdc exports the cifs/host service keytab"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'expect: "SMOKE-OK"' "samba declares the Kerberos smoke"
-check_grep tools/tool-images/dxp4800-kdc.app.yaml 'expect: "SMOKE-OK"' "kdc declares the realm/kinit smoke"
 # LDAP directory gates (identity台帳 + password source of truth).
 check_grep tools/tool-images/dxp4800-ldap.app.yaml 'version: 2.6.14-p0' "ldap pins the forky OpenLDAP suite (2.6.14)"
 check_grep tools/tool-images/dxp4800-ldap.app.yaml 'user: 1734' "ldap runs as the dedicated non-root uid 1734"
@@ -3100,7 +3128,7 @@ check_grep tools/build-tool-images.sh '1735:1734:640' "pod smoke proves the prod
 check_grep tools/build-tool-images.sh 'entrypoint kstash' "host-side kstash bypasses the image entrypoint (args are not entrypoint commands)"
 check_grep tools/build-tool-images.sh 'kstash-krb5.conf' "orchestrator kstash runs with an explicit realm config (seal/unseal fail on realm mismatch)"
 check_grep tools/build-tool-images.sh 'DXP4800_HEIMDAL_MKEY_FILE' "heimdal smoke consumes the orchestrator master key (never mints a realm-less one)"
-check_grep rust/dxp4800-site/src/generate.rs "AddHost=" "ldap/heimdal quadlets pin the FQDN to loopback via AddHost (demand-verified ldaps)"
+check_grep rust/dxp4800-site/src/generate.rs "AddHost=" "ldap/heimdal quadlets pin the FQDN to the internal VIP via AddHost"
 if grep -q '"Hosts=' rust/dxp4800-site/src/generate.rs; then
     bad "generated quadlets must not use the unsupported Hosts= key"
 else
@@ -3110,9 +3138,7 @@ check_grep rust/dxp4800-site/tests/converge.rs 'podman-system-generator' "CI fee
 check_grep rust/dxp4800-site/tests/converge.rs 'DXP4800_QUADLET_GENERATOR' "generator test prefers the pinned real quadlet generator"
 check_grep .github/workflows/ci.yml 'QUADLET_DEB_SHA256' "CI pins and checksum-verifies the real quadlet generator (podman >= 5.3)"
 check_grep tools/tool-images/dxp4800-samba.sh '/etc/samba/keytab/nas.keytab' "samba consumes the production keytab path (KDC /keytab/nas.keytab via shared dir)"
-check_grep tools/tool-images/dxp4800-kdc.sh '/keytab/nas.keytab' "kdc exports to the production keytab path"
 check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/keytab:ro' "samba mounts the shared keytab dir read-only"
-check_grep tools/tool-images/dxp4800-kdc.app.yaml ':/keytab:z' "kdc writes the shared keytab dir"
 check_grep .github/workflows/app-images.yml 'ignore-unfixed' "app vuln gate blocks fixable HIGH/CRITICAL"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop"
 check_grep .github/workflows/ci.yml 'qemu-gitops' "publish waits for the GitOps loop"
@@ -3147,7 +3173,7 @@ echo "== tool app declarations (canonical waivers, GHCR refs) =="
 # (alpha.13): declarations also carry model/capabilities_max/network/
 # devices/volumes/params — the declaration-fixed boundary the site
 # cannot override (docs/app-image-contract.md).
-BUILT_JOBS="smart iscsi borg samba kdc ldap heimdal lego"
+BUILT_JOBS="smart iscsi borg samba ldap heimdal lego discovery notify-gmail notify-line"
 for tool_job in ${BUILT_JOBS}; do
     decl="tools/tool-images/dxp4800-${tool_job}.app.yaml"
     decl_version="$(grep -E '^version: ' "${decl}" | head -n 1 | sed 's/^version: //')"
@@ -3164,7 +3190,7 @@ for tool_job in ${BUILT_JOBS}; do
         && grep -qE "^healthcheck: .+$" "${decl}" \
         && grep -qE "^privileges:$" "${decl}" && grep -qE "^[[:space:]]*- grant: .+$" "${decl}" \
         && grep -qE "^scan_waivers:" "${decl}" \
-        && grep -qE "^model: (job|service)$" "${decl}" \
+        && grep -qE "^model: (job|service|plugin)$" "${decl}" \
         && grep -qE "^capabilities_max: \[" "${decl}" \
         && grep -qE "^network:$" "${decl}" \
         && grep -qE "^devices:$" "${decl}" \
@@ -3210,19 +3236,19 @@ for tool_job in ${BUILT_JOBS}; do
     fi
     # The declared smoke expectation is what the build script probes.
     smoke_expect="$(grep -E '^  expect: ' "${decl}" | head -n 1 | sed 's/^  expect: //; s/"//g')"
-    if [[ -n "${smoke_expect}" ]] && grep -qF "*${smoke_expect}*)" tools/build-tool-images.sh; then
+    if [[ -n "${smoke_expect}" ]] && grep -qF -- "${smoke_expect}" tools/build-tool-images.sh; then
         ok "declared smoke is the built probe: ${tool_job} (${smoke_expect})"
     else
         bad "declared smoke not found in build probes: ${tool_job}"
     fi
 done
-# Declaration <-> Containerfile relation: eight built images
+# Declaration <-> Containerfile relation: ten built images
 # (bijection) plus one declared-only app (versitygw stub).
-if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 8 \
-    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 9 ]]; then
-    ok "eight Containerfiles, nine declarations (8 built + versitygw)"
+if [[ "$(compgen -G 'tools/tool-images/dxp4800-*.Containerfile' | wc -l)" -eq 10 \
+    && "$(compgen -G 'tools/tool-images/dxp4800-*.app.yaml' | wc -l)" -eq 11 ]]; then
+    ok "ten Containerfiles, eleven declarations (10 built + versitygw)"
 else
-    bad "Containerfile/declaration count broke (want 7 Containerfiles + 8 declarations)"
+    bad "Containerfile/declaration count broke (want 10 Containerfiles + 11 declarations)"
 fi
 # Samba is a standalone member (not an AD DC): root by upstream's smbd
 # model, a measured capability set (SYS_ADMIN removed), an explicit NONE
@@ -3230,8 +3256,6 @@ fi
 # the build script. The KDC is a separate member-safe app.
 SAMBA_DECL="tools/tool-images/dxp4800-samba.app.yaml"
 SAMBA_CF="tools/tool-images/dxp4800-samba.Containerfile"
-KDC_DECL="tools/tool-images/dxp4800-kdc.app.yaml"
-KDC_CF="tools/tool-images/dxp4800-kdc.Containerfile"
 if grep -qE '^version: 4\.2[0-9]+\.[0-9]+-p[0-9]+$' "${SAMBA_DECL}" \
     && grep -qE '^containerfile: dxp4800-samba\.Containerfile$' "${SAMBA_DECL}" \
     && grep -qE '^base_pin: base-forky\.pin$' "${SAMBA_DECL}" \
@@ -3239,37 +3263,26 @@ if grep -qE '^version: 4\.2[0-9]+\.[0-9]+-p[0-9]+$' "${SAMBA_DECL}" \
     && grep -qE '^USER 0$' "${SAMBA_CF}" \
     && grep -qE '^HEALTHCHECK NONE$' "${SAMBA_CF}" \
     && grep -qF 'samba=2:4.25.3+dfsg-1' "${SAMBA_CF}" \
-    && grep -qF 'capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE, NET_ADMIN]' "${SAMBA_DECL}" \
-    && ! grep -qE '^capabilities_max:.*SYS_ADMIN' "${SAMBA_DECL}" \
+    && grep -qF 'capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE]' "${SAMBA_DECL}" \
+    && ! grep -qE '^capabilities_max:.*(SYS_ADMIN|NET_ADMIN)' "${SAMBA_DECL}" \
     && grep -qF 'DXP4800_SAMBA_SMOKE=1' tools/build-tool-images.sh \
     && grep -qF '*SMOKE-OK*)' tools/build-tool-images.sh; then
     ok "samba is a standalone member (forky base, measured caps, smoke proven)"
 else
     bad "samba declaration/Containerfile/build wiring is incomplete"
 fi
-if grep -qE '^version: 1\.2[0-9]+\.[0-9]+-p[0-9]+$' "${KDC_DECL}" \
-    && grep -qE '^containerfile: dxp4800-kdc\.Containerfile$' "${KDC_DECL}" \
-    && grep -qE '^base_pin: base-forky\.pin$' "${KDC_DECL}" \
-    && grep -qE '^user: 1733$' "${KDC_DECL}" \
-    && grep -qE '^USER 1733$' "${KDC_CF}" \
-    && grep -qE '^HEALTHCHECK NONE$' "${KDC_CF}" \
-    && grep -qE '^capabilities_max: \[NET_BIND_SERVICE\]$' "${KDC_DECL}" \
-    && grep -qF 'krb5-kdc=1.22.3-1' "${KDC_CF}" \
-    && grep -qF 'DXP4800_KDC_SMOKE=1' tools/build-tool-images.sh \
-    && grep -qF '*SMOKE-OK*)' tools/build-tool-images.sh; then
-    ok "kdc is an independent app (forky base, dedicated uid 1733, NET_BIND_SERVICE only, smoke proven)"
-else
-    bad "kdc declaration/Containerfile/build wiring is incomplete"
-fi
 if [[ "$(grep -E '^FROM ' "${SAMBA_CF}")" \
-    == "FROM $(grep -E '^DEBIAN_FORKY_IMAGE=' tools/tool-images/base-forky.pin | cut -d= -f2)" \
-    && "$(grep -E '^FROM ' "${KDC_CF}")" \
     == "FROM $(grep -E '^DEBIAN_FORKY_IMAGE=' tools/tool-images/base-forky.pin | cut -d= -f2)" ]]; then
-    ok "samba+kdc Containerfiles FROM equal the forky base pin"
+    ok "samba Containerfile FROM equals the forky base pin"
 else
-    bad "samba/kdc Containerfile FROM does not equal base-forky.pin"
+    bad "samba Containerfile FROM does not equal base-forky.pin"
 fi
-check_grep tools/tool-images/dxp4800-samba.Containerfile 'sha256sum -c' "wsdd2 deb is hash-verified before install"
+check_grep tools/tool-images/dxp4800-discovery.Containerfile 'sha256sum -c' "discovery image wsdd2 deb is hash-verified before install"
+if grep -qE 'avahi|wsdd2' tools/tool-images/dxp4800-samba.Containerfile; then
+    bad "samba image still co-locates avahi/wsdd2 (must move to discovery app)"
+else
+    ok "samba image no longer co-locates avahi/wsdd2"
+fi
 if grep -qE '^[[:space:]]+python3-samba([=[:space:]]|$)' tools/tool-images/dxp4800-samba.Containerfile; then
     bad "samba image installs python3-samba (member server must stay interpreter-free)"
 else
@@ -3566,7 +3579,7 @@ check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site
 check_grep rust/dxp4800-site/src/converge/base.rs 'transient or generated' "converge never enables generated units (generator owns the wants symlinks)"
 check_grep rust/dxp4800-site/src/converge.rs 'boot_id' "pending/rejected reconciles on boot_id (no premature rejected before reboot)"
 check_grep rust/dxp4800-site/src/converge.rs 'converge.lock' "converge serializes on a state lock (no concurrent runs)"
-check_grep rust/dxp4800-site/src/fetch.rs 'schema_errors' "fetcher validates the snapshot before install (last-known-good kept)"
+check_grep rust/dxp4800-site/src/fetch.rs 'validate_bootstrap' "fetcher validates the bootstrap snapshot before install (last-known-good kept)"
 check_grep rust/dxp4800-site/src/fetch.rs 'fetch.conf' "fetch source is bootstrap data outside the declaration (no self-reference)"
 check_grep rust/dxp4800-site/src/generate.rs 'require_safe' "generation re-validates timer/env/device values (injection defense in depth)"
 check_grep rust/dxp4800-site/src/schema.rs 'load_yaml_no_dup' "duplicate YAML keys are rejected (silent-override guard)"
@@ -3580,7 +3593,13 @@ check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.p
 # build loudly — never a silent guest). The declarations ride along in
 # app-declarations/ (same versioning).
 check_grep builder/mkosi.build 'dxp4800-site-converge' "image stages the site binaries (guest converge runs compiled code)"
-check_grep builder/mkosi.build 'app-declarations' "image stages the app declarations (guest generation needs them)"
+if grep -q 'app-declarations' builder/mkosi.build; then
+    bad "Base still stages app declarations (contracts belong in app images)"
+else
+    ok "Base no longer stages app declarations (contract separation)"
+fi
+check_grep tools/tool-images/dxp4800-ldap.Containerfile 'COPY dxp4800-ldap.app.yaml /app-contract/app.yaml' "ldap contract is baked into the app image"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'COPY shares.conf.tmpl /app-contract/shares.conf.tmpl' "samba template is baked into the app image"
 # Payload-list parity: builder/build.sh stages the Rust bins into
 # .site-payload while builder/mkosi.build installs them — the site-bin
 # loops name the same set on both sides (a bin missing from either
@@ -3592,7 +3611,11 @@ check_grep builder/build.sh 'for bin in dxp4800-site-converge dxp4800-site-fetch
 check_grep builder/mkosi.build 'for bin in dxp4800-site-converge dxp4800-site-fetch' "image installs the site binaries"
 check_grep builder/build.sh 'dxp4800-json' "build payload stages the JSON helper"
 check_grep builder/mkosi.build 'dxp4800-json' "image installs the JSON helper"
-check_grep builder/build.sh 'dxp4800-\*.app.yaml' "build payload carries the app declarations"
+if grep -qF 'dxp4800-*.app.yaml' builder/build.sh; then
+    bad "build payload still carries app declarations"
+else
+    ok "build payload carries no app declarations (contract separation)"
+fi
 check_grep builder/build.sh 'missing Rust bin' "build payload fails loud on a missing Rust bin (no silent guest gap)"
 check_grep builder/mkosi.build 'mkosi\.build\(site[a-z-]*\): missing' "image staging fails loud on a missing payload input (no silent guest gap)"
 if grep -nE 'Command::new\("git"\)|git clone|git fetch' rust/dxp4800-site/src/fetch.rs; then
@@ -3732,8 +3755,8 @@ fi
 
 echo "== review7 proofs (NTLM enabled gate, KDC perms, secrets loud, wrong-service, HOSTNAME chain, InRelease pin) =="
 # NTLM: every judgement keys on the app being ENABLED, not just the param.
-check_grep rust/dxp4800-site/src/converge/base.rs 'samba_enabled\(data\)' "NTLM judgements require the samba app enabled (deploy note, receipt note, dedicated mail)"
-check_grep rust/dxp4800-site/src/converge.rs 'base::samba_enabled\(data\)' "NTLM fast-path resend requires the samba app enabled"
+check_grep rust/dxp4800-site/src/converge/base.rs 'contract_optins\(data\)' "parameter opt-in judgements are contract-declared and require app enabled"
+check_grep rust/dxp4800-site/src/converge.rs 'contract_optins\(data\)' "parameter opt-in fast-path resend requires an active contract opt-in"
 # NTLM: disabling the app with ntlmv2-only kept sends no enable mail.
 check_grep rust/dxp4800-site/tests/converge.rs 'fn ntlm_disable_app_sends_no_enable_mail' "enabled:true->false with ntlmv2-only kept sends no NTLM enable mail"
 # KDC secrets: pod smoke uses production 1733:600 (no smoke-only chmod).
@@ -3746,18 +3769,12 @@ else
     ok "no smoke-only samba.env chmod (production 1733:600 travels)"
 fi
 # KDC: empty file, directory and zero-account secrets fail loud.
-check_grep tools/tool-images/dxp4800-kdc.sh 'is not a regular file' "KDC parse_secrets fails loud on a directory secrets file"
-check_grep tools/tool-images/dxp4800-kdc.sh 'holds no ACCOUNT_ entries' "KDC parse_secrets fails loud on zero accounts"
-check_grep tools/tool-images/dxp4800-kdc.sh 'secrets-empty.env' "KDC smoke proves the empty-secrets negative"
 # Samba (LDAP-canonical): reader credential required, legacy refused loud.
 check_grep tools/tool-images/dxp4800-samba.sh 'LDAP_READ_PASS.*is missing' "samba load_secrets requires the reader credential (fail loud when absent)"
 check_grep tools/tool-images/dxp4800-samba.sh 'holds legacy' "samba load_secrets refuses legacy ACCOUNT_ material loud (no dual ledger)"
 check_grep tools/tool-images/dxp4800-samba.sh 'LDAP_ADMIN_PASS.*must never reach Samba' "samba refuses the admin password (least privilege: reader only)"
 # KDC generation: the KDC consumes the shared samba.env, never a kdc.env;
 # a lone KDC without it fails loud.
-check_grep rust/dxp4800-site/src/generate.rs 'kdc enabled but secrets/samba.env is not rendered' "lone KDC without account material fails loud"
-check_grep rust/dxp4800-site/tests/converge.rs 'fn kdc_without_secrets_ref_fails_loud' "lone-KDC negative cell exists"
-check_grep rust/dxp4800-site/tests/converge.rs 'fn kdc_alone_renders_shared_samba_env' "lone-KDC shared-secret positive cell exists"
 # Generation ownership: real-file read-back + loud chown + reuse repair.
 check_grep rust/dxp4800-site/src/generate.rs 'fn secret_ownership_plan' "ownership plan is a pure function of the rendered files"
 check_grep rust/dxp4800-site/src/converge/base.rs 'generation staging failed: {e}' "staging chown failure is loud (no swallow)"
@@ -3817,9 +3834,7 @@ else
     bad "wrong-service effective read-back is not ordered after startup"
 fi
 # KDC: unreadable secrets fail loud (never silent empty accounts).
-check_grep tools/tool-images/dxp4800-kdc.sh 'is not readable by uid' "KDC parse_secrets fails loud on unreadable secrets"
 # KDC: production 644 export (no smoke-only chmod in the samba pod path).
-check_grep tools/tool-images/dxp4800-kdc.sh 'Production perms: 0644' "KDC exports the service keytab with production perms"
 # Standalone member, never AD: the old AD-bound wording is gone from the
 # shipped docs and declarations (this gate file names the rule, so it is
 # excluded from its own search).
@@ -3839,12 +3854,11 @@ else
     ok "no smoke-only keytab chmod (production perms travel)"
 fi
 # KDC: :88 bind proof inside the container.
-check_grep tools/tool-images/dxp4800-kdc.sh 'inside the container .bind proven' "KDC proves :88 bind inside the container (TCP+UDP via ss -ln)"
 # Production caps on every probe (smart/borg/iscsi).
 check_grep tools/build-tool-images.sh 'SYS_RAWIO --cap-add SYS_ADMIN' "smart probe runs with production caps"
 check_grep tools/build-tool-images.sh 'borg. cap_args=' "borg probe runs with production caps"
 # samba secret owned by the KDC uid.
-check_grep rust/dxp4800-site/src/generate.rs '"samba", 1733' "generated samba.env is owned by the KDC uid"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'uid: 1733' "samba secret contract declares the KDC uid 1733"
 # InRelease signature presence + keyring verification attempt.
 check_grep builder/build.sh 'BEGIN PGP SIGNATURE' "deb supply chain checks the InRelease signature block"
 
@@ -3863,6 +3877,261 @@ else
 fi
 rm -f /tmp/manifest-test.json /tmp/sbom-test.spdx.json
 
+echo "== alpha.16 addendum v2 =="
+check_grep builder/mkosi.skeleton/etc/ssh/sshd_config.d/20-kex-pqc.conf '^KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com$' "SSH KEX is PQC hybrid only (mlkem + sntrup, no non-PQC fallback)"
+check_grep tests/qemu-gitops-test.sh 'PQC_KEX=.*sshd -T' "QEMU acceptance reads sshd -T effective KEX"
+check_grep tests/qemu-gitops-test.sh 'KexAlgorithms=sntrup761x25519-sha512@openssh.com' "QEMU acceptance connects a sntrup-only client"
+check_grep tests/qemu-gitops-test.sh 'KexAlgorithms=curve25519-sha256' "QEMU acceptance rejects a non-PQC-only client"
+check_grep tests/provision-admin-test.sh 'PQC KEX drop-in' "provision test includes PQC config when supported"
+check_grep tools/tool-images/dxp4800-ldap.sh 'moduleload syncprov.so' "LDAP generator provides provider-side syncprov"
+check_grep tools/tool-images/dxp4800-ldap.sh 'overlay syncprov' "LDAP generator installs syncprov overlay"
+check_grep tools/tool-images/dxp4800-ldap.sh 'converted OLC tree lacks the syncprov overlay' "LDAP readback verifies syncprov conversion"
+check_grep tools/tool-images/dxp4800-ldap.sh 'no syncrepl consumer' "LDAP readback ensures no replica consumer configured"
+check_grep tools/tool-images/dxp4800-ldap.sh 'local cfg_version=2' "LDAP state-volume upgrade regenerates OLC for syncprov readiness"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'assert_iprop_readiness' "Heimdal generated profile has iprop readback"
+check_grep tools/tool-images/dxp4800-heimdal.sh 'iprop\.log' "Heimdal readback checks the iprop log file"
+check_grep rust/dxp4800-site/src/app_contract.rs 'host_path param' "contract validation rejects host params as guest paths"
+check_grep rust/dxp4800-site/src/app_contract.rs 'must not contain control characters' "param validation rejects control characters"
+check_grep rust/dxp4800-site/src/generate/generate_regex.rs 'x00.*x1f.*x7f' "quadlet generation independently rejects control characters"
+check_grep rust/dxp4800-site/tests/converge.rs 'generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator' "real quadlet generator regression present"
+check_grep rust/dxp4800-site/tests/converge.rs '"discovery"' "real quadlet generator regression includes discovery"
+check_grep rust/dxp4800-site/tests/converge.rs 'X-Container' "generated unit key set is read back"
+check_grep rust/dxp4800-site/tests/converge.rs 'ssh_multiple_keys_regenerate_exactly' "SSH multi-key full regeneration regression present"
+check_grep rust/dxp4800-site/tests/converge.rs 'app_sops_decrypt_failure_is_loud' "sops failure loud/empty-secret negative test present"
+check_grep tools/build-tool-images.sh 'host!=guest readback OK: ldap' "LDAP smoke proves host!=guest persistent readback"
+check_grep tools/build-tool-images.sh 'host!=guest readback OK: heimdal' "Heimdal smoke proves host!=guest persistent readback"
+check_grep tools/build-tool-images.sh 'host!=guest readback OK: lego' "Lego smoke proves host!=guest persistent readback"
+check_grep tools/tool-images/dxp4800-discovery.app.yaml 'advertise/vip' "discovery probe reads current entry VIP marker"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'ctdb status' "Samba converge probe includes ctdb status readback"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'drain:' "Samba contract declares drain policy"
+check_grep tools/tool-images/dxp4800-ldap.app.yaml 'cert_monitor:' "LDAP contract declares certificate expiry monitors"
+check_grep rust/dxp4800-site/src/certmon.rs 'classify_failed_thresholds' "certificate expiry severity escalation implementation present"
+check_grep rust/dxp4800-site/src/entry.rs 'drain_overrun_steps' "drain abort/force overrun state machine present"
+check_grep rust/dxp4800-site/src/entry.rs 'FenceBothGenerations' "CTDB lock loss fences both generations"
+check_grep rust/dxp4800-site/src/entry.rs 'ctdb_status_healthy' "CTDB status parser present"
+check_grep rust/dxp4800-queue/src/config.rs 'CRITICAL_SEVERITY' "queue critical severity constant present"
+check_grep rust/dxp4800-queue/src/config.rs 'critical has no expiry|never expires|never expired' "queue config documents critical no-expiry"
+check_grep rust/dxp4800-queue/src/spool.rs 'StorageFull' "spool capacity rejects without ack"
+check_grep rust/dxp4800-queue/src/spool.rs 'expired' "expired messages retained and counted"
+check_grep rust/dxp4800-queue/src/server.rs 'critical rate limit|critical_per_minute' "critical dedicated rate bucket present"
+check_grep rust/dxp4800-queue/src/clock.rs 'CLOCK_MONOTONIC' "queue intervals use monotonic clock"
+check_grep site-services/notify/send-monthly-report 'check_ntp' "monthly report monitors NTP synchronization"
+check_grep site-services/notify/send-monthly-report 'expired=' "monthly report counts expired queue items"
+check_grep rust/dxp4800-site/src/generate.rs 'notify/config.json' "site generates queue policy config"
+check_grep builder/mkosi.build 'units/\*\.socket' "mkosi stages socket units (notify core socket activation)"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'NOTIFY_DEFAULTS' "early-config seeds default notify queue policy for degraded boot"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/converge-onfailure 'notify-enqueue' "converge OnFailure notifier uses the durable queue"
+check_grep tests/early-config-fixture.sh 'notify queue defaults not seeded' "fixture proves degraded boot has notify queue defaults"
+check_grep rust/dxp4800-site/src/fetch.rs 'fetched site.yaml generation .* is quarantined' "fetch checks staged declaration quarantine"
+check_grep rust/dxp4800-site/src/converge.rs 'quarantine_declaration' "converge quarantines rejected/counted-rollback declaration generations"
+check_grep docs/alpha16.md 'P1.*fsync' "premises table documents P1 fallback"
+check_grep docs/alpha16.md 'GHCR/CI compromise' "digest pin trust boundary documented"
+check_grep docs/alpha16.md 'Lean models referenced by appendices' "Lean model positioning documented"
+check_grep tools/tool-images/dxp4800-lego.sh 'initial issuance/renewal pass failed' "lego initial issuance failures retry loudly with exponential backoff"
+check_grep tools/tool-images/dxp4800-lego.sh 'initial_delay=.*\* 2' "lego initial backoff doubles"
+check_grep tools/tool-images/dxp4800-lego.sh 'DXP4800_LEGO_INITIAL_BACKOFF' "CI-only lego negative cell preserves terminal exit contract"
+
+echo "== alpha.16 second review (2026-12-19) =="
+check_grep rust/dxp4800-site/src/generate.rs 'let container_name = format!\("dxp4800-app-\{name\}-\{instance\}"\)' "unit/container names are instance-suffixed"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'DirectProbe' "blue/green direct-probe stage present"
+if grep -q 'dxp4800_entry_probe' rust/dxp4800-site/src/lifecycle.rs rust/dxp4800-site/src/entry.rs; then
+    bad "probe shadow DNAT table still present (two-stage semantics requires direct probe before commit)"
+else
+    ok "probe shadow DNAT table removed (two-stage probe semantics)"
+fi
+check_grep rust/dxp4800-site/src/lifecycle.rs 'write_ctdb_peers_file' "CTDB shared two-generation peers file wired"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'stop_blocked' "active blocked apps are stopped (dependency scoped)"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'no declared probe and .* is not active after start' "probe-less immediate death fails convergence"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'read_bridge_ifname' "live bridge interface readback feeds nftables rules"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/entry-apply 'table inet dxp4800_entry' "boot-time entry apply validates/stages production table"
+if [[ -L builder/mkosi.skeleton/etc/systemd/system/multi-user.target.wants/dxp4800-entry.service ]]; then
+    ok "boot entry apply unit is enabled"
+else
+    bad "boot entry apply unit symlink missing"
+fi
+check_grep tools/tool-images/dxp4800-notify-gmail.app.yaml '^model: plugin$' "notify-gmail is a contract plugin image"
+check_grep tools/tool-images/dxp4800-notify-line.app.yaml '^user: 1741$' "notify-line runs as dedicated non-root uid"
+check_grep tools/tool-images/dxp4800-notify-gmail.app.yaml '^version: 0\.1\.0-p0$' "notify-gmail has a public version pin placeholder"
+check_grep tools/tool-images/dxp4800-notify-channel.sh 'foreign LINE credential' "channel image refuses foreign credentials"
+check_grep tools/tool-images/dxp4800-notify-channel.sh 'classify_http' "channel plugin classifies permanent vs transient HTTP status"
+check_grep rust/dxp4800-notify/src/sender.rs 'permanent_http_status' "Rust sender classifies permanent HTTP failures"
+check_grep rust/dxp4800-notify/src/bin/notify_channel.rs 'std::process::exit\(2\)' "notify-channel exits 2 on permanent failure"
+if [[ -e rust/dxp4800-notify/src/bin/notify_send.rs || -e site-services/units/notify-flush.service ]]; then
+    bad "legacy notify-send route/notify-flush unit still present"
+else
+    ok "legacy notify-send route and notify-flush removed"
+fi
+if grep -RInE 'env::var\("NOTIFY_|NOTIFY_SECRETS_FILE|NOTIFY_OUTBOX_DIR|NOTIFY_GMAIL_TOKEN_URL|NOTIFY_LINE_URL' rust/dxp4800-notify/src 2>/dev/null >/dev/null; then
+    bad "notify sender still reads ambient NOTIFY_* env override paths"
+else
+    ok "notify sender has no ambient NOTIFY_* credential/path overrides"
+fi
+check_grep rust/dxp4800-queue/src/bin/notify_core.rs '--network", network' "channel plugin runs with contract-declared network"
+check_grep rust/dxp4800-queue/src/bin/notify_core.rs '--pull=never' "channel plugin runs digest-pinned image with --pull=never"
+check_grep rust/dxp4800-queue/src/bin/notify_core.rs 'channels_config' "core loads contract-pinned channel plugin map"
+check_grep rust/dxp4800-queue/src/server.rs 'mountinfo_has_persist' "core refuses ingress when /persist is not a real mount"
+check_grep rust/dxp4800-queue/src/dedup.rs 'last_delivered_id' "dedup tracks active delivered id (dead history cannot disable dedup)"
+check_grep rust/dxp4800-queue/src/dedup.rs 'rebase_boot' "dedup bounds survive reboot without wiping folded history"
+check_grep rust/dxp4800-queue/tests/queue.rs 'deliver_plugin_uses_non_root_own_secret' "plugin dispatch + permanent critical dead-letter E2E test present"
+check_grep rust/dxp4800-queue/tests/queue.rs 'mountinfo_persist_predicate_requires_real_mount' "persist mount predicate negative test present"
+check_grep rust/dxp4800-site/tests/alpha16.rs 'datasets_apply_consumes_approval_only_after_destroy' "approval consumed at apply time + stale held clear E2E test present"
+check_grep rust/dxp4800-tools/tests/json_cli.rs 'int_field_reads_pretty_json_and_fails_loud' "JSON held-count helper parse/error test present"
+check_grep site-services/notify/send-monthly-report 'int-field' "monthly report parses held count via JSON helper"
+if grep -q "sed -n 's/.*\"held\"" site-services/notify/send-monthly-report; then
+    bad "monthly report still parses held count with sed"
+else
+    ok "monthly report no longer parses held count with sed"
+fi
+check_grep rust/dxp4800-site/src/quadlet_util.rs 'validate_environment_file_path' "environment_file path injection validation present"
+check_grep rust/dxp4800-site/src/quadlet_util.rs 'symlink .* targets host root/proc' "volume symlink root/proc lexical guard present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_parallel_start_direct_probe_then_single_dnat_commit_entry_probe_and_old_stop' "blue/green parallel entry-through negative test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_direct_probe_failure_never_touches_dnat_stops_new_keeps_old' "blue/green LAN-unreachable rollback test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_lifecycle_drain_abort_rolls_back_and_force_cuts_sessions_explicitly' "blue/green drain abort/force integration test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'ctdb_two_generation_peers_file_switches_and_prunes' "CTDB two-generation peers integration test present"
+check_grep tests/alpha16-review2-fixture.sh 'BootOrder unable-to-assert' "BootOrder unable-to-assert loud fixture present"
+check_grep tests/alpha16-review2-fixture.sh 'LED partial controller' "LED absent-vs-partial fixture present"
+check_grep proofs/alpha16/QueueSafety.lean 'theorem second_claim_fails' "Lean proof has real claim-exclusivity theorem"
+check_grep proofs/alpha16/QueueSafety.lean 'theorem stale_ack_rejected' "Lean proof has stale epoch ack rejection theorem"
+if [[ -f lean-toolchain ]]; then
+    ok "Lean toolchain pinned in lean-toolchain"
+else
+    bad "lean-toolchain pin missing"
+fi
+check_grep .github/workflows/ci.yml 'ELAN_INIT_SHA256' "CI pins elan installer by SHA256"
+check_grep rust/dxp4800-site/src/schema.rs 'healthchecks_url: required non-empty' "healthchecks_url is mandatory in full validation"
+check_grep docs/alpha16.md 'NOT been measured yet' "docs honestly report CTDB mixed-version unmeasured boundary"
+
+
+echo "== alpha.16 fourth review (2026-12-19) =="
+check_grep tools/tool-images/dxp4800-discovery.app.yaml 'switch: single-writer' "discovery contract is single-writer"
+check_grep tools/tool-images/dxp4800-iscsi.app.yaml 'switch: single-writer' "iscsi contract is single-writer"
+check_grep tools/tool-images/dxp4800-lego.app.yaml 'switch: single-writer' "lego contract is single-writer"
+check_grep tools/tool-images/dxp4800-ldap.app.yaml "ldaps://\{host\}:\{port\}" "LDAP probe binds the direct target host"
+check_grep tools/tool-images/dxp4800-ldap.app.yaml 'verify_hostname \{server_fqdn\}' "LDAP direct probe verifies TLS hostname against server_fqdn"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'dependency_ordered' "dependency-ordered direct probe/commit wiring present"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'check_generation_ip_collisions' "old-vs-new generation IP collision check present"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'refusing to restart old generation' "new-stop nonzero refuses old restart (no double writer)"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'aborting rollback before stopping new' "old DNAT restore failure aborts before new stop"
+if grep -qE '"destroy", "-r"' rust/dxp4800-site/src/datasets.rs; then
+    bad "datasets still uses recursive zfs destroy -r"
+else
+    ok "datasets destroy is non-recursive and plan-scoped"
+fi
+check_grep rust/dxp4800-site/src/datasets.rs 'snapshots? .*explicit approval|snapshot\(s\)' "datasets preflight blocks unapproved snapshot destroy"
+check_grep rust/dxp4800-site/src/generate.rs 'safe_staging_dest' "generation staging path/symlink escape validation present"
+check_grep rust/dxp4800-site/src/fetch.rs 'recover_interrupted_transaction' "fetch durable crash journal recovery present"
+check_grep rust/dxp4800-site/src/fetch.rs 'release downgrade rejected' "fetch rejects release downgrade"
+check_grep rust/dxp4800-queue/src/spool.rs 'state_lock' "spool mutex serializes epoch check through ack removal"
+check_grep rust/dxp4800-queue/tests/queue.rs 'ack_lock_prevents_reclaim_toctou_discard' "ack lock TOCTOU negative race test present"
+check_grep proofs/alpha16/QueueSafety.lean 'theorem no_undelivered_delivered_record' "Lean two-stage general trace invariant proved"
+check_grep proofs/alpha16/QueueSafety.lean 'theorem stale_two_stage_ack_rejected' "Lean two-stage stale ack rejection proved"
+check_grep site-services/led/led-policy 'current_boot' "LED policy forces sysfs rewrite on a new boot id"
+check_grep tools/tool-images/dxp4800-notify-channel.sh '\^3\[0-9\]\[0-9\]\$' "channel plugin classifies 3xx as permanent"
+check_grep rust/dxp4800-notify/src/sender.rs '300\.\.=399' "Rust sender classifies 3xx as permanent"
+if grep -q 'ack_timeout.max(180)' rust/dxp4800-queue/src/bin/notify_enqueue.rs; then
+    bad "notify-enqueue still clamps explicit BootOrder ack timeout to 180s"
+else
+    ok "notify-enqueue honors explicit bounded ack timeout (BootOrder 10s/15s aligned)"
+fi
+check_grep tests/qemu-gitops-test.sh 'apps-manifest' "QEMU switch scenario asserts generation apps-manifest readback"
+check_grep rust/dxp4800-site/tests/converge.rs 'auth_chain_dependency_ordered_rollout' "auth three-point dependency-ordered switch E2E present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blocked_old_generation_stops_old_unit_and_closes_dnat_entry' "blocked old generation closes DNAT test present"
+check_grep rust/dxp4800-site/tests/alpha16.rs 'datasets_approved_destroy_never_removes_declared_child_or_snapshot' "datasets approval-scope negative test present"
+check_grep rust/dxp4800-site/tests/fetch.rs 'crash_mid_install_recovers_old_snapshot' "fetch crash recovery E2E test present"
+check_grep docs/alpha16.md 'Fourth review remediation' "docs record fourth-review remediation and boundaries"
+echo "== alpha.16 fifth review (2026-12-19) =="
+check_grep rust/dxp4800-site/src/lifecycle.rs 'old_inst == &spec.instance_id' "same-app unchanged instance+IP allowed (partial update), cross-instance collisions fatal"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'probe_app_in\(podman, &r.container' "rollback old ready probe uses old-generation container name"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'conntrack_reply_sessions_for_ports' "drain conntrack counts only declared proto+service port reply tuples"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'entry_dirty' "blocked/dirty old DNAT triggers filtered old table restore on early failure"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'close_generation_entries' "rollback/early failure rewrites old generation boot replay entry closed"
+check_grep rust/dxp4800-site/src/lifecycle.rs '127\.0\.0\.1' "host-network probe falls back to host loopback on DHCP"
+check_grep rust/dxp4800-site/src/entry.rs 'pub fn lan_ipv4_ips' "IPv4-only LAN selection for probes/advertisements"
+check_grep rust/dxp4800-site/src/advertisements.rs 'lan_ipv4_ips' "advertisements prefer IPv4 LAN addresses (IPv6 never wins lexically)"
+check_grep rust/dxp4800-site/src/converge.rs 'recover_interrupted_transaction' "converge recovers interrupted fetch transaction before reading declaration"
+check_grep rust/dxp4800-site/src/fetch.rs 'fn fsync_dir' "fetch install fsyncs files and parent directories with propagated errors"
+check_grep rust/dxp4800-site/src/converge.rs 'cannot be compared' "converge rejects incomparable release comparison"
+check_grep rust/dxp4800-site/src/fetch.rs 'cannot be compared' "fetch rejects incomparable release comparison"
+check_grep rust/dxp4800-site/src/generate/template_bounds.rs 'reserved generation namespace' "template destinations reject renderer-owned reserved namespaces"
+check_grep rust/dxp4800-site/src/generate/template_bounds.rs 'resolves outside the contract bundle' "template sources confined inside canonical contract bundle"
+check_grep rust/dxp4800-site/src/datasets.rs 'destroy preflight could not list' "datasets destroy preflight failures become held items with approval retained"
+check_grep rust/dxp4800-site/src/quadlet_util.rs 'fn walk_host_nofollow' "quadlet volume host path walked with O_NOFOLLOW descriptors"
+check_grep rust/dxp4800-site/src/quadlet_util.rs 'O_NOFOLLOW' "quadlet volume symlink TOCTOU hardening uses O_NOFOLLOW openat"
+check_grep rust/dxp4800-queue/src/spool.rs 'fn bump_counter_locked' "spool counter read-modify-rename serialized under state lock"
+check_grep rust/dxp4800-queue/src/spool.rs 'sync_boot_epoch' "spool boot epoch sync locked"
+check_grep site-services/led/led-policy 'printf .absent' "LED absent hardware records explicit absent state"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'requires --stage-dir' "transition early-config is stage-only and refuses apply without stage dir"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'materialize-production' "converge promotion materializes production runtime without boot PB-1 replay deadlock"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'materialize-network' "converge materializes declared network early and prunes stale site network files"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config '10-site-\*.network' "early-config prunes stale 10-site network files on restore/no-generation"
+check_grep rust/dxp4800-site/src/converge/base.rs 'CandidateProductionGuard' "pre-promotion failure guard restores production runtime/network and clears candidate root"
+check_grep rust/dxp4800-site/src/converge/base.rs 'materialize-network' "phase_zero applies declared network before restart/probes"
+check_grep rust/dxp4800-site/src/converge/base.rs 'prepare_transition_candidate' "candidate runtime root staged before probes"
+check_grep rust/dxp4800-site/src/converge/base.rs 'restore_production_runtime' "candidate failure restores production runtime/units"
+check_grep tests/early-config-fixture.sh 'stage-only replay applied candidate hostname' "fixture proves stage-only early-config never mutates host"
+check_grep rust/dxp4800-site/tests/converge.rs 'partial_update_converge_allows_unchanged_same_instance_ip_cell' "partial-update unchanged instance/IP converge E2E test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blocked_early_failure_closes_entry_and_old_generation_boot_replay_cannot_resurrect_dead_ip' "early-failure blocked DNAT close/boot replay E2E test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'rollback_old_ready_probe_uses_old_generation_container_name_real_podman_path' "old-container rollback probe negative test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'iscsi_host_network_direct_probe_falls_back_to_loopback_under_dhcp' "iscsi host-network DHCP probe test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'candidate_staging_never_touches_production_runtime_before_probe_and_restores_after_failure' "candidate stage/restore integration test present"
+check_grep rust/dxp4800-site/tests/alpha16.rs 'generation_ip_collision_allows_unchanged_same_instance_same_ip' "same-instance same-IP collision allowance test present"
+check_grep rust/dxp4800-site/tests/alpha16.rs 'ipv6_lan_never_hijacks_ipv4_probe_or_advertisement_selection' "IPv6 lexical hijack IPv4 selection test present"
+check_grep rust/dxp4800-site/tests/alpha16.rs 'conntrack_reply_sessions_for_ports' "conntrack port/proto filter + CTDB peer exclusion test present"
+check_grep rust/dxp4800-site/tests/fetch.rs 'fetch_rejects_incomparable_release_comparison_cell' "fetch incomparable release rejection test present"
+check_grep rust/dxp4800-queue/tests/queue.rs 'concurrent_counter_updates_are_serialized_under_spool_lock' "spool concurrent counter lock test present"
+check_grep tests/alpha16-review2-fixture.sh 'same boot' "LED absent same-boot hardware-appearance fixture present"
+check_grep tests/qemu-gitops-test.sh 'ISCSI_LOOPBACK_PROBES' "QEMU iscsi host-network probe target assertion present"
+check_grep tools/tool-images/samba-converge-switch.sh 'readback_auth' "real-image auth switch uses real ldaps/kinit/SMB readbacks on the converge path"
+check_grep tools/tool-images/dxp4800-samba.sh 'existing-state startup retained' "samba smoke asserts retained-state switch startup"
+check_grep docs/alpha16.md 'Fifth review remediation' "docs record fifth-review remediation and honest boundaries"
+check_grep docs/alpha16.md 'CTDB mixed-version stop point' "docs preserve explicit CTDB mixed-version decision stop point"
+
+echo "== alpha.16 sixth review (2026-12-19) =="
+check_grep rust/dxp4800-site/src/converge/base.rs 'candidate staging failed' "candidate staging failure is loud/non-success"
+check_grep rust/dxp4800-site/src/converge/base.rs 'failure-path restore failed' "guard restore spawn/exit failure is loud degraded"
+check_grep rust/dxp4800-site/src/converge/base.rs 'recover_incomplete_rollback' "next converge recovers incomplete rollback after confirmed stop"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'ROLLBACK_INCOMPLETE_FILE' "incomplete rollback marker retains candidate links"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'rollback old-entry table render failed' "rollback table render failure is loud without full old table fallback"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'close generation entries render failed' "close_generation_entries propagates failures"
+check_grep rust/dxp4800-site/src/fetch.rs 'journal durability unconfirmed' "fetch refuses snapshot acceptance when journal fsync fails"
+check_grep rust/dxp4800-site/src/fetch.rs 'DXP4800_FETCH_FSYNC_FAIL' "fetch fsync fault injection is allow-env test-only"
+check_grep rust/dxp4800-site/src/converge.rs 'dry-run is read-only' "dry-run refuses pending recovery writes"
+check_grep rust/dxp4800-site/src/generate/template_bounds.rs "outside this app's own generation namespace" "template destinations confined to own app namespace"
+check_grep rust/dxp4800-site/src/generate.rs 'duplicate template dest' "template duplicate destinations rejected"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'fn drain_port_filter' "drain filter includes old+new generation ports"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'load_old_app_plan' "rollback old ready probe uses persisted old contract"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'revalidate_quadlet_volumes_before_start' "quadlet volume paths revalidated immediately before start"
+check_grep tools/tool-images/samba-converge-switch.sh 'samba-converge-switch' "samba real-image switch runs through converge path"
+check_grep tools/tool-images/samba-converge-switch.sh 'ambiguous generated quadlet' "real-image switch selects exact unit stem and rejects conflicting quadlets"
+check_grep tools/tool-images/samba-converge-switch.sh 'dpkg-query -W samba ctdb' "real-image switch reads exact Samba/CTDB package versions on both generations"
+check_grep tools/tool-images/samba-converge-switch.sh 'ldaps://\$\{fqdn\}:636/' "real-image switch ldaps readback uses FQDN through internal VIP DNAT"
+check_grep tools/tool-images/samba-converge-switch.sh 'ldapwhoami' "real-image switch ldaps bind readback uses real client"
+check_grep tools/tool-images/samba-converge-switch.sh 'smbclient -k -I "\$lan_ip"' "real-image switch SMB readback uses real LAN DNAT entry"
+check_grep tools/tool-images/samba-converge-switch.sh 'list table inet dxp4800_entry' "real-image switch reads back live nftables production table"
+check_grep tools/tool-images/samba-converge-switch.sh 'gen2-meta.env' "real-image switch predicts collision-free gen2 instance/IP before switch"
+check_grep tools/build-tool-images.sh 'samba-converge-switch.sh' "Samba smoke delegates switch proof to converge path"
+check_grep tools/tool-images/dxp4800-samba.sh 'AllowMixedVersions=1' "CTDB explicit AllowMixedVersions opt-in"
+check_grep tools/tool-images/dxp4800-samba.sh 'allow unsafe cluster upgrade = true' "CTDB explicit unsafe cluster upgrade opt-in"
+ctdb_conf_body="$(awk '/cat > *\/etc\/ctdb\/ctdb\.conf/{f=1} f{print} f&&/^EOF$/{exit}' tools/tool-images/dxp4800-samba.sh)"
+if grep -q 'unsafe cluster upgrade' <<<"${ctdb_conf_body}"; then
+    bad "allow unsafe cluster upgrade is in smb.conf [global], not ctdb.conf"
+else
+    ok "allow unsafe cluster upgrade is in smb.conf [global], not ctdb.conf"
+fi
+check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/smb.conf' "CTDB contract probe reads smb.conf unsafe opt-in"
+check_grep tools/tool-images/dxp4800-samba.sh 'CTDB_GEN_DIR="\${CTDB_BASE}/nodes/' "CTDB per-generation TDB/state separation"
+check_grep tools/tool-images/dxp4800-samba.sh 'expected_nodes' "CTDB expected node count check"
+check_grep tools/tool-images/dxp4800-samba.sh 'fence_local_samba_writes' "CTDB fence stops passdb sync loop"
+check_grep tools/tool-images/dxp4800-samba.sh 'smoke_ctdb_contract_checks' "Samba smoke runs CTDB PNN/state/node-count/fence script fixture"
+check_grep tools/tool-images/dxp4800-samba.sh 'differs from /etc/ctdb/nodes' "CTDB node-count mismatch fixture exercises loud rejection"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'want_nodes' "CTDB contract probe checks expected node count"
+check_grep rust/dxp4800-site/tests/converge.rs 'candidate_staging_failure_is_loud_no_success_receipt_and_guard_restore_spawn_is_loud' "sixth-review finding 1 negative/E2E test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'rollback_dnat_failure_retains_candidate_links_and_next_converge_recovers_after_stop' "sixth-review finding 2 negative/E2E test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'rollback_table_render_failure_is_loud_no_full_old_fallback_and_close_errors_propagate' "sixth-review finding 3 negative/E2E test present"
+check_grep rust/dxp4800-site/tests/fetch.rs 'journal_fsync_failure_refuses_partial_snapshot_acceptance' "sixth-review finding 5 fetch fsync negative test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'drain_counts_old_and_new_ports_and_rollback_probe_uses_old_contract' "sixth-review finding 6 drain/probe test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'drain_union_counts_old_generation_ports' "sixth-review finding 6 old-port drain negative test present"
+check_grep docs/alpha16.md 'Sixth review remediation' "docs record sixth-review remediation and CTDB same-minor proof/boundaries"
 echo ""
 echo "static checks: ${PASS} passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]]

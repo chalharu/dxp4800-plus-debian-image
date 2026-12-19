@@ -95,6 +95,35 @@ jobs:
         run: |
           gh extension install github/gh-actions-lock
           gh actions-lock --no-fix
+      - name: Install pinned Lean 4 toolchain (elan release + lean-toolchain)
+        env:
+          ELAN_TAG: v4.5.0
+          ELAN_INIT_SHA256: a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53
+        run: |
+          set -euo pipefail
+          cd /tmp
+          curl -fsSL -o elan-init.sh \
+            "https://raw.githubusercontent.com/leanprover/elan/${ELAN_TAG}/elan-init.sh"
+          printf '%s  elan-init.sh\n' "${ELAN_INIT_SHA256}" | sha256sum -c -
+          sh ./elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "${GITHUB_PATH}"
+      - name: Lean proofs
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.elan/bin:$PATH"
+          TOOLCHAIN="$(tr -d '[:space:]' < lean-toolchain)"
+          [[ -n "${TOOLCHAIN}" ]] || { echo "error: lean-toolchain is empty" >&2; exit 1; }
+          elan toolchain install "${TOOLCHAIN}"
+          WANT_LEAN="${TOOLCHAIN##*:}"
+          WANT_LEAN="${WANT_LEAN#v}"
+          LEAN_VERSION="$(lean --version)"
+          echo "${LEAN_VERSION}"
+          [[ "${LEAN_VERSION}" == *"${WANT_LEAN}"* ]] \
+            || { echo "error: lean --version does not match pinned ${TOOLCHAIN}" >&2; exit 1; }
+          for f in proofs/alpha16/*.lean; do
+            echo "== lean ${f}"
+            lean "${f}"
+          done
       - name: Install linters
         run: |
           sudo apt-get update
@@ -314,7 +343,7 @@ jobs:
           # on any missing one (a silent gap only surfaces inside mkosi).
           for bin in dxp4800-site-converge dxp4800-site-fetch dxp4800-json \
                      dxp4800-repack-initrd dxp4800-check-image-prereqs \
-                     dxp4800-sbom-generate gate-watch notify-send gmail-auth; do
+                     dxp4800-sbom-generate gate-watch gmail-auth; do
             [[ -x "rust/target/release/${bin}" ]] \
               || { echo "error: missing release bin ${bin}" >&2; exit 1; }
             echo "built: ${bin}"
@@ -571,7 +600,6 @@ jobs:
                    usr/libexec/dxp4800/site/dxp4800-site-fetch \
                    usr/libexec/dxp4800/dxp4800-json \
                    usr/libexec/dxp4800/gate-watch \
-                   usr/libexec/dxp4800/notify-send \
                    etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf \
                    etc/systemd/system/zfs-import-cache.service \
                    etc/systemd/system/zfs-import-scan.service; do

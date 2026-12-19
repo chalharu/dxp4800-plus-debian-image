@@ -18,6 +18,7 @@
 # grants only the ioctls it needs instead of --privileged. HEALTHCHECK
 # NONE is explicit: run-to-completion oneshot, no listener to probe
 # (liveness is the timer/service state on the consuming site).
+contract_schema: 1
 app: smart
 version: 7.4-p0
 image: ghcr.io/chalharu/dxp4800-smart:7.4-p0
@@ -56,3 +57,14 @@ scan_waivers:
   # next base-pin bump; forky still 1:4.20.4-1 vulnerable, fixed in sid).
   - rule: CVE-2026-150246
     reason: "DSA-6714-1 shadow LPE needs AccountsService; absent here. REMOVE when forky >= 1:4.20.5."
+timer:
+  unit: dxp4800-smart-collect
+  on_calendar_from: maintenance.disk.on_calendar
+  on_boot_from: maintenance.disk.on_boot
+job_env:
+  - {name: STATE_DIR, value: /persist/dxp4800-smart}
+  - {name: WARN_PENDING, from: maintenance.disk.warn_pending}
+  - {name: WARN_REALLOCATED, from: maintenance.disk.warn_reallocated}
+  - {name: WARN_UNCORRECTABLE, from: maintenance.disk.warn_uncorrectable}
+host_paths: []
+required_datasets: []

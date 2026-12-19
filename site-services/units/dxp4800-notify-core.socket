@@ -1,0 +1,14 @@
+[Unit]
+Description=DXP4800 notification core ingress socket
+Documentation=file:/etc/dxp4800/README
+# Socket activation: listeners exist before producers start, so an ack-wait
+# blocks instead of failing during core cold start/restart.
+[Socket]
+ListenStream=/run/dxp4800/notify.sock
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+Backlog=256
+
+[Install]
+WantedBy=sockets.target

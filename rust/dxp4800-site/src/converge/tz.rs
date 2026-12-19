@@ -242,39 +242,48 @@ pub fn tz_wallclockified_monotonic(roots: Option<&[&str]>) -> BTreeSet<String> {
     out
 }
 
+fn contract_timer_units(names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in names {
+        if let Ok(decl) = crate::app_contract::load_declaration(name)
+            && let Some(unit) = decl.pointer("/timer/unit").and_then(Value::as_str)
+        {
+            out.push(format!("{unit}.timer"));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub fn tz_expected_declaration_timers(want_enabled: &[String]) -> Vec<String> {
     let mut timers = vec![
         "dxp4800-site-fetch.timer".to_string(),
         "dxp4800-scrub.timer".to_string(),
         "dxp4800-tempmon.timer".to_string(),
     ];
-    if want_enabled.iter().any(|n| n == "smart") {
-        timers.push("dxp4800-smart-collect.timer".to_string());
-    }
-    if want_enabled.iter().any(|n| n == "borg") {
-        timers.push("dxp4800-borg-backup.timer".to_string());
-    }
+    timers.extend(contract_timer_units(want_enabled));
+    timers.sort();
+    timers.dedup();
     timers
 }
 
-pub fn tz_rezone_targets(
+pub fn tz_rezone_targets_with_timers(
     want_enabled: Option<BTreeSet<String>>,
     wants_extra: Option<BTreeSet<String>>,
+    declaration_timers: Option<&[String]>,
 ) -> Vec<String> {
-    let enabled: BTreeSet<String> = want_enabled.unwrap_or_else(|| {
-        ["smart".to_string(), "borg".to_string()]
-            .into_iter()
-            .collect()
-    });
+    let enabled: Vec<String> = want_enabled
+        .map(|s| s.into_iter().collect())
+        .unwrap_or_default();
     let mut targets = vec![
         "dxp4800-site-fetch.timer".to_string(),
         "dxp4800-scrub.timer".to_string(),
     ];
-    if enabled.contains("smart") {
-        targets.push("dxp4800-smart-collect.timer".to_string());
-    }
-    if enabled.contains("borg") {
-        targets.push("dxp4800-borg-backup.timer".to_string());
+    if let Some(timers) = declaration_timers {
+        targets.extend(timers.iter().cloned());
+    } else {
+        targets.extend(contract_timer_units(&enabled));
     }
     targets.extend(TZ_STATIC_WALLCLOCK_TIMERS.iter().map(|s| s.to_string()));
     targets.extend(TZ_DISTRO_WALLCLOCK_TARGETS.iter().map(|s| s.to_string()));
@@ -291,6 +300,13 @@ pub fn tz_rezone_targets(
     let mut v: Vec<String> = out.into_iter().collect();
     v.sort();
     v
+}
+
+pub fn tz_rezone_targets(
+    want_enabled: Option<BTreeSet<String>>,
+    wants_extra: Option<BTreeSet<String>>,
+) -> Vec<String> {
+    tz_rezone_targets_with_timers(want_enabled, wants_extra, None)
 }
 
 pub fn tz_rezone_pending(paths: &Paths) -> bool {
@@ -1211,6 +1227,17 @@ pub fn tz_quiet_display_verify(
     hook: bool,
     want_enabled: Option<BTreeSet<String>>,
 ) -> Result<(), String> {
+    tz_quiet_display_verify_with_timers(paths, receipt, want_tz, hook, want_enabled, None)
+}
+
+pub fn tz_quiet_display_verify_with_timers(
+    paths: &Paths,
+    receipt: &mut Map<String, Value>,
+    want_tz: &str,
+    hook: bool,
+    want_enabled: Option<BTreeSet<String>>,
+    declaration_timers: Option<&[String]>,
+) -> Result<(), String> {
     if hook {
         return Ok(());
     }
@@ -1220,7 +1247,14 @@ pub fn tz_quiet_display_verify(
         .map_err(|e| format!("effective zone read-back spawn failed ({e})"))?;
     let effective = String::from_utf8_lossy(&show.stdout).trim().to_string();
     if !show.status.success() || effective != want_tz {
-        tz_nudge_consumers(paths, receipt, want_tz, false, want_enabled)?;
+        tz_nudge_consumers_with_timers(
+            paths,
+            receipt,
+            want_tz,
+            false,
+            want_enabled,
+            declaration_timers,
+        )?;
     }
     Ok(())
 }
@@ -1238,13 +1272,25 @@ pub fn tz_nudge_consumers(
     hook: bool,
     want_enabled: Option<BTreeSet<String>>,
 ) -> Result<(), String> {
+    tz_nudge_consumers_with_timers(paths, receipt, want_tz, hook, want_enabled, None)
+}
+
+pub fn tz_nudge_consumers_with_timers(
+    paths: &Paths,
+    receipt: &mut Map<String, Value>,
+    want_tz: &str,
+    hook: bool,
+    want_enabled: Option<BTreeSet<String>>,
+    declaration_timers: Option<&[String]>,
+) -> Result<(), String> {
     let want: Option<BTreeSet<String>> = want_enabled;
     if hook {
         // The hook branch is decided BEFORE the scan so a scan failure stays
         // best-effort here (suppressed, never loud): hook nudges ride
-        // discovery opportunistically, they never gate on it.
+        // enumeration opportunistically, they never gate on it.
         let discovered = tz_wants_timer_names(None).unwrap_or_default();
-        let mut targets = tz_rezone_targets(want.clone(), Some(discovered));
+        let mut targets =
+            tz_rezone_targets_with_timers(want.clone(), Some(discovered), declaration_timers);
         for m in tz_wallclockified_monotonic(None).into_iter() {
             if !targets.contains(&m) {
                 targets.push(m);
@@ -1274,7 +1320,7 @@ pub fn tz_nudge_consumers(
     // lands BEFORE the enablement scan, so a scan failure cannot strand
     // an unwritten pending (the next run retries on the marker).
     let discovered = tz_wants_timer_names(None)?;
-    let mut targets = tz_rezone_targets(want, Some(discovered));
+    let mut targets = tz_rezone_targets_with_timers(want, Some(discovered), declaration_timers);
     for m in tz_wallclockified_monotonic(None) {
         if !targets.contains(&m) {
             note(

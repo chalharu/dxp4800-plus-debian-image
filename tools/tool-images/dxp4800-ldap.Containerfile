@@ -44,6 +44,10 @@ RUN chmod 0755 /usr/local/sbin/dxp4800-ldap \
 # The container runs DropCapability=ALL + NET_BIND_SERVICE only
 # (Quadlet), matching the measurements. No DS-0002 waiver: the image no
 # longer runs as root.
+# Contract bundle (alpha.16 contract separation): the host reads this
+# from the digest-pinned image and generates units without hardcoding apps.
+COPY dxp4800-ldap.app.yaml /app-contract/app.yaml
+
 USER 1734
 EXPOSE 389 636
 # No in-container liveness probe: every observable needs an authenticated

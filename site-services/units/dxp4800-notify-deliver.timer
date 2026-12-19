@@ -1,0 +1,10 @@
+[Unit]
+Description=DXP4800 notification queue delivery schedule
+Documentation=file:/etc/dxp4800/README
+
+[Timer]
+OnCalendar=minutely
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -255,11 +255,13 @@ fn uncounted_helper_and_pool_failures_mail_immediately() {
             "{name}: mail body lacks the fail reason: {calls}"
         );
         assert!(
-            calls.contains("send --subject"),
+            calls.contains("--subject"),
             "{name}: no send verb (enqueue reality not proven): {calls}"
         );
         assert!(
-            calls.contains("--tag gate-watch"),
+            calls.contains("--dedup-key")
+                && calls.contains("--ack-timeout")
+                && calls.contains("--socket"),
             "{name}: sender missing gate-watch tag: {calls}"
         );
         assert_eq!(h.cursor_index(), 1);
@@ -474,12 +476,11 @@ fn uncounted_mount_mails_with_production_format() {
             calls.contains(reason),
             "{name}: mail body lacks the fail reason: {calls}"
         );
+        assert!(calls.contains("--subject"), "{name}: no send verb: {calls}");
         assert!(
-            calls.contains("send --subject"),
-            "{name}: no send verb: {calls}"
-        );
-        assert!(
-            calls.contains("--tag gate-watch"),
+            calls.contains("--dedup-key")
+                && calls.contains("--ack-timeout")
+                && calls.contains("--socket"),
             "{name}: no tag: {calls}"
         );
         assert_eq!(h.cursor_index(), 1);
