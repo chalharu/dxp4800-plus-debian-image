@@ -2000,6 +2000,9 @@ check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site
 check_grep rust/dxp4800-site/src/converge/base.rs '"--generation-dir"' "converge passes the candidate generation to runtime sync/replay (fourth review)"
 check_grep tests/early-config-fixture.sh 'override: generator linked from the wrong generation' "fixture proves candidate generation staging without flipping current"
 check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/early-config 'GEN_OVERRIDE.*generator' "transition replay never queues app starts before lifecycle probes (fourth review)"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator 'site-transition-generation' "generator resolves live transition candidate on systemd daemon-reload"
+check_grep rust/dxp4800-site/src/converge/base.rs 'site-transition-generation' "converge publishes boot/pid/start-bound transition marker"
+check_grep tests/early-config-fixture.sh 'marker-stale: dead marker must not redirect' "fixture proves live transition marker and stale-marker rejection"
 if grep -q 'DXP4800_GENERATION_DIR' builder/mkosi.skeleton/usr/libexec/dxp4800/early-config builder/mkosi.skeleton/usr/lib/systemd/system-generators/dxp4800-site-generator rust/dxp4800-site/src/converge/base.rs tests/early-config-fixture.sh; then
     bad "candidate generation must use an explicit argument, never a production env override"
 else

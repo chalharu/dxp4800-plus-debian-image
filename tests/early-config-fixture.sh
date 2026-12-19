@@ -142,6 +142,36 @@ grep -q "hostname candidate" "${TMP}/calls" \
 [[ "$(readlink "${SYS_PERSIST}/current")" == "gen-aaa" ]] \
     || fail "override: generator flipped current prematurely"
 
+# 2c. transition marker (daemon-reload during converge): a live marker
+# resolves the candidate generation and keeps stale old quadlet links
+# staged; a stale/dead marker is ignored, resolves current, and prunes.
+rm -rf "${NORMAL}" "${DXP4800_CONTAINERS_DIR}"
+mkdir -p "${NORMAL}" "${DXP4800_CONTAINERS_DIR}" "${RUN}/dxp4800"
+ln -sfn gen-aaa "${SYS_PERSIST}/current"
+_marker="${RUN}/dxp4800/site-transition-generation"
+_boot="$(tr -d '\r\n' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+_start="$(sed 's/^.*) //' "/proc/$$/stat" 2>/dev/null | awk '{print $20}')"
+[[ -n "${_boot}" && -n "${_start}" ]] || fail "marker: proc metadata unavailable"
+printf '%s %s %s %s\n' "${_boot}" "$$" "${_start}" "${SYS_PERSIST}/gen-cand" > "${_marker}"
+ln -sfn "/nonexistent/old.container" "${DXP4800_CONTAINERS_DIR}/dxp4800-app-oldstale.container"
+"${GENERATOR}" "${NORMAL}" || fail "marker: generator exit"
+[[ "$(readlink "${NORMAL}/dxp4800-smart-collect.timer")" == "${SYS_PERSIST}/gen-cand/timers/dxp4800-smart-collect.timer" ]] \
+    || fail "marker: generator did not resolve the live transition candidate"
+[[ -L "${DXP4800_CONTAINERS_DIR}/dxp4800-app-oldstale.container" ]] \
+    || fail "marker: stale container link pruned during transition"
+[[ "$(readlink "${SYS_PERSIST}/current")" == "gen-aaa" ]] \
+    || fail "marker: transition resolution flipped current"
+printf '%s %s %s %s\n' "${_boot}" "999999" "${_start}" "${SYS_PERSIST}/gen-cand" > "${_marker}"
+rm -rf "${DXP4800_CONTAINERS_DIR}"
+mkdir -p "${DXP4800_CONTAINERS_DIR}"
+ln -sfn "/nonexistent/old.container" "${DXP4800_CONTAINERS_DIR}/dxp4800-app-oldstale.container"
+"${GENERATOR}" "${NORMAL}" || fail "marker-stale: generator exit"
+[[ "$(readlink "${NORMAL}/dxp4800-smart-collect.timer")" == "${SYS_PERSIST}/gen-aaa/timers/dxp4800-smart-collect.timer" ]] \
+    || fail "marker-stale: dead marker must not redirect generation resolution"
+[[ ! -e "${DXP4800_CONTAINERS_DIR}/dxp4800-app-oldstale.container" && ! -L "${DXP4800_CONTAINERS_DIR}/dxp4800-app-oldstale.container" ]] \
+    || fail "marker-stale: ignored marker must allow stale quadlet prune"
+rm -f "${_marker}"
+
 # 3. last-good fallback when current dangles
 rm -f "${SYS_PERSIST}/current"
 mkdir -p "${SYS_PERSIST}/gen-bbb"

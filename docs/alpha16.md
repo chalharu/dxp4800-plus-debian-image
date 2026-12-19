@@ -628,7 +628,11 @@ Key boundaries kept honest:
   and early-config replay take the explicit candidate generation
   (`--generation-dir`) so
   they stage the new generation before `current` flips; boot-time calls
-  resolve the links normally. Transition-time early-config replay only
+  resolve the links normally. A transient `/run` transition marker
+  (boot id + PID + proc starttime bound; dead/stale markers ignored)
+  lets a systemd `daemon-reload` generator pass resolve and keep the
+  candidate staged without flipping `current` early, and is removed on
+  success/rollback/error. Transition-time early-config replay only
   materializes `/run` from the candidate and never replays unit links or
   queues app starts (phase_three/lifecycle owns staging and startup).
 - Datasets: approved destroy targets are destroyed non-recursively

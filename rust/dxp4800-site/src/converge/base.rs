@@ -1558,6 +1558,53 @@ fn stopped_units_for_names(old_gen: Option<&Path>, names: &[String]) -> Vec<(Str
     out.into_iter().collect()
 }
 
+const TRANSITION_MARKER_REL: &str = "dxp4800/site-transition-generation";
+
+fn proc_starttime(pid: u32) -> String {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Live transition marker consumed by `dxp4800-site-generator`: a
+/// systemd `daemon-reload` during convergence re-runs generators with
+/// the old `current` link, so the generator needs the candidate path
+/// without flipping `current` early. The marker lives in volatile /run,
+/// is bound to this boot_id + PID + proc starttime (dead/stale markers
+/// are ignored), and is removed on every success/failure path.
+struct TransitionMarker {
+    path: PathBuf,
+}
+
+impl TransitionMarker {
+    fn install(paths: &Paths, gen_dir: &Path) -> Result<Self, String> {
+        let path = paths.run_dir.join(TRANSITION_MARKER_REL);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("transition marker dir failed: {e}"))?;
+        }
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let pid = std::process::id();
+        let start = proc_starttime(pid);
+        let tmp = path.with_extension(format!("tmp-{pid}"));
+        let line = format!("{boot_id} {pid} {start} {}\n", gen_dir.display());
+        std::fs::write(&tmp, line).map_err(|e| format!("transition marker write failed: {e}"))?;
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| format!("transition marker publish failed: {e}"))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TransitionMarker {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn phase_three(
     paths: &Paths,
@@ -1577,6 +1624,7 @@ pub(super) fn phase_three(
     apply_entry: bool,
 ) -> Result<(), String> {
     let decl_timers = crate::generate::declaration_timer_units(data, want_enabled);
+    let transition_marker = TransitionMarker::install(paths, new_gen_dir)?;
     let gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator";
     let gen_changed = changed.iter().any(|p| {
         p.starts_with("quadlets/") || p.starts_with("timers/") || p.starts_with("services/")
@@ -1683,9 +1731,12 @@ pub(super) fn phase_three(
         );
         if !lifecycle_errors.is_empty() {
             // Rollback restored current/last-good to the old generation (or
-            // kept a degraded first-deploy candidate current). Re-materialize
-            // /run from whatever current now points at so runtime secrets,
-            // network, keys and dead-man data never stay on a rolled-back view.
+            // kept a degraded first-deploy candidate current). Drop the
+            // candidate marker first so replay resolves the restored
+            // `current`, then re-materialize /run so runtime secrets,
+            // network, keys and dead-man data never stay on a rolled-back
+            // view.
+            drop(transition_marker);
             let _ = std::process::Command::new(&paths.early_config)
                 .env("DXP4800_GATE_LOG", "/dev/null")
                 .output();
@@ -1712,6 +1763,10 @@ pub(super) fn phase_three(
         .map_err(|e| format!("current flip failed after entry probes: {e}"))?;
     crate::lifecycle::advance_last_good(&paths.system_persist, new_gen_dir)
         .map_err(|e| format!("last-good advance failed after successful convergence: {e}"))?;
+    // Blue/green succeeded and current/last-good point at the new
+    // generation: drop the transition marker before pruning so the
+    // generator resolves `current` normally.
+    drop(transition_marker);
     // Blue/green succeeded: prune the old generation's stale quadlet links
     // that were intentionally kept staged through probes/drain, then reload
     // so removed instances disappear from systemd.
