@@ -564,6 +564,77 @@ pub fn prune_oldest_first(
     None
 }
 
+/// Restores production runtime/network and clears candidate staging if a
+/// converge fails before the switch is finalized. The production runtime
+/// and unit links stay untouched during candidate staging/probing; only
+/// the declared network is applied early (it is needed for probes/pulls)
+/// and is restored from `current` (or image defaults when none exists) on
+/// any failure.
+struct CandidateProductionGuard<'a> {
+    paths: &'a Paths,
+    candidate_root: PathBuf,
+    network_changed: bool,
+    active: bool,
+}
+
+impl<'a> CandidateProductionGuard<'a> {
+    fn new(paths: &'a Paths, candidate_root: PathBuf, network_changed: bool) -> Self {
+        Self {
+            paths,
+            candidate_root,
+            network_changed,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for CandidateProductionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        cleanup_candidate_links(self.paths, &self.candidate_root);
+        if let Ok(o) = std::process::Command::new(&self.paths.early_config)
+            .arg("--materialize-production")
+            .env("DXP4800_GATE_LOG", "/dev/null")
+            .output()
+            && !o.status.success()
+        {
+            err(&format!(
+                "early-config failure-path restore exited {}: {}",
+                o.status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string()),
+                String::from_utf8_lossy(&o.stderr)
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            ));
+        }
+        if self.network_changed
+            && let Ok(o) = std::process::Command::new(&self.paths.systemctl)
+                .args(["restart", "systemd-networkd.service"])
+                .output()
+            && !o.status.success()
+        {
+            err(&format!(
+                "networkd restart on failure restore exited {}",
+                o.status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string())
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&self.candidate_root);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn phase_zero(
     paths: &Paths,
@@ -676,6 +747,9 @@ pub(super) fn phase_zero(
             }
         })
     };
+    let candidate_root_for_fail = gen_dir_opt
+        .as_deref()
+        .map(|g| candidate_runtime_root(paths, g));
     // Boot-completeness replay: early-config into /run (gate recording
     // suppressed). The replay targets the candidate generation explicitly:
     // `current` stays on the old generation until entry probes succeed, so
@@ -683,14 +757,13 @@ pub(super) fn phase_zero(
     if !forward_base_only && !changed.is_empty() {
         let mut replay = std::process::Command::new(&paths.early_config);
         replay.env("DXP4800_GATE_LOG", "/dev/null");
-        if let Some(gdir) = gen_dir_opt.as_deref() {
-            let cand = candidate_runtime_root(paths, gdir);
-            let _ = std::fs::remove_dir_all(&cand);
+        if let Some(cand) = candidate_root_for_fail.as_ref() {
+            let _ = std::fs::remove_dir_all(cand);
             replay
                 .arg("--generation-dir")
-                .arg(gdir)
+                .arg(gen_dir_opt.as_deref().unwrap_or(Path::new("")))
                 .arg("--stage-dir")
-                .arg(&cand);
+                .arg(cand);
         }
         let out = replay.output();
         match out {
@@ -728,8 +801,55 @@ pub(super) fn phase_zero(
             }
         }
     }
-    // Early network: restart networkd when network files changed, then wait.
-    if !forward_base_only && changed.iter().any(|p| p.starts_with("network/")) {
+    let network_changed = !forward_base_only && changed.iter().any(|p| p.starts_with("network/"));
+    let mut production_guard = candidate_root_for_fail
+        .map(|cand| CandidateProductionGuard::new(paths, cand, network_changed));
+    // Early network: apply the declared network to production /run/systemd/
+    // network (probes and pulls require it) without touching runtime
+    // secrets/userdb/unit links, then restart networkd and wait. On any
+    // failure/rollback the guard restores current's network from `current`.
+    if network_changed {
+        if let Some(gdir) = gen_dir_opt.as_deref() {
+            let mut net = std::process::Command::new(&paths.early_config);
+            net.arg("--generation-dir")
+                .arg(gdir)
+                .arg("--materialize-network")
+                .env("DXP4800_GATE_LOG", "/dev/null");
+            match net.output() {
+                Ok(o) if o.status.success() => {
+                    note(receipt, "declared network materialized for probes");
+                }
+                Ok(o) => {
+                    fail!(
+                        &format!(
+                            "network materialization failed: exit {} {}",
+                            o.status
+                                .code()
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "signal".to_string()),
+                            String::from_utf8_lossy(&o.stderr)
+                                .trim()
+                                .chars()
+                                .take(200)
+                                .collect::<String>()
+                        ),
+                        "dxp4800 converge failed (network)"
+                    );
+                }
+                Err(e) if allow_env() => {
+                    note(
+                        receipt,
+                        &format!("early-config network materialization skipped in fixture: {e}"),
+                    );
+                }
+                Err(e) => {
+                    fail!(
+                        &format!("network materialization failed to spawn: {e}"),
+                        "dxp4800 converge failed (network)"
+                    );
+                }
+            }
+        }
         if let Err(e) = run_cmd(
             &[&paths.systemctl, "restart", "systemd-networkd.service"],
             "restart networkd",
@@ -1144,7 +1264,7 @@ pub(super) fn phase_zero(
                 .ok()
                 .is_some_and(|v| !v.is_empty()));
     let _ = old_entry_nft;
-    if let Err(e) = phase_three(
+    match phase_three(
         paths,
         receipt,
         data,
@@ -1161,13 +1281,20 @@ pub(super) fn phase_zero(
         &gen_dir,
         apply_entry,
     ) {
-        fail!(
-            &format!(
-                "{} (no silent success: lifecycle/entry switch rolled back or degraded)",
-                e
-            ),
-            "dxp4800 converge failed (services)"
-        );
+        Ok(()) => {
+            if let Some(g) = production_guard.as_mut() {
+                g.disarm();
+            }
+        }
+        Err(e) => {
+            fail!(
+                &format!(
+                    "{} (no silent success: lifecycle/entry switch rolled back or degraded)",
+                    e
+                ),
+                "dxp4800 converge failed (services)"
+            );
+        }
     }
     // Certificate expiry monitoring (severity escalates near expiry; queue
     // dedup permits severity increases; unenqueueable warnings degrade loud).
