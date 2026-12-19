@@ -778,8 +778,9 @@ Key boundaries kept honest:
   app-images Samba smoke runs the three-point switch through the
   converge/lifecycle/DNAT path (see above), with same-minor Samba/CTDB/
   LDAP/Heimdal package-version readback and real ldaps/kinit/SMB
-  readbacks; that CI run is the acceptance evidence for the same-minor path. It does not claim a
-  version-different (minor-upgrade) CTDB measurement.
+  readbacks; that CI run is the acceptance evidence for the same-minor
+  path. It does not claim a version-different (minor-upgrade) CTDB
+  measurement.
 - Hardening: datasets destroy-preflight spawn/read failures hold targets
   and retain approval; spool boot-epoch and counter updates serialize
   under the state lock with fsync; LED absent hardware records `absent`

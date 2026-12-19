@@ -4106,6 +4106,8 @@ check_grep tools/tool-images/samba-converge-switch.sh 'ambiguous generated quadl
 check_grep tools/tool-images/samba-converge-switch.sh 'dpkg-query -W samba ctdb' "real-image switch reads exact Samba/CTDB package versions on both generations"
 check_grep tools/tool-images/samba-converge-switch.sh 'ldaps://\$\{fqdn\}:636/' "real-image switch ldaps readback uses FQDN through internal VIP DNAT"
 check_grep tools/tool-images/samba-converge-switch.sh 'ldapwhoami' "real-image switch ldaps bind readback uses real client"
+# Pattern intentionally matches a literal $variable in shell source.
+# shellcheck disable=SC2016
 check_grep tools/tool-images/samba-converge-switch.sh 'smbclient -k -I "\$lan_ip"' "real-image switch SMB readback uses real LAN DNAT entry"
 check_grep tools/tool-images/samba-converge-switch.sh 'list table inet dxp4800_entry' "real-image switch reads back live nftables production table"
 check_grep tools/tool-images/samba-converge-switch.sh 'gen2-meta.env' "real-image switch predicts collision-free gen2 instance/IP before switch"
@@ -4119,6 +4121,8 @@ else
     ok "allow unsafe cluster upgrade is in smb.conf [global], not ctdb.conf"
 fi
 check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/smb.conf' "CTDB contract probe reads smb.conf unsafe opt-in"
+# Pattern intentionally matches a literal ${variable} in shell source.
+# shellcheck disable=SC2016
 check_grep tools/tool-images/dxp4800-samba.sh 'CTDB_GEN_DIR="\${CTDB_BASE}/nodes/' "CTDB per-generation TDB/state separation"
 check_grep tools/tool-images/dxp4800-samba.sh 'expected_nodes' "CTDB expected node count check"
 check_grep tools/tool-images/dxp4800-samba.sh 'fence_local_samba_writes' "CTDB fence stops passdb sync loop"
