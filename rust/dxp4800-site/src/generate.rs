@@ -10,6 +10,12 @@ use std::path::{Path, PathBuf};
 
 use crate::quadlet_util::{require_single_line, substitute_once, validate_volume_host};
 use regex::Regex;
+
+mod generate_regex;
+use generate_regex::{
+    dev_path_re, host_label_re, if_escape_re, safe_duration_re, safe_env_key_re, safe_timer_re,
+    unsafe_quadlet_re,
+};
 use serde_json::{Map, Value};
 
 pub const SITE_ADMIN_UID: u32 = 1600;
@@ -18,28 +24,6 @@ pub const SOPS_FALLBACK: &str = "/persist/deploy/tools/bin/sops";
 /// Generation file: content bytes + mode.
 pub type GenFile = (Vec<u8>, u32);
 pub type GenFiles = BTreeMap<String, GenFile>;
-
-fn if_escape_re() -> Regex {
-    Regex::new(r"[^A-Za-z0-9_.\-]").unwrap()
-}
-fn unsafe_quadlet_re() -> Regex {
-    Regex::new(r"[\x00-\x1f\x7f]").unwrap()
-}
-fn dev_path_re() -> Regex {
-    Regex::new(r"^/dev/[A-Za-z0-9_.\-/]+$").unwrap()
-}
-fn host_label_re() -> Regex {
-    Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$").unwrap()
-}
-fn safe_timer_re() -> Regex {
-    Regex::new(r"^[A-Za-z0-9 _\-:/.,*~]+$").unwrap()
-}
-fn safe_duration_re() -> Regex {
-    Regex::new(r"^[0-9]+(s|min|h|d|w)?$").unwrap()
-}
-fn safe_env_key_re() -> Regex {
-    Regex::new(r"(?i)^[a-z_][a-z0-9_]*$").unwrap()
-}
 
 fn require_safe_timer(value: &str, field: &str) -> Result<String, String> {
     if unsafe_quadlet_re().is_match(value) || !safe_timer_re().is_match(value) {
