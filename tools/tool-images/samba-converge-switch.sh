@@ -483,7 +483,23 @@ run_converge() { # $1 = label
     local label="$1" rc=0
     "${CONVERGE_BIN}" --config "${WORK}/user/site.yaml" >"${WORK}/${label}.out" 2>"${WORK}/${label}.err" || rc=$?
     cat "${WORK}/${label}.out" "${WORK}/${label}.err" >&2
+    if [[ "${rc}" -ne 0 ]]; then
+        dump_switch_debug "${label}"
+    fi
     return "${rc}"
+}
+
+dump_switch_debug() { # $1 = label (diagnostic-only; never fails the run)
+    local c
+    log "--- switch debug dump after ${1} failure (diagnostic-only) ---"
+    "${REAL_PODMAN}" ps -a >&2 || true
+    "${REAL_PODMAN}" ps -a --format '{{.Names}}' 2>/dev/null | grep '^dxp4800-app-' | while IFS= read -r c; do
+        log "--- container ${c} ---"
+        "${REAL_PODMAN}" inspect -f '{{.Name}} {{.State.Status}} {{range .NetworkSettings.Networks}}{{.Network}}={{.IPAddress}} {{end}}' "${c}" >&2 || true
+        "${REAL_PODMAN}" logs --tail 50 "${c}" >&2 || true
+    done || true
+    ip addr >&2 || true
+    "${NFT_BIN}" list table inet dxp4800_entry >&2 || true
 }
 
 container_ip() {
