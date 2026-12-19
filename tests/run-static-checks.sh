@@ -3878,7 +3878,7 @@ check_grep tools/tool-images/dxp4800-heimdal.sh 'assert_iprop_readiness' "Heimda
 check_grep tools/tool-images/dxp4800-heimdal.sh 'iprop\.log' "Heimdal readback checks the iprop log file"
 check_grep rust/dxp4800-site/src/app_contract.rs 'host_path param' "contract validation rejects host params as guest paths"
 check_grep rust/dxp4800-site/src/app_contract.rs 'must not contain control characters' "param validation rejects control characters"
-check_grep rust/dxp4800-site/src/generate.rs 'x00.*x1f.*x7f' "quadlet generation independently rejects control characters"
+check_grep rust/dxp4800-site/src/generate/generate_regex.rs 'x00.*x1f.*x7f' "quadlet generation independently rejects control characters"
 check_grep rust/dxp4800-site/tests/converge.rs 'generated_quadlets_are_accepted_by_the_real_podman_quadlet_generator' "real quadlet generator regression present"
 check_grep rust/dxp4800-site/tests/converge.rs '"discovery"' "real quadlet generator regression includes discovery"
 check_grep rust/dxp4800-site/tests/converge.rs 'X-Container' "generated unit key set is read back"
