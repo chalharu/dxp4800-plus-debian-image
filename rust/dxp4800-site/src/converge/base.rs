@@ -1743,6 +1743,7 @@ fn gen_script_executable(gen_script: &str) -> bool {
 
 fn run_restore_early_config(paths: &Paths, receipt: &mut Map<String, Value>) -> Result<(), String> {
     let out = std::process::Command::new(&paths.early_config)
+        .arg("--materialize-production")
         .env("DXP4800_GATE_LOG", "/dev/null")
         .output();
     match out {
@@ -1846,6 +1847,7 @@ fn promote_production_runtime(
     // runtime surface).
     cleanup_candidate_links(paths, cand);
     match std::process::Command::new(&paths.early_config)
+        .arg("--materialize-production")
         .env("DXP4800_GATE_LOG", "/dev/null")
         .output()
     {

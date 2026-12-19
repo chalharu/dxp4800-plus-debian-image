@@ -727,10 +727,13 @@ Key boundaries kept honest:
   runtime files under `/run/dxp4800/candidate/<gen>`; converge stages
   remapped candidate quadlets there, leaves production `/run` and
   systemd links untouched until probes/drain succeed, then promotes via
-  normal early-config + generator + daemon-reload. Failure/rollback
+  early-config `--materialize-production` (materializes production `/run`
+  from `current` but skips boot-only PB-1 replay/unit queue; converge owns
+  the generator + daemon-reload so a synchronous daemon-reload inside the
+  converge service cannot deadlock boot-time self-heal). Failure/rollback
   drops the marker, removes candidate links/root, and restores production
-  runtime/units from `current`; fixture and converge tests prove the
-  production sentinel and cleanup behavior.
+  runtime/units from `current` the same way; fixture and converge tests
+  prove the production sentinel and cleanup behavior.
 - Auth/iscsi real-image evidence: iscsi host-network direct/entry probes
   target LAN IPv4 or loopback under DHCP, and QEMU scenario 2b asserts
   both direct+entry probes log loopback rather than a 10.89 address.

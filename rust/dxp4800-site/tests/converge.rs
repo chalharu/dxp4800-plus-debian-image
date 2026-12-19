@@ -9938,7 +9938,7 @@ if [[ "${{1:-}}" == "--generation-dir" ]]; then
   esac
   mkdir -p "$4/dxp4800/services"
   printf 'STAGE-ONLY\n' > "$4/dxp4800/services/stageapp.env"
-elif [[ "$#" -eq 0 ]]; then
+elif [[ "$#" -eq 0 || ( "$#" -eq 1 && "$1" == "--materialize-production" ) ]]; then
   echo "early-config noargs" >> "{calls}"
 else
   echo "unexpected early-config args: $*" >&2; exit 9
