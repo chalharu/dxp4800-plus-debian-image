@@ -80,14 +80,19 @@ fi
 # explicit candidate generation; --stage-dir makes the transition replay
 # stage-only (materialize runtime files under that candidate root and exit
 # without touching /run, hostname, timezone, persist perms, gate log, or
-# systemd links). --materialize-production materializes production /run from
-# current for converge promotion/rollback and SKIPS the boot-only PB-1
-# replay/unit queue (converge owns generator + daemon-reload there; running
-# PB-1's synchronous daemon-reload from inside the converge service deadlocks
-# at boot). Boot-time calls pass none of these and resolve current/last-good.
+# systemd links). --materialize-network applies only the generation's
+# /run/systemd/network declaration (needed before probes/pulls) without
+# touching hostname/timezone/persist/gate/runtime secrets or unit links;
+# converge restores it from current on failure/rollback. --materialize-
+# production materializes production /run from current for converge
+# promotion/rollback and SKIPS the boot-only PB-1 replay/unit queue (converge
+# owns generator + daemon-reload there; running PB-1's synchronous
+# daemon-reload from inside the converge service deadlocks at boot).
+# Boot-time calls pass none of these and resolve current/last-good.
 GEN_OVERRIDE=""
 STAGE_ROOT=""
 MATERIALIZE_ONLY=0
+NETWORK_ONLY=0
 _early_args=("$@")
 _early_i=0
 while (( _early_i < ${#_early_args[@]} )); do
@@ -104,6 +109,9 @@ while (( _early_i < ${#_early_args[@]} )); do
         --materialize-production)
             MATERIALIZE_ONLY=1
             ;;
+        --materialize-network)
+            NETWORK_ONLY=1
+            ;;
         *) ;;
     esac
     _early_i=$((_early_i + 1))
@@ -117,7 +125,15 @@ if [[ "${MATERIALIZE_ONLY}" == "1" && ( -n "${GEN_OVERRIDE}" || -n "${STAGE_ROOT
     echo "dxp4800-early-config: FAILED --materialize-production cannot be combined with --generation-dir/--stage-dir" >&2
     exit 1
 fi
-if [[ -n "${GEN_OVERRIDE}" && -z "${STAGE_ROOT}" ]]; then
+if [[ "${NETWORK_ONLY}" == "1" && ( "${MATERIALIZE_ONLY}" == "1" || -n "${STAGE_ROOT}" ) ]]; then
+    echo "dxp4800-early-config: FAILED --materialize-network cannot be combined with --stage-dir/--materialize-production" >&2
+    exit 1
+fi
+if [[ "${NETWORK_ONLY}" == "1" && -z "${GEN_OVERRIDE}" ]]; then
+    echo "dxp4800-early-config: FAILED --materialize-network requires --generation-dir" >&2
+    exit 1
+fi
+if [[ -n "${GEN_OVERRIDE}" && -z "${STAGE_ROOT}" && "${NETWORK_ONLY}" != "1" ]]; then
     echo "dxp4800-early-config: FAILED --generation-dir requires --stage-dir (transition replay is stage-only)" >&2
     exit 1
 fi
@@ -298,6 +314,32 @@ if [[ -n "${STAGE_ROOT}" ]]; then
         exit 1
     fi
     echo "dxp4800-early-config: staged generation ${GEN_NAME} into ${STAGE_ROOT}"
+    exit 0
+fi
+
+# Network-only early apply: probes/pulls need the declared network live
+# before the candidate is probed/promoted. This touches ONLY
+# /run/systemd/network/10-site-*.network; hostname/timezone/persist/gate/
+# secrets/unit links stay untouched, and converge restores current's
+# network on failure/rollback.
+if [[ "${NETWORK_ONLY}" == "1" ]]; then
+    if [[ -z "${GEN_DIR}" ]]; then
+        echo "dxp4800-early-config: FAILED --materialize-network requires a valid --generation-dir" >&2
+        exit 1
+    fi
+    mkdir -p "${RUN}/systemd/network" 2>/dev/null || {
+        echo "dxp4800-early-config: FAILED cannot create ${RUN}/systemd/network" >&2
+        exit 1
+    }
+    rm -f "${RUN}"/systemd/network/10-site-*.network 2>/dev/null || true
+    if compgen -G "${GEN_DIR}/network/*.network" > /dev/null; then
+        cp_track -f "${GEN_DIR}"/network/*.network "${RUN}/systemd/network/"
+    fi
+    if [[ "${COPY_FAILS}" -gt 0 ]]; then
+        echo "dxp4800-early-config: FAILED network materialization had ${COPY_FAILS} copy failure(s)" >&2
+        exit 1
+    fi
+    echo "dxp4800-early-config: materialized network generation ${GEN_NAME}"
     exit 0
 fi
 
@@ -490,6 +532,9 @@ for _nf in config.json routing.json uid-sources.json; do
 done
 
 if [[ -z "${GEN_DIR}" ]]; then
+    # No generation: image-default networking must not inherit a stale
+    # declared site network left by a failed first-deploy/converge.
+    rm -f "${RUN}"/systemd/network/10-site-*.network 2>/dev/null || true
     if [[ "${_heal_failed}" == "1" ]]; then
         record_event true "no usable system-persist generation; image defaults active (slot ro flag restore FAILED — root left writable)"
     else
@@ -559,6 +604,7 @@ mkdir -p "${RUN}/systemd/network" "${RUN}/userdb" \
     "${RUN}/dxp4800/samba" "${RUN}/dxp4800/notify" "${RUN}/dxp4800/advertise" \
     "${RUN}/dxp4800/secrets" "${RUN}/modprobe.d" 2>/dev/null || true
 
+rm -f "${RUN}"/systemd/network/10-site-*.network 2>/dev/null || true
 if compgen -G "${GEN_DIR}/network/*.network" > /dev/null; then
     cp_track -f "${GEN_DIR}"/network/*.network "${RUN}/systemd/network/"
 fi

@@ -189,6 +189,41 @@ ln -sfn "${SYS_PERSIST}/gen-aaa/timers/dxp4800-smart-collect.timer" "${NORMAL}/d
 [[ "$(readlink "${SYS_PERSIST}/current")" == "gen-aaa" ]] \
     || fail "override: generator flipped current prematurely"
 
+# 2b-net. network-only early materialization: converge needs the declared
+# network live before probes/pulls, but only /run/systemd/network/10-site-*
+# may change; hostname/timezone/current/runtime secrets stay untouched.
+# Stale site network files are pruned so a failed candidate cannot leave
+# an orphan declaration behind.
+printf 'PROD-NET\n' > "${RUN}/systemd/network/10-site-prod.network"
+printf 'SENTINEL-PROD\n' > "${RUN}/dxp4800/services/dxp4800-smart-collect.env"
+: > "${TMP}/calls"
+"${EARLY}" --generation-dir "${SYS_PERSIST}/gen-cand" --materialize-network > "${TMP}/out2b-net" 2>&1 \
+    || fail "materialize-network: failed: $(cat "${TMP}/out2b-net")"
+grep -q "materialized network generation gen-cand" "${TMP}/out2b-net" \
+    || fail "materialize-network: missing materialized note"
+[[ -f "${RUN}/systemd/network/10-site-enp6s0.network" ]] \
+    || fail "materialize-network: declared network not written"
+[[ ! -e "${RUN}/systemd/network/10-site-prod.network" ]] \
+    || fail "materialize-network: stale site network not pruned"
+grep -q "SENTINEL-PROD" "${RUN}/dxp4800/services/dxp4800-smart-collect.env" \
+    || fail "materialize-network: production runtime sentinel mutated"
+grep -q "hostname candidate" "${TMP}/calls" \
+    && fail "materialize-network: candidate hostname applied to host"
+[[ "$(readlink "${SYS_PERSIST}/current")" == "gen-aaa" ]] \
+    || fail "materialize-network: current flipped prematurely"
+if "${EARLY}" --materialize-network > "${TMP}/out2b-net-bad1" 2>&1; then
+    fail "materialize-network: missing --generation-dir must be refused"
+fi
+grep -q "requires --generation-dir" "${TMP}/out2b-net-bad1" \
+    || fail "materialize-network: missing-generation refusal lacks reason"
+if "${EARLY}" --generation-dir "${SYS_PERSIST}/gen-cand" --stage-dir "${TMP}/stage-cand" \
+    --materialize-network > "${TMP}/out2b-net-bad2" 2>&1; then
+    fail "materialize-network: combining with --stage-dir must be refused"
+fi
+if "${EARLY}" --materialize-production --materialize-network > "${TMP}/out2b-net-bad3" 2>&1; then
+    fail "materialize-network: combining with --materialize-production must be refused"
+fi
+
 # 2c. transition marker (daemon-reload during converge): a live marker
 # resolves the candidate root (quadlets only) without overwriting the
 # production timer surface and keeps stale old quadlet links staged; a
@@ -229,11 +264,14 @@ cp -a "${SYS_PERSIST}/gen-aaa/." "${SYS_PERSIST}/gen-bbb/"
 ln -sfn gen-bbb "${SYS_PERSIST}/last-good"
 printf 'nas103\n' > "${SYS_PERSIST}/gen-bbb/hostname"
 rm -rf "${RUN}"
-mkdir -p "${RUN}" "${PERSIST}"
+mkdir -p "${RUN}/systemd/network" "${PERSIST}"
+printf 'STALE\n' > "${RUN}/systemd/network/10-site-stale.network"
 : > "${TMP}/calls"
 "${EARLY}" > "${TMP}/out3" 2>&1
 grep -q "applied generation gen-bbb" "${TMP}/out3" || fail "last-good: not applied"
 grep -q "hostname nas103" "${TMP}/calls" || fail "last-good: hostname"
+[[ ! -e "${RUN}/systemd/network/10-site-stale.network" ]] \
+    || fail "last-good: stale site network not pruned on production replay"
 
 # 4. degraded: no generation at all
 rm -f "${SYS_PERSIST}/current" "${SYS_PERSIST}/last-good"

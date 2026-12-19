@@ -9931,15 +9931,26 @@ fn candidate_staging_never_touches_production_runtime_before_probe_and_restores_
         &format!(
             r#"echo "early-config $*" >> "{calls}"
 if [[ "${{1:-}}" == "--generation-dir" ]]; then
-  [[ "${{3:-}}" == "--stage-dir" && -n "${{4:-}}" ]] || {{ echo "missing --stage-dir" >&2; exit 9; }}
-  case "$4" in
-    "${{DXP4800_RUN_DIR}}"/dxp4800/candidate/*) : ;;
-    *) echo "stage root outside candidate namespace: $4" >&2; exit 9 ;;
-  esac
-  mkdir -p "$4/dxp4800/services"
-  printf 'STAGE-ONLY\n' > "$4/dxp4800/services/stageapp.env"
+  if [[ "${{3:-}}" == "--stage-dir" && -n "${{4:-}}" ]]; then
+    case "$4" in
+      "${{DXP4800_RUN_DIR}}"/dxp4800/candidate/*) : ;;
+      *) echo "stage root outside candidate namespace: $4" >&2; exit 9 ;;
+    esac
+    mkdir -p "$4/dxp4800/services" "$4/systemd/network"
+    printf 'STAGE-ONLY\n' > "$4/dxp4800/services/stageapp.env"
+    printf '[Match]\\nName=en*\\n' > "$4/systemd/network/10-site-enp6s0.network"
+  elif [[ "${{3:-}}" == "--materialize-network" ]]; then
+    mkdir -p "${{DXP4800_RUN_DIR}}/systemd/network"
+    rm -f "${{DXP4800_RUN_DIR}}"/systemd/network/10-site-*.network
+    printf 'CAND-NET\n' > "${{DXP4800_RUN_DIR}}/systemd/network/10-site-enp6s0.network"
+  else
+    echo "missing --stage-dir/--materialize-network" >&2; exit 9
+  fi
 elif [[ "$#" -eq 0 || ( "$#" -eq 1 && "$1" == "--materialize-production" ) ]]; then
   echo "early-config noargs" >> "{calls}"
+  mkdir -p "${{DXP4800_RUN_DIR}}/systemd/network"
+  rm -f "${{DXP4800_RUN_DIR}}"/systemd/network/10-site-*.network
+  printf 'PROD-NET\n' > "${{DXP4800_RUN_DIR}}/systemd/network/10-site-enp6s0.network"
 else
   echo "unexpected early-config args: $*" >&2; exit 9
 fi
@@ -9971,18 +9982,30 @@ exit 0
     doc["apps"] = json!([
         {"name":"stageapp","image":format!("ghcr.io/chalharu/dxp4800-stageapp@sha256:{DIGEST_A}"),"enabled":true}
     ]);
-    // Production runtime sentinel must survive staging and failed-switch restore.
+    // Production runtime/network sentinels must survive candidate staging;
+    // only the declared network is materialized early for probes/pulls and
+    // is restorable on failure.
     std::fs::create_dir_all(fx.run.join("dxp4800/services")).unwrap();
+    std::fs::create_dir_all(fx.run.join("systemd/network")).unwrap();
     let prod_sentinel = fx.run.join("dxp4800/services/stageapp.env");
+    let prod_network = fx.run.join("systemd/network/10-site-enp6s0.network");
     std::fs::write(&prod_sentinel, "PROD-SENTINEL\n").unwrap();
+    std::fs::write(&prod_network, "PROD-NET\n").unwrap();
     let config = fx.write_config(&doc);
     let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
     assert_eq!(code, 0, "{stdout}{stderr}");
     let calls1 = fx.calls();
     let stage_line = calls1
         .lines()
-        .find(|l| l.starts_with("early-config --generation-dir "))
+        .find(|l| l.starts_with("early-config --generation-dir ") && l.contains("--stage-dir"))
         .unwrap_or_else(|| panic!("phase_zero did not stage candidate explicitly: {calls1}"));
+    assert!(
+        calls1
+            .lines()
+            .any(|l| l.starts_with("early-config --generation-dir ")
+                && l.ends_with("--materialize-network")),
+        "phase_zero did not materialize declared network early: {calls1}"
+    );
     assert!(
         stage_line.contains(&format!(
             "--stage-dir {}/dxp4800/candidate/",
@@ -10005,11 +10028,13 @@ exit 0
             .unwrap_or(true),
         "candidate roots must be cleaned after promotion"
     );
-    // Switch: new digest starts, direct probe fails before any production
-    // commit; candidate staging is removed and production runtime restored.
+    // Switch: new digest + network change starts, direct probe fails before
+    // any production commit; candidate staging is removed and production
+    // runtime/network restored from current.
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-stageapp@sha256:{DIGEST_B}"
     ));
+    doc["system"]["network"]["interfaces"]["enp6s0"]["address"] = json!("203.0.113.99/24");
     write_stub(
         &fx.bin.join("podman"),
         &format!(
@@ -10036,6 +10061,13 @@ exit 0
         "failed switch did not stage candidate root: {calls2}"
     );
     assert!(
+        calls2
+            .lines()
+            .any(|l| l.starts_with("early-config --generation-dir ")
+                && l.ends_with("--materialize-network")),
+        "failed switch must materialize declared network before probes: {calls2}"
+    );
+    assert!(
         calls2.lines().any(|l| l == "early-config noargs"),
         "rollback did not restore production runtime from current: {calls2}"
     );
@@ -10043,6 +10075,11 @@ exit 0
         std::fs::read_to_string(&prod_sentinel).unwrap(),
         "PROD-SENTINEL\n",
         "rollback restore must leave production sentinel intact"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&prod_network).unwrap(),
+        "PROD-NET\n",
+        "rollback restore must restore production network from current"
     );
     assert!(
         std::fs::read_dir(fx.run.join("dxp4800/candidate"))

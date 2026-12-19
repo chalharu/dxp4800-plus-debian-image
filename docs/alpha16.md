@@ -725,15 +725,23 @@ Key boundaries kept honest:
 - Candidate staging/restore (finding 9): transition-time early-config is
   stage-only (`--generation-dir` requires `--stage-dir`) and materializes
   runtime files under `/run/dxp4800/candidate/<gen>`; converge stages
-  remapped candidate quadlets there, leaves production `/run` and
-  systemd links untouched until probes/drain succeed, then promotes via
-  early-config `--materialize-production` (materializes production `/run`
-  from `current` but skips boot-only PB-1 replay/unit queue; converge owns
-  the generator + daemon-reload so a synchronous daemon-reload inside the
-  converge service cannot deadlock boot-time self-heal). Failure/rollback
-  drops the marker, removes candidate links/root, and restores production
-  runtime/units from `current` the same way; fixture and converge tests
-  prove the production sentinel and cleanup behavior.
+  remapped candidate quadlets there, leaves production `/run/dxp4800`
+  runtime files and systemd unit links untouched until probes/drain
+  succeed, then promotes via early-config `--materialize-production`
+  (materializes production `/run` from `current` but skips boot-only PB-1
+  replay/unit queue; converge owns the generator + daemon-reload so a
+  synchronous daemon-reload inside the converge service cannot deadlock
+  boot-time self-heal). The declared host network
+  (`/run/systemd/network/10-site-*.network`) is the one probe prerequisite
+  materialized early via `--materialize-network` (needed for networkd and
+  boot-time/first-deploy heal before pulls/probes; it prunes stale site
+  network files and never touches hostname/timezone/gate/runtime
+  secrets/userdb/unit links). A failure guard/rollback drops the marker,
+  removes candidate links/root, restores production runtime/network/units
+  from `current` (or image defaults when no current exists), and restarts
+  networkd when network changed. Fixture and converge tests prove the
+  production sentinels, network materialization/restore and cleanup
+  behavior.
 - Auth/iscsi real-image evidence: iscsi host-network direct/entry probes
   target LAN IPv4 or loopback under DHCP, and QEMU scenario 2b asserts
   both direct+entry probes log loopback rather than a 10.89 address.
