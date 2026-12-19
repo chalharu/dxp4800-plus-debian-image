@@ -305,16 +305,16 @@ implemented surfaces and the acceptance/rollout boundaries.
   digest-bound approval and is destroyed NON-recursively deepest-first
   among approved plan targets only: preflight refuses a target that has
   any live descendant not itself an allowed approved target or any
-  snapshot (snapshots/declared children are never wiped by `zfs destroy
-  -r`), holds the item loudly and keeps the approval. ZFS spawn failure is always an error
-  (never treated as success) and the approval is not consumed. Approvals
-  are validated at plan time WITHOUT consuming them; they are consumed
-  only after the ENTIRE plan applies successfully with no remaining held
-  items, so a failed/partial/spawn-failed apply keeps the one-shot
-  approval. Pre-apply guards re-read GUID identity, pool/key, real zvol
-  in-use (proc mount/fd scan), and quota-vs-usage TOCTOU immediately
-  before apply. Held
-  items write `datasets-held.json` loudly (write failure removes stale
+  snapshot (snapshots/declared children are never wiped by
+  `zfs destroy -r`), holds the item loudly and keeps the approval. ZFS
+  spawn failure is always an error (never treated as success) and the
+  approval is not consumed. Approvals are validated at plan time WITHOUT
+  consuming them; they are consumed only after the ENTIRE plan applies
+  successfully with no remaining held items, so a failed/partial/spawn-
+  failed apply keeps the one-shot approval. Pre-apply guards re-read
+  GUID identity, pool/key, real zvol in-use (proc mount/fd scan), and
+  quota-vs-usage TOCTOU immediately before apply. Held items write
+  `datasets-held.json` loudly (write failure removes stale
   state and fails loud; no-declaration clears stale held state), produce
   a degraded terminal result, and are reported via JSON (`int-field`)
   in the monthly report (no sed parsing).
@@ -606,7 +606,6 @@ Key boundaries kept honest:
 - `sshd -T` effective KEX and the non-PQC-only refusal remain proven by
   the existing QEMU acceptance cells (unchanged by this remediation).
 
-
 ## Fourth review remediation (2026-12-19)
 
 - Direct probe target/dependency ordering: LDAP probe uses `{host}`
@@ -625,7 +624,11 @@ Key boundaries kept honest:
   new stop nonzero refuses old restart; old restart requires a real ready
   probe; current never flips before entry-probe success; degraded old
   generation rollback restores current/last-good; no intermediate
-  committed+old-stopped+last-good-unflipped terminal.
+  committed+old-stopped+last-good-unflipped terminal. Runtime unit sync
+  and early-config replay take the explicit candidate generation
+  (`--generation-dir`) so
+  they stage the new generation before `current` flips; boot-time calls
+  resolve the links normally.
 - Datasets: approved destroy targets are destroyed non-recursively
   deepest-first after preflight; declared children/unapproved descendants
   and snapshots block and hold loudly (approval retained, no `destroy -r`).
