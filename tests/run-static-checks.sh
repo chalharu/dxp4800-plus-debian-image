@@ -31,6 +31,7 @@ if command -v shellcheck >/dev/null 2>&1; then
             tools/tool-images/dxp4800-lego.sh tools/pebble/run-e2e.sh \
             tools/pebble/exec-dns.sh \
             tools/tool-images/dxp4800-samba.sh \
+            tools/tool-images/samba-converge-switch.sh \
             tests/qemu-boot-test.sh tests/qemu-bless-test.sh tests/qemu-md-bless-test.sh \
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
@@ -4048,7 +4049,7 @@ check_grep rust/dxp4800-site/src/lifecycle.rs '127\.0\.0\.1' "host-network probe
 check_grep rust/dxp4800-site/src/entry.rs 'pub fn lan_ipv4_ips' "IPv4-only LAN selection for probes/advertisements"
 check_grep rust/dxp4800-site/src/advertisements.rs 'lan_ipv4_ips' "advertisements prefer IPv4 LAN addresses (IPv6 never wins lexically)"
 check_grep rust/dxp4800-site/src/converge.rs 'recover_interrupted_transaction' "converge recovers interrupted fetch transaction before reading declaration"
-check_grep rust/dxp4800-site/src/fetch.rs 'fn fsync_dir_best' "fetch install fsyncs files and parent directories"
+check_grep rust/dxp4800-site/src/fetch.rs 'fn fsync_dir' "fetch install fsyncs files and parent directories with propagated errors"
 check_grep rust/dxp4800-site/src/converge.rs 'cannot be compared' "converge rejects incomparable release comparison"
 check_grep rust/dxp4800-site/src/fetch.rs 'cannot be compared' "fetch rejects incomparable release comparison"
 check_grep rust/dxp4800-site/src/generate/template_bounds.rs 'reserved generation namespace' "template destinations reject renderer-owned reserved namespaces"
@@ -4080,10 +4081,57 @@ check_grep rust/dxp4800-site/tests/fetch.rs 'fetch_rejects_incomparable_release_
 check_grep rust/dxp4800-queue/tests/queue.rs 'concurrent_counter_updates_are_serialized_under_spool_lock' "spool concurrent counter lock test present"
 check_grep tests/alpha16-review2-fixture.sh 'same boot' "LED absent same-boot hardware-appearance fixture present"
 check_grep tests/qemu-gitops-test.sh 'ISCSI_LOOPBACK_PROBES' "QEMU iscsi host-network probe target assertion present"
-check_grep tools/build-tool-images.sh 'DXP4800_SAMBA_SMOKE_REUSE_STATE' "real-image auth switch uses new Samba generation on retained state"
+check_grep tools/tool-images/samba-converge-switch.sh 'readback_auth' "real-image auth switch uses real ldaps/kinit/SMB readbacks on the converge path"
 check_grep tools/tool-images/dxp4800-samba.sh 'existing-state startup retained' "samba smoke asserts retained-state switch startup"
 check_grep docs/alpha16.md 'Fifth review remediation' "docs record fifth-review remediation and honest boundaries"
 check_grep docs/alpha16.md 'CTDB mixed-version stop point' "docs preserve explicit CTDB mixed-version decision stop point"
+
+echo "== alpha.16 sixth review (2026-12-19) =="
+check_grep rust/dxp4800-site/src/converge/base.rs 'candidate staging failed' "candidate staging failure is loud/non-success"
+check_grep rust/dxp4800-site/src/converge/base.rs 'failure-path restore failed' "guard restore spawn/exit failure is loud degraded"
+check_grep rust/dxp4800-site/src/converge/base.rs 'recover_incomplete_rollback' "next converge recovers incomplete rollback after confirmed stop"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'ROLLBACK_INCOMPLETE_FILE' "incomplete rollback marker retains candidate links"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'rollback old-entry table render failed' "rollback table render failure is loud without full old table fallback"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'close generation entries render failed' "close_generation_entries propagates failures"
+check_grep rust/dxp4800-site/src/fetch.rs 'journal durability unconfirmed' "fetch refuses snapshot acceptance when journal fsync fails"
+check_grep rust/dxp4800-site/src/fetch.rs 'DXP4800_FETCH_FSYNC_FAIL' "fetch fsync fault injection is allow-env test-only"
+check_grep rust/dxp4800-site/src/converge.rs 'dry-run is read-only' "dry-run refuses pending recovery writes"
+check_grep rust/dxp4800-site/src/generate/template_bounds.rs "outside this app's own generation namespace" "template destinations confined to own app namespace"
+check_grep rust/dxp4800-site/src/generate.rs 'duplicate template dest' "template duplicate destinations rejected"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'fn drain_port_filter' "drain filter includes old+new generation ports"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'load_old_app_plan' "rollback old ready probe uses persisted old contract"
+check_grep rust/dxp4800-site/src/lifecycle.rs 'revalidate_quadlet_volumes_before_start' "quadlet volume paths revalidated immediately before start"
+check_grep tools/tool-images/samba-converge-switch.sh 'samba-converge-switch' "samba real-image switch runs through converge path"
+check_grep tools/tool-images/samba-converge-switch.sh 'ambiguous generated quadlet' "real-image switch selects exact unit stem and rejects conflicting quadlets"
+check_grep tools/tool-images/samba-converge-switch.sh 'dpkg-query -W samba ctdb' "real-image switch reads exact Samba/CTDB package versions on both generations"
+check_grep tools/tool-images/samba-converge-switch.sh 'ldaps://\$\{fqdn\}:636/' "real-image switch ldaps readback uses FQDN through internal VIP DNAT"
+check_grep tools/tool-images/samba-converge-switch.sh 'ldapwhoami' "real-image switch ldaps bind readback uses real client"
+check_grep tools/tool-images/samba-converge-switch.sh 'smbclient -k -I "\$lan_ip"' "real-image switch SMB readback uses real LAN DNAT entry"
+check_grep tools/tool-images/samba-converge-switch.sh 'list table inet dxp4800_entry' "real-image switch reads back live nftables production table"
+check_grep tools/tool-images/samba-converge-switch.sh 'gen2-meta.env' "real-image switch predicts collision-free gen2 instance/IP before switch"
+check_grep tools/build-tool-images.sh 'samba-converge-switch.sh' "Samba smoke delegates switch proof to converge path"
+check_grep tools/tool-images/dxp4800-samba.sh 'AllowMixedVersions=1' "CTDB explicit AllowMixedVersions opt-in"
+check_grep tools/tool-images/dxp4800-samba.sh 'allow unsafe cluster upgrade = true' "CTDB explicit unsafe cluster upgrade opt-in"
+ctdb_conf_body="$(awk '/cat > *\/etc\/ctdb\/ctdb\.conf/{f=1} f{print} f&&/^EOF$/{exit}' tools/tool-images/dxp4800-samba.sh)"
+if grep -q 'unsafe cluster upgrade' <<<"${ctdb_conf_body}"; then
+    bad "allow unsafe cluster upgrade is in smb.conf [global], not ctdb.conf"
+else
+    ok "allow unsafe cluster upgrade is in smb.conf [global], not ctdb.conf"
+fi
+check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/smb.conf' "CTDB contract probe reads smb.conf unsafe opt-in"
+check_grep tools/tool-images/dxp4800-samba.sh 'CTDB_GEN_DIR="\${CTDB_BASE}/nodes/' "CTDB per-generation TDB/state separation"
+check_grep tools/tool-images/dxp4800-samba.sh 'expected_nodes' "CTDB expected node count check"
+check_grep tools/tool-images/dxp4800-samba.sh 'fence_local_samba_writes' "CTDB fence stops passdb sync loop"
+check_grep tools/tool-images/dxp4800-samba.sh 'smoke_ctdb_contract_checks' "Samba smoke runs CTDB PNN/state/node-count/fence script fixture"
+check_grep tools/tool-images/dxp4800-samba.sh 'differs from /etc/ctdb/nodes' "CTDB node-count mismatch fixture exercises loud rejection"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'want_nodes' "CTDB contract probe checks expected node count"
+check_grep rust/dxp4800-site/tests/converge.rs 'candidate_staging_failure_is_loud_no_success_receipt_and_guard_restore_spawn_is_loud' "sixth-review finding 1 negative/E2E test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'rollback_dnat_failure_retains_candidate_links_and_next_converge_recovers_after_stop' "sixth-review finding 2 negative/E2E test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'rollback_table_render_failure_is_loud_no_full_old_fallback_and_close_errors_propagate' "sixth-review finding 3 negative/E2E test present"
+check_grep rust/dxp4800-site/tests/fetch.rs 'journal_fsync_failure_refuses_partial_snapshot_acceptance' "sixth-review finding 5 fetch fsync negative test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'drain_counts_old_and_new_ports_and_rollback_probe_uses_old_contract' "sixth-review finding 6 drain/probe test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'drain_union_counts_old_generation_ports' "sixth-review finding 6 old-port drain negative test present"
+check_grep docs/alpha16.md 'Sixth review remediation' "docs record sixth-review remediation and CTDB same-minor proof/boundaries"
 echo ""
 echo "static checks: ${PASS} passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]]

@@ -101,12 +101,18 @@ implemented surfaces and the acceptance/rollout boundaries.
   compatible (no bash here-strings) so steady-state convergence with
   Samba enabled succeeds. The full auth three-point E2E (LDAP ldaps bind,
   Heimdal kinit, Kerberos SMB login/read-write) runs on real built images
-  in the app-images pod smoke (`tools/build-tool-images.sh`), including a
-  switch leg that stops the old LDAP/Heimdal containers, starts new
-  container IDs on the production-shaped state volumes, re-seeds the
-  departing identity, and starts a new Samba generation on the retained
-  state volume before repeating the full auth proof. It does not run a
-  live old+new Samba CTDB pair (see the CTDB stop point below).
+  in the app-images Samba smoke (`tools/build-tool-images.sh` +
+  `tools/tool-images/samba-converge-switch.sh`). The switch leg runs the
+  real converge/lifecycle path: the converger drives dependency order
+  (single-writer LDAP/Heimdal old-stop -> new-start -> direct probe, then
+  CTDB Samba), commits DNAT through the real nftables table, runs entry
+  probes, flips current/last-good, drains/stops old units, and switches
+  all three apps to new container IDs on the production-shaped state
+  volumes before repeating real ldaps-bind/kinit/SMB readbacks. The old
+  wiring stopped old LDAP and Heimdal simultaneously outside converge;
+  that bypass is gone. Same-minor/patch Samba/CTDB versions are read back
+  on both generations (version-different measurement remains deferred;
+  see the CTDB decision below).
 - Rollback is atomic: direct-probe failure touches no DNAT at all (old
   production table untouched for that app; already-committed dependency
   entries are restored). On commit/entry-probe/drain failure the old
@@ -469,31 +475,51 @@ implemented surfaces and the acceptance/rollout boundaries.
   validated within the contract range. Grace exceedance state machines
   produce distinct abort and force steps.
 - CTDB materialization: the Samba contract injects per-generation
-  `DXP4800_CTDB_SELF_IP` (from the generation container IP) and optional
-  configured `ctdb_nodes`; lifecycle writes a shared
-  `state_host_path/ctdb/peers` file containing the old+new generation
-  IPs before starting the new ctdbd and prunes it after the old unit
-  stops. The entrypoint writes `/etc/ctdb/nodes` from self + configured
-  peers + shared peers, writes `AllowMixedVersions=1` into
-  `/etc/ctdb/ctdb.tunables`, generates `/etc/ctdb/ctdb.conf`, starts
-  `ctdbd`, reads back `ctdb getvar AllowMixedVersions` == 1 and
-  `ctdb status`, and watches the shared peers file to `ctdb reloadnodes`
-  so both generations see the two-node cluster. The probe requires
-  nodes/socket/tunable/`ctdb status` healthy (all abnormal states
+  `DXP4800_CTDB_SELF_IP`, `DXP4800_CTDB_GEN_ID` (container IP) and
+  optional configured `ctdb_nodes`; lifecycle writes a shared
+  `state_host_path/ctdb/peers` file **in order** (old generation first,
+  new appended; never re-sorted) before starting the new ctdbd and
+  prunes it after the old unit stops. The entrypoint preserves that order
+  in `/etc/ctdb/nodes` so both generations agree on stable PNN indexes
+  (line order) across the overlap window, and creates per-generation
+  writable CTDB dirs (`ctdb/nodes/<gen>/{private,persistent,state,
+  volatile}`, log and cluster lock) so simultaneous daemons never share
+  TDB files; only the peers file is shared coordination input. It writes
+  both explicit opt-ins (`AllowMixedVersions=1` in
+  `/etc/ctdb/ctdb.tunables` and `allow unsafe cluster upgrade = true` in
+  the generated `smb.conf` `[global]` section), starts `ctdbd`, reads
+  back both and `ctdb getvar AllowMixedVersions` == 1, verifies `ctdb
+  status` node count
+  equals `/etc/ctdb/nodes`, and watches the shared peers file to `ctdb
+  reloadnodes`. The probe requires nodes/socket/tunables/config/`ctdb
+  status` healthy with the expected node count (all abnormal states
   INCLUDING `INACTIVE`, `BANNED`, `STOPPED` fail) plus `kinit` and a
-  Kerberos SMB login through the entry. A monitor fences local
-  smbd/ctdbd loudly on lock loss or unhealthy status (both generations
-  observe the shared cluster).
-- CTDB mixed-version `AllowMixedVersions`/CFL behavior in real QEMU with
-  two different Samba/CTDB image versions has NOT been measured yet in
-  this environment (QEMU image build/root/loop/netns cannot be
-  materialized here). Decision material: (a) run the real two-version
-  QEMU cell proving shared TDB, stable PNN, expected probe node count,
-  stale-peers rollback, `reloadnodes`, and fence stopping passdb writes;
-  or (b) reclassify the Samba contract's switch from `ctdb` to `drain`
-  and drop mixed-version CTDB claims. The contract stays `ctdb` pending
-  operator decision; this is an explicit stop point and no CTDB
-  measurement/acceptance claim is made.
+  Kerberos SMB login through the entry. Fencing stops both local `smbd`
+  and the periodic passdb/Unix sync loop (plus a fence flag the loop
+  checks) so a lost CTDB lock cannot keep writing passdb entries.
+- CTDB operator decision (2026-12-19): keep `entry.switch: ctdb` because
+  Samba 4.26 is not available (Samba/CTDB stay pinned 4.25.3-p2). The
+  same-minor/patch-version switch (old+new generations on the real
+  converge/lifecycle/DNAT path, per-generation TDB dirs, stable PNN
+  order, expected node count, fence stopping passdb sync) is the
+  current acceptance proof. Version-different (minor upgrade) CTDB
+  behavior has NOT been measured yet and is deferred to the next-release
+  re-check when 4.26 is available: a minor upgrade explicitly sets both
+  `AllowMixedVersions=1` (in `/etc/ctdb/ctdb.tunables`) and
+  `allow unsafe cluster upgrade = true` (in `smb.conf` `[global]`; smbd's
+  startup version check reads this, not ctdb.conf) before any daemon
+  starts (never silently attempts a parallel switch and lets the older
+  loser shut down). Predicted scope for that future minor upgrade:
+  `AllowMixedVersions=1` disables ctdbd's cross-version shutdown check and
+  `allow unsafe cluster upgrade = true` disables smbd's startup version
+  check, so the overlap is predicted to follow the measured same-minor
+  path (stable PNN order, per-generation TDB dirs, expected node count,
+  fence, drain/rollback); cross-version TDB compatibility, recovery
+  behavior and rollback are NOT yet verified. Documented fallback when a
+  parallel mixed-version switch fails (or is not accepted): an explicit
+  full-cluster-stop switch — stop every Samba generation/ctdbd, stop the
+  whole CTDB cluster, switch the image digests, then start the new
+  cluster — never a silent parallel retry or loser shutdown.
 - Discovery advertisements use the LAN entry IP (not bridge VIP; empty
   LAN interfaces fails loud), the entrypoint copies avahi files with
   readback/loud failure and consumes every wsdd config via wsdd2 args
@@ -702,15 +728,16 @@ Key boundaries kept honest:
   `app-layer` override retained. Synthetic conntrack lines test both
   filtering and CTDB exclusion. Real-machine conntrack evidence is still
   an explicit unverified operator boundary, not claimed.
-- CTDB mixed-version stop point (explicit): the Samba contract stays
-  `switch: ctdb`; the code materializes per-generation peers,
-  `AllowMixedVersions=1` and health fencing, but no real two-version
-  QEMU/CTDB measurement (stable PNN, shared TDB separation, expected
-  probe node count, fence stopping passdb sync, reloadnodes/rollback) has
-  been executed here. Operator decision remains (a) run that two-version
-  QEMU cell, or (b) reclassify Samba `switch` from `ctdb` to `drain` and
-  drop mixed-version CTDB claims. No completion or measurement claim is
-  made.
+- CTDB mixed-version stop point (explicit, superseded by the 2026-12-19
+  operator decision): the Samba contract stays `switch: ctdb`. The
+  earlier stop point asked for either a two-version QEMU measurement or
+  reclassifying to `drain`; the operator decided to keep CTDB, require
+  the same-minor/patch switch proof now plus both explicit mixed-version
+  opt-ins with a documented full-cluster-stop fallback, and defer the
+  version-different measurement to the next release. Fifth-review code
+  lacked per-generation TDB separation, PNN order stability, expected
+  node-count checks and passdb-sync fencing; those are added in the sixth
+  review remediation below.
 - Fetch/converge durability: converge recovers an interrupted
   `.fetch-txn` before reading `site.yaml`; fetch rejects incomparable
   release comparisons as well as downgrades; install fsyncs each staged
@@ -745,15 +772,118 @@ Key boundaries kept honest:
 - Auth/iscsi real-image evidence: iscsi host-network direct/entry probes
   target LAN IPv4 or loopback under DHCP, and QEMU scenario 2b asserts
   both direct+entry probes log loopback rather than a 10.89 address.
-  The app-images Samba pod smoke now also runs a three-point switch leg
-  (new LDAP and Heimdal container IDs stopped/started in dependency
-  order on production-shaped state, then a new Samba generation on
-  retained passdb/Private state repeating full ldaps+kinit+SMB auth);
-  the CI app-images run is the acceptance evidence. It does not measure
-  overlapping old+new Samba CTDB generations.
+  Loopback proves the host listener/LIO plane, NOT LAN-side DNAT
+  reachability; LAN-side iscsi readback remains an operator boundary
+  (the probe uses the declared LAN IPv4 on static deployments). The
+  app-images Samba smoke runs the three-point switch through the
+  converge/lifecycle/DNAT path (see above), with same-minor Samba/CTDB/
+  LDAP/Heimdal package-version readback and real ldaps/kinit/SMB
+  readbacks; that CI run is the acceptance evidence for the same-minor path. It does not claim a
+  version-different (minor-upgrade) CTDB measurement.
 - Hardening: datasets destroy-preflight spawn/read failures hold targets
   and retain approval; spool boot-epoch and counter updates serialize
   under the state lock with fsync; LED absent hardware records `absent`
   so same-boot hardware appearance still applies; IPv6 LAN addresses
   never displace IPv4 for probes/advertisements; quadlet volume host
   paths use the descriptor `O_NOFOLLOW` walk.
+
+## Sixth review remediation (2026-12-19)
+
+- Finding 1 (candidate staging / guard restore): early-config replay
+  staging failure is fatal/loud (degraded marker + failed receipt +
+  notify; no success receipt/done marker; fixture missing-binary skip is
+  explicit only under DXP4800_ALLOW_ENV). The failure-path
+  `CandidateProductionGuard` treats restore spawn/exit failures and
+  networkd restart failures as loud degraded/non-success instead of
+  silently noting them. Test:
+  `candidate_staging_failure_is_loud_no_success_receipt_and_guard_restore_spawn_is_loud`.
+- Finding 2 (rollback DNAT restore failure vs candidate links): when old
+  DNAT restore fails (or new stop fails) rollback writes
+  `.rollback-incomplete.json` with the running new units and stopped old
+  units, retains candidate links/root, and defers daemon-reload; the
+  failure-path guard does not remove retained links. The next converge
+  detects the marker, stops the retained new units FIRST (a stop failure
+  keeps marker/links and ends loud), then removes candidate links,
+  restores production runtime via early-config/generator/daemon-reload,
+  restarts old units, and clears the marker. Test:
+  `rollback_dnat_failure_retains_candidate_links_and_next_converge_recovers_after_stop`.
+- Finding 3 (rollback table / close entries): `build_rollback_old_nft`
+  never falls back to the full old table (which can target a stopped
+  old IP); a render/write error aborts loudly before any stop/switch and
+  `close_generation_entries` propagates render/mkdir/write/remove errors
+  into the converge failure. Test:
+  `rollback_table_render_failure_is_loud_no_full_old_fallback_and_close_errors_propagate`.
+- Finding 4 (real-image auth switch): `build-tool-images.sh` no longer
+  manually stops/starts LDAP/Heimdal/Samba containers; the Samba smoke
+  invokes `samba-converge-switch.sh`, which runs the real built
+  `dxp4800-site-converge` on a real bridge/nftables DNAT/real containers
+  (only systemctl->container mapping, early-config and sops are test
+  stubs), switches LDAP+Heimdal+Samba together through direct probe ->
+  dependency DNAT commit -> entry probe -> last-good -> drain, and runs
+  real ldaps bind, kinit and SMB login/write/read readbacks before and
+  after. The harness selects each start unit by exact generated unit
+  stem across generation dirs (conflicting duplicate quadlets fail
+  loud), derives collision-free gen2 digests/instance ids/IPs from the
+  persisted contracts and proves that model against the live gen1
+  unit/IP before editing site.yaml, verifies the actual new unit/IP/image
+  matches the prediction and declared digest, reads exact package
+  versions via `dpkg-query -W` plus `smbd --version` for Samba/CTDB/LDAP/
+  Heimdal on both generations, does the ldaps bind from the Samba
+  container to `ldaps://<fqdn>:636` through the LDAP internal-VIP DNAT
+  with published CA + demand/hostname verification, does kinit against
+  the KDC VIP and SMB login/write/read through the LAN entry DNAT, and
+  reads back the real nftables production table (new IPs present, old
+  IPs absent). It also asserts both per-generation CTDB state dirs/logs,
+  the new runtime ctdb.conf per-generation paths, and peer-file pruning. The pod smoke pod is removed
+  loudly before state copy so the volumes are quiescent. The old wording
+  that implied dependency order on the stop side is corrected: stop side
+  is single-writer serialized per app (old stop before new start); the
+  old manual smoke had stopped LDAP/Heimdal simultaneously. Test
+  evidence: app-images Samba job (CI real-image acceptance) plus converge
+  fixture ordering tests.
+- Finding 5 (fetch durability/templates/dry-run): `fsync_dir_best` was
+  replaced by propagating `fsync_dir`/`fsync_file` (staging, backups,
+  journal, install/prune parents, manifest, `.site-sha`, recovery and
+  commit cleanup); journal-directory fsync failure returns an error and
+  refuses snapshot acceptance (live snapshot unchanged). Test-only
+  `DXP4800_FETCH_FSYNC_FAIL` injection is honored only under
+  `DXP4800_ALLOW_ENV=1`;
+  `journal_fsync_failure_refuses_partial_snapshot_acceptance` proves the
+  failure path. Dry-run is read-only: it refuses loudly when a fetch
+  transaction or incomplete rollback requires recovery and performs no
+  recovery writes (`dry_run_is_read_only_and_refuses_pending_fetch_recovery_writes`).
+  Template destinations must live under the app's own `<app>/` namespace
+  (reserved namespaces plus cross-app/duplicate destinations rejected;
+  `template_bounds` unit test).
+- Finding 6 (drain/probe/iscsi/network/volume): drain filter is the union
+  of old-generation entry ports (from old entry specs) and new contract
+  ports (`drain_counts_old_and_new_ports_and_rollback_probe_uses_old_contract`,
+  `drain_union_counts_old_generation_ports`). Rollback ready probes
+  render from the old generation's persisted contract+params
+  (`contracts/<app>.json`) instead of the new contract. iscsi loopback
+  probes are documented as host-listener/LIO-plane proof, not LAN-side
+  DNAT reachability. Early declared-network apply remains ordered before
+  base fetch/pulls/probes because probes/pulls need the network; it
+  restarts networkd and can interrupt old-generation sessions while
+  probing (documented in `docs/site-yaml.md`; failure restores old
+  network). Quadlet `Volume=` host paths are revalidated immediately
+  before every start (and old rollback restart) with the symlink-safe
+  descriptor walk
+  (`lifecycle::tests::pre_start_volume_revalidation_rejects_post_generation_change`).
+- CTDB same-minor implementation/acceptance: PNN order preserved (peers
+  file old-first, no sort), per-generation CTDB TDB/state/log/lock dirs
+  keyed by `DXP4800_CTDB_GEN_ID`, node count in start and contract probe
+  (status count must equal `/etc/ctdb/nodes`), both `AllowMixedVersions=1`
+  (`/etc/ctdb/ctdb.tunables`) and `allow unsafe cluster upgrade = true`
+  (`smb.conf` `[global]`) written and read back, fence kills/logs the
+  passdb sync loop and sets a fence flag. The Samba image smoke
+  additionally exercises the script fixture: PNN order (non-sorted peers
+  preserved), both-generation config/state dir separation, expected
+  node-count mismatch loud rejection vs match, and fence terminating the
+  sync loop + writing the flag. The app-images
+  Samba job runs the real same-minor LDAP+Heimdal+Samba converge switch
+  with real containers and real DNAT; CI app-images run is the acceptance
+  evidence. Version-different (minor upgrade) CTDB remains deferred to
+  the next-release re-check (Samba 4.26 absent), with the explicit
+  opt-ins and full-cluster-stop fallback documented above; no
+  version-different measurement claim is made.

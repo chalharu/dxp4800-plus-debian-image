@@ -28,6 +28,7 @@ fn reserved_template_dest(rel: &str) -> bool {
         "defaults/",
         "modprobe/",
         "deadman/",
+        "contracts/",
     ];
     const RESERVED_EXACT: &[&str] = &[
         "generation.json",
@@ -48,7 +49,13 @@ pub(super) fn validate_template_dest(app: &str, dest: &str) -> Result<(), String
     validate_generation_rel_path(dest).map_err(|e| format!("apps[{app}]: template dest {e}"))?;
     if reserved_template_dest(dest) {
         return Err(format!(
-            "apps[{app}]: template dest {dest:?} targets a reserved generation namespace (quadlets/secrets/entry/nftables/network/timers/services/advertise/keys/notify/userdb/gate/defaults/modprobe/deadman are renderer-owned)"
+            "apps[{app}]: template dest {dest:?} targets a reserved generation namespace (quadlets/secrets/entry/nftables/network/timers/services/advertise/keys/notify/userdb/gate/defaults/modprobe/deadman/contracts are renderer-owned)"
+        ));
+    }
+    let own_prefix = format!("{app}/");
+    if !dest.starts_with(&own_prefix) || dest.len() == own_prefix.len() {
+        return Err(format!(
+            "apps[{app}]: template dest {dest:?} is outside this app's own generation namespace (must be under {own_prefix:?}; cross-app destinations are forbidden)"
         ));
     }
     Ok(())
@@ -187,6 +194,36 @@ mod tests {
             err.contains("resolves outside the contract bundle"),
             "{err}"
         );
+        // Cross-app destination (even a non-reserved one) is rejected:
+        // template output must stay inside the app's own namespace.
+        let c = contract_with(
+            &root,
+            json!([{"source": "shares.conf.tmpl", "dest": "other-app/steal.conf"}]),
+        );
+        let err = render_templates(&c, "appx", &params)
+            .expect_err("other-app template destination accepted");
+        assert!(
+            err.contains("outside this app's own generation namespace"),
+            "{err}"
+        );
+        // Bare app prefix without a file component is rejected too.
+        let c = contract_with(
+            &root,
+            json!([{"source": "shares.conf.tmpl", "dest": "appx/"}]),
+        );
+        assert!(render_templates(&c, "appx", &params).is_err());
+        // Duplicate destinations within one contract render are rejected
+        // loudly (no silent overwrite / cross-template collision).
+        let c = contract_with(
+            &root,
+            json!([
+                {"source": "shares.conf.tmpl", "dest": "appx/same.conf"},
+                {"source": "shares.conf.tmpl", "dest": "appx/same.conf"}
+            ]),
+        );
+        let err = render_templates(&c, "appx", &params)
+            .expect_err("duplicate template destination accepted");
+        assert!(err.contains("duplicate template dest"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

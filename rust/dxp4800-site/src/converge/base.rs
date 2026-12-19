@@ -597,39 +597,74 @@ impl Drop for CandidateProductionGuard<'_> {
         if !self.active {
             return;
         }
+        let report_guard_failure = |paths: &Paths, msg: String| {
+            err(&msg);
+            write_state(
+                paths,
+                crate::converge::DEGRADED_MARKER_FILE,
+                &json_obj_owned(&[
+                    (
+                        "reason".to_string(),
+                        Value::String("failure-path restore failed (degraded)".to_string()),
+                    ),
+                    ("error".to_string(), Value::String(msg.clone())),
+                ]),
+            );
+            let outcome = notify_summary(paths, "dxp4800 converge restore failed", &msg);
+            err(&format!("failure-path restore notification: {outcome}"));
+        };
         cleanup_candidate_links(self.paths, &self.candidate_root);
-        if let Ok(o) = std::process::Command::new(&self.paths.early_config)
+        match std::process::Command::new(&self.paths.early_config)
             .arg("--materialize-production")
             .env("DXP4800_GATE_LOG", "/dev/null")
             .output()
-            && !o.status.success()
         {
-            err(&format!(
-                "early-config failure-path restore exited {}: {}",
-                o.status
-                    .code()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "signal".to_string()),
-                String::from_utf8_lossy(&o.stderr)
-                    .trim()
-                    .chars()
-                    .take(200)
-                    .collect::<String>()
-            ));
+            Ok(o) if o.status.success() => {}
+            Ok(o) => report_guard_failure(
+                self.paths,
+                format!(
+                    "early-config failure-path restore exited {} (non-success; degraded): {}",
+                    o.status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "signal".to_string()),
+                    String::from_utf8_lossy(&o.stderr)
+                        .trim()
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
+                ),
+            ),
+            Err(e) => report_guard_failure(
+                self.paths,
+                format!(
+                    "early-config failure-path restore failed to spawn (non-success; degraded): {e}"
+                ),
+            ),
         }
-        if self.network_changed
-            && let Ok(o) = std::process::Command::new(&self.paths.systemctl)
+        if self.network_changed {
+            match std::process::Command::new(&self.paths.systemctl)
                 .args(["restart", "systemd-networkd.service"])
                 .output()
-            && !o.status.success()
-        {
-            err(&format!(
-                "networkd restart on failure restore exited {}",
-                o.status
-                    .code()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "signal".to_string())
-            ));
+            {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => report_guard_failure(
+                    self.paths,
+                    format!(
+                        "networkd restart on failure restore exited {} (non-success; degraded)",
+                        o.status
+                            .code()
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "signal".to_string())
+                    ),
+                ),
+                Err(e) => report_guard_failure(
+                    self.paths,
+                    format!(
+                        "networkd restart on failure restore failed to spawn: {e} (non-success; degraded)"
+                    ),
+                ),
+            }
         }
         let _ = std::fs::remove_dir_all(&self.candidate_root);
     }
@@ -785,19 +820,35 @@ pub(super) fn phase_zero(
                 }
             }
             Ok(o) => {
-                note(
-                    receipt,
+                let detail = String::from_utf8_lossy(&o.stderr)
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect::<String>();
+                fail!(
                     &format!(
-                        "early-config replay staging failed: exit {}",
+                        "candidate staging failed: early-config replay exited {} ({detail}); affected apps cannot be staged (no success receipt)",
                         o.status
                             .code()
                             .map(|c| c.to_string())
                             .unwrap_or_else(|| "signal".to_string())
                     ),
+                    "dxp4800 converge degraded (candidate staging)"
+                );
+            }
+            Err(e) if allow_env() && e.kind() == std::io::ErrorKind::NotFound => {
+                note(
+                    receipt,
+                    &format!("early-config replay skipped in fixture (binary absent): {e}"),
                 );
             }
             Err(e) => {
-                note(receipt, &format!("early-config replay skipped: {e}"));
+                fail!(
+                    &format!(
+                        "candidate staging failed: early-config replay failed to spawn ({e}); affected apps cannot be staged (no success receipt)"
+                    ),
+                    "dxp4800 converge degraded (candidate staging)"
+                );
             }
         }
     }
@@ -1287,6 +1338,14 @@ pub(super) fn phase_zero(
             }
         }
         Err(e) => {
+            if crate::lifecycle::rollback_incomplete_present(&paths.system_persist) {
+                // New-generation units may still be running and candidate
+                // links define them: keep candidate links/root for the next
+                // converge recovery (never remove definitions of running units).
+                if let Some(g) = production_guard.as_mut() {
+                    g.disarm();
+                }
+            }
             fail!(
                 &format!(
                     "{} (no silent success: lifecycle/entry switch rolled back or degraded)",
@@ -1888,21 +1947,13 @@ fn run_restore_early_config(paths: &Paths, receipt: &mut Map<String, Value>) -> 
                     .take(200)
                     .collect::<String>()
             );
-            if allow_env() {
-                note(receipt, &msg);
-                Ok(())
-            } else {
-                Err(msg)
-            }
+            let _ = receipt;
+            Err(msg)
         }
         Err(e) => {
             let msg = format!("early-config restore after rollback failed to spawn: {e}");
-            if allow_env() {
-                note(receipt, &msg);
-                Ok(())
-            } else {
-                Err(msg)
-            }
+            let _ = receipt;
+            Err(msg)
         }
     }
 }
@@ -1959,6 +2010,99 @@ fn restore_production_runtime(
     } else {
         Err(errs.join("; "))
     }
+}
+
+/// Next-converge recovery for an incomplete rollback: stop any still-running
+/// new-generation units FIRST (candidate links/root are retained until this
+/// stop is confirmed), then remove candidate links/root, restore production
+/// runtime/unit links from `current`, and restart the stopped old units.
+/// Returns loud errors without clearing the marker on any step failure.
+pub(super) fn recover_incomplete_rollback(paths: &Paths) -> Result<(), String> {
+    if !crate::lifecycle::rollback_incomplete_present(&paths.system_persist) {
+        return Ok(());
+    }
+    let marker = crate::lifecycle::read_rollback_incomplete(&paths.system_persist)?;
+    err(&format!(
+        "recovering incomplete rollback ({}): stopping {} retained new unit(s) before removing candidate links",
+        marker.reason,
+        marker.running_new_units.len()
+    ));
+    for (app, unit) in &marker.running_new_units {
+        if let Err(e) = run_cmd(
+            &[&paths.systemctl, "stop", unit],
+            &format!("rollback recovery: stop new {app} ({unit})"),
+            None,
+        ) {
+            return Err(format!(
+                "incomplete rollback recovery failed: cannot stop retained new unit {unit} for {app} ({e}); candidate links retained, marker kept for next converge"
+            ));
+        }
+    }
+    // New stop confirmed: now remove candidate-only links, restore
+    // production runtime from current, and daemon-reload consistently.
+    let cand_prefix = paths.run_dir.join("dxp4800").join("candidate");
+    let sysdir = paths.run_dir.join("containers/systemd");
+    if let Ok(rd) = std::fs::read_dir(&sysdir) {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if let Ok(target) = std::fs::read_link(&path)
+                && target.starts_with(&cand_prefix)
+                && let Err(e) = std::fs::remove_file(&path)
+            {
+                return Err(format!(
+                    "incomplete rollback recovery: remove candidate link {} failed: {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let mut receipt = Map::new();
+    run_restore_early_config(paths, &mut receipt)?;
+    let gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator";
+    if gen_script_executable(gen_script) {
+        run_cmd(
+            &[gen_script, "/run/systemd/system"],
+            "rollback recovery runtime unit restore",
+            None,
+        )?;
+    } else if !allow_env() {
+        return Err(format!(
+            "incomplete rollback recovery: runtime unit restore unavailable ({gen_script} missing or not executable)"
+        ));
+    }
+    run_cmd(
+        &[&paths.systemctl, "daemon-reload"],
+        "rollback recovery daemon-reload",
+        None,
+    )?;
+    if let Ok(rd) = std::fs::read_dir(&cand_prefix) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if let Err(e) = std::fs::remove_dir_all(&p) {
+                return Err(format!(
+                    "incomplete rollback recovery: remove candidate root {} failed: {e}",
+                    p.display()
+                ));
+            }
+        }
+    }
+    for (app, unit) in &marker.old_restarts {
+        if let Err(e) = run_cmd(
+            &[&paths.systemctl, "start", unit],
+            &format!("rollback recovery: restart old {app} ({unit})"),
+            None,
+        ) {
+            return Err(format!(
+                "incomplete rollback recovery: restart old unit {unit} for {app} failed ({e}); marker kept"
+            ));
+        }
+    }
+    crate::lifecycle::clear_rollback_incomplete(&paths.system_persist)?;
+    err(&format!(
+        "recovered incomplete rollback ({}): new units stopped, candidate links removed, old units restarted",
+        marker.reason
+    ));
+    Ok(())
 }
 
 fn promote_production_runtime(
@@ -2175,18 +2319,26 @@ pub(super) fn phase_three(
             apply_entry,
         );
         if !lifecycle_errors.is_empty() {
+            let rollback_incomplete =
+                crate::lifecycle::rollback_incomplete_present(&paths.system_persist);
             // Rollback restored current/last-good to the old generation (or
             // kept a degraded first-deploy candidate current). Drop the
-            // candidate marker first, remove candidate-only unit links and
-            // restore the production runtime/unit links from `current` so
-            // current/last-good, /run and systemd links never disagree.
+            // candidate marker first. If rollback could not confirm the new
+            // generation stopped (or old DNAT restore failed), retain
+            // candidate-only unit links/root so running definitions are not
+            // lost; next converge recovers by stopping new first.
             drop(transition_marker);
             let mut parts = vec![format!(
                 "lifecycle: {} app(s) failed (degraded): {}",
                 lifecycle_errors.len(),
                 lifecycle_errors.join("; ")
             )];
-            if let Err(e) = restore_production_runtime(paths, &candidate_root, receipt) {
+            if rollback_incomplete {
+                parts.push(
+                    "rollback incomplete: new generation may still be running; candidate unit links/root retained and production restore/daemon-reload deferred until confirmed stop (next converge detects and recovers)"
+                        .to_string(),
+                );
+            } else if let Err(e) = restore_production_runtime(paths, &candidate_root, receipt) {
                 parts.push(format!("rollback runtime restore failed: {e}"));
             }
             return Err(parts.join("; "));

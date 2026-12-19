@@ -497,14 +497,36 @@ pub fn run(config: &Path, dry_run: bool) -> i32 {
         return 1;
     };
     let _hold = lockfh;
-    // A crash-interrupted fetch transaction must be recovered BEFORE any
-    // converge read of the live snapshot: never parse a partial old/new
-    // mix of site.yaml/.site-files/.site-sha.
-    if let Err(e) = crate::fetch::recover_interrupted_transaction(&paths.user_persist) {
-        err(&format!(
-            "cannot recover interrupted snapshot transaction before read: {e} (nothing changed)"
-        ));
-        return 1;
+    // Dry-run is read-only: refuse loudly when a recovery write is pending
+    // instead of silently recovering (which would mutate live state).
+    let pending_rollback = crate::lifecycle::rollback_incomplete_present(&paths.system_persist);
+    let pending_fetch = crate::fetch::transaction_recovery_pending(&paths.user_persist);
+    if dry_run {
+        if pending_fetch || pending_rollback {
+            err(&format!(
+                "dry-run is read-only: pending recovery requires a real converge (fetch transaction pending={pending_fetch}, incomplete rollback pending={pending_rollback}); nothing changed"
+            ));
+            return 1;
+        }
+    } else {
+        // An incomplete rollback must be recovered before any switch/read:
+        // stop retained new units first, then restore candidate/production
+        // links (never remove links of a still-running unit).
+        if let Err(e) = recover_incomplete_rollback(&paths) {
+            err(&format!(
+                "cannot recover incomplete rollback before converge: {e} (nothing changed)"
+            ));
+            return 1;
+        }
+        // A crash-interrupted fetch transaction must be recovered BEFORE any
+        // converge read of the live snapshot: never parse a partial old/new
+        // mix of site.yaml/.site-files/.site-sha.
+        if let Err(e) = crate::fetch::recover_interrupted_transaction(&paths.user_persist) {
+            err(&format!(
+                "cannot recover interrupted snapshot transaction before read: {e} (nothing changed)"
+            ));
+            return 1;
+        }
     }
     converge(&paths, config, dry_run, &mut receipt, &stamp)
 }

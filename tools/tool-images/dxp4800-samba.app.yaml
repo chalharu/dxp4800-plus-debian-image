@@ -275,8 +275,12 @@ entry:
     command: >-
       test -s /etc/ctdb/nodes &&
       grep -q '^AllowMixedVersions=1$' /etc/ctdb/ctdb.tunables &&
+      grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' /etc/samba/smb.conf &&
       st="$(ctdb status 2>&1)" || exit 1;
       printf '%s\n' "$st" | grep -q '^Number of nodes:' || exit 1;
+      got_nodes="$(printf '%s\n' "$st" | awk -F: '/^Number of nodes:/{gsub(/[[:space:]]/,"",$2); print $2; exit}')" &&
+      want_nodes="$(grep -c . /etc/ctdb/nodes)" &&
+      test -n "$got_nodes" && test "$got_nodes" -eq "$want_nodes" || exit 1;
       printf '%s\n' "$st" | grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' && exit 1;
       test -S /var/run/ctdb/ctdbd.socket &&
       grep -q "kdc = {kdc_fqdn}:88" /etc/krb5.conf &&
