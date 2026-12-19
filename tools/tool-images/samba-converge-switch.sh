@@ -58,6 +58,7 @@ cleanup() {
         done
     fi
     "${NFT_BIN}" delete table inet dxp4800_entry >/dev/null 2>&1 || true
+    "${NFT_BIN}" delete table inet diag >/dev/null 2>&1 || true
     "${REAL_PODMAN}" network rm -f dxp4800-net >/dev/null 2>&1 || true
     rm -rf "${WORK}"
 }
@@ -422,6 +423,18 @@ for _sys in net.ipv4.ip_forward net.ipv4.conf.all.forwarding net.ipv4.conf.defau
 done
 sysctl -w net.ipv4.ip_forward=1 2>&1 || log "warning: cannot enable net.ipv4.ip_forward"
 sysctl -w net.ipv4.conf.all.forwarding=1 2>&1 || log "warning: cannot enable net.ipv4.conf.all.forwarding"
+# DIAGNOSTIC packet counters (separate table, counter-only rules: zero
+# behavior change). They localize where VIP-bound SYNs die: arrival at
+# host prerouting (pre-DNAT match), after DNAT (post-DNAT match), and
+# late in the forward path (past the runtime filter hook).
+"${NFT_BIN}" delete table inet diag >/dev/null 2>&1 || true
+"${NFT_BIN}" add table inet diag >/dev/null 2>&1 || true
+"${NFT_BIN}" add chain inet diag pre '{ type filter hook prerouting priority -150; policy accept; }' >/dev/null 2>&1 || true
+"${NFT_BIN}" add rule inet diag pre 'ip daddr 10.89.0.10 tcp dport 636 counter' >/dev/null 2>&1 || true
+"${NFT_BIN}" add chain inet diag post '{ type filter hook prerouting priority -50; policy accept; }' >/dev/null 2>&1 || true
+"${NFT_BIN}" add rule inet diag post 'ip daddr 10.89.218.10 tcp dport 636 counter' >/dev/null 2>&1 || true
+"${NFT_BIN}" add chain inet diag fwd '{ type filter hook forward priority 5; policy accept; }' >/dev/null 2>&1 || true
+"${NFT_BIN}" add rule inet diag fwd 'oifname "dxp4800br0" ip daddr 10.89.218.10 tcp dport 636 counter' >/dev/null 2>&1 || true
 # Entry VIPs are claimed by production entry-commit (lifecycle), not here:
 # the harness only observes (see the sampler's addr show below).
 
@@ -506,6 +519,7 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
             if command -v bridge >/dev/null 2>&1; then bridge link 2>&1 || true; fi
             "${REAL_PODMAN}" ps --format '{{.Names}} {{.Status}}' 2>&1 || true
             "${NFT_BIN}" list table inet dxp4800_entry 2>&1 | head -n 30 || true
+            "${NFT_BIN}" list table inet diag 2>&1 || true
             ip -s link show dxp4800br0 2>&1 | head -n 12 || true
             for _rf in net.ipv4.conf.dxp4800br0.rp_filter net.ipv4.conf.all.rp_filter net.ipv4.conf.dxp4800br0.forwarding; do
                 sysctl -n "${_rf}" 2>&1 || true
@@ -592,6 +606,8 @@ dump_switch_debug() { # $1 = label (diagnostic-only; never fails the run)
     done || true
     ip addr >&2 || true
     "${NFT_BIN}" list table inet dxp4800_entry >&2 || true
+    log "--- diagnostic counters ---"
+    "${NFT_BIN}" list table inet diag >&2 || true
     log "--- full host ruleset (tables, chains, policies) ---"
     "${NFT_BIN}" list ruleset >&2 || true
     log "--- mid-run network samples (full) ---"
