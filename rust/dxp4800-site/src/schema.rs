@@ -59,9 +59,6 @@ impl Errors {
     pub fn forward(&mut self, kind: DiagKind, message: String) {
         self.items.push(Diag { kind, message });
     }
-    fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
     fn into_messages(self) -> Vec<String> {
         self.items.into_iter().map(|d| d.message).collect()
     }
@@ -688,9 +685,10 @@ fn validate_impl(
         "prune",
         "healthchecks_url",
     ];
+    let mut structural = Errors::default();
     for key in top.keys() {
         if !allowed.contains(&key.as_str()) {
-            errors.forward(
+            structural.forward(
                 DiagKind::UnknownKey,
                 format!("top level: unknown key {key:?}"),
             );
@@ -698,66 +696,157 @@ fn validate_impl(
     }
     for key in allowed {
         if !top.contains_key(key) {
-            errors.forward(
+            structural.forward(
                 DiagKind::MissingKey,
                 format!("top level: missing key {key:?}"),
             );
         }
     }
-    if !errors.is_empty() {
-        return (errors, app_errors);
-    }
-    if top.get("schema_version") != Some(&Value::from(SCHEMA_VERSION)) {
+    // Immutable bootstrap fields are validated ALWAYS — even when unknown
+    // keys/sections are present for forward compatibility. A corrupt
+    // schema_version/base_image must never be swallowed by a forward
+    // classification driven by an unrelated unknown key.
+    if let Some(v) = top.get("schema_version")
+        && v != &Value::from(SCHEMA_VERSION)
+    {
         let msg = format!(
             "schema_version: must be {SCHEMA_VERSION}, got {}",
-            py_repr(top.get("schema_version").unwrap_or(&Value::Null))
+            py_repr(v)
         );
-        if top
-            .get("schema_version")
-            .and_then(Value::as_u64)
-            .is_some_and(|v| v > SCHEMA_VERSION)
-        {
+        if v.as_u64().is_some_and(|n| n > SCHEMA_VERSION) {
             errors.forward(DiagKind::FutureSchemaVersion, msg);
         } else {
             errors.push(msg);
         }
     }
-    if !top.get("pause").map(is_bool).unwrap_or(false) {
+    if let Some(base) = top.get("base_image") {
+        validate_base_image(base, &mut errors);
+    }
+    let present = |key: &str| top.contains_key(key);
+    if present("pause") && !top.get("pause").map(is_bool).unwrap_or(false) {
         errors.push("pause: must be a boolean".to_string());
     }
-    validate_system(top.get("system").unwrap_or(&Value::Null), &mut errors);
-    validate_storage(top.get("storage").unwrap_or(&Value::Null), &mut errors);
-    validate_base_image(top.get("base_image").unwrap_or(&Value::Null), &mut errors);
-    match top.get("reboot_policy").and_then(Value::as_str) {
-        Some("manual") | Some("maintenance-window") | Some("immediate") => {}
-        _ => errors
-            .push("reboot_policy: must be manual, maintenance-window or immediate".to_string()),
+    if present("system") {
+        validate_system(top.get("system").unwrap_or(&Value::Null), &mut errors);
     }
-    validate_fetch(top.get("fetch").unwrap_or(&Value::Null), &mut errors);
-    validate_apps_with_store(
-        top.get("apps").unwrap_or(&Value::Null),
-        store,
-        &mut errors,
-        collect_app_errors,
-        &mut app_errors,
-    );
-    validate_maintenance(top.get("maintenance").unwrap_or(&Value::Null), &mut errors);
-    validate_notify(top.get("notify").unwrap_or(&Value::Null), &mut errors);
-    validate_prune(top.get("prune").unwrap_or(&Value::Null), &mut errors);
-    match top.get("healthchecks_url") {
-        Some(Value::String(s)) => {
-            if let Err(e) = validate_healthchecks_url(s) {
-                errors.push(format!(
-                    "healthchecks_url: required non-empty https:// dead-man endpoint (external heartbeat is mandatory): {e}"
-                ));
-            }
+    if present("storage") {
+        validate_storage(top.get("storage").unwrap_or(&Value::Null), &mut errors);
+    }
+    if present("reboot_policy") {
+        match top.get("reboot_policy").and_then(Value::as_str) {
+            Some("manual") | Some("maintenance-window") | Some("immediate") => {}
+            _ => errors
+                .push("reboot_policy: must be manual, maintenance-window or immediate".to_string()),
         }
-        _ => errors.push(
-            "healthchecks_url: required non-empty https:// dead-man endpoint (external heartbeat is mandatory)"
-                .to_string(),
-        ),
     }
-    (errors, app_errors)
+    if present("fetch") {
+        validate_fetch(top.get("fetch").unwrap_or(&Value::Null), &mut errors);
+    }
+    if present("apps") {
+        validate_apps_with_store(
+            top.get("apps").unwrap_or(&Value::Null),
+            store,
+            &mut errors,
+            collect_app_errors,
+            &mut app_errors,
+        );
+    }
+    if present("maintenance") {
+        validate_maintenance(top.get("maintenance").unwrap_or(&Value::Null), &mut errors);
+    }
+    if present("notify") {
+        validate_notify(top.get("notify").unwrap_or(&Value::Null), &mut errors);
+    }
+    if present("prune") {
+        validate_prune(top.get("prune").unwrap_or(&Value::Null), &mut errors);
+    }
+    if let Some(v) = top.get("healthchecks_url") {
+        match v {
+            Value::String(s) => {
+                if let Err(e) = validate_healthchecks_url(s) {
+                    errors.push(format!(
+                        "healthchecks_url: required non-empty https:// dead-man endpoint (external heartbeat is mandatory): {e}"
+                    ));
+                }
+            }
+            _ => errors.push(
+                "healthchecks_url: required non-empty https:// dead-man endpoint (external heartbeat is mandatory)"
+                    .to_string(),
+            ),
+        }
+    }
+    // Merge structural forward diagnostics (unknown keys/missing keys for
+    // future schemas) without hiding any Fatal validation diagnostics above.
+    let mut combined = Errors::default();
+    combined.items.extend(structural.items);
+    combined.items.extend(errors.items);
+    (combined, app_errors)
+}
+
+/// Semantic release comparison: vMAJOR.MINOR.PATCH[-prerelease].
+/// Missing/unparseable values compare equal (validation rejects bad shapes
+/// elsewhere). Used to reject Base downgrades and classify only genuinely
+/// newer Bases as forward-only.
+fn parse_release_parts(s: &str) -> Option<(u64, u64, u64, Option<Vec<String>>)> {
+    let v = s.trim().strip_prefix('v').unwrap_or(s.trim());
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let mut nums = core.split('.');
+    let major = nums.next()?.parse().ok()?;
+    let minor = nums.next()?.parse().ok()?;
+    let patch = nums.next()?.parse().ok()?;
+    if nums.next().is_some() {
+        return None;
+    }
+    let pre = pre.map(|p| {
+        p.split('.')
+            .flat_map(|seg| seg.split('-'))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    });
+    Some((major, minor, patch, pre.filter(|v| !v.is_empty())))
+}
+
+pub fn compare_releases(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let pa = parse_release_parts(a)?;
+    let pb = parse_release_parts(b)?;
+    let core = (pa.0, pa.1, pa.2).cmp(&(pb.0, pb.1, pb.2));
+    if core != Ordering::Equal {
+        return Some(core);
+    }
+    match (pa.3, pb.3) {
+        (None, None) => Some(Ordering::Equal),
+        (None, Some(_)) => Some(Ordering::Greater),
+        (Some(_), None) => Some(Ordering::Less),
+        (Some(a), Some(b)) => {
+            for (x, y) in a.iter().zip(b.iter()) {
+                let xn = x.parse::<u64>().ok();
+                let yn = y.parse::<u64>().ok();
+                let ord = match (xn, yn) {
+                    (Some(x), Some(y)) => x.cmp(&y),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => x.cmp(y),
+                };
+                if ord != Ordering::Equal {
+                    return Some(ord);
+                }
+            }
+            Some(a.len().cmp(&b.len()))
+        }
+    }
+}
+
+pub fn release_is_downgrade(want: &str, running: &str) -> bool {
+    compare_releases(want, running) == Some(std::cmp::Ordering::Less)
+}
+
+pub fn release_is_newer(want: &str, running: &str) -> bool {
+    compare_releases(want, running) == Some(std::cmp::Ordering::Greater)
 }
 
 /// Fetch-time bootstrap validation (alpha.16 forward compatibility):
@@ -1408,32 +1497,66 @@ pub fn validate_healthchecks_url(url: &str) -> Result<(), String> {
                 .to_string(),
         );
     }
-    let (host, path) = match rest.split_once('/') {
+    let (hostport, path) = match rest.split_once('/') {
         Some((h, p)) => (h, Some(p)),
         None => (rest, None),
     };
+    if hostport.is_empty() {
+        return Err("healthchecks_url: invalid/empty host".to_string());
+    }
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => {
+            if h.contains(':') || p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+                return Err(format!("healthchecks_url: invalid host/port {hostport:?}"));
+            }
+            let n: u32 = p
+                .parse()
+                .map_err(|_| format!("healthchecks_url: invalid port in {hostport:?}"))?;
+            if n == 0 || n > 65535 {
+                return Err(format!(
+                    "healthchecks_url: port out of range in {hostport:?} (1..65535)"
+                ));
+            }
+            (h, Some(n))
+        }
+        None => (hostport, None),
+    };
+    let _ = port;
     if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
         return Err("healthchecks_url: invalid/empty host".to_string());
     }
-    let host_ok = host
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':'))
-        && host
+    if host.len() > 253
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+        || !host
             .chars()
             .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric());
-    if !host_ok {
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        || !host
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
         return Err(format!("healthchecks_url: invalid host {host:?}"));
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
+            return Err(format!("healthchecks_url: invalid host label in {host:?}"));
+        }
     }
     if let Some(p) = path
         && (p.is_empty()
-            || p.split('/').any(|seg| seg == ".." || seg == ".")
+            || p.starts_with('/')
+            || p.split('/')
+                .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
             || !p
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '/')))
     {
         return Err(
-            "healthchecks_url: invalid path (only [A-Za-z0-9._~/-], no traversal)".to_string(),
+            "healthchecks_url: invalid path (only [A-Za-z0-9._~/-], no empty segments/traversal)"
+                .to_string(),
         );
     }
     Ok(())

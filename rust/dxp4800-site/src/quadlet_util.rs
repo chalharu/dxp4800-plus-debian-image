@@ -113,6 +113,18 @@ fn validate_volume_host_inner(
         walk.push(comp);
         if let Ok(meta) = std::fs::symlink_metadata(&walk)
             && meta.file_type().is_symlink()
+            && enforce_roots
+            && (host.starts_with("/mnt/")
+                || host.starts_with("/run/dxp4800/")
+                || host.starts_with("/usr/libexec/dxp4800/"))
+        {
+            return Err(format!(
+                "apps[{app}]: volume {rendered:?} traverses symlink {} in a restricted contract root (TOCTOU escape forbidden)",
+                walk.display()
+            ));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&walk)
+            && meta.file_type().is_symlink()
             && let Ok(target) = std::fs::read_link(&walk)
         {
             let target_s = target.to_string_lossy();

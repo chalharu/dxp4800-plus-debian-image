@@ -80,13 +80,29 @@ fi
 grep -q "ERROR" "${TMP}/led.out" || fail "LED partial failure lacks ERROR"
 grep -q "partial LED controller" "${TMP}/led.out" || fail "LED partial names missing nodes"
 # Complete controller: writes expected sysfs values.
-rm -f "${TMP}/led-state"
-if ! run_led "${TMP}/led-full"; then
+rm -f "${TMP}/led-state" "${TMP}/led-state.boot"
+if ! DXP4800_BOOT_ID=boot-1 run_led "${TMP}/led-full"; then
     fail "LED complete controller must succeed: $(cat "${TMP}/led.out")"
 fi
 [[ "$(cat "${TMP}/led-full/power/brightness")" == 255 ]] || fail "LED power brightness"
 [[ "$(cat "${TMP}/led-full/disk1/color")" == "255 255 255" ]] || fail "LED healthy disk color"
 [[ "$(cat "${TMP}/led-full/disk1/blink_type")" == none ]] || fail "LED healthy disk steady"
+# Same boot + same map: change-only skips redundant writes.
+printf '0' > "${TMP}/led-full/disk1/brightness"
+if ! DXP4800_BOOT_ID=boot-1 run_led "${TMP}/led-full"; then
+    fail "LED same-boot reconcile must succeed: $(cat "${TMP}/led.out")"
+fi
+grep -q "led: no change" "${TMP}/led.out" || fail "LED same-boot unchanged map must skip"
+[[ "$(cat "${TMP}/led-full/disk1/brightness")" == 0 ]] || fail "LED same-boot skip rewrote sysfs"
+# New boot id (reboot) resets sysfs: same persisted map MUST be rewritten.
+printf '0' > "${TMP}/led-full/disk1/brightness"
+printf '000 000 000' > "${TMP}/led-full/disk1/color"
+if ! DXP4800_BOOT_ID=boot-2 run_led "${TMP}/led-full"; then
+    fail "LED reboot rewrite must succeed: $(cat "${TMP}/led.out")"
+fi
+grep -q "led: applied" "${TMP}/led.out" || fail "LED reboot must re-apply sysfs even with same map"
+[[ "$(cat "${TMP}/led-full/disk1/brightness")" == 255 ]] || fail "LED reboot rewrite brightness"
+[[ "$(cat "${TMP}/led-full/disk1/color")" == "255 255 255" ]] || fail "LED reboot rewrite color"
 
 # --- BootOrder healthy/non-debian-first success cell (exit 0, no notify) ---
 cat >"${TMP}/efibootmgr-ok" <<'EOF'
@@ -172,5 +188,46 @@ rc=$?
 set -e
 [[ "${rc}" == 2 ]] || fail "foreign channel credential must exit 2 (got ${rc})"
 grep -q "foreign LINE credential" "${TMP}/ch.out" || fail "foreign credential refusal not named"
+
+
+# --- notification channel plugin: 3xx permanent vs 5xx transient ---
+mkdir -p "${TMP}/curlbin"
+cat >"${TMP}/curlbin/curl" <<'EOF'
+#!/usr/bin/env bash
+out=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+[[ -n "${out}" ]] && printf '{}' > "${out}"
+printf '%s' "${FAKE_CURL_CODE:-000}"
+exit "${FAKE_CURL_RC:-0}"
+EOF
+chmod +x "${TMP}/curlbin/curl"
+cat >"${TMP}/gmail-good.env" <<'EOF'
+REPORT_EMAIL_FROM=a@example.invalid
+REPORT_EMAIL_TO=b@example.invalid
+GMAIL_CLIENT_ID=cid
+GMAIL_CLIENT_SECRET=sec
+GMAIL_REFRESH_TOKEN=tok
+EOF
+chmod 600 "${TMP}/gmail-good.env"
+set +e
+PATH="${TMP}/curlbin:${PATH}" DXP4800_CHANNEL=gmail FAKE_CURL_CODE=301 \
+    "${CHANNEL_SH}" --secrets "${TMP}/gmail-good.env" --subject S --body B \
+    >"${TMP}/ch301.out" 2>&1
+rc=$?
+set -e
+[[ "${rc}" == 2 ]] || fail "HTTP 301 misconfiguration must be permanent exit 2 (got ${rc})"
+grep -q "permanent=2" "${TMP}/ch301.out" || fail "HTTP 301 classification not logged"
+set +e
+PATH="${TMP}/curlbin:${PATH}" DXP4800_CHANNEL=gmail FAKE_CURL_CODE=503 \
+    "${CHANNEL_SH}" --secrets "${TMP}/gmail-good.env" --subject S --body B \
+    >"${TMP}/ch503.out" 2>&1
+rc=$?
+set -e
+[[ "${rc}" == 1 ]] || fail "HTTP 503 must stay transient exit 1 (got ${rc})"
 
 echo "alpha16-review2 fixture OK"
