@@ -626,6 +626,17 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
                 timeout 20 "${REAL_PODMAN}" exec "${_hheim}" sh -c "printf '[libdefaults]\n\tdefault_realm = %s\n[realms]\n\t%s = {\n\t\tkdc = %s:%s\n\t}\n' '${REALM}' '${REALM}' '127.0.0.1' '88' > /tmp/dxp4800-diag-krb5.conf && KRB5_CONFIG=/tmp/dxp4800-diag-krb5.conf KRB5CCNAME=/tmp/dxp4800-diag-loop.ccache kinit -k -t /keytab/nas.keytab 'cifs/${FQDN}@${REALM}' 2>&1; echo diag-kinit-127-rc=\$?" 2>&1 || printf '%s\n' "--- heimdal ${_hheim}: diag loopback kinit exec failed ---"
                 timeout 5 "${REAL_PODMAN}" exec "${_hheim}" sh -c 'tail -n 15 /var/lib/heimdal/kdc.log 2>&1' 2>&1 || true
             fi
+            # Samba Kerberos drill-down: the contract probe pairs machine
+            # kinit with smbclient -k, a combination the image smoke never
+            # exercises (it uses user creds for smbclient). Show the ccache
+            # content and the failing smbclient step with debug level 1.
+            _hsamba="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null | grep '^dxp4800-app-samba-' | head -n 1 || true)"
+            if [[ -n "${_hsamba}" ]]; then
+                _sip="$("${REAL_PODMAN}" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${_hsamba}" 2>/dev/null || true)"
+                if [[ -n "${_sip}" ]]; then
+                    timeout 40 "${REAL_PODMAN}" exec "${_hsamba}" bash -c "export KRB5CCNAME=/tmp/dxp4800-diag-smb.ccache; kinit -k -t /etc/samba/keytab/nas.keytab 'cifs/${FQDN}@${REALM}' 2>&1; echo diag-smb-kinit-rc=\$?; klist 2>&1; echo diag-smb-klist-rc=\$?; timeout 10 smbclient -L //${FQDN} -I ${_sip} -k -N -d1 2>&1 | head -n 40; echo diag-smb-client-rc=\${PIPESTATUS[0]}" 2>&1 || printf '%s\n' "--- samba ${_hsamba}: diag smbclient matrix exec failed ---"
+                fi
+            fi
             # Entry VIPs are claimed by production entry-commit; the harness
             # only observes them (see the addr show above).
         } >>"${WORK}/net-sample.log" 2>&1 || true
