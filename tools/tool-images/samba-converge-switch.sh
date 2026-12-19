@@ -225,9 +225,12 @@ start_app() {
     return 0
 }
 stop_app() {
-    local unit="$1" cname=""
+    local unit="$1" cname="" logs_dir=""
     if [[ -f "${ACTIVE}/${unit}" ]]; then
         cname="$(cat "${ACTIVE}/${unit}")"
+        logs_dir="$(dirname "${ACTIVE}")/container-logs"
+        mkdir -p "${logs_dir}" 2>/dev/null || true
+        "${GPOD}" logs --tail 100 "${cname}" >"${logs_dir}/${unit}.log" 2>&1 || true
         if ! "${GPOD}" stop -t 15 "${cname}" >/dev/null 2>>"${LOGF}.stderr"; then
             echo "systemctl: podman stop failed for ${unit} (${cname})" >&2
             return 1
@@ -500,6 +503,30 @@ dump_switch_debug() { # $1 = label (diagnostic-only; never fails the run)
     done || true
     ip addr >&2 || true
     "${NFT_BIN}" list table inet dxp4800_entry >&2 || true
+    log "--- systemctl call record (tail) ---"
+    tail -n 100 "${WORK}/calls.log" >&2 || true
+    if [[ -f "${WORK}/state/last-converge-degraded.json" ]]; then
+        log "--- degraded marker (tail) ---"
+        tail -c 3000 "${WORK}/state/last-converge-degraded.json" >&2 || true
+    fi
+    log "--- latest converge receipt (tail) ---"
+    _rec_dump="$(latest_receipt 'converge-*Z-[0-9]*.json')"
+    if [[ -n "${_rec_dump}" ]]; then
+        tail -c 4000 "${_rec_dump}" >&2 || true
+    else
+        log "(no converge success-pattern receipt; failure receipts use -failed/-invalid suffixes)"
+        for _fr in "${WORK}"/state/receipts/converge-*failed*.json "${WORK}"/state/receipts/converge-*invalid*.json; do
+            [[ -f "${_fr}" ]] || continue
+            log "--- ${_fr} (tail) ---"
+            tail -c 4000 "${_fr}" >&2 || true
+        done
+    fi
+    log "--- captured container logs (pre-stop, tail each) ---"
+    for _cl in "${WORK}"/container-logs/*.log; do
+        [[ -f "${_cl}" ]] || continue
+        log "--- ${_cl} ---"
+        tail -n 80 "${_cl}" >&2 || true
+    done
 }
 
 container_ip() {
