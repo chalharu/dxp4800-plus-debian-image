@@ -533,8 +533,8 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
                         printf '%s\n' "--- in-container ${_cprobe}: own ${_cip}:636 UNREACHABLE (rc=$?) ---"
                     fi
                 fi
-                for _diag in "ip addr show eth0" "ip route get 10.89.0.10" "ip neigh show 10.89.0.10" "ping -c1 -W2 10.89.0.10"; do
-                    printf '%s\n' "--- in-container ${_cprobe}: ${_diag} => $("${REAL_PODMAN}" exec "${_cprobe}" bash -c "${_diag}" 2>&1 | head -n 4 | tr '\n' '|')"
+                for _diag in "cat /proc/net/route" "cat /proc/net/arp" "cat /sys/class/net/eth0/address /sys/class/net/eth0/operstate" "cat /proc/net/fib_trie"; do
+                    printf '%s\n' "--- in-container ${_cprobe}: ${_diag} => $("${REAL_PODMAN}" exec "${_cprobe}" bash -c "${_diag}" 2>&1 | head -n 12 | tr '\n' '|')"
                 done
             fi
             # Entry VIPs are claimed by production entry-commit; the harness
