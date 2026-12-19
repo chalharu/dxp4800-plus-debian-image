@@ -8,7 +8,7 @@
 # Base: Debian forky (the same base as the Samba member image, so the
 # pinned krb5 suite is consistent across the two apps). krb5 1.22.3 is
 # the forky suite; the package set is pinned exactly.
-FROM docker.io/library/debian:forky-slim@sha256:d337dc50fa1d5493005d8356c64244e64ec221f72204033e93a62845f2358b05
+FROM docker.io/library/debian:forky-slim@sha256:6bd3e4bd2fb4da3eb182c2771284c8435312ca9c723ac0890c722337115ed7b3
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
 # hadolint ignore=DL3008
