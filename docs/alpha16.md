@@ -212,7 +212,9 @@ implemented surfaces and the acceptance/rollout boundaries.
   read failures, and unprovable readbacks are explicitly logged/loud.
 - LED policy distinguishes absent hardware (quiet QEMU no-op) from
   present-but-partial/broken LED sysfs and propagates write failures
-  loudly; BootOrder/enqueue failures surface at console.
+  loudly; BootOrder/enqueue failures surface at console and the enqueue
+  is bounded (15s wrapper) so an unavailable queue core never stalls the
+  boot gate on its 180s ack timeout.
 - Declared certificate monitors with missing files are loud; monitors
   with a `when_param`/`equals` condition skip only when the condition
   does not hold (e.g. LE cert under site-ca).
