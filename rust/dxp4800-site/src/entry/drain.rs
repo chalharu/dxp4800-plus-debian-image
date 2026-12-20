@@ -370,6 +370,27 @@ pub fn ctdb_unhealthy_peer_ips(output: &str, self_ip: &str) -> Vec<String> {
     if has_count { peers } else { Vec::new() }
 }
 
+/// True when `ctdb status` output lists `ip` as a node at all (any flags).
+/// Unlike [`ctdb_unhealthy_peer_ips`], a missing peer is not "OK": the
+/// join watchdog must not declare transport healthy just because the new
+/// side has not learned the old peer yet (the old side may still hold
+/// dead transport toward the newcomer).
+pub fn ctdb_status_lists_peer(output: &str, ip: &str) -> bool {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("pnn:") {
+            continue;
+        }
+        let mut words = trimmed.split_whitespace();
+        if words.next().is_some_and(|w| w.starts_with("pnn:"))
+            && words.next().is_some_and(|w| w == ip)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Solo health after the old generation stops: exactly one ACTIVE node
 /// and no unhealthy flags. A shrunk cluster keeps removed peers as
 /// commented lines and ctdb reports them as "N (including M deleted

@@ -2,8 +2,8 @@ use dxp4800_site::certmon::classify_failed_thresholds;
 use dxp4800_site::datasets::{Current, Desired, build_plan, parse_desired, pre_apply_guard};
 use dxp4800_site::entry::{
     EntrySpec, PortSpec, SwitchStep, container_ip, ctdb_lock_steps, ctdb_status_healthy,
-    ctdb_status_solo_healthy, ctdb_unhealthy_peer_ips, drain_overrun_steps, drain_steps,
-    ensure_entry_vips_with, render_nft, resolve_drain_policy, single_writer_steps,
+    ctdb_status_lists_peer, ctdb_status_solo_healthy, ctdb_unhealthy_peer_ips, drain_overrun_steps,
+    drain_steps, ensure_entry_vips_with, render_nft, resolve_drain_policy, single_writer_steps,
 };
 use dxp4800_site::lifecycle::{AppPlan, dataset_mount_map, startup_order};
 use dxp4800_site::lifecycle::{conntrack_reply_sessions, render_probe_script};
@@ -389,6 +389,21 @@ fn ctdb_unhealthy_peer_ips_reports_only_remote_wedged_peers() {
     // Unparseable/empty output yields nothing (probe stays the loud gate).
     assert!(ctdb_unhealthy_peer_ips("no status output", "10.89.75.30").is_empty());
     assert!(ctdb_unhealthy_peer_ips("", "10.89.75.30").is_empty());
+}
+
+#[test]
+fn ctdb_status_lists_peer_distinguishes_absent_from_healthy() {
+    // The watchdog must not read a missing peer as "OK": absent means the
+    // newcomer has not learned the old peer yet, not that transport is
+    // healthy (the old side may still hold dead transport toward the join).
+    let listed_unhealthy = "Number of nodes:2\npnn:0 10.89.208.30 DISCONNECTED|UNHEALTHY|INACTIVE\npnn:1 10.89.75.30 OK (THIS NODE)\nRecovery mode:NORMAL (0)\nLeader:1\n";
+    assert!(ctdb_status_lists_peer(listed_unhealthy, "10.89.208.30"));
+    let listed_healthy = "Number of nodes:2\npnn:0 10.89.208.30 OK\npnn:1 10.89.75.30 OK (THIS NODE)\nRecovery mode:NORMAL (0)\nLeader:0\n";
+    assert!(ctdb_status_lists_peer(listed_healthy, "10.89.208.30"));
+    let absent = "Number of nodes:2\npnn:0 10.89.0.99 OK (THIS NODE)\npnn:1 10.89.0.98 OK\nRecovery mode:NORMAL (0)\nLeader:1\n";
+    assert!(!ctdb_status_lists_peer(absent, "10.89.208.30"));
+    assert!(!ctdb_status_lists_peer("", "10.89.208.30"));
+    assert!(!ctdb_status_lists_peer("no status output", "10.89.208.30"));
 }
 
 #[test]

@@ -11258,6 +11258,183 @@ fn dep_rebuild_failure_keeps_only_confirmed_running_old_target() {
     }
 }
 
+/// Seventh-review finding 6: the old generation must reset connections
+/// toward the NEWCOMER, never toward its own IP, and a peer missing from
+/// the newcomer status is not a healthy peer (the old side may still hold
+/// dead transport toward the join). The newcomer status here never lists
+/// the old peer, so the watchdog must still force-close the old side's
+/// 4379 sockets toward the newcomer instead of exiting early as "OK".
+#[test]
+fn ctdb_join_watchdog_resets_old_side_toward_newcomer_when_peer_absent() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let state_path = std::env::temp_dir().join(format!("ctdbw6{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state_path);
+    std::fs::create_dir_all(&state_path).unwrap();
+    let contracts = fx.tmp.join("contracts6");
+    std::fs::create_dir_all(&contracts).unwrap();
+    std::fs::write(
+        contracts.join("dxp4800-ctdbapp.app.yaml"),
+        format!(
+            r#"contract_schema: 1
+app: ctdbapp
+version: 0.1.0-p0
+image: ghcr.io/chalharu/dxp4800-ctdbapp:0.1.0-p0
+containerfile: dxp4800-ctdbapp.Containerfile
+base_pin: base.pin
+model: service
+user: 1000
+capabilities_max: []
+network: {{allow: [bridge], default: bridge}}
+devices: {{patterns: []}}
+volumes: []
+ports: []
+params:
+  - name: state_host_path
+    type: string
+    default: {state}
+    pattern: "^/[A-Za-z0-9_./-]+$"
+smoke: {{run: --version, expect: ctdbapp}}
+healthcheck: none
+privileges: []
+scan_waivers: []
+exec: /bin/true
+entry:
+  vip: 10.89.0.55
+  ip_octet: 55
+  switch: ctdb
+  drain:
+    grace_secs: 0
+    max_grace_secs: 0
+    overrun: abort
+    overrun_allowed: [abort]
+  ports:
+    - {{proto: tcp, port: 445, scope: lan}}
+  probe:
+    kind: command
+    port: 445
+    command: 'test "{{host}}" = "203.0.113.12"'
+"#,
+            state = state_path.display()
+        ),
+    )
+    .unwrap();
+    let calls = fx.calls.clone();
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{calls}\"\nexit 0\n",
+            calls = calls.display(),
+        ),
+    );
+    let nft = fx.tmp.join("nft6");
+    write_stub(
+        &nft,
+        &format!(
+            "echo \"nft $*\" >> \"{calls}\"\nexit 0\n",
+            calls = calls.display()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"ctdbapp","image":format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+    env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    env.insert("DXP4800_CTDB_WATCHDOG_GRACE_SECS".into(), "0".into());
+    env.insert("DXP4800_CTDB_WATCHDOG_SECS".into(), "30".into());
+    env.insert("DXP4800_CTDB_WATCHDOG_POLL_SECS".into(), "1".into());
+    env.insert(
+        "DXP4800_CONTRACT_DIR".into(),
+        contracts.to_string_lossy().into_owned(),
+    );
+    env.insert("DXP4800_NFT_BIN".into(), nft.to_string_lossy().into_owned());
+    let conntrack = fx.tmp.join("ctdbw6-conntrack");
+    std::fs::write(&conntrack, "").unwrap();
+    env.insert(
+        "DXP4800_CONNTRACK_FILE".into(),
+        conntrack.to_string_lossy().into_owned(),
+    );
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen_a = std::fs::read_link(fx.system.join("current")).unwrap();
+    let qa = gen_quadlet(&fx, gen_a.to_str().unwrap(), "ctdbapp");
+    let quad_a = std::fs::read_to_string(&qa).unwrap();
+    let ip_a = quad_a
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("Network=dxp4800-net:ip=")
+                .map(str::to_string)
+        })
+        .unwrap();
+    let container_a = quad_a
+        .lines()
+        .find_map(|l| l.strip_prefix("ContainerName=").map(str::to_string))
+        .unwrap();
+    // Second generation: the newcomer status never lists the old peer at
+    // all (neither healthy nor wedged). The old code exited early as "OK"
+    // and never touched the old side; the fix must still reset the old
+    // side toward the newcomer. The old side reports settled (so the join
+    // gate passes honestly) and the post-stop survivor reports solo.
+    std::fs::write(&fx.calls, "").unwrap();
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == exec && \"$*\" == *\"ctdb status\"* ]]; then\n  if [[ \"$2\" == \"{container_a}\" ]]; then\n    printf 'Number of nodes:2\\npnn:0 {ip_a} OK (THIS NODE)\\npnn:1 10.89.0.98 OK\\nGeneration:111\\nSize:2\\nRecovery mode:NORMAL (0)\\nLeader:0\\n'\n  elif grep -q \"systemctl stop\" \"{calls}\"; then\n    printf 'Number of nodes:1\\npnn:0 10.89.0.99 OK (THIS NODE)\\nGeneration:444\\nSize:1\\nRecovery mode:NORMAL (0)\\nLeader:0\\n'\n  else\n    printf 'Number of nodes:2\\npnn:0 10.89.0.99 OK (THIS NODE)\\npnn:1 10.89.0.98 OK\\nGeneration:663859582\\nSize:2\\nRecovery mode:NORMAL (0)\\nLeader:1\\n'\n  fi\nfi\nexit 0\n",
+            calls = calls.display(),
+            container_a = container_a,
+            ip_a = ip_a,
+        ),
+    );
+    doc["apps"][0]["image"] = json!(format!(
+        "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{}",
+        DIGEST_B
+    ));
+    let config2 = fx.write_config(&doc);
+    let (_code2, _stdout2, _stderr2) = fx.run_converge_env(&config2, &[], &env);
+    // Discover the newcomer generation (the gen dir that is not the old one).
+    let gen_a_name = gen_a.to_str().unwrap().to_string();
+    let mut gen_b_name: Option<String> = None;
+    for ent in std::fs::read_dir(&fx.system).unwrap().flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name.starts_with("gen-") && name != gen_a_name && ent.path().is_dir() {
+            gen_b_name = Some(name);
+        }
+    }
+    let gen_b_name =
+        gen_b_name.expect("newcomer generation dir must exist after the second switch");
+    let qb = gen_quadlet(&fx, &gen_b_name, "ctdbapp");
+    let quad_b = std::fs::read_to_string(&qb).unwrap();
+    let ip_b = quad_b
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("Network=dxp4800-net:ip=")
+                .map(str::to_string)
+        })
+        .unwrap();
+    assert_ne!(ip_a, ip_b);
+    let calls_text = fx.calls();
+    assert!(
+        calls_text.contains("ss -K"),
+        "watchdog must force-close transport even when the peer is absent from newcomer status: {calls_text}"
+    );
+    let old_side_reset = format!("exec {container_a} ss -K");
+    assert!(
+        calls_text
+            .lines()
+            .any(|l| l.contains(&old_side_reset) && l.contains(&format!("dst {ip_b}"))),
+        "old generation must reset toward the newcomer {ip_b} (never toward itself {ip_a}): {calls_text}"
+    );
+    assert!(
+        !calls_text
+            .lines()
+            .any(|l| l.contains(&old_side_reset) && l.contains(&format!("dst {ip_a}"))),
+        "old generation must not reset toward its own IP: {calls_text}"
+    );
+}
+
 #[test]
 fn drain_counts_old_and_new_ports_and_rollback_probe_uses_old_contract() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
