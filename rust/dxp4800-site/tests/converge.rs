@@ -10676,6 +10676,211 @@ exit 0
     );
 }
 
+/// Seventh-review finding 2: the "retain links while new runs" decision must
+/// not depend on the rollback-incomplete marker alone. When the marker write
+/// itself fails (injected here as a directory at the marker path so the
+/// atomic rename fails), the still-running new unit's links must be
+/// retained anyway (liveness, not marker presence), the run must end loud +
+/// degraded, and the next converge must recover the marker-less orphans.
+#[test]
+fn rollback_marker_write_failure_retains_running_new_links_and_next_converge_recovers() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("rbmark-contracts");
+    let d = write_chain_contract(
+        &cdir,
+        "rbmark",
+        "10.89.0.92",
+        92,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1792, scope: lan}",
+        1792,
+        None,
+    );
+    let all = fx.tmp.join("rbmark-all");
+    collect_contract_files(&fx, &[d], &all);
+    let applied = fx.tmp.join("rbmark-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    let mut env = chain_env(&fx, &all, &applied);
+    let early = fx.bin.join("early-config");
+    write_stub(
+        &early,
+        &format!("echo \"early $*\" >> \"{}\"\nexit 0\n", fx.calls.display()),
+    );
+    env.insert(
+        "DXP4800_EARLY_CONFIG_BIN".into(),
+        early.to_string_lossy().into_owned(),
+    );
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{}\"\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; fi\nexit 0\n",
+            fx.calls.display()
+        ),
+    );
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{}\"\nexit 0\n",
+            fx.calls.display()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"rbmark","image":format!("ghcr.io/chalharu/dxp4800-rbmark@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    let old_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "rbmark");
+    let old_unit = format!("{}.service", old_q.file_stem().unwrap().to_str().unwrap());
+    let old_nft = fx.system.join(&old_gen).join("nftables/dxp4800-entry.nft");
+    std::fs::write(&fx.calls, "").unwrap();
+    // systemctl stub: creates candidate links on new-unit start (like the
+    // real early-config/generator surface) and reports every non-old unit
+    // as active so liveness — not the marker — drives retention.
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            r#"echo "systemctl $*" >> "{calls}"
+if [[ "$1" == is-active ]]; then
+  [[ "$3" != "{old_unit}" ]] && exit 0 || exit 1
+fi
+if [[ "$1" == start && "$2" == dxp4800-app-rbmark-* ]]; then
+  if [[ "$2" != "{old_unit}" ]]; then
+    marker="$DXP4800_RUN_DIR/dxp4800/site-transition-generation"
+    if [[ -f "$marker" ]]; then
+      gen_dir="$(awk '{{print $NF}}' "$marker")"
+      cand="$DXP4800_RUN_DIR/dxp4800/candidate/$(basename "$gen_dir")"
+      mkdir -p "$cand/quadlets" "$DXP4800_RUN_DIR/containers/systemd"
+      stem="${{2%.service}}"
+      ln -sfn "$cand/quadlets/${{stem}}.container" "$DXP4800_RUN_DIR/containers/systemd/${{stem}}.container"
+    fi
+  fi
+fi
+exit 0
+"#,
+            calls = fx.calls.display(),
+            old_unit = old_unit
+        ),
+    );
+    let nft_body = format!(
+        "echo \"nft $*\" >> \"{calls}\"\nif [[ \"$1\" == -f ]]; then\n  if [[ \"$2\" == \"{old_nft}\" ]]; then echo restore-failed >&2; exit 1; fi\n  cp \"$2\" \"{applied}\"\nfi\nexit 0\n",
+        calls = fx.calls.display(),
+        old_nft = old_nft.display(),
+        applied = applied.display()
+    );
+    write_stub(&fx.tmp.join("nft"), &nft_body);
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{}\"\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nif [[ \"$1\" == exec && \"$*\" == *203.0.113.12* ]]; then echo entry-fail >&2; exit 1; fi\nexit 0\n",
+            fx.calls.display()
+        ),
+    );
+    // Inject the marker-write failure: a directory at the marker path makes
+    // the atomic rename fail while every other persist write still works.
+    std::fs::create_dir(fx.system.join(".rollback-incomplete.json")).unwrap();
+    doc["apps"][0]["image"] = json!(format!("ghcr.io/chalharu/dxp4800-rbmark@sha256:{DIGEST_B}"));
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_ne!(code2, 0, "{stdout2}{stderr2}");
+    let combined2 = format!("{stdout2}{stderr2}");
+    assert!(
+        combined2.contains("rollback restore old DNAT failed"),
+        "{combined2}"
+    );
+    assert!(
+        combined2.contains("rollback-incomplete marker"),
+        "marker write failure must be loud: {combined2}"
+    );
+    assert!(
+        !fx.system.join(".rollback-incomplete.json").is_file(),
+        "marker must be absent (write was injected to fail)"
+    );
+    assert!(
+        fx.state.join("last-converge-degraded.json").is_file(),
+        "failed run must end degraded"
+    );
+    let sysdir = fx.run.join("containers/systemd");
+    let links: Vec<PathBuf> = std::fs::read_dir(&sysdir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            std::fs::read_link(p)
+                .map(|t| t.starts_with(fx.run.join("dxp4800/candidate")))
+                .unwrap_or(false)
+        })
+        .collect();
+    assert!(
+        !links.is_empty(),
+        "candidate link(s) for the still-running new unit must be retained despite the marker failure"
+    );
+    let new_unit = format!(
+        "{}.service",
+        links[0].file_stem().unwrap().to_str().unwrap()
+    );
+    assert_ne!(new_unit, old_unit);
+    // Next converge must recover the marker-less orphans: stop the retained
+    // new unit first (even though the nft restore still fails afterwards).
+    std::fs::remove_dir(fx.system.join(".rollback-incomplete.json")).unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code3, stdout3, stderr3) = fx.run_converge_env(&config2, &[], &env);
+    assert_ne!(code3, 0, "{stdout3}{stderr3}");
+    let combined3 = format!("{stdout3}{stderr3}");
+    assert!(
+        combined3.contains("marker-less orphaned candidate units"),
+        "next converge must detect marker-less orphans: {combined3}"
+    );
+    let calls3 = fx.calls();
+    assert!(
+        calls3
+            .lines()
+            .any(|l| l == format!("systemctl stop {new_unit}")),
+        "orphan recovery must stop the retained new unit before anything else:\n{calls3}"
+    );
+    assert!(
+        fx.system.join(".rollback-incomplete.json").is_file(),
+        "marker write works again so the repeat failure is now marked"
+    );
+    // Fix the nft restore; the marked recovery then runs and the switch
+    // completes cleanly with no links and no marker left behind.
+    write_stub(
+        &fx.tmp.join("nft"),
+        &format!(
+            "echo \"nft $*\" >> \"{}\"\nif [[ \"$1\" == -f ]]; then cp \"$2\" \"{}\"; fi\nexit 0\n",
+            fx.calls.display(),
+            applied.display()
+        ),
+    );
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{}\"\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; fi\nexit 0\n",
+            fx.calls.display()
+        ),
+    );
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code4, stdout4, stderr4) = fx.run_converge_env(&config2, &[], &env);
+    assert_eq!(code4, 0, "{stdout4}{stderr4}");
+    assert!(
+        !fx.system.join(".rollback-incomplete.json").exists(),
+        "marker must clear after recovery"
+    );
+    assert!(
+        !std::fs::read_dir(&sysdir)
+            .map(|rd| rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .any(|p| std::fs::read_link(&p)
+                    .map(|t| t.starts_with(fx.run.join("dxp4800/candidate")))
+                    .unwrap_or(false)))
+            .unwrap_or(false),
+        "candidate links must be gone after recovery"
+    );
+}
+
 #[test]
 fn rollback_table_render_failure_is_loud_no_full_old_fallback_and_close_errors_propagate() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

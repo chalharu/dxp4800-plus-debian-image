@@ -499,7 +499,16 @@ pub fn run(config: &Path, dry_run: bool) -> i32 {
     let _hold = lockfh;
     // Dry-run is read-only: refuse loudly when a recovery write is pending
     // instead of silently recovering (which would mutate live state).
-    let pending_rollback = crate::lifecycle::rollback_incomplete_present(&paths.system_persist);
+    // Pending rollback covers both the marker and marker-less orphans: a
+    // failed marker write still leaves running units behind, and dry-run
+    // must refuse loudly instead of reporting a clean read-only surface.
+    let mut pending_rollback = crate::lifecycle::rollback_incomplete_present(&paths.system_persist);
+    if !pending_rollback {
+        let cand_prefix = paths.run_dir.join("dxp4800").join("candidate");
+        pending_rollback =
+            !base::active_candidate_units(&paths.systemctl, &paths.run_dir, &cand_prefix)
+                .is_empty();
+    }
     let pending_fetch = crate::fetch::transaction_recovery_pending(&paths.user_persist);
     if dry_run {
         if pending_fetch || pending_rollback {

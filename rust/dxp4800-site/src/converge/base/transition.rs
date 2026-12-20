@@ -161,6 +161,65 @@ pub(crate) fn cleanup_candidate_links(paths: &Paths, cand: &Path) {
     }
 }
 
+/// Candidate links whose unit is still active: every `{stem}.container`
+/// link under run/containers/systemd that points into the candidate root
+/// defines `{stem}.service`; report the ones systemd still considers
+/// active. Never fails: an unreadable dir or a failed is-active probe
+/// reads as "not known active" (fail-open toward cleanup, exactly like
+/// the previous unconditional removal). Callers use a non-empty result
+/// as proof that the new generation is still running, independent of
+/// whether the rollback-incomplete marker survived its write.
+pub(crate) fn active_candidate_units(systemctl: &str, run_dir: &Path, cand: &Path) -> Vec<String> {
+    let mut active = Vec::new();
+    let dir = run_dir.join("containers/systemd");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return active;
+    };
+    for ent in rd.flatten() {
+        let path = ent.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("container") {
+            continue;
+        }
+        if let Ok(target) = std::fs::read_link(&path)
+            && target.starts_with(cand)
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            let unit = format!("{stem}.service");
+            if !active.contains(&unit) && crate::lifecycle::unit_is_active(systemctl, &unit) {
+                active.push(unit);
+            }
+        }
+    }
+    active.sort();
+    active
+}
+
+/// Failure-path candidate link removal: never delete the definition of a
+/// still-running unit (a failed rollback-marker write must not revive the
+/// "deleted running unit" cell). Removes only inactive units' links and
+/// returns the retained (still active) unit names for a loud degraded
+/// report; the caller retains the candidate root while the result is
+/// non-empty so the next converge can recover.
+pub(crate) fn remove_inactive_candidate_links(paths: &Paths, cand: &Path) -> Vec<String> {
+    let active = active_candidate_units(&paths.systemctl, &paths.run_dir, cand);
+    let dir = paths.run_dir.join("containers/systemd");
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if let Ok(target) = std::fs::read_link(&path)
+                && target.starts_with(cand)
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                let unit = format!("{stem}.service");
+                if !active.contains(&unit) {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    active
+}
+
 pub(crate) fn gen_script_executable(gen_script: &str) -> bool {
     Path::new(gen_script).is_file()
         && std::process::Command::new("test")

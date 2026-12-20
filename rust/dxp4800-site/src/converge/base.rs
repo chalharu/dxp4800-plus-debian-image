@@ -4,9 +4,10 @@ use super::*;
 
 mod transition;
 pub(crate) use transition::{
-    candidate_runtime_root, cleanup_candidate_links, gen_script_executable,
+    active_candidate_units, candidate_runtime_root, cleanup_candidate_links, gen_script_executable,
     prepare_transition_candidate, proc_starttime, promote_production_runtime,
-    restore_production_runtime, run_restore_early_config, stopped_units_for_names,
+    remove_inactive_candidate_links, restore_production_runtime, run_restore_early_config,
+    stopped_units_for_names,
 };
 
 pub fn running_release(paths: &Paths) -> Option<String> {
@@ -620,7 +621,22 @@ impl Drop for CandidateProductionGuard<'_> {
             let outcome = notify_summary(paths, "dxp4800 converge restore failed", &msg);
             err(&format!("failure-path restore notification: {outcome}"));
         };
-        cleanup_candidate_links(self.paths, &self.candidate_root);
+        // Never delete the definition of a still-running unit: when the
+        // rollback-incomplete marker write itself failed (or a crash left
+        // orphans), marker absence must not read as "safe to clean". Keep
+        // active units' links AND the candidate root for next-converge
+        // recovery, and end loud + degraded instead of silently cleaning.
+        let retained = remove_inactive_candidate_links(self.paths, &self.candidate_root);
+        let links_retained = !retained.is_empty();
+        if links_retained {
+            report_guard_failure(
+                self.paths,
+                format!(
+                    "candidate links/root retained for still-running unit(s) {} (refusing to delete definitions of running units; degraded, next converge recovers)",
+                    retained.join(", ")
+                ),
+            );
+        }
         match std::process::Command::new(&self.paths.early_config)
             .arg("--materialize-production")
             .env("DXP4800_GATE_LOG", "/dev/null")
@@ -673,7 +689,9 @@ impl Drop for CandidateProductionGuard<'_> {
                 ),
             }
         }
-        let _ = std::fs::remove_dir_all(&self.candidate_root);
+        if !links_retained {
+            let _ = std::fs::remove_dir_all(&self.candidate_root);
+        }
     }
 }
 
@@ -860,6 +878,10 @@ pub(super) fn phase_zero(
         }
     }
     let network_changed = !forward_base_only && changed.iter().any(|p| p.starts_with("network/"));
+    // The guard takes ownership of the candidate root; keep a clone for the
+    // failure-path liveness check (retention must not depend on the marker
+    // alone when its write failed).
+    let fail_candidate_root = candidate_root_for_fail.clone();
     let mut production_guard = candidate_root_for_fail
         .map(|cand| CandidateProductionGuard::new(paths, cand, network_changed));
     // Early network: apply the declared network to production /run/systemd/
@@ -1345,7 +1367,17 @@ pub(super) fn phase_zero(
             }
         }
         Err(e) => {
-            if crate::lifecycle::rollback_incomplete_present(&paths.system_persist) {
+            // Retention must not depend on the marker alone: the marker
+            // write itself may have failed while new-generation units are
+            // still running. Liveness of candidate-defined units retains
+            // the links even when the marker is absent.
+            let mut retain_links =
+                crate::lifecycle::rollback_incomplete_present(&paths.system_persist);
+            if !retain_links && let Some(cand) = fail_candidate_root.as_ref() {
+                retain_links =
+                    !active_candidate_units(&paths.systemctl, &paths.run_dir, cand).is_empty();
+            }
+            if retain_links {
                 // New-generation units may still be running and candidate
                 // links define them: keep candidate links/root for the next
                 // converge recovery (never remove definitions of running units).
@@ -1778,7 +1810,13 @@ impl Drop for TransitionMarker {
 /// Returns loud errors without clearing the marker on any step failure.
 pub(super) fn recover_incomplete_rollback(paths: &Paths) -> Result<(), String> {
     if !crate::lifecycle::rollback_incomplete_present(&paths.system_persist) {
-        return Ok(());
+        // Marker-absent recovery: a failed marker write (or a crash) can
+        // leave candidate links behind whose units are still running. There
+        // is no marker plan to follow, so stop the running orphans first,
+        // then remove the links and restore production runtime exactly like
+        // the marker path. Inactive leftovers are harmless copies and are
+        // removed with the same cleanup.
+        return recover_orphaned_candidate_units(paths);
     }
     let marker = crate::lifecycle::read_rollback_incomplete(&paths.system_persist)?;
     err(&format!(
@@ -1860,6 +1898,61 @@ pub(super) fn recover_incomplete_rollback(paths: &Paths) -> Result<(), String> {
     err(&format!(
         "recovered incomplete rollback ({}): new units stopped, candidate links removed, old units restarted",
         marker.reason
+    ));
+    Ok(())
+}
+
+/// Marker-less orphan recovery for next converge: stop still-running units
+/// defined by leftover candidate links (the marker write failed or the
+/// process died before marking), then remove the links, restore production
+/// runtime, and continue the converge from a clean surface. Loud on every
+/// step; a failed stop keeps the links and fails the converge so the next
+/// run retries instead of silently cleaning.
+fn recover_orphaned_candidate_units(paths: &Paths) -> Result<(), String> {
+    let cand_prefix = paths.run_dir.join("dxp4800").join("candidate");
+    let active = active_candidate_units(&paths.systemctl, &paths.run_dir, &cand_prefix);
+    if active.is_empty() {
+        return Ok(());
+    }
+    err(&format!(
+        "recovering marker-less orphaned candidate units (rollback marker missing, {} still running): stopping before removing candidate links",
+        active.join(", ")
+    ));
+    for unit in &active {
+        if let Err(e) = run_cmd(
+            &[&paths.systemctl, "stop", unit],
+            &format!("orphan recovery: stop {unit}"),
+            None,
+        ) {
+            return Err(format!(
+                "orphan candidate recovery failed: cannot stop still-running unit {unit} ({e}); candidate links retained for next converge"
+            ));
+        }
+    }
+    // Stops confirmed: remove every leftover candidate link generation-wide,
+    // restore production runtime from `current`, and drop staged roots.
+    cleanup_candidate_links(paths, &cand_prefix);
+    let mut receipt = Map::new();
+    run_restore_early_config(paths, &mut receipt)?;
+    run_cmd(
+        &[&paths.systemctl, "daemon-reload"],
+        "orphan recovery daemon-reload",
+        None,
+    )?;
+    if let Ok(rd) = std::fs::read_dir(&cand_prefix) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if let Err(e) = std::fs::remove_dir_all(&p) {
+                return Err(format!(
+                    "orphan candidate recovery: remove candidate root {} failed: {e}",
+                    p.display()
+                ));
+            }
+        }
+    }
+    err(&format!(
+        "recovered marker-less orphaned candidate units: stopped {}, candidate links removed",
+        active.join(", ")
     ));
     Ok(())
 }
@@ -2021,8 +2114,24 @@ pub(super) fn phase_three(
                     "rollback incomplete: new generation may still be running; candidate unit links/root retained and production restore/daemon-reload deferred until confirmed stop (next converge detects and recovers)"
                         .to_string(),
                 );
-            } else if let Err(e) = restore_production_runtime(paths, &candidate_root, receipt) {
-                parts.push(format!("rollback runtime restore failed: {e}"));
+            } else {
+                // Marker-absent liveness check: the marker write itself may
+                // have failed while the new generation is still running, so
+                // marker absence alone must not trigger the restore (its
+                // link cleanup would delete running units' definitions).
+                // Defer exactly like the marked path; next converge recovers.
+                let still_running =
+                    active_candidate_units(&paths.systemctl, &paths.run_dir, &candidate_root);
+                if still_running.is_empty() {
+                    if let Err(e) = restore_production_runtime(paths, &candidate_root, receipt) {
+                        parts.push(format!("rollback runtime restore failed: {e}"));
+                    }
+                } else {
+                    parts.push(format!(
+                        "rollback incomplete (marker unwritten): {} still running; candidate unit links/root retained and production restore/daemon-reload deferred until confirmed stop (next converge detects and recovers)",
+                        still_running.join(", ")
+                    ));
+                }
             }
             return Err(parts.join("; "));
         }

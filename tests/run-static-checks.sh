@@ -4153,6 +4153,11 @@ check_grep tools/tool-images/dxp4800-samba.app.yaml 'deleted_nodes' "CTDB contra
 # shellcheck disable=SC2016
 check_grep tools/tool-images/samba-converge-switch.sh 'total - \${deleted' "solo health gate subtracts deleted nodes from the status count"
 check_grep rust/dxp4800-site/tests/alpha16.rs 'ctdb_status_solo_healthy_accepts_commented_out_shrink' "solo health accepts comment-out shrink E2E test present"
+check_grep rust/dxp4800-site/src/converge/base/transition.rs 'active_candidate_units' "retention uses candidate-unit liveness, not marker presence alone"
+check_grep rust/dxp4800-site/src/converge/base/transition.rs 'remove_inactive_candidate_links' "failure-path link removal never deletes running units definitions"
+check_grep rust/dxp4800-site/src/converge/base.rs 'recover_orphaned_candidate_units' "marker-less orphan recovery stops running units before link removal"
+check_grep rust/dxp4800-site/src/converge/base.rs 'marker unwritten' "marker-write failure defers production restore like the marked path"
+check_grep rust/dxp4800-site/tests/converge.rs 'rollback_marker_write_failure_retains_running_new_links' "seventh-review finding 2 marker-write-failure negative/E2E test present"
 check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'merge_ctdb_peers' "peers file merge is append-only with tombstones (PNN never renumbers)"
 check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'ctdb_peers_second_switch_appends_without_renumbering' "two-switch PNN stability unit test present"
 check_grep tools/tool-images/dxp4800-samba.sh 'as PNN slots' "newcomer node list keeps tombstones as PNN slots"
