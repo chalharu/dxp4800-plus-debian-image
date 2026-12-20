@@ -3679,8 +3679,12 @@ fi
 # for image services like site-fetch). A repo-tree-only .service (the old
 # smart-collect location) passes a naive find but leaves the guest timer
 # refusing to start ("unit to trigger not loaded").
-GEN_TIMERS="$(grep -rhoE 'timers/dx[a-z0-9-]+\.timer' rust/dxp4800-site/src/generate.rs | sed 's#timers/##; s#\.timer##' | sort -u)"
+GEN_TIMERS="$(grep -rhoE 'timers/dx[a-z0-9-]+\.timer' rust/dxp4800-site/src/generate.rs rust/dxp4800-site/src/generate/ 2>/dev/null | sed 's#timers/##; s#\.timer##' | sort -u || true)"
 TIMER_OK=1
+if [[ -z "${GEN_TIMERS}" ]]; then
+    echo "no generated timers found under rust/dxp4800-site/src/generate* (gate must scan the split modules)"
+    TIMER_OK=0
+fi
 for t in ${GEN_TIMERS}; do
     FOUND_UNIT="$(find site-services/units builder/mkosi.skeleton -name "${t}.service" -print -quit 2>/dev/null || true)"
     if [[ -z "${FOUND_UNIT}" ]]; then
