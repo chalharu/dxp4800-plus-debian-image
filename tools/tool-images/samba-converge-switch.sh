@@ -633,6 +633,10 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
             if [[ -n "${_sambas}" ]]; then
                 for _sc in ${_sambas}; do
                     timeout 10 "${REAL_PODMAN}" exec "${_sc}" sh -c 'ctdb status 2>&1 | head -n 12' 2>&1 || true
+                    _scip="$("${REAL_PODMAN}" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${_sc}" 2>/dev/null || true)"
+                    if [[ -n "${_scip}" ]]; then
+                        timeout 10 "${REAL_PODMAN}" exec "${_sc}" sh -c "tail -n 30 /var/lib/samba/ctdb/nodes/${_scip}/ctdb.log 2>&1" 2>&1 || true
+                    fi
                     for _oc in ${_sambas}; do
                         [[ "${_oc}" == "${_sc}" ]] && continue
                         _oip="$("${REAL_PODMAN}" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${_oc}" 2>/dev/null || true)"
