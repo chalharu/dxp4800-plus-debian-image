@@ -524,6 +524,11 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
             ip neigh show dev dxp4800br0 2>&1 || true
             sysctl -n net.ipv4.ip_forward 2>&1 || true
             if command -v bridge >/dev/null 2>&1; then bridge link 2>&1 || true; fi
+            # FDB pinpoints L2 misdelivery (duplicate MAC on two ports, a
+            # stale entry pointing at a dead veth): the CTDB join is the
+            # first cross-generation traffic, so a poisoned entry wedges
+            # exactly the new-old TCP while ARP (broadcast) still works.
+            if command -v bridge >/dev/null 2>&1; then bridge fdb show br dxp4800br0 2>&1 || true; fi
             if command -v ebtables >/dev/null 2>&1; then ebtables -L FORWARD 2>&1 | head -n 10 || true; fi
             "${REAL_PODMAN}" ps --format '{{.Names}} {{.Status}}' 2>&1 || true
             "${NFT_BIN}" list table inet dxp4800_entry 2>&1 | head -n 30 || true

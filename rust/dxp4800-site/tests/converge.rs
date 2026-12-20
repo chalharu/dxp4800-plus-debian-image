@@ -8060,7 +8060,8 @@ entry:
     env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
     env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
     env.insert("DXP4800_CTDB_WATCHDOG_GRACE_SECS".into(), "0".into());
-    env.insert("DXP4800_CTDB_WATCHDOG_SECS".into(), "3".into());
+    env.insert("DXP4800_CTDB_WATCHDOG_SECS".into(), "30".into());
+    env.insert("DXP4800_CTDB_WATCHDOG_POLL_SECS".into(), "1".into());
     env.insert(
         "DXP4800_CONTRACT_DIR".into(),
         contracts.to_string_lossy().into_owned(),
