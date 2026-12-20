@@ -75,6 +75,14 @@ passdb_list_users() {
         log "ERROR: pdbedit -L failed (rc=${_rc}): ${_err:-${_out:-no output}}"
         log "--- ctdb cluster state at pdbedit failure (diagnostic-only) ---"
         timeout -k 5 10 ctdb status 2>&1 | head -n 25 || true
+        if [[ -n "${CTDB_GEN_DIR:-}" && -f "${CTDB_GEN_DIR}/ctdb.log" ]]; then
+            log "--- ctdb.log tail at pdbedit failure ---"
+            tail -n 60 "${CTDB_GEN_DIR}/ctdb.log" >&2 || true
+        fi
+        if [[ -f /var/log/ctdb/log.ctdb ]]; then
+            log "--- /var/log/ctdb/log.ctdb tail at pdbedit failure ---"
+            tail -n 60 /var/log/ctdb/log.ctdb >&2 || true
+        fi
         if timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4379' 2>/dev/null; then
             log "ctdb 4379 self-connect OK"
         else
