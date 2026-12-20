@@ -1611,8 +1611,8 @@ def sorted_pretty(v):
     return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
 def sha(s):
     return hashlib.sha256(s.encode()).hexdigest()
-def instance_id(app, contract):
-    return sha(sorted_pretty({"app": app, "contract": contract}))[:8]
+def instance_id(obj, contract):
+    return sha(sorted_pretty({"app": obj, "contract": contract}))[:8]
 def container_ip(image, octet, inst):
     b = int(sha(image + "\0" + inst)[:2], 16)
     return f"10.89.{1 + (b % 254)}.{octet}"
@@ -1640,7 +1640,7 @@ def app_decl(image):
 blob = json.load(open(os.path.join(contracts_dir, "samba.json")))
 contract = blob["contract"]
 obj = app_decl(old_samba_image)
-inst = instance_id("samba", contract)
+inst = instance_id(obj, contract)
 if old_samba_unit != f"dxp4800-app-samba-{inst}.service":
     raise SystemExit(f"gen3 model mismatch: predicted {inst}, live {old_samba_unit}")
 if old_samba_ip != container_ip(old_samba_image, 30, inst):
@@ -1656,7 +1656,7 @@ for seed, tag in (("dxp4800-converge-switch-retry4-samba", "RETRY4"),
         digest = sha(f"{seed}-{trial}")
         image = f"ghcr.io/chalharu/dxp4800-samba@sha256:{digest}"
         obj = app_decl(image)
-        inst = instance_id("samba", contract)
+        inst = instance_id(obj, contract)
         ip = container_ip(image, 30, inst)
         if ip in avoid_ips or inst in avoid_insts:
             continue
