@@ -1752,6 +1752,7 @@ _known_retry_cnames="${old_ldap_c} ${old_heimdal_c} ${old_samba_c} ${new_ldap_c}
       for _c in ${_psnames}; do
         case " ${_known_retry_cnames} " in *" ${_c} "*) continue ;; esac
         echo "--- newcomer ${_c} nodes:"; "${REAL_PODMAN}" exec "${_c}" cat /etc/ctdb/nodes 2>&1 || true;
+        echo "--- newcomer ${_c} log tail:"; "${REAL_PODMAN}" logs --tail 15 "${_c}" 2>&1 || true;
       done; } >>"${WORK}/pnn-overlap-retry.log" 2>&1 || true
     sleep 2
   done ) & _pnn_pid=$!
