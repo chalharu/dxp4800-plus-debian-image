@@ -945,6 +945,18 @@ run_member() {
     write_ctdb_config
     rm -f "${CTDB_FENCE_FLAG}" 2>/dev/null || true
     write_smb_conf
+    # Blue/green generations share STATE_DIR (the configured pid
+    # directory): a pid file left by the other generation's smbd would
+    # refuse our startup, and its PID belongs to another PID namespace so
+    # any liveness check on it lies. A fresh container never has a live
+    # smbd yet, so a pid file found here is stale by construction.
+    for _pidf in smbd.pid nmbd.pid winbindd.pid; do
+        if [[ -e "${STATE_DIR}/${_pidf}" ]]; then
+            log "removing stale cross-generation pid file ${STATE_DIR}/${_pidf}"
+            rm -f "${STATE_DIR}/${_pidf}" \
+                || die "cannot remove stale pid file ${STATE_DIR}/${_pidf}"
+        fi
+    done
     start_ctdbd
     # Startup sync is the first periodic iteration, fail-closed: LDAP
     # unreachable / empty / collision here refuses startup (never serve
