@@ -796,3 +796,160 @@ pub(crate) fn wait_old_ctdb_settled(
         std::thread::sleep(Duration::from_secs(2));
     }
 }
+
+/// Heal a wedged CTDB cross-generation join while the ready probe is
+/// still polling: when the new daemon reports a peer as
+/// DISCONNECTED/UNHEALTHY/INACTIVE yet a fresh TCP handshake to that
+/// peer's 4379 succeeds, the wedge is dead transport, not a dead peer
+/// (ESTABLISHED sockets with unacked data that CTDB's two-hour keepalive
+/// never reaps, plus the far side's "Incoming queue active" refusal that
+/// rejects every 1s reconnect forever: a split-brain neither side leaves
+/// on its own). Force-close the cross-generation 4379 sockets on both
+/// containers so both daemons handshake fresh and merge through one
+/// joint recovery.
+///
+/// Best-effort only and never loud-fails: a container without `ss -K`,
+/// an unreachable peer, or an unparseable status simply skips the reset
+/// and the ready probe stays the loud gate. `DXP4800_CTDB_WATCHDOG_SECS=0`
+/// disables the reset; the grace/budget knobs are `ALLOW_ENV`-gated so
+/// hermetic fixtures stay fast and deterministic.
+pub(crate) fn reset_wedged_ctdb_transport(
+    podman: &str,
+    app: &str,
+    new_container: &str,
+    new_ip: &str,
+    old_container: &str,
+    old_ip: &str,
+) {
+    fn env_secs(key: &str, default: u64) -> u64 {
+        if allow_env() {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(default)
+        } else {
+            default
+        }
+    }
+    let budget_secs = env_secs("DXP4800_CTDB_WATCHDOG_SECS", 50);
+    if budget_secs == 0 {
+        return;
+    }
+    // Give the daemons one quiet minute to join on their own; resets
+    // only start once the wedge signature persists past normal startup.
+    // The whole watchdog (grace + budget) stays inside the 120s probe
+    // window so joining it never delays rollback past the probe.
+    let grace_secs = env_secs("DXP4800_CTDB_WATCHDOG_GRACE_SECS", 60);
+    std::thread::sleep(Duration::from_secs(grace_secs));
+    let deadline = Instant::now() + Duration::from_secs(budget_secs.max(1));
+    let mut warned_no_ss = false;
+    let mut dead_polls: u32 = 0;
+    loop {
+        let out = std::process::Command::new(podman)
+            .args(["exec", new_container, "ctdb", "status"])
+            .output();
+        let Ok(out) = out else {
+            break;
+        };
+        if !out.status.success() || out.stdout.is_empty() {
+            // New container gone or daemon not answering (mid-rollback
+            // stop, wedged exec): never reset blind; the probe is loud.
+            // A few misses in a row mean the container is gone for good.
+            dead_polls += 1;
+            if dead_polls >= 3 {
+                eprintln!(
+                    "site-converge: ctdb join watchdog for app {app}: no ctdb status from {new_container} {dead_polls}x; stopping (rollback or dead container)"
+                );
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(10));
+            continue;
+        }
+        dead_polls = 0;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let wedged = crate::entry::ctdb_unhealthy_peer_ips(&stdout, new_ip);
+        if wedged.is_empty() {
+            eprintln!(
+                "site-converge: ctdb join watchdog for app {app}: peer {old_ip} OK in {new_container}; transport reset not needed"
+            );
+            return;
+        }
+        for peer in &wedged {
+            // Fresh TCP works but CTDB reports the peer down: the exact
+            // dead-transport signature. Confirm before touching sockets.
+            let mesh = std::process::Command::new(podman)
+                .args([
+                    "exec",
+                    new_container,
+                    "timeout",
+                    "3",
+                    "bash",
+                    "-c",
+                    &format!("exec 3<>/dev/tcp/{peer}/4379"),
+                ])
+                .output();
+            let mesh_ok = mesh.map(|o| o.status.success()).unwrap_or(false);
+            if !mesh_ok {
+                eprintln!(
+                    "site-converge: ctdb join watchdog for app {app}: peer {peer} unreachable on TCP 4379 from {new_container}; leaving transport alone (peer truly down)"
+                );
+                continue;
+            }
+            eprintln!(
+                "site-converge: ctdb join watchdog for app {app}: peer {peer} answers TCP 4379 but CTDB reports it down; force-closing wedged cross-generation 4379 sockets on both containers"
+            );
+            for (container, far) in [(new_container, peer.as_str()), (old_container, old_ip)] {
+                // `state all` reaps SYN-SENT reconnect attempts too, not
+                // just the dead ESTABLISHED sessions; fall back to the
+                // bare filter on older iproute2. Never touches LISTEN
+                // (a listen socket has no remote peer, so `dst` skips it).
+                let mut killed = false;
+                for filter in [
+                    format!("state all dst {far} dport = 4379"),
+                    format!("dst {far} dport = 4379"),
+                ] {
+                    let args: Vec<&str> = std::iter::once("exec")
+                        .chain(std::iter::once(container))
+                        .chain(["ss", "-K"])
+                        .chain(filter.split_whitespace())
+                        .collect();
+                    match std::process::Command::new(podman).args(&args).output() {
+                        Ok(o) if o.status.success() => {
+                            killed = true;
+                            break;
+                        }
+                        Ok(o) => {
+                            let detail = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                            eprintln!(
+                                "site-converge: ctdb join watchdog for app {app}: ss -K {filter} in {container} refused ({detail}); trying fallback filter"
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "site-converge: ctdb join watchdog for app {app}: ss -K exec in {container} failed ({e}); leaving transport alone"
+                            );
+                            break;
+                        }
+                    }
+                }
+                if killed {
+                    eprintln!(
+                        "site-converge: ctdb join watchdog for app {app}: closed wedged 4379 sockets toward {far} in {container}; both daemons reconnect fresh"
+                    );
+                } else if !warned_no_ss {
+                    warned_no_ss = true;
+                    eprintln!(
+                        "site-converge: ctdb join watchdog for app {app}: ss -K unavailable in {container}; join relies on CTDB reconnect only"
+                    );
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    }
+}

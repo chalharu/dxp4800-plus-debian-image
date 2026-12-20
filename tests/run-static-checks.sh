@@ -3128,8 +3128,8 @@ check_grep tools/build-tool-images.sh '1735:1734:640' "pod smoke proves the prod
 check_grep tools/build-tool-images.sh 'entrypoint kstash' "host-side kstash bypasses the image entrypoint (args are not entrypoint commands)"
 check_grep tools/build-tool-images.sh 'kstash-krb5.conf' "orchestrator kstash runs with an explicit realm config (seal/unseal fail on realm mismatch)"
 check_grep tools/build-tool-images.sh 'DXP4800_HEIMDAL_MKEY_FILE' "heimdal smoke consumes the orchestrator master key (never mints a realm-less one)"
-check_grep rust/dxp4800-site/src/generate.rs "AddHost=" "ldap/heimdal quadlets pin the FQDN to the internal VIP via AddHost"
-if grep -q '"Hosts=' rust/dxp4800-site/src/generate.rs; then
+check_grep rust/dxp4800-site/src/generate/render.rs "AddHost=" "ldap/heimdal quadlets pin the FQDN to the internal VIP via AddHost"
+if grep -q '"Hosts=' rust/dxp4800-site/src/generate/render.rs; then
     bad "generated quadlets must not use the unsupported Hosts= key"
 else
     ok "generated quadlets never emit Hosts= (Podman quadlet generator rejects it)"
@@ -3944,6 +3944,9 @@ else
 fi
 check_grep rust/dxp4800-site/src/lifecycle.rs 'write_ctdb_peers_file' "CTDB shared two-generation peers file wired"
 check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'wait_old_ctdb_settled' "new ctdbd boots only after old CTDB settles (no overlapping recoveries)"
+check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'reset_wedged_ctdb_transport' "wedged CTDB join heals dead cross-generation transport (ss -K) while the probe polls"
+check_grep rust/dxp4800-site/src/entry/drain.rs 'ctdb_unhealthy_peer_ips' "CTDB status parser reports wedged remote peers for transport reset"
+check_grep rust/dxp4800-site/tests/converge.rs 'ctdb_join_watchdog_resets_wedged_transport_while_probe_polls' "CTDB join watchdog integration test present"
 check_grep rust/dxp4800-site/src/lifecycle.rs 'stop_blocked' "active blocked apps are stopped (dependency scoped)"
 check_grep rust/dxp4800-site/src/lifecycle/state.rs 'no declared probe and .* is not active after start' "probe-less immediate death fails convergence"
 check_grep rust/dxp4800-site/src/lifecycle.rs 'read_bridge_ifname' "live bridge interface readback feeds nftables rules"

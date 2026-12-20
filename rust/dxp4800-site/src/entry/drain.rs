@@ -328,6 +328,48 @@ pub fn ctdb_lock_steps(lock_ok: bool) -> Vec<SwitchStep> {
     }
 }
 
+/// Collect the IPs of peers that `ctdb status` reports as not OK
+/// (DISCONNECTED/UNHEALTHY/INACTIVE/...). The local node (`(THIS NODE)`
+/// or `self_ip`) is never reported: only a remote peer can wedge the
+/// cross-generation transport. Empty output or a missing node count
+/// yields no peers (nothing actionable; the probe stays the loud gate).
+pub fn ctdb_unhealthy_peer_ips(output: &str, self_ip: &str) -> Vec<String> {
+    let mut peers = Vec::new();
+    let mut has_count = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Number of nodes:") {
+            has_count = true;
+            continue;
+        }
+        // Real `ctdb status` lines look like
+        // `pnn:0 10.89.208.30 DISCONNECTED|UNHEALTHY|INACTIVE`.
+        let mut words = trimmed.split_whitespace();
+        let (Some(first), Some(ip)) = (words.next(), words.next()) else {
+            continue;
+        };
+        if !first.starts_with("pnn:") || ip == self_ip {
+            continue;
+        }
+        let rest: Vec<&str> = words.collect();
+        if rest.iter().any(|w| w.contains("(THIS")) {
+            continue;
+        }
+        let flags = rest.join(" ");
+        if flags.contains("DISCONNECTED")
+            || flags.contains("UNHEALTHY")
+            || flags.contains("INACTIVE")
+            || flags.contains("INCONSISTENT")
+            || flags.contains("SPLITBRAIN")
+            || flags.contains("BANNED")
+            || flags.contains("STOPPED")
+        {
+            peers.push(ip.to_string());
+        }
+    }
+    if has_count { peers } else { Vec::new() }
+}
+
 /// Parse `ctdb status` readback: healthy only when a node count is
 /// present and no node is disconnected/unhealthy/inconsistent/split.
 pub fn ctdb_status_healthy(output: &str) -> bool {

@@ -2,8 +2,8 @@ use dxp4800_site::certmon::classify_failed_thresholds;
 use dxp4800_site::datasets::{Current, Desired, build_plan, parse_desired, pre_apply_guard};
 use dxp4800_site::entry::{
     EntrySpec, PortSpec, SwitchStep, container_ip, ctdb_lock_steps, ctdb_status_healthy,
-    drain_overrun_steps, drain_steps, ensure_entry_vips_with, render_nft, resolve_drain_policy,
-    single_writer_steps,
+    ctdb_unhealthy_peer_ips, drain_overrun_steps, drain_steps, ensure_entry_vips_with, render_nft,
+    resolve_drain_policy, single_writer_steps,
 };
 use dxp4800_site::lifecycle::{AppPlan, dataset_mount_map, startup_order};
 use dxp4800_site::lifecycle::{conntrack_reply_sessions, render_probe_script};
@@ -362,6 +362,33 @@ fn ctdb_lock_loss_fences_both_generations_and_status_parser() {
         );
     }
     assert!(!ctdb_status_healthy("no status output"));
+}
+
+#[test]
+fn ctdb_unhealthy_peer_ips_reports_only_remote_wedged_peers() {
+    // Exact shape of a split-brained join: the new node sees itself OK
+    // and the old generation as DISCONNECTED|UNHEALTHY|INACTIVE.
+    let split = "Number of nodes:2\npnn:0 10.89.208.30 DISCONNECTED|UNHEALTHY|INACTIVE\npnn:1 10.89.75.30 OK (THIS NODE)\nGeneration:663859582\nSize:1\nhash:0 lmaster:1\nRecovery mode:NORMAL (0)\nLeader:1\n";
+    assert_eq!(
+        ctdb_unhealthy_peer_ips(split, "10.89.75.30"),
+        vec!["10.89.208.30".to_string()],
+        "wedged remote peer must be reported for transport reset"
+    );
+    let healthy = "Number of nodes:2\npnn:0 10.89.208.30 OK\npnn:1 10.89.75.30 OK (THIS NODE)\nRecovery mode:NORMAL (0)\nLeader:0\n";
+    assert!(
+        ctdb_unhealthy_peer_ips(healthy, "10.89.75.30").is_empty(),
+        "healthy cluster must not trigger a transport reset"
+    );
+    // The local node is never a reset target, even when flagged.
+    let self_flagged =
+        "Number of nodes:2\npnn:0 10.89.208.30 OK\npnn:1 10.89.75.30 DISCONNECTED|UNHEALTHY\n";
+    assert!(
+        ctdb_unhealthy_peer_ips(self_flagged, "10.89.75.30").is_empty(),
+        "self node must never be reported"
+    );
+    // Unparseable/empty output yields nothing (probe stays the loud gate).
+    assert!(ctdb_unhealthy_peer_ips("no status output", "10.89.75.30").is_empty());
+    assert!(ctdb_unhealthy_peer_ips("", "10.89.75.30").is_empty());
 }
 
 #[test]

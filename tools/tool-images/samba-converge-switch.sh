@@ -632,11 +632,15 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
             _sambas="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null | grep '^dxp4800-app-samba-' | head -n 4 || true)"
             if [[ -n "${_sambas}" ]]; then
                 for _sc in ${_sambas}; do
+                    printf '%s\n' "--- samba ${_sc}: ctdb status ---"
                     timeout 10 "${REAL_PODMAN}" exec "${_sc}" sh -c 'ctdb status 2>&1 | head -n 12' 2>&1 || true
-                    timeout 10 "${REAL_PODMAN}" exec "${_sc}" sh -c 'ip -o addr show; ip route show' 2>&1 || true
+                    printf '%s\n' "--- samba ${_sc}: addr/route/neigh ---"
+                    timeout 10 "${REAL_PODMAN}" exec "${_sc}" sh -c 'ip -o addr show; ip route show; ip neigh show' 2>&1 || true
+                    printf '%s\n' "--- samba ${_sc}: 4379 sockets ---"
                     timeout 10 "${REAL_PODMAN}" exec "${_sc}" sh -c 'ss -tn state all "( dport = :4379 or sport = :4379 )"' 2>&1 || true
                     _scip="$("${REAL_PODMAN}" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${_sc}" 2>/dev/null || true)"
                     if [[ -n "${_scip}" ]]; then
+                        printf '%s\n' "--- samba ${_sc}: ctdb.log tail ---"
                         timeout 10 "${REAL_PODMAN}" exec "${_sc}" sh -c "tail -n 30 /var/lib/samba/ctdb/nodes/${_scip}/ctdb.log 2>&1" 2>&1 || true
                         timeout 10 "${REAL_PODMAN}" exec "${_sc}" sh -c "grep -aiE 'starting|started|election|leader|recovery|generation|reject|connect|disconnect|cluster|takeover|healthy|unhealthy|startup|runstate|event' /var/lib/samba/ctdb/nodes/${_scip}/ctdb.log 2>&1 | tail -n 60" 2>&1 || true
                     fi
@@ -648,6 +652,13 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
                                 printf '%s\n' "--- ctdb-mesh ${_sc} -> ${_oc} (${_oip}):4379 REACHABLE ---"
                             else
                                 printf '%s\n' "--- ctdb-mesh ${_sc} -> ${_oc} (${_oip}):4379 UNREACHABLE (rc=$?) ---"
+                            fi
+                            if ! timeout 5 "${REAL_PODMAN}" exec "${_sc}" sh -c 'command -v ping' >/dev/null 2>&1; then
+                                printf '%s\n' "--- ctdb-mtu ${_sc} -> ${_oc} (${_oip}): SKIP (no ping in container) ---"
+                            elif timeout 8 "${REAL_PODMAN}" exec "${_sc}" ping -M "do" -s 1472 -c 1 -W 2 "${_oip}" >/dev/null 2>&1; then
+                                printf '%s\n' "--- ctdb-mtu ${_sc} -> ${_oc} (${_oip}): 1472B DF OK ---"
+                            else
+                                printf '%s\n' "--- ctdb-mtu ${_sc} -> ${_oc} (${_oip}): 1472B DF FAILED (rc=$?) ---"
                             fi
                         fi
                     done

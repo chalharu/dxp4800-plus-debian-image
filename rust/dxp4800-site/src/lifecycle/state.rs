@@ -81,6 +81,25 @@ pub(crate) fn unit_is_active(systemctl: &str, unit: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Join a spawned CTDB join watchdog without ever delaying the switch
+/// past the probe verdict: on the failure path the watchdog (bounded
+/// budget) already finished; on a fast success path it may still sit in
+/// its grace sleep, in which case it is left detached to exit alone on
+/// its next poll (it never fails loud and never touches healthy
+/// transport, so abandoning the handle is safe).
+fn join_ctdb_watchdog(handle: Option<std::thread::JoinHandle<()>>) {
+    let Some(handle) = handle else {
+        return;
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
+}
+
 pub(crate) fn stop_unit_checked(systemctl: &str, name: &str, unit: &str) -> Result<(), String> {
     run_systemctl_ok(systemctl, &["stop", unit]).map_err(|e| {
         format!("app {name}: stop of {unit} failed non-zero ({e}); refusing to treat it as stopped")
@@ -582,7 +601,45 @@ pub fn start_enabled_apps(
                 errors.push("direct probe failed; new generation rolled back before DNAT commit; old generation kept".to_string());
                 return errors;
             }
+            // While the direct probe polls, a background watchdog heals
+            // the known CTDB failure mode (dead cross-generation
+            // transport after a solo recovery: fresh TCP answers but
+            // CTDB reports the peer down, a split-brain neither daemon
+            // leaves on its own). Best-effort: the probe stays the loud
+            // gate, and the watchdog is joined (bounded) on both probe
+            // paths below so it never delays the switch past the probe.
+            let ctdb_watch = if plan
+                .contract
+                .pointer("/entry/switch")
+                .and_then(Value::as_str)
+                == Some("ctdb")
+                && !kind.is_empty()
+                && let Some(old_unit) = old_units.get(name)
+                && let Some(old_ip) = old_unit.container_ip.clone()
+                && let Some(new_spec) = new_specs.get(name)
+                && !old_ip.is_empty()
+                && !new_spec.container_ip.is_empty()
+            {
+                let podman_owned = podman.to_string();
+                let app_owned = name.clone();
+                let new_container_owned = plan.container.clone();
+                let new_ip_owned = new_spec.container_ip.clone();
+                let old_container_owned = old_unit.container.clone();
+                Some(std::thread::spawn(move || {
+                    reset_wedged_ctdb_transport(
+                        &podman_owned,
+                        &app_owned,
+                        &new_container_owned,
+                        &new_ip_owned,
+                        &old_container_owned,
+                        &old_ip,
+                    );
+                }))
+            } else {
+                None
+            };
             if let Err(e) = probe_app(podman, plan, &direct_ip, port, &kind) {
+                join_ctdb_watchdog(ctdb_watch);
                 eprintln!("site-converge: error: app {name}: {e}");
                 errors.push(format!(
                     "app {name}: direct probe (new IP {direct_ip}) failed: {e}"
@@ -610,6 +667,7 @@ pub fn start_enabled_apps(
                 errors.push("direct probe failed; new generation rolled back before DNAT commit; old generation kept".to_string());
                 return errors;
             }
+            join_ctdb_watchdog(ctdb_watch);
             push_switch_trace(
                 receipt,
                 name,

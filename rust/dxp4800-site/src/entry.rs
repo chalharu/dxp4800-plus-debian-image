@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod drain;
 pub(crate) use drain::default_drain_detect;
 pub use drain::{
-    ctdb_lock_steps, ctdb_status_healthy, ctdb_steps, drain_overrun_steps, drain_steps,
-    resolve_drain_policy, single_writer_steps,
+    ctdb_lock_steps, ctdb_status_healthy, ctdb_steps, ctdb_unhealthy_peer_ips, drain_overrun_steps,
+    drain_steps, resolve_drain_policy, single_writer_steps,
 };
 
 /// Deterministic bridge interface name written into the generated Podman

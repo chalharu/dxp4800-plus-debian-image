@@ -7858,6 +7858,9 @@ entry:
     let mut env = fx.env.clone();
     env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
     env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    // The join watchdog must stay instant in fixtures (no 60s grace).
+    env.insert("DXP4800_CTDB_WATCHDOG_GRACE_SECS".into(), "0".into());
+    env.insert("DXP4800_CTDB_WATCHDOG_SECS".into(), "5".into());
     env.insert(
         "DXP4800_CONTRACT_DIR".into(),
         contracts.to_string_lossy().into_owned(),
@@ -7965,6 +7968,148 @@ entry:
             qa.file_stem().unwrap().to_str().unwrap()
         )),
         "old CTDB unit must stop after drain: {calls_text}"
+    );
+    assert!(
+        !calls_text.contains("ss -K"),
+        "healthy join must not trigger a transport reset: {calls_text}"
+    );
+}
+
+#[test]
+fn ctdb_join_watchdog_resets_wedged_transport_while_probe_polls() {
+    // Split-brain join that never heals on its own: the old daemon is
+    // settled, the new daemon reports the old peer as
+    // DISCONNECTED|UNHEALTHY|INACTIVE forever, yet TCP 4379 answers.
+    // The watchdog must force-close the cross-generation 4379 sockets
+    // on both containers (ss -K) instead of waiting out the probe.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let state_path = std::env::temp_dir().join(format!("ctdbw{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state_path);
+    std::fs::create_dir_all(&state_path).unwrap();
+    let contracts = fx.tmp.join("contracts");
+    std::fs::create_dir_all(&contracts).unwrap();
+    std::fs::write(
+        contracts.join("dxp4800-ctdbapp.app.yaml"),
+        format!(
+            r#"contract_schema: 1
+app: ctdbapp
+version: 0.1.0-p0
+image: ghcr.io/chalharu/dxp4800-ctdbapp:0.1.0-p0
+containerfile: dxp4800-ctdbapp.Containerfile
+base_pin: base.pin
+model: service
+user: 1000
+capabilities_max: []
+network: {{allow: [bridge], default: bridge}}
+devices: {{patterns: []}}
+volumes: []
+ports: []
+params:
+  - name: state_host_path
+    type: string
+    default: {state}
+    pattern: "^/[A-Za-z0-9_./-]+$"
+smoke: {{run: --version, expect: ctdbapp}}
+healthcheck: none
+privileges: []
+scan_waivers: []
+exec: /bin/true
+entry:
+  vip: 10.89.0.55
+  ip_octet: 55
+  switch: ctdb
+  drain:
+    grace_secs: 0
+    max_grace_secs: 0
+    overrun: abort
+    overrun_allowed: [abort]
+  ports:
+    - {{proto: tcp, port: 445, scope: lan}}
+  probe:
+    kind: command
+    port: 445
+    command: 'test "{{host}}" = "203.0.113.12"'
+"#,
+            state = state_path.display()
+        ),
+    )
+    .unwrap();
+    let calls = fx.calls.clone();
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{calls}\"\nexit 0\n",
+            calls = calls.display(),
+        ),
+    );
+    let nft = fx.tmp.join("nft");
+    write_stub(
+        &nft,
+        &format!(
+            "echo \"nft $*\" >> \"{calls}\"\nexit 0\n",
+            calls = calls.display()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"ctdbapp","image":format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+    env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    env.insert("DXP4800_CTDB_WATCHDOG_GRACE_SECS".into(), "0".into());
+    env.insert("DXP4800_CTDB_WATCHDOG_SECS".into(), "3".into());
+    env.insert(
+        "DXP4800_CONTRACT_DIR".into(),
+        contracts.to_string_lossy().into_owned(),
+    );
+    env.insert("DXP4800_NFT_BIN".into(), nft.to_string_lossy().into_owned());
+    let conntrack = fx.tmp.join("ctdbw-conntrack");
+    std::fs::write(&conntrack, "").unwrap();
+    env.insert(
+        "DXP4800_CONNTRACK_FILE".into(),
+        conntrack.to_string_lossy().into_owned(),
+    );
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen_a = std::fs::read_link(fx.system.join("current")).unwrap();
+    let qa = gen_quadlet(&fx, gen_a.to_str().unwrap(), "ctdbapp");
+    let ip_a = std::fs::read_to_string(&qa)
+        .unwrap()
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("Network=dxp4800-net:ip=")
+                .map(str::to_string)
+        })
+        .unwrap();
+    // Second generation: gate polls see a settled old daemon, then the
+    // new daemon's status stays split-brained forever.
+    std::fs::write(&fx.calls, "").unwrap();
+    let status_calls = fx.tmp.join("ctdbw-status-calls");
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == exec && \"$*\" == *\"ctdb status\"* ]]; then\n  n=$(cat \"{counter}\" 2>/dev/null || echo 0)\n  n=$((n + 1)); echo \"$n\" > \"{counter}\"\n  if [[ \"$n\" -le 2 ]]; then\n    printf 'Number of nodes:1\\npnn:0 {ip_a} OK (THIS NODE)\\nGeneration:111\\nSize:1\\nhash:0 lmaster:0\\nRecovery mode:NORMAL (0)\\nLeader:0\\n'\n  elif [[ \"$n\" -eq 3 ]]; then\n    printf 'Number of nodes:2\\npnn:0 {ip_a} OK (THIS NODE)\\npnn:1 10.89.0.99 OK\\nGeneration:333\\nSize:2\\nhash:0 lmaster:0\\nhash:1 lmaster:1\\nRecovery mode:NORMAL (0)\\nLeader:0\\n'\n  else\n    printf 'Number of nodes:2\\npnn:0 {ip_a} DISCONNECTED|UNHEALTHY|INACTIVE\\npnn:1 10.89.0.99 OK (THIS NODE)\\nGeneration:663859582\\nSize:1\\nhash:0 lmaster:1\\nRecovery mode:NORMAL (0)\\nLeader:1\\n'\n  fi\nfi\nexit 0\n",
+            calls = calls.display(),
+            counter = status_calls.display(),
+        ),
+    );
+    doc["apps"][0]["image"] = json!(format!(
+        "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{}",
+        DIGEST_B
+    ));
+    let config2 = fx.write_config(&doc);
+    let (_code2, _stdout2, _stderr2) = fx.run_converge_env(&config2, &[], &env);
+    let calls_text = fx.calls();
+    assert!(
+        calls_text.contains("ss -K"),
+        "watchdog must force-close wedged transport while the probe polls: {calls_text}"
+    );
+    assert!(
+        calls_text.contains(&format!("dst {ip_a} dport = 4379")),
+        "watchdog reset must target the wedged old peer on 4379: {calls_text}"
     );
 }
 
