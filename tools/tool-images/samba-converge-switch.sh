@@ -764,7 +764,10 @@ container_ip() {
 wait_new_ctdb_healthy() { # $1 samba container, $2 surviving IP
     local c="$1" want_ip="$2" nodes st
     for _try in $(seq 1 90); do
-        nodes="$("${REAL_PODMAN}" exec "${c}" cat /etc/ctdb/nodes 2>/dev/null || true)"
+        # Active nodes only: shrink keeps removed peers as '#'-comments
+        # (ctdb reloadnodes forbids deleting lines), so compare the
+        # uncommented set against the survivor.
+        nodes="$("${REAL_PODMAN}" exec "${c}" sh -c 'grep -v "^#" /etc/ctdb/nodes 2>/dev/null' || true)"
         st="$("${REAL_PODMAN}" exec "${c}" sh -c 'ctdb status 2>&1' 2>/dev/null || true)"
         if [[ "${nodes}" == "${want_ip}" ]] \
             && grep -Eq '^Number of nodes:[[:space:]]*1$' <<<"${st}" \
@@ -844,7 +847,7 @@ set -eu
 fqdn="$1"; suffix="$2"
 umask 077
 tmp="$(mktemp -d)"
-trap "rm -rf \"$tmp\"" EXIT
+trap "rm -rf "$tmp"" EXIT
 cat /etc/ldap-ca/ca-cert.pem /etc/ssl/certs/ca-certificates.crt >"$tmp/ca.pem"
 printf "TLS_CACERT %s\nTLS_REQCERT demand\n" "$tmp/ca.pem" >"$tmp/ldap.conf"
 pw="$(sed -n "s/^LDAP_READ_PASS=//p" /run/secrets/samba.env | head -n 1)"
@@ -888,7 +891,7 @@ label="$1"; fqdn="$2"; realm="$3"; lan_ip="$4"
 IFS= read -r user_pass || exit 1
 umask 077
 tmp="$(mktemp -d)"
-trap "rm -rf \"$tmp\"" EXIT
+trap "rm -rf "$tmp"" EXIT
 KRB5CCNAME="$tmp/service.ccache" timeout 15 kinit -k \
     -t /etc/samba/keytab/nas.keytab "cifs/${fqdn}@${realm}"
 KRB5CCNAME="$tmp/service.ccache" timeout 15 klist -s

@@ -290,7 +290,7 @@ entry:
       st="$(ctdb status 2>&1)" || { echo "ctdb-status-failed: $st" >&2; exit 1; };
       printf '%s\n' "$st" | grep -q '^Number of nodes:' || { echo "ctdb-no-node-count: $st" >&2; exit 1; };
       got_nodes="$(printf '%s\n' "$st" | awk -F: '/^Number of nodes:/{gsub(/[[:space:]]/,"",$2); print $2; exit}')";
-      want_nodes="$(grep -c . /etc/ctdb/nodes)";
+      want_nodes="$(grep -c '^[^#]' /etc/ctdb/nodes)";
       test -n "$got_nodes" && test "$got_nodes" -eq "$want_nodes" ||
       { echo "ctdb-node-count-mismatch: got=${got_nodes} want=${want_nodes}: $st" >&2; exit 1; };
       printf '%s\n' "$st" |

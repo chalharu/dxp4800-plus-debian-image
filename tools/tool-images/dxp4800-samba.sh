@@ -779,11 +779,40 @@ EOF
         || die "CTDB tunables readback lacks AllowMixedVersions=1"
 }
 
+# Merge the last acknowledged nodes file content with the desired
+# active set without deleting or reordering lines: `ctdb reloadnodes`
+# rejects node files that delete lines (PNN positions must stay
+# stable), so removed peers are kept as '#'-comments and added peers
+# appended at the end, per the documented remove-nodes procedure.
+merge_ctdb_nodes() { # $1 = last acknowledged file content, $2 = desired active set
+    # `known` carries a leading space so the ` ${ip} ` membership
+    # patterns match the first entry too.
+    local prev="$1" want="$2" line canon out="" known=" "
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        [[ -n "${line}" ]] || continue
+        canon="$(printf '%s' "${line}" | sed -E 's/^#[[:space:]]*//')"
+        case "${known}" in *" ${canon} "*) continue ;; esac
+        known="${known}${canon} "
+        if grep -qxF "${canon}" <<<"${want}"; then
+            out+="${canon}"$'\n'
+        else
+            out+="# ${canon}"$'\n'
+        fi
+    done <<<"${prev}"
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        [[ -n "${line}" ]] || continue
+        case "${known}" in *" ${line} "*) continue ;; esac
+        known="${known}${line} "
+        out+="${line}"$'\n'
+    done <<<"${want}"
+    printf '%s' "${out%$'\n'}"
+}
+
 watch_ctdb_peers() {
     # A generation started earlier must learn about the new peer through
     # the shared state volume without being restarted; reloadnodes makes
     # both CTDB daemons see the two-node cluster for the blue/green window.
-    local last="" cur
+    local last="" cur merged="" reload_out=""
     # Seed from the on-disk nodes file (what the daemon last
     # acknowledged): a reloadnodes failure below reverts the file to
     # this so the mismatch — and the retry — survives the next poll.
@@ -792,32 +821,31 @@ watch_ctdb_peers() {
         sleep 2
         cur="$(desired_ctdb_nodes 2>/dev/null || true)"
         [[ -n "${cur}" ]] || continue
-        if [[ "${cur}" != "${last}" ]]; then
-            if ! cmp -s <(printf '%s\n' "${cur}") /etc/ctdb/nodes 2>/dev/null; then
-                if ! { printf '%s\n' "${cur}" > /etc/ctdb/nodes.tmp \
-                    && mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes; }; then
-                    log "ERROR: CTDB peer node update write failed (shared peers file)"
-                    continue
-                fi
-                if timeout -k 5 10 ctdb reloadnodes >/dev/null 2>&1; then
-                    log "CTDB nodes reloaded from shared peers file: $(tr '\n' ' ' < /etc/ctdb/nodes)"
-                    last="${cur}"
-                else
-                    log "ERROR: CTDB reloadnodes failed after shared peers update (will retry)"
-                    # Revert the on-disk file to the last reloaded
-                    # content: without this the next poll sees the file
-                    # already matching (via cmp) and concludes the update
-                    # is done, so the daemon keeps the stale list
-                    # forever and the retry never happens.
-                    if ! { printf '%s\n' "${last}" > /etc/ctdb/nodes.tmp \
-                        && mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes; }; then
-                        log "ERROR: CTDB peer node revert failed (shared peers file)"
-                    fi
-                    continue
-                fi
-            else
-                last="${cur}"
+        merged="$(merge_ctdb_nodes "${last}" "${cur}")"
+        if ! cmp -s <(printf '%s\n' "${merged}") /etc/ctdb/nodes 2>/dev/null; then
+            if ! { printf '%s\n' "${merged}" > /etc/ctdb/nodes.tmp \
+                && mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes; }; then
+                log "ERROR: CTDB peer node update write failed (shared peers file)"
+                continue
             fi
+            if reload_out="$(timeout -k 5 10 ctdb reloadnodes 2>&1)"; then
+                log "CTDB nodes reloaded from shared peers file: $(tr '\n' ' ' < /etc/ctdb/nodes)"
+                last="${merged}"
+            else
+                log "ERROR: CTDB reloadnodes failed after shared peers update (will retry): $(printf '%s' "${reload_out}" | head -c 300)"
+                # Revert the on-disk file to the last reloaded
+                # content: without this the next poll sees the file
+                # already matching (via cmp) and concludes the update
+                # is done, so the daemon keeps the stale list
+                # forever and the retry never happens.
+                if ! { printf '%s\n' "${last}" > /etc/ctdb/nodes.tmp \
+                    && mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes; }; then
+                    log "ERROR: CTDB peer node revert failed (shared peers file)"
+                fi
+                continue
+            fi
+        else
+            last="${merged}"
         fi
     done
 }
@@ -864,7 +892,7 @@ start_ctdbd() {
     grep -q '^Number of nodes:' <<<"${st}" || die "ctdb status lacks node count: ${st}"
     local got_nodes expected_nodes
     got_nodes="$(awk -F: '/^Number of nodes:/{gsub(/[[:space:]]/,"",$2); print $2; exit}' <<<"${st}")"
-    expected_nodes="$(grep -c . /etc/ctdb/nodes)"
+    expected_nodes="$(grep -c '^[^#]' /etc/ctdb/nodes)"
     [[ "${got_nodes}" =~ ^[0-9]+$ && "${got_nodes}" -eq "${expected_nodes}" ]] \
         || die "ctdb status node count (${got_nodes:-missing}) differs from /etc/ctdb/nodes (${expected_nodes}); refusing partial cluster view: ${st}"
     # Before smbd starts the Samba event script may legitimately report
