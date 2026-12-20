@@ -10498,6 +10498,12 @@ exit 0
 #[test]
 fn rollback_table_render_failure_is_loud_no_full_old_fallback_and_close_errors_propagate() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Pin TMPDIR: the injected probe_host_path default must be a real
+    // directory, and the committed-token guard flags >=40-char token-shaped
+    // values. A long TMPDIR (sandboxes, containers) would trip that guard
+    // and fail converge before the rollback-render path under test.
+    let saved_tmpdir = std::env::var_os("TMPDIR");
+    unsafe { std::env::set_var("TMPDIR", "/tmp") };
     // Cell A: rollback filtered table render fails (duplicate container IP
     // injected in the old generation plan); the full old table must never be
     // used as fallback, and no stop/switch may occur.
@@ -10715,6 +10721,11 @@ fn rollback_table_render_failure_is_loud_no_full_old_fallback_and_close_errors_p
         }
         let _ = std::fs::set_permissions(&plan_path, std::fs::Permissions::from_mode(0o644));
         let _ = std::fs::set_permissions(&nft_path, std::fs::Permissions::from_mode(0o644));
+    }
+    match saved_tmpdir {
+        // SAFETY: ENV_LOCK serializes every env-mutating test in this suite.
+        Some(v) => unsafe { std::env::set_var("TMPDIR", v) },
+        None => unsafe { std::env::remove_var("TMPDIR") },
     }
 }
 

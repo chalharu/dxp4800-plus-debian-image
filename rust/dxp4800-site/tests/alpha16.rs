@@ -854,8 +854,13 @@ fn probe_templates_render_samba_and_heimdal_without_mangling() {
             .into_iter()
             .collect();
     let hscript = render_probe_script(&heimdal, &hparams, "10.89.0.20", 88, "command").unwrap();
+    // The krb5.conf realm block must stay multi-line: a single-line
+    // `{ kdc = ... }` block is not parsed by Heimdal (diag-kinit rc=0
+    // requires the split form), so assert the parts separately.
     assert!(
-        hscript.contains("= { kdc = %s:%s }") && hscript.contains("'10.89.0.20' '88'"),
+        hscript.contains("= {")
+            && hscript.contains("kdc = %s:%s")
+            && hscript.contains("'10.89.0.20' '88'"),
         "heimdal probe krb5.conf printf template/args wrong: {hscript}"
     );
     assert!(!hscript.contains("{{"), "double braces remain: {hscript}");
