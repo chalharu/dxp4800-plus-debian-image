@@ -263,11 +263,65 @@ pub(crate) fn rollback_switch(
     let _ = order;
 }
 
+/// Merge the desired active peer IPs into an existing peers file body
+/// without deleting or reordering lines: existing order (including `# ip`
+/// tombstones) is preserved, actives that left the set become `# ip`
+/// comments, and new actives are appended at the end. Tombstones are never
+/// garbage-collected: deleting a line would renumber every later PNN and
+/// desynchronize the survivor/newcomer views on the next switch (the
+/// newcomer derives its PNNs from this file while the survivor keeps its
+/// acknowledged `/etc/ctdb/nodes` order).
+fn merge_ctdb_peers(prev_body: &str, active: &[String]) -> String {
+    let mut actives: Vec<&str> = Vec::new();
+    for ip in active {
+        let ip = ip.trim();
+        if !ip.is_empty() && !actives.contains(&ip) {
+            actives.push(ip);
+        }
+    }
+    // Canonical IPs in first-seen order (tombstone `# ip` lines keep
+    // their position so later PNNs never shift).
+    let mut ordered: Vec<String> = Vec::new();
+    for raw in prev_body.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let canon = match trimmed.strip_prefix('#') {
+            Some(rest) => rest.trim(),
+            None => trimmed,
+        };
+        if canon.is_empty() || ordered.iter().any(|c| c == canon) {
+            continue;
+        }
+        ordered.push(canon.to_string());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for canon in &ordered {
+        if actives.contains(&canon.as_str()) {
+            out.push(canon.clone());
+        } else {
+            out.push(format!("# {canon}"));
+        }
+    }
+    for ip in &actives {
+        if !ordered.iter().any(|c| c == *ip) {
+            out.push(ip.to_string());
+        }
+    }
+    if out.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", out.join("\n"))
+    }
+}
+
 /// Write the shared live-peer list for a CTDB app before/after a
 /// blue/green switch. Both generations mount the same state host path, so
 /// the old generation's peer watcher reloadnodes and the new generation's
 /// startup see the exact two-generation node set. After the old unit stops
-/// the list is pruned back to the surviving generation.
+/// the survivors stay active and the stopped peers become `# ip`
+/// tombstones instead of being deleted (see [`merge_ctdb_peers`]).
 pub(crate) fn write_ctdb_peers_file(plan: &AppPlan, ips: &[String]) -> Result<(), String> {
     if plan
         .contract
@@ -291,22 +345,14 @@ pub(crate) fn write_ctdb_peers_file(plan: &AppPlan, ips: &[String]) -> Result<()
             dir.display()
         )
     })?;
-    // Preserve caller order (old generation first, new appended) so CTDB
-    // PNN (line index in /etc/ctdb/nodes) stays stable for both generations
-    // across the overlap window; never sort/reorder existing node indexes.
-    let mut list: Vec<String> = Vec::new();
-    for ip in ips {
-        let ip = ip.trim();
-        if !ip.is_empty() && !list.iter().any(|x| x == ip) {
-            list.push(ip.to_string());
-        }
-    }
-    let body = if list.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", list.join("\n"))
-    };
+    // Append-only merge (never overwrite): caller order supplies the
+    // active set (old generation first, new appended) while existing
+    // lines — including `# ip` tombstones — keep their positions so CTDB
+    // PNN (line index) stays stable for both generations across the
+    // overlap window and every later switch.
     let target = dir.join("peers");
+    let prev = std::fs::read_to_string(&target).unwrap_or_default();
+    let body = merge_ctdb_peers(&prev, ips);
     let tmp = dir.join(format!(".peers.{}", std::process::id()));
     std::fs::write(&tmp, body).map_err(|e| {
         format!(
@@ -1100,5 +1146,98 @@ fn reset_wedged_peers(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn ctdb_plan(state: &Path, tag: &str) -> AppPlan {
+        let dir = state.join(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        AppPlan {
+            name: "samba".to_string(),
+            contract: json!({"entry": {"switch": "ctdb"}}),
+            params: BTreeMap::from([(
+                "state_host_path".to_string(),
+                Value::String(dir.to_string_lossy().to_string()),
+            )]),
+            deps: vec![],
+            required_datasets: vec![],
+            service: true,
+            instance_id: String::new(),
+            container: "dxp4800-app-samba-new".to_string(),
+            unit: "dxp4800-app-samba-new.service".to_string(),
+            drain: DrainPolicy::default(),
+        }
+    }
+
+    fn peer_lines(state: &Path, tag: &str) -> Vec<String> {
+        let body = std::fs::read_to_string(state.join(tag).join("ctdb/peers")).unwrap();
+        body.lines().map(str::to_string).collect()
+    }
+
+    fn pnn(lines: &[String], ip: &str) -> Option<usize> {
+        lines
+            .iter()
+            .position(|l| l.trim() == ip || l.trim() == format!("# {ip}").as_str())
+    }
+
+    #[test]
+    fn ctdb_peers_prune_keeps_tombstone_for_next_switch_pnn() {
+        // Fail-before: the old overwrite logic wrote just "new" here,
+        // dropping the stopped generation's PNN slot.
+        let state = std::env::temp_dir().join(format!("dxp4800-peers-f1-{}", std::process::id()));
+        let plan = ctdb_plan(&state, "prune");
+        let (old, new) = ("10.89.208.30".to_string(), "10.89.75.30".to_string());
+        write_ctdb_peers_file(&plan, &[old.clone(), new.clone()]).unwrap();
+        assert_eq!(peer_lines(&state, "prune"), vec![old.clone(), new.clone()]);
+        write_ctdb_peers_file(&plan, std::slice::from_ref(&new)).unwrap();
+        assert_eq!(
+            peer_lines(&state, "prune"),
+            vec![format!("# {old}"), new.clone()]
+        );
+        // Survivor view keeps new at PNN 1 (line index 1).
+        assert_eq!(pnn(&peer_lines(&state, "prune"), &new), Some(1));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn ctdb_peers_second_switch_appends_without_renumbering() {
+        let state = std::env::temp_dir().join(format!("dxp4800-peers-f1b-{}", std::process::id()));
+        let plan = ctdb_plan(&state, "second");
+        let (g1, g2, g3) = (
+            "10.0.0.1".to_string(),
+            "10.0.0.2".to_string(),
+            "10.0.0.3".to_string(),
+        );
+        write_ctdb_peers_file(&plan, &[g1.clone(), g2.clone()]).unwrap();
+        write_ctdb_peers_file(&plan, std::slice::from_ref(&g2)).unwrap();
+        write_ctdb_peers_file(&plan, &[g2.clone(), g3.clone()]).unwrap();
+        let lines = peer_lines(&state, "second");
+        assert_eq!(lines, vec![format!("# {g1}"), g2.clone(), g3.clone()]);
+        // PNN of g2 is identical (index 1) for survivor and newcomer views.
+        assert_eq!(pnn(&lines, &g2), Some(1));
+        assert_eq!(pnn(&lines, &g3), Some(2));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn ctdb_peers_restore_uncomments_old_generation() {
+        let state = std::env::temp_dir().join(format!("dxp4800-peers-f1c-{}", std::process::id()));
+        let plan = ctdb_plan(&state, "restore");
+        let (old, new) = ("10.89.208.30".to_string(), "10.89.75.30".to_string());
+        write_ctdb_peers_file(&plan, &[old.clone(), new.clone()]).unwrap();
+        write_ctdb_peers_file(&plan, std::slice::from_ref(&new)).unwrap();
+        write_ctdb_peers_file(&plan, std::slice::from_ref(&old)).unwrap();
+        assert_eq!(
+            peer_lines(&state, "restore"),
+            vec![old.clone(), format!("# {new}")]
+        );
+        let _ = std::fs::remove_dir_all(&state);
     }
 }

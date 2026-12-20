@@ -7959,8 +7959,13 @@ entry:
     let final_peers = std::fs::read_to_string(&peers).unwrap();
     assert_eq!(
         final_peers.trim(),
-        ip_b,
-        "after old drain/stop the peers file prunes back to surviving generation"
+        format!("# {}\n{}", ip_a, ip_b),
+        "after old drain/stop the peers file tombstones the stopped generation instead of deleting its PNN slot"
+    );
+    assert_eq!(
+        final_peers.lines().position(|l| l.trim() == ip_b.as_str()),
+        Some(1),
+        "survivor keeps PNN 1 so the next switch assigns identical PNNs: {final_peers}"
     );
     assert!(
         calls_text.contains(&format!(

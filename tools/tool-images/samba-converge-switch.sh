@@ -1164,9 +1164,11 @@ NEW_HEIMDAL_VERSIONS="$(heimdal_version_bundle "${new_heimdal_c}")" \
 log "same-minor/patch packages read back on both generations: samba/ctdb='${NEW_SAMBA_VERSIONS//$'\n'/ | }' ldap='${NEW_LDAP_VERSIONS//$'\n'/ | }' heimdal='${NEW_HEIMDAL_VERSIONS//$'\n'/ | }'"
 
 # Shared two-generation CTDB peer file must have contained old then new and
-# pruned back to the surviving generation.
-[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${new_samba_ip}" ]] \
-    || die "CTDB peers file did not prune to surviving generation"
+# tombstoned (never deleted) the stopped generation: `# old` keeps its PNN
+# slot so the next switch assigns identical PNNs on both generations.
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "# ${old_samba_ip}
+${new_samba_ip}" ]] \
+    || die "CTDB peers file did not tombstone the stopped generation (want '# old' then new)"
 # Per-generation CTDB TDB/state dirs must be separate for old/new IPs and
 # both daemons must have written logs/TDB state during the switch.
 for _ip_role in "old:${old_samba_ip}" "new:${new_samba_ip}"; do

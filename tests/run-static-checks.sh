@@ -4153,6 +4153,10 @@ check_grep tools/tool-images/dxp4800-samba.app.yaml 'deleted_nodes' "CTDB contra
 # shellcheck disable=SC2016
 check_grep tools/tool-images/samba-converge-switch.sh 'total - \${deleted' "solo health gate subtracts deleted nodes from the status count"
 check_grep rust/dxp4800-site/tests/alpha16.rs 'ctdb_status_solo_healthy_accepts_commented_out_shrink' "solo health accepts comment-out shrink E2E test present"
+check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'merge_ctdb_peers' "peers file merge is append-only with tombstones (PNN never renumbers)"
+check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'ctdb_peers_second_switch_appends_without_renumbering' "two-switch PNN stability unit test present"
+check_grep tools/tool-images/dxp4800-samba.sh 'as PNN slots' "newcomer node list keeps tombstones as PNN slots"
+check_grep tools/tool-images/samba-converge-switch.sh 'tombstone the stopped generation' "switch asserts tombstone prune, not single-IP prune"
 check_grep rust/dxp4800-site/tests/converge.rs 'candidate_staging_failure_is_loud_no_success_receipt_and_guard_restore_spawn_is_loud' "sixth-review finding 1 negative/E2E test present"
 check_grep rust/dxp4800-site/tests/converge.rs 'rollback_dnat_failure_retains_candidate_links_and_next_converge_recovers_after_stop' "sixth-review finding 2 negative/E2E test present"
 check_grep rust/dxp4800-site/tests/converge.rs 'rollback_table_render_failure_is_loud_no_full_old_fallback_and_close_errors_propagate' "sixth-review finding 3 negative/E2E test present"

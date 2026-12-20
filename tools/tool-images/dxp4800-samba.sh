@@ -690,10 +690,23 @@ desired_ctdb_nodes() {
     # new appended by lifecycle) is authoritative so BOTH generations assign
     # the same stable PNN (line index in /etc/ctdb/nodes). Never sort/reorder
     # existing nodes; configured peers and self are appended only if absent.
-    local candidates=() n seen=" "
+    # Removed peers stay in the file as `# ip` tombstones and are emitted
+    # here as PNN slots in file order: a newcomer deriving its node list
+    # from the shared file must assign the SAME PNNs as the survivor's
+    # acknowledged /etc/ctdb/nodes, or the join splits the brain.
+    local candidates=() n seen=" " canon
     if [[ -f "${CTDB_BASE}/peers" ]]; then
         while IFS= read -r n || [[ -n "${n}" ]]; do
-            case "${n}" in \#*|'') continue ;; esac
+            case "${n}" in '') continue ;; esac
+            if [[ "${n}" =~ ^#[[:space:]]* ]]; then
+                canon="$(printf '%s' "${n}" | sed -E 's/^#[[:space:]]*//')"
+                [[ -n "${canon}" ]] || continue
+                validate_ctdb_ip "${canon}"
+                case "${seen}" in *" ${canon} "*) continue ;; esac
+                seen="${seen}${canon} "
+                printf '# %s\n' "${canon}"
+                continue
+            fi
             validate_ctdb_ip "${n}"
             candidates+=("${n}")
         done <"${CTDB_BASE}/peers"
@@ -787,7 +800,7 @@ EOF
 merge_ctdb_nodes() { # $1 = last acknowledged file content, $2 = desired active set
     # `known` carries a leading space so the ` ${ip} ` membership
     # patterns match the first entry too.
-    local prev="$1" want="$2" line canon out="" known=" "
+    local prev="$1" want="$2" line canon wcanon out="" known=" "
     while IFS= read -r line || [[ -n "${line}" ]]; do
         [[ -n "${line}" ]] || continue
         canon="$(printf '%s' "${line}" | sed -E 's/^#[[:space:]]*//')"
@@ -801,8 +814,13 @@ merge_ctdb_nodes() { # $1 = last acknowledged file content, $2 = desired active 
     done <<<"${prev}"
     while IFS= read -r line || [[ -n "${line}" ]]; do
         [[ -n "${line}" ]] || continue
-        case "${known}" in *" ${line} "*) continue ;; esac
-        known="${known}${line} "
+        # The desired set may itself carry `# ip` tombstones (PNN slots
+        # from the shared file); match them canonically so they are not
+        # appended a second time.
+        wcanon="$(printf '%s' "${line}" | sed -E 's/^#[[:space:]]*//')"
+        [[ -n "${wcanon}" ]] || continue
+        case "${known}" in *" ${wcanon} "*) continue ;; esac
+        known="${known}${wcanon} "
         out+="${line}"$'\n'
     done <<<"${want}"
     printf '%s' "${out%$'\n'}"
