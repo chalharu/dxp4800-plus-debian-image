@@ -626,6 +626,26 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
                 timeout 20 "${REAL_PODMAN}" exec "${_hheim}" sh -c "printf '[libdefaults]\n\tdefault_realm = %s\n[realms]\n\t%s = {\n\t\tkdc = %s:%s\n\t}\n' '${REALM}' '${REALM}' '127.0.0.1' '88' > /tmp/dxp4800-diag-krb5.conf && KRB5_CONFIG=/tmp/dxp4800-diag-krb5.conf KRB5CCNAME=/tmp/dxp4800-diag-loop.ccache kinit -k -t /keytab/nas.keytab 'cifs/${FQDN}@${REALM}' 2>&1; echo diag-kinit-127-rc=\$?" 2>&1 || printf '%s\n' "--- heimdal ${_hheim}: diag loopback kinit exec failed ---"
                 timeout 5 "${REAL_PODMAN}" exec "${_hheim}" sh -c 'tail -n 15 /var/lib/heimdal/kdc.log 2>&1' 2>&1 || true
             fi
+            # CTDB cross-generation mesh: the join is the first traffic that
+            # spans generations. Record every samba container's cluster view
+            # and test 4379 in both directions for each pair.
+            _sambas="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null | grep '^dxp4800-app-samba-' | head -n 4 || true)"
+            if [[ -n "${_sambas}" ]]; then
+                for _sc in ${_sambas}; do
+                    timeout 10 "${REAL_PODMAN}" exec "${_sc}" sh -c 'ctdb status 2>&1 | head -n 12' 2>&1 || true
+                    for _oc in ${_sambas}; do
+                        [[ "${_oc}" == "${_sc}" ]] && continue
+                        _oip="$("${REAL_PODMAN}" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${_oc}" 2>/dev/null || true)"
+                        if [[ -n "${_oip}" ]]; then
+                            if timeout 5 "${REAL_PODMAN}" exec "${_sc}" bash -c "exec 3<>/dev/tcp/${_oip}/4379" 2>&1; then
+                                printf '%s\n' "--- ctdb-mesh ${_sc} -> ${_oc} (${_oip}):4379 REACHABLE ---"
+                            else
+                                printf '%s\n' "--- ctdb-mesh ${_sc} -> ${_oc} (${_oip}):4379 UNREACHABLE (rc=$?) ---"
+                            fi
+                        fi
+                    done
+                done
+            fi
             # Samba Kerberos drill-down: kvno proves the KDC issues service
             # tickets for the SMB SPN (the contract probe asserts the same).
             _hsamba="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null | grep '^dxp4800-app-samba-' | head -n 1 || true)"
