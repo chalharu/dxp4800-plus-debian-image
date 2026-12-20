@@ -370,6 +370,25 @@ pub fn ctdb_unhealthy_peer_ips(output: &str, self_ip: &str) -> Vec<String> {
     if has_count { peers } else { Vec::new() }
 }
 
+/// Solo health after the old generation stops: exactly one node and no
+/// unhealthy flags. The overlap marker must only be cleared once the
+/// survivor proves this; clearing it earlier re-arms the lock-loss fence
+/// while the survivor still lists the stopped peer as DISCONNECTED,
+/// and the fence suicides the last generation standing.
+pub fn ctdb_status_solo_healthy(output: &str) -> bool {
+    let mut nodes: Option<&str> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Number of nodes:") {
+            nodes = Some(rest.trim());
+        }
+    }
+    if nodes != Some("1") {
+        return false;
+    }
+    ctdb_unhealthy_peer_ips(output, "").is_empty()
+}
+
 /// Parse `ctdb status` readback: healthy only when a node count is
 /// present and no node is disconnected/unhealthy/inconsistent/split.
 pub fn ctdb_status_healthy(output: &str) -> bool {
