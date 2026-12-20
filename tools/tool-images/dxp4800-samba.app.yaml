@@ -285,17 +285,22 @@ entry:
     command: >-
       test -s /etc/ctdb/nodes || { echo nodes-file-missing >&2; exit 1; };
       grep -q '^AllowMixedVersions=1$' /etc/ctdb/ctdb.tunables || { echo mixed-version-tunable-missing >&2; exit 1; };
-      grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' /etc/samba/smb.conf || { echo unsafe-upgrade-flag-missing >&2; exit 1; };
+      grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' /etc/samba/smb.conf ||
+      { echo unsafe-upgrade-flag-missing >&2; exit 1; };
       st="$(ctdb status 2>&1)" || { echo "ctdb-status-failed: $st" >&2; exit 1; };
       printf '%s\n' "$st" | grep -q '^Number of nodes:' || { echo "ctdb-no-node-count: $st" >&2; exit 1; };
       got_nodes="$(printf '%s\n' "$st" | awk -F: '/^Number of nodes:/{gsub(/[[:space:]]/,"",$2); print $2; exit}')";
       want_nodes="$(grep -c . /etc/ctdb/nodes)";
-      test -n "$got_nodes" && test "$got_nodes" -eq "$want_nodes" || { echo "ctdb-node-count-mismatch: got=${got_nodes} want=${want_nodes}: $st" >&2; exit 1; };
-      printf '%s\n' "$st" | grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' && { echo "ctdb-unhealthy: $st" >&2; exit 1; };
+      test -n "$got_nodes" && test "$got_nodes" -eq "$want_nodes" ||
+      { echo "ctdb-node-count-mismatch: got=${got_nodes} want=${want_nodes}: $st" >&2; exit 1; };
+      printf '%s\n' "$st" |
+      grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' &&
+      { echo "ctdb-unhealthy: $st" >&2; exit 1; };
       test -S /var/run/ctdb/ctdbd.socket || { echo ctdb-socket-missing >&2; exit 1; };
       grep -q "kdc = {kdc_fqdn}:88" /etc/krb5.conf || { echo kdc-conf-missing >&2; exit 1; };
       export KRB5CCNAME=/tmp/dxp4800-probe.ccache;
-      if kinit -k -t /etc/samba/keytab/nas.keytab 'cifs/{server_fqdn}@{realm}' 2>/tmp/dxp4800-probe-kinit.err >/dev/null; then
+      if kinit -k -t /etc/samba/keytab/nas.keytab 'cifs/{server_fqdn}@{realm}'
+      2>/tmp/dxp4800-probe-kinit.err >/dev/null; then
       if timeout 30 kvno 'cifs/{server_fqdn}@{realm}' 2>/tmp/dxp4800-probe-kvno.err >/dev/null; then
       if timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port}' 2>/dev/null; then exit 0; fi;
       echo tcp-probe-failed >&2; exit 1; fi;
