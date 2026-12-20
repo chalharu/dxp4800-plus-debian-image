@@ -662,8 +662,12 @@ Key boundaries kept honest:
   app-images Samba pod smoke on built images (real-host entry probe/Gate
   4 remains operator).
 - CTDB per-generation peers and `AllowMixedVersions` readback exist;
-  mixed-version two-generation CTDB behavior was not measured in QEMU
-  here (drain-classification/acceptance evidence not claimed).
+  same-minor two-generation CTDB behavior is proven by the real-image
+  switch E2E (identical package version bundles read back on both
+  generations, PNN agreement across two consecutive switches); the
+  version-different (Samba 4.26) behavior is accepted as prediction
+  (4.26 unavailable; operator decision 2026-12-15/19, explicit opt-ins
+  plus full-cluster-stop fallback).
 - Notification channel images (`notify-gmail`/`notify-line`) run
   non-root with their own secret file and no env overrides; GHCR
   republish/digest writeback for the new channel images remains an
@@ -714,10 +718,11 @@ Key boundaries kept honest:
   outer timeout; LED policy re-writes sysfs once per boot id after reboot.
 - QEMU scenario 2b-switch additionally asserts the new generation
   `apps-manifest.json` replaces the old qswitch quadlet. Real CTDB
-  mixed-version measurement remains unmeasured/stopped with decision
-  material above; real-machine conntrack reply-tuple measurement, Gate 4,
-  and Private CI/base sha writeback remain explicit unverified operator
-  boundaries.
+  same-minor measurement is proven (see the sixth/seventh review
+  sections); version-different (4.26) measurement stays prediction-
+  accepted per the operator decision above; real-machine conntrack
+  reply-tuple measurement, Gate 4, and Private CI/base sha writeback
+  remain explicit unverified operator boundaries.
 
 ## Fifth review remediation (2026-12-19)
 
@@ -905,3 +910,68 @@ Key boundaries kept honest:
   the next-release re-check (Samba 4.26 absent), with the explicit
   opt-ins and full-cluster-stop fallback documented above; no
   version-different measurement claim is made.
+
+## Seventh review remediation (2026-12-20)
+
+- Finding 1 (PNN mismatch on the second switch): the CTDB peers file
+  is append-only with `# ip` tombstones (never delete/reorder), the
+  newcomer derives PNNs from comment slots, and the switch E2E runs a
+  second consecutive switch (gen2->gen3) with an overlap sampler
+  proving survivor/newcomer PNN-slot agreement plus the tombstone chain
+  and SMB readbacks. Tests: `merge_ctdb_peers*`,
+  `ctdb_two_generation_peers_file_switches_and_prunes`,
+  `samba-converge-switch.sh` gen3 phase.
+- Finding 2 (rollback retention depended on the marker alone): link/root
+  removal, the guard disarm, and the post-lifecycle production restore
+  now consult candidate-unit liveness (`is-active`), never marker
+  presence alone; a failed marker write ends loud+degraded, and the
+  next converge recovers marker-less orphans (stop, remove, restore).
+  Test: `rollback_marker_write_failure_retains_running_new_links_and_next_converge_recovers`.
+- Finding 3 (PR body/docs lag): this section plus the PR body carry
+  the sixth/seventh-round tables at the current head; the stale
+  "unmeasured/stopped" CTDB wording above is replaced by the
+  same-minor proof plus the prediction-accepted scope.
+- Finding 4 (blocked DNAT close not atomic): `close_generation_entries`
+  replaces the boot-authoritative nft before the plan (temp+fsync+
+  rename; nft-first removal on empty), so a failed write leaves the old
+  consistent pair; a failed rollback-table rebuild keeps the previous
+  table only when the old unit is confirmed running, otherwise aborts
+  loud for a next-converge retry. Tests:
+  `close_generation_entries_nft_failure_leaves_old_pair_intact`,
+  `close_generation_entries_writes_closed_pair`,
+  `dep_rebuild_failure_keeps_only_confirmed_running_old_target`.
+- Finding 5 (fence left the running sync child writing): the sync loop
+  runs in its own process group and the fence stops the group (parent
+  plus in-flight child); the startup sync now requires a responsive
+  `ctdb status` before the first write. Fixture: samba smoke 4b/4c.
+- Finding 6 (watchdog reset the wrong side): the old generation resets
+  toward the newcomer IP, and an unlisted peer counts as implicated
+  (not healthy). Tests: `ctdb_status_lists_peer*`,
+  `ctdb_join_watchdog_resets_old_side_toward_newcomer_when_peer_absent`.
+- Finding 7 (solo/overlap marker): solo health requires
+  `Recovery mode:NORMAL`, the overlap marker is bound to the
+  overlapping generation IPs and honored only for them, and marker
+  write/clear failures are loud. Tests:
+  `ctdb_status_solo_healthy_requires_completed_recovery`, samba smoke
+  overlap case 5 (bound/unbound/stale/garbage).
+- CTDB scope (restated): same-minor proven (identical version bundles
+  on both generations, PNN agreement across two consecutive real
+  switches); version-different behavior stays prediction-accepted
+  (Samba 4.26 absent; operator decision 2026-12-15/19).
+- CI speed summary (head e6fae8b, measured 2026-12-20): critical path
+  build 10.5m (mkosi image 5.5m, UKIs 2m, verify 1.5m; caches restore
+  in seconds, cargo incremental) then QEMU 9b 16.8m, total ~28.5m;
+  lint runs parallel (4.6m), 11 QEMU jobs and the app-images matrix run
+  parallel, KVM is enforced fail-fast. No test was removed or skipped
+  for speed; the remaining cost is inherent test execution, so no
+  pipeline change was made. The second-switch E2E grows the samba
+  app-images job (~10m to ~20m), still off the critical path.
+- Local reproduction: `cargo test -p dxp4800-site` (lib, converge,
+  alpha16 suites), `bash -n` + `shellcheck -x` on the harness/scripts,
+  `bash tests/run-static-checks.sh` (the provision-admin mount cell
+  needs privileges and is CI-only), and the samba switch E2E via
+  `tools/build-tool-images.sh` (needs root/podman; CI app-images Samba
+  job is the acceptance run).
+- Unverified (unchanged operator boundaries): Private CI, base sha256
+  writeback, real-machine CTDB switch/performance, netavark
+  interaction, version-different CTDB behavior.
