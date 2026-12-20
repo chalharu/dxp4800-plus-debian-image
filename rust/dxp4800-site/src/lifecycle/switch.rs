@@ -856,6 +856,62 @@ pub(crate) fn wait_old_ctdb_settled(
     }
 }
 
+/// Wait for the surviving CTDB daemon to prove healthy solo operation
+/// after the old generation stops, then clear the overlap marker. The
+/// marker must survive until this point: clearing it while the survivor
+/// still lists the stopped peer as DISCONNECTED re-arms the lock-loss
+/// fence, and the fence suicides the last generation standing. On
+/// timeout the overlap is over anyway (old is stopped) but the survivor
+/// is left fenced-suppressed until the 15min bound expires rather than
+/// fencing the sole survivor on the spot.
+pub(crate) fn wait_new_ctdb_solo(
+    podman: &str,
+    app: &str,
+    new_container: &str,
+    new_ip: &str,
+) -> Result<(), String> {
+    fn env_secs(key: &str, default: u64) -> u64 {
+        if allow_env() {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(default)
+        } else {
+            default
+        }
+    }
+    let wait_secs = env_secs("DXP4800_CTDB_SOLO_WAIT_SECS", 60);
+    if wait_secs == 0 {
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(wait_secs.max(1));
+    loop {
+        let out = std::process::Command::new(podman)
+            .args(["exec", new_container, "ctdb", "status"])
+            .output();
+        let last: String = match out {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                if crate::entry::ctdb_status_solo_healthy(&stdout) {
+                    eprintln!(
+                        "site-converge: ctdb solo gate for app {app} passed; survivor {new_ip} healthy single-node, overlap over"
+                    );
+                    return Ok(());
+                }
+                stdout.lines().take(4).collect::<Vec<_>>().join(" | ")
+            }
+            Ok(out) => format!("ctdb status rc={}", out.status.code().unwrap_or(-1)),
+            Err(_) => String::from("podman exec failed"),
+        };
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "app {app}: surviving CTDB in {new_container} did not become healthy single-node after old stop within {wait_secs}s (last: {last}); leaving overlap suppression until its bound expires rather than fencing the sole survivor"
+            ));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
 /// Heal a wedged CTDB cross-generation join while the ready probe is
 /// still polling: when the new daemon keeps reporting a peer as
 /// DISCONNECTED/UNHEALTHY/INACTIVE across consecutive polls, the wedge

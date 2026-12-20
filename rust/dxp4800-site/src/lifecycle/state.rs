@@ -1175,8 +1175,6 @@ pub fn start_enabled_apps(
             if let Some(spec) = new_specs.get(name) {
                 peers.push(spec.container_ip.clone());
             }
-            // Old unit stopped: the overlap is over, fencing resumes.
-            clear_ctdb_switch_active(plan);
             if let Err(e) = write_ctdb_peers_file(plan, &peers) {
                 errors.push(e);
                 rollback_switch(
@@ -1199,6 +1197,17 @@ pub fn start_enabled_apps(
                 );
                 restore_ctdb_old_peers(&plans, &old_units);
                 return errors;
+            }
+            // Old unit stopped: prove the survivor healthy solo BEFORE
+            // clearing the overlap marker. Clearing it while the survivor
+            // still lists the stopped peer re-arms the fence, which
+            // suicides the last generation standing.
+            if peers.len() == 1
+                && let Err(e) = wait_new_ctdb_solo(podman, name, &plan.container, &peers[0])
+            {
+                errors.push(e);
+            } else {
+                clear_ctdb_switch_active(plan);
             }
         }
         note_receipt(
