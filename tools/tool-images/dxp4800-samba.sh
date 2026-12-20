@@ -784,6 +784,10 @@ watch_ctdb_peers() {
     # the shared state volume without being restarted; reloadnodes makes
     # both CTDB daemons see the two-node cluster for the blue/green window.
     local last="" cur
+    # Seed from the on-disk nodes file (what the daemon last
+    # acknowledged): a reloadnodes failure below reverts the file to
+    # this so the mismatch — and the retry — survives the next poll.
+    last="$(cat /etc/ctdb/nodes 2>/dev/null || true)"
     while true; do
         sleep 2
         cur="$(desired_ctdb_nodes 2>/dev/null || true)"
@@ -800,6 +804,15 @@ watch_ctdb_peers() {
                     last="${cur}"
                 else
                     log "ERROR: CTDB reloadnodes failed after shared peers update (will retry)"
+                    # Revert the on-disk file to the last reloaded
+                    # content: without this the next poll sees the file
+                    # already matching (via cmp) and concludes the update
+                    # is done, so the daemon keeps the stale list
+                    # forever and the retry never happens.
+                    if ! { printf '%s\n' "${last}" > /etc/ctdb/nodes.tmp \
+                        && mv -f /etc/ctdb/nodes.tmp /etc/ctdb/nodes; }; then
+                        log "ERROR: CTDB peer node revert failed (shared peers file)"
+                    fi
                     continue
                 fi
             else

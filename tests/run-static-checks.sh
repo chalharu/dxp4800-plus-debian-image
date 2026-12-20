@@ -4139,6 +4139,7 @@ check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/smb.conf' "CTDB 
 check_grep tools/tool-images/dxp4800-samba.sh 'CTDB_GEN_DIR="\${CTDB_BASE}/nodes/' "CTDB per-generation TDB/state separation"
 check_grep tools/tool-images/dxp4800-samba.sh 'expected_nodes' "CTDB expected node count check"
 check_grep tools/tool-images/dxp4800-samba.sh 'fence_local_samba_writes' "CTDB fence stops passdb sync loop"
+check_grep tools/tool-images/dxp4800-samba.sh 'peer node revert failed' "CTDB reload retry reverts the nodes file so a failed reloadnodes is retried (no silent stale list)"
 check_grep tools/tool-images/dxp4800-samba.sh 'smoke_ctdb_contract_checks' "Samba smoke runs CTDB PNN/state/node-count/fence script fixture"
 check_grep tools/tool-images/dxp4800-samba.sh 'differs from /etc/ctdb/nodes' "CTDB node-count mismatch fixture exercises loud rejection"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'want_nodes' "CTDB contract probe checks expected node count"
