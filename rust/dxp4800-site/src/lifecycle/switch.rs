@@ -951,11 +951,14 @@ pub(crate) fn reset_wedged_ctdb_transport(
     if budget_secs == 0 {
         return;
     }
-    // Give the daemons one quiet minute to join on their own; resets
-    // only start once the wedge signature persists past normal startup.
+    // Give the daemons a short quiet period to join on their own; the
+    // wedge forms ~7s after boot and the solo decision lands ~30s, so
+    // the grace must be well under that (the old 60s grace missed the
+    // critical window entirely). Two consecutive DISCONNECTED polls
+    // still guard against resetting a merely slow handshake.
     // The whole watchdog (grace + budget) stays inside the 120s probe
     // window so joining it never delays rollback past the probe.
-    let grace_secs = env_secs("DXP4800_CTDB_WATCHDOG_GRACE_SECS", 60);
+    let grace_secs = env_secs("DXP4800_CTDB_WATCHDOG_GRACE_SECS", 10);
     std::thread::sleep(Duration::from_secs(grace_secs));
     let deadline = Instant::now() + Duration::from_secs(budget_secs.max(1));
     let poll_secs = env_secs("DXP4800_CTDB_WATCHDOG_POLL_SECS", 10).max(1);

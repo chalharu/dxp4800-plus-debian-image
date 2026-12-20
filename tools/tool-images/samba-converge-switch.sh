@@ -528,7 +528,22 @@ net_sampler() { # background: sample bridge/container/nft/in-container reachabil
             # stale entry pointing at a dead veth): the CTDB join is the
             # first cross-generation traffic, so a poisoned entry wedges
             # exactly the new-old TCP while ARP (broadcast) still works.
+            # sysfs first: the bridge tool may be missing on the host.
+            for _br in /sys/class/net/*/brforward; do
+                [[ -f "${_br}" ]] || continue
+                printf '%s\n' "--- fdb ${_br} ---"
+                cat "${_br}" 2>&1 || true
+            done
             if command -v bridge >/dev/null 2>&1; then bridge fdb show br dxp4800br0 2>&1 || true; fi
+            # Policy routing / NAT tables can blackhole one direction
+            # while the filter table stays empty: capture them all.
+            if command -v ip >/dev/null 2>&1; then ip rule show 2>&1 || true; fi
+            if command -v iptables >/dev/null 2>&1; then
+                for _t in filter nat mangle; do
+                    printf '%s\n' "--- iptables -t ${_t} ---"
+                    iptables -t "${_t}" -L -n --line-numbers 2>&1 | head -n 30 || true
+                done
+            fi
             if command -v ebtables >/dev/null 2>&1; then ebtables -L FORWARD 2>&1 | head -n 10 || true; fi
             "${REAL_PODMAN}" ps --format '{{.Names}} {{.Status}}' 2>&1 || true
             "${NFT_BIN}" list table inet dxp4800_entry 2>&1 | head -n 30 || true
