@@ -712,3 +712,78 @@ fn verify_nft_table_present() -> Result<(), String> {
         ))
     }
 }
+
+/// Wait until the old generation's CTDB daemon has settled on the shared
+/// two-generation node list before the new generation's ctdbd boots.
+///
+/// Both daemons entering recovery at the same moment each complete a solo
+/// single-node recovery and then refuse each other forever (mutual
+/// "Incoming queue active, rejecting connection", divergent generations:
+/// a split-brain CTDB never auto-merges). The old daemon's add-node
+/// recovery always completes solo while the new peer stays absent, so
+/// booting the new ctdbd only after the old cluster is back to NORMAL
+/// with both nodes configured lets the new node join the stable cluster
+/// through a single joint recovery.
+///
+/// A failed exec or empty status output skips the wait: hermetic fixtures
+/// stub podman, and an unreachable old container has no live daemon to
+/// collide with (the direct probe then fails loud downstream as before).
+pub(crate) fn wait_old_ctdb_settled(
+    podman: &str,
+    app: &str,
+    old_container: &str,
+    old_ip: &str,
+    expected_nodes: usize,
+) -> Result<(), String> {
+    let wait_secs = if allow_env() {
+        std::env::var("DXP4800_CTDB_JOIN_WAIT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(120)
+    } else {
+        120
+    };
+    if wait_secs == 0 {
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(wait_secs.max(1));
+    let want_count = format!("Number of nodes:{expected_nodes}");
+    let mut last: String;
+    loop {
+        let out = std::process::Command::new(podman)
+            .args(["exec", old_container, "ctdb", "status"])
+            .output()
+            .map_err(|e| {
+                format!("app {app}: cannot exec ctdb status in old container {old_container}: {e}")
+            })?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.status.success() && !stdout.trim().is_empty() {
+            let settled = stdout.contains("Recovery mode:NORMAL (0)")
+                && stdout.contains(&want_count)
+                && stdout
+                    .lines()
+                    .any(|l| l.contains(old_ip) && l.contains("OK"));
+            if settled {
+                return Ok(());
+            }
+            last = stdout.trim().chars().take(1200).collect();
+        } else if out.status.success() {
+            return Ok(());
+        } else {
+            last = format!(
+                "exec failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+                    .trim()
+                    .chars()
+                    .take(400)
+                    .collect::<String>()
+            );
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "app {app}: old CTDB generation in {old_container} did not settle ({expected_nodes} nodes, NORMAL, {old_ip} OK) within {wait_secs}s; refusing to boot the new ctdbd into overlapping recoveries (split-brain): {last}"
+            ));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}

@@ -427,6 +427,40 @@ pub fn start_enabled_apps(
                 restore_ctdb_old_peers(&plans, &old_units);
                 return errors;
             }
+            // CTDB join ordering: boot the new ctdbd only after the old
+            // daemon has settled on the two-generation node list. A new
+            // daemon booting into the old daemon's add-node recovery each
+            // complete a solo recovery and then refuse each other forever
+            // (split-brain, divergent generations, no auto-merge).
+            if peers.len() >= 2
+                && let Some(old_unit) = old_units.get(name)
+                && let Err(e) =
+                    wait_old_ctdb_settled(podman, name, &old_unit.container, &peers[0], peers.len())
+            {
+                eprintln!("site-converge: error: {e}");
+                errors.push(e);
+                failed.insert(name.clone());
+                rollback_switch(
+                    systemctl,
+                    podman,
+                    system_persist,
+                    old_gen,
+                    old_last_good.as_deref(),
+                    &started,
+                    production_committed,
+                    entry_dirty,
+                    rollback_old_nft.as_deref(),
+                    &old_restarts,
+                    &order,
+                    &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
+                    &mut errors,
+                );
+                restore_ctdb_old_peers(&plans, &old_units);
+                return errors;
+            }
         }
         if let Err(e) = revalidate_quadlet_volumes_before_start(Some(new_gen), name, &plan.unit) {
             let msg = format!("app {name}: volume revalidation before start failed: {e}");

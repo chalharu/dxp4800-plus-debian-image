@@ -28,7 +28,7 @@ pub(crate) use switch::{
     build_rollback_old_nft, close_generation_entries, commit_entry_specs, effective_commit_specs,
     entry_specs_from, push_switch_trace, quadlet_ip, restore_ctdb_old_peers,
     revalidate_quadlet_volumes_before_start, rollback_switch, stop_blocked_app,
-    write_ctdb_peers_file,
+    wait_old_ctdb_settled, write_ctdb_peers_file,
 };
 
 pub fn lifecycle_enforced() -> bool {

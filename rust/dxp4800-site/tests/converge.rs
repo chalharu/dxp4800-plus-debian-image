@@ -7899,7 +7899,20 @@ entry:
     // Second generation starts in parallel: shared peers file must list
     // BOTH the old and new container IPs at the moment the new ctdbd
     // starts, so both daemons join one cluster (reloadnodes sees it).
+    // The podman stub answers `ctdb status` like a real old daemon that
+    // reloads late: one node, then two nodes mid-recovery, then settled.
+    // The join gate must poll through both unsettled states before the
+    // new unit starts (no overlapping recoveries, no split-brain).
     std::fs::write(&fx.calls, "").unwrap();
+    let status_calls = fx.tmp.join("ctdb-status-calls");
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == exec && \"$*\" == *\"ctdb status\"* ]]; then\n  n=$(cat \"{counter}\" 2>/dev/null || echo 0)\n  n=$((n + 1)); echo \"$n\" > \"{counter}\"\n  if [[ \"$n\" -le 1 ]]; then\n    printf 'Number of nodes:1\\npnn:0 {ip_a} OK (THIS NODE)\\nGeneration:111\\nSize:1\\nhash:0 lmaster:0\\nRecovery mode:NORMAL (0)\\nLeader:0\\n'\n  elif [[ \"$n\" -le 2 ]]; then\n    printf 'Number of nodes:2\\npnn:0 {ip_a} OK (THIS NODE)\\npnn:1 10.89.0.99 DISCONNECTED\\nGeneration:222\\nSize:2\\nhash:0 lmaster:0\\nRecovery mode:RECOVERY (1)\\nLeader:0\\n'\n  else\n    printf 'Number of nodes:2\\npnn:0 {ip_a} OK (THIS NODE)\\npnn:1 10.89.0.99 OK\\nGeneration:333\\nSize:2\\nhash:0 lmaster:0\\nhash:1 lmaster:1\\nRecovery mode:NORMAL (0)\\nLeader:0\\n'\n  fi\nfi\nexit 0\n",
+            calls = fx.calls.display(),
+            counter = status_calls.display(),
+        ),
+    );
     doc["apps"][0]["image"] = json!(format!(
         "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{}",
         DIGEST_B
@@ -7930,6 +7943,15 @@ entry:
     assert!(
         at_start.find(&ip_a) < at_start.find(&ip_b),
         "peer node order must keep old generation at PNN 0 and append new (no re-sort PNN shift): {at_start}"
+    );
+    let status_polls: usize = std::fs::read_to_string(&status_calls)
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    assert!(
+        status_polls >= 3,
+        "join gate must poll old ctdb status through unsettled states before starting new (saw {status_polls} polls)"
     );
     let final_peers = std::fs::read_to_string(&peers).unwrap();
     assert_eq!(

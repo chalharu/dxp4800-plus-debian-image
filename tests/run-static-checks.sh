@@ -3943,6 +3943,7 @@ else
     ok "probe shadow DNAT table removed (two-stage probe semantics)"
 fi
 check_grep rust/dxp4800-site/src/lifecycle.rs 'write_ctdb_peers_file' "CTDB shared two-generation peers file wired"
+check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'wait_old_ctdb_settled' "new ctdbd boots only after old CTDB settles (no overlapping recoveries)"
 check_grep rust/dxp4800-site/src/lifecycle.rs 'stop_blocked' "active blocked apps are stopped (dependency scoped)"
 check_grep rust/dxp4800-site/src/lifecycle/state.rs 'no declared probe and .* is not active after start' "probe-less immediate death fails convergence"
 check_grep rust/dxp4800-site/src/lifecycle.rs 'read_bridge_ifname' "live bridge interface readback feeds nftables rules"
