@@ -710,9 +710,12 @@ desired_ctdb_nodes() {
 
 write_ctdb_config() {
     # Both generations run on the same host/state volume: every writable
-    # CTDB database/log/lock directory is per generation (CTDB_GEN_ID) so
-    # simultaneous daemons never share TDB files. The shared peers file is
-    # the only cross-generation coordination input.
+    # CTDB database/log directory is per generation (CTDB_GEN_ID) so
+    # simultaneous daemons never share TDB files. The recovery lock is
+    # the exception: CTDB requires all cluster nodes to arbitrate on the
+    # SAME lock file, so it lives next to the shared peers file (per
+    # generation locks make every recovery fail with "lock configuration
+    # inconsistent" and shut the joining daemon down).
     mkdir -p /etc/ctdb /run/ctdb /run/samba/ctdb "${CTDB_GEN_DIR}/private" \
         "${CTDB_GEN_DIR}/persistent" "${CTDB_GEN_DIR}/state" "${CTDB_GEN_DIR}/volatile" \
         "${CTDB_GEN_DIR}" 2>/dev/null \
@@ -746,7 +749,7 @@ EOF
  transport = tcp
  nodes list = /etc/ctdb/nodes
  node address = ${CTDB_SELF_IP}
- cluster lock = ${CTDB_GEN_DIR}/cluster.lock
+ cluster lock = ${CTDB_BASE}/cluster.lock
 [database]
  persistent database directory = ${CTDB_GEN_DIR}/persistent
  state database directory = ${CTDB_GEN_DIR}/state
@@ -764,8 +767,8 @@ EOF
         || die "CTDB config readback lacks nodes list"
     grep -q "^ node address = ${CTDB_SELF_IP}$" /etc/ctdb/ctdb.conf \
         || die "CTDB config readback lacks generation node address"
-    grep -q "^ cluster lock = ${CTDB_GEN_DIR}/cluster.lock$" /etc/ctdb/ctdb.conf \
-        || die "CTDB config readback lacks per-generation cluster lock"
+    grep -q "^ cluster lock = ${CTDB_BASE}/cluster.lock$" /etc/ctdb/ctdb.conf \
+        || die "CTDB config readback lacks shared cluster lock"
     grep -q "^ persistent database directory = ${CTDB_GEN_DIR}/persistent$" /etc/ctdb/ctdb.conf \
         || die "CTDB config readback lacks per-generation persistent TDB dir"
     grep -q "^ state database directory = ${CTDB_GEN_DIR}/state$" /etc/ctdb/ctdb.conf \
