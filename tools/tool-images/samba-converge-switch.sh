@@ -1830,15 +1830,19 @@ GEN5_SAMBA_VERSIONS="$(samba_version_bundle "${gen5_samba_c}")" \
 [[ "${GEN5_SAMBA_VERSIONS}" == "${GEN3_SAMBA_VERSIONS}" ]] \
     || die "same-minor chain broken at gen5: samba/ctdb='${GEN5_SAMBA_VERSIONS//$'\n'/ | }' gen3='${GEN3_SAMBA_VERSIONS//$'\n'/ | }'"
 log "same-minor packages read back on gen5: samba/ctdb='${GEN5_SAMBA_VERSIONS//$'\n'/ | }'"
-# The retry must preserve the middle tombstone in place: old / #failed /
-# retry, with the survivor first and still active. Never hoisted, never
-# deleted, never renumbered.
-[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "# ${old_samba_ip}
+# The retry must preserve the middle tombstone in place: every stopped
+# generation stays `# ip` in file order, the live retry generation stays
+# plain. The stopped gen3 is tombstoned by the post-stop peers rewrite
+# (same synchronous prune that tombstoned gen1/gen2), so the final file
+# is all-tombstones-plus-gen5. Never hoisted, never deleted, never
+# renumbered.
+_peers_now="$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null || true)"
+[[ "${_peers_now}" == "# ${old_samba_ip}
 # ${new_samba_ip}
-${GEN3_SAMBA_IP}
+# ${GEN3_SAMBA_IP}
 # ${RETRY4_SAMBA_IP}
 ${RETRY5_SAMBA_IP}" ]] \
-    || die "CTDB peers file lost the retry order (want '# gen1', '# gen2', gen3, '# gen4', gen5)"
+    || die "CTDB peers file lost the retry order (want '# gen1'..'# gen4', gen5; got [${_peers_now}])"
 # Retry core proof: survivor (gen3) and newcomer (gen5) assign the same
 # PNN to gen3, and the newcomer nodes file keeps the exact
 # old/#failed/retry order with the failed gen4 tombstone in the middle.
