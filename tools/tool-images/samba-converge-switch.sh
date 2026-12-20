@@ -1790,7 +1790,11 @@ assert max_commit < min_entry, events
 assert max_commit < idx("*", "LastGoodFlip"), events
 assert events[-1][1] == "Done", events
 assert any(e == "StartNew" for _, e in events), events
-assert any(e == "StopOld" for _, e in events), events
+# No StopOld here by design: StopOld is emitted only for single-writer
+# apps, while samba switches via ctdb (the old generation drains with
+# grace and stops on the drain path; the stop itself is proven by the
+# calls.log start/stop check below, exactly like the gen3 phase).
+assert any(e == "DrainOldAfterGrace" for _, e in events), events
 print("retry switch trace order OK:", events)
 PY
 gen5_samba_unit="$(active_unit samba || true)"
