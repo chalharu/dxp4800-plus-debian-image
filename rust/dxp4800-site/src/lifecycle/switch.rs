@@ -658,6 +658,34 @@ fn remove_entry_file(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Atomically replace an entry file (temp write + fsync + rename + dir
+/// sync) so a failed write never leaves a half-written table that boot
+/// replay would apply. Tmp litter is removed when the rename fails.
+fn replace_entry_file(path: &Path, bytes: &[u8], what: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("close generation entries create {what} dir failed: {e}"))?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| format!("close generation entries write {what} failed: {e}"))?;
+    if let Ok(fh) = std::fs::File::open(&tmp) {
+        let _ = fh.sync_all();
+    }
+    let renamed = std::fs::rename(&tmp, path)
+        .map_err(|e| format!("close generation entries publish {what} failed: {e}"));
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    renamed?;
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 pub(crate) fn close_generation_entries(
     old_gen: Option<&Path>,
     old_specs: &BTreeMap<String, EntrySpec>,
@@ -677,25 +705,30 @@ pub(crate) fn close_generation_entries(
         .collect();
     specs.sort_by(|a, b| a.app.cmp(&b.app));
     if specs.is_empty() {
-        remove_entry_file(&gdir.join("entry/plan.json"))?;
+        // Remove the nft FIRST: boot replay applies the nft file, never the
+        // plan, so a missing nft (closed) with a stale plan is the safe
+        // direction. The reverse order (plan removed, nft write failed)
+        // would resurrect blocked entries on the next boot replay.
         remove_entry_file(&gdir.join("nftables/dxp4800-entry.nft"))?;
+        remove_entry_file(&gdir.join("entry/plan.json"))?;
         return Ok(());
     }
     let lan = crate::entry::lan_ips(data);
     let nft =
         crate::entry::render_nft_with_ifname(&specs, &lan, crate::entry::BRIDGE_INTERFACE_NAME)
             .map_err(|e| format!("close generation entries render failed: {e}"))?;
-    std::fs::create_dir_all(gdir.join("entry"))
-        .map_err(|e| format!("close generation entries create entry dir failed: {e}"))?;
-    std::fs::create_dir_all(gdir.join("nftables"))
-        .map_err(|e| format!("close generation entries create nftables dir failed: {e}"))?;
-    std::fs::write(
-        gdir.join("entry/plan.json"),
-        crate::entry::plan_json(&specs).as_bytes(),
-    )
-    .map_err(|e| format!("close generation entries write plan failed: {e}"))?;
-    std::fs::write(gdir.join("nftables/dxp4800-entry.nft"), nft.as_bytes())
-        .map_err(|e| format!("close generation entries write nft failed: {e}"))?;
+    let plan = crate::entry::plan_json(&specs);
+    // The nft file is authoritative at boot, so it is replaced first: any
+    // failure leaves either the old consistent pair (close retried next
+    // converge, loud + degraded) or the new closed nft with a stale plan
+    // (safe direction). The mixed state that would resurrect a blocked
+    // entry (new plan + old nft) is unreachable.
+    replace_entry_file(
+        &gdir.join("nftables/dxp4800-entry.nft"),
+        nft.as_bytes(),
+        "nft",
+    )?;
+    replace_entry_file(&gdir.join("entry/plan.json"), plan.as_bytes(), "plan")?;
     Ok(())
 }
 
@@ -1224,6 +1257,113 @@ mod tests {
         assert_eq!(pnn(&lines, &g2), Some(1));
         assert_eq!(pnn(&lines, &g3), Some(2));
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    fn close_spec(app: &str, ip: &str) -> crate::entry::EntrySpec {
+        crate::entry::EntrySpec {
+            app: app.to_string(),
+            switch: "single-writer".to_string(),
+            vip: "203.0.113.12".to_string(),
+            container_ip: ip.to_string(),
+            ports: vec![crate::entry::PortSpec {
+                proto: "tcp".to_string(),
+                port: 1791,
+                scope: "lan".to_string(),
+            }],
+            probe: None,
+            drain: None,
+            instance_id: "testinst".to_string(),
+            host_network: false,
+        }
+    }
+
+    fn close_data() -> Value {
+        serde_json::json!({"system": {"network": {"interfaces": {
+            "lan0": {"address": "192.0.2.1/24"}
+        }}}})
+    }
+
+    fn close_old_specs() -> BTreeMap<String, crate::entry::EntrySpec> {
+        BTreeMap::from([
+            ("keepy".to_string(), close_spec("keepy", "10.89.0.21")),
+            ("blocky".to_string(), close_spec("blocky", "10.89.0.22")),
+        ])
+    }
+
+    fn write_old_pair(gdir: &Path, specs: &[crate::entry::EntrySpec]) {
+        let lan = crate::entry::lan_ips(&close_data());
+        let nft =
+            crate::entry::render_nft_with_ifname(specs, &lan, crate::entry::BRIDGE_INTERFACE_NAME)
+                .unwrap();
+        std::fs::create_dir_all(gdir.join("entry")).unwrap();
+        std::fs::create_dir_all(gdir.join("nftables")).unwrap();
+        std::fs::write(gdir.join("entry/plan.json"), crate::entry::plan_json(specs)).unwrap();
+        std::fs::write(gdir.join("nftables/dxp4800-entry.nft"), nft.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn close_generation_entries_nft_failure_leaves_old_pair_intact() {
+        // Fail-before: the old plan-first order rewrote plan.json and then
+        // failed the nft write, leaving (new plan + old nft). Boot replay
+        // applies the nft file, so the blocked entry revived. The nft file
+        // is authoritative at boot and must be replaced before the plan is
+        // touched, so any failure leaves the old consistent pair.
+        let root = std::env::temp_dir().join(format!("dxp4800-close-f4a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gdir = root.join("gen");
+        let all: Vec<crate::entry::EntrySpec> = close_old_specs().values().cloned().collect();
+        write_old_pair(&gdir, &all);
+        // Inject an nft write failure a permission bit cannot express as
+        // root: replace the nft file with a directory, so the nft replace
+        // fails while the plan write would succeed.
+        std::fs::remove_file(gdir.join("nftables/dxp4800-entry.nft")).unwrap();
+        std::fs::create_dir(gdir.join("nftables/dxp4800-entry.nft")).unwrap();
+        let closed = BTreeSet::from(["blocky".to_string()]);
+        let err = close_generation_entries(Some(&gdir), &close_old_specs(), &closed, &close_data())
+            .unwrap_err();
+        assert!(err.contains("nft"), "nft failure must be loud: {err}");
+        // Atomicity: the plan must be byte-identical to the old pair (the
+        // blocked app is still listed) — never a closed-plan/open-nft mix.
+        let plan = std::fs::read_to_string(gdir.join("entry/plan.json")).unwrap();
+        assert!(
+            plan.contains("blocky"),
+            "plan must not be rewritten when the nft write fails: {plan}"
+        );
+        // No tmp litter left behind by the failed replace.
+        let litter: Vec<_> = std::fs::read_dir(gdir.join("nftables"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .filter(|n| n.to_string_lossy().contains("tmp-"))
+            .collect();
+        assert!(
+            litter.is_empty(),
+            "failed replace left tmp litter: {litter:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn close_generation_entries_writes_closed_pair() {
+        // Happy path: both files agree that the blocked entry is closed.
+        // (Boot replay applies the nft file.)
+        let root = std::env::temp_dir().join(format!("dxp4800-close-f4b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gdir = root.join("gen");
+        let all: Vec<crate::entry::EntrySpec> = close_old_specs().values().cloned().collect();
+        write_old_pair(&gdir, &all);
+        let closed = BTreeSet::from(["blocky".to_string()]);
+        close_generation_entries(Some(&gdir), &close_old_specs(), &closed, &close_data()).unwrap();
+        let plan = std::fs::read_to_string(gdir.join("entry/plan.json")).unwrap();
+        assert!(
+            !plan.contains("blocky") && plan.contains("keepy"),
+            "plan must close the blocked app: {plan}"
+        );
+        let nft = std::fs::read_to_string(gdir.join("nftables/dxp4800-entry.nft")).unwrap();
+        assert!(
+            !nft.contains("10.89.0.22") && nft.contains("10.89.0.21"),
+            "nft must close the blocked target: {nft}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

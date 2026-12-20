@@ -326,13 +326,30 @@ pub fn start_enabled_apps(
                     }
                 }
                 Err(e) => {
-                    // Keep the old unit running and recorded in the rollback
-                    // table: a table that cannot exclude the dead target must
-                    // never be deployed or paired with stopping its old unit.
-                    errors.push(format!(
-                        "app {name}: rollback table rebuild failed after dependency {dep} failed ({e}); keeping old unit/target for degraded rollback"
-                    ));
-                    closed_apps.remove(name);
+                    // Never leave DNAT to a target whose old unit is not
+                    // confirmed running: a table that cannot exclude the
+                    // target must never be deployed or paired with stopping
+                    // its old unit, and an unconfirmed target must not be
+                    // kept either. When the old unit is confirmed running,
+                    // keep it with the previous table (degraded, retried
+                    // next converge); otherwise abort the switch loud so
+                    // the next converge retries the closure instead of
+                    // stranding traffic on a possibly dead IP.
+                    let old_running = old_units
+                        .get(name)
+                        .map(|o| unit_is_active(systemctl, &o.unit))
+                        .unwrap_or(false);
+                    if old_running {
+                        errors.push(format!(
+                            "app {name}: rollback table rebuild failed after dependency {dep} failed ({e}); old unit confirmed running, keeping old unit/target for degraded rollback; next converge retries closure"
+                        ));
+                        closed_apps.remove(name);
+                    } else {
+                        errors.push(format!(
+                            "app {name}: rollback table rebuild failed after dependency {dep} failed ({e}) and old unit is not confirmed running; refusing to leave DNAT to a possibly dead target; aborting switch for loud degraded retry next converge"
+                        ));
+                        return errors;
+                    }
                 }
             }
             continue;

@@ -11115,6 +11115,149 @@ fn rollback_table_render_failure_is_loud_no_full_old_fallback_and_close_errors_p
     }
 }
 
+/// Seventh-review finding 4 (second cell): a failed rollback-table rebuild
+/// after a dependency failure must not leave DNAT to an unconfirmed old
+/// target. When the old unit is confirmed running the previous table is
+/// kept (degraded, retried next converge); otherwise the switch aborts loud
+/// instead of stranding traffic on a possibly dead IP.
+#[test]
+fn dep_rebuild_failure_keeps_only_confirmed_running_old_target() {
+    for old_b_active in [true, false] {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fx = Fixture::new();
+        let cdir = fx.tmp.join("depkeep-contracts");
+        // depb/depc form a chain on ghost. The baseline declares all three
+        // with contracts (the switch proceeds); the second run drops only
+        // ghost's contract file, so ghost is enabled-but-unresolved and
+        // depb hits the dependency-failure branch without any abort.
+        let b = write_chain_contract(
+            &cdir,
+            "depb",
+            "10.89.0.96",
+            96,
+            "single-writer",
+            &["ghost"],
+            "    - {proto: tcp, port: 1796, scope: lan}",
+            1796,
+            None,
+        );
+        let c = write_chain_contract(
+            &cdir,
+            "depc",
+            "10.89.0.97",
+            97,
+            "single-writer",
+            &["depb"],
+            "    - {proto: tcp, port: 1797, scope: lan}",
+            1797,
+            None,
+        );
+        let g = write_chain_contract(
+            &cdir,
+            "ghost",
+            "10.89.0.98",
+            98,
+            "single-writer",
+            &[],
+            "    - {proto: tcp, port: 1798, scope: lan}",
+            1798,
+            None,
+        );
+        let all = fx.tmp.join("depkeep-all");
+        collect_contract_files(&fx, &[b, c, g], &all);
+        let applied = fx.tmp.join("depkeep-applied.nft");
+        std::fs::write(&applied, "").unwrap();
+        let mut env = chain_env(&fx, &all, &applied);
+        let early = fx.bin.join("early-config");
+        write_stub(
+            &early,
+            &format!("echo \"early $*\" >> \"{}\"\nexit 0\n", fx.calls.display()),
+        );
+        env.insert(
+            "DXP4800_EARLY_CONFIG_BIN".into(),
+            early.to_string_lossy().into_owned(),
+        );
+        write_stub(
+            &fx.bin.join("podman"),
+            &format!(
+                "echo \"podman $*\" >> \"{}\"\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; fi\nexit 0\n",
+                fx.calls.display()
+            ),
+        );
+        write_stub(
+            &fx.bin.join("systemctl"),
+            &format!(
+                "echo \"systemctl $*\" >> \"{}\"\nexit 0\n",
+                fx.calls.display()
+            ),
+        );
+        let mut doc = base_doc();
+        doc["apps"] = json!([
+            {"name":"depb","image":format!("ghcr.io/chalharu/dxp4800-depb@sha256:{DIGEST_A}"),"enabled":true},
+            {"name":"depc","image":format!("ghcr.io/chalharu/dxp4800-depc@sha256:{DIGEST_A}"),"enabled":true},
+            {"name":"ghost","image":format!("ghcr.io/chalharu/dxp4800-ghost@sha256:{DIGEST_A}"),"enabled":true}
+        ]);
+        let config = fx.write_config(&doc);
+        let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+        let old_b_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "depb");
+        let old_b_unit = format!("{}.service", old_b_q.file_stem().unwrap().to_str().unwrap());
+        // Break only the rebuild: the initial build short-circuits while no
+        // app is closed, so a directory at the rollback-table path fails
+        // exactly the post-dependency-failure rebuild.
+        std::fs::create_dir(fx.state.join("entry-rollback-old.nft")).unwrap();
+        doc["apps"][0]["image"] = json!(format!("ghcr.io/chalharu/dxp4800-depb@sha256:{DIGEST_B}"));
+        doc["apps"][1]["image"] = json!(format!("ghcr.io/chalharu/dxp4800-depc@sha256:{DIGEST_B}"));
+        // Drop ghost's contract (keep the declaration): ghost becomes
+        // enabled-but-unresolved so depb hits the dependency-failure branch.
+        std::fs::remove_file(all.join("dxp4800-ghost.app.yaml")).unwrap();
+        let active_rule = if old_b_active {
+            "exit 0".to_string()
+        } else {
+            format!("[[ \"$3\" != \"{old_b_unit}\" ]] && exit 0 || exit 1")
+        };
+        write_stub(
+            &fx.bin.join("systemctl"),
+            &format!(
+                "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$1\" == is-active ]]; then {rule}; fi\nexit 0\n",
+                calls = fx.calls.display(),
+                rule = active_rule
+            ),
+        );
+        std::fs::write(&fx.calls, "").unwrap();
+        let config2 = fx.write_config(&doc);
+        let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+        assert_ne!(code2, 0, "old_b_active={old_b_active}: {stdout2}{stderr2}");
+        let combined = format!("{stdout2}{stderr2}");
+        let calls = fx.calls();
+        assert!(
+            !calls
+                .lines()
+                .any(|l| l == format!("systemctl stop {old_b_unit}")),
+            "old depb unit must never be stopped: {calls}"
+        );
+        if old_b_active {
+            assert!(
+                combined.contains("keeping old unit/target")
+                    && combined.contains("confirmed running")
+                    && combined.contains("depb")
+                    && combined.contains("depc"),
+                "confirmed-running old targets are kept (degraded) and the switch continues past depb: {combined}"
+            );
+        } else {
+            assert!(
+                combined.contains("refusing to leave DNAT") && combined.contains("depb"),
+                "unconfirmed old target must abort loud: {combined}"
+            );
+            assert!(
+                !combined.contains("depc"),
+                "abort must return before depc is processed: {combined}"
+            );
+        }
+    }
+}
+
 #[test]
 fn drain_counts_old_and_new_ports_and_rollback_probe_uses_old_contract() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
