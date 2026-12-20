@@ -975,13 +975,18 @@ require_ctdb_lock_for_first_sync() {
 # fencing while the marker is fresh (15min bound: a crashed switch
 # cannot suppress fencing forever; afterwards fencing resumes loudly).
 ctdb_switch_overlap() {
-    local marker="${CTDB_BASE}/switch_active" now start age content
+    local marker="${CTDB_BASE}/switch_active" now start age content old new overlap_re
     [[ -f "${marker}" ]] || return 1
-    # Content (switch start epoch, written by the lifecycle) decides,
-    # not mtime: a touched or garbage marker must not suppress fencing.
+    # Content (switch start epoch + overlapping generation IPs, written by
+    # the lifecycle) decides, not mtime: a touched, garbage, or
+    # UNRELATED-generation marker must not suppress fencing. The marker is
+    # honored only for the generations named in it, so a leftover marker
+    # from a crashed switch cannot suppress this generation's fence.
     content="$(cat "${marker}" 2>/dev/null || echo)"
-    [[ "${content}" =~ ^[0-9]+$ ]] || return 1
-    start="${content}"
+    overlap_re='^[0-9]+ [A-Za-z0-9._-]+ [A-Za-z0-9._-]+$'
+    [[ "${content}" =~ ${overlap_re} ]] || return 1
+    read -r start old new <<<"${content}"
+    [[ "${CTDB_GEN_ID:-}" == "${old}" || "${CTDB_GEN_ID:-}" == "${new}" ]] || return 1
     now="$(date +%s 2>/dev/null || echo 0)"
     [[ "${now}" =~ ^[0-9]+$ ]] || return 1
     age=$((now - start))
@@ -1379,25 +1384,36 @@ PKILL_EOF
     PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-missing" \
         require_ctdb_lock_for_first_sync \
         || die "smoke: startup gate refused a responsive cluster lock"
-    # 5) Switch-overlap marker suppresses the fence only while fresh:
-    # missing/stale markers fence as before, so a crashed switch cannot
-    # suppress fencing forever.
+    # 5) Switch-overlap marker suppresses the fence only while fresh AND
+    # bound to this generation: missing/stale/unrelated markers fence as
+    # before, so a crashed switch cannot suppress fencing forever or for
+    # an unrelated generation.
     base="${tmp}/ctdb-overlap"
     mkdir -p "${base}/ctdb"
-    if CTDB_BASE="${base}/ctdb" ctdb_switch_overlap; then
+    if CTDB_BASE="${base}/ctdb" CTDB_GEN_ID=10.89.0.22 ctdb_switch_overlap; then
         die "smoke: overlap without marker must not suppress the fence"
     fi
-    date +%s >"${base}/ctdb/switch_active"
-    if ! CTDB_BASE="${base}/ctdb" ctdb_switch_overlap; then
-        die "smoke: fresh overlap marker must suppress the fence"
+    printf '%s 10.89.0.21 10.89.0.22\n' "$(date +%s)" >"${base}/ctdb/switch_active"
+    if ! CTDB_BASE="${base}/ctdb" CTDB_GEN_ID=10.89.0.22 ctdb_switch_overlap; then
+        die "smoke: fresh overlap marker bound to this generation must suppress the fence"
     fi
-    date -d '30 minutes ago' +%s >"${base}/ctdb/switch_active"
-    if CTDB_BASE="${base}/ctdb" ctdb_switch_overlap; then
+    if ! CTDB_BASE="${base}/ctdb" CTDB_GEN_ID=10.89.0.21 ctdb_switch_overlap; then
+        die "smoke: fresh overlap marker bound to the sibling generation must suppress the fence"
+    fi
+    if CTDB_BASE="${base}/ctdb" CTDB_GEN_ID=10.89.0.99 ctdb_switch_overlap; then
+        die "smoke: fresh overlap marker for unrelated generations must not suppress this generation's fence"
+    fi
+    printf '%s 10.89.0.21 10.89.0.22\n' "$(date -d '30 minutes ago' +%s)" >"${base}/ctdb/switch_active"
+    if CTDB_BASE="${base}/ctdb" CTDB_GEN_ID=10.89.0.22 ctdb_switch_overlap; then
         die "smoke: stale overlap marker must not suppress the fence"
     fi
     printf 'not-a-switch\n' >"${base}/ctdb/switch_active"
-    if CTDB_BASE="${base}/ctdb" ctdb_switch_overlap; then
+    if CTDB_BASE="${base}/ctdb" CTDB_GEN_ID=10.89.0.22 ctdb_switch_overlap; then
         die "smoke: garbage overlap marker must not suppress the fence"
+    fi
+    date +%s >"${base}/ctdb/switch_active"
+    if CTDB_BASE="${base}/ctdb" CTDB_GEN_ID=10.89.0.22 ctdb_switch_overlap; then
+        die "smoke: unbound (bare timestamp) overlap marker must not suppress the fence"
     fi
     log "smoke: CTDB PNN order/state separation/node-count/fence/overlap fixture OK"
 

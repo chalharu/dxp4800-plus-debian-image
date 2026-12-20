@@ -419,6 +419,19 @@ fn ctdb_status_solo_healthy_requires_single_node_no_flags() {
 }
 
 #[test]
+fn ctdb_status_solo_healthy_requires_completed_recovery() {
+    // A lone ACTIVE node still merging must not read as proven solo:
+    // clearing the overlap marker then would re-arm the lock-loss fence
+    // mid-merge and suicide the last generation standing.
+    assert!(!ctdb_status_solo_healthy(
+        "Number of nodes:1\npnn:0 10.89.75.30 OK (THIS NODE)\nRecovery mode:RECOVERY (1)\nLeader:1\n"
+    ));
+    assert!(!ctdb_status_solo_healthy(
+        "Number of nodes:1\npnn:0 10.89.75.30 OK (THIS NODE)\nLeader:1\n"
+    ));
+}
+
+#[test]
 fn ctdb_status_solo_healthy_accepts_commented_out_shrink() {
     // After the old generation stops the survivor keeps the removed peer
     // as a commented line; ctdb reports "2 (including 1 deleted nodes)"

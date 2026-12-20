@@ -378,12 +378,18 @@ pub(crate) fn write_ctdb_peers_file(plan: &AppPlan, ips: &[String]) -> Result<()
 /// fence does not mistake a joining peer for a dead cluster and commit
 /// suicide mid-switch (a fenced old generation can never be joined, and
 /// the wedge it leaves behind never heals). Best-effort: a missing
-/// marker only loses the suppression, never fails the switch. The
-/// marker carries the switch start time; entries older than 15 minutes
-/// are ignored so a crashed switch cannot suppress fencing forever.
-/// Cleared on every terminal path (prune after old drain/stop, every
-/// rollback) via `clear_ctdb_switch_active`.
-pub(crate) fn mark_ctdb_switch_active(plan: &AppPlan) {
+/// marker only loses the suppression, never fails the switch — but every
+/// write failure is loud (a silent marker would leave fencing armed
+/// mid-switch with no trace). The marker carries the switch start time
+/// plus the overlapping generations (old + new container IPs, first and
+/// last of `peers`): the in-container fence honors it only for those
+/// generations, so a leftover marker from a crashed switch cannot suppress
+/// an unrelated generation's fence (freshness alone is not enough — the
+/// 15-minute bound only caps the stale window). Entries older than 15
+/// minutes are ignored so a crashed switch cannot suppress fencing
+/// forever. Cleared on every terminal path (prune after old drain/stop,
+/// every rollback) via `clear_ctdb_switch_active`.
+pub(crate) fn mark_ctdb_switch_active(plan: &AppPlan, peers: &[String]) {
     if plan
         .contract
         .pointer("/entry/switch")
@@ -395,8 +401,20 @@ pub(crate) fn mark_ctdb_switch_active(plan: &AppPlan) {
     let Some(Value::String(state)) = plan.params.get("state_host_path") else {
         return;
     };
+    let (Some(old_ip), Some(new_ip)) = (peers.first(), peers.last()) else {
+        eprintln!(
+            "site-converge: ctdb switch overlap marker NOT set for app {} (no overlapping peers; fencing stays armed)",
+            plan.name
+        );
+        return;
+    };
     let dir = Path::new(state).join("ctdb");
-    if std::fs::create_dir_all(&dir).is_err() {
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!(
+            "site-converge: ctdb switch overlap marker NOT set for app {} (cannot create {}: {e}; fencing stays armed)",
+            plan.name,
+            dir.display()
+        );
         return;
     }
     let now = std::time::SystemTime::now()
@@ -405,16 +423,32 @@ pub(crate) fn mark_ctdb_switch_active(plan: &AppPlan) {
         .unwrap_or(0);
     let target = dir.join("switch_active");
     let tmp = dir.join(format!(".switch_active.{}", std::process::id()));
-    if std::fs::write(&tmp, format!("{now}\n")).is_ok() {
-        let _ = std::fs::rename(&tmp, &target);
+    if let Err(e) = std::fs::write(&tmp, format!("{now} {old_ip} {new_ip}\n")) {
         eprintln!(
-            "site-converge: ctdb switch overlap marker set for app {} (fence suppression, 15min bound)",
-            plan.name
+            "site-converge: ctdb switch overlap marker NOT set for app {} (write {} failed: {e}; fencing stays armed)",
+            plan.name,
+            tmp.display()
         );
+        return;
     }
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!(
+            "site-converge: ctdb switch overlap marker NOT set for app {} (publish {} failed: {e}; fencing stays armed)",
+            plan.name,
+            target.display()
+        );
+        return;
+    }
+    eprintln!(
+        "site-converge: ctdb switch overlap marker set for app {} (generations {old_ip}/{new_ip}, fence suppression, 15min bound)",
+        plan.name
+    );
 }
 
-/// Clear the overlap marker; best-effort, never fails.
+/// Clear the overlap marker; best-effort, never fails — but a failed
+/// removal is loud, since the leftover marker keeps suppressing the
+/// fence until its bound expires.
 pub(crate) fn clear_ctdb_switch_active(plan: &AppPlan) {
     if plan
         .contract
@@ -427,7 +461,18 @@ pub(crate) fn clear_ctdb_switch_active(plan: &AppPlan) {
     let Some(Value::String(state)) = plan.params.get("state_host_path") else {
         return;
     };
-    let _ = std::fs::remove_file(Path::new(state).join("ctdb").join("switch_active"));
+    let target = Path::new(state).join("ctdb").join("switch_active");
+    match std::fs::remove_file(&target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            eprintln!(
+                "site-converge: ctdb switch overlap marker NOT cleared for app {} (remove {} failed: {e}; suppression lingers until its 15min bound)",
+                plan.name,
+                target.display()
+            );
+        }
+    }
 }
 
 pub(crate) fn restore_ctdb_old_peers(plans: &[AppPlan], old_units: &BTreeMap<String, OldUnit>) {

@@ -466,8 +466,11 @@ pub fn start_enabled_apps(
             if peers.len() >= 2 {
                 // Overlap window: both daemons run, so neither side's
                 // lock-loss fence may mistake the joining peer for a dead
-                // cluster (a fenced generation can never be joined).
-                mark_ctdb_switch_active(plan);
+                // cluster (a fenced generation can never be joined). The
+                // marker is bound to these generations (old first, new
+                // last) so a leftover marker cannot suppress fencing for
+                // an unrelated generation.
+                mark_ctdb_switch_active(plan, &peers);
             }
             // CTDB join ordering: boot the new ctdbd only after the old
             // daemon has settled on the two-generation node list. A new

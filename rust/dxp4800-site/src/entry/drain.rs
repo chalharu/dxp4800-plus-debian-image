@@ -413,7 +413,18 @@ pub fn ctdb_status_solo_healthy(output: &str) -> bool {
     // `ctdb_status_healthy` (not just the peer check) so an unhealthy
     // sole survivor itself — e.g. a BANNED (THIS NODE) line — never
     // reads as proven solo.
-    ctdb_status_healthy(output)
+    if !ctdb_status_healthy(output) {
+        return false;
+    }
+    // Recovery must have completed: a lone ACTIVE node still merging
+    // (RECOVERY, not NORMAL) is not a proven solo survivor. Clearing the
+    // overlap marker on a merging node re-arms the lock-loss fence
+    // mid-merge and suicides the last generation standing.
+    output.lines().any(|line| {
+        line.trim()
+            .strip_prefix("Recovery mode:")
+            .is_some_and(|rest| rest.split_whitespace().next() == Some("NORMAL"))
+    })
 }
 
 /// Active node count from a `ctdb status` "Number of nodes" field:
