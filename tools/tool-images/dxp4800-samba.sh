@@ -892,14 +892,16 @@ fence_local_samba_writes() {
 # fencing while the marker is fresh (15min bound: a crashed switch
 # cannot suppress fencing forever; afterwards fencing resumes loudly).
 ctdb_switch_overlap() {
-    local marker="${CTDB_BASE}/switch_active" now mtime age
+    local marker="${CTDB_BASE}/switch_active" now start age content
     [[ -f "${marker}" ]] || return 1
+    # Content (switch start epoch, written by the lifecycle) decides,
+    # not mtime: a touched or garbage marker must not suppress fencing.
+    content="$(cat "${marker}" 2>/dev/null || echo)"
+    [[ "${content}" =~ ^[0-9]+$ ]] || return 1
+    start="${content}"
     now="$(date +%s 2>/dev/null || echo 0)"
-    mtime="$(stat -c %Y "${marker}" 2>/dev/null || echo 0)"
-    if [[ ! "${now}" =~ ^[0-9]+$ || ! "${mtime}" =~ ^[0-9]+$ ]]; then
-        return 1
-    fi
-    age=$((now - mtime))
+    [[ "${now}" =~ ^[0-9]+$ ]] || return 1
+    age=$((now - start))
     [[ "${age}" -ge 0 && "${age}" -lt 900 ]]
 }
 
@@ -1239,9 +1241,13 @@ PKILL_EOF
     if ! CTDB_BASE="${base}/ctdb" ctdb_switch_overlap; then
         die "smoke: fresh overlap marker must suppress the fence"
     fi
-    touch -d '30 minutes ago' "${base}/ctdb/switch_active"
+    date -d '30 minutes ago' +%s >"${base}/ctdb/switch_active"
     if CTDB_BASE="${base}/ctdb" ctdb_switch_overlap; then
         die "smoke: stale overlap marker must not suppress the fence"
+    fi
+    printf 'not-a-switch\n' >"${base}/ctdb/switch_active"
+    if CTDB_BASE="${base}/ctdb" ctdb_switch_overlap; then
+        die "smoke: garbage overlap marker must not suppress the fence"
     fi
     log "smoke: CTDB PNN order/state separation/node-count/fence/overlap fixture OK"
 
