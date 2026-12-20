@@ -4149,6 +4149,8 @@ check_grep tools/tool-images/dxp4800-samba.sh 'smoke_ctdb_contract_checks' "Samb
 check_grep tools/tool-images/dxp4800-samba.sh 'differs from /etc/ctdb/nodes' "CTDB node-count mismatch fixture exercises loud rejection"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'want_nodes' "CTDB contract probe checks expected node count"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'deleted_nodes' "CTDB contract probe subtracts deleted nodes from the status count"
+# Pattern intentionally matches a literal ${variable} in shell source.
+# shellcheck disable=SC2016
 check_grep tools/tool-images/samba-converge-switch.sh 'total - \${deleted' "solo health gate subtracts deleted nodes from the status count"
 check_grep rust/dxp4800-site/tests/alpha16.rs 'ctdb_status_solo_healthy_accepts_commented_out_shrink' "solo health accepts comment-out shrink E2E test present"
 check_grep rust/dxp4800-site/tests/converge.rs 'candidate_staging_failure_is_loud_no_success_receipt_and_guard_restore_spawn_is_loud' "sixth-review finding 1 negative/E2E test present"
