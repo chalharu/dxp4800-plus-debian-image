@@ -1747,12 +1747,15 @@ _known_retry_cnames="${old_ldap_c} ${old_heimdal_c} ${old_samba_c} ${new_ldap_c}
       echo "--- shared peers:"; cat /mnt/tank/appdata/samba/ctdb/peers 2>&1 || true;
       echo "--- survivor ${gen3_samba_c} nodes:"; "${REAL_PODMAN}" exec "${gen3_samba_c}" cat /etc/ctdb/nodes 2>&1 || true;
       echo "--- survivor ${gen3_samba_c} ctdb status:"; "${REAL_PODMAN}" exec "${gen3_samba_c}" ctdb status 2>&1 || true;
-      _psnames="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true)";
+      _psnames="$("${REAL_PODMAN}" ps -a --format '{{.Names}}|{{.Status}}' 2>/dev/null || true)";
       # shellcheck disable=SC2086 # intentional word-splitting over ps names
-      for _c in ${_psnames}; do
+      for _cn in ${_psnames}; do
+        _c="${_cn%%|*}";
         case " ${_known_retry_cnames} " in *" ${_c} "*) continue ;; esac
+        echo "--- newcomer ${_c} ps: ${_cn#*|} ";
         echo "--- newcomer ${_c} nodes:"; "${REAL_PODMAN}" exec "${_c}" cat /etc/ctdb/nodes 2>&1 || true;
-        echo "--- newcomer ${_c} log tail:"; "${REAL_PODMAN}" logs --tail 15 "${_c}" 2>&1 || true;
+        echo "--- newcomer ${_c} state:"; "${REAL_PODMAN}" inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} err={{.State.Error}}' "${_c}" 2>&1 || true;
+        echo "--- newcomer ${_c} log tail:"; "${REAL_PODMAN}" logs --tail 50 "${_c}" 2>&1 || true;
       done; } >>"${WORK}/pnn-overlap-retry.log" 2>&1 || true
     sleep 2
   done ) & _pnn_pid=$!
@@ -1762,8 +1765,9 @@ if ! run_converge gen5retry; then
     wait "${_pnn_pid}" 2>/dev/null || true
     dump_switch_debug gen5retry
     if [[ -f "${WORK}/pnn-overlap-retry.log" ]]; then
-        log "--- retry overlap sampler: newcomer log tails (crash-loop evidence) ---"
-        grep -A16 "newcomer .* log tail" "${WORK}/pnn-overlap-retry.log" 2>/dev/null | tail -60 || true
+        log "--- retry overlap sampler: newcomer states and log tails (crash-loop evidence) ---"
+        grep -E "newcomer .* (ps|state):" "${WORK}/pnn-overlap-retry.log" 2>/dev/null | tail -20 || true
+        grep -A55 "newcomer .* log tail" "${WORK}/pnn-overlap-retry.log" 2>/dev/null | tail -60 || true
         log "--- retry overlap sampler: last sample ---"
         tail -40 "${WORK}/pnn-overlap-retry.log" 2>/dev/null || true
     fi
