@@ -4155,7 +4155,10 @@ check_grep tools/tool-images/dxp4800-samba.sh 'expected_nodes.*grep -c' "CTDB ex
 check_grep tools/tool-images/samba-converge-switch.sh 'grep -v "\^#" /etc/ctdb/nodes' "solo health gate compares active nodes ignoring removed-peer comments"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'want_nodes.*grep -c' "CTDB contract probe counts active nodes ignoring removed-peer comments"
 check_grep tools/tool-images/dxp4800-samba.sh 'smoke_ctdb_contract_checks' "Samba smoke runs CTDB PNN/state/node-count/fence script fixture"
-check_grep tools/tool-images/dxp4800-samba.sh 'differs from /etc/ctdb/nodes' "CTDB node-count mismatch fixture exercises loud rejection"
+check_grep tools/tool-images/dxp4800-samba.sh 'differ from /etc/ctdb/nodes' "CTDB node-count mismatch fixture exercises loud rejection"
+check_grep tools/tool-images/dxp4800-samba.sh 'active nodes.*differ from /etc/ctdb/nodes active lines' "CTDB startup gate verifies the live set against active nodes-file lines"
+check_grep tools/tool-images/dxp4800-samba.sh 'including 1 deleted nodes' "CTDB tombstone second-switch startup fixture present"
+check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'ctdb_old_settled_output' "CTDB join gate compares the active node count, not a count substring"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'want_nodes' "CTDB contract probe checks expected node count"
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'deleted_nodes' "CTDB contract probe subtracts deleted nodes from the status count"
 # Pattern intentionally matches a literal ${variable} in shell source.

@@ -908,15 +908,29 @@ start_ctdbd() {
     log "CTDB AllowMixedVersions=1 + allow unsafe cluster upgrade read back (${mixed})"
     st="$(timeout -k 5 10 ctdb status 2>&1)" || die "ctdb status failed: ${st}"
     grep -q '^Number of nodes:' <<<"${st}" || die "ctdb status lacks node count: ${st}"
-    local got_nodes expected_nodes
-    got_nodes="$(awk -F: '/^Number of nodes:/{gsub(/[[:space:]]/,"",$2); print $2; exit}' <<<"${st}")"
-    expected_nodes="$(grep -c '^[^#]' /etc/ctdb/nodes)"
+    # ctdbd counts `# ip` tombstone slots as deleted nodes (observed:
+    # `Number of nodes:3 (including 1 deleted nodes)` for a two-active
+    # nodes file), so the slot total — every non-blank nodes-file line —
+    # is compared against the leading status count, and the live set
+    # (`Size:`) against the active (non-comment) lines. Comparing the
+    # active lines against the raw count bricks every second switch.
+    # Writers (desired_ctdb_nodes, merge_ctdb_nodes, Rust merge_ctdb_peers)
+    # emit col-0 `# ip`/`ip` lines with no blanks, so `^[^#[:space:]]`
+    # is exactly the active set.
+    local got_nodes expected_nodes got_active expected_active
+    got_nodes="$(sed -nE 's/^Number of nodes:[[:space:]]*([0-9]+).*/\1/p' <<<"${st}" | head -n 1)"
+    expected_nodes="$(grep -c '[^[:space:]]' /etc/ctdb/nodes)"
     [[ "${got_nodes}" =~ ^[0-9]+$ && "${got_nodes}" -eq "${expected_nodes}" ]] \
-        || die "ctdb status node count (${got_nodes:-missing}) differs from /etc/ctdb/nodes (${expected_nodes}); refusing partial cluster view: ${st}"
+        || die "ctdb status node slots (${got_nodes:-missing}) differ from /etc/ctdb/nodes lines (${expected_nodes}); refusing partial cluster view: ${st}"
+    got_active="$(sed -nE 's/^Size:[[:space:]]*([0-9]+).*/\1/p' <<<"${st}" | head -n 1)"
+    expected_active="$(grep -c '^[^#[:space:]]' /etc/ctdb/nodes)"
+    grep -q '^Size:' <<<"${st}" || die "ctdb status lacks Size (cannot verify the live set): ${st}"
+    [[ "${got_active}" =~ ^[0-9]+$ && "${got_active}" -eq "${expected_active}" ]] \
+        || die "ctdb status active nodes (${got_active:-missing}) differ from /etc/ctdb/nodes active lines (${expected_active}); refusing partial cluster view: ${st}"
     # Before smbd starts the Samba event script may legitimately report
     # UNHEALTHY; the convergence probe and the background monitor require
     # healthy status once the service is running.
-    log "ctdbd started (nodes=${expected_nodes}: ${CTDB_NODES[*]})"
+    log "ctdbd started (slots=${expected_nodes} active=${expected_active}: ${CTDB_NODES[*]})"
 }
 
 # Monitor cluster lock health. On lock loss/unhealthy status, fence BOTH
@@ -1257,7 +1271,10 @@ smoke_ctdb_contract_checks() { # $1 = tmp dir
     grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' "${SMB_CONF}" \
         || die "smoke: production smb.conf lacks allow unsafe cluster upgrade = true"
 
-    # 3) Expected node count mismatch is loud; matching count succeeds.
+    # 3) Node slot/active mismatch is loud; matching counts succeed.
+    # ctdbd counts `# ip` tombstones as deleted slots, so the gate
+    # compares slots (Number of nodes leading count vs every nodes-file
+    # line) and the live set (Size vs active lines) separately.
     printf '10.89.200.20\n10.89.200.21\n' >/etc/ctdb/nodes
     fakebin="${tmp}/fake-ctdb-bin"
     mkdir -p "${fakebin}"
@@ -1272,30 +1289,53 @@ CTDBD_EOF
     cat >"${fakebin}/ctdb" <<'CTDB_EOF'
 #!/usr/bin/env bash
 case "${1:-}" in
-    status) printf 'Number of nodes:%s\n' "${FAKE_CTDB_NODES:-1}" ;;
+    status) printf 'Number of nodes:%s\nSize:%s\nRecovery mode:NORMAL (0)\n' "${FAKE_CTDB_NODES:-1}" "${FAKE_CTDB_SIZE:-1}" ;;
     getvar) printf 'AllowMixedVersions = 1\n' ;;
     setvar) exit 0 ;;
     *) exit 1 ;;
 esac
 CTDB_EOF
     chmod 0755 "${fakebin}/pgrep" "${fakebin}/ctdbd" "${fakebin}/ctdb"
-    if ( PATH="${fakebin}:${PATH}" FAKE_CTDB_NODES=1 \
+    if ( PATH="${fakebin}:${PATH}" FAKE_CTDB_NODES=1 FAKE_CTDB_SIZE=1 \
         CTDB_GEN_ID="10.89.200.20" CTDB_GEN_DIR="${tmp}/ctdb-mismatch" \
         CTDB_SELF_IP="10.89.200.20" start_ctdbd ) \
         >"${tmp}/ctdb-mismatch.out" 2>&1; then
-        die "smoke: start_ctdbd accepted ctdb status node count != /etc/ctdb/nodes"
+        die "smoke: start_ctdbd accepted ctdb status node slots != /etc/ctdb/nodes"
     fi
-    grep -q 'differs from /etc/ctdb/nodes' "${tmp}/ctdb-mismatch.out" \
-        || { cat "${tmp}/ctdb-mismatch.out" >&2; die "smoke: node-count mismatch failed for the wrong reason"; }
-    if ! ( PATH="${fakebin}:${PATH}" FAKE_CTDB_NODES=2 \
+    grep -q 'differ from /etc/ctdb/nodes' "${tmp}/ctdb-mismatch.out" \
+        || { cat "${tmp}/ctdb-mismatch.out" >&2; die "smoke: node-slot mismatch failed for the wrong reason"; }
+    if ! ( PATH="${fakebin}:${PATH}" FAKE_CTDB_NODES=2 FAKE_CTDB_SIZE=2 \
         CTDB_GEN_ID="10.89.200.20" CTDB_GEN_DIR="${tmp}/ctdb-match" \
         CTDB_SELF_IP="10.89.200.20" start_ctdbd ) \
         >"${tmp}/ctdb-match.out" 2>&1; then
         cat "${tmp}/ctdb-match.out" >&2
-        die "smoke: start_ctdbd rejected matching ctdb status node count"
+        die "smoke: start_ctdbd rejected matching ctdb status node slots"
     fi
-    grep -q 'ctdbd started (nodes=2:' "${tmp}/ctdb-match.out" \
-        || { cat "${tmp}/ctdb-match.out" >&2; die "smoke: matching node-count start lacked readback log"; }
+    grep -q 'ctdbd started (slots=2 active=2:' "${tmp}/ctdb-match.out" \
+        || { cat "${tmp}/ctdb-match.out" >&2; die "smoke: matching node-slot start lacked readback log"; }
+    # 3b) Tombstone file from a second switch: the `# ip` line is a
+    # deleted slot (real gen3 status shape), so slots=3/active=2 must
+    # start. The pre-tombstone gate died here and bricked the switch.
+    printf '# 10.89.200.19\n10.89.200.20\n10.89.200.21\n' >/etc/ctdb/nodes
+    if ! ( PATH="${fakebin}:${PATH}" FAKE_CTDB_NODES='3 (including 1 deleted nodes)' FAKE_CTDB_SIZE=2 \
+        CTDB_GEN_ID="10.89.200.21" CTDB_GEN_DIR="${tmp}/ctdb-tombstone" \
+        CTDB_SELF_IP="10.89.200.21" start_ctdbd ) \
+        >"${tmp}/ctdb-tombstone.out" 2>&1; then
+        cat "${tmp}/ctdb-tombstone.out" >&2
+        die "smoke: start_ctdbd rejected tombstone node slots (second-switch shape)"
+    fi
+    grep -q 'ctdbd started (slots=3 active=2:' "${tmp}/ctdb-tombstone.out" \
+        || { cat "${tmp}/ctdb-tombstone.out" >&2; die "smoke: tombstone start lacked readback log"; }
+    # 3c) Live set smaller than the file's active lines is loud (a peer
+    # the file declares is missing from the daemon's view).
+    if ( PATH="${fakebin}:${PATH}" FAKE_CTDB_NODES='3 (including 1 deleted nodes)' FAKE_CTDB_SIZE=1 \
+        CTDB_GEN_ID="10.89.200.21" CTDB_GEN_DIR="${tmp}/ctdb-partial" \
+        CTDB_SELF_IP="10.89.200.21" start_ctdbd ) \
+        >"${tmp}/ctdb-partial.out" 2>&1; then
+        die "smoke: start_ctdbd accepted a partial live set (Size < active lines)"
+    fi
+    grep -q 'active nodes.*differ from /etc/ctdb/nodes active lines' "${tmp}/ctdb-partial.out" \
+        || { cat "${tmp}/ctdb-partial.out" >&2; die "smoke: partial live set failed for the wrong reason"; }
 
     # 4) Fence stops the periodic passdb sync loop and sets the fence flag.
     fakebin="${tmp}/fake-fence-bin"

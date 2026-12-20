@@ -429,7 +429,10 @@ pub fn ctdb_status_solo_healthy(output: &str) -> bool {
 
 /// Active node count from a `ctdb status` "Number of nodes" field:
 /// "1", or "2 (including 1 deleted nodes)" after a comment-out shrink.
-fn ctdb_active_node_count(field: &str) -> Option<u64> {
+/// Shared with the lifecycle join gate: both must derive the same active
+/// count from the same status line or the old/new generations disagree
+/// about the cluster size once tombstones exist.
+pub(crate) fn ctdb_active_node_count(field: &str) -> Option<u64> {
     let total: u64 = field.split_whitespace().next()?.parse().ok()?;
     let mut words = field.split_whitespace();
     let mut deleted = 0u64;

@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod drain;
-pub(crate) use drain::default_drain_detect;
+pub(crate) use drain::{ctdb_active_node_count, default_drain_detect};
 pub use drain::{
     ctdb_lock_steps, ctdb_status_healthy, ctdb_status_lists_peer, ctdb_status_solo_healthy,
     ctdb_steps, ctdb_unhealthy_peer_ips, drain_overrun_steps, drain_steps, resolve_drain_policy,

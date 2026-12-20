@@ -500,12 +500,13 @@ implemented surfaces and the acceptance/rollout boundaries.
   both explicit opt-ins (`AllowMixedVersions=1` in
   `/etc/ctdb/ctdb.tunables` and `allow unsafe cluster upgrade = true` in
   the generated `smb.conf` `[global]` section), starts `ctdbd`, reads
-  back both and `ctdb getvar AllowMixedVersions` == 1, verifies `ctdb
-  status` active node count
-  equals the uncommented `/etc/ctdb/nodes` entries (shrink keeps removed
-  peers as `#`-comments because `reloadnodes` forbids deleting lines;
-  `ctdb` reports them as `N (including M deleted nodes)`), and watches
-  the shared peers file to `ctdb
+  back both and `ctdb getvar AllowMixedVersions` == 1, verifies the
+  `ctdb status` slot total (leading `Number of nodes` count, which
+  counts `#`-tombstones as deleted slots: `N (including M deleted
+  nodes)`) equals every `/etc/ctdb/nodes` line and the live set
+  (`Size:`) equals the active (non-comment) lines — shrink keeps
+  removed peers as `#`-comments because `reloadnodes` forbids
+  deleting lines — and watches the shared peers file to `ctdb
   reloadnodes`. The probe requires nodes/socket/tunables/config/`ctdb
   status` healthy with the expected node count (all abnormal states
   INCLUDING `INACTIVE`, `BANNED`, `STOPPED` fail) plus `kinit` and a
@@ -918,9 +919,16 @@ Key boundaries kept honest:
   newcomer derives PNNs from comment slots, and the switch E2E runs a
   second consecutive switch (gen2->gen3) with an overlap sampler
   proving survivor/newcomer PNN-slot agreement plus the tombstone chain
-  and SMB readbacks. Tests: `merge_ctdb_peers*`,
+  and SMB readbacks. Measured 2026-12-20: a fresh `ctdbd` counts the
+  `# ip` line as a deleted slot (`Number of nodes:3 (including 1
+  deleted nodes)`, self at PNN2), so the startup gate compares slots
+  (leading count vs every nodes-file line) and the live set (`Size:`
+  vs active lines), and the Rust join gate compares the active count
+  (total minus deleted) instead of a count substring. Tests:
+  `merge_ctdb_peers*`,
   `ctdb_two_generation_peers_file_switches_and_prunes`,
-  `samba-converge-switch.sh` gen3 phase.
+  `join_gate_accepts_tombstone_suffixed_count` (+4 join-gate vectors),
+  samba smoke 3/3b/3c, `samba-converge-switch.sh` gen3 phase.
 - Finding 2 (rollback retention depended on the marker alone): link/root
   removal, the guard disarm, and the post-lifecycle production restore
   now consult candidate-unit liveness (`is-active`), never marker
