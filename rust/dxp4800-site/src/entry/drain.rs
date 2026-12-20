@@ -370,9 +370,12 @@ pub fn ctdb_unhealthy_peer_ips(output: &str, self_ip: &str) -> Vec<String> {
     if has_count { peers } else { Vec::new() }
 }
 
-/// Solo health after the old generation stops: exactly one node and no
-/// unhealthy flags. The overlap marker must only be cleared once the
-/// survivor proves this; clearing it earlier re-arms the lock-loss fence
+/// Solo health after the old generation stops: exactly one ACTIVE node
+/// and no unhealthy flags. A shrunk cluster keeps removed peers as
+/// commented lines and ctdb reports them as "N (including M deleted
+/// nodes)" instead of renumbering, so the active count (N - M) is what
+/// must be 1. The overlap marker must only be cleared once the survivor
+/// proves this; clearing it earlier re-arms the lock-loss fence
 /// while the survivor still lists the stopped peer as DISCONNECTED,
 /// and the fence suicides the last generation standing.
 pub fn ctdb_status_solo_healthy(output: &str) -> bool {
@@ -383,10 +386,28 @@ pub fn ctdb_status_solo_healthy(output: &str) -> bool {
             nodes = Some(rest.trim());
         }
     }
-    if nodes != Some("1") {
+    if ctdb_active_node_count(nodes.unwrap_or("")) != Some(1) {
         return false;
     }
-    ctdb_unhealthy_peer_ips(output, "").is_empty()
+    // `ctdb_status_healthy` (not just the peer check) so an unhealthy
+    // sole survivor itself — e.g. a BANNED (THIS NODE) line — never
+    // reads as proven solo.
+    ctdb_status_healthy(output)
+}
+
+/// Active node count from a `ctdb status` "Number of nodes" field:
+/// "1", or "2 (including 1 deleted nodes)" after a comment-out shrink.
+fn ctdb_active_node_count(field: &str) -> Option<u64> {
+    let total: u64 = field.split_whitespace().next()?.parse().ok()?;
+    let mut words = field.split_whitespace();
+    let mut deleted = 0u64;
+    while let Some(word) = words.next() {
+        if word.trim_matches(|c| c == '(' || c == ')') == "including" {
+            deleted = words.next()?.parse().ok()?;
+            break;
+        }
+    }
+    total.checked_sub(deleted)
 }
 
 /// Parse `ctdb status` readback: healthy only when a node count is

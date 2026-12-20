@@ -404,6 +404,24 @@ fn ctdb_status_solo_healthy_requires_single_node_no_flags() {
 }
 
 #[test]
+fn ctdb_status_solo_healthy_accepts_commented_out_shrink() {
+    // After the old generation stops the survivor keeps the removed peer
+    // as a commented line; ctdb reports "2 (including 1 deleted nodes)"
+    // with only the survivor listed. That is proven solo.
+    assert!(ctdb_status_solo_healthy(
+        "Number of nodes:2 (including 1 deleted nodes)\npnn:1 10.89.75.30 OK (THIS NODE)\nRecovery mode:NORMAL (0)\nLeader:1\nSize:1\n"
+    ));
+    // An unhealthy sole survivor is still not solo.
+    assert!(!ctdb_status_solo_healthy(
+        "Number of nodes:2 (including 1 deleted nodes)\npnn:1 10.89.75.30 DISCONNECTED|UNHEALTHY|INACTIVE\nRecovery mode:NORMAL (0)\nLeader:1\nSize:1\n"
+    ));
+    // Two active nodes are not solo even with a deletion recorded.
+    assert!(!ctdb_status_solo_healthy(
+        "Number of nodes:3 (including 1 deleted nodes)\npnn:1 10.89.75.30 OK (THIS NODE)\npnn:2 10.89.75.31 OK\nRecovery mode:NORMAL (0)\nLeader:1\nSize:2\n"
+    ));
+}
+
+#[test]
 fn discovery_advertisements_point_at_current_entry_vip() {
     unsafe { std::env::set_var("DXP4800_ALLOW_ENV", "1") };
     let data = json!({

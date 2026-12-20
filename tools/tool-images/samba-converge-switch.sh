@@ -762,15 +762,22 @@ container_ip() {
 }
 
 wait_new_ctdb_healthy() { # $1 samba container, $2 surviving IP
-    local c="$1" want_ip="$2" nodes st
+    local c="$1" want_ip="$2" nodes st total deleted active
     for _try in $(seq 1 90); do
         # Active nodes only: shrink keeps removed peers as '#'-comments
         # (ctdb reloadnodes forbids deleting lines), so compare the
-        # uncommented set against the survivor.
+        # uncommented set against the survivor. A shrunk cluster reports
+        # "N (including M deleted nodes)"; solo means N-M == 1.
         nodes="$("${REAL_PODMAN}" exec "${c}" sh -c 'grep -v "^#" /etc/ctdb/nodes 2>/dev/null' || true)"
         st="$("${REAL_PODMAN}" exec "${c}" sh -c 'ctdb status 2>&1' 2>/dev/null || true)"
+        total="$(grep -o '^Number of nodes:[[:space:]]*[0-9][0-9]*' <<<"${st}" | grep -o '[0-9][0-9]*$' || true)"
+        deleted="$(grep -o 'including [0-9][0-9]*' <<<"${st}" | grep -o '[0-9][0-9]*$' || true)"
+        active=""
+        if [[ "${total}" =~ ^[0-9]+$ ]]; then
+            active="$(( total - ${deleted:-0} ))"
+        fi
         if [[ "${nodes}" == "${want_ip}" ]] \
-            && grep -Eq '^Number of nodes:[[:space:]]*1$' <<<"${st}" \
+            && [[ "${active}" == "1" ]] \
             && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${st}"; then
             return 0
         fi

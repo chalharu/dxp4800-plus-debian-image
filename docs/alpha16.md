@@ -501,8 +501,11 @@ implemented surfaces and the acceptance/rollout boundaries.
   `/etc/ctdb/ctdb.tunables` and `allow unsafe cluster upgrade = true` in
   the generated `smb.conf` `[global]` section), starts `ctdbd`, reads
   back both and `ctdb getvar AllowMixedVersions` == 1, verifies `ctdb
-  status` node count
-  equals `/etc/ctdb/nodes`, and watches the shared peers file to `ctdb
+  status` active node count
+  equals the uncommented `/etc/ctdb/nodes` entries (shrink keeps removed
+  peers as `#`-comments because `reloadnodes` forbids deleting lines;
+  `ctdb` reports them as `N (including M deleted nodes)`), and watches
+  the shared peers file to `ctdb
   reloadnodes`. The probe requires nodes/socket/tunables/config/`ctdb
   status` healthy with the expected node count (all abnormal states
   INCLUDING `INACTIVE`, `BANNED`, `STOPPED` fail) plus `kinit` and a

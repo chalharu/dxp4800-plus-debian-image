@@ -289,7 +289,11 @@ entry:
       { echo unsafe-upgrade-flag-missing >&2; exit 1; };
       st="$(ctdb status 2>&1)" || { echo "ctdb-status-failed: $st" >&2; exit 1; };
       printf '%s\n' "$st" | grep -q '^Number of nodes:' || { echo "ctdb-no-node-count: $st" >&2; exit 1; };
-      got_nodes="$(printf '%s\n' "$st" | awk -F: '/^Number of nodes:/{gsub(/[[:space:]]/,"",$2); print $2; exit}')";
+      total_nodes="$(printf '%s\n' "$st" | grep -o '^Number of nodes:[[:space:]]*[0-9][0-9]*' |
+      grep -o '[0-9][0-9]*$' || true)";
+      deleted_nodes="$(printf '%s\n' "$st" | grep -o 'including [0-9][0-9]*' | grep -o '[0-9][0-9]*$' || true)";
+      deleted_nodes="${deleted_nodes:-0}";
+      got_nodes=""; case "${total_nodes}" in ''|*[!0-9]*) ;; *) got_nodes="$(( total_nodes - deleted_nodes ))";; esac;
       want_nodes="$(grep -c '^[^#]' /etc/ctdb/nodes)";
       test -n "$got_nodes" && test "$got_nodes" -eq "$want_nodes" ||
       { echo "ctdb-node-count-mismatch: got=${got_nodes} want=${want_nodes}: $st" >&2; exit 1; };
