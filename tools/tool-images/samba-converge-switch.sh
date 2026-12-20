@@ -1761,6 +1761,12 @@ if ! run_converge gen5retry; then
     kill "${_pnn_pid}" 2>/dev/null || true
     wait "${_pnn_pid}" 2>/dev/null || true
     dump_switch_debug gen5retry
+    if [[ -f "${WORK}/pnn-overlap-retry.log" ]]; then
+        log "--- retry overlap sampler: newcomer log tails (crash-loop evidence) ---"
+        grep -A16 "newcomer .* log tail" "${WORK}/pnn-overlap-retry.log" 2>/dev/null | tail -60 || true
+        log "--- retry overlap sampler: last sample ---"
+        tail -40 "${WORK}/pnn-overlap-retry.log" 2>/dev/null || true
+    fi
     die "retry switch converge failed"
 fi
 kill "${_pnn_pid}" 2>/dev/null || true
