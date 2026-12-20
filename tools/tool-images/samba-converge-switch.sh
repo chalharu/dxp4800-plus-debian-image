@@ -1212,12 +1212,14 @@ PY
 # Real nftables production table must now target the new generation IPs.
 NFT_TABLE="$("${NFT_BIN}" list table inet dxp4800_entry 2>&1)" \
     || die "nft table inet dxp4800_entry missing after switch"
+# Live `nft list` prints the family-qualified form (`dnat ip to ...`)
+# while the renderer writes `dnat to ...`; match both spellings.
 for _ip in "${new_ldap_ip}" "${new_heimdal_ip}" "${new_samba_ip}"; do
-    grep -q "dnat to ${_ip}:" <<<"${NFT_TABLE}" \
-        || die "nft production table lacks DNAT to new generation IP ${_ip}"
+    grep -Eq "dnat( ip6?)? to ${_ip}:" <<<"${NFT_TABLE}" \
+        || die "nft production table lacks DNAT to new generation IP ${_ip} (dnat lines: $(grep -o 'dnat.*' <<<"${NFT_TABLE}" | tr '\n' ';'))"
 done
 for _ip in "${old_ldap_ip}" "${old_heimdal_ip}" "${old_samba_ip}"; do
-    if grep -q "dnat to ${_ip}:" <<<"${NFT_TABLE}"; then
+    if grep -Eq "dnat( ip6?)? to ${_ip}:" <<<"${NFT_TABLE}"; then
         die "nft production table still targets stopped old generation IP ${_ip}"
     fi
 done

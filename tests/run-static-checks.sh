@@ -4123,6 +4123,7 @@ check_grep tools/tool-images/samba-converge-switch.sh 'ldapwhoami' "real-image s
 # shellcheck disable=SC2016
 check_grep tools/tool-images/samba-converge-switch.sh 'smbclient -k --use-krb5-ccache=.*-I "\$lan_ip"' "real-image switch SMB readback uses real LAN DNAT entry"
 check_grep tools/tool-images/samba-converge-switch.sh 'list table inet dxp4800_entry' "real-image switch reads back live nftables production table"
+check_grep tools/tool-images/samba-converge-switch.sh 'dnat( ip6?)? to' "nft readback matches both dnat spellings (renderer vs live list)"
 check_grep tools/tool-images/samba-converge-switch.sh 'gen2-meta.env' "real-image switch predicts collision-free gen2 instance/IP before switch"
 check_grep tools/build-tool-images.sh 'samba-converge-switch.sh' "Samba smoke delegates switch proof to converge path"
 check_grep tools/tool-images/dxp4800-samba.sh 'AllowMixedVersions=1' "CTDB explicit AllowMixedVersions opt-in"
