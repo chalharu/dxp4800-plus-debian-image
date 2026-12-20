@@ -1,0 +1,336 @@
+//! Transition-candidate staging, restore and promotion (split from converge::base).
+
+use super::*;
+
+pub(crate) fn stopped_units_for_names(
+    old_gen: Option<&Path>,
+    names: &[String],
+) -> Vec<(String, String)> {
+    use std::collections::BTreeSet;
+    let mut out: BTreeSet<(String, String)> = BTreeSet::new();
+    if let Some(gen_dir_old) = old_gen
+        && let Ok(rd) = std::fs::read_dir(gen_dir_old.join("quadlets"))
+    {
+        for ent in rd.flatten() {
+            let Some(fname) = ent.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(stem) = fname
+                .strip_prefix("dxp4800-app-")
+                .and_then(|s| s.strip_suffix(".container"))
+            else {
+                continue;
+            };
+            let matched = names
+                .iter()
+                .filter(|n| {
+                    stem == n.as_str()
+                        || stem
+                            .strip_prefix(n.as_str())
+                            .is_some_and(|rest| rest.starts_with('-'))
+                })
+                .max_by_key(|n| n.len());
+            if let Some(name) = matched {
+                out.insert((name.clone(), format!("dxp4800-app-{stem}.service")));
+            }
+        }
+    }
+    for name in names {
+        if !out.iter().any(|(n, _)| n == name) {
+            out.insert((name.clone(), format!("dxp4800-app-{name}.service")));
+        }
+    }
+    out.into_iter().collect()
+}
+
+pub(crate) fn proc_starttime(pid: u32) -> String {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Candidate runtime root: transition staging lives here (never in the
+/// production /run/dxp4800, /run/systemd or /run/containers/systemd files
+/// until probes pass). Mirrors RUN layout under `dxp4800/...`.
+pub(crate) fn candidate_runtime_root(paths: &Paths, new_gen: &Path) -> PathBuf {
+    let name = new_gen
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("gen");
+    paths.run_dir.join("dxp4800").join("candidate").join(name)
+}
+
+fn rewrite_candidate_quadlet(text: &str, cand: &Path) -> String {
+    let cand_dxp = cand.join("dxp4800");
+    let cand_prefix = cand_dxp.to_string_lossy();
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        };
+        if let Some(rest) = body.strip_prefix("EnvironmentFile=/run/dxp4800/") {
+            out.push_str("EnvironmentFile=");
+            out.push_str(&cand_prefix);
+            out.push('/');
+            out.push_str(rest);
+            out.push_str(nl);
+            continue;
+        }
+        if let Some(rest) = body.strip_prefix("Volume=")
+            && let Some((host, tail)) = rest.split_once(':')
+            && let Some(rel) = host.strip_prefix("/run/dxp4800/")
+        {
+            out.push_str("Volume=");
+            out.push_str(&cand_prefix);
+            out.push('/');
+            out.push_str(rel);
+            out.push(':');
+            out.push_str(tail);
+            out.push_str(nl);
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+pub(crate) fn prepare_transition_candidate(
+    paths: &Paths,
+    new_gen: &Path,
+) -> Result<PathBuf, String> {
+    let cand = candidate_runtime_root(paths, new_gen);
+    // Keep the stage-only runtime files materialized by phase_zero; only
+    // refresh the candidate quadlet directory here.
+    let quad_dir = cand.join("quadlets");
+    let _ = std::fs::remove_dir_all(&quad_dir);
+    std::fs::create_dir_all(&quad_dir)
+        .map_err(|e| format!("candidate runtime stage {} failed: {e}", quad_dir.display()))?;
+    let src_dir = new_gen.join("quadlets");
+    let rd = match std::fs::read_dir(&src_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(cand),
+        Err(e) => {
+            return Err(format!(
+                "new generation quadlets {} unreadable: {e}",
+                src_dir.display()
+            ));
+        }
+    };
+    for ent in rd.flatten() {
+        let path = ent.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".container") {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("candidate quadlet {} unreadable: {e}", path.display()))?;
+            let rewritten = rewrite_candidate_quadlet(&text, &cand);
+            std::fs::write(quad_dir.join(name), rewritten.as_bytes())
+                .map_err(|e| format!("candidate quadlet stage {name} failed: {e}"))?;
+        } else if name.ends_with(".network") {
+            // On an existing deployment the production network definition
+            // is already authoritative; never repoint it before probes. A
+            // first deployment stages the initial network so podman can
+            // create dxp4800-net for the candidate.
+            let prod = paths.run_dir.join("containers/systemd").join(name);
+            if std::fs::symlink_metadata(&prod).is_err() {
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| format!("candidate network {} unreadable: {e}", path.display()))?;
+                std::fs::write(quad_dir.join(name), bytes)
+                    .map_err(|e| format!("candidate network stage {name} failed: {e}"))?;
+            }
+        }
+    }
+    Ok(cand)
+}
+
+pub(crate) fn cleanup_candidate_links(paths: &Paths, cand: &Path) {
+    let dir = paths.run_dir.join("containers/systemd");
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if let Ok(target) = std::fs::read_link(&path)
+                && target.starts_with(cand)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+pub(crate) fn gen_script_executable(gen_script: &str) -> bool {
+    Path::new(gen_script).is_file()
+        && std::process::Command::new("test")
+            .arg("-x")
+            .arg(gen_script)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+}
+
+pub(crate) fn run_restore_early_config(
+    paths: &Paths,
+    receipt: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let out = std::process::Command::new(&paths.early_config)
+        .arg("--materialize-production")
+        .env("DXP4800_GATE_LOG", "/dev/null")
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let msg = format!(
+                "early-config restore after rollback exited {}: {}",
+                o.status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string()),
+                String::from_utf8_lossy(&o.stderr)
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            );
+            let _ = receipt;
+            Err(msg)
+        }
+        Err(e) => {
+            let msg = format!("early-config restore after rollback failed to spawn: {e}");
+            let _ = receipt;
+            Err(msg)
+        }
+    }
+}
+
+pub(crate) fn restore_production_runtime(
+    paths: &Paths,
+    cand: &Path,
+    receipt: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let gen_script = "/usr/lib/systemd/system-generators/dxp4800-site-generator";
+    let mut errs: Vec<String> = Vec::new();
+    cleanup_candidate_links(paths, cand);
+    if let Err(e) = run_restore_early_config(paths, receipt) {
+        errs.push(e);
+    }
+    if gen_script_executable(gen_script) {
+        if let Err(e) = run_cmd(
+            &[gen_script, "/run/systemd/system"],
+            "runtime unit restore",
+            None,
+        ) {
+            errs.push(e);
+        }
+    } else if !allow_env() {
+        errs.push(format!(
+            "runtime unit restore unavailable ({gen_script} missing or not executable)"
+        ));
+    } else {
+        note(
+            receipt,
+            &format!(
+                "runtime unit restore skipped in fixture (no {gen_script}; production fails loud)"
+            ),
+        );
+    }
+    if let Err(e) = run_cmd(
+        &[&paths.systemctl, "daemon-reload"],
+        "daemon-reload restore",
+        None,
+    ) {
+        errs.push(e);
+    }
+    cleanup_candidate_links(paths, cand);
+    if let Err(e) = std::fs::remove_dir_all(cand)
+        && !allow_env()
+    {
+        errs.push(format!(
+            "candidate runtime stage {} cleanup failed: {e}",
+            cand.display()
+        ));
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+pub(crate) fn promote_production_runtime(
+    paths: &Paths,
+    cand: &Path,
+    gen_script: &str,
+    gen_changed: bool,
+    receipt: &mut Map<String, Value>,
+) -> Result<(), String> {
+    // Remove candidate-only symlinks first, then materialize production
+    // /run from the new `current` and link/prune production units. A
+    // failure here is loud (never a silent green over an inconsistent
+    // runtime surface).
+    cleanup_candidate_links(paths, cand);
+    match std::process::Command::new(&paths.early_config)
+        .arg("--materialize-production")
+        .env("DXP4800_GATE_LOG", "/dev/null")
+        .output()
+    {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            let msg = format!(
+                "production early-config promotion exited {}: {}",
+                o.status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string()),
+                String::from_utf8_lossy(&o.stderr)
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            );
+            if allow_env() {
+                note(receipt, &msg);
+            } else {
+                return Err(msg);
+            }
+        }
+        Err(e) => {
+            let msg = format!("production early-config promotion failed to spawn: {e}");
+            if allow_env() {
+                note(receipt, &msg);
+            } else {
+                return Err(msg);
+            }
+        }
+    }
+    if gen_script_executable(gen_script) {
+        run_cmd(
+            &[gen_script, "/run/systemd/system"],
+            "runtime unit promote",
+            None,
+        )?;
+    } else if gen_changed && !allow_env() {
+        return Err(format!(
+            "runtime unit promote unavailable ({gen_script} missing or not executable)"
+        ));
+    } else if gen_changed {
+        note(
+            receipt,
+            &format!(
+                "runtime unit promote skipped in fixture (no {gen_script}; production fails loud)"
+            ),
+        );
+    }
+    if gen_changed {
+        run_cmd(
+            &[&paths.systemctl, "daemon-reload"],
+            "daemon-reload after blue/green commit",
+            None,
+        )?;
+    }
+    cleanup_candidate_links(paths, cand);
+    let _ = std::fs::remove_dir_all(cand);
+    Ok(())
+}

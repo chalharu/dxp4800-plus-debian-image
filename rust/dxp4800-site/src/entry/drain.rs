@@ -1,0 +1,352 @@
+//! Connection-drain policy and pre-switch step planning (split from entry).
+
+use super::*;
+
+pub(crate) fn default_drain_detect() -> String {
+    "conntrack-reply".to_string()
+}
+
+/// Resolve the per-app drain declaration and optional site override.
+/// The contract declares the allowed range and overrun policies; the site
+/// may only override within that declaration. Default overrun is abort;
+/// force is accepted only when the contract explicitly allows it.
+pub fn resolve_drain_policy(
+    app_name: &str,
+    decl: &Value,
+    app_drain: Option<&Value>,
+) -> Result<DrainPolicy, String> {
+    let contract_drain = decl.pointer("/entry/drain");
+    if app_drain.is_some() && contract_drain.is_none() {
+        return Err(format!(
+            "apps[{app_name}].drain: contract entry.drain declaration is absent (site may only override within declared range)"
+        ));
+    }
+    let mut policy = DrainPolicy::default();
+    if let Some(d) = contract_drain {
+        let object = d
+            .as_object()
+            .ok_or_else(|| format!("app {app_name}: contract entry.drain must be a map"))?;
+        for key in object.keys() {
+            if ![
+                "grace_secs",
+                "max_grace_secs",
+                "overrun",
+                "overrun_allowed",
+                "detect",
+                "app_session_command",
+            ]
+            .contains(&key.as_str())
+            {
+                return Err(format!(
+                    "app {app_name}: contract entry.drain unknown key {key:?}"
+                ));
+            }
+        }
+        let grace = object
+            .get("grace_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(policy.grace_secs);
+        let max_grace = object
+            .get("max_grace_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(grace);
+        let overrun = object
+            .get("overrun")
+            .and_then(Value::as_str)
+            .unwrap_or("abort")
+            .to_string();
+        let mut allowed: Vec<String> = match object.get("overrun_allowed") {
+            Some(Value::Array(l)) => l
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            Some(_) => {
+                return Err(format!(
+                    "app {app_name}: contract entry.drain.overrun_allowed must be a list"
+                ));
+            }
+            None => vec![overrun.clone()],
+        };
+        if allowed.is_empty() {
+            return Err(format!(
+                "app {app_name}: contract entry.drain.overrun_allowed must not be empty"
+            ));
+        }
+        for p in &allowed {
+            if p != "abort" && p != "force" {
+                return Err(format!(
+                    "app {app_name}: contract entry.drain policy {p:?} is unknown (abort|force)"
+                ));
+            }
+        }
+        if overrun != "abort" && overrun != "force" {
+            return Err(format!(
+                "app {app_name}: contract entry.drain overrun {overrun:?} is unknown (abort|force)"
+            ));
+        }
+        if overrun == "force" && !allowed.iter().any(|p| p == "force") {
+            return Err(format!(
+                "app {app_name}: contract entry.drain force overrun is not in overrun_allowed"
+            ));
+        }
+        if !allowed.iter().any(|p| p == &overrun) {
+            return Err(format!(
+                "app {app_name}: contract entry.drain default overrun {overrun:?} is not in overrun_allowed"
+            ));
+        }
+        if grace > max_grace {
+            return Err(format!(
+                "app {app_name}: contract entry.drain grace_secs {grace} exceeds max_grace_secs {max_grace}"
+            ));
+        }
+        allowed.sort();
+        allowed.dedup();
+        let detect = object
+            .get("detect")
+            .and_then(Value::as_str)
+            .unwrap_or("conntrack-reply")
+            .to_string();
+        if detect != "conntrack-reply" && detect != "app-layer" {
+            return Err(format!(
+                "app {app_name}: contract entry.drain.detect {detect:?} is unknown (conntrack-reply|app-layer)"
+            ));
+        }
+        let app_session_command = match object.get("app_session_command") {
+            Some(Value::String(cmd)) if !cmd.trim().is_empty() => Some(cmd.clone()),
+            Some(Value::String(_)) => {
+                return Err(format!(
+                    "app {app_name}: contract entry.drain.app_session_command must not be empty"
+                ));
+            }
+            Some(_) => {
+                return Err(format!(
+                    "app {app_name}: contract entry.drain.app_session_command must be a string"
+                ));
+            }
+            None => None,
+        };
+        if detect == "app-layer" && app_session_command.is_none() {
+            return Err(format!(
+                "app {app_name}: contract entry.drain.detect=app-layer requires app_session_command"
+            ));
+        }
+        if detect == "conntrack-reply" && app_session_command.is_some() {
+            return Err(format!(
+                "app {app_name}: contract entry.drain.app_session_command is only valid with detect=app-layer"
+            ));
+        }
+        policy = DrainPolicy {
+            grace_secs: grace,
+            max_grace_secs: max_grace,
+            overrun,
+            overrun_allowed: allowed,
+            detect,
+            app_session_command,
+        };
+    }
+    if let Some(override_value) = app_drain {
+        let object = override_value
+            .as_object()
+            .ok_or_else(|| format!("apps[{app_name}].drain: must be a map"))?;
+        for key in object.keys() {
+            if !["grace_secs", "overrun"].contains(&key.as_str()) {
+                return Err(format!("apps[{app_name}].drain: unknown key {key:?}"));
+            }
+        }
+        if let Some(grace) = object.get("grace_secs") {
+            let Some(n) = grace.as_u64() else {
+                return Err(format!(
+                    "apps[{app_name}].drain.grace_secs: must be a non-negative integer"
+                ));
+            };
+            if n > policy.max_grace_secs {
+                return Err(format!(
+                    "apps[{app_name}].drain.grace_secs: {n} exceeds contract max_grace_secs {}",
+                    policy.max_grace_secs
+                ));
+            }
+            policy.grace_secs = n;
+        }
+        if let Some(p) = object.get("overrun") {
+            let Some(s) = p.as_str() else {
+                return Err(format!(
+                    "apps[{app_name}].drain.overrun: must be abort or force"
+                ));
+            };
+            if s != "abort" && s != "force" {
+                return Err(format!(
+                    "apps[{app_name}].drain.overrun: must be abort or force (got {s:?})"
+                ));
+            }
+            if !policy.overrun_allowed.iter().any(|a| a == s) {
+                return Err(format!(
+                    "apps[{app_name}].drain.overrun: {s} is outside the contract overrun_allowed range {:?}",
+                    policy.overrun_allowed
+                ));
+            }
+            policy.overrun = s.to_string();
+        }
+    }
+    Ok(policy)
+}
+
+/// Two-stage switch semantics (operator decision 2026-12-19):
+/// old running -> new start -> direct probe (new IP, no DNAT) -> one
+/// production DNAT commit -> entry probe -> last-good flip -> drain old ->
+/// done. Single-writer serializes old stop before new start.
+pub fn single_writer_steps(probe_ok: bool) -> Vec<SwitchStep> {
+    let mut s = vec![
+        SwitchStep::StopOld,
+        SwitchStep::StartNew,
+        SwitchStep::DirectProbe,
+    ];
+    if probe_ok {
+        s.extend([
+            SwitchStep::CommitDnat,
+            SwitchStep::EntryProbe,
+            SwitchStep::LastGoodFlip,
+            SwitchStep::DrainOldAfterGrace,
+            SwitchStep::Done,
+        ]);
+    } else {
+        s.extend([
+            SwitchStep::RollbackDnatOld,
+            SwitchStep::StopNewOnFailure,
+            SwitchStep::RestoreOld,
+            SwitchStep::LoudDegraded,
+        ]);
+    }
+    s
+}
+
+pub fn drain_steps(probe_ok: bool) -> Vec<SwitchStep> {
+    let mut s = vec![SwitchStep::StartNew, SwitchStep::DirectProbe];
+    if probe_ok {
+        s.extend([
+            SwitchStep::CommitDnat,
+            SwitchStep::EntryProbe,
+            SwitchStep::LastGoodFlip,
+            SwitchStep::DrainOldAfterGrace,
+            SwitchStep::Done,
+        ]);
+    } else {
+        s.extend([
+            SwitchStep::RollbackDnatOld,
+            SwitchStep::StopNewOnFailure,
+            SwitchStep::KeepOld,
+            SwitchStep::LoudDegraded,
+        ]);
+    }
+    s
+}
+
+pub fn ctdb_steps(probe_ok: bool) -> Vec<SwitchStep> {
+    let mut s = vec![SwitchStep::StartNew, SwitchStep::DirectProbe];
+    if probe_ok {
+        s.extend([
+            SwitchStep::CommitDnat,
+            SwitchStep::EntryProbe,
+            SwitchStep::LastGoodFlip,
+            SwitchStep::DrainOldAfterGrace,
+            SwitchStep::Done,
+        ]);
+    } else {
+        s.extend([
+            SwitchStep::RollbackDnatOld,
+            SwitchStep::StopNewOnFailure,
+            SwitchStep::KeepOld,
+            SwitchStep::LoudDegraded,
+        ]);
+    }
+    s
+}
+
+/// Pure drain-overrun policy machine (Appendix G G4 + addendum v2):
+/// - probe failure never switches DNAT and keeps old.
+/// - successful probe switches DNAT; if old generation drains within grace,
+///   old is stopped normally.
+/// - overrun=abort rolls DNAT back, keeps old, and marks converge degraded.
+/// - overrun=force stops old, loudly records session cut, and completes.
+pub fn drain_overrun_steps(
+    probe_ok: bool,
+    drained_within_grace: bool,
+    overrun: &str,
+) -> Vec<SwitchStep> {
+    if !probe_ok {
+        return vec![
+            SwitchStep::StartNew,
+            SwitchStep::DirectProbe,
+            SwitchStep::RollbackDnatOld,
+            SwitchStep::StopNewOnFailure,
+            SwitchStep::KeepOld,
+            SwitchStep::LoudDegraded,
+        ];
+    }
+    let mut s = vec![
+        SwitchStep::StartNew,
+        SwitchStep::DirectProbe,
+        SwitchStep::CommitDnat,
+        SwitchStep::EntryProbe,
+        SwitchStep::LastGoodFlip,
+    ];
+    if drained_within_grace {
+        s.push(SwitchStep::DrainOldAfterGrace);
+        s.push(SwitchStep::Done);
+        return s;
+    }
+    if overrun == "force" {
+        s.push(SwitchStep::ForceStopOld);
+        s.push(SwitchStep::LoudSessionCut);
+        s.push(SwitchStep::Done);
+    } else {
+        // Abort after commit: traffic returns to old and old reachability
+        // is restored before the degraded terminal state.
+        s.push(SwitchStep::RollbackDnatOld);
+        s.push(SwitchStep::StopNewOnFailure);
+        s.push(SwitchStep::RestoreOld);
+        s.push(SwitchStep::LoudDegraded);
+    }
+    s
+}
+
+/// CTDB cluster lock loss must stop writes on BOTH generations (fencing)
+/// or end loudly degraded; never continue writing on both (split-brain).
+pub fn ctdb_lock_steps(lock_ok: bool) -> Vec<SwitchStep> {
+    if lock_ok {
+        vec![
+            SwitchStep::StartNew,
+            SwitchStep::DirectProbe,
+            SwitchStep::CommitDnat,
+            SwitchStep::EntryProbe,
+            SwitchStep::LastGoodFlip,
+            SwitchStep::DrainOldAfterGrace,
+            SwitchStep::Done,
+        ]
+    } else {
+        vec![SwitchStep::FenceBothGenerations, SwitchStep::LoudDegraded]
+    }
+}
+
+/// Parse `ctdb status` readback: healthy only when a node count is
+/// present and no node is disconnected/unhealthy/inconsistent/split.
+pub fn ctdb_status_healthy(output: &str) -> bool {
+    let mut has_count = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Number of nodes:") {
+            has_count = true;
+        }
+        if trimmed.contains("DISCONNECTED")
+            || trimmed.contains("UNHEALTHY")
+            || trimmed.contains("INCONSISTENT")
+            || trimmed.contains("SPLITBRAIN")
+            || trimmed
+                .split_whitespace()
+                .any(|w| matches!(w, "INACTIVE" | "BANNED" | "STOPPED"))
+        {
+            return false;
+        }
+    }
+    has_count
+}
