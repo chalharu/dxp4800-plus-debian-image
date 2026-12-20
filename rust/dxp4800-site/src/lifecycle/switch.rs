@@ -1160,7 +1160,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         AppPlan {
-            name: "samba".to_string(),
+            name: "ctdbtest".to_string(),
             contract: json!({"entry": {"switch": "ctdb"}}),
             params: BTreeMap::from([(
                 "state_host_path".to_string(),
@@ -1170,8 +1170,8 @@ mod tests {
             required_datasets: vec![],
             service: true,
             instance_id: String::new(),
-            container: "dxp4800-app-samba-new".to_string(),
-            unit: "dxp4800-app-samba-new.service".to_string(),
+            container: "dxp4800-app-ctdbtest-new".to_string(),
+            unit: "dxp4800-app-ctdbtest-new.service".to_string(),
             drain: DrainPolicy::default(),
         }
     }

@@ -1228,3 +1228,360 @@ done
 log "real nftables DNAT readback OK: production table targets new IPs ${new_ldap_ip}/${new_heimdal_ip}/${new_samba_ip} and no old IPs"
 log "real-image auth switch E2E OK: converge/lifecycle/DNAT single-writer LDAP/Heimdal + CTDB same-minor Samba, new LDAP ${new_ldap_c} + new Heimdal ${new_heimdal_c} + new Samba ${new_samba_c} (ldaps VIP bind + kinit + SMB login/write/read through LAN DNAT)"
 echo "auth three-point switch E2E OK (converge path): new LDAP ${new_ldap_c} + new Heimdal ${new_heimdal_c} + new Samba ${new_samba_c} (same-minor packages, ldaps bind + kinit + SMB login/write/read)"
+
+# ---- second switch gen2 -> gen3 (F1 PNN cross-generation proof) ---------
+# The first switch proved tombstoning (`# old` keeps its PNN slot). The
+# second consecutive switch proves the actual F1 invariant: survivor (gen2)
+# and newcomer (gen3) derive IDENTICAL PNN assignments during overlap,
+# because both read the same append-only peers file where every stopped
+# generation keeps its line as a `# ip` comment slot.
+# Pick collision-free gen3 digests avoiding BOTH gen1 and gen2 IPs/instances.
+_gen1_ldap_inst="$(instance_id_for "${old_ldap_unit}")"
+_gen1_heimdal_inst="$(instance_id_for "${old_heimdal_unit}")"
+_gen1_samba_inst="$(instance_id_for "${old_samba_unit}")"
+python3 - "${WORK}" "${REALM}" "${SUFFIX}" "${FQDN}" \
+    "${old_ldap_unit2}" "${old_heimdal_unit2}" "${old_samba_unit2}" \
+    "${new_ldap_ip}" "${new_heimdal_ip}" "${new_samba_ip}" \
+    "${old_ldap_ip}" "${old_heimdal_ip}" "${old_samba_ip}" \
+    "${NEW_LDAP_IMAGE}" "${NEW_HEIMDAL_IMAGE}" "${NEW_SAMBA_IMAGE}" \
+    "${_gen1_ldap_inst}" "${_gen1_heimdal_inst}" "${_gen1_samba_inst}" \
+    "${WORK}/gen3-meta.env" <<'PY' || die "gen3 instance/IP model did not match the live gen2 generation"
+import hashlib, json, os, sys
+(work, realm, suffix, fqdn, old_ldap_unit, old_heimdal_unit, old_samba_unit,
+    old_ldap_ip, old_heimdal_ip, old_samba_ip,
+    prev_ldap_ip, prev_heimdal_ip, prev_samba_ip,
+    gen2_ldap_image, gen2_heimdal_image, gen2_samba_image,
+    gen1_ldap_inst, gen1_heimdal_inst, gen1_samba_inst,
+    meta_path) = sys.argv[1:21]
+contracts_dir = os.path.join(work, "system", "current", "contracts")
+def sorted_pretty(v):
+    return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+def instance_id(app, contract):
+    return sha(sorted_pretty({"app": app, "contract": contract}))[:8]
+def container_ip(image, octet, inst):
+    b = int(sha(image + "\0" + inst)[:2], 16)
+    return f"10.89.{1 + (b % 254)}.{octet}"
+def app_decl(name, image):
+    if name == "ldap":
+        params = {
+            "realm": realm, "suffix": suffix, "server_fqdn": fqdn,
+            "alt_fqdn": "ldap.smoke.test",
+            "state_host_path": "/mnt/tank/appdata/ldap",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+            "heimdal_state_host_path": "/mnt/tank/appdata/heimdal",
+            "le_host_dir": "/mnt/tank/appdata/tls-le",
+        }
+    elif name == "heimdal":
+        params = {
+            "realm": realm, "suffix": suffix, "server_fqdn": fqdn,
+            "state_host_path": "/mnt/tank/appdata/heimdal",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+        }
+    elif name == "samba":
+        params = {
+            "realm": realm, "domain": "SMOKE", "server_fqdn": fqdn,
+            "kdc_fqdn": "kdc.smoke.test", "suffix": suffix,
+            "state_host_path": "/mnt/tank/appdata/samba",
+            "keytab_host_dir": "/mnt/tank/appdata/krb5",
+            "public_host_path": "/mnt/tank/share",
+            "public_guest_path": "/mnt/share",
+            "public_group": "smoke", "ldap_sync_interval": 10,
+            "ntlm_auth": "disabled",
+            "private_host_path": "/mnt/tank/private",
+            "private_guest_path": "/mnt/private",
+            "tm_host_path": "/mnt/tank/timemachine",
+            "tm_guest_path": "/mnt/timemachine",
+            "tm_user": "smokeuser", "tm_max_size": "1024G",
+            "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+        }
+    else:
+        raise SystemExit(f"unknown app {name}")
+    return {
+        "name": name, "image": image, "enabled": True,
+        "secrets_ref": "secrets/auth.sops.yaml", "params": params,
+    }
+# The live "old" generation for the second switch is gen2 (trial digests),
+# not the gen1 fake digests: prove the model against the gen2 declarations.
+old_images = {
+    "ldap": gen2_ldap_image,
+    "heimdal": gen2_heimdal_image,
+    "samba": gen2_samba_image,
+}
+octets = {"ldap": 10, "heimdal": 20, "samba": 30}
+old_units = {"ldap": old_ldap_unit, "heimdal": old_heimdal_unit, "samba": old_samba_unit}
+old_ips = {"ldap": old_ldap_ip, "heimdal": old_heimdal_ip, "samba": old_samba_ip}
+prev_ips = {"ldap": prev_ldap_ip, "heimdal": prev_heimdal_ip, "samba": prev_samba_ip}
+gen1_inst = {"ldap": gen1_ldap_inst, "heimdal": gen1_heimdal_inst, "samba": gen1_samba_inst}
+contracts = {}
+old_inst = {}
+for app in ("ldap", "heimdal", "samba"):
+    path = os.path.join(contracts_dir, f"{app}.json")
+    blob = json.load(open(path))
+    contract = blob["contract"]
+    contracts[app] = contract
+    obj = app_decl(app, old_images[app])
+    inst = instance_id(obj, contract)
+    want_unit = f"dxp4800-app-{app}-{inst}.service"
+    if old_units[app] != want_unit:
+        raise SystemExit(
+            f"gen2 model mismatch for {app}: predicted unit {want_unit}, "
+            f"active unit {old_units[app]} (persisted {path})")
+    ip = container_ip(old_images[app], octets[app], inst)
+    if old_ips[app] != ip:
+        raise SystemExit(
+            f"gen2 model mismatch for {app}: predicted IP {ip}, "
+            f"live IP {old_ips[app]}")
+    old_inst[app] = inst
+new = {}
+for trial in range(1, 10000):
+    cand = {}
+    for app in ("ldap", "heimdal", "samba"):
+        digest = sha(f"dxp4800-converge-switch3-{app}-{trial}")
+        image = f"ghcr.io/chalharu/dxp4800-{app}@sha256:{digest}"
+        obj = app_decl(app, image)
+        inst = instance_id(obj, contracts[app])
+        ip = container_ip(image, octets[app], inst)
+        cand[app] = {"image": image, "instance": inst, "ip": ip}
+    if any(cand[a]["ip"] == old_ips[a] for a in cand):
+        continue
+    if any(cand[a]["ip"] == prev_ips[a] for a in cand):
+        continue
+    if any(cand[a]["instance"] == old_inst[a] for a in cand):
+        continue
+    if any(cand[a]["instance"] == gen1_inst[a] for a in cand):
+        continue
+    if len({cand[a]["ip"] for a in cand}) != 3:
+        continue
+    new = cand
+    break
+if not new:
+    raise SystemExit("could not choose collision-free gen3 digests")
+lines = []
+for app in ("ldap", "heimdal", "samba"):
+    d = new[app]
+    lines.append(f"GEN3_{app.upper()}_IMAGE={d['image']}")
+    lines.append(f"GEN3_{app.upper()}_INSTANCE={d['instance']}")
+    lines.append(f"GEN3_{app.upper()}_IP={d['ip']}")
+open(meta_path, "w").write("\n".join(lines) + "\n")
+PY
+while IFS='=' read -r _k _v; do
+    [[ -n "${_k}" && -n "${_v}" ]] || continue
+    case "${_k}" in
+        GEN3_LDAP_IMAGE|GEN3_LDAP_INSTANCE|GEN3_LDAP_IP|\
+        GEN3_HEIMDAL_IMAGE|GEN3_HEIMDAL_INSTANCE|GEN3_HEIMDAL_IP|\
+        GEN3_SAMBA_IMAGE|GEN3_SAMBA_INSTANCE|GEN3_SAMBA_IP)
+            printf -v "${_k}" '%s' "${_v}" ;;
+        *) die "unexpected gen3 metadata key: ${_k}" ;;
+    esac
+done <"${WORK}/gen3-meta.env"
+# shellcheck disable=SC2153 # assigned dynamically above from gen3-meta.env
+log "gen3 predicted: ldap=${GEN3_LDAP_INSTANCE}@${GEN3_LDAP_IP} heimdal=${GEN3_HEIMDAL_INSTANCE}@${GEN3_HEIMDAL_IP} samba=${GEN3_SAMBA_INSTANCE}@${GEN3_SAMBA_IP}"
+# The shared peers file entering the second switch must already carry the
+# first switch tombstone: `# gen1` keeps PNN slot 0, gen2 holds PNN 1.
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "# ${old_samba_ip}
+${new_samba_ip}" ]] \
+    || die "pre-gen3 CTDB peers file lost the gen1 tombstone (want '# gen1' then gen2)"
+
+# ---- second generation switch with live overlap PNN sampling --------------
+python3 - "${WORK}/user/site.yaml" "${NEW_LDAP_IMAGE}" "${GEN3_LDAP_IMAGE}" \
+    "${NEW_HEIMDAL_IMAGE}" "${GEN3_HEIMDAL_IMAGE}" \
+    "${NEW_SAMBA_IMAGE}" "${GEN3_SAMBA_IMAGE}" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+for old, new in zip(sys.argv[2::2], sys.argv[3::2]):
+    assert s.count(old) == 1, f"expected exactly one {old} in site.yaml"
+    s = s.replace(old, new)
+open(path, "w").write(s)
+PY
+: >"${WORK}/podman-wrapper.log"
+: >"${WORK}/pnn-overlap-gen3.log" || die "cannot reset PNN overlap log"
+# Sample the overlap window both generations see: survivor (gen2) nodes file
+# + ctdb status, the shared peers file, and any newcomer container nodes
+# files (discovered as podman names outside the known gen1/gen2 set).
+_known_cnames="${old_ldap_c} ${old_heimdal_c} ${old_samba_c} ${new_ldap_c} ${new_heimdal_c} ${new_samba_c}"
+( _n=0
+  while [[ ${_n} -lt 600 ]]; do
+    _n=$((_n + 1))
+    { echo "=== sample ${_n} $(date -u +%FT%TZ)";
+      echo "--- shared peers:"; cat /mnt/tank/appdata/samba/ctdb/peers 2>&1 || true;
+      echo "--- survivor ${new_samba_c} nodes:"; "${REAL_PODMAN}" exec "${new_samba_c}" cat /etc/ctdb/nodes 2>&1 || true;
+      echo "--- survivor ${new_samba_c} ctdb status:"; "${REAL_PODMAN}" exec "${new_samba_c}" ctdb status 2>&1 || true;
+      _psnames="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true)";
+      # shellcheck disable=SC2086 # intentional word-splitting over ps names
+      for _c in ${_psnames}; do
+        case " ${_known_cnames} " in *" ${_c} "*) continue ;; esac
+        echo "--- newcomer ${_c} nodes:"; "${REAL_PODMAN}" exec "${_c}" cat /etc/ctdb/nodes 2>&1 || true;
+      done; } >>"${WORK}/pnn-overlap-gen3.log" 2>&1 || true
+    sleep 2
+  done ) & _pnn_pid=$!
+log "converge generation 3 (second consecutive LDAP+Heimdal+Samba switch)"
+if ! run_converge gen3; then
+    kill "${_pnn_pid}" 2>/dev/null || true
+    wait "${_pnn_pid}" 2>/dev/null || true
+    dump_switch_debug gen3-second-switch
+    die "second switch converge failed"
+fi
+kill "${_pnn_pid}" 2>/dev/null || true
+wait "${_pnn_pid}" 2>/dev/null || true
+REC3="$(latest_receipt 'converge-*Z-[0-9]*.json')"
+[[ -n "${REC3}" ]] || die "second switch converge wrote no success receipt"
+python3 - "${REC3}" "${WORK}/state/last-converge-degraded.json" <<'PY' || die "second switch receipt did not prove direct-probe -> commit -> entry-probe transitions"
+import json, os, sys
+r = json.load(open(sys.argv[1]))
+assert r.get("reboot_pending", False) is False, r
+assert not r.get("dry_run"), r
+assert r.get("refused", []) == [], r
+assert not os.path.exists(sys.argv[2]), "degraded marker present after second switch converge"
+pulled = r.get("apps_pulled") or []
+for app in ("ldap", "heimdal", "samba"):
+    assert app in pulled, (app, pulled)
+traces = r.get("switch_traces") or []
+events = [(t.get("app"), t.get("event")) for t in traces]
+def idx(app, ev):
+    for i, (a, e) in enumerate(events):
+        if a in (app, "*") and e == ev:
+            return i
+    raise AssertionError(f"missing trace {app}/{ev}: {events}")
+assert idx("ldap", "DirectProbe") < idx("*", "CommitDnat")
+assert idx("ldap", "DirectProbe") < idx("heimdal", "DirectProbe") < idx("samba", "DirectProbe")
+max_commit = max(i for i, e in enumerate(events) if e[1] == "CommitDnat")
+min_entry = min(i for i, e in enumerate(events) if e[1] == "EntryProbe")
+assert idx("samba", "DirectProbe") < min_entry, events
+assert max_commit < min_entry, events
+assert max_commit < idx("*", "LastGoodFlip"), events
+assert events[-1][1] == "Done", events
+for app in ("ldap", "heimdal", "samba"):
+    assert idx(app, "DirectProbe") < idx(app, "EntryProbe"), (app, events)
+assert any(e == "StartNew" for _, e in events), events
+assert any(e == "StopOld" for _, e in events), events
+assert any(e == "EntryProbe" for _, e in events), events
+print("second switch trace order OK:", events)
+PY
+gen3_ldap_unit="$(active_unit ldap || true)"
+gen3_heimdal_unit="$(active_unit heimdal || true)"
+gen3_samba_unit="$(active_unit samba || true)"
+gen3_samba_c="$(cat "${WORK}/active/${gen3_samba_unit}")"
+gen3_ldap_c="$(cat "${WORK}/active/${gen3_ldap_unit}")"
+gen3_heimdal_c="$(cat "${WORK}/active/${gen3_heimdal_unit}")"
+[[ "${gen3_samba_c}" != "${new_samba_c}" && "${gen3_samba_c}" != "${old_samba_c}" ]] \
+    || die "Samba did not switch to a third-generation container"
+[[ "${gen3_ldap_c}" != "${new_ldap_c}" && "${gen3_heimdal_c}" != "${new_heimdal_c}" ]] \
+    || die "LDAP/Heimdal did not switch to third-generation containers"
+[[ "${gen3_ldap_unit}" == "dxp4800-app-ldap-${GEN3_LDAP_INSTANCE}.service" ]] \
+    || die "LDAP unit/instance mismatch after second switch (got ${gen3_ldap_unit}, want ${GEN3_LDAP_INSTANCE})"
+[[ "${gen3_heimdal_unit}" == "dxp4800-app-heimdal-${GEN3_HEIMDAL_INSTANCE}.service" ]] \
+    || die "Heimdal unit/instance mismatch after second switch (got ${gen3_heimdal_unit}, want ${GEN3_HEIMDAL_INSTANCE})"
+[[ "${gen3_samba_unit}" == "dxp4800-app-samba-${GEN3_SAMBA_INSTANCE}.service" ]] \
+    || die "Samba unit/instance mismatch after second switch (got ${gen3_samba_unit}, want ${GEN3_SAMBA_INSTANCE})"
+for app in ldap heimdal samba; do
+    case "${app}" in
+        ldap) want_img="${GEN3_LDAP_IMAGE}" ;;
+        heimdal) want_img="${GEN3_HEIMDAL_IMAGE}" ;;
+        samba) want_img="${GEN3_SAMBA_IMAGE}" ;;
+    esac
+    grep -q "^started app=${app} .* declared=${want_img} " "${WORK}/calls.log" \
+        || die "${app}: converge never started the declared gen3 image (${want_img})"
+done
+GEN3_SAMBA_IP_LIVE="$(container_ip "${gen3_samba_c}")"
+GEN3_LDAP_IP_LIVE="$(container_ip "${gen3_ldap_c}")"
+GEN3_HEIMDAL_IP_LIVE="$(container_ip "${gen3_heimdal_c}")"
+[[ "${GEN3_SAMBA_IP_LIVE}" == "${GEN3_SAMBA_IP}" ]] \
+    || die "actual gen3 Samba IP ${GEN3_SAMBA_IP_LIVE} differs from collision-checked prediction ${GEN3_SAMBA_IP}"
+[[ "${GEN3_LDAP_IP_LIVE}" == "${GEN3_LDAP_IP}" && "${GEN3_HEIMDAL_IP_LIVE}" == "${GEN3_HEIMDAL_IP}" ]] \
+    || die "actual gen3 LDAP/Heimdal IPs differ from collision-checked prediction"
+[[ "${GEN3_SAMBA_IP}" != "${new_samba_ip}" && "${GEN3_SAMBA_IP}" != "${old_samba_ip}" ]] \
+    || die "gen3 Samba IP collides with an earlier generation"
+grep -q '^pull ghcr.io/chalharu/dxp4800-samba@sha256:' "${WORK}/podman-wrapper.log" \
+    || die "second switch converge did not issue the new Samba pull"
+GEN3_SAMBA_VERSIONS="$(samba_version_bundle "${gen3_samba_c}")" \
+    || die "gen3 Samba/CTDB package version readback failed"
+[[ "${GEN3_SAMBA_VERSIONS}" == "${NEW_SAMBA_VERSIONS}" ]] \
+    || die "same-minor chain broken at gen3: samba/ctdb='${GEN3_SAMBA_VERSIONS//$'\n'/ | }' gen2='${NEW_SAMBA_VERSIONS//$'\n'/ | }'"
+log "same-minor packages read back on gen3: samba/ctdb='${GEN3_SAMBA_VERSIONS//$'\n'/ | }'"
+# The second switch must extend the tombstone chain, never renumber it:
+# `# gen1` keeps PNN slot 0, `# gen2` keeps PNN slot 1, gen3 takes PNN 2.
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "# ${old_samba_ip}
+# ${new_samba_ip}
+${GEN3_SAMBA_IP}" ]] \
+    || die "CTDB peers file did not extend the tombstone chain (want '# gen1', '# gen2', gen3)"
+# F1 core proof: during the overlap window the survivor (gen2) and the
+# newcomer (gen3) must assign the SAME PNN to every shared node. Both
+# derive PNNs as line indexes into the same append-only peers file, so the
+# gen2 slot seen by the survivor must equal the gen2 slot seen by the
+# newcomer in the same sample, with the gen1 tombstone occupying slot 0.
+# Zero matching snapshots is a test failure, never a pass.
+python3 - "${WORK}/pnn-overlap-gen3.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" <<'PY' \
+    || die "PNN cross-generation agreement proof failed"
+import sys
+log_path, gen1_ip, gen2_ip, gen3_ip = sys.argv[1:5]
+samples = open(log_path).read().split("=== sample ")
+overlap = 0
+for blk in samples:
+    if gen3_ip not in blk:
+        continue
+    cur, buf = None, []
+    surv_nodes, newcomers = [], []
+    for ln in blk.splitlines() + ["--- end"]:
+        if ln.startswith("--- "):
+            cleaned = [b.strip() for b in buf if b.strip() != ""]
+            if cur == "surv" and not surv_nodes:
+                surv_nodes = cleaned
+            elif cur == "newc":
+                newcomers.append(cleaned)
+            if ln.startswith("--- survivor ") and ln.endswith(" nodes:"):
+                cur, buf = "surv", []
+            elif ln.startswith("--- newcomer ") and ln.endswith(" nodes:"):
+                cur, buf = "newc", []
+            else:
+                cur, buf = None, []
+        elif cur is not None:
+            buf.append(ln)
+    s_ips = [l.lstrip("# ") for l in surv_nodes]
+    if gen2_ip not in s_ips:
+        continue
+    for nc in newcomers:
+        n_ips = [l.lstrip("# ") for l in nc]
+        if gen3_ip not in n_ips or gen2_ip not in n_ips:
+            continue
+        s_idx, n_idx = s_ips.index(gen2_ip), n_ips.index(gen2_ip)
+        assert s_idx == n_idx, (s_idx, n_idx, surv_nodes, nc)
+        assert nc and nc[0] == f"# {gen1_ip}", nc
+        overlap += 1
+assert overlap >= 1, "no overlap snapshot captured both generations; sampler missed the window"
+print(f"PNN agreement OK in {overlap} overlap snapshot(s): gen2 slot consistent, gen1 tombstone at slot 0")
+PY
+log "waiting for gen3 CTDB generation to converge to healthy single-node after gen2 stop"
+wait_new_ctdb_healthy "${gen3_samba_c}" "${GEN3_SAMBA_IP}"
+log "gen3 CTDB generation healthy with only ${GEN3_SAMBA_IP} in /etc/ctdb/nodes"
+readback_auth "${gen3_samba_c}" "${gen3_ldap_c}" gen3
+python3 - "${WORK}/calls.log" "${GEN3_LDAP_INSTANCE}" "${GEN3_HEIMDAL_INSTANCE}" "${GEN3_SAMBA_INSTANCE}" <<'PY' \
+    || die "second switch converge calls lack lifecycle start/stop evidence"
+import sys
+lines = open(sys.argv[1]).read().splitlines()
+ldap_i, heimdal_i, samba_i = sys.argv[2:5]
+def has(prefix):
+    return any(l.startswith(prefix) for l in lines)
+assert has(f"systemctl start dxp4800-app-ldap-{ldap_i}.service"), lines
+assert has(f"systemctl start dxp4800-app-heimdal-{heimdal_i}.service"), lines
+assert has(f"systemctl start dxp4800-app-samba-{samba_i}.service"), lines
+assert has("systemctl stop dxp4800-app-samba-"), lines
+print("gen3 lifecycle start/stop calls OK")
+PY
+NFT_TABLE3="$("${NFT_BIN}" list table inet dxp4800_entry 2>&1)" \
+    || die "nft table inet dxp4800_entry missing after second switch"
+for _ip in "${GEN3_LDAP_IP}" "${GEN3_HEIMDAL_IP}" "${GEN3_SAMBA_IP}"; do
+    grep -Eq "dnat( ip6?)? to ${_ip}:" <<<"${NFT_TABLE3}" \
+        || die "nft production table lacks DNAT to gen3 IP ${_ip} (dnat lines: $(grep -o 'dnat.*' <<<"${NFT_TABLE3}" | tr '\n' ';'))"
+done
+for _ip in "${old_ldap_ip}" "${old_heimdal_ip}" "${old_samba_ip}" "${new_ldap_ip}" "${new_heimdal_ip}" "${new_samba_ip}"; do
+    if grep -Eq "dnat( ip6?)? to ${_ip}:" <<<"${NFT_TABLE3}"; then
+        die "nft production table still targets stopped generation IP ${_ip}"
+    fi
+done
+log "real nftables DNAT readback OK after second switch: production table targets gen3 IPs ${GEN3_LDAP_IP}/${GEN3_HEIMDAL_IP}/${GEN3_SAMBA_IP} and no gen1/gen2 IPs"
+log "second consecutive switch E2E OK: PNN agreement across generations, tombstone chain '# gen1'/'# gen2'/gen3, gen3 Samba ${gen3_samba_c} (SMB login/write/read through LAN DNAT)"
+echo "second consecutive switch E2E OK (F1 PNN proof): gen3 Samba ${gen3_samba_c} (tombstone chain + overlap PNN agreement + SMB login/write/read)"
