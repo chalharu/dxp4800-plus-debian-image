@@ -933,14 +933,38 @@ fence_local_samba_writes() {
     if [[ -s "${_sync_pid_file}" ]]; then
         _p="$(cat "${_sync_pid_file}" 2>/dev/null || true)"
         if [[ "${_p}" =~ ^[0-9]+$ ]]; then
-            kill -TERM "${_p}" 2>/dev/null || true
+            # The sync loop runs in its own process group (scoped job
+            # control at launch): stop the whole group so an in-flight
+            # sync_cycle child is stopped together with the loop parent.
+            # Killing the recorded parent PID alone would orphan the
+            # child and let it keep writing passdb after lock loss.
+            # Fall back to the parent PID when the group is already gone.
+            kill -TERM -- -"${_p}" 2>/dev/null \
+                || kill -TERM "${_p}" 2>/dev/null || true
             sleep 0.5
-            kill -KILL "${_p}" 2>/dev/null || true
+            kill -KILL -- -"${_p}" 2>/dev/null \
+                || kill -KILL "${_p}" 2>/dev/null || true
         fi
     fi
     pkill -TERM -x smbd 2>/dev/null || true
     sleep 1
     pkill -KILL -x smbd 2>/dev/null || true
+}
+
+# Gate the first (startup) passdb write on a responsive cluster lock: the
+# fence monitor starts only afterwards, so an unconditional startup sync
+# could write against a dead cluster. A failing ctdb status here refuses
+# startup loudly instead of syncing blind. Full health is NOT required
+# (UNHEALTHY before smbd serves is legitimate); the daemon must simply be
+# alive and answering.
+require_ctdb_lock_for_first_sync() {
+    if [[ -e "${CTDB_FENCE_FLAG}" ]]; then
+        log "ERROR: previous CTDB fence flag present at startup; re-verifying cluster lock before the first passdb write"
+    fi
+    pgrep -x ctdbd >/dev/null 2>&1 \
+        || die "ctdbd is not running before the startup passdb sync; refusing to write without the cluster lock"
+    timeout -k 5 10 ctdb status >/dev/null 2>&1 \
+        || die "ctdb status failed before the startup passdb sync; refusing to write without the cluster lock"
 }
 
 # Blue/green overlap: the lifecycle writes ${CTDB_BASE}/switch_active
@@ -1055,6 +1079,10 @@ run_member() {
     # Startup sync is the first periodic iteration, fail-closed: LDAP
     # unreachable / empty / collision here refuses startup (never serve
     # empty shares). Later iterations warn loud and keep serving.
+    # The fence monitor starts only below, so verify the cluster lock is
+    # responsive before the first write (never sync blind against a dead
+    # cluster at boot).
+    require_ctdb_lock_for_first_sync
     sync_cycle || die "startup LDAP sync failed (see above; fix LDAP or the ledger)"
     log "starting standalone Samba member (realm ${WANT_REALM}, workgroup ${WANT_DOMAIN}, ntlm ${ntlm_auth}, ldap-sync every ${ldap_sync_interval}s)"
     # Periodic LDAP sync in the background (the LDAP-first immediacy):
@@ -1063,6 +1091,10 @@ run_member() {
     # iteration warns loud and keeps serving. smbd stays the foreground
     # process (exec) so the supervisor PID is smbd itself (the smoke
     # proves the bad conf via the live cmdline).
+    # The loop runs in its own process group (scoped job control) so the
+    # fence can stop an in-flight sync_cycle child together with the loop
+    # parent; killing the parent PID alone would orphan the child.
+    set -m
     ( while true; do
         sleep "${ldap_sync_interval}"
         if [[ -e "${CTDB_FENCE_FLAG}" ]]; then
@@ -1083,10 +1115,12 @@ run_member() {
             log "ERROR: periodic LDAP sync failed (keeping previous state; will retry in ${ldap_sync_interval}s)"
         fi
     done ) &
-    # Track the sync loop so the smoke can reap it with the bad cell
-    # (an orphaned bad loop would otherwise keep rewriting Unix state
-    # after its smbd is killed).
-    echo "$!" >"${CTDB_GEN_DIR}/sync-loop.pid" 2>/dev/null || true
+    local _sync_loop_pgid=$!
+    set +m
+    # Track the sync loop process group so the smoke can reap it with the
+    # bad cell (an orphaned bad loop would otherwise keep rewriting Unix
+    # state after its smbd is killed).
+    echo "${_sync_loop_pgid}" >"${CTDB_GEN_DIR}/sync-loop.pid" 2>/dev/null || true
     if [[ "${DXP4800_SAMBA_SMOKE:-}" != "1" ]]; then
         watch_ctdb_peers &
         echo "$!" >"${CTDB_GEN_DIR}/ctdb-peers.pid" 2>/dev/null || true
@@ -1288,6 +1322,63 @@ PKILL_EOF
         || die "smoke: fence did not write the fence flag"
     grep -q -- '-TERM -x smbd' "${tmp}/fence-pkill.log" \
         || die "smoke: fence did not signal smbd"
+    # 4b) Fence stops the whole sync process group: an in-flight sync
+    # child must die together with the loop parent. Killing the parent
+    # PID alone would orphan the child and let it keep writing passdb
+    # after lock loss, so the loop runs in its own group (scoped job
+    # control) and the fence signals the group.
+    mkdir -p "${tmp}/ctdb-fence2"
+    set -m
+    ( sleep 300 &
+      printf '%s\n' "$!" >"${tmp}/ctdb-fence2/sync-child.pid"
+      wait ) &
+    _fence2_pgid=$!
+    set +m
+    printf '%s\n' "${_fence2_pgid}" >"${tmp}/ctdb-fence2/sync-loop.pid"
+    _fence2_child="$(cat "${tmp}/ctdb-fence2/sync-child.pid")"
+    # /proc/PID/stat field 5 is the process group: the recorded PID must
+    # lead its own group, otherwise the group kill below proves nothing.
+    [[ "$(awk '{print $5}' "/proc/${_fence2_pgid}/stat" 2>/dev/null || true)" == "${_fence2_pgid}" ]] \
+        || die "smoke: sync loop test group did not get its own pgid"
+    ( PATH="${fakebin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-fence2" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced" fence_local_samba_writes )
+    for _p in "${_fence2_pgid}" "${_fence2_child}"; do
+        dead=0
+        for _try in $(seq 1 40); do
+            if [[ ! -e "/proc/${_p}" ]] \
+                || [[ "$(awk '{print $3}' "/proc/${_p}/stat" 2>/dev/null || true)" == "Z" ]]; then
+                dead=1
+                break
+            fi
+            sleep 0.1
+        done
+        [[ "${dead}" == "1" ]] \
+            || die "smoke: fence left a sync process-group member alive (${_p})"
+    done
+    wait "${_fence2_pgid}" 2>/dev/null || true
+    # 4c) The startup gate refuses the first passdb write without a
+    # responsive cluster lock, and passes when ctdbd answers.
+    gatebin="${tmp}/fake-gate-bin"
+    mkdir -p "${gatebin}"
+    printf '#!/usr/bin/env bash\nexit 1\n' >"${gatebin}/pgrep"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${gatebin}/ctdb"
+    chmod 0755 "${gatebin}/pgrep" "${gatebin}/ctdb"
+    out="$(PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-missing" \
+        require_ctdb_lock_for_first_sync 2>&1)" \
+        && die "smoke: startup gate passed without ctdbd"
+    grep -q "refusing to write without the cluster lock" <<<"${out}" \
+        || die "smoke: startup gate refusal was not loud: ${out}"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${gatebin}/pgrep"
+    printf '#!/usr/bin/env bash\nexit 1\n' >"${gatebin}/ctdb"
+    out="$(PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-missing" \
+        require_ctdb_lock_for_first_sync 2>&1)" \
+        && die "smoke: startup gate passed with failing ctdb status"
+    grep -q "refusing to write without the cluster lock" <<<"${out}" \
+        || die "smoke: startup gate refusal was not loud: ${out}"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${gatebin}/ctdb"
+    PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-missing" \
+        require_ctdb_lock_for_first_sync \
+        || die "smoke: startup gate refused a responsive cluster lock"
     # 5) Switch-overlap marker suppresses the fence only while fresh:
     # missing/stale markers fence as before, so a crashed switch cannot
     # suppress fencing forever.

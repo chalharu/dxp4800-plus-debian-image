@@ -4139,6 +4139,9 @@ check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/smb.conf' "CTDB 
 # shellcheck disable=SC2016
 check_grep tools/tool-images/dxp4800-samba.sh 'CTDB_GEN_DIR="\${CTDB_BASE}/nodes/' "CTDB per-generation TDB/state separation"
 check_grep tools/tool-images/dxp4800-samba.sh 'expected_nodes' "CTDB expected node count check"
+check_grep tools/tool-images/dxp4800-samba.sh 'kill -TERM -- -' "CTDB fence stops the whole sync process group, not just the loop parent"
+check_grep tools/tool-images/dxp4800-samba.sh 'require_ctdb_lock_for_first_sync' "startup passdb sync gated on a responsive cluster lock"
+check_grep tools/tool-images/dxp4800-samba.sh 'fence left a sync process-group member alive' "fence stops in-flight sync child E2E fixture present"
 check_grep tools/tool-images/dxp4800-samba.sh 'fence_local_samba_writes' "CTDB fence stops passdb sync loop"
 check_grep tools/tool-images/dxp4800-samba.sh 'peer node revert failed' "CTDB reload retry reverts the nodes file so a failed reloadnodes is retried (no silent stale list)"
 check_grep tools/tool-images/dxp4800-samba.sh 'merge_ctdb_nodes' "CTDB peers merge preserves PNN positions (comment-out, never delete/reorder)"
