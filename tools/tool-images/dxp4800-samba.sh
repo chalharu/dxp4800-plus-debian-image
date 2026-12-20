@@ -73,6 +73,23 @@ passdb_list_users() {
     rm -f "${_tmp}" 2>/dev/null || true
     if (( _rc != 0 )); then
         log "ERROR: pdbedit -L failed (rc=${_rc}): ${_err:-${_out:-no output}}"
+        log "--- ctdb cluster state at pdbedit failure (diagnostic-only) ---"
+        timeout -k 5 10 ctdb status 2>&1 | head -n 25 || true
+        if timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4379' 2>/dev/null; then
+            log "ctdb 4379 self-connect OK"
+        else
+            log "ctdb 4379 self-connect FAILED (local daemon not listening?)"
+        fi
+        if [[ -f /etc/ctdb/nodes ]]; then
+            while IFS= read -r _peer || [[ -n "${_peer}" ]]; do
+                case "${_peer}" in \#*|'') continue ;; esac
+                if timeout 3 bash -c "exec 3<>/dev/tcp/${_peer}/4379" 2>/dev/null; then
+                    log "ctdb peer ${_peer}:4379 REACHABLE"
+                else
+                    log "ctdb peer ${_peer}:4379 UNREACHABLE"
+                fi
+            done < /etc/ctdb/nodes || true
+        fi
         return 1
     fi
     printf '%s\n' "${_out}" | cut -d: -f1 | sed '/^$/d'
