@@ -744,9 +744,14 @@ pub(crate) fn wait_old_ctdb_settled(
         120
     };
     if wait_secs == 0 {
+        eprintln!("site-converge: ctdb join gate for app {app} skipped (wait disabled)");
         return Ok(());
     }
-    let deadline = Instant::now() + Duration::from_secs(wait_secs.max(1));
+    eprintln!(
+        "site-converge: ctdb join gate for app {app}: waiting for old {old_container} to settle ({expected_nodes} nodes, NORMAL, {old_ip} OK)"
+    );
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(wait_secs.max(1));
     let want_count = format!("Number of nodes:{expected_nodes}");
     let mut last: String;
     loop {
@@ -764,6 +769,10 @@ pub(crate) fn wait_old_ctdb_settled(
                     .lines()
                     .any(|l| l.contains(old_ip) && l.contains("OK"));
             if settled {
+                eprintln!(
+                    "site-converge: ctdb join gate for app {app} passed after {}s; starting new generation",
+                    start.elapsed().as_secs()
+                );
                 return Ok(());
             }
             last = stdout.trim().chars().take(1200).collect();

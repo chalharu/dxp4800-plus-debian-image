@@ -432,6 +432,11 @@ pub fn start_enabled_apps(
             // daemon booting into the old daemon's add-node recovery each
             // complete a solo recovery and then refuse each other forever
             // (split-brain, divergent generations, no auto-merge).
+            if peers.len() < 2 {
+                eprintln!(
+                    "site-converge: ctdb join gate for app {name} skipped (single-node peers: no old generation to join)"
+                );
+            }
             if peers.len() >= 2
                 && let Some(old_unit) = old_units.get(name)
                 && let Err(e) =
