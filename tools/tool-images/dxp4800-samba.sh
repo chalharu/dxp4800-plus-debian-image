@@ -884,13 +884,41 @@ fence_local_samba_writes() {
     pkill -KILL -x smbd 2>/dev/null || true
 }
 
+# Blue/green overlap: the lifecycle writes ${CTDB_BASE}/switch_active
+# while both generations run. A joining peer looks exactly like a dead
+# cluster (UNHEALTHY/DISCONNECTED) until the joint recovery merges, so
+# fencing during the overlap would kill a generation mid-join and
+# guarantee the split-brain the fence is meant to prevent. Suppress
+# fencing while the marker is fresh (15min bound: a crashed switch
+# cannot suppress fencing forever; afterwards fencing resumes loudly).
+ctdb_switch_overlap() {
+    local marker="${CTDB_BASE}/switch_active" now mtime age
+    [[ -f "${marker}" ]] || return 1
+    now="$(date +%s 2>/dev/null || echo 0)"
+    mtime="$(stat -c %Y "${marker}" 2>/dev/null || echo 0)"
+    if [[ ! "${now}" =~ ^[0-9]+$ || ! "${mtime}" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    age=$((now - mtime))
+    [[ "${age}" -ge 0 && "${age}" -lt 900 ]]
+}
+
 fence_on_ctdb_lock_loss() {
-    local st unhealthy=0 armed=0
+    local st unhealthy=0 armed=0 tries=0 overlap_logged=0
     # Wait for the first healthy status after smbd starts (Samba's event
     # script legitimately reports UNHEALTHY during startup). Only then
-    # arm the fence; persistent lock loss still fences loudly.
-    for _ in $(seq 1 60); do
+    # arm the fence; persistent lock loss still fences loudly. A switch
+    # overlap defers arming instead of fencing the join.
+    while [[ "${tries}" -lt 60 ]]; do
         sleep 1
+        if ctdb_switch_overlap; then
+            if [[ "${overlap_logged}" -eq 0 ]]; then
+                log "CTDB switch overlap active; deferring fence arming until the join settles (15min bound)"
+                overlap_logged=1
+            fi
+            continue
+        fi
+        tries=$((tries + 1))
         if pgrep -x ctdbd >/dev/null 2>&1 \
             && st="$(timeout -k 5 10 ctdb status 2>&1)" \
             && grep -q '^Number of nodes:' <<<"${st}" \
@@ -899,7 +927,7 @@ fence_on_ctdb_lock_loss() {
             break
         fi
     done
-    if (( armed != 1 )); then
+    if [[ "${armed}" != 1 ]]; then
         log "ERROR: CTDB did not reach healthy status within 60s; fencing local Samba writes + passdb sync"
         fence_local_samba_writes
         exit 1
@@ -911,6 +939,11 @@ fence_on_ctdb_lock_loss() {
             fence_local_samba_writes
             exit 1
         fi
+        if ctdb_switch_overlap; then
+            log "CTDB switch overlap active; suppressing fence while the join settles (unhealthy=${st:-unknown}, 15min bound)"
+            unhealthy=0
+            continue
+        fi
         if ! st="$(timeout -k 5 10 ctdb status 2>&1)"; then
             unhealthy=$((unhealthy + 1))
         elif grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${st}"; then
@@ -918,7 +951,7 @@ fence_on_ctdb_lock_loss() {
         else
             unhealthy=0
         fi
-        if (( unhealthy >= 3 )); then
+        if [[ "${unhealthy}" -ge 3 ]]; then
             log "ERROR: CTDB cluster unhealthy/lock loss persisted (${st}); fencing local Samba writes + passdb sync"
             fence_local_samba_writes
             exit 1
@@ -1194,7 +1227,23 @@ PKILL_EOF
         || die "smoke: fence did not write the fence flag"
     grep -q -- '-TERM -x smbd' "${tmp}/fence-pkill.log" \
         || die "smoke: fence did not signal smbd"
-    log "smoke: CTDB PNN order/state separation/node-count/fence fixture OK"
+    # 5) Switch-overlap marker suppresses the fence only while fresh:
+    # missing/stale markers fence as before, so a crashed switch cannot
+    # suppress fencing forever.
+    base="${tmp}/ctdb-overlap"
+    mkdir -p "${base}/ctdb"
+    if CTDB_BASE="${base}/ctdb" ctdb_switch_overlap; then
+        die "smoke: overlap without marker must not suppress the fence"
+    fi
+    date +%s >"${base}/ctdb/switch_active"
+    if ! CTDB_BASE="${base}/ctdb" ctdb_switch_overlap; then
+        die "smoke: fresh overlap marker must suppress the fence"
+    fi
+    touch -d '30 minutes ago' "${base}/ctdb/switch_active"
+    if CTDB_BASE="${base}/ctdb" ctdb_switch_overlap; then
+        die "smoke: stale overlap marker must not suppress the fence"
+    fi
+    log "smoke: CTDB PNN order/state separation/node-count/fence/overlap fixture OK"
 
     for _f in ctdb.conf nodes ctdb.tunables; do
         if [[ -e "${orig}/${_f}" ]]; then

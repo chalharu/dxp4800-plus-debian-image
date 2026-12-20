@@ -7973,6 +7973,10 @@ entry:
         !calls_text.contains("ss -K"),
         "healthy join must not trigger a transport reset: {calls_text}"
     );
+    assert!(
+        !state_path.join("ctdb/switch_active").exists(),
+        "rollback must clear the switch overlap marker (fencing resumes)"
+    );
 }
 
 #[test]
@@ -8111,6 +8115,10 @@ entry:
     assert!(
         calls_text.contains(&format!("dst {ip_a} dport = 4379")),
         "watchdog reset must target the wedged old peer on 4379: {calls_text}"
+    );
+    assert!(
+        !state_path.join("ctdb/switch_active").exists(),
+        "rollback must clear the switch overlap marker (fencing resumes)"
     );
 }
 

@@ -328,8 +328,67 @@ pub(crate) fn write_ctdb_peers_file(plan: &AppPlan, ips: &[String]) -> Result<()
     Ok(())
 }
 
+/// Mark a CTDB blue/green overlap window so the in-container lock-loss
+/// fence does not mistake a joining peer for a dead cluster and commit
+/// suicide mid-switch (a fenced old generation can never be joined, and
+/// the wedge it leaves behind never heals). Best-effort: a missing
+/// marker only loses the suppression, never fails the switch. The
+/// marker carries the switch start time; entries older than 15 minutes
+/// are ignored so a crashed switch cannot suppress fencing forever.
+/// Cleared on every terminal path (prune after old drain/stop, every
+/// rollback) via `clear_ctdb_switch_active`.
+pub(crate) fn mark_ctdb_switch_active(plan: &AppPlan) {
+    if plan
+        .contract
+        .pointer("/entry/switch")
+        .and_then(Value::as_str)
+        != Some("ctdb")
+    {
+        return;
+    }
+    let Some(Value::String(state)) = plan.params.get("state_host_path") else {
+        return;
+    };
+    let dir = Path::new(state).join("ctdb");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let target = dir.join("switch_active");
+    let tmp = dir.join(format!(".switch_active.{}", std::process::id()));
+    if std::fs::write(&tmp, format!("{now}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, &target);
+        eprintln!(
+            "site-converge: ctdb switch overlap marker set for app {} (fence suppression, 15min bound)",
+            plan.name
+        );
+    }
+}
+
+/// Clear the overlap marker; best-effort, never fails.
+pub(crate) fn clear_ctdb_switch_active(plan: &AppPlan) {
+    if plan
+        .contract
+        .pointer("/entry/switch")
+        .and_then(Value::as_str)
+        != Some("ctdb")
+    {
+        return;
+    }
+    let Some(Value::String(state)) = plan.params.get("state_host_path") else {
+        return;
+    };
+    let _ = std::fs::remove_file(Path::new(state).join("ctdb").join("switch_active"));
+}
+
 pub(crate) fn restore_ctdb_old_peers(plans: &[AppPlan], old_units: &BTreeMap<String, OldUnit>) {
     for plan in plans {
+        // Every rollback/degraded terminal path funnels through here:
+        // the overlap is over, fencing resumes.
+        clear_ctdb_switch_active(plan);
         if plan
             .contract
             .pointer("/entry/switch")

@@ -704,6 +704,7 @@ dump_switch_debug() { # $1 = label (diagnostic-only; never fails the run)
     "${REAL_PODMAN}" ps -a >&2 || true
     "${REAL_PODMAN}" ps -a --format '{{.Names}}' 2>/dev/null | grep '^dxp4800-app-' | while IFS= read -r c; do
         log "--- container ${c} ---"
+        # shellcheck disable=SC2016 # $k/$v are Go-template range vars for podman, not shell
         "${REAL_PODMAN}" inspect -f '{{.Name}} {{.State.Status}} {{range $k,$v := .NetworkSettings.Networks}}{{$k}}={{$v.IPAddress}} {{end}}' "${c}" >&2 || true
         "${REAL_PODMAN}" logs --tail 50 "${c}" >&2 || true
     done || true

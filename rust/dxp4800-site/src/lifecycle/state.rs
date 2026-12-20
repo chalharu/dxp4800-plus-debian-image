@@ -446,6 +446,12 @@ pub fn start_enabled_apps(
                 restore_ctdb_old_peers(&plans, &old_units);
                 return errors;
             }
+            if peers.len() >= 2 {
+                // Overlap window: both daemons run, so neither side's
+                // lock-loss fence may mistake the joining peer for a dead
+                // cluster (a fenced generation can never be joined).
+                mark_ctdb_switch_active(plan);
+            }
             // CTDB join ordering: boot the new ctdbd only after the old
             // daemon has settled on the two-generation node list. A new
             // daemon booting into the old daemon's add-node recovery each
@@ -1169,6 +1175,8 @@ pub fn start_enabled_apps(
             if let Some(spec) = new_specs.get(name) {
                 peers.push(spec.container_ip.clone());
             }
+            // Old unit stopped: the overlap is over, fencing resumes.
+            clear_ctdb_switch_active(plan);
             if let Err(e) = write_ctdb_peers_file(plan, &peers) {
                 errors.push(e);
                 rollback_switch(

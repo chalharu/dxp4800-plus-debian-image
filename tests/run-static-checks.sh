@@ -3945,6 +3945,8 @@ fi
 check_grep rust/dxp4800-site/src/lifecycle.rs 'write_ctdb_peers_file' "CTDB shared two-generation peers file wired"
 check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'wait_old_ctdb_settled' "new ctdbd boots only after old CTDB settles (no overlapping recoveries)"
 check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'reset_wedged_ctdb_transport' "wedged CTDB join heals dead cross-generation transport (ss -K) while the probe polls"
+check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'mark_ctdb_switch_active' "CTDB switch overlap marker suppresses the lock-loss fence mid-join"
+check_grep tools/tool-images/dxp4800-samba.sh 'ctdb_switch_overlap' "lock-loss fence honors the switch overlap marker"
 check_grep rust/dxp4800-site/src/entry/drain.rs 'ctdb_unhealthy_peer_ips' "CTDB status parser reports wedged remote peers for transport reset"
 check_grep rust/dxp4800-site/tests/converge.rs 'ctdb_join_watchdog_resets_wedged_transport_while_probe_polls' "CTDB join watchdog integration test present"
 check_grep rust/dxp4800-site/src/lifecycle.rs 'stop_blocked' "active blocked apps are stopped (dependency scoped)"
