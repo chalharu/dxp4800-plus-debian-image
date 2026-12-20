@@ -1585,3 +1585,320 @@ done
 log "real nftables DNAT readback OK after second switch: production table targets gen3 IPs ${GEN3_LDAP_IP}/${GEN3_HEIMDAL_IP}/${GEN3_SAMBA_IP} and no gen1/gen2 IPs"
 log "second consecutive switch E2E OK: PNN agreement across generations, tombstone chain '# gen1'/'# gen2'/gen3, gen3 Samba ${gen3_samba_c} (SMB login/write/read through LAN DNAT)"
 echo "second consecutive switch E2E OK (F1 PNN proof): gen3 Samba ${gen3_samba_c} (tombstone chain + overlap PNN agreement + SMB login/write/read)"
+
+# ---- rollback then retry with a different IP (F1 retry cell, samba-only) ---
+# The failure injection is a live IP squat: a holder container reserves the
+# predicted gen4 IP, so the newcomer's podman run fails deterministically
+# (address in use) on the real path. Rollback must tombstone the failed
+# newcomer in place (old / #failed), never delete or renumber it; the
+# retry with a different IP must then agree with the survivor on every
+# PNN. LDAP/Heimdal stay on gen3 (the PNN/order cell is samba/CTDB
+# specific; their switch mechanics already passed twice above).
+log "predicting failed-retry gen4 and retry gen5 (samba-only) avoiding gen1/gen2/gen3"
+_gen1_samba_inst2="$(instance_id_for "${old_samba_unit}")"
+_gen2_samba_inst2="$(instance_id_for "${old_samba_unit2}")"
+python3 - "${WORK}" "${REALM}" "${SUFFIX}" "${FQDN}" \
+    "${gen3_samba_unit}" "${GEN3_SAMBA_IP}" "${GEN3_SAMBA_IMAGE}" "${GEN3_SAMBA_INSTANCE}" \
+    "${new_samba_ip}" "${_gen2_samba_inst2}" \
+    "${old_samba_ip}" "${_gen1_samba_inst2}" \
+    "${WORK}/gen-retry-meta.env" <<'PY' || die "retry instance/IP model did not match the live gen3 generation"
+import hashlib, json, os, sys
+(work, realm, suffix, fqdn, old_samba_unit, old_samba_ip, old_samba_image,
+    old_samba_inst, prev_samba_ip, prev_samba_inst,
+    gen1_samba_ip, gen1_samba_inst, meta_path) = sys.argv[1:14]
+contracts_dir = os.path.join(work, "system", "current", "contracts")
+def sorted_pretty(v):
+    return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+def instance_id(app, contract):
+    return sha(sorted_pretty({"app": app, "contract": contract}))[:8]
+def container_ip(image, octet, inst):
+    b = int(sha(image + "\0" + inst)[:2], 16)
+    return f"10.89.{1 + (b % 254)}.{octet}"
+def app_decl(image):
+    params = {
+        "realm": realm, "domain": "SMOKE", "server_fqdn": fqdn,
+        "kdc_fqdn": "kdc.smoke.test", "suffix": suffix,
+        "state_host_path": "/mnt/tank/appdata/samba",
+        "keytab_host_dir": "/mnt/tank/appdata/krb5",
+        "public_host_path": "/mnt/tank/share",
+        "public_guest_path": "/mnt/share",
+        "public_group": "smoke", "ldap_sync_interval": 10,
+        "ntlm_auth": "disabled",
+        "private_host_path": "/mnt/tank/private",
+        "private_guest_path": "/mnt/private",
+        "tm_host_path": "/mnt/tank/timemachine",
+        "tm_guest_path": "/mnt/timemachine",
+        "tm_user": "smokeuser", "tm_max_size": "1024G",
+        "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+    }
+    return {
+        "name": "samba", "image": image, "enabled": True,
+        "secrets_ref": "secrets/auth.sops.yaml", "params": params,
+    }
+blob = json.load(open(os.path.join(contracts_dir, "samba.json")))
+contract = blob["contract"]
+obj = app_decl(old_samba_image)
+inst = instance_id("samba", contract)
+if old_samba_unit != f"dxp4800-app-samba-{inst}.service":
+    raise SystemExit(f"gen3 model mismatch: predicted {inst}, live {old_samba_unit}")
+if old_samba_ip != container_ip(old_samba_image, 30, inst):
+    raise SystemExit(f"gen3 model mismatch: predicted IP, live {old_samba_ip}")
+if inst != old_samba_inst:
+    raise SystemExit(f"gen3 model mismatch: predicted inst {inst}, live {old_samba_inst}")
+avoid_ips = {old_samba_ip, prev_samba_ip, gen1_samba_ip}
+avoid_insts = {old_samba_inst, prev_samba_inst, gen1_samba_inst}
+found = {}
+for seed, tag in (("dxp4800-converge-switch-retry4-samba", "RETRY4"),
+                  ("dxp4800-converge-switch-retry5-samba", "RETRY5")):
+    for trial in range(1, 10000):
+        digest = sha(f"{seed}-{trial}")
+        image = f"ghcr.io/chalharu/dxp4800-samba@sha256:{digest}"
+        obj = app_decl(image)
+        inst = instance_id("samba", contract)
+        ip = container_ip(image, 30, inst)
+        if ip in avoid_ips or inst in avoid_insts:
+            continue
+        found[tag] = {"image": image, "instance": inst, "ip": ip}
+        avoid_ips.add(ip)
+        avoid_insts.add(inst)
+        break
+    if tag not in found:
+        raise SystemExit(f"could not choose collision-free {tag} digests")
+lines = []
+for tag in ("RETRY4", "RETRY5"):
+    d = found[tag]
+    lines.append(f"{tag}_SAMBA_IMAGE={d['image']}")
+    lines.append(f"{tag}_SAMBA_INSTANCE={d['instance']}")
+    lines.append(f"{tag}_SAMBA_IP={d['ip']}")
+open(meta_path, "w").write("\n".join(lines) + "\n")
+PY
+while IFS='=' read -r _k _v; do
+    [[ -n "${_k}" && -n "${_v}" ]] || continue
+    case "${_k}" in
+        RETRY4_SAMBA_IMAGE|RETRY4_SAMBA_INSTANCE|RETRY4_SAMBA_IP|\
+        RETRY5_SAMBA_IMAGE|RETRY5_SAMBA_INSTANCE|RETRY5_SAMBA_IP)
+            printf -v "${_k}" '%s' "${_v}" ;;
+        *) die "unexpected retry metadata key: ${_k}" ;;
+    esac
+done <"${WORK}/gen-retry-meta.env"
+# shellcheck disable=SC2153 # assigned dynamically above from gen-retry-meta.env
+log "retry predicted: failed gen4=${RETRY4_SAMBA_INSTANCE}@${RETRY4_SAMBA_IP} retry gen5=${RETRY5_SAMBA_INSTANCE}@${RETRY5_SAMBA_IP}"
+[[ "${RETRY4_SAMBA_IP}" != "${RETRY5_SAMBA_IP}" && "${RETRY4_SAMBA_INSTANCE}" != "${RETRY5_SAMBA_INSTANCE}" ]] \
+    || die "retry gen4/gen5 collision"
+for _ip in "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}"; do
+    [[ "${RETRY4_SAMBA_IP}" != "${_ip}" && "${RETRY5_SAMBA_IP}" != "${_ip}" ]] \
+        || die "retry IP collides with an earlier generation: ${_ip}"
+done
+# Squat the gen4 IP with a live holder (entrypoint overridden so the image
+# entrypoint never runs): the newcomer's podman run then fails
+# deterministically with address-in-use on the real path.
+"${REAL_PODMAN}" run -d --name dxp4800-squat-gen4 \
+    --network "dxp4800-net:ip=${RETRY4_SAMBA_IP}" --entrypoint /bin/sleep \
+    "${SMOKE_SAMBA_IMG}" infinity \
+    || die "could not start the gen4 IP squat holder"
+"${REAL_PODMAN}" inspect dxp4800-squat-gen4 2>/dev/null | grep -q "${RETRY4_SAMBA_IP}" \
+    || die "squat holder did not reserve ${RETRY4_SAMBA_IP}; the injection is void"
+python3 - "${WORK}/user/site.yaml" "${GEN3_SAMBA_IMAGE}" "${RETRY4_SAMBA_IMAGE}" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+assert s.count(sys.argv[2]) == 1, "expected exactly one gen3 samba image in site.yaml"
+open(path, "w").write(s.replace(sys.argv[2], sys.argv[3]))
+PY
+log "converge gen4fail (squat forces newcomer start failure; rollback must tombstone in place)"
+if run_converge gen4fail; then
+    "${REAL_PODMAN}" rm -f dxp4800-squat-gen4 >/dev/null 2>&1 || true
+    die "gen4fail switch unexpectedly succeeded with a squatted IP (injection void)"
+fi
+[[ -f "${WORK}/state/last-converge-degraded.json" ]] \
+    || die "failed retry switch did not end degraded"
+[[ "$(active_unit samba || true)" == "${gen3_samba_unit}" ]] \
+    || die "rollback did not keep the gen3 survivor active (got $(active_unit samba || true))"
+"${REAL_PODMAN}" exec "${gen3_samba_c}" ctdb status >/dev/null 2>&1 \
+    || die "gen3 survivor CTDB is not answering after the failed retry"
+# Rollback must tombstone the failed newcomer in place: old / #failed.
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "# ${old_samba_ip}
+# ${new_samba_ip}
+${GEN3_SAMBA_IP}
+# ${RETRY4_SAMBA_IP}" ]] \
+    || die "rollback did not tombstone the failed gen4 newcomer in place (want '# gen1', '# gen2', gen3, '# gen4')"
+readback_auth "${gen3_samba_c}" "${gen3_ldap_c}" gen3afterfailedretry
+"${REAL_PODMAN}" rm -f dxp4800-squat-gen4 >/dev/null 2>&1 \
+    || die "could not remove the gen4 IP squat holder"
+log "failed retry rolled back clean: survivor gen3 healthy, peers carry '# gen4' in place, SMB login/read OK"
+# ---- retry with a different IP -------------------------------------------
+python3 - "${WORK}/user/site.yaml" "${RETRY4_SAMBA_IMAGE}" "${RETRY5_SAMBA_IMAGE}" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+assert s.count(sys.argv[2]) == 1, "expected exactly one gen4 samba image in site.yaml"
+open(path, "w").write(s.replace(sys.argv[2], sys.argv[3]))
+PY
+: >"${WORK}/podman-wrapper.log"
+: >"${WORK}/pnn-overlap-retry.log" || die "cannot reset PNN overlap log"
+# Sample the retry overlap window: survivor (gen3) plus any newcomer.
+_known_retry_cnames="${old_ldap_c} ${old_heimdal_c} ${old_samba_c} ${new_ldap_c} ${new_heimdal_c} ${new_samba_c} ${gen3_ldap_c} ${gen3_heimdal_c} ${gen3_samba_c}"
+( _n=0
+  while [[ ${_n} -lt 600 ]]; do
+    _n=$((_n + 1))
+    { echo "=== sample ${_n} $(date -u +%FT%TZ)";
+      echo "--- shared peers:"; cat /mnt/tank/appdata/samba/ctdb/peers 2>&1 || true;
+      echo "--- survivor ${gen3_samba_c} nodes:"; "${REAL_PODMAN}" exec "${gen3_samba_c}" cat /etc/ctdb/nodes 2>&1 || true;
+      echo "--- survivor ${gen3_samba_c} ctdb status:"; "${REAL_PODMAN}" exec "${gen3_samba_c}" ctdb status 2>&1 || true;
+      _psnames="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true)";
+      # shellcheck disable=SC2086 # intentional word-splitting over ps names
+      for _c in ${_psnames}; do
+        case " ${_known_retry_cnames} " in *" ${_c} "*) continue ;; esac
+        echo "--- newcomer ${_c} nodes:"; "${REAL_PODMAN}" exec "${_c}" cat /etc/ctdb/nodes 2>&1 || true;
+      done; } >>"${WORK}/pnn-overlap-retry.log" 2>&1 || true
+    sleep 2
+  done ) & _pnn_pid=$!
+log "converge gen5retry (different-IP retry after rollback)"
+if ! run_converge gen5retry; then
+    kill "${_pnn_pid}" 2>/dev/null || true
+    wait "${_pnn_pid}" 2>/dev/null || true
+    dump_switch_debug gen5retry
+    die "retry switch converge failed"
+fi
+kill "${_pnn_pid}" 2>/dev/null || true
+wait "${_pnn_pid}" 2>/dev/null || true
+REC5="$(latest_receipt 'converge-*Z-[0-9]*.json')"
+[[ -n "${REC5}" ]] || die "retry switch converge wrote no success receipt"
+python3 - "${REC5}" "${WORK}/state/last-converge-degraded.json" <<'PY' || die "retry receipt did not prove samba direct-probe -> commit -> entry-probe transitions"
+import json, os, sys
+r = json.load(open(sys.argv[1]))
+assert r.get("reboot_pending", False) is False, r
+assert not r.get("dry_run"), r
+assert r.get("refused", []) == [], r
+assert not os.path.exists(sys.argv[2]), "degraded marker present after retry switch converge"
+pulled = r.get("apps_pulled") or []
+assert "samba" in pulled, pulled
+traces = r.get("switch_traces") or []
+events = [(t.get("app"), t.get("event")) for t in traces]
+def idx(app, ev):
+    for i, (a, e) in enumerate(events):
+        if a in (app, "*") and e == ev:
+            return i
+    raise AssertionError(f"missing trace {app}/{ev}: {events}")
+assert idx("samba", "DirectProbe") < idx("*", "CommitDnat")
+max_commit = max(i for i, e in enumerate(events) if e[1] == "CommitDnat")
+min_entry = min(i for i, e in enumerate(events) if e[1] == "EntryProbe")
+assert idx("samba", "DirectProbe") < min_entry, events
+assert max_commit < min_entry, events
+assert max_commit < idx("*", "LastGoodFlip"), events
+assert events[-1][1] == "Done", events
+assert any(e == "StartNew" for _, e in events), events
+assert any(e == "StopOld" for _, e in events), events
+print("retry switch trace order OK:", events)
+PY
+gen5_samba_unit="$(active_unit samba || true)"
+gen5_samba_c="$(cat "${WORK}/active/${gen5_samba_unit}")"
+[[ "${gen5_samba_c}" != "${gen3_samba_c}" ]] \
+    || die "Samba did not switch to a retry-generation container"
+[[ "${gen5_samba_unit}" == "dxp4800-app-samba-${RETRY5_SAMBA_INSTANCE}.service" ]] \
+    || die "Samba unit/instance mismatch after retry (got ${gen5_samba_unit}, want ${RETRY5_SAMBA_INSTANCE})"
+[[ "$(active_unit ldap || true)" == "${gen3_ldap_unit}" ]] \
+    || die "LDAP switched unexpectedly during the samba-only retry"
+[[ "$(active_unit heimdal || true)" == "${gen3_heimdal_unit}" ]] \
+    || die "Heimdal switched unexpectedly during the samba-only retry"
+grep -q "^started app=samba .* declared=${RETRY5_SAMBA_IMAGE} " "${WORK}/calls.log" \
+    || die "converge never started the declared gen5 image (${RETRY5_SAMBA_IMAGE})"
+GEN5_SAMBA_IP_LIVE="$(container_ip "${gen5_samba_c}")"
+[[ "${GEN5_SAMBA_IP_LIVE}" == "${RETRY5_SAMBA_IP}" ]] \
+    || die "actual gen5 Samba IP ${GEN5_SAMBA_IP_LIVE} differs from collision-checked prediction ${RETRY5_SAMBA_IP}"
+grep -q '^pull ghcr.io/chalharu/dxp4800-samba@sha256:' "${WORK}/podman-wrapper.log" \
+    || die "retry switch converge did not issue the new Samba pull"
+GEN5_SAMBA_VERSIONS="$(samba_version_bundle "${gen5_samba_c}")" \
+    || die "gen5 Samba/CTDB package version readback failed"
+[[ "${GEN5_SAMBA_VERSIONS}" == "${GEN3_SAMBA_VERSIONS}" ]] \
+    || die "same-minor chain broken at gen5: samba/ctdb='${GEN5_SAMBA_VERSIONS//$'\n'/ | }' gen3='${GEN3_SAMBA_VERSIONS//$'\n'/ | }'"
+log "same-minor packages read back on gen5: samba/ctdb='${GEN5_SAMBA_VERSIONS//$'\n'/ | }'"
+# The retry must preserve the middle tombstone in place: old / #failed /
+# retry, with the survivor first and still active. Never hoisted, never
+# deleted, never renumbered.
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "# ${old_samba_ip}
+# ${new_samba_ip}
+${GEN3_SAMBA_IP}
+# ${RETRY4_SAMBA_IP}
+${RETRY5_SAMBA_IP}" ]] \
+    || die "CTDB peers file lost the retry order (want '# gen1', '# gen2', gen3, '# gen4', gen5)"
+# Retry core proof: survivor (gen3) and newcomer (gen5) assign the same
+# PNN to gen3, and the newcomer nodes file keeps the exact
+# old/#failed/retry order with the failed gen4 tombstone in the middle.
+python3 - "${WORK}/pnn-overlap-retry.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" <<'PY' \
+    || die "PNN retry agreement proof failed"
+import sys
+log_path, gen1_ip, gen2_ip, gen3_ip, gen4_ip, gen5_ip = sys.argv[1:7]
+samples = open(log_path).read().split("=== sample ")
+overlap = 0
+for blk in samples:
+    if gen5_ip not in blk:
+        continue
+    cur, buf = None, []
+    surv_nodes, newcomers = [], []
+    for ln in blk.splitlines() + ["--- end"]:
+        if ln.startswith("--- "):
+            cleaned = [b.strip() for b in buf if b.strip() != ""]
+            if cur == "surv" and not surv_nodes:
+                surv_nodes = cleaned
+            elif cur == "newc":
+                newcomers.append(cleaned)
+            if ln.startswith("--- survivor ") and ln.endswith(" nodes:"):
+                cur, buf = "surv", []
+            elif ln.startswith("--- newcomer ") and ln.endswith(" nodes:"):
+                cur, buf = "newc", []
+            else:
+                cur, buf = None, []
+        elif cur is not None:
+            buf.append(ln)
+    s_ips = [l.lstrip("# ") for l in surv_nodes]
+    if gen3_ip not in s_ips:
+        continue
+    for nc in newcomers:
+        n_ips = [l.lstrip("# ") for l in nc]
+        if gen5_ip not in n_ips or gen3_ip not in n_ips:
+            continue
+        s_idx, n_idx = s_ips.index(gen3_ip), n_ips.index(gen3_ip)
+        assert s_idx == n_idx, (s_idx, n_idx, surv_nodes, nc)
+        assert s_idx == 2, (s_idx, surv_nodes)
+        # Exact retry order: the failed gen4 tombstone stays in the middle,
+        # never hoisted, never deleted. Any reorder fails here.
+        assert nc == [f"# {gen1_ip}", f"# {gen2_ip}", gen3_ip,
+                      f"# {gen4_ip}", gen5_ip], nc
+        overlap += 1
+assert overlap >= 1, "no retry overlap snapshot captured both generations; sampler missed the window"
+print(f"PNN retry agreement OK in {overlap} overlap snapshot(s): gen3 slot consistent, middle tombstone kept")
+PY
+log "waiting for gen5 CTDB generation to converge to healthy single-node after gen3 stop"
+wait_new_ctdb_healthy "${gen5_samba_c}" "${RETRY5_SAMBA_IP}"
+log "gen5 CTDB generation healthy with only ${RETRY5_SAMBA_IP} in /etc/ctdb/nodes"
+readback_auth "${gen5_samba_c}" "${gen3_ldap_c}" gen5retry
+python3 - "${WORK}/calls.log" "${RETRY5_SAMBA_INSTANCE}" <<'PY' \
+    || die "retry switch converge calls lack lifecycle start/stop evidence"
+import sys
+lines = open(sys.argv[1]).read().splitlines()
+samba_i = sys.argv[2]
+def has(prefix):
+    return any(l.startswith(prefix) for l in lines)
+assert has(f"systemctl start dxp4800-app-samba-{samba_i}.service"), lines
+assert has("systemctl stop dxp4800-app-samba-"), lines
+print("gen5 lifecycle start/stop calls OK")
+PY
+NFT_TABLE5="$("${NFT_BIN}" list table inet dxp4800_entry 2>&1)" \
+    || die "nft table inet dxp4800_entry missing after retry switch"
+grep -Eq "dnat( ip6?)? to ${RETRY5_SAMBA_IP}:" <<<"${NFT_TABLE5}" \
+    || die "nft production table lacks DNAT to gen5 IP ${RETRY5_SAMBA_IP}"
+for _ip in "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}"; do
+    if grep -Eq "dnat( ip6?)? to ${_ip}:" <<<"${NFT_TABLE5}"; then
+        die "nft production table still targets retired Samba IP ${_ip}"
+    fi
+done
+for _ip in "${GEN3_LDAP_IP}" "${GEN3_HEIMDAL_IP}"; do
+    grep -Eq "dnat( ip6?)? to ${_ip}:" <<<"${NFT_TABLE5}" \
+        || die "nft production table lost untouched gen3 LDAP/Heimdal IP ${_ip}"
+done
+log "real nftables DNAT readback OK after retry: production targets gen5 Samba + gen3 LDAP/Heimdal, no retired Samba IPs"
+log "rollback-then-retry E2E OK: failed gen4 tombstoned in place, retry gen5 agrees with survivor gen3 on every PNN, SMB login/write/read"
+echo "rollback-then-retry E2E OK (F1 retry proof): failed ${RETRY4_SAMBA_INSTANCE} tombstoned in place, gen5 Samba ${gen5_samba_c} (middle-tombstone order + PNN agreement + SMB login/write/read)"

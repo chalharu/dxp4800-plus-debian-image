@@ -164,11 +164,9 @@ pub(crate) fn cleanup_candidate_links(paths: &Paths, cand: &Path) {
 /// Candidate links whose unit is still active: every `{stem}.container`
 /// link under run/containers/systemd that points into the candidate root
 /// defines `{stem}.service`; report the ones systemd still considers
-/// active. Never fails: an unreadable dir or a failed is-active probe
-/// reads as "not known active" (fail-open toward cleanup, exactly like
-/// the previous unconditional removal). Callers use a non-empty result
-/// as proof that the new generation is still running, independent of
-/// whether the rollback-incomplete marker survived its write.
+/// active. Callers use a non-empty result as proof that the new
+/// generation is still running, independent of whether the
+/// rollback-incomplete marker survived its write.
 pub(crate) fn active_candidate_units(systemctl: &str, run_dir: &Path, cand: &Path) -> Vec<String> {
     let mut active = Vec::new();
     let dir = run_dir.join("containers/systemd");
@@ -194,16 +192,90 @@ pub(crate) fn active_candidate_units(systemctl: &str, run_dir: &Path, cand: &Pat
     active
 }
 
+/// Liveness of every candidate link, split so the failure path can tell
+/// "confirmed inactive" (safe to remove) from "unknown" (retain,
+/// fail-closed). An unreadable link directory also fails closed: with no
+/// enumeration there is no proof any unit stopped.
+pub(crate) struct CandidateLinkLiveness {
+    pub active: Vec<String>,
+    pub unknown: Vec<String>,
+    pub dir_readable: bool,
+}
+
+pub(crate) fn candidate_link_liveness(
+    systemctl: &str,
+    run_dir: &Path,
+    cand: &Path,
+) -> CandidateLinkLiveness {
+    use crate::lifecycle::UnitLiveness;
+    let mut out = CandidateLinkLiveness {
+        active: Vec::new(),
+        unknown: Vec::new(),
+        dir_readable: true,
+    };
+    let dir = run_dir.join("containers/systemd");
+    // A missing link directory means no candidate links exist (this run
+    // creates them there), so there is nothing to retain. Any other
+    // enumeration failure fails closed: links may exist but be
+    // unprovable, which must never read as "confirmed inactive".
+    let rd = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(_) => {
+            out.dir_readable = false;
+            return out;
+        }
+    };
+    for ent in rd.flatten() {
+        let path = ent.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("container") {
+            continue;
+        }
+        if let Ok(target) = std::fs::read_link(&path)
+            && target.starts_with(cand)
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            let unit = format!("{stem}.service");
+            match crate::lifecycle::unit_liveness(systemctl, &unit) {
+                UnitLiveness::Active => {
+                    if !out.active.contains(&unit) {
+                        out.active.push(unit);
+                    }
+                }
+                UnitLiveness::Unknown => {
+                    if !out.unknown.contains(&unit) {
+                        out.unknown.push(unit);
+                    }
+                }
+                UnitLiveness::Inactive => {}
+            }
+        }
+    }
+    out.active.sort();
+    out.unknown.sort();
+    out
+}
+
 /// Failure-path candidate link removal: never delete the definition of a
 /// still-running unit (a failed rollback-marker write must not revive the
-/// "deleted running unit" cell). Removes only inactive units' links and
-/// returns the retained (still active) unit names for a loud degraded
-/// report; the caller retains the candidate root while the result is
-/// non-empty so the next converge can recover.
-pub(crate) fn remove_inactive_candidate_links(paths: &Paths, cand: &Path) -> Vec<String> {
-    let active = active_candidate_units(&paths.systemctl, &paths.run_dir, cand);
+/// "deleted running unit" cell), and never delete on unknown liveness: a
+/// failed probe or an unreadable link directory is NOT "inactive"
+/// (fail-closed toward retention, loud + degraded). Removes only
+/// confirmed-inactive units' links and returns the retained units plus
+/// the unknown/dir state so the caller degrades loudly and retains the
+/// candidate root while anything is unproven, for next-converge recovery.
+pub(crate) struct InactiveRemoval {
+    pub retained: Vec<String>,
+    pub unknown: Vec<String>,
+    pub dir_readable: bool,
+}
+
+pub(crate) fn remove_inactive_candidate_links(paths: &Paths, cand: &Path) -> InactiveRemoval {
+    let live = candidate_link_liveness(&paths.systemctl, &paths.run_dir, cand);
     let dir = paths.run_dir.join("containers/systemd");
-    if let Ok(rd) = std::fs::read_dir(&dir) {
+    if live.dir_readable
+        && let Ok(rd) = std::fs::read_dir(&dir)
+    {
         for ent in rd.flatten() {
             let path = ent.path();
             if let Ok(target) = std::fs::read_link(&path)
@@ -211,13 +283,17 @@ pub(crate) fn remove_inactive_candidate_links(paths: &Paths, cand: &Path) -> Vec
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             {
                 let unit = format!("{stem}.service");
-                if !active.contains(&unit) {
+                if !live.active.contains(&unit) && !live.unknown.contains(&unit) {
                     let _ = std::fs::remove_file(&path);
                 }
             }
         }
     }
-    active
+    InactiveRemoval {
+        retained: live.active,
+        unknown: live.unknown,
+        dir_readable: live.dir_readable,
+    }
 }
 
 pub(crate) fn gen_script_executable(gen_script: &str) -> bool {

@@ -58,7 +58,13 @@ LDAP_TRUST_BUNDLE=""
 
 log() { printf 'dxp4800-samba: %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
-kinit_t() { timeout -k 5 15 kinit "$@"; }
+# All passdb/LDAP writer timeouts below run with --foreground: GNU timeout
+# otherwise places its child in a NEW process group, so the fence's group
+# kill would stop the timeout wrapper while smbpasswd/pdbedit/ldapsearch
+# survived orphaned and kept writing (split-brain after cluster lock
+# loss). With --foreground the writers stay in the sync loop's group and
+# die with it; the fence additionally pkill-fallbacks the writer names.
+kinit_t() { timeout --foreground -k 5 15 kinit "$@"; }
 need() { local n="$1" why="$2"; [ -n "${!n:-}" ] || die "${n} is required (${why})"; }
 
 samba_version() { smbd --version 2>/dev/null | head -n 1; }
@@ -68,7 +74,7 @@ samba_version() { smbd --version 2>/dev/null | head -n 1; }
 passdb_list_users() {
     local _out _err _tmp _rc=0
     _tmp="$(mktemp)" || { log "ERROR: mktemp failed (pdbedit list)"; return 1; }
-    _out="$(timeout -k 5 10 pdbedit -L -s "${SMB_CONF}" 2>"${_tmp}")" || _rc=$?
+    _out="$(timeout --foreground -k 5 10 pdbedit -L -s "${SMB_CONF}" 2>"${_tmp}")" || _rc=$?
     _err="$(cat "${_tmp}" 2>/dev/null || true)"
     rm -f "${_tmp}" 2>/dev/null || true
     if (( _rc != 0 )); then
@@ -107,7 +113,7 @@ passdb_add_user() {
     local uname="$1" _pw _out _rc=0
     _pw="$(openssl rand -hex 24)"
     _out="$(printf '%s\n%s\n' "${_pw}" "${_pw}" \
-        | timeout -k 5 15 smbpasswd -c "${SMB_CONF}" -a -s "${uname}" 2>&1)" || _rc=$?
+        | timeout --foreground -k 5 15 smbpasswd -c "${SMB_CONF}" -a -s "${uname}" 2>&1)" || _rc=$?
     if (( _rc != 0 )); then
         log "ERROR: smbpasswd -a ${uname} failed (rc=${_rc}): ${_out:-no output}"
         return 1
@@ -121,11 +127,11 @@ passdb_remove_user() {
     if ! grep -qxF -- "${uname}" <<<"${_users}"; then
         return 0
     fi
-    _out="$(timeout -k 5 10 pdbedit -s "${SMB_CONF}" -x "${uname}" 2>&1)" || _rc=$?
+    _out="$(timeout --foreground -k 5 10 pdbedit -s "${SMB_CONF}" -x "${uname}" 2>&1)" || _rc=$?
     if (( _rc == 0 )); then
         return 0
     fi
-    _out2="$(timeout -k 5 15 smbpasswd -c "${SMB_CONF}" -x "${uname}" 2>&1)" || _rc2=$?
+    _out2="$(timeout --foreground -k 5 15 smbpasswd -c "${SMB_CONF}" -x "${uname}" 2>&1)" || _rc2=$?
     if (( _rc2 == 0 )); then
         return 0
     fi
@@ -313,7 +319,7 @@ load_secrets() {
 }
 
 ldap_search() { # pass-through to ldapsearch over demand-verified ldaps
-    LDAPCONF="${LDAP_CONF}" timeout -k 5 20 ldapsearch -x -D "${READER_DN}" \
+    LDAPCONF="${LDAP_CONF}" timeout --foreground -k 5 20 ldapsearch -x -D "${READER_DN}" \
         -w "${LDAP_READ_PASS}" -H "${LDAP_URI}" -LLL -o ldif-wrap=no -o nettimeout=5 -l 10 "$@"
 }
 
@@ -689,36 +695,45 @@ desired_ctdb_nodes() {
     # Order-preserving union: shared peers file order (old generation first,
     # new appended by lifecycle) is authoritative so BOTH generations assign
     # the same stable PNN (line index in /etc/ctdb/nodes). Never sort/reorder
-    # existing nodes; configured peers and self are appended only if absent.
-    # Removed peers stay in the file as `# ip` tombstones and are emitted
-    # here as PNN slots in file order: a newcomer deriving its node list
-    # from the shared file must assign the SAME PNNs as the survivor's
-    # acknowledged /etc/ctdb/nodes, or the join splits the brain.
-    local candidates=() n seen=" " canon
+    # existing nodes — including tombstones, which keep their PNN slot
+    # position so a retry newcomer deriving its list AFTER a rollback
+    # agrees with the survivor (hoisting `# ip` lines first renumbers every
+    # later node and split-brains the retry join). Configured peers and
+    # self are appended only if absent. Removed peers stay in the file as
+    # `# ip` tombstones and are emitted here as PNN slots in file order:
+    # a newcomer deriving its node list from the shared file must assign
+    # the SAME PNNs as the survivor's acknowledged /etc/ctdb/nodes.
+    local ordered=() n seen=" " canon is_tomb
     if [[ -f "${CTDB_BASE}/peers" ]]; then
         while IFS= read -r n || [[ -n "${n}" ]]; do
             case "${n}" in '') continue ;; esac
+            is_tomb=0
             if [[ "${n}" =~ ^#[[:space:]]* ]]; then
                 canon="$(printf '%s' "${n}" | sed -E 's/^#[[:space:]]*//')"
                 [[ -n "${canon}" ]] || continue
-                validate_ctdb_ip "${canon}"
-                case "${seen}" in *" ${canon} "*) continue ;; esac
-                seen="${seen}${canon} "
-                printf '# %s\n' "${canon}"
-                continue
+                is_tomb=1
+            else
+                canon="${n}"
             fi
-            validate_ctdb_ip "${n}"
-            candidates+=("${n}")
+            validate_ctdb_ip "${canon}"
+            case "${seen}" in *" ${canon} "*) continue ;; esac
+            seen="${seen}${canon} "
+            if (( is_tomb == 1 )); then
+                ordered+=("# ${canon}")
+            else
+                ordered+=("${canon}")
+            fi
         done <"${CTDB_BASE}/peers"
     fi
-    for n in "${CTDB_CONFIGURED_NODES[@]}"; do candidates+=("${n}"); done
-    candidates+=("${CTDB_SELF_IP}")
-    for n in "${candidates[@]}"; do
-        case "${seen}" in *" ${n} "*) continue ;; esac
+    for n in "${CTDB_CONFIGURED_NODES[@]}" "${CTDB_SELF_IP}"; do
         [[ -n "${n}" ]] || continue
+        case "${seen}" in *" ${n} "*) continue ;; esac
         seen="${seen}${n} "
-        printf '%s\n' "${n}"
+        ordered+=("${n}")
     done
+    if (( ${#ordered[@]} > 0 )); then
+        printf '%s\n' "${ordered[@]}"
+    fi
 }
 
 write_ctdb_config() {
@@ -960,20 +975,34 @@ fence_local_samba_writes() {
                 || kill -KILL "${_p}" 2>/dev/null || true
         fi
     fi
+    # Belt-and-suspenders for the writer binaries themselves: with
+    # --foreground above they already die with the loop's group, but a
+    # future non---foreground timeout (or a writer that double-forks)
+    # must not survive the fence. Names are matched exactly (-x) inside
+    # this container's PID namespace, so nothing outside can match.
+    pkill -TERM -x smbpasswd 2>/dev/null || true
+    pkill -TERM -x pdbedit 2>/dev/null || true
+    pkill -TERM -x ldapsearch 2>/dev/null || true
     pkill -TERM -x smbd 2>/dev/null || true
     sleep 1
+    pkill -KILL -x smbpasswd 2>/dev/null || true
+    pkill -KILL -x pdbedit 2>/dev/null || true
+    pkill -KILL -x ldapsearch 2>/dev/null || true
     pkill -KILL -x smbd 2>/dev/null || true
 }
 
-# Gate the first (startup) passdb write on a responsive cluster lock: the
-# fence monitor starts only afterwards, so an unconditional startup sync
-# could write against a dead cluster. A failing ctdb status here refuses
-# startup loudly instead of syncing blind. Full health is NOT required
+# Gate the first (startup) passdb write on a responsive cluster lock AND on
+# fence state: the fence monitor starts only afterwards, so an
+# unconditional startup sync could write against a dead cluster. A failing
+# ctdb status, or a fence flag left by a previous lock-loss fence in this
+# generation's dir, refuses startup loudly instead of syncing blind (a
+# fenced generation must only ever come back via a fresh switch, never by
+# silently resuming writes on restart). Full health is NOT required
 # (UNHEALTHY before smbd serves is legitimate); the daemon must simply be
-# alive and answering.
+# alive and answering, and unfenced.
 require_ctdb_lock_for_first_sync() {
     if [[ -e "${CTDB_FENCE_FLAG}" ]]; then
-        log "ERROR: previous CTDB fence flag present at startup; re-verifying cluster lock before the first passdb write"
+        die "CTDB fence flag present at startup (previous lock-loss fence in this generation); refusing first passdb write without a fresh switch"
     fi
     pgrep -x ctdbd >/dev/null 2>&1 \
         || die "ctdbd is not running before the startup passdb sync; refusing to write without the cluster lock"
@@ -1080,7 +1109,9 @@ run_member() {
     # off Debian's stock smb.conf.
     write_krb5_conf
     write_ctdb_config
-    rm -f "${CTDB_FENCE_FLAG}" 2>/dev/null || true
+    # No rm -f of ${CTDB_FENCE_FLAG} here: a flag left by a previous
+    # lock-loss fence must reach require_ctdb_lock_for_first_sync below,
+    # which refuses startup loudly (fresh switch required).
     write_smb_conf
     # Blue/green generations share STATE_DIR (the configured pid
     # directory): a pid file left by the other generation's smbd would
@@ -1234,6 +1265,18 @@ smoke_ctdb_contract_checks() { # $1 = tmp dir
     [[ "${out}" == $'10.89.200.30\n10.89.200.10\n10.89.200.20' ]] \
         || die "smoke: desired_ctdb_nodes reordered/dropped peers (${out//$'\n'/,})"
 
+    # 1b) Rollback-retry order: a middle tombstone keeps its PNN slot
+    # position (never hoisted first), so a retry newcomer deriving its
+    # list after a rollback agrees with the survivor. Hoisting renumbered
+    # every later node and split-brained the retry join.
+    printf '10.89.200.11\n# 10.89.200.12\n10.89.200.13\n' >"${base}/ctdb/peers"
+    out="$(CTDB_BASE="${base}/ctdb"
+        CTDB_CONFIGURED_NODES=()
+        CTDB_SELF_IP="10.89.200.13"
+        desired_ctdb_nodes)"
+    [[ "${out}" == $'10.89.200.11\n# 10.89.200.12\n10.89.200.13' ]] \
+        || die "smoke: desired_ctdb_nodes hoisted the retry tombstone (${out//$'\n'/,})"
+
     # 2) Both-generation state separation + stable shared nodes file.
     base="${tmp}/ctdb-state"
     mkdir -p "${base}/ctdb"
@@ -1367,24 +1410,30 @@ PKILL_EOF
         || die "smoke: fence did not write the fence flag"
     grep -q -- '-TERM -x smbd' "${tmp}/fence-pkill.log" \
         || die "smoke: fence did not signal smbd"
-    # 4b) Fence stops the whole sync process group: an in-flight sync
-    # child must die together with the loop parent. Killing the parent
-    # PID alone would orphan the child and let it keep writing passdb
-    # after lock loss, so the loop runs in its own group (scoped job
-    # control) and the fence signals the group.
+    # 4b) Fence stops the whole sync process group INCLUDING timeout-wrapped
+    # writer children: production runs every passdb/LDAP writer under
+    # `timeout --foreground`, so the writers stay in the loop's group (a
+    # bare GNU timeout would move them to a new pgid where the group kill
+    # cannot reach them). The fixture reproduces the production topology
+    # exactly — loop (own pgid) running a foreground `timeout
+    # --foreground` writer — and then requires the topology proof (child
+    # shares the loop pgid; a bare-timeout child would not) plus the death
+    # of every member. Killing the parent PID alone would orphan the child
+    # and let it keep writing passdb after lock loss.
     mkdir -p "${tmp}/ctdb-fence2"
     set -m
-    ( sleep 300 &
-      printf '%s\n' "$!" >"${tmp}/ctdb-fence2/sync-child.pid"
-      wait ) &
+    ( timeout --foreground -k 5 300 sleep 300 ) &
     _fence2_pgid=$!
     set +m
     printf '%s\n' "${_fence2_pgid}" >"${tmp}/ctdb-fence2/sync-loop.pid"
-    _fence2_child="$(cat "${tmp}/ctdb-fence2/sync-child.pid")"
-    # /proc/PID/stat field 5 is the process group: the recorded PID must
-    # lead its own group, otherwise the group kill below proves nothing.
-    [[ "$(awk '{print $5}' "/proc/${_fence2_pgid}/stat" 2>/dev/null || true)" == "${_fence2_pgid}" ]] \
-        || die "smoke: sync loop test group did not get its own pgid"
+    _fence2_child="$(pgrep -P "${_fence2_pgid}" 2>/dev/null | head -n 1 || true)"
+    [[ -n "${_fence2_child}" ]] \
+        || die "smoke: sync loop test topology produced no writer child"
+    # /proc/PID/stat field 5 is the process group: the writer child must
+    # share the loop's group (the --foreground form), otherwise the group
+    # kill below proves nothing about the production topology.
+    [[ "$(awk '{print $5}' "/proc/${_fence2_child}/stat" 2>/dev/null || true)" == "${_fence2_pgid}" ]] \
+        || die "smoke: writer child escaped to its own pgid (bare-timeout topology)"
     ( PATH="${fakebin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-fence2" \
         CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced" fence_local_samba_writes )
     for _p in "${_fence2_pgid}" "${_fence2_child}"; do
@@ -1424,6 +1473,15 @@ PKILL_EOF
     PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-missing" \
         require_ctdb_lock_for_first_sync \
         || die "smoke: startup gate refused a responsive cluster lock"
+    # 4d) A fence flag left by a previous lock-loss fence refuses startup:
+    # a fenced generation comes back only via a fresh switch, never by
+    # silently resuming writes on restart.
+    : >"${tmp}/ctdb-fence2/fenced-present"
+    out="$(PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-present" \
+        require_ctdb_lock_for_first_sync 2>&1)" \
+        && die "smoke: startup gate passed with a fence flag present"
+    grep -q "fresh switch" <<<"${out}" \
+        || die "smoke: startup gate fence refusal was not loud: ${out}"
     # 5) Switch-overlap marker suppresses the fence only while fresh AND
     # bound to this generation: missing/stale/unrelated markers fence as
     # before, so a crashed switch cannot suppress fencing forever or for

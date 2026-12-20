@@ -351,7 +351,20 @@ pub(crate) fn write_ctdb_peers_file(plan: &AppPlan, ips: &[String]) -> Result<()
     // PNN (line index) stays stable for both generations across the
     // overlap window and every later switch.
     let target = dir.join("peers");
-    let prev = std::fs::read_to_string(&target).unwrap_or_default();
+    // A first switch legitimately has no peers file yet (NotFound reads
+    // as empty). Any other read failure is loud: merging over a silently
+    // emptied file would drop every tombstone and renumber all PNNs.
+    let prev = match std::fs::read_to_string(&target) {
+        Ok(body) => body,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(format!(
+                "app {}: read CTDB peers {} failed, refusing to merge over an unreadable file (tombstones must survive): {e}",
+                plan.name,
+                target.display()
+            ));
+        }
+    };
     let body = merge_ctdb_peers(&prev, ips);
     let tmp = dir.join(format!(".peers.{}", std::process::id()));
     std::fs::write(&tmp, body).map_err(|e| {
@@ -377,10 +390,9 @@ pub(crate) fn write_ctdb_peers_file(plan: &AppPlan, ips: &[String]) -> Result<()
 /// Mark a CTDB blue/green overlap window so the in-container lock-loss
 /// fence does not mistake a joining peer for a dead cluster and commit
 /// suicide mid-switch (a fenced old generation can never be joined, and
-/// the wedge it leaves behind never heals). Best-effort: a missing
-/// marker only loses the suppression, never fails the switch — but every
-/// write failure is loud (a silent marker would leave fencing armed
-/// mid-switch with no trace). The marker carries the switch start time
+/// the wedge it leaves behind never heals). Every write failure is loud
+/// AND fails the switch into the degraded terminal: proceeding with
+/// fencing armed mid-switch risks fencing the join itself. The marker carries the switch start time
 /// plus the overlapping generations (old + new container IPs, first and
 /// last of `peers`): the in-container fence honors it only for those
 /// generations, so a leftover marker from a crashed switch cannot suppress
@@ -389,33 +401,34 @@ pub(crate) fn write_ctdb_peers_file(plan: &AppPlan, ips: &[String]) -> Result<()
 /// minutes are ignored so a crashed switch cannot suppress fencing
 /// forever. Cleared on every terminal path (prune after old drain/stop,
 /// every rollback) via `clear_ctdb_switch_active`.
-pub(crate) fn mark_ctdb_switch_active(plan: &AppPlan, peers: &[String]) {
+pub(crate) fn mark_ctdb_switch_active(plan: &AppPlan, peers: &[String]) -> Result<(), String> {
     if plan
         .contract
         .pointer("/entry/switch")
         .and_then(Value::as_str)
         != Some("ctdb")
     {
-        return;
+        return Ok(());
     }
     let Some(Value::String(state)) = plan.params.get("state_host_path") else {
-        return;
+        return Err(format!(
+            "app {}: ctdb overlap marker requires state_host_path param",
+            plan.name
+        ));
     };
     let (Some(old_ip), Some(new_ip)) = (peers.first(), peers.last()) else {
-        eprintln!(
-            "site-converge: ctdb switch overlap marker NOT set for app {} (no overlapping peers; fencing stays armed)",
+        return Err(format!(
+            "app {}: ctdb switch overlap marker NOT set (no overlapping peers; fencing stays armed)",
             plan.name
-        );
-        return;
+        ));
     };
     let dir = Path::new(state).join("ctdb");
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!(
-            "site-converge: ctdb switch overlap marker NOT set for app {} (cannot create {}: {e}; fencing stays armed)",
+        return Err(format!(
+            "app {}: ctdb switch overlap marker NOT set (cannot create {}: {e}; fencing stays armed)",
             plan.name,
             dir.display()
-        );
-        return;
+        ));
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -424,26 +437,25 @@ pub(crate) fn mark_ctdb_switch_active(plan: &AppPlan, peers: &[String]) {
     let target = dir.join("switch_active");
     let tmp = dir.join(format!(".switch_active.{}", std::process::id()));
     if let Err(e) = std::fs::write(&tmp, format!("{now} {old_ip} {new_ip}\n")) {
-        eprintln!(
-            "site-converge: ctdb switch overlap marker NOT set for app {} (write {} failed: {e}; fencing stays armed)",
+        return Err(format!(
+            "app {}: ctdb switch overlap marker NOT set (write {} failed: {e}; fencing stays armed)",
             plan.name,
             tmp.display()
-        );
-        return;
+        ));
     }
     if let Err(e) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
-        eprintln!(
-            "site-converge: ctdb switch overlap marker NOT set for app {} (publish {} failed: {e}; fencing stays armed)",
+        return Err(format!(
+            "app {}: ctdb switch overlap marker NOT set (publish {} failed: {e}; fencing stays armed)",
             plan.name,
             target.display()
-        );
-        return;
+        ));
     }
     eprintln!(
         "site-converge: ctdb switch overlap marker set for app {} (generations {old_ip}/{new_ip}, fence suppression, 15min bound)",
         plan.name
     );
+    Ok(())
 }
 
 /// Clear the overlap marker; best-effort, never fails — but a failed
@@ -763,16 +775,21 @@ pub(crate) fn close_generation_entries(
         crate::entry::render_nft_with_ifname(&specs, &lan, crate::entry::BRIDGE_INTERFACE_NAME)
             .map_err(|e| format!("close generation entries render failed: {e}"))?;
     let plan = crate::entry::plan_json(&specs);
-    // The nft file is authoritative at boot, so it is replaced first: any
-    // failure leaves either the old consistent pair (close retried next
-    // converge, loud + degraded) or the new closed nft with a stale plan
-    // (safe direction). The mixed state that would resurrect a blocked
-    // entry (new plan + old nft) is unreachable.
-    replace_entry_file(
+    // The nft file is authoritative at boot, so it is replaced first. A
+    // failed replace must not leave the old pair warm: boot replay would
+    // resurrect the blocked entry from it. Remove the nft best-effort
+    // (an absent nft reads as closed at replay — the same safe direction
+    // as the empty-specs branch above) but still fail loud, so the
+    // degraded terminal retries the full consistent pair next converge
+    // (which also restores the sibling rules the removal drops).
+    if let Err(e) = replace_entry_file(
         &gdir.join("nftables/dxp4800-entry.nft"),
         nft.as_bytes(),
         "nft",
-    )?;
+    ) {
+        let _ = remove_entry_file(&gdir.join("nftables/dxp4800-entry.nft"));
+        return Err(e);
+    }
     replace_entry_file(&gdir.join("entry/plan.json"), plan.as_bytes(), "plan")?;
     Ok(())
 }
@@ -1071,10 +1088,17 @@ pub(crate) fn wait_new_ctdb_solo(
 /// Sockets to a down peer are useless by definition (CTDB reconnects on
 /// its own every second), so the reset is safe even when the peer is
 /// truly down; a 10s fresh-TCP probe is logged for diagnosis only.
-/// Best-effort and never loud-fails; the ready probe stays the loud
-/// gate. `DXP4800_CTDB_WATCHDOG_SECS=0` disables the reset; the
+/// Best-effort and never loud-fails the switch; the ready probe stays the
+/// loud gate. `DXP4800_CTDB_WATCHDOG_SECS=0` disables the reset; the
 /// grace/budget knobs are `ALLOW_ENV`-gated so hermetic fixtures stay
 /// fast and deterministic.
+///
+/// Verdict: `Some(true)` only when the peer is observed healthy (with or
+/// without a reset — the observation is the readback, never the `ss -K`
+/// rc); `Some(false)` when the wedge persists at the deadline (loudly
+/// logged as NOT verified, never recorded as a success); `None` when the
+/// watchdog never observed (disabled, or the container went away, in
+/// which case the probe itself is loud).
 pub(crate) fn reset_wedged_ctdb_transport(
     podman: &str,
     app: &str,
@@ -1082,7 +1106,7 @@ pub(crate) fn reset_wedged_ctdb_transport(
     new_ip: &str,
     old_container: &str,
     old_ip: &str,
-) {
+) -> Option<bool> {
     fn env_secs(key: &str, default: u64) -> u64 {
         if allow_env() {
             std::env::var(key)
@@ -1095,7 +1119,7 @@ pub(crate) fn reset_wedged_ctdb_transport(
     }
     let budget_secs = env_secs("DXP4800_CTDB_WATCHDOG_SECS", 50);
     if budget_secs == 0 {
-        return;
+        return None;
     }
     // Give the daemons a short quiet period to join on their own; the
     // wedge forms ~7s after boot and the solo decision lands ~30s, so
@@ -1114,6 +1138,7 @@ pub(crate) fn reset_wedged_ctdb_transport(
     // each reset so the fresh handshake settles undisturbed.
     let mut wedged_polls: u32 = 0;
     let mut polls_since_reset: u32 = u32::MAX;
+    let mut reset_ran = false;
     loop {
         let out = std::process::Command::new(podman)
             .args(["exec", new_container, "ctdb", "status"])
@@ -1130,10 +1155,10 @@ pub(crate) fn reset_wedged_ctdb_transport(
                 eprintln!(
                     "site-converge: ctdb join watchdog for app {app}: no ctdb status from {new_container} {dead_polls}x; stopping (rollback or dead container)"
                 );
-                return;
+                return None;
             }
             if Instant::now() >= deadline {
-                return;
+                return None;
             }
             std::thread::sleep(Duration::from_secs(poll_secs));
             continue;
@@ -1148,10 +1173,16 @@ pub(crate) fn reset_wedged_ctdb_transport(
         // and healthy peer proves the transport needs no reset.
         let old_listed = crate::entry::ctdb_status_lists_peer(&stdout, old_ip);
         if wedged.is_empty() && old_listed {
-            eprintln!(
-                "site-converge: ctdb join watchdog for app {app}: peer {old_ip} OK in {new_container}; transport reset not needed"
-            );
-            return;
+            if reset_ran {
+                eprintln!(
+                    "site-converge: ctdb join watchdog for app {app}: peer {old_ip} OK in {new_container} observed after reset; join verified by readback (not by the ss -K rc)"
+                );
+            } else {
+                eprintln!(
+                    "site-converge: ctdb join watchdog for app {app}: peer {old_ip} OK in {new_container}; transport reset not needed"
+                );
+            }
+            return Some(true);
         }
         wedged_polls += 1;
         if wedged_polls < 2 {
@@ -1173,18 +1204,88 @@ pub(crate) fn reset_wedged_ctdb_transport(
                 &wedged,
                 !old_listed,
             );
+            reset_ran = true;
             polls_since_reset = 0;
         }
         if Instant::now() >= deadline {
-            return;
+            eprintln!(
+                "site-converge: ctdb join watchdog for app {app}: wedge persists at deadline; join NOT verified (no success recorded; the probe and solo gates stay loud)"
+            );
+            return Some(false);
         }
         std::thread::sleep(Duration::from_secs(poll_secs));
     }
+    // Podman spawn failure: unobserved (the probe is loud about it).
+    None
 }
 
-/// Kill 4379 sockets toward `far` inside `container` (both ss -K spellings).
-/// Returns true when a filter took effect.
-fn ss_kill_toward(podman: &str, app: &str, container: &str, far: &str) -> bool {
+/// Count 4379 sockets toward `far` inside `container` (both ss spellings).
+/// Used to prove a reset actually had something to close: `ss -K`
+/// succeeds with rc=0 even when nothing matched, so a bare rc is never a
+/// success record.
+fn ss_sockets_toward(podman: &str, container: &str, far: &str) -> Result<usize, String> {
+    for filter in [
+        format!("state all dst {far} dport = 4379"),
+        format!("dst {far} dport = 4379"),
+    ] {
+        let args: Vec<&str> = std::iter::once("exec")
+            .chain(std::iter::once(container))
+            .chain(["ss", "-H"])
+            .chain(filter.split_whitespace())
+            .collect();
+        match std::process::Command::new(podman).args(&args).output() {
+            Ok(o) if o.status.success() => {
+                return Ok(String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count());
+            }
+            Ok(o) => {
+                let detail = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                if filter.starts_with("state all") {
+                    eprintln!(
+                        "site-converge: ctdb join watchdog: ss count {filter} refused ({detail}); trying fallback filter"
+                    );
+                    continue;
+                }
+                return Err(format!("ss count refused ({detail})"));
+            }
+            Err(e) => return Err(format!("ss count exec failed ({e})")),
+        }
+    }
+    Err("ss count unavailable (all filters refused)".to_string())
+}
+
+/// Kill 4379 sockets toward `far` inside `container` (both ss -K
+/// spellings). Returns true ONLY when matching sockets existed and a
+/// filter took effect: a no-match `ss -K` rc=0 is explicitly NOT success
+/// (it is logged as nothing-to-reset), and an unavailable `ss` warns
+/// once via `warned_no_ss` instead of every poll.
+fn ss_kill_toward(
+    podman: &str,
+    app: &str,
+    container: &str,
+    far: &str,
+    warned_no_ss: &mut bool,
+) -> bool {
+    let before = match ss_sockets_toward(podman, container, far) {
+        Ok(n) => n,
+        Err(e) => {
+            if !*warned_no_ss {
+                *warned_no_ss = true;
+                eprintln!(
+                    "site-converge: ctdb join watchdog for app {app}: ss unavailable in {container} ({e}); join relies on CTDB reconnect only"
+                );
+            }
+            return false;
+        }
+    };
+    if before == 0 {
+        eprintln!(
+            "site-converge: ctdb join watchdog for app {app}: no 4379 sockets toward {far} in {container}; nothing to reset (not counted as a success)"
+        );
+        return false;
+    }
     // `state all` reaps SYN-SENT reconnect attempts too, not just the
     // dead ESTABLISHED sessions; fall back to the bare filter on older
     // iproute2.
@@ -1210,16 +1311,23 @@ fn ss_kill_toward(podman: &str, app: &str, container: &str, far: &str) -> bool {
                 );
             }
             Err(e) => {
-                eprintln!(
-                    "site-converge: ctdb join watchdog for app {app}: ss -K exec in {container} failed ({e}); leaving transport alone"
-                );
+                if !*warned_no_ss {
+                    *warned_no_ss = true;
+                    eprintln!(
+                        "site-converge: ctdb join watchdog for app {app}: ss -K exec in {container} failed ({e}); leaving transport alone"
+                    );
+                }
                 break;
             }
         }
     }
     if killed {
+        // Reconnects may already show new sockets: the readback is that
+        // the pre-existing matches are gone, proven by the recount, not
+        // by the rc=0 alone.
+        let after = ss_sockets_toward(podman, container, far).unwrap_or(usize::MAX);
         eprintln!(
-            "site-converge: ctdb join watchdog for app {app}: closed wedged 4379 sockets toward {far} in {container}; both daemons reconnect fresh"
+            "site-converge: ctdb join watchdog for app {app}: closed {before} wedged 4379 socket(s) toward {far} in {container} ({after} present after; reconnects expected)"
         );
     }
     killed
@@ -1265,12 +1373,7 @@ fn reset_wedged_peers(
             "site-converge: ctdb join watchdog for app {app}: peer {peer} still down in {new_container} (persistent wedge; fresh TCP 4379 {})",
             if mesh_ok { "answers" } else { "unreachable" },
         );
-        if !ss_kill_toward(podman, app, new_container, peer) && !warned_no_ss {
-            warned_no_ss = true;
-            eprintln!(
-                "site-converge: ctdb join watchdog for app {app}: ss -K unavailable in {new_container}; join relies on CTDB reconnect only"
-            );
-        }
+        ss_kill_toward(podman, app, new_container, peer, &mut warned_no_ss);
     }
     // The old side must reset toward the newcomer: resetting toward its
     // own IP (the old code) never touches the wedged half, and an absent
@@ -1282,11 +1385,7 @@ fn reset_wedged_peers(
                 "site-converge: ctdb join watchdog for app {app}: peer {old_ip} absent from {new_container} status (not healthy, just unlisted); resetting old-side transport toward newcomer {new_ip}"
             );
         }
-        if !ss_kill_toward(podman, app, old_container, new_ip) && !warned_no_ss {
-            eprintln!(
-                "site-converge: ctdb join watchdog for app {app}: ss -K unavailable in {old_container}; join relies on CTDB reconnect only"
-            );
-        }
+        ss_kill_toward(podman, app, old_container, new_ip, &mut warned_no_ss);
     }
     // Otherwise the old peer is implicated by no poll: nothing to reset there.
 }
@@ -1411,32 +1510,44 @@ mod tests {
     }
 
     #[test]
-    fn close_generation_entries_nft_failure_leaves_old_pair_intact() {
-        // Fail-before: the old plan-first order rewrote plan.json and then
-        // failed the nft write, leaving (new plan + old nft). Boot replay
-        // applies the nft file, so the blocked entry revived. The nft file
-        // is authoritative at boot and must be replaced before the plan is
-        // touched, so any failure leaves the old consistent pair.
+    fn close_generation_entries_nft_failure_removes_nft_loud() {
+        // Eighth-review finding 4: a failed nft replace must not leave
+        // the old pair warm — boot replay applies the nft file, so the
+        // blocked entry would revive. Fail-before: the old code left the
+        // old nft in place and returned loud for a next-converge retry,
+        // leaving resurrection on any reboot before the retry.
         let root = std::env::temp_dir().join(format!("dxp4800-close-f4a-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let gdir = root.join("gen");
         let all: Vec<crate::entry::EntrySpec> = close_old_specs().values().cloned().collect();
         write_old_pair(&gdir, &all);
         // Inject an nft write failure a permission bit cannot express as
-        // root: replace the nft file with a directory, so the nft replace
-        // fails while the plan write would succeed.
-        std::fs::remove_file(gdir.join("nftables/dxp4800-entry.nft")).unwrap();
-        std::fs::create_dir(gdir.join("nftables/dxp4800-entry.nft")).unwrap();
+        // root: a directory at the replace tmp path fails the tmp write
+        // while the nft file itself stays removable, so the best-effort
+        // removal fallback runs.
+        let tmp = gdir.join(format!(
+            "nftables/dxp4800-entry.tmp-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&tmp).unwrap();
         let closed = BTreeSet::from(["blocky".to_string()]);
         let err = close_generation_entries(Some(&gdir), &close_old_specs(), &closed, &close_data())
             .unwrap_err();
         assert!(err.contains("nft"), "nft failure must be loud: {err}");
-        // Atomicity: the plan must be byte-identical to the old pair (the
-        // blocked app is still listed) — never a closed-plan/open-nft mix.
+        // Replay safety: the nft is gone, so boot replay reads the entry
+        // as closed instead of resurrecting the blocked target.
+        assert!(
+            !gdir.join("nftables/dxp4800-entry.nft").exists(),
+            "nft must be removed when its replace fails (absent reads as closed at replay)"
+        );
+        // The plan stays stale (blocked app still listed) and is rewritten
+        // by the loud degraded retry next converge; the plan is never what
+        // replay applies. Clean up the injected tmp dir first.
+        std::fs::remove_dir(&tmp).unwrap();
         let plan = std::fs::read_to_string(gdir.join("entry/plan.json")).unwrap();
         assert!(
             plan.contains("blocky"),
-            "plan must not be rewritten when the nft write fails: {plan}"
+            "plan failure must surface on the retry, not here: {plan}"
         );
         // No tmp litter left behind by the failed replace.
         let litter: Vec<_> = std::fs::read_dir(gdir.join("nftables"))
@@ -1488,6 +1599,130 @@ mod tests {
             vec![old.clone(), format!("# {new}")]
         );
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// Fake podman for the ss tests: logs every invocation, answers the
+    /// socket-count query with `$SS_COUNT_LINES`, and always exits 0 for
+    /// `ss -K` (rc=0 even on no match — the very trap under test).
+    fn fake_podman_ss(
+        dir: &std::path::Path,
+        var: &str,
+        count_lines: &str,
+    ) -> std::path::PathBuf {
+        let fake = dir.join("podman");
+        let log = dir.join("podman.log");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/usr/bin/env bash\necho \"podman $*\" >> \"{log}\"\nif [[ \"$*\" == *\" -K \"* ]]; then exit 0; fi\nprintf '%s' \"${var}\"\nexit 0\n",
+                log = log.display(),
+                var = var,
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        unsafe { std::env::set_var(var, count_lines) };
+        fake
+    }
+
+    #[test]
+    fn ss_kill_no_match_is_not_a_success() {
+        // Eighth-review finding 6: `ss -K` exits 0 with no match, so the
+        // old code recorded a reset success and claimed "reconnect fresh"
+        // without closing anything. Fail-before: the old body returned
+        // true here (kill rc=0); the fixed gate counts first and refuses.
+        let dir = std::env::temp_dir().join(format!("dxp4800-sskill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = fake_podman_ss(&dir, "SS_COUNT_LINES_A", "");
+        let mut warned = false;
+        let killed = ss_kill_toward(
+            fake.to_str().unwrap(),
+            "testapp",
+            "dxp4800-app-test-x",
+            "10.89.0.9",
+            &mut warned,
+        );
+        assert!(!killed, "no-match ss -K must not count as a success");
+        assert!(!warned, "no-match is not an unavailable ss");
+        let log = std::fs::read_to_string(dir.join("podman.log")).unwrap();
+        assert!(
+            log.contains(" ss "),
+            "the count query must run before any success claim: {log}"
+        );
+        assert!(
+            !log.contains(" -K "),
+            "no kill may run when nothing matched: {log}"
+        );
+        unsafe { std::env::remove_var("SS_COUNT_LINES_A") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ss_kill_with_matching_sockets_kills() {
+        // Guard against a vacuous always-false gate: real matches still
+        // reset, and the recount readback runs.
+        let dir = std::env::temp_dir().join(format!("dxp4800-sskill2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = fake_podman_ss(
+            &dir,
+            "SS_COUNT_LINES_B",
+            "ESTAB 0 0 10.89.0.8:4379 10.89.0.9:4379\nESTAB 0 0 10.89.0.8:4379 10.89.0.9:4379\n",
+        );
+        let mut warned = false;
+        let killed = ss_kill_toward(
+            fake.to_str().unwrap(),
+            "testapp",
+            "dxp4800-app-test-x",
+            "10.89.0.9",
+            &mut warned,
+        );
+        assert!(killed, "matching sockets must still be reset");
+        let log = std::fs::read_to_string(dir.join("podman.log")).unwrap();
+        assert!(log.contains(" -K "), "kill must run on match: {log}");
+        unsafe { std::env::remove_var("SS_COUNT_LINES_B") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctdb_peers_unreadable_does_not_drop_tombstones() {
+        // Eighth-review finding 6: a peers read failure (anything but
+        // NotFound) must be loud, never a silent merge over an emptied
+        // file that would drop every tombstone. Fail-before: the old
+        // `unwrap_or_default` code returned Ok here.
+        let state = std::env::temp_dir().join(format!("dxp4800-peers-f6-{}", std::process::id()));
+        let plan = ctdb_plan(&state, "unreadable");
+        write_ctdb_peers_file(&plan, &["10.89.0.11".to_string(), "10.89.0.13".to_string()])
+            .unwrap();
+        write_ctdb_peers_file(&plan, &["10.89.0.13".to_string()]).unwrap();
+        assert_eq!(
+            peer_lines(&state, "unreadable"),
+            vec!["# 10.89.0.11".to_string(), "10.89.0.13".to_string()]
+        );
+        // Replace the peers file with a directory: reads fail with
+        // EISDIR (not NotFound), so the merge must refuse loudly.
+        std::fs::remove_file(state.join("unreadable/ctdb/peers")).unwrap();
+        std::fs::create_dir(state.join("unreadable/ctdb/peers")).unwrap();
+        let err = write_ctdb_peers_file(&plan, &["10.89.0.13".to_string()]).unwrap_err();
+        assert!(
+            err.contains("tombstones must survive"),
+            "unreadable peers must fail loud: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn ctdb_peers_retry_keeps_middle_tombstone_in_place() {
+        // Rollback-retry cell: survivor A stays first and active, failed
+        // B is tombstoned in place, retry C appends. Any reorder here
+        // desynchronizes the survivor/newcomer PNN views on retry.
+        let out = merge_ctdb_peers(
+            "10.89.0.11\n10.89.0.12\n",
+            &["10.89.0.11".to_string(), "10.89.0.13".to_string()],
+        );
+        assert_eq!(out, "10.89.0.11\n# 10.89.0.12\n10.89.0.13\n");
     }
 
     fn settled_status(count_line: &str, recovery: &str, nodes: &str) -> String {

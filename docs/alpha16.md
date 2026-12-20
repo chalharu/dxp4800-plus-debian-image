@@ -983,3 +983,94 @@ Key boundaries kept honest:
 - Unverified (unchanged operator boundaries): Private CI, base sha256
   writeback, real-machine CTDB switch/performance, netavark
   interaction, version-different CTDB behavior.
+
+## Eighth review remediation (2026-12-21)
+
+- Finding 1 (PNN mismatch on rollback-then-retry with another IP):
+  `desired_ctdb_nodes` keeps the shared peers-file order and places
+  the tombstone where the failed entry stood (never hoists `# ip`
+  first); the Rust peers merge and the shell merge are all
+  order-preserving end to end. Tests: samba smoke fixture 1b
+  (middle tombstone keeps its PNN slot),
+  `ctdb_peers_retry_keeps_middle_tombstone_in_place`, and a new
+  samba-only retry phase in `samba-converge-switch.sh`: gen4
+  squat-fail, then gen5 retry proves exact-order PNN agreement on
+  both sides plus SMB readbacks. The gen2->gen3 two-switch E2E is
+  retained (order preservation keeps it green).
+- Finding 2 (fence missed children under timeout): writer timeouts
+  run with GNU `timeout --foreground` so writers stay in the sync
+  loop's process group and the group kill reaches them; a
+  writer-name pkill fallback (smbpasswd/pdbedit) covers future
+  non-foreground writers; the startup gate dies on a fence flag.
+  Fixtures: samba smoke 4b (timeout topology, not a bare sleep),
+  4d (flag refusal). Local `timeout` is uutils 0.8.0 without the
+  flag, so the pgid-topology proof rests on CI (GNU runner/image);
+  the 8th-review negative test reproduces the real timeout path.
+- Finding 3 (liveness fail-open): `UnitLiveness::{Active,Inactive,
+  Unknown}` via a verbose `is-active` probe (`unit_is_active`
+  stays quiet); retention/removal paths are fail-closed — Unknown
+  retains links, stays loud+degraded, and defers the restore;
+  only confirmed Inactive removes. Double-fault injection test:
+  `rollback_marker_write_failure_with_unknown_liveness_retains_links_fail_closed`
+- Finding 4 (abort path left blocked entries): the dep-fail path
+  joins the degraded terminal (liveness-gated keep, no early
+  return); an nft-replace failure best-effort removes the nft
+  (absent reads as closed at replay) and still returns loud for
+  next-converge retry. Tests: updated dep-fail converge test and
+  close unit test (both fail-before proven against old code).
+- Finding 5 (CI speedup): measured on head 4ed533f, run
+  50637099417 (green, wall 30m33s; recomputable from check runs):
+  lint 4m51s (parallel); build 11m45s; QEMU 9b 18m41s (critical
+  path, ends the run); other QEMU jobs 2m-12m; pebble-e2e 12m10s
+  (parallel); app-images samba 13m23s (parallel, incl. gen3 E2E);
+  other apps 0.5m-1.6m each (SKIP fast path, parallel). Queue
+  wait is ~0 (every job starts within seconds of run creation).
+  QEMU dependency wait ~= build time (`needs: [build]`), inherent:
+  guests download the exact byte-identical artifacts the build
+  verified. Caches (cargo via Cargo.lock hash, apt static v1,
+  mkosi via builder-input hash) restore in seconds. Guest
+  artifact transfer is ~1.3GB per QEMU job. Conclusions:
+  changed-app-only builds are effectively already in place
+  (non-samba apps finish in ~1m via the SKIP fast path, parallel
+  and off the critical path); QEMU-after-build serial order is
+  inherent; KVM stays enforced fail-fast. No pipeline change was
+  made; no test was removed or skipped for speed. Wall growth vs
+  the 7th baseline 28.5m (+~2m) comes from build +1.2m and QEMU
+  9b +1.9m run variance; the samba growth (gen3 E2E) stays off
+  the critical path.
+- Finding 6 (watchdog/marker silent success): `ss_kill_toward`
+  counts first (no match is not a success); the join verdict is
+  `Option<bool>` (an unverified wedge is a loud note and never
+  flips a probed switch); `mark_ctdb_switch_active` returns
+  `Result` and the caller degrades with rollback on failure;
+  peers-read failure is loud and keeps tombstones (only a
+  missing namespace file stays ok). Tests:
+  `ss_kill_no_match_is_not_a_success`,
+  `ctdb_peers_unreadable_does_not_drop_tombstones`, and
+  `ctdb_overlap_marker_write_failure_degrades_and_rolls_back`.
+- CTDB scope (restated): same-minor proven (identical version
+  bundles on both generations, PNN agreement across consecutive
+  real switches incl. the rollback-retry cell once the 8th CI run
+  proves it); version-different behavior stays
+  prediction-accepted (Samba 4.26 absent; operator decision
+  2026-12-15/19).
+- Local reproduction (CI-identical commands): static checks
+  incl. the trivy declaration scan — install the pinned trivy
+  exactly as the lint job does (checksum-verified), then run
+  `DXP4800_REQUIRE_TRIVY=1 ./tests/run-static-checks.sh`; Lean —
+  install `lean-toolchain` via elan, then run the loop
+  `for f in proofs/alpha16/*.lean; do lean "$f"; done`; Rust —
+  `cargo test --locked --manifest-path rust/Cargo.toml` (lib,
+  converge, alpha16 suites); image scan — render the ignore file
+  with `tools/tool-images/render-trivyignore.sh`, then run
+  `trivy image` with the app-images workflow flags (`--exit-code
+  1 --severity HIGH,CRITICAL --ignore-unfixed --input` on the
+  built tarball); samba switch E2E incl. the gen5 retry phase —
+  `sudo ./tools/build-tool-images.sh` with the declared version
+  plus `--only samba --output-dir out-samba --roundtrip` (needs
+  root/podman; the CI app-images Samba job is the acceptance run).
+- Unverified (operator boundaries plus 8th-review deltas):
+  Private CI, base sha256 writeback, real-machine CTDB
+  switch/performance, netavark interaction, version-different
+  CTDB behavior; the gen5 rollback-retry E2E phase is proven only
+  by the 8th CI run (harness added, syntax/compile-checked).

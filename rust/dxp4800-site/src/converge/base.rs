@@ -4,8 +4,8 @@ use super::*;
 
 mod transition;
 pub(crate) use transition::{
-    active_candidate_units, candidate_runtime_root, cleanup_candidate_links, gen_script_executable,
-    prepare_transition_candidate, proc_starttime, promote_production_runtime,
+    active_candidate_units, candidate_link_liveness, candidate_runtime_root, cleanup_candidate_links,
+    gen_script_executable, prepare_transition_candidate, proc_starttime, promote_production_runtime,
     remove_inactive_candidate_links, restore_production_runtime, run_restore_early_config,
     stopped_units_for_names,
 };
@@ -626,16 +626,26 @@ impl Drop for CandidateProductionGuard<'_> {
         // orphans), marker absence must not read as "safe to clean". Keep
         // active units' links AND the candidate root for next-converge
         // recovery, and end loud + degraded instead of silently cleaning.
-        let retained = remove_inactive_candidate_links(self.paths, &self.candidate_root);
-        let links_retained = !retained.is_empty();
+        let removal = remove_inactive_candidate_links(self.paths, &self.candidate_root);
+        // Fail-closed: anything unproven (still-running links, unknown
+        // liveness, or an unreadable link directory) retains links AND the
+        // candidate root for next-converge recovery, ending loud +
+        // degraded. Only a fully enumerated, all-inactive set cleans up.
+        let links_retained =
+            !removal.retained.is_empty() || !removal.unknown.is_empty() || !removal.dir_readable;
         if links_retained {
-            report_guard_failure(
-                self.paths,
+            let mut held = removal.retained.clone();
+            held.extend(removal.unknown.iter().cloned());
+            held.sort();
+            let why = if removal.dir_readable {
                 format!(
-                    "candidate links/root retained for still-running unit(s) {} (refusing to delete definitions of running units; degraded, next converge recovers)",
-                    retained.join(", ")
-                ),
-            );
+                    "candidate links/root retained for unproven unit(s) {} (refusing to delete definitions without confirmed-inactive liveness; degraded, next converge recovers)",
+                    held.join(", ")
+                )
+            } else {
+                "candidate links/root retained: link directory unreadable, nothing proven stopped (refusing blind cleanup; degraded, next converge recovers)".to_string()
+            };
+            report_guard_failure(self.paths, why);
         }
         match std::process::Command::new(&self.paths.early_config)
             .arg("--materialize-production")
@@ -2119,17 +2129,31 @@ pub(super) fn phase_three(
                 // have failed while the new generation is still running, so
                 // marker absence alone must not trigger the restore (its
                 // link cleanup would delete running units' definitions).
-                // Defer exactly like the marked path; next converge recovers.
-                let still_running =
-                    active_candidate_units(&paths.systemctl, &paths.run_dir, &candidate_root);
-                if still_running.is_empty() {
+                // Fail-closed: confirmed-active, unknown liveness, and an
+                // unreadable link directory ALL defer exactly like the
+                // marked path; only a fully enumerated, all-inactive set
+                // restores. Next converge recovers.
+                let live = candidate_link_liveness(
+                    &paths.systemctl,
+                    &paths.run_dir,
+                    &candidate_root,
+                );
+                let mut unproven = live.active.clone();
+                unproven.extend(live.unknown.iter().cloned());
+                unproven.sort();
+                if !live.dir_readable {
+                    parts.push(
+                        "rollback incomplete (marker unwritten): candidate link directory unreadable, nothing proven stopped; candidate unit links/root retained and production restore/daemon-reload deferred (next converge detects and recovers)"
+                            .to_string(),
+                    );
+                } else if unproven.is_empty() {
                     if let Err(e) = restore_production_runtime(paths, &candidate_root, receipt) {
                         parts.push(format!("rollback runtime restore failed: {e}"));
                     }
                 } else {
                     parts.push(format!(
-                        "rollback incomplete (marker unwritten): {} still running; candidate unit links/root retained and production restore/daemon-reload deferred until confirmed stop (next converge detects and recovers)",
-                        still_running.join(", ")
+                        "rollback incomplete (marker unwritten): {} still running or unproven; candidate unit links/root retained and production restore/daemon-reload deferred until confirmed stop (next converge detects and recovers)",
+                        unproven.join(", ")
                     ));
                 }
             }

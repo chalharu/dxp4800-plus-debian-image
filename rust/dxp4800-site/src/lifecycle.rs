@@ -19,7 +19,8 @@ mod state;
 pub(crate) use state::{
     advance_last_good, apply_old_production_nft, clear_rollback_incomplete, flip_current_link,
     mark_rollback_incomplete, read_rollback_incomplete, rollback_incomplete_present,
-    run_systemctl_ok, set_named_link, stop_unit_checked, unit_is_active,
+    run_systemctl_ok, set_named_link, stop_unit_checked, unit_is_active, unit_liveness,
+    UnitLiveness,
 };
 pub use state::{start_enabled_apps, verify_quiescent};
 mod switch;

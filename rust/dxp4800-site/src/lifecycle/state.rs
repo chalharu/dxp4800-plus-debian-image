@@ -73,6 +73,40 @@ pub(crate) fn run_systemctl_ok(systemctl: &str, args: &[&str]) -> Result<(), Str
     }
 }
 
+/// Three-state unit liveness: a failed probe is NOT "inactive". Only a
+/// confirmed terminal state (`inactive`, `failed`, `unknown` unit) reads
+/// as Inactive; anything unparseable — spawn failure, transitional
+/// states (`activating`, `deactivating`), unexpected output — is Unknown
+/// and must retain links/definitions (fail-closed), never clean up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnitLiveness {
+    Active,
+    Inactive,
+    Unknown,
+}
+
+/// Fail-closed liveness for retention decisions: same probe as
+/// [`unit_is_active`] but WITHOUT `--quiet`, so the printed state tells
+/// "confirmed inactive" (`inactive`, `failed`, `unknown` unit) apart from
+/// "unknown" (spawn failure, transitional `activating`/`deactivating`,
+/// unexpected output). Call shape differs from `unit_is_active`
+/// deliberately; test doubles must match on `$2`/`--quiet` explicitly.
+pub(crate) fn unit_liveness(systemctl: &str, unit: &str) -> UnitLiveness {
+    let out = std::process::Command::new(systemctl)
+        .args(["is-active", unit])
+        .output();
+    let Ok(out) = out else {
+        return UnitLiveness::Unknown;
+    };
+    if out.status.success() {
+        return UnitLiveness::Active;
+    }
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "inactive" | "failed" | "unknown" => UnitLiveness::Inactive,
+        _ => UnitLiveness::Unknown,
+    }
+}
+
 pub(crate) fn unit_is_active(systemctl: &str, unit: &str) -> bool {
     std::process::Command::new(systemctl)
         .args(["is-active", "--quiet", unit])
@@ -86,17 +120,22 @@ pub(crate) fn unit_is_active(systemctl: &str, unit: &str) -> bool {
 /// budget) already finished; on a fast success path it may still sit in
 /// its grace sleep, in which case it is left detached to exit alone on
 /// its next poll (it never fails loud and never touches healthy
-/// transport, so abandoning the handle is safe).
-fn join_ctdb_watchdog(handle: Option<std::thread::JoinHandle<()>>) {
+/// transport, so abandoning the handle is safe). Returns the watchdog
+/// verdict when observed: `Some(false)` means the wedge persisted and
+/// the join was NOT verified (the caller must say so loudly instead of
+/// recording a success).
+fn join_ctdb_watchdog(handle: Option<std::thread::JoinHandle<Option<bool>>>) -> Option<bool> {
     let Some(handle) = handle else {
-        return;
+        return None;
     };
     let end = Instant::now() + Duration::from_secs(5);
     while !handle.is_finished() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(200));
     }
     if handle.is_finished() {
-        let _ = handle.join();
+        handle.join().unwrap_or(None)
+    } else {
+        None
     }
 }
 
@@ -326,29 +365,28 @@ pub fn start_enabled_apps(
                     }
                 }
                 Err(e) => {
-                    // Never leave DNAT to a target whose old unit is not
-                    // confirmed running: a table that cannot exclude the
-                    // target must never be deployed or paired with stopping
-                    // its old unit, and an unconfirmed target must not be
-                    // kept either. When the old unit is confirmed running,
-                    // keep it with the previous table (degraded, retried
-                    // next converge); otherwise abort the switch loud so
-                    // the next converge retries the closure instead of
-                    // stranding traffic on a possibly dead IP.
-                    let old_running = old_units
+                    // Fail-closed, and never return early: only a
+                    // CONFIRMED-running old unit keeps its DNAT (an
+                    // unknown probe is not "running"). Anything else
+                    // keeps the app closed and flows into the shared
+                    // degraded terminal below (rollback + close), which
+                    // closes plan and nft this converge. An early return
+                    // would strand the open entry (and its old plan/nft)
+                    // for boot replay to resurrect.
+                    let old_confirmed_running = old_units
                         .get(name)
-                        .map(|o| unit_is_active(systemctl, &o.unit))
-                        .unwrap_or(false);
-                    if old_running {
+                        .is_some_and(|o| {
+                            matches!(unit_liveness(systemctl, &o.unit), UnitLiveness::Active)
+                        });
+                    if old_confirmed_running {
                         errors.push(format!(
                             "app {name}: rollback table rebuild failed after dependency {dep} failed ({e}); old unit confirmed running, keeping old unit/target for degraded rollback; next converge retries closure"
                         ));
                         closed_apps.remove(name);
                     } else {
                         errors.push(format!(
-                            "app {name}: rollback table rebuild failed after dependency {dep} failed ({e}) and old unit is not confirmed running; refusing to leave DNAT to a possibly dead target; aborting switch for loud degraded retry next converge"
+                            "app {name}: rollback table rebuild failed after dependency {dep} failed ({e}); old unit not confirmed running, closing the blocked entry fail-closed (no DNAT to a possibly dead target; degraded terminal below closes plan and nft this converge)"
                         ));
-                        return errors;
                     }
                 }
             }
@@ -469,8 +507,34 @@ pub fn start_enabled_apps(
                 // cluster (a fenced generation can never be joined). The
                 // marker is bound to these generations (old first, new
                 // last) so a leftover marker cannot suppress fencing for
-                // an unrelated generation.
-                mark_ctdb_switch_active(plan, &peers);
+                // an unrelated generation. A marker failure aborts into
+                // the degraded terminal: proceeding with fencing armed
+                // mid-switch risks fencing the join itself.
+                if let Err(e) = mark_ctdb_switch_active(plan, &peers) {
+                    eprintln!("site-converge: error: {e}");
+                    errors.push(e);
+                    failed.insert(name.clone());
+                    rollback_switch(
+                        systemctl,
+                        podman,
+                        system_persist,
+                        old_gen,
+                        old_last_good.as_deref(),
+                        &started,
+                        production_committed,
+                        entry_dirty,
+                        rollback_old_nft.as_deref(),
+                        &old_restarts,
+                        &order,
+                        &plans,
+                        data,
+                        &old_specs,
+                        &closed_apps,
+                        &mut errors,
+                    );
+                    restore_ctdb_old_peers(&plans, &old_units);
+                    return errors;
+                }
             }
             // CTDB join ordering: boot the new ctdbd only after the old
             // daemon has settled on the two-generation node list. A new
@@ -659,13 +723,13 @@ pub fn start_enabled_apps(
                         &new_ip_owned,
                         &old_container_owned,
                         &old_ip,
-                    );
+                    )
                 }))
             } else {
                 None
             };
             if let Err(e) = probe_app(podman, plan, &direct_ip, port, &kind) {
-                join_ctdb_watchdog(ctdb_watch);
+                let _ = join_ctdb_watchdog(ctdb_watch);
                 eprintln!("site-converge: error: app {name}: {e}");
                 errors.push(format!(
                     "app {name}: direct probe (new IP {direct_ip}) failed: {e}"
@@ -693,7 +757,18 @@ pub fn start_enabled_apps(
                 errors.push("direct probe failed; new generation rolled back before DNAT commit; old generation kept".to_string());
                 return errors;
             }
-            join_ctdb_watchdog(ctdb_watch);
+            // An unverified wedge is loud but never fails a probed switch:
+            // the probe proves the new daemon serves; the watchdog only
+            // records that the transport reset has no join readback, so
+            // no success is claimed for it. The commit and solo gates
+            // stay the join proof.
+            if join_ctdb_watchdog(ctdb_watch) == Some(false) {
+                let msg = format!(
+                    "app {name}: ctdb join watchdog could not verify the join (wedge persisted); transport reset issued without readback, no success recorded"
+                );
+                eprintln!("site-converge: error: {msg}");
+                note_receipt(receipt, &msg);
+            }
             push_switch_trace(
                 receipt,
                 name,
