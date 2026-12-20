@@ -57,6 +57,14 @@ cleanup() {
             [[ -n "${_c}" ]] && "${REAL_PODMAN}" rm -f "${_c}" >/dev/null 2>&1 || true
         done
     fi
+    # Sweep untracked leftovers too: a never-started newcomer (e.g. the
+    # squatted gen4, Created and never recorded in active/) would
+    # otherwise keep its IPAM lease and poison the next pass/roundtrip
+    # with an address-in-use failure for the wrong reason.
+    "${REAL_PODMAN}" ps -a --format '{{.Names}}' 2>/dev/null \
+        | grep -E '^dxp4800-(app|squat)-' | while IFS= read -r _c; do
+        "${REAL_PODMAN}" rm -f "${_c}" >/dev/null 2>&1 || true
+    done || true
     "${NFT_BIN}" delete table inet dxp4800_entry >/dev/null 2>&1 || true
     "${NFT_BIN}" delete table inet diag >/dev/null 2>&1 || true
     "${REAL_PODMAN}" network rm -f dxp4800-net >/dev/null 2>&1 || true
@@ -65,6 +73,15 @@ cleanup() {
 trap cleanup EXIT
 
 # ---- production-shaped mounts under /mnt/tank -----------------------------
+# Prologue sweep (mirrors the EXIT trap): a crashed previous run may
+# have left app/squat containers holding IPAM leases; without this the
+# squat injection fails for the wrong reason (stale lease instead of a
+# live holder) and the retry newcomer can collide with a ghost.
+"${REAL_PODMAN}" ps -a --format '{{.Names}}' 2>/dev/null \
+    | grep -E '^dxp4800-(app|squat)-' | while IFS= read -r _c; do
+    "${REAL_PODMAN}" rm -f "${_c}" >/dev/null 2>&1 || true
+done || true
+"${REAL_PODMAN}" network rm -f dxp4800-net >/dev/null 2>&1 || true
 rm -rf /mnt/tank/appdata /mnt/tank/share /mnt/tank/private /mnt/tank/timemachine
 mkdir -p /mnt/tank/appdata/ldap /mnt/tank/appdata/ldap-ca /mnt/tank/appdata/tls-le \
     /mnt/tank/appdata/heimdal /mnt/tank/appdata/krb5 /mnt/tank/appdata/samba \
@@ -1747,12 +1764,10 @@ _known_retry_cnames="${old_ldap_c} ${old_heimdal_c} ${old_samba_c} ${new_ldap_c}
       echo "--- shared peers:"; cat /mnt/tank/appdata/samba/ctdb/peers 2>&1 || true;
       echo "--- survivor ${gen3_samba_c} nodes:"; "${REAL_PODMAN}" exec "${gen3_samba_c}" cat /etc/ctdb/nodes 2>&1 || true;
       echo "--- survivor ${gen3_samba_c} ctdb status:"; "${REAL_PODMAN}" exec "${gen3_samba_c}" ctdb status 2>&1 || true;
-      _psnames="$("${REAL_PODMAN}" ps -a --format '{{.Names}}|{{.Status}}' 2>/dev/null || true)";
-      # shellcheck disable=SC2086 # intentional word-splitting over ps names
-      for _cn in ${_psnames}; do
-        _c="${_cn%%|*}";
+      "${REAL_PODMAN}" ps -a --format '{{.Names}}' 2>/dev/null | while IFS= read -r _c; do
+        [[ -n "${_c}" ]] || continue
         case " ${_known_retry_cnames} " in *" ${_c} "*) continue ;; esac
-        echo "--- newcomer ${_c} ps: ${_cn#*|} ";
+        echo "--- newcomer ${_c} ps:"; "${REAL_PODMAN}" ps -a --format '{{.Names}}|{{.Status}}' 2>/dev/null | awk -F'|' -v n="${_c}" '$1==n{print $2}' || true;
         echo "--- newcomer ${_c} nodes:"; "${REAL_PODMAN}" exec "${_c}" cat /etc/ctdb/nodes 2>&1 || true;
         echo "--- newcomer ${_c} state:"; "${REAL_PODMAN}" inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} err={{.State.Error}}' "${_c}" 2>&1 || true;
         echo "--- newcomer ${_c} log tail:"; "${REAL_PODMAN}" logs --tail 50 "${_c}" 2>&1 || true;
