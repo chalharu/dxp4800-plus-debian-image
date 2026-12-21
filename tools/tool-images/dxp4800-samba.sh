@@ -1257,8 +1257,12 @@ run_member() {
     # generations observe the shared cluster and fence).
     smbd -s "${SMB_CONF}" --foreground --no-process-group --debug-stdout &
     local smbd_child=$!
-    wait "${smbd_child}"
-    local smbd_rc=$?
+    # A bare `wait` under `set -e` kills the entrypoint on ANY smbd
+    # death before the lines below run (the old `local smbd_rc=$?`
+    # never executed on failure either); guard it so the fence hook
+    # and the rc propagation always run.
+    local smbd_rc=0
+    wait "${smbd_child}" || smbd_rc=$?
     # smbd suicides immediately when its ctdbd socket dies (cluster
     # fatal event), beating the 5s fence poller and taking the
     # container -- and the poller -- down with it (proven by the B1
