@@ -1004,10 +1004,15 @@ def app_decl(name, image):
         }
     else:
         raise SystemExit(f"unknown app {name}")
-    return {
+    _decl = {
         "name": name, "image": image, "enabled": True,
         "secrets_ref": "secrets/auth.sops.yaml", "params": params,
     }
+    if name == "samba":
+        # The E2E site template pins the CI-bound drain grace; the
+        # instance hash covers the whole app entry, so the model must too.
+        _decl["drain"] = {"grace_secs": 15}
+    return _decl
 old_images = {
     "ldap": "ghcr.io/chalharu/dxp4800-ldap@sha256:" + "1" * 64,
     "heimdal": "ghcr.io/chalharu/dxp4800-heimdal@sha256:" + "2" * 64,
@@ -1323,10 +1328,15 @@ def app_decl(name, image):
         }
     else:
         raise SystemExit(f"unknown app {name}")
-    return {
+    _decl = {
         "name": name, "image": image, "enabled": True,
         "secrets_ref": "secrets/auth.sops.yaml", "params": params,
     }
+    if name == "samba":
+        # The E2E site template pins the CI-bound drain grace; the
+        # instance hash covers the whole app entry, so the model must too.
+        _decl["drain"] = {"grace_secs": 15}
+    return _decl
 # The live "old" generation for the second switch is gen2 (trial digests),
 # not the gen1 fake digests: prove the model against the gen2 declarations.
 old_images = {
@@ -1701,9 +1711,12 @@ def app_decl(image):
         "tm_user": "smokeuser", "tm_max_size": "1024G",
         "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
     }
+    # The E2E site template pins the CI-bound drain grace; the instance
+    # hash covers the whole app entry, so the model must too.
     return {
         "name": "samba", "image": image, "enabled": True,
         "secrets_ref": "secrets/auth.sops.yaml", "params": params,
+        "drain": {"grace_secs": 15},
     }
 blob = json.load(open(os.path.join(contracts_dir, "samba.json")))
 contract = blob["contract"]
@@ -2034,9 +2047,12 @@ def app_decl(image):
         "tm_user": "smokeuser", "tm_max_size": "1024G",
         "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
     }
+    # The E2E site template pins the CI-bound drain grace; the instance
+    # hash covers the whole app entry, so the model must too.
     return {
         "name": "samba", "image": image, "enabled": True,
         "secrets_ref": "secrets/auth.sops.yaml", "params": params,
+        "drain": {"grace_secs": 15},
     }
 blob = json.load(open(os.path.join(contracts_dir, "samba.json")))
 contract = blob["contract"]
