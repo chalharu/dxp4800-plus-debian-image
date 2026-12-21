@@ -276,7 +276,6 @@ write_smb_conf() {
 	cache directory = /run/samba/cache
 	state directory = ${STATE_DIR}
 	pid directory = ${STATE_DIR}
-	ncalrpc dir = ${STATE_DIR}/ncalrpc
 	clustering = yes
 	ctdbd socket = /var/run/ctdb/ctdbd.socket
 	# CTDB blue/green overlap: explicitly opt into running two smbd
@@ -930,12 +929,16 @@ start_ctdbd() {
         || die "CTDB AllowMixedVersions read-back is not 1 (${mixed:-no output}); refusing mixed-version blue/green"
     grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' "${SMB_CONF}" \
         || die "smb.conf allow unsafe cluster upgrade opt-in missing from readback"
-    grep -Eq '^[[:space:]]+lock directory = /run/samba/lock$' "${SMB_CONF}" \
-        || die "smb.conf per-generation lock directory missing from readback"
-    grep -Eq '^[[:space:]]+ncalrpc dir = /run/samba/ncalrpc$' "${SMB_CONF}" \
-        || die "smb.conf per-generation ncalrpc dir missing from readback"
-    grep -Eq '^[[:space:]]+cache directory = /run/samba/cache$' "${SMB_CONF}" \
-        || die "smb.conf per-generation cache directory missing from readback"
+    local _eff_lock _eff_ncalrpc _eff_cache
+    _eff_lock="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "lock directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    _eff_ncalrpc="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "ncalrpc dir" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    _eff_cache="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "cache directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    [[ "${_eff_lock}" == "/run/samba/lock" ]] \
+        || die "smb.conf effective lock directory is '${_eff_lock}' (want /run/samba/lock: node-local IPC must not be shared)"
+    [[ "${_eff_ncalrpc}" == "/run/samba/ncalrpc" ]] \
+        || die "smb.conf effective ncalrpc dir is '${_eff_ncalrpc}' (want /run/samba/ncalrpc: node-local sockets must not be shared)"
+    [[ "${_eff_cache}" == "/run/samba/cache" ]] \
+        || die "smb.conf effective cache directory is '${_eff_cache}' (want /run/samba/cache)"
     log "CTDB AllowMixedVersions=1 + allow unsafe cluster upgrade read back (${mixed})"
     st="$(timeout -k 5 10 ctdb status 2>&1)" || die "ctdb status failed: ${st}"
     grep -q '^Number of nodes:' <<<"${st}" || die "ctdb status lacks node count: ${st}"
@@ -1702,6 +1705,17 @@ smoke() {
     _good_eff_keytab="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "dedicated keytab file" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
     [[ "${_good_eff_keytab}" == "${KEYTAB}" ]] \
         || die "smoke: good conf effective keytab is '${_good_eff_keytab}' (want ${KEYTAB})"
+    # Review9 item-1: node-local IPC dirs must resolve per-generation.
+    local _eff_lock _eff_ncalrpc _eff_cache
+    _eff_lock="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "lock directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    _eff_ncalrpc="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "ncalrpc dir" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    _eff_cache="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "cache directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    [[ "${_eff_lock}" == "/run/samba/lock" ]] \
+        || die "smoke: effective lock directory is '${_eff_lock}' (want /run/samba/lock)"
+    [[ "${_eff_ncalrpc}" == "/run/samba/ncalrpc" ]] \
+        || die "smoke: effective ncalrpc dir is '${_eff_ncalrpc}' (want /run/samba/ncalrpc)"
+    [[ "${_eff_cache}" == "/run/samba/cache" ]] \
+        || die "smoke: effective cache directory is '${_eff_cache}' (want /run/samba/cache)"
     # Smoke-share ownership (smoke-only): the throwaway /srv/smoke-share
     # starts root-owned but the share must be writable by smokeuser.
     # Production shares live on operator-owned mounts; here the port bind

@@ -1525,10 +1525,7 @@ mod tests {
         // root: a directory at the replace tmp path fails the tmp write
         // while the nft file itself stays removable, so the best-effort
         // removal fallback runs.
-        let tmp = gdir.join(format!(
-            "nftables/dxp4800-entry.tmp-{}",
-            std::process::id()
-        ));
+        let tmp = gdir.join(format!("nftables/dxp4800-entry.tmp-{}", std::process::id()));
         std::fs::create_dir(&tmp).unwrap();
         let closed = BTreeSet::from(["blocky".to_string()]);
         let err = close_generation_entries(Some(&gdir), &close_old_specs(), &closed, &close_data())
@@ -1604,11 +1601,7 @@ mod tests {
     /// Fake podman for the ss tests: logs every invocation, answers the
     /// socket-count query with `$SS_COUNT_LINES`, and always exits 0 for
     /// `ss -K` (rc=0 even on no match — the very trap under test).
-    fn fake_podman_ss(
-        dir: &std::path::Path,
-        var: &str,
-        count_lines: &str,
-    ) -> std::path::PathBuf {
+    fn fake_podman_ss(dir: &std::path::Path, var: &str, count_lines: &str) -> std::path::PathBuf {
         let fake = dir.join("podman");
         let log = dir.join("podman.log");
         std::fs::write(

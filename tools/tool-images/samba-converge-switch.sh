@@ -1715,7 +1715,8 @@ done
     --network "dxp4800-net:ip=${RETRY4_SAMBA_IP}" --entrypoint /bin/sleep \
     "${SMOKE_SAMBA_IMG}" infinity \
     || die "could not start the gen4 IP squat holder"
-"${REAL_PODMAN}" inspect dxp4800-squat-gen4 2>/dev/null | grep -q "${RETRY4_SAMBA_IP}" \
+_squat_inspect="$("${REAL_PODMAN}" inspect dxp4800-squat-gen4 2>/dev/null || true)"
+[[ "${_squat_inspect}" == *"${RETRY4_SAMBA_IP}"* ]] \
     || die "squat holder did not reserve ${RETRY4_SAMBA_IP}; the injection is void"
 python3 - "${WORK}/user/site.yaml" "${GEN3_SAMBA_IMAGE}" "${RETRY4_SAMBA_IMAGE}" <<'PY'
 import sys

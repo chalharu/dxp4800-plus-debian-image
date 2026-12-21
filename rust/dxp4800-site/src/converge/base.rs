@@ -4,10 +4,10 @@ use super::*;
 
 mod transition;
 pub(crate) use transition::{
-    active_candidate_units, candidate_link_liveness, candidate_runtime_root, cleanup_candidate_links,
-    gen_script_executable, prepare_transition_candidate, proc_starttime, promote_production_runtime,
-    remove_inactive_candidate_links, restore_production_runtime, run_restore_early_config,
-    stopped_units_for_names,
+    active_candidate_units, candidate_link_liveness, candidate_runtime_root,
+    cleanup_candidate_links, gen_script_executable, prepare_transition_candidate, proc_starttime,
+    promote_production_runtime, remove_inactive_candidate_links, restore_production_runtime,
+    run_restore_early_config, stopped_units_for_names,
 };
 
 pub fn running_release(paths: &Paths) -> Option<String> {
@@ -2133,11 +2133,8 @@ pub(super) fn phase_three(
                 // unreadable link directory ALL defer exactly like the
                 // marked path; only a fully enumerated, all-inactive set
                 // restores. Next converge recovers.
-                let live = candidate_link_liveness(
-                    &paths.systemctl,
-                    &paths.run_dir,
-                    &candidate_root,
-                );
+                let live =
+                    candidate_link_liveness(&paths.systemctl, &paths.run_dir, &candidate_root);
                 let mut unproven = live.active.clone();
                 unproven.extend(live.unknown.iter().cloned());
                 unproven.sort();

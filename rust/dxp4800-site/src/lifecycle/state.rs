@@ -125,9 +125,7 @@ pub(crate) fn unit_is_active(systemctl: &str, unit: &str) -> bool {
 /// the join was NOT verified (the caller must say so loudly instead of
 /// recording a success).
 fn join_ctdb_watchdog(handle: Option<std::thread::JoinHandle<Option<bool>>>) -> Option<bool> {
-    let Some(handle) = handle else {
-        return None;
-    };
+    let handle = handle?;
     let end = Instant::now() + Duration::from_secs(5);
     while !handle.is_finished() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(200));
@@ -373,11 +371,9 @@ pub fn start_enabled_apps(
                     // closes plan and nft this converge. An early return
                     // would strand the open entry (and its old plan/nft)
                     // for boot replay to resurrect.
-                    let old_confirmed_running = old_units
-                        .get(name)
-                        .is_some_and(|o| {
-                            matches!(unit_liveness(systemctl, &o.unit), UnitLiveness::Active)
-                        });
+                    let old_confirmed_running = old_units.get(name).is_some_and(|o| {
+                        matches!(unit_liveness(systemctl, &o.unit), UnitLiveness::Active)
+                    });
                     if old_confirmed_running {
                         errors.push(format!(
                             "app {name}: rollback table rebuild failed after dependency {dep} failed ({e}); old unit confirmed running, keeping old unit/target for degraded rollback; next converge retries closure"

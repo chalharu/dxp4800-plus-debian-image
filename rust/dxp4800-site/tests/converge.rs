@@ -10787,10 +10787,7 @@ exit 0
         )
     };
     // Any non-old rbunk unit reports the liveness under test from here on.
-    write_stub(
-        &fx.bin.join("systemctl"),
-        &liveness_stub("activating"),
-    );
+    write_stub(&fx.bin.join("systemctl"), &liveness_stub("activating"));
     let nft_body = format!(
         "echo \"nft $*\" >> \"{calls}\"\nif [[ \"$1\" == -f ]]; then\n  if [[ \"$2\" == \"{old_nft}\" ]]; then echo restore-failed >&2; exit 1; fi\n  cp \"$2\" \"{applied}\"\nfi\nexit 0\n",
         calls = fx.calls.display(),
@@ -11404,7 +11401,9 @@ fn dep_rebuild_failure_keeps_only_confirmed_running_old_target() {
         let active_rule = if old_b_active {
             "exit 0".to_string()
         } else {
-            format!("_u=\"$2\"; [[ \"$_u\" == --quiet ]] && _u=\"$3\"; [[ \"$_u\" != \"{old_b_unit}\" ]] && exit 0 || exit 1")
+            format!(
+                "_u=\"$2\"; [[ \"$_u\" == --quiet ]] && _u=\"$3\"; [[ \"$_u\" != \"{old_b_unit}\" ]] && exit 0 || exit 1"
+            )
         };
         write_stub(
             &fx.bin.join("systemctl"),
