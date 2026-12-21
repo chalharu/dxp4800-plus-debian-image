@@ -262,15 +262,17 @@ write_smb_conf() {
 	smb ports = ${SMB_PORT}
 	log level = 1
 	private dir = ${STATE_DIR}/private
-	lock directory = ${STATE_DIR}/lock
-	# Node-local messaging IPC (msg.sock/msg.lock under the cache dir)
-	# must never be shared across the blue/green PID namespaces: the
-	# messaging lockfile is a per-PID single-owner mutex, and a newcomer
-	# smbd sharing the survivor's path dies with a messaging_dgm fcntl
-	# EAGAIN whenever its PID collides with a live lockfile. /run is
-	# container-private, so this isolates generations; the cache itself
-	# (gencache etc.) is purely regenerable and losing its warmth on
-	# switch is harmless.
+	# Node-local runtime IPC must never be shared across the blue/green
+	# PID namespaces: the messaging lockfile (msg.lock under the lock
+	# dir) is a per-PID single-owner mutex, and a newcomer smbd sharing
+	# the survivor's path dies with a messaging_dgm fcntl EAGAIN whenever
+	# its PID collides with a live lockfile. NCALRPC sockets have the
+	# same hazard. /run is container-private, so this isolates
+	# generations; lock/cache contents (brlock, gencache, serverid) are
+	# per-boot runtime state or regenerable caches, never cross-generation
+	# contracts (passdb/secrets stay shared via private/state dirs).
+	lock directory = /run/samba/lock
+	ncalrpc dir = /run/samba/ncalrpc
 	cache directory = /run/samba/cache
 	state directory = ${STATE_DIR}
 	pid directory = ${STATE_DIR}
@@ -752,7 +754,7 @@ write_ctdb_config() {
     # SAME lock file, so it lives next to the shared peers file (per
     # generation locks make every recovery fail with "lock configuration
     # inconsistent" and shut the joining daemon down).
-    mkdir -p /etc/ctdb /run/ctdb /run/samba/ctdb /run/samba/cache "${CTDB_GEN_DIR}/private" \
+    mkdir -p /etc/ctdb /run/ctdb /run/samba/ctdb /run/samba/cache /run/samba/lock /run/samba/ncalrpc "${CTDB_GEN_DIR}/private" \
         "${CTDB_GEN_DIR}/persistent" "${CTDB_GEN_DIR}/state" "${CTDB_GEN_DIR}/volatile" \
         "${CTDB_GEN_DIR}" 2>/dev/null \
         || die "cannot create CTDB runtime/state dirs for generation ${CTDB_GEN_ID}"
@@ -928,6 +930,10 @@ start_ctdbd() {
         || die "CTDB AllowMixedVersions read-back is not 1 (${mixed:-no output}); refusing mixed-version blue/green"
     grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' "${SMB_CONF}" \
         || die "smb.conf allow unsafe cluster upgrade opt-in missing from readback"
+    grep -Eq '^[[:space:]]+lock directory = /run/samba/lock$' "${SMB_CONF}" \
+        || die "smb.conf per-generation lock directory missing from readback"
+    grep -Eq '^[[:space:]]+ncalrpc dir = /run/samba/ncalrpc$' "${SMB_CONF}" \
+        || die "smb.conf per-generation ncalrpc dir missing from readback"
     grep -Eq '^[[:space:]]+cache directory = /run/samba/cache$' "${SMB_CONF}" \
         || die "smb.conf per-generation cache directory missing from readback"
     log "CTDB AllowMixedVersions=1 + allow unsafe cluster upgrade read back (${mixed})"

@@ -4196,6 +4196,8 @@ check_grep tools/tool-images/dxp4800-samba.sh 'keeps its PNN slot' "eighth-revie
 check_grep tools/tool-images/samba-converge-switch.sh 'rollback then retry with a different IP' "eighth-review finding 1 rollback-retry E2E present"
 check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'ctdb_peers_retry_keeps_middle_tombstone_in_place' "eighth-review finding 1 retry-merge order unit test present"
 check_grep tools/tool-images/dxp4800-samba.sh 'cache directory = /run/samba/cache' "retry E2E per-generation cache dir isolates messaging IPC (no cross-generation lock contention)"
+check_grep tools/tool-images/dxp4800-samba.sh 'lock directory = /run/samba/lock' "retry E2E per-generation lock dir holds the messaging mutex (no cross-generation fcntl contention)"
+check_grep tools/tool-images/dxp4800-samba.sh 'ncalrpc dir = /run/samba/ncalrpc' "retry E2E per-generation ncalrpc dir (no cross-generation socket bind contention)"
 check_grep tools/tool-images/dxp4800-samba.sh 'timeout --foreground' "eighth-review finding 2 writer timeouts keep the loop group (fence reaches children)"
 check_grep tools/tool-images/dxp4800-samba.sh 'pkill -KILL -x smbpasswd' "eighth-review finding 2 fence falls back to writer-name pkill"
 check_grep tools/tool-images/dxp4800-samba.sh 'fence flag present at startup' "eighth-review finding 2 startup gate refuses on a fence flag"
