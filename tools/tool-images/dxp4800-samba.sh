@@ -1259,6 +1259,19 @@ run_member() {
     local smbd_child=$!
     wait "${smbd_child}"
     local smbd_rc=$?
+    # smbd suicides immediately when its ctdbd socket dies (cluster
+    # fatal event), beating the 5s fence poller and taking the
+    # container -- and the poller -- down with it (proven by the B1
+    # cell: no flag without this hook). If ctdbd is gone now, that is
+    # lock loss no matter who exited first: fence (flag + stop the
+    # sync loop) so the restart gate and audit observe it, then
+    # propagate the failure. A live ctdbd means smbd died for another
+    # reason (killer/watchdog/operator stop): propagate without
+    # fencing, preserving the abort/rollback path.
+    if ! pgrep -x ctdbd >/dev/null 2>&1; then
+        log "ERROR: smbd exited while ctdbd is gone (cluster lock loss observed by the supervisor; fencing local writes)"
+        fence_local_samba_writes
+    fi
     # If the fence monitor killed smbd due to lock loss it exits 1 and
     # writes the loud reason in the log; propagate a failure.
     if ! kill -0 "${smbd_child}" 2>/dev/null; then :; fi

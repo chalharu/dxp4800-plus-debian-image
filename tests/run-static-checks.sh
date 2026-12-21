@@ -4213,6 +4213,7 @@ fi
 check_grep tools/tool-images/dxp4800-samba.sh 'timeout --foreground' "eighth-review finding 2 writer timeouts keep the loop group (fence reaches children)"
 check_grep tools/tool-images/dxp4800-samba.sh 'pkill -KILL -x smbpasswd' "eighth-review finding 2 fence falls back to writer-name pkill"
 check_grep tools/tool-images/dxp4800-samba.sh 'fence flag present at startup' "eighth-review finding 2 startup gate refuses on a fence flag"
+check_grep tools/tool-images/dxp4800-samba.sh 'smbd exited while ctdbd is gone' "ninth-review finding 2 supervisor fences when smbd suicide beats the poller"
 check_grep rust/dxp4800-site/src/lifecycle/state.rs 'enum UnitLiveness' "eighth-review finding 3 three-state unit liveness (fail-closed)"
 check_grep rust/dxp4800-site/src/converge/base/transition.rs 'candidate_link_liveness' "eighth-review finding 3 retention consults liveness, not marker presence"
 check_grep rust/dxp4800-site/tests/converge.rs 'rollback_marker_write_failure_with_unknown_liveness_retains_links_fail_closed' "eighth-review finding 3 unknown-liveness negative/E2E test present"
