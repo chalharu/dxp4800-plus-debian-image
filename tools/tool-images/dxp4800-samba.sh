@@ -296,6 +296,15 @@ EOF
     local _testparm_out
     _testparm_out="$(timeout -k 5 10 timeout -k 5 10 testparm -s "${SMB_CONF}" 2>&1)" \
         || die "generated smb.conf failed testparm: ${_testparm_out:-no output}"
+    # Ninth-review finding 7: read back the effective pid directory (a
+    # later-wins shadow would silently point it at a shared path). This
+    # lives here, not in start_ctdbd, because the ctdb smoke tests drive
+    # start_ctdbd with fake generation dirs while the smb.conf on disk
+    # belongs to the real generation.
+    local _eff_pid
+    _eff_pid="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "pid directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    [[ "${_eff_pid}" == "${CTDB_GEN_DIR}/pid" ]] \
+        || die "smb.conf effective pid directory is '${_eff_pid}' (want ${CTDB_GEN_DIR}/pid: a new generation must not delete the survivor's pid files)"
 }
 
 # --------------------------------------------- LDAP-canonical accounts --
@@ -942,19 +951,19 @@ start_ctdbd() {
         || die "CTDB AllowMixedVersions read-back is not 1 (${mixed:-no output}); refusing mixed-version blue/green"
     grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' "${SMB_CONF}" \
         || die "smb.conf allow unsafe cluster upgrade opt-in missing from readback"
-    local _eff_lock _eff_ncalrpc _eff_cache _eff_pid
+    local _eff_lock _eff_ncalrpc _eff_cache
     _eff_lock="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "lock directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
     _eff_ncalrpc="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "ncalrpc dir" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
     _eff_cache="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "cache directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
-    _eff_pid="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "pid directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
     [[ "${_eff_lock}" == "/run/samba/lock" ]] \
         || die "smb.conf effective lock directory is '${_eff_lock}' (want /run/samba/lock: node-local IPC must not be shared)"
     [[ "${_eff_ncalrpc}" == "/run/samba/ncalrpc" ]] \
         || die "smb.conf effective ncalrpc dir is '${_eff_ncalrpc}' (want /run/samba/ncalrpc: node-local sockets must not be shared)"
     [[ "${_eff_cache}" == "/run/samba/cache" ]] \
         || die "smb.conf effective cache directory is '${_eff_cache}' (want /run/samba/cache)"
-    [[ "${_eff_pid}" == "${CTDB_GEN_DIR}/pid" ]] \
-        || die "smb.conf effective pid directory is '${_eff_pid}' (want ${CTDB_GEN_DIR}/pid: a new generation must not delete the survivor's pid files)"
+    # The pid readback lives in write_smb_conf (per-generation value),
+    # not here: these ctdb smoke paths drive start_ctdbd with fake
+    # generation dirs.
     log "CTDB AllowMixedVersions=1 + allow unsafe cluster upgrade read back (${mixed})"
     st="$(timeout -k 5 10 ctdb status 2>&1)" || die "ctdb status failed: ${st}"
     grep -q '^Number of nodes:' <<<"${st}" || die "ctdb status lacks node count: ${st}"
