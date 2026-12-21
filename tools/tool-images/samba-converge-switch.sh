@@ -2152,7 +2152,9 @@ smb_holder_alive() { # $1 tag: the session must be visible in smbstatus
         return 0
     fi
     for _try in $(seq 1 30); do
-        if "${REAL_PODMAN}" exec "${c}" smbstatus --shares 2>/dev/null | grep -q smokeuser; then
+        # Bare smbstatus prints the sessions section (username column);
+        # --shares lists only service/machine and never shows the user.
+        if "${REAL_PODMAN}" exec "${c}" smbstatus 2>/dev/null | grep -q smokeuser; then
             log "holder ${tag}: session visible in smbstatus"
             return 0
         fi
