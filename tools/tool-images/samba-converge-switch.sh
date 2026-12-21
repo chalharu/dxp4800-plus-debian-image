@@ -2174,6 +2174,24 @@ smb_release_session() { # $1 tag
     pkill -f "sleep 597" >/dev/null 2>&1 || true
     log "holder ${tag}: released"
 }
+smb_holder_diagnose() { # $1 tag, $2 samba container, $3 old IP: why did the drain miss the session?
+    local tag="$1" c="$2" old_ip="$3"
+    local var="_HOLDER_PID_${tag}" pid=""
+    pid="${!var:-}" || true
+    if [[ -n "${pid}" ]] && kill -0 "${pid}" >/dev/null 2>&1; then
+        log "holder ${tag} diagnose: podman client pid ${pid} still alive"
+    else
+        log "holder ${tag} diagnose: podman client pid ${pid:-<unset>} GONE (session died before drain?)"
+    fi
+    log "holder ${tag} diagnose: holder log tail: $(tail -n 10 "${WORK}/holder-${tag}.log" 2>/dev/null || true)"
+    log "holder ${tag} diagnose: smbstatus sessions: $("${REAL_PODMAN}" exec "${c}" smbstatus 2>&1 | grep -c . || true) lines total"
+    if [[ -r /proc/net/nf_conntrack ]]; then
+        log "holder ${tag} diagnose: conntrack lines with reply src=${old_ip}: $(grep -c "src=${old_ip}" /proc/net/nf_conntrack 2>/dev/null || true)"
+        log "holder ${tag} diagnose: conntrack reply sport=445 from ${old_ip}: $(grep "src=${old_ip}" /proc/net/nf_conntrack 2>/dev/null | grep -c "sport=445" || true)"
+    else
+        log "holder ${tag} diagnose: /proc/net/nf_conntrack unreadable"
+    fi
+}
 # One sampler for all F6 cells (running newcomers only for log tails;
 # stopped generations contribute a one-line state so the log stays
 # small). Every cell asserts on this log immediately after its converge.
@@ -2212,6 +2230,7 @@ smb_hold_session "${gen5_samba_c}" cellA
 smb_holder_alive cellA "${gen5_samba_c}"
 log "converge gen6fail (joined newcomer must abort on the held session, then roll back)"
 if run_converge gen6fail; then
+    smb_holder_diagnose cellA "${gen5_samba_c}" "${RETRY5_SAMBA_IP}"
     smb_release_session cellA
     die "gen6fail switch unexpectedly succeeded with a held session on the old generation (drain did not abort)"
 fi
@@ -2403,6 +2422,7 @@ smb_hold_session "${gen7_samba_c}" cellC
 smb_holder_alive cellC "${gen7_samba_c}"
 log "converge gen8fail (joined gen8 must abort on the held session, then roll back)"
 if run_converge gen8fail; then
+    smb_holder_diagnose cellC "${gen7_samba_c}" "${GEN7_SAMBA_IP}"
     smb_release_session cellC
     die "gen8fail switch unexpectedly succeeded with a held session on the old generation (drain did not abort)"
 fi
