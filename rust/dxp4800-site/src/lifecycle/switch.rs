@@ -141,6 +141,12 @@ pub(crate) fn rollback_switch(
         ) {
             errors.push(me);
         }
+        // Files only here: the new generation is deliberately left running
+        // (rollback aborted before stopping it), so production live state
+        // belongs to it. Re-applying the old closed view now would DNAT
+        // live traffic from the running new units to stopped old ones.
+        // The files still close for replay safety; the marked recovery
+        // owns the live table on the next converge.
         if let Err(ce) = close_generation_entries(old_gen, old_specs, closed_apps, data) {
             errors.push(format!("close old generation entries failed: {ce}"));
         }
@@ -257,7 +263,20 @@ pub(crate) fn rollback_switch(
             errors.push(e);
         }
     }
-    if let Err(e) = close_generation_entries(old_gen, old_specs, closed_apps, data) {
+    // Ninth-review finding 3: files and the live table must agree, but
+    // only when this converge actually touched live state. A pre-commit
+    // rollback (e.g. direct-probe failure) never ran a DNAT transaction,
+    // so files-only close preserves the no-nft-before-probe property;
+    // re-applying live there would be a gratuitous production transaction.
+    // A post-commit rollback re-applies the closed view live (the abort
+    // cell: rollback restored the stale pre-close table, and only the
+    // re-apply closes the live blocked entries so replay cannot revive
+    // them). Mirrors the (dnat_committed || entry_dirty) gate above.
+    if dnat_committed || entry_dirty {
+        if let Err(e) = close_and_apply_old_entries(old_gen, old_specs, closed_apps, data) {
+            errors.push(format!("close old generation entries failed: {e}"));
+        }
+    } else if let Err(e) = close_generation_entries(old_gen, old_specs, closed_apps, data) {
         errors.push(format!("close old generation entries failed: {e}"));
     }
     let _ = order;
@@ -458,40 +477,51 @@ pub(crate) fn mark_ctdb_switch_active(plan: &AppPlan, peers: &[String]) -> Resul
     Ok(())
 }
 
-/// Clear the overlap marker; best-effort, never fails — but a failed
-/// removal is loud, since the leftover marker keeps suppressing the
-/// fence until its bound expires.
-pub(crate) fn clear_ctdb_switch_active(plan: &AppPlan) {
+/// Clear the overlap marker. A failed removal is loud AND fails the
+/// caller into the degraded terminal (ninth-review finding 8): the
+/// leftover marker keeps suppressing the fence until its bound expires,
+/// so silence here would leave fencing suppressed with a success
+/// terminal. Absence is fine (nothing to clear).
+pub(crate) fn clear_ctdb_switch_active(plan: &AppPlan) -> Result<(), String> {
     if plan
         .contract
         .pointer("/entry/switch")
         .and_then(Value::as_str)
         != Some("ctdb")
     {
-        return;
+        return Ok(());
     }
     let Some(Value::String(state)) = plan.params.get("state_host_path") else {
-        return;
+        return Err(format!(
+            "app {}: ctdb overlap marker clear requires state_host_path param",
+            plan.name
+        ));
     };
     let target = Path::new(state).join("ctdb").join("switch_active");
     match std::fs::remove_file(&target) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            eprintln!(
-                "site-converge: ctdb switch overlap marker NOT cleared for app {} (remove {} failed: {e}; suppression lingers until its 15min bound)",
-                plan.name,
-                target.display()
-            );
-        }
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "app {}: ctdb switch overlap marker NOT cleared (remove {} failed: {e}; suppression lingers until its 15min bound)",
+            plan.name,
+            target.display()
+        )),
     }
 }
 
-pub(crate) fn restore_ctdb_old_peers(plans: &[AppPlan], old_units: &BTreeMap<String, OldUnit>) {
+/// Restore the pre-switch peer view on every rollback/degraded terminal
+/// path (the overlap is over, fencing resumes). The peer restore runs
+/// FIRST and the overlap marker is cleared only after the restore
+/// succeeded (ninth-review finding 8): clearing first would leave a dead
+/// new IP active with no marker while fencing resumes, and a silent
+/// restore failure would strand it there. Both failures are loud AND fail
+/// into the degraded terminal — never `let _`-discarded.
+pub(crate) fn restore_ctdb_old_peers(
+    plans: &[AppPlan],
+    old_units: &BTreeMap<String, OldUnit>,
+) -> Result<(), String> {
+    let mut errs: Vec<String> = Vec::new();
     for plan in plans {
-        // Every rollback/degraded terminal path funnels through here:
-        // the overlap is over, fencing resumes.
-        clear_ctdb_switch_active(plan);
         if plan
             .contract
             .pointer("/entry/switch")
@@ -506,7 +536,22 @@ pub(crate) fn restore_ctdb_old_peers(plans: &[AppPlan], old_units: &BTreeMap<Str
         {
             peers.push(ip);
         }
-        let _ = write_ctdb_peers_file(plan, &peers);
+        match write_ctdb_peers_file(plan, &peers) {
+            Ok(()) => {
+                if let Err(e) = clear_ctdb_switch_active(plan) {
+                    errs.push(e);
+                }
+            }
+            Err(e) => errs.push(format!(
+                "app {}: rollback peer restore failed ({e}); overlap marker kept so fencing stays suppressed until the restore succeeds",
+                plan.name
+            )),
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
     }
 }
 
@@ -771,26 +816,81 @@ pub(crate) fn close_generation_entries(
         return Ok(());
     }
     let lan = crate::entry::lan_ips(data);
-    let nft =
-        crate::entry::render_nft_with_ifname(&specs, &lan, crate::entry::BRIDGE_INTERFACE_NAME)
-            .map_err(|e| format!("close generation entries render failed: {e}"))?;
+    // Ninth-review finding 4: a render failure must not leave the old pair
+    // warm either. Fall back to removing the nft (absent reads as closed at
+    // replay — the same safe direction as the empty-specs branch), and fail
+    // loud so the degraded terminal retries the full consistent pair next
+    // converge. A failed fallback removal is equally loud: the old pair
+    // stays warm and replay would resurrect the blocked entry.
+    let nft = match crate::entry::render_nft_with_ifname(
+        &specs,
+        &lan,
+        crate::entry::BRIDGE_INTERFACE_NAME,
+    ) {
+        Ok(nft) => nft,
+        Err(e) => {
+            remove_entry_file(&gdir.join("nftables/dxp4800-entry.nft")).map_err(|re| {
+                format!("close generation entries render failed: {e}; fallback nft removal also failed: {re}")
+            })?;
+            return Err(format!(
+                "close generation entries render failed: {e}; nft removed so replay stays closed, retry next converge"
+            ));
+        }
+    };
     let plan = crate::entry::plan_json(&specs);
     // The nft file is authoritative at boot, so it is replaced first. A
     // failed replace must not leave the old pair warm: boot replay would
-    // resurrect the blocked entry from it. Remove the nft best-effort
-    // (an absent nft reads as closed at replay — the same safe direction
-    // as the empty-specs branch above) but still fail loud, so the
-    // degraded terminal retries the full consistent pair next converge
-    // (which also restores the sibling rules the removal drops).
+    // resurrect the blocked entry from it. Remove the nft (an absent nft
+    // reads as closed at replay — the same safe direction as the
+    // empty-specs branch above) but still fail loud, so the degraded
+    // terminal retries the full consistent pair next converge (which also
+    // restores the sibling rules the removal drops). A failed removal is
+    // loud, not discarded: it means the old pair is still warm.
     if let Err(e) = replace_entry_file(
         &gdir.join("nftables/dxp4800-entry.nft"),
         nft.as_bytes(),
         "nft",
     ) {
-        let _ = remove_entry_file(&gdir.join("nftables/dxp4800-entry.nft"));
+        remove_entry_file(&gdir.join("nftables/dxp4800-entry.nft"))
+            .map_err(|re| format!("{e}; fallback nft removal also failed: {re}"))?;
         return Err(e);
     }
     replace_entry_file(&gdir.join("entry/plan.json"), plan.as_bytes(), "plan")?;
+    Ok(())
+}
+
+/// Close the old generation's entry files AND the live table together
+/// (ninth-review finding 3): closing files alone leaves the previously
+/// applied live table stale-open on a dead old IP until the next converge.
+/// After the files close, the resulting old-generation nft file is applied
+/// live (or the table is cleared when no file remains — all closed), so
+/// file and live views always agree. Fixture runs without an nft hook keep
+/// the old files-only behavior so hermetic tests never touch the host.
+pub(crate) fn close_and_apply_old_entries(
+    old_gen: Option<&Path>,
+    old_specs: &BTreeMap<String, EntrySpec>,
+    closed: &BTreeSet<String>,
+    data: &Value,
+) -> Result<(), String> {
+    close_generation_entries(old_gen, old_specs, closed, data)?;
+    let apply_live = !allow_env()
+        || std::env::var("DXP4800_NFT_BIN")
+            .ok()
+            .is_some_and(|v| !v.is_empty());
+    if !apply_live {
+        return Ok(());
+    }
+    let Some(gdir) = old_gen else {
+        return Ok(());
+    };
+    let nft_path = gdir.join("nftables/dxp4800-entry.nft");
+    if nft_path.is_file() {
+        crate::entry::apply_nft_file(&nft_path)
+            .map_err(|e| format!("closed-entry live re-apply failed: {e}"))?;
+    } else {
+        crate::entry::clear_nft_table()
+            .map_err(|e| format!("closed-entry live clear failed: {e}"))?;
+    }
     Ok(())
 }
 
@@ -799,16 +899,27 @@ pub(crate) fn close_generation_entries(
 /// are omitted entirely (no DNAT retained to a dead old IP; entry closed).
 /// `committed_new` holds apps whose direct probe passed in dependency order;
 /// their new spec is active while not-yet-probed apps keep their old spec.
+/// `keep_old` holds apps whose new generation never started (dependency or
+/// rebuild failure) while the old unit is confirmed running: the final
+/// commit keeps their old target instead of DNATing to the unstarted new
+/// IP (ninth-review finding 11). An app with no old spec reads as closed.
 pub(crate) fn effective_commit_specs(
     new_specs: &BTreeMap<String, EntrySpec>,
     old_specs: &BTreeMap<String, EntrySpec>,
     closed_apps: &BTreeSet<String>,
     committed_new: &BTreeSet<String>,
+    keep_old: &BTreeSet<String>,
     final_all_new: bool,
 ) -> Vec<EntrySpec> {
     let mut out: Vec<EntrySpec> = Vec::new();
     if final_all_new {
         for (app, spec) in new_specs {
+            if keep_old.contains(app) {
+                if let Some(old) = old_specs.get(app) {
+                    out.push(old.clone());
+                }
+                continue;
+            }
             if !closed_apps.contains(app) {
                 out.push(spec.clone());
             }
@@ -845,8 +956,13 @@ pub(crate) fn commit_entry_specs(
     if specs.is_empty() {
         crate::entry::clear_nft_table()?;
         if final_write {
-            let _ = std::fs::remove_file(new_gen.join("entry/plan.json"));
-            let _ = std::fs::remove_file(new_gen.join("nftables/dxp4800-entry.nft"));
+            // Ninth-review finding 4: removal failures are loud, never
+            // discarded — a leftover file would resurrect the closed entry
+            // on the next boot replay. Absence is fine (nothing to clear).
+            remove_entry_file(&new_gen.join("entry/plan.json"))
+                .map_err(|e| format!("entry commit clear plan.json failed: {e}"))?;
+            remove_entry_file(&new_gen.join("nftables/dxp4800-entry.nft"))
+                .map_err(|e| format!("entry commit clear dxp4800-entry.nft failed: {e}"))?;
         }
         return Ok(None);
     }
@@ -1321,16 +1437,26 @@ fn ss_kill_toward(
             }
         }
     }
-    if killed {
-        // Reconnects may already show new sockets: the readback is that
-        // the pre-existing matches are gone, proven by the recount, not
-        // by the rc=0 alone.
-        let after = ss_sockets_toward(podman, container, far).unwrap_or(usize::MAX);
+    if !killed {
+        return false;
+    }
+    // Ninth-review finding 9: recount readback gates success. `ss -K`
+    // rc=0 alone proves nothing (it succeeds with no match), so the
+    // reset counts as a success only when the socket count actually
+    // drops. A flat or growing count means the closure is NOT verified —
+    // logged loudly, never recorded as a closed transport. An unreadable
+    // recount fails closed the same way.
+    let after = ss_sockets_toward(podman, container, far).unwrap_or(usize::MAX);
+    if after < before {
         eprintln!(
             "site-converge: ctdb join watchdog for app {app}: closed {before} wedged 4379 socket(s) toward {far} in {container} ({after} present after; reconnects expected)"
         );
+        return true;
     }
-    killed
+    eprintln!(
+        "site-converge: ctdb join watchdog for app {app}: reset ran but 4379 socket count toward {far} in {container} did not decrease (before {before}, after {after}); closure NOT verified, no success recorded"
+    );
+    false
 }
 
 /// Force-close the cross-generation 4379 sockets so both daemons
@@ -1652,17 +1778,115 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Fake podman for recount-gated ss tests: the first socket-count
+    /// query answers `$BEFORE_VAR`, every later count query answers
+    /// `$AFTER_VAR` (empty string = no sockets), and `ss -K` always
+    /// exits 0. A call counter in the dir separates the before-count
+    /// from the recount.
+    fn fake_podman_ss_recount(
+        dir: &std::path::Path,
+        before_var: &str,
+        before: &str,
+        after_var: &str,
+        after: &str,
+    ) -> std::path::PathBuf {
+        let fake = dir.join("podman");
+        let log = dir.join("podman.log");
+        let cnt = dir.join("count");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/usr/bin/env bash\necho \"podman $*\" >> \"{log}\"\nif [[ \"$*\" == *\" -K \"* ]]; then exit 0; fi\nn=$(cat \"{cnt}\" 2>/dev/null || echo 0)\necho $((n+1)) > \"{cnt}\"\nif [[ \"$n\" == 0 ]]; then printf '%s' \"${before_var}\"; else printf '%s' \"${after_var}\"; fi\nexit 0\n",
+                log = log.display(),
+                cnt = cnt.display(),
+                before_var = before_var,
+                after_var = after_var,
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        unsafe { std::env::set_var(before_var, before) };
+        unsafe { std::env::set_var(after_var, after) };
+        fake
+    }
+
+    #[test]
+    fn ss_kill_success_requires_recount_decrease() {
+        // Ninth-review finding 9: `ss -K` rc=0 alone is not success; the
+        // recount must show the count dropped. Fail-before: the old body
+        // returned true here (kill rc=0 with a flat count).
+        let dir = std::env::temp_dir().join(format!("dxp4800-ssrec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = fake_podman_ss_recount(
+            &dir,
+            "SS_REC_BEFORE",
+            "ESTAB 0 0 10.89.0.8:4379 10.89.0.9:4379\\nESTAB 0 0 10.89.0.8:4379 10.89.0.9:4379\\n",
+            "SS_REC_AFTER",
+            "",
+        );
+        let mut warned = false;
+        let killed = ss_kill_toward(
+            fake.to_str().unwrap(),
+            "testapp",
+            "dxp4800-app-test-x",
+            "10.89.0.9",
+            &mut warned,
+        );
+        assert!(killed, "a recount decrease must count as a success");
+        unsafe { std::env::remove_var("SS_REC_BEFORE") };
+        unsafe { std::env::remove_var("SS_REC_AFTER") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ss_kill_flat_recount_is_not_a_success() {
+        // Ninth-review finding 9: kill rc=0 with a flat recount must not
+        // record a closure success. Fail-before: the old body returned
+        // true and logged "closed N wedged sockets" here.
+        let dir = std::env::temp_dir().join(format!("dxp4800-ssflat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = fake_podman_ss_recount(
+            &dir,
+            "SS_FLAT_BEFORE",
+            "ESTAB 0 0 10.89.0.8:4379 10.89.0.9:4379\\nESTAB 0 0 10.89.0.8:4379 10.89.0.9:4379\\n",
+            "SS_FLAT_AFTER",
+            "ESTAB 0 0 10.89.0.8:4379 10.89.0.9:4379\\nESTAB 0 0 10.89.0.8:4379 10.89.0.9:4379\\n",
+        );
+        let mut warned = false;
+        let killed = ss_kill_toward(
+            fake.to_str().unwrap(),
+            "testapp",
+            "dxp4800-app-test-x",
+            "10.89.0.9",
+            &mut warned,
+        );
+        assert!(
+            !killed,
+            "a flat recount must not count as a closed transport"
+        );
+        unsafe { std::env::remove_var("SS_FLAT_BEFORE") };
+        unsafe { std::env::remove_var("SS_FLAT_AFTER") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ss_kill_with_matching_sockets_kills() {
         // Guard against a vacuous always-false gate: real matches still
-        // reset, and the recount readback runs.
+        // reset, and the recount readback runs. The recount must show the
+        // decrease (ninth-review finding 9), so this uses the
+        // before/after fake with sockets gone after the kill.
         let dir = std::env::temp_dir().join(format!("dxp4800-sskill2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let fake = fake_podman_ss(
+        let fake = fake_podman_ss_recount(
             &dir,
             "SS_COUNT_LINES_B",
             "ESTAB 0 0 10.89.0.8:4379 10.89.0.9:4379\nESTAB 0 0 10.89.0.8:4379 10.89.0.9:4379\n",
+            "SS_COUNT_LINES_B_AFTER",
+            "",
         );
         let mut warned = false;
         let killed = ss_kill_toward(
@@ -1676,6 +1900,7 @@ mod tests {
         let log = std::fs::read_to_string(dir.join("podman.log")).unwrap();
         assert!(log.contains(" -K "), "kill must run on match: {log}");
         unsafe { std::env::remove_var("SS_COUNT_LINES_B") };
+        unsafe { std::env::remove_var("SS_COUNT_LINES_B_AFTER") };
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1776,5 +2001,81 @@ mod tests {
             "pnn:0 10.89.183.30 DISCONNECTED\npnn:1 10.89.119.30 OK (THIS NODE)",
         );
         assert!(!ctdb_old_settled_output(&st, "10.89.183.30", 2));
+    }
+
+    fn old_unit_with_ip(ip: &str) -> BTreeMap<String, OldUnit> {
+        BTreeMap::from([(
+            "ctdbtest".to_string(),
+            OldUnit {
+                unit: "dxp4800-app-ctdbtest-old.service".to_string(),
+                container: "dxp4800-app-ctdbtest-old".to_string(),
+                instance_id: "old".to_string(),
+                container_ip: Some(ip.to_string()),
+            },
+        )])
+    }
+
+    #[test]
+    fn restore_old_peers_failure_is_loud_and_keeps_marker() {
+        // Ninth-review finding 8: a peers restore failure must be loud
+        // and fail into the degraded terminal — never `let _`-discarded
+        // — and the overlap marker must be kept (restore runs BEFORE
+        // clear), so fencing stays suppressed until the restore succeeds.
+        // Fail-before: the old code returned () here (silent success).
+        let state = std::env::temp_dir().join(format!("dxp4800-peers-f8a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let plan = ctdb_plan(&state, "unwritable");
+        // A live marker plus a read-only ctdb dir: the peers write fails,
+        // so the marker must be kept (not cleared first).
+        let ctdb_dir = state.join("unwritable/ctdb");
+        std::fs::create_dir_all(&ctdb_dir).unwrap();
+        std::fs::write(ctdb_dir.join("switch_active"), "1 10.89.0.11 10.89.0.13\n").unwrap();
+        std::fs::write(ctdb_dir.join("peers"), "10.89.0.11\n10.89.0.13\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ctdb_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let err = restore_ctdb_old_peers(&[plan], &old_unit_with_ip("10.89.0.11")).unwrap_err();
+        assert!(
+            err.contains("rollback peer restore failed"),
+            "peers restore failure must be loud: {err}"
+        );
+        assert!(
+            ctdb_dir.join("switch_active").is_file(),
+            "marker must be kept when the restore failed (restore runs before clear)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ctdb_dir.join("peers")).unwrap(),
+            "10.89.0.11\n10.89.0.13\n",
+            "failed restore must not rewrite peers"
+        );
+        std::fs::set_permissions(&ctdb_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn restore_old_peers_clears_marker_only_after_successful_restore() {
+        // Ninth-review finding 8: the marker is cleared only after the
+        // restore succeeded. Here the restore succeeds (peers rewritten
+        // to the old view) but the marker removal fails (a directory at
+        // the marker path), which must also fail loud into the degraded
+        // terminal. Fail-before: the old code cleared first and discarded
+        // both failures, returning Ok here.
+        let state = std::env::temp_dir().join(format!("dxp4800-peers-f8b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let plan = ctdb_plan(&state, "markerdir");
+        let ctdb_dir = state.join("markerdir/ctdb");
+        std::fs::create_dir_all(&ctdb_dir).unwrap();
+        std::fs::write(ctdb_dir.join("peers"), "10.89.0.11\n10.89.0.13\n").unwrap();
+        std::fs::create_dir(ctdb_dir.join("switch_active")).unwrap();
+        let err = restore_ctdb_old_peers(&[plan], &old_unit_with_ip("10.89.0.11")).unwrap_err();
+        assert!(
+            err.contains("NOT cleared"),
+            "marker clear failure must be loud: {err}"
+        );
+        assert_eq!(
+            peer_lines(&state, "markerdir"),
+            vec!["10.89.0.11".to_string(), "# 10.89.0.13".to_string()],
+            "the peer restore must have run BEFORE the marker clear was attempted"
+        );
+        let _ = std::fs::remove_dir_all(&state);
     }
 }

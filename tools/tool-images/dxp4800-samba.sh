@@ -240,7 +240,7 @@ detect_network() {
 }
 
 write_smb_conf() {
-    mkdir -p "$(dirname "${SMB_CONF}")" "${STATE_DIR}/private" "${STATE_DIR}/lock" "${STATE_DIR}/cache" "${STATE_DIR}/ncalrpc"
+    mkdir -p "$(dirname "${SMB_CONF}")" "${STATE_DIR}/private" "${STATE_DIR}/lock" "${STATE_DIR}/cache" "${STATE_DIR}/ncalrpc" "${CTDB_GEN_DIR}/pid"
     chmod 700 "${STATE_DIR}" "${STATE_DIR}/private"
     local include_line=""
     [[ -f "${SHARES_CONF}" ]] && include_line="include = ${SHARES_CONF}"
@@ -275,7 +275,14 @@ write_smb_conf() {
 	ncalrpc dir = /run/samba/ncalrpc
 	cache directory = /run/samba/cache
 	state directory = ${STATE_DIR}
-	pid directory = ${STATE_DIR}
+	# Ninth-review finding 7: the pid directory is per generation, not
+	# shared. A shared pid dir lets a new generation delete the
+	# survivor's smbd.pid at startup; per-generation pid files can only
+	# go stale on a same-generation restart (fence-cleared same-IP
+	# retry reuses the gen dir), which the startup cleanup below
+	# handles. Nothing signals via pid files (all stops are pkill /
+	# process-group based), so the move is behavior-preserving.
+	pid directory = ${CTDB_GEN_DIR}/pid
 	clustering = yes
 	ctdbd socket = /var/run/ctdb/ctdbd.socket
 	# CTDB blue/green overlap: explicitly opt into running two smbd
@@ -727,9 +734,15 @@ desired_ctdb_nodes() {
             validate_ctdb_ip "${canon}"
             case "${seen}" in *" ${canon} "*) continue ;; esac
             seen="${seen}${canon} "
-            if (( is_tomb == 1 )); then
+            if (( is_tomb == 1 )) && [[ "${canon}" != "${CTDB_SELF_IP}" ]]; then
                 ordered+=("# ${canon}")
             else
+                # Self-tombstone revival (ninth-review finding 6): a
+                # same-IP retry newcomer is alive, so its own slot must
+                # be active — otherwise write_ctdb_config's self-check
+                # (grep -qx) dies and the retry can never boot. The slot
+                # position is unchanged, so PNN order is preserved and
+                # both generations keep assigning identical PNNs.
                 ordered+=("${canon}")
             fi
         done <"${CTDB_BASE}/peers"
@@ -755,7 +768,7 @@ write_ctdb_config() {
     # inconsistent" and shut the joining daemon down).
     mkdir -p /etc/ctdb /run/ctdb /run/samba/ctdb /run/samba/cache /run/samba/lock /run/samba/ncalrpc "${CTDB_GEN_DIR}/private" \
         "${CTDB_GEN_DIR}/persistent" "${CTDB_GEN_DIR}/state" "${CTDB_GEN_DIR}/volatile" \
-        "${CTDB_GEN_DIR}" 2>/dev/null \
+        "${CTDB_GEN_DIR}/pid" "${CTDB_GEN_DIR}" 2>/dev/null \
         || die "cannot create CTDB runtime/state dirs for generation ${CTDB_GEN_ID}"
     mapfile -t CTDB_NODES < <(desired_ctdb_nodes)
     (( ${#CTDB_NODES[@]} > 0 )) || die "CTDB node list is empty"
@@ -929,16 +942,19 @@ start_ctdbd() {
         || die "CTDB AllowMixedVersions read-back is not 1 (${mixed:-no output}); refusing mixed-version blue/green"
     grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' "${SMB_CONF}" \
         || die "smb.conf allow unsafe cluster upgrade opt-in missing from readback"
-    local _eff_lock _eff_ncalrpc _eff_cache
+    local _eff_lock _eff_ncalrpc _eff_cache _eff_pid
     _eff_lock="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "lock directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
     _eff_ncalrpc="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "ncalrpc dir" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
     _eff_cache="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "cache directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    _eff_pid="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "pid directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
     [[ "${_eff_lock}" == "/run/samba/lock" ]] \
         || die "smb.conf effective lock directory is '${_eff_lock}' (want /run/samba/lock: node-local IPC must not be shared)"
     [[ "${_eff_ncalrpc}" == "/run/samba/ncalrpc" ]] \
         || die "smb.conf effective ncalrpc dir is '${_eff_ncalrpc}' (want /run/samba/ncalrpc: node-local sockets must not be shared)"
     [[ "${_eff_cache}" == "/run/samba/cache" ]] \
         || die "smb.conf effective cache directory is '${_eff_cache}' (want /run/samba/cache)"
+    [[ "${_eff_pid}" == "${CTDB_GEN_DIR}/pid" ]] \
+        || die "smb.conf effective pid directory is '${_eff_pid}' (want ${CTDB_GEN_DIR}/pid: a new generation must not delete the survivor's pid files)"
     log "CTDB AllowMixedVersions=1 + allow unsafe cluster upgrade read back (${mixed})"
     st="$(timeout -k 5 10 ctdb status 2>&1)" || die "ctdb status failed: ${st}"
     grep -q '^Number of nodes:' <<<"${st}" || die "ctdb status lacks node count: ${st}"
@@ -1010,18 +1026,45 @@ fence_local_samba_writes() {
     pkill -KILL -x smbd 2>/dev/null || true
 }
 
+# The fence arming predicate, shared with the startup gate below: the
+# cluster reads fully healthy on this node (ctdbd answering, node count
+# present, none of the degraded/partition flags). During a switch overlap
+# the joining peer legitimately reads UNHEALTHY, so this is strictly
+# stronger than "alive and answering".
+ctdb_cluster_fully_healthy() {
+    pgrep -x ctdbd >/dev/null 2>&1 || return 1
+    local _st
+    _st="$(timeout -k 5 10 ctdb status 2>&1)" || return 1
+    grep -q '^Number of nodes:' <<<"${_st}" || return 1
+    ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_st}"
+}
+
 # Gate the first (startup) passdb write on a responsive cluster lock AND on
 # fence state: the fence monitor starts only afterwards, so an
 # unconditional startup sync could write against a dead cluster. A failing
-# ctdb status, or a fence flag left by a previous lock-loss fence in this
-# generation's dir, refuses startup loudly instead of syncing blind (a
-# fenced generation must only ever come back via a fresh switch, never by
-# silently resuming writes on restart). Full health is NOT required
-# (UNHEALTHY before smbd serves is legitimate); the daemon must simply be
-# alive and answering, and unfenced.
+# ctdb status refuses startup loudly instead of syncing blind. A fence
+# flag left by a previous lock-loss fence in this generation's dir has a
+# documented way back (ninth-review finding 2): when the cluster reads
+# FULLY healthy above — recovery has merged, no visible split — resuming
+# is safe, so the flag is cleared loudly (audit copy kept beside it) and
+# startup proceeds to the normal lock check + LDAP re-sync, which heals
+# any diverged local passdb from the authoritative ledger. Anything less
+# than full health still refuses loudly: a fenced generation never resumes
+# writes against a dead or partitioned cluster, and clearing is never
+# unconditional (the flag's meaning is preserved). Full health is NOT
+# required for the unfenced path (UNHEALTHY before smbd serves is
+# legitimate); the daemon must simply be alive and answering.
 require_ctdb_lock_for_first_sync() {
     if [[ -e "${CTDB_FENCE_FLAG}" ]]; then
-        die "CTDB fence flag present at startup (previous lock-loss fence in this generation); refusing first passdb write without a fresh switch"
+        if ctdb_cluster_fully_healthy; then
+            local _cleared
+            _cleared="${CTDB_FENCE_FLAG}.cleared.$(date +%s 2>/dev/null || echo 0)"
+            mv "${CTDB_FENCE_FLAG}" "${_cleared}" 2>/dev/null \
+                || die "CTDB fence flag present at startup and the healthy-cluster clear failed to retire it (refusing to proceed with the flag in an unknown state)"
+            log "CTDB fence flag cleared after fully-healthy cluster readback (audit copy ${_cleared}); proceeding to the startup passdb sync"
+        else
+            die "CTDB fence flag present at startup (previous lock-loss fence in this generation); refusing first passdb write without a fresh switch"
+        fi
     fi
     pgrep -x ctdbd >/dev/null 2>&1 \
         || die "ctdbd is not running before the startup passdb sync; refusing to write without the cluster lock"
@@ -1130,18 +1173,22 @@ run_member() {
     write_ctdb_config
     # No rm -f of ${CTDB_FENCE_FLAG} here: a flag left by a previous
     # lock-loss fence must reach require_ctdb_lock_for_first_sync below,
-    # which refuses startup loudly (fresh switch required).
+    # which clears it only on a fully-healthy cluster readback (loud,
+    # audit-kept) and otherwise refuses startup loudly.
     write_smb_conf
-    # Blue/green generations share STATE_DIR (the configured pid
-    # directory): a pid file left by the other generation's smbd would
-    # refuse our startup, and its PID belongs to another PID namespace so
-    # any liveness check on it lies. A fresh container never has a live
-    # smbd yet, so a pid file found here is stale by construction.
+    # The pid directory is per generation (ninth-review finding 7), so a
+    # pid file found here can only be stale from a same-generation
+    # restart (a fence-cleared same-IP retry reuses the gen dir): it
+    # would refuse our startup, and its PID belongs to another PID
+    # namespace so any liveness check on it lies. A fresh container never
+    # has a live smbd yet, so a pid file found here is stale by
+    # construction. Nothing signals via pid files (all stops are pkill /
+    # process-group based), so no live generation depends on them.
     for _pidf in smbd.pid nmbd.pid winbindd.pid; do
-        if [[ -e "${STATE_DIR}/${_pidf}" ]]; then
-            log "removing stale cross-generation pid file ${STATE_DIR}/${_pidf}"
-            rm -f "${STATE_DIR}/${_pidf}" \
-                || die "cannot remove stale pid file ${STATE_DIR}/${_pidf}"
+        if [[ -e "${CTDB_GEN_DIR}/pid/${_pidf}" ]]; then
+            log "removing stale same-generation pid file ${CTDB_GEN_DIR}/pid/${_pidf}"
+            rm -f "${CTDB_GEN_DIR}/pid/${_pidf}" \
+                || die "cannot remove stale pid file ${CTDB_GEN_DIR}/pid/${_pidf}"
         fi
     done
     start_ctdbd
@@ -1501,6 +1548,36 @@ PKILL_EOF
         && die "smoke: startup gate passed with a fence flag present"
     grep -q "fresh switch" <<<"${out}" \
         || die "smoke: startup gate fence refusal was not loud: ${out}"
+    # 4e) Ninth-review finding 2: a fence flag HAS a documented way back.
+    # When the cluster reads fully healthy, the gate clears the flag
+    # loudly (audit copy kept) and proceeds — same-IP restart,
+    # rollback-to-fenced-old, and same-IP retry all re-enter through
+    # this gate, so the clear condition decides every cell.
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${gatebin}/pgrep"
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\nSize:2\\nRecovery mode:NORMAL\\nNode:0:0.0.0.0:healthy\\nNode:1:0.0.0.0:healthy\\n"\n' >"${gatebin}/ctdb"
+    : >"${tmp}/ctdb-fence2/fenced-clearable"
+    out="$(PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-clearable" \
+        require_ctdb_lock_for_first_sync 2>&1)" \
+        || die "smoke: startup gate refused a fence flag under a fully-healthy cluster: ${out}"
+    grep -q "fence flag cleared after fully-healthy cluster readback" <<<"${out}" \
+        || die "smoke: healthy-cluster fence clear was not loud: ${out}"
+    if [[ -e "${tmp}/ctdb-fence2/fenced-clearable" ]]; then
+        die "smoke: cleared fence flag must be retired"
+    fi
+    [[ -n "$(ls "${tmp}"/ctdb-fence2/fenced-clearable.cleared.* 2>/dev/null)" ]] \
+        || die "smoke: cleared fence flag must keep an audit copy"
+    # 4f) The same flag with an unhealthy cluster still refuses loudly
+    # and the flag is kept (no unconditional clear).
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\nSize:1\\nRecovery mode:NORMAL\\nNode:0:0.0.0.0:UNHEALTHY\\n"\n' >"${gatebin}/ctdb"
+    : >"${tmp}/ctdb-fence2/fenced-stays"
+    out="$(PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-stays" \
+        require_ctdb_lock_for_first_sync 2>&1)" \
+        && die "smoke: startup gate passed a fence flag under an unhealthy cluster"
+    grep -q "fresh switch" <<<"${out}" \
+        || die "smoke: unhealthy-cluster fence refusal was not loud: ${out}"
+    if [[ ! -e "${tmp}/ctdb-fence2/fenced-stays" ]]; then
+        die "smoke: refused fence flag must be kept (never cleared blind)"
+    fi
     # 5) Switch-overlap marker suppresses the fence only while fresh AND
     # bound to this generation: missing/stale/unrelated markers fence as
     # before, so a crashed switch cannot suppress fencing forever or for
@@ -1706,16 +1783,19 @@ smoke() {
     [[ "${_good_eff_keytab}" == "${KEYTAB}" ]] \
         || die "smoke: good conf effective keytab is '${_good_eff_keytab}' (want ${KEYTAB})"
     # Review9 item-1: node-local IPC dirs must resolve per-generation.
-    local _eff_lock _eff_ncalrpc _eff_cache
+    local _eff_lock _eff_ncalrpc _eff_cache _eff_pid
     _eff_lock="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "lock directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
     _eff_ncalrpc="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "ncalrpc dir" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
     _eff_cache="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "cache directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
+    _eff_pid="$(timeout -k 5 10 testparm -s "${SMB_CONF}" --parameter-name "pid directory" 2>/dev/null | tail -n 1 | tr -d '\r' || true)"
     [[ "${_eff_lock}" == "/run/samba/lock" ]] \
         || die "smoke: effective lock directory is '${_eff_lock}' (want /run/samba/lock)"
     [[ "${_eff_ncalrpc}" == "/run/samba/ncalrpc" ]] \
         || die "smoke: effective ncalrpc dir is '${_eff_ncalrpc}' (want /run/samba/ncalrpc)"
     [[ "${_eff_cache}" == "/run/samba/cache" ]] \
         || die "smoke: effective cache directory is '${_eff_cache}' (want /run/samba/cache)"
+    [[ "${_eff_pid}" == "${CTDB_GEN_DIR}/pid" ]] \
+        || die "smoke: effective pid directory is '${_eff_pid}' (want ${CTDB_GEN_DIR}/pid)"
     # Smoke-share ownership (smoke-only): the throwaway /srv/smoke-share
     # starts root-owned but the share must be writable by smokeuser.
     # Production shares live on operator-owned mounts; here the port bind

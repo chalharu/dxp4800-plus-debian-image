@@ -4,8 +4,8 @@ use super::*;
 
 mod transition;
 pub(crate) use transition::{
-    active_candidate_units, candidate_link_liveness, candidate_runtime_root,
-    cleanup_candidate_links, gen_script_executable, prepare_transition_candidate, proc_starttime,
+    candidate_link_liveness, candidate_runtime_root, cleanup_candidate_links,
+    gen_script_executable, prepare_transition_candidate, proc_starttime,
     promote_production_runtime, remove_inactive_candidate_links, restore_production_runtime,
     run_restore_early_config, stopped_units_for_names,
 };
@@ -1381,11 +1381,28 @@ pub(super) fn phase_zero(
             // write itself may have failed while new-generation units are
             // still running. Liveness of candidate-defined units retains
             // the links even when the marker is absent.
-            let mut retain_links =
-                crate::lifecycle::rollback_incomplete_present(&paths.system_persist);
+            let retain_links = crate::lifecycle::rollback_incomplete_present(&paths.system_persist);
+            // Ninth-review finding 5: liveness fail-closed. A failed probe
+            // is NOT "inactive": name the unproven units loud in the
+            // degraded reason. Retention itself stays with the
+            // failure-path guard below (remove_inactive_candidate_links
+            // removes only confirmed-inactive links and retains unproven
+            // ones), so the guard is deliberately NOT disarmed here: the
+            // marker is absent, and the guard's restore + loud "unproven
+            // unit(s)" degraded report is the next-converge recovery path.
+            let mut liveness_note = String::new();
             if !retain_links && let Some(cand) = fail_candidate_root.as_ref() {
-                retain_links =
-                    !active_candidate_units(&paths.systemctl, &paths.run_dir, cand).is_empty();
+                let live = candidate_link_liveness(&paths.systemctl, &paths.run_dir, cand);
+                if !live.dir_readable {
+                    liveness_note =
+                        "; candidate link directory unreadable, nothing proven stopped (unproven links retained fail-closed)"
+                            .to_string();
+                } else if !live.unknown.is_empty() {
+                    liveness_note = format!(
+                        "; liveness unknown for {} (probe failed, refusing to read as stopped; unproven links retained fail-closed)",
+                        live.unknown.join(", ")
+                    );
+                }
             }
             if retain_links {
                 // New-generation units may still be running and candidate
@@ -1397,8 +1414,8 @@ pub(super) fn phase_zero(
             }
             fail!(
                 &format!(
-                    "{} (no silent success: lifecycle/entry switch rolled back or degraded)",
-                    e
+                    "{}{} (no silent success: lifecycle/entry switch rolled back or degraded)",
+                    e, liveness_note
                 ),
                 "dxp4800 converge failed (services)"
             );
@@ -1920,7 +1937,24 @@ pub(super) fn recover_incomplete_rollback(paths: &Paths) -> Result<(), String> {
 /// run retries instead of silently cleaning.
 fn recover_orphaned_candidate_units(paths: &Paths) -> Result<(), String> {
     let cand_prefix = paths.run_dir.join("dxp4800").join("candidate");
-    let active = active_candidate_units(&paths.systemctl, &paths.run_dir, &cand_prefix);
+    // Ninth-review finding 5: liveness fail-closed. An unproven unit is
+    // NOT "no orphan": unknown liveness (or an unreadable link directory)
+    // fails the recovery loud + degraded with links retained, never a
+    // silent success that leaves a running new generation behind.
+    let live = candidate_link_liveness(&paths.systemctl, &paths.run_dir, &cand_prefix);
+    if !live.dir_readable {
+        return Err(
+            "orphan candidate recovery failed: candidate link directory unreadable, nothing proven stopped; candidate links retained for next converge"
+                .to_string(),
+        );
+    }
+    if !live.unknown.is_empty() {
+        return Err(format!(
+            "orphan candidate recovery failed: liveness unknown for {} (probe failed, refusing to read as stopped); candidate links retained for next converge",
+            live.unknown.join(", ")
+        ));
+    }
+    let active = live.active;
     if active.is_empty() {
         return Ok(());
     }

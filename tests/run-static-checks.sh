@@ -4203,6 +4203,13 @@ if grep -qE 'ncalrpc dir = \$\{STATE_DIR\}/ncalrpc' tools/tool-images/dxp4800-sa
 else
     ok "ninth-review finding 1 stale shared ncalrpc line is absent"
 fi
+check_grep tools/tool-images/dxp4800-samba.sh 'parameter-name "pid directory"' "ninth-review finding 7 pid dir asserted by testparm effective value"
+check_grep tools/tool-images/dxp4800-samba.sh 'pid directory = \$\{CTDB_GEN_DIR\}/pid' "ninth-review finding 7 pid directory is per-generation"
+if grep -qE '^[[:space:]]*pid directory = \$\{STATE_DIR\}' tools/tool-images/dxp4800-samba.sh; then
+    bad "ninth-review finding 7 stale shared pid directory must be absent (a new generation must not delete the survivor's pid files)"
+else
+    ok "ninth-review finding 7 stale shared pid directory is absent"
+fi
 check_grep tools/tool-images/dxp4800-samba.sh 'timeout --foreground' "eighth-review finding 2 writer timeouts keep the loop group (fence reaches children)"
 check_grep tools/tool-images/dxp4800-samba.sh 'pkill -KILL -x smbpasswd' "eighth-review finding 2 fence falls back to writer-name pkill"
 check_grep tools/tool-images/dxp4800-samba.sh 'fence flag present at startup' "eighth-review finding 2 startup gate refuses on a fence flag"

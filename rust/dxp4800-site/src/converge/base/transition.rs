@@ -161,37 +161,6 @@ pub(crate) fn cleanup_candidate_links(paths: &Paths, cand: &Path) {
     }
 }
 
-/// Candidate links whose unit is still active: every `{stem}.container`
-/// link under run/containers/systemd that points into the candidate root
-/// defines `{stem}.service`; report the ones systemd still considers
-/// active. Callers use a non-empty result as proof that the new
-/// generation is still running, independent of whether the
-/// rollback-incomplete marker survived its write.
-pub(crate) fn active_candidate_units(systemctl: &str, run_dir: &Path, cand: &Path) -> Vec<String> {
-    let mut active = Vec::new();
-    let dir = run_dir.join("containers/systemd");
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return active;
-    };
-    for ent in rd.flatten() {
-        let path = ent.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("container") {
-            continue;
-        }
-        if let Ok(target) = std::fs::read_link(&path)
-            && target.starts_with(cand)
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        {
-            let unit = format!("{stem}.service");
-            if !active.contains(&unit) && crate::lifecycle::unit_is_active(systemctl, &unit) {
-                active.push(unit);
-            }
-        }
-    }
-    active.sort();
-    active
-}
-
 /// Liveness of every candidate link, split so the failure path can tell
 /// "confirmed inactive" (safe to remove) from "unknown" (retain,
 /// fail-closed). An unreadable link directory also fails closed: with no

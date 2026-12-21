@@ -504,10 +504,14 @@ pub fn run(config: &Path, dry_run: bool) -> i32 {
     // must refuse loudly instead of reporting a clean read-only surface.
     let mut pending_rollback = crate::lifecycle::rollback_incomplete_present(&paths.system_persist);
     if !pending_rollback {
+        // Ninth-review finding 5: liveness fail-closed. A failed probe is
+        // NOT "no pending rollback": unknown liveness (or an unreadable
+        // link directory) counts as pending so dry-run refuses loudly
+        // instead of reporting a clean read-only surface.
         let cand_prefix = paths.run_dir.join("dxp4800").join("candidate");
+        let live = base::candidate_link_liveness(&paths.systemctl, &paths.run_dir, &cand_prefix);
         pending_rollback =
-            !base::active_candidate_units(&paths.systemctl, &paths.run_dir, &cand_prefix)
-                .is_empty();
+            !live.dir_readable || !live.active.is_empty() || !live.unknown.is_empty();
     }
     let pending_fetch = crate::fetch::transaction_recovery_pending(&paths.user_persist);
     if dry_run {
@@ -522,9 +526,18 @@ pub fn run(config: &Path, dry_run: bool) -> i32 {
         // stop retained new units first, then restore candidate/production
         // links (never remove links of a still-running unit).
         if let Err(e) = recover_incomplete_rollback(&paths) {
-            err(&format!(
+            // Ninth-review finding 5: a failed recovery (including unknown
+            // liveness) ends loud + degraded with links retained, never a
+            // silent success; the next converge retries the recovery.
+            let msg = format!(
                 "cannot recover incomplete rollback before converge: {e} (nothing changed)"
-            ));
+            );
+            err(&msg);
+            write_state(
+                &paths,
+                DEGRADED_MARKER_FILE,
+                &json_obj_owned(&[("reason".to_string(), Value::String(msg))]),
+            );
             return 1;
         }
         // A crash-interrupted fetch transaction must be recovered BEFORE any

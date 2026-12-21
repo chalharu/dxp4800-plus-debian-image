@@ -220,6 +220,12 @@ pub fn start_enabled_apps(
     // failure. Their old unit is stopped, so their DNAT entry is omitted
     // (never left pointing at a dead old IP).
     let mut closed_apps: BTreeSet<String> = blocked.keys().cloned().collect();
+    // Keep-old apps (ninth-review finding 11): dependency/rebuild failure
+    // left the new generation unstarted while the old unit is confirmed
+    // running. They stay OUT of closed_apps (the old target keeps
+    // serving) and the final commit keeps their old spec instead of
+    // DNATing to the unstarted new IP.
+    let mut keep_old_apps: BTreeSet<String> = BTreeSet::new();
     let mut started: Vec<(String, String)> = Vec::new();
     let mut old_restarts: Vec<StoppedOld> = Vec::new();
     type SwitchedOld = (String, String, String, Option<String>, Option<String>);
@@ -284,10 +290,12 @@ pub fn start_enabled_apps(
                            old_specs: &BTreeMap<String, EntrySpec>,
                            closed: &BTreeSet<String>,
                            committed_new: &BTreeSet<String>,
+                           keep_old: &BTreeSet<String>,
                            errors: &mut Vec<String>,
                            receipt: &mut serde_json::Map<String, Value>|
      -> Result<(), String> {
-        let specs = effective_commit_specs(new_specs, old_specs, closed, committed_new, false);
+        let specs =
+            effective_commit_specs(new_specs, old_specs, closed, committed_new, keep_old, false);
         let apps = commit_entry_specs(podman, data, new_gen, state_dir, &specs, false)?;
         if let Some(apps) = apps {
             let targets: Vec<Value> = specs
@@ -379,6 +387,11 @@ pub fn start_enabled_apps(
                             "app {name}: rollback table rebuild failed after dependency {dep} failed ({e}); old unit confirmed running, keeping old unit/target for degraded rollback; next converge retries closure"
                         ));
                         closed_apps.remove(name);
+                        // Ninth-review finding 11: the error above already
+                        // promises the old TARGET is kept — record it so
+                        // the final commit below keeps the old spec instead
+                        // of DNATing to the unstarted new IP.
+                        keep_old_apps.insert(name.clone());
                     } else {
                         errors.push(format!(
                             "app {name}: rollback table rebuild failed after dependency {dep} failed ({e}); old unit not confirmed running, closing the blocked entry fail-closed (no DNAT to a possibly dead target; degraded terminal below closes plan and nft this converge)"
@@ -435,7 +448,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 return errors;
             }
             let old_ip = old
@@ -494,7 +509,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 return errors;
             }
             if peers.len() >= 2 {
@@ -528,7 +545,9 @@ pub fn start_enabled_apps(
                         &closed_apps,
                         &mut errors,
                     );
-                    restore_ctdb_old_peers(&plans, &old_units);
+                    if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                        errors.push(e);
+                    }
                     return errors;
                 }
             }
@@ -568,7 +587,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 return errors;
             }
         }
@@ -595,7 +616,9 @@ pub fn start_enabled_apps(
                 &closed_apps,
                 &mut errors,
             );
-            restore_ctdb_old_peers(&plans, &old_units);
+            if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                errors.push(e);
+            }
             return errors;
         }
         match run_systemctl_ok(systemctl, &["start", &plan.unit]) {
@@ -623,7 +646,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 return errors;
             }
         }
@@ -683,7 +708,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 errors.push("direct probe failed; new generation rolled back before DNAT commit; old generation kept".to_string());
                 return errors;
             }
@@ -749,7 +776,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 errors.push("direct probe failed; new generation rolled back before DNAT commit; old generation kept".to_string());
                 return errors;
             }
@@ -802,7 +831,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 return errors;
             }
             push_switch_trace(
@@ -849,6 +880,7 @@ pub fn start_enabled_apps(
                 &old_specs,
                 &closed_apps,
                 &committed_new,
+                &keep_old_apps,
                 &mut errors,
                 receipt,
             ) {
@@ -872,7 +904,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 return errors;
             }
             production_committed = true;
@@ -881,10 +915,17 @@ pub fn start_enabled_apps(
 
     // Final production DNAT commit: every healthy enabled entry app now
     // targets its new-generation IP (blocked/failed apps are omitted so
-    // their entry closes instead of pointing at a dead old IP).
+    // their entry closes instead of pointing at a dead old IP; keep-old
+    // apps whose new generation never started keep their old target).
     if apply_entry {
-        let final_specs =
-            effective_commit_specs(&new_specs, &old_specs, &closed_apps, &committed_new, true);
+        let final_specs = effective_commit_specs(
+            &new_specs,
+            &old_specs,
+            &closed_apps,
+            &committed_new,
+            &keep_old_apps,
+            true,
+        );
         match commit_entry_specs(podman, data, new_gen, state_dir, &final_specs, true) {
             Ok(committed_apps) => {
                 production_committed = true;
@@ -941,7 +982,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 return errors;
             }
         }
@@ -988,7 +1031,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 errors.push("entry probe failed; production DNAT restored to old and new generation stopped".to_string());
                 return errors;
             }
@@ -1025,7 +1070,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 return errors;
             }
         }
@@ -1057,7 +1104,15 @@ pub fn start_enabled_apps(
                 &closed_apps,
                 &mut errors,
             );
-            restore_ctdb_old_peers(&plans, &old_units);
+            if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                errors.push(e);
+            }
+            // Files only here: rollback_switch above already closed files
+            // AND re-applied the live closed view at its end (or took the
+            // early-return path that deliberately leaves live state with
+            // the still-running new generation). Re-applying again would
+            // either duplicate that apply or, worse, DNAT live traffic
+            // away from the running new units after an early return.
             if let Err(e) = close_generation_entries(old_gen, &old_specs, &closed_apps, data) {
                 errors.push(format!("close old generation entries failed: {e}"));
             }
@@ -1097,7 +1152,9 @@ pub fn start_enabled_apps(
             &closed_apps,
             &mut errors,
         );
-        restore_ctdb_old_peers(&plans, &old_units);
+        if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+            errors.push(e);
+        }
         return errors;
     }
     push_switch_trace(
@@ -1139,7 +1196,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 return errors;
             }
         };
@@ -1165,7 +1224,9 @@ pub fn start_enabled_apps(
                         &closed_apps,
                         &mut errors,
                     );
-                    restore_ctdb_old_peers(&plans, &old_units);
+                    if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                        errors.push(e);
+                    }
                     return errors;
                 }
                 old_restarts.push(StoppedOld {
@@ -1209,7 +1270,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 return errors;
             }
         } else {
@@ -1239,7 +1302,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 return errors;
             }
             old_restarts.push(StoppedOld {
@@ -1286,7 +1351,9 @@ pub fn start_enabled_apps(
                     &closed_apps,
                     &mut errors,
                 );
-                restore_ctdb_old_peers(&plans, &old_units);
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
                 return errors;
             }
             // Old unit stopped: prove the survivor healthy solo BEFORE
@@ -1297,8 +1364,8 @@ pub fn start_enabled_apps(
                 && let Err(e) = wait_new_ctdb_solo(podman, name, &plan.container, &peers[0])
             {
                 errors.push(e);
-            } else {
-                clear_ctdb_switch_active(plan);
+            } else if let Err(e) = clear_ctdb_switch_active(plan) {
+                errors.push(e);
             }
         }
         note_receipt(

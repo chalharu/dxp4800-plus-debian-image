@@ -379,6 +379,13 @@ apps:
     image: ghcr.io/chalharu/dxp4800-samba@sha256:3333333333333333333333333333333333333333333333333333333333333333
     enabled: true
     secrets_ref: secrets/auth.sops.yaml
+    # CI-bound drain grace (ninth-review finding 6): the production
+    # contract default stays 300s; the E2E holds real sessions across
+    # two drain-abort cells, so the override bounds each abort wait to
+    # 15s. The abort semantic (wait the full grace, then roll back) is
+    # identical at any grace; only wall time changes.
+    drain:
+      grace_secs: 15
     params:
       realm: ${REALM}
       domain: SMOKE
@@ -1427,11 +1434,13 @@ _known_cnames="${old_ldap_c} ${old_heimdal_c} ${old_samba_c} ${new_ldap_c} ${new
       echo "--- shared peers:"; cat /mnt/tank/appdata/samba/ctdb/peers 2>&1 || true;
       echo "--- survivor ${new_samba_c} nodes:"; "${REAL_PODMAN}" exec "${new_samba_c}" cat /etc/ctdb/nodes 2>&1 || true;
       echo "--- survivor ${new_samba_c} ctdb status:"; "${REAL_PODMAN}" exec "${new_samba_c}" ctdb status 2>&1 || true;
+      echo "--- survivor ${new_samba_c} getdbmap:"; "${REAL_PODMAN}" exec "${new_samba_c}" ctdb getdbmap 2>&1 || true;
       _psnames="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true)";
       # shellcheck disable=SC2086 # intentional word-splitting over ps names
       for _c in ${_psnames}; do
         case " ${_known_cnames} " in *" ${_c} "*) continue ;; esac
         echo "--- newcomer ${_c} nodes:"; "${REAL_PODMAN}" exec "${_c}" cat /etc/ctdb/nodes 2>&1 || true;
+        echo "--- newcomer ${_c} getdbmap:"; "${REAL_PODMAN}" exec "${_c}" ctdb getdbmap 2>&1 || true;
       done; } >>"${WORK}/pnn-overlap-gen3.log" 2>&1 || true
     sleep 2
   done ) & _pnn_pid=$!
@@ -1570,6 +1579,48 @@ for blk in samples:
         overlap += 1
 assert overlap >= 1, "no overlap snapshot captured both generations; sampler missed the window"
 print(f"PNN agreement OK in {overlap} overlap snapshot(s): gen2 slot consistent, gen1 tombstone at slot 0")
+PY
+# Ninth-review finding 7: clustered-DB establishment is read back, not
+# assumed. During the same overlap window both daemons must serve the
+# same clustered database map (`ctdb getdbmap` dbid sets agree). A
+# non-established cluster (daemon down, split view) yields no (or
+# disagreeing) dbids and fails this proof.
+python3 - "${WORK}/pnn-overlap-gen3.log" "${new_samba_ip}" "${GEN3_SAMBA_IP}" <<'PY' \
+    || die "clustered dbmap agreement proof failed"
+import re
+import sys
+log_path, gen2_ip, gen3_ip = sys.argv[1:4]
+dbid_re = re.compile(r"dbid:0x[0-9a-fA-F]+")
+samples = open(log_path).read().split("=== sample ")
+surv_seen, agree = 0, 0
+for blk in samples:
+    if gen3_ip not in blk:
+        continue
+    cur, buf = None, []
+    surv, newcs = set(), []
+    for ln in blk.splitlines() + ["--- end"]:
+        if ln.startswith("--- "):
+            text = " ".join(buf)
+            if cur == "survmap":
+                surv = set(dbid_re.findall(text))
+            elif cur == "newcmap" and dbid_re.search(text):
+                newcs.append(set(dbid_re.findall(text)))
+            if ln.startswith("--- survivor ") and ln.endswith(" getdbmap:"):
+                cur, buf = "survmap", []
+            elif ln.startswith("--- newcomer ") and ln.endswith(" getdbmap:"):
+                cur, buf = "newcmap", []
+            else:
+                cur, buf = None, []
+        elif cur is not None:
+            buf.append(ln)
+    if surv:
+        surv_seen += 1
+    for nc in newcs:
+        assert nc == surv, (nc, surv)
+        agree += 1
+assert surv_seen >= 1, "no survivor getdbmap captured; sampler missed ctdb"
+assert agree >= 1, "no overlap snapshot with matching clustered dbmaps on both generations"
+print(f"clustered dbmap agreement OK in {agree} overlap snapshot(s)")
 PY
 log "waiting for gen3 CTDB generation to converge to healthy single-node after gen2 stop"
 wait_new_ctdb_healthy "${gen3_samba_c}" "${GEN3_SAMBA_IP}"
@@ -1937,3 +1988,731 @@ done
 log "real nftables DNAT readback OK after retry: production targets gen5 Samba + gen3 LDAP/Heimdal, no retired Samba IPs"
 log "rollback-then-retry E2E OK: failed gen4 tombstoned in place, retry gen5 agrees with survivor gen3 on every PNN, SMB login/write/read"
 echo "rollback-then-retry E2E OK (F1 retry proof): failed ${RETRY4_SAMBA_INSTANCE} tombstoned in place, gen5 Samba ${gen5_samba_c} (middle-tombstone order + PNN agreement + SMB login/write/read)"
+# ---- ninth-review finding 6: joined-failure rollback + retries --------
+# gen4 failed BEFORE joining (IP squat: the newcomer never started), so
+# no E2E has ever proven a JOINED newcomer failing, rolling back, and
+# being retried. Cell A fails a joined newcomer via drain-abort (a real
+# session held on the old generation across the switch) and retries a
+# different IP. Cell C retries the SAME IP (needs the self-tombstone
+# revival in desired_ctdb_nodes). Cell B1 fences the current generation
+# and proves the F2 flag-clear path via same-IP restart. Cell B2 pins
+# the flag+unhealthy loud refusal with a real ctdbd (no stubbed status).
+log "predicting F6 generations gen6/gen7/gen8 avoiding gen1-gen5"
+python3 - "${WORK}" "${REALM}" "${SUFFIX}" "${FQDN}" \
+    "${gen5_samba_unit}" "${GEN5_SAMBA_IP}" "${RETRY5_SAMBA_IMAGE}" "${RETRY5_SAMBA_INSTANCE}" \
+    "${RETRY4_SAMBA_IP}" "${RETRY4_SAMBA_INSTANCE}" \
+    "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" \
+    "${WORK}/gen-f6-meta.env" <<'PY' || die "F6 instance/IP model did not match the live gen5 generation"
+import hashlib, json, os, sys
+(work, realm, suffix, fqdn, old_samba_unit, old_samba_ip, old_samba_image,
+    old_samba_inst, prev_samba_ip, prev_samba_inst,
+    gen1_ip, gen2_ip, gen3_ip, meta_path) = sys.argv[1:15]
+contracts_dir = os.path.join(work, "system", "current", "contracts")
+def sorted_pretty(v):
+    return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+def instance_id(obj, contract):
+    return sha(sorted_pretty({"app": obj, "contract": contract}))[:8]
+def container_ip(image, octet, inst):
+    b = int(sha(image + "\0" + inst)[:2], 16)
+    return f"10.89.{1 + (b % 254)}.{octet}"
+def app_decl(image):
+    params = {
+        "realm": realm, "domain": "SMOKE", "server_fqdn": fqdn,
+        "kdc_fqdn": "kdc.smoke.test", "suffix": suffix,
+        "state_host_path": "/mnt/tank/appdata/samba",
+        "keytab_host_dir": "/mnt/tank/appdata/krb5",
+        "public_host_path": "/mnt/tank/share",
+        "public_guest_path": "/mnt/share",
+        "public_group": "smoke", "ldap_sync_interval": 10,
+        "ntlm_auth": "disabled",
+        "private_host_path": "/mnt/tank/private",
+        "private_guest_path": "/mnt/private",
+        "tm_host_path": "/mnt/tank/timemachine",
+        "tm_guest_path": "/mnt/timemachine",
+        "tm_user": "smokeuser", "tm_max_size": "1024G",
+        "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+    }
+    return {
+        "name": "samba", "image": image, "enabled": True,
+        "secrets_ref": "secrets/auth.sops.yaml", "params": params,
+    }
+blob = json.load(open(os.path.join(contracts_dir, "samba.json")))
+contract = blob["contract"]
+obj = app_decl(old_samba_image)
+inst = instance_id(obj, contract)
+if old_samba_unit != f"dxp4800-app-samba-{inst}.service":
+    raise SystemExit(f"F6 model mismatch: predicted {inst}, live {old_samba_unit}")
+if old_samba_ip != container_ip(old_samba_image, 30, inst):
+    raise SystemExit(f"F6 model mismatch: predicted IP, live {old_samba_ip}")
+avoid_ips = {old_samba_ip, prev_samba_ip, gen1_ip, gen2_ip, gen3_ip}
+avoid_insts = {old_samba_inst, prev_samba_inst}
+found = {}
+for seed, tag in (("dxp4800-converge-switch-retry6-samba", "GEN6"),
+                  ("dxp4800-converge-switch-retry7-samba", "GEN7"),
+                  ("dxp4800-converge-switch-retry8-samba", "GEN8")):
+    for trial in range(1, 10000):
+        digest = sha(f"{seed}-{trial}")
+        image = f"ghcr.io/chalharu/dxp4800-samba@sha256:{digest}"
+        obj = app_decl(image)
+        inst = instance_id(obj, contract)
+        ip = container_ip(image, 30, inst)
+        if ip in avoid_ips or inst in avoid_insts:
+            continue
+        found[tag] = {"image": image, "instance": inst, "ip": ip}
+        avoid_ips.add(ip)
+        avoid_insts.add(inst)
+        break
+    if tag not in found:
+        raise SystemExit(f"could not choose collision-free {tag} digests")
+lines = []
+for tag in ("GEN6", "GEN7", "GEN8"):
+    d = found[tag]
+    lines.append(f"{tag}_SAMBA_IMAGE={d['image']}")
+    lines.append(f"{tag}_SAMBA_INSTANCE={d['instance']}")
+    lines.append(f"{tag}_SAMBA_IP={d['ip']}")
+open(meta_path, "w").write("\n".join(lines) + "\n")
+PY
+while IFS='=' read -r _k _v; do
+    [[ -n "${_k}" && -n "${_v}" ]] || continue
+    case "${_k}" in
+        GEN6_SAMBA_IMAGE|GEN6_SAMBA_INSTANCE|GEN6_SAMBA_IP|\
+        GEN7_SAMBA_IMAGE|GEN7_SAMBA_INSTANCE|GEN7_SAMBA_IP|\
+        GEN8_SAMBA_IMAGE|GEN8_SAMBA_INSTANCE|GEN8_SAMBA_IP)
+            printf -v "${_k}" '%s' "${_v}" ;;
+        *) die "unexpected F6 retry metadata key: ${_k}" ;;
+    esac
+done <"${WORK}/gen-f6-meta.env"
+# shellcheck disable=SC2153 # assigned dynamically above from gen-f6-meta.env
+log "F6 predicted: fail gen6=${GEN6_SAMBA_INSTANCE}@${GEN6_SAMBA_IP} retry gen7=${GEN7_SAMBA_INSTANCE}@${GEN7_SAMBA_IP} fail/retry gen8=${GEN8_SAMBA_INSTANCE}@${GEN8_SAMBA_IP}"
+for _ip in "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}"; do
+    for _new in "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${GEN8_SAMBA_IP}"; do
+        [[ "${_new}" != "${_ip}" ]] || die "F6 IP collides with an earlier generation: ${_new}"
+    done
+done
+[[ "${GEN6_SAMBA_IP}" != "${GEN7_SAMBA_IP}" && "${GEN6_SAMBA_IP}" != "${GEN8_SAMBA_IP}" && "${GEN7_SAMBA_IP}" != "${GEN8_SAMBA_IP}" ]] \
+    || die "F6 predicted IPs collide"
+# Session holder: a REAL Kerberos SMB session (same kinit+smbclient path
+# as readback_auth, but interactive so the TCP connection stays open)
+# held across the switch. At drain time the DNAT already points at the
+# newcomer, but the idle established conntrack entry still has the old
+# reply IP:445, so the drain must see it and abort. The abort receipt
+# (not the holder itself) is the load-bearing proof: a dead holder
+# means no abort and the cell fails loudly at the receipt assert.
+smb_hold_session() { # $1 samba container, $2 tag
+    local sc="$1" tag="$2"
+    local hlog="${WORK}/holder-${tag}.log"
+    # shellcheck disable=SC2016 # script must expand inside the container
+    ( printf '%s\n' "${PASS}"; exec sleep 597 ) | "${REAL_PODMAN}" exec -i "${sc}" sh -c '
+set -eu
+tag="$1"; fqdn="$2"; realm="$3"; lan_ip="$4"
+IFS= read -r user_pass || exit 1
+umask 077
+tmp="$(mktemp -d)"
+trap "rm -rf \"$tmp\"" EXIT
+KRB5CCNAME="$tmp/service.ccache" timeout 15 kinit -k \
+    -t /etc/samba/keytab/nas.keytab "cifs/${fqdn}@${realm}"
+printf "%s\n" "$user_pass" | KRB5CCNAME="$tmp/user.ccache" timeout 15 kinit "smokeuser@${realm}"
+KRB5CCNAME="$tmp/user.ccache" timeout 15 klist -s
+log_line="holder-${tag}: session established, holding"
+echo "${log_line}"
+exec smbclient -k --use-krb5-ccache="$tmp/user.ccache" -I "${lan_ip}" "//${fqdn}/Public"
+' sh "${tag}" "${FQDN}" "${REALM}" "${LAN_IP}" >"${hlog}" 2>&1 &
+    printf -v "_HOLDER_PID_${tag}" '%s' "$!"
+    log "holder ${tag}: holding a session from ${sc} (log ${hlog})"
+}
+smb_holder_alive() { # $1 tag: the session must be visible in smbstatus
+    local tag="$1" c="$2"
+    if ! "${REAL_PODMAN}" exec "${c}" sh -c 'command -v smbstatus' >/dev/null 2>&1; then
+        log "holder ${tag}: smbstatus missing, skipping pre-check (abort receipt stays the proof)"
+        return 0
+    fi
+    for _try in $(seq 1 30); do
+        if "${REAL_PODMAN}" exec "${c}" smbstatus --shares 2>/dev/null | grep -q smokeuser; then
+            log "holder ${tag}: session visible in smbstatus"
+            return 0
+        fi
+        sleep 1
+    done
+    log "holder ${tag} log tail: $(tail -n 20 "${WORK}/holder-${tag}.log" 2>/dev/null || true)"
+    die "holder ${tag}: session never appeared in smbstatus (see holder-${tag}.log)"
+}
+smb_release_session() { # $1 tag
+    local tag="$1"
+    local var="_HOLDER_PID_${tag}" pid=""
+    pid="${!var:-}" || true
+    if [[ -n "${pid}" ]]; then
+        kill "${pid}" >/dev/null 2>&1 || true
+        wait "${pid}" >/dev/null 2>&1 || true
+    fi
+    pkill -f "sleep 597" >/dev/null 2>&1 || true
+    log "holder ${tag}: released"
+}
+# One sampler for all F6 cells (running newcomers only for log tails;
+# stopped generations contribute a one-line state so the log stays
+# small). Every cell asserts on this log immediately after its converge.
+: >"${WORK}/pnn-overlap-f6.log" || die "cannot reset F6 PNN overlap log"
+_known_f6_cnames="${old_ldap_c} ${old_heimdal_c} ${old_samba_c} ${new_ldap_c} ${new_heimdal_c} ${new_samba_c} ${gen3_ldap_c} ${gen3_heimdal_c} ${gen3_samba_c} ${gen5_samba_c}"
+( _n=0
+  while [[ ${_n} -lt 900 ]]; do
+    _n=$((_n + 1))
+    { echo "=== sample ${_n} $(date -u +%FT%TZ)";
+      echo "--- shared peers:"; cat /mnt/tank/appdata/samba/ctdb/peers 2>&1 || true;
+      echo "--- survivor ${gen5_samba_c} nodes:"; "${REAL_PODMAN}" exec "${gen5_samba_c}" cat /etc/ctdb/nodes 2>&1 || true;
+      echo "--- survivor ${gen5_samba_c} ctdb status:"; "${REAL_PODMAN}" exec "${gen5_samba_c}" ctdb status 2>&1 || true;
+      _run_cnames="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true)";
+      "${REAL_PODMAN}" ps -a --format '{{.Names}}' 2>/dev/null | while IFS= read -r _c; do
+        [[ -n "${_c}" ]] || continue
+        case " ${_known_f6_cnames} " in *" ${_c} "*) continue ;; esac
+        if grep -qx "${_c}" <<<"${_run_cnames}"; then
+          echo "--- newcomer ${_c} nodes:"; "${REAL_PODMAN}" exec "${_c}" cat /etc/ctdb/nodes 2>&1 || true;
+          echo "--- newcomer ${_c} ctdb status:"; "${REAL_PODMAN}" exec "${_c}" ctdb status 2>&1 || true;
+          echo "--- newcomer ${_c} log tail:"; "${REAL_PODMAN}" logs --tail 15 "${_c}" 2>&1 || true;
+        else
+          echo "--- stopped ${_c} state:"; "${REAL_PODMAN}" ps -a --format '{{.Names}}|{{.Status}}' 2>/dev/null | awk -F'|' -v n="${_c}" '$1==n{print $2}' || true;
+        fi
+      done; } >>"${WORK}/pnn-overlap-f6.log" 2>&1 || true
+    sleep 2
+  done ) & _f6_sampler_pid=$!
+# ---- Cell A: joined newcomer fails via drain-abort, different-IP retry
+python3 - "${WORK}/user/site.yaml" "${RETRY5_SAMBA_IMAGE}" "${GEN6_SAMBA_IMAGE}" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+assert s.count(sys.argv[2]) == 1, "expected exactly one gen5 samba image in site.yaml"
+open(path, "w").write(s.replace(sys.argv[2], sys.argv[3]))
+PY
+smb_hold_session "${gen5_samba_c}" cellA
+smb_holder_alive cellA "${gen5_samba_c}"
+log "converge gen6fail (joined newcomer must abort on the held session, then roll back)"
+if run_converge gen6fail; then
+    smb_release_session cellA
+    die "gen6fail switch unexpectedly succeeded with a held session on the old generation (drain did not abort)"
+fi
+[[ -f "${WORK}/state/last-converge-degraded.json" ]] \
+    || die "joined-failure switch did not end degraded"
+grep -q "overrun=abort; rolling DNAT back to old" "${WORK}/gen6fail.err" \
+    || die "no drain-abort evidence in gen6fail.err (held session did not block the drain)"
+[[ "$(active_unit samba || true)" == "${gen5_samba_unit}" ]] \
+    || die "drain-abort rollback did not keep the gen5 survivor active (got $(active_unit samba || true))"
+"${REAL_PODMAN}" exec "${gen5_samba_c}" ctdb status >/dev/null 2>&1 \
+    || die "gen5 survivor CTDB is not answering after the drain-abort rollback"
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "# ${old_samba_ip}
+# ${new_samba_ip}
+# ${GEN3_SAMBA_IP}
+# ${RETRY4_SAMBA_IP}
+${GEN5_SAMBA_IP}
+# ${GEN6_SAMBA_IP}" ]] \
+    || die "drain-abort rollback did not tombstone the joined gen6 newcomer in place"
+log "drain-abort rollback OK: survivor gen5 healthy, peers carry '# gen6' in place"
+# Join proof: the sampler must have seen the newcomer serving the same
+# PNN for gen5 as the survivor before the abort.
+python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${GEN5_SAMBA_IP}" "${GEN6_SAMBA_IP}" <<'PY' \
+    || die "Cell A join proof failed (newcomer never demonstrably joined)"
+import sys
+log_path, g1, g2, g3, g4, g5, g6 = sys.argv[1:8]
+samples = open(log_path).read().split("=== sample ")
+overlap = 0
+for blk in samples:
+    if g6 not in blk:
+        continue
+    cur, buf = None, []
+    surv_nodes, newcomers = [], []
+    for ln in blk.splitlines() + ["--- end"]:
+        if ln.startswith("--- "):
+            cleaned = [b.strip() for b in buf if b.strip() != ""]
+            if cur == "surv" and not surv_nodes:
+                surv_nodes = cleaned
+            elif cur == "newc":
+                newcomers.append(cleaned)
+            if ln.startswith("--- survivor ") and ln.endswith(" nodes:"):
+                cur, buf = "surv", []
+            elif ln.startswith("--- newcomer ") and ln.endswith(" nodes:"):
+                cur, buf = "newc", []
+            else:
+                cur, buf = None, []
+        elif cur is not None:
+            buf.append(ln)
+    s_ips = [l.lstrip("# ") for l in surv_nodes]
+    if g5 not in s_ips:
+        continue
+    for nc in newcomers:
+        n_ips = [l.lstrip("# ") for l in nc]
+        if g6 not in n_ips or g5 not in n_ips:
+            continue
+        s_idx, n_idx = s_ips.index(g5), n_ips.index(g5)
+        assert s_idx == n_idx == 4, (s_idx, n_idx, surv_nodes, nc)
+        assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", g5, g6], nc
+        overlap += 1
+assert overlap >= 1, "no overlap snapshot captured the joined gen6 newcomer; sampler missed the window"
+print(f"Cell A join proof OK in {overlap} overlap snapshot(s): gen5 slot 4 on both sides, gen6 appended plain")
+PY
+smb_release_session cellA
+readback_auth "${gen5_samba_c}" "${gen3_ldap_c}" cellAafterabort
+log "Cell A failure half OK: joined gen6 aborted on drain, rolled back, gen5 still serves"
+# ---- Cell A retry: different IP -----------------------------------------
+python3 - "${WORK}/user/site.yaml" "${GEN6_SAMBA_IMAGE}" "${GEN7_SAMBA_IMAGE}" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+assert s.count(sys.argv[2]) == 1, "expected exactly one gen6 samba image in site.yaml"
+open(path, "w").write(s.replace(sys.argv[2], sys.argv[3]))
+PY
+log "converge gen7retry (different-IP retry after joined failure)"
+if ! run_converge gen7retry; then
+    die "different-IP retry switch converge failed"
+fi
+REC7="$(latest_receipt 'converge-*Z-[0-9]*.json')"
+[[ -n "${REC7}" ]] || die "retry switch converge wrote no success receipt"
+python3 - "${REC7}" "${WORK}/state/last-converge-degraded.json" <<'PY' || die "gen7 retry receipt did not prove the switch transitions"
+import json, os, sys
+r = json.load(open(sys.argv[1]))
+assert r.get("reboot_pending", False) is False, r
+assert not r.get("dry_run"), r
+assert r.get("refused", []) == [], r
+assert not os.path.exists(sys.argv[2]), "degraded marker present after retry switch converge"
+pulled = r.get("apps_pulled") or []
+assert "samba" in pulled, pulled
+traces = r.get("switch_traces") or []
+events = [(t.get("app"), t.get("event")) for t in traces]
+def idx(app, ev):
+    for i, (a, e) in enumerate(events):
+        if a in (app, "*") and e == ev:
+            return i
+    raise AssertionError(f"missing trace {app}/{ev}: {events}")
+assert idx("samba", "DirectProbe") < idx("*", "CommitDnat")
+max_commit = max(i for i, e in enumerate(events) if e[1] == "CommitDnat")
+min_entry = min(i for i, e in enumerate(events) if e[1] == "EntryProbe")
+assert idx("samba", "DirectProbe") < min_entry, events
+assert max_commit < min_entry, events
+assert max_commit < idx("*", "LastGoodFlip"), events
+assert events[-1][1] == "Done", events
+assert any(e == "DrainOldAfterGrace" for _, e in events), events
+print("gen7 retry switch trace order OK:", events)
+PY
+gen7_samba_unit="$(active_unit samba || true)"
+gen7_samba_c="$(cat "${WORK}/active/${gen7_samba_unit}")"
+[[ "${gen7_samba_unit}" == "dxp4800-app-samba-${GEN7_SAMBA_INSTANCE}.service" ]] \
+    || die "Samba unit/instance mismatch after retry (got ${gen7_samba_unit}, want ${GEN7_SAMBA_INSTANCE})"
+GEN7_SAMBA_IP_LIVE="$(container_ip "${gen7_samba_c}")"
+[[ "${GEN7_SAMBA_IP_LIVE}" == "${GEN7_SAMBA_IP}" ]] \
+    || die "actual gen7 Samba IP ${GEN7_SAMBA_IP_LIVE} differs from collision-checked prediction ${GEN7_SAMBA_IP}"
+python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${GEN5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" <<'PY' \
+    || die "PNN retry agreement proof failed"
+import sys
+_, g1, g2, g3, g4, g5, g6, g7 = sys.argv[1:9]
+log_path = sys.argv[1]
+samples = open(log_path).read().split("=== sample ")
+overlap = 0
+for blk in samples:
+    if g7 not in blk:
+        continue
+    cur, buf = None, []
+    surv_nodes, newcomers = [], []
+    for ln in blk.splitlines() + ["--- end"]:
+        if ln.startswith("--- "):
+            cleaned = [b.strip() for b in buf if b.strip() != ""]
+            if cur == "surv" and not surv_nodes:
+                surv_nodes = cleaned
+            elif cur == "newc":
+                newcomers.append(cleaned)
+            if ln.startswith("--- survivor ") and ln.endswith(" nodes:"):
+                cur, buf = "surv", []
+            elif ln.startswith("--- newcomer ") and ln.endswith(" nodes:"):
+                cur, buf = "newc", []
+            else:
+                cur, buf = None, []
+        elif cur is not None:
+            buf.append(ln)
+    s_ips = [l.lstrip("# ") for l in surv_nodes]
+    if g5 not in s_ips:
+        continue
+    for nc in newcomers:
+        n_ips = [l.lstrip("# ") for l in nc]
+        if g7 not in n_ips or g5 not in n_ips:
+            continue
+        s_idx, n_idx = s_ips.index(g5), n_ips.index(g5)
+        assert s_idx == n_idx == 4, (s_idx, n_idx, surv_nodes, nc)
+        assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", g5, f"# {g6}", g7], nc
+        overlap += 1
+assert overlap >= 1, "no retry overlap snapshot captured both generations; sampler missed the window"
+print(f"gen7 retry PNN agreement OK in {overlap} overlap snapshot(s): gen5 slot 4, gen6 tombstone in the middle")
+PY
+log "waiting for gen7 CTDB generation to converge to healthy single-node"
+wait_new_ctdb_healthy "${gen7_samba_c}" "${GEN7_SAMBA_IP}"
+readback_auth "${gen7_samba_c}" "${gen3_ldap_c}" gen7retry
+_gen7_peers="$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null || true)"
+[[ "${_gen7_peers}" == "# ${old_samba_ip}
+# ${new_samba_ip}
+# ${GEN3_SAMBA_IP}
+# ${RETRY4_SAMBA_IP}
+# ${GEN5_SAMBA_IP}
+# ${GEN6_SAMBA_IP}
+${GEN7_SAMBA_IP}" ]] \
+    || die "CTDB peers file lost the retry order (want '# gen1'..'# gen6', gen7; got [${_gen7_peers}])"
+NFT_TABLE7="$("${NFT_BIN}" list table inet dxp4800_entry 2>&1)" \
+    || die "nft table inet dxp4800_entry missing after retry switch"
+grep -Eq "dnat( ip6?)? to ${GEN7_SAMBA_IP}:" <<<"${NFT_TABLE7}" \
+    || die "nft production table lacks DNAT to gen7 IP ${GEN7_SAMBA_IP}"
+for _ip in "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${GEN5_SAMBA_IP}" "${GEN6_SAMBA_IP}"; do
+    if grep -Eq "dnat( ip6?)? to ${_ip}:" <<<"${NFT_TABLE7}"; then
+        die "nft production table still targets retired Samba IP ${_ip}"
+    fi
+done
+log "Cell A OK: joined gen6 failed on drain-abort and rolled back; different-IP retry gen7 agrees on every PNN, SMB login/write/read"
+# ---- Cell C: same-IP retry after a joined failure ------------------------
+# The retry newcomer carries the failed generation's own IP. Its nodes
+# file lists its own slot as a tombstone, so without the self-tombstone
+# revival the container dies at the self-check and the retry can never
+# boot (this cell fails on unfixed code: fail-before is proven locally
+# and re-proven here on the real path).
+python3 - "${WORK}/user/site.yaml" "${GEN7_SAMBA_IMAGE}" "${GEN8_SAMBA_IMAGE}" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+assert s.count(sys.argv[2]) == 1, "expected exactly one gen7 samba image in site.yaml"
+open(path, "w").write(s.replace(sys.argv[2], sys.argv[3]))
+PY
+smb_hold_session "${gen7_samba_c}" cellC
+smb_holder_alive cellC "${gen7_samba_c}"
+log "converge gen8fail (joined gen8 must abort on the held session, then roll back)"
+if run_converge gen8fail; then
+    smb_release_session cellC
+    die "gen8fail switch unexpectedly succeeded with a held session on the old generation (drain did not abort)"
+fi
+[[ -f "${WORK}/state/last-converge-degraded.json" ]] \
+    || die "joined-failure switch did not end degraded"
+grep -q "overrun=abort; rolling DNAT back to old" "${WORK}/gen8fail.err" \
+    || die "no drain-abort evidence in gen8fail.err (held session did not block the drain)"
+[[ "$(active_unit samba || true)" == "${gen7_samba_unit}" ]] \
+    || die "drain-abort rollback did not keep the gen7 survivor active (got $(active_unit samba || true))"
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "# ${old_samba_ip}
+# ${new_samba_ip}
+# ${GEN3_SAMBA_IP}
+# ${RETRY4_SAMBA_IP}
+# ${GEN5_SAMBA_IP}
+# ${GEN6_SAMBA_IP}
+${GEN7_SAMBA_IP}
+# ${GEN8_SAMBA_IP}" ]] \
+    || die "drain-abort rollback did not tombstone the joined gen8 newcomer in place"
+log "drain-abort rollback OK: survivor gen7 healthy, peers carry '# gen8' in place"
+# Join proof for cell C: the sampler sees gen7 (now logged as a newcomer
+# section since only gen5 is the nominal survivor) and the joined gen8
+# agree on gen7's slot.
+python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${GEN5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${GEN8_SAMBA_IP}" <<'PY' \
+    || die "Cell C join proof failed (gen8 never demonstrably joined)"
+import sys
+_, g1, g2, g3, g4, g5, g6, g7, g8 = sys.argv[1:10]
+log_path = sys.argv[1]
+samples = open(log_path).read().split("=== sample ")
+overlap = 0
+for blk in samples:
+    if g8 not in blk or g7 not in blk:
+        continue
+    newcomers = []
+    cur, buf = None, []
+    for ln in blk.splitlines() + ["--- end"]:
+        if ln.startswith("--- "):
+            if cur == "newc":
+                cleaned = [b.strip() for b in buf if b.strip() != ""]
+                newcomers.append(cleaned)
+            if ln.startswith("--- newcomer ") and ln.endswith(" nodes:"):
+                cur, buf = "newc", []
+            else:
+                cur, buf = None, []
+        elif cur is not None:
+            buf.append(ln)
+    g7secs = [[l.lstrip("# ") for l in nc] for nc in newcomers if g7 in [l.lstrip("# ") for l in nc] and g8 not in [l.lstrip("# ") for l in nc]]
+    g8secs = [[l.lstrip("# ") for l in nc] for nc in newcomers if g8 in [l.lstrip("# ") for l in nc]]
+    if not g7secs or not g8secs:
+        continue
+    for s_ips in g7secs:
+        for n_ips in g8secs:
+            if g7 not in s_ips or g7 not in n_ips:
+                continue
+            s_idx, n_idx = s_ips.index(g7), n_ips.index(g7)
+            assert s_idx == n_idx == 6, (s_idx, n_idx, s_ips, n_ips)
+            overlap += 1
+assert overlap >= 1, "no overlap snapshot captured the joined gen8 newcomer; sampler missed the window"
+print(f"Cell C join proof OK in {overlap} overlap snapshot(s): gen7 slot 6 on both sides")
+PY
+smb_release_session cellC
+readback_auth "${gen7_samba_c}" "${gen3_ldap_c}" cellCafterabort
+log "Cell C failure half OK: joined gen8 aborted on drain, rolled back, gen7 still serves"
+# ---- Cell C retry: the SAME IP (self-tombstone revival) ------------------
+log "converge gen8retry (same-IP retry of the tombstoned gen8; site image unchanged)"
+if ! run_converge gen8retry; then
+    die "same-IP retry switch converge failed (self-tombstone revival broken?)"
+fi
+REC8="$(latest_receipt 'converge-*Z-[0-9]*.json')"
+[[ -n "${REC8}" ]] || die "retry switch converge wrote no success receipt"
+python3 - "${REC8}" "${WORK}/state/last-converge-degraded.json" <<'PY' || die "gen8 retry receipt did not prove the switch transitions"
+import json, os, sys
+r = json.load(open(sys.argv[1]))
+assert r.get("reboot_pending", False) is False, r
+assert not r.get("dry_run"), r
+assert r.get("refused", []) == [], r
+assert not os.path.exists(sys.argv[2]), "degraded marker present after retry switch converge"
+pulled = r.get("apps_pulled") or []
+assert "samba" in pulled, pulled
+traces = r.get("switch_traces") or []
+events = [(t.get("app"), t.get("event")) for t in traces]
+def idx(app, ev):
+    for i, (a, e) in enumerate(events):
+        if a in (app, "*") and e == ev:
+            return i
+    raise AssertionError(f"missing trace {app}/{ev}: {events}")
+assert idx("samba", "DirectProbe") < idx("*", "CommitDnat")
+max_commit = max(i for i, e in enumerate(events) if e[1] == "CommitDnat")
+min_entry = min(i for i, e in enumerate(events) if e[1] == "EntryProbe")
+assert idx("samba", "DirectProbe") < min_entry, events
+assert max_commit < min_entry, events
+assert max_commit < idx("*", "LastGoodFlip"), events
+assert events[-1][1] == "Done", events
+assert any(e == "DrainOldAfterGrace" for _, e in events), events
+print("gen8 retry switch trace order OK:", events)
+PY
+gen8_samba_unit="$(active_unit samba || true)"
+gen8_samba_c="$(cat "${WORK}/active/${gen8_samba_unit}")"
+[[ "${gen8_samba_unit}" == "dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" ]] \
+    || die "Samba unit/instance mismatch after same-IP retry (got ${gen8_samba_unit}, want ${GEN8_SAMBA_INSTANCE})"
+GEN8_SAMBA_IP_LIVE="$(container_ip "${gen8_samba_c}")"
+[[ "${GEN8_SAMBA_IP_LIVE}" == "${GEN8_SAMBA_IP}" ]] \
+    || die "actual gen8 Samba IP ${GEN8_SAMBA_IP_LIVE} differs from collision-checked prediction ${GEN8_SAMBA_IP}"
+# Revival proof: the retry newcomer derives its own slot ACTIVE (not
+# "# gen8") at the same position while agreeing with the survivor.
+python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${GEN5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${GEN8_SAMBA_IP}" <<'PY' \
+    || die "Cell C revival agreement proof failed"
+import sys
+_, g1, g2, g3, g4, g5, g6, g7, g8 = sys.argv[1:10]
+log_path = sys.argv[1]
+samples = open(log_path).read().split("=== sample ")
+overlap = 0
+for blk in samples:
+    if g8 not in blk or g7 not in blk:
+        continue
+    newcomers = []
+    cur, buf = None, []
+    for ln in blk.splitlines() + ["--- end"]:
+        if ln.startswith("--- "):
+            if cur == "newc":
+                cleaned = [b.strip() for b in buf if b.strip() != ""]
+                newcomers.append(cleaned)
+            if ln.startswith("--- newcomer ") and ln.endswith(" nodes:"):
+                cur, buf = "newc", []
+            else:
+                cur, buf = None, []
+        elif cur is not None:
+            buf.append(ln)
+    g8secs = [nc for nc in newcomers if g8 in [l.lstrip("# ") for l in nc]]
+    for nc in g8secs:
+        n_ips = [l.lstrip("# ") for l in nc]
+        if g7 not in n_ips:
+            continue
+        assert n_ips.index(g7) == 6, (n_ips, nc)
+        # The retried generation's own slot is revived in place: plain
+        # gen8 at the tombstone position, never hoisted, never duplicated.
+        assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", f"# {g5}", f"# {g6}", f"# {g7}", g8], nc
+        overlap += 1
+assert overlap >= 1, "no retry overlap snapshot captured the revived gen8 nodes; sampler missed the window"
+print(f"Cell C revival proof OK in {overlap} overlap snapshot(s): own slot active in place, gen7 slot 6")
+PY
+log "waiting for gen8 CTDB generation to converge to healthy single-node"
+wait_new_ctdb_healthy "${gen8_samba_c}" "${GEN8_SAMBA_IP}"
+readback_auth "${gen8_samba_c}" "${gen3_ldap_c}" gen8retry
+_gen8_peers="$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null || true)"
+[[ "${_gen8_peers}" == "# ${old_samba_ip}
+# ${new_samba_ip}
+# ${GEN3_SAMBA_IP}
+# ${RETRY4_SAMBA_IP}
+# ${GEN5_SAMBA_IP}
+# ${GEN6_SAMBA_IP}
+# ${GEN7_SAMBA_IP}
+${GEN8_SAMBA_IP}" ]] \
+    || die "CTDB peers file lost the retry order (want '# gen1'..'# gen7', gen8; got [${_gen8_peers}])"
+NFT_TABLE8="$("${NFT_BIN}" list table inet dxp4800_entry 2>&1)" \
+    || die "nft table inet dxp4800_entry missing after same-IP retry switch"
+grep -Eq "dnat( ip6?)? to ${GEN8_SAMBA_IP}:" <<<"${NFT_TABLE8}" \
+    || die "nft production table lacks DNAT to gen8 IP ${GEN8_SAMBA_IP}"
+log "Cell C OK: same-IP retry gen8 revived its own slot in place, PNN agreement + SMB login/write/read"
+# ---- Cell B1: fence the current generation, restart the same IP ---------
+# A real lock-loss fence: killing ctdbd makes the fence monitor fire
+# within seconds (pgrep-gone path), killing smbd and writing the flag.
+# The restart must then clear the flag loudly (healthy-cluster readback)
+# and serve again. Old code dies at the flag with no way back, so this
+# cell fails on unfixed code.
+_B1_STARTED_BEFORE="$("${REAL_PODMAN}" inspect -f '{{.State.StartedAt}}' "${gen8_samba_c}" 2>/dev/null || true)"
+"${REAL_PODMAN}" exec "${gen8_samba_c}" pkill -9 ctdbd \
+    || die "could not inject lock loss into the gen8 survivor"
+_B1_GENDIR="/mnt/tank/appdata/samba/ctdb/nodes/${GEN8_SAMBA_IP}"
+_B1_FLAG="${_B1_GENDIR}/fenced"
+_B1_FIRED=0
+for _try in $(seq 1 90); do
+    if [[ -e "${_B1_FLAG}" ]] || [[ -n "$(ls "${_B1_FLAG}".cleared.* 2>/dev/null || true)" ]]; then
+        _B1_FIRED=1
+        break
+    fi
+    sleep 1
+done
+[[ "${_B1_FIRED}" == "1" ]] || die "fence never fired after ctdbd kill (no flag and no audit copy)"
+[[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${gen8_samba_c}" 2>/dev/null || true)" == "false" ]] \
+    || die "fenced gen8 container is still running (fence did not stop the generation)"
+# NOTE: the E2E systemctl is a shim (stop/start are real, restart is a
+# no-op, is-active is rc-only): restart the unit as stop+start and poll
+# the active-file the shim maintains.
+"${DXP4800_SYSTEMCTL_BIN}" stop "dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" \
+    || log "B1 stop returned non-zero (dead-container stop races are expected; ensuring state below)"
+"${REAL_PODMAN}" rm -f "${gen8_samba_c}" >/dev/null 2>&1 || true
+rm -f "${WORK}/active/dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service"
+[[ ! -f "${WORK}/active/dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" ]] \
+    || die "B1 stop left the active unit file behind"
+"${DXP4800_SYSTEMCTL_BIN}" start "dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" \
+    || die "same-IP start of the fenced gen8 unit failed"
+for _try in $(seq 1 120); do
+    if "${DXP4800_SYSTEMCTL_BIN}" is-active "dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" >/dev/null 2>&1 \
+        && [[ -n "$(ls "${_B1_FLAG}".cleared.* 2>/dev/null || true)" ]]; then
+        break
+    fi
+    sleep 1
+done
+[[ -n "$(ls "${_B1_FLAG}".cleared.* 2>/dev/null || true)" ]] \
+    || die "fence flag was not cleared loudly on same-IP restart (no audit copy)"
+[[ ! -e "${_B1_FLAG}" ]] || die "fence flag still present after the healthy-cluster clear"
+"${DXP4800_SYSTEMCTL_BIN}" is-active "dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" >/dev/null 2>&1 \
+    || die "fenced-then-restarted gen8 unit is not active"
+_B1_STARTED_AFTER="$("${REAL_PODMAN}" inspect -f '{{.State.StartedAt}}' "${gen8_samba_c}" 2>/dev/null || true)"
+[[ -n "${_B1_STARTED_AFTER}" && "${_B1_STARTED_AFTER}" != "${_B1_STARTED_BEFORE}" ]] \
+    || die "gen8 container never cycled through the fence exit (StartedAt [${_B1_STARTED_BEFORE}] -> [${_B1_STARTED_AFTER}])"
+# The shim reuses the quadlet ContainerName, so the restarted container
+# keeps the gen8 name.
+"${REAL_PODMAN}" logs "${gen8_samba_c}" 2>&1 | grep -q "fence flag cleared after fully-healthy cluster readback" \
+    || die "healthy-cluster fence clear was not loud in the restarted container log"
+[[ "$(container_ip "${gen8_samba_c}")" == "${GEN8_SAMBA_IP}" ]] \
+    || die "restarted container IP differs from the fenced gen8 IP"
+wait_new_ctdb_healthy "${gen8_samba_c}" "${GEN8_SAMBA_IP}"
+readback_auth "${gen8_samba_c}" "${gen3_ldap_c}" cellB1restart
+[[ "$(active_unit samba || true)" == "${gen8_samba_unit}" ]] \
+    || die "B1 restart changed the active unit (no switch should have happened)"
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${_gen8_peers}" ]] \
+    || die "B1 restart changed the peers file"
+log "Cell B1 OK: fenced gen8 restarted on the same IP, flag cleared loudly with audit, SMB login/write/read"
+# ---- Cell B2: flag + unhealthy refuses loudly (real ctdbd, no stubs) ----
+# A scratch container runs a REAL ctdbd whose only peer is unroutable, so
+# `ctdb status` really reads DISCONNECTED. The REAL gate function
+# (extracted verbatim from the shipped image script) must then refuse a
+# REAL flag loudly and keep it. The positive control (single-node healthy
+# + flag) proves the harness can observe both outcomes, so a perpetual
+# refusal cannot pass vacuously.
+_B2C="dxp4800-fence-gate-unhealthy"
+"${REAL_PODMAN}" rm -f "${_B2C}" >/dev/null 2>&1 || true
+"${REAL_PODMAN}" run -d --name "${_B2C}" --network dxp4800-net --entrypoint /bin/sleep "${SMOKE_SAMBA_IMG}" infinity \
+    || die "could not start the B2 scratch container"
+_B2IP="$(container_ip "${_B2C}")"
+[[ -n "${_B2IP}" ]] || die "B2 scratch container has no IP"
+"${REAL_PODMAN}" exec "${_B2C}" sh -s "${_B2IP}" <<'EOSH' || die "B2 scratch ctdb setup failed"
+set -eu
+self="$1"
+mkdir -p /etc/ctdb /run/ctdb /tmp/b2/persistent /tmp/b2/state /tmp/b2/volatile /tmp/b2/gen
+touch /tmp/b2/cluster.lock
+printf '%s\n%s\n' "${self}" "192.0.2.254" >/etc/ctdb/nodes
+cat >/etc/ctdb/ctdb.conf <<EOF
+[logging]
+ location = file:/tmp/b2/ctdb.log
+ log level = NOTICE
+[cluster]
+ transport = tcp
+ nodes list = /etc/ctdb/nodes
+ node address = ${self}
+ cluster lock = /tmp/b2/cluster.lock
+[database]
+ persistent database directory = /tmp/b2/persistent
+ state database directory = /tmp/b2/state
+ volatile database directory = /tmp/b2/volatile
+[legacy]
+ realtime scheduling = false
+EOF
+setsid ctdbd </dev/null >/tmp/b2/ctdbd.log 2>&1 &
+sleep 2
+pgrep -x ctdbd >/dev/null || { echo "ctdbd did not start:"; cat /tmp/b2/ctdbd.log 2>/dev/null || true; exit 1; }
+EOSH
+_B2_UNHEALTHY=0
+for _try in $(seq 1 60); do
+    _b2st="$("${REAL_PODMAN}" exec "${_B2C}" ctdb status 2>&1 || true)"
+    if grep -q "192.0.2.254" <<<"${_b2st}" \
+        && grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_b2st}"; then
+        _B2_UNHEALTHY=1
+        log "B2 real ctdb status reads the dead peer as unhealthy"
+        break
+    fi
+    sleep 2
+done
+[[ "${_B2_UNHEALTHY}" == "1" ]] || die "real ctdbd never reported the unroutable peer (no unhealthy readback to gate on)"
+"${REAL_PODMAN}" exec "${_B2C}" cat /usr/local/sbin/dxp4800-samba >"${WORK}/b2-image-script.sh" \
+    || die "could not read the shipped image script from the B2 container"
+{ grep -E '^(log|die)\(\)' "${WORK}/b2-image-script.sh";
+  awk '/^ctdb_cluster_fully_healthy\(\)/,/^}/' "${WORK}/b2-image-script.sh";
+  awk '/^require_ctdb_lock_for_first_sync\(\)/,/^}/' "${WORK}/b2-image-script.sh"; } >"${WORK}/b2-gate-funcs.sh"
+bash -n "${WORK}/b2-gate-funcs.sh" || die "extracted gate functions do not parse"
+for _fn in log die ctdb_cluster_fully_healthy require_ctdb_lock_for_first_sync; do
+    grep -q "${_fn}()" "${WORK}/b2-gate-funcs.sh" || die "extracted gate bundle lacks ${_fn}"
+done
+cat >"${WORK}/b2-gate-run.sh" <<'EOSH2'
+#!/bin/sh
+. /tmp/b2-gate-funcs.sh
+require_ctdb_lock_for_first_sync
+EOSH2
+"${REAL_PODMAN}" cp "${WORK}/b2-gate-funcs.sh" "${_B2C}:/tmp/b2-gate-funcs.sh" \
+    || die "could not copy the gate bundle into the B2 container"
+"${REAL_PODMAN}" cp "${WORK}/b2-gate-run.sh" "${_B2C}:/tmp/b2-gate-run.sh" \
+    || die "could not copy the gate runner into the B2 container"
+"${REAL_PODMAN}" exec "${_B2C}" sh -c ': > /tmp/b2/gen/fenced' \
+    || die "could not plant the B2 fence flag"
+_B2_OUT="$("${REAL_PODMAN}" exec -e CTDB_GEN_DIR=/tmp/b2/gen -e CTDB_FENCE_FLAG=/tmp/b2/gen/fenced "${_B2C}" sh /tmp/b2-gate-run.sh 2>&1 || true)"
+if "${REAL_PODMAN}" exec -e CTDB_GEN_DIR=/tmp/b2/gen -e CTDB_FENCE_FLAG=/tmp/b2/gen/fenced "${_B2C}" sh /tmp/b2-gate-run.sh >/dev/null 2>&1; then
+    die "startup gate passed a fence flag under a really-unhealthy cluster (output: ${_B2_OUT})"
+fi
+grep -q "fresh switch" <<<"${_B2_OUT}" \
+    || die "unhealthy-cluster fence refusal was not loud (output: ${_B2_OUT})"
+"${REAL_PODMAN}" exec "${_B2C}" test -e /tmp/b2/gen/fenced \
+    || die "refused fence flag was cleared blind (must be kept)"
+log "Cell B2 negative OK: real unhealthy cluster + real flag refuses loudly, flag kept"
+# Positive control in the same harness: single healthy node clears.
+"${REAL_PODMAN}" exec "${_B2C}" sh -s "${_B2IP}" <<'EOSH' || die "B2 positive-control ctdb re-setup failed"
+set -eu
+self="$1"
+pkill -x ctdbd || true
+sleep 1
+printf '%s\n' "${self}" >/etc/ctdb/nodes
+setsid ctdbd </dev/null >/tmp/b2/ctdbd2.log 2>&1 &
+sleep 2
+pgrep -x ctdbd >/dev/null || { echo "ctdbd did not restart:"; cat /tmp/b2/ctdbd2.log 2>/dev/null || true; exit 1; }
+EOSH
+_B2_HEALTHY=0
+for _try in $(seq 1 60); do
+    _b2st="$("${REAL_PODMAN}" exec "${_B2C}" ctdb status 2>&1 || true)"
+    if grep -q '^Number of nodes:' <<<"${_b2st}" \
+        && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_b2st}"; then
+        _B2_HEALTHY=1
+        break
+    fi
+    sleep 2
+done
+[[ "${_B2_HEALTHY}" == "1" ]] || die "single-node ctdbd never read healthy (positive control void)"
+"${REAL_PODMAN}" exec "${_B2C}" sh -c ': > /tmp/b2/gen/fenced2' \
+    || die "could not plant the B2 positive-control flag"
+_B2_OUT2="$("${REAL_PODMAN}" exec -e CTDB_GEN_DIR=/tmp/b2/gen -e CTDB_FENCE_FLAG=/tmp/b2/gen/fenced2 "${_B2C}" sh /tmp/b2-gate-run.sh 2>&1 || true)"
+_B2_RC=0
+"${REAL_PODMAN}" exec -e CTDB_GEN_DIR=/tmp/b2/gen -e CTDB_FENCE_FLAG=/tmp/b2/gen/fenced2 "${_B2C}" sh /tmp/b2-gate-run.sh >/dev/null 2>&1 || _B2_RC=$?
+[[ "${_B2_RC}" == "0" ]] || die "startup gate refused a fence flag under a really-healthy cluster (output: ${_B2_OUT2})"
+grep -q "fence flag cleared after fully-healthy cluster readback" <<<"${_B2_OUT2}" \
+    || die "healthy-cluster fence clear was not loud (output: ${_B2_OUT2})"
+"${REAL_PODMAN}" exec "${_B2C}" test ! -e /tmp/b2/gen/fenced2 \
+    || die "cleared fence flag was not retired"
+[[ -n "$("${REAL_PODMAN}" exec "${_B2C}" sh -c 'ls /tmp/b2/gen/fenced2.cleared.* 2>/dev/null' || true)" ]] \
+    || die "cleared fence flag kept no audit copy"
+log "Cell B2 positive control OK: real healthy cluster clears loudly with audit"
+"${REAL_PODMAN}" rm -f "${_B2C}" >/dev/null 2>&1 || true
+kill "${_f6_sampler_pid}" 2>/dev/null || true
+wait "${_f6_sampler_pid}" 2>/dev/null || true
+log "ninth-review finding 6 E2E OK: joined-failure drain-abort rollback (A: different-IP retry, C: same-IP revival), fence restart clear (B1), real-daemon flag refusal (B2)"
