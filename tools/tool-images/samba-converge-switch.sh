@@ -33,6 +33,11 @@ READER_PASS="${18}"
 LAN_IP="203.0.113.12"
 log() { printf 'converge-switch: %s\n' "$*" >&2; }
 die() { printf 'converge-switch: error: %s\n' "$*" >&2; exit 1; }
+# Phase timing for the CI-speedup investigation: every cell boundary logs
+# wall-clock epoch seconds so a completed run yields a measured breakdown
+# (the runner flushes step output at step end, so per-line CI timestamps
+# cannot be used for this).
+phase() { printf 'converge-switch: phase %s at %s\n' "$1" "$(date +%s)" >&2; }
 
 [[ -x "${CONVERGE_BIN}" ]] || die "converge binary missing/not executable: ${CONVERGE_BIN}"
 [[ "${REALM}" =~ ^[A-Z0-9][A-Z0-9.-]*$ ]] || die "bad realm: ${REALM}"
@@ -816,6 +821,7 @@ wait_new_ctdb_healthy() { # $1 samba container, $2 surviving IP
 }
 
 # ---- first generation (existing populated state) -------------------------
+phase e2e-start
 log "converge generation 1 (baseline ldap+heimdal+samba on retained state)"
 run_converge gen1 || die "baseline converge failed"
 REC1="$(latest_receipt 'converge-*Z-[0-9]*.json')"
@@ -2211,6 +2217,7 @@ _known_f6_cnames="${old_ldap_c} ${old_heimdal_c} ${old_samba_c} ${new_ldap_c} ${
       done; } >>"${WORK}/pnn-overlap-f6.log" 2>&1 || true
     sleep 2
   done ) & _f6_sampler_pid=$!
+phase cellA-start
 # ---- Cell A: joined newcomer fails post-join, different-IP retry ----
 python3 - "${WORK}/user/site.yaml" "${RETRY5_SAMBA_IMAGE}" "${GEN6_SAMBA_IMAGE}" <<'PY'
 import sys
@@ -2397,6 +2404,7 @@ for _ip in "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMB
     fi
 done
 log "Cell A OK: joined gen6 failed post-join and rolled back; different-IP retry gen7 agrees on every PNN, SMB login/write/read"
+phase cellC-start
 # ---- Cell C: same-IP retry after a joined failure ------------------------
 # The retry newcomer carries the failed generation's own IP. Its nodes
 # file lists its own slot as a tombstone, so without the self-tombstone
@@ -2584,6 +2592,7 @@ NFT_TABLE8="$("${NFT_BIN}" list table inet dxp4800_entry 2>&1)" \
 grep -Eq "dnat( ip6?)? to ${GEN8_SAMBA_IP}:" <<<"${NFT_TABLE8}" \
     || die "nft production table lacks DNAT to gen8 IP ${GEN8_SAMBA_IP}"
 log "Cell C OK: same-IP retry gen8 revived its own slot in place, PNN agreement + SMB login/write/read"
+phase cellB1-start
 # ---- Cell B1: fence the current generation, restart the same IP ---------
 # A real lock-loss fence: killing ctdbd makes the fence monitor fire
 # within seconds (pgrep-gone path), killing smbd and writing the flag.
@@ -2696,6 +2705,7 @@ readback_auth "${gen8_samba_c}" "${gen3_ldap_c}" cellB1restart
 [[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${_gen8_peers}" ]] \
     || die "B1 restart changed the peers file"
 log "Cell B1 OK: fenced gen8 restarted on the same IP, flag cleared loudly with audit, SMB login/write/read"
+phase cellB2-start
 # ---- Cell B2: flag + unhealthy refuses loudly (real ctdbd, no stubs) ----
 # A scratch container runs a REAL ctdbd whose only peer is unroutable, so
 # `ctdb status` really reads DISCONNECTED. The REAL gate function
@@ -2724,7 +2734,12 @@ set -eu
 [ -n "${1:-}" ] && [ -n "${2:-}" ] || { echo "B2 setup got no args (stdin was not attached?)"; exit 1; }
 self="$1"
 dead="$2"
-mkdir -p /etc/ctdb /run/ctdb /tmp/b2/persistent /tmp/b2/state /tmp/b2/volatile /tmp/b2/gen
+# Mirror the production entrypoint (dxp4800-samba.sh runtime-dir setup):
+# the scratch container runs /bin/sleep, so the image entrypoint never
+# creates /run/samba/ctdb and ctdbd dies on its compiled-default PID file
+# path before creating the socket (observed: "Failed to create PID file
+# /run/samba/ctdb/ctdbd.pid").
+mkdir -p /etc/ctdb /run/ctdb /run/samba/ctdb /tmp/b2/persistent /tmp/b2/state /tmp/b2/volatile /tmp/b2/gen
 touch /tmp/b2/cluster.lock
 printf '%s\n%s\n' "${self}" "${dead}" >/etc/ctdb/nodes
 cat >/etc/ctdb/ctdb.conf <<EOF
@@ -2866,4 +2881,5 @@ log "Cell B2 positive control OK: real healthy cluster clears loudly with audit"
 "${REAL_PODMAN}" rm -f "${_B2C}" >/dev/null 2>&1 || true
 kill "${_f6_sampler_pid}" 2>/dev/null || true
 wait "${_f6_sampler_pid}" 2>/dev/null || true
+phase e2e-done
 log "ninth-review finding 6 E2E OK: joined-failure rollback (A: different-IP retry, C: same-IP revival), fence restart clear (B1), real-daemon flag refusal (B2)"
