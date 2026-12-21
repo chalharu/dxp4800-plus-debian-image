@@ -2695,7 +2695,7 @@ set -eu
 # Guard against silent stdin drops (exec without -i feeds EOF and the
 # whole setup would "pass" vacuously): the positional args prove the
 # heredoc arrived.
-[[ -n "${1:-}" && -n "${2:-}" ]] || { echo "B2 setup got no args (stdin was not attached?)"; exit 1; }
+[ -n "${1:-}" ] && [ -n "${2:-}" ] || { echo "B2 setup got no args (stdin was not attached?)"; exit 1; }
 self="$1"
 dead="$2"
 mkdir -p /etc/ctdb /run/ctdb /tmp/b2/persistent /tmp/b2/state /tmp/b2/volatile /tmp/b2/gen
@@ -2798,7 +2798,7 @@ log "Cell B2 negative OK: real unhealthy cluster + real flag refuses loudly, fla
 # Positive control in the same harness: single healthy node clears.
 "${REAL_PODMAN}" exec -i "${_B2C}" sh -s "${_B2IP}" <<'EOSH' || die "B2 positive-control ctdb re-setup failed"
 set -eu
-[[ -n "${1:-}" ]] || { echo "B2 re-setup got no args (stdin was not attached?)"; exit 1; }
+[ -n "${1:-}" ] || { echo "B2 re-setup got no args (stdin was not attached?)"; exit 1; }
 self="$1"
 pkill -x ctdbd || true
 sleep 1
