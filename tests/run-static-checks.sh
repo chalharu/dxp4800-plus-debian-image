@@ -4165,7 +4165,7 @@ check_grep tools/tool-images/dxp4800-samba.app.yaml 'deleted_nodes' "CTDB contra
 # shellcheck disable=SC2016
 check_grep tools/tool-images/samba-converge-switch.sh 'total - \${deleted' "solo health gate subtracts deleted nodes from the status count"
 check_grep rust/dxp4800-site/tests/alpha16.rs 'ctdb_status_solo_healthy_accepts_commented_out_shrink' "solo health accepts comment-out shrink E2E test present"
-check_grep rust/dxp4800-site/src/converge/base/transition.rs 'active_candidate_units' "retention uses candidate-unit liveness, not marker presence alone"
+check_grep rust/dxp4800-site/src/converge/base/transition.rs 'UnitLiveness::Unknown' "ninth-review finding 5 retention is fail-closed on unknown liveness (old active_candidate_units removed)"
 check_grep rust/dxp4800-site/src/converge/base/transition.rs 'remove_inactive_candidate_links' "failure-path link removal never deletes running units definitions"
 check_grep rust/dxp4800-site/src/converge/base.rs 'recover_orphaned_candidate_units' "marker-less orphan recovery stops running units before link removal"
 check_grep rust/dxp4800-site/src/converge/base.rs 'marker unwritten' "marker-write failure defers production restore like the marked path"
@@ -4216,7 +4216,7 @@ check_grep tools/tool-images/dxp4800-samba.sh 'fence flag present at startup' "e
 check_grep rust/dxp4800-site/src/lifecycle/state.rs 'enum UnitLiveness' "eighth-review finding 3 three-state unit liveness (fail-closed)"
 check_grep rust/dxp4800-site/src/converge/base/transition.rs 'candidate_link_liveness' "eighth-review finding 3 retention consults liveness, not marker presence"
 check_grep rust/dxp4800-site/tests/converge.rs 'rollback_marker_write_failure_with_unknown_liveness_retains_links_fail_closed' "eighth-review finding 3 unknown-liveness negative/E2E test present"
-check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'Remove the nft best-effort' "eighth-review finding 4 nft replace failure removes the file (no replay resurrection)"
+check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'nft removed so replay stays closed' "eighth-review finding 4 nft replace failure removes the file (no replay resurrection)"
 check_grep rust/dxp4800-site/tests/converge.rs 'dep_rebuild_failure_keeps_only_confirmed_running_old_target' "eighth-review finding 4 dep-fail degraded-terminal negative/E2E test present"
 check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'mark_ctdb_switch_active\(plan.*-> Result' "eighth-review finding 6 marker failure returns Result (degraded terminal)"
 check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'ss_kill_no_match_is_not_a_success' "eighth-review finding 6 ss no-match is not a success"
