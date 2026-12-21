@@ -2292,14 +2292,18 @@ gen7_samba_c="$(cat "${WORK}/active/${gen7_samba_unit}")"
 GEN7_SAMBA_IP_LIVE="$(container_ip "${gen7_samba_c}")"
 [[ "${GEN7_SAMBA_IP_LIVE}" == "${GEN7_SAMBA_IP}" ]] \
     || die "actual gen7 Samba IP ${GEN7_SAMBA_IP_LIVE} differs from collision-checked prediction ${GEN7_SAMBA_IP}"
-python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" <<'PY' \
+python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${gen7_samba_c}" <<'PY' \
     || die "PNN retry agreement proof failed"
 import sys
-_, g1, g2, g3, g4, g5, g6, g7 = sys.argv[1:9]
+_, g1, g2, g3, g4, g5, g6, g7, cname = sys.argv[1:10]
 log_path = sys.argv[1]
 samples = open(log_path).read().split("=== sample ")
 overlap = 0
 pruned = 0
+# Name-filtered like Cell C: only the retry newcomer's own container
+# proves the agreement (the sampler labels every running generation
+# as a newcomer; other generations' files legitimately differ).
+want_hdr = f"--- newcomer {cname} nodes:"
 for blk in samples:
     if g7 not in blk:
         continue
@@ -2314,7 +2318,7 @@ for blk in samples:
                 newcomers.append(cleaned)
             if ln.startswith("--- survivor ") and ln.endswith(" nodes:"):
                 cur, buf = "surv", []
-            elif ln.startswith("--- newcomer ") and ln.endswith(" nodes:"):
+            elif ln == want_hdr:
                 cur, buf = "newc", []
             else:
                 cur, buf = None, []
@@ -2327,6 +2331,10 @@ for blk in samples:
         n_ips = [l.lstrip("# ") for l in nc]
         if g7 not in n_ips or g5 not in n_ips:
             continue
+        # Own slot is never a tombstone on a different-IP retry (the
+        # IP is fresh, so no self-revival transient exists): any
+        # non-plain own slot is a renumbering bug and fails here.
+        assert len(nc) > 6 and nc[6] == g7, (nc,)
         s_idx, n_idx = s_ips.index(g5), n_ips.index(g5)
         assert s_idx == n_idx == 4, (s_idx, n_idx, surv_nodes, nc)
         # Era split (race-free): overlap era keeps the live survivor
@@ -2469,14 +2477,21 @@ GEN8_SAMBA_IP_LIVE="$(container_ip "${gen8_samba_c}")"
     || die "actual gen8 Samba IP ${GEN8_SAMBA_IP_LIVE} differs from collision-checked prediction ${GEN8_SAMBA_IP}"
 # Revival proof: the retry newcomer derives its own slot ACTIVE (not
 # "# gen8") at the same position while agreeing with the survivor.
-python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${GEN8_SAMBA_IP}" <<'PY' \
+python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${GEN8_SAMBA_IP}" "${gen8_samba_c}" <<'PY' \
     || die "Cell C revival agreement proof failed"
 import sys
-_, g1, g2, g3, g4, g5, g6, g7, g8 = sys.argv[1:10]
+_, g1, g2, g3, g4, g5, g6, g7, g8, cname = sys.argv[1:11]
 log_path = sys.argv[1]
 samples = open(log_path).read().split("=== sample ")
 overlap = 0
 pruned = 0
+# Only the retry newcomer's own container proves its revival: the
+# sampler labels every running generation as a newcomer, and the live
+# survivor gen7's file legitimately carries the failed gen8 as a
+# tombstone after the failure-half rollback ([.. g7, #g8]) -- asserting
+# on that file as if it were the newcomer's is a harness bug, not a
+# product bug (it failed CI this way once). Filter by container name.
+want_hdr = f"--- newcomer {cname} nodes:"
 for blk in samples:
     if g8 not in blk or g7 not in blk:
         continue
@@ -2487,7 +2502,8 @@ for blk in samples:
             if cur == "newc":
                 cleaned = [b.strip() for b in buf if b.strip() != ""]
                 newcomers.append(cleaned)
-            if ln.startswith("--- newcomer ") and ln.endswith(" nodes:"):
+                cur = None
+            if ln == want_hdr:
                 cur, buf = "newc", []
             else:
                 cur, buf = None, []
@@ -2498,6 +2514,16 @@ for blk in samples:
         n_ips = [l.lstrip("# ") for l in nc]
         if g7 not in n_ips:
             continue
+        # Own slot distinguishes the pre-revival transient from
+        # renumbering: a `# gen8` own slot is the not-yet-revived
+        # startup state (skip without counting -- a genuinely broken
+        # revival kills the container, so no overlap sample ever
+        # appears and the proof below still fails loudly), while any
+        # other non-plain shape is a renumbering bug and fails here.
+        assert len(nc) > 7, (nc,)
+        if nc[7] == f"# {g8}":
+            continue
+        assert nc[7] == g8, (nc,)
         assert n_ips.index(g7) == 6, (n_ips, nc)
         # The retried generation's own slot is revived in place: plain
         # gen8 at the tombstone position, never hoisted, never duplicated.
