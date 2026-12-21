@@ -2608,8 +2608,20 @@ if [[ "${_B1_FIRED}" != "1" ]]; then
     "${REAL_PODMAN}" logs --tail 40 "${gen8_samba_c}" 2>&1 | tail -40 || true
     die "fence never fired after ctdbd kill (no flag and no audit copy)"
 fi
-[[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${gen8_samba_c}" 2>/dev/null || true)" == "false" ]] \
-    || die "fenced gen8 container is still running (fence did not stop the generation)"
+# The flag lands ~1s after the kill (supervisor hook) but the fenced
+# container needs a few more seconds to exit: asserting instantly is a
+# harness race (failed CI this way -- flag present, still Running).
+# Poll for the stop with a grace period instead.
+_B1_STOPPED=0
+for _try in $(seq 1 60); do
+    if [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${gen8_samba_c}" 2>/dev/null || true)" == "false" ]]; then
+        _B1_STOPPED=1
+        break
+    fi
+    sleep 1
+done
+[[ "${_B1_STOPPED}" == "1" ]] \
+    || die "fenced gen8 container is still running 60s after the flag (fence did not stop the generation)"
 # NOTE: the E2E systemctl is a shim (stop/start are real, restart is a
 # no-op, is-active is rc-only): restart the unit as stop+start and poll
 # the active-file the shim maintains.
