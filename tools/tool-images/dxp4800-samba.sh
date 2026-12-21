@@ -1794,8 +1794,16 @@ smoke() {
         || die "smoke: effective ncalrpc dir is '${_eff_ncalrpc}' (want /run/samba/ncalrpc)"
     [[ "${_eff_cache}" == "/run/samba/cache" ]] \
         || die "smoke: effective cache directory is '${_eff_cache}' (want /run/samba/cache)"
-    [[ "${_eff_pid}" == "${CTDB_GEN_DIR}/pid" ]] \
-        || die "smoke: effective pid directory is '${_eff_pid}' (want ${CTDB_GEN_DIR}/pid)"
+    # run_member boots in a background subshell, so the CTDB generation
+    # variables it derives are not visible in this shell. Mirror the
+    # production derivation exactly (same commands, same defaults) to
+    # compute the expected per-generation pid dir for the readback.
+    _smoke_self_ip="${DXP4800_CTDB_SELF_IP:-$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)}"
+    _smoke_gen_id="${DXP4800_CTDB_GEN_ID:-${_smoke_self_ip}}"
+    [[ -n "${_smoke_gen_id}" ]] \
+        || die "smoke: cannot determine the CTDB generation id for the pid readback"
+    [[ "${_eff_pid}" == "${STATE_DIR}/ctdb/nodes/${_smoke_gen_id}/pid" ]] \
+        || die "smoke: effective pid directory is '${_eff_pid}' (want ${STATE_DIR}/ctdb/nodes/${_smoke_gen_id}/pid)"
     # Smoke-share ownership (smoke-only): the throwaway /srv/smoke-share
     # starts root-owned but the share must be writable by smokeuser.
     # Production shares live on operator-owned mounts; here the port bind

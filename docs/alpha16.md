@@ -1083,3 +1083,140 @@ Key boundaries kept honest:
   switch/performance, netavark interaction, version-different
   CTDB behavior; the gen5 rollback-retry E2E phase is proven only
   by the 8th CI run (harness added, syntax/compile-checked).
+
+## Ninth review remediation (2026-12-21)
+
+- Finding 1 (ncalrpc/pid effective value): the stale shared
+  `${STATE_DIR}/ncalrpc` line is deleted, and `lock`, `cache`,
+  `ncalrpc` plus the per-generation `pid` dir are all read back
+  with `testparm --parameter-name` (effective values, never file
+  presence). The static gate pins the same assertions, so a
+  later-wins shadowing can never regress silently.
+- Finding 2 (fence-flag clear path): a fence flag has a
+  documented way back. When the cluster reads fully healthy
+  (`ctdb_cluster_fully_healthy`: ctdbd answering, node count
+  present, none of the degraded/partition flags), the startup
+  gate retires the flag loudly (audit copy kept beside it) and
+  proceeds to the normal lock check plus LDAP re-sync; anything
+  less than full health still refuses loudly, and clearing is
+  never unconditional. E2E cell B1 (fence the current generation
+  by killing ctdbd, restart the same IP) proves the clear with
+  SMB readbacks; cell B2 pins the unhealthy refusal with a real
+  ctdbd (unroutable peer, really DISCONNECTED status) driving
+  the verbatim shipped gate function, plus a healthy
+  single-node positive control in the same harness.
+- Finding 3 (blocked DNAT live/file agreement): rollback now
+  re-applies the live table only when the converge touched it
+  (`dnat_committed || entry_dirty`); pre-commit rollbacks stay
+  files-only, preserving the no-nft-before-probe property.
+  Render failure no longer leaves the old pair warm: the nft is
+  removed (absent reads as closed at replay) and the failure
+  stays loud for next-converge retry; an nft-removal failure is
+  equally loud. The blocked entry therefore ends closed, or
+  loud plus degraded with the next converge retrying the
+  closure — never a replay-resurrectable warm pair.
+- Finding 5 (CI speedup, updated): measured on the last green
+  run 50714908532 (head 7c3cea, wall 30m31s; recomputable via
+  `gh run view 50714908532 --json jobs`): lint 4m36s
+  (parallel); build 11m35s; QEMU jobs wait ~11m37s on build
+  (`needs: [build]`, inherent — guests download the exact
+  verified artifacts), then run 3m-19m with 9b longest at
+  18m51s (critical path, ends the run); pebble-e2e 12m09s
+  (parallel); app-images 16m03s, of which samba alone is
+  16m00s (build plus the full converge-switch E2E) while the
+  other nine apps finish in ~1m each. Queue wait is ~0 (every
+  job starts within seconds of run creation). Correction to the
+  8th note: `SKIP_APP` applies only to `workflow_dispatch`
+  with a named app; on PRs all ten matrix jobs build
+  (`paths:` only decides whether the workflow runs). The
+  honest conclusion stands — per-PR app filtering would save
+  parallel capacity but zero wall time (samba dominates), so
+  no pipeline change was made. Caches (cargo via Cargo.lock
+  hash, apt static, mkosi via builder-input hash) restore in
+  seconds. No test was removed or skipped for speed. The F6
+  E2E adds four switches plus fence cells to the samba job
+  (job `timeout-minutes: 30` is the watch item; the measured
+  post-F6 samba duration is recorded in the PR body once the
+  run lands).
+- Finding 6 (joined-failure rollback and retries): gen4 failed
+  before joining, so cells A/C fail a JOINED newcomer via
+  drain-abort (a real Kerberos SMB session held on the old
+  generation across the switch; the 15s CI-bound E2E grace
+  override keeps the abort wait short while the production
+  default stays 300s) and prove the abort receipt, the
+  in-place tombstone, sampler-captured PNN agreement on both
+  sides, and post-rollback SMB readbacks. Cell A retries a
+  different IP; cell C retries the same IP, which needs the
+  self-tombstone revival in `desired_ctdb_nodes` (a retry
+  newcomer emits its own slot active, position unchanged, so
+  PNN order is preserved; fail-before proven by function
+  extraction and re-proven on the real path, where unfixed
+  code dies at the nodes self-check).
+- Finding 7 (clustered-DB proof and pid isolation): the
+  gen2->gen3 switch phase proves clustered-DB establishment in
+  E2E — the overlap sampler captures survivor and newcomer
+  `ctdb getdbmap` output and the agreement check requires
+  identical dbid sets on both generations (a non-established
+  cluster yields no, or disagreeing, dbids and fails the
+  proof). The pid directory is per generation (a new
+  generation can never delete the survivor's pid files; stale
+  same-generation pid files are removed loudly at startup;
+  the pod-smoke readback derives the expected gen dir with the
+  same commands as production because `run_member` boots in a
+  subshell).
+- Finding 8 (peers/marker loudness): `restore_ctdb_old_peers`
+  and `clear_ctdb_switch_active` return `Result`; the restore
+  runs first and the marker is cleared only after the restore
+  succeeds (never the reverse order); both failures end
+  loud plus degraded. Peers-read failure is loud and keeps
+  tombstones.
+- Finding 9 (watchdog verdict rationale): the verdict stays a
+  readback, not a success gate, by design — the join is proven
+  by the settled-status probe and the solo-health gate, which
+  remain the loud gates; the verdict only records whether a
+  reset was observed to help. What the verdict must never do
+  is record success without evidence: `ss_kill_toward`
+  recounts after `ss -K` and records success only on a real
+  decrease (no-match and flat counts are loud
+  non-successes). Converge tests pin the flat-count cell on
+  the real path (fail-before proven against pre-fix sources).
+- Finding 11 (final commit keeps old on unstarted new): when
+  a rebuild failure leaves the new generation unstarted with
+  the old unit confirmed running, the app joins `keep_old`
+  and the final commit keeps the old DNAT target instead of
+  pointing production at an unstarted IP.
+- Finding 10 (this note plus the PR body): the PR body is
+  rewritten to the current head with the 9th correspondence
+  table, transition evidence, CTDB same-minor scope and
+  prediction range, CI measurements and speedup conclusions,
+  local-reproduction commands, and the unverified list.
+- Local reproduction (extends the 8th list): shell —
+  `shellcheck -S warning` on the touched scripts plus
+  `bash -n`; YAML — `yamllint` with the repo config;
+  Markdown — `npx markdownlint-cli2 "docs/*.md"`; Lean —
+  install `lean-toolchain` via elan, then `for f in
+  proofs/alpha16/*.lean; do lean "$f"; done`; Rust —
+  `cargo test --locked --manifest-path rust/Cargo.toml`
+  (lib, converge, alpha16 suites) plus `cargo clippy
+  --all-targets -- -D warnings` and `cargo fmt --check`;
+  trivy — install the pinned trivy exactly as the lint job
+  does (checksum-verified), render the ignore file with
+  `tools/tool-images/render-trivyignore.sh`, then run
+  `trivy image` with the app-images workflow flags; samba
+  switch E2E incl. the F6 cells — needs root/podman with
+  nftables, `sudo ./tools/build-tool-images.sh` with the
+  declared version plus `--only samba` (the CI app-images
+  Samba job is the acceptance run; the E2E harness itself
+  documents its stub boundary in its header).
+- Unverified (operator boundaries plus 9th-review deltas):
+  Private CI, base sha256 writeback, real-machine CTDB
+  switch/performance, netavark interaction, version-different
+  CTDB behavior; the F6 E2E wall impact stays open until the
+  post-F6 samba job duration is measured (job timeout 30m is
+  the watch item); a switch-form same-IP retry of a fenced
+  newcomer cannot reach the fence gate by design (the CTDB
+  join gate refuses a dead old generation first, and a fence
+  fires only outside a switch overlap), so the specified
+  unhealthy refusal for that form is a design statement, not
+  an E2E cell — recovery of a fenced generation is restart
+  (cell B1) or a fresh switch to another IP.
