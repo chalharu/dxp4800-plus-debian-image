@@ -997,6 +997,15 @@ Key boundaries kept honest:
   squat-fail, then gen5 retry proves exact-order PNN agreement on
   both sides plus SMB readbacks. The gen2->gen3 two-switch E2E is
   retained (order preservation keeps it green).
+- Retry E2E fallout (fixed): the shared `/var/lib/samba` lock dir
+  let the survivor and the newcomer smbd contend on the per-PID
+  messaging lockfile (`fcntl: Resource temporarily unavailable`,
+  exit 1, no die line), flaking the gen5 boot. Lock, ncalrpc and
+  cache dirs are now container-private (`/run/samba/...`) with
+  smb.conf readbacks; shared TDB/state paths are unchanged. Upstream
+  messaging uses `msg.sock`/`msg.lock` subdirs of the lock dir (not
+  a `messaging path` knob, which smbd 4.25 ignores), so the lock
+  dir move is what isolates the mutex.
 - Finding 2 (fence missed children under timeout): writer timeouts
   run with GNU `timeout --foreground` so writers stay in the sync
   loop's process group and the group kill reaches them; a
