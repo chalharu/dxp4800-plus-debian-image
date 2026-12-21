@@ -2661,7 +2661,9 @@ pgrep -x ctdbd >/dev/null || { echo "ctdbd did not start:"; cat /tmp/b2/ctdbd.lo
 EOSH
 _B2_UNHEALTHY=0
 for _try in $(seq 1 60); do
-    _b2st="$("${REAL_PODMAN}" exec "${_B2C}" ctdb status 2>&1 || true)"
+    # Bounded like the gate itself: a bare ctdb status against a dead
+    # peer must not stall the poll loop.
+    _b2st="$("${REAL_PODMAN}" exec "${_B2C}" timeout -k 5 15 ctdb status 2>&1 || true)"
     if grep -q "192.0.2.254" <<<"${_b2st}" \
         && grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_b2st}"; then
         _B2_UNHEALTHY=1
@@ -2713,7 +2715,7 @@ pgrep -x ctdbd >/dev/null || { echo "ctdbd did not restart:"; cat /tmp/b2/ctdbd2
 EOSH
 _B2_HEALTHY=0
 for _try in $(seq 1 60); do
-    _b2st="$("${REAL_PODMAN}" exec "${_B2C}" ctdb status 2>&1 || true)"
+    _b2st="$("${REAL_PODMAN}" exec "${_B2C}" timeout -k 5 15 ctdb status 2>&1 || true)"
     if grep -q '^Number of nodes:' <<<"${_b2st}" \
         && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_b2st}"; then
         _B2_HEALTHY=1

@@ -38,7 +38,12 @@ jobs:
   publish:
     name: build, scan and push app images
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Ninth-review F6/F10: the samba matrix job runs the full
+    # converge-switch E2E (gen1-gen5 plus the four joined-failure
+    # retry/fence cells), ~30-35min and growing with required
+    # coverage. The other apps finish in ~1min; only samba gets
+    # headroom. This changes no gate, removes no test.
+    timeout-minutes: ${{ matrix.app == 'samba' && 45 || 30 }}
     permissions:
       contents: read
       packages: write
