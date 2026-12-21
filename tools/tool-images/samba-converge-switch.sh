@@ -2640,8 +2640,17 @@ for _try in $(seq 1 120); do
     fi
     sleep 1
 done
-[[ -n "$(ls "${_B1_FLAG}".cleared.* 2>/dev/null || true)" ]] \
-    || die "fence flag was not cleared loudly on same-IP restart (no audit copy)"
+if [[ -z "$(ls "${_B1_FLAG}".cleared.* 2>/dev/null || true)" ]]; then
+    log "--- B1 restart-miss diagnostics ---"
+    log "B1 flag present=[$(test -e "${_B1_FLAG}" && echo yes || echo no)] is-active-rc=[ $("${DXP4800_SYSTEMCTL_BIN}" is-active "dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" >/dev/null 2>&1; echo $?) ]"
+    log "B1 container state=[$( "${REAL_PODMAN}" inspect -f '{{.State.Status}} {{.State.ExitCode}}' "${gen8_samba_c}" 2>&1 || echo INSPECT-FAILED)]"
+    log "B1 marker=[$(cat /mnt/tank/appdata/samba/ctdb/switch_active 2>/dev/null || echo ABSENT)]"
+    log "--- restarted ${gen8_samba_c} log tail (gate/startup forensics) ---"
+    "${REAL_PODMAN}" logs --tail 60 "${gen8_samba_c}" 2>&1 | tail -60 || true
+    log "--- fenced-incarnation saved log tail (supervisor hook forensics) ---"
+    tail -30 "${WORK}/container-logs/dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service.log" 2>&1 || true
+    die "fence flag was not cleared loudly on same-IP restart (no audit copy)"
+fi
 [[ ! -e "${_B1_FLAG}" ]] || die "fence flag still present after the healthy-cluster clear"
 "${DXP4800_SYSTEMCTL_BIN}" is-active "dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" >/dev/null 2>&1 \
     || die "fenced-then-restarted gen8 unit is not active"

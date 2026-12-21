@@ -1065,6 +1065,21 @@ ctdb_cluster_fully_healthy() {
 # legitimate); the daemon must simply be alive and answering.
 require_ctdb_lock_for_first_sync() {
     if [[ -e "${CTDB_FENCE_FLAG}" ]]; then
+        # Bounded patience for post-restart startup transients: ctdbd
+        # was just (re)started and may still be recovering when the
+        # gate first probes, so a single shot would refuse a
+        # healthy-soon cluster (B1 restart flaked this way). A
+        # persistently unhealthy cluster still refuses loudly after
+        # the bound (fail-closed); only the verdict is delayed, never
+        # weakened. ctdbd absence fails fast (no lock to wait for).
+        if ! pgrep -x ctdbd >/dev/null 2>&1; then
+            die "CTDB fence flag present at startup and ctdbd is not running (no cluster lock to rejoin; refusing first passdb write without a fresh switch)"
+        fi
+        local _t=0
+        while ! ctdb_cluster_fully_healthy && (( _t < 60 )); do
+            sleep 1
+            _t=$((_t + 1))
+        done
         if ctdb_cluster_fully_healthy; then
             local _cleared
             _cleared="${CTDB_FENCE_FLAG}.cleared.$(date +%s 2>/dev/null || echo 0)"
