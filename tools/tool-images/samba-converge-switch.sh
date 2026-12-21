@@ -2842,17 +2842,25 @@ set -eu
 [ -n "${1:-}" ] || { echo "B2 re-setup got no args (stdin was not attached?)"; exit 1; }
 self="$1"
 pkill -x ctdbd || true
-# The old daemon shuts down gracefully (DB flush) and may outlive a fixed
-# sleep while still holding TCP 4379 and the socket path: a pgrep right
-# after starting the new daemon would then match the DYING old process
-# while the new one has already exited on the port conflict, and every
-# later `ctdb status` fails with connect-refused (observed). Wait for the
-# old daemon to be really gone before starting the replacement.
-for _w in $(seq 1 30); do
+# The old daemon may not leave on SIGTERM promptly (teardown can block
+# behind the dead peer): a pgrep right after starting the new daemon
+# would then match the DYING old process while the new one has already
+# exited on the TCP 4379 conflict, and every later `ctdb status` fails
+# with connect-refused (observed). Ask gracefully first, then force like
+# the smbd killer does, and only start the replacement once no ctdbd
+# remains at all.
+for _w in $(seq 1 15); do
     pgrep -x ctdbd >/dev/null || break
     sleep 1
 done
-pgrep -x ctdbd >/dev/null && { echo "old ctdbd would not stop"; exit 1; }
+if pgrep -x ctdbd >/dev/null; then
+    pkill -9 -x ctdbd || true
+    for _w in $(seq 1 15); do
+        pgrep -x ctdbd >/dev/null || break
+        sleep 1
+    done
+fi
+pgrep -x ctdbd >/dev/null && { echo "old ctdbd would not stop:"; pgrep -ax ctdbd 2>&1 || true; exit 1; }
 rm -f /var/run/ctdb/ctdbd.socket
 printf '%s\n' "${self}" >/etc/ctdb/nodes
 setsid ctdbd </dev/null >/tmp/b2/ctdbd2.log 2>&1 &
