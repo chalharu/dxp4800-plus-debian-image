@@ -2732,6 +2732,7 @@ test -S /var/run/ctdb/ctdbd.socket || { echo "ctdbd socket never appeared:"; cat
 EOSH
 _B2_UNHEALTHY=0
 _B2_LASTST=""
+_B2_DUMPED=0
 for _try in $(seq 1 60); do
     # Bounded like the gate itself: a bare ctdb status against a dead
     # peer must not stall the poll loop.
@@ -2742,6 +2743,15 @@ for _try in $(seq 1 60); do
         _B2_UNHEALTHY=1
         log "B2 real ctdb status reads the dead peer as unhealthy"
         break
+    fi
+    # Forensics on the FIRST connect failure (not after the timeout):
+    # by the end of the poll the daemon log may already be gone.
+    if [[ "${_B2_DUMPED}" == "0" ]] && grep -q "Failed to connect to CTDB daemon" <<<"${_b2st}"; then
+        _B2_DUMPED=1
+        log "--- B2 first connect-failure forensics (pgrep / socket dir / daemon log tail / nodes file) ---"
+        "${REAL_PODMAN}" exec "${_B2C}" sh -c 'pgrep -x ctdbd >/dev/null && echo "pgrep: ctdbd present" || echo "pgrep: ctdbd gone"; ls -la /var/run/ctdb/ /etc/ctdb/ /tmp/b2/ 2>&1; echo "--- ctdbd.log tail:"; tail -30 /tmp/b2/ctdbd.log 2>&1 || true' || true
+        log "--- B2 container identity (recreate check) ---"
+        "${REAL_PODMAN}" inspect -f 'created={{.Created}} image={{.Image}} state={{.State.Status}}' "${_B2C}" 2>&1 || true
     fi
     sleep 2
 done
