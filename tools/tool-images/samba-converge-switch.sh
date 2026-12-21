@@ -2677,18 +2677,26 @@ log "Cell B1 OK: fenced gen8 restarted on the same IP, flag cleared loudly with 
 # REAL flag loudly and keep it. The positive control (single-node healthy
 # + flag) proves the harness can observe both outcomes, so a perpetual
 # refusal cannot pass vacuously.
+# The dead peer is loopback (nothing listens on 4379 there), so TCP
+# RST fails the join immediately: a blackholed TEST-NET address needs
+# minutes of SYN timeouts before ctdbd reports it, which the poll
+# cannot afford (failed CI this way -- 120s of never-reported peer).
+# The gate only reads the resulting real status output, so the faster
+# failure mode proves the same contract on the real path.
+_B2_DEAD_PEER="127.0.0.2"
 _B2C="dxp4800-fence-gate-unhealthy"
 "${REAL_PODMAN}" rm -f "${_B2C}" >/dev/null 2>&1 || true
 "${REAL_PODMAN}" run -d --name "${_B2C}" --network dxp4800-net --entrypoint /bin/sleep "${SMOKE_SAMBA_IMG}" infinity \
     || die "could not start the B2 scratch container"
 _B2IP="$(container_ip "${_B2C}")"
 [[ -n "${_B2IP}" ]] || die "B2 scratch container has no IP"
-"${REAL_PODMAN}" exec "${_B2C}" sh -s "${_B2IP}" <<'EOSH' || die "B2 scratch ctdb setup failed"
+"${REAL_PODMAN}" exec "${_B2C}" sh -s "${_B2IP}" "${_B2_DEAD_PEER}" <<'EOSH' || die "B2 scratch ctdb setup failed"
 set -eu
 self="$1"
+dead="$2"
 mkdir -p /etc/ctdb /run/ctdb /tmp/b2/persistent /tmp/b2/state /tmp/b2/volatile /tmp/b2/gen
 touch /tmp/b2/cluster.lock
-printf '%s\n%s\n' "${self}" "192.0.2.254" >/etc/ctdb/nodes
+printf '%s\n%s\n' "${self}" "${dead}" >/etc/ctdb/nodes
 cat >/etc/ctdb/ctdb.conf <<EOF
 [logging]
  location = file:/tmp/b2/ctdb.log
@@ -2710,11 +2718,13 @@ sleep 2
 pgrep -x ctdbd >/dev/null || { echo "ctdbd did not start:"; cat /tmp/b2/ctdbd.log 2>/dev/null || true; exit 1; }
 EOSH
 _B2_UNHEALTHY=0
+_B2_LASTST=""
 for _try in $(seq 1 60); do
     # Bounded like the gate itself: a bare ctdb status against a dead
     # peer must not stall the poll loop.
     _b2st="$("${REAL_PODMAN}" exec "${_B2C}" timeout -k 5 15 ctdb status 2>&1 || true)"
-    if grep -q "192.0.2.254" <<<"${_b2st}" \
+    _B2_LASTST="${_b2st}"
+    if grep -q "${_B2_DEAD_PEER}" <<<"${_b2st}" \
         && grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_b2st}"; then
         _B2_UNHEALTHY=1
         log "B2 real ctdb status reads the dead peer as unhealthy"
@@ -2722,7 +2732,11 @@ for _try in $(seq 1 60); do
     fi
     sleep 2
 done
-[[ "${_B2_UNHEALTHY}" == "1" ]] || die "real ctdbd never reported the unroutable peer (no unhealthy readback to gate on)"
+if [[ "${_B2_UNHEALTHY}" != "1" ]]; then
+    log "--- B2 unhealthy-miss diagnostics (last status) ---"
+    printf '%s\n' "${_B2_LASTST}" | tail -25 || true
+    die "real ctdbd never reported the dead peer ${_B2_DEAD_PEER} (no unhealthy readback to gate on)"
+fi
 "${REAL_PODMAN}" exec "${_B2C}" cat /usr/local/sbin/dxp4800-samba >"${WORK}/b2-image-script.sh" \
     || die "could not read the shipped image script from the B2 container"
 { grep -E '^(log|die)\(\)' "${WORK}/b2-image-script.sh";
@@ -2764,8 +2778,10 @@ sleep 2
 pgrep -x ctdbd >/dev/null || { echo "ctdbd did not restart:"; cat /tmp/b2/ctdbd2.log 2>/dev/null || true; exit 1; }
 EOSH
 _B2_HEALTHY=0
+_B2_HLAST=""
 for _try in $(seq 1 60); do
     _b2st="$("${REAL_PODMAN}" exec "${_B2C}" timeout -k 5 15 ctdb status 2>&1 || true)"
+    _B2_HLAST="${_b2st}"
     if grep -q '^Number of nodes:' <<<"${_b2st}" \
         && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_b2st}"; then
         _B2_HEALTHY=1
@@ -2773,7 +2789,11 @@ for _try in $(seq 1 60); do
     fi
     sleep 2
 done
-[[ "${_B2_HEALTHY}" == "1" ]] || die "single-node ctdbd never read healthy (positive control void)"
+if [[ "${_B2_HEALTHY}" != "1" ]]; then
+    log "--- B2 healthy-miss diagnostics (last status) ---"
+    printf '%s\n' "${_B2_HLAST}" | tail -25 || true
+    die "single-node ctdbd never read healthy (positive control void)"
+fi
 "${REAL_PODMAN}" exec "${_B2C}" sh -c ': > /tmp/b2/gen/fenced2' \
     || die "could not plant the B2 positive-control flag"
 _B2_OUT2="$("${REAL_PODMAN}" exec -e CTDB_GEN_DIR=/tmp/b2/gen -e CTDB_FENCE_FLAG=/tmp/b2/gen/fenced2 "${_B2C}" sh /tmp/b2-gate-run.sh 2>&1 || true)"
