@@ -50,6 +50,18 @@ NFT_BIN="$(command -v nft)"
 WORK="$(mktemp -d)"
 cleanup() {
     local _u _c
+    # Stop background helpers first: on a die() path the F6 sampler (and a
+    # possibly still-watching smbd killer) would otherwise keep appending
+    # to ${WORK} while it is removed below, printing confusing
+    # "No such file" noise after the real error.
+    if [[ -n "${_f6_sampler_pid:-}" ]]; then
+        kill "${_f6_sampler_pid}" >/dev/null 2>&1 || true
+    fi
+    local _kvar _kpid
+    for _kvar in $(compgen -v _KILLER_PID_ 2>/dev/null || true); do
+        _kpid="${!_kvar:-}" || true
+        [[ -n "${_kpid}" ]] && kill "${_kpid}" >/dev/null 2>&1 || true
+    done
     if [[ -d "${WORK}/active" ]]; then
         for _u in "${WORK}"/active/*; do
             [[ -f "${_u}" ]] || continue
@@ -908,8 +920,15 @@ LDAPCONF=/var/lib/ldap/ldap.conf timeout 10 ldapsearch -x -H "ldaps://${fqdn}:63
     # Kerberos SMB login/write/read through the LAN entry DNAT (the same
     # target family the contract's entry probe uses). Password arrives on
     # stdin, never in the repo or process arguments.
+    # A freshly restarted container reports CTDB healthy before smbd
+    # accepts on 445, so retry the identical real check a bounded number
+    # of times instead of failing single-shot on startup skew. Every
+    # attempt is the full real login/write/read; only a pass ends this.
     # shellcheck disable=SC2016 # script must expand inside the container
-    if ! out="$(printf '%s\n' "${PASS}" | "${REAL_PODMAN}" exec -i "${sc}" sh -c '
+    local _attempt
+    out=""
+    for _attempt in $(seq 1 4); do
+        if out="$(printf '%s\n' "${PASS}" | "${REAL_PODMAN}" exec -i "${sc}" sh -c '
 set -eu
 label="$1"; fqdn="$2"; realm="$3"; lan_ip="$4"
 IFS= read -r user_pass || exit 1
@@ -927,8 +946,14 @@ KRB5CCNAME="$tmp/user.ccache" timeout 25 smbclient -k --use-krb5-ccache="$tmp/us
     -c "put $tmp/put.txt switch-put.txt; get switch-put.txt $tmp/got.txt" >/dev/null
 cmp -s "$tmp/put.txt" "$tmp/got.txt"
 ' sh "${label}" "${FQDN}" "${REALM}" "${LAN_IP}" 2>&1)"; then
-        die "${label}: real kinit/SMB login/write/read readback failed: ${out}"
-    fi
+            break
+        fi
+        if [[ "${_attempt}" -ge 4 ]]; then
+            die "${label}: real kinit/SMB login/write/read readback failed: ${out}"
+        fi
+        log "${label}: kinit/SMB attempt ${_attempt}/4 failed, retrying in 15s: ${out}"
+        sleep 15
+    done
     log "${label}: kinit + Kerberos SMB login/write/read OK (LAN DNAT ${LAN_IP}->VIP)"
     # The LDAP container argument remains part of the signature for callers;
     # confirm it is running as expected.
@@ -2659,7 +2684,8 @@ _B1_STARTED_AFTER="$("${REAL_PODMAN}" inspect -f '{{.State.StartedAt}}' "${gen8_
     || die "gen8 container never cycled through the fence exit (StartedAt [${_B1_STARTED_BEFORE}] -> [${_B1_STARTED_AFTER}])"
 # The shim reuses the quadlet ContainerName, so the restarted container
 # keeps the gen8 name.
-"${REAL_PODMAN}" logs "${gen8_samba_c}" 2>&1 | grep -q "fence flag cleared after fully-healthy cluster readback" \
+_B1_RESTART_LOG="$("${REAL_PODMAN}" logs "${gen8_samba_c}" 2>&1 || true)"
+grep -q "fence flag cleared after fully-healthy cluster readback" <<<"${_B1_RESTART_LOG}" \
     || die "healthy-cluster fence clear was not loud in the restarted container log"
 [[ "$(container_ip "${gen8_samba_c}")" == "${GEN8_SAMBA_IP}" ]] \
     || die "restarted container IP differs from the fenced gen8 IP"
