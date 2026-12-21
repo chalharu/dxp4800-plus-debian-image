@@ -2842,11 +2842,26 @@ set -eu
 [ -n "${1:-}" ] || { echo "B2 re-setup got no args (stdin was not attached?)"; exit 1; }
 self="$1"
 pkill -x ctdbd || true
-sleep 1
+# The old daemon shuts down gracefully (DB flush) and may outlive a fixed
+# sleep while still holding TCP 4379 and the socket path: a pgrep right
+# after starting the new daemon would then match the DYING old process
+# while the new one has already exited on the port conflict, and every
+# later `ctdb status` fails with connect-refused (observed). Wait for the
+# old daemon to be really gone before starting the replacement.
+for _w in $(seq 1 30); do
+    pgrep -x ctdbd >/dev/null || break
+    sleep 1
+done
+pgrep -x ctdbd >/dev/null && { echo "old ctdbd would not stop"; exit 1; }
+rm -f /var/run/ctdb/ctdbd.socket
 printf '%s\n' "${self}" >/etc/ctdb/nodes
 setsid ctdbd </dev/null >/tmp/b2/ctdbd2.log 2>&1 &
-sleep 2
-pgrep -x ctdbd >/dev/null || { echo "ctdbd did not restart:"; cat /tmp/b2/ctdbd2.log 2>/dev/null || true; exit 1; }
+for _w in $(seq 1 30); do
+    test -S /var/run/ctdb/ctdbd.socket && break
+    pgrep -x ctdbd >/dev/null || { echo "ctdbd died during restart:"; cat /tmp/b2/ctdbd2.log /tmp/b2/ctdb.log 2>/dev/null || true; exit 1; }
+    sleep 1
+done
+test -S /var/run/ctdb/ctdbd.socket || { echo "ctdbd socket never reappeared:"; cat /tmp/b2/ctdbd2.log /tmp/b2/ctdb.log 2>/dev/null || true; exit 1; }
 EOSH
 _B2_HEALTHY=0
 _B2_HLAST=""
@@ -2863,6 +2878,8 @@ done
 if [[ "${_B2_HEALTHY}" != "1" ]]; then
     log "--- B2 healthy-miss diagnostics (last status) ---"
     printf '%s\n' "${_B2_HLAST}" | tail -25 || true
+    log "--- B2 restarted-daemon evidence (pgrep / socket dir / daemon logs) ---"
+    "${REAL_PODMAN}" exec "${_B2C}" sh -c 'pgrep -x ctdbd >/dev/null && echo "pgrep: ctdbd present" || echo "pgrep: ctdbd gone"; ls -la /var/run/ctdb/ 2>&1; tail -30 /tmp/b2/ctdbd2.log /tmp/b2/ctdb.log 2>&1 || true' || true
     die "single-node ctdbd never read healthy (positive control void)"
 fi
 "${REAL_PODMAN}" exec "${_B2C}" sh -c ': > /tmp/b2/gen/fenced2' \
