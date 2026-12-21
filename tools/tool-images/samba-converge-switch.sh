@@ -2299,6 +2299,7 @@ _, g1, g2, g3, g4, g5, g6, g7 = sys.argv[1:9]
 log_path = sys.argv[1]
 samples = open(log_path).read().split("=== sample ")
 overlap = 0
+pruned = 0
 for blk in samples:
     if g7 not in blk:
         continue
@@ -2328,10 +2329,18 @@ for blk in samples:
             continue
         s_idx, n_idx = s_ips.index(g5), n_ips.index(g5)
         assert s_idx == n_idx == 4, (s_idx, n_idx, surv_nodes, nc)
-        assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", g5, f"# {g6}", g7], nc
-        overlap += 1
+        # Era split (race-free): overlap era keeps the live survivor
+        # g5 active; post-switch prune propagates g5 as a tombstone via
+        # watch_ctdb_peers while gen5 still drains. Both shapes are
+        # asserted exactly -- any renumbering fails either branch.
+        if nc[4] == g5:
+            assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", g5, f"# {g6}", g7], nc
+            overlap += 1
+        else:
+            assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", f"# {g5}", f"# {g6}", g7], nc
+            pruned += 1
 assert overlap >= 1, "no retry overlap snapshot captured both generations; sampler missed the window"
-print(f"gen7 retry PNN agreement OK in {overlap} overlap snapshot(s): gen5 slot 4, gen6 tombstone in the middle")
+print(f"gen7 retry PNN agreement OK in {overlap} overlap snapshot(s) + {pruned} post-prune snapshot(s): gen5 slot 4, gen6 tombstone in the middle")
 PY
 log "waiting for gen7 CTDB generation to converge to healthy single-node"
 wait_new_ctdb_healthy "${gen7_samba_c}" "${GEN7_SAMBA_IP}"
@@ -2467,6 +2476,7 @@ _, g1, g2, g3, g4, g5, g6, g7, g8 = sys.argv[1:10]
 log_path = sys.argv[1]
 samples = open(log_path).read().split("=== sample ")
 overlap = 0
+pruned = 0
 for blk in samples:
     if g8 not in blk or g7 not in blk:
         continue
@@ -2491,12 +2501,19 @@ for blk in samples:
         assert n_ips.index(g7) == 6, (n_ips, nc)
         # The retried generation's own slot is revived in place: plain
         # gen8 at the tombstone position, never hoisted, never duplicated.
-        # g7 is the live survivor here (active in the newcomer's view);
-        # it becomes a tombstone only in the post-switch peers file.
-        assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", f"# {g5}", f"# {g6}", g7, g8], nc
-        overlap += 1
+        # Era split (race-free): while the switch overlaps, g7 is the
+        # live survivor (active in the newcomer's view); after the
+        # post-switch prune propagates via watch_ctdb_peers, the same
+        # file carries g7 as a tombstone. Both shapes are asserted
+        # exactly -- any renumbering fails either branch.
+        if nc[6] == g7:
+            assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", f"# {g5}", f"# {g6}", g7, g8], nc
+            overlap += 1
+        else:
+            assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", f"# {g5}", f"# {g6}", f"# {g7}", g8], nc
+            pruned += 1
 assert overlap >= 1, "no retry overlap snapshot captured the revived gen8 nodes; sampler missed the window"
-print(f"Cell C revival proof OK in {overlap} overlap snapshot(s): own slot active in place, gen7 slot 6")
+print(f"Cell C revival proof OK in {overlap} overlap snapshot(s) + {pruned} post-prune snapshot(s): own slot active in place, gen7 slot 6")
 PY
 log "waiting for gen8 CTDB generation to converge to healthy single-node"
 wait_new_ctdb_healthy "${gen8_samba_c}" "${GEN8_SAMBA_IP}"
