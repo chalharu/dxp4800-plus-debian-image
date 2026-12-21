@@ -2817,7 +2817,7 @@ for _fn in log die ctdb_cluster_fully_healthy require_ctdb_lock_for_first_sync; 
     grep -q "${_fn}()" "${WORK}/b2-gate-funcs.sh" || die "extracted gate bundle lacks ${_fn}"
 done
 cat >"${WORK}/b2-gate-run.sh" <<'EOSH2'
-#!/bin/sh
+#!/usr/bin/env bash
 . /tmp/b2-gate-funcs.sh
 require_ctdb_lock_for_first_sync
 EOSH2
@@ -2827,8 +2827,8 @@ EOSH2
     || die "could not copy the gate runner into the B2 container"
 "${REAL_PODMAN}" exec "${_B2C}" sh -c ': > /tmp/b2/gen/fenced' \
     || die "could not plant the B2 fence flag"
-_B2_OUT="$("${REAL_PODMAN}" exec -e CTDB_GEN_DIR=/tmp/b2/gen -e CTDB_FENCE_FLAG=/tmp/b2/gen/fenced "${_B2C}" sh /tmp/b2-gate-run.sh 2>&1 || true)"
-if "${REAL_PODMAN}" exec -e CTDB_GEN_DIR=/tmp/b2/gen -e CTDB_FENCE_FLAG=/tmp/b2/gen/fenced "${_B2C}" sh /tmp/b2-gate-run.sh >/dev/null 2>&1; then
+_B2_OUT="$("${REAL_PODMAN}" exec -e CTDB_GEN_DIR=/tmp/b2/gen -e CTDB_FENCE_FLAG=/tmp/b2/gen/fenced "${_B2C}" bash /tmp/b2-gate-run.sh 2>&1 || true)"
+if "${REAL_PODMAN}" exec -e CTDB_GEN_DIR=/tmp/b2/gen -e CTDB_FENCE_FLAG=/tmp/b2/gen/fenced "${_B2C}" bash /tmp/b2-gate-run.sh >/dev/null 2>&1; then
     die "startup gate passed a fence flag under a really-unhealthy cluster (output: ${_B2_OUT})"
 fi
 grep -q "fresh switch" <<<"${_B2_OUT}" \
@@ -2867,9 +2867,9 @@ if [[ "${_B2_HEALTHY}" != "1" ]]; then
 fi
 "${REAL_PODMAN}" exec "${_B2C}" sh -c ': > /tmp/b2/gen/fenced2' \
     || die "could not plant the B2 positive-control flag"
-_B2_OUT2="$("${REAL_PODMAN}" exec -e CTDB_GEN_DIR=/tmp/b2/gen -e CTDB_FENCE_FLAG=/tmp/b2/gen/fenced2 "${_B2C}" sh /tmp/b2-gate-run.sh 2>&1 || true)"
+_B2_OUT2="$("${REAL_PODMAN}" exec -e CTDB_GEN_DIR=/tmp/b2/gen -e CTDB_FENCE_FLAG=/tmp/b2/gen/fenced2 "${_B2C}" bash /tmp/b2-gate-run.sh 2>&1 || true)"
 _B2_RC=0
-"${REAL_PODMAN}" exec -e CTDB_GEN_DIR=/tmp/b2/gen -e CTDB_FENCE_FLAG=/tmp/b2/gen/fenced2 "${_B2C}" sh /tmp/b2-gate-run.sh >/dev/null 2>&1 || _B2_RC=$?
+"${REAL_PODMAN}" exec -e CTDB_GEN_DIR=/tmp/b2/gen -e CTDB_FENCE_FLAG=/tmp/b2/gen/fenced2 "${_B2C}" bash /tmp/b2-gate-run.sh >/dev/null 2>&1 || _B2_RC=$?
 [[ "${_B2_RC}" == "0" ]] || die "startup gate refused a fence flag under a really-healthy cluster (output: ${_B2_OUT2})"
 grep -q "fence flag cleared after fully-healthy cluster readback" <<<"${_B2_OUT2}" \
     || die "healthy-cluster fence clear was not loud (output: ${_B2_OUT2})"
