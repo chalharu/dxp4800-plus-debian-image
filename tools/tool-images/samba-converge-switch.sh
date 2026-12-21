@@ -1626,6 +1626,13 @@ for blk in samples:
     if surv:
         surv_seen += 1
     for nc in newcs:
+        if not surv:
+            # Survivor produced no parseable dbmap in this sample (e.g.
+            # already stopped post-overlap, so the exec failed): not an
+            # overlap comparison. Skipping here is safe because agreement
+            # still requires at least one agreeing overlap sample below,
+            # and a never-established survivor fails surv_seen.
+            continue
         assert nc == surv, (nc, surv)
         agree += 1
 assert surv_seen >= 1, "no survivor getdbmap captured; sampler missed ctdb"

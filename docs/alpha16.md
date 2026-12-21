@@ -1158,7 +1158,11 @@ Key boundaries kept honest:
   `ctdb getdbmap` output and the agreement check requires
   identical dbid sets on both generations (a non-established
   cluster yields no, or disagreeing, dbids and fails the
-  proof). The pid directory is per generation (a new
+  proof; a sample whose survivor produced no parseable dbmap
+  at all — e.g. already stopped post-overlap — is skipped as
+  non-comparable, while agreement still requires at least one
+  agreeing overlap sample, so a systematic breakage stays
+  loud). The pid directory is per generation (a new
   generation can never delete the survivor's pid files; stale
   same-generation pid files are removed loudly at startup;
   the pod-smoke readback derives the expected gen dir with the
