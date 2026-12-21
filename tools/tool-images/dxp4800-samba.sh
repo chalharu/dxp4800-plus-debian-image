@@ -263,7 +263,15 @@ write_smb_conf() {
 	log level = 1
 	private dir = ${STATE_DIR}/private
 	lock directory = ${STATE_DIR}/lock
-	messaging path = /run/samba/msg
+	# Node-local messaging IPC (msg.sock/msg.lock under the cache dir)
+	# must never be shared across the blue/green PID namespaces: the
+	# messaging lockfile is a per-PID single-owner mutex, and a newcomer
+	# smbd sharing the survivor's path dies with `messaging_dgm ...
+	# fcntl failed: Resource temporarily unavailable` whenever its PID
+	# collides with a live lockfile. /run is container-private, so this
+	# isolates generations; the cache itself (gencache etc.) is purely
+	# regenerable and losing its warmth on switch is harmless.
+	cache directory = /run/samba/cache
 	state directory = ${STATE_DIR}
 	cache directory = ${STATE_DIR}/cache
 	pid directory = ${STATE_DIR}
@@ -745,13 +753,10 @@ write_ctdb_config() {
     # SAME lock file, so it lives next to the shared peers file (per
     # generation locks make every recovery fail with "lock configuration
     # inconsistent" and shut the joining daemon down).
-    mkdir -p /etc/ctdb /run/ctdb /run/samba/ctdb /run/samba/msg "${CTDB_GEN_DIR}/private" \
+    mkdir -p /etc/ctdb /run/ctdb /run/samba/ctdb /run/samba/cache "${CTDB_GEN_DIR}/private" \
         "${CTDB_GEN_DIR}/persistent" "${CTDB_GEN_DIR}/state" "${CTDB_GEN_DIR}/volatile" \
         "${CTDB_GEN_DIR}" 2>/dev/null \
         || die "cannot create CTDB runtime/state dirs for generation ${CTDB_GEN_ID}"
-    # Samba messaging IPC is node-local (unlike the CTDB cluster lock
-    # above, which MUST stay shared): one lockfile per container, so
-    # overlapping generations never contend on the single-owner mutex.
     mapfile -t CTDB_NODES < <(desired_ctdb_nodes)
     (( ${#CTDB_NODES[@]} > 0 )) || die "CTDB node list is empty"
     [[ " ${CTDB_NODES[*]} " == *" ${CTDB_SELF_IP} "* ]] \
@@ -924,15 +929,8 @@ start_ctdbd() {
         || die "CTDB AllowMixedVersions read-back is not 1 (${mixed:-no output}); refusing mixed-version blue/green"
     grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' "${SMB_CONF}" \
         || die "smb.conf allow unsafe cluster upgrade opt-in missing from readback"
-    # Node-local messaging IPC must never be shared across the blue/green
-    # PID namespaces: the messaging lockfile is a single-owner mutex, and
-    # a newcomer smbd sharing the survivor's path dies with
-    # `messaging_dgm ... fcntl failed: Resource temporarily unavailable`
-    # whenever its stale check sees a live PID. /run is container-private,
-    # so this isolates generations; testparm above already rejects an
-    # unknown parameter name loudly.
-    grep -Eq '^[[:space:]]+messaging path = /run/samba/msg$' "${SMB_CONF}" \
-        || die "smb.conf per-generation messaging path missing from readback"
+    grep -Eq '^[[:space:]]+cache directory = /run/samba/cache$' "${SMB_CONF}" \
+        || die "smb.conf per-generation cache directory missing from readback"
     log "CTDB AllowMixedVersions=1 + allow unsafe cluster upgrade read back (${mixed})"
     st="$(timeout -k 5 10 ctdb status 2>&1)" || die "ctdb status failed: ${st}"
     grep -q '^Number of nodes:' <<<"${st}" || die "ctdb status lacks node count: ${st}"
