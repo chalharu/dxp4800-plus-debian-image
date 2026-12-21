@@ -2540,19 +2540,48 @@ log "Cell C OK: same-IP retry gen8 revived its own slot in place, PNN agreement 
 # and serve again. Old code dies at the flag with no way back, so this
 # cell fails on unfixed code.
 _B1_STARTED_BEFORE="$("${REAL_PODMAN}" inspect -f '{{.State.StartedAt}}' "${gen8_samba_c}" 2>/dev/null || true)"
-"${REAL_PODMAN}" exec "${gen8_samba_c}" pkill -9 ctdbd \
-    || die "could not inject lock loss into the gen8 survivor"
+# Pre-kill diagnostics: the fence verdict depends on the monitor being
+# alive and armed, so record its state before injecting lock loss.
 _B1_GENDIR="/mnt/tank/appdata/samba/ctdb/nodes/${GEN8_SAMBA_IP}"
 _B1_FLAG="${_B1_GENDIR}/fenced"
+log "B1 pre-kill: marker=[$(cat /mnt/tank/appdata/samba/ctdb/switch_active 2>/dev/null || echo ABSENT)]"
+log "B1 pre-kill: fence-pidfile=[$(cat "${_B1_GENDIR}/ctdb-fence.pid" 2>/dev/null || echo MISSING)]"
+"${REAL_PODMAN}" exec "${gen8_samba_c}" sh -c 'ps -o pid,stat,comm | grep -E "ctdbd|fence|smbd|COMMAND" | head -20' \
+    || log "B1 pre-kill: container ps unavailable"
+"${REAL_PODMAN}" exec "${gen8_samba_c}" pkill -9 ctdbd \
+    || die "could not inject lock loss into the gen8 survivor"
+# Post-kill death proof: ctdbd must be GONE, not a zombie (a zombie keeps
+# pgrep matching and would blind the pgrep-gone path; record STAT).
+_B1_DEAD=0
+for _try in $(seq 1 10); do
+    _B1_PS="$("${REAL_PODMAN}" exec "${gen8_samba_c}" ps -o pid,stat,comm 2>/dev/null | grep -w ctdbd || true)"
+    if [[ -z "${_B1_PS}" ]]; then _B1_DEAD=1; break; fi
+    log "B1 post-kill: ctdbd still listed: ${_B1_PS}"
+    sleep 1
+done
+[[ "${_B1_DEAD}" == "1" ]] || log "B1 post-kill: ctdbd process entry lingers after 10s (zombie blinds pgrep-gone; fence must come via the unhealthy-status path)"
 _B1_FIRED=0
 for _try in $(seq 1 90); do
     if [[ -e "${_B1_FLAG}" ]] || [[ -n "$(ls "${_B1_FLAG}".cleared.* 2>/dev/null || true)" ]]; then
         _B1_FIRED=1
         break
     fi
+    if (( _try % 15 == 0 )); then
+        log "B1 waiting ${_try}s: marker=[$(cat /mnt/tank/appdata/samba/ctdb/switch_active 2>/dev/null || echo ABSENT)]"
+        "${REAL_PODMAN}" exec "${gen8_samba_c}" sh -c 'pgrep -x ctdbd >/dev/null && echo "pgrep: ctdbd present" || echo "pgrep: ctdbd gone"; timeout -k 5 10 ctdb status >/dev/null 2>&1 && echo "status: ok" || echo "status: FAILED"' \
+            || log "B1 waiting ${_try}s: container exec unavailable"
+    fi
     sleep 1
 done
-[[ "${_B1_FIRED}" == "1" ]] || die "fence never fired after ctdbd kill (no flag and no audit copy)"
+if [[ "${_B1_FIRED}" != "1" ]]; then
+    log "--- B1 fence-miss diagnostics ---"
+    log "B1 marker=[$(cat /mnt/tank/appdata/samba/ctdb/switch_active 2>/dev/null || echo ABSENT)]"
+    log "B1 gendir listing: [$(ls -la "${_B1_GENDIR}" 2>&1 || echo UNREADABLE)]"
+    "${REAL_PODMAN}" exec "${gen8_samba_c}" sh -c 'ps -o pid,stat,comm | head -30' \
+        || log "B1 container ps unavailable (container may have exited without fencing)"
+    "${REAL_PODMAN}" logs --tail 40 "${gen8_samba_c}" 2>&1 | tail -40 || true
+    die "fence never fired after ctdbd kill (no flag and no audit copy)"
+fi
 [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${gen8_samba_c}" 2>/dev/null || true)" == "false" ]] \
     || die "fenced gen8 container is still running (fence did not stop the generation)"
 # NOTE: the E2E systemctl is a shim (stop/start are real, restart is a
