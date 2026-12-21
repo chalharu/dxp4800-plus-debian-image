@@ -2723,16 +2723,16 @@ EOF
 # matched compile-time defaults.
 setsid ctdbd </dev/null >/tmp/b2/ctdbd.log 2>&1 &
 sleep 2
-pgrep -x ctdbd >/dev/null || { echo "ctdbd did not start:"; cat /tmp/b2/ctdbd.log 2>/dev/null || true; exit 1; }
+pgrep -x ctdbd >/dev/null || { echo "ctdbd did not start:"; cat /tmp/b2/ctdbd.log /tmp/b2/ctdb.log 2>/dev/null || true; exit 1; }
 # The daemon double-forks: pgrep may have caught the transient parent.
 # Wait for the socket itself (what ctdb status actually needs) and show
 # the daemon log when it never appears.
 for _s in $(seq 1 30); do
     test -S /var/run/ctdb/ctdbd.socket && break
-    pgrep -x ctdbd >/dev/null || { echo "ctdbd died during startup:"; cat /tmp/b2/ctdbd.log 2>/dev/null || true; exit 1; }
+    pgrep -x ctdbd >/dev/null || { echo "ctdbd died during startup:"; cat /tmp/b2/ctdbd.log /tmp/b2/ctdb.log 2>/dev/null || true; exit 1; }
     sleep 1
 done
-test -S /var/run/ctdb/ctdbd.socket || { echo "ctdbd socket never appeared:"; cat /tmp/b2/ctdbd.log 2>/dev/null || true; exit 1; }
+test -S /var/run/ctdb/ctdbd.socket || { echo "ctdbd socket never appeared:"; cat /tmp/b2/ctdbd.log /tmp/b2/ctdb.log 2>/dev/null || true; exit 1; }
 EOSH
 _B2_UNHEALTHY=0
 _B2_LASTST=""
@@ -2753,7 +2753,7 @@ for _try in $(seq 1 60); do
     if [[ "${_B2_DUMPED}" == "0" ]] && grep -q "Failed to connect to CTDB daemon" <<<"${_b2st}"; then
         _B2_DUMPED=1
         log "--- B2 first connect-failure forensics (pgrep / socket dir / daemon log tail / nodes file) ---"
-        "${REAL_PODMAN}" exec "${_B2C}" sh -c 'pgrep -x ctdbd >/dev/null && echo "pgrep: ctdbd present" || echo "pgrep: ctdbd gone"; ls -la /var/run/ctdb/ /etc/ctdb/ /tmp/b2/ 2>&1; echo "--- ctdbd.log tail:"; tail -30 /tmp/b2/ctdbd.log 2>&1 || true' || true
+        "${REAL_PODMAN}" exec "${_B2C}" sh -c 'pgrep -x ctdbd >/dev/null && echo "pgrep: ctdbd present" || echo "pgrep: ctdbd gone"; ls -la /var/run/ctdb/ /etc/ctdb/ /tmp/b2/ 2>&1; echo "--- ctdbd.log + ctdb.log tails:"; tail -30 /tmp/b2/ctdbd.log /tmp/b2/ctdb.log 2>&1 || true' || true
         log "--- B2 container identity (recreate check) ---"
         "${REAL_PODMAN}" inspect -f 'created={{.Created}} image={{.Image}} state={{.State.Status}}' "${_B2C}" 2>&1 || true
     fi
@@ -2763,7 +2763,7 @@ if [[ "${_B2_UNHEALTHY}" != "1" ]]; then
     log "--- B2 unhealthy-miss diagnostics (last status) ---"
     printf '%s\n' "${_B2_LASTST}" | tail -25 || true
     log "--- B2 daemon state (pgrep / socket dir / daemon log tail) ---"
-    "${REAL_PODMAN}" exec "${_B2C}" sh -c 'pgrep -x ctdbd >/dev/null && echo "pgrep: ctdbd present" || echo "pgrep: ctdbd gone"; ls -la /var/run/ctdb/ 2>&1; echo "--- ctdbd.log tail:"; tail -30 /tmp/b2/ctdbd.log 2>&1 || true' || true
+    "${REAL_PODMAN}" exec "${_B2C}" sh -c 'pgrep -x ctdbd >/dev/null && echo "pgrep: ctdbd present" || echo "pgrep: ctdbd gone"; ls -la /var/run/ctdb/ 2>&1; echo "--- ctdbd.log + ctdb.log tails:"; tail -30 /tmp/b2/ctdbd.log /tmp/b2/ctdb.log 2>&1 || true' || true
     die "real ctdbd never reported the dead peer ${_B2_DEAD_PEER} (no unhealthy readback to gate on)"
 fi
 "${REAL_PODMAN}" exec "${_B2C}" cat /usr/local/sbin/dxp4800-samba >"${WORK}/b2-image-script.sh" \
