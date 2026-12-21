@@ -2354,7 +2354,7 @@ for _ip in "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMB
         die "nft production table still targets retired Samba IP ${_ip}"
     fi
 done
-log "Cell A OK: joined gen6 failed on drain-abort and rolled back; different-IP retry gen7 agrees on every PNN, SMB login/write/read"
+log "Cell A OK: joined gen6 failed post-join and rolled back; different-IP retry gen7 agrees on every PNN, SMB login/write/read"
 # ---- Cell C: same-IP retry after a joined failure ------------------------
 # The retry newcomer carries the failed generation's own IP. Its nodes
 # file lists its own slot as a tombstone, so without the self-tombstone
@@ -2491,7 +2491,9 @@ for blk in samples:
         assert n_ips.index(g7) == 6, (n_ips, nc)
         # The retried generation's own slot is revived in place: plain
         # gen8 at the tombstone position, never hoisted, never duplicated.
-        assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", f"# {g5}", f"# {g6}", f"# {g7}", g8], nc
+        # g7 is the live survivor here (active in the newcomer's view);
+        # it becomes a tombstone only in the post-switch peers file.
+        assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", f"# {g5}", f"# {g6}", g7, g8], nc
         overlap += 1
 assert overlap >= 1, "no retry overlap snapshot captured the revived gen8 nodes; sampler missed the window"
 print(f"Cell C revival proof OK in {overlap} overlap snapshot(s): own slot active in place, gen7 slot 6")
