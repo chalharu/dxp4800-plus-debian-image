@@ -266,14 +266,13 @@ write_smb_conf() {
 	# Node-local messaging IPC (msg.sock/msg.lock under the cache dir)
 	# must never be shared across the blue/green PID namespaces: the
 	# messaging lockfile is a per-PID single-owner mutex, and a newcomer
-	# smbd sharing the survivor's path dies with `messaging_dgm ...
-	# fcntl failed: Resource temporarily unavailable` whenever its PID
-	# collides with a live lockfile. /run is container-private, so this
-	# isolates generations; the cache itself (gencache etc.) is purely
-	# regenerable and losing its warmth on switch is harmless.
+	# smbd sharing the survivor's path dies with a messaging_dgm fcntl
+	# EAGAIN whenever its PID collides with a live lockfile. /run is
+	# container-private, so this isolates generations; the cache itself
+	# (gencache etc.) is purely regenerable and losing its warmth on
+	# switch is harmless.
 	cache directory = /run/samba/cache
 	state directory = ${STATE_DIR}
-	cache directory = ${STATE_DIR}/cache
 	pid directory = ${STATE_DIR}
 	ncalrpc dir = ${STATE_DIR}/ncalrpc
 	clustering = yes
