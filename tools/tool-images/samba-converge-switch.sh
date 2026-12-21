@@ -2690,8 +2690,12 @@ _B2C="dxp4800-fence-gate-unhealthy"
     || die "could not start the B2 scratch container"
 _B2IP="$(container_ip "${_B2C}")"
 [[ -n "${_B2IP}" ]] || die "B2 scratch container has no IP"
-"${REAL_PODMAN}" exec "${_B2C}" sh -s "${_B2IP}" "${_B2_DEAD_PEER}" <<'EOSH' || die "B2 scratch ctdb setup failed"
+"${REAL_PODMAN}" exec -i "${_B2C}" sh -s "${_B2IP}" "${_B2_DEAD_PEER}" <<'EOSH' || die "B2 scratch ctdb setup failed"
 set -eu
+# Guard against silent stdin drops (exec without -i feeds EOF and the
+# whole setup would "pass" vacuously): the positional args prove the
+# heredoc arrived.
+[[ -n "${1:-}" && -n "${2:-}" ]] || { echo "B2 setup got no args (stdin was not attached?)"; exit 1; }
 self="$1"
 dead="$2"
 mkdir -p /etc/ctdb /run/ctdb /tmp/b2/persistent /tmp/b2/state /tmp/b2/volatile /tmp/b2/gen
@@ -2792,8 +2796,9 @@ grep -q "fresh switch" <<<"${_B2_OUT}" \
     || die "refused fence flag was cleared blind (must be kept)"
 log "Cell B2 negative OK: real unhealthy cluster + real flag refuses loudly, flag kept"
 # Positive control in the same harness: single healthy node clears.
-"${REAL_PODMAN}" exec "${_B2C}" sh -s "${_B2IP}" <<'EOSH' || die "B2 positive-control ctdb re-setup failed"
+"${REAL_PODMAN}" exec -i "${_B2C}" sh -s "${_B2IP}" <<'EOSH' || die "B2 positive-control ctdb re-setup failed"
 set -eu
+[[ -n "${1:-}" ]] || { echo "B2 re-setup got no args (stdin was not attached?)"; exit 1; }
 self="$1"
 pkill -x ctdbd || true
 sleep 1
