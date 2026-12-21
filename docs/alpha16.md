@@ -1139,19 +1139,25 @@ Key boundaries kept honest:
   post-F6 samba duration is recorded in the PR body once the
   run lands).
 - Finding 6 (joined-failure rollback and retries): gen4 failed
-  before joining, so cells A/C fail a JOINED newcomer via
-  drain-abort (a real Kerberos SMB session held on the old
-  generation across the switch; the 15s CI-bound E2E grace
-  override keeps the abort wait short while the production
-  default stays 300s) and prove the abort receipt, the
-  in-place tombstone, sampler-captured PNN agreement on both
-  sides, and post-rollback SMB readbacks. Cell A retries a
-  different IP; cell C retries the same IP, which needs the
-  self-tombstone revival in `desired_ctdb_nodes` (a retry
-  newcomer emits its own slot active, position unchanged, so
-  PNN order is preserved; fail-before proven by function
-  extraction and re-proven on the real path, where unfixed
-  code dies at the nodes self-check).
+  before joining, so cells A/C fail a JOINED newcomer by killing
+  its smbd after it joins (run_member supervises smbd without
+  restart, so the container exits and the next probe fails).
+  A drain-abort variant is not executable in this harness: the
+  E2E points the converge at a static empty conntrack fixture
+  (`DXP4800_CONNTRACK_FILE`), so the drain cannot observe live
+  sessions — recorded here as a harness limitation, not a product
+  gap (the abort path itself stays covered by the F4a replay
+  guard plus the existing replay test). The killer watcher
+  captures both sides' status and nodes files at join time as
+  the deterministic PNN agreement readback, and each cell
+  proves the degraded marker, the in-place tombstone, and
+  post-rollback SMB readbacks. Cell A retries a different IP;
+  cell C retries the same IP, which needs the self-tombstone
+  revival in `desired_ctdb_nodes` (a retry newcomer emits its
+  own slot active, position unchanged, so PNN order is
+  preserved; fail-before proven by function extraction and
+  re-proven on the real path, where unfixed code dies at the
+  nodes self-check).
 - Finding 7 (clustered-DB proof and pid isolation): the
   gen2->gen3 switch phase proves clustered-DB establishment in
   E2E — the overlap sampler captures survivor and newcomer
