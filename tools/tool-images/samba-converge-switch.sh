@@ -2841,26 +2841,39 @@ log "Cell B2 negative OK: real unhealthy cluster + real flag refuses loudly, fla
 set -eu
 [ -n "${1:-}" ] || { echo "B2 re-setup got no args (stdin was not attached?)"; exit 1; }
 self="$1"
+# Track the incumbent daemon PIDs, not the name: a dead-but-unreaped
+# ctdbd keeps matching `pgrep -x ctdbd` forever. The scratch container
+# runs /bin/sleep as PID 1, which never reaps children, so the old
+# daemon (reparented there after its starter shell exited) lingers as
+# `<defunct>` once killed (observed: `8 [ctdbd] <defunct>`). A zombie
+# holds no sockets or ports, so it must not block the replacement --
+# only a really-alive old daemon does (it still holds TCP 4379, and a
+# new daemon started over it exits on the port conflict while pgrep
+# keeps matching the dying old process: every later `ctdb status`
+# then fails with connect-refused).
+old_pids="$(pgrep -x ctdbd 2>/dev/null || true)"
+[ -n "${old_pids}" ] || { echo "no ctdbd was running for the negative phase"; exit 1; }
 pkill -x ctdbd || true
-# The old daemon may not leave on SIGTERM promptly (teardown can block
-# behind the dead peer): a pgrep right after starting the new daemon
-# would then match the DYING old process while the new one has already
-# exited on the TCP 4379 conflict, and every later `ctdb status` fails
-# with connect-refused (observed). Ask gracefully first, then force like
-# the smbd killer does, and only start the replacement once no ctdbd
-# remains at all.
-for _w in $(seq 1 15); do
-    pgrep -x ctdbd >/dev/null || break
+still=0
+killed9=0
+for _w in $(seq 1 30); do
+    still=0
+    for _p in ${old_pids}; do
+        [ -d "/proc/${_p}" ] || continue
+        case "$(ps -o stat= -p "${_p}" 2>/dev/null || echo ?)" in
+            *Z*) ;;
+            *) still=1 ;;
+        esac
+    done
+    [ "${still}" = "0" ] && break
+    if [ "${_w}" = "15" ] && [ "${killed9}" = "0" ]; then
+        # Still really alive after 15s of SIGTERM: force it.
+        pkill -9 -x ctdbd || true
+        killed9=1
+    fi
     sleep 1
 done
-if pgrep -x ctdbd >/dev/null; then
-    pkill -9 -x ctdbd || true
-    for _w in $(seq 1 15); do
-        pgrep -x ctdbd >/dev/null || break
-        sleep 1
-    done
-fi
-pgrep -x ctdbd >/dev/null && { echo "old ctdbd would not stop:"; pgrep -ax ctdbd 2>&1 || true; exit 1; }
+[ "${still}" = "0" ] || { echo "old ctdbd would not die:"; pgrep -ax ctdbd 2>&1 || true; exit 1; }
 rm -f /var/run/ctdb/ctdbd.socket
 printf '%s\n' "${self}" >/etc/ctdb/nodes
 setsid ctdbd </dev/null >/tmp/b2/ctdbd2.log 2>&1 &
