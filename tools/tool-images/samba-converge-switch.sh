@@ -2019,7 +2019,7 @@ echo "rollback-then-retry E2E OK (F1 retry proof): failed ${RETRY4_SAMBA_INSTANC
 # the flag+unhealthy loud refusal with a real ctdbd (no stubbed status).
 log "predicting F6 generations gen6/gen7/gen8 avoiding gen1-gen5"
 python3 - "${WORK}" "${REALM}" "${SUFFIX}" "${FQDN}" \
-    "${gen5_samba_unit}" "${GEN5_SAMBA_IP}" "${RETRY5_SAMBA_IMAGE}" "${RETRY5_SAMBA_INSTANCE}" \
+    "${gen5_samba_unit}" "${RETRY5_SAMBA_IP}" "${RETRY5_SAMBA_IMAGE}" "${RETRY5_SAMBA_INSTANCE}" \
     "${RETRY4_SAMBA_IP}" "${RETRY4_SAMBA_INSTANCE}" \
     "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" \
     "${WORK}/gen-f6-meta.env" <<'PY' || die "F6 instance/IP model did not match the live gen5 generation"
@@ -2225,13 +2225,13 @@ grep -q "overrun=abort; rolling DNAT back to old" "${WORK}/gen6fail.err" \
 # ${new_samba_ip}
 # ${GEN3_SAMBA_IP}
 # ${RETRY4_SAMBA_IP}
-${GEN5_SAMBA_IP}
+${RETRY5_SAMBA_IP}
 # ${GEN6_SAMBA_IP}" ]] \
     || die "drain-abort rollback did not tombstone the joined gen6 newcomer in place"
 log "drain-abort rollback OK: survivor gen5 healthy, peers carry '# gen6' in place"
 # Join proof: the sampler must have seen the newcomer serving the same
 # PNN for gen5 as the survivor before the abort.
-python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${GEN5_SAMBA_IP}" "${GEN6_SAMBA_IP}" <<'PY' \
+python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}" <<'PY' \
     || die "Cell A join proof failed (newcomer never demonstrably joined)"
 import sys
 log_path, g1, g2, g3, g4, g5, g6 = sys.argv[1:8]
@@ -2321,7 +2321,7 @@ gen7_samba_c="$(cat "${WORK}/active/${gen7_samba_unit}")"
 GEN7_SAMBA_IP_LIVE="$(container_ip "${gen7_samba_c}")"
 [[ "${GEN7_SAMBA_IP_LIVE}" == "${GEN7_SAMBA_IP}" ]] \
     || die "actual gen7 Samba IP ${GEN7_SAMBA_IP_LIVE} differs from collision-checked prediction ${GEN7_SAMBA_IP}"
-python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${GEN5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" <<'PY' \
+python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" <<'PY' \
     || die "PNN retry agreement proof failed"
 import sys
 _, g1, g2, g3, g4, g5, g6, g7 = sys.argv[1:9]
@@ -2370,7 +2370,7 @@ _gen7_peers="$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null || true)"
 # ${new_samba_ip}
 # ${GEN3_SAMBA_IP}
 # ${RETRY4_SAMBA_IP}
-# ${GEN5_SAMBA_IP}
+# ${RETRY5_SAMBA_IP}
 # ${GEN6_SAMBA_IP}
 ${GEN7_SAMBA_IP}" ]] \
     || die "CTDB peers file lost the retry order (want '# gen1'..'# gen6', gen7; got [${_gen7_peers}])"
@@ -2378,7 +2378,7 @@ NFT_TABLE7="$("${NFT_BIN}" list table inet dxp4800_entry 2>&1)" \
     || die "nft table inet dxp4800_entry missing after retry switch"
 grep -Eq "dnat( ip6?)? to ${GEN7_SAMBA_IP}:" <<<"${NFT_TABLE7}" \
     || die "nft production table lacks DNAT to gen7 IP ${GEN7_SAMBA_IP}"
-for _ip in "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${GEN5_SAMBA_IP}" "${GEN6_SAMBA_IP}"; do
+for _ip in "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}"; do
     if grep -Eq "dnat( ip6?)? to ${_ip}:" <<<"${NFT_TABLE7}"; then
         die "nft production table still targets retired Samba IP ${_ip}"
     fi
@@ -2414,7 +2414,7 @@ grep -q "overrun=abort; rolling DNAT back to old" "${WORK}/gen8fail.err" \
 # ${new_samba_ip}
 # ${GEN3_SAMBA_IP}
 # ${RETRY4_SAMBA_IP}
-# ${GEN5_SAMBA_IP}
+# ${RETRY5_SAMBA_IP}
 # ${GEN6_SAMBA_IP}
 ${GEN7_SAMBA_IP}
 # ${GEN8_SAMBA_IP}" ]] \
@@ -2423,7 +2423,7 @@ log "drain-abort rollback OK: survivor gen7 healthy, peers carry '# gen8' in pla
 # Join proof for cell C: the sampler sees gen7 (now logged as a newcomer
 # section since only gen5 is the nominal survivor) and the joined gen8
 # agree on gen7's slot.
-python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${GEN5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${GEN8_SAMBA_IP}" <<'PY' \
+python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${GEN8_SAMBA_IP}" <<'PY' \
     || die "Cell C join proof failed (gen8 never demonstrably joined)"
 import sys
 _, g1, g2, g3, g4, g5, g6, g7, g8 = sys.argv[1:10]
@@ -2505,7 +2505,7 @@ GEN8_SAMBA_IP_LIVE="$(container_ip "${gen8_samba_c}")"
     || die "actual gen8 Samba IP ${GEN8_SAMBA_IP_LIVE} differs from collision-checked prediction ${GEN8_SAMBA_IP}"
 # Revival proof: the retry newcomer derives its own slot ACTIVE (not
 # "# gen8") at the same position while agreeing with the survivor.
-python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${GEN5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${GEN8_SAMBA_IP}" <<'PY' \
+python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${GEN8_SAMBA_IP}" <<'PY' \
     || die "Cell C revival agreement proof failed"
 import sys
 _, g1, g2, g3, g4, g5, g6, g7, g8 = sys.argv[1:10]
@@ -2549,7 +2549,7 @@ _gen8_peers="$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null || true)"
 # ${new_samba_ip}
 # ${GEN3_SAMBA_IP}
 # ${RETRY4_SAMBA_IP}
-# ${GEN5_SAMBA_IP}
+# ${RETRY5_SAMBA_IP}
 # ${GEN6_SAMBA_IP}
 # ${GEN7_SAMBA_IP}
 ${GEN8_SAMBA_IP}" ]] \
