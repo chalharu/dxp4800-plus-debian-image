@@ -1197,18 +1197,27 @@ Key boundaries kept honest:
   sampler captures survivor and newcomer `ctdb status` plus
   `ctdb getdbmap` output, and the proof
   (`tools/tool-images/prove_ctdb_overlap.py`) requires, in the
-  SAME sample on BOTH sides, a joined cluster (Number of
-  nodes:2, Size:2, Recovery mode:NORMAL, both node IPs OK, no
-  degradation flags) bundled with agreeing dbid sets that
-  carry the clustered lock databases (locking, brlock). Dbid
-  agreement alone was never sufficient — identical smb.conf
-  serves identical dbids unjoined — so unjoined/singleton and
-  split samples fail the proof even when their dbids agree; a
-  sample whose survivor produced no parseable dbmap at all —
-  e.g. already stopped post-overlap — is skipped as
-  non-comparable, while proof still requires at least one
-  fully-bundled overlap sample, so a systematic breakage stays
-  loud. The pid directory is per generation (a new
+  SAME sample on BOTH sides, a joined cluster (Size:2,
+  Recovery mode:NORMAL, both node IPs OK, no degradation
+  flags) bundled PER CONTAINER with agreeing dbid sets that
+  carry the clustered lock databases (`locking.tdb`,
+  `brlock.tdb`, matched exactly on the `name:` field). Number
+  of nodes is not pinned to 2: ctdb retains dead generations
+  in its known-nodes list, so a tombstoned switch reads
+  nodes:3 with Size:2 — the dead generation must stay
+  DISCONNECTED (a third OK line fails the proof) and out of
+  the live set. Dbid agreement alone was never sufficient —
+  identical smb.conf serves identical dbids unjoined — so
+  unjoined/singleton and split samples fail the proof even
+  when their dbids agree, as do cross-container bundles (a
+  joined status from newcomer A with an agreeing map from
+  newcomer B) and substring-only DB names (`unlocking.tdb`
+  does not satisfy `locking.tdb`); a sample whose survivor
+  produced no parseable dbmap at all — e.g. already stopped
+  post-overlap — is skipped as non-comparable, while proof
+  still requires at least one fully-bundled overlap sample,
+  so a systematic breakage stays loud. The pid directory is
+  per generation (a new
   generation can never delete the survivor's pid files; stale
   same-generation pid files are removed loudly at startup;
   the pod-smoke readback derives the expected gen dir with the

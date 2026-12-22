@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tenth-review finding 1: bundled clustered-join proof for the CTDB overlap.
+"""Eleventh-review finding 4 (tenth-review finding 1): bundled clustered-join
+proof for the CTDB overlap.
 
 A bare dbid-set agreement proves nothing about cluster membership: two
 daemons built from the same smb.conf serve identical dbid sets while
@@ -7,12 +8,22 @@ unjoined, singleton, or split. So a sample counts as proof only when the
 SAME sample shows, on BOTH sides, a joined cluster (Size:2, Recovery
 mode:NORMAL, exactly the two member node IPs OK, no degradation flags
 on the member lines) AND the clustered dbmaps agree AND the agreed map
-carries the clustered lock databases (locking, brlock).
+carries the clustered lock databases (locking.tdb, brlock.tdb).
+
+Status and map sections are bundled PER CONTAINER: a joined status from
+newcomer A combined with an agreeing map from newcomer B (a singleton
+that happens to serve the same dbids) is not a proof — the same
+container must show the joined status AND serve the agreeing map.
+Likewise the required database names match exactly on the `name:` field
+(`unlocking.tdb` does not satisfy `locking.tdb`).
 
 Number of nodes is deliberately NOT pinned to 2: ctdb keeps dead nodes
 in its known-nodes list, so after a tombstoned switch the status reads
 Number of nodes:3 with Size:2. Only the two live members may read OK;
-a third OK line (a resurrected generation) fails the proof.
+a third OK line (a resurrected generation) fails the proof. A third
+DISCONNECTED line is the tombstoned dead generation: it must stay
+DISCONNECTED (never OK) and out of the live set (Size counts only the
+two members); the proof tolerates it and still requires both members OK.
 
 Reads one overlap log in the sampler format (see
 samba-converge-switch.sh, pnn-overlap-gen3.log). Exits 0 with a
@@ -23,42 +34,46 @@ import re
 import sys
 
 DBID_RE = re.compile(r"dbid:0x[0-9a-fA-F]+")
+NAME_RE = re.compile(r"name:(\S+)")
 NUMBER_RE = re.compile(r"^Number of nodes:\s*(\d+)", re.MULTILINE)
 SIZE_RE = re.compile(r"^Size:\s*(\d+)", re.MULTILINE)
 DEGRADED_RE = re.compile(
     r"DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED"
 )
-# Tenth-review finding 1: the clustered lock databases that must be
-# present in the agreed map. brlock is evidenced in-repo (the product
-# notes lock-dir contents brlock/gencache/serverid); locking is the
-# canonical CTDB-clustered database. A mismatch prints the actual dbid
-# lines so the real path decides loudly, never silently.
-REQUIRED_DB_NAMES = ("locking", "brlock")
+# Eleventh-review finding 4: exact `name:` field values, not substrings.
+REQUIRED_DB_NAMES = ("locking.tdb", "brlock.tdb")
 
 
 def parse_sections(block):
-    """List of ((side, kind), text); several newcomers may share a kind."""
-    sections = []
+    """Dict (side, container, kind) -> [texts]; several newcomers may exist."""
+    sections = {}
     cur, buf = None, []
     for ln in block.splitlines() + ["--- end"]:
         if ln.startswith("--- "):
             if cur is not None:
-                sections.append((cur, "\n".join(buf)))
+                sections.setdefault(cur, []).append("\n".join(buf))
             cur, buf = None, []
-            m = re.match(r"--- (survivor|newcomer) \S+ (nodes|ctdb status|getdbmap):$", ln)
+            m = re.match(
+                r"--- (survivor|newcomer) (\S+) (nodes|ctdb status|getdbmap):$", ln
+            )
             if m:
                 side = "surv" if m.group(1) == "survivor" else "newc"
                 kind = {"nodes": "nodes", "ctdb status": "status", "getdbmap": "map"}[
-                    m.group(2)
+                    m.group(3)
                 ]
-                cur = (side, kind)
+                cur = (side, m.group(2), kind)
         elif cur is not None:
             buf.append(ln)
     return sections
 
 
-def texts(sections, side, kind):
-    return [t for (s, k), t in sections if s == side and k == kind]
+def side_containers(sections, side):
+    """{container: {kind: [texts]}} for one side."""
+    out = {}
+    for (s, container, kind), texts in sections.items():
+        if s == side:
+            out.setdefault(container, {}).setdefault(kind, []).extend(texts)
+    return out
 
 
 def joined_status(text, ip_a, ip_b):
@@ -92,6 +107,14 @@ def joined_status(text, ip_a, ip_b):
     return True, ""
 
 
+def exact_db_names(map_text):
+    """Exact `name:` field values across every map text (no substrings)."""
+    names = set()
+    for t in map_text:
+        names.update(NAME_RE.findall(t))
+    return names
+
+
 def main():
     log_path, gen2_ip, gen3_ip = sys.argv[1:4]
     with open(log_path) as f:
@@ -102,43 +125,59 @@ def main():
         if gen3_ip not in blk:
             continue
         sec = parse_sections(blk)
-        surv_map = set(DBID_RE.findall("\n".join(texts(sec, "surv", "map"))))
-        if surv_map:
-            surv_seen += 1
-        newc_maps = [m for m in (set(DBID_RE.findall(t)) for t in texts(sec, "newc", "map")) if m]
-        if not surv_map or not newc_maps:
+        surv = side_containers(sec, "surv")
+        if len(surv) != 1:
+            reasons.append(f"expected exactly one survivor container, saw {sorted(surv)}")
             continue
-        surv_statuses = texts(sec, "surv", "status")
-        ok_s, why_s = joined_status(surv_statuses[0] if surv_statuses else None, gen2_ip, gen3_ip)
+        surv_c, surv_kinds = next(iter(surv.items()))
+        surv_map_texts = surv_kinds.get("map", [])
+        surv_map = set(DBID_RE.findall("\n".join(surv_map_texts)))
+        if not surv_map:
+            continue
+        surv_seen += 1
+        surv_statuses = surv_kinds.get("status", [])
+        ok_s, why_s = joined_status(
+            surv_statuses[0] if surv_statuses else None, gen2_ip, gen3_ip
+        )
         if not ok_s:
-            reasons.append(f"survivor status not joined: {why_s}")
+            reasons.append(f"survivor {surv_c} status not joined: {why_s}")
             continue
-        newc_statuses = texts(sec, "newc", "status")
-        joined_newc = False
-        for st in newc_statuses:
-            ok_n, _ = joined_status(st, gen2_ip, gen3_ip)
-            if ok_n:
-                joined_newc = True
-                break
-        if not joined_newc:
-            reasons.append("no newcomer status joined in sample")
-            continue
-        for nc in newc_maps:
-            if nc != surv_map:
-                reasons.append(f"dbid sets disagree: {sorted(nc)} vs {sorted(surv_map)}")
+        # Eleventh-review finding 4: bundle per newcomer container — the
+        # SAME container must show the joined status and serve the
+        # agreeing map. Statuses and maps are never pooled across
+        # containers.
+        for newc_c, newc_kinds in sorted(side_containers(sec, "newc").items()):
+            newc_statuses = newc_kinds.get("status", [])
+            joined_newc = False
+            why_newc = "no newcomer status captured"
+            for st in newc_statuses:
+                ok_n, why_n = joined_status(st, gen2_ip, gen3_ip)
+                if ok_n:
+                    joined_newc = True
+                    break
+                why_newc = why_n
+            if not joined_newc:
+                reasons.append(f"newcomer {newc_c} status not joined: {why_newc}")
                 continue
-            dbid_lines = [
-                ln
-                for ln in "\n".join(texts(sec, "surv", "map") + texts(sec, "newc", "map")).splitlines()
-                if DBID_RE.search(ln)
-            ]
-            missing = [n for n in REQUIRED_DB_NAMES if not any(n in ln for ln in dbid_lines)]
-            if missing:
-                reasons.append(
-                    f"agreed map lacks required clustered DBs {missing}; dbid lines: {dbid_lines}"
-                )
-                continue
-            proved += 1
+            for mt in newc_kinds.get("map", []):
+                nc = set(DBID_RE.findall(mt))
+                if not nc:
+                    continue
+                if nc != surv_map:
+                    reasons.append(
+                        f"newcomer {newc_c} dbid set disagrees: "
+                        f"{sorted(nc)} vs {sorted(surv_map)}"
+                    )
+                    continue
+                names = exact_db_names([mt])
+                missing = [n for n in REQUIRED_DB_NAMES if n not in names]
+                if missing:
+                    reasons.append(
+                        f"newcomer {newc_c} agreed map lacks required clustered "
+                        f"DBs {missing}; name fields: {sorted(names)}"
+                    )
+                    continue
+                proved += 1
     if surv_seen < 1:
         print("no survivor getdbmap captured; sampler missed ctdb")
         return 1
@@ -149,8 +188,8 @@ def main():
         return 1
     print(
         f"clustered join proof OK in {proved} overlap snapshot(s): "
-        f"Size=2/Recovery NORMAL/exactly-both-members-OK bundled on both "
-        f"sides with agreeing clustered dbmaps carrying "
+        f"Size=2/Recovery NORMAL/exactly-both-members-OK bundled per "
+        f"container on both sides with agreeing clustered dbmaps carrying "
         f"{', '.join(REQUIRED_DB_NAMES)} (dead tombstone entries tolerated, "
         f"a third OK line fails)"
     )

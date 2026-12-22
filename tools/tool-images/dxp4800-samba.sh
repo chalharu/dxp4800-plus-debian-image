@@ -1000,13 +1000,12 @@ fence_local_samba_writes() {
     # Fence BOTH smbd and the periodic passdb/Unix sync loop: killing smbd
     # alone would leave the sync loop writing passdb.tdb against the shared
     # state after the cluster lock is lost.
+    # Eleventh-review finding 1: the writers stop FIRST, before the flag
+    # write. A fence that cannot record its flag must still leave the
+    # writers stopped — dying before the stop would leave smbd and the
+    # sync loop writing with no flag for the restart gate to observe.
     mkdir -p "${CTDB_GEN_DIR}" 2>/dev/null \
         || die "fence cannot create its generation dir ${CTDB_GEN_DIR}; refusing unfenced writes after lock loss"
-    # Tenth-review finding 5: a fence that cannot record itself is not a
-    # fence — swallowing this write would let passdb writes continue with
-    # no flag for the restart gate to observe. Fail loud instead.
-    : > "${CTDB_FENCE_FLAG}" 2>/dev/null \
-        || die "fence cannot write the fence flag ${CTDB_FENCE_FLAG}; refusing unfenced writes after lock loss"
     local _sync_pid_file="${CTDB_GEN_DIR}/sync-loop.pid" _p
     if [[ -s "${_sync_pid_file}" ]]; then
         _p="$(cat "${_sync_pid_file}" 2>/dev/null || true)"
@@ -1038,6 +1037,13 @@ fence_local_samba_writes() {
     pkill -KILL -x pdbedit 2>/dev/null || true
     pkill -KILL -x ldapsearch 2>/dev/null || true
     pkill -KILL -x smbd 2>/dev/null || true
+    # Tenth-review finding 5: a fence that cannot record itself is not a
+    # fence — swallowing this write would leave no flag for the restart
+    # gate to observe. Fail loud instead. The writers above are already
+    # stopped at this point (eleventh-review finding 1), so the loud exit
+    # never leaves them running.
+    : > "${CTDB_FENCE_FLAG}" 2>/dev/null \
+        || die "fence cannot write the fence flag ${CTDB_FENCE_FLAG}; writers stopped, refusing unfenced restart after lock loss"
 }
 
 # The fence arming predicate, shared with the startup gate below: the
@@ -1214,9 +1220,25 @@ supervise_smbd_exit() { # $1 = smbd child pid, $2 = smbd wait rc
         fence_local_samba_writes
         _fenced=1
     elif ! ctdb_switch_overlap; then
-        _st="$(timeout -k 5 10 ctdb status 2>&1 || true)"
-        if grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_st}"; then
-            log "ERROR: smbd exited while ctdbd answers degraded outside a switch overlap (lock loss observed by the supervisor; fencing local writes)"
+        # Eleventh-review finding 5: the fence condition is the absence
+        # of a PROVEN healthy answer, not the presence of a degraded
+        # word. A status that cannot be read (timeout/empty/malformed)
+        # and a cluster still in RECOVERY are both unproven — smbd died
+        # against an unknown or merging lock, so fence.
+        _st=""; _st_rc=0
+        _st="$(timeout -k 5 10 ctdb status 2>&1)" || _st_rc=$?
+        _fence_reason=""
+        if (( _st_rc != 0 )); then
+            _fence_reason="ctdb status unreachable (rc=${_st_rc})"
+        elif ! grep -q '^Number of nodes:' <<<"${_st}"; then
+            _fence_reason="ctdb status unreadable (no node count)"
+        elif ! grep -q 'Recovery mode:NORMAL' <<<"${_st}"; then
+            _fence_reason="cluster still merging (Recovery mode not NORMAL)"
+        elif grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_st}"; then
+            _fence_reason="ctdbd answers degraded"
+        fi
+        if [[ -n "${_fence_reason}" ]]; then
+            log "ERROR: smbd exited while ${_fence_reason} outside a switch overlap (lock loss observed by the supervisor; fencing local writes)"
             fence_local_samba_writes
             _fenced=1
         fi
@@ -1761,6 +1783,53 @@ PKILL_EOF
         || die "smoke: ctdbd-gone smbd death must set the fence flag"
     kill -0 "${_prod_smbd}" 2>/dev/null \
         || die "smoke: ctdbd-gone fence signalled the smoke's own production smbd"
+    # Eleventh-review finding 5: a status that cannot be READ (timeout /
+    # failure / empty output) and a RECOVERY-only status (no degraded
+    # word, merge still in flight) are both unproven lock states —
+    # smbd rc 0 must still fence, flag, and refuse success. Fail-before:
+    # the old grep-only condition fenced neither cell and returned
+    # smbd rc 0 as success.
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${supbin}/pgrep"
+    chmod 0755 "${supbin}/pgrep"
+    printf '#!/usr/bin/env bash\nexit 1\n' >"${supbin}/ctdb"
+    chmod 0755 "${supbin}/ctdb"
+    mkdir -p "${tmp}/ctdb-sup-nostatus"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-nostatus" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-nostatus/fenced" \
+        supervise_smbd_exit "${_dead_smbd}" 0 2>&1)" \
+        && die "smoke: supervisor backstop passed an unreadable-status smbd death with rc 0"
+    grep -q "ctdb status unreachable" <<<"${out}" \
+        || die "smoke: unreachable-status fence was not loud about its reason: ${out}"
+    grep -q "refusing success terminal" <<<"${out}" \
+        || die "smoke: unreachable-status fenced exit must refuse success terminal: ${out}"
+    [[ -e "${tmp}/ctdb-sup-nostatus/fenced" ]] \
+        || die "smoke: unreadable-status smbd death must set the fence flag"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${supbin}/ctdb"
+    chmod 0755 "${supbin}/ctdb"
+    mkdir -p "${tmp}/ctdb-sup-empty"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-empty" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-empty/fenced" \
+        supervise_smbd_exit "${_dead_smbd}" 0 2>&1)" \
+        && die "smoke: supervisor backstop passed an empty-status smbd death with rc 0"
+    grep -q "status unreadable" <<<"${out}" \
+        || die "smoke: empty-status fence was not loud about its reason: ${out}"
+    [[ -e "${tmp}/ctdb-sup-empty/fenced" ]] \
+        || die "smoke: empty-status smbd death must set the fence flag"
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\npnn:0 10.89.200.20 OK (THIS NODE)\\npnn:1 10.89.200.21 OK\\nSize:2\\nRecovery mode:RECOVERY\\n"\n' >"${supbin}/ctdb"
+    chmod 0755 "${supbin}/ctdb"
+    mkdir -p "${tmp}/ctdb-sup-recovery"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-recovery" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-recovery/fenced" \
+        supervise_smbd_exit "${_dead_smbd}" 0 2>&1)" \
+        && die "smoke: supervisor backstop passed a RECOVERY-mode smbd death with rc 0"
+    grep -q "still merging" <<<"${out}" \
+        || die "smoke: RECOVERY-mode fence was not loud about its reason: ${out}"
+    grep -q "refusing success terminal" <<<"${out}" \
+        || die "smoke: RECOVERY-mode fenced exit must refuse success terminal: ${out}"
+    [[ -e "${tmp}/ctdb-sup-recovery/fenced" ]] \
+        || die "smoke: RECOVERY-mode smbd death must set the fence flag"
+    kill -0 "${_prod_smbd}" 2>/dev/null \
+        || die "smoke: finding-5 fence cells signalled the smoke's own production smbd"
     # Switch overlap suppresses the UNHEALTHY fence (the join may read
     # UNHEALTHY while settling): no flag, rc propagates.
     printf '#!/usr/bin/env bash\nexit 0\n' >"${supbin}/pgrep"
@@ -1785,12 +1854,29 @@ PKILL_EOF
     # write, so fence_local_samba_writes must die instead of fencing
     # silently (fail-before: the old `|| true` swallowed it).
     mkdir -p "${tmp}/ctdb-sup-nodir/fenced"
+    # Eleventh-review finding 1: the loud exit must still leave the
+    # writers stopped, so run a sync-loop writer under the failing fence.
+    sleep 60 &
+    _4i_sync=$!
+    printf '%s\n' "${_4i_sync}" >"${tmp}/ctdb-sup-nodir/sync-loop.pid"
     out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-nodir" \
         CTDB_FENCE_FLAG="${tmp}/ctdb-sup-nodir/fenced" \
         fence_local_samba_writes 2>&1)" \
         && die "smoke: fence passed with an unwritable flag path"
     grep -q "cannot write the fence flag" <<<"${out}" \
         || die "smoke: unwritable-flag fence failure was not loud: ${out}"
+    _4i_dead=0
+    for _try in $(seq 1 40); do
+        if [[ ! -e "/proc/${_4i_sync}" ]] \
+            || [[ "$(awk '{print $3}' "/proc/${_4i_sync}/stat" 2>/dev/null || true)" == "Z" ]]; then
+            _4i_dead=1
+            break
+        fi
+        sleep 0.1
+    done
+    [[ "${_4i_dead}" == "1" ]] \
+        || die "smoke: unwritable-flag fence died loud but left the sync writer running"
+    wait "${_4i_sync}" 2>/dev/null || true
     # 5) Switch-overlap marker suppresses the fence only while fresh AND
     # bound to this generation: missing/stale/unrelated markers fence as
     # before, so a crashed switch cannot suppress fencing forever or for

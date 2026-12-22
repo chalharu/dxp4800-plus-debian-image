@@ -1,14 +1,14 @@
 # Base-image pin for the Samba AD DC app image.
 #
-# The DC tracks the newest stable Samba (4.25.3), which Debian trixie
+# The DC tracks the newest stable Samba (4.25.4), which Debian trixie
 # (the OS image's base, and every other tool image's base) does not carry
 # -- trixie has 4.22.11. Debian forky (the next release, currently
-# testing) packages exactly 4.25.3 with its dependencies and security
+# testing) packages exactly 4.25.4 with its dependencies and security
 # migration, so this ONE app image builds on forky-slim; the OS image and
 # the other tool images stay on trixie (base.pin).
 #
 # The Samba version is additionally pinned in the Containerfile
-# (`samba=2:4.25.3+dfsg-1`): a forky point-release bump fails the build
+# (`samba=2:4.25.4+dfsg-1`): a forky point-release bump fails the build
 # until this pin is reviewed and raised, never floats silently.
 # debian:forky-slim manifest list digest resolved 2026-12-14 (tag built
 # 2026-11-23).

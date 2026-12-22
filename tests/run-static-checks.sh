@@ -3140,6 +3140,11 @@ check_grep .github/workflows/ci.yml 'QUADLET_DEB_SHA256' "CI pins and checksum-v
 check_grep tools/tool-images/dxp4800-samba.sh '/etc/samba/keytab/nas.keytab' "samba consumes the production keytab path (KDC /keytab/nas.keytab via shared dir)"
 check_grep tools/tool-images/dxp4800-samba.app.yaml '/etc/samba/keytab:ro' "samba mounts the shared keytab dir read-only"
 check_grep .github/workflows/app-images.yml 'ignore-unfixed' "app vuln gate blocks fixable HIGH/CRITICAL"
+check_grep tools/build-tool-images.sh 'load-back image ID mismatch for' "eleventh-review finding 8 load-back fails loud on a torn/foreign/swapped tarball (save-path negative)"
+check_grep tools/build-tool-images.sh 'load-back USER metadata lost for' "eleventh-review finding 8 load-back fails loud on lost USER metadata"
+check_grep tools/build-tool-images.sh 'load-back entrypoint/cmd metadata lost for' "eleventh-review finding 8 load-back fails loud on lost entrypoint metadata"
+check_grep tools/build-tool-images.sh 'declaration promises' "eleventh-review finding 8 reloaded USER must match the declaration"
+check_grep .github/workflows/app-images.yml 'PR and main run the same shape' "eleventh-review finding 8 PR and main run the same load-back shape (roundtrip unconditional)"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop"
 check_grep .github/workflows/ci.yml 'qemu-gitops' "publish waits for the GitOps loop"
 if grep -q 'tool-images:' .github/workflows/ci.yml; then
@@ -4195,6 +4200,8 @@ check_grep tools/tool-images/dxp4800-samba.sh 'Never sort/reorder' "eighth-revie
 check_grep tools/tool-images/dxp4800-samba.sh 'keeps its PNN slot' "eighth-review finding 1 rollback-retry order fixture present"
 check_grep tools/tool-images/samba-converge-switch.sh 'rollback then retry with a different IP' "eighth-review finding 1 rollback-retry E2E present"
 check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'ctdb_peers_retry_keeps_middle_tombstone_in_place' "eighth-review finding 1 retry-merge order unit test present"
+check_grep rust/dxp4800-site/src/lifecycle/switch/mod.rs 'errors\.push\(format!\("rollback pre-restart peer tombstone skipped[^"]*: no matching plan' "eleventh-review finding 8 plan-missing tombstone skip is loud (errors, never silent)"
+check_grep rust/dxp4800-site/src/lifecycle/switch/mod.rs 'errors\.push\(format!\("rollback pre-restart peer tombstone skipped[^"]*: no container IP recorded' "eleventh-review finding 8 IP-empty tombstone skip is loud (errors, never silent)"
 check_grep tools/tool-images/dxp4800-samba.sh 'parameter-name "lock directory"' "ninth-review finding 1 lock dir asserted by testparm effective value"
 check_grep tools/tool-images/dxp4800-samba.sh 'parameter-name "ncalrpc dir"' "ninth-review finding 1 ncalrpc dir asserted by testparm effective value"
 check_grep tools/tool-images/dxp4800-samba.sh 'parameter-name "cache directory"' "ninth-review finding 1 cache dir asserted by testparm effective value"
@@ -4229,6 +4236,8 @@ pnn:0 ${_F1G2} OK (THIS NODE)
 Size:1
 Recovery mode:NORMAL
 The cluster is healthy"
+_F1SINGLEMAP='dbid:0x12345678 name:locking.tdb path:/var/lib/ctdb/locking.tdb.0
+dbid:0x9abcdef0 name:brlock.tdb path:/var/lib/ctdb/brlock.tdb.0'
 _F1SPLIT="Number of nodes:2
 pnn:0 ${_F1G2} OK (THIS NODE)
 pnn:1 ${_F1G3} DISCONNECTED
@@ -4295,6 +4304,31 @@ if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/triple.log" "${_F1G2}
     bad "tenth-review finding 1 proof must fail on a resurrected third live node"
 else
     ok "tenth-review finding 1 proof fails on a resurrected third live node"
+fi
+# Eleventh-review finding 4: status and map sections bundle PER CONTAINER.
+# Newcomer cA shows the joined status but serves a non-agreeing
+# (singleton) map while newcomer cB shows a singleton status but serves
+# the agreeing map: pooling either side across containers would pass,
+# bundling must fail. (Fail-before: the pooled proof passed this.)
+printf '=== sample 1 2026-12-22T00:00:00Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- survivor c1 getdbmap:\n%s\n--- newcomer cA nodes:\n%s\n%s\n--- newcomer cA ctdb status:\n%s\n--- newcomer cA getdbmap:\n%s\n--- newcomer cB nodes:\n%s\n%s\n--- newcomer cB ctdb status:\n%s\n--- newcomer cB getdbmap:\n%s\n' \
+    "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "${_F1JOINED}" "${_F1MAP}" \
+    "${_F1G2}" "${_F1G3}" "${_F1JOINED}" "${_F1SINGLEMAP}" \
+    "${_F1G2}" "${_F1G3}" "${_F1SINGLE}" "${_F1MAP}" > "${F1D}/mixed.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/mixed.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "eleventh-review finding 4 proof must fail when joined status and agreeing map come from different containers"
+else
+    ok "eleventh-review finding 4 proof fails when joined status and agreeing map come from different containers"
+fi
+# Eleventh-review finding 4: required DB names match exactly on the
+# `name:` field — unlocking.tdb must not satisfy locking.tdb.
+# (Fail-before: the substring match passed this.)
+_F1SUBMAP='dbid:0x12345678 name:unlocking.tdb path:/var/lib/ctdb/unlocking.tdb.0
+dbid:0x9abcdef0 name:brlock.tdb path:/var/lib/ctdb/brlock.tdb.0'
+_f1mk "${F1D}/substr.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1SUBMAP}"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/substr.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "eleventh-review finding 4 proof must fail when a required DB name only matches as a substring"
+else
+    ok "eleventh-review finding 4 proof fails when a required DB name only matches as a substring"
 fi
 rm -rf "${F1D}"
 check_grep tools/tool-images/dxp4800-samba.sh 'timeout --foreground' "eighth-review finding 2 writer timeouts keep the loop group (fence reaches children)"

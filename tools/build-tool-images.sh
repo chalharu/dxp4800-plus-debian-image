@@ -1175,16 +1175,51 @@ for job in ${JOBS}; do
 done
 
 if [[ "${ROUNDTRIP}" -eq 1 ]]; then
-    # Prove the published artifact: drop the built images, reload from the
-    # tarballs exactly as the site loader does, smoke the reloaded images.
-    echo "==> roundtrip: reload every tarball and re-smoke"
+    # Load-back proof: the PR and main run the same shape — the full
+    # smoke/E2E ran on the built images above, then the images are
+    # deleted and reloaded from the tarballs exactly as the site loader
+    # does. The reloaded image must be the same image (ID equality —
+    # a corrupt, truncated, or swapped tarball changes it), must keep
+    # its metadata (USER and entrypoint equal pre-rmi values — lost
+    # metadata breaks the contract silently), and must pass the minimal
+    # start probe. Any defect fails loudly here, never in production.
+    echo "==> roundtrip: delete built images, reload every tarball, re-prove identity + metadata + minimal start"
     for job in ${JOBS}; do
-        "${BUILDER}" rmi "localhost/dxp4800-${job}:1" >/dev/null
+        img="localhost/dxp4800-${job}:1"
+        id_var="BUILT_ID_${job//-/_}"
+        user_var="BUILT_USER_${job//-/_}"
+        entry_var="BUILT_ENTRY_${job//-/_}"
+        # shellcheck disable=SC2034
+        printf -v "${id_var}" '%s' "$("${BUILDER}" image inspect "${img}" --format '{{.Id}}')"
+        # shellcheck disable=SC2034
+        printf -v "${user_var}" '%s' "$("${BUILDER}" image inspect "${img}" --format '{{.Config.User}}')"
+        # shellcheck disable=SC2034
+        printf -v "${entry_var}" '%s' "$("${BUILDER}" image inspect "${img}" --format '{{join .Config.Entrypoint \" \"}}|{{join .Config.Cmd \" \"}}')"
+        "${BUILDER}" rmi "${img}" >/dev/null
     done
     for job in ${JOBS}; do
+        img="localhost/dxp4800-${job}:1"
+        id_var="BUILT_ID_${job//-/_}"
+        user_var="BUILT_USER_${job//-/_}"
+        entry_var="BUILT_ENTRY_${job//-/_}"
         tarball="${OUTPUT_DIR}/dxp4800-tool-${job}_${VERSION}.tar.gz"
-        "${BUILDER}" load -i "${tarball}"
-        smoke_probe "${job}" "localhost/dxp4800-${job}:1"
+        [[ -s "${tarball}" ]] || { echo "error: load-back tarball missing or empty: ${tarball} (broken save path)" >&2; exit 1; }
+        "${BUILDER}" load -i "${tarball}" \
+            || { echo "error: load-back failed for ${tarball} (corrupt or truncated tarball)" >&2; exit 1; }
+        got_id="$("${BUILDER}" image inspect "${img}" --format '{{.Id}}')"
+        [[ -n "${got_id}" && "${got_id}" == "${!id_var}" ]] \
+            || { echo "error: load-back image ID mismatch for ${job} (want ${!id_var}, got ${got_id}): tarball is torn, foreign, or swapped" >&2; exit 1; }
+        got_user="$("${BUILDER}" image inspect "${img}" --format '{{.Config.User}}')"
+        [[ "${got_user}" == "${!user_var}" ]] \
+            || { echo "error: load-back USER metadata lost for ${job} (want '${!user_var}', got '${got_user}')" >&2; exit 1; }
+        decl_user="$(grep -E '^user: ' "${IMG_DIR}/dxp4800-${job}.app.yaml" | awk '{print $2}')"
+        [[ -n "${decl_user}" && "${got_user}" == "${decl_user}" ]] \
+            || { echo "error: reloaded ${job} runs as '${got_user}', declaration promises '${decl_user}'" >&2; exit 1; }
+        got_entry="$("${BUILDER}" image inspect "${img}" --format '{{join .Config.Entrypoint \" \"}}|{{join .Config.Cmd \" \"}}')"
+        [[ "${got_entry}" == "${!entry_var}" ]] \
+            || { echo "error: load-back entrypoint/cmd metadata lost for ${job} (want '${!entry_var}', got '${got_entry}')" >&2; exit 1; }
+        echo "load-back identity OK: ${job} (${got_id}, USER ${got_user})"
+        smoke_probe "${job}" "${img}"
     done
 fi
 

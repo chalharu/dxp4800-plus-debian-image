@@ -119,6 +119,25 @@ jobs:
               || { echo "error: declaration promises a probe but image has none" >&2; exit 1; }
           fi
           echo "healthcheck OK: ${DHEALTH}"
+      - name: Restore cargo cache (converge build)
+        if: matrix.app == 'samba' && env.SKIP_APP != '1'
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-app-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-app-${{ runner.os }}-
+      - name: Restore apt package cache (podman/nftables install)
+        if: env.SKIP_APP != '1'
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/apt-archives
+          key: app-apt-debs-${{ runner.os }}-v1
+          restore-keys: |
+            app-apt-debs-${{ runner.os }}-
       - name: Build converge binary for the Samba converge-path switch smoke
         if: matrix.app == 'samba' && env.SKIP_APP != '1'
         run: |
@@ -130,25 +149,20 @@ jobs:
         if: env.SKIP_APP != '1'
         run: |
           set -euo pipefail
+          mkdir -p "${HOME}/.cache/apt-archives"
           command -v podman >/dev/null \
-            || { sudo apt-get update; sudo apt-get install -y podman; }
+            || { sudo apt-get update; sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" install -y podman; }
           command -v nft >/dev/null \
-            || { sudo apt-get update; sudo apt-get install -y nftables; }
-          # PR runs prove build + single smoke + scan: the roundtrip
-          # re-smoke doubles the E2E wall time for tarballs that PRs never
-          # publish (all push steps are skipped on pull_request), while
-          # main/dispatch keep the full roundtrip so the published bytes
-          # stay byte-proven. Operator-approved CI speedup (2026-12-22):
-          # no test is deleted, the full E2E still runs once per PR.
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
-              --only "${{ matrix.app }}" \
-              --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}"
-          else
-            sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
-              --only "${{ matrix.app }}" \
-              --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
-          fi
+            || { sudo apt-get update; sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" install -y nftables; }
+          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives" 2>/dev/null || true
+          # PR and main run the same shape: full smoke/E2E on the built
+          # image, then save, delete, and load back from the tarball with
+          # identity (image ID), metadata (USER/entrypoint), and minimal
+          # start re-proven. PRs never publish (push steps stay skipped on
+          # pull_request) but prove the same save path main publishes.
+          sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+            --only "${{ matrix.app }}" \
+            --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
           sudo chown -R "$(id -u):$(id -g)" "out-${{ matrix.app }}/"
           ls -l "out-${{ matrix.app }}/"
       - name: Install trivy (image vulnerability scan, checksum-verified)

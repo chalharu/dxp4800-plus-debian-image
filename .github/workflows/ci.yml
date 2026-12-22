@@ -1811,6 +1811,20 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Restore cargo cache (converge build)
+        # Same release-safety rule as the build job: tag builds never read
+        # a cache another ref could have written.
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-qemu-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-qemu-${{ runner.os }}-
       - name: Build Rust host converge binary
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
@@ -1901,6 +1915,20 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Restore cargo cache (converge build)
+        # Same release-safety rule as the build job: tag builds never read
+        # a cache another ref could have written.
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-qemu-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-qemu-${{ runner.os }}-
       - name: Build Rust host converge binary
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
@@ -1987,6 +2015,20 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Restore cargo cache (converge build)
+        # Same release-safety rule as the build job: tag builds never read
+        # a cache another ref could have written.
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-qemu-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-qemu-${{ runner.os }}-
       - name: Build Rust host converge binary
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
@@ -2072,6 +2114,20 @@ jobs:
             exit 1
           }
           echo "KVM ready: $(ls -la /dev/kvm)"
+      - name: Restore cargo cache (converge build)
+        # Same release-safety rule as the build job: tag builds never read
+        # a cache another ref could have written.
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-qemu-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-qemu-${{ runner.os }}-
       - name: Build Rust host converge binary
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
