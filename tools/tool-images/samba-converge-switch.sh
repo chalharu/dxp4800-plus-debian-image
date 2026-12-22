@@ -1492,6 +1492,11 @@ _known_cnames="${old_ldap_c} ${old_heimdal_c} ${old_samba_c} ${new_ldap_c} ${new
       done; } >>"${WORK}/pnn-overlap-gen3.log" 2>&1 || true
     sleep 2
   done ) & _pnn_pid=$!
+# Deterministic join-bundle capture alongside the blind sampler: the
+# both-OK window after join is only tens of seconds and the sampler can
+# miss it by luck (proof failed with zero proving samples despite a
+# healthy switch). The watcher waits for the moment instead of racing it.
+capture_join_bundle gen3join "${new_samba_c}" "${new_samba_ip}" "${GEN3_SAMBA_IP}"
 log "converge generation 3 (second consecutive LDAP+Heimdal+Samba switch)"
 if ! run_converge gen3; then
     kill "${_pnn_pid}" 2>/dev/null || true
@@ -1501,6 +1506,7 @@ if ! run_converge gen3; then
 fi
 kill "${_pnn_pid}" 2>/dev/null || true
 wait "${_pnn_pid}" 2>/dev/null || true
+smbd_killer_stop gen3join
 REC3="$(latest_receipt 'converge-*Z-[0-9]*.json')"
 [[ -n "${REC3}" ]] || die "second switch converge wrote no success receipt"
 python3 - "${REC3}" "${WORK}/state/last-converge-degraded.json" <<'PY' || die "second switch receipt did not prove direct-probe -> commit -> entry-probe transitions"
@@ -1634,8 +1640,12 @@ PY
 # joined cluster on BOTH sides (Size=2, Recovery NORMAL, both nodes OK)
 # bundled with agreeing clustered dbmaps carrying the lock DBs.
 # Implemented in prove_ctdb_overlap.py so the same file runs in CI and
-# in the static-check negative fixtures.
-python3 "${_contract_dir}/prove_ctdb_overlap.py" "${WORK}/pnn-overlap-gen3.log" "${new_samba_ip}" "${GEN3_SAMBA_IP}" \
+# in the static-check negative fixtures. The proof consumes the blind
+# sampler log plus the deterministic capture (watcher waits for the
+# both-OK moment instead of racing the tens-of-seconds window).
+cat "${WORK}/pnn-overlap-gen3.log" "${WORK}/capture-gen3join.log" >"${WORK}/pnn-proof-gen3.log" 2>/dev/null \
+    || die "cannot assemble join-proof input"
+python3 "${_contract_dir}/prove_ctdb_overlap.py" "${WORK}/pnn-proof-gen3.log" "${new_samba_ip}" "${GEN3_SAMBA_IP}" \
     || die "clustered join proof failed"
 log "waiting for gen3 CTDB generation to converge to healthy single-node after gen2 stop"
 wait_new_ctdb_healthy "${gen3_samba_c}" "${GEN3_SAMBA_IP}"
@@ -2204,6 +2214,53 @@ smbd_kill_after_solo_healthy() { # $1 tag, $2 newcomer IP (tenth-review finding 
     ) &
     printf -v "_KILLER_PID_${tag}" '%s' "$!"
     log "killer ${tag}: watching for newcomer ${new_ip} to answer healthy alone"
+}
+capture_join_bundle() { # $1 tag, $2 survivor container, $3 survivor IP, $4 newcomer IP
+    # Deterministic join-bundle capture (race-free, unlike the cadence
+    # sampler): polls the newcomer status until it shows the joined
+    # both-OK view, then captures a full same-sample bundle (both sides'
+    # status + getdbmap, shared peers, both nodes files) that the
+    # tenth-review finding 1 proof consumes unchanged. The blind sampler
+    # can miss the tens-of-seconds both-OK window after join entirely;
+    # this watcher waits for the moment instead of racing it. Up to two
+    # bundles, then exits; on timeout it leaves a best-effort note and
+    # the proof fails loudly on the file as usual.
+    local tag="$1" surv_c="$2" surv_ip="$3" new_ip="$4"
+    local clog="${WORK}/capture-${tag}.log"
+    : >"${clog}" || die "capture ${tag}: cannot reset log"
+    (
+    _captured=0
+    for _ctry in $(seq 1 300); do
+        for _kc in $("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true); do
+            [[ "${_kc}" == "${surv_c}" ]] && continue
+            case " ${_known_cnames} " in *" ${_kc} "*) continue ;; esac
+            case "${_kc}" in *samba*) ;; *) continue ;; esac
+            _cst="$("${REAL_PODMAN}" exec "${_kc}" timeout -k 5 15 ctdb status 2>&1 || true)"
+            if grep -qF "${surv_ip}" <<<"${_cst}" && grep -qF "${new_ip}" <<<"${_cst}" \
+                && grep -q "Size:2" <<<"${_cst}" && grep -q "Recovery mode:NORMAL" <<<"${_cst}" \
+                && [[ "$(grep -c ' OK' <<<"${_cst}")" -ge 2 ]] \
+                && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_cst}"; then
+                {
+                    echo "=== sample captured-${tag}-${_captured} $(date -u +%FT%TZ)";
+                    echo "--- shared peers:"; cat /mnt/tank/appdata/samba/ctdb/peers 2>&1 || true;
+                    echo "--- survivor ${surv_c} nodes:"; "${REAL_PODMAN}" exec "${surv_c}" cat /etc/ctdb/nodes 2>&1 || true;
+                    echo "--- survivor ${surv_c} ctdb status:"; "${REAL_PODMAN}" exec "${surv_c}" ctdb status 2>&1 || true;
+                    echo "--- survivor ${surv_c} getdbmap:"; "${REAL_PODMAN}" exec "${surv_c}" ctdb getdbmap 2>&1 || true;
+                    echo "--- newcomer ${_kc} nodes:"; "${REAL_PODMAN}" exec "${_kc}" cat /etc/ctdb/nodes 2>&1 || true;
+                    echo "--- newcomer ${_kc} ctdb status:"; "${REAL_PODMAN}" exec "${_kc}" ctdb status 2>&1 || true;
+                    echo "--- newcomer ${_kc} getdbmap:"; "${REAL_PODMAN}" exec "${_kc}" ctdb getdbmap 2>&1 || true;
+                } >>"${clog}" 2>&1
+                _captured=$((_captured + 1))
+                if [[ "${_captured}" -ge 2 ]]; then exit 0; fi
+            fi
+        done
+        sleep 1
+    done
+    echo "capture ${tag}: newcomer ${new_ip} never showed a joined both-OK status within 300 polls; best-effort only" >>"${clog}" 2>&1
+    exit 0
+    ) &
+    printf -v "_KILLER_PID_${tag}" '%s' "$!"
+    log "capture ${tag}: watching for newcomer ${new_ip} to join survivor ${surv_ip} (deterministic bundle, race-free)"
 }
 smbd_killer_stop() { # $1 tag
     local tag="$1"
