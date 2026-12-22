@@ -3119,6 +3119,8 @@ grep -q "killer cellD1: newcomer solo-healthy" "${WORK}/killer-cellD1.log" \
 [[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${_D1_PEERS_BEFORE}
 # ${GEN9_SAMBA_IP}" ]] \
     || die "D1 rollback did not tombstone the failed gen9 newcomer in place (peers: [$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)])"
+log "waiting for rolled-back gen8 CTDB to converge after the fenced restart"
+wait_new_ctdb_healthy "${gen8_samba_c}" "${GEN8_SAMBA_IP}"
 "${REAL_PODMAN}" exec "${gen8_samba_c}" ctdb status >/dev/null 2>&1 \
     || die "D1 rolled-back gen8 CTDB is not answering after the fenced restart"
 [[ ! -e "${_D1_FLAG}" ]] || die "D1 fence flag still present after the rollback restart"
