@@ -1603,7 +1603,15 @@ PKILL_EOF
     mkdir -p "${gatebin}"
     printf '#!/usr/bin/env bash\nexit 1\n' >"${gatebin}/pgrep"
     printf '#!/usr/bin/env bash\nexit 0\n' >"${gatebin}/ctdb"
-    chmod 0755 "${gatebin}/pgrep" "${gatebin}/ctdb"
+    # Fixture-clock fast-forward: the gate's 60-iteration patience loop
+    # (production B1-restart tolerance, default unchanged) would burn 60s
+    # of wall time in every refusal test below (4d/4f/4g) and blow the
+    # smoke's 300s harness budget (exit 143). The loop still runs all 60
+    # iterations against the fake status — only the wall clock is
+    # collapsed — so the refusal verdict, loudness, and flag-kept
+    # assertions below prove the same path.
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${gatebin}/sleep"
+    chmod 0755 "${gatebin}/pgrep" "${gatebin}/ctdb" "${gatebin}/sleep"
     out="$(PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-missing" \
         require_ctdb_lock_for_first_sync 2>&1)" \
         && die "smoke: startup gate passed without ctdbd"
