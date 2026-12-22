@@ -610,7 +610,13 @@ pub fn start_enabled_apps(
                     "site-converge: ctdb join gate for app {name} skipped (single-node peers: no old generation to join)"
                 );
             }
+            if peers.len() >= 2 && old_down.contains(name) {
+                eprintln!(
+                    "site-converge: ctdb join gate for app {name} skipped (same-IP sequential replacement: old unit verified down, no old cluster to settle; newcomer boots fresh)"
+                );
+            }
             if peers.len() >= 2
+                && !old_down.contains(name)
                 && let Some(old_unit) = old_units.get(name)
                 && let Err(e) =
                     wait_old_ctdb_settled(podman, name, &old_unit.container, &peers[0], peers.len())
@@ -776,6 +782,7 @@ pub fn start_enabled_apps(
                 .and_then(Value::as_str)
                 == Some("ctdb")
                 && !kind.is_empty()
+                && !old_down.contains(name)
                 && let Some(old_unit) = old_units.get(name)
                 && let Some(old_ip) = old_unit.container_ip.clone()
                 && let Some(new_spec) = new_specs.get(name)
