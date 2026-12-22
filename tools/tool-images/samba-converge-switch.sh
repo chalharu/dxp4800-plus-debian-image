@@ -2860,8 +2860,13 @@ self="$1"
 # helper would serialize the cluster lock behind a dead cluster.
 # (Patterns are full-command anchored so the starter shell itself, whose
 # cmdline is just `sh -s`, can never match.)
-old_pids="$(pgrep -x ctdbd 2>/dev/null; pgrep -x ctdb-eventd 2>/dev/null; pgrep -x ctdb-recoverd 2>/dev/null; pgrep -f 'ctdb_mutex_fcntl_helper /tmp/b2/cluster\.lock' 2>/dev/null || true)"
+# NB: every pgrep carries its own `|| true`: under `set -e` a bare
+# failing pgrep inside this command substitution would abort the shell
+# silently (its stderr is /dev/null), which is exactly the silent
+# re-setup death seen when a family member is already absent.
+old_pids="$(pgrep -x ctdbd 2>/dev/null || true; pgrep -x ctdb-eventd 2>/dev/null || true; pgrep -x ctdb-recoverd 2>/dev/null || true; pgrep -f 'ctdb_mutex_fcntl_helper /tmp/b2/cluster\.lock' 2>/dev/null || true)"
 [ -n "${old_pids}" ] || { echo "no ctdbd was running for the negative phase"; exit 1; }
+echo "B2 re-setup: old family PIDs [${old_pids}]"
 kill_family() {
     pkill -"${1}" -x ctdbd 2>/dev/null || true
     pkill -"${1}" -x ctdb-eventd 2>/dev/null || true
@@ -2869,6 +2874,7 @@ kill_family() {
     pkill -"${1}" -f 'ctdb_mutex_fcntl_helper /tmp/b2/cluster\.lock' 2>/dev/null || true
 }
 kill_family TERM
+echo "B2 re-setup: TERM sent, waiting for old PIDs to die or zombify"
 still=0
 killed9=0
 for _w in $(seq 1 30); do
@@ -2889,6 +2895,7 @@ for _w in $(seq 1 30); do
     sleep 1
 done
 [ "${still}" = "0" ] || { echo "old ctdb family would not die:"; pgrep -af '[c]tdb' 2>&1 || true; exit 1; }
+echo "B2 re-setup: old family gone, starting single-node replacement"
 # Fresh single-node cluster: drop the 2-node-era database state. The old
 # daemon served [self, dead-peer]; restarting the replacement on those
 # TDBs leaves it silent after "Starting CTDBD" with no listener (observed:
@@ -2906,6 +2913,7 @@ for _w in $(seq 1 30); do
     sleep 1
 done
 test -S /var/run/ctdb/ctdbd.socket || { echo "ctdbd socket never reappeared:"; cat /tmp/b2/ctdbd2.log /tmp/b2/ctdb.log 2>/dev/null || true; exit 1; }
+echo "B2 re-setup: replacement socket up"
 EOSH
 _B2_HEALTHY=0
 _B2_HLAST=""
