@@ -1474,6 +1474,11 @@ _known_cnames="${old_ldap_c} ${old_heimdal_c} ${old_samba_c} ${new_ldap_c} ${new
       # shellcheck disable=SC2086 # intentional word-splitting over ps names
       for _c in ${_psnames}; do
         case " ${_known_cnames} " in *" ${_c} "*) continue ;; esac
+        # The F1 proofs only ever read the samba newcomer: sampling the
+        # LDAP/Heimdal newcomers triples the per-sample podman exec cost
+        # (nodes+status+getdbmap each) and the both-OK window after join
+        # is only tens of seconds — a slow sampler misses it by luck.
+        case "${_c}" in *samba*) ;; *) continue ;; esac
         echo "--- newcomer ${_c} nodes:"; "${REAL_PODMAN}" exec "${_c}" cat /etc/ctdb/nodes 2>&1 || true;
         echo "--- newcomer ${_c} ctdb status:"; "${REAL_PODMAN}" exec "${_c}" ctdb status 2>&1 || true;
         echo "--- newcomer ${_c} getdbmap:"; "${REAL_PODMAN}" exec "${_c}" ctdb getdbmap 2>&1 || true;
