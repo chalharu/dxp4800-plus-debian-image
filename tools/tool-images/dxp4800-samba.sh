@@ -1406,6 +1406,7 @@ smoke_ctdb_contract_checks() { # $1 = tmp dir
     # killer would appear here with its arguments; a clean trace ending in
     # SIGTERM proves the killer is outside the container.
     set -x
+    # DIAGNOSTIC-TRACE-ON (moved): kept on through the gate tests below.
     # 1) PNN order: peers file order first (never sorted), then configured,
     # then self, deduplicated while preserving first occurrence.
     base="${tmp}/ctdb-order"
@@ -1536,8 +1537,6 @@ CTDB_EOF
         || { cat "${tmp}/ctdb-partial.out" >&2; die "smoke: partial live set failed for the wrong reason"; }
 
     # 4) Fence stops the periodic passdb sync loop and sets the fence flag.
-    # DIAGNOSTIC: end of the exit-143 trace window (sections 1-3 done).
-    set +x
     fakebin="${tmp}/fake-fence-bin"
     mkdir -p "${fakebin}" "${tmp}/ctdb-fence"
     cat >"${fakebin}/pkill" <<PKILL_EOF
@@ -1696,6 +1695,8 @@ PKILL_EOF
     # cluster outside a switch overlap), preserves a healthy smbd death
     # without fencing (abort/rollback path), and never reports success
     # after fencing even when smbd itself exited 0.
+    # DIAGNOSTIC-TRACE-OFF: gate-test trace window ends here.
+    set +x
     supbin="${tmp}/fake-sup-bin"
     mkdir -p "${supbin}"
     printf '#!/usr/bin/env bash\nexit 0\n' >"${supbin}/pgrep"
