@@ -2851,9 +2851,24 @@ self="$1"
 # new daemon started over it exits on the port conflict while pgrep
 # keeps matching the dying old process: every later `ctdb status`
 # then fails with connect-refused).
-old_pids="$(pgrep -x ctdbd 2>/dev/null || true)"
+# Kill the WHOLE old daemon family, not just the main process. The old
+# ctdbd spawns ctdb-eventd (holds /run/samba/ctdb/eventd.socket),
+# ctdb-recoverd, and ctdb_mutex_fcntl_helper (holds the cluster lock file);
+# they are reparented to the container's sleep PID 1 and survive the main
+# daemon. A replacement started over the live old eventd dies with
+# "Failed to initialize event daemon" (observed), and the surviving lock
+# helper would serialize the cluster lock behind a dead cluster.
+# (Patterns are full-command anchored so the starter shell itself, whose
+# cmdline is just `sh -s`, can never match.)
+old_pids="$(pgrep -x ctdbd 2>/dev/null; pgrep -x ctdb-eventd 2>/dev/null; pgrep -x ctdb-recoverd 2>/dev/null; pgrep -f 'ctdb_mutex_fcntl_helper /tmp/b2/cluster\.lock' 2>/dev/null || true)"
 [ -n "${old_pids}" ] || { echo "no ctdbd was running for the negative phase"; exit 1; }
-pkill -x ctdbd || true
+kill_family() {
+    pkill -"${1}" -x ctdbd 2>/dev/null || true
+    pkill -"${1}" -x ctdb-eventd 2>/dev/null || true
+    pkill -"${1}" -x ctdb-recoverd 2>/dev/null || true
+    pkill -"${1}" -f 'ctdb_mutex_fcntl_helper /tmp/b2/cluster\.lock' 2>/dev/null || true
+}
+kill_family TERM
 still=0
 killed9=0
 for _w in $(seq 1 30); do
@@ -2867,13 +2882,13 @@ for _w in $(seq 1 30); do
     done
     [ "${still}" = "0" ] && break
     if [ "${_w}" = "15" ] && [ "${killed9}" = "0" ]; then
-        # Still really alive after 15s of SIGTERM: force it.
-        pkill -9 -x ctdbd || true
+        # Still really alive after 15s of SIGTERM: force the whole family.
+        kill_family KILL
         killed9=1
     fi
     sleep 1
 done
-[ "${still}" = "0" ] || { echo "old ctdbd would not die:"; pgrep -ax ctdbd 2>&1 || true; exit 1; }
+[ "${still}" = "0" ] || { echo "old ctdb family would not die:"; pgrep -af '[c]tdb' 2>&1 || true; exit 1; }
 # Fresh single-node cluster: drop the 2-node-era database state. The old
 # daemon served [self, dead-peer]; restarting the replacement on those
 # TDBs leaves it silent after "Starting CTDBD" with no listener (observed:
