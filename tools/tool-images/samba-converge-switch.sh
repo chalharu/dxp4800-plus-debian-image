@@ -2874,7 +2874,15 @@ for _w in $(seq 1 30); do
     sleep 1
 done
 [ "${still}" = "0" ] || { echo "old ctdbd would not die:"; pgrep -ax ctdbd 2>&1 || true; exit 1; }
+# Fresh single-node cluster: drop the 2-node-era database state. The old
+# daemon served [self, dead-peer]; restarting the replacement on those
+# TDBs leaves it silent after "Starting CTDBD" with no listener (observed:
+# socket file present, connect-refused, no further log lines). A new
+# single node on empty state dirs is exactly a fresh deployment, which is
+# all the positive control needs (proving the harness can observe healthy).
 rm -f /var/run/ctdb/ctdbd.socket /run/samba/ctdb/ctdbd.pid
+rm -rf /tmp/b2/persistent /tmp/b2/state /tmp/b2/volatile
+mkdir -p /tmp/b2/persistent /tmp/b2/state /tmp/b2/volatile
 printf '%s\n' "${self}" >/etc/ctdb/nodes
 setsid ctdbd </dev/null >/tmp/b2/ctdbd2.log 2>&1 &
 for _w in $(seq 1 30); do
