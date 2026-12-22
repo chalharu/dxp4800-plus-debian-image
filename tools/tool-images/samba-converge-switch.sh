@@ -2908,7 +2908,7 @@ if [[ "${_B2_HEALTHY}" != "1" ]]; then
     log "--- B2 healthy-miss diagnostics (last status) ---"
     printf '%s\n' "${_B2_HLAST}" | tail -25 || true
     log "--- B2 restarted-daemon evidence (pgrep / socket dir / daemon logs) ---"
-    "${REAL_PODMAN}" exec "${_B2C}" sh -c 'pgrep -x ctdbd >/dev/null && echo "pgrep: ctdbd present" || echo "pgrep: ctdbd gone"; ls -la /var/run/ctdb/ 2>&1; for _lf in /tmp/b2/ctdbd2.log /tmp/b2/ctdb.log; do echo "--- ${_lf}:"; tail -n 30 "${_lf}" 2>&1 || true; done' || true
+    "${REAL_PODMAN}" exec "${_B2C}" sh -c 'pgrep -x ctdbd >/dev/null && echo "pgrep: ctdbd present" || echo "pgrep: ctdbd gone"; ls -la /var/run/ctdb/ 2>&1; echo "--- ctdb process states (Z=zombie/crashed, wchan=where a live one sleeps):"; ps -eo pid,ppid,stat,wchan:25,args 2>&1 | grep -i ctdb | grep -v grep || true; echo "--- dmesg tail (segfault/oOM evidence):"; dmesg 2>&1 | tail -n 20 || true; for _lf in /tmp/b2/ctdbd2.log /tmp/b2/ctdb.log; do echo "--- ${_lf}:"; tail -n 60 "${_lf}" 2>&1 || true; done' || true
     die "single-node ctdbd never read healthy (positive control void)"
 fi
 "${REAL_PODMAN}" exec "${_B2C}" sh -c ': > /tmp/b2/gen/fenced2' \
