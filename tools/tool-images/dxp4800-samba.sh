@@ -1701,6 +1701,14 @@ PKILL_EOF
     mkdir -p "${supbin}"
     printf '#!/usr/bin/env bash\nexit 0\n' >"${supbin}/pgrep"
     chmod 0755 "${supbin}/pgrep"
+    # The supervisor fence below must never signal the smoke's own
+    # production smbd: record the live smbd pid first, stub pkill in the
+    # fixture bin (calls are logged so the test still proves the fence
+    # engaged its smbd stop), and assert liveness afterwards.
+    _prod_smbd="$(pgrep -x smbd 2>/dev/null | head -n 1)"
+    [[ -n "${_prod_smbd}" ]] || die "smoke: no production smbd to protect before the supervisor fence test"
+    printf '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >>"'"${tmp}"'/sup-pkill.log"\nexit 0\n' >"${supbin}/pkill"
+    chmod 0755 "${supbin}/pkill"
     (exit 0) &
     _dead_smbd=$!
     wait "${_dead_smbd}" 2>/dev/null || true
@@ -1718,6 +1726,10 @@ PKILL_EOF
         || die "smoke: fenced exit must refuse success terminal: ${out}"
     [[ -e "${tmp}/ctdb-sup-unhealthy/fenced" ]] \
         || die "smoke: degraded-cluster smbd death must set the fence flag"
+    grep -q -- "smbd" "${tmp}/sup-pkill.log" \
+        || die "smoke: degraded-cluster fence never attempted its smbd stop"
+    kill -0 "${_prod_smbd}" 2>/dev/null \
+        || die "smoke: supervisor fence signalled the smoke's own production smbd"
     # Healthy cluster: no fence, smbd rc propagates unchanged.
     printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\npnn:0 10.89.200.20 OK (THIS NODE)\\npnn:1 10.89.200.21 OK\\nSize:2\\nRecovery mode:NORMAL\\nThe cluster is healthy\\n"\n' >"${supbin}/ctdb"
     mkdir -p "${tmp}/ctdb-sup-healthy"
@@ -1740,6 +1752,8 @@ PKILL_EOF
         && die "smoke: supervisor backstop passed a ctdbd-gone smbd death with rc 0"
     [[ -e "${tmp}/ctdb-sup-gone/fenced" ]] \
         || die "smoke: ctdbd-gone smbd death must set the fence flag"
+    kill -0 "${_prod_smbd}" 2>/dev/null \
+        || die "smoke: ctdbd-gone fence signalled the smoke's own production smbd"
     # Switch overlap suppresses the UNHEALTHY fence (the join may read
     # UNHEALTHY while settling): no flag, rc propagates.
     printf '#!/usr/bin/env bash\nexit 0\n' >"${supbin}/pgrep"
@@ -1761,7 +1775,7 @@ PKILL_EOF
     # write, so fence_local_samba_writes must die instead of fencing
     # silently (fail-before: the old `|| true` swallowed it).
     mkdir -p "${tmp}/ctdb-sup-nodir/fenced"
-    out="$(CTDB_GEN_DIR="${tmp}/ctdb-sup-nodir" \
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-nodir" \
         CTDB_FENCE_FLAG="${tmp}/ctdb-sup-nodir/fenced" \
         fence_local_samba_writes 2>&1)" \
         && die "smoke: fence passed with an unwritable flag path"
