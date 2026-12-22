@@ -655,7 +655,9 @@ impl Drop for CandidateProductionGuard<'_> {
             // units first — owns the restore. Only a fully enumerated,
             // all-inactive set (nothing retained above) reaches the
             // restore below.
-            err("failure-path production restore skipped: candidate units may still be running (marker-write failure with active new generation); leaving production untouched, degraded, next converge recovers after stopping retained units");
+            err(
+                "failure-path production restore skipped: candidate units may still be running (marker-write failure with active new generation); leaving production untouched, degraded, next converge recovers after stopping retained units",
+            );
             return;
         }
         match std::process::Command::new(&self.paths.early_config)

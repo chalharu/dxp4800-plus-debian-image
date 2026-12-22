@@ -1,0 +1,245 @@
+//! Blue/green switch, rollback and entry-commit planning (split from lifecycle).
+
+use super::*;
+
+mod entries;
+mod peers;
+mod settle;
+mod watchdog;
+
+pub use entries::check_generation_ip_collisions;
+pub(crate) use entries::{
+    build_rollback_old_nft, close_and_apply_old_entries, close_generation_entries,
+    commit_entry_specs, effective_commit_specs, entry_specs_from, push_switch_trace, quadlet_ip,
+    stop_blocked_app,
+};
+pub(crate) use peers::{
+    clear_ctdb_switch_active, load_old_app_plan, mark_ctdb_switch_active, restore_ctdb_old_peers,
+    write_ctdb_peers_file,
+};
+pub(crate) use settle::{wait_new_ctdb_solo, wait_old_ctdb_settled};
+pub(crate) use watchdog::reset_wedged_ctdb_transport;
+
+/// Revalidate every Volume= host path in a generated quadlet immediately
+/// before the unit is started (TOCTOU: a generation-time check is stale if
+/// a path component is swapped to a symlink while the switch is running).
+pub(crate) fn revalidate_quadlet_volumes_before_start(
+    gen_dir: Option<&Path>,
+    app: &str,
+    unit: &str,
+) -> Result<(), String> {
+    let gen_root = gen_dir.ok_or_else(|| {
+        format!("app {app}: no generation directory for unit {unit} volume revalidation")
+    })?;
+    let stem = unit.strip_suffix(".service").unwrap_or(unit);
+    let path = gen_root.join("quadlets").join(format!("{stem}.container"));
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "app {app}: quadlet {} unreadable for pre-start volume revalidation: {e}",
+            path.display()
+        )
+    })?;
+    for line in text.lines() {
+        if let Some(rendered) = line.strip_prefix("Volume=") {
+            crate::quadlet_util::validate_volume_host(app, rendered.trim()).map_err(|e| {
+                format!(
+                    "app {app}: quadlet {} volume revalidation failed before start: {e}",
+                    path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Roll back a blue/green switch atomically:
+/// 1. If production DNAT was committed, restore the old table FIRST. If
+///    that restore fails, abort rollback without stopping new units or
+///    restarting old ones (never strand traffic or double-write).
+/// 2. Stop every started candidate unit. If ANY nonzero stop fails, DO NOT
+///    restart old units (that would risk two writers).
+/// 3. Restart stopped old units in dependency order and confirm each with a
+///    real ready probe (or active readback for probe-less services).
+/// 4. Restore current + last-good links (and drop staged candidate links).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rollback_switch(
+    systemctl: &str,
+    podman: &str,
+    system_persist: &Path,
+    old_gen: Option<&Path>,
+    old_last_good: Option<&Path>,
+    started: &[(String, String)],
+    dnat_committed: bool,
+    entry_dirty: bool,
+    old_nft: Option<&Path>,
+    old_restarts: &[StoppedOld],
+    order: &[String],
+    plans: &[AppPlan],
+    data: &Value,
+    old_specs: &BTreeMap<String, EntrySpec>,
+    closed_apps: &BTreeSet<String>,
+    errors: &mut Vec<String>,
+) {
+    if (dnat_committed || entry_dirty)
+        && let Err(e) = apply_old_production_nft(old_nft)
+    {
+        errors.push(format!(
+            "rollback restore old DNAT failed: {e}; aborting rollback before stopping new generation (no traffic-stranding stop/restart; candidate links retained for the running new generation and next converge recovery)"
+        ));
+        if let Err(me) = mark_rollback_incomplete(
+            system_persist,
+            started,
+            old_restarts,
+            "old DNAT restore failed; new generation left running",
+        ) {
+            errors.push(me);
+        }
+        // The new generation is deliberately left running (rollback aborted
+        // before stopping it). When production was committed to it this
+        // converge, live serves its running units: files-only close keeps
+        // replay safe while the running new generation owns live state
+        // (re-applying the old closed view would DNAT live traffic from
+        // running new units to stopped old ones). When production was
+        // never committed (entry-dirty pre-commit rollback), live still
+        // carries the stale old view with blocked entries open
+        // (tenth-review finding 6): close files AND live together, and
+        // name any remaining mismatch explicitly in the degraded reason
+        // instead of returning a files-only close.
+        if dnat_committed {
+            if let Err(ce) = close_generation_entries(old_gen, old_specs, closed_apps, data) {
+                errors.push(format!("close old generation entries failed: {ce}"));
+            }
+        } else if let Err(e) = close_and_apply_old_entries(old_gen, old_specs, closed_apps, data) {
+            errors.push(format!("close old generation entries failed: {e}"));
+        }
+        return;
+    }
+    let mut stop_failed = false;
+    for (name, unit) in started {
+        if let Err(e) = stop_unit_checked(systemctl, name, unit) {
+            errors.push(e);
+            stop_failed = true;
+        }
+    }
+    if stop_failed {
+        errors.push(
+            "rollback: new-generation stop failed; refusing to restart old generation (would create two writers); candidate links retained for still-running new generation and next converge recovery"
+                .to_string(),
+        );
+        if let Err(me) = mark_rollback_incomplete(
+            system_persist,
+            started,
+            old_restarts,
+            "new generation stop failed; new may still be running",
+        ) {
+            errors.push(me);
+        }
+    } else {
+        let mut restarts: Vec<&StoppedOld> = old_restarts.iter().collect();
+        restarts.sort_by_key(|r| {
+            order
+                .iter()
+                .position(|n| n == &r.name)
+                .unwrap_or(usize::MAX)
+        });
+        for r in restarts {
+            if let Err(e) = revalidate_quadlet_volumes_before_start(old_gen, &r.name, &r.unit) {
+                errors.push(format!(
+                    "rollback old generation app {} ({}): volume revalidation before start failed: {e}",
+                    r.name, r.unit
+                ));
+                continue;
+            }
+            if let Err(e) = run_systemctl_ok(systemctl, &["start", &r.unit]) {
+                errors.push(format!(
+                    "rollback failed to restore old generation app {} ({}): {e}",
+                    r.name, r.unit
+                ));
+                continue;
+            }
+            let _ = plans;
+            let old_plan = match load_old_app_plan(old_gen, &r.name) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(format!(
+                        "rollback old generation app {} ({}): cannot generate old-contract ready probe: {e}",
+                        r.name, r.unit
+                    ));
+                    continue;
+                }
+            };
+            let (kind, port, host_param) = probe_spec(&old_plan.contract);
+            if !kind.is_empty() {
+                let target = if probe_targets(&old_plan) {
+                    Some(entry_probe_target(data, &old_plan, host_param.as_deref()))
+                } else {
+                    r.container_ip
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                if let Some(ip) = target {
+                    if let Err(e) = probe_app_in(podman, &r.container, &old_plan, &ip, port, &kind)
+                    {
+                        errors.push(format!(
+                            "rollback old generation app {} ({} container {} at {ip}) ready probe failed: {e}",
+                            r.name, r.unit, r.container
+                        ));
+                    }
+                } else {
+                    errors.push(format!(
+                        "rollback old generation app {} ({}) has no container IP for ready probe",
+                        r.name, r.unit
+                    ));
+                }
+            } else if !unit_is_active(systemctl, &r.unit) {
+                errors.push(format!(
+                    "rollback old generation app {} ({}) is not active after start",
+                    r.name, r.unit
+                ));
+            }
+        }
+    }
+    // Always restore the old generation links unless the old DNAT restore
+    // above failed (we returned early keeping the consistent new state).
+    let old_target = old_gen.map(|p| Path::new(p.file_name().unwrap_or_default()));
+    if let Err(e) = set_named_link(system_persist, "current", old_target) {
+        errors.push(e);
+    }
+    if let Err(e) = set_named_link(system_persist, "last-good", old_last_good) {
+        errors.push(e);
+    }
+    if !stop_failed {
+        // New generation stop was confirmed: remove candidate-only quadlet
+        // links and clear any prior incomplete marker (production restore
+        // reloads consistent links from current).
+        for (_, unit) in started {
+            if let Some(stem) = unit.strip_suffix(".service") {
+                let p = PathBuf::from("/run/containers/systemd").join(format!("{stem}.container"));
+                if p.symlink_metadata().is_ok() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        if let Err(e) = clear_rollback_incomplete(system_persist) {
+            errors.push(e);
+        }
+    }
+    // Ninth-review finding 3: files and the live table must agree, but
+    // only when this converge actually touched live state. A pre-commit
+    // rollback (e.g. direct-probe failure) never ran a DNAT transaction,
+    // so files-only close preserves the no-nft-before-probe property;
+    // re-applying live there would be a gratuitous production transaction.
+    // A post-commit rollback re-applies the closed view live (the abort
+    // cell: rollback restored the stale pre-close table, and only the
+    // re-apply closes the live blocked entries so replay cannot revive
+    // them). Mirrors the (dnat_committed || entry_dirty) gate above.
+    if dnat_committed || entry_dirty {
+        if let Err(e) = close_and_apply_old_entries(old_gen, old_specs, closed_apps, data) {
+            errors.push(format!("close old generation entries failed: {e}"));
+        }
+    } else if let Err(e) = close_generation_entries(old_gen, old_specs, closed_apps, data) {
+        errors.push(format!("close old generation entries failed: {e}"));
+    }
+    let _ = order;
+}

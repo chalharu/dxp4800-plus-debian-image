@@ -18,8 +18,8 @@ import re
 import sys
 
 DBID_RE = re.compile(r"dbid:0x[0-9a-fA-F]+")
-NUMBER_RE = re.compile(r"^Number of nodes:\s*(\d+)", re.M)
-SIZE_RE = re.compile(r"^Size:\s*(\d+)", re.M)
+NUMBER_RE = re.compile(r"^Number of nodes:\s*(\d+)", re.MULTILINE)
+SIZE_RE = re.compile(r"^Size:\s*(\d+)", re.MULTILINE)
 DEGRADED_RE = re.compile(
     r"DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED"
 )
@@ -78,7 +78,8 @@ def joined_status(text, ip_a, ip_b):
 
 def main():
     log_path, gen2_ip, gen3_ip = sys.argv[1:4]
-    samples = open(log_path).read().split("=== sample ")
+    with open(log_path) as f:
+        samples = f.read().split("=== sample ")
     surv_seen, proved = 0, 0
     reasons = []
     for blk in samples:

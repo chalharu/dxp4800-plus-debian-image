@@ -3073,15 +3073,19 @@ phase cellD1-start
 # solo-healthy killer: rollback must restart the FENCED gen8, whose
 # startup gate clears the flag via a healthy-cluster readback and serves
 # again. Old code either never restarts into the flag or dies at it.
+# Audit-copy counter (SC2012: find, never ls, for the glob count).
+cleared_audit_count() { # $1 = fence-flag path; prints cleared.* copy count
+    find "$(dirname "$1")" -maxdepth 1 -name "$(basename "$1").cleared.*" 2>/dev/null | wc -l
+}
 _D1_GENDIR="/mnt/tank/appdata/samba/ctdb/nodes/${GEN8_SAMBA_IP}"
 _D1_FLAG="${_D1_GENDIR}/fenced"
 _D1_PEERS_BEFORE="$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null || true)"
-_D1_CLEARED_BEFORE="$(ls "${_D1_FLAG}".cleared.* 2>/dev/null | wc -l)"
+_D1_CLEARED_BEFORE="$(cleared_audit_count "${_D1_FLAG}")"
 "${REAL_PODMAN}" exec "${gen8_samba_c}" pkill -9 ctdbd \
     || die "D1 could not fence gen8 (ctdbd kill failed)"
 _D1_FIRED=0
 for _try in $(seq 1 60); do
-    if [[ -e "${_D1_FLAG}" ]] || [[ -n "$(ls "${_D1_FLAG}".cleared.* 2>/dev/null || true)" ]]; then _D1_FIRED=1; break; fi
+    if [[ -e "${_D1_FLAG}" ]] || [[ "$(cleared_audit_count "${_D1_FLAG}")" -gt 0 ]]; then _D1_FIRED=1; break; fi
     sleep 1
 done
 [[ "${_D1_FIRED}" == "1" ]] || die "D1 fence never fired after ctdbd kill (no flag and no audit copy)"
@@ -3118,7 +3122,7 @@ grep -q "killer cellD1: newcomer solo-healthy" "${WORK}/killer-cellD1.log" \
 "${REAL_PODMAN}" exec "${gen8_samba_c}" ctdb status >/dev/null 2>&1 \
     || die "D1 rolled-back gen8 CTDB is not answering after the fenced restart"
 [[ ! -e "${_D1_FLAG}" ]] || die "D1 fence flag still present after the rollback restart"
-[[ "$(ls "${_D1_FLAG}".cleared.* 2>/dev/null | wc -l)" -gt "${_D1_CLEARED_BEFORE}" ]] \
+[[ "$(cleared_audit_count "${_D1_FLAG}")" -gt "${_D1_CLEARED_BEFORE}" ]] \
     || die "D1 fence flag was not cleared loudly on rollback restart (no new audit copy)"
 grep -q "fence flag cleared after fully-healthy cluster readback" <<<"$("${REAL_PODMAN}" logs "${gen8_samba_c}" 2>&1 | tail -50 || true)" \
     || log "D1 note: clear line not in last-50 log lines (audit copy + missing flag are the readback)"
@@ -3137,7 +3141,7 @@ phase cellD2-start
     || die "D2 could not fence gen8 (ctdbd kill failed)"
 _D2_FIRED=0
 for _try in $(seq 1 60); do
-    if [[ -e "${_D1_FLAG}" ]] || [[ -n "$(ls "${_D1_FLAG}".cleared.* 2>/dev/null || true)" ]]; then _D2_FIRED=1; break; fi
+    if [[ -e "${_D1_FLAG}" ]] || [[ "$(cleared_audit_count "${_D1_FLAG}")" -gt 0 ]]; then _D2_FIRED=1; break; fi
     sleep 1
 done
 [[ "${_D2_FIRED}" == "1" ]] || die "D2 fence never fired after ctdbd kill"
@@ -3155,7 +3159,7 @@ s = open(path).read()
 assert s.count(sys.argv[2]) == 1, "expected exactly one gen9 samba image in site.yaml"
 open(path, "w").write(s.replace(sys.argv[2], sys.argv[3]))
 PY
-_D2_CLEARED_BEFORE="$(ls "${_D1_FLAG}".cleared.* 2>/dev/null | wc -l)"
+_D2_CLEARED_BEFORE="$(cleared_audit_count "${_D1_FLAG}")"
 log "converge gen10sameip (new instance, fenced IP, flag must clear mid-switch)"
 run_converge gen10sameip || die "gen10sameip switch failed against the fenced IP"
 [[ -f "${WORK}/state/last-converge-degraded.json" ]] \
@@ -3167,7 +3171,7 @@ gen10_samba_c="$(cat "${WORK}/active/${gen10_samba_unit}")"
 [[ "$(container_ip "${gen10_samba_c}")" == "${GEN8_SAMBA_IP}" ]] \
     || die "D2 gen10 container does not serve the fenced IP (got $(container_ip "${gen10_samba_c}"))"
 [[ ! -e "${_D1_FLAG}" ]] || die "D2 fence flag still present after the same-IP retry"
-[[ "$(ls "${_D1_FLAG}".cleared.* 2>/dev/null | wc -l)" -gt "${_D2_CLEARED_BEFORE}" ]] \
+[[ "$(cleared_audit_count "${_D1_FLAG}")" -gt "${_D2_CLEARED_BEFORE}" ]] \
     || die "D2 fence flag was not cleared loudly during the same-IP retry (no new audit copy)"
 "${REAL_PODMAN}" exec "${gen10_samba_c}" ctdb status >/dev/null 2>&1 \
     || die "D2 gen10 CTDB is not answering after the same-IP retry"
