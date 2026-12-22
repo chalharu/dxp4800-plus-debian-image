@@ -1167,7 +1167,10 @@ for job in ${JOBS}; do
     tarball="${OUTPUT_DIR}/dxp4800-tool-${job}_${VERSION}.tar.gz"
     echo "==> saving ${tarball}"
     # Deterministic gzip (-n: no timestamp/name) so rebuilds hash stable.
-    "${BUILDER}" save "${img}" | gzip -9 -n > "${tarball}"
+    # Level -6 (not -9): same determinism, ~3x faster wall time for a
+    # slightly larger tarball. Keep -n pinned: level changes alter bytes,
+    # so document here if the level ever changes again.
+    "${BUILDER}" save "${img}" | gzip -6 -n > "${tarball}"
     [[ -s "${tarball}" ]] || { echo "error: save produced no output for ${img}" >&2; exit 1; }
 done
 
