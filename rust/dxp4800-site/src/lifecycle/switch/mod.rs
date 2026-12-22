@@ -135,6 +135,35 @@ pub(crate) fn rollback_switch(
             errors.push(me);
         }
     } else {
+        // Tombstone BEFORE restarting: a restarted survivor derives
+        // /etc/ctdb/nodes from the shared peers file at container start.
+        // A failed newcomer still listed active there bricks its startup
+        // gate (Size < active lines → "refusing partial cluster view" →
+        // exit), stranding the rollback after a successful restart. Merging
+        // the old set first turns the dead newcomer into `# ip` so the
+        // restart sees the post-rollback world. Only restarted apps are
+        // merged here; running survivors keep the current view until the
+        // existing post-rollback restore (idempotent merge + overlap marker
+        // clear, which must remain after the stop/restart window so fencing
+        // stays suppressed throughout).
+        for r in old_restarts.iter() {
+            let Some(plan) = plans.iter().find(|p| p.name == r.name) else {
+                continue;
+            };
+            let old_ip = r
+                .container_ip
+                .clone()
+                .or_else(|| old_specs.get(&r.name).map(|s| s.container_ip.clone()));
+            let Some(ip) = old_ip.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if let Err(e) = write_ctdb_peers_file(plan, &[ip]) {
+                errors.push(format!(
+                    "rollback pre-restart peer tombstone failed for app {} (restart proceeds; its startup gate verifies the live set): {e}",
+                    r.name
+                ));
+            }
+        }
         let mut restarts: Vec<&StoppedOld> = old_restarts.iter().collect();
         restarts.sort_by_key(|r| {
             order
