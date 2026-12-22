@@ -470,6 +470,33 @@ pub fn start_enabled_apps(
                 Some(serde_json::json!({"unit": old.unit, "single_writer": true})),
             );
         }
+        if !old_same && !old_active {
+            // The survivor is already down (fenced itself, crashed, or was
+            // stopped out of band): nothing to stop, but a later abort
+            // must restart it — otherwise rollback leaves no generation
+            // serving. Recording it here makes rollback_switch restart it
+            // after the started new units stop cleanly; the two-writer
+            // guard there still refuses the restart when a new-unit stop
+            // failed, and a successful switch never consults this list.
+            if let Some(old) = old_units.get(name) {
+                let old_ip = old
+                    .container_ip
+                    .clone()
+                    .or_else(|| old_specs.get(name).map(|s| s.container_ip.clone()));
+                old_restarts.push(StoppedOld {
+                    name: name.clone(),
+                    unit: old.unit.clone(),
+                    container: old.container.clone(),
+                    container_ip: old_ip,
+                });
+                push_switch_trace(
+                    receipt,
+                    name,
+                    "RecordDownOld",
+                    Some(serde_json::json!({"unit": old.unit, "already_down": true})),
+                );
+            }
+        }
         if plan
             .contract
             .pointer("/entry/switch")

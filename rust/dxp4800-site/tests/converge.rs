@@ -9575,6 +9575,108 @@ fn rollback_new_stop_nonzero_refuses_to_restart_old_double_writer() {
 }
 
 #[test]
+fn rollback_restarts_already_down_old_survivor_no_stranded_generation() {
+    // Tenth-review finding 4 cell D1 (unit level): the survivor stopped
+    // itself (fence/crash/out-of-band) before the switch, so the abort
+    // path must still restart it. Fail-before: the down old was never
+    // recorded for restart, so no `systemctl start <old-unit>` ran and no
+    // generation served after rollback.
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("rb-down-contracts");
+    let _ = write_chain_contract(
+        &cdir,
+        "rbdown",
+        "10.89.0.80",
+        80,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1780, scope: lan}",
+        1780,
+        None,
+    );
+    let all = fx.tmp.join("rb-down-all");
+    std::fs::create_dir_all(&all).unwrap();
+    for ent in std::fs::read_dir(cdir.join("contracts-rbdown")).unwrap() {
+        let ent = ent.unwrap();
+        std::fs::copy(ent.path(), all.join(ent.file_name())).unwrap();
+    }
+    let applied = fx.tmp.join("rbdown-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    write_nft_tracking_stub(&fx.tmp.join("nft"), &fx.calls, &applied);
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!("echo \"podman $*\" >> \"{}\"\nexit 0\n", fx.calls.display()),
+    );
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{}\"\nexit 0\n",
+            fx.calls.display()
+        ),
+    );
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+    env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    env.insert(
+        "DXP4800_CONTRACT_DIR".into(),
+        all.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "DXP4800_NFT_BIN".into(),
+        fx.tmp.join("nft").to_string_lossy().into_owned(),
+    );
+    let ct = fx.tmp.join("rbdown-ct");
+    std::fs::write(&ct, "").unwrap();
+    env.insert(
+        "DXP4800_CONNTRACK_FILE".into(),
+        ct.to_string_lossy().into_owned(),
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"rbdown","image":format!("ghcr.io/chalharu/dxp4800-rbdown@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    assert_eq!(fx.run_converge_env(&config, &[], &env).0, 0);
+    let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    let old_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "rbdown");
+    let old_unit = format!("{}.service", old_q.file_stem().unwrap().to_str().unwrap());
+    std::fs::write(&fx.calls, "").unwrap();
+    // The survivor is already down when the switch starts (fenced
+    // itself): liveness reads inactive, everything else succeeds so the
+    // new-unit stop in rollback succeeds and the restart must proceed.
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$1\" == is-active && \"$*\" == *\"{old_unit}\"* ]]; then echo inactive; exit 3; fi\nexit 0\n",
+            calls = fx.calls.display(),
+            old_unit = old_unit
+        ),
+    );
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == exec && \"$*\" == *203.0.113.12* ]]; then echo entry-fail >&2; exit 1; fi\nexit 0\n",
+            calls = fx.calls.display()
+        ),
+    );
+    doc["apps"][0]["image"] = json!(format!("ghcr.io/chalharu/dxp4800-rbdown@sha256:{DIGEST_B}"));
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_ne!(code2, 0, "{stdout2}{stderr2}");
+    let combined = format!("{stdout2}{stderr2}");
+    assert!(
+        combined.contains("entry probe failed"),
+        "newcomer entry probe must fail to force rollback: {combined}"
+    );
+    let calls = fx.calls();
+    assert!(
+        calls.contains(&format!("systemctl start {old_unit}")),
+        "rollback must restart the already-down old survivor (no stranded generation):\n{calls}"
+    );
+}
+
+#[test]
 fn forward_unknown_key_with_invalid_base_or_downgrade_is_not_forwarded() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (label, release, expect_refused) in [
