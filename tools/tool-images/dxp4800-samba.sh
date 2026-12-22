@@ -1400,6 +1400,7 @@ smoke_ctdb_contract_checks() { # $1 = tmp dir
         [[ -e "/etc/ctdb/${_f}" ]] && cp -a "/etc/ctdb/${_f}" "${orig}/${_f}"
     done
 
+    log "smoke: entering CTDB contract checks"
     # 1) PNN order: peers file order first (never sorted), then configured,
     # then self, deduplicated while preserving first occurrence.
     base="${tmp}/ctdb-order"
@@ -1423,6 +1424,7 @@ smoke_ctdb_contract_checks() { # $1 = tmp dir
         desired_ctdb_nodes)"
     [[ "${out}" == $'10.89.200.11\n# 10.89.200.12\n10.89.200.13' ]] \
         || die "smoke: desired_ctdb_nodes hoisted the retry tombstone (${out//$'\n'/,})"
+    log "smoke: contract checks PNN order proven"
 
     # 2) Both-generation state separation + stable shared nodes file.
     base="${tmp}/ctdb-state"
@@ -1460,6 +1462,7 @@ smoke_ctdb_contract_checks() { # $1 = tmp dir
         || die "smoke: generation ctdb.conf files are identical"
     grep -Eq '^[[:space:]]+allow unsafe cluster upgrade = true$' "${SMB_CONF}" \
         || die "smoke: production smb.conf lacks allow unsafe cluster upgrade = true"
+    log "smoke: contract checks state separation proven"
 
     # 3) Node slot/active mismatch is loud; matching counts succeed.
     # ctdbd counts `# ip` tombstones as deleted slots, so the gate
@@ -1825,7 +1828,14 @@ smoke() {
     local tmp realm fqdn pass
     tmp="$(mktemp -d)"
     trap 'if [[ "${DXP4800_SMOKE_KEEP:-0}" != "1" && -n "${tmp:-}" ]]; then rm -rf "${tmp}"; fi; smoke_cleanup' EXIT
+    # Loud-TERM discriminator (CI exit-143 diagnosis): PID 1 dying of an
+    # external SIGTERM and `set -e` propagating a TERM'd child's 143 look
+    # identical from the outside. This trap fires only when the smoke
+    # shell itself is signalled, so its presence/absence in the log tells
+    # which of the two killed the container.
+    trap 'log "FATAL: smoke shell received SIGTERM (external kill of the container, not a script error)"; exit 143' TERM
     smoke_cleanup
+
     # Test identity comes from LDAP (the pod smoke ldapadds the users;
     # passwords ride SMOKE_PASS/SMOKE_PASS2). A manual run wires an
     # external LDAP the same way (reader bind + CA).
