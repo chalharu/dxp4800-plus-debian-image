@@ -149,12 +149,17 @@ jobs:
         if: env.SKIP_APP != '1'
         run: |
           set -euo pipefail
-          mkdir -p "${HOME}/.cache/apt-archives"
-          command -v podman >/dev/null \
-            || { sudo apt-get update; sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" install -y podman; }
-          command -v nft >/dev/null \
-            || { sudo apt-get update; sudo apt-get -o Dir::Cache::Archives="${HOME}/.cache/apt-archives" install -y nftables; }
-          sudo chown -R "$(id -u):$(id -g)" "${HOME}/.cache/apt-archives" 2>/dev/null || true
+          APT_CACHE_DIR="${HOME}/.cache/apt-archives"
+          mkdir -p "${APT_CACHE_DIR}"
+          command -v podman >/dev/null || {
+            sudo apt-get update
+            sudo apt-get -o "Dir::Cache::Archives=${APT_CACHE_DIR}" install -y podman
+          }
+          command -v nft >/dev/null || {
+            sudo apt-get update
+            sudo apt-get -o "Dir::Cache::Archives=${APT_CACHE_DIR}" install -y nftables
+          }
+          sudo chown -R "$(id -u):$(id -g)" "${APT_CACHE_DIR}" 2>/dev/null || true
           # PR and main run the same shape: full smoke/E2E on the built
           # image, then save, delete, and load back from the tarball with
           # identity (image ID), metadata (USER/entrypoint), and minimal

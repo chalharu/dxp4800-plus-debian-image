@@ -3287,9 +3287,11 @@ gen10_samba_c="$(cat "${WORK}/active/${gen10_samba_unit}")"
 readback_auth "${gen10_samba_c}" "${gen3_ldap_c}" cellD2sameip
 # Eleventh-review finding 2: the old-down success must prune the peers
 # to the newcomer and clear the overlap marker (fencing resumes). The
-# same-IP retry reuses the fenced IP, so the pruned peers file is the
-# single newcomer line.
-[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${GEN8_SAMBA_IP}" ]] \
+# peers file is append-only (tombstones are never garbage-collected, or
+# PNNs would renumber), so the prune readback asserts the ACTIVE set —
+# exactly the newcomer line, no other live entry — rather than
+# whole-file equality, which no successful switch can produce.
+[[ "$(grep -vE '^[[:space:]]*(#|$)' /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${GEN8_SAMBA_IP}" ]] \
     || die "D2 same-IP retry did not prune peers to the newcomer alone (got [$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)])"
 [[ ! -e /mnt/tank/appdata/samba/ctdb/switch_active ]] \
     || die "D2 same-IP retry left the switch overlap marker behind (fencing stays suppressed)"
