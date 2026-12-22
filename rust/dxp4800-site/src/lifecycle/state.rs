@@ -185,7 +185,10 @@ pub fn start_enabled_apps(
     let old_last_good = read_link_raw(system_persist, "last-good");
     let new_specs: BTreeMap<String, EntrySpec> = entry_specs_from(new_gen);
     let old_specs: BTreeMap<String, EntrySpec> = old_gen.map(entry_specs_from).unwrap_or_default();
-    // Old/new generation IP hash collision is fatal before any stop/start.
+    // Old/new generation IP hash collision is fatal before any stop/start —
+    // except a same-app same-IP reuse whose old unit is confirmed down: a
+    // fenced/crashed survivor can be replaced sequentially (the bridge
+    // never holds both). Unknown liveness stays fatal (fail-closed).
     let old_unit_ips: BTreeMap<String, (String, Option<String>)> = old_units
         .iter()
         .map(|(app, u)| {
@@ -200,10 +203,29 @@ pub fn start_enabled_apps(
             )
         })
         .collect();
-    if let Err(e) = check_generation_ip_collisions(&new_specs, &old_specs, &old_unit_ips) {
+    let old_down: BTreeSet<String> = old_units
+        .iter()
+        .filter(|(_, u)| matches!(unit_liveness(systemctl, &u.unit), UnitLiveness::Inactive))
+        .map(|(app, _)| app.clone())
+        .collect();
+    if let Err(e) = check_generation_ip_collisions(&new_specs, &old_specs, &old_unit_ips, &old_down)
+    {
         eprintln!("site-converge: error: {e}");
         errors.push(e);
         return errors;
+    }
+    for app in &old_down {
+        if let (Some(new), Some(old)) = (new_specs.get(app), old_specs.get(app))
+            && new.container_ip == old.container_ip
+            && new.instance_id != old.instance_id
+        {
+            push_switch_trace(
+                receipt,
+                app,
+                "SameIpSequential",
+                Some(serde_json::json!({"ip": new.container_ip, "old_down": true})),
+            );
+        }
     }
     let old_nft_path: Option<PathBuf> = old_gen
         .map(|g| g.join("nftables/dxp4800-entry.nft"))

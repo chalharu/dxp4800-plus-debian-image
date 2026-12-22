@@ -93,11 +93,18 @@ pub(crate) fn quadlet_ip(generation: &Path, plan: &AppPlan) -> Option<String> {
 /// Compare new-generation container IPs against every still-known old
 /// generation IP. A hash collision between old and new (same app or a
 /// different app) would make the two generations indistinguishable on the
-/// bridge and can never be switched safely.
+/// bridge and can never be switched safely — with one exception: the same
+/// app reusing its own IP while its old unit is verified down (a fenced
+/// or crashed survivor). Then the bridge never holds both generations at
+/// once and the switch is strictly sequential; anything else (old still
+/// up, or a different app) stays fatal. `old_down` must name only
+/// confirmed-inactive old units (fail-closed: unknown liveness never
+/// lands here).
 pub fn check_generation_ip_collisions(
     new_specs: &BTreeMap<String, EntrySpec>,
     old_specs: &BTreeMap<String, EntrySpec>,
     old_units: &BTreeMap<String, (String, Option<String>)>,
+    old_down: &BTreeSet<String>,
 ) -> Result<(), String> {
     let mut old_owner: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (app, spec) in old_specs {
@@ -137,6 +144,13 @@ pub fn check_generation_ip_collisions(
                     "entry: container IP collision {} between old app {old_app} and new app {app} (refusing ambiguous blue/green bridge address)",
                     spec.container_ip
                 ));
+            }
+            if old_down.contains(app) {
+                eprintln!(
+                    "site-converge: allowing same-IP sequential replacement for app {app} ({} reuses the verified-down old unit's address; no overlap possible)",
+                    spec.container_ip
+                );
+                continue;
             }
             return Err(format!(
                 "entry: old/new generation container IP collision {} for app {app} (hash collision between generations; refusing same bridge address)",

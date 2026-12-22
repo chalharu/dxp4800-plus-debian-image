@@ -8,7 +8,7 @@ use dxp4800_site::entry::{
 use dxp4800_site::lifecycle::{AppPlan, dataset_mount_map, startup_order};
 use dxp4800_site::lifecycle::{conntrack_reply_sessions, render_probe_script};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 static DATASET_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1246,17 +1246,18 @@ fn generation_ip_collision_checks_old_vs_new_generations() {
     let mut new = BTreeMap::new();
     new.insert("a".to_string(), spec("a", "10.89.7.10", "newinst"));
     let old_units = BTreeMap::new();
-    let err = check_generation_ip_collisions(&new, &old, &old_units)
+    let none_down = BTreeSet::new();
+    let err = check_generation_ip_collisions(&new, &old, &old_units, &none_down)
         .expect_err("same-app old/new IP hash collision must be rejected");
     assert!(err.contains("collision"), "{err}");
     let mut new2 = BTreeMap::new();
     new2.insert("b".to_string(), spec("b", "10.89.7.10", "newinst"));
-    let err2 = check_generation_ip_collisions(&new2, &old, &old_units)
+    let err2 = check_generation_ip_collisions(&new2, &old, &old_units, &none_down)
         .expect_err("cross-app old/new IP collision must be rejected");
     assert!(err2.contains("collision"), "{err2}");
     let mut new3 = BTreeMap::new();
     new3.insert("a".to_string(), spec("a", "10.89.7.11", "newinst"));
-    check_generation_ip_collisions(&new3, &old, &old_units).unwrap();
+    check_generation_ip_collisions(&new3, &old, &old_units, &none_down).unwrap();
 }
 
 #[test]
@@ -1463,6 +1464,7 @@ fn generation_ip_collision_allows_unchanged_same_instance_same_ip() {
         spec("change", "10.89.7.20", "inst-old"),
     );
     let old_units = BTreeMap::new();
+    let none_down: BTreeSet<String> = BTreeSet::new();
     // Unchanged app keeps the same instance id and IP (partial update).
     let mut new = BTreeMap::new();
     new.insert("keep".to_string(), spec("keep", "10.89.7.10", "inst-keep"));
@@ -1470,12 +1472,12 @@ fn generation_ip_collision_allows_unchanged_same_instance_same_ip() {
         "change".to_string(),
         spec("change", "10.89.9.20", "inst-new"),
     );
-    check_generation_ip_collisions(&new, &old, &old_units)
+    check_generation_ip_collisions(&new, &old, &old_units, &none_down)
         .expect("unchanged app same instance+IP is not a collision");
     // Same app with a different instance still reusing the old IP is fatal.
     let mut clash = BTreeMap::new();
     clash.insert("keep".to_string(), spec("keep", "10.89.7.10", "inst-new"));
-    let err = check_generation_ip_collisions(&clash, &old, &old_units)
+    let err = check_generation_ip_collisions(&clash, &old, &old_units, &none_down)
         .expect_err("same-app different-instance IP reuse must be rejected");
     assert!(err.contains("collision"), "{err}");
     // Different app reusing the IP is fatal across generations.
@@ -1484,8 +1486,19 @@ fn generation_ip_collision_allows_unchanged_same_instance_same_ip() {
         "other".to_string(),
         spec("other", "10.89.7.10", "inst-other"),
     );
-    let err = check_generation_ip_collisions(&cross, &old, &old_units)
+    let err = check_generation_ip_collisions(&cross, &old, &old_units, &none_down)
         .expect_err("cross-app IP reuse must be rejected");
+    assert!(err.contains("collision"), "{err}");
+    // Same app reusing its own IP while its old unit is verified down is a
+    // strictly sequential replacement (fenced survivor): allowed, loudly.
+    // Fail-before: without the down set the same shape is rejected above.
+    let down: BTreeSet<String> = ["keep".to_string()].into_iter().collect();
+    check_generation_ip_collisions(&clash, &old, &old_units, &down)
+        .expect("same-IP reuse with the old unit verified down must be allowed");
+    // A down marker for another app never excuses a cross-app collision.
+    let down_other: BTreeSet<String> = ["other".to_string()].into_iter().collect();
+    let err = check_generation_ip_collisions(&cross, &old, &old_units, &down_other)
+        .expect_err("cross-app IP reuse stays fatal even with a down set");
     assert!(err.contains("collision"), "{err}");
 }
 
