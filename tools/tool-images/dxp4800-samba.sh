@@ -2546,6 +2546,13 @@ memberUid: smokeuser2"
     fi
     log "smoke: LDAP deletion sweeps Unix+passdb, keeps Private, and KDC/SMB deny"
 
+    # DIAGNOSTIC (exit-143 chase): stream smbd's last words plus a 1s
+    # process-table heartbeat across the historical death window. Both
+    # self-terminate (tail via timeout, heartbeat via bounded loop) so a
+    # healthy smoke run is unaffected.
+    ( timeout -s KILL 150 tail -n 30 -F "${tmp}/smbd.log" 2>/dev/null || true ) &
+    ( for _i in $(seq 1 25); do echo "--- ps heartbeat ${_i} ---" >&2; ps -eo pid,ppid,pgid,etime,comm 2>/dev/null | head -22 >&2; sleep 1; done ) &
+
     sleep 2
     # Discovery moved to the separate contract-driven discovery app.
     smoke_ctdb_contract_checks "${tmp}"
