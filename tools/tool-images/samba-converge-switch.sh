@@ -1464,6 +1464,7 @@ _known_cnames="${old_ldap_c} ${old_heimdal_c} ${old_samba_c} ${new_ldap_c} ${new
       for _c in ${_psnames}; do
         case " ${_known_cnames} " in *" ${_c} "*) continue ;; esac
         echo "--- newcomer ${_c} nodes:"; "${REAL_PODMAN}" exec "${_c}" cat /etc/ctdb/nodes 2>&1 || true;
+        echo "--- newcomer ${_c} ctdb status:"; "${REAL_PODMAN}" exec "${_c}" ctdb status 2>&1 || true;
         echo "--- newcomer ${_c} getdbmap:"; "${REAL_PODMAN}" exec "${_c}" ctdb getdbmap 2>&1 || true;
       done; } >>"${WORK}/pnn-overlap-gen3.log" 2>&1 || true
     sleep 2
@@ -1604,55 +1605,15 @@ for blk in samples:
 assert overlap >= 1, "no overlap snapshot captured both generations; sampler missed the window"
 print(f"PNN agreement OK in {overlap} overlap snapshot(s): gen2 slot consistent, gen1 tombstone at slot 0")
 PY
-# Ninth-review finding 7: clustered-DB establishment is read back, not
-# assumed. During the same overlap window both daemons must serve the
-# same clustered database map (`ctdb getdbmap` dbid sets agree). A
-# non-established cluster (daemon down, split view) yields no (or
-# disagreeing) dbids and fails this proof.
-python3 - "${WORK}/pnn-overlap-gen3.log" "${new_samba_ip}" "${GEN3_SAMBA_IP}" <<'PY' \
-    || die "clustered dbmap agreement proof failed"
-import re
-import sys
-log_path, gen2_ip, gen3_ip = sys.argv[1:4]
-dbid_re = re.compile(r"dbid:0x[0-9a-fA-F]+")
-samples = open(log_path).read().split("=== sample ")
-surv_seen, agree = 0, 0
-for blk in samples:
-    if gen3_ip not in blk:
-        continue
-    cur, buf = None, []
-    surv, newcs = set(), []
-    for ln in blk.splitlines() + ["--- end"]:
-        if ln.startswith("--- "):
-            text = " ".join(buf)
-            if cur == "survmap":
-                surv = set(dbid_re.findall(text))
-            elif cur == "newcmap" and dbid_re.search(text):
-                newcs.append(set(dbid_re.findall(text)))
-            if ln.startswith("--- survivor ") and ln.endswith(" getdbmap:"):
-                cur, buf = "survmap", []
-            elif ln.startswith("--- newcomer ") and ln.endswith(" getdbmap:"):
-                cur, buf = "newcmap", []
-            else:
-                cur, buf = None, []
-        elif cur is not None:
-            buf.append(ln)
-    if surv:
-        surv_seen += 1
-    for nc in newcs:
-        if not surv:
-            # Survivor produced no parseable dbmap in this sample (e.g.
-            # already stopped post-overlap, so the exec failed): not an
-            # overlap comparison. Skipping here is safe because agreement
-            # still requires at least one agreeing overlap sample below,
-            # and a never-established survivor fails surv_seen.
-            continue
-        assert nc == surv, (nc, surv)
-        agree += 1
-assert surv_seen >= 1, "no survivor getdbmap captured; sampler missed ctdb"
-assert agree >= 1, "no overlap snapshot with matching clustered dbmaps on both generations"
-print(f"clustered dbmap agreement OK in {agree} overlap snapshot(s)")
-PY
+# Tenth-review finding 1: clustered-join establishment is read back,
+# not assumed. Dbid agreement alone proves nothing (same smb.conf
+# serves identical dbids unjoined), so the same sample must show a
+# joined cluster on BOTH sides (Size=2, Recovery NORMAL, both nodes OK)
+# bundled with agreeing clustered dbmaps carrying the lock DBs.
+# Implemented in prove_ctdb_overlap.py so the same file runs in CI and
+# in the static-check negative fixtures.
+python3 "${_contract_dir}/prove_ctdb_overlap.py" "${WORK}/pnn-overlap-gen3.log" "${new_samba_ip}" "${GEN3_SAMBA_IP}" \
+    || die "clustered join proof failed"
 log "waiting for gen3 CTDB generation to converge to healthy single-node after gen2 stop"
 wait_new_ctdb_healthy "${gen3_samba_c}" "${GEN3_SAMBA_IP}"
 log "gen3 CTDB generation healthy with only ${GEN3_SAMBA_IP} in /etc/ctdb/nodes"
@@ -2180,6 +2141,46 @@ smbd_kill_after_join() { # $1 tag, $2 survivor container, $3 survivor IP, $4 new
     ) &
     printf -v "_KILLER_PID_${tag}" '%s' "$!"
     log "killer ${tag}: watching for newcomer ${new_ip} to join survivor ${surv_ip}"
+}
+smbd_kill_after_solo_healthy() { # $1 tag, $2 newcomer IP (tenth-review finding 4, cell D1)
+    # Variant of smbd_kill_after_join for a rollback whose survivor is
+    # down (fenced): no two-generation agreement can ever appear, so the
+    # killer fires when the NEWCOMER ALONE answers healthy (singleton
+    # counts) and kills its smbd, forcing the probe failure that rolls
+    # back to the fenced old generation. If the newcomer never gets
+    # healthy the switch fails on its own and the cell still asserts
+    # rollback + SMB; the killer timing out is therefore not fatal.
+    local tag="$1" new_ip="$2"
+    local klog="${WORK}/killer-${tag}.log"
+    : >"${klog}" || die "killer ${tag}: cannot reset log"
+    (
+    for _ktry in $(seq 1 150); do
+        for _kc in $("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true); do
+            case " ${_known_f6_cnames} " in *" ${_kc} "*) continue ;; esac
+            _kst="$("${REAL_PODMAN}" exec "${_kc}" timeout -k 5 15 ctdb status 2>&1 || true)"
+            if grep -qF "${new_ip}" <<<"${_kst}" \
+                && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_kst}"; then
+                {
+                    echo "=== killer ${tag}: newcomer solo-healthy in ${_kc} ==="
+                    printf '%s\n' "${_kst}"
+                    echo "--- killing smbd in ${_kc} ---"
+                    "${REAL_PODMAN}" exec "${_kc}" pkill -9 -x smbd 2>&1 || true
+                    for _wt in $(seq 1 30); do
+                        [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${_kc}" 2>/dev/null || true)" == "false" ]] && break
+                        sleep 1
+                    done
+                    echo "--- ${_kc} running after kill: $("${REAL_PODMAN}" inspect -f '{{.State.Running}} {{.State.ExitCode}}' "${_kc}" 2>/dev/null || true) ---"
+                } >>"${klog}" 2>&1
+                exit 0
+            fi
+        done
+        sleep 1
+    done
+    echo "killer ${tag}: newcomer ${new_ip} never solo-healthy within 150s (switch fails on its own)" >>"${klog}" 2>&1
+    exit 0
+    ) &
+    printf -v "_KILLER_PID_${tag}" '%s' "$!"
+    log "killer ${tag}: watching for newcomer ${new_ip} to answer healthy alone"
 }
 smbd_killer_stop() { # $1 tag
     local tag="$1"
@@ -2778,7 +2779,7 @@ EOSH
 _B2_UNHEALTHY=0
 _B2_LASTST=""
 _B2_DUMPED=0
-for _try in $(seq 1 60); do
+for _try in $(seq 1 120); do
     # Bounded like the gate itself: a bare ctdb status against a dead
     # peer must not stall the poll loop.
     _b2st="$("${REAL_PODMAN}" exec "${_B2C}" timeout -k 5 15 ctdb status 2>&1 || true)"
@@ -2798,8 +2799,8 @@ for _try in $(seq 1 60); do
         log "--- B2 container identity (recreate check) ---"
         "${REAL_PODMAN}" inspect -f 'created={{.Created}} image={{.Image}} state={{.State.Status}}' "${_B2C}" 2>&1 || true
     fi
-    # 1s pacing (was 2s): pure harness polling, the daemon drives event
-    # timing; halves the pacing overhead of the 60-try bound.
+    # 1s pacing with a preserved 120-try bound (was 60 tries x 2s):
+    # finer polling, same wait budget; the daemon drives event timing.
     sleep 1
 done
 if [[ "${_B2_UNHEALTHY}" != "1" ]]; then
@@ -2919,7 +2920,7 @@ echo "B2 re-setup: replacement socket up"
 EOSH
 _B2_HEALTHY=0
 _B2_HLAST=""
-for _try in $(seq 1 60); do
+for _try in $(seq 1 120); do
     _b2st="$("${REAL_PODMAN}" exec "${_B2C}" timeout -k 5 15 ctdb status 2>&1 || true)"
     _B2_HLAST="${_b2st}"
     if grep -q '^Number of nodes:' <<<"${_b2st}" \
@@ -2927,8 +2928,8 @@ for _try in $(seq 1 60); do
         _B2_HEALTHY=1
         break
     fi
-    # 1s pacing (was 2s): pure harness polling, the daemon drives event
-    # timing; halves the pacing overhead of the 60-try bound.
+    # 1s pacing with a preserved 120-try bound (was 60 tries x 2s):
+    # finer polling, same wait budget; the daemon drives event timing.
     sleep 1
 done
 if [[ "${_B2_HEALTHY}" != "1" ]]; then
@@ -2952,7 +2953,269 @@ grep -q "fence flag cleared after fully-healthy cluster readback" <<<"${_B2_OUT2
     || die "cleared fence flag kept no audit copy"
 log "Cell B2 positive control OK: real healthy cluster clears loudly with audit"
 "${REAL_PODMAN}" rm -f "${_B2C}" >/dev/null 2>&1 || true
+# ---- tenth-review finding 4: fenced-old rollback, same-IP retry + flag
+# clear, drain-failure rollback (cells D1/D2/D3) ----
+# Gen8 serves here (rolled back in A, revived in C, restarted in B1; B2
+# used scratch containers only). Mint GEN9 (D1 failing newcomer), GEN10
+# (D2 newcomer forced onto gen8's own IP so the fence flag in the
+# per-IP generation dir is observed by the retry), GEN11 (D3 newcomer).
+log "predicting F4 generations gen9/gen10(same-IP-as-gen8)/gen11"
+python3 - "${WORK}" "${REALM}" "${SUFFIX}" "${FQDN}" \
+    "${gen8_samba_c}" "${GEN8_SAMBA_IP}" "${GEN8_SAMBA_IMAGE}" "${GEN8_SAMBA_INSTANCE}" \
+    "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" \
+    "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${WORK}/gen-f4-meta.env" <<'PY' || die "F4 instance/IP model did not match the live gen8 generation"
+import hashlib, json, os, sys
+(work, realm, suffix, fqdn, gen8_c, gen8_ip, gen8_image, gen8_inst,
+    g1, g2, g3, g4, g5, g6, g7, meta_path) = sys.argv[1:17]
+def sorted_pretty(v):
+    return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+def instance_id(obj, contract):
+    return sha(sorted_pretty({"app": obj, "contract": contract}))[:8]
+def container_ip(image, octet, inst):
+    b = int(sha(image + "\0" + inst)[:2], 16)
+    return f"10.89.{1 + (b % 254)}.{octet}"
+def app_decl(image):
+    params = {
+        "realm": realm, "domain": "SMOKE", "server_fqdn": fqdn,
+        "kdc_fqdn": "kdc.smoke.test", "suffix": suffix,
+        "state_host_path": "/mnt/tank/appdata/samba",
+        "keytab_host_dir": "/mnt/tank/appdata/krb5",
+        "public_host_path": "/mnt/share",
+        "public_guest_path": "/mnt/share",
+        "public_group": "smoke", "ldap_sync_interval": 10,
+        "ntlm_auth": "disabled",
+        "private_host_path": "/mnt/private",
+        "private_guest_path": "/mnt/private",
+        "tm_host_path": "/mnt/timemachine",
+        "tm_guest_path": "/mnt/timemachine",
+        "tm_user": "smokeuser", "tm_max_size": "1024G",
+        "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+    }
+    return {"name": "samba", "image": image, "enabled": True,
+            "secrets_ref": "secrets/auth.sops.yaml", "params": params}
+contracts_dir = os.path.join(work, "system", "current", "contracts")
+blob = json.load(open(os.path.join(contracts_dir, "samba.json")))
+contract = blob["contract"]
+obj = app_decl(gen8_image)
+if instance_id(obj, contract) != gen8_inst:
+    raise SystemExit(f"F4 model mismatch: live gen8 instance is not reproducible")
+if container_ip(gen8_image, 30, gen8_inst) != gen8_ip:
+    raise SystemExit(f"F4 model mismatch: live gen8 IP is not reproducible")
+avoid_ips = {g1, g2, g3, g4, g5, g6, g7, gen8_ip}
+avoid_insts = {gen8_inst}
+found = {}
+for seed, tag in (("dxp4800-converge-switch-retry9-samba", "GEN9"),
+                  ("dxp4800-converge-switch-retry11-samba", "GEN11")):
+    for trial in range(1, 10000):
+        digest = sha(f"{seed}-{trial}")
+        image = f"ghcr.io/chalharu/dxp4800-samba@sha256:{digest}"
+        obj = app_decl(image)
+        inst = instance_id(obj, contract)
+        ip = container_ip(image, 30, inst)
+        if ip in avoid_ips or inst in avoid_insts:
+            continue
+        found[tag] = {"image": image, "instance": inst, "ip": ip}
+        avoid_ips.add(ip)
+        avoid_insts.add(inst)
+        break
+    if tag not in found:
+        raise SystemExit(f"could not choose collision-free {tag} digest")
+# GEN10 must land on gen8's own IP (different instance): the retry
+# observes the fence flag left in the per-IP generation dir.
+for trial in range(1, 100000):
+    digest = sha(f"dxp4800-converge-switch-retry10-samba-{trial}")
+    image = f"ghcr.io/chalharu/dxp4800-samba@sha256:{digest}"
+    obj = app_decl(image)
+    inst = instance_id(obj, contract)
+    if inst in avoid_insts:
+        continue
+    if container_ip(image, 30, inst) == gen8_ip:
+        found["GEN10"] = {"image": image, "instance": inst, "ip": gen8_ip}
+        avoid_insts.add(inst)
+        break
+if "GEN10" not in found:
+    raise SystemExit("could not mint a same-IP GEN10 digest")
+lines = []
+for tag in ("GEN9", "GEN10", "GEN11"):
+    d = found[tag]
+    lines.append(f"{tag}_SAMBA_IMAGE={d['image']}")
+    lines.append(f"{tag}_SAMBA_INSTANCE={d['instance']}")
+    lines.append(f"{tag}_SAMBA_IP={d['ip']}")
+open(meta_path, "w").write("\n".join(lines) + "\n")
+PY
+while IFS='=' read -r _k _v; do
+    [[ -n "${_k}" && -n "${_v}" ]] || continue
+    case "${_k}" in
+        GEN9_SAMBA_IMAGE|GEN9_SAMBA_INSTANCE|GEN9_SAMBA_IP|\
+        GEN10_SAMBA_IMAGE|GEN10_SAMBA_INSTANCE|GEN10_SAMBA_IP|\
+        GEN11_SAMBA_IMAGE|GEN11_SAMBA_INSTANCE|GEN11_SAMBA_IP)
+            printf -v "${_k}" '%s' "${_v}" ;;
+        *) die "unexpected F4 retry metadata key: ${_k}" ;;
+    esac
+done <"${WORK}/gen-f4-meta.env"
+# shellcheck disable=SC2153 # assigned dynamically above from gen-f4-meta.env
+log "F4 predicted: fail gen9=${GEN9_SAMBA_INSTANCE}@${GEN9_SAMBA_IP} same-IP gen10=${GEN10_SAMBA_INSTANCE}@${GEN10_SAMBA_IP} drainfail gen11=${GEN11_SAMBA_INSTANCE}@${GEN11_SAMBA_IP}"
+[[ "${GEN10_SAMBA_IP}" == "${GEN8_SAMBA_IP}" ]] || die "GEN10 must reuse the gen8 IP"
+[[ "${GEN10_SAMBA_INSTANCE}" != "${GEN8_SAMBA_INSTANCE}" ]] || die "GEN10 must be a new instance"
+for _ip in "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}"; do
+    for _new in "${GEN9_SAMBA_IP}" "${GEN11_SAMBA_IP}"; do
+        [[ "${_new}" != "${_ip}" ]] || die "F4 IP collides with an earlier generation: ${_new}"
+    done
+done
 kill "${_f6_sampler_pid}" 2>/dev/null || true
 wait "${_f6_sampler_pid}" 2>/dev/null || true
+phase cellD1-start
+# ---- Cell D1: rollback to a FENCED old generation ----
+# Gen8 serves here. Fence it (kill ctdbd: the supervisor backstop writes
+# the flag and the container exits), then fail a gen9 newcomer with the
+# solo-healthy killer: rollback must restart the FENCED gen8, whose
+# startup gate clears the flag via a healthy-cluster readback and serves
+# again. Old code either never restarts into the flag or dies at it.
+_D1_GENDIR="/mnt/tank/appdata/samba/ctdb/nodes/${GEN8_SAMBA_IP}"
+_D1_FLAG="${_D1_GENDIR}/fenced"
+_D1_PEERS_BEFORE="$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null || true)"
+_D1_CLEARED_BEFORE="$(ls "${_D1_FLAG}".cleared.* 2>/dev/null | wc -l)"
+"${REAL_PODMAN}" exec "${gen8_samba_c}" pkill -9 ctdbd \
+    || die "D1 could not fence gen8 (ctdbd kill failed)"
+_D1_FIRED=0
+for _try in $(seq 1 60); do
+    if [[ -e "${_D1_FLAG}" ]] || [[ -n "$(ls "${_D1_FLAG}".cleared.* 2>/dev/null || true)" ]]; then _D1_FIRED=1; break; fi
+    sleep 1
+done
+[[ "${_D1_FIRED}" == "1" ]] || die "D1 fence never fired after ctdbd kill (no flag and no audit copy)"
+for _try in $(seq 1 30); do
+    [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${gen8_samba_c}" 2>/dev/null || true)" == "false" ]] && break
+    sleep 1
+done
+[[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${gen8_samba_c}" 2>/dev/null || true)" == "false" ]] \
+    || die "D1 fenced gen8 container is still running 30s after the flag"
+log "D1 gen8 fenced and stopped; failing a gen9 newcomer to force rollback onto the fenced old"
+python3 - "${WORK}/user/site.yaml" "${GEN8_SAMBA_IMAGE}" "${GEN9_SAMBA_IMAGE}" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+assert s.count(sys.argv[2]) == 1, "expected exactly one gen8 samba image in site.yaml"
+open(path, "w").write(s.replace(sys.argv[2], sys.argv[3]))
+PY
+smbd_kill_after_solo_healthy cellD1 "${GEN9_SAMBA_IP}"
+log "converge gen9fail (rollback onto the fenced gen8)"
+if run_converge gen9fail; then
+    smbd_killer_stop cellD1
+    die "gen9fail switch unexpectedly succeeded against a fenced survivor"
+fi
+smbd_killer_stop cellD1
+[[ -f "${WORK}/state/last-converge-degraded.json" ]] \
+    || die "D1 gen9fail switch did not end degraded"
+[[ "$(active_unit samba || true)" == "${gen8_samba_unit}" ]] \
+    || die "D1 rollback did not keep the fenced gen8 survivor active (got $(active_unit samba || true))"
+grep -q "killer cellD1: newcomer solo-healthy" "${WORK}/killer-cellD1.log" \
+    || log "D1 note: gen9 never reached solo-healthy; the switch failed on its own and still rolled back"
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${_D1_PEERS_BEFORE}
+# ${GEN9_SAMBA_IP}" ]] \
+    || die "D1 rollback did not tombstone the failed gen9 newcomer in place (peers: [$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)])"
+"${REAL_PODMAN}" exec "${gen8_samba_c}" ctdb status >/dev/null 2>&1 \
+    || die "D1 rolled-back gen8 CTDB is not answering after the fenced restart"
+[[ ! -e "${_D1_FLAG}" ]] || die "D1 fence flag still present after the rollback restart"
+[[ "$(ls "${_D1_FLAG}".cleared.* 2>/dev/null | wc -l)" -gt "${_D1_CLEARED_BEFORE}" ]] \
+    || die "D1 fence flag was not cleared loudly on rollback restart (no new audit copy)"
+grep -q "fence flag cleared after fully-healthy cluster readback" <<<"$("${REAL_PODMAN}" logs "${gen8_samba_c}" 2>&1 | tail -50 || true)" \
+    || log "D1 note: clear line not in last-50 log lines (audit copy + missing flag are the readback)"
+readback_auth "${gen8_samba_c}" "${gen3_ldap_c}" cellD1afterrollback
+log "Cell D1 OK: rollback restarted the fenced gen8, flag cleared loudly, gen8 serves"
+phase cellD2-start
+# ---- Cell D2: same-IP retry with a fence flag set (flag-clear combo) ----
+# Gen8 serves again after D1. Fence it once more, then switch a NEW
+# instance onto the SAME IP: the newcomer observes the flag in the
+# per-IP generation dir, its startup gate waits for a healthy cluster,
+# and the singleton merge clears the flag loudly mid-switch. This is
+# the fence-then-same-IP-retry compound the ninth review left
+# unexecuted; Cell C proved same-IP revival without a flag, B1 proved
+# flag clear on restart — D2 proves both together on the real path.
+"${REAL_PODMAN}" exec "${gen8_samba_c}" pkill -9 ctdbd \
+    || die "D2 could not fence gen8 (ctdbd kill failed)"
+_D2_FIRED=0
+for _try in $(seq 1 60); do
+    if [[ -e "${_D1_FLAG}" ]] || [[ -n "$(ls "${_D1_FLAG}".cleared.* 2>/dev/null || true)" ]]; then _D2_FIRED=1; break; fi
+    sleep 1
+done
+[[ "${_D2_FIRED}" == "1" ]] || die "D2 fence never fired after ctdbd kill"
+for _try in $(seq 1 30); do
+    [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${gen8_samba_c}" 2>/dev/null || true)" == "false" ]] && break
+    sleep 1
+done
+[[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${gen8_samba_c}" 2>/dev/null || true)" == "false" ]] \
+    || die "D2 fenced gen8 container is still running 30s after the flag"
+log "D2 gen8 fenced and stopped; retrying the same IP with a new instance"
+python3 - "${WORK}/user/site.yaml" "${GEN9_SAMBA_IMAGE}" "${GEN10_SAMBA_IMAGE}" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+assert s.count(sys.argv[2]) == 1, "expected exactly one gen9 samba image in site.yaml"
+open(path, "w").write(s.replace(sys.argv[2], sys.argv[3]))
+PY
+_D2_CLEARED_BEFORE="$(ls "${_D1_FLAG}".cleared.* 2>/dev/null | wc -l)"
+log "converge gen10sameip (new instance, fenced IP, flag must clear mid-switch)"
+run_converge gen10sameip || die "gen10sameip switch failed against the fenced IP"
+[[ -f "${WORK}/state/last-converge-degraded.json" ]] \
+    && die "gen10sameip unexpectedly ended degraded"
+gen10_samba_unit="dxp4800-app-samba-${GEN10_SAMBA_INSTANCE}.service"
+[[ "$(active_unit samba || true)" == "${gen10_samba_unit}" ]] \
+    || die "D2 same-IP retry did not activate the gen10 unit (got $(active_unit samba || true))"
+gen10_samba_c="$(cat "${WORK}/active/${gen10_samba_unit}")"
+[[ "$(container_ip "${gen10_samba_c}")" == "${GEN8_SAMBA_IP}" ]] \
+    || die "D2 gen10 container does not serve the fenced IP (got $(container_ip "${gen10_samba_c}"))"
+[[ ! -e "${_D1_FLAG}" ]] || die "D2 fence flag still present after the same-IP retry"
+[[ "$(ls "${_D1_FLAG}".cleared.* 2>/dev/null | wc -l)" -gt "${_D2_CLEARED_BEFORE}" ]] \
+    || die "D2 fence flag was not cleared loudly during the same-IP retry (no new audit copy)"
+"${REAL_PODMAN}" exec "${gen10_samba_c}" ctdb status >/dev/null 2>&1 \
+    || die "D2 gen10 CTDB is not answering after the same-IP retry"
+readback_auth "${gen10_samba_c}" "${gen3_ldap_c}" cellD2sameip
+log "Cell D2 OK: same-IP retry cleared the fence flag mid-switch and serves"
+phase cellD3-start
+# ---- Cell D3: drain-failure rollback (overrun abort) ----
+# Gen10 serves here. Plant ESTABLISHED sessions for gen10's IP in the
+# conntrack fixture the drain reads (the harness fixture is static, so
+# these sessions never drain), then switch a gen11 newcomer: the old
+# generation's drain must wait out the FULL production grace (300s,
+# proven by the abort message naming it), hit overrun=abort, roll back
+# to gen10, and serve again. A skipped or shortened wait cannot produce
+# the abort line, so the message itself is the wait readback.
+{
+    echo "ipv4 2 tcp 6 431999 ESTABLISHED src=10.0.9.9 dst=${GEN10_SAMBA_IP} sport=50001 dport=445 src=${GEN10_SAMBA_IP} dst=10.0.9.9 sport=445 dport=50001 [ASSURED] mark=0"
+    echo "ipv4 2 tcp 6 431999 ESTABLISHED src=10.0.9.9 dst=${GEN10_SAMBA_IP} sport=50002 dport=139 src=${GEN10_SAMBA_IP} dst=10.0.9.9 sport=139 dport=50002 [ASSURED] mark=0"
+} >"${WORK}/conntrack" || die "D3 could not plant drain sessions"
+_D3_PEERS_BEFORE="$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null || true)"
+python3 - "${WORK}/user/site.yaml" "${GEN10_SAMBA_IMAGE}" "${GEN11_SAMBA_IMAGE}" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+assert s.count(sys.argv[2]) == 1, "expected exactly one gen10 samba image in site.yaml"
+open(path, "w").write(s.replace(sys.argv[2], sys.argv[3]))
+PY
+_D3_START="$(date +%s)"
+log "converge gen11drainfail (sessions persist; drain must overrun and roll back)"
+if run_converge gen11drainfail; then
+    die "gen11drainfail switch unexpectedly succeeded with sessions pinned on the old IP"
+fi
+_D3_END="$(date +%s)"
+[[ -f "${WORK}/state/last-converge-degraded.json" ]] \
+    || die "D3 gen11drainfail switch did not end degraded"
+_D3_DEGRADED="$(cat "${WORK}/state/last-converge-degraded.json" 2>/dev/null || true)"
+grep -q "drain grace 300s exceeded with overrun=abort" <<<"${_D3_DEGRADED}" \
+    || die "D3 did not abort on drain overrun after the full grace (degraded: ${_D3_DEGRADED:0:600})"
+[[ "$((_D3_END - _D3_START))" -ge 300 ]] \
+    || die "D3 converge finished in $((_D3_END - _D3_START))s; the 300s drain grace was not waited out"
+[[ "$(active_unit samba || true)" == "${gen10_samba_unit}" ]] \
+    || die "D3 drain-abort rollback did not keep gen10 serving (got $(active_unit samba || true))"
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${_D3_PEERS_BEFORE}
+# ${GEN11_SAMBA_IP}" ]] \
+    || die "D3 rollback did not tombstone the failed gen11 newcomer in place (peers: [$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)])"
+"${REAL_PODMAN}" exec "${gen10_samba_c}" ctdb status >/dev/null 2>&1 \
+    || die "D3 rolled-back gen10 CTDB is not answering"
+readback_auth "${gen10_samba_c}" "${gen3_ldap_c}" cellD3afterrollback
+log "Cell D3 OK: drain waited out 300s, overrun aborted, rollback kept gen10 serving"
+: >"${WORK}/conntrack" || die "D3 could not reset the conntrack fixture"
 phase e2e-done
-log "ninth-review finding 6 E2E OK: joined-failure rollback (A: different-IP retry, C: same-IP revival), fence restart clear (B1), real-daemon flag refusal (B2)"
+log "ninth-review finding 6 + tenth-review finding 4 E2E OK: joined-failure rollback (A: different-IP retry, C: same-IP revival), fence restart clear (B1), real-daemon flag refusal (B2), fenced-old rollback (D1), same-IP retry + flag clear (D2), drain-overrun abort rollback (D3)"

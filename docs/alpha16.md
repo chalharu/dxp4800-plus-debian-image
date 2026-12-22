@@ -1158,17 +1158,57 @@ Key boundaries kept honest:
   preserved; fail-before proven by function extraction and
   re-proven on the real path, where unfixed code dies at the
   nodes self-check).
-- Finding 7 (clustered-DB proof and pid isolation): the
-  gen2->gen3 switch phase proves clustered-DB establishment in
-  E2E — the overlap sampler captures survivor and newcomer
-  `ctdb getdbmap` output and the agreement check requires
-  identical dbid sets on both generations (a non-established
-  cluster yields no, or disagreeing, dbids and fails the
-  proof; a sample whose survivor produced no parseable dbmap
-  at all — e.g. already stopped post-overlap — is skipped as
-  non-comparable, while agreement still requires at least one
-  agreeing overlap sample, so a systematic breakage stays
-  loud). The pid directory is per generation (a new
+- Finding 4, tenth review (fenced-old rollback, same-IP retry +
+  flag-clear compound, drain-failure rollback — cells D1/D2/D3):
+  D1 fences the serving gen8 (killed ctdbd, flag, container
+  exit), fails a gen9 newcomer with the solo-healthy killer, and
+  proves rollback restarts the FENCED old (flag cleared loudly
+  with a new audit copy, gen8 serves, SMB readback). D2 fences
+  gen8 again and retries the SAME IP with a new instance: the
+  newcomer observes the flag in the per-IP generation dir and
+  clears it mid-switch via a healthy-cluster readback (new
+  audit copy, same IP serving, SMB readback). D3 plants
+  ESTABLISHED sessions for the old IP in the conntrack fixture
+  the drain reads — the file is static so the sessions never
+  drain — and proves the drain waits out the FULL production
+  grace (the abort names "grace 300s exceeded", and the cell
+  asserts the converge took at least 300s, so a skipped wait
+  cannot pass), then overrun=abort rolls back to gen10 with SMB
+  readback. The sessions are fixture input; the
+  wait-then-abort-then-rollback path, the peers tombstones, and
+  the SMB logins are all real. The ninth-review note that "a
+  drain-abort variant is not executable" is superseded by D3
+  (it meant live sessions, which the static fixture cannot
+  observe; planted fixture sessions exercise the same abort).
+  On self-tombstone revival intent: the revival does NOT
+  distinguish a deliberate retry from a stray restart — any
+  newcomer emitting its own slot active revives that slot. The
+  accepted scope is: generation units are per-instance
+  (stopped/disabled retired units have no unit to restart, so a
+  stray restart needs an operator to start a removed unit), the
+  peers file is append-only (a revival never renumbers another
+  node's PNN), and the flag gate still refuses until the
+  cluster reads healthy. A stray same-IP start therefore
+  cannot steal another generation's slot and cannot serve
+  before health is proven.
+- Finding 7 (clustered-DB proof and pid isolation), corrected by
+  the tenth review (finding 1): the gen2->gen3 switch phase
+  proves clustered-join establishment in E2E — the overlap
+  sampler captures survivor and newcomer `ctdb status` plus
+  `ctdb getdbmap` output, and the proof
+  (`tools/tool-images/prove_ctdb_overlap.py`) requires, in the
+  SAME sample on BOTH sides, a joined cluster (Number of
+  nodes:2, Size:2, Recovery mode:NORMAL, both node IPs OK, no
+  degradation flags) bundled with agreeing dbid sets that
+  carry the clustered lock databases (locking, brlock). Dbid
+  agreement alone was never sufficient — identical smb.conf
+  serves identical dbids unjoined — so unjoined/singleton and
+  split samples fail the proof even when their dbids agree; a
+  sample whose survivor produced no parseable dbmap at all —
+  e.g. already stopped post-overlap — is skipped as
+  non-comparable, while proof still requires at least one
+  fully-bundled overlap sample, so a systematic breakage stays
+  loud. The pid directory is per generation (a new
   generation can never delete the survivor's pid files; stale
   same-generation pid files are removed loudly at startup;
   the pod-smoke readback derives the expected gen dir with the

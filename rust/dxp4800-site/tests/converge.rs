@@ -11013,6 +11013,23 @@ exit 0
         links[0].file_stem().unwrap().to_str().unwrap()
     );
     assert_ne!(new_unit, old_unit);
+    // Tenth-review finding 7: with the new generation active, the
+    // failure-path production restore must NOT run underneath it (its
+    // safety is unverified); the run stays loud + degraded and names the
+    // skipped restore. Fail-before: the old guard always ran
+    // --materialize-production on drop, so the early-config call below
+    // appears in the log.
+    let calls2 = fx.calls();
+    assert!(
+        !calls2.lines().any(|l| l
+            .split_whitespace()
+            .any(|w| w == "--materialize-production")),
+        "production restore must not run under a possibly-running new generation:\n{calls2}"
+    );
+    assert!(
+        combined2.contains("failure-path production restore skipped"),
+        "skipped restore must be loud and name next-converge recovery: {combined2}"
+    );
     // Next converge must recover the marker-less orphans: stop the retained
     // new unit first (even though the nft restore still fails afterwards).
     std::fs::remove_dir(fx.system.join(".rollback-incomplete.json")).unwrap();
@@ -12168,6 +12185,290 @@ fn dep_rebuild_failure_keeps_only_confirmed_running_old_target() {
             assert!(
                 !plan_body.contains("depb"),
                 "the closed plan must not list depb: {plan_body}"
+            );
+        }
+    }
+}
+
+/// Tenth-review finding 3: when the file close fails, the live table must
+/// still be closed (or the mismatch named loudly). The dep-fail cell below
+/// reaches the degraded close with a directory injected at the old nft
+/// path, so the close replace AND its removal fallback both fail. With a
+/// working nft hook the fallback clear must run (fail-before: the old code
+/// returned before any live action, so no `delete table` appears); with a
+/// failing hook the error must name the LIVE MISMATCH explicitly.
+#[test]
+fn close_failure_attempts_live_clear_with_explicit_reason() {
+    for clear_ok in [true, false] {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fx = Fixture::new();
+        let cdir = fx.tmp.join("f3close-contracts");
+        let b = write_chain_contract(
+            &cdir,
+            "f3b",
+            "10.89.0.96",
+            96,
+            "single-writer",
+            &["ghost"],
+            "    - {proto: tcp, port: 1796, scope: lan}",
+            1796,
+            None,
+        );
+        let c = write_chain_contract(
+            &cdir,
+            "f3c",
+            "10.89.0.97",
+            97,
+            "single-writer",
+            &["f3b"],
+            "    - {proto: tcp, port: 1797, scope: lan}",
+            1797,
+            None,
+        );
+        let g = write_chain_contract(
+            &cdir,
+            "ghost",
+            "10.89.0.98",
+            98,
+            "single-writer",
+            &[],
+            "    - {proto: tcp, port: 1798, scope: lan}",
+            1798,
+            None,
+        );
+        let all = fx.tmp.join("f3close-all");
+        collect_contract_files(&fx, &[b, c, g], &all);
+        let applied = fx.tmp.join("f3close-applied.nft");
+        std::fs::write(&applied, "").unwrap();
+        let env = chain_env(&fx, &all, &applied);
+        write_stub(
+            &fx.bin.join("podman"),
+            &format!("echo \"podman $*\" >> \"{}\"\nexit 0\n", fx.calls.display()),
+        );
+        write_stub(
+            &fx.bin.join("systemctl"),
+            &format!(
+                "echo \"systemctl $*\" >> \"{}\"\nexit 0\n",
+                fx.calls.display()
+            ),
+        );
+        let mut doc = base_doc();
+        doc["apps"] = json!([
+            {"name":"f3b","image":format!("ghcr.io/chalharu/dxp4800-f3b@sha256:{DIGEST_A}"),"enabled":true},
+            {"name":"f3c","image":format!("ghcr.io/chalharu/dxp4800-f3c@sha256:{DIGEST_A}"),"enabled":true},
+            {"name":"ghost","image":format!("ghcr.io/chalharu/dxp4800-ghost@sha256:{DIGEST_A}"),"enabled":true}
+        ]);
+        let config = fx.write_config(&doc);
+        let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+        // Drop ghost's contract (keep the declaration): ghost becomes
+        // enabled-but-unresolved so f3b/f3c hit the dependency-failure
+        // branch with no commits this converge.
+        std::fs::remove_file(all.join("dxp4800-ghost.app.yaml")).unwrap();
+        // Inject the close failure the rbclose way: read-only old files
+        // fail the close replace, and the removal fallback fails the same
+        // way. (A directory at the nft path would ALSO break the
+        // rollback-table restore into a clear, which belongs to the
+        // finding-6 cell, not this one.)
+        use std::os::unix::fs::PermissionsExt;
+        let plan_path = fx.system.join(&old_gen).join("entry/plan.json");
+        let nft_path = fx.system.join(&old_gen).join("nftables/dxp4800-entry.nft");
+        std::fs::set_permissions(&plan_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&nft_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        for dir in [
+            fx.system.join(&old_gen).join("entry"),
+            fx.system.join(&old_gen).join("nftables"),
+        ] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        // Nft hook: log every call; `delete table` succeeds or fails per
+        // cell, `-f` always succeeds (the restore apply is not the
+        // injected failure here).
+        let delete_rc = if clear_ok { 0 } else { 1 };
+        write_stub(
+            &fx.tmp.join("nft"),
+            &format!(
+                "echo \"nft $*\" >> \"{calls}\"\nif [[ \"$1\" == delete ]]; then exit {rc}; fi\nexit 0\n",
+                calls = fx.calls.display(),
+                rc = delete_rc,
+            ),
+        );
+        std::fs::write(&fx.calls, "").unwrap();
+        let config2 = fx.write_config(&doc);
+        let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+        assert_ne!(code2, 0, "clear_ok={clear_ok}: {stdout2}{stderr2}");
+        let combined = format!("{stdout2}{stderr2}");
+        let calls = fx.calls();
+        if clear_ok {
+            assert!(
+                combined.contains("live entry table cleared as fallback"),
+                "close failure must close live and say so: {combined}"
+            );
+        } else {
+            assert!(
+                combined.contains("LIVE MISMATCH"),
+                "failed live clear must name the mismatch explicitly: {combined}"
+            );
+        }
+        assert!(
+            calls.lines().any(|l| l.contains("delete table")),
+            "the live clear must be attempted on the wire (fail-before: no delete at all):\n{calls}"
+        );
+        // Restore writable perms for fixture Drop cleanup.
+        for dir in [
+            fx.system.join(&old_gen).join("entry"),
+            fx.system.join(&old_gen).join("nftables"),
+        ] {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+        }
+        let _ = std::fs::set_permissions(&plan_path, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::set_permissions(&nft_path, std::fs::Permissions::from_mode(0o644));
+    }
+}
+
+/// Tenth-review finding 6: when the old-DNAT restore fails on a
+/// pre-commit rollback (entry-dirty, nothing committed to new), the live
+/// table still carries the stale old view — files-only close would leave
+/// blocked entries open live. The closed view must be applied live too,
+/// and any remaining failure named explicitly. Fail-before: the old code
+/// closed files only, so no second `-f` apply appears in the calls log.
+///
+/// Cell: f6b dep-fails on the unresolved ghost (entry-dirty, no commits
+/// anywhere) while the independent f6c fails its OLD stop, so rollback
+/// runs with production uncommitted and the restore apply fails.
+#[test]
+fn rollback_restore_failure_applies_closed_view_live_pre_commit() {
+    for live_ok in [true, false] {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fx = Fixture::new();
+        let cdir = fx.tmp.join("f6close-contracts");
+        let b = write_chain_contract(
+            &cdir,
+            "f6b",
+            "10.89.0.86",
+            86,
+            "single-writer",
+            &["ghost"],
+            "    - {proto: tcp, port: 1786, scope: lan}",
+            1786,
+            None,
+        );
+        let c = write_chain_contract(
+            &cdir,
+            "f6c",
+            "10.89.0.87",
+            87,
+            "single-writer",
+            &[],
+            "    - {proto: tcp, port: 1787, scope: lan}",
+            1787,
+            None,
+        );
+        let g = write_chain_contract(
+            &cdir,
+            "ghost",
+            "10.89.0.88",
+            88,
+            "single-writer",
+            &[],
+            "    - {proto: tcp, port: 1788, scope: lan}",
+            1788,
+            None,
+        );
+        let all = fx.tmp.join("f6close-all");
+        collect_contract_files(&fx, &[b, c, g], &all);
+        let applied = fx.tmp.join("f6close-applied.nft");
+        std::fs::write(&applied, "").unwrap();
+        let env = chain_env(&fx, &all, &applied);
+        write_stub(
+            &fx.bin.join("podman"),
+            &format!("echo \"podman $*\" >> \"{}\"\nexit 0\n", fx.calls.display()),
+        );
+        write_stub(
+            &fx.bin.join("systemctl"),
+            &format!(
+                "echo \"systemctl $*\" >> \"{}\"\nexit 0\n",
+                fx.calls.display()
+            ),
+        );
+        let mut doc = base_doc();
+        doc["apps"] = json!([
+            {"name":"f6b","image":format!("ghcr.io/chalharu/dxp4800-f6b@sha256:{DIGEST_A}"),"enabled":true},
+            {"name":"f6c","image":format!("ghcr.io/chalharu/dxp4800-f6c@sha256:{DIGEST_A}"),"enabled":true},
+            {"name":"ghost","image":format!("ghcr.io/chalharu/dxp4800-ghost@sha256:{DIGEST_A}"),"enabled":true}
+        ]);
+        let config = fx.write_config(&doc);
+        let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+        let old_nft = fx.system.join(&old_gen).join("nftables/dxp4800-entry.nft");
+        let old_nft_s = old_nft.to_string_lossy().into_owned();
+        let old_c_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "f6c");
+        let old_c_unit = format!("{}.service", old_c_q.file_stem().unwrap().to_str().unwrap());
+        // New images force both apps through the switch loop (same-image
+        // apps would be skipped as unchanged); ghost's dropped contract
+        // makes f6b dep-fail (entry-dirty, no commits anywhere) while the
+        // independent f6c reaches its old stop.
+        doc["apps"][0]["image"] = json!(format!("ghcr.io/chalharu/dxp4800-f6b@sha256:{DIGEST_B}"));
+        doc["apps"][1]["image"] = json!(format!("ghcr.io/chalharu/dxp4800-f6c@sha256:{DIGEST_B}"));
+        std::fs::remove_file(all.join("dxp4800-ghost.app.yaml")).unwrap();
+        // f6c's old stop fails: rollback runs pre-commit (nothing started
+        // or committed) with entry-dirty set by f6b's dep failure.
+        write_stub(
+            &fx.bin.join("systemctl"),
+            &format!(
+                "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$1\" == stop && \"$2\" == \"{unit}\" ]]; then echo stop-failed >&2; exit 1; fi\nexit 0\n",
+                calls = fx.calls.display(),
+                unit = old_c_unit,
+            ),
+        );
+        // Fail the rollback-table restore apply; the closed-view apply
+        // uses the old-generation file and must still be attempted.
+        // (live_ok=false additionally fails every apply, so the live
+        // close itself fails loudly instead of clearing.)
+        let apply_tail = if live_ok {
+            "cp \"$2\" \"__APPLIED__\"\n  exit 0".to_string()
+        } else {
+            "echo apply-failed >&2; exit 1".to_string()
+        };
+        let nft_body = "echo \"nft $*\" >> \"__CALLS__\"\nif [[ \"$1\" == -f ]]; then\n  if [[ \"$2\" == *rollback* ]]; then echo restore-failed >&2; exit 1; fi\n  __APPLY_TAIL__\nfi\nif [[ \"$1\" == delete ]]; then : > \"__APPLIED__\"; exit 0; fi\nexit 0\n"
+            .to_string()
+        .replace("__CALLS__", &fx.calls.to_string_lossy())
+        .replace("__APPLIED__", &applied.to_string_lossy())
+        .replace("__APPLY_TAIL__", &apply_tail);
+        write_stub(&fx.tmp.join("nft"), &nft_body);
+        std::fs::write(&fx.calls, "").unwrap();
+        let config2 = fx.write_config(&doc);
+        let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+        assert_ne!(code2, 0, "live_ok={live_ok}: {stdout2}{stderr2}");
+        let combined = format!("{stdout2}{stderr2}");
+        assert!(
+            combined.contains("rollback restore old DNAT failed"),
+            "restore failure must stay loud: {combined}"
+        );
+        let calls = fx.calls();
+        let lines: Vec<&str> = calls.lines().collect();
+        let restore_idx = lines
+            .iter()
+            .position(|l| l.contains("-f ") && l.contains("rollback"));
+        let closed_idx = lines
+            .iter()
+            .position(|l| l.contains("-f ") && l.contains(&old_nft_s));
+        assert!(
+            restore_idx.is_some() && closed_idx.is_some() && closed_idx > restore_idx,
+            "the closed old-generation view must be applied live after the failed restore (fail-before: no second -f):\n{calls}"
+        );
+        if live_ok {
+            assert!(
+                !combined.contains("LIVE MISMATCH")
+                    && !combined.contains("live entry table cleared"),
+                "successful live close names no mismatch: {combined}"
+            );
+        } else {
+            assert!(
+                combined.contains("closed-entry live re-apply failed"),
+                "failed live close must be explicit: {combined}"
             );
         }
     }

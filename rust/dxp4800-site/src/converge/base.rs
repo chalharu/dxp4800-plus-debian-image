@@ -646,6 +646,17 @@ impl Drop for CandidateProductionGuard<'_> {
                 "candidate links/root retained: link directory unreadable, nothing proven stopped (refusing blind cleanup; degraded, next converge recovers)".to_string()
             };
             report_guard_failure(self.paths, why);
+            // Tenth-review finding 7: candidate units may still be running
+            // (marker-write failure with an active new generation).
+            // Restoring production links/network underneath running units
+            // is unverified, so the failure-path restore is skipped
+            // here: production stays as-is, the run stays loud +
+            // degraded, and the next converge — which stops retained
+            // units first — owns the restore. Only a fully enumerated,
+            // all-inactive set (nothing retained above) reaches the
+            // restore below.
+            err("failure-path production restore skipped: candidate units may still be running (marker-write failure with active new generation); leaving production untouched, degraded, next converge recovers after stopping retained units");
+            return;
         }
         match std::process::Command::new(&self.paths.early_config)
             .arg("--materialize-production")

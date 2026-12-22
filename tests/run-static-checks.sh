@@ -4210,10 +4210,82 @@ if grep -qE '^[[:space:]]*pid directory = \$\{STATE_DIR\}' tools/tool-images/dxp
 else
     ok "ninth-review finding 7 stale shared pid directory is absent"
 fi
+check_grep tools/tool-images/samba-converge-switch.sh 'prove_ctdb_overlap.py' "tenth-review finding 1 bundled clustered-join proof runs in the overlap E2E"
+check_grep tools/tool-images/samba-converge-switch.sh 'newcomer \$\{_c\} ctdb status' "tenth-review finding 1 sampler captures newcomer status for same-sample bundling"
+echo "== tenth-review finding 1 clustered-join proof fixtures =="
+F1D="$(mktemp -d)"
+_F1G2="10.89.1.2"; _F1G3="10.89.1.3"
+_F1MAP='dbid:0x12345678 name:locking.tdb path:/var/lib/ctdb/locking.tdb.0
+dbid:0x9abcdef0 name:brlock.tdb path:/var/lib/ctdb/brlock.tdb.0
+dbid:0x11111111 name:registry.tdb path:/var/lib/ctdb/registry.tdb.0'
+_F1JOINED="Number of nodes:2
+pnn:0 ${_F1G2} OK (THIS NODE)
+pnn:1 ${_F1G3} OK
+Size:2
+Recovery mode:NORMAL
+The cluster is healthy"
+_F1SINGLE="Number of nodes:1
+pnn:0 ${_F1G2} OK (THIS NODE)
+Size:1
+Recovery mode:NORMAL
+The cluster is healthy"
+_F1SPLIT="Number of nodes:2
+pnn:0 ${_F1G2} OK (THIS NODE)
+pnn:1 ${_F1G3} DISCONNECTED
+Size:1
+Recovery mode:RECOVERY
+The cluster is unhealthy"
+_f1mk() { # $1 file, $2 survivor status, $3 newcomer status, $4 map
+    printf '=== sample 1 2026-12-22T00:00:00Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- survivor c1 getdbmap:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n--- newcomer c2 getdbmap:\n%s\n' \
+        "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "$2" "$4" "${_F1G2}" "${_F1G3}" "$3" "$4" > "$1"
+}
+_f1mk "${F1D}/unjoined.log" "${_F1SINGLE}" "${_F1SINGLE}" "${_F1MAP}"
+_f1mk "${F1D}/split.log" "${_F1SPLIT}" "${_F1SPLIT}" "${_F1MAP}"
+_f1mk "${F1D}/joined.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+_f1mk "${F1D}/disagree.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+printf 'dbid:0xdeadbeef name:other.tdb path:/var/lib/ctdb/other.tdb.0\n' >> "${F1D}/disagree.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/unjoined.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "tenth-review finding 1 proof must fail on agreeing dbids with an unjoined singleton"
+else
+    ok "tenth-review finding 1 proof fails on agreeing dbids with an unjoined singleton"
+fi
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/split.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "tenth-review finding 1 proof must fail on agreeing dbids with a split view"
+else
+    ok "tenth-review finding 1 proof fails on agreeing dbids with a split view"
+fi
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/disagree.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "tenth-review finding 1 proof must fail on disagreeing dbid sets"
+else
+    ok "tenth-review finding 1 proof fails on disagreeing dbid sets"
+fi
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/joined.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    ok "tenth-review finding 1 proof passes on a joined Size=2/NORMAL cluster with agreeing lock dbmaps"
+else
+    bad "tenth-review finding 1 proof passes on a joined Size=2/NORMAL cluster with agreeing lock dbmaps"
+fi
+rm -rf "${F1D}"
 check_grep tools/tool-images/dxp4800-samba.sh 'timeout --foreground' "eighth-review finding 2 writer timeouts keep the loop group (fence reaches children)"
 check_grep tools/tool-images/dxp4800-samba.sh 'pkill -KILL -x smbpasswd' "eighth-review finding 2 fence falls back to writer-name pkill"
 check_grep tools/tool-images/dxp4800-samba.sh 'fence flag present at startup' "eighth-review finding 2 startup gate refuses on a fence flag"
 check_grep tools/tool-images/dxp4800-samba.sh 'smbd exited while ctdbd is gone' "ninth-review finding 2 supervisor fences when smbd suicide beats the poller"
+check_grep tools/tool-images/dxp4800-samba.sh 'supervise_smbd_exit' "tenth-review finding 5 supervisor backstop function present"
+check_grep tools/tool-images/dxp4800-samba.sh 'refusing success terminal after lock loss' "tenth-review finding 5 fenced exit never reports success"
+check_grep tools/tool-images/dxp4800-samba.sh 'cannot write the fence flag' "tenth-review finding 5 unwritable flag fails loud"
+check_grep tools/tool-images/dxp4800-samba.sh 'supervisor backstop passed a degraded-cluster smbd death' "tenth-review finding 5 degraded-cell fence smoke present"
+check_grep tools/tool-images/dxp4800-samba.sh 'Recovery mode:NORMAL' "tenth-review finding 2 fully-healthy requires merged recovery"
+check_grep tools/tool-images/dxp4800-samba.sh 'OK.*\\(THIS NODE\\)' "tenth-review finding 2 fully-healthy requires self OK"
+check_grep tools/tool-images/dxp4800-samba.sh 'startup gate cleared a fence flag during recovery' "tenth-review finding 2 recovery-time fence refusal negative test present"
+check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'live entry table cleared as fallback' "tenth-review finding 3 live fallback clear on close failure"
+check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'LIVE MISMATCH: live clear also failed' "tenth-review finding 3 live mismatch named explicitly"
+check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'tenth-review finding 6' "tenth-review finding 6 early return closes live on pre-commit rollback"
+check_grep rust/dxp4800-site/tests/converge.rs 'rollback_restore_failure_applies_closed_view_live_pre_commit' "tenth-review finding 6 pre-commit live-close test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'close_failure_attempts_live_clear_with_explicit_reason' "tenth-review finding 3 live-close fallback test present"
+check_grep rust/dxp4800-site/src/converge/base.rs 'failure-path production restore skipped' "tenth-review finding 7 production restore skipped under retained units"
+check_grep tools/tool-images/samba-converge-switch.sh 'phase cellD1-start' "tenth-review finding 4 fenced-old rollback cell present"
+check_grep tools/tool-images/samba-converge-switch.sh 'phase cellD2-start' "tenth-review finding 4 same-IP retry plus flag-clear cell present"
+check_grep tools/tool-images/samba-converge-switch.sh 'phase cellD3-start' "tenth-review finding 4 drain-failure rollback cell present"
+check_grep tools/tool-images/samba-converge-switch.sh 'smbd_kill_after_solo_healthy' "tenth-review finding 4 solo-healthy killer present"
 check_grep rust/dxp4800-site/src/lifecycle/state.rs 'enum UnitLiveness' "eighth-review finding 3 three-state unit liveness (fail-closed)"
 check_grep rust/dxp4800-site/src/converge/base/transition.rs 'candidate_link_liveness' "eighth-review finding 3 retention consults liveness, not marker presence"
 check_grep rust/dxp4800-site/tests/converge.rs 'rollback_marker_write_failure_with_unknown_liveness_retains_links_fail_closed' "eighth-review finding 3 unknown-liveness negative/E2E test present"

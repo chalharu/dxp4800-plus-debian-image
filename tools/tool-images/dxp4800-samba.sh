@@ -1000,8 +1000,13 @@ fence_local_samba_writes() {
     # Fence BOTH smbd and the periodic passdb/Unix sync loop: killing smbd
     # alone would leave the sync loop writing passdb.tdb against the shared
     # state after the cluster lock is lost.
-    mkdir -p "${CTDB_GEN_DIR}" 2>/dev/null || true
-    : > "${CTDB_FENCE_FLAG}" 2>/dev/null || true
+    mkdir -p "${CTDB_GEN_DIR}" 2>/dev/null \
+        || die "fence cannot create its generation dir ${CTDB_GEN_DIR}; refusing unfenced writes after lock loss"
+    # Tenth-review finding 5: a fence that cannot record itself is not a
+    # fence — swallowing this write would let passdb writes continue with
+    # no flag for the restart gate to observe. Fail loud instead.
+    : > "${CTDB_FENCE_FLAG}" 2>/dev/null \
+        || die "fence cannot write the fence flag ${CTDB_FENCE_FLAG}; refusing unfenced writes after lock loss"
     local _sync_pid_file="${CTDB_GEN_DIR}/sync-loop.pid" _p
     if [[ -s "${_sync_pid_file}" ]]; then
         _p="$(cat "${_sync_pid_file}" 2>/dev/null || true)"
@@ -1045,6 +1050,19 @@ ctdb_cluster_fully_healthy() {
     local _st
     _st="$(timeout -k 5 10 ctdb status 2>&1)" || return 1
     grep -q '^Number of nodes:' <<<"${_st}" || return 1
+    # Tenth-review finding 2: same bar as the Rust solo gate — merged
+    # recovery, the live set equal to the active nodes, and this node
+    # itself OK. A restarting daemon in RECOVERY, a shrunk Size, or a
+    # self line without OK never reads fully healthy, so the fence flag
+    # cannot clear mid-merge.
+    grep -q 'Recovery mode:NORMAL' <<<"${_st}" || return 1
+    local _total _size _deleted
+    _total="$(grep -o '^Number of nodes:[[:space:]]*[0-9][0-9]*' <<<"${_st}" | grep -o '[0-9][0-9]*$' || true)"
+    _size="$(grep -o '^Size:[[:space:]]*[0-9][0-9]*' <<<"${_st}" | grep -o '[0-9][0-9]*$' || true)"
+    _deleted="$(grep -o 'including [0-9][0-9]*' <<<"${_st}" | grep -o '[0-9][0-9]*$' || true)"
+    [[ "${_total}" =~ ^[0-9]+$ && "${_size}" =~ ^[0-9]+$ ]] || return 1
+    (( _size == _total - ${_deleted:-0} )) || return 1
+    grep -Eq 'OK.*\(THIS NODE\)' <<<"${_st}" || return 1
     ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_st}"
 }
 
@@ -1053,13 +1071,15 @@ ctdb_cluster_fully_healthy() {
 # unconditional startup sync could write against a dead cluster. A failing
 # ctdb status refuses startup loudly instead of syncing blind. A fence
 # flag left by a previous lock-loss fence in this generation's dir has a
-# documented way back (ninth-review finding 2): when the cluster reads
-# FULLY healthy above — recovery has merged, no visible split — resuming
-# is safe, so the flag is cleared loudly (audit copy kept beside it) and
-# startup proceeds to the normal lock check + LDAP re-sync, which heals
-# any diverged local passdb from the authoritative ledger. Anything less
-# than full health still refuses loudly: a fenced generation never resumes
-# writes against a dead or partitioned cluster, and clearing is never
+# documented way back (ninth-review finding 2, bar raised by tenth-review
+# finding 2): when the cluster reads FULLY healthy above — Recovery
+# mode:NORMAL (merge complete), Size equal to the active nodes, this
+# node itself OK, no split flags — resuming is safe, so the flag is
+# cleared loudly (audit copy kept beside it) and startup proceeds to
+# the normal lock check + LDAP re-sync, which heals any diverged local
+# passdb from the authoritative ledger. Anything less than full health
+# still refuses loudly: a fenced generation never resumes writes against
+# a dead, partitioned, or still-merging cluster, and clearing is never
 # unconditional (the flag's meaning is preserved). Full health is NOT
 # required for the unfenced path (UNHEALTHY before smbd serves is
 # legitimate); the daemon must simply be alive and answering.
@@ -1178,6 +1198,37 @@ fence_on_ctdb_lock_loss() {
     done
 }
 
+# Supervisor backstop for smbd death (tenth-review finding 5): the fence
+# poller is a background job of this container, so a lock-loss-shaped
+# smbd exit that takes the container down would otherwise fence nothing.
+# Fences when ctdbd is gone, or when ctdbd answers degraded (the
+# ctdbd-alive-UNHEALTHY cell) outside a switch overlap; a healthy answer
+# means smbd died for another reason (killer/watchdog/operator stop) and
+# propagates without fencing, preserving the abort/rollback path. A
+# fenced exit never reports success, even when smbd itself exited 0 —
+# silent success would hide the lock loss from the restart gate.
+supervise_smbd_exit() { # $1 = smbd child pid, $2 = smbd wait rc
+    local _child="$1" _rc="$2" _fenced=0 _st
+    if ! pgrep -x ctdbd >/dev/null 2>&1; then
+        log "ERROR: smbd exited while ctdbd is gone (cluster lock loss observed by the supervisor; fencing local writes)"
+        fence_local_samba_writes
+        _fenced=1
+    elif ! ctdb_switch_overlap; then
+        _st="$(timeout -k 5 10 ctdb status 2>&1 || true)"
+        if grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_st}"; then
+            log "ERROR: smbd exited while ctdbd answers degraded outside a switch overlap (lock loss observed by the supervisor; fencing local writes)"
+            fence_local_samba_writes
+            _fenced=1
+        fi
+    fi
+    kill "${_child}" 2>/dev/null || true
+    if (( _fenced )); then
+        log "ERROR: fenced smbd exit (smbd rc=${_rc}); refusing success terminal after lock loss"
+        return 1
+    fi
+    return "${_rc}"
+}
+
 run_member() {
     require_site
     SYNC_STATE="${STATE_DIR}/dxp4800-ldap-users.txt"
@@ -1281,21 +1332,10 @@ run_member() {
     # smbd suicides immediately when its ctdbd socket dies (cluster
     # fatal event), beating the 5s fence poller and taking the
     # container -- and the poller -- down with it (proven by the B1
-    # cell: no flag without this hook). If ctdbd is gone now, that is
-    # lock loss no matter who exited first: fence (flag + stop the
-    # sync loop) so the restart gate and audit observe it, then
-    # propagate the failure. A live ctdbd means smbd died for another
-    # reason (killer/watchdog/operator stop): propagate without
-    # fencing, preserving the abort/rollback path.
-    if ! pgrep -x ctdbd >/dev/null 2>&1; then
-        log "ERROR: smbd exited while ctdbd is gone (cluster lock loss observed by the supervisor; fencing local writes)"
-        fence_local_samba_writes
-    fi
-    # If the fence monitor killed smbd due to lock loss it exits 1 and
-    # writes the loud reason in the log; propagate a failure.
-    if ! kill -0 "${smbd_child}" 2>/dev/null; then :; fi
-    kill "${smbd_child}" 2>/dev/null || true
-    return "${smbd_rc}"
+    # cell: no flag without this hook). The supervisor backstop below
+    # fences that cell plus the ctdbd-alive-but-degraded cell, and
+    # never reports success after fencing.
+    supervise_smbd_exit "${smbd_child}" "${smbd_rc}"
 }
 
 # ------------------------------------------------------------- self-test --
@@ -1595,7 +1635,7 @@ PKILL_EOF
     # rollback-to-fenced-old, and same-IP retry all re-enter through
     # this gate, so the clear condition decides every cell.
     printf '#!/usr/bin/env bash\nexit 0\n' >"${gatebin}/pgrep"
-    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\nSize:2\\nRecovery mode:NORMAL\\nNode:0:0.0.0.0:healthy\\nNode:1:0.0.0.0:healthy\\n"\n' >"${gatebin}/ctdb"
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\npnn:0 10.89.200.20 OK (THIS NODE)\\npnn:1 10.89.200.21 OK\\nSize:2\\nRecovery mode:NORMAL\\nThe cluster is healthy\\n"\n' >"${gatebin}/ctdb"
     : >"${tmp}/ctdb-fence2/fenced-clearable"
     out="$(PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-clearable" \
         require_ctdb_lock_for_first_sync 2>&1)" \
@@ -1619,6 +1659,95 @@ PKILL_EOF
     if [[ ! -e "${tmp}/ctdb-fence2/fenced-stays" ]]; then
         die "smoke: refused fence flag must be kept (never cleared blind)"
     fi
+    # 4g) Tenth-review finding 2: a cluster mid-merge (Recovery mode
+    # RECOVERY, both nodes answering OK) is NOT fully healthy — the
+    # flag stays and startup refuses loudly instead of clearing
+    # mid-recovery and running the first passdb sync too early.
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\npnn:0 10.89.200.20 OK (THIS NODE)\\npnn:1 10.89.200.21 OK\\nSize:2\\nRecovery mode:RECOVERY\\nThe cluster is unhealthy\\n"\n' >"${gatebin}/ctdb"
+    : >"${tmp}/ctdb-fence2/fenced-recovering"
+    out="$(PATH="${gatebin}:${PATH}" CTDB_FENCE_FLAG="${tmp}/ctdb-fence2/fenced-recovering" \
+        require_ctdb_lock_for_first_sync 2>&1)" \
+        && die "smoke: startup gate cleared a fence flag during recovery"
+    grep -q "fresh switch" <<<"${out}" \
+        || die "smoke: recovery-time fence refusal was not loud: ${out}"
+    if [[ ! -e "${tmp}/ctdb-fence2/fenced-recovering" ]]; then
+        die "smoke: recovery-time refused fence flag must be kept (never cleared mid-merge)"
+    fi
+    # 4h) Tenth-review finding 5: the supervisor backstop fences the
+    # ctdbd-alive-but-degraded cell (smbd exits against a partitioned
+    # cluster outside a switch overlap), preserves a healthy smbd death
+    # without fencing (abort/rollback path), and never reports success
+    # after fencing even when smbd itself exited 0.
+    supbin="${tmp}/fake-sup-bin"
+    mkdir -p "${supbin}"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${supbin}/pgrep"
+    chmod 0755 "${supbin}/pgrep"
+    (exit 0) &
+    _dead_smbd=$!
+    wait "${_dead_smbd}" 2>/dev/null || true
+    # UNHEALTHY, no overlap: fence, flag, loud non-zero (rc 0 is not success).
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\npnn:0 10.89.200.20 OK (THIS NODE)\\npnn:1 10.89.200.21 DISCONNECTED\\nSize:1\\nRecovery mode:NORMAL\\nThe cluster is unhealthy\\n"\n' >"${supbin}/ctdb"
+    chmod 0755 "${supbin}/ctdb"
+    mkdir -p "${tmp}/ctdb-sup-unhealthy"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-unhealthy" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-unhealthy/fenced" \
+        supervise_smbd_exit "${_dead_smbd}" 0 2>&1)" \
+        && die "smoke: supervisor backstop passed a degraded-cluster smbd death"
+    grep -q "fencing local writes" <<<"${out}" \
+        || die "smoke: degraded-cluster fence was not loud: ${out}"
+    grep -q "refusing success terminal" <<<"${out}" \
+        || die "smoke: fenced exit must refuse success terminal: ${out}"
+    [[ -e "${tmp}/ctdb-sup-unhealthy/fenced" ]] \
+        || die "smoke: degraded-cluster smbd death must set the fence flag"
+    # Healthy cluster: no fence, smbd rc propagates unchanged.
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\npnn:0 10.89.200.20 OK (THIS NODE)\\npnn:1 10.89.200.21 OK\\nSize:2\\nRecovery mode:NORMAL\\nThe cluster is healthy\\n"\n' >"${supbin}/ctdb"
+    mkdir -p "${tmp}/ctdb-sup-healthy"
+    PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-healthy" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-healthy/fenced" \
+        supervise_smbd_exit "${_dead_smbd}" 3 >"${tmp}/ctdb-sup-healthy.out" 2>&1
+    rc=$?
+    out="$(cat "${tmp}/ctdb-sup-healthy.out" 2>/dev/null || true)"
+    [[ "${rc}" == "3" ]] \
+        || die "smoke: healthy smbd death must propagate smbd rc (got ${rc}): ${out}"
+    [[ ! -e "${tmp}/ctdb-sup-healthy/fenced" ]] \
+        || die "smoke: healthy smbd death must not set the fence flag"
+    # ctdbd gone with smbd rc 0: fence and refuse success (fail-before:
+    # the old hook fenced but returned smbd rc 0, a silent success).
+    printf '#!/usr/bin/env bash\nexit 1\n' >"${supbin}/pgrep"
+    mkdir -p "${tmp}/ctdb-sup-gone"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-gone" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-gone/fenced" \
+        supervise_smbd_exit "${_dead_smbd}" 0 2>&1)" \
+        && die "smoke: supervisor backstop passed a ctdbd-gone smbd death with rc 0"
+    [[ -e "${tmp}/ctdb-sup-gone/fenced" ]] \
+        || die "smoke: ctdbd-gone smbd death must set the fence flag"
+    # Switch overlap suppresses the UNHEALTHY fence (the join may read
+    # UNHEALTHY while settling): no flag, rc propagates.
+    printf '#!/usr/bin/env bash\nexit 0\n' >"${supbin}/pgrep"
+    printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\npnn:0 10.89.200.20 OK (THIS NODE)\\npnn:1 10.89.200.21 DISCONNECTED\\nSize:1\\nRecovery mode:NORMAL\\nThe cluster is unhealthy\\n"\n' >"${supbin}/ctdb"
+    _ovbase="${tmp}/ctdb-sup-overlap"
+    mkdir -p "${_ovbase}/ctdb" "${tmp}/ctdb-sup-ov"
+    printf '%s 10.89.200.20 10.89.200.21\n' "$(date +%s)" >"${_ovbase}/ctdb/switch_active"
+    PATH="${supbin}:${PATH}" CTDB_BASE="${_ovbase}/ctdb" CTDB_GEN_ID=10.89.200.20 \
+        CTDB_GEN_DIR="${tmp}/ctdb-sup-ov" CTDB_FENCE_FLAG="${tmp}/ctdb-sup-ov/fenced" \
+        supervise_smbd_exit "${_dead_smbd}" 5 >"${tmp}/ctdb-sup-ov.out" 2>&1
+    rc=$?
+    out="$(cat "${tmp}/ctdb-sup-ov.out" 2>/dev/null || true)"
+    [[ "${rc}" == "5" ]] \
+        || die "smoke: overlap smbd death must propagate smbd rc (got ${rc}): ${out}"
+    [[ ! -e "${tmp}/ctdb-sup-ov/fenced" ]] \
+        || die "smoke: overlap smbd death must not set the fence flag"
+    # 4i) Tenth-review finding 5: a fence that cannot record itself is
+    # loud, never swallowed. A directory at the flag path fails the
+    # write, so fence_local_samba_writes must die instead of fencing
+    # silently (fail-before: the old `|| true` swallowed it).
+    mkdir -p "${tmp}/ctdb-sup-nodir/fenced"
+    out="$(CTDB_GEN_DIR="${tmp}/ctdb-sup-nodir" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-nodir/fenced" \
+        fence_local_samba_writes 2>&1)" \
+        && die "smoke: fence passed with an unwritable flag path"
+    grep -q "cannot write the fence flag" <<<"${out}" \
+        || die "smoke: unwritable-flag fence failure was not loud: ${out}"
     # 5) Switch-overlap marker suppresses the fence only while fresh AND
     # bound to this generation: missing/stale/unrelated markers fence as
     # before, so a crashed switch cannot suppress fencing forever or for

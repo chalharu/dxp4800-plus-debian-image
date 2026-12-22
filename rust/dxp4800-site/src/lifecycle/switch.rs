@@ -141,14 +141,23 @@ pub(crate) fn rollback_switch(
         ) {
             errors.push(me);
         }
-        // Files only here: the new generation is deliberately left running
-        // (rollback aborted before stopping it), so production live state
-        // belongs to it. Re-applying the old closed view now would DNAT
-        // live traffic from the running new units to stopped old ones.
-        // The files still close for replay safety; the marked recovery
-        // owns the live table on the next converge.
-        if let Err(ce) = close_generation_entries(old_gen, old_specs, closed_apps, data) {
-            errors.push(format!("close old generation entries failed: {ce}"));
+        // The new generation is deliberately left running (rollback aborted
+        // before stopping it). When production was committed to it this
+        // converge, live serves its running units: files-only close keeps
+        // replay safe while the running new generation owns live state
+        // (re-applying the old closed view would DNAT live traffic from
+        // running new units to stopped old ones). When production was
+        // never committed (entry-dirty pre-commit rollback), live still
+        // carries the stale old view with blocked entries open
+        // (tenth-review finding 6): close files AND live together, and
+        // name any remaining mismatch explicitly in the degraded reason
+        // instead of returning a files-only close.
+        if dnat_committed {
+            if let Err(ce) = close_generation_entries(old_gen, old_specs, closed_apps, data) {
+                errors.push(format!("close old generation entries failed: {ce}"));
+            }
+        } else if let Err(e) = close_and_apply_old_entries(old_gen, old_specs, closed_apps, data) {
+            errors.push(format!("close old generation entries failed: {e}"));
         }
         return;
     }
@@ -859,25 +868,22 @@ pub(crate) fn close_generation_entries(
     Ok(())
 }
 
-/// Close the old generation's entry files AND the live table together
-/// (ninth-review finding 3): closing files alone leaves the previously
-/// applied live table stale-open on a dead old IP until the next converge.
-/// After the files close, the resulting old-generation nft file is applied
-/// live (or the table is cleared when no file remains — all closed), so
-/// file and live views always agree. Fixture runs without an nft hook keep
-/// the old files-only behavior so hermetic tests never touch the host.
-pub(crate) fn close_and_apply_old_entries(
-    old_gen: Option<&Path>,
-    old_specs: &BTreeMap<String, EntrySpec>,
-    closed: &BTreeSet<String>,
-    data: &Value,
-) -> Result<(), String> {
-    close_generation_entries(old_gen, old_specs, closed, data)?;
-    let apply_live = !allow_env()
+/// Whether live nft actions run in this environment: production always,
+/// fixtures only with an explicit nft hook so hermetic tests never touch
+/// the host table.
+fn live_nft_enabled() -> bool {
+    !allow_env()
         || std::env::var("DXP4800_NFT_BIN")
             .ok()
-            .is_some_and(|v| !v.is_empty());
-    if !apply_live {
+            .is_some_and(|v| !v.is_empty())
+}
+
+/// Apply the already-closed old-generation file view to the live table
+/// (or clear the table when no file remains — all closed), so file and
+/// live views agree. Returns `Ok` without touching the host when live
+/// actions are disabled (fixture without a hook).
+fn apply_closed_view_live(old_gen: Option<&Path>) -> Result<(), String> {
+    if !live_nft_enabled() {
         return Ok(());
     }
     let Some(gdir) = old_gen else {
@@ -892,6 +898,46 @@ pub(crate) fn close_and_apply_old_entries(
             .map_err(|e| format!("closed-entry live clear failed: {e}"))?;
     }
     Ok(())
+}
+
+/// Close the old generation's entry files AND the live table together
+/// (ninth-review finding 3): closing files alone leaves the previously
+/// applied live table stale-open on a dead old IP until the next converge.
+/// After the files close, the resulting old-generation nft file is applied
+/// live (or the table is cleared when no file remains — all closed), so
+/// file and live views always agree. A close failure still attempts the
+/// live closure (tenth-review finding 3): files may be closed (or the nft
+/// removed) while live carries the pre-close view with blocked entries
+/// open, so the fallback clears live and says so loudly; a failed
+/// fallback names the LIVE MISMATCH explicitly instead of returning the
+/// file error alone. Fixture runs without an nft hook keep the old
+/// files-only behavior so hermetic tests never touch the host.
+pub(crate) fn close_and_apply_old_entries(
+    old_gen: Option<&Path>,
+    old_specs: &BTreeMap<String, EntrySpec>,
+    closed: &BTreeSet<String>,
+    data: &Value,
+) -> Result<(), String> {
+    if let Err(e) = close_generation_entries(old_gen, old_specs, closed, data) {
+        if !live_nft_enabled() {
+            return Err(format!(
+                "{e}; live table untouched (no nft hook in this environment)"
+            ));
+        }
+        match crate::entry::clear_nft_table() {
+            Ok(()) => {
+                return Err(format!(
+                    "{e}; live entry table cleared as fallback so blocked entries stay closed live; next converge rewrites the full consistent pair"
+                ));
+            }
+            Err(le) => {
+                return Err(format!(
+                    "{e}; LIVE MISMATCH: live clear also failed ({le}) so the live table still carries the pre-close view with blocked entries open; next converge must re-close before serving"
+                ));
+            }
+        }
+    }
+    apply_closed_view_live(old_gen)
 }
 
 /// Effective production DNAT specs for a progress or final commit.
@@ -1681,6 +1727,66 @@ mod tests {
         assert!(
             litter.is_empty(),
             "failed replace left tmp litter: {litter:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn close_data_no_lan() -> Value {
+        serde_json::json!({"system": {"network": {"interfaces": {}}}})
+    }
+
+    fn without_nft_hook<T>(f: impl FnOnce() -> T) -> T {
+        // Live nft actions run in production or in fixtures with an
+        // explicit hook: prove the hermetic no-hook path by entering
+        // fixture mode without a hook for the duration of the closure,
+        // then restoring whatever the ambient environment had.
+        let saved_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+        let saved_bin = std::env::var("DXP4800_NFT_BIN").ok();
+        unsafe { std::env::set_var("DXP4800_ALLOW_ENV", "1") };
+        unsafe { std::env::remove_var("DXP4800_NFT_BIN") };
+        let out = f();
+        match saved_allow {
+            Some(v) => unsafe { std::env::set_var("DXP4800_ALLOW_ENV", v) },
+            None => unsafe { std::env::remove_var("DXP4800_ALLOW_ENV") },
+        }
+        match saved_bin {
+            Some(v) => unsafe { std::env::set_var("DXP4800_NFT_BIN", v) },
+            None => unsafe { std::env::remove_var("DXP4800_NFT_BIN") },
+        }
+        out
+    }
+
+    #[test]
+    fn close_and_apply_render_failure_names_live_untouched_without_hook() {
+        // Tenth-review finding 3: a render failure with no nft hook
+        // leaves the live table alone (nothing to close it with); the
+        // error must say the live view is untouched instead of
+        // implying closure. Fail-before: the old `?` propagated the
+        // bare render error with no live statement.
+        let root = std::env::temp_dir().join(format!("dxp4800-close-f3u-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gdir = root.join("gen");
+        let all: Vec<crate::entry::EntrySpec> = close_old_specs().values().cloned().collect();
+        write_old_pair(&gdir, &all);
+        let closed = BTreeSet::from(["blocky".to_string()]);
+        let err = without_nft_hook(|| {
+            close_and_apply_old_entries(
+                Some(&gdir),
+                &close_old_specs(),
+                &closed,
+                &close_data_no_lan(),
+            )
+            .unwrap_err()
+        });
+        assert!(
+            err.contains("live table untouched (no nft hook"),
+            "render failure must name the untouched live table: {err}"
+        );
+        // Replay safety from the ninth-review fallback is preserved: the
+        // nft is removed so boot replay reads closed.
+        assert!(
+            !gdir.join("nftables/dxp4800-entry.nft").exists(),
+            "failed render must still remove the nft (absent reads as closed at replay)"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
