@@ -19,8 +19,8 @@
 # avahi/wsdd2 and no NET_ADMIN.
 contract_schema: 1
 app: samba
-version: 4.25.3-p2
-image: ghcr.io/chalharu/dxp4800-samba:4.25.3-p2
+version: 4.25.4-p2
+image: ghcr.io/chalharu/dxp4800-samba:4.25.4-p2
 containerfile: dxp4800-samba.Containerfile
 base_pin: base-forky.pin
 # Service: smbd is the long-running process holding

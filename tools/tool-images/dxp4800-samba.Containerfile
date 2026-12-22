@@ -6,7 +6,7 @@
 # cifs/<fqdn> service tickets from the mounted keytab; there is no LDAP,
 # AD DNS zone, SYSVOL or GPO. NTLM is disabled by default.
 #
-# Version: Debian forky packages Samba 4.25.3 (trixie has 4.22.11). The
+# Version: Debian forky packages Samba 4.25.4 (trixie has 4.22.11). The
 # Samba suite is pinned exactly. python3-samba is deliberately NOT
 # installed (it is only a Recommends): the member server does not use
 # samba-tool, so this image carries no Python interpreter.
@@ -41,10 +41,10 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        samba=2:4.25.3+dfsg-1 \
-        samba-common-bin=2:4.25.3+dfsg-1 \
-        ctdb=2:4.25.3+dfsg-1 \
-        smbclient=2:4.25.3+dfsg-1 \
+        samba=2:4.25.4+dfsg-1 \
+        samba-common-bin=2:4.25.4+dfsg-1 \
+        ctdb=2:4.25.4+dfsg-1 \
+        smbclient=2:4.25.4+dfsg-1 \
         krb5-user=1.22.3-1 \
         ldap-utils=2.6.14+dfsg-2+b1 \
         openssl \

@@ -11,7 +11,7 @@ proof, privileges, and scan waivers:
   own version `<upstream>-p<patch>`; the shared `base.pin` digest anchor
   pins every `FROM` line — except samba, ldap, heimdal, lego and discovery,
   which pin
-  `base-forky.pin` because Samba 4.25.3 and MIT krb5 1.22.3 are packaged
+  `base-forky.pin` because Samba 4.25.4 and MIT krb5 1.22.3 are packaged
   in Debian forky, not trixie). The site pins the published digest in
   site.yaml; the converger pulls it (no auth needed, public package).
 - `smoke.run` / `smoke.expect` — the in-image probe

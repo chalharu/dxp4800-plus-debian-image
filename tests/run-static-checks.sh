@@ -2949,8 +2949,8 @@ check_grep .github/workflows/app-images.yml 'packages: write' "app-images workfl
 check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow keeps the package public (no-auth pulls)"
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
 check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, notify-gmail, notify-line\]' "app-images builds all apps incl notify channel images"
-check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.3)"
-check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.3\+dfsg-1' "samba Containerfile pins the member suite exactly"
+check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.4)"
+check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.4\+dfsg-1' "samba Containerfile pins the member suite exactly"
 check_grep tools/tool-images/base-forky.pin 'forky-slim@sha256:' "forky base pin is digest-anchored"
 check_grep tools/tool-images/dxp4800-samba.sh 'ntlm auth' "entrypoint manages the NTLM policy explicitly"
 check_grep tools/tool-images/dxp4800-samba.sh 'security = user' "samba is a standalone member (no AD DC)"
@@ -3262,7 +3262,7 @@ if grep -qE '^version: 4\.2[0-9]+\.[0-9]+-p[0-9]+$' "${SAMBA_DECL}" \
     && grep -qE '^user: 0$' "${SAMBA_DECL}" \
     && grep -qE '^USER 0$' "${SAMBA_CF}" \
     && grep -qE '^HEALTHCHECK NONE$' "${SAMBA_CF}" \
-    && grep -qF 'samba=2:4.25.3+dfsg-1' "${SAMBA_CF}" \
+    && grep -qF 'samba=2:4.25.4+dfsg-1' "${SAMBA_CF}" \
     && grep -qF 'capabilities_max: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, DAC_OVERRIDE]' "${SAMBA_DECL}" \
     && ! grep -qE '^capabilities_max:.*(SYS_ADMIN|NET_ADMIN)' "${SAMBA_DECL}" \
     && grep -qF 'DXP4800_SAMBA_SMOKE=1' tools/build-tool-images.sh \

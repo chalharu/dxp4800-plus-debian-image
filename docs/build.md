@@ -108,7 +108,7 @@ procedure in [docs/release.md](release.md).
 LIO targetcli, borg, the standalone Samba member, the MIT KDC legacy,
 OpenLDAP, and the Heimdal KDC) plus the shared base pin (`base.pin`,
 the digest anchor every `FROM` line must equal). Samba, the MIT KDC,
-LDAP and Heimdal are the exceptions: they track Samba 4.25.3 /
+LDAP and Heimdal are the exceptions: they track Samba 4.25.4 /
 MIT krb5 1.22.3 / OpenLDAP 2.6.14 / Heimdal 7.8, which Debian trixie does
 not carry, so they pin `base-forky.pin` (Debian forky) and exact apt
 versions instead — the OS image stays on trixie.

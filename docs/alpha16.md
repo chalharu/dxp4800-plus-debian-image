@@ -514,7 +514,7 @@ implemented surfaces and the acceptance/rollout boundaries.
   and the periodic passdb/Unix sync loop (plus a fence flag the loop
   checks) so a lost CTDB lock cannot keep writing passdb entries.
 - CTDB operator decision (2026-12-19): keep `entry.switch: ctdb` because
-  Samba 4.26 is not available (Samba/CTDB stay pinned 4.25.3-p2). The
+  Samba 4.26 is not available (Samba/CTDB stay pinned 4.25.4-p2). The
   same-minor/patch-version switch (old+new generations on the real
   converge/lifecycle/DNAT path, per-generation TDB dirs, stable PNN
   order, expected node count, fence stopping passdb sync) is the

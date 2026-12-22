@@ -8,7 +8,7 @@
 #
 # The Containerfiles live next to this script (tools/tool-images/); the
 # shared base pin (base.pin) is the digest anchor, except samba, which
-# tracks Samba 4.25.3 from Debian forky and therefore pins base-forky.pin. Tags stay the
+# tracks Samba 4.25.4 from Debian forky and therefore pins base-forky.pin. Tags stay the
 # consumer contract (localhost/dxp4800-<job>:1). Each image is smoke-tested
 # by running a harmless probe INSIDE the image (smartctl/borg --version,
 # targetcli --version, samba's provisioned-domain self-test — never a
