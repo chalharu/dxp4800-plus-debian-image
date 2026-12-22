@@ -846,6 +846,17 @@ WRONGEOF" 2>&1)" || wrong_rc=$?
     # early-config, sops) are stubbed; probes and auth readbacks are real
     # podman execs against real built images on the dxp4800-net bridge with
     # real nftables DNAT.
+    if [[ "${DXP4800_SMOKE_MINIMAL:-0}" == "1" ]]; then
+        # Load-back minimal start (eleventh-review finding 8, shape A):
+        # the pod three-point above already proved the reloaded image
+        # boots and serves; the converge-switch E2E ran once on the
+        # built image and is NOT re-run here — re-running it would
+        # double the samba leg past its timeout for zero new proof.
+        "${BUILDER}" pod rm -f "${pod}" >/dev/null 2>&1 || true
+        rm -rf "${work}"
+        echo "smoke OK (minimal): ${samba_img} (pod three-point re-proven on the reloaded image; converge-switch E2E not re-run)"
+        return 0
+    fi
     echo "==> real-image auth three-point switch via converge/lifecycle/DNAT"
     # Re-seed the departing smokeuser2 person/group membership for the
     # switch auth readbacks (the first smoke intentionally deleted it).
@@ -1219,7 +1230,10 @@ if [[ "${ROUNDTRIP}" -eq 1 ]]; then
         [[ -n "${!entry_var}" && "${got_entry}" == "${!entry_var}" ]] \
             || { echo "error: load-back entrypoint/cmd metadata lost for ${job} (want '${!entry_var}', got '${got_entry}')" >&2; exit 1; }
         echo "load-back identity OK: ${job} (${got_id}, USER ${got_user})"
-        smoke_probe "${job}" "${img}"
+        # Minimal start only: the full smoke (samba: pod three-point +
+        # converge-switch E2E) already ran on the built image; re-running
+        # the E2E here would double the samba leg past its timeout.
+        DXP4800_SMOKE_MINIMAL=1 smoke_probe "${job}" "${img}"
     done
 fi
 

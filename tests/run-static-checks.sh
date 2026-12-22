@@ -3144,6 +3144,7 @@ check_grep tools/build-tool-images.sh 'load-back image ID mismatch for' "elevent
 check_grep tools/build-tool-images.sh 'load-back USER metadata lost for' "eleventh-review finding 8 load-back fails loud on lost USER metadata"
 check_grep tools/build-tool-images.sh 'load-back entrypoint/cmd metadata lost for' "eleventh-review finding 8 load-back fails loud on lost entrypoint metadata"
 check_grep tools/build-tool-images.sh 'declaration promises' "eleventh-review finding 8 reloaded USER must match the declaration"
+check_grep tools/build-tool-images.sh 'DXP4800_SMOKE_MINIMAL' "eleventh-review finding 8 roundtrip re-probe is minimal start (E2E runs once, not re-run)"
 check_grep .github/workflows/app-images.yml 'PR and main run the same shape' "eleventh-review finding 8 PR and main run the same load-back shape (roundtrip unconditional)"
 check_grep .github/workflows/ci.yml 'qemu-gitops-test' "ci runs the GitOps QEMU loop"
 check_grep .github/workflows/ci.yml 'qemu-gitops' "publish waits for the GitOps loop"
