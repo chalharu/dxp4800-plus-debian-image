@@ -285,7 +285,18 @@ case "${cmd}" in
         quiet=0; unit=""
         for a in "$@"; do if [[ "${a}" == "--quiet" ]]; then quiet=1; else unit="${a}"; fi; done
         case "${unit}" in
-            dxp4800-app-*) [[ -f "${ACTIVE}/${unit}" ]] && exit 0 || exit 3 ;;
+            dxp4800-app-*)
+                # A marker for a dead container must not read active: the
+                # supervisor exits the container out of band on fence (D1),
+                # and real systemd likewise reports the unit down once its
+                # process is gone. Read container reality, not just the
+                # marker, or a fenced survivor is never recorded down and
+                # rollback never restarts it.
+                [[ -f "${ACTIVE}/${unit}" ]] || exit 3
+                _cname="$(cat "${ACTIVE}/${unit}" 2>/dev/null || true)"
+                [[ -n "${_cname}" ]] || exit 3
+                [[ "$("${GPOD}" inspect -f '{{.State.Running}}' "${_cname}" 2>/dev/null || echo false)" == "true" ]] \
+                    && exit 0 || exit 3 ;;
             *) exit 3 ;;
         esac
         ;;
