@@ -1833,7 +1833,7 @@ smoke() {
     # identical from the outside. This trap fires only when the smoke
     # shell itself is signalled, so its presence/absence in the log tells
     # which of the two killed the container.
-    trap 'log "FATAL: smoke shell received SIGTERM (external kill of the container, not a script error)"; exit 143' TERM
+    trap 'log "FATAL: smoke shell received SIGTERM (external kill of the container, not a script error)"; ps -ef >&2 || true; jobs -l >&2 || true; exit 143' TERM
     smoke_cleanup
 
     # Test identity comes from LDAP (the pod smoke ldapadds the users;
