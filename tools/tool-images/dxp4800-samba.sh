@@ -1707,7 +1707,11 @@ PKILL_EOF
     # engaged its smbd stop), and assert liveness afterwards.
     _prod_smbd="$(pgrep -x smbd 2>/dev/null | head -n 1)"
     [[ -n "${_prod_smbd}" ]] || die "smoke: no production smbd to protect before the supervisor fence test"
-    printf '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >>"'"${tmp}"'/sup-pkill.log"\nexit 0\n' >"${supbin}/pkill"
+    cat >"${supbin}/pkill" <<PKILL_EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${tmp}/sup-pkill.log"
+exit 0
+PKILL_EOF
     chmod 0755 "${supbin}/pkill"
     (exit 0) &
     _dead_smbd=$!
