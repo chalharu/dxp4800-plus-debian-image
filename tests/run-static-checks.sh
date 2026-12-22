@@ -4220,6 +4220,7 @@ else
 fi
 check_grep tools/tool-images/samba-converge-switch.sh 'prove_ctdb_overlap.py' "tenth-review finding 1 bundled clustered-join proof runs in the overlap E2E"
 check_grep tools/tool-images/samba-converge-switch.sh 'newcomer \$\{_c\} ctdb status' "tenth-review finding 1 sampler captures newcomer status for same-sample bundling"
+check_grep tools/tool-images/samba-converge-switch.sh 'BUNDLE-SPLIT' "eleventh-review finding 4 capture uses one exec per side (survivor-first latency cut)"
 echo "== tenth-review finding 1 clustered-join proof fixtures =="
 F1D="$(mktemp -d)"
 _F1G2="10.89.1.2"; _F1G3="10.89.1.3"

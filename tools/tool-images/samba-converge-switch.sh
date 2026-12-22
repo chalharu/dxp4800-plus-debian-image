@@ -1467,13 +1467,18 @@ PY
 # capture_join_bundle/smbd_killer_stop; forward references fail shellcheck
 # SC2218 and would die at runtime under set -e).
 capture_join_bundle() { # $1 tag, $2 survivor container, $3 survivor IP, $4 newcomer IP
-    # Deterministic join-bundle capture (race-free, unlike the cadence
+    # Deterministic join-bundle capture (low-latency, unlike the cadence
     # sampler): polls the newcomer status until it shows the joined
-    # both-OK view, then captures a full same-sample bundle (both sides'
-    # status + getdbmap, shared peers, both nodes files) that the
-    # tenth-review finding 1 proof consumes unchanged. The blind sampler
-    # can miss the tens-of-seconds both-OK window after join entirely;
-    # this watcher waits for the moment instead of racing it. Up to two
+    # both-OK view, then captures a same-sample bundle (both sides'
+    # status + getdbmap, shared peers) that the tenth-review finding 1
+    # proof consumes unchanged. The blind sampler can miss the seconds
+    # short both-OK window after join entirely; this watcher waits for
+    # the moment instead of racing it — but the survivor is drained and
+    # stopped seconds later, so the capture uses one exec per side
+    # (survivor first) rather than six sequential execs. A residual race
+    # remains when the drain is instant; holding the old generation
+    # open until a newcomer-joined readback lands would need a product
+    # semantic change (open operator decision, not made here). Up to two
     # bundles, then exits; on timeout it leaves a best-effort note and
     # the proof fails loudly on the file as usual.
     local tag="$1" surv_c="$2" surv_ip="$3" new_ip="$4"
@@ -1491,15 +1496,36 @@ capture_join_bundle() { # $1 tag, $2 survivor container, $3 survivor IP, $4 newc
                 && grep -q "Size:2" <<<"${_cst}" && grep -q "Recovery mode:NORMAL" <<<"${_cst}" \
                 && [[ "$(grep -c ' OK' <<<"${_cst}")" -ge 2 ]] \
                 && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_cst}"; then
+                # Latency-critical: the survivor is drained (the drain
+                # fixture always reads zero live sessions) and stopped
+                # seconds after the newcomer first shows joined, so the
+                # bundle is captured with two execs — one per side,
+                # status+map in a single shell each, survivor first (it
+                # is the side that disappears). Six sequential execs
+                # used to land after the survivor was already stopped.
+                # Nodes files are left to the blind sampler (it captures
+                # them every 2s); the proof consumes status+map only.
+                _surv_all="$("${REAL_PODMAN}" exec "${surv_c}" sh -c 'ctdb status 2>&1; printf "\n---BUNDLE-SPLIT---\n"; ctdb getdbmap 2>&1' 2>&1 || true)"
+                _newc_all="$("${REAL_PODMAN}" exec "${_kc}" sh -c 'ctdb status 2>&1; printf "\n---BUNDLE-SPLIT---\n"; ctdb getdbmap 2>&1' 2>&1 || true)"
+                case "${_surv_all}" in
+                    *---BUNDLE-SPLIT---*)
+                        _surv_st="${_surv_all%%---BUNDLE-SPLIT---*}"
+                        _surv_map="${_surv_all#*---BUNDLE-SPLIT---}" ;;
+                    *) _surv_st="${_surv_all}"; _surv_map="" ;;
+                esac
+                case "${_newc_all}" in
+                    *---BUNDLE-SPLIT---*)
+                        _newc_st="${_newc_all%%---BUNDLE-SPLIT---*}"
+                        _newc_map="${_newc_all#*---BUNDLE-SPLIT---}" ;;
+                    *) _newc_st="${_newc_all}"; _newc_map="" ;;
+                esac
                 {
                     echo "=== sample captured-${tag}-${_captured} $(date -u +%FT%TZ)";
                     echo "--- shared peers:"; cat /mnt/tank/appdata/samba/ctdb/peers 2>&1 || true;
-                    echo "--- survivor ${surv_c} nodes:"; "${REAL_PODMAN}" exec "${surv_c}" cat /etc/ctdb/nodes 2>&1 || true;
-                    echo "--- survivor ${surv_c} ctdb status:"; "${REAL_PODMAN}" exec "${surv_c}" ctdb status 2>&1 || true;
-                    echo "--- survivor ${surv_c} getdbmap:"; "${REAL_PODMAN}" exec "${surv_c}" ctdb getdbmap 2>&1 || true;
-                    echo "--- newcomer ${_kc} nodes:"; "${REAL_PODMAN}" exec "${_kc}" cat /etc/ctdb/nodes 2>&1 || true;
-                    echo "--- newcomer ${_kc} ctdb status:"; "${REAL_PODMAN}" exec "${_kc}" ctdb status 2>&1 || true;
-                    echo "--- newcomer ${_kc} getdbmap:"; "${REAL_PODMAN}" exec "${_kc}" ctdb getdbmap 2>&1 || true;
+                    echo "--- survivor ${surv_c} ctdb status:"; printf '%s\n' "${_surv_st}";
+                    echo "--- survivor ${surv_c} getdbmap:"; printf '%s\n' "${_surv_map}";
+                    echo "--- newcomer ${_kc} ctdb status:"; printf '%s\n' "${_newc_st}";
+                    echo "--- newcomer ${_kc} getdbmap:"; printf '%s\n' "${_newc_map}";
                 } >>"${clog}" 2>&1
                 _captured=$((_captured + 1))
                 if [[ "${_captured}" -ge 2 ]]; then exit 0; fi
