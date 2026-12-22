@@ -2798,7 +2798,9 @@ for _try in $(seq 1 60); do
         log "--- B2 container identity (recreate check) ---"
         "${REAL_PODMAN}" inspect -f 'created={{.Created}} image={{.Image}} state={{.State.Status}}' "${_B2C}" 2>&1 || true
     fi
-    sleep 2
+    # 1s pacing (was 2s): pure harness polling, the daemon drives event
+    # timing; halves the pacing overhead of the 60-try bound.
+    sleep 1
 done
 if [[ "${_B2_UNHEALTHY}" != "1" ]]; then
     log "--- B2 unhealthy-miss diagnostics (last status) ---"
@@ -2925,7 +2927,9 @@ for _try in $(seq 1 60); do
         _B2_HEALTHY=1
         break
     fi
-    sleep 2
+    # 1s pacing (was 2s): pure harness polling, the daemon drives event
+    # timing; halves the pacing overhead of the 60-try bound.
+    sleep 1
 done
 if [[ "${_B2_HEALTHY}" != "1" ]]; then
     log "--- B2 healthy-miss diagnostics (last status) ---"

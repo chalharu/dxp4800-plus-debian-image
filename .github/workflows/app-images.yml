@@ -134,9 +134,21 @@ jobs:
             || { sudo apt-get update; sudo apt-get install -y podman; }
           command -v nft >/dev/null \
             || { sudo apt-get update; sudo apt-get install -y nftables; }
-          sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
-            --only "${{ matrix.app }}" \
-            --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
+          # PR runs prove build + single smoke + scan: the roundtrip
+          # re-smoke doubles the E2E wall time for tarballs that PRs never
+          # publish (all push steps are skipped on pull_request), while
+          # main/dispatch keep the full roundtrip so the published bytes
+          # stay byte-proven. Operator-approved CI speedup (2026-12-22):
+          # no test is deleted, the full E2E still runs once per PR.
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+              --only "${{ matrix.app }}" \
+              --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}"
+          else
+            sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+              --only "${{ matrix.app }}" \
+              --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
+          fi
           sudo chown -R "$(id -u):$(id -g)" "out-${{ matrix.app }}/"
           ls -l "out-${{ matrix.app }}/"
       - name: Install trivy (image vulnerability scan, checksum-verified)
