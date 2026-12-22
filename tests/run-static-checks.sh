@@ -4274,7 +4274,7 @@ check_grep tools/tool-images/dxp4800-samba.sh 'refusing success terminal after l
 check_grep tools/tool-images/dxp4800-samba.sh 'cannot write the fence flag' "tenth-review finding 5 unwritable flag fails loud"
 check_grep tools/tool-images/dxp4800-samba.sh 'supervisor backstop passed a degraded-cluster smbd death' "tenth-review finding 5 degraded-cell fence smoke present"
 check_grep tools/tool-images/dxp4800-samba.sh 'Recovery mode:NORMAL' "tenth-review finding 2 fully-healthy requires merged recovery"
-check_grep tools/tool-images/dxp4800-samba.sh 'OK.*\\(THIS NODE\\)' "tenth-review finding 2 fully-healthy requires self OK"
+check_grep tools/tool-images/dxp4800-samba.sh 'OK\.\*\\\(THIS NODE\\\)' "tenth-review finding 2 fully-healthy requires self OK"
 check_grep tools/tool-images/dxp4800-samba.sh 'startup gate cleared a fence flag during recovery' "tenth-review finding 2 recovery-time fence refusal negative test present"
 check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'live entry table cleared as fallback' "tenth-review finding 3 live fallback clear on close failure"
 check_grep rust/dxp4800-site/src/lifecycle/switch.rs 'LIVE MISMATCH: live clear also failed' "tenth-review finding 3 live mismatch named explicitly"
