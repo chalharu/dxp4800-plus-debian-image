@@ -1705,8 +1705,22 @@ PY
 # both-OK moment instead of racing the tens-of-seconds window).
 cat "${WORK}/pnn-overlap-gen3.log" "${WORK}/capture-gen3join.log" >"${WORK}/pnn-proof-gen3.log" 2>/dev/null \
     || die "cannot assemble join-proof input"
-python3 "${_contract_dir}/prove_ctdb_overlap.py" "${WORK}/pnn-proof-gen3.log" "${new_samba_ip}" "${GEN3_SAMBA_IP}" \
-    || die "clustered join proof failed"
+if ! python3 "${_contract_dir}/prove_ctdb_overlap.py" "${WORK}/pnn-proof-gen3.log" "${new_samba_ip}" "${GEN3_SAMBA_IP}"; then
+    # The proof is the only loud witness when the overlap never clusters:
+    # dump the decisive readback (last matching blocks, bounded) so the
+    # next failure names the cluster state instead of just failing.
+    log "--- join-proof input: last blocks mentioning ${GEN3_SAMBA_IP} (bounded) ---"
+    python3 - "${WORK}/pnn-proof-gen3.log" "${GEN3_SAMBA_IP}" <<'PY' || true
+import sys
+path, ip = sys.argv[1:3]
+blocks = [b for b in open(path).read().split("=== sample ") if ip in b]
+print(f"blocks mentioning newcomer: {len(blocks)}")
+for b in blocks[-2:]:
+    print("=== sample " + "\n".join(b.splitlines()[:110]))
+PY
+    log "--- end join-proof input ---"
+    die "clustered join proof failed"
+fi
 log "waiting for gen3 CTDB generation to converge to healthy single-node after gen2 stop"
 wait_new_ctdb_healthy "${gen3_samba_c}" "${GEN3_SAMBA_IP}"
 log "gen3 CTDB generation healthy with only ${GEN3_SAMBA_IP} in /etc/ctdb/nodes"
@@ -3236,6 +3250,16 @@ for _try in $(seq 1 30); do
 done
 [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${gen8_samba_c}" 2>/dev/null || true)" == "false" ]] \
     || die "D2 fenced gen8 container is still running 30s after the flag"
+# The fence bypassed the E2E systemctl shim (pkill, not stop): without the
+# B1-style cleanup the stale active-file makes active_unit report the dead
+# gen8 after converge activates gen10, and the stopped container keeps
+# holding the .122.30 address the retry must reuse (cf. cell B1).
+"${DXP4800_SYSTEMCTL_BIN}" stop "dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" \
+    || log "D2 stop returned non-zero (dead-container stop races are expected; ensuring state below)"
+"${REAL_PODMAN}" rm -f "${gen8_samba_c}" >/dev/null 2>&1 || true
+rm -f "${WORK}/active/dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service"
+[[ ! -f "${WORK}/active/dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" ]] \
+    || die "D2 stop left the active unit file behind"
 log "D2 gen8 fenced and stopped; retrying the same IP with a new instance"
 python3 - "${WORK}/user/site.yaml" "${GEN9_SAMBA_IMAGE}" "${GEN10_SAMBA_IMAGE}" <<'PY'
 import sys
@@ -3250,8 +3274,14 @@ run_converge gen10sameip || die "gen10sameip switch failed against the fenced IP
 [[ -f "${WORK}/state/last-converge-degraded.json" ]] \
     && die "gen10sameip unexpectedly ended degraded"
 gen10_samba_unit="dxp4800-app-samba-${GEN10_SAMBA_INSTANCE}.service"
-[[ "$(active_unit samba || true)" == "${gen10_samba_unit}" ]] \
-    || die "D2 same-IP retry did not activate the gen10 unit (got $(active_unit samba || true))"
+if [[ "$(active_unit samba || true)" != "${gen10_samba_unit}" ]]; then
+    log "--- D2 activation-miss diagnostics ---"
+    log "D2 active dir: $(ls "${WORK}/active" 2>&1 || true)"
+    log "D2 gen10 start calls: $(grep -h "started app=samba unit=${gen10_samba_unit} " "${WORK}/calls.log" 2>&1 || echo NONE)"
+    # shellcheck disable=SC2016 # $k/$v are Go-template range vars for podman, not shell
+    log "D2 samba containers: $("${REAL_PODMAN}" ps -a --format '{{.Names}}|{{.Status}}' 2>/dev/null | grep samba || echo NONE)"
+    die "D2 same-IP retry did not activate the gen10 unit (got $(active_unit samba || true))"
+fi
 gen10_samba_c="$(cat "${WORK}/active/${gen10_samba_unit}")"
 [[ "$(container_ip "${gen10_samba_c}")" == "${GEN8_SAMBA_IP}" ]] \
     || die "D2 gen10 container does not serve the fenced IP (got $(container_ip "${gen10_samba_c}"))"
