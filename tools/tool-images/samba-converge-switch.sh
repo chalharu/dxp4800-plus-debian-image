@@ -291,12 +291,19 @@ case "${cmd}" in
                 # and real systemd likewise reports the unit down once its
                 # process is gone. Read container reality, not just the
                 # marker, or a fenced survivor is never recorded down and
-                # rollback never restarts it.
-                [[ -f "${ACTIVE}/${unit}" ]] || exit 3
-                _cname="$(cat "${ACTIVE}/${unit}" 2>/dev/null || true)"
-                [[ -n "${_cname}" ]] || exit 3
-                [[ "$("${GPOD}" inspect -f '{{.State.Running}}' "${_cname}" 2>/dev/null || echo false)" == "true" ]] \
-                    && exit 0 || exit 3 ;;
+                # rollback never restarts it. Print the state word like
+                # real systemctl (unit_liveness parses stdout: only
+                # "inactive"/"failed"/"unknown" count as confirmed down).
+                if [[ -f "${ACTIVE}/${unit}" ]] \
+                    && _cname="$(cat "${ACTIVE}/${unit}" 2>/dev/null || true)" \
+                    && [[ -n "${_cname}" ]] \
+                    && [[ "$("${GPOD}" inspect -f '{{.State.Running}}' "${_cname}" 2>/dev/null || echo false)" == "true" ]]; then
+                    echo active
+                    exit 0
+                else
+                    echo inactive
+                    exit 3
+                fi ;;
             *) exit 3 ;;
         esac
         ;;
