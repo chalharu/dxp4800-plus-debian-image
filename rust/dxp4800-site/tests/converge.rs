@@ -13348,3 +13348,275 @@ fn dry_run_is_read_only_and_refuses_pending_fetch_recovery_writes() {
         "dry-run must not swap current"
     );
 }
+
+/// Eleventh-review finding 6: a missing unit definition is not "down".
+/// When the old unit's definition is absent (real systemctl prints
+/// `unknown`) while its container still lives and holds the old IP, the
+/// old generation must NOT count as down: starting the newcomer would run
+/// two writers in parallel. Fail-before: the old liveness mapped
+/// `unknown` to Inactive and a false `unit_is_active` counted as down,
+/// so the newcomer started alongside the live old container.
+#[test]
+fn unknown_old_with_live_container_refuses_parallel_start() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("f6-contracts");
+    let b = write_chain_contract(
+        &cdir,
+        "depb",
+        "10.89.0.96",
+        96,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1796, scope: lan}",
+        1796,
+        None,
+    );
+    let all = fx.tmp.join("f6-all");
+    collect_contract_files(&fx, &[b], &all);
+    let applied = fx.tmp.join("f6-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    let mut env = chain_env(&fx, &all, &applied);
+    let early = fx.bin.join("early-config");
+    write_stub(
+        &early,
+        &format!("echo \"early $*\" >> \"{}\"\nexit 0\n", fx.calls.display()),
+    );
+    env.insert(
+        "DXP4800_EARLY_CONFIG_BIN".into(),
+        early.to_string_lossy().into_owned(),
+    );
+    // Podman answers the bridge check; everything else succeeds.
+    fx.stub(
+        "podman",
+        "if [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; fi\nexit 0\n",
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([{"name":"depb","image":format!("ghcr.io/chalharu/dxp4800-depb@sha256:{DIGEST_A}"),"enabled":true}]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    // Learn the old unit/container/IP from the converged generation.
+    let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    let old_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "depb");
+    let old_unit = format!("{}.service", old_q.file_stem().unwrap().to_str().unwrap());
+    let qtext = std::fs::read_to_string(&old_q).unwrap();
+    let old_container = qtext
+        .lines()
+        .find_map(|l| l.strip_prefix("ContainerName="))
+        .unwrap()
+        .to_string();
+    let old_ip = qtext
+        .lines()
+        .find_map(|l| l.strip_prefix("Network=dxp4800-net:ip="))
+        .unwrap()
+        .to_string();
+    // Second run: the unit definition is gone (real systemctl prints
+    // `unknown`) while the old container still lives and holds the IP.
+    std::fs::write(&fx.calls, "").unwrap();
+    fx.stub(
+        "systemctl",
+        &format!(
+            "if [[ \"$1\" == is-active ]]; then _u=\"$2\"; [[ \"$_u\" == --quiet ]] && _u=\"$3\"; if [[ \"$_u\" == \"{old_unit}\" ]]; then printf 'unknown\\n'; exit 3; fi; printf 'inactive\\n'; exit 1; fi\nexit 0\n"
+        ),
+    );
+    fx.stub(
+        "podman",
+        &format!(
+            "if [[ \"$1\" == ps ]]; then printf '%s\\n' \"{old_container}\"; exit 0; fi\nif [[ \"$1\" == inspect ]]; then printf '%s\\n' \"{old_ip}\"; exit 0; fi\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; fi\nexit 0\n"
+        ),
+    );
+    doc["apps"][0]["image"] = json!(format!("ghcr.io/chalharu/dxp4800-depb@sha256:{DIGEST_B}"));
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_ne!(
+        code2, 0,
+        "unproven old must fail loud, not switch: {stdout2}{stderr2}"
+    );
+    let combined = format!("{stdout2}{stderr2}");
+    assert!(
+        combined.contains("unproven") && combined.contains(&old_unit),
+        "the failure must name the unproven old unit: {combined}"
+    );
+    let calls = fx.calls();
+    assert!(
+        !calls.lines().any(|l| l.starts_with("systemctl start ")),
+        "no newcomer may start alongside a possibly-running old generation: {calls}"
+    );
+    assert!(
+        !calls.contains(&format!("systemctl stop {old_unit}")),
+        "the unproven old unit must not be touched: {calls}"
+    );
+}
+
+/// Eleventh-review finding 2: an old-down success must still prune the
+/// peers file, prove the survivor healthy solo, and clear the overlap
+/// marker — otherwise the peers keep both generations active, solo is
+/// never proven, and the marker suppresses fencing for 15 minutes while
+/// last-good advances. Fail-before: the switched-old loop never ran for
+/// a verified-down old, so the peers file kept both entries, no solo
+/// proof ran, and the marker stayed behind on a successful switch.
+#[test]
+fn ctdb_old_down_success_prunes_peers_proves_solo_clears_marker() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let state_path = std::env::temp_dir().join(format!("ctdbf2{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state_path);
+    std::fs::create_dir_all(&state_path).unwrap();
+    let contracts = fx.tmp.join("contracts-f2");
+    std::fs::create_dir_all(&contracts).unwrap();
+    std::fs::write(
+        contracts.join("dxp4800-ctdbapp.app.yaml"),
+        format!(
+            r#"contract_schema: 1
+app: ctdbapp
+version: 0.1.0-p0
+image: ghcr.io/chalharu/dxp4800-ctdbapp:0.1.0-p0
+containerfile: dxp4800-ctdbapp.Containerfile
+base_pin: base.pin
+model: service
+user: 1000
+capabilities_max: []
+network: {{allow: [bridge], default: bridge}}
+devices: {{patterns: []}}
+volumes: []
+ports: []
+params:
+  - name: state_host_path
+    type: string
+    default: {state}
+    pattern: "^/[A-Za-z0-9_./-]+$"
+smoke: {{run: --version, expect: ctdbapp}}
+healthcheck: none
+privileges: []
+scan_waivers: []
+exec: /bin/true
+entry:
+  vip: 10.89.0.55
+  ip_octet: 55
+  switch: ctdb
+  drain:
+    grace_secs: 0
+    max_grace_secs: 0
+    overrun: abort
+    overrun_allowed: [abort]
+  ports:
+    - {{proto: tcp, port: 445, scope: lan}}
+  probe:
+    kind: command
+    port: 445
+    command: 'test "{{{{host}}}}" = "203.0.113.12"'
+"#,
+            state = state_path.display()
+        ),
+    )
+    .unwrap();
+    let peers = state_path.join("ctdb/peers");
+    let calls = fx.calls.clone();
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$1\" == start ]]; then\n  echo \"peers-at-start $2: $(tr '\\n' ' ' < \"{peers}\" 2>/dev/null || true)\" >> \"{calls}\"\nfi\nexit 0\n",
+            calls = calls.display(),
+            peers = peers.display()
+        ),
+    );
+    let nft = fx.tmp.join("nft-f2");
+    write_stub(
+        &nft,
+        &format!(
+            "echo \"nft $*\" >> \"{calls}\"\nexit 0\n",
+            calls = calls.display()
+        ),
+    );
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"ctdbapp","image":format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+    env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    env.insert("DXP4800_CTDB_WATCHDOG_GRACE_SECS".into(), "0".into());
+    env.insert("DXP4800_CTDB_WATCHDOG_SECS".into(), "5".into());
+    env.insert(
+        "DXP4800_CONTRACT_DIR".into(),
+        contracts.to_string_lossy().into_owned(),
+    );
+    env.insert("DXP4800_NFT_BIN".into(), nft.to_string_lossy().into_owned());
+    let conntrack = fx.tmp.join("ctdb-f2-conntrack");
+    std::fs::write(&conntrack, "").unwrap();
+    env.insert(
+        "DXP4800_CONNTRACK_FILE".into(),
+        conntrack.to_string_lossy().into_owned(),
+    );
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen_a = std::fs::read_link(fx.system.join("current")).unwrap();
+    let qa = gen_quadlet(&fx, gen_a.to_str().unwrap(), "ctdbapp");
+    let old_unit = format!("{}.service", qa.file_stem().unwrap().to_str().unwrap());
+    let ip_a = std::fs::read_to_string(&qa)
+        .unwrap()
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("Network=dxp4800-net:ip=")
+                .map(str::to_string)
+        })
+        .unwrap();
+    // Second generation with the old unit down: liveness Inactive, no
+    // old container running, old IP held by nobody.
+    std::fs::write(&fx.calls, "").unwrap();
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$1\" == is-active ]]; then _u=\"$2\"; [[ \"$_u\" == --quiet ]] && _u=\"$3\"; if [[ \"$_u\" == \"{old_unit}\" ]]; then printf 'inactive\\n'; exit 1; fi; fi\nif [[ \"$1\" == start ]]; then\n  echo \"peers-at-start $2: $(tr '\\n' ' ' < \"{peers}\" 2>/dev/null || true)\" >> \"{calls}\"\nfi\nexit 0\n",
+            calls = calls.display(),
+            peers = peers.display()
+        ),
+    );
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == ps ]]; then exit 0; fi\nif [[ \"$1\" == exec && \"$*\" == *\"ctdb status\"* ]]; then\n  printf 'Number of nodes:1\\npnn:0 10.89.0.99 OK (THIS NODE)\\nGeneration:444\\nSize:1\\nhash:0 lmaster:0\\nRecovery mode:NORMAL (0)\\nLeader:0\\n'\nfi\nexit 0\n",
+            calls = calls.display()
+        ),
+    );
+    doc["apps"][0]["image"] = json!(format!(
+        "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{}",
+        DIGEST_B
+    ));
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_eq!(code2, 0, "{stdout2}{stderr2}");
+    let combined = format!("{stdout2}{stderr2}");
+    let gen_b = std::fs::read_link(fx.system.join("current")).unwrap();
+    let qb = gen_quadlet(&fx, gen_b.to_str().unwrap(), "ctdbapp");
+    let ip_b = std::fs::read_to_string(&qb)
+        .unwrap()
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("Network=dxp4800-net:ip=")
+                .map(str::to_string)
+        })
+        .unwrap();
+    assert_ne!(ip_a, ip_b, "two generations need distinct CTDB node IPs");
+    let final_peers = std::fs::read_to_string(&peers).unwrap();
+    assert_eq!(
+        final_peers.trim(),
+        format!("# {}\n{}", ip_a, ip_b),
+        "old-down success must prune the old generation to a tombstone (PNN slot kept), newcomer alone active: {final_peers}"
+    );
+    assert!(
+        combined.contains("solo gate for app ctdbapp passed"),
+        "old-down success must prove the survivor healthy solo: {combined}"
+    );
+    let rec = latest_receipt(&fx.state, "converge-*.json");
+    assert!(
+        rec.to_string().contains("switched with old down"),
+        "old-down success must be receipted: {rec}"
+    );
+    assert!(
+        !state_path.join("ctdb/switch_active").exists(),
+        "old-down success must clear the switch overlap marker (fencing resumes)"
+    );
+}

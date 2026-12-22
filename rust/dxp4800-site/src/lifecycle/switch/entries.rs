@@ -249,6 +249,23 @@ fn replace_entry_file(path: &Path, bytes: &[u8], what: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// Names explicitly disabled in the site config (`enabled: false`).
+/// Apps missing from the config (or without an `enabled` key) are NOT
+/// treated as disabled: absence is not a disable signal, so old data
+/// shapes behave as before.
+fn explicitly_disabled_apps(data: &Value) -> BTreeSet<String> {
+    data.get("apps")
+        .and_then(Value::as_array)
+        .map(|apps| {
+            apps.iter()
+                .filter(|a| a.get("enabled") == Some(&Value::Bool(false)))
+                .filter_map(|a| a.get("name").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn close_generation_entries(
     old_gen: Option<&Path>,
     old_specs: &BTreeMap<String, EntrySpec>,
@@ -261,9 +278,14 @@ pub(crate) fn close_generation_entries(
     if closed.is_empty() {
         return Ok(());
     }
+    // Explicitly disabled apps (`enabled: false`) are excluded from the
+    // rewritten pair: their DNAT must never be resurrected by a close
+    // (eleventh-review finding 3). Apps missing from the config are NOT
+    // treated as disabled, so old data shapes behave as before.
+    let disabled = explicitly_disabled_apps(data);
     let mut specs: Vec<EntrySpec> = old_specs
         .iter()
-        .filter(|(a, s)| !closed.contains(*a) && !s.host_network)
+        .filter(|(a, s)| !closed.contains(*a) && !s.host_network && !disabled.contains(a.as_str()))
         .map(|(_, s)| s.clone())
         .collect();
     specs.sort_by(|a, b| a.app.cmp(&b.app));
@@ -333,7 +355,11 @@ fn live_nft_enabled() -> bool {
 /// Apply the already-closed old-generation file view to the live table
 /// (or clear the table when no file remains — all closed), so file and
 /// live views agree. Returns `Ok` without touching the host when live
-/// actions are disabled (fixture without a hook).
+/// actions are disabled (fixture without a hook). A live re-apply
+/// failure does NOT return the bare file error: the files are closed
+/// but live still carries the pre-close view with blocked entries open,
+/// so the fallback clears live and says so loudly; a failed fallback
+/// names the LIVE MISMATCH explicitly (eleventh-review finding 7).
 fn apply_closed_view_live(old_gen: Option<&Path>) -> Result<(), String> {
     if !live_nft_enabled() {
         return Ok(());
@@ -343,12 +369,29 @@ fn apply_closed_view_live(old_gen: Option<&Path>) -> Result<(), String> {
     };
     let nft_path = gdir.join("nftables/dxp4800-entry.nft");
     if nft_path.is_file() {
-        crate::entry::apply_nft_file(&nft_path)
-            .map_err(|e| format!("closed-entry live re-apply failed: {e}"))?;
+        if let Err(e) = crate::entry::apply_nft_file(&nft_path) {
+            match crate::entry::clear_nft_table() {
+                Ok(()) => {
+                    return Err(format!(
+                        "closed-entry live re-apply failed ({e}); live entry table cleared as fallback so blocked entries stay closed live; next converge rewrites the full consistent pair"
+                    ));
+                }
+                Err(le) => {
+                    return Err(format!(
+                        "closed-entry live re-apply failed ({e}); LIVE MISMATCH: live clear also failed ({le}) so the live table still carries the pre-close view with blocked entries open; next converge must re-close before serving"
+                    ));
+                }
+            }
+        }
     } else {
-        crate::entry::clear_nft_table()
-            .map_err(|e| format!("closed-entry live clear failed: {e}"))?;
+        // All closed: the file pair is gone. Clear live too so a dead
+        // generation's DNAT cannot linger; a successful delete IS the
+        // readback (the table must be absent afterwards).
+        crate::entry::clear_nft_table().map_err(|e| format!("closed-entry live clear failed ({e}); the file pair is gone but live still carries the pre-close view with blocked entries open (LIVE MISMATCH); next converge must re-close before serving"))?;
+        return Ok(());
     }
+    verify_nft_table_present()
+        .map_err(|e| format!("{e}; live table could not be read back after close"))?;
     Ok(())
 }
 
@@ -388,6 +431,13 @@ pub(crate) fn close_and_apply_old_entries(
                 ));
             }
         }
+    }
+    if closed.is_empty() {
+        // Nothing to close: the files above now carry the full
+        // (disabled-excluded) old pair, and the live table is left to
+        // the rollback's own old-table restore instead of transacting
+        // unconditionally (eleventh-review finding 3).
+        return Ok(());
     }
     apply_closed_view_live(old_gen)
 }
@@ -627,11 +677,18 @@ mod tests {
         serde_json::json!({"system": {"network": {"interfaces": {}}}})
     }
 
+    /// Serializes all tests that mutate the nft-hook environment so parallel
+    /// test threads cannot observe each other's hook configuration.
+    static NFT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn without_nft_hook<T>(f: impl FnOnce() -> T) -> T {
         // Live nft actions run in production or in fixtures with an
         // explicit hook: prove the hermetic no-hook path by entering
         // fixture mode without a hook for the duration of the closure,
         // then restoring whatever the ambient environment had.
+        let _lock = NFT_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let saved_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
         let saved_bin = std::env::var("DXP4800_NFT_BIN").ok();
         unsafe { std::env::set_var("DXP4800_ALLOW_ENV", "1") };
@@ -704,6 +761,247 @@ mod tests {
             !nft.contains("10.89.0.22") && nft.contains("10.89.0.21"),
             "nft must close the blocked target: {nft}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Stateful fake nft for live-table readback: `-f file` applies the
+    /// file as the live table, `list` prints it (fails when absent),
+    /// `delete` clears it. `fail_apply`/`fail_delete` inject the
+    /// corresponding failure. Env is restored afterwards.
+    fn with_fake_nft<T>(
+        tag: &str,
+        fail_apply: bool,
+        fail_delete: bool,
+        f: impl FnOnce(&std::path::Path) -> T,
+    ) -> T {
+        // Same hook-env lock as without_nft_hook: parallel test threads
+        // must not interleave hook set/remove with a running close.
+        let _lock = NFT_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root =
+            std::env::temp_dir().join(format!("dxp4800-fakenft-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = root.join("applied.nft");
+        let script = root.join("fake-nft");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+STATE="{state}"
+if [ "$1" = "-f" ]; then
+  if [ "{fail_apply}" = "true" ]; then echo "fake nft: apply failed" >&2; exit 1; fi
+  cp "$2" "$STATE"
+  exit 0
+fi
+if [ "$1" = "delete" ]; then
+  if [ "{fail_delete}" = "true" ]; then echo "fake nft: delete failed" >&2; exit 1; fi
+  rm -f "$STATE"
+  exit 0
+fi
+if [ "$1" = "list" ]; then
+  if [ -f "$STATE" ]; then cat "$STATE"; exit 0; fi
+  echo "table inet dxp4800_entry not found" >&2
+  exit 1
+fi
+echo "fake nft: unsupported $*" >&2
+exit 1
+"#,
+                state = state.display(),
+                fail_apply = fail_apply,
+                fail_delete = fail_delete,
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let saved_allow = std::env::var("DXP4800_ALLOW_ENV").ok();
+        let saved_bin = std::env::var("DXP4800_NFT_BIN").ok();
+        unsafe {
+            std::env::set_var("DXP4800_ALLOW_ENV", "1");
+            std::env::set_var("DXP4800_NFT_BIN", script.as_os_str());
+        }
+        let out = f(&state);
+        unsafe {
+            match saved_allow {
+                Some(v) => std::env::set_var("DXP4800_ALLOW_ENV", v),
+                None => std::env::remove_var("DXP4800_ALLOW_ENV"),
+            }
+            match saved_bin {
+                Some(v) => std::env::set_var("DXP4800_NFT_BIN", v),
+                None => std::env::remove_var("DXP4800_NFT_BIN"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        out
+    }
+
+    fn close_data_with_disabled() -> Value {
+        serde_json::json!({
+            "system": {"network": {"interfaces": {"lan0": {"address": "192.0.2.1/24"}}}},
+            "apps": [
+                {"name": "keepy", "enabled": true},
+                {"name": "disabld", "enabled": false},
+                {"name": "blocky", "enabled": true},
+            ],
+        })
+    }
+
+    #[test]
+    fn close_and_apply_excludes_disabled_from_files_and_live() {
+        // Eleventh-review finding 3: an explicitly disabled app must not
+        // be resurrected by a close — neither in the rewritten pair nor
+        // in the live table (read back from the stateful fake, not the
+        // files). Fail-before: the old filter kept every non-closed spec,
+        // so the disabled DNAT came back both on disk and live.
+        let root = std::env::temp_dir().join(format!("dxp4800-close-f3d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gdir = root.join("gen");
+        let mut specs = close_old_specs();
+        specs.insert("disabld".to_string(), close_spec("disabld", "10.89.0.23"));
+        let all: Vec<crate::entry::EntrySpec> = specs.values().cloned().collect();
+        write_old_pair(&gdir, &all);
+        let closed = BTreeSet::from(["blocky".to_string()]);
+        with_fake_nft("f3d", false, false, |state| {
+            close_and_apply_old_entries(Some(&gdir), &specs, &closed, &close_data_with_disabled())
+                .unwrap();
+            let files = std::fs::read_to_string(gdir.join("nftables/dxp4800-entry.nft")).unwrap();
+            assert!(
+                files.contains("10.89.0.21")
+                    && !files.contains("10.89.0.22")
+                    && !files.contains("10.89.0.23"),
+                "closed files must keep only the enabled survivor: {files}"
+            );
+            let live = std::fs::read_to_string(state).unwrap();
+            assert!(
+                live.contains("10.89.0.21")
+                    && !live.contains("10.89.0.22")
+                    && !live.contains("10.89.0.23"),
+                "live table must keep only the enabled survivor: {live}"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn close_and_apply_empty_closed_leaves_live_untouched() {
+        // Eleventh-review finding 3: with nothing closed, the files are
+        // healed to the full (disabled-excluded) old pair but the live
+        // table must not be transacted unconditionally — the rollback's
+        // own old-table restore owns live. Fail-before: live was
+        // re-applied unconditionally.
+        let root = std::env::temp_dir().join(format!("dxp4800-close-f3e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gdir = root.join("gen");
+        let all: Vec<crate::entry::EntrySpec> = close_old_specs().values().cloned().collect();
+        write_old_pair(&gdir, &all);
+        with_fake_nft("f3e", false, false, |state| {
+            close_and_apply_old_entries(
+                Some(&gdir),
+                &close_old_specs(),
+                &BTreeSet::new(),
+                &close_data(),
+            )
+            .unwrap();
+            let files = std::fs::read_to_string(gdir.join("nftables/dxp4800-entry.nft")).unwrap();
+            assert!(
+                files.contains("10.89.0.21") && files.contains("10.89.0.22"),
+                "files must still carry the full old pair: {files}"
+            );
+            assert!(
+                !state.exists(),
+                "live table must not be transacted when nothing is closed"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn close_and_apply_live_readback_closes_blocked() {
+        // Eleventh-review finding 7: the blocked entry must be closed in
+        // the APPLIED live table, read back from the stateful fake —
+        // asserting the hook log or the files alone is not evidence.
+        let root = std::env::temp_dir().join(format!("dxp4800-close-f7r-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gdir = root.join("gen");
+        let all: Vec<crate::entry::EntrySpec> = close_old_specs().values().cloned().collect();
+        write_old_pair(&gdir, &all);
+        let closed = BTreeSet::from(["blocky".to_string()]);
+        with_fake_nft("f7r", false, false, |state| {
+            close_and_apply_old_entries(Some(&gdir), &close_old_specs(), &closed, &close_data())
+                .unwrap();
+            let live = std::fs::read_to_string(state).unwrap();
+            assert!(
+                live.contains("10.89.0.21") && !live.contains("10.89.0.22"),
+                "live table must serve the survivor and close the blocked target: {live}"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn close_and_apply_live_apply_failure_falls_back_and_names_open_live() {
+        // Eleventh-review finding 7: files closed but live apply failed —
+        // the fallback must clear live (no lingering open blocked
+        // entry) and the degraded reason must say live was cleared as a
+        // fallback, not imply a clean close.
+        let root = std::env::temp_dir().join(format!("dxp4800-close-f7f-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gdir = root.join("gen");
+        let all: Vec<crate::entry::EntrySpec> = close_old_specs().values().cloned().collect();
+        write_old_pair(&gdir, &all);
+        let closed = BTreeSet::from(["blocky".to_string()]);
+        with_fake_nft("f7f", true, false, |state| {
+            let err = close_and_apply_old_entries(
+                Some(&gdir),
+                &close_old_specs(),
+                &closed,
+                &close_data(),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("cleared as fallback") && !err.contains("LIVE MISMATCH"),
+                "fallback clear must be named, not a bare failure or a mismatch: {err}"
+            );
+            assert!(
+                !state.exists(),
+                "fallback must clear the live table so no blocked entry stays open"
+            );
+            let files = std::fs::read_to_string(gdir.join("nftables/dxp4800-entry.nft")).unwrap();
+            assert!(
+                files.contains("10.89.0.21") && !files.contains("10.89.0.22"),
+                "files stay closed through the live fallback: {files}"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn close_and_apply_live_apply_and_clear_failure_names_live_mismatch() {
+        // Eleventh-review finding 7: files closed, live apply failed, and
+        // the fallback clear failed too — the degraded reason must name
+        // the LIVE MISMATCH (live still carries the pre-close view with
+        // blocked entries open) instead of returning a bare apply error.
+        let root = std::env::temp_dir().join(format!("dxp4800-close-f7m-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gdir = root.join("gen");
+        let all: Vec<crate::entry::EntrySpec> = close_old_specs().values().cloned().collect();
+        write_old_pair(&gdir, &all);
+        let closed = BTreeSet::from(["blocky".to_string()]);
+        with_fake_nft("f7m", true, true, |_state| {
+            let err = close_and_apply_old_entries(
+                Some(&gdir),
+                &close_old_specs(),
+                &closed,
+                &close_data(),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("LIVE MISMATCH") && err.contains("still carries the pre-close view"),
+                "double failure must name the live mismatch explicitly: {err}"
+            );
+        });
         let _ = std::fs::remove_dir_all(&root);
     }
 }

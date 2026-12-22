@@ -121,6 +121,11 @@ pub(crate) fn rollback_switch(
             stop_failed = true;
         }
     }
+    // Apps whose old generation cannot be restarted: the live table
+    // (restored to the old view above when live was touched) still DNATs
+    // to a dead old, so their closure is attempted at the end even when
+    // no DNAT was committed in this converge (eleventh-review finding 7).
+    let mut restart_failed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if stop_failed {
         errors.push(
             "rollback: new-generation stop failed; refusing to restart old generation (would create two writers); candidate links retained for still-running new generation and next converge recovery"
@@ -148,6 +153,7 @@ pub(crate) fn rollback_switch(
         // stays suppressed throughout).
         for r in old_restarts.iter() {
             let Some(plan) = plans.iter().find(|p| p.name == r.name) else {
+                errors.push(format!("rollback pre-restart peer tombstone skipped for app {}: no matching plan in the current config (tombstone unwritten; restart proceeds; its startup gate verifies the live set)", r.name));
                 continue;
             };
             let old_ip = r
@@ -155,6 +161,7 @@ pub(crate) fn rollback_switch(
                 .clone()
                 .or_else(|| old_specs.get(&r.name).map(|s| s.container_ip.clone()));
             let Some(ip) = old_ip.filter(|s| !s.is_empty()) else {
+                errors.push(format!("rollback pre-restart peer tombstone skipped for app {}: no container IP recorded (tombstone unwritten; restart proceeds; its startup gate verifies the live set)", r.name));
                 continue;
             };
             if let Err(e) = write_ctdb_peers_file(plan, &[ip]) {
@@ -180,10 +187,12 @@ pub(crate) fn rollback_switch(
                 continue;
             }
             if let Err(e) = run_systemctl_ok(systemctl, &["start", &r.unit]) {
+                let ip = r.container_ip.as_deref().unwrap_or("unknown");
                 errors.push(format!(
-                    "rollback failed to restore old generation app {} ({}): {e}",
+                    "rollback failed to restore old generation app {} ({}): {e}; live DNAT still targets the dead old IP {ip}, attempting closure",
                     r.name, r.unit
                 ));
+                restart_failed.insert(r.name.clone());
                 continue;
             }
             let _ = plans;
@@ -211,9 +220,10 @@ pub(crate) fn rollback_switch(
                     if let Err(e) = probe_app_in(podman, &r.container, &old_plan, &ip, port, &kind)
                     {
                         errors.push(format!(
-                            "rollback old generation app {} ({} container {} at {ip}) ready probe failed: {e}",
+                            "rollback old generation app {} ({} container {} at {ip}) ready probe failed: {e}; live DNAT still targets the dead old IP {ip}, attempting closure",
                             r.name, r.unit, r.container
                         ));
+                        restart_failed.insert(r.name.clone());
                     }
                 } else {
                     errors.push(format!(
@@ -222,10 +232,12 @@ pub(crate) fn rollback_switch(
                     ));
                 }
             } else if !unit_is_active(systemctl, &r.unit) {
+                let ip = r.container_ip.as_deref().unwrap_or("unknown");
                 errors.push(format!(
-                    "rollback old generation app {} ({}) is not active after start",
+                    "rollback old generation app {} ({}) is not active after start; live DNAT still targets the dead old IP {ip}, attempting closure",
                     r.name, r.unit
                 ));
+                restart_failed.insert(r.name.clone());
             }
         }
     }
@@ -263,11 +275,17 @@ pub(crate) fn rollback_switch(
     // cell: rollback restored the stale pre-close table, and only the
     // re-apply closes the live blocked entries so replay cannot revive
     // them). Mirrors the (dnat_committed || entry_dirty) gate above.
-    if dnat_committed || entry_dirty {
-        if let Err(e) = close_and_apply_old_entries(old_gen, old_specs, closed_apps, data) {
+    // Eleventh-review finding 7: apps whose old restart failed keep a
+    // live DNAT to a dead old, so they join the close set and the close
+    // is applied live even pre-commit — a closed entry fails safe while
+    // a DNAT to a dead generation blackholes.
+    let mut close_set = closed_apps.clone();
+    close_set.extend(restart_failed.iter().cloned());
+    if dnat_committed || entry_dirty || !restart_failed.is_empty() {
+        if let Err(e) = close_and_apply_old_entries(old_gen, old_specs, &close_set, data) {
             errors.push(format!("close old generation entries failed: {e}"));
         }
-    } else if let Err(e) = close_generation_entries(old_gen, old_specs, closed_apps, data) {
+    } else if let Err(e) = close_generation_entries(old_gen, old_specs, &close_set, data) {
         errors.push(format!("close old generation entries failed: {e}"));
     }
     let _ = order;

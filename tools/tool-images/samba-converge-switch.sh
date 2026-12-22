@@ -3182,10 +3182,10 @@ _D1_CLEARED_BEFORE="$(cleared_audit_count "${_D1_FLAG}")"
     || die "D1 could not fence gen8 (ctdbd kill failed)"
 _D1_FIRED=0
 for _try in $(seq 1 60); do
-    if [[ -e "${_D1_FLAG}" ]] || [[ "$(cleared_audit_count "${_D1_FLAG}")" -gt 0 ]]; then _D1_FIRED=1; break; fi
+    if [[ -e "${_D1_FLAG}" ]]; then _D1_FIRED=1; break; fi
     sleep 1
 done
-[[ "${_D1_FIRED}" == "1" ]] || die "D1 fence never fired after ctdbd kill (no flag and no audit copy)"
+[[ "${_D1_FIRED}" == "1" ]] || die "D1 fence never fired after ctdbd kill (no flag file; an audit copy without a flag is not a firing)"
 for _try in $(seq 1 30); do
     [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${gen8_samba_c}" 2>/dev/null || true)" == "false" ]] && break
     sleep 1
@@ -3240,26 +3240,20 @@ phase cellD2-start
     || die "D2 could not fence gen8 (ctdbd kill failed)"
 _D2_FIRED=0
 for _try in $(seq 1 60); do
-    if [[ -e "${_D1_FLAG}" ]] || [[ "$(cleared_audit_count "${_D1_FLAG}")" -gt 0 ]]; then _D2_FIRED=1; break; fi
+    if [[ -e "${_D1_FLAG}" ]]; then _D2_FIRED=1; break; fi
     sleep 1
 done
-[[ "${_D2_FIRED}" == "1" ]] || die "D2 fence never fired after ctdbd kill"
+[[ "${_D2_FIRED}" == "1" ]] || die "D2 fence never fired after ctdbd kill (no flag file; an audit copy without a flag is not a firing)"
 for _try in $(seq 1 30); do
     [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${gen8_samba_c}" 2>/dev/null || true)" == "false" ]] && break
     sleep 1
 done
 [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${gen8_samba_c}" 2>/dev/null || true)" == "false" ]] \
     || die "D2 fenced gen8 container is still running 30s after the flag"
-# The fence bypassed the E2E systemctl shim (pkill, not stop): without the
-# B1-style cleanup the stale active-file makes active_unit report the dead
-# gen8 after converge activates gen10, and the stopped container keeps
-# holding the .122.30 address the retry must reuse (cf. cell B1).
-"${DXP4800_SYSTEMCTL_BIN}" stop "dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" \
-    || log "D2 stop returned non-zero (dead-container stop races are expected; ensuring state below)"
-"${REAL_PODMAN}" rm -f "${gen8_samba_c}" >/dev/null 2>&1 || true
-rm -f "${WORK}/active/dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service"
-[[ ! -f "${WORK}/active/dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" ]] \
-    || die "D2 stop left the active unit file behind"
+# Production shape (eleventh-review finding 6): no manual container or
+# mapping removal here. Converge normalizes the verified-down old unit
+# through systemctl itself before the newcomer starts, so the same-IP
+# retry reuses the fenced IP with a clean mapping.
 log "D2 gen8 fenced and stopped; retrying the same IP with a new instance"
 python3 - "${WORK}/user/site.yaml" "${GEN9_SAMBA_IMAGE}" "${GEN10_SAMBA_IMAGE}" <<'PY'
 import sys
@@ -3291,6 +3285,14 @@ gen10_samba_c="$(cat "${WORK}/active/${gen10_samba_unit}")"
 "${REAL_PODMAN}" exec "${gen10_samba_c}" ctdb status >/dev/null 2>&1 \
     || die "D2 gen10 CTDB is not answering after the same-IP retry"
 readback_auth "${gen10_samba_c}" "${gen3_ldap_c}" cellD2sameip
+# Eleventh-review finding 2: the old-down success must prune the peers
+# to the newcomer and clear the overlap marker (fencing resumes). The
+# same-IP retry reuses the fenced IP, so the pruned peers file is the
+# single newcomer line.
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${GEN8_SAMBA_IP}" ]] \
+    || die "D2 same-IP retry did not prune peers to the newcomer alone (got [$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)])"
+[[ ! -e /mnt/tank/appdata/samba/ctdb/switch_active ]] \
+    || die "D2 same-IP retry left the switch overlap marker behind (fencing stays suppressed)"
 log "Cell D2 OK: same-IP retry cleared the fence flag mid-switch and serves"
 phase cellD3-start
 # ---- Cell D3: drain-failure rollback (overrun abort) ----

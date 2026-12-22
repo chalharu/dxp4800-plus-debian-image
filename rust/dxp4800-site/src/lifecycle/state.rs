@@ -74,10 +74,14 @@ pub(crate) fn run_systemctl_ok(systemctl: &str, args: &[&str]) -> Result<(), Str
 }
 
 /// Three-state unit liveness: a failed probe is NOT "inactive". Only a
-/// confirmed terminal state (`inactive`, `failed`, `unknown` unit) reads
-/// as Inactive; anything unparseable — spawn failure, transitional
-/// states (`activating`, `deactivating`), unexpected output — is Unknown
-/// and must retain links/definitions (fail-closed), never clean up.
+/// confirmed terminal state (`inactive`, `failed`) reads as Inactive;
+/// anything else — spawn failure, transitional states (`activating`,
+/// `deactivating`), unexpected output, and the `unknown` word real
+/// systemctl prints for a unit definition that does not exist — is
+/// Unknown and must retain links/definitions (fail-closed), never clean
+/// up. A missing unit definition is never "down": callers must also read
+/// back the container/IP reality before treating an old generation as
+/// gone (see [`old_down_confirmed`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnitLiveness {
     Active,
@@ -87,10 +91,11 @@ pub(crate) enum UnitLiveness {
 
 /// Fail-closed liveness for retention decisions: same probe as
 /// [`unit_is_active`] but WITHOUT `--quiet`, so the printed state tells
-/// "confirmed inactive" (`inactive`, `failed`, `unknown` unit) apart from
-/// "unknown" (spawn failure, transitional `activating`/`deactivating`,
-/// unexpected output). Call shape differs from `unit_is_active`
-/// deliberately; test doubles must match on `$2`/`--quiet` explicitly.
+/// "confirmed inactive" (`inactive`, `failed`) apart from "unknown"
+/// (spawn failure, transitional `activating`/`deactivating`, unexpected
+/// output, and the `unknown` word for a missing unit definition). Call
+/// shape differs from `unit_is_active` deliberately; test doubles must
+/// match on `$2`/`--quiet` explicitly.
 pub(crate) fn unit_liveness(systemctl: &str, unit: &str) -> UnitLiveness {
     let out = std::process::Command::new(systemctl)
         .args(["is-active", unit])
@@ -102,9 +107,75 @@ pub(crate) fn unit_liveness(systemctl: &str, unit: &str) -> UnitLiveness {
         return UnitLiveness::Active;
     }
     match String::from_utf8_lossy(&out.stdout).trim() {
-        "inactive" | "failed" | "unknown" => UnitLiveness::Inactive,
+        "inactive" | "failed" => UnitLiveness::Inactive,
         _ => UnitLiveness::Unknown,
     }
+}
+
+/// Fail-closed readback of whether the old generation still holds the
+/// machine: `Some(true)` when the old container is verifiably running or
+/// a live container verifiably holds the old IP; `Some(false)` only when
+/// both are verifiably absent; `None` when podman itself cannot be
+/// interrogated. An empty container name skips the container check
+/// (nothing addressable to inspect); an empty IP skips the occupancy
+/// check.
+fn old_generation_holds(podman: &str, container: &str, ip: &str) -> Option<bool> {
+    let running = std::process::Command::new(podman)
+        .args(["ps", "--format", "{{.Names}}"])
+        .output()
+        .ok()?;
+    if !running.status.success() {
+        return None;
+    }
+    let names = String::from_utf8_lossy(&running.stdout);
+    let live: Vec<String> = names
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !container.is_empty() && live.contains(&container.to_owned()) {
+        return Some(true);
+    }
+    if !ip.is_empty() {
+        for n in &live {
+            let out = std::process::Command::new(podman)
+                .args([
+                    "inspect",
+                    "-f",
+                    "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+                    n,
+                ])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                // Vanished between ps and inspect: stopped, holds nothing.
+                continue;
+            }
+            let addrs = String::from_utf8_lossy(&out.stdout);
+            if addrs.split_whitespace().any(|a| a == ip) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Confirmed-down old generation: systemctl liveness is Inactive AND the
+/// old container is verifiably not running AND the old IP is verifiably
+/// not held by a live container. Anything unproven — Unknown liveness, a
+/// podman failure, a running old container, a held IP — is NOT down
+/// (fail-closed toward keeping the old generation: a unit definition
+/// that is absent while its container lives must never read as down).
+fn old_down_confirmed(
+    systemctl: &str,
+    podman: &str,
+    unit: &str,
+    container: &str,
+    ip: &str,
+) -> bool {
+    matches!(unit_liveness(systemctl, unit), UnitLiveness::Inactive)
+        && old_generation_holds(podman, container, ip) == Some(false)
 }
 
 pub(crate) fn unit_is_active(systemctl: &str, unit: &str) -> bool {
@@ -203,9 +274,22 @@ pub fn start_enabled_apps(
             )
         })
         .collect();
+    // Confirmed-down snapshot (eleventh-review finding 6): liveness
+    // Inactive alone is not enough — a missing unit definition also
+    // reads non-active. The old container must be verifiably not running
+    // and the old IP verifiably not held by a live container; anything
+    // unproven keeps the app out of old_down (fail-closed).
     let old_down: BTreeSet<String> = old_units
         .iter()
-        .filter(|(_, u)| matches!(unit_liveness(systemctl, &u.unit), UnitLiveness::Inactive))
+        .filter(|(_, u)| {
+            old_down_confirmed(
+                systemctl,
+                podman,
+                &u.unit,
+                &u.container,
+                u.container_ip.as_deref().unwrap_or(""),
+            )
+        })
         .map(|(app, _)| app.clone())
         .collect();
     if let Err(e) = check_generation_ip_collisions(&new_specs, &old_specs, &old_unit_ips, &old_down)
@@ -225,6 +309,21 @@ pub fn start_enabled_apps(
                 "SameIpSequential",
                 Some(serde_json::json!({"ip": new.container_ip, "old_down": true})),
             );
+            // Normalize the verified-down old unit through systemctl
+            // before the newcomer starts: the stop is a state no-op but
+            // releases the old container, its IP lease, and the active
+            // mapping, so the same-IP newcomer starts clean with no
+            // manual container removal (production shape). Loud abort
+            // pre-start on failure: nothing has been mutated yet.
+            if let Some(old_unit) = old_units.get(app)
+                && let Err(e) = stop_unit_checked(systemctl, app, &old_unit.unit)
+            {
+                errors.push(format!(
+                    "app {app}: same-IP sequential replacement cannot normalize the verified-down old unit {}: {e}",
+                    old_unit.unit
+                ));
+                return errors;
+            }
         }
     }
     let old_nft_path: Option<PathBuf> = old_gen
@@ -492,15 +591,20 @@ pub fn start_enabled_apps(
                 Some(serde_json::json!({"unit": old.unit, "single_writer": true})),
             );
         }
-        if !old_same && !old_active {
-            // The survivor is already down (fenced itself, crashed, or was
-            // stopped out of band): nothing to stop, but a later abort
-            // must restart it — otherwise rollback leaves no generation
-            // serving. Recording it here makes rollback_switch restart it
-            // after the started new units stop cleanly; the two-writer
-            // guard there still refuses the restart when a new-unit stop
-            // failed, and a successful switch never consults this list.
-            if let Some(old) = old_units.get(name) {
+        if !old_same
+            && !old_active
+            && let Some(old) = old_units.get(name)
+        {
+            if old_down.contains(name) {
+                // The survivor is confirmed down (Inactive liveness
+                // plus verifiably absent container and unheld IP):
+                // nothing to stop, but a later abort must restart it
+                // — otherwise rollback leaves no generation serving.
+                // Recording it here makes rollback_switch restart it
+                // after the started new units stop cleanly; the
+                // two-writer guard there still refuses the restart
+                // when a new-unit stop failed, and a successful switch
+                // never consults this list.
                 let old_ip = old
                     .container_ip
                     .clone()
@@ -517,6 +621,21 @@ pub fn start_enabled_apps(
                     "RecordDownOld",
                     Some(serde_json::json!({"unit": old.unit, "already_down": true})),
                 );
+            } else if !failed.contains(name)
+                && !matches!(unit_liveness(systemctl, &old.unit), UnitLiveness::Active)
+            {
+                // Unknown old with a planned switch: cannot prove down
+                // (not in old_down), cannot prove running. Refuse to
+                // start a newcomer alongside a possibly-running old
+                // (fail-closed, no parallel writers): fail this app
+                // loudly and continue with the rest — the degraded
+                // terminal (not an early abort) owns the outcome.
+                failed.insert(name.clone());
+                errors.push(format!(
+                        "app {name}: old unit {} state is unproven (neither confirmed down nor confirmed running); refusing to start a newcomer alongside a possibly-running old generation",
+                        old.unit
+                    ));
+                continue;
             }
         }
         if plan
@@ -1427,6 +1546,60 @@ pub fn start_enabled_apps(
         note_receipt(
             receipt,
             &format!("lifecycle: app {name} switched after drain (old unit stopped)"),
+        );
+    }
+
+    // Old-down successful switches (eleventh-review finding 2): the
+    // switched-old loop above never runs for a verified-down old, so
+    // without this the peers file keeps both generations active, the
+    // solo proof never runs, and the overlap marker suppresses fencing
+    // for 15 minutes while last-good advances. Prune the peers to the
+    // newcomer, prove the survivor healthy solo, then clear the marker —
+    // failures degrade loudly instead of succeeding silently.
+    for name in order.clone() {
+        if !old_down.contains(&name) || failed.contains(&name) {
+            continue;
+        }
+        if !started.iter().any(|(n, _)| n == &name) {
+            continue;
+        }
+        let Some(plan) = plans.iter().find(|p| p.name == name) else {
+            continue;
+        };
+        if plan
+            .contract
+            .pointer("/entry/switch")
+            .and_then(Value::as_str)
+            != Some("ctdb")
+        {
+            continue;
+        }
+        let Some(spec) = new_specs.get(&name) else {
+            continue;
+        };
+        let peers = vec![spec.container_ip.clone()];
+        if let Err(e) = write_ctdb_peers_file(plan, &peers) {
+            errors.push(format!(
+                "app {name}: old-down success peers prune failed: {e}"
+            ));
+            continue;
+        }
+        // The newcomer replaced the old without overlap: prove it healthy
+        // solo BEFORE clearing the overlap marker (same ordering as the
+        // switched-old path — clearing first would re-arm the fence
+        // against the last generation standing).
+        if peers.len() == 1
+            && let Err(e) = wait_new_ctdb_solo(podman, &name, &plan.container, &peers[0])
+        {
+            errors.push(e);
+        } else if let Err(e) = clear_ctdb_switch_active(plan) {
+            errors.push(e);
+        }
+        note_receipt(
+            receipt,
+            &format!(
+                "lifecycle: app {name} switched with old down (peers pruned, solo proven, marker cleared)"
+            ),
         );
     }
 
