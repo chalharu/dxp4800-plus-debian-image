@@ -4235,6 +4235,26 @@ pnn:1 ${_F1G3} DISCONNECTED
 Size:1
 Recovery mode:RECOVERY
 The cluster is unhealthy"
+# ctdb retains dead generations in its known-nodes list: after a
+# tombstoned switch the survivor status reads nodes=3/size=2 with the
+# dead generation DISCONNECTED. The proof must pass this (fail-before:
+# the nodes==2 pin failed it) while failing a resurrected third live
+# node (three OK lines / Size=3).
+_F1G1="10.89.1.1"
+_F1TOMB="Number of nodes:3
+pnn:0 ${_F1G1} DISCONNECTED
+pnn:1 ${_F1G2} OK (THIS NODE)
+pnn:2 ${_F1G3} OK
+Size:2
+Recovery mode:NORMAL
+The cluster is healthy"
+_F1TRIPLE="Number of nodes:3
+pnn:0 ${_F1G1} OK
+pnn:1 ${_F1G2} OK (THIS NODE)
+pnn:2 ${_F1G3} OK
+Size:3
+Recovery mode:NORMAL
+The cluster is healthy"
 _f1mk() { # $1 file, $2 survivor status, $3 newcomer status, $4 map
     printf '=== sample 1 2026-12-22T00:00:00Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- survivor c1 getdbmap:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n--- newcomer c2 getdbmap:\n%s\n' \
         "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "$2" "$4" "${_F1G2}" "${_F1G3}" "$3" "$4" > "$1"
@@ -4242,6 +4262,8 @@ _f1mk() { # $1 file, $2 survivor status, $3 newcomer status, $4 map
 _f1mk "${F1D}/unjoined.log" "${_F1SINGLE}" "${_F1SINGLE}" "${_F1MAP}"
 _f1mk "${F1D}/split.log" "${_F1SPLIT}" "${_F1SPLIT}" "${_F1MAP}"
 _f1mk "${F1D}/joined.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+_f1mk "${F1D}/tombstone.log" "${_F1TOMB}" "${_F1TOMB}" "${_F1MAP}"
+_f1mk "${F1D}/triple.log" "${_F1TRIPLE}" "${_F1TRIPLE}" "${_F1MAP}"
 _f1mk "${F1D}/disagree.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
 printf 'dbid:0xdeadbeef name:other.tdb path:/var/lib/ctdb/other.tdb.0\n' >> "${F1D}/disagree.log"
 if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/unjoined.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
@@ -4263,6 +4285,16 @@ if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/joined.log" "${_F1G2}
     ok "tenth-review finding 1 proof passes on a joined Size=2/NORMAL cluster with agreeing lock dbmaps"
 else
     bad "tenth-review finding 1 proof passes on a joined Size=2/NORMAL cluster with agreeing lock dbmaps"
+fi
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/tombstone.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    ok "tenth-review finding 1 proof passes with a dead tombstone entry (nodes=3/size=2, only members OK)"
+else
+    bad "tenth-review finding 1 proof passes with a dead tombstone entry (nodes=3/size=2, only members OK)"
+fi
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/triple.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "tenth-review finding 1 proof must fail on a resurrected third live node"
+else
+    ok "tenth-review finding 1 proof fails on a resurrected third live node"
 fi
 rm -rf "${F1D}"
 check_grep tools/tool-images/dxp4800-samba.sh 'timeout --foreground' "eighth-review finding 2 writer timeouts keep the loop group (fence reaches children)"

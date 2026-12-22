@@ -4,10 +4,15 @@
 A bare dbid-set agreement proves nothing about cluster membership: two
 daemons built from the same smb.conf serve identical dbid sets while
 unjoined, singleton, or split. So a sample counts as proof only when the
-SAME sample shows, on BOTH sides, a joined cluster (Number of nodes:2,
-Size:2, Recovery mode:NORMAL, both node IPs OK, no degradation flags)
-AND the clustered dbmaps agree AND the agreed map carries the clustered
-lock databases (locking, brlock).
+SAME sample shows, on BOTH sides, a joined cluster (Size:2, Recovery
+mode:NORMAL, exactly the two member node IPs OK, no degradation flags
+on the member lines) AND the clustered dbmaps agree AND the agreed map
+carries the clustered lock databases (locking, brlock).
+
+Number of nodes is deliberately NOT pinned to 2: ctdb keeps dead nodes
+in its known-nodes list, so after a tombstoned switch the status reads
+Number of nodes:3 with Size:2. Only the two live members may read OK;
+a third OK line (a resurrected generation) fails the proof.
 
 Reads one overlap log in the sampler format (see
 samba-converge-switch.sh, pnn-overlap-gen3.log). Exits 0 with a
@@ -57,22 +62,33 @@ def texts(sections, side, kind):
 
 
 def joined_status(text, ip_a, ip_b):
-    """True only for a joined 2-node NORMAL cluster with both IPs OK."""
+    """True only for a joined 2-live-node NORMAL cluster.
+
+    Size must be exactly 2 (rules out singleton/unjoined/split singles).
+    Number of nodes may exceed 2: ctdb retains dead (tombstoned)
+    generations in its known-nodes list. Exactly the two member IPs may
+    read OK -- a third OK line means a resurrected generation is live.
+    """
     if text is None:
         return False, "no status captured"
     total = NUMBER_RE.search(text)
     size = SIZE_RE.search(text)
     if total is None or size is None:
         return False, "status lacks Number of nodes/Size"
-    if total.group(1) != "2" or size.group(1) != "2":
+    if size.group(1) != "2":
         return False, f"not a 2-node live set (nodes={total.group(1)} size={size.group(1)})"
     if "Recovery mode:NORMAL" not in text:
         return False, "Recovery mode is not NORMAL"
-    if DEGRADED_RE.search(text):
-        return False, "degradation flags present"
+    lines = text.splitlines()
+    member = [ln for ln in lines if ip_a in ln or ip_b in ln]
     for ip in (ip_a, ip_b):
-        if not any(ip in ln and "OK" in ln for ln in text.splitlines()):
+        if not any(ip in ln and " OK" in ln for ln in member):
             return False, f"node {ip} not OK in status"
+    if DEGRADED_RE.search("\n".join(member)):
+        return False, "degradation flags on a member node line"
+    ok_lines = [ln for ln in lines if " OK" in ln and "pnn:" in ln]
+    if len(ok_lines) != 2:
+        return False, f"expected exactly the two member nodes OK, got {len(ok_lines)}"
     return True, ""
 
 
@@ -133,8 +149,10 @@ def main():
         return 1
     print(
         f"clustered join proof OK in {proved} overlap snapshot(s): "
-        f"Size=2/Recovery NORMAL/both-OK bundled on both sides with "
-        f"agreeing clustered dbmaps carrying {', '.join(REQUIRED_DB_NAMES)}"
+        f"Size=2/Recovery NORMAL/exactly-both-members-OK bundled on both "
+        f"sides with agreeing clustered dbmaps carrying "
+        f"{', '.join(REQUIRED_DB_NAMES)} (dead tombstone entries tolerated, "
+        f"a third OK line fails)"
     )
     return 0
 
