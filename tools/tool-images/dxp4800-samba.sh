@@ -1737,10 +1737,13 @@ PKILL_EOF
     # Healthy cluster: no fence, smbd rc propagates unchanged.
     printf '#!/usr/bin/env bash\nprintf "Number of nodes:2\\npnn:0 10.89.200.20 OK (THIS NODE)\\npnn:1 10.89.200.21 OK\\nSize:2\\nRecovery mode:NORMAL\\nThe cluster is healthy\\n"\n' >"${supbin}/ctdb"
     mkdir -p "${tmp}/ctdb-sup-healthy"
-    PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-healthy" \
+    if PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-healthy" \
         CTDB_FENCE_FLAG="${tmp}/ctdb-sup-healthy/fenced" \
-        supervise_smbd_exit "${_dead_smbd}" 3 >"${tmp}/ctdb-sup-healthy.out" 2>&1
-    rc=$?
+        supervise_smbd_exit "${_dead_smbd}" 3 >"${tmp}/ctdb-sup-healthy.out" 2>&1; then
+        rc=0
+    else
+        rc=$?
+    fi
     out="$(cat "${tmp}/ctdb-sup-healthy.out" 2>/dev/null || true)"
     [[ "${rc}" == "3" ]] \
         || die "smoke: healthy smbd death must propagate smbd rc (got ${rc}): ${out}"
@@ -1765,10 +1768,13 @@ PKILL_EOF
     _ovbase="${tmp}/ctdb-sup-overlap"
     mkdir -p "${_ovbase}/ctdb" "${tmp}/ctdb-sup-ov"
     printf '%s 10.89.200.20 10.89.200.21\n' "$(date +%s)" >"${_ovbase}/ctdb/switch_active"
-    PATH="${supbin}:${PATH}" CTDB_BASE="${_ovbase}/ctdb" CTDB_GEN_ID=10.89.200.20 \
+    if PATH="${supbin}:${PATH}" CTDB_BASE="${_ovbase}/ctdb" CTDB_GEN_ID=10.89.200.20 \
         CTDB_GEN_DIR="${tmp}/ctdb-sup-ov" CTDB_FENCE_FLAG="${tmp}/ctdb-sup-ov/fenced" \
-        supervise_smbd_exit "${_dead_smbd}" 5 >"${tmp}/ctdb-sup-ov.out" 2>&1
-    rc=$?
+        supervise_smbd_exit "${_dead_smbd}" 5 >"${tmp}/ctdb-sup-ov.out" 2>&1; then
+        rc=0
+    else
+        rc=$?
+    fi
     out="$(cat "${tmp}/ctdb-sup-ov.out" 2>/dev/null || true)"
     [[ "${rc}" == "5" ]] \
         || die "smoke: overlap smbd death must propagate smbd rc (got ${rc}): ${out}"
