@@ -41,45 +41,25 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-    # Seventeenth-review item 1: validate against the executable set, not
-    # mere declaration existence. A declaration-only stub (versitygw:
-    # containerfile null, no Containerfile, enableable false) used to pass
-    # this gate while no publish leg built it, so the run went green with
-    # nothing published. The executable set is derived from the
-    # declarations themselves (containerfile non-null + file present), so
-    # a future declaration-only stub fails the same way without a list
-    # update. Every publishing/gating job needs this job, so an invalid
-    # input fails before any leg runs (no silent skip, no loadback run).
+    # Eighteenth-review item 1: validate against the actually-building set
+    # (publish matrix + publish-samba), not declaration/containerfile
+    # existence. A declaration-only stub (versitygw) — or any
+    # containerfile-having but unpublished declaration — used to pass this
+    # gate while no leg built it, so the run went green with nothing
+    # published. The executable set is derived from this workflow file
+    # itself (matrix app list + inputs.app dispatch conditions), so a
+    # future unpublished declaration fails the same way without a list
+    # update; the check lives in tools/tool-images/validate-dispatch.sh so
+    # the static gate executes (not greps) the identical code.
+    # Every publishing/gating job needs this job, so an invalid input
+    # fails before any leg runs (no silent skip, no loadback run).
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Reject unknown or non-publishable dispatch app
         if: github.event_name == 'workflow_dispatch'
-        env:
-          WANT: ${{ inputs.app }}
-        run: |
-          if [[ "${WANT}" == "all" ]]; then
-            echo "dispatch app: all (every executable app builds)"
-            exit 0
-          fi
-          DECL="tools/tool-images/dxp4800-${WANT}.app.yaml"
-          if [[ ! -f "${DECL}" ]]; then
-            echo "error: unknown dispatch app '${WANT}'" >&2
-            echo "error: want 'all' or a publishable app name" >&2
-            exit 1
-          fi
-          CF="$(grep -E '^containerfile: ' "${DECL}" | awk '{print $2}')"
-          if [[ -z "${CF}" || "${CF}" == "null" ]]; then
-            echo "error: dispatch app '${WANT}' is declaration-only (containerfile: null)" >&2
-            echo "error: no image builds or publishes it; want 'all' or a publishable app name" >&2
-            exit 1
-          fi
-          if [[ ! -f "tools/tool-images/${CF}" ]]; then
-            echo "error: dispatch app '${WANT}' declares ${CF} but the file is missing" >&2
-            exit 1
-          fi
-          echo "dispatch app: ${WANT} (only this app builds)"
+        run: ./tools/tool-images/validate-dispatch.sh --app "${{ inputs.app }}"
   publish:
     name: build, scan and push app images
     needs: [validate-dispatch]
@@ -450,8 +430,13 @@ jobs:
           sudo chown "$(id -u):$(id -g)" "${HOME}/podman-store-cache/store.tar"
           ls -l "${HOME}/podman-store-cache/store.tar"
       - name: Upload samba cell tarballs (artifact handoff, no rebuild in cells)
-        # Always runs (no SKIP gate): the cells below need these bytes on
-        # every run, including single-non-samba dispatches.
+        # Runs whenever this job runs (no per-step SKIP gate inside the
+        # job): on push/PR and on samba/all dispatches the cells below
+        # need these bytes. On a single-non-samba dispatch the job-level
+        # `if` above skips the whole job — handoff and cells alike — so
+        # no bytes ship and no E2E gates them (corrected eighteenth-review
+        # item 2: the old "every run including single-non-samba" note
+        # contradicted the job-level dispatch scope).
         uses: actions/upload-artifact@v7.0.2
         with:
           name: samba-cell-tarballs

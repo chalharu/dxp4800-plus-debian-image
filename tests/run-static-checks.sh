@@ -26,7 +26,7 @@ if command -v shellcheck >/dev/null 2>&1; then
     if shellcheck -S warning builder/build.sh builder/mkosi.build \
             builder/mkosi.postinst builder/mkosi.finalize \
             installer/install.sh updater/update.sh updater/provision-admin.sh \
-            tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh tools/verify-ghcr-digests.sh \
+            tools/build-tool-images.sh tools/tool-images/render-trivyignore.sh tools/tool-images/validate-dispatch.sh tools/verify-ghcr-digests.sh \
             tools/tool-images/dxp4800-ldap.sh tools/tool-images/dxp4800-heimdal.sh \
             tools/tool-images/dxp4800-lego.sh tools/pebble/run-e2e.sh \
             tools/pebble/exec-dns.sh \
@@ -3022,13 +3022,49 @@ check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow ke
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
 check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, ldap, heimdal, lego, discovery, notify-gmail, notify-line\]' "app-images publish builds the nine non-samba apps incl notify channel images"
 check_grep .github/workflows/app-images.yml '\-\-only samba,ldap,heimdal' "app-images publish-samba builds samba plus the handoff copies"
-# Seventeenth-review item 1: dispatch validation is executable-set
-# membership, not declaration existence. versitygw is declaration-only
-# (containerfile null), so it must be rejected loud, never green-skip.
-check_grep .github/workflows/app-images.yml "containerfile: null" "dispatch gate rejects declaration-only stubs (versitygw has no image)"
-check_grep .github/workflows/app-images.yml "declaration-only \(containerfile: null\)" "dispatch gate names the stub reason loud"
-check_grep .github/workflows/app-images.yml "needs: \[validate-dispatch\]" "publishing jobs gate on validate-dispatch (invalid input fails before any leg runs)"
+# Eighteenth-review item 1: dispatch validation is membership in the
+# actually-building set (publish matrix + publish-samba legs), executed by
+# tools/tool-images/validate-dispatch.sh — the workflow calls the script,
+# and this gate executes (not greps) the identical code.
+check_grep .github/workflows/app-images.yml "validate-dispatch.sh" "dispatch validation runs the shared script (executed, not inlined)"
 check_grep tools/tool-images/dxp4800-versitygw.app.yaml "containerfile: null" "versitygw stays declaration-only (no image to publish)"
+echo "== eighteenth-review item 1 dispatch validation real-run =="
+_D18D="$(mktemp -d)"
+# A containerfile-having but unpublished declaration (the reviewer's repro
+# shape): the old file-existence check passed this (rc=0, silent green);
+# the script must reject it loud.
+printf 'contract_schema: 1\napp: zznew\nversion: 0.0.0-p0\nimage: ghcr.io/chalharu/dxp4800-zznew:0.0.0-p0\ncontainerfile: dxp4800-zznew.Containerfile\n' > "${_D18D}/dxp4800-zznew.app.yaml"
+printf 'FROM scratch\n' > "${_D18D}/dxp4800-zznew.Containerfile"
+if ./tools/tool-images/validate-dispatch.sh --app zznew --images-dir "${_D18D}" >/dev/null 2>&1; then
+    bad "dispatch gate must reject a containerfile-having but unpublished declaration (zznew passed)"
+else
+    ok "dispatch gate rejects a containerfile-having but unpublished declaration (zznew fails loud)"
+fi
+# Declaration-only stub against the real tree: versitygw must fail loud
+# and name the reason (read back, not just rc). Capture-then-grep: a live
+# `| grep -q` pipe dies with SIGPIPE 141 under pipefail (banned by the
+# SC2337 gate below).
+_VERS_OUT="$(./tools/tool-images/validate-dispatch.sh --app versitygw 2>&1 || true)"
+if grep -q "not publishable" <<< "${_VERS_OUT}"; then
+    ok "dispatch gate rejects the versitygw stub loud with the reason"
+else
+    bad "dispatch gate must reject the versitygw stub loud with the reason"
+fi
+# Executable members keep passing (no overreach into the shipping flow).
+for _a in all samba smart ldap; do
+    if ./tools/tool-images/validate-dispatch.sh --app "${_a}" >/dev/null 2>&1; then
+        ok "dispatch gate passes executable target '${_a}'"
+    else
+        bad "dispatch gate must pass executable target '${_a}'"
+    fi
+done
+if ./tools/tool-images/validate-dispatch.sh --app bogus00 >/dev/null 2>&1; then
+    bad "dispatch gate must reject unknown app bogus00"
+else
+    ok "dispatch gate rejects unknown app bogus00"
+fi
+rm -rf "${_D18D}"
+check_grep .github/workflows/app-images.yml "needs: \[validate-dispatch\]" "publishing jobs gate on validate-dispatch (invalid input fails before any leg runs)"
 if grep -q "needs: \[validate-dispatch, publish-samba\]" .github/workflows/app-images.yml; then
     ok "samba cells gate on validate-dispatch plus publish-samba"
 else
@@ -4574,14 +4610,18 @@ if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/transempty.log" "${_F
 else
     ok "fifteenth-review item 2 proof fails when a map-less transitional sample hides a dbmap-less joined claim"
 fi
-# Sixteenth-review item 1: a transitional sample whose survivor serves a
-# SUBSET map mid-switch must not launder that subset into the baseline.
+# Sixteenth-review item 1 (rationale corrected eighteenth-review item 2):
+# a transitional sample whose survivor serves a SUBSET map mid-switch must
+# not launder that subset into the baseline.
 # Chain: clean (proves the full map) + transitional singleton survivor
 # serving the subset with a joined subset newcomer (never proving: the
-# subset fails the required-names gate) + map-less survivor with a joined
-# subset newcomer (matches ONLY the laundered map). The subset matches no
-# proved-only baseline and must fail. (Fail-before: the subset registered
-# from the unproven sample, so the chained input passed with rc=0.)
+# survivor status is transitional, so the sample is skipped at the
+# joined-status gate — not because the subset fails the required-names
+# gate, which a locking+brlock-carrying subset still passes) + map-less
+# survivor with a joined subset newcomer (matches ONLY the laundered map).
+# The subset matches no proved-only baseline and must fail. (Fail-before:
+# the subset registered from the unproven sample, so the chained input
+# passed with rc=0.)
 _f1mk "${F1D}/td-g2.log" "${_F1SINGLE}" "${_F1JOINED}" "${_F1SINGLEMAP}"
 sed 's/^=== sample 1/=== sample 2/' "${F1D}/td-g2.log" > "${F1D}/td-g2b.log"
 printf '=== sample 3 2026-12-22T00:00:02Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n--- newcomer c2 getdbmap:\n%s\n' \
