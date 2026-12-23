@@ -3345,7 +3345,13 @@ self="$1"
 old_pids="$(pgrep -x ctdbd 2>/dev/null || true; pgrep -x ctdb-eventd 2>/dev/null || true; pgrep -x ctdb-recoverd 2>/dev/null || true; pgrep -f 'ctdb_mutex_fcntl_helper /tmp/b2/cluster\.lock' 2>/dev/null || true)"
 [ -n "${old_pids}" ] || { echo "no ctdbd was running for the negative phase"; exit 1; }
 echo "B2 re-setup: old family PIDs [${old_pids}]"
-kill_family TERM
+# Inline the family kill: this heredoc runs in the scratch container's
+# sh, where the host-side kill_family function does not exist (calling
+# it died with "kill_family: not found" and failed the re-setup).
+pkill -TERM -x ctdbd 2>/dev/null || true
+pkill -TERM -x ctdb-eventd 2>/dev/null || true
+pkill -TERM -x ctdb-recoverd 2>/dev/null || true
+pkill -TERM -f 'ctdb_mutex_fcntl_helper /tmp/b2/cluster\.lock' 2>/dev/null || true
 echo "B2 re-setup: TERM sent, waiting for old PIDs to die or zombify"
 still=0
 killed9=0
@@ -3360,8 +3366,12 @@ for _w in $(seq 1 30); do
     done
     [ "${still}" = "0" ] && break
     if [ "${_w}" = "15" ] && [ "${killed9}" = "0" ]; then
-        # Still really alive after 15s of SIGTERM: force the whole family.
-        kill_family KILL
+        # Still really alive after 15s of SIGTERM: force the whole family
+        # (inline: the host-side helper is not visible in this shell).
+        pkill -KILL -x ctdbd 2>/dev/null || true
+        pkill -KILL -x ctdb-eventd 2>/dev/null || true
+        pkill -KILL -x ctdb-recoverd 2>/dev/null || true
+        pkill -KILL -f 'ctdb_mutex_fcntl_helper /tmp/b2/cluster\.lock' 2>/dev/null || true
         killed9=1
     fi
     sleep 1
