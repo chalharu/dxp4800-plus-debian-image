@@ -376,7 +376,10 @@ jobs:
             sudo apt-get -o "Dir::Cache::Archives=${APT_CACHE_DIR}" install -y podman
           }
           sudo chown -R "$(id -u):$(id -g)" "${APT_CACHE_DIR}" 2>/dev/null || true
-          sudo ./tools/build-tool-images.sh --version 0.0.0-p0 \
+          # sudo env_reset drops the TEST tamper variable: without
+          # --preserve-env the hook never fires and the honest roundtrip
+          # passes, which the harness below correctly rejects as a hole.
+          sudo --preserve-env=DXP4800_TEST_TAMPER_TARBALL ./tools/build-tool-images.sh --version 0.0.0-p0 \
             --only discovery,notify-line \
             --output-dir "${GITHUB_WORKSPACE}/out-neg" --roundtrip >neg.log 2>&1; rc=$?
           cat neg.log
