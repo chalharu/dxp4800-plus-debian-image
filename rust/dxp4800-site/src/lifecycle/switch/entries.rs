@@ -468,6 +468,15 @@ pub(crate) fn close_and_apply_old_entries(
 /// rebuild failure) while the old unit is confirmed running: the final
 /// commit keeps their old target instead of DNATing to the unstarted new
 /// IP (ninth-review finding 11). An app with no old spec reads as closed.
+///
+/// Thirteenth-review finding 1: both branches additionally keep ONLY
+/// apps the current config enables (`enabled == true`). The old specs
+/// come from the previous generation's pair, which still carries apps
+/// the operator has since disabled or deleted; emitting those old specs
+/// in a progress commit would re-inject dead DNAT live (and a rollback
+/// restore failure would leave it stranded open). The enabled set is
+/// fail-closed like the close path: no apps array (fixture-only shapes)
+/// keeps the old behavior, anything else must read `enabled == true`.
 pub(crate) fn effective_commit_specs(
     new_specs: &BTreeMap<String, EntrySpec>,
     old_specs: &BTreeMap<String, EntrySpec>,
@@ -475,10 +484,16 @@ pub(crate) fn effective_commit_specs(
     committed_new: &BTreeSet<String>,
     keep_old: &BTreeSet<String>,
     final_all_new: bool,
+    data: &Value,
 ) -> Vec<EntrySpec> {
+    let enabled = enabled_apps(data);
+    let is_enabled = |app: &str| enabled.as_ref().is_none_or(|e| e.contains(app));
     let mut out: Vec<EntrySpec> = Vec::new();
     if final_all_new {
         for (app, spec) in new_specs {
+            if !is_enabled(app) {
+                continue;
+            }
             if keep_old.contains(app) {
                 if let Some(old) = old_specs.get(app) {
                     out.push(old.clone());
@@ -495,6 +510,9 @@ pub(crate) fn effective_commit_specs(
         apps.extend(old_specs.keys().cloned());
         for app in apps {
             if closed_apps.contains(&app) {
+                continue;
+            }
+            if !is_enabled(&app) {
                 continue;
             }
             if committed_new.contains(&app) {
@@ -1076,5 +1094,36 @@ exit 1
             );
         });
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn entry_specs_from_drops_unparseable_app_entry() {
+        // Thirteenth-review finding 5 documents the corruption shape its
+        // four missing-spec guards handle: a generation plan.json whose
+        // app entry does not deserialize to EntrySpec is silently dropped
+        // from the spec map. That drop predates the finding (both old and
+        // new code share it) — the loud refusal lives at the call sites,
+        // which treat a missing spec for a ctdb plan as a corrupt
+        // generation instead of writing a wrong peers file, an empty
+        // prune, or a skipped settle.
+        let dir = std::env::temp_dir().join(format!("specdrop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("entry")).unwrap();
+        std::fs::write(
+            dir.join("entry/plan.json"),
+            r#"{"good":{"app":"good","switch":"ctdb","vip":"10.89.0.1","container_ip":"10.89.1.1","ports":[],"probe":null},"nullapp":null,"badapp":{"app":"badapp"}}"#,
+        )
+        .unwrap();
+        let map = entry_specs_from(&dir);
+        assert!(map.contains_key("good"));
+        assert!(
+            !map.contains_key("nullapp"),
+            "a null plan entry must not parse as a spec"
+        );
+        assert!(
+            !map.contains_key("badapp"),
+            "an entry missing required spec fields must not parse as a spec"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

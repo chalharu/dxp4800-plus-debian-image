@@ -26,6 +26,20 @@ while a co-sampled newcomer diverges or proves nothing — a third live
 writer next to a joined pair is a split-brain cell, and the sample
 proves nothing until the extra writer is gone.
 
+Presence is fatal, absence is tolerable. A merely unjoined or
+not-yet-joined container (no joined-shaped status: singleton Size,
+RECOVERY in progress, missing captures) is a transitional shape the
+2s sampler legitimately catches mid-switch, so it only skips its
+sample. But an unexpected LIVE node — an OK pnn line for an IP
+outside the expected pair, on any sampled status — is split-brain
+evidence and fails the whole run, as does a joined-shaped status
+(Size:2 + Recovery mode:NORMAL) served with a diverging dbmap. The
+proving containers are tracked across ALL samples: two distinct
+newcomer containers proving anywhere in the log (two complete
+bundles, possibly in different samples — the bundle capturer writes
+one newcomer per sample) means two writers for the same pair, and
+the proof fails even when every single sample bundles cleanly.
+
 Number of nodes is deliberately NOT pinned to 2: ctdb keeps dead nodes
 in its known-nodes list, so after a tombstoned switch the status reads
 Number of nodes:3 with Size:2. The predicate on the extra line is
@@ -125,21 +139,67 @@ def exact_db_names(map_text):
     return names
 
 
+def structurally_joined(text):
+    """Whether a status claims a joined 2-node cluster.
+
+    Size:2 plus merged recovery — the shape a claimant must show before
+    its map content can convict it. Anything else (singleton Size,
+    RECOVERY in progress, missing captures) is transitional and stays
+    tolerable: the sampler polls across the whole window.
+    """
+    if text is None:
+        return False
+    size = SIZE_RE.search(text)
+    return (
+        size is not None
+        and size.group(1) == "2"
+        and "Recovery mode:NORMAL" in text
+    )
+
+
+def unexpected_ok_nodes(text, ip_a, ip_b):
+    """OK pnn lines for nodes outside the expected pair.
+
+    Presence of an unexpected LIVE (OK) node is fatal, never
+    tolerable: a third OK line means a resurrected generation is live
+    next to the pair. Absence (a member not yet OK) stays tolerable —
+    joins converge through it.
+    """
+    out = []
+    for ln in (text or "").splitlines():
+        if "pnn:" in ln and " OK" in ln and ip_a not in ln and ip_b not in ln:
+            out.append(ln.strip())
+    return out
+
+
 def main():
     log_path, gen2_ip, gen3_ip = sys.argv[1:4]
     with open(log_path) as f:
         samples = f.read().split("=== sample ")
     surv_seen, proved = 0, 0
     reasons = []
+    fatal = []
+    proving_newcomers = set()
     for blk in samples:
         if gen3_ip not in blk:
             continue
         sec = parse_sections(blk)
         surv = side_containers(sec, "surv")
+        if len(surv) > 1:
+            fatal.append(
+                f"unexpected live survivor containers sampled: {sorted(surv)}"
+            )
+            continue
         if len(surv) != 1:
             reasons.append(f"expected exactly one survivor container, saw {sorted(surv)}")
             continue
         surv_c, surv_kinds = next(iter(surv.items()))
+        for surv_st in surv_kinds.get("status", []):
+            bad = unexpected_ok_nodes(surv_st, gen2_ip, gen3_ip)
+            if bad:
+                fatal.append(
+                    f"survivor {surv_c} status shows unexpected live node(s): {bad}"
+                )
         surv_map_texts = surv_kinds.get("map", [])
         surv_map = set(DBID_RE.findall("\n".join(surv_map_texts)))
         if not surv_map:
@@ -178,7 +238,14 @@ def main():
             reasons.append("sample captured no newcomer container sections")
             continue
         sample_ok = True
+        sample_bundled = []
         for newc_c, newc_kinds in newcomers:
+            for newc_st in newc_kinds.get("status", []):
+                bad = unexpected_ok_nodes(newc_st, gen2_ip, gen3_ip)
+                if bad:
+                    fatal.append(
+                        f"newcomer {newc_c} status shows unexpected live node(s): {bad}"
+                    )
             newc_statuses = newc_kinds.get("status", [])
             joined_newc = False
             why_newc = "no newcomer status captured"
@@ -188,6 +255,7 @@ def main():
                     joined_newc = True
                     break
                 why_newc = why_n
+            structural = any(structurally_joined(st) for st in newc_statuses)
             if not joined_newc:
                 reasons.append(f"newcomer {newc_c} status not joined: {why_newc}")
                 sample_ok = False
@@ -202,10 +270,17 @@ def main():
             for mt in maps:
                 nc = set(DBID_RE.findall(mt))
                 if nc != surv_map:
-                    reasons.append(
-                        f"newcomer {newc_c} dbid set disagrees: "
-                        f"{sorted(nc)} vs {sorted(surv_map)}"
-                    )
+                    if structural:
+                        fatal.append(
+                            f"newcomer {newc_c} claims a joined cluster but serves "
+                            f"a diverging dbmap (split view): "
+                            f"{sorted(nc)} vs {sorted(surv_map)}"
+                        )
+                    else:
+                        reasons.append(
+                            f"newcomer {newc_c} dbid set disagrees: "
+                            f"{sorted(nc)} vs {sorted(surv_map)}"
+                        )
                     sample_ok = False
                     continue
                 names = exact_db_names([mt])
@@ -216,8 +291,21 @@ def main():
                         f"DBs {missing}; name fields: {sorted(names)}"
                     )
                     sample_ok = False
+            if sample_ok:
+                sample_bundled.append(newc_c)
         if sample_ok:
             proved += 1
+            proving_newcomers.update(sample_bundled)
+    if len(proving_newcomers) > 1:
+        fatal.append(
+            f"two distinct newcomer containers proved a complete bundle: "
+            f"{sorted(proving_newcomers)} (two writers for one pair)"
+        )
+    if fatal:
+        print("clustered join proof FAILED (unexpected live writers or split views):")
+        for r in fatal[:10]:
+            print(f"  - {r}")
+        return 1
     if surv_seen < 1:
         print("no survivor getdbmap captured; sampler missed ctdb")
         return 1

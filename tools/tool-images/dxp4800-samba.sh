@@ -996,6 +996,44 @@ start_ctdbd() {
 # generations by terminating the local smbd immediately (no writes) and
 # exiting the container loudly; every samba generation runs this monitor
 # against the shared cluster.
+# Thirteenth-review finding 4 readback helpers: kill -0 and pgrep both
+# report reaped-but-unwaited zombies as alive, but a zombie writes
+# nothing — for fencing purposes it is dead. These helpers read /proc
+# directly (pure bash, no awk/procps parsing quirks) so a zombie never
+# blocks a fence that already stopped its writers, while any really
+# running survivor is named loudly. Unparseable-but-present reads bias
+# loud (a fence must not call live writers dead); the bounded settle in
+# the caller absorbs transient races.
+_fence_proc_live() { # $1 = pid; 0 = present and not provably reaped
+    [[ "${1:-}" =~ ^[0-9]+$ ]] || return 1
+    [[ -e "/proc/$1" ]] || return 1
+    local _stat _state
+    _stat="$(cat "/proc/$1/stat" 2>/dev/null || true)"
+    _stat="${_stat##*) }"
+    _state="${_stat%% *}"
+    [[ "${_state}" != "Z" && "${_state}" != "X" ]]
+}
+_fence_group_live() { # $1 = pgid; 0 = a non-reaped member exists
+    [[ "${1:-}" =~ ^[0-9]+$ ]] || return 1
+    local _st _pid _rest _state _ppid _pgrp
+    for _st in /proc/[0-9]*/stat; do
+        _pid="${_st%/stat}"
+        _pid="${_pid#/proc/}"
+        _rest="$(cat "${_st}" 2>/dev/null || true)"
+        [[ -n "${_rest}" ]] || continue
+        _rest="${_rest##*) }"
+        _state="${_rest%% *}"
+        _rest="${_rest#* }"
+        _ppid="${_rest%% *}"
+        _rest="${_rest#* }"
+        _pgrp="${_rest%% *}"
+        if [[ "${_state}" != "Z" && "${_state}" != "X" && "${_pgrp}" == "$1" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 fence_local_samba_writes() {
     # Fence BOTH smbd and the periodic passdb/Unix sync loop: killing smbd
     # alone would leave the sync loop writing passdb.tdb against the shared
@@ -1038,6 +1076,41 @@ fence_local_samba_writes() {
     pkill -KILL -x pdbedit 2>/dev/null || true
     pkill -KILL -x ldapsearch 2>/dev/null || true
     pkill -KILL -x smbd 2>/dev/null || true
+    # Thirteenth-review finding 4, readback: never report fenced success
+    # while a writer may still run. The recorded sync loop (pid AND its
+    # process group) and every writer name must be gone; reap lag gets a
+    # bounded settle, then any survivor dies loud WITHOUT the flag (a
+    # fenced flag with live writers is the split-brain cell). pkill
+    # failures (suppressed above by || true) surface here as survivors.
+    # Zombies read dead via the helpers above (kill -0/pgrep alone would
+    # block the fence on already-reaped children).
+    local _fence_wait_until="" _fence_left="" _w=""
+    _fence_wait_until=$(( SECONDS + 5 ))
+    _fence_left=""
+    while :; do
+        _fence_left=""
+        if [[ -n "${_p:-}" ]] && _fence_proc_live "${_p}"; then
+            _fence_left="${_fence_left} sync-loop pid ${_p}"
+        fi
+        if [[ -n "${_p:-}" ]] && _fence_group_live "${_p}"; then
+            _fence_left="${_fence_left} sync-loop group ${_p}"
+        fi
+        for _w in smbd smbpasswd pdbedit ldapsearch; do
+            if [[ -n "$(pgrep -x "${_w}" 2>/dev/null || true)" ]]; then
+                _fence_left="${_fence_left} ${_w}"
+            fi
+        done
+        if [[ -z "${_fence_left}" ]]; then
+            break
+        fi
+        if (( SECONDS >= _fence_wait_until )); then
+            break
+        fi
+        sleep 1
+    done
+    if [[ -n "${_fence_left}" ]]; then
+        die "fence could not stop writers (survivors:${_fence_left}); refusing fenced success"
+    fi
     # Tenth-review finding 5: a fence that cannot record itself is not a
     # fence — swallowing this write would leave no flag for the restart
     # gate to observe. Fail loud instead. The writers above are already
@@ -1882,6 +1955,39 @@ PKILL_EOF
     printf '%s\n' "${_4i_smbd}" >"${tmp}/standin-smbd.pid"
     _4i_real_pgrep="$(command -v pgrep)"
     [[ -n "${_4i_real_pgrep}" ]] || die "smoke: no real pgrep for the scoped 4i pkill stub"
+    # Thirteenth-review finding 4 oracle: the product stop-readback
+    # queries pgrep -x <writer>. The fixture pgrep must answer truthfully
+    # from the recorded standin pids (kill -0 plus the zombie check on the
+    # real processes), never from host-namespace matches and never empty
+    # by default — otherwise the readback would pass vacuously on the
+    # success cell or miss a real survivor on the pkill-failure cell.
+    # (Unrecorded writer names report absent: none is ever started here.)
+    _4i_saved_pgrep="$(cat "${supbin}/pgrep")"
+    cat >"${supbin}/pgrep" <<PGREP_EOF
+#!/usr/bin/env bash
+# 4i oracle: report the recorded smbd standin iff it is really alive
+# (non-zombie). Mirrors real pgrep exit semantics: 0 with output,
+# 1 without. Inner $ are backslash-escaped: only ${tmp} expands at
+# generation time (outer scope); everything else belongs to the stub.
+_found=0
+if [[ "\$1" == -x && "\${2:-}" == smbd ]]; then
+    _o="\$(cat "${tmp}/standin-smbd.pid" 2>/dev/null || true)"
+    if [[ "\${_o}" =~ ^[0-9]+$ ]] && kill -0 "\${_o}" 2>/dev/null && [[ -e "/proc/\${_o}/stat" ]]; then
+        _r="\$(cat "/proc/\${_o}/stat" 2>/dev/null || true)"
+        _r="\${_r##*) }"
+        if [[ "\${_r%% *}" != "Z" && "\${_r%% *}" != "X" ]]; then
+            printf '%s\n' "\${_o}"
+            _found=1
+        fi
+    fi
+fi
+if (( _found )); then
+    exit 0
+else
+    exit 1
+fi
+PGREP_EOF
+    chmod 0755 "${supbin}/pgrep"
     cat >"${supbin}/pkill" <<PKILL_EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"${tmp}/sup-pkill.log"
@@ -1941,7 +2047,91 @@ PKILL_EOF
         || die "smoke: 4i fence never issued its exact-name smbd stop"
     kill -0 "${_prod_smbd}" 2>/dev/null \
         || die "smoke: 4i fence signalled the smoke's own production smbd"
+    [[ ! -f "${tmp}/ctdb-sup-nodir/fenced" ]] \
+        || die "smoke: unwritable-flag fence must not record a flag"
     wait "${_4i_smbd}" 2>/dev/null || true
+    # Thirteenth-review finding 4, mkdir-failure cell: the generation dir
+    # itself is unusable (a file blocks it), so no pid file can exist —
+    # but the dir-independent smbd stop must still run before the loud
+    # mkdir death. Fail-before: the old order died at mkdir before any
+    # stop. The sync standin is deliberately absent here: without a pid
+    # record the fence cannot address a plain sleep, and the writer-name
+    # kills must never match arbitrary sleeps (documented limit: the
+    # readback polices recorded pids and writer names only).
+    : >"${tmp}/ctdb-sup-nomkdir"
+    "${tmp}/smbd-standin/smbd" 60 &
+    _4i_smbd_b=$!
+    printf '%s\n' "${_4i_smbd_b}" >"${tmp}/standin-smbd.pid"
+    _4i_pkills_before_b="$(wc -l <"${tmp}/sup-pkill.log")"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-nomkdir" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-nomkdir/fenced" \
+        fence_local_samba_writes 2>&1)" \
+        && die "smoke: fence passed with an unusable generation dir"
+    grep -q "cannot create its generation dir" <<<"${out}" \
+        || die "smoke: mkdir-failure fence death was not loud: ${out}"
+    _4i_smbd_b_dead=0
+    for _try in $(seq 1 40); do
+        if [[ ! -e "/proc/${_4i_smbd_b}" ]] \
+            || [[ "$(awk '{print $3}' "/proc/${_4i_smbd_b}/stat" 2>/dev/null || true)" == "Z" ]]; then
+            _4i_smbd_b_dead=1
+            break
+        fi
+        sleep 0.1
+    done
+    [[ "${_4i_smbd_b_dead}" == "1" ]] \
+        || die "smoke: mkdir-failure fence died loud but never stopped smbd (stops must precede the mkdir gate)"
+    grep -q -- "-x smbd" < <(sed -n "$((_4i_pkills_before_b + 1)),\$p" "${tmp}/sup-pkill.log") \
+        || die "smoke: mkdir-failure fence never issued its exact-name smbd stop"
+    kill -0 "${_prod_smbd}" 2>/dev/null \
+        || die "smoke: mkdir-failure fence signalled the smoke's own production smbd"
+    wait "${_4i_smbd_b}" 2>/dev/null || true
+    # Thirteenth-review finding 4, pkill-failure cell: the writer stop
+    # itself fails (pkill delivers nothing), so the readback must catch
+    # the surviving smbd standin and die loud WITHOUT the flag.
+    # Fail-before: the old code swallowed pkill failures with || true,
+    # wrote the flag, and reported fenced success while smbd kept
+    # serving writes after lock loss.
+    _4i_saved_pkill="$(cat "${supbin}/pkill")"
+    cat >"${supbin}/pkill" <<PKILL_FAIL_EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${tmp}/sup-pkill.log"
+exit 1
+PKILL_FAIL_EOF
+    chmod 0755 "${supbin}/pkill"
+    mkdir -p "${tmp}/ctdb-sup-pkillfail"
+    sleep 60 &
+    _4i_sync_c=$!
+    printf '%s\n' "${_4i_sync_c}" >"${tmp}/ctdb-sup-pkillfail/sync-loop.pid"
+    "${tmp}/smbd-standin/smbd" 60 &
+    _4i_smbd_c=$!
+    printf '%s\n' "${_4i_smbd_c}" >"${tmp}/standin-smbd.pid"
+    _4i_pkills_before_c="$(wc -l <"${tmp}/sup-pkill.log")"
+    out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-pkillfail" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-pkillfail/fenced" \
+        fence_local_samba_writes 2>&1)" \
+        && die "smoke: fence passed while pkill delivered nothing (smbd survives)"
+    grep -q "could not stop writers" <<<"${out}" \
+        || die "smoke: pkill-failure fence death was not loud: ${out}"
+    grep -q "smbd" <<<"${out}" \
+        || die "smoke: pkill-failure fence death must name the surviving smbd: ${out}"
+    [[ ! -e "${tmp}/ctdb-sup-pkillfail/fenced" ]] \
+        || die "smoke: pkill-failure fence must not record a flag while writers survive"
+    grep -q -- "-x smbd" < <(sed -n "$((_4i_pkills_before_c + 1)),\$p" "${tmp}/sup-pkill.log") \
+        || die "smoke: pkill-failure fence never attempted its exact-name smbd stop"
+    if [[ ! -e "/proc/${_4i_smbd_c}" ]] \
+        || [[ "$(awk '{print $3}' "/proc/${_4i_smbd_c}/stat" 2>/dev/null || true)" == "Z" ]]; then
+        die "smoke: pkill-failure standin died on its own; the cell proves nothing (the standin must survive to trip the readback)"
+    fi
+    kill -0 "${_prod_smbd}" 2>/dev/null \
+        || die "smoke: pkill-failure fence signalled the smoke's own production smbd"
+    # Reap the survivors the failing fence could not stop, then restore
+    # the working pkill stub and the pre-4i pgrep for the cells below.
+    kill -KILL "${_4i_sync_c}" "${_4i_smbd_c}" 2>/dev/null || true
+    wait "${_4i_sync_c}" "${_4i_smbd_c}" 2>/dev/null || true
+    printf '%s' "${_4i_saved_pkill}" >"${supbin}/pkill"
+    chmod 0755 "${supbin}/pkill"
+    printf '%s' "${_4i_saved_pgrep}" >"${supbin}/pgrep"
+    chmod 0755 "${supbin}/pgrep"
     # 5) Switch-overlap marker suppresses the fence only while fresh AND
     # bound to this generation: missing/stale/unrelated markers fence as
     # before, so a crashed switch cannot suppress fencing forever or for

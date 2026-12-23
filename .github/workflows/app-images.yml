@@ -152,10 +152,12 @@ jobs:
       - name: Restore podman layer cache (samba only)
         # Rootful podman storage (/var/lib/containers) is not directly
         # cacheable, so the previous successful samba build tars it into a
-        # runner-owned file that actions/cache can save. Exact key on the
-        # image inputs: any input change misses and rebuilds from scratch,
-        # so a stale layer set can never verify. Base-image and registry
-        # pulls stay content-verified by podman itself regardless.
+        # runner-owned file that actions/cache can save. Exact key on every
+        # file input the Containerfile consumes (Containerfile, base pins,
+        # entrypoint, contract, shares template): any of them changing
+        # misses and rebuilds from scratch, so a stale layer set can never
+        # verify. Base-image and registry pulls stay content-verified by
+        # podman itself regardless.
         if: matrix.app == 'samba' && env.SKIP_APP != '1' && !startsWith(github.ref, 'refs/tags/')
         uses: actions/cache@v6.1.0
         with:
@@ -167,7 +169,8 @@ jobs:
               'tools/tool-images/base.pin',
               'tools/tool-images/base-forky.pin',
               'tools/tool-images/dxp4800-samba.sh',
-              'tools/tool-images/dxp4800-samba.app.yaml') }}
+              'tools/tool-images/dxp4800-samba.app.yaml',
+              'tools/tool-images/shares.conf.tmpl') }}
       - name: Unpack podman layer cache (samba only)
         if: matrix.app == 'samba' && env.SKIP_APP != '1' && !startsWith(github.ref, 'refs/tags/')
         run: |
@@ -341,6 +344,98 @@ jobs:
           name: ghcr-digest-${{ matrix.app }}
           path: ghcr-digest-${{ matrix.app }}.txt
           retention-days: 90
+  # Thirteenth-review B: samba E2E cell matrix. Each cell runs the
+  # gen1+gen2 base plus one scenario (A: joined-fail + different-IP
+  # retry, C: same-IP revival, B1: fence + same-IP restart, B2: real
+  # unhealthy flag refusal, D1: fenced-old rollback, D23: flag-clear
+  # combo + drain-overrun abort) with its own setup on its own runner:
+  # no state crosses cell boundaries even within one runner. Every cell
+  # is a required check; a failing cell fails the run. Cells rebuild
+  # samba+ldap+heimdal locally from identical pins (same Containerfiles
+  # the publish leg builds) so no cell waits on the publish leg and the
+  # wall stays flat; DXP4800_CELL_TARBALL_DIR in build-tool-images.sh is
+  # the artifact-handoff seam for a future transport switch with no
+  # harness changes. Never publishes (no push/scan steps); the publish
+  # leg still runs the full E2E once on the built image.
+  samba-cells:
+    name: samba E2E cell (${{ matrix.cell }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        cell: [A, C, B1, B2, D1, D23]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore cargo cache (converge build)
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-app-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+      - name: Restore apt package cache (podman/nftables install)
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/apt-archives
+          key: app-apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/app-images.txt') }}
+      - name: Restore podman layer cache (read-only, no save from cells)
+        # Same input key as the publish leg: a warm store shortens the
+        # cell-local rebuild. lookup-only pins restore-without-save so six
+        # parallel cells never contend on one key; the publish leg remains
+        # the only writer.
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: true
+          path: ~/podman-store-cache
+          key: >-
+            podman-store-${{ runner.os }}-${{ hashFiles(
+              'tools/tool-images/dxp4800-samba.Containerfile',
+              'tools/tool-images/base.pin',
+              'tools/tool-images/base-forky.pin',
+              'tools/tool-images/dxp4800-samba.sh',
+              'tools/tool-images/dxp4800-samba.app.yaml',
+              'tools/tool-images/shares.conf.tmpl') }}
+      - name: Unpack podman layer cache
+        run: |
+          mkdir -p "${HOME}/podman-store-cache"
+          if [[ -f "${HOME}/podman-store-cache/store.tar" ]]; then
+            sudo mkdir -p /var/lib/containers
+            sudo tar -xf "${HOME}/podman-store-cache/store.tar" -C /var/lib/containers
+            echo "podman layer cache unpacked"
+          else
+            echo "no podman layer cache to unpack (cold key)"
+          fi
+      - name: Build converge binary for the cell E2E
+        run: |
+          set -euo pipefail
+          cargo --version
+          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
+          test -x rust/target/debug/dxp4800-site-converge
+      - name: Build samba stack and run E2E cell
+        run: |
+          set -euo pipefail
+          APP_VERSION="$(grep -E '^version: ' tools/tool-images/dxp4800-samba.app.yaml | awk '{print $2}')"
+          [[ "${APP_VERSION}" =~ ^[0-9]+(\.[0-9]+)+-p[0-9]+$ ]] \
+            || { echo "error: bad samba version '${APP_VERSION}'" >&2; exit 1; }
+          APT_CACHE_DIR="${HOME}/.cache/apt-archives"
+          mkdir -p "${APT_CACHE_DIR}"
+          command -v podman >/dev/null || {
+            sudo apt-get update
+            sudo apt-get -o "Dir::Cache::Archives=${APT_CACHE_DIR}" install -y podman
+          }
+          command -v nft >/dev/null || {
+            sudo apt-get update
+            sudo apt-get -o "Dir::Cache::Archives=${APT_CACHE_DIR}" install -y nftables
+          }
+          sudo chown -R "$(id -u):$(id -g)" "${APT_CACHE_DIR}" 2>/dev/null || true
+          sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+            --only samba --cell "${{ matrix.cell }}"
   # CI A-cell (twelfth review): real-injection negatives for the load-back
   # proof. Each matrix value tampers the just-built tarballs AFTER the
   # honest build+save (byte flip, truncation to 5 %, or content swap with

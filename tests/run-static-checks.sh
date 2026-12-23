@@ -2517,6 +2517,37 @@ check_apt_file_in_sync() { # $1 = package file, $2 = workflow, $3 = job name
     fi
 }
 check_apt_file_in_sync .github/apt/app-images.txt .github/workflows/app-images.yml publish
+# Thirteenth-review finding 6: the gate covers every install line that
+# reads an apt cache, not just the per-job equality pairs above. Jobs
+# that install a subset through a shared key (loadback-negatives
+# installs only podman through the app-images key) assert containment
+# instead of equality. Installs that never touch a cache (lint tools,
+# conditional host fallbacks) are intentionally outside this gate:
+# with no cache read there is no stale-cache risk to sync.
+check_apt_file_covers() { # $1 = package file, $2 = workflow, $3 = job name
+    local want got missing
+    want="$(grep -v '^#' "$1" | grep -v '^[[:space:]]*$' | sort -u)"
+    got="$(awk -v job="$3" '
+        /^  [a-zA-Z0-9_.-]+:/ { injob = ($1 == job":") }
+        injob && /Dir::Cache/ { pend = 1 }
+        pend && /install -y/ {
+            line = $0
+            sub(/.*install -y/, "", line)
+            out = out " " line
+            while ($0 ~ /\\$/) { getline; out = out " " $0 }
+            pend = 0
+        }
+        END { print out }
+    ' "$2" | tr -d '\134' | tr ' ' '\n' | grep -v '^$' | sort -u)"
+    missing="$(comm -23 <(printf '%s\n' "${got}") <(printf '%s\n' "${want}"))"
+    if [[ -z "${missing}" ]]; then
+        ok "apt key input $1 covers the $3 install set"
+    else
+        bad "apt key input $1 misses packages installed by $3: ${missing}"
+    fi
+}
+check_apt_file_covers .github/apt/app-images.txt .github/workflows/app-images.yml loadback-negatives
+check_apt_file_covers .github/apt/app-images.txt .github/workflows/app-images.yml samba-cells
 check_apt_file_in_sync .github/apt/ci-build.txt .github/workflows/ci.yml build
 check_apt_file_in_sync .github/apt/ci-qemu-boot-md.txt .github/workflows/ci.yml qemu-boot-md
 check_apt_file_in_sync .github/apt/ci-qemu-base.txt .github/workflows/ci.yml qemu-deployed
@@ -2528,6 +2559,7 @@ check_apt_file_in_sync .github/apt/ci-qemu-rollback.txt .github/workflows/ci.yml
 check_apt_file_in_sync .github/apt/ci-qemu-gitops.txt .github/workflows/ci.yml qemu-gitops
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9a
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9b
+check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9c
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9c
 # Split handoff: the raw disk goes only to the boot/bless job, the
 # tarball release set to the other QEMU jobs; publish pulls both
@@ -4240,8 +4272,10 @@ check_grep tools/tool-images/dxp4800-samba.sh 'Never sort/reorder' "eighth-revie
 check_grep tools/tool-images/dxp4800-samba.sh 'keeps its PNN slot' "eighth-review finding 1 rollback-retry order fixture present"
 check_grep tools/tool-images/samba-converge-switch.sh 'rollback then retry with a different IP' "eighth-review finding 1 rollback-retry E2E present"
 check_grep rust/dxp4800-site/src/lifecycle/switch/peers.rs 'ctdb_peers_retry_keeps_middle_tombstone_in_place' "eighth-review finding 1 retry-merge order unit test present"
-check_grep rust/dxp4800-site/src/lifecycle/switch/mod.rs 'errors\.push\(format!\("rollback pre-restart peer tombstone skipped[^"]*: no matching plan' "eleventh-review finding 8 plan-missing tombstone skip is loud (errors, never silent)"
-check_grep rust/dxp4800-site/src/lifecycle/switch/mod.rs 'errors\.push\(format!\("rollback pre-restart peer tombstone skipped[^"]*: no container IP recorded' "eleventh-review finding 8 IP-empty tombstone skip is loud (errors, never silent)"
+# Thirteenth-review finding 6: the tombstone-skip loudness is proven by the
+# real-path unit test lifecycle::tests::rollback_tombstone_skips_are_loud_not_silent
+# (drives rollback_switch with a plan-less and an IP-less restart and reads
+# the loud errors back), not by grepping the message text here.
 check_grep tools/tool-images/dxp4800-samba.sh 'parameter-name "lock directory"' "ninth-review finding 1 lock dir asserted by testparm effective value"
 check_grep tools/tool-images/dxp4800-samba.sh 'parameter-name "ncalrpc dir"' "ninth-review finding 1 ncalrpc dir asserted by testparm effective value"
 check_grep tools/tool-images/dxp4800-samba.sh 'parameter-name "cache directory"' "ninth-review finding 1 cache dir asserted by testparm effective value"
@@ -4406,6 +4440,55 @@ if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/thirdwriter.log" "${_
 else
     ok "twelfth-review finding 3 proof fails when a third live writer diverges next to a joined newcomer"
 fi
+# Thirteenth-review finding 2: clean + divergent concatenation. Sample 1
+# proves via newcomer c2; sample 2 shows the same newcomer c2 with a
+# joined-shaped status but a split-view map (extra dbid). Skipping the
+# divergent sample while the clean one proves must NOT pass: a joined
+# claim served with a diverging map is split-brain evidence (fatal),
+# while merely unjoined/transitional samples stay tolerable.
+# (Fail-before: the divergent sample was skipped and the clean one
+# proved, so this passed.)
+_f1mk "${F1D}/concat-a.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+_f1mk "${F1D}/concat-b.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+printf 'dbid:0xdeadbeef name:other.tdb path:/var/lib/ctdb/other.tdb.0\n' >> "${F1D}/concat-b.log"
+sed 's/^=== sample 1/=== sample 2/' "${F1D}/concat-b.log" > "${F1D}/concat-b2.log"
+cat "${F1D}/concat-a.log" "${F1D}/concat-b2.log" > "${F1D}/concat.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/concat.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "thirteenth-review finding 2 proof must fail on clean + divergent concatenation"
+else
+    ok "thirteenth-review finding 2 proof fails on clean + divergent concatenation"
+fi
+# Thirteenth-review finding 2: a third writer presenting a COMPLETE
+# bundle. Sample 1 proves via newcomer c2; sample 2 proves via newcomer
+# c3 with an identical joined status and agreeing map. The bundle
+# capturer writes one newcomer per sample, so two writers never share
+# a sample in real logs — per-sample checks alone pass this. Two
+# distinct proving newcomers for one pair means two writers (fatal).
+# (Fail-before: each sample proved independently, so this passed.)
+_f1mk "${F1D}/third-a.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+sed -e 's/^=== sample 1/=== sample 2/' -e 's/newcomer c2/newcomer c3/g' "${F1D}/third-a.log" > "${F1D}/third-b.log"
+cat "${F1D}/third-a.log" "${F1D}/third-b.log" > "${F1D}/thirdcomplete.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/thirdcomplete.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "thirteenth-review finding 2 proof must fail when a third writer presents a complete bundle"
+else
+    ok "thirteenth-review finding 2 proof fails when a third writer presents a complete bundle"
+fi
+# Thirteenth-review finding 2 guard: transitional tolerance. A clean
+# proof plus unjoined (singleton/RECOVERY) samples must still pass —
+# the 2s sampler legitimately catches mid-switch states, and the fatal
+# rules above must not overreach into them. (Passes both before and
+# after; guards the fatal rules.)
+_f1mk "${F1D}/trans-a.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+_f1mk "${F1D}/trans-b.log" "${_F1JOINED}" "${_F1SINGLE}" "${_F1MAP}"
+_f1mk "${F1D}/trans-c.log" "${_F1JOINED}" "${_F1SPLIT}" "${_F1MAP}"
+sed 's/^=== sample 1/=== sample 2/' "${F1D}/trans-b.log" > "${F1D}/trans-b2.log"
+sed 's/^=== sample 1/=== sample 3/' "${F1D}/trans-c.log" > "${F1D}/trans-c3.log"
+cat "${F1D}/trans-a.log" "${F1D}/trans-b2.log" "${F1D}/trans-c3.log" > "${F1D}/trans.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/trans.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    ok "thirteenth-review finding 2 proof still passes with transitional unjoined samples alongside a clean proof"
+else
+    bad "thirteenth-review finding 2 proof still passes with transitional unjoined samples alongside a clean proof"
+fi
 rm -rf "${F1D}"
 check_grep tools/tool-images/dxp4800-samba.sh 'timeout --foreground' "eighth-review finding 2 writer timeouts keep the loop group (fence reaches children)"
 check_grep tools/tool-images/dxp4800-samba.sh 'pkill -KILL -x smbpasswd' "eighth-review finding 2 fence falls back to writer-name pkill"
@@ -4416,6 +4499,15 @@ check_grep tools/tool-images/dxp4800-samba.sh 'refusing success terminal after l
 check_grep tools/tool-images/dxp4800-samba.sh 'cannot write the fence flag' "tenth-review finding 5 unwritable flag fails loud"
 # shellcheck disable=SC2016 # single quotes deliberate: \$ must stay literal for grep -E
 check_grep tools/tool-images/samba-converge-switch.sh '-f "\${_D1_FLAG}"' "twelfth-review finding 5 D1/D2 fence waits assert the flag file, not mere existence"
+# Thirteenth-review finding 6: reify the D1/D2 flag asserts per cell.
+# Both fence waits must test the flag FILE (-f), so the pattern occurs
+# exactly twice (D1 wait and D2 wait); a regression of either cell to
+# mere existence (-e) fails this gate.
+if [[ "$(grep -c -F -- '-f "${_D1_FLAG}"' tools/tool-images/samba-converge-switch.sh)" == 2 ]]; then
+    ok "thirteenth-review finding 6 D1 and D2 fence waits each assert the flag file"
+else
+    bad "thirteenth-review finding 6 D1/D2 fence waits must each assert the flag file (-f)"
+fi
 check_grep tools/tool-images/dxp4800-samba.sh 'supervisor backstop passed a degraded-cluster smbd death' "tenth-review finding 5 degraded-cell fence smoke present"
 check_grep tools/tool-images/dxp4800-samba.sh 'Recovery mode:NORMAL' "tenth-review finding 2 fully-healthy requires merged recovery"
 check_grep tools/tool-images/dxp4800-samba.sh 'OK\.\*\\\(THIS NODE\\\)' "tenth-review finding 2 fully-healthy requires self OK"

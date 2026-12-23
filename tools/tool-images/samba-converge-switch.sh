@@ -53,6 +53,300 @@ REAL_PODMAN="$(command -v podman || true)"
 NFT_BIN="$(command -v nft)"
 
 WORK="$(mktemp -d)"
+
+# Thirteenth-review finding B: samba E2E cell matrix. Each CI cell runs
+# this script with CELL set to one scenario; every cell performs its own
+# independent setup (fresh WORK, reset bridge/state) and shares nothing
+# with other cells. `all` preserves the historical full-chain order.
+CELL="${CELL:-all}"
+case "${CELL}" in
+    all|base|A|C|B1|B2|D1|D23) ;;
+    *) echo "error: unknown CELL: ${CELL} (want all|base|A|C|B1|B2|D1|D23)" >&2; exit 2 ;;
+esac
+
+# Thirteenth-review B: helper verbs hoisted to top level. The phase
+# functions below used to carry these definitions inline, which broke
+# single-cell runs whose path skips the defining phase (e.g. cell_C
+# calling smbd_kill_after_join without phase_a_prep). Top-level
+# definition restores the historical source-time availability.
+samba_version_bundle() { # $1 container
+    "${REAL_PODMAN}" exec "$1" sh -c \
+        'LC_ALL=C dpkg-query -W samba ctdb samba-common-bin smbclient; smbd --version' \
+        2>/dev/null
+}
+ldap_version_bundle() { # $1 container
+    "${REAL_PODMAN}" exec "$1" sh -c \
+        'LC_ALL=C dpkg-query -W slapd slapd-contrib ldap-utils' 2>/dev/null
+}
+heimdal_version_bundle() { # $1 container
+    "${REAL_PODMAN}" exec "$1" sh -c \
+        'LC_ALL=C dpkg-query -W heimdal-kdc heimdal-clients ldap-utils' 2>/dev/null
+}
+readback_auth() { # $1 samba container, $2 ldap container, $3 label
+    local sc="$1" lc="$2" label="$3" out=""
+    # Resolution witness: which address the FQDN resolves to inside the
+    # Samba container (AddHost must pin it to the LDAP entry VIP).
+    log "${label}: fqdn resolution in ${sc}: $("${REAL_PODMAN}" exec "${sc}" sh -c 'getent hosts "'"${FQDN}"'"; grep "'"${FQDN}"'" /etc/hosts' 2>&1 || true)"
+    # Point 1: real internal-VIP ldaps bind from the Samba container with
+    # the production CA + hostname verification (ldap VIP DNAT + TLS SAN).
+    # shellcheck disable=SC2016 # script must expand inside the container
+    if ! out="$("${REAL_PODMAN}" exec -i "${sc}" sh -c '
+set -eu
+fqdn="$1"; suffix="$2"
+umask 077
+tmp="$(mktemp -d)"
+trap "rm -rf "$tmp"" EXIT
+cat /etc/ldap-ca/ca-cert.pem /etc/ssl/certs/ca-certificates.crt >"$tmp/ca.pem"
+printf "TLS_CACERT %s\nTLS_REQCERT demand\n" "$tmp/ca.pem" >"$tmp/ldap.conf"
+pw="$(sed -n "s/^LDAP_READ_PASS=//p" /run/secrets/samba.env | head -n 1)"
+[ -n "$pw" ]
+# No trailing newline: ldapwhoami -y reads the file raw and a trailing
+# newline becomes part of the password (Invalid credentials), while -w
+# callers elsewhere pass the exact string.
+printf "%s" "$pw" >"$tmp/pw"
+chmod 600 "$tmp/pw"
+LDAPCONF="$tmp/ldap.conf" timeout 15 ldapwhoami -x \
+    -H "ldaps://${fqdn}:636/" \
+    -D "cn=samba-reader,ou=services,${suffix}" -y "$tmp/pw"
+' sh "${FQDN}" "${SUFFIX}" 2>&1)"; then
+        # Contrast from the directory side (same secrets, loopback path):
+        # reader bind to localhost plus an admin search proving the entry
+        # exists. Localhost-OK + VIP-fail means the VIP reaches the wrong
+        # server; both-fail means entry/password skew in the directory.
+        # shellcheck disable=SC2016 # script must expand inside the container
+        out="${out}; ldap-side contrast: $("${REAL_PODMAN}" exec "${lc}" sh -c '
+set -eu
+fqdn="$1"; suffix="$2"
+pw="$(sed -n "s/^LDAP_READ_PASS=//p" /run/secrets/ldap.env | head -n 1)"
+[ -n "$pw" ]
+echo "pw_lines=$(grep -c "^LDAP_READ_PASS=" /run/secrets/ldap.env) pw_len=$(printf "%s" "$pw" | wc -c)"
+if LDAPCONF=/var/lib/ldap/ldap.conf timeout 10 ldapwhoami -x -H "ldaps://${fqdn}:636/" -D "cn=samba-reader,ou=services,${suffix}" -w "$pw" 2>&1; then echo READER_VIP_OK; else echo READER_VIP_FAIL; fi
+admin_pw="$(sed -n "s/^LDAP_ADMIN_PASS=//p" /run/secrets/ldap.env | head -n 1)"
+[ -n "$admin_pw" ]
+LDAPCONF=/var/lib/ldap/ldap.conf timeout 10 ldapsearch -x -H "ldaps://${fqdn}:636/" -D "cn=admin,${suffix}" -w "$admin_pw" -LLL -b "cn=samba-reader,ou=services,${suffix}" dn pwdChangedTime pwdAccountLockedTime pwdFailureTime 2>&1 || echo ADMIN_SEARCH_FAIL
+' sh "${FQDN}" "${SUFFIX}" 2>&1 || true)"
+        die "${label}: real ldaps bind readback failed (${FQDN}:636 CA-verified): ${out}"
+    fi
+    log "${label}: ldaps bind OK (VIP ${FQDN}:636, CA/hostname verified): ${out}"
+    # Points 2 + 3: real kinit service+user against the KDC VIP, then
+    # Kerberos SMB login/write/read through the LAN entry DNAT (the same
+    # target family the contract's entry probe uses). Password arrives on
+    # stdin, never in the repo or process arguments.
+    # A freshly restarted container reports CTDB healthy before smbd
+    # accepts on 445, so retry the identical real check a bounded number
+    # of times instead of failing single-shot on startup skew. Every
+    # attempt is the full real login/write/read; only a pass ends this.
+    # shellcheck disable=SC2016 # script must expand inside the container
+    local _attempt
+    out=""
+    for _attempt in $(seq 1 4); do
+        if out="$(printf '%s\n' "${PASS}" | "${REAL_PODMAN}" exec -i "${sc}" sh -c '
+set -eu
+label="$1"; fqdn="$2"; realm="$3"; lan_ip="$4"
+IFS= read -r user_pass || exit 1
+umask 077
+tmp="$(mktemp -d)"
+trap "rm -rf "$tmp"" EXIT
+KRB5CCNAME="$tmp/service.ccache" timeout 15 kinit -k \
+    -t /etc/samba/keytab/nas.keytab "cifs/${fqdn}@${realm}"
+KRB5CCNAME="$tmp/service.ccache" timeout 15 klist -s
+printf "%s\n" "$user_pass" | KRB5CCNAME="$tmp/user.ccache" timeout 15 kinit "smokeuser@${realm}"
+KRB5CCNAME="$tmp/user.ccache" timeout 15 klist -s
+printf "switch-%s\n" "$label" >"$tmp/put.txt"
+KRB5CCNAME="$tmp/user.ccache" timeout 25 smbclient -k --use-krb5-ccache="$tmp/user.ccache" -I "$lan_ip" \
+    "//${fqdn}/Public" \
+    -c "put $tmp/put.txt switch-put.txt; get switch-put.txt $tmp/got.txt" >/dev/null
+cmp -s "$tmp/put.txt" "$tmp/got.txt"
+' sh "${label}" "${FQDN}" "${REALM}" "${LAN_IP}" 2>&1)"; then
+            break
+        fi
+        if [[ "${_attempt}" -ge 4 ]]; then
+            die "${label}: real kinit/SMB login/write/read readback failed: ${out}"
+        fi
+        log "${label}: kinit/SMB attempt ${_attempt}/4 failed, retrying in 15s: ${out}"
+        sleep 15
+    done
+    log "${label}: kinit + Kerberos SMB login/write/read OK (LAN DNAT ${LAN_IP}->VIP)"
+    # The LDAP container argument remains part of the signature for callers;
+    # confirm it is running as expected.
+    [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${lc}" 2>/dev/null)" == "true" ]] \
+        || die "${label}: LDAP container ${lc} is not running"
+}
+capture_join_bundle() { # $1 tag, $2 survivor container, $3 survivor IP, $4 newcomer IP
+    # Deterministic join-bundle capture (low-latency, unlike the cadence
+    # sampler): polls the newcomer status until it shows the joined
+    # both-OK view, then captures a same-sample bundle (both sides'
+    # status + getdbmap, shared peers) that the tenth-review finding 1
+    # proof consumes unchanged. The blind sampler can miss the seconds
+    # short both-OK window after join entirely; this watcher waits for
+    # the moment instead of racing it — but the survivor is drained and
+    # stopped seconds later, so the capture uses one exec per side
+    # (survivor first) rather than six sequential execs. A residual race
+    # remains when the drain is instant; holding the old generation
+    # open until a newcomer-joined readback lands would need a product
+    # semantic change (open operator decision, not made here). Up to two
+    # bundles, then exits; on timeout it leaves a best-effort note and
+    # the proof fails loudly on the file as usual.
+    local tag="$1" surv_c="$2" surv_ip="$3" new_ip="$4"
+    local clog="${WORK}/capture-${tag}.log"
+    : >"${clog}" || die "capture ${tag}: cannot reset log"
+    (
+    _captured=0
+    for _ctry in $(seq 1 300); do
+        for _kc in $("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true); do
+            [[ "${_kc}" == "${surv_c}" ]] && continue
+            case " ${_known_cnames} " in *" ${_kc} "*) continue ;; esac
+            case "${_kc}" in *samba*) ;; *) continue ;; esac
+            _cst="$("${REAL_PODMAN}" exec "${_kc}" timeout -k 5 15 ctdb status 2>&1 || true)"
+            if grep -qF "${surv_ip}" <<<"${_cst}" && grep -qF "${new_ip}" <<<"${_cst}" \
+                && grep -q "Size:2" <<<"${_cst}" && grep -q "Recovery mode:NORMAL" <<<"${_cst}" \
+                && [[ "$(grep -c ' OK' <<<"${_cst}")" -ge 2 ]] \
+                && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_cst}"; then
+                # Latency-critical: the survivor is drained (the drain
+                # fixture always reads zero live sessions) and stopped
+                # seconds after the newcomer first shows joined, so the
+                # bundle is captured with two execs — one per side,
+                # status+map in a single shell each, survivor first (it
+                # is the side that disappears). Six sequential execs
+                # used to land after the survivor was already stopped.
+                # Nodes files are left to the blind sampler (it captures
+                # them every 2s); the proof consumes status+map only.
+                _surv_all="$("${REAL_PODMAN}" exec "${surv_c}" sh -c 'ctdb status 2>&1; printf "\n---BUNDLE-SPLIT---\n"; ctdb getdbmap 2>&1' 2>&1 || true)"
+                _newc_all="$("${REAL_PODMAN}" exec "${_kc}" sh -c 'ctdb status 2>&1; printf "\n---BUNDLE-SPLIT---\n"; ctdb getdbmap 2>&1' 2>&1 || true)"
+                case "${_surv_all}" in
+                    *---BUNDLE-SPLIT---*)
+                        _surv_st="${_surv_all%%---BUNDLE-SPLIT---*}"
+                        _surv_map="${_surv_all#*---BUNDLE-SPLIT---}" ;;
+                    *) _surv_st="${_surv_all}"; _surv_map="" ;;
+                esac
+                case "${_newc_all}" in
+                    *---BUNDLE-SPLIT---*)
+                        _newc_st="${_newc_all%%---BUNDLE-SPLIT---*}"
+                        _newc_map="${_newc_all#*---BUNDLE-SPLIT---}" ;;
+                    *) _newc_st="${_newc_all}"; _newc_map="" ;;
+                esac
+                {
+                    echo "=== sample captured-${tag}-${_captured} $(date -u +%FT%TZ)";
+                    echo "--- shared peers:"; cat /mnt/tank/appdata/samba/ctdb/peers 2>&1 || true;
+                    echo "--- survivor ${surv_c} ctdb status:"; printf '%s\n' "${_surv_st}";
+                    echo "--- survivor ${surv_c} getdbmap:"; printf '%s\n' "${_surv_map}";
+                    echo "--- newcomer ${_kc} ctdb status:"; printf '%s\n' "${_newc_st}";
+                    echo "--- newcomer ${_kc} getdbmap:"; printf '%s\n' "${_newc_map}";
+                } >>"${clog}" 2>&1
+                _captured=$((_captured + 1))
+                if [[ "${_captured}" -ge 2 ]]; then exit 0; fi
+            fi
+        done
+        sleep 1
+    done
+    echo "capture ${tag}: newcomer ${new_ip} never showed a joined both-OK status within 300 polls; best-effort only" >>"${clog}" 2>&1
+    exit 0
+    ) &
+    printf -v "_KILLER_PID_${tag}" '%s' "$!"
+    log "capture ${tag}: watching for newcomer ${new_ip} to join survivor ${surv_ip} (deterministic bundle, race-free)"
+}
+smbd_killer_stop() { # $1 tag
+    local tag="$1"
+    local var="_KILLER_PID_${tag}" pid=""
+    pid="${!var:-}" || true
+    if [[ -n "${pid}" ]]; then
+        kill "${pid}" >/dev/null 2>&1 || true
+        wait "${pid}" >/dev/null 2>&1 || true
+    fi
+    log "killer ${tag}: stopped"
+}
+smbd_kill_after_join() { # $1 tag, $2 survivor container, $3 survivor IP, $4 newcomer IP
+    local tag="$1" surv_c="$2" surv_ip="$3" new_ip="$4"
+    local klog="${WORK}/killer-${tag}.log"
+    : >"${klog}" || die "killer ${tag}: cannot reset log"
+    (
+    for _ktry in $(seq 1 300); do
+        for _kc in $("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true); do
+            # Never touch the survivor: during overlap its own status
+            # also lists both generations and would match below.
+            [[ "${_kc}" == "${surv_c}" ]] && continue
+            case " ${_known_f6_cnames} " in *" ${_kc} "*) continue ;; esac
+            _kst="$("${REAL_PODMAN}" exec "${_kc}" timeout -k 5 15 ctdb status 2>&1 || true)"
+            if grep -qF "${surv_ip}" <<<"${_kst}" && grep -qF "${new_ip}" <<<"${_kst}" \
+                && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_kst}"; then
+                {
+                    echo "=== killer ${tag}: join observed in ${_kc} ==="
+                    echo "--- newcomer ${_kc} ctdb status:"
+                    printf '%s\n' "${_kst}"
+                    echo "--- newcomer ${_kc} nodes:"
+                    "${REAL_PODMAN}" exec "${_kc}" cat /etc/ctdb/nodes 2>&1 || true
+                    echo "--- survivor ${surv_c} ctdb status:"
+                    "${REAL_PODMAN}" exec "${surv_c}" ctdb status 2>&1 || true
+                    echo "--- survivor ${surv_c} nodes:"
+                    "${REAL_PODMAN}" exec "${surv_c}" cat /etc/ctdb/nodes 2>&1 || true
+                    echo "--- killing smbd in ${_kc} ---"
+                    "${REAL_PODMAN}" exec "${_kc}" pkill -9 -x smbd 2>&1 || true
+                    for _wt in $(seq 1 30); do
+                        [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${_kc}" 2>/dev/null || true)" == "false" ]] && break
+                        sleep 1
+                    done
+                    echo "--- ${_kc} running after kill: $("${REAL_PODMAN}" inspect -f '{{.State.Running}} {{.State.ExitCode}}' "${_kc}" 2>/dev/null || true) ---"
+                } >>"${klog}" 2>&1
+                exit 0
+            fi
+        done
+        sleep 1
+    done
+    echo "killer ${tag}: newcomer ${new_ip} never joined within 300s" >>"${klog}" 2>&1
+    exit 1
+    ) &
+    printf -v "_KILLER_PID_${tag}" '%s' "$!"
+    log "killer ${tag}: watching for newcomer ${new_ip} to join survivor ${surv_ip}"
+}
+smbd_kill_after_solo_healthy() { # $1 tag, $2 newcomer IP (tenth-review finding 4, cell D1)
+    # Variant of smbd_kill_after_join for a rollback whose survivor is
+    # down (fenced): no two-generation agreement can ever appear, so the
+    # killer fires when the NEWCOMER ALONE answers healthy (singleton
+    # counts) and kills its smbd, forcing the probe failure that rolls
+    # back to the fenced old generation. If the newcomer never gets
+    # healthy the switch fails on its own and the cell still asserts
+    # rollback + SMB; the killer timing out is therefore not fatal.
+    local tag="$1" new_ip="$2"
+    local klog="${WORK}/killer-${tag}.log"
+    : >"${klog}" || die "killer ${tag}: cannot reset log"
+    (
+    for _ktry in $(seq 1 150); do
+        for _kc in $("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true); do
+            case " ${_known_f6_cnames} " in *" ${_kc} "*) continue ;; esac
+            _kst="$("${REAL_PODMAN}" exec "${_kc}" timeout -k 5 15 ctdb status 2>&1 || true)"
+            if grep -qF "${new_ip}" <<<"${_kst}" \
+                && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_kst}"; then
+                {
+                    echo "=== killer ${tag}: newcomer solo-healthy in ${_kc} ==="
+                    printf '%s\n' "${_kst}"
+                    echo "--- killing smbd in ${_kc} ---"
+                    "${REAL_PODMAN}" exec "${_kc}" pkill -9 -x smbd 2>&1 || true
+                    for _wt in $(seq 1 30); do
+                        [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${_kc}" 2>/dev/null || true)" == "false" ]] && break
+                        sleep 1
+                    done
+                    echo "--- ${_kc} running after kill: $("${REAL_PODMAN}" inspect -f '{{.State.Running}} {{.State.ExitCode}}' "${_kc}" 2>/dev/null || true) ---"
+                } >>"${klog}" 2>&1
+                exit 0
+            fi
+        done
+        sleep 1
+    done
+    echo "killer ${tag}: newcomer ${new_ip} never solo-healthy within 150s (switch fails on its own)" >>"${klog}" 2>&1
+    exit 0
+    ) &
+    printf -v "_KILLER_PID_${tag}" '%s' "$!"
+    log "killer ${tag}: watching for newcomer ${new_ip} to answer healthy alone"
+}
+kill_family() {
+    pkill -"${1}" -x ctdbd 2>/dev/null || true
+    pkill -"${1}" -x ctdb-eventd 2>/dev/null || true
+    pkill -"${1}" -x ctdb-recoverd 2>/dev/null || true
+    pkill -"${1}" -f 'ctdb_mutex_fcntl_helper /tmp/b2/cluster\.lock' 2>/dev/null || true
+}
+cleared_audit_count() { # $1 = fence-flag path; prints cleared.* copy count
+    find "$(dirname "$1")" -maxdepth 1 -name "$(basename "$1").cleared.*" 2>/dev/null | wc -l
+}
 cleanup() {
     local _u _c
     # Stop background helpers first: on a die() path the F6 sampler (and a
@@ -87,458 +381,6 @@ cleanup() {
     "${REAL_PODMAN}" network rm -f dxp4800-net >/dev/null 2>&1 || true
     rm -rf "${WORK}"
 }
-trap cleanup EXIT
-
-# ---- production-shaped mounts under /mnt/tank -----------------------------
-# Prologue sweep (mirrors the EXIT trap): a crashed previous run may
-# have left app/squat containers holding IPAM leases; without this the
-# squat injection fails for the wrong reason (stale lease instead of a
-# live holder) and the retry newcomer can collide with a ghost.
-"${REAL_PODMAN}" ps -a --format '{{.Names}}' 2>/dev/null \
-    | grep -E '^dxp4800-(app|squat)-' | while IFS= read -r _c; do
-    "${REAL_PODMAN}" rm -f "${_c}" >/dev/null 2>&1 || true
-done || true
-"${REAL_PODMAN}" network rm -f dxp4800-net >/dev/null 2>&1 || true
-rm -rf /mnt/tank/appdata /mnt/tank/share /mnt/tank/private /mnt/tank/timemachine
-mkdir -p /mnt/tank/appdata/ldap /mnt/tank/appdata/ldap-ca /mnt/tank/appdata/tls-le \
-    /mnt/tank/appdata/heimdal /mnt/tank/appdata/krb5 /mnt/tank/appdata/samba \
-    /mnt/tank/share /mnt/tank/private /mnt/tank/timemachine "${WORK}/bin" \
-    "${WORK}/user/secrets" "${WORK}/system" "${WORK}/state" "${WORK}/run" \
-    "${WORK}/active" "${WORK}/wants"
-cp -a "${LDAPSTATE}/." /mnt/tank/appdata/ldap/
-cp -a "${CASTATE}/." /mnt/tank/appdata/ldap-ca/
-cp -a "${HEIMDALSTATE}/." /mnt/tank/appdata/heimdal/
-cp -a "${SHARED}/." /mnt/tank/appdata/krb5/
-cp -a "${SAMBASTATE}/." /mnt/tank/appdata/samba/
-cp -a "${PRIVATEGUEST}/." /mnt/tank/private/
-chown -R 1734:1734 /mnt/tank/appdata/ldap
-chmod 0700 /mnt/tank/appdata/ldap
-chown -R 1734:1735 /mnt/tank/appdata/ldap-ca
-chmod 0750 /mnt/tank/appdata/ldap-ca
-chown 1736:1734 /mnt/tank/appdata/tls-le
-chmod 0750 /mnt/tank/appdata/tls-le
-chown -R 1735:1734 /mnt/tank/appdata/heimdal
-chmod 0750 /mnt/tank/appdata/heimdal
-chown -R 1735:1735 /mnt/tank/appdata/krb5
-chmod 0700 /mnt/tank/appdata/krb5
-chown -R 0:0 /mnt/tank/appdata/samba
-chmod 0700 /mnt/tank/appdata/samba
-chmod 0777 /mnt/tank/share /mnt/tank/private /mnt/tank/timemachine
-
-# ---- stub helpers (only host/converge contract boundaries are stubbed) ----
-cat >"${WORK}/bin/sops" <<SOPS_EOF
-#!/usr/bin/env bash
-cat <<'DOTENV_EOF'
-REPORT_EMAIL_FROM=a@example.invalid
-REPORT_EMAIL_TO=b@example.invalid
-GMAIL_CLIENT_ID=cid
-GMAIL_CLIENT_SECRET=sec
-GMAIL_REFRESH_TOKEN=tok
-LINE_CHANNEL_TOKEN=line
-LINE_NOTIFY_ID=nid
-LDAP_ADMIN_PASS=${PASS}
-LDAP_READ_PASS=${READER_PASS}
-DOTENV_EOF
-SOPS_EOF
-chmod 0755 "${WORK}/bin/sops"
-
-cat >"${WORK}/bin/early-config" <<'EARLY_EOF'
-#!/usr/bin/env bash
-# Converge runtime/network materialization is exercised in QEMU; this
-# container harness makes every mount explicit on the generated quadlets.
-exit 0
-EARLY_EOF
-chmod 0755 "${WORK}/bin/early-config"
-
-cat >"${WORK}/bin/podman" <<PODMAN_EOF
-#!/usr/bin/env bash
-if [[ "\${1:-}" == "pull" ]]; then
-    printf 'pull %s\n' "\${*:2}" >>"${WORK}/podman-wrapper.log"
-    exit 0
-fi
-exec "${REAL_PODMAN}" "\$@"
-PODMAN_EOF
-chmod 0755 "${WORK}/bin/podman"
-
-cat >"${WORK}/bin/systemctl" <<'SYSCTL_EOF'
-#!/usr/bin/env bash
-set -u
-ACTIVE="${SMOKE_ACTIVE_DIR}"
-GPOD="${SMOKE_GEN_PODMAN}"
-LOGF="${SMOKE_CALLS}"
-find_quadlet() {
-    local stem="$1" f first=""
-    [[ "${stem}" =~ ^dxp4800-app-(ldap|heimdal|samba)-[0-9a-f]{8}$ ]] || return 1
-    for f in "${SMOKE_SYSTEM_PERSIST}"/gen-*/quadlets/"${stem}".container; do
-        [[ -f "${f}" ]] || continue
-        if [[ -z "${first}" ]]; then
-            first="${f}"
-        elif ! cmp -s "${first}" "${f}"; then
-            echo "systemctl: ambiguous generated quadlet for ${stem}: ${first} vs ${f}" >&2
-            return 2
-        fi
-    done
-    [[ -n "${first}" ]] || return 1
-    printf '%s\n' "${first}"
-}
-start_app() {
-    local unit="$1" stem="${1%.service}" qf image cname app line val rest guest host opts p
-    local suffix declared expected_re
-    local -a envs=() vols=() hosts=() caps=() net=() hostname_args=()
-    if ! qf="$(find_quadlet "${stem}")"; then
-        echo "systemctl: no generated quadlet for ${unit}" >&2
-        return 1
-    fi
-    cname="$(sed -n 's/^ContainerName=//p' "${qf}" | head -n 1)"
-    [[ -n "${cname}" ]] || { echo "systemctl: quadlet ${qf} has no ContainerName" >&2; return 1; }
-    declared="$(sed -n 's/^Image=//p' "${qf}" | head -n 1)"
-    case "${stem}" in
-        dxp4800-app-ldap-*) app=ldap; image="${SMOKE_LDAP_IMG}"; expected_re='^ghcr\.io/chalharu/dxp4800-ldap@sha256:[0-9a-f]{64}$' ;;
-        dxp4800-app-heimdal-*) app=heimdal; image="${SMOKE_HEIMDAL_IMG}"; expected_re='^ghcr\.io/chalharu/dxp4800-heimdal@sha256:[0-9a-f]{64}$' ;;
-        dxp4800-app-samba-*) app=samba; image="${SMOKE_SAMBA_IMG}"; expected_re='^ghcr\.io/chalharu/dxp4800-samba@sha256:[0-9a-f]{64}$' ;;
-        *) echo "systemctl: unexpected app unit ${unit}" >&2; return 1 ;;
-    esac
-    [[ "${declared}" =~ ${expected_re} ]] \
-        || { echo "systemctl: ${unit} declares unexpected Image=${declared}" >&2; return 1; }
-    while IFS= read -r line; do
-        case "${line}" in
-            Environment=*)
-                envs+=( -e "${line#Environment=}" )
-                ;;
-            Volume=*)
-                val="${line#Volume=}"
-                host="${val%%:*}"; rest="${val#*:}"
-                if [[ "${rest}" == *:* ]]; then
-                    guest="${rest%%:*}"; opts="${rest#*:}"
-                    suffix=""
-                    IFS=',' read -r -a _parts <<<"${opts}"
-                    for p in "${_parts[@]}"; do
-                        case "${p}" in
-                            ''|z|Z) ;;
-                            *) suffix="${suffix:+${suffix},}${p}" ;;
-                        esac
-                    done
-                    suffix="${suffix:+:${suffix}}"
-                else
-                    guest="${rest}"; suffix=""
-                fi
-                case "${host}" in
-                    /run/dxp4800/secrets/*)
-                        host="$(dirname "${qf}")/../secrets/$(basename "${host}")"
-                        ;;
-                    /run/dxp4800/samba/*)
-                        host="$(dirname "${qf}")/../samba/$(basename "${host}")"
-                        ;;
-                esac
-                vols+=( -v "${host}:${guest}${suffix}" )
-                ;;
-            AddHost=*)
-                hosts+=( --add-host "${line#AddHost=}" )
-                ;;
-            HostName=*)
-                hostname_args=( --hostname "${line#HostName=}" )
-                ;;
-            AddCapability=*)
-                caps+=( --cap-add "${line#AddCapability=}" )
-                ;;
-            Network=dxp4800-net:ip=*)
-                net=( --network "dxp4800-net:ip=${line#Network=dxp4800-net:ip=}" )
-                ;;
-        esac
-    done <"${qf}"
-    [[ ${#net[@]} -gt 0 ]] || { echo "systemctl: ${unit} has no bridge IP assignment" >&2; return 1; }
-    "${GPOD}" rm -f "${cname}" >/dev/null 2>&1 || true
-    if ! "${GPOD}" run -d --name "${cname}" --pull=never "${hostname_args[@]}" \
-        --cap-drop ALL "${caps[@]}" "${net[@]}" "${hosts[@]}" "${vols[@]}" "${envs[@]}" \
-        "${image}" >/dev/null 2>>"${LOGF}.stderr"; then
-        echo "systemctl: podman run failed for ${unit} (${cname})" >&2
-        return 1
-    fi
-    printf '%s\n' "${cname}" >"${ACTIVE}/${unit}"
-    printf 'started app=%s unit=%s container=%s declared=%s local=%s at=%s\n' \
-        "${app}" "${unit}" "${cname}" "${declared}" "${image}" "$(date -u +%FT%TZ)" >>"${LOGF}"
-    return 0
-}
-stop_app() {
-    local unit="$1" cname="" logs_dir=""
-    if [[ -f "${ACTIVE}/${unit}" ]]; then
-        cname="$(cat "${ACTIVE}/${unit}")"
-        logs_dir="$(dirname "${ACTIVE}")/container-logs"
-        mkdir -p "${logs_dir}" 2>/dev/null || true
-        "${GPOD}" logs --tail 100 --timestamps "${cname}" >"${logs_dir}/${unit}.log" 2>&1 || true
-        if ! "${GPOD}" stop -t 15 "${cname}" >/dev/null 2>>"${LOGF}.stderr"; then
-            echo "systemctl: podman stop failed for ${unit} (${cname})" >&2
-            return 1
-        fi
-        "${GPOD}" rm -f "${cname}" >/dev/null 2>&1 || true
-        rm -f "${ACTIVE}/${unit}"
-    fi
-    return 0
-}
-cmd="${1:-}"; shift || true
-case "${cmd}" in
-    daemon-reload|restart)
-        if [[ "${cmd}" == "restart" && "${1:-}" == "systemd-networkd.service" ]]; then exit 0; fi
-        exit 0
-        ;;
-    is-active)
-        quiet=0; unit=""
-        for a in "$@"; do if [[ "${a}" == "--quiet" ]]; then quiet=1; else unit="${a}"; fi; done
-        case "${unit}" in
-            dxp4800-app-*)
-                # A marker for a dead container must not read active: the
-                # supervisor exits the container out of band on fence (D1),
-                # and real systemd likewise reports the unit down once its
-                # process is gone. Read container reality, not just the
-                # marker, or a fenced survivor is never recorded down and
-                # rollback never restarts it. Print the state word like
-                # real systemctl (unit_liveness parses stdout: only
-                # "inactive"/"failed"/"unknown" count as confirmed down).
-                if [[ -f "${ACTIVE}/${unit}" ]] \
-                    && _cname="$(cat "${ACTIVE}/${unit}" 2>/dev/null || true)" \
-                    && [[ -n "${_cname}" ]] \
-                    && [[ "$("${GPOD}" inspect -f '{{.State.Running}}' "${_cname}" 2>/dev/null || echo false)" == "true" ]]; then
-                    echo active
-                    exit 0
-                else
-                    echo inactive
-                    exit 3
-                fi ;;
-            *) exit 3 ;;
-        esac
-        ;;
-    is-enabled)
-        # Timer enablement checks: report enabled so phase_three does not
-        # attempt unrelated host timer start side effects.
-        exit 0
-        ;;
-    start)
-        unit=""
-        for a in "$@"; do
-            case "${a}" in
-                --no-block|--quiet) ;;
-                *) unit="${a}" ;;
-            esac
-        done
-        case "${unit}" in
-            dxp4800-app-ldap-*|dxp4800-app-heimdal-*|dxp4800-app-samba-*)
-                printf 'systemctl start %s\n' "${unit}" >>"${LOGF}"
-                start_app "${unit}"
-                ;;
-            *) exit 0 ;;
-        esac
-        ;;
-    stop)
-        unit=""
-        for a in "$@"; do
-            case "${a}" in
-                --quiet) ;;
-                *) unit="${a}" ;;
-            esac
-        done
-        case "${unit}" in
-            dxp4800-app-ldap-*|dxp4800-app-heimdal-*|dxp4800-app-samba-*)
-                printf 'systemctl stop %s\n' "${unit}" >>"${LOGF}"
-                stop_app "${unit}"
-                ;;
-            *) exit 0 ;;
-        esac
-        ;;
-    *) exit 0 ;;
-esac
-SYSCTL_EOF
-chmod 0755 "${WORK}/bin/systemctl"
-
-# ---- site.yaml -----------------------------------------------------------
-cat >"${WORK}/user/admin.pub" <<'KEY_EOF'
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 test@example.invalid
-KEY_EOF
-# Throwaway test envelope: the sops stub above returns the fixed fixture
-# credentials; no real key material or production secret enters this repo.
-printf 'ENC[DUMMY]\n' >"${WORK}/user/secrets/auth.sops.yaml"
-cat >"${WORK}/user/site.yaml" <<EOF
-schema_version: 1
-pause: false
-system:
-  hostname: smoke-converge
-  timezone: Asia/Tokyo
-  admin:
-    user: smokeadmin
-    ssh_key_ref: admin.pub
-  network:
-    interfaces:
-      enp6s0:
-        address: ${LAN_IP}/24
-        gateway: 203.0.113.1
-        dns: [203.0.113.1]
-  zfs_arc_max: 1073741824
-  zram_size_mb: 1024
-storage:
-  pools: []
-  mountpoints: [/mnt/tank]
-base_image:
-  release: v0.1.0-alpha.13
-healthchecks_url: https://hc-ping.com/00000000-0000-0000-0000-000000000000
-reboot_policy: manual
-fetch:
-  repo: example/dxp4800-plus-homelab
-  ref: main
-  on_calendar: hourly
-  installation_id: 42
-apps:
-  - name: ldap
-    image: ghcr.io/chalharu/dxp4800-ldap@sha256:1111111111111111111111111111111111111111111111111111111111111111
-    enabled: true
-    secrets_ref: secrets/auth.sops.yaml
-    params:
-      realm: ${REALM}
-      suffix: ${SUFFIX}
-      server_fqdn: ${FQDN}
-      alt_fqdn: ldap.smoke.test
-      state_host_path: /mnt/tank/appdata/ldap
-      ca_host_dir: /mnt/tank/appdata/ldap-ca
-      heimdal_state_host_path: /mnt/tank/appdata/heimdal
-      le_host_dir: /mnt/tank/appdata/tls-le
-  - name: heimdal
-    image: ghcr.io/chalharu/dxp4800-heimdal@sha256:2222222222222222222222222222222222222222222222222222222222222222
-    enabled: true
-    secrets_ref: secrets/auth.sops.yaml
-    params:
-      realm: ${REALM}
-      suffix: ${SUFFIX}
-      server_fqdn: ${FQDN}
-      state_host_path: /mnt/tank/appdata/heimdal
-      keytab_host_dir: /mnt/tank/appdata/krb5
-      ca_host_dir: /mnt/tank/appdata/ldap-ca
-  - name: samba
-    image: ghcr.io/chalharu/dxp4800-samba@sha256:3333333333333333333333333333333333333333333333333333333333333333
-    enabled: true
-    secrets_ref: secrets/auth.sops.yaml
-    params:
-      realm: ${REALM}
-      domain: SMOKE
-      server_fqdn: ${FQDN}
-      kdc_fqdn: kdc.smoke.test
-      suffix: ${SUFFIX}
-      state_host_path: /mnt/tank/appdata/samba
-      keytab_host_dir: /mnt/tank/appdata/krb5
-      public_host_path: /mnt/tank/share
-      public_guest_path: /mnt/share
-      public_group: smoke
-      ldap_sync_interval: 10
-      ntlm_auth: disabled
-      private_host_path: /mnt/tank/private
-      private_guest_path: /mnt/private
-      tm_host_path: /mnt/tank/timemachine
-      tm_guest_path: /mnt/timemachine
-      tm_user: smokeuser
-      tm_max_size: 1024G
-      ca_host_dir: /mnt/tank/appdata/ldap-ca
-maintenance:
-  disk:
-    on_calendar: daily
-    on_boot: true
-    warn_pending: 16
-    warn_reallocated: 8
-    warn_uncorrectable: 1
-  scrub: {on_calendar: "Sun *-*-1..7 02:00:00"}
-  backup: {on_calendar: daily}
-  tempmon: {interval: 5min, drive_warn_c: 50, cpu_warn_c: 85}
-  fan_min_rpm: 0
-notify:
-  secrets_ref: secrets/auth.sops.yaml
-prune:
-  disk_pressure_threshold_percent: 85
-EOF
-
-# ---- network + converge env ----------------------------------------------
-"${NFT_BIN}" delete table inet dxp4800_entry >/dev/null 2>&1 || true
-"${REAL_PODMAN}" network rm -f dxp4800-net >/dev/null 2>&1 || true
-"${REAL_PODMAN}" network create --subnet 10.89.0.0/16 --gateway 10.89.0.1 \
-    --opt com.docker.network.bridge.name=dxp4800br0 dxp4800-net
-# Diagnose the live backend (netavark creates the bridge device lazily on
-# first container attach and may ignore the docker-compat bridge-name opt).
-# This must stay diagnostic-only: the real acceptance is the converge
-# receipt plus nft/auth readbacks below, never this early interface check.
-"${REAL_PODMAN}" network inspect dxp4800-net >&2 || true
-"${REAL_PODMAN}" network ls >&2 || true
-ip link >&2 || true
-if ! ip link show dxp4800br0 >/dev/null 2>&1; then
-    _live_if="$("${REAL_PODMAN}" network inspect dxp4800-net --format '{{.NetworkInterface}}' 2>/dev/null || true)"
-    log "warning: dxp4800br0 not present right after network create (live inspect: '${_live_if:-unknown}'); continuing — bridge appears on first container attach on netavark backends"
-fi
-# Container-to-VIP DNAT hairpins are host-forwarded traffic (bridge in,
-# bridge out). The runner must forward: record and ensure it. This is
-# environment preparation for a DNAT test, not a behavior under test.
-for _sys in net.ipv4.ip_forward net.ipv4.conf.all.forwarding net.ipv4.conf.default.forwarding; do
-    log "sysctl ${_sys} = $(sysctl -n "${_sys}" 2>&1 || echo MISSING)"
-done
-sysctl -w net.ipv4.ip_forward=1 2>&1 || log "warning: cannot enable net.ipv4.ip_forward"
-sysctl -w net.ipv4.conf.all.forwarding=1 2>&1 || log "warning: cannot enable net.ipv4.conf.all.forwarding"
-# DIAGNOSTIC packet counters (separate table, counter-only rules: zero
-# behavior change). They localize where VIP-bound SYNs die: arrival at
-# host prerouting (pre-DNAT match), after DNAT (post-DNAT match), and
-# late in the forward path (past the runtime filter hook).
-"${NFT_BIN}" delete table inet diag >/dev/null 2>&1 || true
-"${NFT_BIN}" add table inet diag >/dev/null 2>&1 || true
-"${NFT_BIN}" add chain inet diag pre '{ type filter hook prerouting priority -150; policy accept; }' >/dev/null 2>&1 || true
-"${NFT_BIN}" add rule inet diag pre 'ip daddr 10.89.0.10 tcp dport 636 counter' >/dev/null 2>&1 || true
-"${NFT_BIN}" add chain inet diag post '{ type filter hook prerouting priority -50; policy accept; }' >/dev/null 2>&1 || true
-"${NFT_BIN}" add rule inet diag post 'ip daddr 10.89.218.10 tcp dport 636 counter' >/dev/null 2>&1 || true
-for _pri in "filter" "filter - 10" "5"; do
-    _tag="$(printf '%s' "${_pri}" | tr ' ' '_')"
-    "${NFT_BIN}" add chain inet diag "fwd_${_tag}" "{ type filter hook forward priority ${_pri}; policy accept; }" 2>&1 || log "warning: diag fwd chain with priority [${_pri}] rejected"
-    "${NFT_BIN}" add rule inet diag "fwd_${_tag}" 'oifname "dxp4800br0" ip daddr 10.89.218.10 tcp dport 636 counter' 2>&1 || log "warning: diag fwd rule with priority [${_pri}] rejected"
-done
-# (Diagnostic mutating inserts — catch-all accepts and same-chain
-# accepts — were removed: production entry-commit now owns the hairpin
-# path via its forward chain plus masquerade. The diag table keeps
-# counter-only rules, which never change packet fate.)
-# Entry VIPs are claimed by production entry-commit (lifecycle), not here:
-# the harness only observes (see the sampler's addr show below).
-
-: >"${WORK}/calls.log"
-: >"${WORK}/conntrack"
-: >"${WORK}/podman-wrapper.log"
-cat >"${WORK}/bin/notify-enqueue" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-chmod 0755 "${WORK}/bin/notify-enqueue"
-ln -sfn /usr/share/zoneinfo/Asia/Tokyo "${WORK}/etc-localtime"
-[[ -f /usr/share/zoneinfo/Asia/Tokyo ]] || die "host zoneinfo Asia/Tokyo missing for hermetic TZ hook"
-printf 'IMAGE_VERSION=v0.1.0-alpha.13\n' >"${WORK}/version"
-
-export DXP4800_ALLOW_ENV=1
-export DXP4800_ENFORCE_LIFECYCLE=1
-export DXP4800_USER_PERSIST="${WORK}/user"
-export DXP4800_SYSTEM_PERSIST="${WORK}/system"
-export DXP4800_STATE_DIR="${WORK}/state"
-export DXP4800_RUN_DIR="${WORK}/run"
-export DXP4800_IMAGE_VERSION_FILE="${WORK}/version"
-export DXP4800_RUNNING_RELEASE=v0.1.0-alpha.13
-export DXP4800_ETC_LOCALTIME="${WORK}/etc-localtime"
-export DXP4800_WANTS_DIRS="${WORK}/wants"
-export DXP4800_NO_REBOOT=1
-_contract_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export DXP4800_CONTRACT_DIR="${_contract_dir}"
-export DXP4800_EARLY_CONFIG_BIN="${WORK}/bin/early-config"
-export DXP4800_PODMAN_BIN="${WORK}/bin/podman"
-export DXP4800_SYSTEMCTL_BIN="${WORK}/bin/systemctl"
-export DXP4800_TIMEDATECTL_BIN=/usr/bin/timedatectl
-export DXP4800_NFT_BIN="${NFT_BIN}"
-export DXP4800_CONNTRACK_FILE="${WORK}/conntrack"
-export DXP4800_NOTIFY_ENQUEUE="${WORK}/bin/notify-enqueue"
-export SOPS_BIN="${WORK}/bin/sops"
-export DXP4800_PROBE_TIMEOUT_SECS=120
-export DXP4800_BRIDGE_IFNAME=dxp4800br0
-export SMOKE_ACTIVE_DIR="${WORK}/active"
-export SMOKE_GEN_PODMAN="${WORK}/bin/podman"
-export SMOKE_CALLS="${WORK}/calls.log"
-export SMOKE_SYSTEM_PERSIST="${WORK}/system"
-export SMOKE_LDAP_IMG="${LDAP_IMG}"
-export SMOKE_HEIMDAL_IMG="${HEIMDAL_IMG}"
-export SMOKE_SAMBA_IMG="${SAMBA_IMG}"
 
 latest_receipt() {
     python3 - "${WORK}/state/receipts" "$1" <<'PY'
@@ -838,6 +680,464 @@ wait_new_ctdb_healthy() { # $1 samba container, $2 surviving IP
     die "new Samba CTDB did not become healthy single-node after old stop (nodes='${nodes}' status='${st}')"
 }
 
+harness_setup() {
+    # Independent per-cell setup: drop the previous WORK dir (if any),
+    # start a fresh one, then replay the historical top-level setup
+    # verbatim (bridge/state reset, stubs, site.yaml, env).
+    if [[ -n "${WORK:-}" && -d "${WORK}" ]]; then rm -rf "${WORK}"; fi
+    WORK="$(mktemp -d)"
+trap cleanup EXIT
+
+# ---- production-shaped mounts under /mnt/tank -----------------------------
+# Prologue sweep (mirrors the EXIT trap): a crashed previous run may
+# have left app/squat containers holding IPAM leases; without this the
+# squat injection fails for the wrong reason (stale lease instead of a
+# live holder) and the retry newcomer can collide with a ghost.
+"${REAL_PODMAN}" ps -a --format '{{.Names}}' 2>/dev/null \
+    | grep -E '^dxp4800-(app|squat)-' | while IFS= read -r _c; do
+    "${REAL_PODMAN}" rm -f "${_c}" >/dev/null 2>&1 || true
+done || true
+"${REAL_PODMAN}" network rm -f dxp4800-net >/dev/null 2>&1 || true
+rm -rf /mnt/tank/appdata /mnt/tank/share /mnt/tank/private /mnt/tank/timemachine
+mkdir -p /mnt/tank/appdata/ldap /mnt/tank/appdata/ldap-ca /mnt/tank/appdata/tls-le \
+    /mnt/tank/appdata/heimdal /mnt/tank/appdata/krb5 /mnt/tank/appdata/samba \
+    /mnt/tank/share /mnt/tank/private /mnt/tank/timemachine "${WORK}/bin" \
+    "${WORK}/user/secrets" "${WORK}/system" "${WORK}/state" "${WORK}/run" \
+    "${WORK}/active" "${WORK}/wants"
+cp -a "${LDAPSTATE}/." /mnt/tank/appdata/ldap/
+cp -a "${CASTATE}/." /mnt/tank/appdata/ldap-ca/
+cp -a "${HEIMDALSTATE}/." /mnt/tank/appdata/heimdal/
+cp -a "${SHARED}/." /mnt/tank/appdata/krb5/
+cp -a "${SAMBASTATE}/." /mnt/tank/appdata/samba/
+cp -a "${PRIVATEGUEST}/." /mnt/tank/private/
+chown -R 1734:1734 /mnt/tank/appdata/ldap
+chmod 0700 /mnt/tank/appdata/ldap
+chown -R 1734:1735 /mnt/tank/appdata/ldap-ca
+chmod 0750 /mnt/tank/appdata/ldap-ca
+chown 1736:1734 /mnt/tank/appdata/tls-le
+chmod 0750 /mnt/tank/appdata/tls-le
+chown -R 1735:1734 /mnt/tank/appdata/heimdal
+chmod 0750 /mnt/tank/appdata/heimdal
+chown -R 1735:1735 /mnt/tank/appdata/krb5
+chmod 0700 /mnt/tank/appdata/krb5
+chown -R 0:0 /mnt/tank/appdata/samba
+chmod 0700 /mnt/tank/appdata/samba
+chmod 0777 /mnt/tank/share /mnt/tank/private /mnt/tank/timemachine
+
+# ---- stub helpers (only host/converge contract boundaries are stubbed) ----
+cat >"${WORK}/bin/sops" <<SOPS_EOF
+#!/usr/bin/env bash
+cat <<'DOTENV_EOF'
+REPORT_EMAIL_FROM=a@example.invalid
+REPORT_EMAIL_TO=b@example.invalid
+GMAIL_CLIENT_ID=cid
+GMAIL_CLIENT_SECRET=sec
+GMAIL_REFRESH_TOKEN=tok
+LINE_CHANNEL_TOKEN=line
+LINE_NOTIFY_ID=nid
+LDAP_ADMIN_PASS=${PASS}
+LDAP_READ_PASS=${READER_PASS}
+DOTENV_EOF
+SOPS_EOF
+chmod 0755 "${WORK}/bin/sops"
+
+cat >"${WORK}/bin/early-config" <<'EARLY_EOF'
+#!/usr/bin/env bash
+# Converge runtime/network materialization is exercised in QEMU; this
+# container harness makes every mount explicit on the generated quadlets.
+exit 0
+EARLY_EOF
+chmod 0755 "${WORK}/bin/early-config"
+
+cat >"${WORK}/bin/podman" <<PODMAN_EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "pull" ]]; then
+    printf 'pull %s\n' "\${*:2}" >>"${WORK}/podman-wrapper.log"
+    exit 0
+fi
+exec "${REAL_PODMAN}" "\$@"
+PODMAN_EOF
+chmod 0755 "${WORK}/bin/podman"
+cat >"${WORK}/bin/systemctl" <<'SYSCTL_EOF'
+#!/usr/bin/env bash
+set -u
+ACTIVE="${SMOKE_ACTIVE_DIR}"
+GPOD="${SMOKE_GEN_PODMAN}"
+LOGF="${SMOKE_CALLS}"
+find_quadlet() {
+    local stem="$1" f first=""
+    [[ "${stem}" =~ ^dxp4800-app-(ldap|heimdal|samba)-[0-9a-f]{8}$ ]] || return 1
+    for f in "${SMOKE_SYSTEM_PERSIST}"/gen-*/quadlets/"${stem}".container; do
+        [[ -f "${f}" ]] || continue
+        if [[ -z "${first}" ]]; then
+            first="${f}"
+        elif ! cmp -s "${first}" "${f}"; then
+            echo "systemctl: ambiguous generated quadlet for ${stem}: ${first} vs ${f}" >&2
+            return 2
+        fi
+    done
+    [[ -n "${first}" ]] || return 1
+    printf '%s\n' "${first}"
+}
+start_app() {
+    local unit="$1" stem="${1%.service}" qf image cname app line val rest guest host opts p
+    local suffix declared expected_re
+    local -a envs=() vols=() hosts=() caps=() net=() hostname_args=()
+    if ! qf="$(find_quadlet "${stem}")"; then
+        echo "systemctl: no generated quadlet for ${unit}" >&2
+        return 1
+    fi
+    cname="$(sed -n 's/^ContainerName=//p' "${qf}" | head -n 1)"
+    [[ -n "${cname}" ]] || { echo "systemctl: quadlet ${qf} has no ContainerName" >&2; return 1; }
+    declared="$(sed -n 's/^Image=//p' "${qf}" | head -n 1)"
+    case "${stem}" in
+        dxp4800-app-ldap-*) app=ldap; image="${SMOKE_LDAP_IMG}"; expected_re='^ghcr\.io/chalharu/dxp4800-ldap@sha256:[0-9a-f]{64}$' ;;
+        dxp4800-app-heimdal-*) app=heimdal; image="${SMOKE_HEIMDAL_IMG}"; expected_re='^ghcr\.io/chalharu/dxp4800-heimdal@sha256:[0-9a-f]{64}$' ;;
+        dxp4800-app-samba-*) app=samba; image="${SMOKE_SAMBA_IMG}"; expected_re='^ghcr\.io/chalharu/dxp4800-samba@sha256:[0-9a-f]{64}$' ;;
+        *) echo "systemctl: unexpected app unit ${unit}" >&2; return 1 ;;
+    esac
+    [[ "${declared}" =~ ${expected_re} ]] \
+        || { echo "systemctl: ${unit} declares unexpected Image=${declared}" >&2; return 1; }
+    while IFS= read -r line; do
+        case "${line}" in
+            Environment=*)
+                envs+=( -e "${line#Environment=}" )
+                ;;
+            Volume=*)
+                val="${line#Volume=}"
+                host="${val%%:*}"; rest="${val#*:}"
+                if [[ "${rest}" == *:* ]]; then
+                    guest="${rest%%:*}"; opts="${rest#*:}"
+                    suffix=""
+                    IFS=',' read -r -a _parts <<<"${opts}"
+                    for p in "${_parts[@]}"; do
+                        case "${p}" in
+                            ''|z|Z) ;;
+                            *) suffix="${suffix:+${suffix},}${p}" ;;
+                        esac
+                    done
+                    suffix="${suffix:+:${suffix}}"
+                else
+                    guest="${rest}"; suffix=""
+                fi
+                case "${host}" in
+                    /run/dxp4800/secrets/*)
+                        host="$(dirname "${qf}")/../secrets/$(basename "${host}")"
+                        ;;
+                    /run/dxp4800/samba/*)
+                        host="$(dirname "${qf}")/../samba/$(basename "${host}")"
+                        ;;
+                esac
+                vols+=( -v "${host}:${guest}${suffix}" )
+                ;;
+            AddHost=*)
+                hosts+=( --add-host "${line#AddHost=}" )
+                ;;
+            HostName=*)
+                hostname_args=( --hostname "${line#HostName=}" )
+                ;;
+            AddCapability=*)
+                caps+=( --cap-add "${line#AddCapability=}" )
+                ;;
+            Network=dxp4800-net:ip=*)
+                net=( --network "dxp4800-net:ip=${line#Network=dxp4800-net:ip=}" )
+                ;;
+        esac
+    done <"${qf}"
+    [[ ${#net[@]} -gt 0 ]] || { echo "systemctl: ${unit} has no bridge IP assignment" >&2; return 1; }
+    "${GPOD}" rm -f "${cname}" >/dev/null 2>&1 || true
+    if ! "${GPOD}" run -d --name "${cname}" --pull=never "${hostname_args[@]}" \
+        --cap-drop ALL "${caps[@]}" "${net[@]}" "${hosts[@]}" "${vols[@]}" "${envs[@]}" \
+        "${image}" >/dev/null 2>>"${LOGF}.stderr"; then
+        echo "systemctl: podman run failed for ${unit} (${cname})" >&2
+        return 1
+    fi
+    printf '%s\n' "${cname}" >"${ACTIVE}/${unit}"
+    printf 'started app=%s unit=%s container=%s declared=%s local=%s at=%s\n' \
+        "${app}" "${unit}" "${cname}" "${declared}" "${image}" "$(date -u +%FT%TZ)" >>"${LOGF}"
+    return 0
+}
+stop_app() {
+    local unit="$1" cname="" logs_dir=""
+    if [[ -f "${ACTIVE}/${unit}" ]]; then
+        cname="$(cat "${ACTIVE}/${unit}")"
+        logs_dir="$(dirname "${ACTIVE}")/container-logs"
+        mkdir -p "${logs_dir}" 2>/dev/null || true
+        "${GPOD}" logs --tail 100 --timestamps "${cname}" >"${logs_dir}/${unit}.log" 2>&1 || true
+        if ! "${GPOD}" stop -t 15 "${cname}" >/dev/null 2>>"${LOGF}.stderr"; then
+            echo "systemctl: podman stop failed for ${unit} (${cname})" >&2
+            return 1
+        fi
+        "${GPOD}" rm -f "${cname}" >/dev/null 2>&1 || true
+        rm -f "${ACTIVE}/${unit}"
+    fi
+    return 0
+}
+cmd="${1:-}"; shift || true
+case "${cmd}" in
+    daemon-reload|restart)
+        if [[ "${cmd}" == "restart" && "${1:-}" == "systemd-networkd.service" ]]; then exit 0; fi
+        exit 0
+        ;;
+    is-active)
+        quiet=0; unit=""
+        for a in "$@"; do if [[ "${a}" == "--quiet" ]]; then quiet=1; else unit="${a}"; fi; done
+        case "${unit}" in
+            dxp4800-app-*)
+                # A marker for a dead container must not read active: the
+                # supervisor exits the container out of band on fence (D1),
+                # and real systemd likewise reports the unit down once its
+                # process is gone. Read container reality, not just the
+                # marker, or a fenced survivor is never recorded down and
+                # rollback never restarts it. Print the state word like
+                # real systemctl (unit_liveness parses stdout: only
+                # "inactive"/"failed"/"unknown" count as confirmed down).
+                if [[ -f "${ACTIVE}/${unit}" ]] \
+                    && _cname="$(cat "${ACTIVE}/${unit}" 2>/dev/null || true)" \
+                    && [[ -n "${_cname}" ]] \
+                    && [[ "$("${GPOD}" inspect -f '{{.State.Running}}' "${_cname}" 2>/dev/null || echo false)" == "true" ]]; then
+                    echo active
+                    exit 0
+                else
+                    echo inactive
+                    exit 3
+                fi ;;
+            *) exit 3 ;;
+        esac
+        ;;
+    is-enabled)
+        # Timer enablement checks: report enabled so phase_three does not
+        # attempt unrelated host timer start side effects.
+        exit 0
+        ;;
+    start)
+        unit=""
+        for a in "$@"; do
+            case "${a}" in
+                --no-block|--quiet) ;;
+                *) unit="${a}" ;;
+            esac
+        done
+        case "${unit}" in
+            dxp4800-app-ldap-*|dxp4800-app-heimdal-*|dxp4800-app-samba-*)
+                printf 'systemctl start %s\n' "${unit}" >>"${LOGF}"
+                start_app "${unit}"
+                ;;
+            *) exit 0 ;;
+        esac
+        ;;
+    stop)
+        unit=""
+        for a in "$@"; do
+            case "${a}" in
+                --quiet) ;;
+                *) unit="${a}" ;;
+            esac
+        done
+        case "${unit}" in
+            dxp4800-app-ldap-*|dxp4800-app-heimdal-*|dxp4800-app-samba-*)
+                printf 'systemctl stop %s\n' "${unit}" >>"${LOGF}"
+                stop_app "${unit}"
+                ;;
+            *) exit 0 ;;
+        esac
+        ;;
+    *) exit 0 ;;
+esac
+SYSCTL_EOF
+chmod 0755 "${WORK}/bin/systemctl"
+# ---- site.yaml -----------------------------------------------------------
+cat >"${WORK}/user/admin.pub" <<'KEY_EOF'
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 test@example.invalid
+KEY_EOF
+# Throwaway test envelope: the sops stub above returns the fixed fixture
+# credentials; no real key material or production secret enters this repo.
+printf 'ENC[DUMMY]\n' >"${WORK}/user/secrets/auth.sops.yaml"
+cat >"${WORK}/user/site.yaml" <<EOF
+schema_version: 1
+pause: false
+system:
+  hostname: smoke-converge
+  timezone: Asia/Tokyo
+  admin:
+    user: smokeadmin
+    ssh_key_ref: admin.pub
+  network:
+    interfaces:
+      enp6s0:
+        address: ${LAN_IP}/24
+        gateway: 203.0.113.1
+        dns: [203.0.113.1]
+  zfs_arc_max: 1073741824
+  zram_size_mb: 1024
+storage:
+  pools: []
+  mountpoints: [/mnt/tank]
+base_image:
+  release: v0.1.0-alpha.13
+healthchecks_url: https://hc-ping.com/00000000-0000-0000-0000-000000000000
+reboot_policy: manual
+fetch:
+  repo: example/dxp4800-plus-homelab
+  ref: main
+  on_calendar: hourly
+  installation_id: 42
+apps:
+  - name: ldap
+    image: ghcr.io/chalharu/dxp4800-ldap@sha256:1111111111111111111111111111111111111111111111111111111111111111
+    enabled: true
+    secrets_ref: secrets/auth.sops.yaml
+    params:
+      realm: ${REALM}
+      suffix: ${SUFFIX}
+      server_fqdn: ${FQDN}
+      alt_fqdn: ldap.smoke.test
+      state_host_path: /mnt/tank/appdata/ldap
+      ca_host_dir: /mnt/tank/appdata/ldap-ca
+      heimdal_state_host_path: /mnt/tank/appdata/heimdal
+      le_host_dir: /mnt/tank/appdata/tls-le
+  - name: heimdal
+    image: ghcr.io/chalharu/dxp4800-heimdal@sha256:2222222222222222222222222222222222222222222222222222222222222222
+    enabled: true
+    secrets_ref: secrets/auth.sops.yaml
+    params:
+      realm: ${REALM}
+      suffix: ${SUFFIX}
+      server_fqdn: ${FQDN}
+      state_host_path: /mnt/tank/appdata/heimdal
+      keytab_host_dir: /mnt/tank/appdata/krb5
+      ca_host_dir: /mnt/tank/appdata/ldap-ca
+  - name: samba
+    image: ghcr.io/chalharu/dxp4800-samba@sha256:3333333333333333333333333333333333333333333333333333333333333333
+    enabled: true
+    secrets_ref: secrets/auth.sops.yaml
+    params:
+      realm: ${REALM}
+      domain: SMOKE
+      server_fqdn: ${FQDN}
+      kdc_fqdn: kdc.smoke.test
+      suffix: ${SUFFIX}
+      state_host_path: /mnt/tank/appdata/samba
+      keytab_host_dir: /mnt/tank/appdata/krb5
+      public_host_path: /mnt/tank/share
+      public_guest_path: /mnt/share
+      public_group: smoke
+      ldap_sync_interval: 10
+      ntlm_auth: disabled
+      private_host_path: /mnt/tank/private
+      private_guest_path: /mnt/private
+      tm_host_path: /mnt/tank/timemachine
+      tm_guest_path: /mnt/timemachine
+      tm_user: smokeuser
+      tm_max_size: 1024G
+      ca_host_dir: /mnt/tank/appdata/ldap-ca
+maintenance:
+  disk:
+    on_calendar: daily
+    on_boot: true
+    warn_pending: 16
+    warn_reallocated: 8
+    warn_uncorrectable: 1
+  scrub: {on_calendar: "Sun *-*-1..7 02:00:00"}
+  backup: {on_calendar: daily}
+  tempmon: {interval: 5min, drive_warn_c: 50, cpu_warn_c: 85}
+  fan_min_rpm: 0
+notify:
+  secrets_ref: secrets/auth.sops.yaml
+prune:
+  disk_pressure_threshold_percent: 85
+EOF
+
+# ---- network + converge env ----------------------------------------------
+"${NFT_BIN}" delete table inet dxp4800_entry >/dev/null 2>&1 || true
+"${REAL_PODMAN}" network rm -f dxp4800-net >/dev/null 2>&1 || true
+"${REAL_PODMAN}" network create --subnet 10.89.0.0/16 --gateway 10.89.0.1 \
+    --opt com.docker.network.bridge.name=dxp4800br0 dxp4800-net
+# Diagnose the live backend (netavark creates the bridge device lazily on
+# first container attach and may ignore the docker-compat bridge-name opt).
+# This must stay diagnostic-only: the real acceptance is the converge
+# receipt plus nft/auth readbacks below, never this early interface check.
+"${REAL_PODMAN}" network inspect dxp4800-net >&2 || true
+"${REAL_PODMAN}" network ls >&2 || true
+ip link >&2 || true
+if ! ip link show dxp4800br0 >/dev/null 2>&1; then
+    _live_if="$("${REAL_PODMAN}" network inspect dxp4800-net --format '{{.NetworkInterface}}' 2>/dev/null || true)"
+    log "warning: dxp4800br0 not present right after network create (live inspect: '${_live_if:-unknown}'); continuing — bridge appears on first container attach on netavark backends"
+fi
+# Container-to-VIP DNAT hairpins are host-forwarded traffic (bridge in,
+# bridge out). The runner must forward: record and ensure it. This is
+# environment preparation for a DNAT test, not a behavior under test.
+for _sys in net.ipv4.ip_forward net.ipv4.conf.all.forwarding net.ipv4.conf.default.forwarding; do
+    log "sysctl ${_sys} = $(sysctl -n "${_sys}" 2>&1 || echo MISSING)"
+done
+sysctl -w net.ipv4.ip_forward=1 2>&1 || log "warning: cannot enable net.ipv4.ip_forward"
+sysctl -w net.ipv4.conf.all.forwarding=1 2>&1 || log "warning: cannot enable net.ipv4.conf.all.forwarding"
+# DIAGNOSTIC packet counters (separate table, counter-only rules: zero
+# behavior change). They localize where VIP-bound SYNs die: arrival at
+# host prerouting (pre-DNAT match), after DNAT (post-DNAT match), and
+# late in the forward path (past the runtime filter hook).
+"${NFT_BIN}" delete table inet diag >/dev/null 2>&1 || true
+"${NFT_BIN}" add table inet diag >/dev/null 2>&1 || true
+"${NFT_BIN}" add chain inet diag pre '{ type filter hook prerouting priority -150; policy accept; }' >/dev/null 2>&1 || true
+"${NFT_BIN}" add rule inet diag pre 'ip daddr 10.89.0.10 tcp dport 636 counter' >/dev/null 2>&1 || true
+"${NFT_BIN}" add chain inet diag post '{ type filter hook prerouting priority -50; policy accept; }' >/dev/null 2>&1 || true
+"${NFT_BIN}" add rule inet diag post 'ip daddr 10.89.218.10 tcp dport 636 counter' >/dev/null 2>&1 || true
+for _pri in "filter" "filter - 10" "5"; do
+    _tag="$(printf '%s' "${_pri}" | tr ' ' '_')"
+    "${NFT_BIN}" add chain inet diag "fwd_${_tag}" "{ type filter hook forward priority ${_pri}; policy accept; }" 2>&1 || log "warning: diag fwd chain with priority [${_pri}] rejected"
+    "${NFT_BIN}" add rule inet diag "fwd_${_tag}" 'oifname "dxp4800br0" ip daddr 10.89.218.10 tcp dport 636 counter' 2>&1 || log "warning: diag fwd rule with priority [${_pri}] rejected"
+done
+# (Diagnostic mutating inserts — catch-all accepts and same-chain
+# accepts — were removed: production entry-commit now owns the hairpin
+# path via its forward chain plus masquerade. The diag table keeps
+# counter-only rules, which never change packet fate.)
+# Entry VIPs are claimed by production entry-commit (lifecycle), not here:
+# the harness only observes (see the sampler's addr show below).
+
+: >"${WORK}/calls.log"
+: >"${WORK}/conntrack"
+: >"${WORK}/podman-wrapper.log"
+cat >"${WORK}/bin/notify-enqueue" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod 0755 "${WORK}/bin/notify-enqueue"
+ln -sfn /usr/share/zoneinfo/Asia/Tokyo "${WORK}/etc-localtime"
+[[ -f /usr/share/zoneinfo/Asia/Tokyo ]] || die "host zoneinfo Asia/Tokyo missing for hermetic TZ hook"
+printf 'IMAGE_VERSION=v0.1.0-alpha.13\n' >"${WORK}/version"
+
+export DXP4800_ALLOW_ENV=1
+export DXP4800_ENFORCE_LIFECYCLE=1
+export DXP4800_USER_PERSIST="${WORK}/user"
+export DXP4800_SYSTEM_PERSIST="${WORK}/system"
+export DXP4800_STATE_DIR="${WORK}/state"
+export DXP4800_RUN_DIR="${WORK}/run"
+export DXP4800_IMAGE_VERSION_FILE="${WORK}/version"
+export DXP4800_RUNNING_RELEASE=v0.1.0-alpha.13
+export DXP4800_ETC_LOCALTIME="${WORK}/etc-localtime"
+export DXP4800_WANTS_DIRS="${WORK}/wants"
+export DXP4800_NO_REBOOT=1
+_contract_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export DXP4800_CONTRACT_DIR="${_contract_dir}"
+export DXP4800_EARLY_CONFIG_BIN="${WORK}/bin/early-config"
+export DXP4800_PODMAN_BIN="${WORK}/bin/podman"
+export DXP4800_SYSTEMCTL_BIN="${WORK}/bin/systemctl"
+export DXP4800_TIMEDATECTL_BIN=/usr/bin/timedatectl
+export DXP4800_NFT_BIN="${NFT_BIN}"
+export DXP4800_CONNTRACK_FILE="${WORK}/conntrack"
+export DXP4800_NOTIFY_ENQUEUE="${WORK}/bin/notify-enqueue"
+export SOPS_BIN="${WORK}/bin/sops"
+export DXP4800_PROBE_TIMEOUT_SECS=120
+export DXP4800_BRIDGE_IFNAME=dxp4800br0
+export SMOKE_ACTIVE_DIR="${WORK}/active"
+export SMOKE_GEN_PODMAN="${WORK}/bin/podman"
+export SMOKE_CALLS="${WORK}/calls.log"
+export SMOKE_SYSTEM_PERSIST="${WORK}/system"
+export SMOKE_LDAP_IMG="${LDAP_IMG}"
+export SMOKE_HEIMDAL_IMG="${HEIMDAL_IMG}"
+export SMOKE_SAMBA_IMG="${SAMBA_IMG}"
+}
+phase_gen1() {
 # ---- first generation (existing populated state) -------------------------
 phase e2e-start
 log "converge generation 1 (baseline ldap+heimdal+samba on retained state)"
@@ -869,19 +1169,6 @@ old_samba_ip="$(container_ip "${old_samba_c}")"
 [[ -n "${old_ldap_ip}" && -n "${old_heimdal_ip}" && -n "${old_samba_ip}" ]] \
     || die "old generation containers lack bridge IPs"
 
-samba_version_bundle() { # $1 container
-    "${REAL_PODMAN}" exec "$1" sh -c \
-        'LC_ALL=C dpkg-query -W samba ctdb samba-common-bin smbclient; smbd --version' \
-        2>/dev/null
-}
-ldap_version_bundle() { # $1 container
-    "${REAL_PODMAN}" exec "$1" sh -c \
-        'LC_ALL=C dpkg-query -W slapd slapd-contrib ldap-utils' 2>/dev/null
-}
-heimdal_version_bundle() { # $1 container
-    "${REAL_PODMAN}" exec "$1" sh -c \
-        'LC_ALL=C dpkg-query -W heimdal-kdc heimdal-clients ldap-utils' 2>/dev/null
-}
 OLD_SAMBA_VERSIONS="$(samba_version_bundle "${old_samba_c}")" \
     || die "old generation Samba/CTDB package version readback failed"
 [[ -n "${OLD_SAMBA_VERSIONS}" ]] || die "old generation Samba/CTDB package version readback empty"
@@ -894,96 +1181,6 @@ OLD_HEIMDAL_VERSIONS="$(heimdal_version_bundle "${old_heimdal_c}")" \
 log "old generation: samba/ctdb='${OLD_SAMBA_VERSIONS//$'\n'/ | }' ldap='${OLD_LDAP_VERSIONS//$'\n'/ | }' heimdal='${OLD_HEIMDAL_VERSIONS//$'\n'/ | }' ip(ldap/heimdal/samba)=${old_ldap_ip}/${old_heimdal_ip}/${old_samba_ip}"
 
 # Auth readback helper (old and new generation).
-readback_auth() { # $1 samba container, $2 ldap container, $3 label
-    local sc="$1" lc="$2" label="$3" out=""
-    # Resolution witness: which address the FQDN resolves to inside the
-    # Samba container (AddHost must pin it to the LDAP entry VIP).
-    log "${label}: fqdn resolution in ${sc}: $("${REAL_PODMAN}" exec "${sc}" sh -c 'getent hosts "'"${FQDN}"'"; grep "'"${FQDN}"'" /etc/hosts' 2>&1 || true)"
-    # Point 1: real internal-VIP ldaps bind from the Samba container with
-    # the production CA + hostname verification (ldap VIP DNAT + TLS SAN).
-    # shellcheck disable=SC2016 # script must expand inside the container
-    if ! out="$("${REAL_PODMAN}" exec -i "${sc}" sh -c '
-set -eu
-fqdn="$1"; suffix="$2"
-umask 077
-tmp="$(mktemp -d)"
-trap "rm -rf "$tmp"" EXIT
-cat /etc/ldap-ca/ca-cert.pem /etc/ssl/certs/ca-certificates.crt >"$tmp/ca.pem"
-printf "TLS_CACERT %s\nTLS_REQCERT demand\n" "$tmp/ca.pem" >"$tmp/ldap.conf"
-pw="$(sed -n "s/^LDAP_READ_PASS=//p" /run/secrets/samba.env | head -n 1)"
-[ -n "$pw" ]
-# No trailing newline: ldapwhoami -y reads the file raw and a trailing
-# newline becomes part of the password (Invalid credentials), while -w
-# callers elsewhere pass the exact string.
-printf "%s" "$pw" >"$tmp/pw"
-chmod 600 "$tmp/pw"
-LDAPCONF="$tmp/ldap.conf" timeout 15 ldapwhoami -x \
-    -H "ldaps://${fqdn}:636/" \
-    -D "cn=samba-reader,ou=services,${suffix}" -y "$tmp/pw"
-' sh "${FQDN}" "${SUFFIX}" 2>&1)"; then
-        # Contrast from the directory side (same secrets, loopback path):
-        # reader bind to localhost plus an admin search proving the entry
-        # exists. Localhost-OK + VIP-fail means the VIP reaches the wrong
-        # server; both-fail means entry/password skew in the directory.
-        # shellcheck disable=SC2016 # script must expand inside the container
-        out="${out}; ldap-side contrast: $("${REAL_PODMAN}" exec "${lc}" sh -c '
-set -eu
-fqdn="$1"; suffix="$2"
-pw="$(sed -n "s/^LDAP_READ_PASS=//p" /run/secrets/ldap.env | head -n 1)"
-[ -n "$pw" ]
-echo "pw_lines=$(grep -c "^LDAP_READ_PASS=" /run/secrets/ldap.env) pw_len=$(printf "%s" "$pw" | wc -c)"
-if LDAPCONF=/var/lib/ldap/ldap.conf timeout 10 ldapwhoami -x -H "ldaps://${fqdn}:636/" -D "cn=samba-reader,ou=services,${suffix}" -w "$pw" 2>&1; then echo READER_VIP_OK; else echo READER_VIP_FAIL; fi
-admin_pw="$(sed -n "s/^LDAP_ADMIN_PASS=//p" /run/secrets/ldap.env | head -n 1)"
-[ -n "$admin_pw" ]
-LDAPCONF=/var/lib/ldap/ldap.conf timeout 10 ldapsearch -x -H "ldaps://${fqdn}:636/" -D "cn=admin,${suffix}" -w "$admin_pw" -LLL -b "cn=samba-reader,ou=services,${suffix}" dn pwdChangedTime pwdAccountLockedTime pwdFailureTime 2>&1 || echo ADMIN_SEARCH_FAIL
-' sh "${FQDN}" "${SUFFIX}" 2>&1 || true)"
-        die "${label}: real ldaps bind readback failed (${FQDN}:636 CA-verified): ${out}"
-    fi
-    log "${label}: ldaps bind OK (VIP ${FQDN}:636, CA/hostname verified): ${out}"
-    # Points 2 + 3: real kinit service+user against the KDC VIP, then
-    # Kerberos SMB login/write/read through the LAN entry DNAT (the same
-    # target family the contract's entry probe uses). Password arrives on
-    # stdin, never in the repo or process arguments.
-    # A freshly restarted container reports CTDB healthy before smbd
-    # accepts on 445, so retry the identical real check a bounded number
-    # of times instead of failing single-shot on startup skew. Every
-    # attempt is the full real login/write/read; only a pass ends this.
-    # shellcheck disable=SC2016 # script must expand inside the container
-    local _attempt
-    out=""
-    for _attempt in $(seq 1 4); do
-        if out="$(printf '%s\n' "${PASS}" | "${REAL_PODMAN}" exec -i "${sc}" sh -c '
-set -eu
-label="$1"; fqdn="$2"; realm="$3"; lan_ip="$4"
-IFS= read -r user_pass || exit 1
-umask 077
-tmp="$(mktemp -d)"
-trap "rm -rf "$tmp"" EXIT
-KRB5CCNAME="$tmp/service.ccache" timeout 15 kinit -k \
-    -t /etc/samba/keytab/nas.keytab "cifs/${fqdn}@${realm}"
-KRB5CCNAME="$tmp/service.ccache" timeout 15 klist -s
-printf "%s\n" "$user_pass" | KRB5CCNAME="$tmp/user.ccache" timeout 15 kinit "smokeuser@${realm}"
-KRB5CCNAME="$tmp/user.ccache" timeout 15 klist -s
-printf "switch-%s\n" "$label" >"$tmp/put.txt"
-KRB5CCNAME="$tmp/user.ccache" timeout 25 smbclient -k --use-krb5-ccache="$tmp/user.ccache" -I "$lan_ip" \
-    "//${fqdn}/Public" \
-    -c "put $tmp/put.txt switch-put.txt; get switch-put.txt $tmp/got.txt" >/dev/null
-cmp -s "$tmp/put.txt" "$tmp/got.txt"
-' sh "${label}" "${FQDN}" "${REALM}" "${LAN_IP}" 2>&1)"; then
-            break
-        fi
-        if [[ "${_attempt}" -ge 4 ]]; then
-            die "${label}: real kinit/SMB login/write/read readback failed: ${out}"
-        fi
-        log "${label}: kinit/SMB attempt ${_attempt}/4 failed, retrying in 15s: ${out}"
-        sleep 15
-    done
-    log "${label}: kinit + Kerberos SMB login/write/read OK (LAN DNAT ${LAN_IP}->VIP)"
-    # The LDAP container argument remains part of the signature for callers;
-    # confirm it is running as expected.
-    [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${lc}" 2>/dev/null)" == "true" ]] \
-        || die "${label}: LDAP container ${lc} is not running"
-}
 readback_auth "${old_samba_c}" "${old_ldap_c}" gen1
 [[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${old_samba_ip}" ]] \
     || die "baseline CTDB peers file is not the single old generation IP"
@@ -1123,6 +1320,8 @@ done <"${WORK}/gen2-meta.env"
 # shellcheck disable=SC2153 # assigned dynamically above from gen2-meta.env
 log "gen2 predicted: ldap=${NEW_LDAP_INSTANCE}@${NEW_LDAP_IP} heimdal=${NEW_HEIMDAL_INSTANCE}@${NEW_HEIMDAL_IP} samba=${NEW_SAMBA_INSTANCE}@${NEW_SAMBA_IP}"
 
+}
+phase_gen2() {
 # ---- second generation: simultaneous LDAP+Heimdal+Samba switch -----------
 python3 - "${WORK}/user/site.yaml" "${OLD_LDAP_IMAGE}" "${NEW_LDAP_IMAGE}" \
     "${OLD_HEIMDAL_IMAGE}" "${NEW_HEIMDAL_IMAGE}" \
@@ -1295,6 +1494,8 @@ log "real nftables DNAT readback OK: production table targets new IPs ${new_ldap
 log "real-image auth switch E2E OK: converge/lifecycle/DNAT single-writer LDAP/Heimdal + CTDB same-minor Samba, new LDAP ${new_ldap_c} + new Heimdal ${new_heimdal_c} + new Samba ${new_samba_c} (ldaps VIP bind + kinit + SMB login/write/read through LAN DNAT)"
 echo "auth three-point switch E2E OK (converge path): new LDAP ${new_ldap_c} + new Heimdal ${new_heimdal_c} + new Samba ${new_samba_c} (same-minor packages, ldaps bind + kinit + SMB login/write/read)"
 
+}
+phase_gen3() {
 # ---- second switch gen2 -> gen3 (F1 PNN cross-generation proof) ---------
 # The first switch proved tombstoning (`# old` keeps its PNN slot). The
 # second consecutive switch proves the actual F1 invariant: survivor (gen2)
@@ -1466,89 +1667,6 @@ PY
 # Watcher helpers: defined before first use (gen3join capture below calls
 # capture_join_bundle/smbd_killer_stop; forward references fail shellcheck
 # SC2218 and would die at runtime under set -e).
-capture_join_bundle() { # $1 tag, $2 survivor container, $3 survivor IP, $4 newcomer IP
-    # Deterministic join-bundle capture (low-latency, unlike the cadence
-    # sampler): polls the newcomer status until it shows the joined
-    # both-OK view, then captures a same-sample bundle (both sides'
-    # status + getdbmap, shared peers) that the tenth-review finding 1
-    # proof consumes unchanged. The blind sampler can miss the seconds
-    # short both-OK window after join entirely; this watcher waits for
-    # the moment instead of racing it — but the survivor is drained and
-    # stopped seconds later, so the capture uses one exec per side
-    # (survivor first) rather than six sequential execs. A residual race
-    # remains when the drain is instant; holding the old generation
-    # open until a newcomer-joined readback lands would need a product
-    # semantic change (open operator decision, not made here). Up to two
-    # bundles, then exits; on timeout it leaves a best-effort note and
-    # the proof fails loudly on the file as usual.
-    local tag="$1" surv_c="$2" surv_ip="$3" new_ip="$4"
-    local clog="${WORK}/capture-${tag}.log"
-    : >"${clog}" || die "capture ${tag}: cannot reset log"
-    (
-    _captured=0
-    for _ctry in $(seq 1 300); do
-        for _kc in $("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true); do
-            [[ "${_kc}" == "${surv_c}" ]] && continue
-            case " ${_known_cnames} " in *" ${_kc} "*) continue ;; esac
-            case "${_kc}" in *samba*) ;; *) continue ;; esac
-            _cst="$("${REAL_PODMAN}" exec "${_kc}" timeout -k 5 15 ctdb status 2>&1 || true)"
-            if grep -qF "${surv_ip}" <<<"${_cst}" && grep -qF "${new_ip}" <<<"${_cst}" \
-                && grep -q "Size:2" <<<"${_cst}" && grep -q "Recovery mode:NORMAL" <<<"${_cst}" \
-                && [[ "$(grep -c ' OK' <<<"${_cst}")" -ge 2 ]] \
-                && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_cst}"; then
-                # Latency-critical: the survivor is drained (the drain
-                # fixture always reads zero live sessions) and stopped
-                # seconds after the newcomer first shows joined, so the
-                # bundle is captured with two execs — one per side,
-                # status+map in a single shell each, survivor first (it
-                # is the side that disappears). Six sequential execs
-                # used to land after the survivor was already stopped.
-                # Nodes files are left to the blind sampler (it captures
-                # them every 2s); the proof consumes status+map only.
-                _surv_all="$("${REAL_PODMAN}" exec "${surv_c}" sh -c 'ctdb status 2>&1; printf "\n---BUNDLE-SPLIT---\n"; ctdb getdbmap 2>&1' 2>&1 || true)"
-                _newc_all="$("${REAL_PODMAN}" exec "${_kc}" sh -c 'ctdb status 2>&1; printf "\n---BUNDLE-SPLIT---\n"; ctdb getdbmap 2>&1' 2>&1 || true)"
-                case "${_surv_all}" in
-                    *---BUNDLE-SPLIT---*)
-                        _surv_st="${_surv_all%%---BUNDLE-SPLIT---*}"
-                        _surv_map="${_surv_all#*---BUNDLE-SPLIT---}" ;;
-                    *) _surv_st="${_surv_all}"; _surv_map="" ;;
-                esac
-                case "${_newc_all}" in
-                    *---BUNDLE-SPLIT---*)
-                        _newc_st="${_newc_all%%---BUNDLE-SPLIT---*}"
-                        _newc_map="${_newc_all#*---BUNDLE-SPLIT---}" ;;
-                    *) _newc_st="${_newc_all}"; _newc_map="" ;;
-                esac
-                {
-                    echo "=== sample captured-${tag}-${_captured} $(date -u +%FT%TZ)";
-                    echo "--- shared peers:"; cat /mnt/tank/appdata/samba/ctdb/peers 2>&1 || true;
-                    echo "--- survivor ${surv_c} ctdb status:"; printf '%s\n' "${_surv_st}";
-                    echo "--- survivor ${surv_c} getdbmap:"; printf '%s\n' "${_surv_map}";
-                    echo "--- newcomer ${_kc} ctdb status:"; printf '%s\n' "${_newc_st}";
-                    echo "--- newcomer ${_kc} getdbmap:"; printf '%s\n' "${_newc_map}";
-                } >>"${clog}" 2>&1
-                _captured=$((_captured + 1))
-                if [[ "${_captured}" -ge 2 ]]; then exit 0; fi
-            fi
-        done
-        sleep 1
-    done
-    echo "capture ${tag}: newcomer ${new_ip} never showed a joined both-OK status within 300 polls; best-effort only" >>"${clog}" 2>&1
-    exit 0
-    ) &
-    printf -v "_KILLER_PID_${tag}" '%s' "$!"
-    log "capture ${tag}: watching for newcomer ${new_ip} to join survivor ${surv_ip} (deterministic bundle, race-free)"
-}
-smbd_killer_stop() { # $1 tag
-    local tag="$1"
-    local var="_KILLER_PID_${tag}" pid=""
-    pid="${!var:-}" || true
-    if [[ -n "${pid}" ]]; then
-        kill "${pid}" >/dev/null 2>&1 || true
-        wait "${pid}" >/dev/null 2>&1 || true
-    fi
-    log "killer ${tag}: stopped"
-}
 : >"${WORK}/podman-wrapper.log"
 : >"${WORK}/pnn-overlap-gen3.log" || die "cannot reset PNN overlap log"
 # Sample the overlap window both generations see: survivor (gen2) nodes file
@@ -1779,6 +1897,8 @@ log "real nftables DNAT readback OK after second switch: production table target
 log "second consecutive switch E2E OK: PNN agreement across generations, tombstone chain '# gen1'/'# gen2'/gen3, gen3 Samba ${gen3_samba_c} (SMB login/write/read through LAN DNAT)"
 echo "second consecutive switch E2E OK (F1 PNN proof): gen3 Samba ${gen3_samba_c} (tombstone chain + overlap PNN agreement + SMB login/write/read)"
 
+}
+phase_retry() {
 # ---- rollback then retry with a different IP (F1 retry cell, samba-only) ---
 # The failure injection is a live IP squat: a holder container reserves the
 # predicted gen4 IP, so the newcomer's podman run fails deterministically
@@ -2113,6 +2233,8 @@ done
 log "real nftables DNAT readback OK after retry: production targets gen5 Samba + gen3 LDAP/Heimdal, no retired Samba IPs"
 log "rollback-then-retry E2E OK: failed gen4 tombstoned in place, retry gen5 agrees with survivor gen3 on every PNN, SMB login/write/read"
 echo "rollback-then-retry E2E OK (F1 retry proof): failed ${RETRY4_SAMBA_INSTANCE} tombstoned in place, gen5 Samba ${gen5_samba_c} (middle-tombstone order + PNN agreement + SMB login/write/read)"
+}
+phase_a_prep() {
 # ---- ninth-review finding 6: joined-failure rollback + retries --------
 # gen4 failed BEFORE joining (IP squat: the newcomer never started), so
 # no E2E has ever proven a JOINED newcomer failing, rolling back, and
@@ -2232,94 +2354,52 @@ done
 # exits, the next probe fails, and the joined newcomer rolls back.
 # Fail-before: without the kill the switch succeeds and the cell dies
 # at "unexpectedly succeeded".
-smbd_kill_after_join() { # $1 tag, $2 survivor container, $3 survivor IP, $4 newcomer IP
-    local tag="$1" surv_c="$2" surv_ip="$3" new_ip="$4"
-    local klog="${WORK}/killer-${tag}.log"
-    : >"${klog}" || die "killer ${tag}: cannot reset log"
-    (
-    for _ktry in $(seq 1 300); do
-        for _kc in $("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true); do
-            # Never touch the survivor: during overlap its own status
-            # also lists both generations and would match below.
-            [[ "${_kc}" == "${surv_c}" ]] && continue
-            case " ${_known_f6_cnames} " in *" ${_kc} "*) continue ;; esac
-            _kst="$("${REAL_PODMAN}" exec "${_kc}" timeout -k 5 15 ctdb status 2>&1 || true)"
-            if grep -qF "${surv_ip}" <<<"${_kst}" && grep -qF "${new_ip}" <<<"${_kst}" \
-                && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_kst}"; then
-                {
-                    echo "=== killer ${tag}: join observed in ${_kc} ==="
-                    echo "--- newcomer ${_kc} ctdb status:"
-                    printf '%s\n' "${_kst}"
-                    echo "--- newcomer ${_kc} nodes:"
-                    "${REAL_PODMAN}" exec "${_kc}" cat /etc/ctdb/nodes 2>&1 || true
-                    echo "--- survivor ${surv_c} ctdb status:"
-                    "${REAL_PODMAN}" exec "${surv_c}" ctdb status 2>&1 || true
-                    echo "--- survivor ${surv_c} nodes:"
-                    "${REAL_PODMAN}" exec "${surv_c}" cat /etc/ctdb/nodes 2>&1 || true
-                    echo "--- killing smbd in ${_kc} ---"
-                    "${REAL_PODMAN}" exec "${_kc}" pkill -9 -x smbd 2>&1 || true
-                    for _wt in $(seq 1 30); do
-                        [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${_kc}" 2>/dev/null || true)" == "false" ]] && break
-                        sleep 1
-                    done
-                    echo "--- ${_kc} running after kill: $("${REAL_PODMAN}" inspect -f '{{.State.Running}} {{.State.ExitCode}}' "${_kc}" 2>/dev/null || true) ---"
-                } >>"${klog}" 2>&1
-                exit 0
-            fi
-        done
-        sleep 1
-    done
-    echo "killer ${tag}: newcomer ${new_ip} never joined within 300s" >>"${klog}" 2>&1
-    exit 1
-    ) &
-    printf -v "_KILLER_PID_${tag}" '%s' "$!"
-    log "killer ${tag}: watching for newcomer ${new_ip} to join survivor ${surv_ip}"
-}
-smbd_kill_after_solo_healthy() { # $1 tag, $2 newcomer IP (tenth-review finding 4, cell D1)
-    # Variant of smbd_kill_after_join for a rollback whose survivor is
-    # down (fenced): no two-generation agreement can ever appear, so the
-    # killer fires when the NEWCOMER ALONE answers healthy (singleton
-    # counts) and kills its smbd, forcing the probe failure that rolls
-    # back to the fenced old generation. If the newcomer never gets
-    # healthy the switch fails on its own and the cell still asserts
-    # rollback + SMB; the killer timing out is therefore not fatal.
-    local tag="$1" new_ip="$2"
-    local klog="${WORK}/killer-${tag}.log"
-    : >"${klog}" || die "killer ${tag}: cannot reset log"
-    (
-    for _ktry in $(seq 1 150); do
-        for _kc in $("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true); do
-            case " ${_known_f6_cnames} " in *" ${_kc} "*) continue ;; esac
-            _kst="$("${REAL_PODMAN}" exec "${_kc}" timeout -k 5 15 ctdb status 2>&1 || true)"
-            if grep -qF "${new_ip}" <<<"${_kst}" \
-                && ! grep -Eq 'DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED' <<<"${_kst}"; then
-                {
-                    echo "=== killer ${tag}: newcomer solo-healthy in ${_kc} ==="
-                    printf '%s\n' "${_kst}"
-                    echo "--- killing smbd in ${_kc} ---"
-                    "${REAL_PODMAN}" exec "${_kc}" pkill -9 -x smbd 2>&1 || true
-                    for _wt in $(seq 1 30); do
-                        [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${_kc}" 2>/dev/null || true)" == "false" ]] && break
-                        sleep 1
-                    done
-                    echo "--- ${_kc} running after kill: $("${REAL_PODMAN}" inspect -f '{{.State.Running}} {{.State.ExitCode}}' "${_kc}" 2>/dev/null || true) ---"
-                } >>"${klog}" 2>&1
-                exit 0
-            fi
-        done
-        sleep 1
-    done
-    echo "killer ${tag}: newcomer ${new_ip} never solo-healthy within 150s (switch fails on its own)" >>"${klog}" 2>&1
-    exit 0
-    ) &
-    printf -v "_KILLER_PID_${tag}" '%s' "$!"
-    log "killer ${tag}: watching for newcomer ${new_ip} to answer healthy alone"
-}
 # One sampler for all F6 cells (running newcomers only for log tails;
 # stopped generations contribute a one-line state so the log stays
 # small). Every cell asserts on this log immediately after its converge.
 : >"${WORK}/pnn-overlap-f6.log" || die "cannot reset F6 PNN overlap log"
 _known_f6_cnames="${old_ldap_c} ${old_heimdal_c} ${old_samba_c} ${new_ldap_c} ${new_heimdal_c} ${new_samba_c} ${gen3_ldap_c} ${gen3_heimdal_c} ${gen3_samba_c} ${gen5_samba_c}"
+# History expectations for the shared cell bodies (deep chain: four
+# tombstones precede the gen5 survivor; the retry adds a fifth and sixth
+# for cell C). Single-cell preps set the same variables with the shallow
+# history, so the bodies stay mode-free: no CELL branches in the asserts.
+_A_SURV_IMAGE="${RETRY5_SAMBA_IMAGE}"
+_A_TOMBS_PRE="${old_samba_ip} ${new_samba_ip} ${GEN3_SAMBA_IP} ${RETRY4_SAMBA_IP}"
+_A_SLOT=4
+_A_FAIL_PEERS="# ${old_samba_ip}
+# ${new_samba_ip}
+# ${GEN3_SAMBA_IP}
+# ${RETRY4_SAMBA_IP}
+${RETRY5_SAMBA_IP}
+# ${GEN6_SAMBA_IP}"
+_A_FINAL_PEERS="# ${old_samba_ip}
+# ${new_samba_ip}
+# ${GEN3_SAMBA_IP}
+# ${RETRY4_SAMBA_IP}
+# ${RETRY5_SAMBA_IP}
+# ${GEN6_SAMBA_IP}
+${GEN7_SAMBA_IP}"
+_A_RETIRED="${old_samba_ip} ${new_samba_ip} ${GEN3_SAMBA_IP} ${RETRY4_SAMBA_IP} ${RETRY5_SAMBA_IP} ${GEN6_SAMBA_IP}"
+_C_SURV_IMAGE="${GEN7_SAMBA_IMAGE}"
+_C_TOMBS_PRE="${old_samba_ip} ${new_samba_ip} ${GEN3_SAMBA_IP} ${RETRY4_SAMBA_IP} ${RETRY5_SAMBA_IP} ${GEN6_SAMBA_IP}"
+_C_SLOT=6
+_C_FAIL_PEERS="# ${old_samba_ip}
+# ${new_samba_ip}
+# ${GEN3_SAMBA_IP}
+# ${RETRY4_SAMBA_IP}
+# ${RETRY5_SAMBA_IP}
+# ${GEN6_SAMBA_IP}
+${GEN7_SAMBA_IP}
+# ${GEN8_SAMBA_IP}"
+_C_FINAL_PEERS="# ${old_samba_ip}
+# ${new_samba_ip}
+# ${GEN3_SAMBA_IP}
+# ${RETRY4_SAMBA_IP}
+# ${RETRY5_SAMBA_IP}
+# ${GEN6_SAMBA_IP}
+# ${GEN7_SAMBA_IP}
+${GEN8_SAMBA_IP}"
+_C_RETIRED="${old_samba_ip} ${new_samba_ip} ${GEN3_SAMBA_IP} ${RETRY4_SAMBA_IP} ${RETRY5_SAMBA_IP} ${GEN6_SAMBA_IP} ${GEN7_SAMBA_IP}"
 ( _n=0
   while [[ ${_n} -lt 900 ]]; do
     _n=$((_n + 1))
@@ -2341,16 +2421,278 @@ _known_f6_cnames="${old_ldap_c} ${old_heimdal_c} ${old_samba_c} ${new_ldap_c} ${
       done; } >>"${WORK}/pnn-overlap-f6.log" 2>&1 || true
     sleep 2
   done ) & _f6_sampler_pid=$!
+}
+# ---- shallow single-cell preps (B matrix) ----------------------------------
+# Independent per-cell setup from the gen1+gen2 base: the survivor is the
+# gen2 generation (new_*), so the history is one tombstone deep. The same
+# _A_* / _C_* contract as the deep path is provided with the shallow
+# history, and the cell bodies stay mode-free.
+_site_samba_image() { # prints the samba app image from the live site.yaml
+    awk '/- name: samba$/{f=1} f && /^[[:space:]]*image:/{print $2; exit}' "${WORK}/user/site.yaml"
+}
+_samba_instance_of() { # $1 = unit name -> instance id
+    local _u="$1"
+    _u="${_u#dxp4800-app-samba-}"
+    printf '%s' "${_u%.service}"
+}
+_shallow_survivor_check() { # $1=image $2=unit $3=ip $4=label: predictor model reproduces live state
+    python3 - "${WORK}" "${REALM}" "${SUFFIX}" "${FQDN}" "$1" "$2" "$3" <<'PY' || die "$4: survivor instance/IP model did not match the live generation"
+import hashlib, json, sys
+(work, realm, suffix, fqdn, img, unit, ip) = sys.argv[1:8]
+def sorted_pretty(v):
+    return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+def instance_id(obj, contract):
+    return sha(sorted_pretty({"app": obj, "contract": contract}))[:8]
+def container_ip(image, octet, inst):
+    b = int(sha(image + "\0" + inst)[:2], 16)
+    return f"10.89.{1 + (b % 254)}.{octet}"
+def app_decl(image):
+    params = {
+        "realm": realm, "domain": "SMOKE", "server_fqdn": fqdn,
+        "kdc_fqdn": "kdc.smoke.test", "suffix": suffix,
+        "state_host_path": "/mnt/tank/appdata/samba",
+        "keytab_host_dir": "/mnt/tank/appdata/krb5",
+        "public_host_path": "/mnt/share", "public_guest_path": "/mnt/share",
+        "public_group": "smoke", "ldap_sync_interval": 10,
+        "ntlm_auth": "disabled",
+        "private_host_path": "/mnt/tank/private",
+        "private_guest_path": "/mnt/private",
+        "tm_host_path": "/mnt/tank/timemachine",
+        "tm_guest_path": "/mnt/timemachine",
+        "tm_user": "smokeuser", "tm_max_size": "1024G",
+        "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+    }
+    return {"name": "samba", "image": image, "enabled": True,
+            "secrets_ref": "secrets/auth.sops.yaml", "params": params}
+contracts_dir = os.path.join(work, "system", "current", "contracts")
+blob = json.load(open(os.path.join(contracts_dir, "samba.json")))
+contract = blob["contract"]
+obj = app_decl(img)
+inst = instance_id(obj, contract)
+if unit != f"dxp4800-app-samba-{inst}.service":
+    raise SystemExit(f"model mismatch: predicted {inst}, live {unit}")
+if ip != container_ip(img, 30, inst):
+    raise SystemExit(f"model mismatch: predicted IP, live {ip}")
+PY
+}
+_mint_fresh_samba() { # $1=seed $2=avoid-ips $3=avoid-insts -> prints "image instance ip"
+    python3 - "$1" "$2" "$3" "${WORK}" "${REALM}" "${SUFFIX}" "${FQDN}" <<'PY' || return 1
+import hashlib, json, sys
+(seed, avoid_ips, avoid_insts, work, realm, suffix, fqdn) = sys.argv[1:8]
+def sorted_pretty(v):
+    return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+def instance_id(obj, contract):
+    return sha(sorted_pretty({"app": obj, "contract": contract}))[:8]
+def container_ip(image, octet, inst):
+    b = int(sha(image + "\0" + inst)[:2], 16)
+    return f"10.89.{1 + (b % 254)}.{octet}"
+def app_decl(image):
+    params = {
+        "realm": realm, "domain": "SMOKE", "server_fqdn": fqdn,
+        "kdc_fqdn": "kdc.smoke.test", "suffix": suffix,
+        "state_host_path": "/mnt/tank/appdata/samba",
+        "keytab_host_dir": "/mnt/tank/appdata/krb5",
+        "public_host_path": "/mnt/share", "public_guest_path": "/mnt/share",
+        "public_group": "smoke", "ldap_sync_interval": 10,
+        "ntlm_auth": "disabled",
+        "private_host_path": "/mnt/tank/private",
+        "private_guest_path": "/mnt/private",
+        "tm_host_path": "/mnt/tank/timemachine",
+        "tm_guest_path": "/mnt/timemachine",
+        "tm_user": "smokeuser", "tm_max_size": "1024G",
+        "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+    }
+    return {"name": "samba", "image": image, "enabled": True,
+            "secrets_ref": "secrets/auth.sops.yaml", "params": params}
+contracts_dir = os.path.join(work, "system", "current", "contracts")
+blob = json.load(open(os.path.join(contracts_dir, "samba.json")))
+contract = blob["contract"]
+avoid_ips = set(avoid_ips.split())
+avoid_insts = set(avoid_insts.split())
+for trial in range(1, 10000):
+    digest = sha(f"{seed}-{trial}")
+    image = f"ghcr.io/chalharu/dxp4800-samba@sha256:{digest}"
+    obj = app_decl(image)
+    inst = instance_id(obj, contract)
+    ip = container_ip(image, 30, inst)
+    if ip in avoid_ips or inst in avoid_insts:
+        continue
+    print(f"{image} {inst} {ip}")
+    break
+else:
+    raise SystemExit(f"could not choose collision-free {seed} digest")
+PY
+}
+_mint_same_ip_samba() { # $1=seed-base $2=want-ip $3=avoid-insts -> prints "image instance ip"
+    python3 - "$1" "$2" "$3" "${WORK}" "${REALM}" "${SUFFIX}" "${FQDN}" <<'PY' || return 1
+import hashlib, json, sys
+(seed, want_ip, avoid_insts, work, realm, suffix, fqdn) = sys.argv[1:8]
+def sorted_pretty(v):
+    return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+def instance_id(obj, contract):
+    return sha(sorted_pretty({"app": obj, "contract": contract}))[:8]
+def container_ip(image, octet, inst):
+    b = int(sha(image + "\0" + inst)[:2], 16)
+    return f"10.89.{1 + (b % 254)}.{octet}"
+def app_decl(image):
+    params = {
+        "realm": realm, "domain": "SMOKE", "server_fqdn": fqdn,
+        "kdc_fqdn": "kdc.smoke.test", "suffix": suffix,
+        "state_host_path": "/mnt/tank/appdata/samba",
+        "keytab_host_dir": "/mnt/tank/appdata/krb5",
+        "public_host_path": "/mnt/share", "public_guest_path": "/mnt/share",
+        "public_group": "smoke", "ldap_sync_interval": 10,
+        "ntlm_auth": "disabled",
+        "private_host_path": "/mnt/tank/private",
+        "private_guest_path": "/mnt/private",
+        "tm_host_path": "/mnt/tank/timemachine",
+        "tm_guest_path": "/mnt/timemachine",
+        "tm_user": "smokeuser", "tm_max_size": "1024G",
+        "ca_host_dir": "/mnt/tank/appdata/ldap-ca",
+    }
+    return {"name": "samba", "image": image, "enabled": True,
+            "secrets_ref": "secrets/auth.sops.yaml", "params": params}
+contracts_dir = os.path.join(work, "system", "current", "contracts")
+blob = json.load(open(os.path.join(contracts_dir, "samba.json")))
+contract = blob["contract"]
+avoid_insts = set(avoid_insts.split())
+for trial in range(1, 100000):
+    digest = sha(f"{seed}-{trial}")
+    image = f"ghcr.io/chalharu/dxp4800-samba@sha256:{digest}"
+    obj = app_decl(image)
+    inst = instance_id(obj, contract)
+    if inst in avoid_insts:
+        continue
+    if container_ip(image, 30, inst) == want_ip:
+        print(f"{image} {inst} {want_ip}")
+        break
+else:
+    raise SystemExit(f"could not mint a same-IP digest for {want_ip}")
+PY
+}
+_start_f6_sampler() { # $1 = survivor samba container
+    local _surv_c="$1"
+    : >"${WORK}/pnn-overlap-f6.log" || die "cannot reset F6 PNN overlap log"
+    _known_f6_cnames="${old_ldap_c} ${old_heimdal_c} ${old_samba_c} ${new_ldap_c} ${new_heimdal_c} ${new_samba_c}"
+    gen3_ldap_c="${new_ldap_c}"
+    ( _n=0
+      while [[ ${_n} -lt 900 ]]; do
+        _n=$((_n + 1))
+        { echo "=== sample ${_n} $(date -u +%FT%TZ)";
+          echo "--- shared peers:"; cat /mnt/tank/appdata/samba/ctdb/peers 2>&1 || true;
+          echo "--- survivor ${_surv_c} nodes:"; "${REAL_PODMAN}" exec "${_surv_c}" cat /etc/ctdb/nodes 2>&1 || true;
+          echo "--- survivor ${_surv_c} ctdb status:"; "${REAL_PODMAN}" exec "${_surv_c}" ctdb status 2>&1 || true;
+          _run_cnames="$("${REAL_PODMAN}" ps --format '{{.Names}}' 2>/dev/null || true)";
+          "${REAL_PODMAN}" ps -a --format '{{.Names}}' 2>/dev/null | while IFS= read -r _c; do
+            [[ -n "${_c}" ]] || continue
+            case " ${_known_f6_cnames} " in *" ${_c} "*) continue ;; esac
+            if grep -qx "${_c}" <<<"${_run_cnames}"; then
+              echo "--- newcomer ${_c} nodes:"; "${REAL_PODMAN}" exec "${_c}" cat /etc/ctdb/nodes 2>&1 || true;
+              echo "--- newcomer ${_c} ctdb status:"; "${REAL_PODMAN}" exec "${_c}" ctdb status 2>&1 || true;
+              echo "--- newcomer ${_c} log tail:"; "${REAL_PODMAN}" logs --tail 15 "${_c}" 2>&1 || true;
+            else
+              echo "--- stopped ${_c} state:"; "${REAL_PODMAN}" ps -a --format '{{.Names}}|{{.Status}}' 2>/dev/null | awk -F'|' -v n="${_c}" '$1==n{print $2}' || true;
+            fi
+          done; } >>"${WORK}/pnn-overlap-f6.log" 2>&1 || true
+        sleep 2
+      done ) & _f6_sampler_pid=$!
+}
+prepA() {
+# ---- shallow prep for single-cell A: survivor is gen2 ----------------------
+log "predicting shallow A generations gen6fail/gen7retry from the gen2 base"
+_P_SURV_UNIT="$(active_unit samba || true)"
+_P_SURV_C="${new_samba_c}"
+_P_SURV_IP="${new_samba_ip}"
+_A_SURV_IMAGE="$(_site_samba_image)"
+[[ -n "${_P_SURV_UNIT}" && -n "${_A_SURV_IMAGE}" ]] || die "prepA: no live samba survivor (unit=[${_P_SURV_UNIT}] image=[${_A_SURV_IMAGE}])"
+_shallow_survivor_check "${_A_SURV_IMAGE}" "${_P_SURV_UNIT}" "${_P_SURV_IP}" "prepA"
+_A_AVOID_IPS="${old_samba_ip} ${new_samba_ip}"
+_A_AVOID_INSTS="$(_samba_instance_of "${old_samba_unit}") $(_samba_instance_of "${_P_SURV_UNIT}")"
+_GEN6_MINTED="$(_mint_fresh_samba "dxp4800-converge-switch-retry6-samba" "${_A_AVOID_IPS}" "${_A_AVOID_INSTS}")" \
+    || die "prepA: GEN6 mint failed"
+read -r GEN6_SAMBA_IMAGE GEN6_SAMBA_INSTANCE GEN6_SAMBA_IP <<<"${_GEN6_MINTED}"
+_GEN7_MINTED="$(_mint_fresh_samba "dxp4800-converge-switch-retry7-samba" "${_A_AVOID_IPS} ${GEN6_SAMBA_IP}" "${_A_AVOID_INSTS} ${GEN6_SAMBA_INSTANCE}")" \
+    || die "prepA: GEN7 mint failed"
+read -r GEN7_SAMBA_IMAGE GEN7_SAMBA_INSTANCE GEN7_SAMBA_IP <<<"${_GEN7_MINTED}"
+[[ -n "${GEN6_SAMBA_IMAGE:-}" && -n "${GEN6_SAMBA_INSTANCE:-}" && -n "${GEN6_SAMBA_IP:-}" ]] \
+    || die "prepA: GEN6 mint empty"
+[[ -n "${GEN7_SAMBA_IMAGE:-}" && -n "${GEN7_SAMBA_INSTANCE:-}" && -n "${GEN7_SAMBA_IP:-}" ]] \
+    || die "prepA: GEN7 mint empty"
+log "shallow A predicted: fail gen6=${GEN6_SAMBA_INSTANCE}@${GEN6_SAMBA_IP} retry gen7=${GEN7_SAMBA_INSTANCE}@${GEN7_SAMBA_IP}"
+for _new in "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}"; do
+    [[ "${_new}" != "${old_samba_ip}" && "${_new}" != "${new_samba_ip}" ]] \
+        || die "shallow A IP collides with the gen1/gen2 base: ${_new}"
+done
+[[ "${GEN6_SAMBA_IP}" != "${GEN7_SAMBA_IP}" ]] || die "shallow A predicted IPs collide"
+_A_TOMBS_PRE="${old_samba_ip}"
+_A_SLOT=1
+_A_FAIL_PEERS="# ${old_samba_ip}
+${new_samba_ip}
+# ${GEN6_SAMBA_IP}"
+_A_FINAL_PEERS="# ${old_samba_ip}
+# ${new_samba_ip}
+# ${GEN6_SAMBA_IP}
+${GEN7_SAMBA_IP}"
+_A_RETIRED="${old_samba_ip} ${new_samba_ip} ${GEN6_SAMBA_IP}"
+_start_f6_sampler "${new_samba_c}"
+}
+prepC() {
+# ---- shallow prep for single-cell C: survivor is gen2, fail is fresh ------
+log "predicting shallow C generation gen8fail from the gen2 base"
+_P_SURV_UNIT="$(active_unit samba || true)"
+_P_SURV_C="${new_samba_c}"
+_P_SURV_IP="${new_samba_ip}"
+_C_SURV_IMAGE="$(_site_samba_image)"
+[[ -n "${_P_SURV_UNIT}" && -n "${_C_SURV_IMAGE}" ]] || die "prepC: no live samba survivor (unit=[${_P_SURV_UNIT}] image=[${_P_SURV_IMAGE}])"
+_shallow_survivor_check "${_C_SURV_IMAGE}" "${_P_SURV_UNIT}" "${_P_SURV_IP}" "prepC"
+GEN7_SAMBA_IMAGE="${_C_SURV_IMAGE}"
+GEN7_SAMBA_INSTANCE="$(_samba_instance_of "${_P_SURV_UNIT}")"
+GEN7_SAMBA_IP="${_P_SURV_IP}"
+_GEN8_MINTED="$(_mint_fresh_samba "dxp4800-converge-switch-retry8-samba" "${old_samba_ip} ${new_samba_ip}" "$(_samba_instance_of "${old_samba_unit}") $(_samba_instance_of "${_P_SURV_UNIT}")")" \
+    || die "prepC: GEN8 mint failed"
+read -r GEN8_SAMBA_IMAGE GEN8_SAMBA_INSTANCE GEN8_SAMBA_IP <<<"${_GEN8_MINTED}"
+[[ -n "${GEN8_SAMBA_IMAGE:-}" && -n "${GEN8_SAMBA_INSTANCE:-}" && -n "${GEN8_SAMBA_IP:-}" ]] \
+    || die "prepC: GEN8 mint empty"
+log "shallow C predicted: survivor gen7=${GEN7_SAMBA_INSTANCE}@${GEN7_SAMBA_IP} fail gen8=${GEN8_SAMBA_INSTANCE}@${GEN8_SAMBA_IP}"
+[[ "${GEN8_SAMBA_IP}" != "${old_samba_ip}" && "${GEN8_SAMBA_IP}" != "${new_samba_ip}" ]] \
+    || die "shallow C IP collides with the gen1/gen2 base: ${GEN8_SAMBA_IP}"
+_C_TOMBS_PRE="${old_samba_ip}"
+_C_SLOT=1
+_C_FAIL_PEERS="# ${old_samba_ip}
+${new_samba_ip}
+# ${GEN8_SAMBA_IP}"
+_C_FINAL_PEERS="# ${old_samba_ip}
+# ${new_samba_ip}
+${GEN8_SAMBA_IP}"
+_C_RETIRED="${old_samba_ip} ${new_samba_ip}"
+_start_f6_sampler "${new_samba_c}"
+}
+cell_A() {
 phase cellA-start
 # ---- Cell A: joined newcomer fails post-join, different-IP retry ----
-python3 - "${WORK}/user/site.yaml" "${RETRY5_SAMBA_IMAGE}" "${GEN6_SAMBA_IMAGE}" <<'PY'
+# Live survivor readback (mode-free): in the deep chain this is the gen5
+# generation, in a single-cell run it is gen2. The prep-provided history
+# variables (_A_*) describe whichever history is live.
+_A_SURV_UNIT="$(active_unit samba || true)"
+_A_SURV_C="$(cat "${WORK}/active/${_A_SURV_UNIT}")"
+_A_SURV_IP="$(container_ip "${_A_SURV_C}")"
+_A_LDAP_C="$(cat "${WORK}/active/$(active_unit ldap || true)")"
+[[ -n "${_A_SURV_UNIT}" && -n "${_A_SURV_C}" && -n "${_A_SURV_IP}" && -n "${_A_LDAP_C}" ]] \
+    || die "Cell A: no live samba/ldap survivor (unit=[${_A_SURV_UNIT}] samba=[${_A_SURV_C}] ldap=[${_A_LDAP_C}])"
+python3 - "${WORK}/user/site.yaml" "${_A_SURV_IMAGE}" "${GEN6_SAMBA_IMAGE}" <<'PY'
 import sys
 path = sys.argv[1]
 s = open(path).read()
-assert s.count(sys.argv[2]) == 1, "expected exactly one gen5 samba image in site.yaml"
+assert s.count(sys.argv[2]) == 1, "expected exactly one survivor samba image in site.yaml"
 open(path, "w").write(s.replace(sys.argv[2], sys.argv[3]))
 PY
-smbd_kill_after_join cellA "${gen5_samba_c}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}"
+smbd_kill_after_join cellA "${_A_SURV_C}" "${_A_SURV_IP}" "${GEN6_SAMBA_IP}"
 log "converge gen6fail (joined newcomer loses smbd post-join, then rolls back)"
 if run_converge gen6fail; then
     smbd_killer_stop cellA
@@ -2359,27 +2701,23 @@ fi
 smbd_killer_stop cellA
 [[ -f "${WORK}/state/last-converge-degraded.json" ]] \
     || die "joined-failure switch did not end degraded"
-[[ "$(active_unit samba || true)" == "${gen5_samba_unit}" ]] \
-    || die "post-join-failure rollback did not keep the gen5 survivor active (got $(active_unit samba || true))"
-"${REAL_PODMAN}" exec "${gen5_samba_c}" ctdb status >/dev/null 2>&1 \
-    || die "gen5 survivor CTDB is not answering after the post-join-failure rollback"
-[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "# ${old_samba_ip}
-# ${new_samba_ip}
-# ${GEN3_SAMBA_IP}
-# ${RETRY4_SAMBA_IP}
-${RETRY5_SAMBA_IP}
-# ${GEN6_SAMBA_IP}" ]] \
-    || die "post-join-failure rollback did not tombstone the joined gen6 newcomer in place"
-log "post-join-failure rollback OK: survivor gen5 healthy, peers carry '# gen6' in place"
+[[ "$(active_unit samba || true)" == "${_A_SURV_UNIT}" ]] \
+    || die "post-join-failure rollback did not keep the survivor active (want ${_A_SURV_UNIT}, got $(active_unit samba || true))"
+"${REAL_PODMAN}" exec "${_A_SURV_C}" ctdb status >/dev/null 2>&1 \
+    || die "survivor CTDB is not answering after the post-join-failure rollback"
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${_A_FAIL_PEERS}" ]] \
+    || die "post-join-failure rollback did not tombstone the joined fail newcomer in place (peers: [$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)])"
+log "post-join-failure rollback OK: survivor healthy, peers carry the fail tombstone in place"
 # Join proof from the deterministic killer capture (race-free, unlike
 # the sampler): the newcomer's own status showed both generations with
 # none of the gate's unhealthy flags, its nodes file kept the exact
 # order with gen6 appended plain, and both sides agreed on gen5's slot.
-python3 - "${WORK}/killer-cellA.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}" <<'PY' \
+python3 - "${WORK}/killer-cellA.log" "${_A_SURV_IP}" "${GEN6_SAMBA_IP}" "${_A_SLOT}" "${_A_TOMBS_PRE}" <<'PY' \
     || die "Cell A join proof failed (newcomer never demonstrably joined)"
 import re, sys
-_, g1, g2, g3, g4, g5, g6 = sys.argv[1:8]
-log_path = sys.argv[1]
+log_path, surv, newc, slot, tombs = sys.argv[1:6]
+slot = int(slot)
+tombs = tombs.split()
 text = open(log_path).read()
 assert "join observed" in text, "killer never observed the newcomer join"
 m_new_st = re.search(r"--- newcomer \S+ ctdb status:\n(.*?)\n--- newcomer \S+ nodes:", text, re.S)
@@ -2388,18 +2726,18 @@ m_surv_nodes = re.search(r"--- survivor \S+ nodes:\n(.*?)\n--- killing", text, r
 assert m_new_st and m_new_nodes and m_surv_nodes, "killer log lacks the join capture sections"
 new_st, new_nodes = m_new_st.group(1), [l.strip() for l in m_new_nodes.group(1).splitlines() if l.strip()]
 surv_nodes = [l.strip() for l in m_surv_nodes.group(1).splitlines() if l.strip()]
-assert g5 in new_st and g6 in new_st, "newcomer status did not show both generations"
+assert surv in new_st and newc in new_st, "newcomer status did not show both generations"
 assert not re.search(r"DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED", new_st), \
     "newcomer status showed an unhealthy flag at kill time"
 n_ips = [l.lstrip("# ") for l in new_nodes]
 s_ips = [l.lstrip("# ") for l in surv_nodes]
-assert g5 in s_ips and g5 in n_ips, (surv_nodes, new_nodes)
-s_idx, n_idx = s_ips.index(g5), n_ips.index(g5)
-assert s_idx == n_idx == 4, (s_idx, n_idx, surv_nodes, new_nodes)
-assert new_nodes == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", g5, g6], new_nodes
-print("Cell A join proof OK: killer-captured newcomer status showed both generations healthy, gen5 slot 4 on both sides, gen6 appended plain")
+assert surv in s_ips and surv in n_ips, (surv_nodes, new_nodes)
+s_idx, n_idx = s_ips.index(surv), n_ips.index(surv)
+assert s_idx == n_idx == slot, (s_idx, n_idx, surv_nodes, new_nodes)
+assert new_nodes == ["# " + t for t in tombs] + [surv, newc], new_nodes
+print(f"Cell A join proof OK: killer-captured newcomer status showed both generations healthy, survivor slot {slot} on both sides, fail newcomer appended plain")
 PY
-readback_auth "${gen5_samba_c}" "${gen3_ldap_c}" cellAafterabort
+readback_auth "${_A_SURV_C}" "${_A_LDAP_C}" cellAafterabort
 log "Cell A failure half OK: joined gen6 failed post-join, rolled back, gen5 still serves"
 # ---- Cell A retry: different IP -----------------------------------------
 python3 - "${WORK}/user/site.yaml" "${GEN6_SAMBA_IMAGE}" "${GEN7_SAMBA_IMAGE}" <<'PY'
@@ -2448,11 +2786,13 @@ gen7_samba_c="$(cat "${WORK}/active/${gen7_samba_unit}")"
 GEN7_SAMBA_IP_LIVE="$(container_ip "${gen7_samba_c}")"
 [[ "${GEN7_SAMBA_IP_LIVE}" == "${GEN7_SAMBA_IP}" ]] \
     || die "actual gen7 Samba IP ${GEN7_SAMBA_IP_LIVE} differs from collision-checked prediction ${GEN7_SAMBA_IP}"
-python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${gen7_samba_c}" <<'PY' \
+python3 - "${WORK}/pnn-overlap-f6.log" "${_A_SURV_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${_A_SLOT}" "${_A_TOMBS_PRE}" "${gen7_samba_c}" <<'PY' \
     || die "PNN retry agreement proof failed"
 import sys
-_, g1, g2, g3, g4, g5, g6, g7, cname = sys.argv[1:10]
-log_path = sys.argv[1]
+log_path, surv, fail, retry, slot, tombs, cname = sys.argv[1:8]
+slot = int(slot)
+tombs = tombs.split()
+own = slot + 2
 samples = open(log_path).read().split("=== sample ")
 overlap = 0
 pruned = 0
@@ -2461,7 +2801,7 @@ pruned = 0
 # as a newcomer; other generations' files legitimately differ).
 want_hdr = f"--- newcomer {cname} nodes:"
 for blk in samples:
-    if g7 not in blk:
+    if retry not in blk:
         continue
     cur, buf = None, []
     surv_nodes, newcomers = [], []
@@ -2481,53 +2821,51 @@ for blk in samples:
         elif cur is not None:
             buf.append(ln)
     s_ips = [l.lstrip("# ") for l in surv_nodes]
-    if g5 not in s_ips:
+    if surv not in s_ips:
         continue
     for nc in newcomers:
         n_ips = [l.lstrip("# ") for l in nc]
-        if g7 not in n_ips or g5 not in n_ips:
+        if retry not in n_ips or surv not in n_ips:
             continue
         # Own slot is never a tombstone on a different-IP retry (the
         # IP is fresh, so no self-revival transient exists): any
         # non-plain own slot is a renumbering bug and fails here.
-        assert len(nc) > 6 and nc[6] == g7, (nc,)
-        s_idx, n_idx = s_ips.index(g5), n_ips.index(g5)
-        assert s_idx == n_idx == 4, (s_idx, n_idx, surv_nodes, nc)
+        assert len(nc) > own and nc[own] == retry, (nc,)
+        s_idx, n_idx = s_ips.index(surv), n_ips.index(surv)
+        assert s_idx == n_idx == slot, (s_idx, n_idx, surv_nodes, nc)
         # Era split (race-free): overlap era keeps the live survivor
-        # g5 active; post-switch prune propagates g5 as a tombstone via
-        # watch_ctdb_peers while gen5 still drains. Both shapes are
-        # asserted exactly -- any renumbering fails either branch.
-        if nc[4] == g5:
-            assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", g5, f"# {g6}", g7], nc
+        # active; post-switch prune propagates the survivor as a
+        # tombstone via watch_ctdb_peers while it still drains. Both
+        # shapes are asserted exactly -- any renumbering fails either
+        # branch.
+        if nc[slot] == surv:
+            assert nc == ["# " + t for t in tombs] + [surv, "# " + fail, retry], nc
             overlap += 1
         else:
-            assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", f"# {g5}", f"# {g6}", g7], nc
+            assert nc == ["# " + t for t in tombs] + ["# " + surv, "# " + fail, retry], nc
             pruned += 1
 assert overlap >= 1, "no retry overlap snapshot captured both generations; sampler missed the window"
-print(f"gen7 retry PNN agreement OK in {overlap} overlap snapshot(s) + {pruned} post-prune snapshot(s): gen5 slot 4, gen6 tombstone in the middle")
+print(f"retry PNN agreement OK in {overlap} overlap snapshot(s) + {pruned} post-prune snapshot(s): survivor slot {slot}, fail tombstone in the middle")
 PY
 log "waiting for gen7 CTDB generation to converge to healthy single-node"
 wait_new_ctdb_healthy "${gen7_samba_c}" "${GEN7_SAMBA_IP}"
-readback_auth "${gen7_samba_c}" "${gen3_ldap_c}" gen7retry
+readback_auth "${gen7_samba_c}" "${_A_LDAP_C}" gen7retry
 _gen7_peers="$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null || true)"
-[[ "${_gen7_peers}" == "# ${old_samba_ip}
-# ${new_samba_ip}
-# ${GEN3_SAMBA_IP}
-# ${RETRY4_SAMBA_IP}
-# ${RETRY5_SAMBA_IP}
-# ${GEN6_SAMBA_IP}
-${GEN7_SAMBA_IP}" ]] \
-    || die "CTDB peers file lost the retry order (want '# gen1'..'# gen6', gen7; got [${_gen7_peers}])"
+[[ "${_gen7_peers}" == "${_A_FINAL_PEERS}" ]] \
+    || die "CTDB peers file lost the retry order (got [${_gen7_peers}])"
 NFT_TABLE7="$("${NFT_BIN}" list table inet dxp4800_entry 2>&1)" \
     || die "nft table inet dxp4800_entry missing after retry switch"
 grep -Eq "dnat( ip6?)? to ${GEN7_SAMBA_IP}:" <<<"${NFT_TABLE7}" \
     || die "nft production table lacks DNAT to gen7 IP ${GEN7_SAMBA_IP}"
-for _ip in "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}"; do
+# shellcheck disable=SC2086 # intentional word-split of the prep-built retired-IP list
+for _ip in ${_A_RETIRED}; do
     if grep -Eq "dnat( ip6?)? to ${_ip}:" <<<"${NFT_TABLE7}"; then
         die "nft production table still targets retired Samba IP ${_ip}"
     fi
 done
 log "Cell A OK: joined gen6 failed post-join and rolled back; different-IP retry gen7 agrees on every PNN, SMB login/write/read"
+}
+cell_C() {
 phase cellC-start
 # ---- Cell C: same-IP retry after a joined failure ------------------------
 # The retry newcomer carries the failed generation's own IP. Its nodes
@@ -2535,14 +2873,22 @@ phase cellC-start
 # revival the container dies at the self-check and the retry can never
 # boot (this cell fails on unfixed code: fail-before is proven locally
 # and re-proven here on the real path).
-python3 - "${WORK}/user/site.yaml" "${GEN7_SAMBA_IMAGE}" "${GEN8_SAMBA_IMAGE}" <<'PY'
+# Live survivor readback (mode-free): in the deep chain this is the gen7
+# generation (cell A's retry), in a single-cell run it is gen2.
+_C_SURV_UNIT="$(active_unit samba || true)"
+_C_SURV_C="$(cat "${WORK}/active/${_C_SURV_UNIT}")"
+_C_SURV_IP="$(container_ip "${_C_SURV_C}")"
+_C_LDAP_C="$(cat "${WORK}/active/$(active_unit ldap || true)")"
+[[ -n "${_C_SURV_UNIT}" && -n "${_C_SURV_C}" && -n "${_C_SURV_IP}" && -n "${_C_LDAP_C}" ]] \
+    || die "Cell C: no live samba/ldap survivor (unit=[${_C_SURV_UNIT}] samba=[${_C_SURV_C}] ldap=[${_C_LDAP_C}])"
+python3 - "${WORK}/user/site.yaml" "${_C_SURV_IMAGE}" "${GEN8_SAMBA_IMAGE}" <<'PY'
 import sys
 path = sys.argv[1]
 s = open(path).read()
-assert s.count(sys.argv[2]) == 1, "expected exactly one gen7 samba image in site.yaml"
+assert s.count(sys.argv[2]) == 1, "expected exactly one survivor samba image in site.yaml"
 open(path, "w").write(s.replace(sys.argv[2], sys.argv[3]))
 PY
-smbd_kill_after_join cellC "${gen7_samba_c}" "${GEN7_SAMBA_IP}" "${GEN8_SAMBA_IP}"
+smbd_kill_after_join cellC "${_C_SURV_C}" "${_C_SURV_IP}" "${GEN8_SAMBA_IP}"
 log "converge gen8fail (joined gen8 loses smbd post-join, then rolls back)"
 if run_converge gen8fail; then
     smbd_killer_stop cellC
@@ -2551,26 +2897,20 @@ fi
 smbd_killer_stop cellC
 [[ -f "${WORK}/state/last-converge-degraded.json" ]] \
     || die "joined-failure switch did not end degraded"
-[[ "$(active_unit samba || true)" == "${gen7_samba_unit}" ]] \
-    || die "post-join-failure rollback did not keep the gen7 survivor active (got $(active_unit samba || true))"
-[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "# ${old_samba_ip}
-# ${new_samba_ip}
-# ${GEN3_SAMBA_IP}
-# ${RETRY4_SAMBA_IP}
-# ${RETRY5_SAMBA_IP}
-# ${GEN6_SAMBA_IP}
-${GEN7_SAMBA_IP}
-# ${GEN8_SAMBA_IP}" ]] \
-    || die "post-join-failure rollback did not tombstone the joined gen8 newcomer in place"
-log "post-join-failure rollback OK: survivor gen7 healthy, peers carry '# gen8' in place"
+[[ "$(active_unit samba || true)" == "${_C_SURV_UNIT}" ]] \
+    || die "post-join-failure rollback did not keep the survivor active (want ${_C_SURV_UNIT}, got $(active_unit samba || true))"
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${_C_FAIL_PEERS}" ]] \
+    || die "post-join-failure rollback did not tombstone the joined fail newcomer in place (peers: [$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)])"
+log "post-join-failure rollback OK: survivor healthy, peers carry the fail tombstone in place"
 # Join proof from the deterministic killer capture: the newcomer's own
 # status showed both generations healthy, its nodes file kept the exact
 # order with gen8 appended plain, and both sides agreed on gen7's slot.
-python3 - "${WORK}/killer-cellC.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${GEN8_SAMBA_IP}" <<'PY' \
-    || die "Cell C join proof failed (gen8 never demonstrably joined)"
+python3 - "${WORK}/killer-cellC.log" "${_C_SURV_IP}" "${GEN8_SAMBA_IP}" "${_C_SLOT}" "${_C_TOMBS_PRE}" <<'PY' \
+    || die "Cell C join proof failed (fail newcomer never demonstrably joined)"
 import re, sys
-_, g1, g2, g3, g4, g5, g6, g7, g8 = sys.argv[1:10]
-log_path = sys.argv[1]
+log_path, surv, newc, slot, tombs = sys.argv[1:6]
+slot = int(slot)
+tombs = tombs.split()
 text = open(log_path).read()
 assert "join observed" in text, "killer never observed the newcomer join"
 m_new_st = re.search(r"--- newcomer \S+ ctdb status:\n(.*?)\n--- newcomer \S+ nodes:", text, re.S)
@@ -2579,18 +2919,18 @@ m_surv_nodes = re.search(r"--- survivor \S+ nodes:\n(.*?)\n--- killing", text, r
 assert m_new_st and m_new_nodes and m_surv_nodes, "killer log lacks the join capture sections"
 new_st, new_nodes = m_new_st.group(1), [l.strip() for l in m_new_nodes.group(1).splitlines() if l.strip()]
 surv_nodes = [l.strip() for l in m_surv_nodes.group(1).splitlines() if l.strip()]
-assert g7 in new_st and g8 in new_st, "newcomer status did not show both generations"
+assert surv in new_st and newc in new_st, "newcomer status did not show both generations"
 assert not re.search(r"DISCONNECTED|UNHEALTHY|INCONSISTENT|SPLITBRAIN|INACTIVE|BANNED|STOPPED", new_st), \
     "newcomer status showed an unhealthy flag at kill time"
 n_ips = [l.lstrip("# ") for l in new_nodes]
 s_ips = [l.lstrip("# ") for l in surv_nodes]
-assert g7 in s_ips and g7 in n_ips, (surv_nodes, new_nodes)
-s_idx, n_idx = s_ips.index(g7), n_ips.index(g7)
-assert s_idx == n_idx == 6, (s_idx, n_idx, surv_nodes, new_nodes)
-assert new_nodes == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", f"# {g5}", f"# {g6}", g7, g8], new_nodes
-print("Cell C join proof OK: killer-captured newcomer status showed both generations healthy, gen7 slot 6 on both sides, gen8 appended plain")
+assert surv in s_ips and surv in n_ips, (surv_nodes, new_nodes)
+s_idx, n_idx = s_ips.index(surv), n_ips.index(surv)
+assert s_idx == n_idx == slot, (s_idx, n_idx, surv_nodes, new_nodes)
+assert new_nodes == ["# " + t for t in tombs] + [surv, newc], new_nodes
+print(f"Cell C join proof OK: killer-captured newcomer status showed both generations healthy, survivor slot {slot} on both sides, fail newcomer appended plain")
 PY
-readback_auth "${gen7_samba_c}" "${gen3_ldap_c}" cellCafterabort
+readback_auth "${_C_SURV_C}" "${_C_LDAP_C}" cellCafterabort
 log "Cell C failure half OK: joined gen8 failed post-join, rolled back, gen7 still serves"
 # ---- Cell C retry: the SAME IP (self-tombstone revival) ------------------
 log "converge gen8retry (same-IP retry of the tombstoned gen8; site image unchanged)"
@@ -2634,23 +2974,25 @@ GEN8_SAMBA_IP_LIVE="$(container_ip "${gen8_samba_c}")"
     || die "actual gen8 Samba IP ${GEN8_SAMBA_IP_LIVE} differs from collision-checked prediction ${GEN8_SAMBA_IP}"
 # Revival proof: the retry newcomer derives its own slot ACTIVE (not
 # "# gen8") at the same position while agreeing with the survivor.
-python3 - "${WORK}/pnn-overlap-f6.log" "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}" "${GEN8_SAMBA_IP}" "${gen8_samba_c}" <<'PY' \
+python3 - "${WORK}/pnn-overlap-f6.log" "${_C_SURV_IP}" "${GEN8_SAMBA_IP}" "${_C_SLOT}" "${_C_TOMBS_PRE}" "${gen8_samba_c}" <<'PY' \
     || die "Cell C revival agreement proof failed"
 import sys
-_, g1, g2, g3, g4, g5, g6, g7, g8, cname = sys.argv[1:11]
-log_path = sys.argv[1]
+log_path, surv, retry, slot, tombs, cname = sys.argv[1:7]
+slot = int(slot)
+tombs = tombs.split()
+own = slot + 1
 samples = open(log_path).read().split("=== sample ")
 overlap = 0
 pruned = 0
 # Only the retry newcomer's own container proves its revival: the
 # sampler labels every running generation as a newcomer, and the live
-# survivor gen7's file legitimately carries the failed gen8 as a
-# tombstone after the failure-half rollback ([.. g7, #g8]) -- asserting
+# survivor's file legitimately carries the failed retry as a
+# tombstone after the failure-half rollback -- asserting
 # on that file as if it were the newcomer's is a harness bug, not a
 # product bug (it failed CI this way once). Filter by container name.
 want_hdr = f"--- newcomer {cname} nodes:"
 for blk in samples:
-    if g8 not in blk or g7 not in blk:
+    if retry not in blk or surv not in blk:
         continue
     newcomers = []
     cur, buf = None, []
@@ -2666,56 +3008,51 @@ for blk in samples:
                 cur, buf = None, []
         elif cur is not None:
             buf.append(ln)
-    g8secs = [nc for nc in newcomers if g8 in [l.lstrip("# ") for l in nc]]
-    for nc in g8secs:
+    retrysecs = [nc for nc in newcomers if retry in [l.lstrip("# ") for l in nc]]
+    for nc in retrysecs:
         n_ips = [l.lstrip("# ") for l in nc]
-        if g7 not in n_ips:
+        if surv not in n_ips:
             continue
         # Own slot distinguishes the pre-revival transient from
-        # renumbering: a `# gen8` own slot is the not-yet-revived
+        # renumbering: a tombstoned own slot is the not-yet-revived
         # startup state (skip without counting -- a genuinely broken
         # revival kills the container, so no overlap sample ever
         # appears and the proof below still fails loudly), while any
         # other non-plain shape is a renumbering bug and fails here.
-        assert len(nc) > 7, (nc,)
-        if nc[7] == f"# {g8}":
+        assert len(nc) > own, (nc,)
+        if nc[own] == f"# {retry}":
             continue
-        assert nc[7] == g8, (nc,)
-        assert n_ips.index(g7) == 6, (n_ips, nc)
+        assert nc[own] == retry, (nc,)
+        assert n_ips.index(surv) == slot, (n_ips, nc)
         # The retried generation's own slot is revived in place: plain
-        # gen8 at the tombstone position, never hoisted, never duplicated.
-        # Era split (race-free): while the switch overlaps, g7 is the
-        # live survivor (active in the newcomer's view); after the
+        # retry IP at the tombstone position, never hoisted, never duplicated.
+        # Era split (race-free): while the switch overlaps, the survivor is
+        # live (active in the newcomer's view); after the
         # post-switch prune propagates via watch_ctdb_peers, the same
-        # file carries g7 as a tombstone. Both shapes are asserted
+        # file carries the survivor as a tombstone. Both shapes are asserted
         # exactly -- any renumbering fails either branch.
-        if nc[6] == g7:
-            assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", f"# {g5}", f"# {g6}", g7, g8], nc
+        if nc[slot] == surv:
+            assert nc == ["# " + t for t in tombs] + [surv, retry], nc
             overlap += 1
         else:
-            assert nc == [f"# {g1}", f"# {g2}", f"# {g3}", f"# {g4}", f"# {g5}", f"# {g6}", f"# {g7}", g8], nc
+            assert nc == ["# " + t for t in tombs] + ["# " + surv, retry], nc
             pruned += 1
-assert overlap >= 1, "no retry overlap snapshot captured the revived gen8 nodes; sampler missed the window"
-print(f"Cell C revival proof OK in {overlap} overlap snapshot(s) + {pruned} post-prune snapshot(s): own slot active in place, gen7 slot 6")
+assert overlap >= 1, "no retry overlap snapshot captured the revived nodes; sampler missed the window"
+print(f"Cell C revival proof OK in {overlap} overlap snapshot(s) + {pruned} post-prune snapshot(s): own slot active in place, survivor slot {slot}")
 PY
 log "waiting for gen8 CTDB generation to converge to healthy single-node"
 wait_new_ctdb_healthy "${gen8_samba_c}" "${GEN8_SAMBA_IP}"
-readback_auth "${gen8_samba_c}" "${gen3_ldap_c}" gen8retry
+readback_auth "${gen8_samba_c}" "${_C_LDAP_C}" gen8retry
 _gen8_peers="$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null || true)"
-[[ "${_gen8_peers}" == "# ${old_samba_ip}
-# ${new_samba_ip}
-# ${GEN3_SAMBA_IP}
-# ${RETRY4_SAMBA_IP}
-# ${RETRY5_SAMBA_IP}
-# ${GEN6_SAMBA_IP}
-# ${GEN7_SAMBA_IP}
-${GEN8_SAMBA_IP}" ]] \
-    || die "CTDB peers file lost the retry order (want '# gen1'..'# gen7', gen8; got [${_gen8_peers}])"
+[[ "${_gen8_peers}" == "${_C_FINAL_PEERS}" ]] \
+    || die "CTDB peers file lost the retry order (got [${_gen8_peers}])"
 NFT_TABLE8="$("${NFT_BIN}" list table inet dxp4800_entry 2>&1)" \
     || die "nft table inet dxp4800_entry missing after same-IP retry switch"
 grep -Eq "dnat( ip6?)? to ${GEN8_SAMBA_IP}:" <<<"${NFT_TABLE8}" \
     || die "nft production table lacks DNAT to gen8 IP ${GEN8_SAMBA_IP}"
 log "Cell C OK: same-IP retry gen8 revived its own slot in place, PNN agreement + SMB login/write/read"
+}
+cell_B1() {
 phase cellB1-start
 # ---- Cell B1: fence the current generation, restart the same IP ---------
 # A real lock-loss fence: killing ctdbd makes the fence monitor fire
@@ -2723,22 +3060,34 @@ phase cellB1-start
 # The restart must then clear the flag loudly (healthy-cluster readback)
 # and serve again. Old code dies at the flag with no way back, so this
 # cell fails on unfixed code.
-_B1_STARTED_BEFORE="$("${REAL_PODMAN}" inspect -f '{{.State.StartedAt}}' "${gen8_samba_c}" 2>/dev/null || true)"
+# Live survivor readback (mode-free): fences whichever generation is
+# active (post-retry in the deep chain, gen2 in a single-cell run).
+# Everything below derives from the live active unit, so no prep is
+# needed for this cell.
+_B1_UNIT="$(active_unit samba || true)"
+_B1_C="$(cat "${WORK}/active/${_B1_UNIT}")"
+_B1_IP="$(container_ip "${_B1_C}")"
+_B1_INST="$(_samba_instance_of "${_B1_UNIT}")"
+_B1_LDAP_C="$(cat "${WORK}/active/$(active_unit ldap || true)")"
+_B1_PEERS_BEFORE="$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null || true)"
+[[ -n "${_B1_UNIT}" && -n "${_B1_C}" && -n "${_B1_IP}" && -n "${_B1_LDAP_C}" ]] \
+    || die "Cell B1: no live samba/ldap survivor (unit=[${_B1_UNIT}] samba=[${_B1_C}] ldap=[${_B1_LDAP_C}])"
+_B1_GENDIR="/mnt/tank/appdata/samba/ctdb/nodes/${_B1_IP}"
+_B1_FLAG="${_B1_GENDIR}/fenced"
+_B1_STARTED_BEFORE="$("${REAL_PODMAN}" inspect -f '{{.State.StartedAt}}' "${_B1_C}" 2>/dev/null || true)"
 # Pre-kill diagnostics: the fence verdict depends on the monitor being
 # alive and armed, so record its state before injecting lock loss.
-_B1_GENDIR="/mnt/tank/appdata/samba/ctdb/nodes/${GEN8_SAMBA_IP}"
-_B1_FLAG="${_B1_GENDIR}/fenced"
 log "B1 pre-kill: marker=[$(cat /mnt/tank/appdata/samba/ctdb/switch_active 2>/dev/null || echo ABSENT)]"
 log "B1 pre-kill: fence-pidfile=[$(cat "${_B1_GENDIR}/ctdb-fence.pid" 2>/dev/null || echo MISSING)]"
-"${REAL_PODMAN}" exec "${gen8_samba_c}" sh -c 'ps -o pid,stat,comm | grep -E "ctdbd|fence|smbd|COMMAND" | head -20' \
+"${REAL_PODMAN}" exec "${_B1_C}" sh -c 'ps -o pid,stat,comm | grep -E "ctdbd|fence|smbd|COMMAND" | head -20' \
     || log "B1 pre-kill: container ps unavailable"
-"${REAL_PODMAN}" exec "${gen8_samba_c}" pkill -9 ctdbd \
-    || die "could not inject lock loss into the gen8 survivor"
+"${REAL_PODMAN}" exec "${_B1_C}" pkill -9 ctdbd \
+    || die "could not inject lock loss into the survivor"
 # Post-kill death proof: ctdbd must be GONE, not a zombie (a zombie keeps
 # pgrep matching and would blind the pgrep-gone path; record STAT).
 _B1_DEAD=0
 for _try in $(seq 1 10); do
-    _B1_PS="$("${REAL_PODMAN}" exec "${gen8_samba_c}" ps -o pid,stat,comm 2>/dev/null | grep -w ctdbd || true)"
+    _B1_PS="$("${REAL_PODMAN}" exec "${_B1_C}" ps -o pid,stat,comm 2>/dev/null | grep -w ctdbd || true)"
     if [[ -z "${_B1_PS}" ]]; then _B1_DEAD=1; break; fi
     log "B1 post-kill: ctdbd still listed: ${_B1_PS}"
     sleep 1
@@ -2752,7 +3101,7 @@ for _try in $(seq 1 90); do
     fi
     if (( _try % 15 == 0 )); then
         log "B1 waiting ${_try}s: marker=[$(cat /mnt/tank/appdata/samba/ctdb/switch_active 2>/dev/null || echo ABSENT)]"
-        "${REAL_PODMAN}" exec "${gen8_samba_c}" sh -c 'pgrep -x ctdbd >/dev/null && echo "pgrep: ctdbd present" || echo "pgrep: ctdbd gone"; timeout -k 5 10 ctdb status >/dev/null 2>&1 && echo "status: ok" || echo "status: FAILED"' \
+        "${REAL_PODMAN}" exec "${_B1_C}" sh -c 'pgrep -x ctdbd >/dev/null && echo "pgrep: ctdbd present" || echo "pgrep: ctdbd gone"; timeout -k 5 10 ctdb status >/dev/null 2>&1 && echo "status: ok" || echo "status: FAILED"' \
             || log "B1 waiting ${_try}s: container exec unavailable"
     fi
     sleep 1
@@ -2761,9 +3110,9 @@ if [[ "${_B1_FIRED}" != "1" ]]; then
     log "--- B1 fence-miss diagnostics ---"
     log "B1 marker=[$(cat /mnt/tank/appdata/samba/ctdb/switch_active 2>/dev/null || echo ABSENT)]"
     log "B1 gendir listing: [$(ls -la "${_B1_GENDIR}" 2>&1 || echo UNREADABLE)]"
-    "${REAL_PODMAN}" exec "${gen8_samba_c}" sh -c 'ps -o pid,stat,comm | head -30' \
+    "${REAL_PODMAN}" exec "${_B1_C}" sh -c 'ps -o pid,stat,comm | head -30' \
         || log "B1 container ps unavailable (container may have exited without fencing)"
-    "${REAL_PODMAN}" logs --tail 40 "${gen8_samba_c}" 2>&1 | tail -40 || true
+    "${REAL_PODMAN}" logs --tail 40 "${_B1_C}" 2>&1 | tail -40 || true
     die "fence never fired after ctdbd kill (no flag and no audit copy)"
 fi
 # The flag lands ~1s after the kill (supervisor hook) but the fenced
@@ -2772,27 +3121,27 @@ fi
 # Poll for the stop with a grace period instead.
 _B1_STOPPED=0
 for _try in $(seq 1 60); do
-    if [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${gen8_samba_c}" 2>/dev/null || true)" == "false" ]]; then
+    if [[ "$("${REAL_PODMAN}" inspect -f '{{.State.Running}}' "${_B1_C}" 2>/dev/null || true)" == "false" ]]; then
         _B1_STOPPED=1
         break
     fi
     sleep 1
 done
 [[ "${_B1_STOPPED}" == "1" ]] \
-    || die "fenced gen8 container is still running 60s after the flag (fence did not stop the generation)"
+    || die "fenced container is still running 60s after the flag (fence did not stop the generation)"
 # NOTE: the E2E systemctl is a shim (stop/start are real, restart is a
 # no-op, is-active is rc-only): restart the unit as stop+start and poll
 # the active-file the shim maintains.
-"${DXP4800_SYSTEMCTL_BIN}" stop "dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" \
+"${DXP4800_SYSTEMCTL_BIN}" stop "dxp4800-app-samba-${_B1_INST}.service" \
     || log "B1 stop returned non-zero (dead-container stop races are expected; ensuring state below)"
-"${REAL_PODMAN}" rm -f "${gen8_samba_c}" >/dev/null 2>&1 || true
-rm -f "${WORK}/active/dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service"
-[[ ! -f "${WORK}/active/dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" ]] \
+"${REAL_PODMAN}" rm -f "${_B1_C}" >/dev/null 2>&1 || true
+rm -f "${WORK}/active/dxp4800-app-samba-${_B1_INST}.service"
+[[ ! -f "${WORK}/active/dxp4800-app-samba-${_B1_INST}.service" ]] \
     || die "B1 stop left the active unit file behind"
-"${DXP4800_SYSTEMCTL_BIN}" start "dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" \
-    || die "same-IP start of the fenced gen8 unit failed"
+"${DXP4800_SYSTEMCTL_BIN}" start "dxp4800-app-samba-${_B1_INST}.service" \
+    || die "same-IP start of the fenced unit failed"
 for _try in $(seq 1 120); do
-    if "${DXP4800_SYSTEMCTL_BIN}" is-active "dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" >/dev/null 2>&1 \
+    if "${DXP4800_SYSTEMCTL_BIN}" is-active "dxp4800-app-samba-${_B1_INST}.service" >/dev/null 2>&1 \
         && [[ -n "$(ls "${_B1_FLAG}".cleared.* 2>/dev/null || true)" ]]; then
         break
     fi
@@ -2800,35 +3149,37 @@ for _try in $(seq 1 120); do
 done
 if [[ -z "$(ls "${_B1_FLAG}".cleared.* 2>/dev/null || true)" ]]; then
     log "--- B1 restart-miss diagnostics ---"
-    log "B1 flag present=[$(test -e "${_B1_FLAG}" && echo yes || echo no)] is-active-rc=[ $("${DXP4800_SYSTEMCTL_BIN}" is-active "dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" >/dev/null 2>&1; echo $?) ]"
-    log "B1 container state=[$( "${REAL_PODMAN}" inspect -f '{{.State.Status}} {{.State.ExitCode}}' "${gen8_samba_c}" 2>&1 || echo INSPECT-FAILED)]"
+    log "B1 flag present=[$(test -e "${_B1_FLAG}" && echo yes || echo no)] is-active-rc=[ $("${DXP4800_SYSTEMCTL_BIN}" is-active "dxp4800-app-samba-${_B1_INST}.service" >/dev/null 2>&1; echo $?) ]"
+    log "B1 container state=[$( "${REAL_PODMAN}" inspect -f '{{.State.Status}} {{.State.ExitCode}}' "${_B1_C}" 2>&1 || echo INSPECT-FAILED)]"
     log "B1 marker=[$(cat /mnt/tank/appdata/samba/ctdb/switch_active 2>/dev/null || echo ABSENT)]"
-    log "--- restarted ${gen8_samba_c} log tail (gate/startup forensics) ---"
-    "${REAL_PODMAN}" logs --tail 60 "${gen8_samba_c}" 2>&1 | tail -60 || true
+    log "--- restarted ${_B1_C} log tail (gate/startup forensics) ---"
+    "${REAL_PODMAN}" logs --tail 60 "${_B1_C}" 2>&1 | tail -60 || true
     log "--- fenced-incarnation saved log tail (supervisor hook forensics) ---"
-    tail -30 "${WORK}/container-logs/dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service.log" 2>&1 || true
+    tail -30 "${WORK}/container-logs/dxp4800-app-samba-${_B1_INST}.service.log" 2>&1 || true
     die "fence flag was not cleared loudly on same-IP restart (no audit copy)"
 fi
 [[ ! -e "${_B1_FLAG}" ]] || die "fence flag still present after the healthy-cluster clear"
-"${DXP4800_SYSTEMCTL_BIN}" is-active "dxp4800-app-samba-${GEN8_SAMBA_INSTANCE}.service" >/dev/null 2>&1 \
-    || die "fenced-then-restarted gen8 unit is not active"
-_B1_STARTED_AFTER="$("${REAL_PODMAN}" inspect -f '{{.State.StartedAt}}' "${gen8_samba_c}" 2>/dev/null || true)"
+"${DXP4800_SYSTEMCTL_BIN}" is-active "dxp4800-app-samba-${_B1_INST}.service" >/dev/null 2>&1 \
+    || die "fenced-then-restarted unit is not active"
+_B1_STARTED_AFTER="$("${REAL_PODMAN}" inspect -f '{{.State.StartedAt}}' "${_B1_C}" 2>/dev/null || true)"
 [[ -n "${_B1_STARTED_AFTER}" && "${_B1_STARTED_AFTER}" != "${_B1_STARTED_BEFORE}" ]] \
-    || die "gen8 container never cycled through the fence exit (StartedAt [${_B1_STARTED_BEFORE}] -> [${_B1_STARTED_AFTER}])"
+    || die "restarted container never cycled through the fence exit (StartedAt [${_B1_STARTED_BEFORE}] -> [${_B1_STARTED_AFTER}])"
 # The shim reuses the quadlet ContainerName, so the restarted container
-# keeps the gen8 name.
-_B1_RESTART_LOG="$("${REAL_PODMAN}" logs "${gen8_samba_c}" 2>&1 || true)"
+# keeps the container name.
+_B1_RESTART_LOG="$("${REAL_PODMAN}" logs "${_B1_C}" 2>&1 || true)"
 grep -q "fence flag cleared after fully-healthy cluster readback" <<<"${_B1_RESTART_LOG}" \
     || die "healthy-cluster fence clear was not loud in the restarted container log"
-[[ "$(container_ip "${gen8_samba_c}")" == "${GEN8_SAMBA_IP}" ]] \
-    || die "restarted container IP differs from the fenced gen8 IP"
-wait_new_ctdb_healthy "${gen8_samba_c}" "${GEN8_SAMBA_IP}"
-readback_auth "${gen8_samba_c}" "${gen3_ldap_c}" cellB1restart
-[[ "$(active_unit samba || true)" == "${gen8_samba_unit}" ]] \
+[[ "$(container_ip "${_B1_C}")" == "${_B1_IP}" ]] \
+    || die "restarted container IP differs from the fenced IP"
+wait_new_ctdb_healthy "${_B1_C}" "${_B1_IP}"
+readback_auth "${_B1_C}" "${_B1_LDAP_C}" cellB1restart
+[[ "$(active_unit samba || true)" == "${_B1_UNIT}" ]] \
     || die "B1 restart changed the active unit (no switch should have happened)"
-[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${_gen8_peers}" ]] \
+[[ "$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null)" == "${_B1_PEERS_BEFORE}" ]] \
     || die "B1 restart changed the peers file"
-log "Cell B1 OK: fenced gen8 restarted on the same IP, flag cleared loudly with audit, SMB login/write/read"
+log "Cell B1 OK: fenced generation restarted on the same IP, flag cleared loudly with audit, SMB login/write/read"
+}
+cell_B2() {
 phase cellB2-start
 # ---- Cell B2: flag + unhealthy refuses loudly (real ctdbd, no stubs) ----
 # A scratch container runs a REAL ctdbd whose only peer is unroutable, so
@@ -2993,12 +3344,6 @@ self="$1"
 old_pids="$(pgrep -x ctdbd 2>/dev/null || true; pgrep -x ctdb-eventd 2>/dev/null || true; pgrep -x ctdb-recoverd 2>/dev/null || true; pgrep -f 'ctdb_mutex_fcntl_helper /tmp/b2/cluster\.lock' 2>/dev/null || true)"
 [ -n "${old_pids}" ] || { echo "no ctdbd was running for the negative phase"; exit 1; }
 echo "B2 re-setup: old family PIDs [${old_pids}]"
-kill_family() {
-    pkill -"${1}" -x ctdbd 2>/dev/null || true
-    pkill -"${1}" -x ctdb-eventd 2>/dev/null || true
-    pkill -"${1}" -x ctdb-recoverd 2>/dev/null || true
-    pkill -"${1}" -f 'ctdb_mutex_fcntl_helper /tmp/b2/cluster\.lock' 2>/dev/null || true
-}
 kill_family TERM
 echo "B2 re-setup: TERM sent, waiting for old PIDs to die or zombify"
 still=0
@@ -3076,6 +3421,8 @@ grep -q "fence flag cleared after fully-healthy cluster readback" <<<"${_B2_OUT2
     || die "cleared fence flag kept no audit copy"
 log "Cell B2 positive control OK: real healthy cluster clears loudly with audit"
 "${REAL_PODMAN}" rm -f "${_B2C}" >/dev/null 2>&1 || true
+}
+phase_d_prep() {
 # ---- tenth-review finding 4: fenced-old rollback, same-IP retry + flag
 # clear, drain-failure rollback (cells D1/D2/D3) ----
 # Gen8 serves here (rolled back in A, revived in C, restarted in B1; B2
@@ -3182,6 +3529,13 @@ done <"${WORK}/gen-f4-meta.env"
 log "F4 predicted: fail gen9=${GEN9_SAMBA_INSTANCE}@${GEN9_SAMBA_IP} same-IP gen10=${GEN10_SAMBA_INSTANCE}@${GEN10_SAMBA_IP} drainfail gen11=${GEN11_SAMBA_INSTANCE}@${GEN11_SAMBA_IP}"
 [[ "${GEN10_SAMBA_IP}" == "${GEN8_SAMBA_IP}" ]] || die "GEN10 must reuse the gen8 IP"
 [[ "${GEN10_SAMBA_INSTANCE}" != "${GEN8_SAMBA_INSTANCE}" ]] || die "GEN10 must be a new instance"
+# Shared D-cell contract (deep chain: gen8 is live here; single-cell runs
+# use prepD, which sets the same variables with the gen2 survivor).
+gen8_samba_unit="$(active_unit samba || true)"
+gen8_samba_c="$(cat "${WORK}/active/${gen8_samba_unit}")"
+_D1_GENDIR="/mnt/tank/appdata/samba/ctdb/nodes/${GEN8_SAMBA_IP}"
+_D1_FLAG="${_D1_GENDIR}/fenced"
+_D2_SWAP_FROM="${GEN9_SAMBA_IMAGE}"
 for _ip in "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMBA_IP}" "${RETRY5_SAMBA_IP}" "${GEN6_SAMBA_IP}" "${GEN7_SAMBA_IP}"; do
     for _new in "${GEN9_SAMBA_IP}" "${GEN11_SAMBA_IP}"; do
         [[ "${_new}" != "${_ip}" ]] || die "F4 IP collides with an earlier generation: ${_new}"
@@ -3189,6 +3543,48 @@ for _ip in "${old_samba_ip}" "${new_samba_ip}" "${GEN3_SAMBA_IP}" "${RETRY4_SAMB
 done
 kill "${_f6_sampler_pid}" 2>/dev/null || true
 wait "${_f6_sampler_pid}" 2>/dev/null || true
+}
+prepD() {
+# ---- shallow prep for single-cell D1/D23: survivor is gen2 ---------------
+log "predicting shallow D generations gen9fail/gen10sameip/gen11drain from the gen2 base"
+_P_SURV_UNIT="$(active_unit samba || true)"
+_P_SURV_C="${new_samba_c}"
+_P_SURV_IP="${new_samba_ip}"
+_P_SURV_IMAGE="$(_site_samba_image)"
+[[ -n "${_P_SURV_UNIT}" && -n "${_P_SURV_IMAGE}" ]] || die "prepD: no live samba survivor (unit=[${_P_SURV_UNIT}] image=[${_P_SURV_IMAGE}])"
+_shallow_survivor_check "${_P_SURV_IMAGE}" "${_P_SURV_UNIT}" "${_P_SURV_IP}" "prepD"
+GEN8_SAMBA_IMAGE="${_P_SURV_IMAGE}"
+GEN8_SAMBA_INSTANCE="$(_samba_instance_of "${_P_SURV_UNIT}")"
+GEN8_SAMBA_IP="${_P_SURV_IP}"
+gen8_samba_unit="${_P_SURV_UNIT}"
+gen8_samba_c="${_P_SURV_C}"
+gen3_ldap_c="${new_ldap_c}"
+_P_AVOID_IPS="${old_samba_ip} ${new_samba_ip}"
+_P_AVOID_INSTS="$(_samba_instance_of "${old_samba_unit}") $(_samba_instance_of "${_P_SURV_UNIT}")"
+_GEN9_MINTED="$(_mint_fresh_samba "dxp4800-converge-switch-retry9-samba" "${_P_AVOID_IPS}" "${_P_AVOID_INSTS}")" \
+    || die "prepD: GEN9 mint failed"
+read -r GEN9_SAMBA_IMAGE GEN9_SAMBA_INSTANCE GEN9_SAMBA_IP <<<"${_GEN9_MINTED}"
+_GEN11_MINTED="$(_mint_fresh_samba "dxp4800-converge-switch-retry11-samba" "${_P_AVOID_IPS} ${GEN9_SAMBA_IP}" "${_P_AVOID_INSTS} ${GEN9_SAMBA_INSTANCE}")" \
+    || die "prepD: GEN11 mint failed"
+read -r GEN11_SAMBA_IMAGE GEN11_SAMBA_INSTANCE GEN11_SAMBA_IP <<<"${_GEN11_MINTED}"
+_GEN10_MINTED="$(_mint_same_ip_samba "dxp4800-converge-switch-retry10-samba" "${GEN8_SAMBA_IP}" "${_P_AVOID_INSTS} ${GEN9_SAMBA_INSTANCE} ${GEN11_SAMBA_INSTANCE}")" \
+    || die "prepD: GEN10 mint failed"
+read -r GEN10_SAMBA_IMAGE GEN10_SAMBA_INSTANCE GEN10_SAMBA_IP <<<"${_GEN10_MINTED}"
+[[ -n "${GEN9_SAMBA_IMAGE:-}" && -n "${GEN9_SAMBA_IP:-}" ]] || die "prepD: GEN9 mint empty"
+[[ -n "${GEN11_SAMBA_IMAGE:-}" && -n "${GEN11_SAMBA_IP:-}" ]] || die "prepD: GEN11 mint empty"
+[[ -n "${GEN10_SAMBA_IMAGE:-}" && -n "${GEN10_SAMBA_INSTANCE:-}" ]] || die "prepD: GEN10 mint empty"
+log "shallow D predicted: fail gen9=${GEN9_SAMBA_INSTANCE}@${GEN9_SAMBA_IP} same-IP gen10=${GEN10_SAMBA_INSTANCE}@${GEN10_SAMBA_IP} drainfail gen11=${GEN11_SAMBA_INSTANCE}@${GEN11_SAMBA_IP}"
+[[ "${GEN10_SAMBA_IP}" == "${GEN8_SAMBA_IP}" ]] || die "GEN10 must reuse the survivor IP"
+[[ "${GEN10_SAMBA_INSTANCE}" != "${GEN8_SAMBA_INSTANCE}" ]] || die "GEN10 must be a new instance"
+for _new in "${GEN9_SAMBA_IP}" "${GEN11_SAMBA_IP}"; do
+    [[ "${_new}" != "${old_samba_ip}" && "${_new}" != "${new_samba_ip}" ]] \
+        || die "shallow D IP collides with the gen1/gen2 base: ${_new}"
+done
+_D1_GENDIR="/mnt/tank/appdata/samba/ctdb/nodes/${GEN8_SAMBA_IP}"
+_D1_FLAG="${_D1_GENDIR}/fenced"
+_D2_SWAP_FROM="${GEN8_SAMBA_IMAGE}"
+}
+cell_D1() {
 phase cellD1-start
 # ---- Cell D1: rollback to a FENCED old generation ----
 # Gen8 serves here. Fence it (kill ctdbd: the supervisor backstop writes
@@ -3197,11 +3593,6 @@ phase cellD1-start
 # startup gate clears the flag via a healthy-cluster readback and serves
 # again. Old code either never restarts into the flag or dies at it.
 # Audit-copy counter (SC2012: find, never ls, for the glob count).
-cleared_audit_count() { # $1 = fence-flag path; prints cleared.* copy count
-    find "$(dirname "$1")" -maxdepth 1 -name "$(basename "$1").cleared.*" 2>/dev/null | wc -l
-}
-_D1_GENDIR="/mnt/tank/appdata/samba/ctdb/nodes/${GEN8_SAMBA_IP}"
-_D1_FLAG="${_D1_GENDIR}/fenced"
 _D1_PEERS_BEFORE="$(cat /mnt/tank/appdata/samba/ctdb/peers 2>/dev/null || true)"
 _D1_CLEARED_BEFORE="$(cleared_audit_count "${_D1_FLAG}")"
 "${REAL_PODMAN}" exec "${gen8_samba_c}" pkill -9 ctdbd \
@@ -3256,6 +3647,8 @@ grep -q "fence flag cleared after fully-healthy cluster readback" <<<"$("${REAL_
     || log "D1 note: clear line not in last-50 log lines (audit copy + missing flag are the readback)"
 readback_auth "${gen8_samba_c}" "${gen3_ldap_c}" cellD1afterrollback
 log "Cell D1 OK: rollback restarted the fenced gen8, flag cleared loudly, gen8 serves"
+}
+cell_D2() {
 phase cellD2-start
 # ---- Cell D2: same-IP retry with a fence flag set (flag-clear combo) ----
 # Gen8 serves again after D1. Fence it once more, then switch a NEW
@@ -3287,11 +3680,11 @@ done
 # through systemctl itself before the newcomer starts, so the same-IP
 # retry reuses the fenced IP with a clean mapping.
 log "D2 gen8 fenced and stopped; retrying the same IP with a new instance"
-python3 - "${WORK}/user/site.yaml" "${GEN9_SAMBA_IMAGE}" "${GEN10_SAMBA_IMAGE}" <<'PY'
+python3 - "${WORK}/user/site.yaml" "${_D2_SWAP_FROM}" "${GEN10_SAMBA_IMAGE}" <<'PY'
 import sys
 path = sys.argv[1]
 s = open(path).read()
-assert s.count(sys.argv[2]) == 1, "expected exactly one gen9 samba image in site.yaml"
+assert s.count(sys.argv[2]) == 1, "expected exactly one swap-source samba image in site.yaml"
 open(path, "w").write(s.replace(sys.argv[2], sys.argv[3]))
 PY
 _D2_CLEARED_BEFORE="$(cleared_audit_count "${_D1_FLAG}")"
@@ -3328,6 +3721,8 @@ readback_auth "${gen10_samba_c}" "${gen3_ldap_c}" cellD2sameip
 [[ ! -e /mnt/tank/appdata/samba/ctdb/switch_active ]] \
     || die "D2 same-IP retry left the switch overlap marker behind (fencing stays suppressed)"
 log "Cell D2 OK: same-IP retry cleared the fence flag mid-switch and serves"
+}
+cell_D3() {
 phase cellD3-start
 # ---- Cell D3: drain-failure rollback (overrun abort) ----
 # Gen10 serves here. Plant ESTABLISHED sessions for gen10's IP in the
@@ -3372,5 +3767,23 @@ grep -q "drain grace 300s exceeded with overrun=abort" <<<"${_D3_DEGRADED}" \
 readback_auth "${gen10_samba_c}" "${gen3_ldap_c}" cellD3afterrollback
 log "Cell D3 OK: drain waited out 300s, overrun aborted, rollback kept gen10 serving"
 : >"${WORK}/conntrack" || die "D3 could not reset the conntrack fixture"
+}
+phase_done() {
 phase e2e-done
 log "ninth-review finding 6 + tenth-review finding 4 E2E OK: joined-failure rollback (A: different-IP retry, C: same-IP revival), fence restart clear (B1), real-daemon flag refusal (B2), fenced-old rollback (D1), same-IP retry + flag clear (D2), drain-overrun abort rollback (D3)"
+
+}
+
+# Dispatcher: `all` preserves the historical order bit-for-bit. Single
+# cells run their own prefix chain (each starts with harness_setup, so
+# no state crosses cell boundaries even within one runner).
+case "${CELL}" in
+    all) harness_setup; phase_gen1; phase_gen2; phase_gen3; phase_retry; phase_a_prep; cell_A; cell_C; cell_B1; cell_B2; phase_d_prep; cell_D1; cell_D2; cell_D3; phase_done ;;
+    base) harness_setup; phase_gen1; phase_gen2; phase_gen3; phase_retry; phase_done ;;
+    A) harness_setup; phase_gen1; phase_gen2; prepA; cell_A; phase_done ;;
+    C) harness_setup; phase_gen1; phase_gen2; prepC; cell_C; phase_done ;;
+    B1) harness_setup; phase_gen1; phase_gen2; cell_B1; phase_done ;;
+    B2) harness_setup; phase_gen1; phase_gen2; cell_B2; phase_done ;;
+    D1) harness_setup; phase_gen1; phase_gen2; prepD; cell_D1; phase_done ;;
+    D23) harness_setup; phase_gen1; phase_gen2; prepD; cell_D2; cell_D3; phase_done ;;
+esac

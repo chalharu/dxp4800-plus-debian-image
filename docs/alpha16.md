@@ -1104,7 +1104,16 @@ Key boundaries kept honest:
   SMB readbacks; cell B2 pins the unhealthy refusal with a real
   ctdbd (unroutable peer, really DISCONNECTED status) driving
   the verbatim shipped gate function, plus a healthy
-  single-node positive control in the same harness.
+  single-node positive control in the same harness. The startup
+  monitor arming bar is deliberately weaker than the flag-clear
+  bar: arming only needs ctdbd answering with a readable node
+  count and none of the degraded/partition flags, so the monitor
+  arms while a join is still merging (a joining peer legitimately
+  reads UNHEALTHY/RECOVERY) and fences on lock loss or a degraded
+  answer afterwards. Clearing a fence flag additionally requires
+  `Recovery mode:NORMAL`, `Size` equal to the live node count, and
+  this node itself OK, because retiring the flag mid-merge would
+  re-arm passdb writes before the cluster finished merging.
 - Finding 3 (blocked DNAT live/file agreement): rollback now
   re-applies the live table only when the converge touched it
   (`dnat_committed || entry_dirty`); pre-commit rollbacks stay
@@ -1114,7 +1123,13 @@ Key boundaries kept honest:
   stays loud for next-converge retry; an nft-removal failure is
   equally loud. The blocked entry therefore ends closed, or
   loud plus degraded with the next converge retrying the
-  closure — never a replay-resurrectable warm pair.
+  closure — never a replay-resurrectable warm pair. When the new
+  generation cannot be stopped, the rollback closes the old pair
+  files-only and names the live mismatch loudly instead of
+  re-applying the closed view live: with some new units still
+  running, the re-apply would steer live traffic onto the dead
+  old generation, so the restored view stays live and the next
+  converge reconciles it.
 - Finding 5 (CI speedup, updated): measured on the last green
   run 50714908532 (head 7c3cea, wall 30m31s; recomputable via
   `gh run view 50714908532 --json jobs`): lint 4m36s
@@ -1213,7 +1228,17 @@ Key boundaries kept honest:
   container must bundle — the sampler only iterates running
   containers, so each newcomer section set is a live writer,
   and one proving newcomer no longer carries a sample while
-  a co-sampled writer diverges. Number
+  a co-sampled writer diverges. Presence is fatal and absence
+  is tolerable: a merely unjoined sample (singleton Size,
+  RECOVERY in progress, missing captures) only skips its
+  sample, but an unexpected live node (an OK `pnn:` line for
+  an IP outside the pair, on any sampled status) or a
+  joined-shaped status (`Size:2` plus `Recovery mode:NORMAL`)
+  served with a diverging dbmap fails the whole run, as do
+  two distinct newcomer containers proving complete bundles
+  anywhere in the log (the bundle capturer writes one
+  newcomer per sample, so the writers never share a sample).
+  Number
   of nodes is not pinned to 2: ctdb retains dead generations
   in its known-nodes list, so a tombstoned switch reads
   nodes:3 with Size:2 — the extra line must carry no OK

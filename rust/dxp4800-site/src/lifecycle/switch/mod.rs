@@ -139,6 +139,25 @@ pub(crate) fn rollback_switch(
         ) {
             errors.push(me);
         }
+        // Thirteenth-review finding 5: no old unit was restarted in this
+        // cell, so the un-restarted set is the whole old generation. Close
+        // it files-only: replay then boots with an empty old table instead
+        // of reviving DNAT to dead old units. Live is deliberately left
+        // untouched here — it carries the restored old view while the
+        // still-running new generation is not owned by that view — and the
+        // mismatch is named loudly below so the next converge reconciles
+        // it. The unconditional live re-apply at the end of this function
+        // must not run in this cell: it would steer live traffic from the
+        // running new generation to the dead old generation.
+        let mut unrestarted = closed_apps.clone();
+        unrestarted.extend(old_specs.keys().cloned());
+        if let Err(ce) = close_generation_entries(old_gen, old_specs, &unrestarted, data) {
+            errors.push(format!("close old generation entries failed: {ce}"));
+        }
+        errors.push(
+            "LIVE MISMATCH: old generation stop failures left units un-restarted while the new generation may still be running; files closed for replay safety, live DNAT unreconciled, next converge must reconcile live"
+                .to_string(),
+        );
     } else {
         // Tombstone BEFORE restarting: a restarted survivor derives
         // /etc/ctdb/nodes from the shared peers file at container start.
@@ -298,10 +317,17 @@ pub(crate) fn rollback_switch(
     // re-apply closes the live blocked entries so replay cannot revive
     // them). Apps whose old restart failed keep a live DNAT to a dead
     // old, so they join the close set (eleventh-review finding 7).
-    let mut close_set = closed_apps.clone();
-    close_set.extend(restart_failed.iter().cloned());
-    if let Err(e) = close_and_apply_old_entries(old_gen, old_specs, &close_set, data) {
-        errors.push(format!("close old generation entries failed: {e}"));
+    // The stop_failed cell handled its files-only close above and must NOT
+    // reach the live re-apply: its live table carries the restored old view
+    // while some new units still run, and re-applying the closed old view
+    // live would steer traffic from the running new generation to dead old
+    // units (thirteenth-review finding 5).
+    if !stop_failed {
+        let mut close_set = closed_apps.clone();
+        close_set.extend(restart_failed.iter().cloned());
+        if let Err(e) = close_and_apply_old_entries(old_gen, old_specs, &close_set, data) {
+            errors.push(format!("close old generation entries failed: {e}"));
+        }
     }
     let _ = order;
 }

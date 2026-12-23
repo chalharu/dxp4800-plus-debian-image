@@ -718,4 +718,80 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    fn tombstone_test_plan(name: &str) -> AppPlan {
+        AppPlan {
+            name: name.to_string(),
+            contract: serde_json::json!({}),
+            params: Default::default(),
+            deps: vec![],
+            required_datasets: vec![],
+            service: true,
+            instance_id: "testinst".to_string(),
+            container: format!("c-{name}"),
+            unit: format!("u-{name}.service"),
+            drain: Default::default(),
+        }
+    }
+
+    #[test]
+    fn rollback_tombstone_skips_are_loud_not_silent() {
+        // Thirteenth-review finding 6: the pre-restart peer tombstone
+        // skips (no matching plan in the current config / no container
+        // IP recorded) must be loud errors, never silent continues.
+        // Drives the real rollback_switch with a plan-less restart and
+        // an IP-less restart and reads the loud messages back out of
+        // the error list. (Fail-before: the grep-only static check
+        // passed without ever executing this path.)
+        let dir =
+            std::env::temp_dir().join(format!("dxp4800-tombstone-loud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut errors: Vec<String> = Vec::new();
+        switch::rollback_switch(
+            "true",
+            "true",
+            &dir,
+            None,
+            None,
+            &[],
+            false,
+            false,
+            None,
+            &[
+                StoppedOld {
+                    name: "ghost".to_string(),
+                    unit: "u-ghost.service".to_string(),
+                    container: "c-ghost".to_string(),
+                    container_ip: Some("10.89.9.1".to_string()),
+                },
+                StoppedOld {
+                    name: "noip".to_string(),
+                    unit: "u-noip.service".to_string(),
+                    container: "c-noip".to_string(),
+                    container_ip: None,
+                },
+            ],
+            &["ghost".to_string(), "noip".to_string()],
+            &[tombstone_test_plan("noip")],
+            &serde_json::json!({"apps": []}),
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
+            &mut errors,
+        );
+        let joined = errors.join("\n");
+        assert!(
+            joined.contains(
+                "rollback pre-restart peer tombstone skipped for app ghost: no matching plan"
+            ),
+            "plan-less tombstone skip must be loud: {joined}"
+        );
+        assert!(
+            joined.contains(
+                "rollback pre-restart peer tombstone skipped for app noip: no container IP recorded"
+            ),
+            "IP-less tombstone skip must be loud: {joined}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

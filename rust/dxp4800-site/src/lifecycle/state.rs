@@ -381,6 +381,12 @@ pub fn start_enabled_apps(
         .map(|g| g.join("nftables/dxp4800-entry.nft"))
         .filter(|p| p.is_file());
     let mut failed: BTreeSet<String> = unresolved.clone();
+    // Thirteenth-review finding 5: the start-loop settle below and the
+    // old-down prune/solo/clear loop deliberately avoid failed.insert on
+    // some paths (cascade / already-failed). This set records only what
+    // the receipts must not claim: a steady "started and probed" receipt
+    // is a lie while post-switch settle is unverified for the app.
+    let mut settle_failed: BTreeSet<String> = BTreeSet::new();
     for (name, reasons) in &blocked {
         for r in reasons {
             eprintln!("site-converge: error: {r}");
@@ -400,6 +406,11 @@ pub fn start_enabled_apps(
     let mut keep_old_apps: BTreeSet<String> = BTreeSet::new();
     let mut started: Vec<(String, String)> = Vec::new();
     let mut old_restarts: Vec<StoppedOld> = Vec::new();
+    // Thirteenth-review finding 3: names whose old generation this converge
+    // stopped. The pre-newcomer-start recheck below consults this set —
+    // the start-of-converge snapshot alone cannot prove the old stayed
+    // down across the stop.
+    let mut stopped_this_converge: BTreeSet<String> = BTreeSet::new();
     type SwitchedOld = (String, String, String, Option<String>, Option<String>);
     let mut switched_old: Vec<SwitchedOld> = Vec::new();
     let mut switched_names: Vec<String> = Vec::new();
@@ -466,8 +477,15 @@ pub fn start_enabled_apps(
                            errors: &mut Vec<String>,
                            receipt: &mut serde_json::Map<String, Value>|
      -> Result<(), String> {
-        let specs =
-            effective_commit_specs(new_specs, old_specs, closed, committed_new, keep_old, false);
+        let specs = effective_commit_specs(
+            new_specs,
+            old_specs,
+            closed,
+            committed_new,
+            keep_old,
+            false,
+            data,
+        );
         let apps = commit_entry_specs(podman, data, new_gen, state_dir, &specs, false)?;
         if let Some(apps) = apps {
             let targets: Vec<Value> = specs
@@ -603,11 +621,40 @@ pub fn start_enabled_apps(
                             "lifecycle: app {name} post-switch settled with current generation (peers pruned, solo proven, marker cleared)"
                         ),
                     ),
+                    // Already settled (including non-ctdb plans, which have
+                    // nothing to settle): nothing to do, and crucially NOT
+                    // a settle failure — marking it would lie in the
+                    // receipt below about a pending settle that can never
+                    // complete.
                     Ok(false) => {}
                     Err(e) => {
                         errors.push(e);
+                        settle_failed.insert(name.clone());
                     }
                 }
+            } else if plan
+                .contract
+                .pointer("/entry/switch")
+                .and_then(Value::as_str)
+                == Some("ctdb")
+            {
+                // Thirteenth-review finding 5: a ctdb plan MUST have an
+                // entry spec (materialization builds one for every enabled
+                // contract with an entry section, and fails the whole
+                // converge loudly otherwise), so a missing spec here is a
+                // corrupt/desynced generation plan — skipping the settle
+                // silently would leave peers/solo/marker unverified
+                // forever. Name it loudly instead (the start loop still
+                // avoids failed.insert here to prevent a cascade into
+                // stopping healthy dependents; settle_failed keeps the
+                // receipt truthful and the readback re-arms the retry next
+                // converge). Non-ctdb plans without a spec (contracts with
+                // no entry section) have nothing to settle, so skipping
+                // them stays quiet and correct.
+                errors.push(format!(
+                    "app {name}: post-switch settle skipped: entry spec missing; peers/solo/marker unverified, next converge retries"
+                ));
+                settle_failed.insert(name.clone());
             }
             continue;
         }
@@ -657,6 +704,7 @@ pub fn start_enabled_apps(
                 container: old.container.clone(),
                 container_ip: old_ip,
             });
+            stopped_this_converge.insert(name.clone());
             push_switch_trace(
                 receipt,
                 name,
@@ -739,6 +787,40 @@ pub fn start_enabled_apps(
             .and_then(Value::as_str)
             == Some("ctdb")
         {
+            // Thirteenth-review finding 5 (same root cause as the
+            // prune-path empty-peers refusal): a ctdb newcomer MUST know
+            // its own IP. Starting it with a peers file that lists only
+            // the old generation would silently break the overlap PNN
+            // contract, so refuse loudly through the same rollback as a
+            // peers-write failure instead of writing a wrong peers file.
+            let Some(new_spec) = new_specs.get(name) else {
+                errors.push(format!(
+                    "app {name}: overlap peers refused: entry spec missing; refusing to start a newcomer without its own cluster address"
+                ));
+                failed.insert(name.clone());
+                rollback_switch(
+                    systemctl,
+                    podman,
+                    system_persist,
+                    old_gen,
+                    old_last_good.as_deref(),
+                    &started,
+                    production_committed,
+                    entry_dirty,
+                    rollback_old_nft.as_deref(),
+                    &old_restarts,
+                    &order,
+                    &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
+                    &mut errors,
+                );
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
+                return errors;
+            };
             let mut peers: Vec<String> = Vec::new();
             // Old generation first keeps its PNN (index 0); the new
             // generation is appended at PNN 1 for the overlap window.
@@ -747,9 +829,7 @@ pub fn start_enabled_apps(
             {
                 peers.push(ip);
             }
-            if let Some(spec) = new_specs.get(name) {
-                peers.push(spec.container_ip.clone());
-            }
+            peers.push(new_spec.container_ip.clone());
             if let Err(e) = write_ctdb_peers_file(plan, &peers) {
                 eprintln!("site-converge: error: {e}");
                 errors.push(e);
@@ -889,6 +969,34 @@ pub fn start_enabled_apps(
                 errors.push(e);
             }
             return errors;
+        }
+        if stopped_this_converge.contains(name) {
+            // Thirteenth-review finding 3: this converge stopped the old
+            // generation above. Re-verify it stayed down IMMEDIATELY
+            // before the newcomer starts: an old generation that came
+            // back in between would fork two writers. Refuse loudly
+            // (fail the app, degraded terminal) instead of starting
+            // alongside it. The window between this readback and the
+            // start below is one condition — the smallest possible.
+            let stopped = old_restarts.iter().find(|r| r.name == *name);
+            let still_down = stopped.is_some_and(|r| {
+                old_down_confirmed(
+                    systemctl,
+                    podman,
+                    &r.unit,
+                    &r.container,
+                    r.container_ip.as_deref().unwrap_or(""),
+                )
+            });
+            if !still_down {
+                let msg = format!(
+                    "app {name}: old generation returned after this converge stopped it; refusing to start a newcomer alongside a running old generation"
+                );
+                eprintln!("site-converge: error: {msg}");
+                errors.push(msg);
+                failed.insert(name.clone());
+                continue;
+            }
         }
         match run_systemctl_ok(systemctl, &["start", &plan.unit]) {
             Ok(()) => {}
@@ -1195,6 +1303,7 @@ pub fn start_enabled_apps(
             &committed_new,
             &keep_old_apps,
             true,
+            data,
         );
         match commit_entry_specs(podman, data, new_gen, state_dir, &final_specs, true) {
             Ok(committed_apps) => {
@@ -1387,6 +1496,22 @@ pub fn start_enabled_apps(
                 errors.push(format!("close old generation entries failed: {e}"));
             }
             let _ = before;
+            // Thirteenth-review finding 5: a settle that never achieved
+            // its outcome must not vanish from the receipt. The steady
+            // success loop below is unreachable on this path (the early
+            // return above), so without this the failed receipt would say
+            // nothing about an app that started and probed fine but whose
+            // peers/solo/marker state is unverified. Record the pending
+            // settle truthfully here; the settled readback re-arms the
+            // retry next converge.
+            for name in &settle_failed {
+                note_receipt(
+                    receipt,
+                    &format!(
+                        "lifecycle: app {name} started and probed; post-switch settle pending (peers/solo/marker unverified), next converge retries"
+                    ),
+                );
+            }
             errors.push(
                 "degraded terminal: switched healthy apps rolled back to old generation; blocked/closed apps have no DNAT entry"
                     .to_string(),
@@ -1597,10 +1722,39 @@ pub fn start_enabled_apps(
             .and_then(Value::as_str)
             == Some("ctdb")
         {
-            let mut peers: Vec<String> = Vec::new();
-            if let Some(spec) = new_specs.get(name) {
-                peers.push(spec.container_ip.clone());
-            }
+            let Some(spec) = new_specs.get(name) else {
+                // Thirteenth-review finding 5: a missing entry spec used to
+                // write an EMPTY peers file here and continue as success.
+                // Refuse loudly through the same rollback as a prune
+                // failure instead — an empty peers file is never a
+                // converged state.
+                errors.push(format!(
+                    "app {name}: post-switch peers prune refused: entry spec missing; refusing to write an empty peers file"
+                ));
+                rollback_switch(
+                    systemctl,
+                    podman,
+                    system_persist,
+                    old_gen,
+                    old_last_good.as_deref(),
+                    &started,
+                    production_committed,
+                    entry_dirty,
+                    rollback_old_nft.as_deref(),
+                    &old_restarts,
+                    &order,
+                    &plans,
+                    data,
+                    &old_specs,
+                    &closed_apps,
+                    &mut errors,
+                );
+                if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
+                    errors.push(e);
+                }
+                return errors;
+            };
+            let peers = vec![spec.container_ip.clone()];
             if let Err(e) = write_ctdb_peers_file(plan, &peers) {
                 errors.push(e);
                 rollback_switch(
@@ -1636,12 +1790,17 @@ pub fn start_enabled_apps(
                 errors.push(e);
             } else if let Err(e) = clear_ctdb_switch_active(plan) {
                 errors.push(e);
+            } else {
+                // Thirteenth-review finding 5: a failed solo proof or a
+                // failed marker clear must not receipt a switch success.
+                // (The old-down loop already gates its receipt this way;
+                // the switched-old loop receipted unconditionally.)
+                note_receipt(
+                    receipt,
+                    &format!("lifecycle: app {name} switched after drain (old unit stopped)"),
+                );
             }
         }
-        note_receipt(
-            receipt,
-            &format!("lifecycle: app {name} switched after drain (old unit stopped)"),
-        );
     }
 
     // Old-down successful switches (eleventh-review finding 2): the
@@ -1667,6 +1826,16 @@ pub fn start_enabled_apps(
             continue;
         }
         let Some(spec) = new_specs.get(&name) else {
+            // Thirteenth-review finding 5: a missing entry spec used to
+            // skip the old-down prune/solo/clear silently while the
+            // success receipt below stayed reachable. Name it loudly and
+            // mark the app failed so the receipt is withheld and the next
+            // converge retries (the settled readback skips only the
+            // already-achieved cell).
+            errors.push(format!(
+                "app {name}: old-down post-switch settle skipped: entry spec missing; peers/solo/marker unverified, next converge retries"
+            ));
+            failed.insert(name.clone());
             continue;
         };
         // Twelfth-review finding 4: retry while the outcome is unachieved

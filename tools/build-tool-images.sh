@@ -4,7 +4,13 @@
 # Usage:
 #   tools/build-tool-images.sh [--version X.Y.Z[-suffix]] [--output-dir DIR]
 #                              [--builder podman|docker] [--roundtrip] [--dry-run]
-#                              [--only app[,app...]] [--push]
+#                              [--only app[,app...]] [--push] [--cell NAME]
+#   --cell A|C|B1|B2|D1|D23 runs one samba converge-switch E2E cell
+#   (CELL passthrough) after the samba build and exits before save/
+#   roundtrip/push: the app-images samba-cells matrix runs one cell per
+#   runner. If DXP4800_CELL_TARBALL_DIR points at saved tarballs, the
+#   cell loads them instead of rebuilding (artifact-handoff seam; the
+#   matrix currently rebuilds from identical pins).
 #   (--only takes one app or a comma-separated subset; the negatives use
 #   two tiny apps so a tarball swap is possible in one invocation)
 #
@@ -57,6 +63,7 @@ ROUNDTRIP=0
 DRY_RUN=0
 ONLY=""
 PUSH=0
+CELL_MODE=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -67,6 +74,7 @@ while [[ $# -gt 0 ]]; do
         --dry-run) DRY_RUN=1; shift ;;
         --only) ONLY="${2:?}"; shift 2 ;;
         --push) PUSH=1; shift ;;
+        --cell) CELL_MODE="${2:?}"; shift 2 ;;
         -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
         *) echo "error: unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -113,6 +121,19 @@ if [[ -n "${ONLY}" ]]; then
     JOBS="${JOBS# }"
     [[ -n "${JOBS}" ]] || { echo "error: --only selected no apps (got '${ONLY}')" >&2; exit 2; }
 fi
+
+case "${CELL_MODE:-}" in
+    "") ;;
+    A|C|B1|B2|D1|D23)
+        [[ -z "${ONLY}" || "${ONLY}" == "samba" ]] \
+            || { echo "error: --cell requires --only samba (got '${ONLY}')" >&2; exit 2; }
+        [[ "${PUSH}" -eq 0 && "${ROUNDTRIP}" -eq 0 ]] \
+            || { echo "error: --cell cannot be combined with --push/--roundtrip" >&2; exit 2; }
+        JOBS="samba"
+        export CELL="${CELL_MODE}"
+        ;;
+    *) echo "error: --cell must be one of A C B1 B2 D1 D23 (got '${CELL_MODE}')" >&2; exit 2 ;;
+esac
 
 # ghcr_ref <job>: the canonical GHCR ref from the app declaration.
 ghcr_ref() {
@@ -1215,15 +1236,36 @@ done
 
 mkdir -p "${OUTPUT_DIR}"
 
+if [[ -n "${CELL_MODE:-}" && -n "${DXP4800_CELL_TARBALL_DIR:-}" ]]; then
+    # Artifact-handoff seam: load the publish-built tarballs instead of
+    # rebuilding (same tags the save step records, so the E2E below and
+    # the on-demand ldap/heimdal builds resolve identically).
+    for _tapp in samba ldap heimdal; do
+        _tball="${DXP4800_CELL_TARBALL_DIR}/dxp4800-tool-${_tapp}_${VERSION}.tar.gz"
+        [[ -s "${_tball}" ]] || { echo "error: cell tarball missing: ${_tball}" >&2; exit 1; }
+        "${BUILDER}" load -i "${_tball}" \
+            || { echo "error: cell load-back failed: ${_tball}" >&2; exit 1; }
+    done
+fi
+
 for job in ${JOBS}; do
     img="localhost/dxp4800-${job}:1"
-    echo "==> building ${img}"
     # docker format: OCI silently drops HEALTHCHECK ("will be ignored"),
     # which would void the genuine iscsi probe — healthcheck_kept below
     # proves the metadata survived.
-    "${BUILDER}" build --format docker -t "${img}" -f "${IMG_DIR}/dxp4800-${job}.Containerfile" "${IMG_DIR}"
+    if [[ -n "${CELL_MODE:-}" && -n "${DXP4800_CELL_TARBALL_DIR:-}" ]] \
+        && "${BUILDER}" image exists "${img}" >/dev/null 2>&1; then
+        echo "==> using preloaded ${img} (cell tarball dir, no rebuild)"
+    else
+        echo "==> building ${img}"
+        "${BUILDER}" build --format docker -t "${img}" -f "${IMG_DIR}/dxp4800-${job}.Containerfile" "${IMG_DIR}"
+    fi
     healthcheck_kept "${job}" "${img}"
     smoke_probe "${job}" "${img}"
+    if [[ -n "${CELL_MODE:-}" ]]; then
+        echo "cell ${CELL_MODE} E2E done: no save/roundtrip/push in cell mode"
+        exit 0
+    fi
     if [[ "${PUSH}" -eq 1 ]]; then
         ref="$(ghcr_ref "${job}")"
         [[ "${ref}" =~ ^ghcr\.io/[^/]+/[^:]+:[A-Za-z0-9._-]+$ ]] \

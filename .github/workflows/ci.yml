@@ -246,12 +246,14 @@ jobs:
           echo "MKOSI_BIN=${BIN}" >> "${GITHUB_ENV}"
           mkosi --version
       # actions/cache is pinned by .github/workflows/actions.lock (the lint
-      # job verifies the lockfile). The apt key is a static generation
-      # (bump v1 when a package list below changes): hashing this workflow
-      # file would bust the cache on every CI comment/timeout tweak, while a
-      # stale deb can never break an install (missing packages simply
-      # download). restore-keys let feature branches reuse the main
-      # branch's warm cache. The runner-owned dir (not /var/cache) keeps
+      # job verifies the lockfile). The apt key hashes the package list
+      # (.github/apt/ci-build.txt): editing the list busts the cache
+      # automatically, so no manual key bump is needed; hashing this
+      # workflow file instead would bust the cache on every CI
+      # comment/timeout tweak. A stale deb can never break an install
+      # (missing packages simply download). No restore-keys prefix
+      # fallback: a list change rebuilds cold rather than reusing a cache
+      # from another package set. The runner-owned dir (not /var/cache) keeps
       # the tar-as-runner save readable without fighting system perms —
       # a bare /var/cache save fails on the root-owned partial/ subdir.
       - name: Prepare apt cache directory
@@ -285,17 +287,15 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
-          # Exact key, prefix fallback (restore-keys): an unchanged
-          # builder/ tree hits the exact warm cache; a builder/ change falls
-          # back to the newest cache for the same mkosi version + runner and
-          # rebuilds incrementally instead of from scratch. The fallback
-          # never crosses mkosi versions or runners. No restores on tag
-          # builds (same guard as the apt cache): a published release must
-          # never read a potentially poisoned cache.
+          # Exact key only (no restore-keys prefix fallback): an unchanged
+          # builder/ tree hits the exact warm cache; a builder/ change
+          # rebuilds cold from scratch instead of reusing another tree's
+          # mid-state, so a tested image never inherits stale layers from
+          # a different input set. No restores on tag builds (same guard
+          # as the apt cache): a published release must never read a
+          # potentially poisoned cache.
           path: mkosi-cache
           key: mkosi-${{ env.MKOSI_SHA }}-${{ runner.os }}-${{ steps.builder-hash.outputs.hash }}
-          restore-keys: |
-            mkosi-${{ env.MKOSI_SHA }}-${{ runner.os }}-
       - name: Install build and test dependencies
         run: |
           # The apt package cache below is restored from actions/cache, but
