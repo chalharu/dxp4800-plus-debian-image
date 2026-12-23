@@ -48,7 +48,10 @@ jobs:
       contents: read
       packages: write
     strategy:
-      fail-fast: true
+      # A 2-minute flake in one app must never cancel the 30-minute
+      # samba leg: every matrix job is a required check, so a failure
+      # still fails the run. fail-fast only destroyed evidence.
+      fail-fast: false
       matrix:
         app: [smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, notify-gmail, notify-line]
     steps:
