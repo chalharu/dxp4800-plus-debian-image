@@ -236,12 +236,11 @@ record_pool_result() { # $1 = pool, $2 = result, $3 = health
 }
 
 import_pool() {
-    # Import one pool with settle + retry budget. 0 with IMPORT_HEALTH set
-    # when the pool is present and healthy; 1 otherwise (result recorded
-    # for the event log either way). A deterministic refusal ("previously
-    # in use": foreign hostid) fails fast — retrying it is pointless —
-    # while "no such pool" retries until the budget (devices may still be
-    # appearing).
+    # Import one pool with settle + retry budget. 0 when the pool ends up
+    # present and healthy; 1 otherwise (the outcome is recorded for the
+    # event log either way). A deterministic refusal ("previously in use":
+    # foreign hostid) fails fast — retrying it is pointless — while "no
+    # such pool" retries until the budget (devices may still be appearing).
     local pool="$1" start now result health import_out import_rc POOL_LIST
     health="UNKNOWN"
     if command -v udevadm >/dev/null 2>&1; then

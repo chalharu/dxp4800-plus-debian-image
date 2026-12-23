@@ -993,7 +993,17 @@ pub fn start_enabled_apps(
             }
             return errors;
         }
-        if stopped_this_converge.contains(name) || same_ip_normalized.contains(name) {
+        // Fifteenth-review item 5: snapshot-down olds recorded via
+        // RecordDownOld above cross the same long prep window
+        // (peers/wait/volume/probe) with no stop of their own — the two
+        // named sets alone would skip them, so a return during the window
+        // would fork two writers. Any recorded old (stopped this converge,
+        // same-IP normalized, or recorded down from the snapshot) carries
+        // an old_restarts entry, so membership there is the recheck gate.
+        if stopped_this_converge.contains(name)
+            || same_ip_normalized.contains(name)
+            || old_restarts.iter().any(|r| r.name == *name)
+        {
             // Thirteenth-review finding 3: this converge stopped the old
             // generation above. Re-verify it stayed down IMMEDIATELY
             // before the newcomer starts: an old generation that came
@@ -1016,9 +1026,17 @@ pub fn start_enabled_apps(
                 )
             });
             if !still_down {
-                let msg = format!(
-                    "app {name}: old generation returned after this converge stopped it; refusing to start a newcomer alongside a running old generation"
-                );
+                let msg = if stopped_this_converge.contains(name) {
+                    format!(
+                        "app {name}: old generation returned after this converge stopped it; refusing to start a newcomer alongside a running old generation"
+                    )
+                } else {
+                    // Recorded-down (snapshot said down, never stopped):
+                    // the old came back during the prep window.
+                    format!(
+                        "app {name}: old generation returned after the start-of-converge snapshot confirmed it down; refusing to start a newcomer alongside a running old generation"
+                    )
+                };
                 eprintln!("site-converge: error: {msg}");
                 errors.push(msg);
                 failed.insert(name.clone());

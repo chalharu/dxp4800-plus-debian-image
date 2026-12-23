@@ -38,23 +38,21 @@ jobs:
   publish:
     name: build, scan and push app images
     runs-on: ubuntu-24.04
-    # Fourteenth-review B: no leg runs the full converge-switch E2E here —
-    # the samba leg runs the minimal smoke only (~3-4min pod three-point),
-    # and the samba-cells matrix (needs: publish) runs the full E2E on the
-    # handed-off tarballs. The samba leg keeps headroom for building three
-    # images (samba+ldap+heimdal for the handoff) plus scans. The other
-    # apps finish in ~1min. This changes no gate, removes no test.
+    # Fifteenth-review item 4: this job covers the nine non-samba apps
+    # only. Samba (plus its ldap/heimdal handoff copies) lives in the
+    # publish-samba job below, so the samba E2E cells wait only on the leg
+    # they actually need. Each leg finishes in ~1min.
     timeout-minutes: 30
     permissions:
       contents: read
       packages: write
     strategy:
-      # A 2-minute flake in one app must never cancel the 30-minute
-      # samba leg: every matrix job is a required check, so a failure
-      # still fails the run. fail-fast only destroyed evidence.
+      # A 2-minute flake in one app must never cancel another leg: every
+      # matrix job is a required check, so a failure still fails the run.
+      # fail-fast only destroyed evidence.
       fail-fast: false
       matrix:
-        app: [smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, notify-gmail, notify-line]
+        app: [smart, iscsi, borg, ldap, heimdal, lego, discovery, notify-gmail, notify-line]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -123,20 +121,6 @@ jobs:
               || { echo "error: declaration promises a probe but image has none" >&2; exit 1; }
           fi
           echo "healthcheck OK: ${DHEALTH}"
-      - name: Restore cargo cache (converge build)
-        # Exact key on Cargo.lock (no restore-keys prefix fallback): a lock
-        # change rebuilds from scratch instead of verifying against a
-        # differently-keyed target dir. Same release-safety rule as the
-        # build job: tag builds never read a cache another ref wrote.
-        if: matrix.app == 'samba' && env.SKIP_APP != '1'
-        uses: actions/cache@v6.1.0
-        with:
-          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            rust/target
-          key: cargo-app-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
       - name: Restore apt package cache (podman/nftables install)
         # Key hashes the package input file (.github/apt/app-images.txt):
         # changing the installed set busts the cache so a new set is never
@@ -150,46 +134,6 @@ jobs:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
           key: app-apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/app-images.txt') }}
-      - name: Restore podman layer cache (samba only)
-        # Rootful podman storage (/var/lib/containers) is not directly
-        # cacheable, so the previous successful samba build tars it into a
-        # runner-owned file that actions/cache can save. Exact key on every
-        # file input the Containerfile consumes (Containerfile, base pins,
-        # entrypoint, contract, shares template): any of them changing
-        # misses and rebuilds from scratch, so a stale layer set can never
-        # verify. Base-image and registry pulls stay content-verified by
-        # podman itself regardless.
-        if: matrix.app == 'samba' && env.SKIP_APP != '1' && !startsWith(github.ref, 'refs/tags/')
-        uses: actions/cache@v6.1.0
-        with:
-          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
-          path: ~/podman-store-cache
-          key: >-
-            podman-store-${{ runner.os }}-${{ hashFiles(
-              'tools/tool-images/dxp4800-samba.Containerfile',
-              'tools/tool-images/base.pin',
-              'tools/tool-images/base-forky.pin',
-              'tools/tool-images/dxp4800-samba.sh',
-              'tools/tool-images/dxp4800-samba.app.yaml',
-              'tools/tool-images/shares.conf.tmpl') }}
-      - name: Unpack podman layer cache (samba only)
-        if: matrix.app == 'samba' && env.SKIP_APP != '1' && !startsWith(github.ref, 'refs/tags/')
-        run: |
-          mkdir -p "${HOME}/podman-store-cache"
-          if [[ -f "${HOME}/podman-store-cache/store.tar" ]]; then
-            sudo mkdir -p /var/lib/containers
-            sudo tar -xf "${HOME}/podman-store-cache/store.tar" -C /var/lib/containers
-            echo "podman layer cache unpacked"
-          else
-            echo "no podman layer cache to unpack (cold key)"
-          fi
-      - name: Build converge binary for the Samba converge-path switch smoke
-        if: matrix.app == 'samba' && env.SKIP_APP != '1'
-        run: |
-          set -euo pipefail
-          cargo --version
-          cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
-          test -x rust/target/debug/dxp4800-site-converge
       - name: Build, smoke and save (load-back proof)
         if: env.SKIP_APP != '1'
         run: |
@@ -210,46 +154,11 @@ jobs:
           # (image ID), metadata (USER/entrypoint), and minimal start
           # re-proven. PRs never publish (push steps stay skipped on
           # pull_request) but prove the same save path main publishes.
-          # Fourteenth-review B: the samba leg builds samba+ldap+heimdal
-          # but runs the MINIMAL smoke only (pod three-point, no
-          # converge-switch E2E). The full E2E runs exclusively in the
-          # samba-cells matrix below, on these exact tarball bytes via the
-          # artifact handoff — the publish leg never runs it, and the cells
-          # never rebuild.
-          if [[ "${{ matrix.app }}" == "samba" ]]; then
-            sudo DXP4800_SMOKE_MINIMAL=1 ./tools/build-tool-images.sh --version "${APP_VERSION}" \
-              --only samba,ldap,heimdal \
-              --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
-          else
-            sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
-              --only "${{ matrix.app }}" \
-              --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
-          fi
+          sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+            --only "${{ matrix.app }}" \
+            --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
           sudo chown -R "$(id -u):$(id -g)" "out-${{ matrix.app }}/"
           ls -l "out-${{ matrix.app }}/"
-      - name: Save podman layer cache (samba only)
-        # Tars the rootful storage AFTER a successful build for the restore
-        # step above (post-job save uploads this path under the exact input
-        # key). Runs only on success: a failed build must never poison the
-        # cache with a broken store.
-        if: matrix.app == 'samba' && env.SKIP_APP != '1' && !startsWith(github.ref, 'refs/tags/')
-        run: |
-          sudo tar -cf "${HOME}/podman-store-cache/store.tar" -C /var/lib/containers .
-          sudo chown "$(id -u):$(id -g)" "${HOME}/podman-store-cache/store.tar"
-          ls -l "${HOME}/podman-store-cache/store.tar"
-      # Fourteenth-review B: artifact handoff to the samba-cells matrix.
-      # The samba leg saved samba+ldap+heimdal tarballs above (minimal
-      # smoke, no E2E); the cells download these exact bytes and run the
-      # full E2E on them without rebuilding. Runs on PRs too (no push):
-      # the cells need the bytes on every run. Retention is short — the
-      # consuming cells run in the same workflow run.
-      - name: Upload samba cell tarballs (artifact handoff, no rebuild in cells)
-        if: matrix.app == 'samba' && env.SKIP_APP != '1'
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: samba-cell-tarballs
-          path: out-samba/*.tar.gz
-          retention-days: 7
       - name: Week bucket for the Trivy DB cache
         if: env.SKIP_APP != '1'
         id: trivy-week
@@ -370,33 +279,251 @@ jobs:
           name: ghcr-digest-${{ matrix.app }}
           path: ghcr-digest-${{ matrix.app }}.txt
           retention-days: 90
-  # Fourteenth-review B: samba E2E cell matrix. Each cell runs the
-  # gen1+gen2 base plus one scenario (A: joined-fail + different-IP
-  # retry, C: same-IP revival, B1: fence + same-IP restart, B2: real
-  # unhealthy flag refusal, D1: fenced-old rollback, D23: flag-clear
-  # combo + drain-overrun abort) with its own setup on its own runner:
-  # no state crosses cell boundaries even within one runner. Every cell
-  # is a required check; a failing cell fails the run. Cells download the
+  # Fifteenth-review item 4: the samba publish path lives in its own job
+  # so the E2E cells wait only on the leg they actually need
+  # (needs: [publish-samba]). It builds samba+ldap+heimdal, runs the
+  # MINIMAL samba smoke only (no converge-switch E2E, no converge binary
+  # build — minimal mode never executes it), saves all three tarballs,
+  # and hands them to the cells. ldap/heimdal are handoff-only copies
+  # here (no smoke, no roundtrip): their canonical publish legs prove
+  # them and the cells E2E these exact bytes. Always runs — even on
+  # single-non-samba dispatches — so the cells never lack the handoff
+  # bytes (no skip path in the shipping flow).
+  publish-samba:
+    name: build, scan and push samba (+ handoff tarballs)
+    runs-on: ubuntu-24.04
+    # Measured 8m26s on b195d3b (with the duplicated ldap/heimdal smokes
+    # still in); the handoff-only dedup above only shortens it. 30 keeps
+    # headroom without masking a hang.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read samba version and ref from the declaration
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -E '^version: ' tools/tool-images/dxp4800-samba.app.yaml | awk '{print $2}')"
+          IMAGE="$(grep -E '^image: ' tools/tool-images/dxp4800-samba.app.yaml | awk '{print $2}')"
+          [[ "${VERSION}" =~ ^[0-9]+(\.[0-9]+)+-p[0-9]+$ ]] \
+            || { echo "error: bad version '${VERSION}' (want <upstream>-p<N>)" >&2; exit 1; }
+          WANT="ghcr.io/chalharu/dxp4800-samba:${VERSION}"
+          [[ "${IMAGE}" == "${WANT}" ]] \
+            || { echo "error: image ref must be ${WANT}, got '${IMAGE}'" >&2; exit 1; }
+          echo "app version: ${VERSION}"
+          echo "APP_VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "APP_IMAGE=${IMAGE}" >> "${GITHUB_ENV}"
+      - name: Verify samba image matches its declaration (contract)
+        run: |
+          set -euo pipefail
+          DECL="tools/tool-images/dxp4800-samba.app.yaml"
+          CF="tools/tool-images/dxp4800-samba.Containerfile"
+          DUSER="$(grep -E '^user: ' "${DECL}" | awk '{print $2}')"
+          [[ -n "${DUSER}" ]] || { echo "error: declaration has no user:" >&2; exit 1; }
+          grep -qE "^USER ${DUSER}$" "${CF}" \
+            || { echo "error: Containerfile USER must be ${DUSER} (declaration)" >&2; exit 1; }
+          echo "USER OK: ${DUSER}"
+      - name: Restore apt package cache (podman/nftables install)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.cache/apt-archives
+          key: app-apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/app-images.txt') }}
+      - name: Restore podman layer cache
+        # Same rule as the removed per-leg cache: exact key on every file
+        # input the samba Containerfile consumes, so a stale layer set can
+        # never verify.
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/podman-store-cache
+          key: >-
+            podman-store-${{ runner.os }}-${{ hashFiles(
+              'tools/tool-images/dxp4800-samba.Containerfile',
+              'tools/tool-images/base.pin',
+              'tools/tool-images/base-forky.pin',
+              'tools/tool-images/dxp4800-samba.sh',
+              'tools/tool-images/dxp4800-samba.app.yaml',
+              'tools/tool-images/shares.conf.tmpl') }}
+      - name: Unpack podman layer cache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          mkdir -p "${HOME}/podman-store-cache"
+          if [[ -f "${HOME}/podman-store-cache/store.tar" ]]; then
+            sudo mkdir -p /var/lib/containers
+            sudo tar -xf "${HOME}/podman-store-cache/store.tar" -C /var/lib/containers
+            echo "podman layer cache unpacked"
+          else
+            echo "no podman layer cache to unpack (cold key)"
+          fi
+      - name: Build, minimal-smoke and save (handoff tarballs)
+        run: |
+          set -euo pipefail
+          APT_CACHE_DIR="${HOME}/.cache/apt-archives"
+          mkdir -p "${APT_CACHE_DIR}"
+          command -v podman >/dev/null || {
+            sudo apt-get update
+            sudo apt-get -o "Dir::Cache::Archives=${APT_CACHE_DIR}" install -y podman
+          }
+          command -v nft >/dev/null || {
+            sudo apt-get update
+            sudo apt-get -o "Dir::Cache::Archives=${APT_CACHE_DIR}" install -y nftables
+          }
+          sudo chown -R "$(id -u):$(id -g)" "${APT_CACHE_DIR}" 2>/dev/null || true
+          # Minimal samba smoke only (pod three-point, no converge-switch
+          # E2E — that coverage lives exclusively in samba-cells). ldap
+          # and heimdal are handoff-only copies here.
+          sudo DXP4800_SMOKE_MINIMAL=1 DXP4800_HANDOFF_ONLY_JOBS="ldap heimdal" \
+            ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+            --only samba,ldap,heimdal \
+            --output-dir "${GITHUB_WORKSPACE}/out-samba" --roundtrip
+          sudo chown -R "$(id -u):$(id -g)" "out-samba/"
+          ls -l "out-samba/"
+      - name: Save podman layer cache
+        # Tars the rootful storage AFTER a successful build (post-job save
+        # uploads this path under the exact input key). Runs only on
+        # success: a failed build must never poison the cache.
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          sudo tar -cf "${HOME}/podman-store-cache/store.tar" -C /var/lib/containers .
+          sudo chown "$(id -u):$(id -g)" "${HOME}/podman-store-cache/store.tar"
+          ls -l "${HOME}/podman-store-cache/store.tar"
+      - name: Upload samba cell tarballs (artifact handoff, no rebuild in cells)
+        # Always runs (no SKIP gate): the cells below need these bytes on
+        # every run, including single-non-samba dispatches.
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: samba-cell-tarballs
+          path: out-samba/*.tar.gz
+          retention-days: 7
+      - name: Week bucket for the Trivy DB cache
+        id: trivy-week
+        run: echo "week=$(date -u +%Y-W%V)" >> "${GITHUB_OUTPUT}"
+      - name: Restore Trivy DB cache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.cache/trivy
+          key: trivy-db-${{ runner.os }}-${{ env.TRIVY_VERSION }}-${{ steps.trivy-week.outputs.week }}
+      - name: Install trivy (image vulnerability scan, checksum-verified)
+        run: |
+          cd /tmp
+          curl -sSL -o "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSL -o "trivy_${TRIVY_VERSION}_checksums.txt" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt"
+          grep "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+            "trivy_${TRIVY_VERSION}_checksums.txt" | sha256sum -c -
+          printf '%s  %s\n' "${TRIVY_SHA256}" "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/trivy-bin
+          tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -C /tmp/trivy-bin trivy
+          echo "/tmp/trivy-bin" >> "${GITHUB_PATH}"
+      - name: Render waiver ignorefile from declarations (PM-13)
+        run: |
+          set -euo pipefail
+          ./tools/tool-images/render-trivyignore.sh > /tmp/dxp4800-trivy.ignore
+          echo "--- rendered ignorefile (from declarations) ---"
+          cat /tmp/dxp4800-trivy.ignore
+          echo "--- end ---"
+      - name: Vulnerability scan of the published bytes (fail closed)
+        # Single-build invariant: this scans the tarball the push step loads
+        # and pushes unmodified — the verdict covers the published bytes.
+        run: |
+          set -euo pipefail
+          echo "==> trivy image scan: dxp4800-tool-samba_${APP_VERSION}.tar.gz"
+          trivy image --skip-version-check --disable-telemetry \
+            --quiet --format table --exit-code 1 \
+            --severity HIGH,CRITICAL --ignore-unfixed \
+            --ignorefile /tmp/dxp4800-trivy.ignore \
+            --input "out-samba/dxp4800-tool-samba_${APP_VERSION}.tar.gz"
+      # PR runs prove build+smoke+scan only: pushing a candidate tag from a
+      # PR would publish unreviewed bytes under a floating name.
+      - name: Push to GHCR (main and dispatch only)
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          TARBALL="${GITHUB_WORKSPACE}/out-samba/dxp4800-tool-samba_${APP_VERSION}.tar.gz"
+          [[ -s "${TARBALL}" ]] \
+            || { echo "error: scanned tarball missing: ${TARBALL}" >&2; exit 1; }
+          echo "${GH_TOKEN}" | sudo podman login ghcr.io -u "${GH_ACTOR}" --password-stdin
+          gzip -dc "${TARBALL}" | sudo podman load
+          sudo podman tag "localhost/dxp4800-samba:1" "${APP_IMAGE}"
+          OUT="$(sudo podman push "${APP_IMAGE}" 2>&1)"
+          echo "${OUT}"
+          DIGEST="$(sudo podman image inspect "${APP_IMAGE}" \
+            --format '{{index .RepoDigests 0}}' 2>/dev/null | cut -d@ -f2 || true)"
+          if [[ -z "${DIGEST}" ]]; then
+            DIGEST="$(grep -oE 'digest: sha256:[0-9a-f]{64}' <<< "${OUT}" \
+              | head -n 1 | awk '{print $2}' || true)"
+          fi
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || { echo "error: could not determine pushed digest for ${APP_IMAGE}" >&2; exit 1; }
+          echo "${APP_IMAGE}@${DIGEST}" | tee "ghcr-digest-samba.txt"
+          {
+            echo "## samba ${APP_VERSION}"
+            echo ""
+            echo "\`${APP_IMAGE}@${DIGEST}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Ensure GHCR package is public (main and dispatch only)
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VIS="$(gh api "/users/chalharu/packages/container/dxp4800-samba" --jq .visibility 2>/dev/null || echo unknown)"
+          if [[ "${VIS}" != "public" ]]; then
+            echo "visibility '${VIS}': setting public (hosts pull without auth)"
+            gh api -X PATCH "/user/packages/container/dxp4800-samba" \
+              -f visibility=public \
+              || { echo "error: cannot publish dxp4800-samba as public" >&2; exit 1; }
+          else
+            echo "package dxp4800-samba is already public"
+          fi
+      - name: Upload digest record
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ghcr-digest-samba
+          path: ghcr-digest-samba.txt
+          retention-days: 90
+  # Fifteenth-review items 1+4 + fourteenth-review B: samba E2E cell
+  # matrix. Each cell runs the gen1+gen2 base plus its scope (base:
+  # gen3 second switch + phase_retry tombstone/overlap-retry with no
+  # scenario; A: joined-fail + different-IP retry; C: same-IP revival;
+  # B1: fence + same-IP restart; B2: real unhealthy flag refusal;
+  # D1: fenced-old rollback; D23: flag-clear combo + drain-overrun abort)
+  # with its own setup on its own runner: no state crosses cell
+  # boundaries even within one runner. The union of the seven cells is
+  # the old full chain (gen1, gen2, gen3, phase_retry, A, C, B1, B2,
+  # D1, D2, D3) — no scenario runs twice, none is missing. Every cell is
+  # a required check; a failing cell fails the run. Cells download the
   # publish-built samba+ldap+heimdal tarballs (artifact handoff) and run
   # the full E2E on those exact bytes with NO rebuild — the ONLY place the
-  # converge-switch E2E runs. The publish leg runs the minimal smoke only.
-  # Never publishes (no push/scan steps).
+  # converge-switch E2E runs. Never publishes (no push/scan steps).
   samba-cells:
     name: samba E2E cell (${{ matrix.cell }})
     runs-on: ubuntu-24.04
     timeout-minutes: 35
-    needs: [publish]
-    # Out-of-band single-app dispatches (e.g. an ldap CVE rebuild) produce
-    # no samba tarballs, so there is nothing to hand off: skip the matrix
-    # there. PRs, main pushes, and all/samba dispatches always run every
-    # cell as a required gate.
-    if: github.event_name != 'workflow_dispatch' || inputs.app == 'all' || inputs.app == 'samba'
+    # Fifteenth-review item 4: wait only on the leg whose bytes the cells
+    # need. No skip gate: publish-samba always runs (even on
+    # single-non-samba dispatches), so the cells always have the handoff
+    # bytes and always validate.
+    needs: [publish-samba]
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        cell: [A, C, B1, B2, D1, D23]
+        cell: [base, A, C, B1, B2, D1, D23]
     steps:
       - uses: actions/checkout@v7.0.1
         with:

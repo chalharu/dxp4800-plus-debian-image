@@ -12348,17 +12348,21 @@ fn stopped_old_return_before_newcomer_start_refuses_loud() {
     );
 }
 
-/// Fourteenth-review findings 1 + 4: a degraded run with a refused app
-/// (the old generation returned after this converge stopped it, so the
-/// newcomer never starts and the app is classified closed) AND a
-/// restart-failed app (the old unit cannot be restored, so it joins the
-/// rollback close set) must close BOTH apps in the files AND the live
-/// table, read back from both. Fail-before: the degraded terminal
+/// Fourteenth-review findings 1 + 4 (fifteenth-review item 3 shape): a
+/// degraded run with a refused app (the old generation returned after
+/// this converge stopped it, so the newcomer never starts and the app is
+/// classified closed) AND a restart-failed app (the old unit cannot be
+/// restored, so it joins the rollback close set) must close BOTH apps in
+/// the files AND the live table, read back from both. The refusal errors
+/// alone drive the run (both entry probes pass), so the failure reaches
+/// the degraded TERMINAL — the early entry-probe rollback return would
+/// never exercise the terminal re-close. Fail-before: the terminal
 /// re-closed with the narrower `closed_apps` alone (and the refusal left
 /// no classification at all, so the unstarted newcomer IP reached the
 /// final commit), rewriting the restart-failed app's old DNAT to the
 /// files while live stayed closed — a silent files/live divergence that
-/// boot replay would resurrect.
+/// boot replay would resurrect. A narrow-set mutation of the terminal
+/// re-close fails the file readbacks below.
 #[test]
 fn degraded_reclose_uses_rollback_close_set_for_refused_and_restart_failed() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -12417,9 +12421,9 @@ fn degraded_reclose_uses_rollback_close_set_for_refused_and_restart_failed() {
     let rstb_ip = unit_ip(&rstb_q);
     assert_ne!(refb_ip, rstb_ip, "fixture needs distinct old IPs");
     // Poison ONLY rstb's old quadlet: nothing before the rollback restart
-    // loop reads Volume= lines, so the switch reaches the entry-probe
-    // failure and the poison fires exactly when the rollback tries to
-    // restart the stopped rstb old unit.
+    // loop reads Volume= lines, so the switch runs clean (both entry
+    // probes pass) and the poison fires exactly when the degraded
+    // terminal's rollback tries to restart the stopped rstb old unit.
     let rstb_text = std::fs::read_to_string(&rstb_q).unwrap();
     std::fs::write(&rstb_q, format!("{rstb_text}\nVolume=relative-poison:/x\n")).unwrap();
     // Second-generation digests that cannot collide with the observed
@@ -12438,8 +12442,10 @@ fn degraded_reclose_uses_rollback_close_set_for_refused_and_restart_failed() {
     );
     // Second run: refb's old unit stays active after the switch stops it
     // (returned old → pre-start refusal + closed classification); every
-    // other unit reads inactive. Only rstb's entry probe fails (matched on
-    // the entry-probe target, so its direct probe still passes).
+    // other unit reads inactive. Both entry probes pass, so the refusal
+    // errors alone carry the run into the degraded terminal (an entry
+    // probe failure would take the early rollback return instead and
+    // never exercise the terminal re-close).
     std::fs::write(&fx.calls, "").unwrap();
     write_stub(
         &fx.bin.join("systemctl"),
@@ -12452,7 +12458,7 @@ fn degraded_reclose_uses_rollback_close_set_for_refused_and_restart_failed() {
     write_stub(
         &fx.bin.join("podman"),
         &format!(
-            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nif [[ \"$1\" == exec && \"$*\" == *\"probe-rstb=203.0.113.12\"* ]]; then echo entry-fail >&2; exit 1; fi\nexit 0\n",
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nexit 0\n",
             calls = fx.calls.display()
         ),
     );
@@ -12473,8 +12479,27 @@ fn degraded_reclose_uses_rollback_close_set_for_refused_and_restart_failed() {
         combined2.contains("volume revalidation before start failed") && combined2.contains("rstb"),
         "the unrestorable old generation must join the close set loudly: {combined2}"
     );
+    // The failure must travel through the degraded TERMINAL (not the
+    // early entry-probe rollback return): only the terminal performs the
+    // same-set re-close under test.
+    assert!(
+        combined2.contains("degraded terminal"),
+        "the refusal-driven failure must reach the degraded terminal: {combined2}"
+    );
     // The refused newcomer IP must never reach DNAT: refb is classified
     // closed, so neither its old nor its (unstarted) new IP may serve.
+    // The rejected generation's rstb newcomer IP must not serve either:
+    // the terminal rolled the switch back to the closed old view.
+    let new_gen = std::fs::read_dir(&fx.system)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.is_dir() && !p.is_symlink() && p.file_name().unwrap() != old_gen.as_os_str())
+        .expect("a new generation dir must exist after the failed switch");
+    let rstb_new_ip = unit_ip(&gen_quadlet(
+        &fx,
+        new_gen.file_name().unwrap().to_str().unwrap(),
+        "rstb",
+    ));
     let live = std::fs::read_to_string(&applied).unwrap();
     assert!(
         !live.contains(&refb_ip),
@@ -12484,6 +12509,10 @@ fn degraded_reclose_uses_rollback_close_set_for_refused_and_restart_failed() {
         !live.contains(&rstb_ip),
         "live table must close the unrestorable dead old target: {live}"
     );
+    assert!(
+        !live.contains(&rstb_new_ip),
+        "live table must not serve the rolled-back newcomer target: {live}"
+    );
     // Boot-replay safety: the old pair files must close both as well. The
     // fail-before shape rewrote the files with the narrow closed set, so
     // rstb's old DNAT survived on disk while live stayed closed.
@@ -12491,7 +12520,7 @@ fn degraded_reclose_uses_rollback_close_set_for_refused_and_restart_failed() {
     if pair.is_file() {
         let files = std::fs::read_to_string(&pair).unwrap();
         assert!(
-            !files.contains(&refb_ip) && !files.contains(&rstb_ip),
+            !files.contains(&refb_ip) && !files.contains(&rstb_ip) && !files.contains(&rstb_new_ip),
             "old pair files must close both the refused and the unrestorable targets: {files}"
         );
     }
@@ -15056,5 +15085,239 @@ entry:
         std::fs::read_to_string(&peers).unwrap().trim(),
         format!("# {ip_a}\n{ip_b}"),
         "retried success must prune the old generation to a tombstone with the newcomer alone active"
+    );
+}
+
+/// Fifteenth-review item 5 (same-IP direct): the old generation reads down in
+/// the start-of-converge snapshot with the SAME container IP as the newcomer
+/// (same image, contract differing only in the probe port 1797 -> 1892, so
+/// the hashed container IP collides while the instance differs), so this
+/// converge takes the SameIpSequential normalization branch and records the
+/// old via RecordDownOld. The old unit returns during the peers/wait/volume
+/// prep window (fourth is-active read flips to active). The
+/// immediately-before-start recheck must refuse loudly with no newcomer
+/// start. Fail-before: with only the stopped-this-converge gate
+/// (thirteenth-round shape) the recheck is skipped for this app and the
+/// newcomer starts next to the revived old.
+#[test]
+fn same_ip_prestart_recheck_refuses_when_old_returns() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("sameip-contracts");
+    let b = write_chain_contract(
+        &cdir,
+        "sameip",
+        "10.89.0.97",
+        97,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1797, scope: lan}",
+        1797,
+        None,
+    );
+    let all = fx.tmp.join("sameip-all");
+    collect_contract_files(&fx, &[b], &all);
+    let applied = fx.tmp.join("sameip-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    let env = chain_env(&fx, &all, &applied);
+    fx.stub("early-config", "exit 0\n");
+    fx.stub(
+        "podman",
+        "if [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nexit 0\n",
+    );
+    fx.stub("systemctl", "exit 0\n");
+    let mut doc = base_doc();
+    doc["apps"] = json!([{"name":"sameip","image":format!("ghcr.io/chalharu/dxp4800-sameip@sha256:{DIGEST_A}"),"enabled":true}]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    let old_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "sameip");
+    let old_unit = format!("{}.service", old_q.file_stem().unwrap().to_str().unwrap());
+    // Second run: same image, contract differing only in the probe port, so
+    // the newcomer carries the same container IP with a new instance. The
+    // old unit reads down through the snapshot and the RecordDownOld
+    // re-confirmation (first three is-active reads inactive) and returns on
+    // the fourth read — the immediately-before-start recheck.
+    let cdir2 = fx.tmp.join("sameip-contracts-2");
+    let b2 = write_chain_contract(
+        &cdir2,
+        "sameip",
+        "10.89.0.97",
+        97,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1797, scope: lan}",
+        1892,
+        None,
+    );
+    collect_contract_files(&fx, &[b2], &all);
+    std::fs::write(&fx.calls, "").unwrap();
+    let count = fx.tmp.join("sameip-count");
+    std::fs::write(&count, "0").unwrap();
+    fx.stub(
+        "systemctl",
+        &format!(
+            "if [[ \"$1\" == is-active ]]; then _u=\"$2\"; [[ \"$_u\" == --quiet ]] && _u=\"$3\"; if [[ \"$_u\" == \"{old_unit}\" ]]; then n=$(cat \"{count}\"); echo $((n + 1)) > \"{count}\"; if (( n < 3 )); then printf 'inactive\\n'; exit 1; fi; printf 'active\\n'; exit 0; fi; exit 0; fi\nexit 0\n",
+            old_unit = old_unit,
+            count = count.display(),
+        ),
+    );
+    fx.stub(
+        "podman",
+        "if [[ \"$1\" == ps ]]; then exit 0; fi\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nexit 0\n",
+    );
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_ne!(
+        code2, 0,
+        "a same-IP old generation that returns before the newcomer starts must fail loud, not fork writers: {stdout2}{stderr2}"
+    );
+    let combined2 = format!("{stdout2}{stderr2}");
+    assert!(
+        combined2.contains("returned after the start-of-converge snapshot confirmed it down")
+            && combined2.contains("sameip"),
+        "the refusal must name the returned same-IP old generation: {combined2}"
+    );
+    let calls = fx.calls();
+    // The SameIpSequential normalization stops the verified-down old unit
+    // before the newcomer starts — no other path stops a down old unit, so
+    // this stop proves the same-IP branch was taken.
+    assert!(
+        calls
+            .lines()
+            .any(|l| l == format!("systemctl stop {old_unit}")),
+        "the same-IP normalization must have stopped the verified-down old unit: {calls}"
+    );
+    // The only start allowed is the rollback restarting that same old
+    // unit (service continuity on the refused switch). Any start of a
+    // different (newcomer) unit would fork two writers.
+    assert!(
+        calls
+            .lines()
+            .filter(|l| l.starts_with("systemctl start "))
+            .all(|l| l == format!("systemctl start {old_unit}")),
+        "no newcomer may start next to a returned same-IP old generation: {calls}"
+    );
+    assert!(
+        fx.state.join("last-converge-degraded.json").is_file(),
+        "refused run must end degraded"
+    );
+}
+
+/// Fifteenth-review item 5 (snapshot direct): the old generation reads down
+/// in the start-of-converge snapshot with a DIFFERENT container IP from the
+/// newcomer (new contract vip), so this converge records the old via
+/// RecordDownOld with no stop of its own and crosses the peers/wait/volume
+/// prep window. The old unit returns during that window (fourth is-active
+/// read flips to active). The immediately-before-start recheck must refuse
+/// loudly with no newcomer start. Fail-before: without the recorded-old
+/// gate the recheck is skipped for this app and the newcomer starts next to
+/// the revived old.
+#[test]
+fn snapshot_recorded_old_return_before_newcomer_start_refuses_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("snapdown-contracts");
+    let b = write_chain_contract(
+        &cdir,
+        "snapdown",
+        "10.89.0.98",
+        98,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1798, scope: lan}",
+        1798,
+        None,
+    );
+    let all = fx.tmp.join("snapdown-all");
+    collect_contract_files(&fx, &[b], &all);
+    let applied = fx.tmp.join("snapdown-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    let env = chain_env(&fx, &all, &applied);
+    fx.stub("early-config", "exit 0\n");
+    fx.stub(
+        "podman",
+        "if [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nexit 0\n",
+    );
+    fx.stub("systemctl", "exit 0\n");
+    let mut doc = base_doc();
+    doc["apps"] = json!([{"name":"snapdown","image":format!("ghcr.io/chalharu/dxp4800-snapdown@sha256:{DIGEST_A}"),"enabled":true}]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    let old_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "snapdown");
+    let old_unit = format!("{}.service", old_q.file_stem().unwrap().to_str().unwrap());
+    // Second run: new contract vip (different newcomer IP) plus a digest
+    // bump. The old unit reads down through the snapshot and the
+    // RecordDownOld re-confirmation (first three is-active reads inactive)
+    // and returns on the fourth read — the immediately-before-start
+    // recheck, after the prep window.
+    let cdir2 = fx.tmp.join("snapdown-contracts-2");
+    let b2 = write_chain_contract(
+        &cdir2,
+        "snapdown",
+        "10.89.0.99",
+        99,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1799, scope: lan}",
+        1799,
+        None,
+    );
+    collect_contract_files(&fx, &[b2], &all);
+    std::fs::write(&fx.calls, "").unwrap();
+    let count = fx.tmp.join("snapdown-count");
+    std::fs::write(&count, "0").unwrap();
+    fx.stub(
+        "systemctl",
+        &format!(
+            "if [[ \"$1\" == is-active ]]; then _u=\"$2\"; [[ \"$_u\" == --quiet ]] && _u=\"$3\"; if [[ \"$_u\" == \"{old_unit}\" ]]; then n=$(cat \"{count}\"); echo $((n + 1)) > \"{count}\"; if (( n < 3 )); then printf 'inactive\\n'; exit 1; fi; printf 'active\\n'; exit 0; fi; exit 0; fi\nexit 0\n",
+            old_unit = old_unit,
+            count = count.display(),
+        ),
+    );
+    fx.stub(
+        "podman",
+        "if [[ \"$1\" == ps ]]; then exit 0; fi\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nexit 0\n",
+    );
+    doc["apps"][0]["image"] = json!(format!(
+        "ghcr.io/chalharu/dxp4800-snapdown@sha256:{DIGEST_B}"
+    ));
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_ne!(
+        code2, 0,
+        "a snapshot-down old generation that returns before the newcomer starts must fail loud, not fork writers: {stdout2}{stderr2}"
+    );
+    let combined2 = format!("{stdout2}{stderr2}");
+    assert!(
+        combined2.contains("returned after the start-of-converge snapshot confirmed it down")
+            && combined2.contains("snapdown"),
+        "the refusal must name the returned snapshot-down old generation: {combined2}"
+    );
+    let calls = fx.calls();
+    // RecordDownOld performs no stop of its own (the old was already down);
+    // a stop here would prove a different branch handled the app.
+    assert!(
+        !calls
+            .lines()
+            .any(|l| l == format!("systemctl stop {old_unit}")),
+        "the already-down old unit must not be stopped again: {calls}"
+    );
+    // The only start allowed is the rollback restarting that same old
+    // unit (service continuity on the refused switch). Any start of a
+    // different (newcomer) unit would fork two writers.
+    assert!(
+        calls
+            .lines()
+            .filter(|l| l.starts_with("systemctl start "))
+            .all(|l| l == format!("systemctl start {old_unit}")),
+        "no newcomer may start next to a returned snapshot-down old generation: {calls}"
+    );
+    assert!(
+        fx.state.join("last-converge-degraded.json").is_file(),
+        "refused run must end degraded"
     );
 }

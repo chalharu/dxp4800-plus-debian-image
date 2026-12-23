@@ -187,6 +187,21 @@ def main():
     reasons = []
     fatal = []
     proving_newcomers = set()
+    # Fifteenth-review item 2: cross-sample survivor baselines. A
+    # transitional sample may carry no (or an empty) survivor map at all,
+    # so its divergent newcomer map has nothing same-sample to compare
+    # against — yet the clean samples around it prove what the survivor
+    # side serves. Collect every observed survivor dbid set up front so a
+    # map-less transitional sample can still be judged.
+    known_surv_maps = []
+    for blk in samples:
+        if gen3_ip not in blk:
+            continue
+        for _kinds in side_containers(parse_sections(blk), "surv").values():
+            for _t in _kinds.get("map", []):
+                _dbids = set(DBID_RE.findall(_t))
+                if _dbids and _dbids not in known_surv_maps:
+                    known_surv_maps.append(_dbids)
     for blk in samples:
         if gen3_ip not in blk:
             continue
@@ -200,7 +215,10 @@ def main():
         # claims a joined cluster while serving a diverging dbmap, is fatal
         # in ANY sample. Scan those newcomer fatals before the gates that
         # skip (the main loop re-scans the proving samples; _add_fatal
-        # keeps the evidence listed once).
+        # keeps the evidence listed once). Fifteenth-review item 2: when
+        # the sample itself has no survivor baseline, judge the newcomer
+        # against the cross-sample baselines; a joined claim with no dbmap
+        # at all is fatal, not tolerable.
         early_surv_map = set()
         for _kinds in surv.values():
             for _t in _kinds.get("map", []):
@@ -213,22 +231,41 @@ def main():
                         fatal,
                         f"newcomer {newc_c} status shows unexpected live node(s): {bad}",
                     )
-            if not early_surv_map:
-                continue
             newc_statuses = newc_kinds.get("status", [])
             if not any(structurally_joined(st) for st in newc_statuses):
                 continue
-            for mt in newc_kinds.get("map", []):
-                if not DBID_RE.search(mt):
-                    continue
-                nc = set(DBID_RE.findall(mt))
-                if nc != early_surv_map:
-                    _add_fatal(
-                        fatal,
-                        f"newcomer {newc_c} claims a joined cluster but serves "
-                        f"a diverging dbmap (split view): "
-                        f"{sorted(nc)} vs {sorted(early_surv_map)}",
-                    )
+            newc_maps = [
+                set(DBID_RE.findall(mt))
+                for mt in newc_kinds.get("map", [])
+                if DBID_RE.search(mt)
+            ]
+            if not newc_maps:
+                _add_fatal(
+                    fatal,
+                    f"newcomer {newc_c} claims a joined cluster but serves "
+                    f"no dbmap (missing or empty getdbmap capture)",
+                )
+                continue
+            if early_surv_map:
+                for nc in newc_maps:
+                    if nc != early_surv_map:
+                        _add_fatal(
+                            fatal,
+                            f"newcomer {newc_c} claims a joined cluster but serves "
+                            f"a diverging dbmap (split view): "
+                            f"{sorted(nc)} vs {sorted(early_surv_map)}",
+                        )
+            elif known_surv_maps:
+                for nc in newc_maps:
+                    if all(nc != known for known in known_surv_maps):
+                        _add_fatal(
+                            fatal,
+                            f"newcomer {newc_c} claims a joined cluster but serves "
+                            f"a diverging dbmap with no same-sample survivor "
+                            f"baseline (split view against "
+                            f"{len(known_surv_maps)} known survivor map(s)): "
+                            f"{sorted(nc)}",
+                        )
         if len(surv) > 1:
             _add_fatal(
                 fatal,

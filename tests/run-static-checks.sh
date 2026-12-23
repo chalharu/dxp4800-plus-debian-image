@@ -4530,6 +4530,36 @@ if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/transclean.log" "${_F
 else
     bad "fourteenth-review finding 3 proof still passes with fully unjoined transitional samples alongside a clean proof"
 fi
+# Fifteenth-review item 2: cross-sample judgment for map-less
+# transitional samples. Sample 1 proves clean; sample 2 carries NO
+# survivor map at all, but its newcomer claims a joined cluster while
+# serving a SUBSET map (a required DB missing). Nothing same-sample can
+# judge it, yet the clean sample proves what the survivor side serves —
+# the subset is a split view and must fail. (Fail-before: the
+# map-less sample was skipped at the survivor gate and the clean one
+# proved, so this passed with rc=0.)
+printf '=== sample 2 2026-12-22T00:00:01Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n--- newcomer c2 getdbmap:\n%s\n' \
+    "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "${_F1JOINED}" \
+    "${_F1G2}" "${_F1G3}" "${_F1JOINED}" "${_F1SINGLEMAP}" > "${F1D}/td-e2.log"
+cat "${F1D}/td-a.log" "${F1D}/td-e2.log" > "${F1D}/transsubset.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/transsubset.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "fifteenth-review item 2 proof must fail when a map-less transitional sample hides a subset newcomer map"
+else
+    ok "fifteenth-review item 2 proof fails when a map-less transitional sample hides a subset newcomer map"
+fi
+# Fifteenth-review item 2, empty-map shape: sample 2 carries no survivor
+# map AND its joined-claiming newcomer serves no dbmap at all (missing
+# section). A joined claim with no dbmap evidence is fatal, not
+# tolerable. (Fail-before: same skip, same rc=0 pass.)
+printf '=== sample 2 2026-12-22T00:00:01Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n' \
+    "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "${_F1JOINED}" \
+    "${_F1G2}" "${_F1G3}" "${_F1JOINED}" > "${F1D}/td-f2.log"
+cat "${F1D}/td-a.log" "${F1D}/td-f2.log" > "${F1D}/transempty.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/transempty.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "fifteenth-review item 2 proof must fail when a map-less transitional sample hides a dbmap-less joined claim"
+else
+    ok "fifteenth-review item 2 proof fails when a map-less transitional sample hides a dbmap-less joined claim"
+fi
 rm -rf "${F1D}"
 check_grep tools/tool-images/dxp4800-samba.sh 'timeout --foreground' "eighth-review finding 2 writer timeouts keep the loop group (fence reaches children)"
 check_grep tools/tool-images/dxp4800-samba.sh 'pkill -KILL -x smbpasswd' "eighth-review finding 2 fence falls back to writer-name pkill"

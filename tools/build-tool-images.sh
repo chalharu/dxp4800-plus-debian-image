@@ -5,12 +5,12 @@
 #   tools/build-tool-images.sh [--version X.Y.Z[-suffix]] [--output-dir DIR]
 #                              [--builder podman|docker] [--roundtrip] [--dry-run]
 #                              [--only app[,app...]] [--push] [--cell NAME]
-#   --cell A|C|B1|B2|D1|D23 runs one samba converge-switch E2E cell
+#   --cell base|A|C|B1|B2|D1|D23 runs one samba converge-switch E2E cell
 #   (CELL passthrough) after the samba build and exits before save/
 #   roundtrip/push: the app-images samba-cells matrix runs one cell per
 #   runner. If DXP4800_CELL_TARBALL_DIR points at saved tarballs, the
-#   cell loads them instead of rebuilding (artifact-handoff seam; the
-#   matrix currently rebuilds from identical pins).
+#   cell loads them instead of rebuilding (artifact handoff: the matrix
+#   downloads the publish-built tarballs, so cells never rebuild).
 #   (--only takes one app or a comma-separated subset; the negatives use
 #   two tiny apps so a tarball swap is possible in one invocation)
 #
@@ -50,6 +50,14 @@
 # 2026-12-09 hardware failure). Build here (CI/dev machine) and publish
 # via GHCR; the site pulls the pinned digest. No tool tarballs ship in
 # the OS Release and the deploy path loads none.
+#
+# Fifteenth-review item 4: DXP4800_HANDOFF_ONLY_JOBS (space-separated job
+# subset, default empty) marks handoff copies: they are built and saved
+# for the samba-cells artifact handoff but neither smoked nor roundtripped
+# here. Their canonical legs run the full smoke + roundtrip, and the cells
+# run the full E2E on these exact handed-off bytes (a corrupt tarball
+# fails the cell load loudly, and the E2E proves function) — no proof is
+# removed, only the duplication with the canonical legs.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -1180,6 +1188,11 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "  [dry-run] assert HEALTHCHECK metadata survived the build (docker format keeps it; OCI drops it)"
     done
     for job in ${JOBS}; do
+        # Fifteenth-review item 4: handoff copies skip the smoke.
+        if [[ " ${DXP4800_HANDOFF_ONLY_JOBS:-} " == *" ${job} "* ]]; then
+            echo "  [dry-run] ${job}: build + save only (handoff copy for the cells; canonical leg + cells prove it)"
+            continue
+        fi
         case "${job}" in
             smart) echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect smartctl)" ;;
             borg)  echo "  [dry-run] ${BUILDER} run --rm localhost/dxp4800-${job}:1 --version (expect borg)" ;;
@@ -1261,7 +1274,13 @@ for job in ${JOBS}; do
         "${BUILDER}" build --format docker -t "${img}" -f "${IMG_DIR}/dxp4800-${job}.Containerfile" "${IMG_DIR}"
     fi
     healthcheck_kept "${job}" "${img}"
-    smoke_probe "${job}" "${img}"
+    # Fifteenth-review item 4: handoff copies skip the smoke — their
+    # canonical legs prove them and the cells E2E these exact bytes.
+    if [[ " ${DXP4800_HANDOFF_ONLY_JOBS:-} " == *" ${job} "* ]]; then
+        echo "==> ${job} is handoff-only: built and saved for the cells, no smoke here (canonical leg proves it)"
+    else
+        smoke_probe "${job}" "${img}"
+    fi
     if [[ -n "${CELL_MODE:-}" ]]; then
         echo "cell ${CELL_MODE} E2E done: no save/roundtrip/push in cell mode"
         exit 0
@@ -1299,6 +1318,14 @@ if [[ "${ROUNDTRIP}" -eq 1 ]]; then
         tamper_tarball_for_test "${OUTPUT_DIR}" "${DXP4800_TEST_TAMPER_TARBALL}" ${JOBS}
     fi
     for job in ${JOBS}; do
+        # Fifteenth-review item 4: handoff copies are not roundtripped
+        # here — nothing is pushed from these copies, their canonical
+        # legs roundtrip them, and the cells load + E2E these exact
+        # bytes (save already proved non-empty above).
+        if [[ " ${DXP4800_HANDOFF_ONLY_JOBS:-} " == *" ${job} "* ]]; then
+            echo "==> ${job} is handoff-only: skipping roundtrip re-prove (canonical leg + cells prove it)"
+            continue
+        fi
         img="localhost/dxp4800-${job}:1"
         id_var="BUILT_ID_${job//-/_}"
         user_var="BUILT_USER_${job//-/_}"
@@ -1312,6 +1339,11 @@ if [[ "${ROUNDTRIP}" -eq 1 ]]; then
         "${BUILDER}" rmi "${img}" >/dev/null
     done
     for job in ${JOBS}; do
+        # Fifteenth-review item 4: handoff copies are not re-proven here
+        # (see the rmi loop above); the cells load + E2E these bytes.
+        if [[ " ${DXP4800_HANDOFF_ONLY_JOBS:-} " == *" ${job} "* ]]; then
+            continue
+        fi
         img="localhost/dxp4800-${job}:1"
         id_var="BUILT_ID_${job//-/_}"
         user_var="BUILT_USER_${job//-/_}"

@@ -1350,10 +1350,17 @@ supervise_serving_with_fence() { # $1 = smbd pid, $2 = fence-monitor pid
         wait "${_mon}" 2>/dev/null || _mon_rc=$?
         log "ERROR: CTDB lock-loss monitor exited (rc=${_mon_rc}) while smbd still serves; fencing writers and stopping serving (no unfenced writes without the monitor)"
         # Fence first: stops the sync loop plus the writer names and
-        # records the flag — or dies loud itself when a writer survives.
-        # Then make sure the supervised smbd is gone before the loud
-        # return below (the pkill inside the fence normally got it).
-        fence_local_samba_writes
+        # records the flag. Run it in a subshell: a fence failure (a
+        # surviving writer, an unwritable flag — see the 4i/4k cells)
+        # must end loud, never success, and the subshell keeps that loud
+        # death observable (rc) so the supervisor can still stop smbd
+        # and return loud instead of exiting mid-function. Production
+        # behavior is unchanged: the container still stops non-zero.
+        if ( fence_local_samba_writes ); then
+            :
+        else
+            log "ERROR: fence failed after lock-loss monitor death (writers may survive pkill); stopping serving loud anyway"
+        fi
         kill -TERM "${_smbd}" 2>/dev/null || true
         sleep 1
         kill -KILL "${_smbd}" 2>/dev/null || true
@@ -2212,12 +2219,18 @@ PKILL_FAIL_EOF
     chmod 0755 "${supbin}/pgrep"
     # 4j) Fourteenth-review finding 2: a dead lock-loss monitor ends
     # serving. The entrypoint supervises BOTH the smbd child and the
-    # monitor: when the monitor dies first (here a stub monitor that
-    # exits loud at once, as after a pkill-failure fence death), the
-    # supervision fences the writers, stops serving, and returns loud —
-    # never success. Fail-before: the old entrypoint only waited on the
-    # smbd child, so a dead monitor left smbd and the sync loop writing
-    # with no fence and no flag.
+    # monitor: when the monitor dies first, the supervision fences the
+    # writers, stops serving, and returns loud — never success.
+    # Acceptance shape (fifteenth review): the monitor IS the real
+    # fence with a FAILING pkill injected, so the smbd standin survives
+    # the fence readback and the monitor dies loud without the flag —
+    # the exact monitor-path pkill-failure death of the finding. The
+    # supervision must still end loud (serving stopped, never success)
+    # instead of writing with no fence and no flag. Fail-before: the
+    # old entrypoint only waited on the smbd child, so a dead monitor
+    # left smbd and the sync loop writing with no fence and no flag —
+    # and this cell fails there because the rc/loud-declaration asserts
+    # below never hold.
     mkdir -p "${tmp}/ctdb-sup-mondead"
     sleep 60 &
     _4j_sync=$!
@@ -2271,10 +2284,20 @@ fi
 exit 0
 PKILL_EOF
     chmod 0755 "${monbin}/pkill"
-    # The monitor dies at once (loud, like a fence death); serving (the
-    # sync standin plus the smbd standin) is still up when supervision
-    # starts, exactly the unwatched-monitor cell.
-    ( exit 3 ) &
+    # The monitor runs the REAL fence with a failing pkill injected via
+    # monbin (its pkill logs and exits 1, so nothing can die by name).
+    # The smbd standin survives the fence readback, so the monitor dies
+    # loud without the flag; serving (sync plus smbd standins) is still
+    # up when supervision starts — exactly the unwatched-monitor cell.
+    cat >"${monbin}/pkill" <<PKILL_EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${tmp}/mon-pkill.log"
+exit 1
+PKILL_EOF
+    chmod 0755 "${monbin}/pkill"
+    ( PATH="${monbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-mondead" \
+        CTDB_FENCE_FLAG="${tmp}/ctdb-sup-mondead/fenced" \
+        fence_local_samba_writes ) >"${tmp}/mon-fence.log" 2>&1 &
     _4j_mon=$!
     _4j_rc=0
     : >"${tmp}/mon-pkill.log"
@@ -2286,6 +2309,14 @@ PKILL_EOF
         || die "smoke: monitor-death supervision reported success (rc=${_4j_rc}); serving must end loud"
     grep -q "lock-loss monitor exited" "${tmp}/mon-out.log" \
         || die "smoke: monitor-death supervision was not loud about the monitor"
+    grep -q "fence could not stop writers" "${tmp}/mon-fence.log" \
+        || die "smoke: monitor-path fence never proved the pkill failure (no survivor readback)"
+    grep -q "survivors:.*smbd" "${tmp}/mon-fence.log" \
+        || die "smoke: monitor-path fence did not name the surviving smbd writer"
+    [[ ! -e "${tmp}/ctdb-sup-mondead/fenced" ]] \
+        || die "smoke: monitor-path fence recorded fenced success with a live writer (split-brain cell)"
+    grep -q "fence failed after lock-loss monitor death" "${tmp}/mon-out.log" \
+        || die "smoke: supervision hid the fence failure instead of ending loud about it"
     grep -q "serving stopped after lock-loss monitor death" "${tmp}/mon-out.log" \
         || die "smoke: monitor-death supervision never declared the serving stop"
     _4j_sync_dead=0
@@ -2310,10 +2341,8 @@ PKILL_EOF
     done
     [[ "${_4j_smbd_dead}" == "1" ]] \
         || die "smoke: monitor-death supervision left smbd serving (unfenced writes)"
-    [[ -e "${tmp}/ctdb-sup-mondead/fenced" ]] \
-        || die "smoke: monitor-death supervision stopped serving without recording the fence flag"
     grep -q -- "-x smbd" "${tmp}/mon-pkill.log" \
-        || die "smoke: monitor-death supervision never issued its exact-name smbd stop"
+        || die "smoke: monitor-path fence never attempted its exact-name smbd stop (injection unverified)"
     kill -0 "${_prod_smbd}" 2>/dev/null \
         || die "smoke: monitor-death supervision signalled the smoke's own production smbd"
     wait "${_4j_sync}" "${_4j_smbd}" "${_4j_mon}" 2>/dev/null || true

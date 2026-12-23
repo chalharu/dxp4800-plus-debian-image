@@ -1944,6 +1944,13 @@ jobs:
     # standard healthy setup prepended and its own declaration backup.
     # ~13 min expected; 25 min stays as headroom (same KVM
     # fail-fast rule as the sibling QEMU jobs).
+    # Fifteenth-review 9b note (measured 2026-12-23, job 17.8m: prefix
+    # ~1.2m incl. a ~6s warm-cache converge build, setup ~1m, counted
+    # trial loop ~12.6m, repair ~2.9m): the guest story is single-disk
+    # serial — every phase consumes the previous phase's disk state, so
+    # no matrix split shortens the wall (a repair leg would re-run the
+    # trial or take a seeded disk; a disk handoff serializes the legs).
+    # Kept a single job on purpose; see the PR body for the numbers.
     timeout-minutes: 25
     needs: [build]
     permissions:

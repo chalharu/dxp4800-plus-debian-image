@@ -54,10 +54,13 @@ NFT_BIN="$(command -v nft)"
 
 WORK="$(mktemp -d)"
 
-# Thirteenth-review finding B: samba E2E cell matrix. Each CI cell runs
-# this script with CELL set to one scenario; every cell performs its own
-# independent setup (fresh WORK, reset bridge/state) and shares nothing
-# with other cells. `all` preserves the historical full-chain order.
+# Thirteenth-review finding B (fifteenth-review item 1: `base` added so
+# the union of the cells is the old full chain): samba E2E cell matrix.
+# Each CI cell runs this script with CELL set to one scope (`base` runs
+# gen1+gen2+gen3+phase_retry with no scenario; the rest run gen1+gen2
+# plus one scenario); every cell performs its own independent setup
+# (fresh WORK, reset bridge/state) and shares nothing with other cells.
+# `all` preserves the historical full-chain order.
 CELL="${CELL:-all}"
 case "${CELL}" in
     all|base|A|C|B1|B2|D1|D23) ;;
