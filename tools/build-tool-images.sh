@@ -132,7 +132,7 @@ fi
 
 case "${CELL_MODE:-}" in
     "") ;;
-    A|C|B1|B2|D1|D23)
+    base|A|C|B1|B2|D1|D23)
         [[ -z "${ONLY}" || "${ONLY}" == "samba" ]] \
             || { echo "error: --cell requires --only samba (got '${ONLY}')" >&2; exit 2; }
         [[ "${PUSH}" -eq 0 && "${ROUNDTRIP}" -eq 0 ]] \
@@ -140,7 +140,7 @@ case "${CELL_MODE:-}" in
         JOBS="samba"
         export CELL="${CELL_MODE}"
         ;;
-    *) echo "error: --cell must be one of A C B1 B2 D1 D23 (got '${CELL_MODE}')" >&2; exit 2 ;;
+    *) echo "error: --cell must be one of base A C B1 B2 D1 D23 (got '${CELL_MODE}')" >&2; exit 2 ;;
 esac
 
 # ghcr_ref <job>: the canonical GHCR ref from the app declaration.

@@ -479,7 +479,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          VIS="$(gh api "/users/chalharu/packages/container/dxp4800-samba" --jq .visibility 2>/dev/null || echo unknown)"
+          PKG="/users/chalharu/packages/container/dxp4800-samba"
+          VIS="$(gh api "${PKG}" --jq .visibility 2>/dev/null || echo unknown)"
           if [[ "${VIS}" != "public" ]]; then
             echo "visibility '${VIS}': setting public (hosts pull without auth)"
             gh api -X PATCH "/user/packages/container/dxp4800-samba" \
