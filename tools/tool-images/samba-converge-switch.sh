@@ -2454,7 +2454,7 @@ def app_decl(image):
         "kdc_fqdn": "kdc.smoke.test", "suffix": suffix,
         "state_host_path": "/mnt/tank/appdata/samba",
         "keytab_host_dir": "/mnt/tank/appdata/krb5",
-        "public_host_path": "/mnt/share", "public_guest_path": "/mnt/share",
+        "public_host_path": "/mnt/tank/share", "public_guest_path": "/mnt/share",
         "public_group": "smoke", "ldap_sync_interval": 10,
         "ntlm_auth": "disabled",
         "private_host_path": "/mnt/tank/private",
@@ -2472,9 +2472,10 @@ contract = blob["contract"]
 obj = app_decl(img)
 inst = instance_id(obj, contract)
 if unit != f"dxp4800-app-samba-{inst}.service":
-    raise SystemExit(f"model mismatch: predicted {inst}, live {unit}")
-if ip != container_ip(img, 30, inst):
-    raise SystemExit(f"model mismatch: predicted IP, live {ip}")
+    raise SystemExit(f"model mismatch: image {img} predicts instance {inst} but live unit is {unit}")
+pred_ip = container_ip(img, 30, inst)
+if ip != pred_ip:
+    raise SystemExit(f"model mismatch: image {img} + instance {inst} predicts IP {pred_ip} but live IP is {ip}")
 PY
 }
 _mint_fresh_samba() { # $1=seed $2=avoid-ips $3=avoid-insts -> prints "image instance ip"
@@ -2496,7 +2497,7 @@ def app_decl(image):
         "kdc_fqdn": "kdc.smoke.test", "suffix": suffix,
         "state_host_path": "/mnt/tank/appdata/samba",
         "keytab_host_dir": "/mnt/tank/appdata/krb5",
-        "public_host_path": "/mnt/share", "public_guest_path": "/mnt/share",
+        "public_host_path": "/mnt/tank/share", "public_guest_path": "/mnt/share",
         "public_group": "smoke", "ldap_sync_interval": 10,
         "ntlm_auth": "disabled",
         "private_host_path": "/mnt/tank/private",
@@ -2546,7 +2547,7 @@ def app_decl(image):
         "kdc_fqdn": "kdc.smoke.test", "suffix": suffix,
         "state_host_path": "/mnt/tank/appdata/samba",
         "keytab_host_dir": "/mnt/tank/appdata/krb5",
-        "public_host_path": "/mnt/share", "public_guest_path": "/mnt/share",
+        "public_host_path": "/mnt/tank/share", "public_guest_path": "/mnt/share",
         "public_group": "smoke", "ldap_sync_interval": 10,
         "ntlm_auth": "disabled",
         "private_host_path": "/mnt/tank/private",
