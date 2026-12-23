@@ -172,6 +172,13 @@ def unexpected_ok_nodes(text, ip_a, ip_b):
     return out
 
 
+def _add_fatal(fatal, msg):
+    """Append once: the transitional pre-scan and the main loop scan the
+    same sample, so the same evidence must not print twice."""
+    if msg not in fatal:
+        fatal.append(msg)
+
+
 def main():
     log_path, gen2_ip, gen3_ip = sys.argv[1:4]
     with open(log_path) as f:
@@ -185,9 +192,47 @@ def main():
             continue
         sec = parse_sections(blk)
         surv = side_containers(sec, "surv")
+        # Fourteenth-review finding 3: transitional samples must not hide
+        # split-brain evidence. The survivor gates below skip samples with
+        # no survivor map, a name-stripped map, or an unjoined survivor —
+        # shapes the 2s sampler legitimately catches mid-switch — but a
+        # co-sampled newcomer that shows an unexpected live node, or that
+        # claims a joined cluster while serving a diverging dbmap, is fatal
+        # in ANY sample. Scan those newcomer fatals before the gates that
+        # skip (the main loop re-scans the proving samples; _add_fatal
+        # keeps the evidence listed once).
+        early_surv_map = set()
+        for _kinds in surv.values():
+            for _t in _kinds.get("map", []):
+                early_surv_map.update(DBID_RE.findall(_t))
+        for newc_c, newc_kinds in sorted(side_containers(sec, "newc").items()):
+            for newc_st in newc_kinds.get("status", []):
+                bad = unexpected_ok_nodes(newc_st, gen2_ip, gen3_ip)
+                if bad:
+                    _add_fatal(
+                        fatal,
+                        f"newcomer {newc_c} status shows unexpected live node(s): {bad}",
+                    )
+            if not early_surv_map:
+                continue
+            newc_statuses = newc_kinds.get("status", [])
+            if not any(structurally_joined(st) for st in newc_statuses):
+                continue
+            for mt in newc_kinds.get("map", []):
+                if not DBID_RE.search(mt):
+                    continue
+                nc = set(DBID_RE.findall(mt))
+                if nc != early_surv_map:
+                    _add_fatal(
+                        fatal,
+                        f"newcomer {newc_c} claims a joined cluster but serves "
+                        f"a diverging dbmap (split view): "
+                        f"{sorted(nc)} vs {sorted(early_surv_map)}",
+                    )
         if len(surv) > 1:
-            fatal.append(
-                f"unexpected live survivor containers sampled: {sorted(surv)}"
+            _add_fatal(
+                fatal,
+                f"unexpected live survivor containers sampled: {sorted(surv)}",
             )
             continue
         if len(surv) != 1:
@@ -197,8 +242,9 @@ def main():
         for surv_st in surv_kinds.get("status", []):
             bad = unexpected_ok_nodes(surv_st, gen2_ip, gen3_ip)
             if bad:
-                fatal.append(
-                    f"survivor {surv_c} status shows unexpected live node(s): {bad}"
+                _add_fatal(
+                    fatal,
+                    f"survivor {surv_c} status shows unexpected live node(s): {bad}",
                 )
         surv_map_texts = surv_kinds.get("map", [])
         surv_map = set(DBID_RE.findall("\n".join(surv_map_texts)))
@@ -243,8 +289,9 @@ def main():
             for newc_st in newc_kinds.get("status", []):
                 bad = unexpected_ok_nodes(newc_st, gen2_ip, gen3_ip)
                 if bad:
-                    fatal.append(
-                        f"newcomer {newc_c} status shows unexpected live node(s): {bad}"
+                    _add_fatal(
+                        fatal,
+                        f"newcomer {newc_c} status shows unexpected live node(s): {bad}",
                     )
             newc_statuses = newc_kinds.get("status", [])
             joined_newc = False
@@ -271,10 +318,11 @@ def main():
                 nc = set(DBID_RE.findall(mt))
                 if nc != surv_map:
                     if structural:
-                        fatal.append(
+                        _add_fatal(
+                            fatal,
                             f"newcomer {newc_c} claims a joined cluster but serves "
                             f"a diverging dbmap (split view): "
-                            f"{sorted(nc)} vs {sorted(surv_map)}"
+                            f"{sorted(nc)} vs {sorted(surv_map)}",
                         )
                     else:
                         reasons.append(
@@ -297,9 +345,10 @@ def main():
             proved += 1
             proving_newcomers.update(sample_bundled)
     if len(proving_newcomers) > 1:
-        fatal.append(
+        _add_fatal(
+            fatal,
             f"two distinct newcomer containers proved a complete bundle: "
-            f"{sorted(proving_newcomers)} (two writers for one pair)"
+            f"{sorted(proving_newcomers)} (two writers for one pair)",
         )
     if fatal:
         print("clustered join proof FAILED (unexpected live writers or split views):")

@@ -255,19 +255,22 @@ fn replace_entry_file(path: &Path, bytes: &[u8], what: &str) -> Result<(), Strin
 /// `enabled == true`, so `false`, a missing key, or absence from the
 /// config (a deleted app) all read as not-enabled here — fail-closed,
 /// consistent with generation and schema. A config WITHOUT an apps
-/// array carries no enablement information at all (hermetic fixtures
-/// only; production data always carries the schema-required array):
-/// for that input alone the old keep-everything behavior is preserved
-/// so fixture-only shapes keep working.
-/// None = no information (keep old behavior); Some(set) = the enabled set.
-fn enabled_apps(data: &Value) -> Option<BTreeSet<String>> {
-    data.get("apps").and_then(Value::as_array).map(|apps| {
-        apps.iter()
-            .filter(|a| a.get("enabled") == Some(&Value::Bool(true)))
-            .filter_map(|a| a.get("name").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect()
-    })
+/// array carries no enablement information at all: fail-closed, nothing
+/// is enabled, so a rewritten close pair drops every old spec instead of
+/// keeping the whole old table (a missing array must never read as
+/// "keep everything warm"). Production data always carries the
+/// schema-required array; hermetic fixtures must carry an apps array too.
+fn enabled_apps(data: &Value) -> BTreeSet<String> {
+    data.get("apps")
+        .and_then(Value::as_array)
+        .map(|apps| {
+            apps.iter()
+                .filter(|a| a.get("enabled") == Some(&Value::Bool(true)))
+                .filter_map(|a| a.get("name").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn close_generation_entries(
@@ -285,21 +288,15 @@ pub(crate) fn close_generation_entries(
     // (host-network specs never reach pair files, same as the stored
     // pair). The exclusion below still runs whenever closed is
     // non-empty or an app lost enablement (twelfth-review finding 1).
-    let removes_any = old_specs.iter().any(|(a, s)| {
-        closed.contains(a)
-            || s.host_network
-            || enabled.as_ref().is_some_and(|e| !e.contains(a.as_str()))
-    });
+    let removes_any = old_specs
+        .iter()
+        .any(|(a, s)| closed.contains(a) || s.host_network || !enabled.contains(a.as_str()));
     if !removes_any {
         return Ok(false);
     }
     let mut specs: Vec<EntrySpec> = old_specs
         .iter()
-        .filter(|(a, s)| {
-            !closed.contains(*a)
-                && !s.host_network
-                && enabled.as_ref().is_none_or(|e| e.contains(a.as_str()))
-        })
+        .filter(|(a, s)| !closed.contains(*a) && !s.host_network && enabled.contains(a.as_str()))
         .map(|(_, s)| s.clone())
         .collect();
     specs.sort_by(|a, b| a.app.cmp(&b.app));
@@ -354,6 +351,38 @@ pub(crate) fn close_generation_entries(
     }
     replace_entry_file(&gdir.join("entry/plan.json"), plan.as_bytes(), "plan")?;
     Ok(true)
+}
+
+/// Read back that no close-set app survives in the old generation's nft
+/// file (fourteenth-review finding 1): after a degraded re-close the
+/// file pair must not carry DNAT for any app in the rollback's close set
+/// — otherwise boot replay would resurrect a dead target. Only the nft
+/// file is read back: boot replay applies the nft, never the plan, and
+/// the render-failure fallback deliberately leaves a stale plan for the
+/// loud degraded retry next converge. Returns loud on the first survivor
+/// found.
+pub(crate) fn verify_close_set_absent_from_files(
+    old_gen: Option<&Path>,
+    old_specs: &BTreeMap<String, EntrySpec>,
+    closed: &BTreeSet<String>,
+) -> Result<(), String> {
+    let Some(gdir) = old_gen else {
+        return Ok(());
+    };
+    let nft_text =
+        std::fs::read_to_string(gdir.join("nftables/dxp4800-entry.nft")).unwrap_or_default();
+    for app in closed {
+        let Some(spec) = old_specs.get(app) else {
+            continue;
+        };
+        if !spec.container_ip.is_empty() && nft_text.contains(spec.container_ip.as_str()) {
+            return Err(format!(
+                "close-set readback failed: app {app} IP {} still present in the old generation nft file after close (boot replay would resurrect it)",
+                spec.container_ip
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether live nft actions run in this environment: production always,
@@ -475,8 +504,9 @@ pub(crate) fn close_and_apply_old_entries(
 /// the operator has since disabled or deleted; emitting those old specs
 /// in a progress commit would re-inject dead DNAT live (and a rollback
 /// restore failure would leave it stranded open). The enabled set is
-/// fail-closed like the close path: no apps array (fixture-only shapes)
-/// keeps the old behavior, anything else must read `enabled == true`.
+/// fail-closed like the close path: a missing apps array enables nothing
+/// (fixtures must carry the array), anything else must read
+/// `enabled == true`.
 pub(crate) fn effective_commit_specs(
     new_specs: &BTreeMap<String, EntrySpec>,
     old_specs: &BTreeMap<String, EntrySpec>,
@@ -487,7 +517,7 @@ pub(crate) fn effective_commit_specs(
     data: &Value,
 ) -> Vec<EntrySpec> {
     let enabled = enabled_apps(data);
-    let is_enabled = |app: &str| enabled.as_ref().is_none_or(|e| e.contains(app));
+    let is_enabled = |app: &str| enabled.contains(app);
     let mut out: Vec<EntrySpec> = Vec::new();
     if final_all_new {
         for (app, spec) in new_specs {
@@ -635,9 +665,15 @@ mod tests {
     }
 
     fn close_data() -> Value {
-        serde_json::json!({"system": {"network": {"interfaces": {
-            "lan0": {"address": "192.0.2.1/24"}
-        }}}})
+        serde_json::json!({
+            "system": {"network": {"interfaces": {
+                "lan0": {"address": "192.0.2.1/24"}
+            }}},
+            "apps": [
+                {"name": "keepy", "enabled": true},
+                {"name": "blocky", "enabled": true},
+            ],
+        })
     }
 
     fn close_old_specs() -> BTreeMap<String, crate::entry::EntrySpec> {
@@ -709,7 +745,16 @@ mod tests {
     }
 
     fn close_data_no_lan() -> Value {
-        serde_json::json!({"system": {"network": {"interfaces": {}}}})
+        // Apps array present (fail-closed needs enablement info) but no
+        // LAN interfaces, so the nft render fails after the filter keeps
+        // the enabled survivors.
+        serde_json::json!({
+            "system": {"network": {"interfaces": {}}},
+            "apps": [
+                {"name": "keepy", "enabled": true},
+                {"name": "blocky", "enabled": true},
+            ],
+        })
     }
 
     /// Serializes all tests that mutate the nft-hook environment so parallel
@@ -1125,5 +1170,62 @@ exit 1
             "an entry missing required spec fields must not parse as a spec"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_generation_entries_missing_apps_array_closes_everything_fail_closed() {
+        // Fourteenth-review finding 5: a config without an apps array
+        // carries no enablement information — the close must drop every
+        // old spec instead of keeping the whole old table warm (fail
+        // closed). Fail-before: the old `enabled_apps` returned None for
+        // this input and the filter kept everything, so a disabled-or-
+        // deleted world kept serving the full old table.
+        let root = std::env::temp_dir().join(format!("dxp4800-close-f14na-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gdir = root.join("gen");
+        let all: Vec<crate::entry::EntrySpec> = close_old_specs().values().cloned().collect();
+        write_old_pair(&gdir, &all);
+        let no_apps = serde_json::json!({"system": {"network": {"interfaces": {
+            "lan0": {"address": "192.0.2.1/24"}
+        }}}});
+        let closed = BTreeSet::new();
+        let changed =
+            close_generation_entries(Some(&gdir), &close_old_specs(), &closed, &no_apps).unwrap();
+        assert!(
+            changed,
+            "a missing apps array must close the pair, not keep it"
+        );
+        assert!(
+            !gdir.join("nftables/dxp4800-entry.nft").exists(),
+            "no apps array must remove the nft (absent reads as closed at replay)"
+        );
+        assert!(
+            !gdir.join("entry/plan.json").exists(),
+            "no apps array must remove the plan next to the nft"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_close_set_absent_from_files_names_survivors() {
+        // Fourteenth-review finding 1: the degraded re-close readback must
+        // catch a close-set app that survived in the files. Fail-before:
+        // no such readback existed, so the narrow-set rewrite revived
+        // restart-failed DNAT silently.
+        let root = std::env::temp_dir().join(format!("dxp4800-close-f14vb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gdir = root.join("gen");
+        let all: Vec<crate::entry::EntrySpec> = close_old_specs().values().cloned().collect();
+        write_old_pair(&gdir, &all);
+        let closed = BTreeSet::from(["blocky".to_string()]);
+        let err = verify_close_set_absent_from_files(Some(&gdir), &close_old_specs(), &closed)
+            .unwrap_err();
+        assert!(
+            err.contains("blocky"),
+            "a surviving close-set app must be named loudly: {err}"
+        );
+        close_generation_entries(Some(&gdir), &close_old_specs(), &closed, &close_data()).unwrap();
+        verify_close_set_absent_from_files(Some(&gdir), &close_old_specs(), &closed).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

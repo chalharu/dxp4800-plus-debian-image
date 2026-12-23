@@ -7515,7 +7515,7 @@ fn blue_green_parallel_start_direct_probe_then_single_dnat_commit_entry_probe_an
         {"name":"blueapp","image":format!("ghcr.io/chalharu/dxp4800-blueapp@sha256:{DIGEST_A}"),"enabled":true}
     ]);
     let config = fx.write_config(&doc);
-    let env = switch_env(&fx, contract_dir);
+    let env = switch_env(&fx, contract_dir.clone());
     let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
     assert_eq!(code, 0, "{stdout}{stderr}");
     let first = std::fs::read_link(fx.system.join("current")).unwrap();
@@ -7585,10 +7585,17 @@ fn blue_green_parallel_start_direct_probe_then_single_dnat_commit_entry_probe_an
 
     // Second generation: old runs in parallel until the post-commit drain
     // completes; direct probe happens before any production DNAT change.
+    // Fourteenth-review finding 5: fixed digests collide with p ~ 1/254,
+    // so predict with the product derivation instead of flipping a coin.
     std::fs::write(&fx.calls, "").unwrap();
+    let blueapp_b = pick_noncolliding_digest(
+        &Path::new(&contract_dir).join("dxp4800-blueapp.app.yaml"),
+        "blueapp",
+        &format!("ghcr.io/chalharu/dxp4800-blueapp@sha256:{DIGEST_A}"),
+        &ip1,
+    );
     doc["apps"][0]["image"] = json!(format!(
-        "ghcr.io/chalharu/dxp4800-blueapp@sha256:{}",
-        DIGEST_B
+        "ghcr.io/chalharu/dxp4800-blueapp@sha256:{blueapp_b}"
     ));
     let config2 = fx.write_config(&doc);
     let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
@@ -7655,7 +7662,7 @@ fn blue_green_direct_probe_failure_reconciles_live_to_old_view_without_steering_
         {"name":"rbdirect","image":format!("ghcr.io/chalharu/dxp4800-rbdirect@sha256:{DIGEST_A}"),"enabled":true}
     ]);
     let config = fx.write_config(&doc);
-    let env = switch_env(&fx, contract_dir);
+    let env = switch_env(&fx, contract_dir.clone());
     let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
     assert_eq!(code, 0, "{stdout}{stderr}");
     let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
@@ -7671,9 +7678,16 @@ fn blue_green_direct_probe_failure_reconciles_live_to_old_view_without_steering_
             calls = fx.calls.to_string_lossy()
         ),
     );
+    // Fourteenth-review finding 5: fixed digests collide with p ~ 1/254,
+    // so predict with the product derivation instead of flipping a coin.
+    let rbdirect_b = pick_noncolliding_digest(
+        &Path::new(&contract_dir).join("dxp4800-rbdirect.app.yaml"),
+        "rbdirect",
+        &format!("ghcr.io/chalharu/dxp4800-rbdirect@sha256:{DIGEST_A}"),
+        &old_ip,
+    );
     doc["apps"][0]["image"] = json!(format!(
-        "ghcr.io/chalharu/dxp4800-rbdirect@sha256:{}",
-        DIGEST_B
+        "ghcr.io/chalharu/dxp4800-rbdirect@sha256:{rbdirect_b}"
     ));
     let config2 = fx.write_config(&doc);
     let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
@@ -7780,7 +7794,7 @@ fn blue_green_entry_probe_failure_restores_old_dnat_stops_new_and_keeps_old() {
         {"name":"rbentry","image":format!("ghcr.io/chalharu/dxp4800-rbentry@sha256:{DIGEST_A}"),"enabled":true}
     ]);
     let config = fx.write_config(&doc);
-    let env = switch_env(&fx, contract_dir);
+    let env = switch_env(&fx, contract_dir.clone());
     let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
     assert_eq!(code, 0, "{stdout}{stderr}");
     let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
@@ -7798,9 +7812,16 @@ fn blue_green_entry_probe_failure_restores_old_dnat_stops_new_and_keeps_old() {
             calls = fx.calls.to_string_lossy()
         ),
     );
+    // Fourteenth-review finding 5: fixed digests collide with p ~ 1/254,
+    // so predict with the product derivation instead of flipping a coin.
+    let rbentry_b = pick_noncolliding_digest(
+        &Path::new(&contract_dir).join("dxp4800-rbentry.app.yaml"),
+        "rbentry",
+        &format!("ghcr.io/chalharu/dxp4800-rbentry@sha256:{DIGEST_A}"),
+        &old_ip,
+    );
     doc["apps"][0]["image"] = json!(format!(
-        "ghcr.io/chalharu/dxp4800-rbentry@sha256:{}",
-        DIGEST_B
+        "ghcr.io/chalharu/dxp4800-rbentry@sha256:{rbentry_b}"
     ));
     let config2 = fx.write_config(&doc);
     let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
@@ -8378,9 +8399,16 @@ entry:
             counter = status_calls.display(),
         ),
     );
+    // Fourteenth-review finding 5: fixed digests collide with p ~ 1/254,
+    // so predict with the product derivation instead of flipping a coin.
+    let ctdbapp_b = pick_noncolliding_digest(
+        &contracts.join("dxp4800-ctdbapp.app.yaml"),
+        "ctdbapp",
+        &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
+        &ip_a,
+    );
     doc["apps"][0]["image"] = json!(format!(
-        "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{}",
-        DIGEST_B
+        "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{ctdbapp_b}"
     ));
     let config2 = fx.write_config(&doc);
     let (_code2, _stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
@@ -12320,6 +12348,167 @@ fn stopped_old_return_before_newcomer_start_refuses_loud() {
     );
 }
 
+/// Fourteenth-review findings 1 + 4: a degraded run with a refused app
+/// (the old generation returned after this converge stopped it, so the
+/// newcomer never starts and the app is classified closed) AND a
+/// restart-failed app (the old unit cannot be restored, so it joins the
+/// rollback close set) must close BOTH apps in the files AND the live
+/// table, read back from both. Fail-before: the degraded terminal
+/// re-closed with the narrower `closed_apps` alone (and the refusal left
+/// no classification at all, so the unstarted newcomer IP reached the
+/// final commit), rewriting the restart-failed app's old DNAT to the
+/// files while live stayed closed — a silent files/live divergence that
+/// boot replay would resurrect.
+#[test]
+fn degraded_reclose_uses_rollback_close_set_for_refused_and_restart_failed() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("f14-contracts");
+    let refc = write_chain_contract(
+        &cdir,
+        "refb",
+        "10.89.0.96",
+        96,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1796, scope: lan}",
+        1796,
+        None,
+    );
+    let rstc = write_chain_contract(
+        &cdir,
+        "rstb",
+        "10.89.0.95",
+        95,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1795, scope: lan}",
+        1795,
+        None,
+    );
+    let all = fx.tmp.join("f14-all");
+    collect_contract_files(&fx, &[refc.clone(), rstc.clone()], &all);
+    let applied = fx.tmp.join("f14-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    let mut env = chain_env(&fx, &all, &applied);
+    fx.stub("early-config", "exit 0\n");
+    env.insert(
+        "DXP4800_EARLY_CONFIG_BIN".into(),
+        fx.bin.join("early-config").to_string_lossy().into_owned(),
+    );
+    fx.stub(
+        "podman",
+        "if [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nexit 0\n",
+    );
+    fx.stub("systemctl", "exit 0\n");
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"refb","image":format!("ghcr.io/chalharu/dxp4800-refb@sha256:{DIGEST_A}"),"enabled":true},
+        {"name":"rstb","image":format!("ghcr.io/chalharu/dxp4800-rstb@sha256:{DIGEST_A}"),"enabled":true},
+    ]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    let refb_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "refb");
+    let rstb_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "rstb");
+    let refb_unit = format!("{}.service", refb_q.file_stem().unwrap().to_str().unwrap());
+    let refb_ip = unit_ip(&refb_q);
+    let rstb_ip = unit_ip(&rstb_q);
+    assert_ne!(refb_ip, rstb_ip, "fixture needs distinct old IPs");
+    // Poison ONLY rstb's old quadlet: nothing before the rollback restart
+    // loop reads Volume= lines, so the switch reaches the entry-probe
+    // failure and the poison fires exactly when the rollback tries to
+    // restart the stopped rstb old unit.
+    let rstb_text = std::fs::read_to_string(&rstb_q).unwrap();
+    std::fs::write(&rstb_q, format!("{rstb_text}\nVolume=relative-poison:/x\n")).unwrap();
+    // Second-generation digests that cannot collide with the observed
+    // first-generation IPs (fixed digests collide with p ~ 1/254).
+    let refb_b = pick_noncolliding_digest(
+        &cdir.join("contracts-refb/dxp4800-refb.app.yaml"),
+        "refb",
+        &format!("ghcr.io/chalharu/dxp4800-refb@sha256:{DIGEST_A}"),
+        &refb_ip,
+    );
+    let rstb_b = pick_noncolliding_digest(
+        &cdir.join("contracts-rstb/dxp4800-rstb.app.yaml"),
+        "rstb",
+        &format!("ghcr.io/chalharu/dxp4800-rstb@sha256:{DIGEST_A}"),
+        &rstb_ip,
+    );
+    // Second run: refb's old unit stays active after the switch stops it
+    // (returned old → pre-start refusal + closed classification); every
+    // other unit reads inactive. Only rstb's entry probe fails (matched on
+    // the entry-probe target, so its direct probe still passes).
+    std::fs::write(&fx.calls, "").unwrap();
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$1\" == is-active ]]; then _u=\"$2\"; [[ \"$_u\" == --quiet ]] && _u=\"$3\"; if [[ \"$_u\" == \"{refb_unit}\" ]]; then printf 'active\\n'; exit 0; fi; printf 'inactive\\n'; exit 1; fi\nexit 0\n",
+            calls = fx.calls.display(),
+            refb_unit = refb_unit,
+        ),
+    );
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!(
+            "echo \"podman $*\" >> \"{calls}\"\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nif [[ \"$1\" == exec && \"$*\" == *\"probe-rstb=203.0.113.12\"* ]]; then echo entry-fail >&2; exit 1; fi\nexit 0\n",
+            calls = fx.calls.display()
+        ),
+    );
+    doc["apps"][0]["image"] = json!(format!("ghcr.io/chalharu/dxp4800-refb@sha256:{refb_b}"));
+    doc["apps"][1]["image"] = json!(format!("ghcr.io/chalharu/dxp4800-rstb@sha256:{rstb_b}"));
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_ne!(
+        code2, 0,
+        "refused + unrestorable run must end degraded, not succeed: {stdout2}{stderr2}"
+    );
+    let combined2 = format!("{stdout2}{stderr2}");
+    assert!(
+        combined2.contains("returned after this converge stopped it") && combined2.contains("refb"),
+        "the returned old generation must be refused loudly: {combined2}"
+    );
+    assert!(
+        combined2.contains("volume revalidation before start failed") && combined2.contains("rstb"),
+        "the unrestorable old generation must join the close set loudly: {combined2}"
+    );
+    // The refused newcomer IP must never reach DNAT: refb is classified
+    // closed, so neither its old nor its (unstarted) new IP may serve.
+    let live = std::fs::read_to_string(&applied).unwrap();
+    assert!(
+        !live.contains(&refb_ip),
+        "live table must not DNAT the refused app's old target: {live}"
+    );
+    assert!(
+        !live.contains(&rstb_ip),
+        "live table must close the unrestorable dead old target: {live}"
+    );
+    // Boot-replay safety: the old pair files must close both as well. The
+    // fail-before shape rewrote the files with the narrow closed set, so
+    // rstb's old DNAT survived on disk while live stayed closed.
+    let pair = fx.system.join(&old_gen).join("nftables/dxp4800-entry.nft");
+    if pair.is_file() {
+        let files = std::fs::read_to_string(&pair).unwrap();
+        assert!(
+            !files.contains(&refb_ip) && !files.contains(&rstb_ip),
+            "old pair files must close both the refused and the unrestorable targets: {files}"
+        );
+    }
+    let plan_path = fx.system.join(&old_gen).join("entry/plan.json");
+    if plan_path.is_file() {
+        let plan = std::fs::read_to_string(&plan_path).unwrap();
+        assert!(
+            !plan.contains("\"refb\"") && !plan.contains("\"rstb\""),
+            "old pair plan must close both apps: {plan}"
+        );
+    }
+    assert!(
+        fx.state.join("last-converge-degraded.json").is_file(),
+        "failed run must end degraded"
+    );
+}
+
 /// Ninth-review finding 5 (failure-path retention): when the rollback
 /// marker write fails AND the liveness probe fails, the new generation
 /// may still be running. Unknown liveness must never read as "inactive":
@@ -12644,9 +12833,16 @@ fn final_commit_keeps_old_target_when_rebuild_fails_and_old_runs() {
     assert_eq!(code, 0, "{stdout}{stderr}");
     let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
     let old_c_ip = unit_ip(&gen_quadlet(&fx, old_gen.to_str().unwrap(), "f11c"));
+    let old_b_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "f11b");
+    let old_b_unit = format!("{}.service", old_b_q.file_stem().unwrap().to_str().unwrap());
     // Break the rollback-table rebuild only (f11b's old scope): the initial
     // build skips rendering while nothing is closed, so phase 1 and the
     // phase-2 progress commits (which use f11b's new spec) are unaffected.
+    // Fourteenth-review finding 4: a refused app is classified closed and
+    // closed apps are filtered out of every render, so f11b (whose bogus
+    // old scope must poison the rebuild render) must NOT be refused here:
+    // the phase-2 stub below reads its old unit inactive (verified down),
+    // so it switches cleanly down the old-down path and stays rendered.
     let plan_path = fx.system.join(&old_gen).join("entry/plan.json");
     let mut plan: Value =
         serde_json::from_str(&std::fs::read_to_string(&plan_path).unwrap()).unwrap();
@@ -12690,6 +12886,17 @@ fn final_commit_keeps_old_target_when_rebuild_fails_and_old_runs() {
     let config2 = fx.write_config(&doc);
     std::fs::write(&fx.calls, "").unwrap();
     std::fs::write(&applied, "").unwrap();
+    // Phase-2 stub: f11b's old unit reads inactive (see above); every other
+    // unit reads active. is-active takes both the quiet ($2) and the
+    // verbose ($2, unit at $3) shapes — match both like the flip cell.
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$1\" == is-active ]]; then _u=\"$2\"; [[ \"$_u\" == --quiet ]] && _u=\"$3\"; if [[ \"$_u\" == \"{old_b_unit}\" ]]; then printf 'inactive\\n'; exit 1; fi; exit 0; fi\nexit 0\n",
+            calls = fx.calls.display(),
+            old_b_unit = old_b_unit,
+        ),
+    );
     let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env2);
     assert_ne!(code2, 0, "{stdout2}{stderr2}");
     let new_gen = std::fs::read_dir(&fx.system)
@@ -12725,14 +12932,18 @@ fn final_commit_keeps_old_target_when_rebuild_fails_and_old_runs() {
 /// initial build skips rendering while nothing is closed, so phase 1 and
 /// the phase-2 progress commits are unaffected). Returns the fixture, the
 /// phase-2 env, the phase-2 config, the old generation, f11b/f11c old IPs,
-/// and f11c's old unit name; the caller installs its liveness stub before
-/// running phase 2.
+/// and f11b/f11c old unit names; the caller installs its liveness stub
+/// before running phase 2. Callers must read f11b's old unit inactive
+/// (verified down): a refused f11b would be classified closed
+/// (fourteenth-review finding 4) and filtered out of the rebuild render,
+/// which would succeed and defeat the cell.
 #[allow(clippy::type_complexity)]
 fn setup_f11c_dep_fail_cell() -> (
     Fixture,
     std::collections::HashMap<String, String>,
     PathBuf,
     PathBuf,
+    String,
     String,
     String,
     String,
@@ -12803,6 +13014,8 @@ fn setup_f11c_dep_fail_cell() -> (
     let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
     let old_b_ip = unit_ip(&gen_quadlet(&fx, old_gen.to_str().unwrap(), "f11b"));
     let old_c_ip = unit_ip(&gen_quadlet(&fx, old_gen.to_str().unwrap(), "f11c"));
+    let old_b_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "f11b");
+    let old_b_unit = format!("{}.service", old_b_q.file_stem().unwrap().to_str().unwrap());
     let old_c_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "f11c");
     let old_c_unit = format!("{}.service", old_c_q.file_stem().unwrap().to_str().unwrap());
     // Break the rebuild render via f11b's old scope (bogus). The initial
@@ -12828,7 +13041,9 @@ fn setup_f11c_dep_fail_cell() -> (
     let config2 = fx.write_config(&doc);
     std::fs::write(&fx.calls, "").unwrap();
     std::fs::write(&applied, "").unwrap();
-    (fx, env2, config2, old_gen, old_b_ip, old_c_ip, old_c_unit)
+    (
+        fx, env2, config2, old_gen, old_b_ip, old_c_ip, old_b_unit, old_c_unit,
+    )
 }
 
 /// Ninth-review finding 4 (render path): when the close-table render
@@ -12838,12 +13053,18 @@ fn setup_f11c_dep_fail_cell() -> (
 #[test]
 fn close_render_failure_removes_nft_pair_loud_and_degraded() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (fx, env2, config2, old_gen, _old_b_ip, _old_c_ip, old_c_unit) = setup_f11c_dep_fail_cell();
+    let (fx, env2, config2, old_gen, _old_b_ip, _old_c_ip, old_b_unit, old_c_unit) =
+        setup_f11c_dep_fail_cell();
+    // Both f11b and f11c old units read inactive (verified down): f11b
+    // must switch (not be refused — a refused app is classified closed and
+    // would be filtered out of the render this cell needs to fail), while
+    // f11c stays closed without keep-old after the failed rebuild.
     write_stub(
         &fx.bin.join("systemctl"),
         &format!(
-            "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$*\" == *\"{old_c_unit}\"* && \"$1\" == is-active ]]; then printf 'inactive\\n'; exit 1; fi\nexit 0\n",
+            "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$1\" == is-active && (\"$*\" == *\"{old_b_unit}\"* || \"$*\" == *\"{old_c_unit}\"*) ]]; then printf 'inactive\\n'; exit 1; fi\nexit 0\n",
             calls = fx.calls.display(),
+            old_b_unit = old_b_unit,
             old_c_unit = old_c_unit
         ),
     );
@@ -12875,7 +13096,8 @@ fn close_nft_removal_failure_is_loud_and_degraded() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // No scope corruption here: the rebuild succeeds and the close fails
     // purely on filesystem removal (read-only nftables dir).
-    let (fx, env2, config2, old_gen, _old_b_ip, _old_c_ip, old_c_unit) = setup_f11c_dep_fail_cell();
+    let (fx, env2, config2, old_gen, _old_b_ip, _old_c_ip, old_b_unit, old_c_unit) =
+        setup_f11c_dep_fail_cell();
     // Undo the scope corruption so only the removal fails: restore f11b's
     // ports scope in the old plan.
     let plan_path = fx.system.join(&old_gen).join("entry/plan.json");
@@ -12886,11 +13108,15 @@ fn close_nft_removal_failure_is_loud_and_degraded() {
     use std::os::unix::fs::PermissionsExt;
     let nft_dir = fx.system.join(&old_gen).join("nftables");
     std::fs::set_permissions(&nft_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // f11b's old unit reads inactive (verified down, switches cleanly):
+    // a refused f11b would be classified closed and filtered out of the
+    // close render, so the removal below would never be attempted.
     write_stub(
         &fx.bin.join("systemctl"),
         &format!(
-            "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$*\" == *\"{old_c_unit}\"* && \"$1\" == is-active ]]; then printf 'inactive\\n'; exit 1; fi\nexit 0\n",
+            "echo \"systemctl $*\" >> \"{calls}\"\nif [[ \"$1\" == is-active && (\"$*\" == *\"{old_b_unit}\"* || \"$*\" == *\"{old_c_unit}\"*) ]]; then printf 'inactive\\n'; exit 1; fi\nexit 0\n",
             calls = fx.calls.display(),
+            old_b_unit = old_b_unit,
             old_c_unit = old_c_unit
         ),
     );

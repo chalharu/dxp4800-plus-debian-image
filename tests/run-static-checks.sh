@@ -4489,6 +4489,47 @@ if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/trans.log" "${_F1G2}"
 else
     bad "thirteenth-review finding 2 proof still passes with transitional unjoined samples alongside a clean proof"
 fi
+# Fourteenth-review finding 3: the fatal checks must also fire on
+# transitional samples. Sample 1 proves clean; sample 2 has a TRANSITIONAL
+# survivor (singleton status — the sampler catches mid-switch shapes) but
+# the co-sampled newcomer claims a joined cluster while serving a
+# diverging dbmap. The survivor gate skips sample 2, so the newcomer-side
+# fatal must be evaluated before the skip. (Fail-before: the divergent
+# sample was skipped at the survivor gate and the clean one proved, so
+# this passed.)
+_f1mk "${F1D}/td-a.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+_f1mkab "${F1D}/td-b.log" "${_F1SINGLE}" "${_F1JOINED}" "${_F1MAP}" "${_F1SINGLEMAP}"
+sed 's/^=== sample 1/=== sample 2/' "${F1D}/td-b.log" > "${F1D}/td-b2.log"
+cat "${F1D}/td-a.log" "${F1D}/td-b2.log" > "${F1D}/transdiv.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/transdiv.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "fourteenth-review finding 3 proof must fail when a transitional sample hides a diverging newcomer map"
+else
+    ok "fourteenth-review finding 3 proof fails when a transitional sample hides a diverging newcomer map"
+fi
+# Fourteenth-review finding 3, second shape: no survivor map at all, and
+# the co-sampled newcomer shows an unexpected live (third) node. Absence
+# of the survivor map is tolerable by itself, but the third OK line is
+# split-brain evidence in any sample. (Fail-before: same skip, same pass.)
+printf '=== sample 2 2026-12-22T00:00:01Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n--- newcomer c2 getdbmap:\n%s\n' \
+    "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "${_F1JOINED}" \
+    "${_F1G2}" "${_F1G3}" "${_F1TRIPLE}" "${_F1MAP}" > "${F1D}/td-c2.log"
+cat "${F1D}/td-a.log" "${F1D}/td-c2.log" > "${F1D}/transok.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/transok.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "fourteenth-review finding 3 proof must fail when a map-less transitional sample hides a third live node"
+else
+    ok "fourteenth-review finding 3 proof fails when a map-less transitional sample hides a third live node"
+fi
+# Fourteenth-review finding 3 guard: genuine transitional tolerance is
+# preserved — a clean proof plus a fully unjoined sample (singleton on
+# both sides, agreeing maps, no third node) must still pass.
+_f1mkab "${F1D}/td-d.log" "${_F1SINGLE}" "${_F1SINGLE}" "${_F1MAP}" "${_F1MAP}"
+sed 's/^=== sample 1/=== sample 2/' "${F1D}/td-d.log" > "${F1D}/td-d2.log"
+cat "${F1D}/td-a.log" "${F1D}/td-d2.log" > "${F1D}/transclean.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/transclean.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    ok "fourteenth-review finding 3 proof still passes with fully unjoined transitional samples alongside a clean proof"
+else
+    bad "fourteenth-review finding 3 proof still passes with fully unjoined transitional samples alongside a clean proof"
+fi
 rm -rf "${F1D}"
 check_grep tools/tool-images/dxp4800-samba.sh 'timeout --foreground' "eighth-review finding 2 writer timeouts keep the loop group (fence reaches children)"
 check_grep tools/tool-images/dxp4800-samba.sh 'pkill -KILL -x smbpasswd' "eighth-review finding 2 fence falls back to writer-name pkill"

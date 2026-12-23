@@ -11,7 +11,7 @@ pub use entries::check_generation_ip_collisions;
 pub(crate) use entries::{
     build_rollback_old_nft, close_and_apply_old_entries, close_generation_entries,
     commit_entry_specs, effective_commit_specs, entry_specs_from, push_switch_trace, quadlet_ip,
-    stop_blocked_app,
+    stop_blocked_app, verify_close_set_absent_from_files,
 };
 pub(crate) use peers::{
     clear_ctdb_switch_active, ctdb_post_switch_settled, load_old_app_plan, mark_ctdb_switch_active,
@@ -61,6 +61,15 @@ pub(crate) fn revalidate_quadlet_volumes_before_start(
 /// 3. Restart stopped old units in dependency order and confirm each with a
 ///    real ready probe (or active readback for probe-less services).
 /// 4. Restore current + last-good links (and drop staged candidate links).
+///
+/// Returns `(live_held, applied_close_set)`: whether the live table is still
+/// held by a running new generation and must NOT be re-applied (a failed
+/// new-generation stop, or an aborted rollback that deliberately left the
+/// new generation running after production was committed to it), and the
+/// exact close set this rollback applied to the old generation files (and
+/// live, unless live is held). The degraded terminal must re-close with
+/// this same set — never with the narrower `closed_apps` alone — or
+/// restart-failed apps revive at boot replay (fourteenth-review finding 1).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rollback_switch(
     systemctl: &str,
@@ -79,7 +88,7 @@ pub(crate) fn rollback_switch(
     old_specs: &BTreeMap<String, EntrySpec>,
     closed_apps: &BTreeSet<String>,
     errors: &mut Vec<String>,
-) {
+) -> (bool, BTreeSet<String>) {
     if (dnat_committed || entry_dirty)
         && let Err(e) = apply_old_production_nft(old_nft)
     {
@@ -112,7 +121,9 @@ pub(crate) fn rollback_switch(
         } else if let Err(e) = close_and_apply_old_entries(old_gen, old_specs, closed_apps, data) {
             errors.push(format!("close old generation entries failed: {e}"));
         }
-        return;
+        // Committed production still serves the deliberately-running new
+        // generation here: live stays held, only files were closed.
+        return (dnat_committed, closed_apps.clone());
     }
     let mut stop_failed = false;
     for (name, unit) in started {
@@ -126,6 +137,10 @@ pub(crate) fn rollback_switch(
     // to a dead old, so their closure is attempted at the end even when
     // no DNAT was committed in this converge (eleventh-review finding 7).
     let mut restart_failed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // The exact close set this rollback applies (fourteenth-review finding
+    // 1): the degraded terminal re-closes with this set, never with the
+    // narrower `closed_apps` alone.
+    let mut applied_close_set: BTreeSet<String> = closed_apps.clone();
     if stop_failed {
         errors.push(
             "rollback: new-generation stop failed; refusing to restart old generation (would create two writers); candidate links retained for still-running new generation and next converge recovery"
@@ -154,6 +169,7 @@ pub(crate) fn rollback_switch(
         if let Err(ce) = close_generation_entries(old_gen, old_specs, &unrestarted, data) {
             errors.push(format!("close old generation entries failed: {ce}"));
         }
+        applied_close_set = unrestarted;
         errors.push(
             "LIVE MISMATCH: old generation stop failures left units un-restarted while the new generation may still be running; files closed for replay safety, live DNAT unreconciled, next converge must reconcile live"
                 .to_string(),
@@ -328,6 +344,8 @@ pub(crate) fn rollback_switch(
         if let Err(e) = close_and_apply_old_entries(old_gen, old_specs, &close_set, data) {
             errors.push(format!("close old generation entries failed: {e}"));
         }
+        applied_close_set = close_set;
     }
     let _ = order;
+    (stop_failed, applied_close_set)
 }

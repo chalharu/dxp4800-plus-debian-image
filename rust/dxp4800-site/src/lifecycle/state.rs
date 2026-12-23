@@ -349,6 +349,13 @@ pub fn start_enabled_apps(
         errors.push(e);
         return errors;
     }
+    // Fourteenth-review finding 4: same-IP sequential replacements whose
+    // old unit is normalized (stopped) here must face the same
+    // immediately-before-start recheck as units stopped later in the
+    // start loop — the window between this normalization and the newcomer
+    // start (peers/wait/volume/probe) is long enough for the old unit to
+    // come back, which would fork two writers.
+    let mut same_ip_normalized: BTreeSet<String> = BTreeSet::new();
     for app in &old_down {
         if let (Some(new), Some(old)) = (new_specs.get(app), old_specs.get(app))
             && new.container_ip == old.container_ip
@@ -366,6 +373,8 @@ pub fn start_enabled_apps(
             // mapping, so the same-IP newcomer starts clean with no
             // manual container removal (production shape). Loud abort
             // pre-start on failure: nothing has been mutated yet.
+            // Recorded for the immediately-before-start recheck below.
+            same_ip_normalized.insert(app.clone());
             if let Some(old_unit) = old_units.get(app)
                 && let Err(e) = stop_unit_checked(systemctl, app, &old_unit.unit)
             {
@@ -767,6 +776,15 @@ pub fn start_enabled_apps(
                 // terminal (not an early abort) owns the outcome.
                 if matches!(unit_liveness(systemctl, &old.unit), UnitLiveness::Active) {
                     failed.insert(name.clone());
+                    // Fourteenth-review finding 4: a refused app must land
+                    // in exactly one of the closed / keep-old buckets.
+                    // The old generation is running here, but the final
+                    // commit must not DNAT the unstarted newcomer IP, and
+                    // keeping the old target would bless an unverified
+                    // survivor — close fail-closed so no DNAT points at an
+                    // unstarted or unverified target.
+                    closed_apps.insert(name.clone());
+                    entry_dirty = old_gen.is_some();
                     errors.push(format!(
                         "app {name}: old unit {} is running at newcomer pre-start (start snapshot said down or unproven); refusing to start a newcomer alongside a running old generation",
                         old.unit
@@ -774,6 +792,11 @@ pub fn start_enabled_apps(
                     continue;
                 }
                 failed.insert(name.clone());
+                // Fourteenth-review finding 4: same classification as above
+                // — an unproven old is never kept as a DNAT target, and the
+                // unstarted newcomer IP must never be committed.
+                closed_apps.insert(name.clone());
+                entry_dirty = old_gen.is_some();
                 errors.push(format!(
                         "app {name}: old unit {} state is unproven (neither confirmed down nor confirmed running); refusing to start a newcomer alongside a possibly-running old generation",
                         old.unit
@@ -970,7 +993,7 @@ pub fn start_enabled_apps(
             }
             return errors;
         }
-        if stopped_this_converge.contains(name) {
+        if stopped_this_converge.contains(name) || same_ip_normalized.contains(name) {
             // Thirteenth-review finding 3: this converge stopped the old
             // generation above. Re-verify it stayed down IMMEDIATELY
             // before the newcomer starts: an old generation that came
@@ -978,6 +1001,10 @@ pub fn start_enabled_apps(
             // (fail the app, degraded terminal) instead of starting
             // alongside it. The window between this readback and the
             // start below is one condition — the smallest possible.
+            // Fourteenth-review finding 4: same-IP normalized olds join
+            // this recheck too — their stop ran long before the
+            // peers/wait/volume window above, and skipping them would
+            // start the newcomer next to a revived old.
             let stopped = old_restarts.iter().find(|r| r.name == *name);
             let still_down = stopped.is_some_and(|r| {
                 old_down_confirmed(
@@ -995,6 +1022,11 @@ pub fn start_enabled_apps(
                 eprintln!("site-converge: error: {msg}");
                 errors.push(msg);
                 failed.insert(name.clone());
+                // Fourteenth-review finding 4: the refused app must be
+                // classified — close fail-closed so the unstarted newcomer
+                // IP never reaches the final commit's live+files DNAT.
+                closed_apps.insert(name.clone());
+                entry_dirty = old_gen.is_some();
                 continue;
             }
         }
@@ -1465,7 +1497,7 @@ pub fn start_enabled_apps(
     if !errors.is_empty() {
         if old_gen.is_some() {
             let before = errors.len();
-            rollback_switch(
+            let (rb_live_held, rb_close_set) = rollback_switch(
                 systemctl,
                 podman,
                 system_persist,
@@ -1486,14 +1518,27 @@ pub fn start_enabled_apps(
             if let Err(e) = restore_ctdb_old_peers(&plans, &old_units) {
                 errors.push(e);
             }
-            // Files only here: rollback_switch above already closed files
-            // AND re-applied the live closed view at its end (or took the
-            // early-return path that deliberately leaves live state with
-            // the still-running new generation). Re-applying again would
-            // either duplicate that apply or, worse, DNAT live traffic
-            // away from the running new units after an early return.
-            if let Err(e) = close_generation_entries(old_gen, &old_specs, &closed_apps, data) {
+            // Fourteenth-review finding 1: re-close with the SAME set the
+            // rollback applied — never with the narrower `closed_apps`
+            // alone. A restart-failed or un-restarted app outside
+            // `closed_apps` would otherwise be rewritten to the files
+            // (its old DNAT revives at boot replay) while live stays
+            // closed: a silent files/live divergence. When the rollback's
+            // stop failed, live still serves the running new generation,
+            // so files alone are re-closed (like the rollback did) and the
+            // mismatch stays named loudly below; otherwise files AND live
+            // are re-applied together and the file pair is read back.
+            if rb_live_held {
+                if let Err(e) = close_generation_entries(old_gen, &old_specs, &rb_close_set, data) {
+                    errors.push(format!("close old generation entries failed: {e}"));
+                }
+            } else if let Err(e) =
+                close_and_apply_old_entries(old_gen, &old_specs, &rb_close_set, data)
+            {
                 errors.push(format!("close old generation entries failed: {e}"));
+            }
+            if let Err(e) = verify_close_set_absent_from_files(old_gen, &old_specs, &rb_close_set) {
+                errors.push(e);
             }
             let _ = before;
             // Thirteenth-review finding 5: a settle that never achieved

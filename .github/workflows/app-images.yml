@@ -38,12 +38,13 @@ jobs:
   publish:
     name: build, scan and push app images
     runs-on: ubuntu-24.04
-    # Ninth-review F6/F10: the samba matrix job runs the full
-    # converge-switch E2E (gen1-gen5 plus the four joined-failure
-    # retry/fence cells), ~30-35min and growing with required
-    # coverage. The other apps finish in ~1min; only samba gets
-    # headroom. This changes no gate, removes no test.
-    timeout-minutes: ${{ matrix.app == 'samba' && 45 || 30 }}
+    # Fourteenth-review B: no leg runs the full converge-switch E2E here —
+    # the samba leg runs the minimal smoke only (~3-4min pod three-point),
+    # and the samba-cells matrix (needs: publish) runs the full E2E on the
+    # handed-off tarballs. The samba leg keeps headroom for building three
+    # images (samba+ldap+heimdal for the handoff) plus scans. The other
+    # apps finish in ~1min. This changes no gate, removes no test.
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -204,14 +205,26 @@ jobs:
             sudo apt-get -o "Dir::Cache::Archives=${APT_CACHE_DIR}" install -y nftables
           }
           sudo chown -R "$(id -u):$(id -g)" "${APT_CACHE_DIR}" 2>/dev/null || true
-          # PR and main run the same shape: full smoke/E2E on the built
-          # image, then save, delete, and load back from the tarball with
-          # identity (image ID), metadata (USER/entrypoint), and minimal
-          # start re-proven. PRs never publish (push steps stay skipped on
+          # PR and main run the same shape: smoke on the built image, then
+          # save, delete, and load back from the tarball with identity
+          # (image ID), metadata (USER/entrypoint), and minimal start
+          # re-proven. PRs never publish (push steps stay skipped on
           # pull_request) but prove the same save path main publishes.
-          sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
-            --only "${{ matrix.app }}" \
-            --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
+          # Fourteenth-review B: the samba leg builds samba+ldap+heimdal
+          # but runs the MINIMAL smoke only (pod three-point, no
+          # converge-switch E2E). The full E2E runs exclusively in the
+          # samba-cells matrix below, on these exact tarball bytes via the
+          # artifact handoff — the publish leg never runs it, and the cells
+          # never rebuild.
+          if [[ "${{ matrix.app }}" == "samba" ]]; then
+            sudo DXP4800_SMOKE_MINIMAL=1 ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+              --only samba,ldap,heimdal \
+              --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
+          else
+            sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+              --only "${{ matrix.app }}" \
+              --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
+          fi
           sudo chown -R "$(id -u):$(id -g)" "out-${{ matrix.app }}/"
           ls -l "out-${{ matrix.app }}/"
       - name: Save podman layer cache (samba only)
@@ -224,6 +237,19 @@ jobs:
           sudo tar -cf "${HOME}/podman-store-cache/store.tar" -C /var/lib/containers .
           sudo chown "$(id -u):$(id -g)" "${HOME}/podman-store-cache/store.tar"
           ls -l "${HOME}/podman-store-cache/store.tar"
+      # Fourteenth-review B: artifact handoff to the samba-cells matrix.
+      # The samba leg saved samba+ldap+heimdal tarballs above (minimal
+      # smoke, no E2E); the cells download these exact bytes and run the
+      # full E2E on them without rebuilding. Runs on PRs too (no push):
+      # the cells need the bytes on every run. Retention is short — the
+      # consuming cells run in the same workflow run.
+      - name: Upload samba cell tarballs (artifact handoff, no rebuild in cells)
+        if: matrix.app == 'samba' && env.SKIP_APP != '1'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: samba-cell-tarballs
+          path: out-samba/*.tar.gz
+          retention-days: 7
       - name: Week bucket for the Trivy DB cache
         if: env.SKIP_APP != '1'
         id: trivy-week
@@ -344,23 +370,27 @@ jobs:
           name: ghcr-digest-${{ matrix.app }}
           path: ghcr-digest-${{ matrix.app }}.txt
           retention-days: 90
-  # Thirteenth-review B: samba E2E cell matrix. Each cell runs the
+  # Fourteenth-review B: samba E2E cell matrix. Each cell runs the
   # gen1+gen2 base plus one scenario (A: joined-fail + different-IP
   # retry, C: same-IP revival, B1: fence + same-IP restart, B2: real
   # unhealthy flag refusal, D1: fenced-old rollback, D23: flag-clear
   # combo + drain-overrun abort) with its own setup on its own runner:
   # no state crosses cell boundaries even within one runner. Every cell
-  # is a required check; a failing cell fails the run. Cells rebuild
-  # samba+ldap+heimdal locally from identical pins (same Containerfiles
-  # the publish leg builds) so no cell waits on the publish leg and the
-  # wall stays flat; DXP4800_CELL_TARBALL_DIR in build-tool-images.sh is
-  # the artifact-handoff seam for a future transport switch with no
-  # harness changes. Never publishes (no push/scan steps); the publish
-  # leg still runs the full E2E once on the built image.
+  # is a required check; a failing cell fails the run. Cells download the
+  # publish-built samba+ldap+heimdal tarballs (artifact handoff) and run
+  # the full E2E on those exact bytes with NO rebuild — the ONLY place the
+  # converge-switch E2E runs. The publish leg runs the minimal smoke only.
+  # Never publishes (no push/scan steps).
   samba-cells:
     name: samba E2E cell (${{ matrix.cell }})
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    needs: [publish]
+    # Out-of-band single-app dispatches (e.g. an ldap CVE rebuild) produce
+    # no samba tarballs, so there is nothing to hand off: skip the matrix
+    # there. PRs, main pushes, and all/samba dispatches always run every
+    # cell as a required gate.
+    if: github.event_name != 'workflow_dispatch' || inputs.app == 'all' || inputs.app == 'samba'
     permissions:
       contents: read
     strategy:
@@ -371,6 +401,11 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      - name: Download publish-built tarballs (artifact handoff, no rebuild)
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: samba-cell-tarballs
+          path: cell-tarballs
       - name: Restore cargo cache (converge build)
         uses: actions/cache@v6.1.0
         with:
@@ -384,45 +419,19 @@ jobs:
         with:
           path: ~/.cache/apt-archives
           key: app-apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/app-images.txt') }}
-      - name: Restore podman layer cache (read-only, no save from cells)
-        # Same input key as the publish leg: a warm store shortens the
-        # cell-local rebuild. lookup-only pins restore-without-save so six
-        # parallel cells never contend on one key; the publish leg remains
-        # the only writer.
-        uses: actions/cache@v6.1.0
-        with:
-          lookup-only: true
-          path: ~/podman-store-cache
-          key: >-
-            podman-store-${{ runner.os }}-${{ hashFiles(
-              'tools/tool-images/dxp4800-samba.Containerfile',
-              'tools/tool-images/base.pin',
-              'tools/tool-images/base-forky.pin',
-              'tools/tool-images/dxp4800-samba.sh',
-              'tools/tool-images/dxp4800-samba.app.yaml',
-              'tools/tool-images/shares.conf.tmpl') }}
-      - name: Unpack podman layer cache
-        run: |
-          mkdir -p "${HOME}/podman-store-cache"
-          if [[ -f "${HOME}/podman-store-cache/store.tar" ]]; then
-            sudo mkdir -p /var/lib/containers
-            sudo tar -xf "${HOME}/podman-store-cache/store.tar" -C /var/lib/containers
-            echo "podman layer cache unpacked"
-          else
-            echo "no podman layer cache to unpack (cold key)"
-          fi
       - name: Build converge binary for the cell E2E
         run: |
           set -euo pipefail
           cargo --version
           cargo build --locked --manifest-path rust/Cargo.toml -p dxp4800-site
           test -x rust/target/debug/dxp4800-site-converge
-      - name: Build samba stack and run E2E cell
+      - name: Load publish-built stack and run E2E cell (no rebuild)
         run: |
           set -euo pipefail
           APP_VERSION="$(grep -E '^version: ' tools/tool-images/dxp4800-samba.app.yaml | awk '{print $2}')"
           [[ "${APP_VERSION}" =~ ^[0-9]+(\.[0-9]+)+-p[0-9]+$ ]] \
             || { echo "error: bad samba version '${APP_VERSION}'" >&2; exit 1; }
+          ls -l cell-tarballs/
           APT_CACHE_DIR="${HOME}/.cache/apt-archives"
           mkdir -p "${APT_CACHE_DIR}"
           command -v podman >/dev/null || {
@@ -434,7 +443,8 @@ jobs:
             sudo apt-get -o "Dir::Cache::Archives=${APT_CACHE_DIR}" install -y nftables
           }
           sudo chown -R "$(id -u):$(id -g)" "${APT_CACHE_DIR}" 2>/dev/null || true
-          sudo ./tools/build-tool-images.sh --version "${APP_VERSION}" \
+          sudo DXP4800_CELL_TARBALL_DIR="${GITHUB_WORKSPACE}/cell-tarballs" \
+            ./tools/build-tool-images.sh --version "${APP_VERSION}" \
             --only samba --cell "${{ matrix.cell }}"
   # CI A-cell (twelfth review): real-injection negatives for the load-back
   # proof. Each matrix value tampers the just-built tarballs AFTER the
