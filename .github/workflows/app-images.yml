@@ -35,6 +35,33 @@ env:
   TRIVY_VERSION: "0.69.3"
   TRIVY_SHA256: "1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75"
 jobs:
+  validate-dispatch:
+    name: validate dispatch input
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # Sixteenth-review item 2: an unknown inputs.app used to skip every
+    # publish leg while samba still pushed green. Validate against the
+    # declarations themselves (no hardcoded list to drift) and fail loud.
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reject unknown dispatch app
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          WANT: ${{ inputs.app }}
+        run: |
+          if [[ "${WANT}" == "all" ]]; then
+            echo "dispatch app: all (every app builds)"
+            exit 0
+          fi
+          if [[ -f "tools/tool-images/dxp4800-${WANT}.app.yaml" ]]; then
+            echo "dispatch app: ${WANT} (only this app builds)"
+            exit 0
+          fi
+          echo "error: unknown dispatch app '${WANT}'" >&2
+          echo "error: want 'all' or a declared app name" >&2
+          exit 1
   publish:
     name: build, scan and push app images
     runs-on: ubuntu-24.04
@@ -291,6 +318,12 @@ jobs:
   # bytes (no skip path in the shipping flow).
   publish-samba:
     name: build, scan and push samba (+ handoff tarballs)
+    # Sixteenth-review item 2: dispatch scope. A single-non-samba
+    # dispatch ships only its target app from the publish matrix above;
+    # rebuilding samba here would re-push an unchanged version tag (and
+    # run all seven cells). Run only for samba/all dispatches and for
+    # push/PR.
+    if: github.event_name != 'workflow_dispatch' || inputs.app == 'all' || inputs.app == 'samba'
     runs-on: ubuntu-24.04
     # Measured 8m26s on b195d3b (with the duplicated ldap/heimdal smokes
     # still in); the handoff-only dedup above only shortens it. 30 keeps
@@ -515,9 +548,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     # Fifteenth-review item 4: wait only on the leg whose bytes the cells
-    # need. No skip gate: publish-samba always runs (even on
-    # single-non-samba dispatches), so the cells always have the handoff
-    # bytes and always validate.
+    # need. Sixteenth-review item 2: dispatch scope. On a single-non-samba
+    # dispatch publish-samba is skipped above, so the cells skip here too
+    # (no samba bytes ship, no E2E to gate). On samba/all dispatches and
+    # on push/PR the cells run as before and gate the handoff bytes.
+    if: github.event_name != 'workflow_dispatch' || inputs.app == 'all' || inputs.app == 'samba'
     needs: [publish-samba]
     permissions:
       contents: read

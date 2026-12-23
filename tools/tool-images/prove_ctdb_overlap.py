@@ -191,17 +191,17 @@ def main():
     # transitional sample may carry no (or an empty) survivor map at all,
     # so its divergent newcomer map has nothing same-sample to compare
     # against — yet the clean samples around it prove what the survivor
-    # side serves. Collect every observed survivor dbid set up front so a
-    # map-less transitional sample can still be judged.
+    # side serves.
+    # Sixteenth-review item 1: the baseline holds ONLY survivor dbid sets
+    # from proof-passing (proving) samples. A transitional sample whose
+    # survivor serves a subset map mid-switch must never register that
+    # subset as "known good" — otherwise a later joined claim serving the
+    # same subset matches the laundered baseline and passes. Pass 1 below
+    # judges same-sample evidence and determines the proving samples; pass
+    # 2 judges map-less transitional newcomers against the proved
+    # baselines. A sample whose survivor serves a subset never proves (the
+    # subset fails the required-names gate), so its map stays out.
     known_surv_maps = []
-    for blk in samples:
-        if gen3_ip not in blk:
-            continue
-        for _kinds in side_containers(parse_sections(blk), "surv").values():
-            for _t in _kinds.get("map", []):
-                _dbids = set(DBID_RE.findall(_t))
-                if _dbids and _dbids not in known_surv_maps:
-                    known_surv_maps.append(_dbids)
     for blk in samples:
         if gen3_ip not in blk:
             continue
@@ -255,17 +255,9 @@ def main():
                             f"a diverging dbmap (split view): "
                             f"{sorted(nc)} vs {sorted(early_surv_map)}",
                         )
-            elif known_surv_maps:
-                for nc in newc_maps:
-                    if all(nc != known for known in known_surv_maps):
-                        _add_fatal(
-                            fatal,
-                            f"newcomer {newc_c} claims a joined cluster but serves "
-                            f"a diverging dbmap with no same-sample survivor "
-                            f"baseline (split view against "
-                            f"{len(known_surv_maps)} known survivor map(s)): "
-                            f"{sorted(nc)}",
-                        )
+            # Sixteenth-review item 1: the cross-sample judgment moved to
+            # pass 2 (the proved-only baseline is complete only after pass
+            # 1 determines the proving samples) — nothing to do here.
         if len(surv) > 1:
             _add_fatal(
                 fatal,
@@ -381,6 +373,44 @@ def main():
         if sample_ok:
             proved += 1
             proving_newcomers.update(sample_bundled)
+            if surv_map and surv_map not in known_surv_maps:
+                known_surv_maps.append(surv_map)
+    # Sixteenth-review item 1, pass 2: a joined-claiming newcomer in a
+    # sample with no same-sample survivor baseline is judged against the
+    # proved-only baselines. A subset map laundered through a transitional
+    # (never proving) sample matches nothing here and fails.
+    if known_surv_maps:
+        for blk in samples:
+            if gen3_ip not in blk:
+                continue
+            sec = parse_sections(blk)
+            _early = set()
+            for _kinds in side_containers(sec, "surv").values():
+                for _t in _kinds.get("map", []):
+                    _early.update(DBID_RE.findall(_t))
+            if _early:
+                continue
+            for newc_c, newc_kinds in sorted(side_containers(sec, "newc").items()):
+                newc_statuses = newc_kinds.get("status", [])
+                if not any(structurally_joined(st) for st in newc_statuses):
+                    continue
+                newc_maps = [
+                    set(DBID_RE.findall(mt))
+                    for mt in newc_kinds.get("map", [])
+                    if DBID_RE.search(mt)
+                ]
+                if not newc_maps:
+                    continue
+                for nc in newc_maps:
+                    if all(nc != known for known in known_surv_maps):
+                        _add_fatal(
+                            fatal,
+                            f"newcomer {newc_c} claims a joined cluster but serves "
+                            f"a diverging dbmap with no same-sample survivor "
+                            f"baseline (split view against "
+                            f"{len(known_surv_maps)} known survivor map(s)): "
+                            f"{sorted(nc)}",
+                        )
     if len(proving_newcomers) > 1:
         _add_fatal(
             fatal,

@@ -2242,8 +2242,6 @@ PKILL_FAIL_EOF
         || die "smoke: 4j smbd standin does not read back as comm=smbd"
     monbin="${tmp}/fake-mon-bin"
     mkdir -p "${monbin}"
-    _4j_real_pgrep="$(command -v pgrep)"
-    [[ -n "${_4j_real_pgrep}" ]] || die "smoke: no real pgrep for the scoped 4j fixture"
     cat >"${monbin}/pgrep" <<PGREP_EOF
 #!/usr/bin/env bash
 _found=0
@@ -2265,25 +2263,6 @@ else
 fi
 PGREP_EOF
     chmod 0755 "${monbin}/pgrep"
-    cat >"${monbin}/pkill" <<PKILL_EOF
-#!/usr/bin/env bash
-printf '%s\n' "\$*" >>"${tmp}/mon-pkill.log"
-_spid="\$(cat "${tmp}/mon-standin-smbd.pid" 2>/dev/null || true)"
-if [[ "\${_spid}" =~ ^[0-9]+\$ && "\$*" == *"-x"* ]]; then
-  _nm=""; _sig="TERM"; _next=0
-  for _a in "\$@"; do
-    if (( _next )); then _nm="\${_a}"; _next=0
-    elif [[ "\${_a}" == "-x" ]]; then _next=1
-    elif [[ "\${_a}" =~ ^-[A-Z]+\$ ]]; then _sig="\${_a#-}"
-    fi
-  done
-  if [[ -n "\${_nm}" ]] && "${_4j_real_pgrep}" -x "\${_nm}" 2>/dev/null | grep -qx "\${_spid}"; then
-    kill "-\${_sig}" "\${_spid}" 2>/dev/null || true
-  fi
-fi
-exit 0
-PKILL_EOF
-    chmod 0755 "${monbin}/pkill"
     # The monitor runs the REAL fence with a failing pkill injected via
     # monbin (its pkill logs and exits 1, so nothing can die by name).
     # The smbd standin survives the fence readback, so the monitor dies

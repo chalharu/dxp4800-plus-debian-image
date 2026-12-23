@@ -12517,21 +12517,20 @@ fn degraded_reclose_uses_rollback_close_set_for_refused_and_restart_failed() {
     // fail-before shape rewrote the files with the narrow closed set, so
     // rstb's old DNAT survived on disk while live stayed closed.
     let pair = fx.system.join(&old_gen).join("nftables/dxp4800-entry.nft");
-    if pair.is_file() {
-        let files = std::fs::read_to_string(&pair).unwrap();
-        assert!(
-            !files.contains(&refb_ip) && !files.contains(&rstb_ip) && !files.contains(&rstb_new_ip),
-            "old pair files must close both the refused and the unrestorable targets: {files}"
-        );
-    }
+    // Unconditional readback: an absent nft reads as closed at boot replay
+    // (the product's own safe direction), so absence passes here while a
+    // present-but-warm file fails. No existence branch to hide behind.
+    let files = std::fs::read_to_string(&pair).unwrap_or_default();
+    assert!(
+        !files.contains(&refb_ip) && !files.contains(&rstb_ip) && !files.contains(&rstb_new_ip),
+        "old pair files must close both the refused and the unrestorable targets: {files}"
+    );
     let plan_path = fx.system.join(&old_gen).join("entry/plan.json");
-    if plan_path.is_file() {
-        let plan = std::fs::read_to_string(&plan_path).unwrap();
-        assert!(
-            !plan.contains("\"refb\"") && !plan.contains("\"rstb\""),
-            "old pair plan must close both apps: {plan}"
-        );
-    }
+    let plan = std::fs::read_to_string(&plan_path).unwrap_or_default();
+    assert!(
+        !plan.contains("\"refb\"") && !plan.contains("\"rstb\""),
+        "old pair plan must close both apps: {plan}"
+    );
     assert!(
         fx.state.join("last-converge-degraded.json").is_file(),
         "failed run must end degraded"

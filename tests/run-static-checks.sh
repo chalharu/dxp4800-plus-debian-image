@@ -4561,6 +4561,25 @@ if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/transempty.log" "${_F
 else
     ok "fifteenth-review item 2 proof fails when a map-less transitional sample hides a dbmap-less joined claim"
 fi
+# Sixteenth-review item 1: a transitional sample whose survivor serves a
+# SUBSET map mid-switch must not launder that subset into the baseline.
+# Chain: clean (proves the full map) + transitional singleton survivor
+# serving the subset with a joined subset newcomer (never proving: the
+# subset fails the required-names gate) + map-less survivor with a joined
+# subset newcomer (matches ONLY the laundered map). The subset matches no
+# proved-only baseline and must fail. (Fail-before: the subset registered
+# from the unproven sample, so the chained input passed with rc=0.)
+_f1mk "${F1D}/td-g2.log" "${_F1SINGLE}" "${_F1JOINED}" "${_F1SINGLEMAP}"
+sed 's/^=== sample 1/=== sample 2/' "${F1D}/td-g2.log" > "${F1D}/td-g2b.log"
+printf '=== sample 3 2026-12-22T00:00:02Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n--- newcomer c2 getdbmap:\n%s\n' \
+    "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "${_F1JOINED}" \
+    "${_F1G2}" "${_F1G3}" "${_F1JOINED}" "${_F1SINGLEMAP}" > "${F1D}/td-g3.log"
+cat "${F1D}/td-a.log" "${F1D}/td-g2b.log" "${F1D}/td-g3.log" > "${F1D}/translaunder.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/translaunder.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "sixteenth-review item 1 proof must fail when a transitional subset launders a later joined subset claim"
+else
+    ok "sixteenth-review item 1 proof fails when a transitional subset launders a later joined subset claim"
+fi
 rm -rf "${F1D}"
 check_grep tools/tool-images/dxp4800-samba.sh 'timeout --foreground' "eighth-review finding 2 writer timeouts keep the loop group (fence reaches children)"
 check_grep tools/tool-images/dxp4800-samba.sh 'pkill -KILL -x smbpasswd' "eighth-review finding 2 fence falls back to writer-name pkill"

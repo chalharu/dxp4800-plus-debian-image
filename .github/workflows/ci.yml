@@ -204,7 +204,7 @@ jobs:
   # branch-protection checks, and publish-release still needs lint, so a
   # release can never ship unlinted code.
   build:
-    name: build and verify artifacts
+    name: build artifacts (image + tarball + UKIs)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -407,6 +407,129 @@ jobs:
         run: |
           (cd out && sha256sum dxp4800-host_*.raw dxp4800-host_*.tar.gz > SHA256SUMS)
           cat out/SHA256SUMS
+      # Content verifications moved to the verify-artifacts job (same steps,
+      # same tarball bytes) so the QEMU fan-out starts ~1.5m earlier.
+      - name: Verify updater prerequisites in image manifest
+        # The alpha.7 gap: the updater's require gate passed on the DEPLOYING
+        # host (CI runner, rescue stick) while the IMAGE lacked objcopy, so
+        # the next deploy — run from the freshly deployed host — broke. The
+        # QEMU slot-apply test below deploys FROM the host too, so it can
+        # never see the gap either. This step is the deterministic backing:
+        # every package update.sh requires must be in the built manifest.
+        # zfs-zed rides along via --expect (no require line invokes the
+        # daemon at deploy time, but the host must carry it for the
+        # site-specific zedlets). Login management (alpha.9 problem 2) and
+        # host identity minting (problem 1) ride along the same way:
+        # firstboot generates /persist/hostid with zgenhostid and logind
+        # must start and answer, so locales is expected here while the
+        # zgenhostid binary, the logind drop-in and login1 responsiveness
+        # are proven by the tarball file steps and the QEMU probes below.
+        # Alpha.11: openssl rides along too (private GitHub-App helper signs
+        # JWT with the openssl CLI; the helper lives in the site repo, the
+        # crypto CLI is the host's job).
+        # dxp4800-check-image-prereqs (the Rust port) is also run
+        # with fixture manifests in the static gate (positive + negative).
+        run: |
+          set -euo pipefail
+          MANIFEST="out/manifest-tar.json"
+          if [[ ! -f "${MANIFEST}" ]]; then MANIFEST="out/manifest-disk.json"; fi
+          [[ -f "${MANIFEST}" ]] || { echo "error: no per-format package manifest in out/" >&2; exit 1; }
+          echo "manifest: ${MANIFEST}"
+          dxp4800-check-image-prereqs --manifest "${MANIFEST}" \
+            --expect zfs-zed --expect locales --expect openssl updater/update.sh
+      - name: Generate SPDX SBOM
+        run: |
+          MANIFEST="out/manifest-disk.json"
+          if [[ ! -f "${MANIFEST}" ]]; then
+            for m in out/*.manifest.json; do
+              if [[ -f "${m}" ]]; then MANIFEST="${m}"; break; fi
+            done
+          fi
+          echo "manifest: ${MANIFEST}"
+          test -f "${MANIFEST}"
+          VERSION="$(grep -E '^IMAGE_VERSION=' builder/version.conf | cut -d= -f2)"
+          CHECKSUM="$(sha256sum out/dxp4800-host_*.raw | head -n 1 | cut -d' ' -f1)"
+          dxp4800-sbom-generate --manifest "${MANIFEST}" \
+            --image-version "${VERSION}" --image-checksum "${CHECKSUM}" \
+            --output "out/sbom-${VERSION}.spdx.json"
+          sed -i "s/1970-01-01T00:00:00Z/$(date -u +%Y-%m-%dT%H:%M:%SZ)/" "out/sbom-${VERSION}.spdx.json"
+          python3 -c "import json; json.load(open('out/sbom-${VERSION}.spdx.json')); print('SBOM JSON valid')"
+      # Updater proofs moved to the verify-artifacts job (same steps, same
+      # tarball bytes) so the QEMU fan-out starts ~1.5m earlier.
+      - name: Upload raw disk artifact
+        # Split uploads: the raw image is only needed by the boot/bless
+        # QEMU job; every other consumer takes the tarball set. Downloading
+        # one multi-GB bundle everywhere would waste minutes per job.
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dxp4800-host-raw
+          path: out/dxp4800-host_*.raw
+          retention-days: 90
+      - name: Upload tarball release set
+        # Debug only (90-day retention, no stable URL). The supported
+        # distribution channel is the GitHub Release published by the
+        # tag-only publish-release job from these exact artifacts. Guest
+        # serial logs are uploaded per QEMU job on failure (distinct names).
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dxp4800-host-release
+          path: |
+            out/dxp4800-host_*.tar.gz
+            out/SHA256SUMS
+            out/sbom-*.spdx.json
+            out/manifest-*.json
+          retention-days: 90
+  # Tool images (smart/iscsi/borg), built once here and published with the
+  # host image in the same Release. Host-side builds are NOT a fallback:
+  # Tool images left this pipeline (alpha.13): GHCR distribution via the
+  # independent app-images workflow (per-app versions, digest-pinned pulls).
+
+  # Tarball-content verifications, split from build (sixteenth review,
+  # 9b chain-2 wall work): everything below reads ONLY the release-set
+  # tarball/manifests plus the checkout — no mkosi, no raw image, no Rust
+  # rebuild — so it runs in parallel with all QEMU jobs instead of holding
+  # the build job (and every needs:[build] consumer) for ~1.5m. Coverage
+  # is identical (same steps, same tarball bytes, same loud failures);
+  # the release still ships nothing until this job AND the QEMU jobs pass
+  # (publish-release needs it below). Measured: verifications + updater
+  # tests run 15:59:58-16:01:30Z on the green head while the tarball sits
+  # complete; moving them lets the QEMU fan-out start ~1.5m earlier.
+  verify-artifacts:
+    name: verify tarball contents + updater proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dxp4800-host-release
+          path: out
+      - name: Install loop/btrfs tools for the updater proofs
+        # The updater slot-apply + hostid proofs mount loop btrfs images
+        # (same as in build). Tiny package, no cache discipline needed;
+        # this job is off the critical path (parallel with QEMU).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs
+      - name: List tarball contents once (verify job copy)
+        # Same review-6 optimization as the build copy this replaces: one
+        # `tar tzf` (~1m on the multi-GB gzip) materialized here, every
+        # proof below greps this file. /tmp persists across this job's
+        # steps (same runner).
+        run: |
+          set -euo pipefail
+          tars=(out/dxp4800-host_*.tar.gz)
+          TARBALL="${tars[0]}"
+          [[ -f "${TARBALL}" ]] \
+            || { echo "error: no dxp4800-host_*.tar.gz in out/ (bad release-set download?)" >&2; exit 1; }
+          tar tzf "${TARBALL}" > /tmp/tar-list.txt
+          echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
+
       - name: List tarball contents once
         # CI-shortening (review 6, item-8): every content proof below used
         # to run its own `tar tzf` — each one re-decompresses the multi-GB
@@ -784,51 +907,6 @@ jobs:
               exit 1
           fi
           echo "no compiler binaries in tarball"
-      - name: Verify updater prerequisites in image manifest
-        # The alpha.7 gap: the updater's require gate passed on the DEPLOYING
-        # host (CI runner, rescue stick) while the IMAGE lacked objcopy, so
-        # the next deploy — run from the freshly deployed host — broke. The
-        # QEMU slot-apply test below deploys FROM the host too, so it can
-        # never see the gap either. This step is the deterministic backing:
-        # every package update.sh requires must be in the built manifest.
-        # zfs-zed rides along via --expect (no require line invokes the
-        # daemon at deploy time, but the host must carry it for the
-        # site-specific zedlets). Login management (alpha.9 problem 2) and
-        # host identity minting (problem 1) ride along the same way:
-        # firstboot generates /persist/hostid with zgenhostid and logind
-        # must start and answer, so locales is expected here while the
-        # zgenhostid binary, the logind drop-in and login1 responsiveness
-        # are proven by the tarball file steps and the QEMU probes below.
-        # Alpha.11: openssl rides along too (private GitHub-App helper signs
-        # JWT with the openssl CLI; the helper lives in the site repo, the
-        # crypto CLI is the host's job).
-        # dxp4800-check-image-prereqs (the Rust port) is also run
-        # with fixture manifests in the static gate (positive + negative).
-        run: |
-          set -euo pipefail
-          MANIFEST="out/manifest-tar.json"
-          if [[ ! -f "${MANIFEST}" ]]; then MANIFEST="out/manifest-disk.json"; fi
-          [[ -f "${MANIFEST}" ]] || { echo "error: no per-format package manifest in out/" >&2; exit 1; }
-          echo "manifest: ${MANIFEST}"
-          dxp4800-check-image-prereqs --manifest "${MANIFEST}" \
-            --expect zfs-zed --expect locales --expect openssl updater/update.sh
-      - name: Generate SPDX SBOM
-        run: |
-          MANIFEST="out/manifest-disk.json"
-          if [[ ! -f "${MANIFEST}" ]]; then
-            for m in out/*.manifest.json; do
-              if [[ -f "${m}" ]]; then MANIFEST="${m}"; break; fi
-            done
-          fi
-          echo "manifest: ${MANIFEST}"
-          test -f "${MANIFEST}"
-          VERSION="$(grep -E '^IMAGE_VERSION=' builder/version.conf | cut -d= -f2)"
-          CHECKSUM="$(sha256sum out/dxp4800-host_*.raw | head -n 1 | cut -d' ' -f1)"
-          dxp4800-sbom-generate --manifest "${MANIFEST}" \
-            --image-version "${VERSION}" --image-checksum "${CHECKSUM}" \
-            --output "out/sbom-${VERSION}.spdx.json"
-          sed -i "s/1970-01-01T00:00:00Z/$(date -u +%Y-%m-%dT%H:%M:%SZ)/" "out/sbom-${VERSION}.spdx.json"
-          python3 -c "import json; json.load(open('out/sbom-${VERSION}.spdx.json')); print('SBOM JSON valid')"
       - name: Updater slot-apply test on current tarball
         # The deploy path the hardware bug came from: apply update.sh to the
         # just-built tarball (current /boot layout: loose kernel+initrd and
@@ -996,33 +1074,6 @@ jobs:
           [[ ! -e /tmp/seedchk/@persist/hostid ]] \
             || { echo "error: updater planted a short hostid" >&2; exit 1; }
           echo "hostid seeding proof complete (plant / preserve / skip)"
-      - name: Upload raw disk artifact
-        # Split uploads: the raw image is only needed by the boot/bless
-        # QEMU job; every other consumer takes the tarball set. Downloading
-        # one multi-GB bundle everywhere would waste minutes per job.
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: dxp4800-host-raw
-          path: out/dxp4800-host_*.raw
-          retention-days: 90
-      - name: Upload tarball release set
-        # Debug only (90-day retention, no stable URL). The supported
-        # distribution channel is the GitHub Release published by the
-        # tag-only publish-release job from these exact artifacts. Guest
-        # serial logs are uploaded per QEMU job on failure (distinct names).
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: dxp4800-host-release
-          path: |
-            out/dxp4800-host_*.tar.gz
-            out/SHA256SUMS
-            out/sbom-*.spdx.json
-            out/manifest-*.json
-          retention-days: 90
-  # Tool images (smart/iscsi/borg), built once here and published with the
-  # host image in the same Release. Host-side builds are NOT a fallback:
-  # Tool images left this pipeline (alpha.13): GHCR distribution via the
-  # independent app-images workflow (per-app versions, digest-pinned pulls).
   # The OS Release carries OS assets only; no tool tarballs, no combined
   # SHA256SUMS. QEMU still proves the host image; app pulls are proven by
   # the app workflow (build+smoke+trivy) and the GitOps QEMU loop below
@@ -1942,8 +1993,9 @@ jobs:
     # and the 9c shard (no shared state). The 9b (counted trial +
     # autoreboot loop + fallback + repair) block standalone with the
     # standard healthy setup prepended and its own declaration backup.
-    # ~13 min expected; 25 min stays as headroom (same KVM
-    # fail-fast rule as the sibling QEMU jobs).
+    # ~18-20 min observed on KVM runners (17.8m/18.1m/19.6m measured
+    # 2026-12-23); 25 min stays as headroom (same KVM fail-fast rule as
+    # the sibling QEMU jobs).
     # Fifteenth-review 9b note (measured 2026-12-23, job 17.8m: prefix
     # ~1.2m incl. a ~6s warm-cache converge build, setup ~1m, counted
     # trial loop ~12.6m, repair ~2.9m): the guest story is single-disk
@@ -2154,6 +2206,7 @@ jobs:
       - qemu-gitops-9a
       - qemu-gitops-9b
       - qemu-gitops-9c
+      - verify-artifacts
       - qemu-rollback-gate
       - qemu-rollback-panic
       - qemu-rollback-samever
