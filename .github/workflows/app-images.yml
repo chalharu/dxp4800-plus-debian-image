@@ -59,7 +59,9 @@ jobs:
           persist-credentials: false
       - name: Reject unknown or non-publishable dispatch app
         if: github.event_name == 'workflow_dispatch'
-        run: ./tools/tool-images/validate-dispatch.sh --app "${{ inputs.app }}"
+        env:
+          WANT: ${{ inputs.app }}
+        run: ./tools/tool-images/validate-dispatch.sh --app "${WANT}"
   publish:
     name: build, scan and push app images
     needs: [validate-dispatch]
