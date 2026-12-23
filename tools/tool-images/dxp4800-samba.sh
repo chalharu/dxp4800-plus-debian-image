@@ -1646,6 +1646,32 @@ printf '%s\n' "\$*" >>"${tmp}/fence-pkill.log"
 exit 0
 PKILL_EOF
     chmod 0755 "${fakebin}/pkill"
+    # Thirteenth-review finding 4: the product stop-readback queries
+    # `pgrep -x <writer>`, so the fixture pgrep must answer for the
+    # SCOPE of this cell — exactly like 4h (empty pgrep) and 4i
+    # (standin oracle) already do. No in-scope writer exists here (the
+    # sync standin is a sleep, and the smoke's own production smbd is
+    # deliberately out of scope — the stubbed pkill must never touch
+    # it), so writer-name queries report absent while every other query
+    # delegates to the real pgrep. Without this scope the readback
+    # would (correctly, per F4) refuse the fence on the live
+    # production smbd and this cell could never pass.
+    _real_pgrep_4="$(command -v pgrep)"
+    [[ -n "${_real_pgrep_4}" ]] || die "smoke: no real pgrep for the scoped cell-4 fixture"
+    cat >"${fakebin}/pgrep" <<PGREP_EOF
+#!/usr/bin/env bash
+if [[ "\$1" == -x ]]; then
+  case "\${2:-}" in
+    smbd|smbpasswd|pdbedit|ldapsearch) exit 1 ;;
+  esac
+fi
+exec "${_real_pgrep_4}" "\$@"
+PGREP_EOF
+    chmod 0755 "${fakebin}/pgrep"
+    # The production smbd this fixture protects: it must still be alive
+    # after both fence runs below (4 and 4b).
+    _4_prod_smbd="$(pgrep -x smbd 2>/dev/null | head -n 1 || true)"
+    [[ -n "${_4_prod_smbd}" ]] || die "smoke: no production smbd to protect in cell 4"
     sleep 60 &
     syncpid=$!
     printf '%s\n' "${syncpid}" >"${tmp}/ctdb-fence/sync-loop.pid"
@@ -1667,6 +1693,8 @@ PKILL_EOF
         || die "smoke: fence did not write the fence flag"
     grep -q -- '-TERM -x smbd' "${tmp}/fence-pkill.log" \
         || die "smoke: fence did not signal smbd"
+    kill -0 "${_4_prod_smbd}" 2>/dev/null \
+        || die "smoke: cell-4 fence signalled the smoke's own production smbd"
     # 4b) Fence stops the whole sync process group INCLUDING timeout-wrapped
     # writer children: production runs every passdb/LDAP writer under
     # `timeout --foreground`, so the writers stay in the loop's group (a
@@ -1707,6 +1735,8 @@ PKILL_EOF
             || die "smoke: fence left a sync process-group member alive (${_p})"
     done
     wait "${_fence2_pgid}" 2>/dev/null || true
+    kill -0 "${_4_prod_smbd}" 2>/dev/null \
+        || die "smoke: cell-4b fence signalled the smoke's own production smbd"
     # 4c) The startup gate refuses the first passdb write without a
     # responsive cluster lock, and passes when ctdbd answers.
     gatebin="${tmp}/fake-gate-bin"
