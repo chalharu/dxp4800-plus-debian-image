@@ -3208,7 +3208,10 @@ _D1_CLEARED_BEFORE="$(cleared_audit_count "${_D1_FLAG}")"
     || die "D1 could not fence gen8 (ctdbd kill failed)"
 _D1_FIRED=0
 for _try in $(seq 1 60); do
-    if [[ -e "${_D1_FLAG}" ]]; then _D1_FIRED=1; break; fi
+    # Twelfth-review finding 5: assert the flag FILE, not mere existence —
+    # a directory at the flag path (the 4i injection shape) must not read
+    # as a firing.
+    if [[ -f "${_D1_FLAG}" ]]; then _D1_FIRED=1; break; fi
     sleep 1
 done
 [[ "${_D1_FIRED}" == "1" ]] || die "D1 fence never fired after ctdbd kill (no flag file; an audit copy without a flag is not a firing)"
@@ -3266,7 +3269,10 @@ phase cellD2-start
     || die "D2 could not fence gen8 (ctdbd kill failed)"
 _D2_FIRED=0
 for _try in $(seq 1 60); do
-    if [[ -e "${_D1_FLAG}" ]]; then _D2_FIRED=1; break; fi
+    # Twelfth-review finding 5: assert the flag FILE, not mere existence —
+    # a directory at the flag path (the 4i injection shape) must not read
+    # as a firing.
+    if [[ -f "${_D1_FLAG}" ]]; then _D2_FIRED=1; break; fi
     sleep 1
 done
 [[ "${_D2_FIRED}" == "1" ]] || die "D2 fence never fired after ctdbd kill (no flag file; an audit copy without a flag is not a firing)"

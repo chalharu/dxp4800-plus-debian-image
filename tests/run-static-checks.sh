@@ -2490,6 +2490,45 @@ check_grep .github/workflows/actions.lock 'actions/checkout@v[0-9]+\.[0-9]+\.[0-
 check_grep .github/workflows/actions.lock 'actions/upload-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers upload-artifact"
 check_grep .github/workflows/actions.lock 'actions/download-artifact@v[0-9]+\.[0-9]+\.[0-9]+' "lockfile covers download-artifact"
 check_grep .github/workflows/actions.lock 'commit: .sha1-[0-9a-f]{40}' "lockfile records full commit SHAs"
+# Twelfth-review CI D: every apt cache key hashes a package input file, so
+# the file must list exactly the packages the job installs through the
+# cache. A drift (inline list edited, file forgotten) would install a new
+# set from a stale cache — fail closed by comparing the installed set,
+# not by grepping for a name.
+check_apt_file_in_sync() { # $1 = package file, $2 = workflow, $3 = job name
+    local want got
+    want="$(grep -v '^#' "$1" | grep -v '^[[:space:]]*$' | sort | tr '\n' ' ')"
+    got="$(awk -v job="$3" '
+        /^  [a-zA-Z0-9_.-]+:/ { injob = ($1 == job":") }
+        injob && /Dir::Cache/ { pend = 1 }
+        pend && /install -y/ {
+            line = $0
+            sub(/.*install -y/, "", line)
+            out = out " " line
+            while ($0 ~ /\\$/) { getline; out = out " " $0 }
+            pend = 0
+        }
+        END { print out }
+    ' "$2" | tr -d '\\' | tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' ')"
+    if [[ "${got}" == "${want}" ]]; then
+        ok "apt key input $1 matches the $3 install set"
+    else
+        bad "apt key input $1 drifted from the $3 install set (want '${want}', have '${got}')"
+    fi
+}
+check_apt_file_in_sync .github/apt/app-images.txt .github/workflows/app-images.yml publish
+check_apt_file_in_sync .github/apt/ci-build.txt .github/workflows/ci.yml build
+check_apt_file_in_sync .github/apt/ci-qemu-boot-md.txt .github/workflows/ci.yml qemu-boot-md
+check_apt_file_in_sync .github/apt/ci-qemu-base.txt .github/workflows/ci.yml qemu-deployed
+check_apt_file_in_sync .github/apt/ci-qemu-base.txt .github/workflows/ci.yml qemu-hostid
+check_apt_file_in_sync .github/apt/ci-qemu-rollback.txt .github/workflows/ci.yml qemu-degraded-root
+check_apt_file_in_sync .github/apt/ci-qemu-rollback.txt .github/workflows/ci.yml qemu-rollback-gate
+check_apt_file_in_sync .github/apt/ci-qemu-rollback.txt .github/workflows/ci.yml qemu-rollback-panic
+check_apt_file_in_sync .github/apt/ci-qemu-rollback.txt .github/workflows/ci.yml qemu-rollback-samever
+check_apt_file_in_sync .github/apt/ci-qemu-gitops.txt .github/workflows/ci.yml qemu-gitops
+check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9a
+check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9b
+check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9c
 # Split handoff: the raw disk goes only to the boot/bless job, the
 # tarball release set to the other QEMU jobs; publish pulls both
 # halves with a pattern download. Nobody downloads what it never uses.
@@ -4004,7 +4043,7 @@ fi
 check_grep rust/dxp4800-site/src/quadlet_util.rs 'validate_environment_file_path' "environment_file path injection validation present"
 check_grep rust/dxp4800-site/src/quadlet_util.rs 'symlink .* targets host root/proc' "volume symlink root/proc lexical guard present"
 check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_parallel_start_direct_probe_then_single_dnat_commit_entry_probe_and_old_stop' "blue/green parallel entry-through negative test present"
-check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_direct_probe_failure_never_touches_dnat_stops_new_keeps_old' "blue/green LAN-unreachable rollback test present"
+check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_direct_probe_failure_reconciles_live_to_old_view_without_steering_to_new' "blue/green LAN-unreachable rollback test present"
 check_grep rust/dxp4800-site/tests/converge.rs 'blue_green_lifecycle_drain_abort_rolls_back_and_force_cuts_sessions_explicitly' "blue/green drain abort/force integration test present"
 check_grep rust/dxp4800-site/tests/converge.rs 'ctdb_two_generation_peers_file_switches_and_prunes' "CTDB two-generation peers integration test present"
 check_grep tests/alpha16-review2-fixture.sh 'BootOrder unable-to-assert' "BootOrder unable-to-assert loud fixture present"
@@ -4323,14 +4362,49 @@ else
 fi
 # Eleventh-review finding 4: required DB names match exactly on the
 # `name:` field — unlocking.tdb must not satisfy locking.tdb.
+# Twelfth-review finding 3: the dbids agree here on purpose, so only the
+# exact-name check can fail this (the old substring match passed it);
+# the survivor side keeps the full map so the failure is attributed to
+# the newcomer names, and the mirror cell (survivor swapped, newcomer
+# full) is covered by survnames.log below.
 # (Fail-before: the substring match passed this.)
 _F1SUBMAP='dbid:0x12345678 name:unlocking.tdb path:/var/lib/ctdb/unlocking.tdb.0
-dbid:0x9abcdef0 name:brlock.tdb path:/var/lib/ctdb/brlock.tdb.0'
-_f1mk "${F1D}/substr.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1SUBMAP}"
+dbid:0x9abcdef0 name:brlock.tdb path:/var/lib/ctdb/brlock.tdb.0
+dbid:0x11111111 name:registry.tdb path:/var/lib/ctdb/registry.tdb.0'
+_f1mkab() { # $1 file, $2 survivor status, $3 newcomer status, $4 survivor map, $5 newcomer map
+    printf '=== sample 1 2026-12-22T00:00:00Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- survivor c1 getdbmap:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n--- newcomer c2 getdbmap:\n%s\n' \
+        "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "$2" "$4" "${_F1G2}" "${_F1G3}" "$3" "$5" > "$1"
+}
+_f1mkab "${F1D}/substr.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}" "${_F1SUBMAP}"
 if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/substr.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
     bad "eleventh-review finding 4 proof must fail when a required DB name only matches as a substring"
 else
     ok "eleventh-review finding 4 proof fails when a required DB name only matches as a substring"
+fi
+# Twelfth-review finding 3: the survivor map is name-checked too. Same
+# agreeing dbids, but the survivor swapped locking.tdb for
+# unlocking.tdb while the newcomer serves the full clustered map.
+# (Fail-before: the survivor-side names were never checked, so the
+# newcomer bundled cleanly and this passed.)
+_f1mkab "${F1D}/survnames.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1SUBMAP}" "${_F1MAP}"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/survnames.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "twelfth-review finding 3 proof must fail when only the survivor map lacks a required DB name"
+else
+    ok "twelfth-review finding 3 proof fails when only the survivor map lacks a required DB name"
+fi
+# Twelfth-review finding 3: every sampled newcomer must bundle. Newcomer
+# c2 is fully joined with the agreeing map, but a third live samba writer
+# c3 shows a joined status with a diverging map in the same sample.
+# (Fail-before: one proving newcomer carried the sample and c3 was
+# never examined, so this passed.)
+printf '=== sample 1 2026-12-22T00:00:00Z\n--- shared peers:\n%s\n%s\n--- survivor c1 nodes:\n%s\n%s\n--- survivor c1 ctdb status:\n%s\n--- survivor c1 getdbmap:\n%s\n--- newcomer c2 nodes:\n%s\n%s\n--- newcomer c2 ctdb status:\n%s\n--- newcomer c2 getdbmap:\n%s\n--- newcomer c3 nodes:\n%s\n%s\n--- newcomer c3 ctdb status:\n%s\n--- newcomer c3 getdbmap:\n%s\n' \
+    "${_F1G2}" "${_F1G3}" "${_F1G2}" "${_F1G3}" "${_F1JOINED}" "${_F1MAP}" \
+    "${_F1G2}" "${_F1G3}" "${_F1JOINED}" "${_F1MAP}" \
+    "${_F1G2}" "${_F1G3}" "${_F1JOINED}" "${_F1SINGLEMAP}" > "${F1D}/thirdwriter.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/thirdwriter.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "twelfth-review finding 3 proof must fail when a third live writer diverges next to a joined newcomer"
+else
+    ok "twelfth-review finding 3 proof fails when a third live writer diverges next to a joined newcomer"
 fi
 rm -rf "${F1D}"
 check_grep tools/tool-images/dxp4800-samba.sh 'timeout --foreground' "eighth-review finding 2 writer timeouts keep the loop group (fence reaches children)"
@@ -4340,6 +4414,7 @@ check_grep tools/tool-images/dxp4800-samba.sh 'smbd exited while ctdbd is gone' 
 check_grep tools/tool-images/dxp4800-samba.sh 'supervise_smbd_exit' "tenth-review finding 5 supervisor backstop function present"
 check_grep tools/tool-images/dxp4800-samba.sh 'refusing success terminal after lock loss' "tenth-review finding 5 fenced exit never reports success"
 check_grep tools/tool-images/dxp4800-samba.sh 'cannot write the fence flag' "tenth-review finding 5 unwritable flag fails loud"
+check_grep tools/tool-images/samba-converge-switch.sh '-f "\${_D1_FLAG}"' "twelfth-review finding 5 D1/D2 fence waits assert the flag file, not mere existence"
 check_grep tools/tool-images/dxp4800-samba.sh 'supervisor backstop passed a degraded-cluster smbd death' "tenth-review finding 5 degraded-cell fence smoke present"
 check_grep tools/tool-images/dxp4800-samba.sh 'Recovery mode:NORMAL' "tenth-review finding 2 fully-healthy requires merged recovery"
 check_grep tools/tool-images/dxp4800-samba.sh 'OK\.\*\\\(THIS NODE\\\)' "tenth-review finding 2 fully-healthy requires self OK"

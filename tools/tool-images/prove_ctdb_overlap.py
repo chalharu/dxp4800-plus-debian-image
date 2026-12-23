@@ -15,15 +15,25 @@ newcomer A combined with an agreeing map from newcomer B (a singleton
 that happens to serve the same dbids) is not a proof — the same
 container must show the joined status AND serve the agreeing map.
 Likewise the required database names match exactly on the `name:` field
-(`unlocking.tdb` does not satisfy `locking.tdb`).
+(`unlocking.tdb` does not satisfy `locking.tdb`), on BOTH sides: the
+survivor map is name-checked too, since dbid-set agreement alone cannot
+tell a name-stripped map from a clustered one.
+
+Every sampled newcomer container must bundle: the sampler only
+iterates RUNNING containers, so each newcomer section set in a sample
+is a live writer. One proving newcomer no longer carries the sample
+while a co-sampled newcomer diverges or proves nothing — a third live
+writer next to a joined pair is a split-brain cell, and the sample
+proves nothing until the extra writer is gone.
 
 Number of nodes is deliberately NOT pinned to 2: ctdb keeps dead nodes
 in its known-nodes list, so after a tombstoned switch the status reads
-Number of nodes:3 with Size:2. Only the two live members may read OK;
-a third OK line (a resurrected generation) fails the proof. A third
-DISCONNECTED line is the tombstoned dead generation: it must stay
-DISCONNECTED (never OK) and out of the live set (Size counts only the
-two members); the proof tolerates it and still requires both members OK.
+Number of nodes:3 with Size:2. The predicate on the extra line is
+negative: it must carry no " OK" (observed as a DISCONNECTED-flagged
+`pnn:` line in the tombstone cell) and sit outside the live set (Size
+counts only the two members) — whatever its flag text, an OK on it
+means a resurrected generation is live and fails the proof. Only the
+two live members may read OK; the proof still requires both members OK.
 
 Reads one overlap log in the sampler format (see
 samba-converge-switch.sh, pnn-overlap-gen3.log). Exits 0 with a
@@ -135,6 +145,18 @@ def main():
         if not surv_map:
             continue
         surv_seen += 1
+        # Twelfth-review finding 3: the survivor map carries the exact
+        # required names too. Dbid-set agreement alone cannot tell a
+        # name-stripped (or name-swapped) survivor map from a clustered
+        # one, and the newcomer-side check never sees the survivor text.
+        surv_names = exact_db_names(surv_map_texts)
+        surv_missing = [n for n in REQUIRED_DB_NAMES if n not in surv_names]
+        if surv_missing:
+            reasons.append(
+                f"survivor {surv_c} map lacks required clustered "
+                f"DBs {surv_missing}; name fields: {sorted(surv_names)}"
+            )
+            continue
         surv_statuses = surv_kinds.get("status", [])
         ok_s, why_s = joined_status(
             surv_statuses[0] if surv_statuses else None, gen2_ip, gen3_ip
@@ -146,7 +168,17 @@ def main():
         # SAME container must show the joined status and serve the
         # agreeing map. Statuses and maps are never pooled across
         # containers.
-        for newc_c, newc_kinds in sorted(side_containers(sec, "newc").items()):
+        # Twelfth-review finding 3: EVERY sampled newcomer container must
+        # bundle, not just one. Each newcomer section set in a sample is
+        # a live writer (the sampler iterates running containers), so a
+        # co-sampled container that diverges — or proves nothing — taints
+        # the sample even when another newcomer bundles cleanly.
+        newcomers = sorted(side_containers(sec, "newc").items())
+        if not newcomers:
+            reasons.append("sample captured no newcomer container sections")
+            continue
+        sample_ok = True
+        for newc_c, newc_kinds in newcomers:
             newc_statuses = newc_kinds.get("status", [])
             joined_newc = False
             why_newc = "no newcomer status captured"
@@ -158,16 +190,23 @@ def main():
                 why_newc = why_n
             if not joined_newc:
                 reasons.append(f"newcomer {newc_c} status not joined: {why_newc}")
+                sample_ok = False
                 continue
-            for mt in newc_kinds.get("map", []):
+            maps = [
+                mt for mt in newc_kinds.get("map", []) if DBID_RE.search(mt)
+            ]
+            if not maps:
+                reasons.append(f"newcomer {newc_c} served no parseable dbmap")
+                sample_ok = False
+                continue
+            for mt in maps:
                 nc = set(DBID_RE.findall(mt))
-                if not nc:
-                    continue
                 if nc != surv_map:
                     reasons.append(
                         f"newcomer {newc_c} dbid set disagrees: "
                         f"{sorted(nc)} vs {sorted(surv_map)}"
                     )
+                    sample_ok = False
                     continue
                 names = exact_db_names([mt])
                 missing = [n for n in REQUIRED_DB_NAMES if n not in names]
@@ -176,8 +215,9 @@ def main():
                         f"newcomer {newc_c} agreed map lacks required clustered "
                         f"DBs {missing}; name fields: {sorted(names)}"
                     )
-                    continue
-                proved += 1
+                    sample_ok = False
+        if sample_ok:
+            proved += 1
     if surv_seen < 1:
         print("no survivor getdbmap captured; sampler missed ctdb")
         return 1

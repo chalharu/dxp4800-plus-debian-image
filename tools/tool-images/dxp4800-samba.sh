@@ -1000,12 +1000,13 @@ fence_local_samba_writes() {
     # Fence BOTH smbd and the periodic passdb/Unix sync loop: killing smbd
     # alone would leave the sync loop writing passdb.tdb against the shared
     # state after the cluster lock is lost.
-    # Eleventh-review finding 1: the writers stop FIRST, before the flag
-    # write. A fence that cannot record its flag must still leave the
-    # writers stopped — dying before the stop would leave smbd and the
-    # sync loop writing with no flag for the restart gate to observe.
-    mkdir -p "${CTDB_GEN_DIR}" 2>/dev/null \
-        || die "fence cannot create its generation dir ${CTDB_GEN_DIR}; refusing unfenced writes after lock loss"
+    # Eleventh-review finding 1, hardened by twelfth-review finding 2:
+    # the writers stop FIRST, before ANY fallible setup — including the
+    # generation-dir mkdir. A fence that cannot record its flag or even
+    # create its dir must still leave the writers stopped: dying before
+    # the stop would leave smbd and the sync loop writing with no flag
+    # for the restart gate to observe. The pid-file read below works
+    # with or without the dir existing, so stopping first loses nothing.
     local _sync_pid_file="${CTDB_GEN_DIR}/sync-loop.pid" _p
     if [[ -s "${_sync_pid_file}" ]]; then
         _p="$(cat "${_sync_pid_file}" 2>/dev/null || true)"
@@ -1042,6 +1043,11 @@ fence_local_samba_writes() {
     # gate to observe. Fail loud instead. The writers above are already
     # stopped at this point (eleventh-review finding 1), so the loud exit
     # never leaves them running.
+    # Twelfth-review finding 2: the generation dir is created only now,
+    # AFTER the writers are stopped — a mkdir failure still dies loud,
+    # but never before the stops above have run.
+    mkdir -p "${CTDB_GEN_DIR}" 2>/dev/null \
+        || die "fence cannot create its generation dir ${CTDB_GEN_DIR}; writers stopped, refusing unfenced writes after lock loss"
     : > "${CTDB_FENCE_FLAG}" 2>/dev/null \
         || die "fence cannot write the fence flag ${CTDB_FENCE_FLAG}; writers stopped, refusing unfenced restart after lock loss"
 }
@@ -1859,6 +1865,46 @@ PKILL_EOF
     sleep 60 &
     _4i_sync=$!
     printf '%s\n' "${_4i_sync}" >"${tmp}/ctdb-sup-nodir/sync-loop.pid"
+    # Twelfth-review finding 2: 4i must also read back the smbd stop, not
+    # just the sync-writer stop. The fence's `pkill -x smbd` stays
+    # stub-shadowed (the production smbd must survive this cell), but the
+    # stub now resolves the exact name FOR REAL and delivers ONLY to a
+    # recorded standin pid — never to production. The standin is a copied
+    # sleep binary executed as `smbd`, so its comm really is `smbd`
+    # (read back from /proc/PID/comm before the fence): the logged
+    # `-x smbd` argv would match it under a real pkill too.
+    mkdir -p "${tmp}/smbd-standin"
+    cp "$(command -v sleep)" "${tmp}/smbd-standin/smbd"
+    "${tmp}/smbd-standin/smbd" 60 &
+    _4i_smbd=$!
+    [[ "$(cat "/proc/${_4i_smbd}/comm" 2>/dev/null || true)" == "smbd" ]] \
+        || die "smoke: smbd standin does not read back as comm=smbd"
+    printf '%s\n' "${_4i_smbd}" >"${tmp}/standin-smbd.pid"
+    _4i_real_pgrep="$(command -v pgrep)"
+    [[ -n "${_4i_real_pgrep}" ]] || die "smoke: no real pgrep for the scoped 4i pkill stub"
+    cat >"${supbin}/pkill" <<PKILL_EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"${tmp}/sup-pkill.log"
+# Scoped 4i delivery: resolve exact names with the REAL pgrep and signal
+# only the recorded standin pid. Production smbd (a different pid, and
+# its children) is never touched.
+_spid="\$(cat "${tmp}/standin-smbd.pid" 2>/dev/null || true)"
+if [[ "\${_spid}" =~ ^[0-9]+\$ && "\$*" == *"-x"* ]]; then
+  _nm=""; _sig="TERM"; _next=0
+  for _a in "\$@"; do
+    if (( _next )); then _nm="\${_a}"; _next=0
+    elif [[ "\${_a}" == "-x" ]]; then _next=1
+    elif [[ "\${_a}" =~ ^-[A-Z]+\$ ]]; then _sig="\${_a#-}"
+    fi
+  done
+  if [[ -n "\${_nm}" ]] && "${_4i_real_pgrep}" -x "\${_nm}" 2>/dev/null | grep -qx "\${_spid}"; then
+    kill "-\${_sig}" "\${_spid}" 2>/dev/null || true
+  fi
+fi
+exit 0
+PKILL_EOF
+    chmod 0755 "${supbin}/pkill"
+    _4i_pkills_before="$(wc -l <"${tmp}/sup-pkill.log")"
     out="$(PATH="${supbin}:${PATH}" CTDB_GEN_DIR="${tmp}/ctdb-sup-nodir" \
         CTDB_FENCE_FLAG="${tmp}/ctdb-sup-nodir/fenced" \
         fence_local_samba_writes 2>&1)" \
@@ -1877,6 +1923,25 @@ PKILL_EOF
     [[ "${_4i_dead}" == "1" ]] \
         || die "smoke: unwritable-flag fence died loud but left the sync writer running"
     wait "${_4i_sync}" 2>/dev/null || true
+    # The smbd standin must be dead too — read back from /proc, not from
+    # the stub log. The fence's exact-name stop for THIS cell is proven
+    # by the new stub-log lines (not the earlier 4h entries).
+    _4i_smbd_dead=0
+    for _try in $(seq 1 40); do
+        if [[ ! -e "/proc/${_4i_smbd}" ]] \
+            || [[ "$(awk '{print $3}' "/proc/${_4i_smbd}/stat" 2>/dev/null || true)" == "Z" ]]; then
+            _4i_smbd_dead=1
+            break
+        fi
+        sleep 0.1
+    done
+    [[ "${_4i_smbd_dead}" == "1" ]] \
+        || die "smoke: unwritable-flag fence died loud but left the smbd standin running"
+    sed -n "$((_4i_pkills_before + 1)),\$p" "${tmp}/sup-pkill.log" | grep -q -- "-x smbd" \
+        || die "smoke: 4i fence never issued its exact-name smbd stop"
+    kill -0 "${_prod_smbd}" 2>/dev/null \
+        || die "smoke: 4i fence signalled the smoke's own production smbd"
+    wait "${_4i_smbd}" 2>/dev/null || true
     # 5) Switch-overlap marker suppresses the fence only while fresh AND
     # bound to this generation: missing/stale/unrelated markers fence as
     # before, so a crashed switch cannot suppress fencing forever or for
