@@ -120,24 +120,62 @@ jobs:
           fi
           echo "healthcheck OK: ${DHEALTH}"
       - name: Restore cargo cache (converge build)
+        # Exact key on Cargo.lock (no restore-keys prefix fallback): a lock
+        # change rebuilds from scratch instead of verifying against a
+        # differently-keyed target dir. Same release-safety rule as the
+        # build job: tag builds never read a cache another ref wrote.
         if: matrix.app == 'samba' && env.SKIP_APP != '1'
         uses: actions/cache@v6.1.0
         with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             rust/target
           key: cargo-app-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: |
-            cargo-app-${{ runner.os }}-
       - name: Restore apt package cache (podman/nftables install)
-        if: env.SKIP_APP != '1'
+        # Key hashes the package input file (.github/apt/app-images.txt):
+        # changing the installed set busts the cache so a new set is never
+        # installed from stale debs. Exact-key only (no prefix fallback).
+        # Same release-safety rule as the ci.yml build job: tag builds
+        # publish from these artifacts, so they never touch a cache another
+        # ref could have written.
+        if: env.SKIP_APP != '1' && !startsWith(github.ref, 'refs/tags/')
         uses: actions/cache@v6.1.0
         with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: app-apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            app-apt-debs-${{ runner.os }}-
+          key: app-apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/app-images.txt') }}
+      - name: Restore podman layer cache (samba only)
+        # Rootful podman storage (/var/lib/containers) is not directly
+        # cacheable, so the previous successful samba build tars it into a
+        # runner-owned file that actions/cache can save. Exact key on the
+        # image inputs: any input change misses and rebuilds from scratch,
+        # so a stale layer set can never verify. Base-image and registry
+        # pulls stay content-verified by podman itself regardless.
+        if: matrix.app == 'samba' && env.SKIP_APP != '1' && !startsWith(github.ref, 'refs/tags/')
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/podman-store-cache
+          key: >-
+            podman-store-${{ runner.os }}-${{ hashFiles(
+              'tools/tool-images/dxp4800-samba.Containerfile',
+              'tools/tool-images/base.pin',
+              'tools/tool-images/base-forky.pin',
+              'tools/tool-images/dxp4800-samba.sh',
+              'tools/tool-images/dxp4800-samba.app.yaml') }}
+      - name: Unpack podman layer cache (samba only)
+        if: matrix.app == 'samba' && env.SKIP_APP != '1' && !startsWith(github.ref, 'refs/tags/')
+        run: |
+          mkdir -p "${HOME}/podman-store-cache"
+          if [[ -f "${HOME}/podman-store-cache/store.tar" ]]; then
+            sudo mkdir -p /var/lib/containers
+            sudo tar -xf "${HOME}/podman-store-cache/store.tar" -C /var/lib/containers
+            echo "podman layer cache unpacked"
+          else
+            echo "no podman layer cache to unpack (cold key)"
+          fi
       - name: Build converge binary for the Samba converge-path switch smoke
         if: matrix.app == 'samba' && env.SKIP_APP != '1'
         run: |
@@ -170,6 +208,34 @@ jobs:
             --output-dir "${GITHUB_WORKSPACE}/out-${{ matrix.app }}" --roundtrip
           sudo chown -R "$(id -u):$(id -g)" "out-${{ matrix.app }}/"
           ls -l "out-${{ matrix.app }}/"
+      - name: Save podman layer cache (samba only)
+        # Tars the rootful storage AFTER a successful build for the restore
+        # step above (post-job save uploads this path under the exact input
+        # key). Runs only on success: a failed build must never poison the
+        # cache with a broken store.
+        if: matrix.app == 'samba' && env.SKIP_APP != '1' && !startsWith(github.ref, 'refs/tags/')
+        run: |
+          sudo tar -cf "${HOME}/podman-store-cache/store.tar" -C /var/lib/containers .
+          sudo chown "$(id -u):$(id -g)" "${HOME}/podman-store-cache/store.tar"
+          ls -l "${HOME}/podman-store-cache/store.tar"
+      - name: Week bucket for the Trivy DB cache
+        if: env.SKIP_APP != '1'
+        id: trivy-week
+        run: echo "week=$(date -u +%Y-W%V)" >> "${GITHUB_OUTPUT}"
+      - name: Restore Trivy DB cache
+        # Weekly exact key (no prefix fallback): the scan step below
+        # refreshes the DB incrementally from the cache on every run (no
+        # --skip-db-update anywhere), so a cached base is always brought
+        # current before it verifies anything — staleness is bounded by
+        # the incremental lag, not the cache age. First run of a week
+        # starts cold and saves for the rest of the week. Tag builds skip
+        # the cache (same release-safety rule as above).
+        if: env.SKIP_APP != '1' && !startsWith(github.ref, 'refs/tags/')
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.cache/trivy
+          key: trivy-db-${{ runner.os }}-${{ env.TRIVY_VERSION }}-${{ steps.trivy-week.outputs.week }}
       - name: Install trivy (image vulnerability scan, checksum-verified)
         if: env.SKIP_APP != '1'
         run: |
@@ -272,3 +338,56 @@ jobs:
           name: ghcr-digest-${{ matrix.app }}
           path: ghcr-digest-${{ matrix.app }}.txt
           retention-days: 90
+  # CI A-cell (twelfth review): real-injection negatives for the load-back
+  # proof. Each matrix value tampers the just-built tarballs AFTER the
+  # honest build+save (byte flip, truncation to 5 %, or content swap with
+  # names kept), then runs the UNCHANGED roundtrip verification, which must
+  # fail loudly with the tamper-specific message. A tampered run that
+  # passed would be a silent load-back hole. Never publishes (no push
+  # step); tarballs are discarded. All three cells are required checks.
+  loadback-negatives:
+    name: load-back tamper negative (${{ matrix.tamper }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        tamper: [corrupt, truncate, swap]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore apt package cache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache@v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.cache/apt-archives
+          key: app-apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/app-images.txt') }}
+      - name: Build tiny apps with roundtrip under tamper, expect loud failure
+        env:
+          DXP4800_TEST_TAMPER_TARBALL: ${{ matrix.tamper }}
+        run: |
+          set -euo pipefail
+          APT_CACHE_DIR="${HOME}/.cache/apt-archives"
+          mkdir -p "${APT_CACHE_DIR}"
+          command -v podman >/dev/null || {
+            sudo apt-get update
+            sudo apt-get -o "Dir::Cache::Archives=${APT_CACHE_DIR}" install -y podman
+          }
+          sudo chown -R "$(id -u):$(id -g)" "${APT_CACHE_DIR}" 2>/dev/null || true
+          sudo ./tools/build-tool-images.sh --version 0.0.0-p0 \
+            --only discovery,notify-line \
+            --output-dir "${GITHUB_WORKSPACE}/out-neg" --roundtrip >neg.log 2>&1; rc=$?
+          cat neg.log
+          [[ "${rc}" -ne 0 ]] \
+            || { echo "error: tampered load-back unexpectedly passed (${{ matrix.tamper }})" >&2; exit 1; }
+          case "${{ matrix.tamper }}" in
+            swap)
+              grep -q "ID mismatch" neg.log \
+                || { echo "error: swap must fail on image identity, not silently load" >&2; exit 1; } ;;
+            *)
+              grep -q "load-back failed" neg.log \
+                || { echo "error: corrupt/truncate must fail at load" >&2; exit 1; } ;;
+          esac
+          echo "negative OK: tampered load-back failed loudly as required"

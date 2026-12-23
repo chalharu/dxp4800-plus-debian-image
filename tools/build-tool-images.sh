@@ -4,7 +4,9 @@
 # Usage:
 #   tools/build-tool-images.sh [--version X.Y.Z[-suffix]] [--output-dir DIR]
 #                              [--builder podman|docker] [--roundtrip] [--dry-run]
-#                              [--only smart|iscsi|borg|samba|ldap|heimdal|lego] [--push]
+#                              [--only app[,app...]] [--push]
+#   (--only takes one app or a comma-separated subset; the negatives use
+#   two tiny apps so a tarball swap is possible in one invocation)
 #
 # The Containerfiles live next to this script (tools/tool-images/); the
 # shared base pin (base.pin) is the digest anchor, except samba, which
@@ -96,10 +98,20 @@ esac
 
 JOBS="smart iscsi borg samba ldap heimdal lego discovery notify-gmail notify-line"
 if [[ -n "${ONLY}" ]]; then
-    case "${ONLY}" in
-        smart|iscsi|borg|samba|ldap|heimdal|lego|discovery|notify-gmail|notify-line) JOBS="${ONLY}" ;;
-        *) echo "error: --only must be smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, notify-gmail or notify-line" >&2; exit 2 ;;
-    esac
+    # Comma-separated subset for the load-back tamper negatives (two tiny
+    # apps so a tarball swap is possible in one invocation). Every element
+    # is validated against the known list — an unknown name fails here,
+    # never as a silent skip of an app.
+    JOBS=""
+    IFS=',' read -r -a ONLY_APPS <<< "${ONLY}"
+    for only_app in "${ONLY_APPS[@]}"; do
+        case "${only_app}" in
+            smart|iscsi|borg|samba|ldap|heimdal|lego|discovery|notify-gmail|notify-line) JOBS="${JOBS} ${only_app}" ;;
+            *) echo "error: --only must be a comma-separated subset of: smart, iscsi, borg, samba, ldap, heimdal, lego, discovery, notify-gmail, notify-line (got '${ONLY}')" >&2; exit 2 ;;
+        esac
+    done
+    JOBS="${JOBS# }"
+    [[ -n "${JOBS}" ]] || { echo "error: --only selected no apps (got '${ONLY}')" >&2; exit 2; }
 fi
 
 # ghcr_ref <job>: the canonical GHCR ref from the app declaration.
@@ -1065,6 +1077,51 @@ smoke_probe() {
     echo "smoke OK: ${img}"
 }
 
+# tamper_tarball_for_test <outdir> <mode> <jobs...>: test-only tarball
+# sabotage for the load-back negatives (CI A-cell). Runs AFTER the honest
+# build+save, BEFORE the rmi/load-back verification below, which is
+# unchanged: corrupt (flip a byte mid-file so gunzip starts then fails its
+# CRC), truncate (cut to 5% so the stream ends early), or swap (exchange
+# two tarballs' contents, keeping names — the load SUCCEEDS but the image
+# ID differs from the built one). The verification must fail loudly on all
+# three; a mode that ever passed would be a silent load-back hole. Never
+# set DXP4800_TEST_TAMPER_TARBALL in production: the name is TEST-prefixed
+# and no production caller sets it.
+tamper_tarball_for_test() {
+    local dir="$1" mode="$2"
+    shift 2
+    case "${mode}" in
+        corrupt)
+            for job in "$@"; do
+                local tb="${dir}/dxp4800-tool-${job}_${VERSION}.tar.gz"
+                [[ -s "${tb}" ]] || { echo "error: TEST tamper corrupt: missing ${tb}" >&2; exit 1; }
+                printf '\xAA' | dd of="${tb}" bs=1 seek=100 conv=notrunc status=none
+            done
+            echo "TEST tamper: corrupted $* (mid-file byte flip)" ;;
+        truncate)
+            for job in "$@"; do
+                local tb="${dir}/dxp4800-tool-${job}_${VERSION}.tar.gz"
+                [[ -s "${tb}" ]] || { echo "error: TEST tamper truncate: missing ${tb}" >&2; exit 1; }
+                local cut=$(( $(stat -c %s "${tb}") / 20 ))
+                [[ "${cut}" -ge 64 ]] || cut=64
+                dd if="${tb}" of="${tb}.cut" bs=1 count="${cut}" status=none
+                mv "${tb}.cut" "${tb}"
+            done
+            echo "TEST tamper: truncated $* (to 5%)" ;;
+        swap)
+            [[ "$#" -ge 2 ]] || { echo "error: TEST tamper swap needs two jobs (got $*)" >&2; exit 1; }
+            local ta="${dir}/dxp4800-tool-$1_${VERSION}.tar.gz"
+            local tmpb="${dir}/dxp4800-tool-$1_${VERSION}.tar.gz.swaptmp"
+            local tb2="${dir}/dxp4800-tool-$2_${VERSION}.tar.gz"
+            [[ -s "${ta}" && -s "${tb2}" ]] || { echo "error: TEST tamper swap: missing tarball" >&2; exit 1; }
+            mv "${ta}" "${tmpb}"
+            mv "${tb2}" "${ta}"
+            mv "${tmpb}" "${tb2}"
+            echo "TEST tamper: swapped $1 <-> $2 contents (names kept)" ;;
+        *) echo "error: unknown TEST tamper mode '${mode}' (want corrupt|truncate|swap)" >&2; exit 1 ;;
+    esac
+}
+
 # healthcheck_kept <job> <image>: the HEALTHCHECK metadata must survive
 # the build for images with a REAL probe — podman drops HEALTHCHECK
 # silently for OCI-format images ("will be ignored, must use docker
@@ -1195,6 +1252,10 @@ if [[ "${ROUNDTRIP}" -eq 1 ]]; then
     # metadata breaks the contract silently), and must pass the minimal
     # start probe. Any defect fails loudly here, never in production.
     echo "==> roundtrip: delete built images, reload every tarball, re-prove identity + metadata + minimal start"
+    if [[ -n "${DXP4800_TEST_TAMPER_TARBALL:-}" ]]; then
+        # shellcheck disable=SC2086
+        tamper_tarball_for_test "${OUTPUT_DIR}" "${DXP4800_TEST_TAMPER_TARBALL}" ${JOBS}
+    fi
     for job in ${JOBS}; do
         img="localhost/dxp4800-${job}:1"
         id_var="BUILT_ID_${job//-/_}"

@@ -85,8 +85,6 @@ jobs:
             rust/target
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           key: cargo-lint-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: |
-            cargo-lint-${{ runner.os }}-
       - name: Verify actions lockfile is current
         env:
           # gh-actions-lock resolves tags via the API; authenticate with the
@@ -225,8 +223,6 @@ jobs:
             rust/target
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           key: cargo-build-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: |
-            cargo-build-${{ runner.os }}-
       # Tag builds only: the tag name is the single source of truth for the
       # version. Overwrite IMAGE_VERSION in the workspace so build.sh, the
       # SBOM step and every artifact name pick it up untouched. Non-tag
@@ -273,9 +269,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-build.txt') }}
       - name: Hash builder inputs for mkosi cache key
         # hashFiles() cannot express "the whole builder tree" (a trailing
         # /** is rejected), so use the git tree object instead: any builder/
@@ -1061,9 +1055,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-boot-md.txt') }}
       - name: Install QEMU test dependencies
         # Minimal set for boot + bless + md-bless (fixed-cost trim): qemu and
         # ovmf to boot; fdisk (sfdisk) to locate the ESP; dosfstools
@@ -1175,16 +1167,15 @@ jobs:
         # same rule (it only understands the action input, not step
         # conditions): on a tag push it evaluates to true, i.e. caching
         # disabled. On branches/PRs it is false and the cache works normally.
-        # Static key (bump v1 when a package list changes): hashing this
-        # file would bust the cache on every CI comment/timeout tweak.
+        # Key hashes the package input file for this job (.github/apt/):
+        # changing the installed set busts the cache so a new set is never
+        # installed from stale debs. Exact-key only (no prefix fallback).
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v6.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-base.txt') }}
       - name: Install QEMU test dependencies
         # Minimal set for the deployed-slot harness: qemu+ovmf to boot,
         # fdisk (sfdisk) to partition, btrfs-progs + dosfstools (mkfs.vfat)
@@ -1276,16 +1267,15 @@ jobs:
         # same rule (it only understands the action input, not step
         # conditions): on a tag push it evaluates to true, i.e. caching
         # disabled. On branches/PRs it is false and the cache works normally.
-        # Static key (bump v1 when a package list changes): hashing this
-        # file would bust the cache on every CI comment/timeout tweak.
+        # Key hashes the package input file for this job (.github/apt/):
+        # changing the installed set busts the cache so a new set is never
+        # installed from stale debs. Exact-key only (no prefix fallback).
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v6.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-rollback.txt') }}
       - name: Install QEMU test dependencies
         # Minimal set for the degraded-root harness: qemu+ovmf to boot,
         # fdisk (sfdisk) to partition, btrfs-progs + dosfstools (mkfs.vfat)
@@ -1385,16 +1375,15 @@ jobs:
         # same rule (it only understands the action input, not step
         # conditions): on a tag push it evaluates to true, i.e. caching
         # disabled. On branches/PRs it is false and the cache works normally.
-        # Static key (bump v1 when a package list changes): hashing this
-        # file would bust the cache on every CI comment/timeout tweak.
+        # Key hashes the package input file for this job (.github/apt/):
+        # changing the installed set busts the cache so a new set is never
+        # installed from stale debs. Exact-key only (no prefix fallback).
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v6.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-base.txt') }}
       - name: Install QEMU test dependencies
         # Minimal set for the hostid A/B harness: same shape as the
         # deployed-slot job (boot, partition, btrfs+vfat setup, SSH probes,
@@ -1489,16 +1478,15 @@ jobs:
         # same rule (it only understands the action input, not step
         # conditions): on a tag push it evaluates to true, i.e. caching
         # disabled. On branches/PRs it is false and the cache works normally.
-        # Static key (bump v1 when a package list changes): hashing this
-        # file would bust the cache on every CI comment/timeout tweak.
+        # Key hashes the package input file for this job (.github/apt/):
+        # changing the installed set busts the cache so a new set is never
+        # installed from stale debs. Exact-key only (no prefix fallback).
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v6.1.0
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-rollback.txt') }}
       - name: Install QEMU test dependencies
         # Minimal set for the rollback harness (all three scenarios share
         # qemu-rollback-test.sh): boot + partition + btrfs/vfat setup + SSH
@@ -1587,9 +1575,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-rollback.txt') }}
       - name: Install QEMU test dependencies
         # Same minimal rollback-harness set as scenario A (boot, partition,
         # btrfs/vfat, SSH, bootloader binaries, ukify UKI rebuild, objcopy,
@@ -1672,9 +1658,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-rollback.txt') }}
       - name: Install QEMU test dependencies
         # Same minimal rollback-harness set as scenario A (boot, partition,
         # btrfs/vfat, SSH, bootloader binaries, ukify UKI rebuild, objcopy,
@@ -1772,9 +1756,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-gitops.txt') }}
       - name: Install QEMU test dependencies
         # GitOps loop harness: boot + partition + btrfs/vfat setup + SSH/SCP
         # probes, update.sh slot deploy (systemd-ukify + bootloader
@@ -1823,8 +1805,6 @@ jobs:
             ~/.cargo/git
             rust/target
           key: cargo-qemu-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: |
-            cargo-qemu-${{ runner.os }}-
       - name: Build Rust host converge binary
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
@@ -1891,9 +1871,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-9x.txt') }}
       - name: Install QEMU test dependencies
         run: |
           sudo apt-get update
@@ -1927,8 +1905,6 @@ jobs:
             ~/.cargo/git
             rust/target
           key: cargo-qemu-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: |
-            cargo-qemu-${{ runner.os }}-
       - name: Build Rust host converge binary
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
@@ -1991,9 +1967,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-9x.txt') }}
       - name: Install QEMU test dependencies
         run: |
           sudo apt-get update
@@ -2027,8 +2001,6 @@ jobs:
             ~/.cargo/git
             rust/target
           key: cargo-qemu-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: |
-            cargo-qemu-${{ runner.os }}-
       - name: Build Rust host converge binary
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a
@@ -2090,9 +2062,7 @@ jobs:
         with:
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
           path: ~/.cache/apt-archives
-          key: apt-debs-${{ runner.os }}-v1
-          restore-keys: |
-            apt-debs-${{ runner.os }}-
+          key: apt-debs-${{ runner.os }}-${{ hashFiles('.github/apt/ci-qemu-9x.txt') }}
       - name: Install QEMU test dependencies
         run: |
           sudo apt-get update
@@ -2126,8 +2096,6 @@ jobs:
             ~/.cargo/git
             rust/target
           key: cargo-qemu-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: |
-            cargo-qemu-${{ runner.os }}-
       - name: Build Rust host converge binary
         # The harnesses run the REAL converger on the host (the image
         # ships the same code as /usr/libexec/dxp4800/site/*); it is a

@@ -1,0 +1,16 @@
+# Host packages for the ci.yml build job (one per line). Cache key input:
+# changing this file busts the apt cache (never verify with stale debs).
+debian-archive-keyring
+systemd-ukify
+systemd-boot
+systemd-boot-efi
+mtools
+qemu-system-x86
+ovmf
+zstd
+gcc
+make
+kmod
+mdadm
+openssh-client
+python3
