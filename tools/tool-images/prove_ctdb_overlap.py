@@ -192,15 +192,20 @@ def main():
     # so its divergent newcomer map has nothing same-sample to compare
     # against — yet the clean samples around it prove what the survivor
     # side serves.
-    # Sixteenth-review item 1: the baseline holds ONLY survivor dbid sets
-    # from proof-passing (proving) samples. A transitional sample whose
-    # survivor serves a subset map mid-switch must never register that
-    # subset as "known good" — otherwise a later joined claim serving the
-    # same subset matches the laundered baseline and passes. Pass 1 below
-    # judges same-sample evidence and determines the proving samples; pass
-    # 2 judges map-less transitional newcomers against the proved
-    # baselines. A sample whose survivor serves a subset never proves (the
-    # subset fails the required-names gate), so its map stays out.
+    # Sixteenth-review item 1 (corrected seventeenth-review item 3): the
+    # baseline holds ONLY survivor dbid sets from proof-passing (proving)
+    # samples. A transitional sample whose survivor serves a subset map
+    # mid-switch must never register that subset as "known good" —
+    # otherwise a later joined claim serving the same subset matches the
+    # laundered baseline and passes. A transitional subset sample never
+    # proves because its survivor status is transitional (singleton Size,
+    # RECOVERY, or missing captures fail the joined-status gate), not
+    # because the subset fails the required-names gate: a subset that
+    # still carries locking.tdb + brlock.tdb passes the name check, so
+    # the names gate alone cannot exclude it. Pass 1 below judges
+    # same-sample evidence and determines the proving samples; pass 2
+    # judges every non-proving sample's joined claims against the proved
+    # baselines.
     known_surv_maps = []
     for blk in samples:
         if gen3_ip not in blk:
@@ -375,21 +380,22 @@ def main():
             proving_newcomers.update(sample_bundled)
             if surv_map and surv_map not in known_surv_maps:
                 known_surv_maps.append(surv_map)
-    # Sixteenth-review item 1, pass 2: a joined-claiming newcomer in a
-    # sample with no same-sample survivor baseline is judged against the
-    # proved-only baselines. A subset map laundered through a transitional
-    # (never proving) sample matches nothing here and fails.
+    # Seventeenth-review item 2, pass 2: every joined-claiming newcomer
+    # in a non-proving sample is judged against the proved-only
+    # baselines, whether or not the sample carries a same-sample
+    # survivor map. A transitional sample (survivor singleton/subset,
+    # newcomer joined/subset) agrees same-sample yet diverges from the
+    # proved baseline: pass 1 lets it through (same maps agree) and the
+    # survivor gate skips it (status transitional), so only this
+    # cross-sample judgment can fail it. Monotonicity: adding divergent
+    # evidence to a proving log must never flip the verdict to pass.
+    # Proving samples need no re-judgment here: their maps equal the
+    # baseline they registered, so they match and stay silent.
     if known_surv_maps:
         for blk in samples:
             if gen3_ip not in blk:
                 continue
             sec = parse_sections(blk)
-            _early = set()
-            for _kinds in side_containers(sec, "surv").values():
-                for _t in _kinds.get("map", []):
-                    _early.update(DBID_RE.findall(_t))
-            if _early:
-                continue
             for newc_c, newc_kinds in sorted(side_containers(sec, "newc").items()):
                 newc_statuses = newc_kinds.get("status", [])
                 if not any(structurally_joined(st) for st in newc_statuses):
@@ -406,8 +412,8 @@ def main():
                         _add_fatal(
                             fatal,
                             f"newcomer {newc_c} claims a joined cluster but serves "
-                            f"a diverging dbmap with no same-sample survivor "
-                            f"baseline (split view against "
+                            f"a dbmap diverging from the proved baseline "
+                            f"(split view against "
                             f"{len(known_surv_maps)} known survivor map(s)): "
                             f"{sorted(nc)}",
                         )

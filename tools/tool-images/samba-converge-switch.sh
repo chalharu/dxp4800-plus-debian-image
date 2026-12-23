@@ -3767,7 +3767,8 @@ fi
 _D3_END="$(date +%s)"
 [[ -f "${WORK}/state/last-converge-degraded.json" ]] \
     || die "D3 gen11drainfail switch did not end degraded"
-_D3_DEGRADED="$(cat "${WORK}/state/last-converge-degraded.json" 2>/dev/null || true)"
+_D3_DEGRADED="$(cat "${WORK}/state/last-converge-degraded.json")" \
+    || die "D3 degraded marker exists but is unreadable (NotFound-excluded read error)"
 grep -q "drain grace 300s exceeded with overrun=abort" <<<"${_D3_DEGRADED}" \
     || die "D3 did not abort on drain overrun after the full grace (degraded: ${_D3_DEGRADED:0:600})"
 [[ "$((_D3_END - _D3_START))" -ge 300 ]] \

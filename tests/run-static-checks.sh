@@ -3022,6 +3022,18 @@ check_grep .github/workflows/app-images.yml 'visibility' "app-images workflow ke
 check_grep .github/workflows/app-images.yml 'trivy image' "app-images workflow scans the published bytes (fail closed)"
 check_grep .github/workflows/app-images.yml 'app: \[smart, iscsi, borg, ldap, heimdal, lego, discovery, notify-gmail, notify-line\]' "app-images publish builds the nine non-samba apps incl notify channel images"
 check_grep .github/workflows/app-images.yml '\-\-only samba,ldap,heimdal' "app-images publish-samba builds samba plus the handoff copies"
+# Seventeenth-review item 1: dispatch validation is executable-set
+# membership, not declaration existence. versitygw is declaration-only
+# (containerfile null), so it must be rejected loud, never green-skip.
+check_grep .github/workflows/app-images.yml "containerfile: null" "dispatch gate rejects declaration-only stubs (versitygw has no image)"
+check_grep .github/workflows/app-images.yml "declaration-only \(containerfile: null\)" "dispatch gate names the stub reason loud"
+check_grep .github/workflows/app-images.yml "needs: \[validate-dispatch\]" "publishing jobs gate on validate-dispatch (invalid input fails before any leg runs)"
+check_grep tools/tool-images/dxp4800-versitygw.app.yaml "containerfile: null" "versitygw stays declaration-only (no image to publish)"
+if grep -q "needs: \[validate-dispatch, publish-samba\]" .github/workflows/app-images.yml; then
+    ok "samba cells gate on validate-dispatch plus publish-samba"
+else
+    bad "samba cells must gate on validate-dispatch plus publish-samba"
+fi
 check_grep tools/tool-images/dxp4800-samba.app.yaml 'base_pin: base-forky.pin' "samba pins the forky base (Samba 4.25.4)"
 check_grep tools/tool-images/dxp4800-samba.Containerfile 'samba=2:4\.25\.4\+dfsg-1' "samba Containerfile pins the member suite exactly"
 check_grep tools/tool-images/base-forky.pin 'forky-slim@sha256:' "forky base pin is digest-anchored"
@@ -4581,7 +4593,36 @@ if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/translaunder.log" "${
 else
     ok "sixteenth-review item 1 proof fails when a transitional subset launders a later joined subset claim"
 fi
+# Seventeenth-review item 2: monotonicity. Clean (proving full map) plus
+# a transitional sample (survivor singleton + subset map, newcomer joined
+# + matching subset map) must FAIL: the joined claim diverges from the
+# proved baseline even though it agrees same-sample. Map-less was already
+# fatal; adding divergent evidence must never flip the verdict to pass.
+# (Fail-before: the survivor-map leg skipped pass 2, same-sample agreed,
+# so the linked input passed with rc=0.)
+_f1mk "${F1D}/mono-a.log" "${_F1JOINED}" "${_F1JOINED}" "${_F1MAP}"
+_f1mkab "${F1D}/mono-b.log" "${_F1SINGLE}" "${_F1JOINED}" "${_F1SINGLEMAP}" "${_F1SINGLEMAP}"
+sed 's/^=== sample 1/=== sample 2/' "${F1D}/mono-b.log" > "${F1D}/mono-b2.log"
+cat "${F1D}/mono-a.log" "${F1D}/mono-b2.log" > "${F1D}/monotonic.log"
+if python3 tools/tool-images/prove_ctdb_overlap.py "${F1D}/monotonic.log" "${_F1G2}" "${_F1G3}" >/dev/null 2>&1; then
+    bad "seventeenth-review item 2 proof must fail on clean + transitional-subset concatenation (monotonicity)"
+else
+    ok "seventeenth-review item 2 proof fails on clean + transitional-subset concatenation (monotonicity)"
+fi
 rm -rf "${F1D}"
+# Seventeenth-review item 3: the D3 degraded read must not mask
+# non-NotFound errors as empty. Existence is asserted just above, so any
+# read failure is loud (no 2>/dev/null || true on the marker cat).
+check_grep tools/tool-images/samba-converge-switch.sh 'NotFound-excluded read error' "D3 degraded read fails loud on non-NotFound errors"
+# Seventeenth-review 9b/item-3 accuracy: the ~1.5m claim is gone
+# (measured 38s), 9b observes 17m42s.
+check_grep .github/workflows/ci.yml 'Measured 38s off build' "build split saving is the measured 38s, not ~1.5m"
+check_grep .github/workflows/ci.yml '17m42s' "9b timing cites the 17m42s green-head measurement"
+if grep -q '~1\.5m earlier' .github/workflows/ci.yml; then
+    bad "stale ~1.5m-earlier claim must be gone (measured 38s)"
+else
+    ok "stale ~1.5m-earlier claim is gone (measured 38s)"
+fi
 check_grep tools/tool-images/dxp4800-samba.sh 'timeout --foreground' "eighth-review finding 2 writer timeouts keep the loop group (fence reaches children)"
 check_grep tools/tool-images/dxp4800-samba.sh 'pkill -KILL -x smbpasswd' "eighth-review finding 2 fence falls back to writer-name pkill"
 check_grep tools/tool-images/dxp4800-samba.sh 'fence flag present at startup' "eighth-review finding 2 startup gate refuses on a fence flag"

@@ -41,31 +41,48 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-    # Sixteenth-review item 2: an unknown inputs.app used to skip every
-    # publish leg while samba still pushed green. Validate against the
-    # declarations themselves (no hardcoded list to drift) and fail loud.
+    # Seventeenth-review item 1: validate against the executable set, not
+    # mere declaration existence. A declaration-only stub (versitygw:
+    # containerfile null, no Containerfile, enableable false) used to pass
+    # this gate while no publish leg built it, so the run went green with
+    # nothing published. The executable set is derived from the
+    # declarations themselves (containerfile non-null + file present), so
+    # a future declaration-only stub fails the same way without a list
+    # update. Every publishing/gating job needs this job, so an invalid
+    # input fails before any leg runs (no silent skip, no loadback run).
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Reject unknown dispatch app
+      - name: Reject unknown or non-publishable dispatch app
         if: github.event_name == 'workflow_dispatch'
         env:
           WANT: ${{ inputs.app }}
         run: |
           if [[ "${WANT}" == "all" ]]; then
-            echo "dispatch app: all (every app builds)"
+            echo "dispatch app: all (every executable app builds)"
             exit 0
           fi
-          if [[ -f "tools/tool-images/dxp4800-${WANT}.app.yaml" ]]; then
-            echo "dispatch app: ${WANT} (only this app builds)"
-            exit 0
+          DECL="tools/tool-images/dxp4800-${WANT}.app.yaml"
+          if [[ ! -f "${DECL}" ]]; then
+            echo "error: unknown dispatch app '${WANT}'" >&2
+            echo "error: want 'all' or a publishable app name" >&2
+            exit 1
           fi
-          echo "error: unknown dispatch app '${WANT}'" >&2
-          echo "error: want 'all' or a declared app name" >&2
-          exit 1
+          CF="$(grep -E '^containerfile: ' "${DECL}" | awk '{print $2}')"
+          if [[ -z "${CF}" || "${CF}" == "null" ]]; then
+            echo "error: dispatch app '${WANT}' is declaration-only (containerfile: null)" >&2
+            echo "error: no image builds or publishes it; want 'all' or a publishable app name" >&2
+            exit 1
+          fi
+          if [[ ! -f "tools/tool-images/${CF}" ]]; then
+            echo "error: dispatch app '${WANT}' declares ${CF} but the file is missing" >&2
+            exit 1
+          fi
+          echo "dispatch app: ${WANT} (only this app builds)"
   publish:
     name: build, scan and push app images
+    needs: [validate-dispatch]
     runs-on: ubuntu-24.04
     # Fifteenth-review item 4: this job covers the nine non-samba apps
     # only. Samba (plus its ldap/heimdal handoff copies) lives in the
@@ -315,11 +332,15 @@ jobs:
   # build — minimal mode never executes it), saves all three tarballs,
   # and hands them to the cells. ldap/heimdal are handoff-only copies
   # here (no smoke, no roundtrip): their canonical publish legs prove
-  # them and the cells E2E these exact bytes. Always runs — even on
-  # single-non-samba dispatches — so the cells never lack the handoff
-  # bytes (no skip path in the shipping flow).
+  # them and the cells E2E these exact bytes.
+  # Dispatch scope (sixteenth-review item 2, kept): a single-non-samba
+  # dispatch skips this job (if below), so the cells skip with it — no
+  # handoff bytes ship on such dispatches. Seventeenth-review item 1:
+  # this job needs validate-dispatch, so an invalid dispatch input fails
+  # here instead of silently skipping.
   publish-samba:
     name: build, scan and push samba (+ handoff tarballs)
+    needs: [validate-dispatch]
     # Sixteenth-review item 2: dispatch scope. A single-non-samba
     # dispatch ships only its target app from the publish matrix above;
     # rebuilding samba here would re-push an unchanged version tag (and
@@ -555,7 +576,7 @@ jobs:
     # (no samba bytes ship, no E2E to gate). On samba/all dispatches and
     # on push/PR the cells run as before and gate the handoff bytes.
     if: github.event_name != 'workflow_dispatch' || inputs.app == 'all' || inputs.app == 'samba'
-    needs: [publish-samba]
+    needs: [validate-dispatch, publish-samba]
     permissions:
       contents: read
     strategy:
@@ -620,6 +641,9 @@ jobs:
   # step); tarballs are discarded. All three cells are required checks.
   loadback-negatives:
     name: load-back tamper negative (${{ matrix.tamper }})
+    # Seventeenth-review item 1: gate on validate-dispatch so an invalid
+    # dispatch input fails this job instead of running green beside it.
+    needs: [validate-dispatch]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

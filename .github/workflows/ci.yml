@@ -408,7 +408,9 @@ jobs:
           (cd out && sha256sum dxp4800-host_*.raw dxp4800-host_*.tar.gz > SHA256SUMS)
           cat out/SHA256SUMS
       # Content verifications moved to the verify-artifacts job (same steps,
-      # same tarball bytes) so the QEMU fan-out starts ~1.5m earlier.
+      # same tarball bytes). Measured 38s off build (13m06s -> 12m28s on
+      # the 537c66c green head), so the QEMU fan-out starts ~38s earlier;
+      # chain 2 (build + 9b serial 17m42s) is unchanged in structure.
       - name: Verify updater prerequisites in image manifest
         # The alpha.7 gap: the updater's require gate passed on the DEPLOYING
         # host (CI runner, rescue stick) while the IMAGE lacked objcopy, so
@@ -455,7 +457,8 @@ jobs:
           sed -i "s/1970-01-01T00:00:00Z/$(date -u +%Y-%m-%dT%H:%M:%SZ)/" "out/sbom-${VERSION}.spdx.json"
           python3 -c "import json; json.load(open('out/sbom-${VERSION}.spdx.json')); print('SBOM JSON valid')"
       # Updater proofs moved to the verify-artifacts job (same steps, same
-      # tarball bytes) so the QEMU fan-out starts ~1.5m earlier.
+      # tarball bytes). Measured 38s off build (13m06s -> 12m28s); the QEMU
+      # fan-out starts ~38s earlier, not minutes earlier.
       - name: Upload raw disk artifact
         # Split uploads: the raw image is only needed by the boot/bless
         # QEMU job; every other consumer takes the tarball set. Downloading
@@ -485,15 +488,18 @@ jobs:
   # independent app-images workflow (per-app versions, digest-pinned pulls).
 
   # Tarball-content verifications, split from build (sixteenth review,
-  # 9b chain-2 wall work): everything below reads ONLY the release-set
-  # tarball/manifests plus the checkout — no mkosi, no raw image, no Rust
-  # rebuild — so it runs in parallel with all QEMU jobs instead of holding
-  # the build job (and every needs:[build] consumer) for ~1.5m. Coverage
-  # is identical (same steps, same tarball bytes, same loud failures);
-  # the release still ships nothing until this job AND the QEMU jobs pass
-  # (publish-release needs it below). Measured: verifications + updater
-  # tests run 15:59:58-16:01:30Z on the green head while the tarball sits
-  # complete; moving them lets the QEMU fan-out start ~1.5m earlier.
+  # build off-critical-path work): everything below reads ONLY the
+  # release-set tarball/manifests plus the checkout — no mkosi, no raw
+  # image, no Rust rebuild — so it runs in parallel with all QEMU jobs
+  # instead of holding the build job (and every needs:[build] consumer).
+  # Coverage is identical (same steps, same tarball bytes, same loud
+  # failures); the release still ships nothing until this job AND the
+  # QEMU jobs pass (publish-release needs it below). Measured on the
+  # 537c66c green head: build 12m28s (was 13m06s pre-split, -38s),
+  # verify-artifacts 1m18s parallel, 9b 17m42s serial, CI wall 30m14s.
+  # Chain 2 (build + 9b) dominates the wall; the split moves ~38s off
+  # the build, it does not shorten the 9b serial body. Seventeenth-review
+  # 9b decision: serial kept, split not claimed (see PR body).
   verify-artifacts:
     name: verify tarball contents + updater proofs
     runs-on: ubuntu-24.04
@@ -1979,16 +1985,17 @@ jobs:
     # and the 9c shard (no shared state). The 9b (counted trial +
     # autoreboot loop + fallback + repair) block standalone with the
     # standard healthy setup prepended and its own declaration backup.
-    # ~18-20 min observed on KVM runners (17.8m/18.1m/19.6m measured
-    # 2026-12-23); 25 min stays as headroom (same KVM fail-fast rule as
-    # the sibling QEMU jobs).
-    # Fifteenth-review 9b note (measured 2026-12-23, job 17.8m: prefix
-    # ~1.2m incl. a ~6s warm-cache converge build, setup ~1m, counted
-    # trial loop ~12.6m, repair ~2.9m): the guest story is single-disk
-    # serial — every phase consumes the previous phase's disk state, so
-    # no matrix split shortens the wall (a repair leg would re-run the
-    # trial or take a seeded disk; a disk handoff serializes the legs).
-    # Kept a single job on purpose; see the PR body for the numbers.
+    # ~17.5-20 min observed on KVM runners (17m42s on the 537c66c green
+    # head, 17.8m/18.1m/19.6m earlier on 2026-12-23); 25 min stays as
+    # headroom (same KVM fail-fast rule as the sibling QEMU jobs).
+    # Seventeenth-review 9b note (measured 2026-12-24, job 17m42s:
+    # prefix ~1.2m incl. a ~6s warm-cache converge build, setup ~1m,
+    # counted trial loop ~12.6m, repair ~2.9m): the guest story is
+    # single-disk serial — every phase consumes the previous phase's
+    # disk state, so no matrix split shortens the wall (a repair leg
+    # would re-run the trial or take a seeded disk; a disk handoff
+    # serializes the legs). Kept a single job on purpose (operator
+    # re-decision pending); see the PR body for the numbers.
     timeout-minutes: 25
     needs: [build]
     permissions:
