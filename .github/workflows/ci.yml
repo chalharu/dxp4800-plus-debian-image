@@ -516,20 +516,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y btrfs-progs
-      - name: List tarball contents once (verify job copy)
-        # Same review-6 optimization as the build copy this replaces: one
-        # `tar tzf` (~1m on the multi-GB gzip) materialized here, every
-        # proof below greps this file. /tmp persists across this job's
-        # steps (same runner).
-        run: |
-          set -euo pipefail
-          tars=(out/dxp4800-host_*.tar.gz)
-          TARBALL="${tars[0]}"
-          [[ -f "${TARBALL}" ]] \
-            || { echo "error: no dxp4800-host_*.tar.gz in out/ (bad release-set download?)" >&2; exit 1; }
-          tar tzf "${TARBALL}" > /tmp/tar-list.txt
-          echo "tarball entries: $(wc -l < /tmp/tar-list.txt)"
-
       - name: List tarball contents once
         # CI-shortening (review 6, item-8): every content proof below used
         # to run its own `tar tzf` — each one re-decompresses the multi-GB

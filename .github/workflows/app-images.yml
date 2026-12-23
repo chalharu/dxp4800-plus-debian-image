@@ -39,6 +39,8 @@ jobs:
     name: validate dispatch input
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
     # Sixteenth-review item 2: an unknown inputs.app used to skip every
     # publish leg while samba still pushed green. Validate against the
     # declarations themselves (no hardcoded list to drift) and fail loud.
