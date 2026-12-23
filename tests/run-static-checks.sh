@@ -2509,7 +2509,7 @@ check_apt_file_in_sync() { # $1 = package file, $2 = workflow, $3 = job name
             pend = 0
         }
         END { print out }
-    ' "$2" | tr -d '\\' | tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' ')"
+    ' "$2" | tr -d '\134' | tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' ')"
     if [[ "${got}" == "${want}" ]]; then
         ok "apt key input $1 matches the $3 install set"
     else
@@ -4414,6 +4414,7 @@ check_grep tools/tool-images/dxp4800-samba.sh 'smbd exited while ctdbd is gone' 
 check_grep tools/tool-images/dxp4800-samba.sh 'supervise_smbd_exit' "tenth-review finding 5 supervisor backstop function present"
 check_grep tools/tool-images/dxp4800-samba.sh 'refusing success terminal after lock loss' "tenth-review finding 5 fenced exit never reports success"
 check_grep tools/tool-images/dxp4800-samba.sh 'cannot write the fence flag' "tenth-review finding 5 unwritable flag fails loud"
+# shellcheck disable=SC2016 # single quotes deliberate: \$ must stay literal for grep -E
 check_grep tools/tool-images/samba-converge-switch.sh '-f "\${_D1_FLAG}"' "twelfth-review finding 5 D1/D2 fence waits assert the flag file, not mere existence"
 check_grep tools/tool-images/dxp4800-samba.sh 'supervisor backstop passed a degraded-cluster smbd death' "tenth-review finding 5 degraded-cell fence smoke present"
 check_grep tools/tool-images/dxp4800-samba.sh 'Recovery mode:NORMAL' "tenth-review finding 2 fully-healthy requires merged recovery"

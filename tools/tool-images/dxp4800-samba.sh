@@ -1937,7 +1937,7 @@ PKILL_EOF
     done
     [[ "${_4i_smbd_dead}" == "1" ]] \
         || die "smoke: unwritable-flag fence died loud but left the smbd standin running"
-    sed -n "$((_4i_pkills_before + 1)),\$p" "${tmp}/sup-pkill.log" | grep -q -- "-x smbd" \
+    grep -q -- "-x smbd" < <(sed -n "$((_4i_pkills_before + 1)),\$p" "${tmp}/sup-pkill.log") \
         || die "smoke: 4i fence never issued its exact-name smbd stop"
     kill -0 "${_prod_smbd}" 2>/dev/null \
         || die "smoke: 4i fence signalled the smoke's own production smbd"

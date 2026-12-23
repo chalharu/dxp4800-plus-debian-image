@@ -349,6 +349,8 @@ jobs:
     name: load-back tamper negative (${{ matrix.tamper }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -381,9 +383,11 @@ jobs:
           # passes, which the harness below correctly rejects as a hole.
           # if-form: the tampered build MUST exit nonzero, and under
           # bash -e a bare `cmd; rc=$?` would die before capturing it.
+          # tee, not a sudo redirect: sudo does not apply to `>` (SC2024),
+          # and pipefail preserves the tampered build's nonzero status.
           if sudo --preserve-env=DXP4800_TEST_TAMPER_TARBALL ./tools/build-tool-images.sh --version 0.0.0-p0 \
             --only discovery,notify-line \
-            --output-dir "${GITHUB_WORKSPACE}/out-neg" --roundtrip >neg.log 2>&1; then
+            --output-dir "${GITHUB_WORKSPACE}/out-neg" --roundtrip 2>&1 | tee neg.log; then
             rc=0
           else
             rc=$?
