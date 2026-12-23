@@ -2437,7 +2437,7 @@ _samba_instance_of() { # $1 = unit name -> instance id
 }
 _shallow_survivor_check() { # $1=image $2=unit $3=ip $4=label: predictor model reproduces live state
     python3 - "${WORK}" "${REALM}" "${SUFFIX}" "${FQDN}" "$1" "$2" "$3" <<'PY' || die "$4: survivor instance/IP model did not match the live generation"
-import hashlib, json, sys
+import hashlib, json, os, sys
 (work, realm, suffix, fqdn, img, unit, ip) = sys.argv[1:8]
 def sorted_pretty(v):
     return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
@@ -2480,7 +2480,7 @@ PY
 }
 _mint_fresh_samba() { # $1=seed $2=avoid-ips $3=avoid-insts -> prints "image instance ip"
     python3 - "$1" "$2" "$3" "${WORK}" "${REALM}" "${SUFFIX}" "${FQDN}" <<'PY' || return 1
-import hashlib, json, sys
+import hashlib, json, os, sys
 (seed, avoid_ips, avoid_insts, work, realm, suffix, fqdn) = sys.argv[1:8]
 def sorted_pretty(v):
     return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
@@ -2530,7 +2530,7 @@ PY
 }
 _mint_same_ip_samba() { # $1=seed-base $2=want-ip $3=avoid-insts -> prints "image instance ip"
     python3 - "$1" "$2" "$3" "${WORK}" "${REALM}" "${SUFFIX}" "${FQDN}" <<'PY' || return 1
-import hashlib, json, sys
+import hashlib, json, os, sys
 (seed, want_ip, avoid_insts, work, realm, suffix, fqdn) = sys.argv[1:8]
 def sorted_pretty(v):
     return json.dumps(v, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
