@@ -391,6 +391,65 @@ fn gen_quadlet<S: AsRef<Path>>(fx: &Fixture, gen_name: S, app: &str) -> PathBuf 
     hits.remove(0)
 }
 
+/// Pick a second-generation image digest whose container IP cannot collide
+/// with the first generation's IP.
+///
+/// Container IPs are `1 + sha256(image + NUL + instance)[0] % 254`: two
+/// fixed digests land in the same third octet with p ~ 1/254, and the
+/// instance input carries the per-process state path, so the outcome
+/// varies per test process. Asserting distinct IPs with two fixed digests
+/// is a coin flip that flakes CI. Predict the IP with the product's own
+/// functions over the exact contract bytes the product parses, prove the
+/// machinery reproduces the observed first-generation IP, then choose a
+/// digest that cannot collide. A product change that alters the IP
+/// derivation fails the reproduction check loudly instead of silently
+/// mispredicting.
+fn pick_noncolliding_digest(
+    contract_file: &Path,
+    app_name: &str,
+    image_a: &str,
+    ip_a: &str,
+) -> String {
+    let text = std::fs::read_to_string(contract_file).expect("test contract file must be readable");
+    let decl = dxp4800_site::app_contract::parse_yaml_map(&text)
+        .expect("test contract must parse with the product parser");
+    let octet = decl
+        .pointer("/entry/ip_octet")
+        .and_then(Value::as_u64)
+        .expect("contract entry.ip_octet must exist") as u8;
+    let prefix = format!(
+        "{}sha256:",
+        image_a
+            .split("sha256:")
+            .next()
+            .expect("image pins a digest")
+    );
+    let app_a = json!({"name": app_name, "image": image_a, "enabled": true});
+    let pred_a = dxp4800_site::entry::container_ip_for_instance(
+        image_a,
+        octet,
+        &dxp4800_site::entry::instance_id(&app_a, &decl),
+    );
+    assert_eq!(
+        pred_a, ip_a,
+        "IP prediction machinery must reproduce the product's first-generation IP exactly; refusing to guess the second digest",
+    );
+    for ch in ['b', 'c', 'd', 'e', 'f', '9'] {
+        let digest: String = std::iter::repeat_n(ch, 64).collect();
+        let image_b = format!("{prefix}{digest}");
+        let app_b = json!({"name": app_name, "image": image_b.clone(), "enabled": true});
+        let ip_b = dxp4800_site::entry::container_ip_for_instance(
+            &image_b,
+            octet,
+            &dxp4800_site::entry::instance_id(&app_b, &decl),
+        );
+        if ip_b != ip_a {
+            return digest;
+        }
+    }
+    panic!("all candidate digests collided with {ip_a}; refusing to flip a coin");
+}
+
 fn read_link(dir: &Path) -> String {
     std::fs::read_link(dir.join("current"))
         .unwrap()
@@ -7946,9 +8005,18 @@ entry:
             counter = status_calls.display(),
         ),
     );
+    // Two fixed digests collide in the hash-mod-254 third octet with
+    // p ~ 1/254 (per-process instance input), which flakes this assert.
+    // Predict with the product's own derivation and pick a digest that
+    // cannot collide with the observed first-generation IP.
+    let digest_b = pick_noncolliding_digest(
+        &contracts.join("dxp4800-ctdbapp.app.yaml"),
+        "ctdbapp",
+        &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
+        &ip_a,
+    );
     doc["apps"][0]["image"] = json!(format!(
-        "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{}",
-        DIGEST_B
+        "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{digest_b}",
     ));
     let config2 = fx.write_config(&doc);
     let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
@@ -13771,9 +13839,17 @@ entry:
             ip_a = ip_a,
         ),
     );
+    // Same hash-mod-254 collision hazard as the other two-generation
+    // cells: predict with the product's own derivation and pick a digest
+    // that cannot collide with the observed first-generation IP.
+    let digest_b = pick_noncolliding_digest(
+        &contracts.join("dxp4800-ctdbapp.app.yaml"),
+        "ctdbapp",
+        &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
+        &ip_a,
+    );
     doc["apps"][0]["image"] = json!(format!(
-        "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{}",
-        DIGEST_B
+        "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{digest_b}",
     ));
     let config2 = fx.write_config(&doc);
     let (_code2, _stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
@@ -14475,9 +14551,16 @@ entry:
             calls = calls.display()
         ),
     );
+    // Same hash-mod-254 collision hazard: predict with the product's own
+    // derivation and pick a digest that cannot collide with ip_a.
+    let digest_b = pick_noncolliding_digest(
+        &contracts.join("dxp4800-ctdbapp.app.yaml"),
+        "ctdbapp",
+        &format!("ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{DIGEST_A}"),
+        &ip_a,
+    );
     doc["apps"][0]["image"] = json!(format!(
-        "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{}",
-        DIGEST_B
+        "ghcr.io/chalharu/dxp4800-ctdbapp@sha256:{digest_b}",
     ));
     let config2 = fx.write_config(&doc);
     let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
@@ -14657,8 +14740,16 @@ entry:
         "podman",
         "if [[ \"$1\" == ps ]]; then exit 0; fi\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nif [[ \"$1\" == exec && \"$*\" == *\"ctdb status\"* ]]; then\nprintf 'Number of nodes:1\\npnn:0 10.89.0.99 OK (THIS NODE)\\nGeneration:444\\nSize:1\\nhash:0 lmaster:0\\nRecovery mode:RECOVERY (0)\\nLeader:0\\n'\nfi\nexit 0\n",
     );
+    // Same hash-mod-254 collision hazard: predict with the product's own
+    // derivation and pick a digest that cannot collide with ip_a.
+    let digest_b = pick_noncolliding_digest(
+        &contracts.join("dxp4800-ctdbretry.app.yaml"),
+        "ctdbretry",
+        &format!("ghcr.io/chalharu/dxp4800-ctdbretry@sha256:{DIGEST_A}"),
+        &ip_a,
+    );
     doc["apps"][0]["image"] = json!(format!(
-        "ghcr.io/chalharu/dxp4800-ctdbretry@sha256:{DIGEST_B}"
+        "ghcr.io/chalharu/dxp4800-ctdbretry@sha256:{digest_b}"
     ));
     let config2 = fx.write_config(&doc);
     let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env2);

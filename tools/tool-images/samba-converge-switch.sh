@@ -1653,6 +1653,7 @@ ${new_samba_ip}" ]] \
     || die "pre-gen3 CTDB peers file lost the gen1 tombstone (want '# gen1' then gen2)"
 
 # ---- second generation switch with live overlap PNN sampling --------------
+# shellcheck disable=SC2153 # assigned dynamically above from gen3-meta.env
 python3 - "${WORK}/user/site.yaml" "${NEW_LDAP_IMAGE}" "${GEN3_LDAP_IMAGE}" \
     "${NEW_HEIMDAL_IMAGE}" "${GEN3_HEIMDAL_IMAGE}" \
     "${NEW_SAMBA_IMAGE}" "${GEN3_SAMBA_IMAGE}" <<'PY'

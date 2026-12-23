@@ -4503,6 +4503,7 @@ check_grep tools/tool-images/samba-converge-switch.sh '-f "\${_D1_FLAG}"' "twelf
 # Both fence waits must test the flag FILE (-f), so the pattern occurs
 # exactly twice (D1 wait and D2 wait); a regression of either cell to
 # mere existence (-e) fails this gate.
+# shellcheck disable=SC2016 # single quotes deliberate: ${_D1_FLAG} must stay literal for grep -F
 if [[ "$(grep -c -F -- '-f "${_D1_FLAG}"' tools/tool-images/samba-converge-switch.sh)" == 2 ]]; then
     ok "thirteenth-review finding 6 D1 and D2 fence waits each assert the flag file"
 else
