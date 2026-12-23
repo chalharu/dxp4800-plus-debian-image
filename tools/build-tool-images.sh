@@ -1278,7 +1278,11 @@ if [[ "${ROUNDTRIP}" -eq 1 ]]; then
         [[ -s "${tarball}" ]] || { echo "error: load-back tarball missing or empty: ${tarball} (broken save path)" >&2; exit 1; }
         "${BUILDER}" load -i "${tarball}" \
             || { echo "error: load-back failed for ${tarball} (corrupt or truncated tarball)" >&2; exit 1; }
-        got_id="$("${BUILDER}" image inspect "${img}" --format '{{.Id}}')"
+        # A swapped tarball loads SUCCESSFULLY but under the other job's
+        # tag, so the expected tag is absent here. Inspect must not die
+        # with podman's generic message under set -e: an empty got_id
+        # falls into the identity assertion below, which names the swap.
+        got_id="$("${BUILDER}" image inspect "${img}" --format '{{.Id}}' 2>/dev/null || true)"
         [[ -n "${!id_var}" && -n "${got_id}" && "${got_id}" == "${!id_var}" ]] \
             || { echo "error: load-back image ID mismatch for ${job} (want ${!id_var}, got ${got_id}): tarball is torn, foreign, or swapped" >&2; exit 1; }
         got_user="$("${BUILDER}" image inspect "${img}" --format '{{.Config.User}}')"
