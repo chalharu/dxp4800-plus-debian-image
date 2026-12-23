@@ -1985,17 +1985,24 @@ jobs:
     # and the 9c shard (no shared state). The 9b (counted trial +
     # autoreboot loop + fallback + repair) block standalone with the
     # standard healthy setup prepended and its own declaration backup.
-    # ~17.5-20 min observed on KVM runners (17m42s on the 537c66c green
-    # head, 17.8m/18.1m/19.6m earlier on 2026-12-23); 25 min stays as
-    # headroom (same KVM fail-fast rule as the sibling QEMU jobs).
-    # Seventeenth-review 9b note (measured 2026-12-24, job 17m42s:
-    # prefix ~1.2m incl. a ~6s warm-cache converge build, setup ~1m,
-    # counted trial loop ~12.6m, repair ~2.9m): the guest story is
-    # single-disk serial — every phase consumes the previous phase's
-    # disk state, so no matrix split shortens the wall (a repair leg
-    # would re-run the trial or take a seeded disk; a disk handoff
-    # serializes the legs). Kept a single job on purpose (operator
-    # re-decision pending); see the PR body for the numbers.
+    # ~17.5-20 min observed on KVM runners (18m51s on the a8f92a8 green
+    # head, 17m42s/17.8m/18.1m/19.6m earlier); 25 min stays as headroom
+    # (same KVM fail-fast rule as the sibling QEMU jobs).
+    # Eighteenth-review 9b note — ONE measured breakdown, from job
+    # 158950640892 (run 51436982741, job wall 18m51s; recomputable from
+    # that job's log timestamps): runner/job setup 21:10:21→21:11:53
+    # ≈1.5m; guest prefix (partition→scenario start) 21:11:53→21:13:15
+    # ≈1.4m; counted trial loop (dispatch→fallback proven)
+    # 21:13:47→21:26:09 ≈12.4m; frozen triage + repair surgery
+    # 21:26:09→21:26:40 ≈0.5m; repair boot + post-repair proofs
+    # 21:26:40→21:29:06 ≈2.4m (ALL PASSED). Single-disk serial — every
+    # phase consumes the previous phase's disk state, so no matrix split
+    # shortens the wall (a repair leg re-runs the trials; a stopped-disk
+    # handoff serializes the legs, wall = sum + transfer, strictly longer
+    # with no size assumption). Kept a single job on purpose (operator
+    # re-decision pending); see the PR body for the (b) record. The
+    # 17th-round "prefix≈9m + scenario≈7m" partition is retracted as
+    # unmeasured; the phase-marker breakdown above replaces it.
     timeout-minutes: 25
     needs: [build]
     permissions:
