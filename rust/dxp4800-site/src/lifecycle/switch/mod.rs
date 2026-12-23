@@ -14,8 +14,8 @@ pub(crate) use entries::{
     stop_blocked_app,
 };
 pub(crate) use peers::{
-    clear_ctdb_switch_active, load_old_app_plan, mark_ctdb_switch_active, restore_ctdb_old_peers,
-    write_ctdb_peers_file,
+    clear_ctdb_switch_active, ctdb_post_switch_settled, load_old_app_plan, mark_ctdb_switch_active,
+    restore_ctdb_old_peers, stale_peer_holders, write_ctdb_peers_file,
 };
 pub(crate) use settle::{wait_new_ctdb_solo, wait_old_ctdb_settled};
 pub(crate) use watchdog::reset_wedged_ctdb_transport;
@@ -180,10 +180,16 @@ pub(crate) fn rollback_switch(
         });
         for r in restarts {
             if let Err(e) = revalidate_quadlet_volumes_before_start(old_gen, &r.name, &r.unit) {
+                // Twelfth-review finding 4: a unit that never restarts is
+                // a dead DNAT target like any other restart failure — join
+                // the close set and name the live mismatch loudly instead
+                // of leaving live DNAT to the dead old unnamed.
+                let ip = r.container_ip.as_deref().unwrap_or("unknown");
                 errors.push(format!(
-                    "rollback old generation app {} ({}): volume revalidation before start failed: {e}",
+                    "rollback old generation app {} ({}): volume revalidation before start failed: {e}; live DNAT still targets the dead old IP {ip}, attempting closure",
                     r.name, r.unit
                 ));
+                restart_failed.insert(r.name.clone());
                 continue;
             }
             if let Err(e) = run_systemctl_ok(systemctl, &["start", &r.unit]) {
@@ -199,10 +205,17 @@ pub(crate) fn rollback_switch(
             let old_plan = match load_old_app_plan(old_gen, &r.name) {
                 Ok(p) => p,
                 Err(e) => {
+                    // Twelfth-review finding 4: without the old plan there
+                    // is no ready proof — the restart is unproven, so the
+                    // app joins the close set like every other restart
+                    // failure instead of keeping a live DNAT to a
+                    // possibly dead old.
+                    let ip = r.container_ip.as_deref().unwrap_or("unknown");
                     errors.push(format!(
-                        "rollback old generation app {} ({}): cannot generate old-contract ready probe: {e}",
+                        "rollback old generation app {} ({}): cannot generate old-contract ready probe: {e}; live DNAT still targets the dead old IP {ip}, attempting closure",
                         r.name, r.unit
                     ));
+                    restart_failed.insert(r.name.clone());
                     continue;
                 }
             };
@@ -226,10 +239,15 @@ pub(crate) fn rollback_switch(
                         restart_failed.insert(r.name.clone());
                     }
                 } else {
+                    // Twelfth-review finding 4: no probe target means no
+                    // ready proof — same close-set treatment, with the
+                    // live mismatch named loudly.
+                    let ip = r.container_ip.as_deref().unwrap_or("unknown");
                     errors.push(format!(
-                        "rollback old generation app {} ({}) has no container IP for ready probe",
+                        "rollback old generation app {} ({}) has no container IP for ready probe; live DNAT still targets the dead old IP {ip}, attempting closure",
                         r.name, r.unit
                     ));
+                    restart_failed.insert(r.name.clone());
                 }
             } else if !unit_is_active(systemctl, &r.unit) {
                 let ip = r.container_ip.as_deref().unwrap_or("unknown");
@@ -266,26 +284,23 @@ pub(crate) fn rollback_switch(
             errors.push(e);
         }
     }
-    // Ninth-review finding 3: files and the live table must agree, but
-    // only when this converge actually touched live state. A pre-commit
-    // rollback (e.g. direct-probe failure) never ran a DNAT transaction,
-    // so files-only close preserves the no-nft-before-probe property;
-    // re-applying live there would be a gratuitous production transaction.
-    // A post-commit rollback re-applies the closed view live (the abort
+    // Ninth-review finding 3, hardened by twelfth-review finding 1:
+    // files and the live table must agree on every rollback that reaches
+    // this point. A pre-commit rollback (e.g. direct-probe failure) never
+    // ran a DNAT transaction, but boot replay applied the OLD pair as it
+    // stood — including disabled DNAT the current config no longer
+    // enables — so a files-only close would leave the live disabled
+    // entry open until the next converge. The live re-apply here only
+    // ever removes blocked entries or rewrites the identical table
+    // (idempotent); it never steers traffic to the new generation. A
+    // post-commit rollback re-applies the closed view live (the abort
     // cell: rollback restored the stale pre-close table, and only the
     // re-apply closes the live blocked entries so replay cannot revive
-    // them). Mirrors the (dnat_committed || entry_dirty) gate above.
-    // Eleventh-review finding 7: apps whose old restart failed keep a
-    // live DNAT to a dead old, so they join the close set and the close
-    // is applied live even pre-commit — a closed entry fails safe while
-    // a DNAT to a dead generation blackholes.
+    // them). Apps whose old restart failed keep a live DNAT to a dead
+    // old, so they join the close set (eleventh-review finding 7).
     let mut close_set = closed_apps.clone();
     close_set.extend(restart_failed.iter().cloned());
-    if dnat_committed || entry_dirty || !restart_failed.is_empty() {
-        if let Err(e) = close_and_apply_old_entries(old_gen, old_specs, &close_set, data) {
-            errors.push(format!("close old generation entries failed: {e}"));
-        }
-    } else if let Err(e) = close_generation_entries(old_gen, old_specs, &close_set, data) {
+    if let Err(e) = close_and_apply_old_entries(old_gen, old_specs, &close_set, data) {
         errors.push(format!("close old generation entries failed: {e}"));
     }
     let _ = order;

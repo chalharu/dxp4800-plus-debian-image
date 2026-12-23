@@ -27,10 +27,10 @@ mod switch;
 pub use switch::check_generation_ip_collisions;
 pub(crate) use switch::{
     build_rollback_old_nft, clear_ctdb_switch_active, close_generation_entries, commit_entry_specs,
-    effective_commit_specs, entry_specs_from, mark_ctdb_switch_active, push_switch_trace,
-    quadlet_ip, reset_wedged_ctdb_transport, restore_ctdb_old_peers,
-    revalidate_quadlet_volumes_before_start, rollback_switch, stop_blocked_app, wait_new_ctdb_solo,
-    wait_old_ctdb_settled, write_ctdb_peers_file,
+    ctdb_post_switch_settled, effective_commit_specs, entry_specs_from, mark_ctdb_switch_active,
+    push_switch_trace, quadlet_ip, reset_wedged_ctdb_transport, restore_ctdb_old_peers,
+    revalidate_quadlet_volumes_before_start, rollback_switch, stale_peer_holders, stop_blocked_app,
+    wait_new_ctdb_solo, wait_old_ctdb_settled, write_ctdb_peers_file,
 };
 
 pub fn lifecycle_enforced() -> bool {

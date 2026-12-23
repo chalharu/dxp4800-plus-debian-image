@@ -249,21 +249,25 @@ fn replace_entry_file(path: &Path, bytes: &[u8], what: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// Names explicitly disabled in the site config (`enabled: false`).
-/// Apps missing from the config (or without an `enabled` key) are NOT
-/// treated as disabled: absence is not a disable signal, so old data
-/// shapes behave as before.
-fn explicitly_disabled_apps(data: &Value) -> BTreeSet<String> {
-    data.get("apps")
-        .and_then(Value::as_array)
-        .map(|apps| {
-            apps.iter()
-                .filter(|a| a.get("enabled") == Some(&Value::Bool(false)))
-                .filter_map(|a| a.get("name").and_then(Value::as_str))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+/// Names actively enabled in the site config (`enabled: true`).
+/// Only these may keep DNAT in a rewritten close pair: the schema
+/// requires `enabled` to be a boolean and the engine activates solely
+/// `enabled == true`, so `false`, a missing key, or absence from the
+/// config (a deleted app) all read as not-enabled here — fail-closed,
+/// consistent with generation and schema. A config WITHOUT an apps
+/// array carries no enablement information at all (hermetic fixtures
+/// only; production data always carries the schema-required array):
+/// for that input alone the old keep-everything behavior is preserved
+/// so fixture-only shapes keep working.
+/// None = no information (keep old behavior); Some(set) = the enabled set.
+fn enabled_apps(data: &Value) -> Option<BTreeSet<String>> {
+    data.get("apps").and_then(Value::as_array).map(|apps| {
+        apps.iter()
+            .filter(|a| a.get("enabled") == Some(&Value::Bool(true)))
+            .filter_map(|a| a.get("name").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect()
+    })
 }
 
 pub(crate) fn close_generation_entries(
@@ -271,21 +275,31 @@ pub(crate) fn close_generation_entries(
     old_specs: &BTreeMap<String, EntrySpec>,
     closed: &BTreeSet<String>,
     data: &Value,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let Some(gdir) = old_gen else {
-        return Ok(());
+        return Ok(false);
     };
-    if closed.is_empty() {
-        return Ok(());
+    let enabled = enabled_apps(data);
+    // Fast path with byte-identical outcome to the old closed-empty
+    // no-op: nothing in the close set and every old spec stays enabled
+    // (host-network specs never reach pair files, same as the stored
+    // pair). The exclusion below still runs whenever closed is
+    // non-empty or an app lost enablement (twelfth-review finding 1).
+    let removes_any = old_specs.iter().any(|(a, s)| {
+        closed.contains(a)
+            || s.host_network
+            || enabled.as_ref().is_some_and(|e| !e.contains(a.as_str()))
+    });
+    if !removes_any {
+        return Ok(false);
     }
-    // Explicitly disabled apps (`enabled: false`) are excluded from the
-    // rewritten pair: their DNAT must never be resurrected by a close
-    // (eleventh-review finding 3). Apps missing from the config are NOT
-    // treated as disabled, so old data shapes behave as before.
-    let disabled = explicitly_disabled_apps(data);
     let mut specs: Vec<EntrySpec> = old_specs
         .iter()
-        .filter(|(a, s)| !closed.contains(*a) && !s.host_network && !disabled.contains(a.as_str()))
+        .filter(|(a, s)| {
+            !closed.contains(*a)
+                && !s.host_network
+                && enabled.as_ref().is_none_or(|e| e.contains(a.as_str()))
+        })
         .map(|(_, s)| s.clone())
         .collect();
     specs.sort_by(|a, b| a.app.cmp(&b.app));
@@ -296,7 +310,7 @@ pub(crate) fn close_generation_entries(
         // would resurrect blocked entries on the next boot replay.
         remove_entry_file(&gdir.join("nftables/dxp4800-entry.nft"))?;
         remove_entry_file(&gdir.join("entry/plan.json"))?;
-        return Ok(());
+        return Ok(true);
     }
     let lan = crate::entry::lan_ips(data);
     // Ninth-review finding 4: a render failure must not leave the old pair
@@ -339,7 +353,7 @@ pub(crate) fn close_generation_entries(
         return Err(e);
     }
     replace_entry_file(&gdir.join("entry/plan.json"), plan.as_bytes(), "plan")?;
-    Ok(())
+    Ok(true)
 }
 
 /// Whether live nft actions run in this environment: production always,
@@ -432,13 +446,16 @@ pub(crate) fn close_and_apply_old_entries(
             }
         }
     }
-    if closed.is_empty() {
-        // Nothing to close: the files above now carry the full
-        // (disabled-excluded) old pair, and the live table is left to
-        // the rollback's own old-table restore instead of transacting
-        // unconditionally (eleventh-review finding 3).
-        return Ok(());
-    }
+    // Twelfth-review finding 1: the live table is ALWAYS re-applied when
+    // the hook exists — not only when the file close changed something.
+    // A previous close may have written the files while its live apply
+    // failed or was skipped, leaving live stale-open; skipping live on a
+    // files-unchanged rerun would cement that staleness silently. The
+    // re-apply is idempotent (same content) and rollback paths are
+    // degraded-path-only, so the extra transaction is bounded. Without
+    // the hook this is a no-op and hermetic tests keep files-only
+    // behavior. (The dnat_committed files-only branch in rollback_switch
+    // is untouched: there the running new generation owns live state.)
     apply_closed_view_live(old_gen)
 }
 
@@ -885,12 +902,67 @@ exit 1
     }
 
     #[test]
-    fn close_and_apply_empty_closed_leaves_live_untouched() {
-        // Eleventh-review finding 3: with nothing closed, the files are
-        // healed to the full (disabled-excluded) old pair but the live
-        // table must not be transacted unconditionally — the rollback's
-        // own old-table restore owns live. Fail-before: live was
-        // re-applied unconditionally.
+    fn close_and_apply_empty_closed_still_purges_unenabled_apps() {
+        // Twelfth-review finding 1, the two cells the old early return
+        // hid: (a) closed-empty reaches the disabled filter, and
+        // (b) enablement is fail-closed — an app without an `enabled`
+        // key and an app deleted from the config are excluded exactly
+        // like `enabled: false`. Read back from both the files and the
+        // APPLIED live table (stateful fake). Fail-before on HEAD:
+        // `closed.is_empty()` returned before the filter, so the old
+        // pair — disabled, keyless, and deleted DNAT included — stayed
+        // on disk and live, and replay resurrected all of it.
+        let root = std::env::temp_dir().join(format!("dxp4800-close-f1e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gdir = root.join("gen");
+        let mut specs = close_old_specs();
+        specs.insert("disabld".to_string(), close_spec("disabld", "10.89.0.23"));
+        specs.insert("nokey".to_string(), close_spec("nokey", "10.89.0.24"));
+        specs.insert("ghost".to_string(), close_spec("ghost", "10.89.0.25"));
+        let all: Vec<crate::entry::EntrySpec> = specs.values().cloned().collect();
+        write_old_pair(&gdir, &all);
+        let data = serde_json::json!({
+            "system": {"network": {"interfaces": {"lan0": {"address": "192.0.2.1/24"}}}},
+            "apps": [
+                {"name": "keepy", "enabled": true},
+                {"name": "blocky", "enabled": true},
+                {"name": "disabld", "enabled": false},
+                {"name": "nokey"},
+            ],
+        });
+        with_fake_nft("f1e", false, false, |state| {
+            close_and_apply_old_entries(Some(&gdir), &specs, &BTreeSet::new(), &data).unwrap();
+            for (what, body) in [
+                (
+                    "files",
+                    std::fs::read_to_string(gdir.join("nftables/dxp4800-entry.nft")).unwrap(),
+                ),
+                ("live", std::fs::read_to_string(state).unwrap()),
+            ] {
+                assert!(
+                    body.contains("10.89.0.21")
+                        && body.contains("10.89.0.22")
+                        && !body.contains("10.89.0.23")
+                        && !body.contains("10.89.0.24")
+                        && !body.contains("10.89.0.25"),
+                    "{what} must keep only enabled survivors with empty closed: {body}"
+                );
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn close_and_apply_empty_closed_still_reconciles_live() {
+        // Twelfth-review finding 1 supersedes the old eleventh-review
+        // skip policy this test once guarded: even with nothing closed,
+        // the live table is re-applied when the nft hook exists, because
+        // boot replay leaves live carrying the old pair as it stood —
+        // including disabled DNAT — and a files-only close would leave
+        // live open. The re-apply is idempotent (same full pair) and
+        // never steers to the new generation. Fail-before: empty-closed
+        // skipped the live re-apply, so a live table restored from the
+        // stale old pair kept serving disabled entries with files closed.
         let root = std::env::temp_dir().join(format!("dxp4800-close-f3e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let gdir = root.join("gen");
@@ -909,9 +981,10 @@ exit 1
                 files.contains("10.89.0.21") && files.contains("10.89.0.22"),
                 "files must still carry the full old pair: {files}"
             );
+            let live = std::fs::read_to_string(state).unwrap();
             assert!(
-                !state.exists(),
-                "live table must not be transacted when nothing is closed"
+                live.contains("10.89.0.21") && live.contains("10.89.0.22"),
+                "live table must be reconciled to the full old pair even when nothing is closed: {live}"
             );
         });
         let _ = std::fs::remove_dir_all(&root);

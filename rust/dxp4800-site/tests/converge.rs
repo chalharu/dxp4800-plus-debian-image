@@ -7587,7 +7587,7 @@ fn blue_green_parallel_start_direct_probe_then_single_dnat_commit_entry_probe_an
 }
 
 #[test]
-fn blue_green_direct_probe_failure_never_touches_dnat_stops_new_keeps_old() {
+fn blue_green_direct_probe_failure_reconciles_live_to_old_view_without_steering_to_new() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fx = Fixture::new();
     let contract_dir = write_test_service_contract(&fx.tmp, "rbdirect", "drain");
@@ -7629,8 +7629,25 @@ fn blue_green_direct_probe_failure_never_touches_dnat_stops_new_keeps_old() {
     );
     let calls = fx.calls();
     assert!(
-        !calls.contains("nft -f") && !calls.contains("dxp4800_entry_probe"),
-        "no production DNAT transaction may run before direct probe succeeds: {calls}"
+        !calls.contains("dxp4800_entry_probe"),
+        "no entry probe may run before direct probe succeeds: {calls}"
+    );
+    // Twelfth-review finding 1 supersedes the old no-transaction policy
+    // this test once guarded: the pre-commit rollback reconciles the live
+    // table to the old closed view instead of leaving it stale (a stale
+    // live old view keeps serving disabled entries). The applied tables
+    // are read back from the nft stub log: every `nft -f` must serve the
+    // kept old target and none may steer to the unprobed new IP.
+    // Fail-before: live was never transacted here, so the reconciled
+    // table was missing from the log entirely.
+    let applied: Vec<String> = calls
+        .lines()
+        .filter(|l| l.starts_with("nft -f "))
+        .filter_map(|l| l.split_whitespace().nth(2).map(str::to_string))
+        .collect();
+    assert!(
+        !applied.is_empty(),
+        "pre-commit rollback must reconcile the live table, not leave it stale: {calls}"
     );
     let new_gen = std::fs::read_dir(&fx.system)
         .unwrap()
@@ -7655,7 +7672,20 @@ fn blue_green_direct_probe_failure_never_touches_dnat_stops_new_keeps_old() {
         .expect("failed candidate generation directory");
     let new_q = gen_quadlet(&fx, new_gen.to_str().unwrap(), "rbdirect");
     let new_unit = format!("{}.service", new_q.file_stem().unwrap().to_str().unwrap());
-    assert_ne!(unit_ip(&new_q), old_ip);
+    let new_ip = unit_ip(&new_q);
+    assert_ne!(new_ip, old_ip);
+    for path in &applied {
+        let body = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("applied live table {path} must be readable: {e}"));
+        assert!(
+            body.contains(&old_ip),
+            "reconciled live table must serve the kept old target {old_ip}: {body}"
+        );
+        assert!(
+            !body.contains(&new_ip),
+            "reconciled live table must never steer to the unprobed new IP {new_ip}: {body}"
+        );
+    }
     assert!(
         calls.contains(&format!("systemctl start {new_unit}")),
         "{calls}"
@@ -11206,13 +11236,21 @@ fn rollback_marker_write_failure_retains_running_new_links_and_next_converge_rec
     std::fs::write(&fx.calls, "").unwrap();
     // systemctl stub: creates candidate links on new-unit start (like the
     // real early-config/generator surface) and reports every non-old unit
-    // as active so liveness — not the marker — drives retention.
+    // as active so liveness — not the marker — drives retention. Both
+    // probe dialects agree the old unit is down: the --quiet form ($3 is
+    // the unit) and the printed form ($2 is the unit) exit non-zero, and
+    // the printed form says `inactive` so liveness reads Inactive rather
+    // than Unknown. Twelfth-review finding 4 re-confirms down-ness at
+    // newcomer pre-start through both dialects; a split dialect (quiet
+    // down, printed active) would fail the app instead of starting the
+    // newcomer, so the stub must not present one.
     write_stub(
         &fx.bin.join("systemctl"),
         &format!(
             r#"echo "systemctl $*" >> "{calls}"
 if [[ "$1" == is-active ]]; then
-  [[ "$3" != "{old_unit}" ]] && exit 0 || exit 1
+  if [[ "${{@: -1}}" == "{old_unit}" ]]; then echo inactive; exit 1; fi
+  exit 0
 fi
 if [[ "$1" == start && "$2" == dxp4800-app-rbmark-* ]]; then
   if [[ "$2" != "{old_unit}" ]]; then
@@ -11361,6 +11399,200 @@ exit 0
                     .unwrap_or(false)))
             .unwrap_or(false),
         "candidate links must be gone after recovery"
+    );
+}
+
+/// Twelfth-review finding 4: every old-restart failure joins the close
+/// set. A poisoned old quadlet (bad Volume= host path) fails the
+/// pre-start volume revalidation, so the old unit never restarts — the
+/// app must still be closed in the files AND live (read back from the
+/// APPLIED table, not the hook log), with the dead-old live mismatch
+/// named loudly. Fail-before: revalidation/plan-load/missing-IP failures
+/// never joined the close set, so the live table kept DNATing to the
+/// dead old and the mismatch stayed unnamed.
+#[test]
+fn rollback_restart_volume_failure_closes_dead_old_live_and_loud() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("rbvol-contracts");
+    let d = write_chain_contract(
+        &cdir,
+        "rbvol",
+        "10.89.0.94",
+        94,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1794, scope: lan}",
+        1794,
+        None,
+    );
+    let all = fx.tmp.join("rbvol-all");
+    collect_contract_files(&fx, &[d], &all);
+    let applied = fx.tmp.join("rbvol-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    let mut env = chain_env(&fx, &all, &applied);
+    fx.stub("early-config", "exit 0\n");
+    env.insert(
+        "DXP4800_EARLY_CONFIG_BIN".into(),
+        fx.bin.join("early-config").to_string_lossy().into_owned(),
+    );
+    fx.stub(
+        "podman",
+        "if [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nexit 0\n",
+    );
+    fx.stub("systemctl", "exit 0\n");
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"rbvol","image":format!("ghcr.io/chalharu/dxp4800-rbvol@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    let old_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "rbvol");
+    let old_unit = format!("{}.service", old_q.file_stem().unwrap().to_str().unwrap());
+    let old_text = std::fs::read_to_string(&old_q).unwrap();
+    let old_ip = old_text
+        .lines()
+        .find_map(|l| l.strip_prefix("Network=dxp4800-net:ip="))
+        .unwrap()
+        .to_string();
+    // Poison ONLY the old generation's quadlet after a clean converge:
+    // nothing before the rollback restart loop reads Volume= lines, so
+    // the switch proceeds to direct-probe success, DNAT commit, and
+    // entry-probe failure, and the poison fires exactly when the
+    // rollback tries to restart the dead old unit.
+    std::fs::write(&old_q, format!("{old_text}\nVolume=relative-poison:/x\n")).unwrap();
+    std::fs::write(&fx.calls, "").unwrap();
+    // Second run: the old unit is active (stopped by the switch, then
+    // un-restartable); the entry probe fails after DNAT commit so the
+    // rollback reaches the old-restart cell. The nft restore succeeds
+    // (chain_env tracking stub), isolating the revalidation failure.
+    fx.stub("systemctl", "exit 0\n");
+    fx.stub(
+        "podman",
+        "if [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nif [[ \"$1\" == exec && \"$*\" == *203.0.113.12* ]]; then echo entry-fail >&2; exit 1; fi\nexit 0\n",
+    );
+    doc["apps"][0]["image"] = json!(format!("ghcr.io/chalharu/dxp4800-rbvol@sha256:{DIGEST_B}"));
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_ne!(
+        code2, 0,
+        "un-restartable old generation must fail loud, not roll back silently: {stdout2}{stderr2}"
+    );
+    let combined2 = format!("{stdout2}{stderr2}");
+    assert!(
+        combined2.contains("volume revalidation before start failed")
+            && combined2.contains(&old_unit)
+            && combined2.contains("live DNAT still targets the dead old"),
+        "the dead-old live mismatch must be named loudly with the unit: {combined2}"
+    );
+    // The closure is read back from the APPLIED live table, not the hook
+    // log: no live DNAT may target the dead old IP after the rollback.
+    let live = std::fs::read_to_string(&applied).unwrap();
+    assert!(
+        !live.contains(&old_ip),
+        "live table must close the un-restartable dead old target: {live}"
+    );
+    // Boot-replay safety: the files must close it too (or remove it).
+    let old_nft = fx.system.join(&old_gen).join("nftables/dxp4800-entry.nft");
+    if old_nft.is_file() {
+        let files = std::fs::read_to_string(&old_nft).unwrap();
+        assert!(
+            !files.contains(&old_ip),
+            "old pair files must close the un-restartable dead old target: {files}"
+        );
+    }
+    assert!(
+        fx.state.join("last-converge-degraded.json").is_file(),
+        "failed run must end degraded"
+    );
+}
+
+/// Twelfth-review finding 4: the old-down snapshot is re-confirmed at
+/// newcomer pre-start. The old unit reads down in the snapshot (both
+/// probe dialects, container absent) but is back running when the
+/// newcomer is about to start — the switch must refuse loudly instead
+/// of starting alongside it (fail-before: the unknown-rejection branch
+/// let the fresh-Active cell through to the newcomer start, forking two
+/// writers). The counting stub flips the old unit from down to active on
+/// its third is-active read (snapshot liveness + snapshot active check,
+/// then the pre-start recheck): if the flip landed anywhere else the
+/// refusal message below would not appear.
+#[test]
+fn prestart_recheck_refuses_newcomer_when_old_returns() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let cdir = fx.tmp.join("flip-contracts");
+    let b = write_chain_contract(
+        &cdir,
+        "flipb",
+        "10.89.0.96",
+        96,
+        "single-writer",
+        &[],
+        "    - {proto: tcp, port: 1796, scope: lan}",
+        1796,
+        None,
+    );
+    let all = fx.tmp.join("flip-all");
+    collect_contract_files(&fx, &[b], &all);
+    let applied = fx.tmp.join("flip-applied.nft");
+    std::fs::write(&applied, "").unwrap();
+    let mut env = chain_env(&fx, &all, &applied);
+    fx.stub("early-config", "exit 0\n");
+    env.insert(
+        "DXP4800_EARLY_CONFIG_BIN".into(),
+        fx.bin.join("early-config").to_string_lossy().into_owned(),
+    );
+    fx.stub(
+        "podman",
+        "if [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nexit 0\n",
+    );
+    fx.stub("systemctl", "exit 0\n");
+    let mut doc = base_doc();
+    doc["apps"] = json!([{"name":"flipb","image":format!("ghcr.io/chalharu/dxp4800-flipb@sha256:{DIGEST_A}"),"enabled":true}]);
+    let config = fx.write_config(&doc);
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let old_gen = std::fs::read_link(fx.system.join("current")).unwrap();
+    let old_q = gen_quadlet(&fx, old_gen.to_str().unwrap(), "flipb");
+    let old_unit = format!("{}.service", old_q.file_stem().unwrap().to_str().unwrap());
+    // Second run: the old unit is down in the snapshot (both dialects say
+    // inactive, no containers listed) and returns on its third read —
+    // the pre-start re-confirmation. Every other unit always reads
+    // active without consuming the flip count.
+    std::fs::write(&fx.calls, "").unwrap();
+    let count = fx.tmp.join("flip-count");
+    std::fs::write(&count, "0").unwrap();
+    fx.stub(
+        "systemctl",
+        &format!(
+            "if [[ \"$1\" == is-active ]]; then _u=\"$2\"; [[ \"$_u\" == --quiet ]] && _u=\"$3\"; if [[ \"$_u\" == \"{old_unit}\" ]]; then n=$(cat \"{count}\"); echo $((n + 1)) > \"{count}\"; if (( n < 2 )); then printf 'inactive\\n'; exit 1; fi; printf 'active\\n'; exit 0; fi; exit 0; fi\nexit 0\n",
+            old_unit = old_unit,
+            count = count.display(),
+        ),
+    );
+    fx.stub(
+        "podman",
+        "if [[ \"$1\" == ps ]]; then exit 0; fi\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nexit 0\n",
+    );
+    doc["apps"][0]["image"] = json!(format!("ghcr.io/chalharu/dxp4800-flipb@sha256:{DIGEST_B}"));
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env);
+    assert_ne!(
+        code2, 0,
+        "a returned old generation must fail loud, not fork writers: {stdout2}{stderr2}"
+    );
+    let combined = format!("{stdout2}{stderr2}");
+    assert!(
+        combined.contains("running at newcomer pre-start") && combined.contains(&old_unit),
+        "the refusal must name the returned old unit: {combined}"
+    );
+    let calls = fx.calls();
+    assert!(
+        !calls.lines().any(|l| l.starts_with("systemctl start ")),
+        "no newcomer may start alongside a returned old generation: {calls}"
     );
 }
 
@@ -13618,5 +13850,232 @@ entry:
     assert!(
         !state_path.join("ctdb/switch_active").exists(),
         "old-down success must clear the switch overlap marker (fencing resumes)"
+    );
+}
+
+/// Twelfth-review finding 4: a failed old-down prune/solo/clear is
+/// retried by the next converge and never receipted as success. Run 2
+/// fails the solo gate (RECOVERY singleton): the run must degrade with
+/// an explicit next-converge retry reason, must NOT receipt "peers
+/// pruned, solo proven, marker cleared" (nor "started and probed"), and
+/// must leave the marker present with the peers already pruned. Run 3
+/// fixes the status and the same cell retries to a receipted success.
+/// Fail-before: the failure degraded the run but the receipt still
+/// claimed prune+solo+clear, and nothing re-ran the cell (the
+/// `started`-only gate never fired again).
+#[test]
+fn old_down_solo_failure_retries_next_converge_without_false_receipt() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fx = Fixture::new();
+    let state_path = std::env::temp_dir().join(format!("ctdbf4d{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state_path);
+    std::fs::create_dir_all(&state_path).unwrap();
+    let contracts = fx.tmp.join("contracts-f4d");
+    std::fs::create_dir_all(&contracts).unwrap();
+    std::fs::write(
+        contracts.join("dxp4800-ctdbretry.app.yaml"),
+        format!(
+            r#"contract_schema: 1
+app: ctdbretry
+version: 0.1.0-p0
+image: ghcr.io/chalharu/dxp4800-ctdbretry:0.1.0-p0
+containerfile: dxp4800-ctdbretry.Containerfile
+base_pin: base.pin
+model: service
+user: 1000
+capabilities_max: []
+network: {{allow: [bridge], default: bridge}}
+devices: {{patterns: []}}
+volumes: []
+ports: []
+params:
+  - name: state_host_path
+    type: string
+    default: {state}
+    pattern: "^/[A-Za-z0-9_./-]+$"
+smoke: {{run: --version, expect: ctdbretry}}
+healthcheck: none
+privileges: []
+scan_waivers: []
+exec: /bin/true
+entry:
+  vip: 10.89.0.56
+  ip_octet: 56
+  switch: ctdb
+  drain:
+    grace_secs: 0
+    max_grace_secs: 0
+    overrun: abort
+    overrun_allowed: [abort]
+  ports:
+    - {{proto: tcp, port: 446, scope: lan}}
+  probe:
+    kind: command
+    port: 446
+    command: 'test "{{{{host}}}}" = "203.0.113.12"'
+"#,
+            state = state_path.display()
+        ),
+    )
+    .unwrap();
+    let peers = state_path.join("ctdb/peers");
+    let marker = state_path.join("ctdb/switch_active");
+    let mut doc = base_doc();
+    doc["apps"] = json!([
+        {"name":"ctdbretry","image":format!("ghcr.io/chalharu/dxp4800-ctdbretry@sha256:{DIGEST_A}"),"enabled":true}
+    ]);
+    let config = fx.write_config(&doc);
+    let mut env = fx.env.clone();
+    env.insert("DXP4800_ENFORCE_LIFECYCLE".into(), "1".into());
+    env.insert("DXP4800_PROBE_TIMEOUT_SECS".into(), "1".into());
+    env.insert("DXP4800_CTDB_WATCHDOG_GRACE_SECS".into(), "0".into());
+    env.insert("DXP4800_CTDB_WATCHDOG_SECS".into(), "5".into());
+    env.insert(
+        "DXP4800_CONTRACT_DIR".into(),
+        contracts.to_string_lossy().into_owned(),
+    );
+    let nft = fx.tmp.join("nft-f4d");
+    write_stub(
+        &nft,
+        &format!("echo \"nft $*\" >> \"{}\"", fx.calls.display(),),
+    );
+    env.insert("DXP4800_NFT_BIN".into(), nft.to_string_lossy().into_owned());
+    let conntrack = fx.tmp.join("ctdb-f4d-conntrack");
+    std::fs::write(&conntrack, "").unwrap();
+    env.insert(
+        "DXP4800_CONNTRACK_FILE".into(),
+        conntrack.to_string_lossy().into_owned(),
+    );
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!("echo \"systemctl $*\" >> \"{}\"", fx.calls.display(),),
+    );
+    write_stub(
+        &fx.bin.join("podman"),
+        &format!("echo \"podman $*\" >> \"{}\"", fx.calls.display(),),
+    );
+    let (code, stdout, stderr) = fx.run_converge_env(&config, &[], &env);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let gen_a = std::fs::read_link(fx.system.join("current")).unwrap();
+    let qa = gen_quadlet(&fx, gen_a.to_str().unwrap(), "ctdbretry");
+    let old_unit = format!("{}.service", qa.file_stem().unwrap().to_str().unwrap());
+    let ip_a = std::fs::read_to_string(&qa)
+        .unwrap()
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("Network=dxp4800-net:ip=")
+                .map(str::to_string)
+        })
+        .unwrap();
+    // Run 2: the old unit is down, the newcomer starts, the peers prune,
+    // but the survivor never reads solo-healthy (still merging). The
+    // solo wait is shortened; anything longer would only burn test time.
+    let mut env2 = env.clone();
+    env2.insert("DXP4800_CTDB_SOLO_WAIT_SECS".into(), "2".into());
+    std::fs::write(&fx.calls, "").unwrap();
+    write_stub(
+        &fx.bin.join("systemctl"),
+        &format!(
+            "echo \"systemctl $*\" >> \"{calls}\"",
+            calls = fx.calls.display(),
+        ),
+    );
+    // Run 2 doubles: the old unit reads inactive in both dialects while
+    // every other unit reads active; no containers are listed (old IP
+    // held by nobody); ctdb status reports a still-merging singleton, so
+    // the solo gate fails after its shortened wait.
+    fx.stub(
+        "systemctl",
+        &format!(
+            "if [[ \"$1\" == is-active ]]; then _u=\"$2\"; [[ \"$_u\" == --quiet ]] && _u=\"$3\"; if [[ \"$_u\" == \"{old_unit}\" ]]; then printf 'inactive\\n'; exit 1; fi; fi\nexit 0\n",
+            old_unit = old_unit,
+        ),
+    );
+    fx.stub(
+        "podman",
+        "if [[ \"$1\" == ps ]]; then exit 0; fi\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nif [[ \"$1\" == exec && \"$*\" == *\"ctdb status\"* ]]; then\nprintf 'Number of nodes:1\\npnn:0 10.89.0.99 OK (THIS NODE)\\nGeneration:444\\nSize:1\\nhash:0 lmaster:0\\nRecovery mode:RECOVERY (0)\\nLeader:0\\n'\nfi\nexit 0\n",
+    );
+    doc["apps"][0]["image"] = json!(format!(
+        "ghcr.io/chalharu/dxp4800-ctdbretry@sha256:{DIGEST_B}"
+    ));
+    let config2 = fx.write_config(&doc);
+    let (code2, stdout2, stderr2) = fx.run_converge_env(&config2, &[], &env2);
+    assert_ne!(
+        code2, 0,
+        "unproven solo must fail loud, not succeed silently: {stdout2}{stderr2}"
+    );
+    let combined2 = format!("{stdout2}{stderr2}");
+    assert!(
+        combined2.contains("next converge retries (solo unproven"),
+        "solo failure must name the next-converge retry: {combined2}"
+    );
+    let rec2 = latest_receipt(&fx.state, "converge-*-failed.json");
+    assert!(
+        !rec2.to_string().contains("switched with old down"),
+        "a failed solo must not receipt prune+solo+clear success: {rec2}"
+    );
+    assert!(
+        !rec2.to_string().contains("started and probed"),
+        "a failed old-down app must not receipt started-and-probed: {rec2}"
+    );
+    assert!(
+        marker.is_file(),
+        "failed solo must keep the overlap marker (fencing stays suppressed)"
+    );
+    let peers2 = std::fs::read_to_string(&peers).unwrap();
+    assert!(
+        peers2.contains(&format!("# {ip_a}")),
+        "failed solo must still prune the old generation to a tombstone: {peers2}"
+    );
+    let active2: Vec<&str> = peers2
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    assert_eq!(
+        active2.len(),
+        1,
+        "exactly the newcomer must stay active after the pruned retry point: {peers2}"
+    );
+    assert_ne!(
+        active2[0], ip_a,
+        "the active line must be the newcomer, not the dead old: {peers2}"
+    );
+    // Run 3: the survivor reports a healthy singleton. Run 2 flipped the
+    // links before solo failed, so run 3 is steady-state (no re-switch):
+    // the steady-state settle retries the unachieved outcome and receipts
+    // it. Fail-before: the steady-state skip never re-ran the cell.
+    fx.stub(
+        "podman",
+        "if [[ \"$1\" == ps ]]; then exit 0; fi\nif [[ \"$1\" == network && \"$2\" == inspect ]]; then printf 'dxp4800br0\\n'; exit 0; fi\nif [[ \"$1\" == exec && \"$*\" == *\"ctdb status\"* ]]; then\nprintf 'Number of nodes:1\\npnn:0 10.89.0.99 OK (THIS NODE)\\nGeneration:444\\nSize:1\\nhash:0 lmaster:0\\nRecovery mode:NORMAL (0)\\nLeader:1\\n'\nfi\nexit 0\n",
+    );
+    std::fs::write(&fx.calls, "").unwrap();
+    let (code3, stdout3, stderr3) = fx.run_converge_env(&config2, &[], &env2);
+    assert_eq!(code3, 0, "{stdout3}{stderr3}");
+    let rec3 = latest_receipt(&fx.state, "converge-*.json");
+    assert!(
+        rec3.to_string()
+            .contains("post-switch settled with current generation"),
+        "the retried cell must receipt its success: {rec3}"
+    );
+    assert!(
+        !marker.exists(),
+        "retried success must clear the switch overlap marker (fencing resumes)"
+    );
+    let gen_b = std::fs::read_link(fx.system.join("current")).unwrap();
+    let qb = gen_quadlet(&fx, gen_b.to_str().unwrap(), "ctdbretry");
+    let ip_b = std::fs::read_to_string(&qb)
+        .unwrap()
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("Network=dxp4800-net:ip=")
+                .map(str::to_string)
+        })
+        .unwrap();
+    assert_ne!(ip_a, ip_b, "two generations need distinct CTDB node IPs");
+    assert_eq!(
+        std::fs::read_to_string(&peers).unwrap().trim(),
+        format!("# {ip_a}\n{ip_b}"),
+        "retried success must prune the old generation to a tombstone with the newcomer alone active"
     );
 }

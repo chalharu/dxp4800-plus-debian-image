@@ -294,6 +294,126 @@ pub(crate) fn clear_ctdb_switch_active(plan: &AppPlan) -> Result<(), String> {
     }
 }
 
+/// Readback for the old-down post-switch completion: the peers file holds
+/// exactly the newcomer IP as the only active line and no overlap marker
+/// remains. The old-down prune/solo/clear runs while this is false, and
+/// is SKIPPED while it is true — so a prune/solo/clear failure is
+/// retried by the next converge instead of succeeding silently once and
+/// never running again (twelfth-review finding 4). A present marker
+/// (any content) means the clear never landed; an unreadable or
+/// un-pruned peers file means the prune never landed — both read as
+/// "not settled" (fail toward retry, never toward skipping).
+/// Non-ctdb plans have nothing to settle and read as settled.
+pub(crate) fn ctdb_post_switch_settled(plan: &AppPlan, new_ip: &str) -> bool {
+    if plan
+        .contract
+        .pointer("/entry/switch")
+        .and_then(Value::as_str)
+        != Some("ctdb")
+    {
+        return true;
+    }
+    let Some(Value::String(state)) = plan.params.get("state_host_path") else {
+        return false;
+    };
+    let dir = Path::new(state).join("ctdb");
+    if dir.join("switch_active").symlink_metadata().is_ok() {
+        return false;
+    }
+    let Ok(body) = std::fs::read_to_string(dir.join("peers")) else {
+        return false;
+    };
+    let active: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    active == [new_ip]
+}
+
+/// Live-holder readback for stale peer IPs: `Ok(held)` lists the active
+/// (non-`#`, non-blank) peers-file IPs other than the current generation
+/// IP that a live container still holds; `Ok(empty)` means every stale
+/// peer is dead and pruning is safe. Any podman failure is `Err`
+/// (fail-closed): an unproven occupancy must never read as "nobody holds
+/// it", or a still-running old generation would lose its cluster view to
+/// a steady-state prune and split-brain against the newcomer.
+pub(crate) fn stale_peer_holders(
+    podman: &str,
+    plan: &AppPlan,
+    current_ip: &str,
+) -> Result<Vec<String>, String> {
+    let Some(Value::String(state)) = plan.params.get("state_host_path") else {
+        return Err(format!(
+            "app {}: stale-peer holder check requires state_host_path param",
+            plan.name
+        ));
+    };
+    let body = std::fs::read_to_string(Path::new(state).join("ctdb").join("peers")).map_err(|e| {
+        format!(
+            "app {}: stale-peer holder check cannot read peers (refusing to prune over an unreadable file): {e}",
+            plan.name
+        )
+    })?;
+    let stale: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && *l != current_ip)
+        .collect();
+    if stale.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out = std::process::Command::new(podman)
+        .args(["ps", "--format", "{{.Names}}"])
+        .output()
+        .map_err(|e| {
+            format!(
+                "app {}: stale-peer holder check cannot list containers (refusing to prune): {e}",
+                plan.name
+            )
+        })?;
+    if !out.status.success() {
+        return Err(format!(
+            "app {}: stale-peer holder check cannot list containers (refusing to prune)",
+            plan.name
+        ));
+    }
+    let mut held = Vec::new();
+    for name in String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        let insp = std::process::Command::new(podman)
+            .args([
+                "inspect",
+                "-f",
+                "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+                name,
+            ])
+            .output()
+            .map_err(|e| {
+                format!(
+                    "app {}: stale-peer holder check cannot inspect {name} (refusing to prune): {e}",
+                    plan.name
+                )
+            })?;
+        if !insp.status.success() {
+            return Err(format!(
+                "app {}: stale-peer holder check cannot inspect {name} (refusing to prune over unproven occupancy)",
+                plan.name
+            ));
+        }
+        let addrs = String::from_utf8_lossy(&insp.stdout);
+        for ip in addrs.split_whitespace() {
+            if stale.contains(&ip) && !held.contains(&ip.to_string()) {
+                held.push(ip.to_string());
+            }
+        }
+    }
+    Ok(held)
+}
+
 /// Restore the pre-switch peer view on every rollback/degraded terminal
 /// path (the overlap is over, fencing resumes). The peer restore runs
 /// FIRST and the overlap marker is cleared only after the restore
@@ -515,6 +635,47 @@ mod tests {
             "failed restore must not rewrite peers"
         );
         std::fs::set_permissions(&ctdb_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn post_switch_settled_requires_pruned_peers_and_absent_marker() {
+        // Twelfth-review finding 4: the old-down post-switch work runs
+        // while the outcome is unachieved and is skipped once achieved —
+        // so a prune/solo/clear failure is retried next converge instead
+        // of succeeding silently once. Fail-before: there was no settled
+        // readback; the `started`-only gate never re-ran a failed cell.
+        let state = std::env::temp_dir().join(format!("dxp4800-peers-f4d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let plan = ctdb_plan(&state, "settled");
+        let ctdb_dir = state.join("settled/ctdb");
+        std::fs::create_dir_all(&ctdb_dir).unwrap();
+        let new_ip = "10.89.0.13";
+        // Unpruned peers plus a present marker: not settled, retry.
+        std::fs::write(ctdb_dir.join("peers"), "10.89.0.11\n10.89.0.13\n").unwrap();
+        std::fs::write(ctdb_dir.join("switch_active"), "1 10.89.0.11 10.89.0.13\n").unwrap();
+        assert!(
+            !ctdb_post_switch_settled(&plan, new_ip),
+            "unpruned peers with a marker must read as unsettled"
+        );
+        // Pruned peers but the clear never landed: not settled, retry.
+        std::fs::write(ctdb_dir.join("peers"), format!("# 10.89.0.11\n{new_ip}\n")).unwrap();
+        assert!(
+            !ctdb_post_switch_settled(&plan, new_ip),
+            "a present marker must read as unsettled even with pruned peers"
+        );
+        // Pruned peers and no marker: settled, skip.
+        std::fs::remove_file(ctdb_dir.join("switch_active")).unwrap();
+        assert!(
+            ctdb_post_switch_settled(&plan, new_ip),
+            "pruned peers with no marker must read as settled"
+        );
+        // Missing peers file: not settled (fail toward retry, never skip).
+        std::fs::remove_file(ctdb_dir.join("peers")).unwrap();
+        assert!(
+            !ctdb_post_switch_settled(&plan, new_ip),
+            "an unreadable peers file must read as unsettled"
+        );
         let _ = std::fs::remove_dir_all(&state);
     }
 

@@ -149,8 +149,14 @@ fn old_generation_holds(podman: &str, container: &str, ip: &str) -> Option<bool>
                 .output()
                 .ok()?;
             if !out.status.success() {
-                // Vanished between ps and inspect: stopped, holds nothing.
-                continue;
+                // Twelfth-review finding 4: a failed inspect is UNPROVEN
+                // occupancy, never "gone". The container may have vanished
+                // between ps and inspect (benign race — the next converge
+                // then sees it absent and proceeds), or podman may have
+                // failed to answer about a container that still holds the
+                // old IP. Treating the failure as "holds nothing" would
+                // read a live old generation as down and fork two writers.
+                return None;
             }
             let addrs = String::from_utf8_lossy(&out.stdout);
             if addrs.split_whitespace().any(|a| a == ip) {
@@ -159,6 +165,51 @@ fn old_generation_holds(podman: &str, container: &str, ip: &str) -> Option<bool>
         }
     }
     Some(false)
+}
+
+/// Settle a current generation whose post-switch outcome is unachieved
+/// (twelfth-review finding 4): prune the peers to the current IP, prove
+/// solo, clear the marker. `Ok(true)` means this call achieved it (the
+/// caller receipts the success); `Ok(false)` means it was already
+/// achieved (nothing to do); `Err` is loud and names the next-converge
+/// retry. Stale peer IPs still held by a live container are NEVER
+/// pruned: that shape is an interrupted overlap (the old generation
+/// still serves), not a failed settle — pruning it would cut a live
+/// generation out of the cluster view and split-brain the survivor.
+fn settle_current_ctdb_post_switch(
+    podman: &str,
+    plan: &AppPlan,
+    current_ip: &str,
+) -> Result<bool, String> {
+    if ctdb_post_switch_settled(plan, current_ip) {
+        return Ok(false);
+    }
+    match stale_peer_holders(podman, plan, current_ip) {
+        Ok(held) if held.is_empty() => {}
+        Ok(held) => {
+            return Err(format!(
+                "app {}: post-switch peers still list {held:?} held by a live container; refusing to prune an overlapping generation (an interrupted switch needs drain, not prune); next converge retries after the overlap resolves",
+                plan.name
+            ));
+        }
+        Err(e) => return Err(e),
+    }
+    let peers = vec![current_ip.to_string()];
+    if let Err(e) = write_ctdb_peers_file(plan, &peers) {
+        return Err(format!(
+            "app {}: steady-state peers prune failed: {e}; next converge retries (peers still unpruned)",
+            plan.name
+        ));
+    }
+    if let Err(e) = wait_new_ctdb_solo(podman, &plan.name, &plan.container, current_ip) {
+        return Err(format!(
+            "{e}; next converge retries (solo unproven, marker kept)"
+        ));
+    }
+    if let Err(e) = clear_ctdb_switch_active(plan) {
+        return Err(format!("{e}; next converge retries (marker still present)"));
+    }
+    Ok(true)
 }
 
 /// Confirmed-down old generation: systemctl liveness is Inactive AND the
@@ -536,6 +587,28 @@ pub fn start_enabled_apps(
             .unwrap_or(false);
         let active = unit_is_active(systemctl, &plan.unit);
         if old_same && active {
+            // Twelfth-review finding 4: a previous converge may have
+            // flipped the links and then failed prune/solo/clear (they run
+            // after the flip). Skipping an unsettled generation would
+            // succeed silently forever, so settle the current generation
+            // now — loudly on failure. Deliberately no failed.insert
+            // here: this runs inside the start loop, where a failed mark
+            // would cascade into stopping healthy dependents (the old-down
+            // loop may insert only because nothing runs after it).
+            if let Some(spec) = new_specs.get(name) {
+                match settle_current_ctdb_post_switch(podman, plan, &spec.container_ip) {
+                    Ok(true) => note_receipt(
+                        receipt,
+                        &format!(
+                            "lifecycle: app {name} post-switch settled with current generation (peers pruned, solo proven, marker cleared)"
+                        ),
+                    ),
+                    Ok(false) => {}
+                    Err(e) => {
+                        errors.push(e);
+                    }
+                }
+            }
             continue;
         }
         let old_active = old
@@ -595,7 +668,21 @@ pub fn start_enabled_apps(
             && !old_active
             && let Some(old) = old_units.get(name)
         {
-            if old_down.contains(name) {
+            // Twelfth-review finding 4: re-confirm immediately before the
+            // newcomer starts. `old_down` is a start-of-converge snapshot;
+            // stops, pulls, and probes ran since, and an old unit that
+            // restarted in between (or whose IP got re-held) must not
+            // still read as down. Only a FRESH confirmation records for
+            // abort-restart; anything else fails the app loudly below.
+            let confirmed_down = old_down.contains(name)
+                && old_down_confirmed(
+                    systemctl,
+                    podman,
+                    &old.unit,
+                    &old.container,
+                    old.container_ip.as_deref().unwrap_or(""),
+                );
+            if confirmed_down {
                 // The survivor is confirmed down (Inactive liveness
                 // plus verifiably absent container and unheld IP):
                 // nothing to stop, but a later abort must restart it
@@ -621,15 +708,23 @@ pub fn start_enabled_apps(
                     "RecordDownOld",
                     Some(serde_json::json!({"unit": old.unit, "already_down": true})),
                 );
-            } else if !failed.contains(name)
-                && !matches!(unit_liveness(systemctl, &old.unit), UnitLiveness::Active)
-            {
-                // Unknown old with a planned switch: cannot prove down
-                // (not in old_down), cannot prove running. Refuse to
-                // start a newcomer alongside a possibly-running old
-                // (fail-closed, no parallel writers): fail this app
-                // loudly and continue with the rest — the degraded
+            } else if !failed.contains(name) {
+                // Not confirmed down right now: re-probe. Fresh Active
+                // means the old generation came back after the stop
+                // check above — starting the newcomer alongside it would
+                // fork two writers, so refuse loudly instead (the old
+                // unknown-rejection branch let exactly this Active cell
+                // through to the newcomer start). Anything else is
+                // unproven: same refusal, same reason. The degraded
                 // terminal (not an early abort) owns the outcome.
+                if matches!(unit_liveness(systemctl, &old.unit), UnitLiveness::Active) {
+                    failed.insert(name.clone());
+                    errors.push(format!(
+                        "app {name}: old unit {} is running at newcomer pre-start (start snapshot said down or unproven); refusing to start a newcomer alongside a running old generation",
+                        old.unit
+                    ));
+                    continue;
+                }
                 failed.insert(name.clone());
                 errors.push(format!(
                         "app {name}: old unit {} state is unproven (neither confirmed down nor confirmed running); refusing to start a newcomer alongside a possibly-running old generation",
@@ -1560,9 +1655,6 @@ pub fn start_enabled_apps(
         if !old_down.contains(&name) || failed.contains(&name) {
             continue;
         }
-        if !started.iter().any(|(n, _)| n == &name) {
-            continue;
-        }
         let Some(plan) = plans.iter().find(|p| p.name == name) else {
             continue;
         };
@@ -1577,11 +1669,22 @@ pub fn start_enabled_apps(
         let Some(spec) = new_specs.get(&name) else {
             continue;
         };
+        // Twelfth-review finding 4: retry while the outcome is unachieved
+        // instead of running only in the starting converge. The previous
+        // `started`-only gate ran this exactly once: a prune/solo/clear
+        // failure degraded that converge but was never retried, while the
+        // receipt below still claimed prune+solo+clear. Now the settled
+        // readback (pruned peers plus absent marker) both skips the
+        // already-done cell and re-arms the failed one next converge.
+        if ctdb_post_switch_settled(plan, &spec.container_ip) {
+            continue;
+        }
         let peers = vec![spec.container_ip.clone()];
         if let Err(e) = write_ctdb_peers_file(plan, &peers) {
             errors.push(format!(
-                "app {name}: old-down success peers prune failed: {e}"
+                "app {name}: old-down success peers prune failed: {e}; next converge retries (peers still unpruned)"
             ));
+            failed.insert(name.clone());
             continue;
         }
         // The newcomer replaced the old without overlap: prove it healthy
@@ -1591,16 +1694,21 @@ pub fn start_enabled_apps(
         if peers.len() == 1
             && let Err(e) = wait_new_ctdb_solo(podman, &name, &plan.container, &peers[0])
         {
-            errors.push(e);
+            errors.push(format!(
+                "{e}; next converge retries (solo unproven, marker kept)"
+            ));
+            failed.insert(name.clone());
         } else if let Err(e) = clear_ctdb_switch_active(plan) {
-            errors.push(e);
+            errors.push(format!("{e}; next converge retries (marker still present)"));
+            failed.insert(name.clone());
+        } else {
+            note_receipt(
+                receipt,
+                &format!(
+                    "lifecycle: app {name} switched with old down (peers pruned, solo proven, marker cleared)"
+                ),
+            );
         }
-        note_receipt(
-            receipt,
-            &format!(
-                "lifecycle: app {name} switched with old down (peers pruned, solo proven, marker cleared)"
-            ),
-        );
     }
 
     if !production_committed && !switched_names.is_empty() {
@@ -1790,4 +1898,64 @@ pub(crate) fn mark_rollback_incomplete(
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_podman(tag: &str, ps_out: &str, inspect_out: &str, inspect_code: i32) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("dxp4800-fakepod-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("podman");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = ps ]; then\nprintf '%s' \"{ps_out}\"\nexit 0\nfi\nif [ \"$1\" = inspect ]; then\nprintf '%s' \"{inspect_out}\"\nexit {inspect_code}\nfi\nexit 0\n",
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[test]
+    fn old_generation_holds_inspect_failure_is_unknown_not_gone() {
+        // Twelfth-review finding 4: a failed `podman inspect` is UNPROVEN
+        // occupancy, never "gone". Another live container is listed by ps
+        // (it may hold the old IP) but its inspect cannot answer, and the
+        // old container itself is absent — so occupancy is unproven.
+        // Fail-before: the failure was skipped as "holds nothing", so a
+        // live old generation read as down and forked two writers.
+        // (A ps-listed old container name answers Some(true) before any
+        // inspect; that path needs no failure handling.)
+        let podman = fake_podman("f4b", "some-other-container\n", "", 1);
+        assert_eq!(
+            old_generation_holds(podman.to_str().unwrap(), "dxp4800-app-old", "10.89.0.11"),
+            None,
+            "inspect failure must read as unknown (fail-closed), not as absent"
+        );
+        let _ = std::fs::remove_dir_all(podman.parent().unwrap());
+    }
+
+    #[test]
+    fn old_generation_holds_reads_present_and_absent() {
+        // Controls for the fail-closed cell above: a verifiably running
+        // container reads Some(true), a verifiably absent one Some(false).
+        let podman = fake_podman("f4b2", "dxp4800-app-old\n", "10.89.0.11 ", 0);
+        assert_eq!(
+            old_generation_holds(podman.to_str().unwrap(), "dxp4800-app-old", "10.89.0.11"),
+            Some(true)
+        );
+        let _ = std::fs::remove_dir_all(podman.parent().unwrap());
+        let podman = fake_podman("f4b3", "", "", 0);
+        assert_eq!(
+            old_generation_holds(podman.to_str().unwrap(), "dxp4800-app-old", "10.89.0.11"),
+            Some(false)
+        );
+        let _ = std::fs::remove_dir_all(podman.parent().unwrap());
+    }
 }
