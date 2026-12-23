@@ -1183,14 +1183,21 @@ Key boundaries kept honest:
   On self-tombstone revival intent: the revival does NOT
   distinguish a deliberate retry from a stray restart — any
   newcomer emitting its own slot active revives that slot. The
-  accepted scope is: generation units are per-instance
-  (stopped/disabled retired units have no unit to restart, so a
-  stray restart needs an operator to start a removed unit), the
-  peers file is append-only (a revival never renumbers another
-  node's PNN), and the flag gate still refuses until the
-  cluster reads healthy. A stray same-IP start therefore
-  cannot steal another generation's slot and cannot serve
-  before health is proven.
+  accepted scope is: generation units are per-instance with
+  Restart=no and the production link surface follows `current`
+  (a retired generation is stopped and unlinked, so revival
+  needs a deliberate re-link plus an explicit start — nothing
+  restarts on its own), the peers file is append-only (a
+  revival never renumbers another node's PNN), and the flag
+  gate still refuses until the cluster reads healthy. A stray
+  same-IP start cannot co-run while the current holder lives
+  (the bridge IP is already taken, so the second container
+  fails to start) and cannot serve before health is proven.
+  Residual: a deliberately re-linked retired generation on a
+  freed IP revives its slot by design (the retry path) and
+  rejoins once it passes the same health gate — bounded by
+  per-instance units, the append-only peers file, and the
+  health gate, with no silent co-service.
 - Finding 7 (clustered-DB proof and pid isolation), corrected by
   the tenth review (finding 1): the gen2->gen3 switch phase
   proves clustered-join establishment in E2E — the overlap
@@ -1201,12 +1208,20 @@ Key boundaries kept honest:
   Recovery mode:NORMAL, both node IPs OK, no degradation
   flags) bundled PER CONTAINER with agreeing dbid sets that
   carry the clustered lock databases (`locking.tdb`,
-  `brlock.tdb`, matched exactly on the `name:` field). Number
+  `brlock.tdb`, matched exactly on the `name:` field on both
+  the survivor and the newcomer maps). Every sampled newcomer
+  container must bundle — the sampler only iterates running
+  containers, so each newcomer section set is a live writer,
+  and one proving newcomer no longer carries a sample while
+  a co-sampled writer diverges. Number
   of nodes is not pinned to 2: ctdb retains dead generations
   in its known-nodes list, so a tombstoned switch reads
-  nodes:3 with Size:2 — the dead generation must stay
-  DISCONNECTED (a third OK line fails the proof) and out of
-  the live set. Dbid agreement alone was never sufficient —
+  nodes:3 with Size:2 — the extra line must carry no OK
+  (observed as a DISCONNECTED-flagged `pnn:` line in the
+  tombstone cell; whatever its flag text, an OK on it means
+  a resurrected generation is live and fails the proof) and
+  stay out of the live set. Dbid agreement alone was never
+  sufficient —
   identical smb.conf serves identical dbids unjoined — so
   unjoined/singleton and split samples fail the proof even
   when their dbids agree, as do cross-container bundles (a
