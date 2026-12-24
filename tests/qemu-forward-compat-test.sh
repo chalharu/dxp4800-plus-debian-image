@@ -490,7 +490,8 @@ qemu-system-x86_64 \
     -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
     -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd" \
     -drive "file=${RAW},format=raw,if=virtio" \
-    -drive "file=${TANKIMG},format=raw,if=virtio,serial=tankdisk" \
+    -drive "file=${TANKIMG},format=raw,if=none,id=tankdisk" \
+    -device "virtio-blk-pci,drive=tankdisk,serial=tankdisk" \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22,hostfwd=tcp:127.0.0.1:${SSHPORT2}-:2222" \
     -device virtio-net-pci,netdev=net0 \
     -nographic -serial "file:${SERIAL_LOG}" &
