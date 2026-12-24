@@ -225,7 +225,7 @@ bytes or the production cache bytes. Overclaiming either would be
 dishonest; the table below is the whole claim.
 
 | Claim | Proven by | Not covered (read back on the real machine) |
-|---|---|---|
+| --- | --- | --- |
 | Stale declaration + failed fetch ends degraded naming fetch, no quarantine, no bless | QEMU boot 1 + Rust stub tests + static gate | Real 15.6 fetch binary behavior (by construction: old code cannot be fixed) |
 | Fetch runs before converge at boot | Unit file (static) + journal order on QEMU boot 3 | — |
 | Boot-time pool import + always-mount | QEMU boots 2–3 + Rust fake-binary tests | Real disk/vdev timing (udev settle stays in the gate) |
@@ -257,7 +257,7 @@ these close the transport and cache-shape gaps above):
    (`findmnt` read-back, same as the gate check).
 5. Adoption (if held): `datasets-held.json` names every pre-existing
    dataset; the template digests match the persisted plan; after approval
-   + reboot, `datasets-approval.json` is consumed (absent) and
+   and reboot, `datasets-approval.json` is consumed (absent) and
    `datasets-held.json` reads `held: 0`.
 6. Rollback drill (optional but recommended): with a held boot, confirm
    `systemctl is-active dxp4800-autoreboot` is inactive and the machine
