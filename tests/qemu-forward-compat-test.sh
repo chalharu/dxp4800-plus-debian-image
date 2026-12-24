@@ -130,14 +130,19 @@ ssh_root() { # $* = remote command as root via the test-only sudo rule
     ssh_admin "sudo $*"
 }
 ssh_admin() {
+    # No 2>/dev/null here by decision: the remote command's own streams
+    # already flow through ssh's stdout to the caller's redirect, so
+    # anything on ssh's stderr is a TRANSPORT failure (reset, refused,
+    # timeout, panic) — always meaningful, never noise. Swallowing it
+    # once hid a dead guest behind an "empty but failed" step.
     ssh -i "${WORK}/admin" -p "${SSHPORT}" -o BatchMode=yes \
         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -o ConnectTimeout=10 "gitopsadmin@127.0.0.1" "$@" 2>/dev/null
+        -o ConnectTimeout=10 "gitopsadmin@127.0.0.1" "$@"
 }
 wait_ssh_admin() { # $1 = deadline seconds (plain login, no sudo)
     local start="${SECONDS}" out=""
     while true; do
-        out="$(ssh_admin "echo SSH_OK" || true)"
+        out="$(ssh_admin "echo SSH_OK" 2>/dev/null || true)"
         if [[ "${out}" == "SSH_OK" ]]; then echo "PASS: admin SSH up"; return 0; fi
         (( SECONDS - start >= $1 )) && { echo "FAIL: admin SSH never came up" >&2; return 1; }
         sleep "${POLL}"
@@ -545,6 +550,22 @@ if [[ -s /tmp/fwd-quar.log ]]; then
 fi
 echo "PASS: Phase A — stale declaration kept (not quarantined)"
 
+classify_guest_failure() {
+    # Best-effort triage for a silent guest step: is the machine alive,
+    # did it reboot (triage escaped), or is it dead (panic/hang)?
+    local now_id
+    now_id="$(ssh_root "cat /proc/sys/kernel/random/boot_id" 2>/dev/null || true)"
+    if [[ -z "${now_id}" ]]; then
+        echo "    (guest unreachable over SSH after the failure: transport dead — panic, hang, or mid-reboot)" >&2
+        return 0
+    fi
+    if [[ "${now_id}" != "${BOOT1_ID}" ]]; then
+        echo "    (guest alive but on a NEW boot id: the machine rebooted — triage escaped or autoreboot fired)" >&2
+        return 0
+    fi
+    echo "    (guest alive on the same boot; tail of dmesg:)" >&2
+    ssh_root "dmesg 2>/dev/null | tail -n 15" 2>&1 | sed 's/^/    /' >&2 || true
+}
 # ============ Phase B (transition: pool + adoption + new declaration) ========
 echo "==> Phase B: real pool, pre-existing datasets, new declaration, documented adoption"
 # Real ZFS pool on a sparse file vdev (real zfs/zpool, real import/export).
@@ -552,8 +573,12 @@ ssh_root "modprobe zfs && test -c /dev/zfs && echo ZFS_UP" > /tmp/fwd-zfs.log 2>
 grep -q ZFS_UP /tmp/fwd-zfs.log \
     || { echo "FAIL: Phase B — zfs module will not load in guest" >&2; exit 1; }
 echo "PASS: Phase B — ZFS up in guest"
-ssh_root "truncate -s 2G /persist/tank.img && zpool create tank /persist/tank.img && zfs set mountpoint=/mnt/tank tank && zpool list -H -o name" > /tmp/fwd-pool.log 2>&1 \
-    || { echo "FAIL: Phase B — cannot create pool tank in guest (guest said):" >&2; sed 's/^/    /' /tmp/fwd-pool.log >&2; exit 1; }
+ssh_root "truncate -s 2G /persist/tank.img && echo TRUNCATE_OK" > /tmp/fwd-pool.log 2>&1 \
+    || { echo "FAIL: Phase B — cannot allocate /persist/tank.img in guest (guest said):" >&2; sed 's/^/    /' /tmp/fwd-pool.log >&2; exit 1; }
+ssh_root "zpool create tank /persist/tank.img && echo CREATE_OK" >> /tmp/fwd-pool.log 2>&1 \
+    || { echo "FAIL: Phase B — zpool create tank failed in guest (guest said):" >&2; sed 's/^/    /' /tmp/fwd-pool.log >&2; classify_guest_failure; exit 1; }
+ssh_root "zfs set mountpoint=/mnt/tank tank && zpool list -H -o name" > /tmp/fwd-pool.log 2>&1 \
+    || { echo "FAIL: Phase B — cannot set tank mountpoint in guest (guest said):" >&2; sed 's/^/    /' /tmp/fwd-pool.log >&2; exit 1; }
 grep -qx tank /tmp/fwd-pool.log \
     || { echo "FAIL: Phase B — pool tank missing after create" >&2; exit 1; }
 echo "PASS: Phase B — pool tank created (real zpool)"
