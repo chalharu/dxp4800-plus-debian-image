@@ -693,13 +693,6 @@ DSEOF
 sudo sh -c 'set -e; mkdir -p /persist/user-persist/zfs; install -m 0644 /tmp/datasets-new.yaml /persist/user-persist/zfs/datasets.yaml; install -m 0600 /tmp/site-new.yaml /persist/user-persist/site.yaml; test -s /persist/user-persist/zfs/datasets.yaml; test -s /persist/user-persist/site.yaml; echo PLACED'" \
     || { echo "FAIL: Phase B — cannot place the new declaration" >&2; exit 1; }
 echo "PASS: Phase B — new declaration + datasets file placed (fetch stand-in)"
-# Re-fire converge like the boot would: a manual start (the path unit
-# fires on the same write and collapses into the same run; converge is
-# idempotent, so a second firing only re-affirms). Adoption must HOLD
-# loudly and persist the digest-bound plan (no silent adoption, no
-# success yet).
-ssh_root "systemctl start dxp4800-site-converge.service && echo REFIRED" \
-    || { echo "FAIL: Phase B — cannot re-fire converge after new declaration" >&2; exit 1; }
 dump_guest_converge_state() {
     # Decisive dump for a stuck converge: who holds converge.lock, when
     # the service last ran, whether this is even the same boot, and how
@@ -713,6 +706,13 @@ dump_guest_converge_state() {
     ssh_root "ls -la --time-style=full-iso /persist/dxp4800-converge/ 2>/dev/null | head -n 25" 2>&1 | sed 's/^/    /' >&2
     ssh_root "journalctl --no-pager -n 40 2>&1 | tail -n 40" 2>&1 | sed 's/^/    /' >&2
 }
+# Re-fire converge like the boot would: a manual start (the path unit
+# fires on the same write and collapses into the same run; converge is
+# idempotent, so a second firing only re-affirms). Adoption must HOLD
+# loudly and persist the digest-bound plan (no silent adoption, no
+# success yet).
+ssh_root "systemctl start dxp4800-site-converge.service && echo REFIRED" \
+    || { echo "WARN: Phase B — manual re-fire refused/failed (guest state:)" >&2; dump_guest_converge_state; }
 PLAN_BY=$((SECONDS + 300))
 while ! ssh_root "test -f /persist/dxp4800-converge/datasets-plan.json" 2>/dev/null; do
     (( SECONDS >= PLAN_BY )) && {
