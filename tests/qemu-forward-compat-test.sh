@@ -606,16 +606,23 @@ while ! ssh_root "test -f /persist/dxp4800-converge/datasets-plan.json" 2>/dev/n
 done
 echo "PASS: Phase B — digest-bound datasets plan persisted"
 ssh_root "cat /persist/dxp4800-converge/datasets-held.json" > /tmp/fwd-held.log 2>/dev/null || true
-grep -q tank/share /tmp/fwd-held.log && grep -q tank/timemachine /tmp/fwd-held.log \
-    || { echo "FAIL: Phase B — pre-existing datasets not held (adoption bypassed?)" >&2; exit 1; }
-echo "PASS: Phase B — pre-existing datasets held loud (adoption gate closed)"
+if grep -q tank/share /tmp/fwd-held.log && grep -q tank/timemachine /tmp/fwd-held.log; then
+    echo "PASS: Phase B — pre-existing datasets held loud (adoption gate closed)"
+else
+    echo "FAIL: Phase B — pre-existing datasets not held (adoption bypassed?)" >&2
+    exit 1
+fi
 # Documented batch adoption: generate the template, review it (assert the
 # double key), place it, export the pool so boot 2 must import it.
 ssh_root "/usr/libexec/dxp4800/site/dxp4800-site-converge --print-adoption-plan" > /tmp/fwd-template.json 2>/dev/null \
     || { echo "FAIL: Phase B — adoption template unavailable (fix not active?)" >&2; exit 1; }
-grep -q '"plan_digest"' /tmp/fwd-template.json && grep -q tank/share /tmp/fwd-template.json \
-    && grep -q tank/timemachine /tmp/fwd-template.json \
-    || { echo "FAIL: Phase B — adoption template does not batch every held dataset" >&2; exit 1; }
+if grep -q '"plan_digest"' /tmp/fwd-template.json && grep -q tank/share /tmp/fwd-template.json \
+    && grep -q tank/timemachine /tmp/fwd-template.json; then
+    :
+else
+    echo "FAIL: Phase B — adoption template does not batch every held dataset" >&2
+    exit 1
+fi
 grep -q approve_destructive /tmp/fwd-template.json \
     || { echo "FAIL: Phase B — adoption template lost the destructive double key" >&2; exit 1; }
 echo "PASS: Phase B — batch adoption template covers every held dataset with the double key"
@@ -668,7 +675,9 @@ echo "PASS: Boot 2 — no degraded marker (converge success)"
 # A NEW mutating success receipt beyond the pre-boot-2 baseline proves the
 # boot-time run converged (not a leftover from an earlier run).
 receipt_names > /tmp/fwd-receipts-boot2.log || true
-if ! grep -E '^converge-[0-9]{8}T[0-9]{6}Z-[0-9]+\.json$' /tmp/fwd-receipts-boot2.log | grep -vxFf /tmp/fwd-receipts-preboot2.log | grep -q .; then
+grep -E '^converge-[0-9]{8}T[0-9]{6}Z-[0-9]+\.json$' /tmp/fwd-receipts-boot2.log > /tmp/fwd-boot2-success.log || true
+grep -vxFf /tmp/fwd-receipts-preboot2.log /tmp/fwd-boot2-success.log > /tmp/fwd-boot2-new.log || true
+if ! grep -q . /tmp/fwd-boot2-new.log; then
     echo "FAIL: Boot 2 — no NEW success receipt from the boot-time run" >&2
     exit 1
 fi
