@@ -692,7 +692,12 @@ echo "PASS: Phase B — new declaration + datasets file placed (fetch stand-in)"
 # the digest-bound plan (no silent adoption, no success yet).
 PLAN_BY=$((SECONDS + 300))
 while ! ssh_root "test -f /persist/dxp4800-converge/datasets-plan.json" 2>/dev/null; do
-    (( SECONDS >= PLAN_BY )) && { echo "FAIL: Phase B — no datasets plan after new declaration" >&2; exit 1; }
+    (( SECONDS >= PLAN_BY )) && {
+        echo "FAIL: Phase B — no datasets plan after new declaration (guest converge state:)" >&2
+        ssh_root "systemctl is-active dxp4800-site-converge.path dxp4800-site-converge.service; systemctl show dxp4800-site-converge.service -p ActiveState,SubState,Result,ExecMainStatus" 2>&1 | sed 's/^/    /' >&2
+        ssh_root "ls -la --time-style=full-iso /persist/dxp4800-converge/ 2>/dev/null | head -n 20; journalctl -u dxp4800-site-converge.service --no-pager -n 25 2>/dev/null | tail -n 25" 2>&1 | sed 's/^/    /' >&2
+        exit 1
+    }
     sleep "${POLL}"
 done
 echo "PASS: Phase B — digest-bound datasets plan persisted"
