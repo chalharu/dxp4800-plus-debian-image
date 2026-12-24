@@ -696,15 +696,15 @@ echo "PASS: Phase B — new declaration + datasets file placed (fetch stand-in)"
 dump_guest_converge_state() {
     # Decisive dump for a stuck converge: who holds converge.lock, when
     # the service last ran, whether this is even the same boot, and how
-    # /persist is mounted. Journal output needs no -u filter games: the
-    # unit may have logged nothing if it never got past the lock.
-    ssh_root "cat /proc/sys/kernel/random/boot_id; echo BOOT-ID-ABOVE" 2>&1 | sed 's/^/    /' >&2
-    ssh_root "systemctl show dxp4800-site-converge.service -p ActiveState,SubState,Result,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp,ExecMainStartTimestamp" 2>&1 | sed 's/^/    /' >&2
-    ssh_root "ps aux | grep -E 'site-converge|zpool |zfs |systemctl' | grep -v grep || true" 2>&1 | sed 's/^/    /' >&2
-    ssh_root "sh -c 'for p in \$(pgrep -f dxp4800-site-converge); do echo \"pid=\$p wchan=\$(cat /proc/\$p/wchan 2>/dev/null)\"; ls -l /proc/\$p/fd 2>/dev/null | grep -i lock; done'" 2>&1 | sed 's/^/    /' >&2
-    ssh_root "findmnt -n -o SOURCE,TARGET,FSTYPE,OPTIONS /persist; stat -c '%i %h %y %n' /persist/dxp4800-converge /persist/dxp4800-converge/receipts 2>&1" 2>&1 | sed 's/^/    /' >&2
-    ssh_root "ls -la --time-style=full-iso /persist/dxp4800-converge/ 2>/dev/null | head -n 25" 2>&1 | sed 's/^/    /' >&2
-    ssh_root "journalctl --no-pager -n 40 2>&1 | tail -n 40" 2>&1 | sed 's/^/    /' >&2
+    # /persist is mounted. Every line is failure-proofed (|| true before
+    # the pipe): under set -e + pipefail an empty match once aborted the
+    # whole dump and hid the evidence that mattered.
+    ssh_root "cat /proc/sys/kernel/random/boot_id; echo BOOT-ID-ABOVE" 2>&1 || true | sed 's/^/    /' >&2
+    ssh_root "systemctl show dxp4800-site-converge.service -p ActiveState,SubState,Result,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp,ExecMainStartTimestamp,NRestarts" 2>&1 || true | sed 's/^/    /' >&2
+    ssh_root "ps -eo pid,stat,wchan,args | grep -E 'site-converge|zpool |zfs |systemctl|pgrep' | grep -v grep || true" 2>&1 || true | sed 's/^/    /' >&2
+    ssh_root "findmnt -n -o SOURCE,TARGET,FSTYPE,OPTIONS /persist || true; stat -c '%i %h %y %n' /persist/dxp4800-converge /persist/dxp4800-converge/receipts || true" 2>&1 || true | sed 's/^/    /' >&2
+    ssh_root "ls -la --time-style=full-iso /persist/ | head -n 15 || true; ls -la --time-style=full-iso /persist/dxp4800-converge/ | head -n 30 || true" 2>&1 || true | sed 's/^/    /' >&2
+    ssh_root "journalctl --no-pager -n 60 || true | tail -n 50" 2>&1 || true | sed 's/^/    /' >&2
 }
 # Re-fire converge like the boot would: a manual start (the path unit
 # fires on the same write and collapses into the same run; converge is
