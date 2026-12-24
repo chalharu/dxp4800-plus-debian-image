@@ -44,8 +44,14 @@ base_image:
   # converge warns while it is unset). Either mismatch aborts the deploy.
   release: v0.1.0-alpha.13
   # sha256: <64 lowercase hex>  # operator writes back post-release
-# Mandatory external dead-man heartbeat (RFC 5737/dummy UUID shape here):
-# site-converge pings <url>/0 on success and <url>/fail on failure.
+# External dead-man heartbeat (alpha.16.1): the live URL comes ONLY from a
+# sops envelope (key-equivalent secret, never plaintext). Point at the
+# envelope and put `HEALTHCHECKS_URL=<url>` inside it; site-converge pings
+# <url>/0 on success and <url>/fail on failure. Omit both keys to disable
+# the heartbeat. `healthchecks_url` plaintext is abolished: only the
+# all-zero placeholder below is accepted as a deprecated transitional
+# "unset", and any other plaintext value fails loudly.
+#healthchecks_ref: secrets/healthchecks.sops.yaml
 healthchecks_url: https://hc-ping.com/00000000-0000-0000-0000-000000000000
 # Base-image reboot policy: manual | maintenance-window | immediate.
 # manual/maintenance-window record a pending-reboot receipt and notify;

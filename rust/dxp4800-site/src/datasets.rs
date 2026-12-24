@@ -592,6 +592,96 @@ fn zpool_bin() -> String {
     }
 }
 
+/// Alpha.16.1: parse the `pool:` line from a datasets file (same line
+/// subset `site-services/zfs/datasets-apply` consumes).
+pub fn parse_pool_name(text: &str) -> Option<String> {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("pool:") {
+            let name = rest
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+/// Alpha.16.1: import the declared pool when it is not yet imported and
+/// mount all datasets afterwards. Import failure is loud (degraded
+/// termination with a named pool, never silent success); a missing pool
+/// binary is a hard error.
+pub fn ensure_pool_imported(pool: &str) -> Result<(), String> {
+    let zpool = zpool_bin();
+    let zfs = zfs_bin();
+    let (rc, stdout, stderr) = run_capture_checked(&zpool, &["list", "-H", "-o", "name"])?;
+    if rc != 0 {
+        return Err(format!(
+            "cannot list ZFS pools for import check (rc={rc}): {} (pool '{pool}' unverified; refusing blind converge)",
+            stderr.trim().chars().take(300).collect::<String>()
+        ));
+    }
+    if stdout.lines().any(|l| l.trim() == pool) {
+        return Ok(());
+    }
+    let (rc, _out, stderr) =
+        run_capture_checked(&zpool, &["import", "-o", "cachefile=none", pool])?;
+    if rc != 0 {
+        return Err(format!(
+            "cannot import ZFS pool '{pool}' (rc={rc}): {} (datasets-apply would fail with no such pool; import manually with `zpool import {pool}`)",
+            stderr.trim().chars().take(300).collect::<String>()
+        ));
+    }
+    // Mount-after-import: an imported-but-unmounted pool leaves every
+    // declared mountpoint a bare directory (the alpha.14 incident). A
+    // failed mount pass is loud, never a silent unmounted success.
+    let (rc, _out, stderr) = run_capture_checked(&zfs, &["mount", "-a"])?;
+    if rc != 0 {
+        return Err(format!(
+            "pool '{pool}' imported but `zfs mount -a` failed (rc={rc}): {} (mounts unverified; refusing blind converge)",
+            stderr.trim().chars().take(300).collect::<String>()
+        ));
+    }
+    Ok(())
+}
+
+/// Alpha.16.1: build a one-shot adoption approval template for every
+/// held adoption item in `plan` (batch adoption path). The digest-bound
+/// double key is preserved: destructive adoptions appear in BOTH `adopt`
+/// and `approve_destructive`; the operator reviews this file and places it
+/// at the approval path to consume it on the next converge.
+pub fn adoption_approval_template(plan: &Plan) -> Value {
+    let mut adopt: Vec<String> = Vec::new();
+    let mut destructive: Vec<String> = Vec::new();
+    for item in &plan.items {
+        if let Action::Hold(reason) = &item.action
+            && reason.contains("adoption requires an explicit operator action")
+        {
+            adopt.push(item.dataset.clone());
+            if item.destructive {
+                destructive.push(item.dataset.clone());
+            }
+        }
+    }
+    adopt.sort();
+    destructive.sort();
+    serde_json::json!({
+        "declaration_sha": plan.decl_sha,
+        "plan_digest": plan.digest,
+        "adopt": adopt,
+        "approve_destructive": destructive,
+    })
+}
+
 fn read_current(
     desired: &[Desired],
     zfs: &str,
@@ -884,6 +974,16 @@ pub fn converge_datasets(
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("datasets file unreadable: {e}"))?;
     let desired = parse_desired(&text)?;
+    // Alpha.16.1 item 2: an unimported pool must be imported (then mounted)
+    // here, before any plan/read, so an unattended boot reaches mounts and
+    // convergence. Import failure is loud degraded, never silent success.
+    if let Some(pool) = parse_pool_name(&text)
+        && let Err(e) = ensure_pool_imported(&pool)
+    {
+        crate::converge::err(&e);
+        crate::converge::note(receipt, &e);
+        return Ok(vec![e]);
+    }
     let zfs = zfs_bin();
     let (current, _pool_ok, _key_loaded) = read_current(&desired, &zfs)?;
     let approval_file = approval_path(&paths.state_dir);

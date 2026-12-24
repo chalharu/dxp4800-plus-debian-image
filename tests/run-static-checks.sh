@@ -4138,7 +4138,14 @@ else
     bad "lean-toolchain pin missing"
 fi
 check_grep .github/workflows/ci.yml 'ELAN_INIT_SHA256' "CI pins elan installer by SHA256"
-check_grep rust/dxp4800-site/src/schema.rs 'healthchecks_url: required non-empty' "healthchecks_url is mandatory in full validation"
+check_grep rust/dxp4800-site/src/schema.rs 'plaintext dead-man URL is forbidden' "plaintext healthchecks_url is rejected in full validation (sops ref owns the heartbeat)"
+check_grep rust/dxp4800-site/src/schema.rs 'HEALTHCHECKS_PLACEHOLDER' "deprecated all-zero placeholder stays bootable during migration"
+check_grep rust/dxp4800-site/src/schema.rs 'healthchecks_ref' "healthchecks_ref sops reference is a known top-level key"
+check_grep rust/dxp4800-site/src/generate.rs 'HEALTHCHECKS_URL=' "dead-man URL resolves from the sops envelope only"
+check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.service 'After=.*dxp4800-site-fetch.service' "boot-time converge runs after fetch (no stale-declaration downgrade window)"
+check_grep rust/dxp4800-site/src/datasets.rs 'ensure_pool_imported' "converge imports the declared pool before planning (unattended boot)"
+check_grep rust/dxp4800-site/src/bin/site_converge.rs 'print-adoption-plan' "batch adoption template CLI exists (double key preserved)"
+check_grep docs/alpha16.1.md 'approve_destructive' "adoption procedure documents the digest-bound double key"
 check_grep docs/alpha16.md 'NOT been measured yet' "docs honestly report CTDB mixed-version unmeasured boundary"
 
 

@@ -396,7 +396,7 @@ early boot populates `/run` from it, services read `/run` only):
 | `storage.mountpoints` | converger `mkdir -p` + slot skeleton |
 | `storage.*_ref` | host appliers, fail-closed when missing |
 | `base_image` | slot deploy on release change |
-| `healthchecks_url` | REQUIRED external dead-man heartbeat ping on each converge trigger |
+| `healthchecks_ref` | OPTIONAL sops-envelope dead-man heartbeat (`HEALTHCHECKS_URL=` inside `secrets/*.sops.yaml`; pinged on each converge trigger; omit both keys to disable) |
 | `reboot_policy` | pending-reboot receipt + notify |
 | `fetch` | fetch timer schedule + snapshot source |
 | `apps` | quadlets (service, from declaration + validated params), env files (job), image pulls |
