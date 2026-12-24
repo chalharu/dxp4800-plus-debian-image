@@ -691,8 +691,13 @@ sudo install -m 0600 /tmp/site-new.yaml /persist/user-persist/site.yaml
 echo PLACED" \
     || { echo "FAIL: Phase B — cannot place the new declaration" >&2; exit 1; }
 echo "PASS: Phase B — new declaration + datasets file placed (fetch stand-in)"
-# The path unit re-fires converge: adoption must HOLD loudly and persist
-# the digest-bound plan (no silent adoption, no success yet).
+# Re-fire converge like the boot would: a manual start (the path unit
+# fires on the same write and collapses into the same run; converge is
+# idempotent, so a second firing only re-affirms). Adoption must HOLD
+# loudly and persist the digest-bound plan (no silent adoption, no
+# success yet).
+ssh_root "systemctl start dxp4800-site-converge.service && echo REFIRED" \
+    || { echo "FAIL: Phase B — cannot re-fire converge after new declaration" >&2; exit 1; }
 dump_guest_converge_state() {
     # Decisive dump for a stuck converge: who holds converge.lock, when
     # the service last ran, whether this is even the same boot, and how
@@ -701,7 +706,7 @@ dump_guest_converge_state() {
     ssh_root "cat /proc/sys/kernel/random/boot_id; echo BOOT-ID-ABOVE" 2>&1 | sed 's/^/    /' >&2
     ssh_root "systemctl show dxp4800-site-converge.service -p ActiveState,SubState,Result,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp,ExecMainStartTimestamp" 2>&1 | sed 's/^/    /' >&2
     ssh_root "ps aux | grep -E 'site-converge|zpool |zfs |systemctl' | grep -v grep || true" 2>&1 | sed 's/^/    /' >&2
-    ssh_root "for p in \$(pgrep -f dxp4800-site-converge); do echo \"pid=\$p wchan=\$(cat /proc/\$p/wchan 2>/dev/null)\"; ls -l /proc/\$p/fd 2>/dev/null | grep -i lock; done" 2>&1 | sed 's/^/    /' >&2
+    ssh_root "sh -c 'for p in \$(pgrep -f dxp4800-site-converge); do echo \"pid=\$p wchan=\$(cat /proc/\$p/wchan 2>/dev/null)\"; ls -l /proc/\$p/fd 2>/dev/null | grep -i lock; done'" 2>&1 | sed 's/^/    /' >&2
     ssh_root "findmnt -n -o SOURCE,TARGET,FSTYPE,OPTIONS /persist; stat -c '%i %h %y %n' /persist/dxp4800-converge /persist/dxp4800-converge/receipts 2>&1" 2>&1 | sed 's/^/    /' >&2
     ssh_root "ls -la --time-style=full-iso /persist/dxp4800-converge/ 2>/dev/null | head -n 25" 2>&1 | sed 's/^/    /' >&2
     ssh_root "journalctl --no-pager -n 40 2>&1 | tail -n 40" 2>&1 | sed 's/^/    /' >&2
