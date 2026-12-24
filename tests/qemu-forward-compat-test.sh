@@ -851,8 +851,12 @@ scp -i "${WORK}/admin" -P "${SSHPORT}" -o StrictHostKeyChecking=no \
     "gitopsadmin@127.0.0.1:/tmp/adoption-template.json" >/dev/null 2>&1 \
     || { echo "FAIL: Boot 2 — cannot stage the reviewed approval" >&2; exit 1; }
 receipt_names > /tmp/fwd-receipts-preapproval.log || true
-ssh_root "install -m 0600 /tmp/adoption-template.json /persist/dxp4800-converge/datasets-approval.json && systemctl start dxp4800-site-converge.service && echo PLACED" \
-    || { echo "FAIL: Boot 2 — cannot place approval / re-run converge" >&2; exit 1; }
+# One ssh_root per privileged step: ssh_root elevates only the single
+# command it wraps, so a chained `&&` would de-elevate the rest.
+ssh_root "install -m 0600 /tmp/adoption-template.json /persist/dxp4800-converge/datasets-approval.json && echo PLACED" \
+    || { echo "FAIL: Boot 2 — cannot place approval" >&2; exit 1; }
+ssh_root "systemctl start dxp4800-site-converge.service" >/dev/null 2>&1 \
+    || { echo "FAIL: Boot 2 — cannot re-run converge after approval" >&2; exit 1; }
 APPROVE_BY=$((SECONDS + 300))
 while true; do
     receipt_names > /tmp/fwd-receipts-approve.log || true
