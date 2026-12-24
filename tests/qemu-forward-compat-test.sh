@@ -593,8 +593,12 @@ echo "PASS: Phase B — pool tank created (real zpool)"
 # slot root is read-only, so the /<pool>/... defaults cannot be made.
 # timemachine uses mountpoint=none (never mounted, still non-matching, so
 # the destructive path is preserved).
-ssh_root "zfs create -o mountpoint=/mnt/tank/share tank/share && zfs set mountpoint=/mnt/tank/share tank/share && zfs create -o mountpoint=none tank/timemachine && zfs list -H -o name" > /tmp/fwd-ds.log 2>&1 \
-    || { echo "FAIL: Phase B — cannot create pre-existing datasets (guest said):" >&2; sed 's/^/    /' /tmp/fwd-ds.log >&2; exit 1; }
+ssh_root "zfs create -o mountpoint=/mnt/tank/share tank/share && echo SHARE_OK" > /tmp/fwd-ds.log 2>&1 \
+    || { echo "FAIL: Phase B — cannot create tank/share (guest said):" >&2; sed 's/^/    /' /tmp/fwd-ds.log >&2; classify_guest_failure; exit 1; }
+ssh_root "zfs set mountpoint=/mnt/tank/share tank/share && echo SET_OK" >> /tmp/fwd-ds.log 2>&1 \
+    || { echo "FAIL: Phase B — cannot set tank/share mountpoint (guest said):" >&2; sed 's/^/    /' /tmp/fwd-ds.log >&2; classify_guest_failure; exit 1; }
+ssh_root "zfs create -o mountpoint=none tank/timemachine && zfs list -H -o name" > /tmp/fwd-ds.log 2>&1 \
+    || { echo "FAIL: Phase B — cannot create tank/timemachine (guest said):" >&2; sed 's/^/    /' /tmp/fwd-ds.log >&2; classify_guest_failure; exit 1; }
 if grep -qx tank/share /tmp/fwd-ds.log && grep -qx tank/timemachine /tmp/fwd-ds.log; then
     :
 else
