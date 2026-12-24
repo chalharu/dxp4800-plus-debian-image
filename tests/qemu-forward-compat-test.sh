@@ -526,14 +526,18 @@ grep -q . /tmp/fwd-fetch-receipts.log \
     || { echo "FAIL: Phase A — no receipt names the failed fetch (bare downgrade?)" >&2; exit 1; }
 echo "PASS: Phase A — degraded receipt names the failed fetch transport"
 # Success receipts match the bare mutating pattern only (invalid/failed/
-# paused/nochange carry their suffix); any bare success here is silent
-# success and fails the cell.
+# paused/nochange carry their suffix). The host converge legitimately
+# succeeded on the OLD declaration during setup (9a pattern), so only
+# receipts NEW beyond the host baseline count: any new bare success here
+# is silent success and fails the cell.
 receipt_names > /tmp/fwd-receipts-boot1.log || true
-if grep -E '^converge-[0-9]{8}T[0-9]{6}Z-[0-9]+\.json$' /tmp/fwd-receipts-boot1.log; then
-    echo "FAIL: Phase A — success receipt on a stale+fetch-failed boot (silent success)" >&2
+grep -E '^converge-[0-9]{8}T[0-9]{6}Z-[0-9]+\.json$' /tmp/fwd-receipts-boot1.log > /tmp/fwd-boot1-success.log || true
+grep -vxFf "${WORK}/receipts-host-baseline.log" /tmp/fwd-boot1-success.log > /tmp/fwd-boot1-new.log || true
+if grep -q . /tmp/fwd-boot1-new.log; then
+    echo "FAIL: Phase A — new success receipt on a stale+fetch-failed boot (silent success)" >&2
     exit 1
 fi
-echo "PASS: Phase A — no success receipt (loud degraded terminal, no silent success)"
+echo "PASS: Phase A — no new success receipt (loud degraded terminal, no silent success)"
 ssh_root "ls /persist/dxp4800-converge/quarantine-decl-*.json 2>/dev/null" > /tmp/fwd-quar.log 2>/dev/null || true
 if [[ -s /tmp/fwd-quar.log ]]; then
     echo "FAIL: Phase A — stale declaration was quarantined (victim punished)" >&2
@@ -735,7 +739,8 @@ ssh_root "systemctl start dxp4800-site-converge.service" >/dev/null 2>&1 \
 UMOUNT_BY=$((SECONDS + 300))
 while true; do
     receipt_names > /tmp/fwd-receipts-remount.log || true
-    if grep -vxFf /tmp/fwd-receipts-preunmount.log /tmp/fwd-receipts-remount.log | grep -q .; then break; fi
+    grep -vxFf /tmp/fwd-receipts-preunmount.log /tmp/fwd-receipts-remount.log > /tmp/fwd-remount-new.log || true
+    if grep -q . /tmp/fwd-remount-new.log; then break; fi
     (( SECONDS >= UMOUNT_BY )) && { echo "FAIL: Boot 2 — re-run converge produced no receipt" >&2; exit 1; }
     sleep "${POLL}"
 done
@@ -759,7 +764,8 @@ ssh_root "sudo install -m 0600 /tmp/adoption-template.json /persist/dxp4800-conv
 APPROVE_BY=$((SECONDS + 300))
 while true; do
     receipt_names > /tmp/fwd-receipts-approve.log || true
-    if grep -vxFf /tmp/fwd-receipts-preapproval.log /tmp/fwd-receipts-approve.log | grep -q .; then break; fi
+    grep -vxFf /tmp/fwd-receipts-preapproval.log /tmp/fwd-receipts-approve.log > /tmp/fwd-approve-new.log || true
+    if grep -q . /tmp/fwd-approve-new.log; then break; fi
     (( SECONDS >= APPROVE_BY )) && { echo "FAIL: Boot 2 — approval converge produced no receipt" >&2; exit 1; }
     sleep "${POLL}"
 done

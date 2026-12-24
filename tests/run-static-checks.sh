@@ -4216,7 +4216,7 @@ printf '#!/bin/sh\nexit 0\n' > "${FETCH_CELL}/fetch-ok"
 chmod +x "${FETCH_CELL}/fetch-fail" "${FETCH_CELL}/fetch-ok"
 touch "${FETCH_CELL}/rundir-file"
 FETCH_FAIL_OUT="$(DXP4800_RUN_DIR="${FETCH_CELL}/rundir-file" DXP4800_SITE_FETCH_BIN="${FETCH_CELL}/fetch-fail" builder/mkosi.skeleton/usr/libexec/dxp4800/site-fetch 2>&1)" && FETCH_FAIL_RC=0 || FETCH_FAIL_RC=$?
-if [[ "${FETCH_FAIL_RC}" -ne 0 ]] && grep -q "cannot be recorded" <<< "${FETCH_FAIL_OUT}"; then
+if [[ "${FETCH_FAIL_RC}" -ne 0 ]] && grep -q "cannot record the fetch outcome" <<< "${FETCH_FAIL_OUT}"; then
     ok "fetch wrapper fails loud when the failure marker cannot be written"
 else
     bad "fetch wrapper fails loud when the failure marker cannot be written (rc=${FETCH_FAIL_RC})"
