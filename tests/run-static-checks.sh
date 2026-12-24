@@ -36,7 +36,8 @@ if command -v shellcheck >/dev/null 2>&1; then
             tests/qemu-deployed-slot-test.sh tests/qemu-hostid-ab-test.sh \
             tests/qemu-rollback-test.sh tests/qemu-gitops-test.sh \
             tests/qemu-gitops-9c-test.sh tests/qemu-gitops-9a-test.sh \
-            tests/qemu-gitops-9b-test.sh tests/qemu-degraded-root-test.sh \
+            tests/qemu-gitops-9b-test.sh tests/qemu-forward-compat-test.sh \
+            tests/qemu-degraded-root-test.sh \
             tests/run-static-checks.sh \
             tests/provision-admin-test.sh tests/early-config-fixture.sh \
             tests/smart-collect-fixture.sh tests/gate-watch-fixture.sh \
@@ -4146,6 +4147,11 @@ check_grep builder/mkosi.skeleton/usr/lib/systemd/system/dxp4800-site-converge.s
 check_grep rust/dxp4800-site/src/datasets.rs 'ensure_pool_imported' "converge imports the declared pool before planning (unattended boot)"
 check_grep rust/dxp4800-site/src/bin/site_converge.rs 'print-adoption-plan' "batch adoption template CLI exists (double key preserved)"
 check_grep docs/alpha16.1.md 'approve_destructive' "adoption procedure documents the digest-bound double key"
+check_grep builder/mkosi.skeleton/usr/libexec/dxp4800/site-fetch 'site-fetch-failed' "fetch records its per-boot failure marker (no silent fetch failure)"
+check_grep rust/dxp4800-site/src/converge.rs 'stale_base_error' "stale declaration names the failed fetch (downgrade refusal kept)"
+check_grep rust/dxp4800-site/src/converge.rs 'not quarantined' "stale declaration is kept, not quarantined, after fetch failure"
+check_grep tests/qemu-forward-compat-test.sh 'ALL FORWARD-COMPAT SCENARIOS PASSED' "forward-compat QEMU cell exists (fetch terminal + transition + import + adoption)"
+check_grep .github/workflows/ci.yml 'qemu-forward-compat' "forward-compat QEMU cell is a required CI gate"
 check_grep docs/alpha16.md 'NOT been measured yet' "docs honestly report CTDB mixed-version unmeasured boundary"
 
 

@@ -1,4 +1,21 @@
 #!/usr/bin/env bash
 # Site snapshot fetch entry (GitOps pull side).
+#
+# Alpha.16.1 item 3 (fetch-failure terminal): record the per-boot outcome
+# where converge looks for it (/run is tmpfs, so the signal never survives
+# a reboot). A stale declaration after a failed fetch ends degraded naming
+# the transport (not a downgrade attack); a failed fetch with a current
+# declaration changes nothing. Never silent either way: the unit itself
+# fails loud on error.
 set -euo pipefail
-exec /usr/libexec/dxp4800/site/dxp4800-site-fetch
+MARKER_DIR="${DXP4800_RUN_DIR:-/run}/dxp4800"
+MARKER="${MARKER_DIR}/site-fetch-failed"
+rc=0
+/usr/libexec/dxp4800/site/dxp4800-site-fetch "$@" || rc=$?
+if [[ "${rc}" -eq 0 ]]; then
+    rm -f "${MARKER}" 2>/dev/null || true
+else
+    mkdir -p "${MARKER_DIR}" 2>/dev/null || true
+    printf 'rc=%s\n' "${rc}" > "${MARKER}" 2>/dev/null || true
+fi
+exit "${rc}"

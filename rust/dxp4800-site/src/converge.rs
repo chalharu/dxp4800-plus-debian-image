@@ -338,6 +338,33 @@ pub fn norm_release(value: Option<&str>) -> Option<String> {
     }
 }
 
+/// Alpha.16.1 item 3: per-boot fetch-failure signal. The `site-fetch`
+/// wrapper touches this file on failure and removes it on success; `/run`
+/// is tmpfs so the signal never survives a reboot.
+pub fn fetch_failed_marker(run_dir: &Path) -> PathBuf {
+    run_dir.join("dxp4800/site-fetch-failed")
+}
+
+/// Alpha.16.1 item 3: whether the boot-time fetch failed this boot.
+pub fn fetch_failed_this_boot(paths: &Paths) -> bool {
+    fetch_failed_marker(&paths.run_dir).is_file()
+}
+
+/// Alpha.16.1 item 3: stale-declaration refusal wording. A fetch failure
+/// names the transport (fix fetch and reboot) instead of reading as a
+/// downgrade attack; the refusal itself stands either way.
+pub fn stale_base_error(want_rel: &str, running_rel: &str, fetch_failed: bool) -> String {
+    if fetch_failed {
+        format!(
+            "base_image.release {want_rel} is older than the running release {running_rel} and the boot-time fetch failed (new declaration could not land; fix fetch transport/key and reboot — release downgrade still refused)"
+        )
+    } else {
+        format!(
+            "base_image.release {want_rel} is older than the running release {running_rel} (release downgrade rejected)"
+        )
+    }
+}
+
 pub fn notify_summary(paths: &Paths, subject: &str, body: &str) -> String {
     // Notification queue via notify-enqueue only (durable ack, dedup).
     // The legacy notify-send sender route is removed.
@@ -972,10 +999,17 @@ fn converge(
         _ => None,
     };
     let newer_base_schema = release_cmp == Some(std::cmp::Ordering::Greater);
+    // Alpha.16.1 item 3: a stale declaration on a new Base is usually a
+    // fetch failure (the boot-time fetch could not land the new
+    // declaration), not a downgrade attack. Name the fetch failure loudly
+    // so the operator fixes the transport instead of the release — the
+    // downgrade refusal itself stands either way.
+    let fetch_failed = fetch_failed_this_boot(paths);
     let downgrade_error = if release_cmp == Some(std::cmp::Ordering::Less) {
-        Some(format!(
-            "base_image.release {want_rel_schema} is older than the running release {} (release downgrade rejected)",
-            running_rel_schema.as_deref().unwrap_or("?")
+        Some(stale_base_error(
+            want_rel_schema,
+            running_rel_schema.as_deref().unwrap_or("?"),
+            fetch_failed,
         ))
     } else if want_rel_norm.is_some() && running_rel_schema.is_some() && release_cmp.is_none() {
         // Missing/incomparable comparison can never waive a downgrade.
@@ -986,6 +1020,11 @@ fn converge(
     } else {
         None
     };
+    if fetch_failed {
+        let n = "boot-time fetch failed this boot (see dxp4800-site-fetch.service logs); fetch timer retries hourly, next converge re-evaluates";
+        log(n);
+        note(receipt, n);
+    }
     let probe_store = crate::app_contract::ContractStore::forward_probe();
     let (probe_schema, probe_app) = crate::schema::validate_for_converge_diags(&data, &probe_store);
     let probe_diags: Vec<&crate::schema::Diag> =
@@ -1152,13 +1191,24 @@ fn converge(
         );
         // Quarantine this declaration generation so fetch never re-stages
         // the same rejected snapshot until the declaration changes.
-        if !raw_sha_for_quarantine.is_empty() {
+        // Skipped for a stale declaration after a fetch failure: the
+        // declaration is not invalid, the new one simply could not land
+        // (quarantining it would punish the victim, not the cause).
+        let stale_fetch_failure = fetch_failed
+            && schema_errors
+                .iter()
+                .any(|e| e.contains("boot-time fetch failed"));
+        if !raw_sha_for_quarantine.is_empty() && !stale_fetch_failure {
             quarantine_declaration(
                 paths,
                 &raw_sha_for_quarantine,
                 &schema_errors.join("; "),
                 stamp,
             );
+        } else if stale_fetch_failure {
+            let n = "stale declaration kept (not quarantined): boot-time fetch failed, retry after fixing fetch";
+            log(n);
+            note(receipt, n);
         }
         receipt.insert(
             "notify".to_string(),

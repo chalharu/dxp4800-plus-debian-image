@@ -154,6 +154,37 @@ fn deadman_resolves_from_sops_ref_and_rejects_plaintext() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// --- Item 3 (fetch failure): stale refusal names the transport ---
+
+#[test]
+fn stale_base_error_names_fetch_failure() {
+    let with_fetch =
+        dxp4800_site::converge::stale_base_error("v0.1.0-alpha.15", "v0.1.0-alpha.16", true);
+    assert!(
+        with_fetch.contains("boot-time fetch failed"),
+        "must name the failed fetch, got {with_fetch}"
+    );
+    assert!(
+        with_fetch.contains("downgrade still refused"),
+        "must keep the refusal, got {with_fetch}"
+    );
+    let without_fetch =
+        dxp4800_site::converge::stale_base_error("v0.1.0-alpha.15", "v0.1.0-alpha.16", false);
+    assert!(
+        without_fetch.contains("downgrade rejected") && !without_fetch.contains("fetch failed"),
+        "clean stale state keeps the classic refusal, got {without_fetch}"
+    );
+}
+
+#[test]
+fn fetch_failed_marker_path_lives_under_run_dir() {
+    let marker = dxp4800_site::converge::fetch_failed_marker(std::path::Path::new("/run"));
+    assert_eq!(
+        marker,
+        std::path::PathBuf::from("/run/dxp4800/site-fetch-failed")
+    );
+}
+
 // --- Item 2 (pool import): unattended import + mount, loud failure ---
 
 fn write_fake_zpool(dir: &std::path::Path, listed: &str, import_rc: i32) -> PathBuf {

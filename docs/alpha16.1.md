@@ -1,40 +1,53 @@
-# Alpha.16.1 — field-acceptance fixes (2026-12-24)
+# Alpha.16.1 — field-acceptance fixes (2026-12-24, second round)
 
 Scope: the four field failures from the 2026-12-24 real-machine acceptance
 (alpha.16 + private PR #49, fallback to alpha.15.6). Downgrade rejection is
-kept; each item gains an explicit transition path. Out-of-scope follow-ups
-(NAS-19/20/8, 9b split, dispatch narrowing) are deferred to the next release
-unless the operator decides otherwise before merge.
+kept; each item gains an explicit transition path. Out of scope for this PR:
+NAS-19, NAS-8, the 9b split, and dispatch narrowing (next release). NAS-20
+is presented as go/no-go material in the PR body only — no code included.
 
 ## 1. Declaration forward compatibility (HIGH)
 
-Problem: the old fetch rejected a new declaration on an unknown key
-(`healthchecks_url`), and a new Base booting on the old declaration hit the
-release-downgrade refusal. A simultaneous merge never transitioned.
+Problem: the old 15.6 fetch rejects a new declaration on an unknown key
+(`healthchecks_url`, confirmed on the real machine), and a new Base booting
+on the old declaration hits the release-downgrade refusal. A simultaneous
+merge never transitions — and the old Base cannot be fixed retroactively.
 
-Fix (design, not a waiver):
+Fix (design, not a waiver): the transition is new-Base-first, not
+old-slot-first.
 
-- Fetch keeps the bootstrap subset rule (`schema_version`/`base_image`/`fetch`)
-  and preserves unknown keys verbatim; a real plaintext `healthchecks_url`
-  is now a bootstrap error, the placeholder warns, and `healthchecks_ref`
-  stages forward (see §4).
-- Converge keeps the release-downgrade refusal, but the boot-time ordering
-  is now explicit: `dxp4800-site-converge.service` runs
-  `After=dxp4800-site-fetch.service` (and `Wants=` it), so a new Base first
-  observes the fetched new declaration instead of racing the stale cache.
-  The steady-state path unit still re-fires on later writes.
-- One-time 15.6 -> 16.1 jump stays manual (the 15.6 units lack the ordering
-  and the bootstrap rule): on the old slot run `site-fetch`, then
-  `site-converge` (forward-base-only stages the new Base), deploy the new
-  slot, reboot. Afterwards transitions are unattended.
+1. On the running old slot, deploy the new 16.1 tarball to the inactive
+   slot (`update.sh --slot auto`, tarball + SHA256SUMS only — the deploy
+   needs no new declaration). Do NOT fetch on the old slot: its fetch
+   predates the bootstrap rule and rejects the new declaration. The old
+   procedure text describing an old-slot fetch has been removed.
+2. Reboot. The new Base boots on the OLD cached declaration.
+3. The new Base's boot-time fetch (16.1 code, runs BEFORE converge via
+   `After=`/`Wants=` on `dxp4800-site-converge.service`) stages the new
+   declaration: fetch keeps the bootstrap-subset rule
+   (`schema_version`/`base_image`/`fetch`) and preserves unknown keys
+   verbatim; a real plaintext `healthchecks_url` is a bootstrap error,
+   the placeholder warns, and `healthchecks_ref` stages forward.
+4. The boot-time converge then validates the NEW declaration (release
+   matches running) and converges: pool import, adoption (loud hold with
+   a digest-bound plan when approval is missing), success. The gate blesses.
+5. Adoption case: if datasets are held, generate the template
+   (`dxp4800-site-converge --print-adoption-plan`), review it, place the
+   approval, reboot once more — the plan digest is bound to the new code,
+   so it can only be produced on the new Base (two reboots total, both
+   unattended apart from the review).
 
-Acceptance: old-declaration cache + new-Base boot reaches the new
-declaration with no manual step (QEMU cell below; Rust:
-`bootstrap_stages_healthchecks_ref_and_rejects_plaintext`).
+Fallback safety: if the boot-time fetch FAILS (network/key/repo), converge
+still runs on the stale declaration and ends degraded NAMING the fetch
+failure (item 3) instead of reading as a downgrade attack; the gate refuses
+to bless a counted boot, which falls back to the old slot. No manual window
+is needed — fix fetch (or pick the old slot) and reboot.
 
-QEMU cell: place the old `site.yaml` in user-persist, boot the new image,
-let the boot-time fetch update the declaration, assert converge receipt
-`success` on the new declaration with no operator login.
+Acceptance: the `qemu-forward-compat` cell (old cache + new Base, two
+boots) reaches the new declaration with no manual step. The fetch transport
+itself (tarball landing bytes) is covered by Rust stub-server tests; the
+fetch-before-converge ordering is enforced by the unit file (static check)
+and proven live by journal order on boot 2 of the cell.
 
 ## 2. Boot-time pool import (HIGH)
 
@@ -48,9 +61,9 @@ live. Import or mount failure ends loud degraded (named pool, manual
 `zpool import <pool>` pointer), never silent success. The boot gate keeps
 its independent dataset/mountpoint verification.
 
-Acceptance: boot cell starting with the pool exported reaches
-import -> mount -> convergence unattended; a broken pool ends degraded with
-the pool named (Rust: `unimported_pool_is_imported_and_mounted`,
+Acceptance: the `qemu-forward-compat` cell boots with the pool exported and
+reaches imported-mounted-converged unattended; a broken pool ends degraded
+with the pool named (Rust: `unimported_pool_is_imported_and_mounted`,
 `import_failure_is_loud_and_names_the_pool`).
 
 ## 3. Existing-dataset adoption (HIGH)
@@ -63,8 +76,8 @@ Fix (procedure + batch path, double key kept):
 1. Run converge once; it persists `datasets-plan.json` (digest-bound) and
    holds adoption items loudly.
 2. Generate the batch template (reviews every held adoption at once):
-   `dxp4800-site-converge --print-adoption-plan` (reads the last plan,
-   emits `declaration_sha`, `plan_digest`, `adopt=[...]`,
+   `dxp4800-site-converge --print-adoption-plan` (reads the last persisted
+   plan, emits `declaration_sha`, `plan_digest`, `adopt=[...]`,
    `approve_destructive=[...]` for destructive adoptions).
 3. Review the template (each dataset, its target changes, GUID), place it at
    the approval path (`<state-dir>/datasets-approval.json`), run converge
@@ -74,7 +87,8 @@ Fix (procedure + batch path, double key kept):
 
 Acceptance: provenance-less datasets converge to success after the
 documented steps with no per-dataset hand edits (Rust:
-`adoption_template_batches_all_held_adoptions_with_double_key`).
+`adoption_template_batches_all_held_adoptions_with_double_key`; QEMU cell
+Phase B proves the full loop with real zfs/zpool).
 
 ## 4. Healthchecks via sops (MEDIUM)
 
@@ -103,3 +117,25 @@ Operator migration: create `secrets/healthchecks.sops.yaml` with
 `HEALTHCHECKS_URL=<real-url>`, set `healthchecks_ref`, delete the
 `healthchecks_url` line (or keep the placeholder only until the envelope
 lands), converge, verify the ping.
+
+## 5. Fetch-failure terminal (second round, MEDIUM)
+
+Design (closed, no silent success):
+
+- The `site-fetch` entry records its per-boot outcome at
+  `/run/dxp4800/site-fetch-failed` (removed on success; `/run` is tmpfs so
+  the signal never survives a reboot).
+- Converge on a stale (older-than-running) declaration after a failed fetch
+  ends degraded naming the transport (`boot-time fetch failed … fix fetch
+  transport/key and reboot — release downgrade still refused`) and does NOT
+  quarantine the victim declaration (it is stale, not invalid).
+- Converge on a stale declaration after a SUCCESSFUL fetch keeps the
+  classic downgrade refusal (the operator has not published the new
+  declaration yet) and quarantines as before.
+- Retry is the fetch timer (hourly) plus the next converge trigger; a
+  counted boot that cannot heal falls back instead of retry-looping inside
+  the boot.
+
+Acceptance: Rust `stale_declaration_after_fetch_failure_names_fetch_and_skips_quarantine`
+plus QEMU cell Phase A (failed fetch + stale declaration → degraded receipt
+naming fetch, no success receipt, no quarantine, gate FAIL, no bless).

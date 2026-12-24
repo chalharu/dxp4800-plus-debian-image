@@ -1,0 +1,686 @@
+#!/usr/bin/env bash
+# QEMU acceptance cell for the alpha.16.1 declaration transition
+# (second-round items 1-3).
+#
+# Proves, with no operator in the loop:
+#   A. fetch-failure terminal: a new Base booting on a stale declaration
+#      while fetch fails ends degraded NAMING the fetch failure (not a
+#      silent success, not a bare downgrade), writes no quarantine for the
+#      stale declaration, and does not bless the slot.
+#   B. transition + pool import + adoption + convergence: after the new
+#      declaration lands (standing in for the fetch transport, which is
+#      proven separately by stub-server Rust tests) and the documented
+#      adoption approval is placed, a reboot reaches import -> adoption ->
+#      success -> boot-gate OK with no manual step.
+#
+# Honest test-design boundaries (not hidden):
+# - The fetch TRANSPORT (GitHub tarball landing the new declaration) is
+#   offline in QEMU (no credentials); the script places the new
+#   declaration via SSH exactly as a landed fetch would. Fetch parsing,
+#   bootstrap staging, and quarantine rules are proven by Rust stub-server
+#   tests; the fetch-BEFORE-converge boot ordering is enforced by the unit
+#   file (static check) and proven live here by journal order on boot 2.
+# - ZFS datasets are introduced in-guest (the OLD declaration carries no
+#   datasets_ref, so the pre-boot host converge stays identical to the
+#   proven 9a shape). Every dataset operation in the guest is real zfs/zpool.
+# - AUTO_REBOOT=0 holds the degraded boot-1 for inspection instead of
+#   burning counted tries; fallback-on-failure itself stays covered by 9b.
+#
+# Fails before the fix (each phase has an independent fail-before signal):
+# - Phase A: old converge names only the downgrade (no fetch wording) and
+#   quarantines the stale declaration.
+# - Phase B: old binary has no --print-adoption-plan; old converge never
+#   imports the pool (datasets fail "no such pool", no success).
+#
+# Usage: qemu-forward-compat-test.sh --tar out/dxp4800-host_*.tar.gz
+#        [--sha256 <file|hex>] [--timeout 1500] [--ssh-port 2223]
+#
+set -euo pipefail
+
+MARKER="DXP4800_BOOT_COMPLETE_OK"
+FAIL_MARKER="DXP4800_BOOT_COMPLETE_FAIL"
+EARLY_APPLIED="dxp4800-early-config: applied generation"
+POLL=5
+
+TAR=""; SHA256=""; TIMEOUT=1500; SSHPORT=2223
+SSHPORT2=2224  # guest debug sshd (test-gitops-debug.sh backgrounds sshd -d)
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --tar) TAR="${2:?}"; shift 2 ;;
+        --sha256) SHA256="${2:?}"; shift 2 ;;
+        --timeout) TIMEOUT="${2:?}"; shift 2 ;;
+        --ssh-port) SSHPORT="${2:?}"; shift 2 ;;
+        -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+        *) echo "error: unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+[[ -n "${TAR}" && -f "${TAR}" ]] || { echo "error: --tar <slot tarball> is required" >&2; exit 1; }
+command -v qemu-system-x86_64 >/dev/null || { echo "error: qemu-system-x86_64 missing" >&2; exit 1; }
+command -v sfdisk >/dev/null || { echo "error: sfdisk missing" >&2; exit 1; }
+command -v mkfs.btrfs >/dev/null || { echo "error: mkfs.btrfs missing" >&2; exit 1; }
+command -v ssh scp ssh-keygen >/dev/null || { echo "error: openssh-client missing" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "error: python3 missing" >&2; exit 1; }
+
+if [[ ":${PATH}:" != *":/usr/sbin:"* ]]; then
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}"
+    export PATH
+fi
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+SUDO=()
+if [[ "$(id -u)" -ne 0 ]]; then
+    command -v sudo >/dev/null || { echo "error: need root for loop devices (or sudo)" >&2; exit 1; }
+    SUDO=(sudo)
+fi
+
+wait_for_part() {
+    local _
+    for _ in $(seq 1 30); do [[ -b "$1" ]] && return 0; sleep 1; done
+    echo "error: partition device $1 never appeared" >&2; return 1
+}
+
+WORK="$(mktemp -d)" || { echo "FAIL: cannot create work dir (mktemp)" >&2; exit 1; }
+[[ -n "${WORK}" && -d "${WORK}" ]] || { echo "FAIL: work dir missing after mktemp" >&2; exit 1; }
+SERIAL_LOG="${WORK}/serial.log"
+RAW="${WORK}/fwd.raw"
+ESPDIR="${WORK}/esp"
+echo "work dir: ${WORK}"
+
+cleanup() {
+    "${SUDO[@]}" umount "${WORK}/mnt" 2>/dev/null || true
+    "${SUDO[@]}" umount "${WORK}/mnt9" 2>/dev/null || true
+    "${SUDO[@]}" umount "${WORK}/esp-mnt" 2>/dev/null || true
+    if [[ -n "${LOOP:-}" ]]; then "${SUDO[@]}" losetup -d "${LOOP}" 2>/dev/null || true; fi
+    kill "${QEMU_PID:-}" 2>/dev/null || true
+    wait "${QEMU_PID:-}" 2>/dev/null || true
+    "${SUDO[@]}" rm -rf "${WORK}" 2>/dev/null || rm -rf "${WORK}" || true
+}
+save_artifact() {
+    if [[ -n "${QEMU_ARTIFACT_DIR:-}" ]]; then
+        mkdir -p "${QEMU_ARTIFACT_DIR}"
+        for f in "${WORK}"/serial*.log; do
+            [[ -f "${f}" ]] && cp "${f}" "${QEMU_ARTIFACT_DIR}/"
+        done
+    fi
+}
+trap 'save_artifact; cleanup' EXIT
+
+ssh_root() { # $* = remote command as root via the test-only sudo rule
+    ssh_admin "sudo $*"
+}
+ssh_admin() {
+    ssh -i "${WORK}/admin" -p "${SSHPORT}" -o BatchMode=yes \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o ConnectTimeout=10 "gitopsadmin@127.0.0.1" "$@" 2>/dev/null
+}
+wait_ssh_admin() { # $1 = deadline seconds (plain login, no sudo)
+    local start="${SECONDS}" out=""
+    while true; do
+        out="$(ssh_admin "echo SSH_OK" || true)"
+        if [[ "${out}" == "SSH_OK" ]]; then echo "PASS: admin SSH up"; return 0; fi
+        (( SECONDS - start >= $1 )) && { echo "FAIL: admin SSH never came up" >&2; return 1; }
+        sleep "${POLL}"
+    done
+}
+wait_boot_count() { # $1 = expected BOOT_COMPLETE_OK count, $2 = deadline
+    local start="${SECONDS}" n=0
+    while true; do
+        n="$(grep -cF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
+        [[ "${n}" -ge "$1" ]] && { echo "PASS: boot OK count ${n} (want >= $1)"; return 0; }
+        kill -0 "${QEMU_PID}" 2>/dev/null || { echo "FAIL: qemu died waiting for boot OK" >&2; return 1; }
+        (( SECONDS - start >= $2 )) && { echo "FAIL: boot OK never reached $1" >&2; return 1; }
+        sleep "${POLL}"
+    done
+}
+wait_fail_count() { # $1 = expected FAIL count, $2 = deadline
+    local start="${SECONDS}" n=0
+    while true; do
+        n="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
+        [[ "${n}" -ge "$1" ]] && { echo "PASS: boot FAIL count ${n} (want >= $1)"; return 0; }
+        kill -0 "${QEMU_PID}" 2>/dev/null || { echo "FAIL: qemu died waiting for boot FAIL" >&2; return 1; }
+        (( SECONDS - start >= $2 )) && { echo "FAIL: boot FAIL never reached $1" >&2; return 1; }
+        sleep "${POLL}"
+    done
+}
+receipt_names() { # current receipt basenames, sorted (guest-side sh; no python3 on guest)
+    ssh_root "sh -c 'for f in /persist/dxp4800-converge/receipts/*.json; do [ -f \"\$f\" ] || continue; printf \"%s\\n\" \"\${f##*/}\"; done; true'" 2>/dev/null | sort || true
+}
+
+# --- keypairs (admin only; root stays locked, like production) -----------
+ssh-keygen -t ed25519 -N "" -f "${WORK}/admin" -q
+ssh-keygen -lf "${WORK}/admin.pub" || true
+
+# --- baked version (site release must match it, modulo the v prefix) --------
+BAKED=""
+for entry in etc/dxp4800-version ./etc/dxp4800-version; do
+    TAR_LIST="$(tar -tf "${TAR}" 2>/dev/null || true)"
+    if grep -qxF "${entry}" <<< "${TAR_LIST}"; then
+        BAKED="$(tar -xOf "${TAR}" "${entry}" 2>/dev/null | grep -E '^IMAGE_VERSION=' | cut -d= -f2 | tr -d '\r\n')"
+        [[ -n "${BAKED}" ]] && break
+    fi
+done
+if [[ -z "${BAKED}" ]]; then
+    for entry in etc/os-release ./etc/os-release; do
+        if grep -qxF "${entry}" <<< "${TAR_LIST}"; then
+            BAKED="$(tar -xOf "${TAR}" "${entry}" 2>/dev/null | grep -E '^VERSION_ID=' | cut -d= -f2 | tr -d '"\r\n' | sed 's/\.g.*//')"
+            [[ -n "${BAKED}" ]] && break
+        fi
+    done
+fi
+[[ -n "${BAKED}" ]] || { echo "FAIL: cannot determine baked version from ${TAR}" >&2; exit 1; }
+NEW_RELEASE="v${BAKED#v}"
+# OLD declaration: a stale-but-valid generation the new Base must refuse
+# with a fetch-naming degraded terminal (Phase A) and then converge past
+# once the new declaration lands (Phase B). Must sort older than BAKED.
+OLD_RELEASE="v0.1.0-alpha.15"
+if [[ "$(printf '%s\n%s\n' "${OLD_RELEASE}" "${NEW_RELEASE}" | sort -V | head -n 1)" != "${OLD_RELEASE}" ]] \
+    || [[ "${OLD_RELEASE}" == "${NEW_RELEASE}" ]]; then
+    echo "FAIL: test premise broken: OLD_RELEASE=${OLD_RELEASE} is not older than baked ${NEW_RELEASE}" >&2
+    exit 1
+fi
+echo "baked version: ${BAKED} -> new site release ${NEW_RELEASE}, old site release ${OLD_RELEASE}"
+
+# --- 1. partition the disk ---------------------------------------------------
+truncate -s 6G "${RAW}"
+sfdisk "${RAW}" >/dev/null <<'EOF'
+label: gpt
+size=512M, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=ESP
+type=linux, name=root
+EOF
+LOOP="$("${SUDO[@]}" losetup --show -fP "${RAW}")" || { echo "FAIL: losetup failed for ${RAW}" >&2; exit 1; }
+[[ -n "${LOOP}" ]] || { echo "FAIL: losetup returned empty device for ${RAW}" >&2; exit 1; }
+echo "loop device: ${LOOP}"
+wait_for_part "${LOOP}p1"
+wait_for_part "${LOOP}p2"
+P1="${LOOP}p1"; P2="${LOOP}p2"
+
+"${SUDO[@]}" mkfs.btrfs -f -L dxp4800-root "${P2}" >/dev/null
+"${SUDO[@]}" mkdir -p "${WORK}/mnt" || { echo "FAIL: cannot mkdir ${WORK}/mnt" >&2; exit 1; }
+"${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
+"${SUDO[@]}" btrfs subvolume create "${WORK}/mnt/@persist" >/dev/null
+"${SUDO[@]}" umount "${WORK}/mnt"
+
+# --- 2. pristine slot deploy (the slot carries NO site config) ---------------
+printf 'TIMEZONE="Asia/Tokyo"\nPOOLS="tank"\nMOUNTPOINT_DIRS="/mnt/tank"\n' > "${WORK}/site-deploy.conf"
+mkdir -p "${ESPDIR}/EFI"
+SHA_ARGS=()
+if [[ -n "${SHA256}" ]]; then SHA_ARGS=(--sha256 "${SHA256}"); fi
+"${SUDO[@]}" "${REPO_ROOT}/updater/update.sh" --slot a --image "${TAR}" \
+    "${SHA_ARGS[@]}" --root-dev "${P2}" --esp "${ESPDIR}" --tries 3 \
+    --config "${WORK}/site-deploy.conf" \
+    --yes
+
+BOOTX64_SRC="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
+[[ -f "${BOOTX64_SRC}" ]] || { echo "error: ${BOOTX64_SRC} missing (install package 'systemd-boot-efi')" >&2; exit 1; }
+"${SUDO[@]}" mkdir -p "${ESPDIR}/EFI/systemd" "${ESPDIR}/EFI/BOOT"
+"${SUDO[@]}" cp "${BOOTX64_SRC}" "${ESPDIR}/EFI/systemd/systemd-bootx64.efi"
+"${SUDO[@]}" cp "${BOOTX64_SRC}" "${ESPDIR}/EFI/BOOT/BOOTX64.EFI"
+
+# --- 3. test-only intrusions (writable copy; never shipped) ------------------
+"${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
+"${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro false
+FSTAB="${WORK}/mnt/@slot-a/etc/fstab"
+"${SUDO[@]}" sed -i 's/x-systemd\.device-timeout=10/x-systemd.device-timeout=90/' "${FSTAB}"
+printf 'gitopsadmin:!:20000:0:99999:7:::\n' \
+    | "${SUDO[@]}" tee -a "${WORK}/mnt/@slot-a/etc/shadow" >/dev/null
+# Hold the degraded boot-1 for inspection instead of burning counted tries
+# (fallback-on-failure itself stays covered by 9b; AUTO_REBOOT=0 is a
+# documented gate knob, not a harness cheat).
+"${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/etc/dxp4800"
+printf 'AUTO_REBOOT=0\n' \
+    | "${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/dxp4800/boot-gate.conf" >/dev/null
+# Test-only introspection probe (writable copy; never shipped).
+"${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/usr/local/sbin"
+"${SUDO[@]}" tee "${WORK}/mnt/@slot-a/usr/local/sbin/test-gitops-debug.sh" >/dev/null <<'SCRIPT'
+#!/usr/bin/env bash
+{
+echo "TEST-GITOPS-DEBUG: --- ip addr:"
+ip -brief addr 2>&1 || true
+echo "TEST-GITOPS-DEBUG: --- units:"
+systemctl is-active sshd.service systemd-networkd.service dxp4800-early-config.service 2>&1 || true
+echo "TEST-GITOPS-DEBUG: --- generation:"
+readlink /persist/system-persist/current 2>&1 || echo "(no current generation)"
+} > /dev/console 2>&1 || true
+/usr/sbin/sshd -d -p 2222 -E /dev/console >/dev/null 2>&1 &
+SCRIPT
+"${SUDO[@]}" chmod +x "${WORK}/mnt/@slot-a/usr/local/sbin/test-gitops-debug.sh"
+"${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/systemd/system/test-gitops-debug.service" >/dev/null <<'UNIT'
+[Unit]
+Description=Test-only GitOps state probe (serial triage, never shipped)
+After=multi-user.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/test-gitops-debug.sh
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+UNIT
+"${SUDO[@]}" mkdir -p "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants"
+"${SUDO[@]}" ln -sf ../test-gitops-debug.service \
+    "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants/test-gitops-debug.service"
+# Test-only sops bind (alpha.14: boot-time converge needs the decrypt
+# contract from the first boot). The notify envelope decrypt contract is
+# production code; only the key material is a fixture.
+"${SUDO[@]}" tee "${WORK}/mnt/@slot-a/etc/systemd/system/test-stub-bind.service" >/dev/null <<'UNIT'
+[Unit]
+Description=Test-only stub binds for boot-time converge (never shipped)
+DefaultDependencies=no
+After=persist.mount
+Before=dxp4800-early-config.service dxp4800-site-converge.service
+[Service]
+Type=oneshot
+ExecStart=/bin/mount --bind /persist/test-stubs/sops /usr/bin/sops
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+UNIT
+"${SUDO[@]}" ln -sf ../test-stub-bind.service \
+    "${WORK}/mnt/@slot-a/etc/systemd/system/multi-user.target.wants/test-stub-bind.service"
+"${SUDO[@]}" btrfs property set -ts "${WORK}/mnt/@slot-a" ro true
+"${SUDO[@]}" umount "${WORK}/mnt"
+
+# --- 4. seed user-persist (OLD declaration: stale, no datasets_ref) ----------
+"${SUDO[@]}" mount "${P2}" "${WORK}/mnt"
+PPERSIST="${WORK}/mnt/@persist"
+"${SUDO[@]}" mkdir -p "${PPERSIST}/user-persist/secrets" "${PPERSIST}/deploy/tools/bin"
+"${SUDO[@]}" tee "${PPERSIST}/user-persist/site.yaml" >/dev/null <<YAMLEOF
+schema_version: 1
+pause: false
+system:
+  hostname: qemu-fwd1
+  timezone: Asia/Tokyo
+  admin:
+    user: gitopsadmin
+    ssh_key_ref: admin.pub
+  network:
+    interfaces:
+      en*:
+        dhcp: true
+  zfs_arc_max: 8589934592
+  zram_size_mb: 4096
+storage:
+  pools: [tank]
+  mountpoints: [/mnt/tank]
+base_image:
+  release: ${OLD_RELEASE}
+reboot_policy: manual
+fetch:
+  repo: example/dxp4800-plus-homelab
+  ref: main
+  on_calendar: hourly
+  installation_id: 42
+apps: []
+maintenance:
+  disk:
+    on_calendar: daily
+    on_boot: true
+    warn_pending: 16
+    warn_reallocated: 8
+    warn_uncorrectable: 1
+  scrub:
+    on_calendar: "Sun *-*-1..7 02:00:00"
+  backup:
+    on_calendar: daily
+  tempmon:
+    interval: 5min
+    drive_warn_c: 50
+    cpu_warn_c: 85
+  fan_min_rpm: 0
+notify:
+  secrets_ref: secrets/notify.sops.yaml
+prune:
+  disk_pressure_threshold_percent: 85
+YAMLEOF
+# NOTE: no secrets/github-app.key is seeded on purpose: the boot-time fetch
+# must FAIL in this cell (Phase A fetch-failure terminal). No datasets.yaml
+# either: the OLD declaration carries no datasets_ref, mirroring the 9a
+# host-converge shape; datasets enter with the new declaration in Phase B.
+printf 'ENC[DUMMY]\n' | "${SUDO[@]}" tee "${PPERSIST}/user-persist/secrets/notify.sops.yaml" >/dev/null
+"${SUDO[@]}" cp "${WORK}/admin.pub" "${PPERSIST}/user-persist/admin.pub"
+# stub sops at the documented operator-provisioned path (decrypts to a fixed
+# dotenv; the sops CONTRACT — lookup order, dotenv handling — is production).
+"${SUDO[@]}" tee "${PPERSIST}/deploy/tools/bin/sops" >/dev/null <<'SOPSEOF'
+#!/usr/bin/env bash
+cat <<'DOTENV_EOF'
+REPORT_EMAIL_FROM=a@example.invalid
+REPORT_EMAIL_TO=b@example.invalid
+GMAIL_CLIENT_ID=cid
+GMAIL_CLIENT_SECRET=csec
+GMAIL_REFRESH_TOKEN=tok
+LINE_CHANNEL_TOKEN=line
+LINE_NOTIFY_ID=nid
+DOTENV_EOF
+SOPSEOF
+"${SUDO[@]}" chmod +x "${PPERSIST}/deploy/tools/bin/sops"
+# Guest sops twin for the bind unit (same fixed dotenv).
+"${SUDO[@]}" mkdir -p "${PPERSIST}/test-stubs"
+"${SUDO[@]}" tee "${PPERSIST}/test-stubs/sops" >/dev/null <<'DOTENV_EOF'
+#!/usr/bin/env bash
+echo "sops $@" >> /persist/test-stubs/sops.log
+cat <<'INNER_EOF'
+REPORT_EMAIL_FROM=a@example.invalid
+REPORT_EMAIL_TO=b@example.invalid
+GMAIL_CLIENT_ID=cid
+GMAIL_CLIENT_SECRET=csec
+GMAIL_REFRESH_TOKEN=tok
+LINE_CHANNEL_TOKEN=line
+LINE_NOTIFY_ID=nid
+INNER_EOF
+DOTENV_EOF
+"${SUDO[@]}" chmod 755 "${PPERSIST}/test-stubs/sops"
+"${SUDO[@]}" touch "${PPERSIST}/test-stubs/sops.log"
+"${SUDO[@]}" chmod 666 "${PPERSIST}/test-stubs/sops.log"
+VERSION_FILE="$("${SUDO[@]}" mktemp -p "${PPERSIST}" version.XXXXXX)" || { echo "FAIL: cannot mktemp version file in ${PPERSIST}" >&2; exit 1; }
+[[ -n "${VERSION_FILE}" ]] || { echo "FAIL: version mktemp returned empty" >&2; exit 1; }
+VERSION_FILE_BASENAME="$(basename "${VERSION_FILE}")"
+"${SUDO[@]}" bash -c "printf 'IMAGE_VERSION=%s\n' '${OLD_RELEASE#v}' > '${PPERSIST}/${VERSION_FILE_BASENAME}'"
+"${SUDO[@]}" chmod 644 "${PPERSIST}/user-persist/site.yaml" "${PPERSIST}/user-persist/admin.pub"
+"${SUDO[@]}" chmod 644 "${PPERSIST}/user-persist/secrets/notify.sops.yaml"
+
+# --- 5. host-side converge (proves the OLD generation boots correctly) --------
+echo "==> host converge into the seeded OLD persist"
+CONVERGE_BIN="${DXP4800_SITE_CONVERGE_BIN:-${REPO_ROOT}/rust/target/debug/dxp4800-site-converge}"
+[[ -x "${CONVERGE_BIN}" ]] || { echo "FAIL: missing host converge bin ${CONVERGE_BIN} (cargo build -p dxp4800-site)" >&2; exit 1; }
+DXP4800_USER_PERSIST="${PPERSIST}/user-persist" \
+DXP4800_SYSTEM_PERSIST="${PPERSIST}/system-persist" \
+DXP4800_STATE_DIR="${PPERSIST}/dxp4800-converge" \
+DXP4800_RUN_DIR="${WORK}/run" \
+DXP4800_RUNNING_RELEASE="${OLD_RELEASE}" \
+DXP4800_IMAGE_VERSION_FILE="${PPERSIST}/${VERSION_FILE_BASENAME}" \
+DXP4800_UPDATE_SH="${REPO_ROOT}/updater/update.sh" \
+DXP4800_NO_REBOOT=1 SOPS_BIN="${PPERSIST}/deploy/tools/bin/sops" \
+DXP4800_ETC_LOCALTIME="${WORK}/etc-localtime" \
+DXP4800_NOTIFY_SEND="" DXP4800_ALLOW_ENV=1 \
+"${CONVERGE_BIN}" \
+    --config "${PPERSIST}/user-persist/site.yaml" \
+    || { echo "FAIL: host converge of the OLD declaration failed" >&2; exit 1; }
+[[ -L "${PPERSIST}/system-persist/current" ]] \
+    || { echo "FAIL: no generation after host converge" >&2; exit 1; }
+echo "PASS: host converge produced the OLD generation"
+"${SUDO[@]}" rm -f "${PPERSIST}/${VERSION_FILE_BASENAME}"
+receipt_names_host() { # host-side receipt basenames (pre-boot baseline)
+    ( for f in "${PPERSIST}"/dxp4800-converge/receipts/*.json; do
+        [[ -f "${f}" ]] || continue
+        printf "%s\n" "${f##*/}"
+    done ) | sort
+}
+receipt_names_host > "${WORK}/receipts-host-baseline.log"
+[[ -s "${WORK}/receipts-host-baseline.log" ]] \
+    || { echo "FAIL: host converge wrote no receipts" >&2; exit 1; }
+"${SUDO[@]}" umount "${WORK}/mnt"
+
+# --- 6. populate the ESP ------------------------------------------------------
+"${SUDO[@]}" mkfs.vfat -F 32 -n ESP_DXP4800 "${P1}" >/dev/null
+"${SUDO[@]}" mkdir -p "${WORK}/esp-mnt" || { echo "FAIL: cannot mkdir ${WORK}/esp-mnt" >&2; exit 1; }
+"${SUDO[@]}" mount "${P1}" "${WORK}/esp-mnt"
+"${SUDO[@]}" cp -r "${ESPDIR}/." "${WORK}/esp-mnt/"
+"${SUDO[@]}" umount "${WORK}/esp-mnt"
+"${SUDO[@]}" losetup -d "${LOOP}"
+LOOP=""
+
+# --- 7. boot it (boot 1: stale declaration + failing fetch) -------------------
+CODE_VARS_PAIRS=(
+    "/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd"
+    "/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd"
+    "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd:/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"
+    "/usr/share/qemu/OVMF.fd:/usr/share/qemu/OVMF_VARS.fd"
+)
+CODE=""; VARS_TEMPLATE=""
+for pair in "${CODE_VARS_PAIRS[@]}"; do
+    code="${pair%%:*}"; vars="${pair##*:}"
+    if [[ -f "${code}" ]]; then CODE="${code}"; VARS_TEMPLATE="${vars}"; break; fi
+done
+[[ -n "${CODE}" ]] || { echo "error: no OVMF_CODE firmware found" >&2; exit 1; }
+if [[ -f "${VARS_TEMPLATE}" ]]; then cp "${VARS_TEMPLATE}" "${WORK}/OVMF_VARS.fd"; else
+    cp --sparse=always /dev/null "${WORK}/OVMF_VARS.fd"
+    truncate -s "$(stat -c %s "${CODE}")" "${WORK}/OVMF_VARS.fd"
+fi
+KVM_ARGS=()
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then KVM_ARGS=(-enable-kvm); fi
+
+echo "booting forward-compat image (deadline ${TIMEOUT}s)"
+# No -snapshot: reboots keep persist state across phases.
+# shellcheck disable=SC2086
+qemu-system-x86_64 \
+    -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
+    -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
+    -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd" \
+    -drive "file=${RAW},format=raw,if=virtio" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22,hostfwd=tcp:127.0.0.1:${SSHPORT2}-:2222" \
+    -device virtio-net-pci,netdev=net0 \
+    -nographic -serial "file:${SERIAL_LOG}" &
+QEMU_PID=$!
+
+# ============ BOOT 1 + Phase A (fetch-failure terminal) ======================
+echo "==> Phase A: stale declaration + failing fetch must end degraded (fetch named, no bless)"
+wait_ssh_admin 600 || exit 1
+ssh_root "true" >/dev/null 2>&1 \
+    || { echo "FAIL: Phase A — no admin SSH from the OLD generation" >&2; exit 1; }
+echo "PASS: Phase A — admin SSH up (OLD generation applied by early-config)"
+grep -qF "${EARLY_APPLIED}" "${SERIAL_LOG}" \
+    || { echo "FAIL: Phase A — early-config never applied the OLD generation" >&2; exit 1; }
+echo "PASS: Phase A — early-config applied the OLD generation"
+# The gate must have failed on the stale declaration: FAIL marker present,
+# OK marker absent (AUTO_REBOOT=0 holds the boot for inspection).
+wait_fail_count 1 600 || exit 1
+[[ "$(grep -cF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)" -eq 0 ]] \
+    || { echo "FAIL: Phase A — degraded boot was blessed (OK without convergence)" >&2; exit 1; }
+echo "PASS: Phase A — gate failed the stale boot, slot not blessed"
+# Fetch must have failed loudly at boot (no key in this cell).
+ssh_root "systemctl is-failed dxp4800-site-fetch.service" >/dev/null \
+    || { echo "FAIL: Phase A — boot-time fetch did not fail (cell premise broken)" >&2; exit 1; }
+echo "PASS: Phase A — boot-time fetch failed as designed (no key)"
+ssh_root "test -f /run/dxp4800/site-fetch-failed" \
+    || { echo "FAIL: Phase A — fetch-failure marker missing (fix not active?)" >&2; exit 1; }
+echo "PASS: Phase A — per-boot fetch-failure marker present"
+# Converge must have ended degraded NAMING the fetch failure (not a bare
+# downgrade), with no success receipt and no quarantine of the victim.
+ssh_root "grep -rlF 'boot-time fetch failed' /persist/dxp4800-converge/receipts/ 2>/dev/null" > /tmp/fwd-fetch-receipts.log 2>/dev/null || true
+grep -q . /tmp/fwd-fetch-receipts.log \
+    || { echo "FAIL: Phase A — no receipt names the failed fetch (bare downgrade?)" >&2; exit 1; }
+echo "PASS: Phase A — degraded receipt names the failed fetch transport"
+# Success receipts match the bare mutating pattern only (invalid/failed/
+# paused/nochange carry their suffix); any bare success here is silent
+# success and fails the cell.
+receipt_names > /tmp/fwd-receipts-boot1.log || true
+if grep -E '^converge-[0-9]{8}T[0-9]{6}Z-[0-9]+\.json$' /tmp/fwd-receipts-boot1.log; then
+    echo "FAIL: Phase A — success receipt on a stale+fetch-failed boot (silent success)" >&2
+    exit 1
+fi
+echo "PASS: Phase A — no success receipt (loud degraded terminal, no silent success)"
+ssh_root "ls /persist/dxp4800-converge/quarantine-decl-*.json 2>/dev/null" > /tmp/fwd-quar.log 2>/dev/null || true
+if [[ -s /tmp/fwd-quar.log ]]; then
+    echo "FAIL: Phase A — stale declaration was quarantined (victim punished)" >&2
+    exit 1
+fi
+echo "PASS: Phase A — stale declaration kept (not quarantined)"
+
+# ============ Phase B (transition: pool + adoption + new declaration) ========
+echo "==> Phase B: real pool, pre-existing datasets, new declaration, documented adoption"
+# Real ZFS pool on a sparse file vdev (real zfs/zpool, real import/export).
+ssh_root "modprobe zfs && test -c /dev/zfs && echo ZFS_UP" > /tmp/fwd-zfs.log 2>/dev/null || true
+grep -q ZFS_UP /tmp/fwd-zfs.log \
+    || { echo "FAIL: Phase B — zfs module will not load in guest" >&2; exit 1; }
+echo "PASS: Phase B — ZFS up in guest"
+ssh_root "truncate -s 2G /persist/tank.img && zpool create tank /persist/tank.img && zfs set mountpoint=/mnt/tank tank && zpool list -H -o name | grep -qx tank" \
+    || { echo "FAIL: Phase B — cannot create pool tank in guest" >&2; exit 1; }
+echo "PASS: Phase B — pool tank created (real zpool)"
+# Pre-existing datasets WITHOUT provenance (the adoption case): share
+# matches its declared mountpoint (non-destructive adoption), timemachine
+# keeps the create-time default mountpoint (destructive adoption: mountpoint
+# change needs the double key).
+ssh_root "zfs create tank/share && zfs set mountpoint=/mnt/tank/share tank/share && zfs create tank/timemachine && zfs list -H -o name | grep -qx tank/share && zfs list -H -o name | grep -qx tank/timemachine" \
+    || { echo "FAIL: Phase B — cannot create pre-existing datasets" >&2; exit 1; }
+ssh_root "zfs get -H -o value com.dxp4800:managed tank/share | grep -qx -- -" \
+    || { echo "FAIL: Phase B — new dataset unexpectedly managed (cell premise broken)" >&2; exit 1; }
+echo "PASS: Phase B — pre-existing datasets present without provenance"
+# New declaration lands (stands in for the fetch transport, proven offline
+# by Rust stub-server tests): same shape, current release, datasets_ref.
+ssh_root "cat > /tmp/site-new.yaml <<'NEWEOF'
+schema_version: 1
+pause: false
+system:
+  hostname: qemu-fwd1
+  timezone: Asia/Tokyo
+  admin:
+    user: gitopsadmin
+    ssh_key_ref: admin.pub
+  network:
+    interfaces:
+      en*:
+        dhcp: true
+  zfs_arc_max: 8589934592
+  zram_size_mb: 4096
+storage:
+  pools: [tank]
+  mountpoints: [/mnt/tank]
+  datasets_ref: zfs/datasets.yaml
+base_image:
+  release: ${NEW_RELEASE}
+reboot_policy: manual
+fetch:
+  repo: example/dxp4800-plus-homelab
+  ref: main
+  on_calendar: hourly
+  installation_id: 42
+apps: []
+maintenance:
+  disk:
+    on_calendar: daily
+    on_boot: true
+    warn_pending: 16
+    warn_reallocated: 8
+    warn_uncorrectable: 1
+  scrub:
+    on_calendar: \"Sun *-*-1..7 02:00:00\"
+  backup:
+    on_calendar: daily
+  tempmon:
+    interval: 5min
+    drive_warn_c: 50
+    cpu_warn_c: 85
+  fan_min_rpm: 0
+notify:
+  secrets_ref: secrets/notify.sops.yaml
+prune:
+  disk_pressure_threshold_percent: 85
+NEWEOF
+mkdir -p /persist/user-persist/zfs
+cat > /tmp/datasets-new.yaml <<'DSEOF'
+pool: tank
+defaults:
+  compression: lz4
+  xattr: sa
+  acltype: posixacl
+  relatime: \"on\"
+  atime: \"off\"
+  primarycache: metadata
+  sync: standard
+datasets:
+  - name: tank/share
+    type: filesystem
+    mountpoint: /mnt/tank/share
+    snapshot: true
+    purpose: file-sharing
+  - name: tank/timemachine
+    type: filesystem
+    mountpoint: /mnt/tank/timemachine
+    snapshot: true
+    purpose: time-machine
+DSEOF
+sudo install -m 0600 /tmp/site-new.yaml /persist/user-persist/site.yaml
+sudo install -m 0644 /tmp/datasets-new.yaml /persist/user-persist/zfs/datasets.yaml
+echo PLACED" \
+    || { echo "FAIL: Phase B — cannot place the new declaration" >&2; exit 1; }
+echo "PASS: Phase B — new declaration + datasets file placed (fetch stand-in)"
+# The path unit re-fires converge: adoption must HOLD loudly and persist
+# the digest-bound plan (no silent adoption, no success yet).
+PLAN_BY=$((SECONDS + 300))
+while ! ssh_root "test -f /persist/dxp4800-converge/datasets-plan.json" 2>/dev/null; do
+    (( SECONDS >= PLAN_BY )) && { echo "FAIL: Phase B — no datasets plan after new declaration" >&2; exit 1; }
+    sleep "${POLL}"
+done
+echo "PASS: Phase B — digest-bound datasets plan persisted"
+ssh_root "cat /persist/dxp4800-converge/datasets-held.json" > /tmp/fwd-held.log 2>/dev/null || true
+grep -q tank/share /tmp/fwd-held.log && grep -q tank/timemachine /tmp/fwd-held.log \
+    || { echo "FAIL: Phase B — pre-existing datasets not held (adoption bypassed?)" >&2; exit 1; }
+echo "PASS: Phase B — pre-existing datasets held loud (adoption gate closed)"
+# Documented batch adoption: generate the template, review it (assert the
+# double key), place it, export the pool so boot 2 must import it.
+ssh_root "/usr/libexec/dxp4800/site/dxp4800-site-converge --print-adoption-plan" > /tmp/fwd-template.json 2>/dev/null \
+    || { echo "FAIL: Phase B — adoption template unavailable (fix not active?)" >&2; exit 1; }
+grep -q '"plan_digest"' /tmp/fwd-template.json && grep -q tank/share /tmp/fwd-template.json \
+    && grep -q tank/timemachine /tmp/fwd-template.json \
+    || { echo "FAIL: Phase B — adoption template does not batch every held dataset" >&2; exit 1; }
+grep -q approve_destructive /tmp/fwd-template.json \
+    || { echo "FAIL: Phase B — adoption template lost the destructive double key" >&2; exit 1; }
+echo "PASS: Phase B — batch adoption template covers every held dataset with the double key"
+scp -i "${WORK}/admin" -P "${SSHPORT}" -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null /tmp/fwd-template.json \
+    "gitopsadmin@127.0.0.1:/tmp/adoption-template.json" >/dev/null 2>&1 \
+    || { echo "FAIL: Phase B — cannot stage the reviewed approval" >&2; exit 1; }
+ssh_root "sudo install -m 0600 /tmp/adoption-template.json /persist/dxp4800-converge/datasets-approval.json && zpool export tank && echo EXPORTED" \
+    || { echo "FAIL: Phase B — cannot place approval / export pool" >&2; exit 1; }
+echo "PASS: Phase B — approval placed, pool exported (boot 2 must import)"
+receipt_names > /tmp/fwd-receipts-preboot2.log || true
+FAIL_BEFORE="$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)"
+ssh_root "reboot" >/dev/null 2>&1 || true
+
+# ============ BOOT 2 (unattended import + adoption + convergence) =============
+echo "==> Boot 2: unattended pool import, adoption, convergence, gate OK"
+wait_boot_count 1 "${TIMEOUT}" || exit 1
+[[ "$(grep -cF "${FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)" -eq "${FAIL_BEFORE}" ]] \
+    || { echo "FAIL: Boot 2 — gate failed after the transition (fallback, not heal)" >&2; exit 1; }
+echo "PASS: Boot 2 — gate OK, no new FAIL (blessed, not fallen back)"
+wait_ssh_admin 600 || exit 1
+# Fetch ran before converge on this boot too (the ordering the transition
+# depends on): journal start order is deterministic via After=.
+ssh_root "journalctl -b -o short-monotonic --no-pager -u dxp4800-site-fetch.service -u dxp4800-site-converge.service 2>/dev/null" > /tmp/fwd-order.log 2>/dev/null || true
+FETCH_FIRST="$(grep -m1 -n 'Starting dxp4800-site-fetch' /tmp/fwd-order.log | cut -d: -f1 || true)"
+CONV_FIRST="$(grep -m1 -n 'Starting dxp4800-site-converge' /tmp/fwd-order.log | cut -d: -f1 || true)"
+[[ -n "${FETCH_FIRST}" && -n "${CONV_FIRST}" && "${FETCH_FIRST}" -lt "${CONV_FIRST}" ]] \
+    || { echo "FAIL: Boot 2 — fetch did not run before converge (ordering broken)" >&2; exit 1; }
+echo "PASS: Boot 2 — fetch ran before converge (transition ordering holds)"
+# Pool imported with mounts live, provenance set, holds cleared — by the
+# boot-time converge, with no hands on the machine since the reboot.
+ssh_root "zpool list -H -o name | grep -qx tank" \
+    || { echo "FAIL: Boot 2 — pool tank not imported (manual import needed?)" >&2; exit 1; }
+echo "PASS: Boot 2 — pool tank imported unattended"
+ssh_root "findmnt -n -o SOURCE /mnt/tank/share | grep -qx tank/share && findmnt -n -o SOURCE /mnt/tank/timemachine | grep -qx tank/timemachine" \
+    || { echo "FAIL: Boot 2 — declared mountpoints not live" >&2; exit 1; }
+echo "PASS: Boot 2 — declared datasets mounted with declared source"
+ssh_root "test \"\$(zfs get -H -o value com.dxp4800:managed tank/share)\" = 1 && test \"\$(zfs get -H -o value com.dxp4800:managed tank/timemachine)\" = 1" \
+    || { echo "FAIL: Boot 2 — adoption provenance not set" >&2; exit 1; }
+echo "PASS: Boot 2 — batch adoption applied (provenance set, double key consumed)"
+ssh_root "test ! -f /persist/dxp4800-converge/datasets-approval.json" \
+    || { echo "FAIL: Boot 2 — one-shot approval not consumed" >&2; exit 1; }
+ssh_root "cat /persist/dxp4800-converge/datasets-held.json" > /tmp/fwd-held2.log 2>/dev/null || true
+grep -qE '"held": 0' /tmp/fwd-held2.log \
+    || { echo "FAIL: Boot 2 — datasets still held after adoption" >&2; exit 1; }
+echo "PASS: Boot 2 — nothing held (adoption complete)"
+ssh_root "test ! -f /persist/dxp4800-converge/last-converge-degraded.json" \
+    || { echo "FAIL: Boot 2 — degraded marker left behind" >&2; exit 1; }
+echo "PASS: Boot 2 — no degraded marker (converge success)"
+# A NEW mutating success receipt beyond the pre-boot-2 baseline proves the
+# boot-time run converged (not a leftover from an earlier run).
+receipt_names > /tmp/fwd-receipts-boot2.log || true
+if ! grep -E '^converge-[0-9]{8}T[0-9]{6}Z-[0-9]+\.json$' /tmp/fwd-receipts-boot2.log | grep -vxFf /tmp/fwd-receipts-preboot2.log | grep -q .; then
+    echo "FAIL: Boot 2 — no NEW success receipt from the boot-time run" >&2
+    exit 1
+fi
+echo "PASS: Boot 2 — NEW success receipt from the unattended run"
+# Blessed on a counted slot: no +tries UKI left for slot-a.
+ssh_root "ls /efi/EFI/Linux/ | grep -E 'slot-a\\+' " > /tmp/fwd-esp.log 2>/dev/null || true
+if [[ -s /tmp/fwd-esp.log ]]; then
+    echo "FAIL: Boot 2 — counted slot-a UKI still unblessed" >&2
+    exit 1
+fi
+echo "PASS: Boot 2 — slot blessed (counter cleared)"
+
+echo ""
+echo "ALL FORWARD-COMPAT SCENARIOS PASSED (fetch terminal + transition + import + adoption)"
+
