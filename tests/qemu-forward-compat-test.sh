@@ -105,6 +105,7 @@ WORK="$(mktemp -d)" || { echo "FAIL: cannot create work dir (mktemp)" >&2; exit 
 SERIAL_LOG="${WORK}/serial.log"
 RAW="${WORK}/fwd.raw"
 ESPDIR="${WORK}/esp"
+TANKIMG="${WORK}/tank.img"
 echo "work dir: ${WORK}"
 
 cleanup() {
@@ -477,12 +478,19 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then KVM_ARGS=(-enable-kvm); fi
 
 echo "booting forward-compat image (deadline ${TIMEOUT}s)"
 # No -snapshot: reboots keep persist state across phases.
+# A second virtio disk backs the tank pool: a real block device (not a
+# file vdev) so a bare `zpool import tank` finds it after the boot-2
+# reboot — the same import path production disks use. File vdevs are
+# invisible to a bare import (needs -d), which is a harness artifact the
+# product must not bend for.
+truncate -s 2G "${TANKIMG}" || { echo "FAIL: cannot allocate ${TANKIMG}" >&2; exit 1; }
 # shellcheck disable=SC2086
 qemu-system-x86_64 \
     -machine q35 -m 2048 -cpu max ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
     -drive "if=pflash,format=raw,readonly=on,file=${CODE}" \
     -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd" \
     -drive "file=${RAW},format=raw,if=virtio" \
+    -drive "file=${TANKIMG},format=raw,if=virtio,serial=tankdisk" \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSHPORT}-:22,hostfwd=tcp:127.0.0.1:${SSHPORT2}-:2222" \
     -device virtio-net-pci,netdev=net0 \
     -nographic -serial "file:${SERIAL_LOG}" &
@@ -568,18 +576,21 @@ classify_guest_failure() {
 }
 # ============ Phase B (transition: pool + adoption + new declaration) ========
 echo "==> Phase B: real pool, pre-existing datasets, new declaration, documented adoption"
-# Real ZFS pool on a sparse file vdev (real zfs/zpool, real import/export).
+# Real ZFS pool on the dedicated virtio disk (real zfs/zpool, real
+# import/export across reboots).
 ssh_root "modprobe zfs && test -c /dev/zfs && echo ZFS_UP" > /tmp/fwd-zfs.log 2>/dev/null || true
 grep -q ZFS_UP /tmp/fwd-zfs.log \
     || { echo "FAIL: Phase B — zfs module will not load in guest" >&2; exit 1; }
 echo "PASS: Phase B — ZFS up in guest"
-ssh_root "truncate -s 2G /persist/tank.img && echo TRUNCATE_OK" > /tmp/fwd-pool.log 2>&1 \
-    || { echo "FAIL: Phase B — cannot allocate /persist/tank.img in guest (guest said):" >&2; sed 's/^/    /' /tmp/fwd-pool.log >&2; exit 1; }
+ssh_root "test -b /dev/disk/by-id/virtio-tankdisk && echo TANKDISK_OK" > /tmp/fwd-pool.log 2>&1 \
+    || { echo "FAIL: Phase B — virtio tank disk missing in guest (guest said):" >&2; sed 's/^/    /' /tmp/fwd-pool.log >&2; exit 1; }
+grep -q TANKDISK_OK /tmp/fwd-pool.log \
+    || { echo "FAIL: Phase B — virtio tank disk missing in guest" >&2; exit 1; }
 # The slot root is read-only, so the pool root cannot take the default
 # /<pool> mountpoint (creating it fails); mount it at the deployed
 # /mnt/tank dir instead (degraded-root pattern: mounting over an
 # existing dir needs no writable parent).
-ssh_root "zpool create -f -m /mnt/tank -o cachefile=none -o ashift=12 tank /persist/tank.img && echo CREATE_OK" >> /tmp/fwd-pool.log 2>&1 \
+ssh_root "zpool create -f -m /mnt/tank -o cachefile=none -o ashift=12 tank /dev/disk/by-id/virtio-tankdisk && echo CREATE_OK" >> /tmp/fwd-pool.log 2>&1 \
     || { echo "FAIL: Phase B — zpool create tank failed in guest (guest said):" >&2; sed 's/^/    /' /tmp/fwd-pool.log >&2; classify_guest_failure; exit 1; }
 ssh_root "zfs set mountpoint=/mnt/tank tank && zpool list -H -o name" > /tmp/fwd-pool.log 2>&1 \
     || { echo "FAIL: Phase B — cannot set tank mountpoint in guest (guest said):" >&2; sed 's/^/    /' /tmp/fwd-pool.log >&2; exit 1; }
