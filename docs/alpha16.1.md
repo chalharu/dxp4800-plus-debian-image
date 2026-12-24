@@ -120,15 +120,20 @@ Operator migration: create `secrets/healthchecks.sops.yaml` with
 `healthchecks_url` line (or keep the placeholder only until the envelope
 lands), converge, verify the ping.
 
-## 5. NAS-20: dpkg timer mask + persistent LDAPS trust bundles (operator-approved bugfix)
+## 5. NAS-20: timer mask + persistent trust bundles
+
+Operator-approved as a pure bugfix: `dpkg-db-backup.timer` never fires,
+and the LDAPS client bundles are `STATE_DIR`-anchored.
 
 - `dpkg-db-backup.timer` never fires on the appliance: the unit file is
   masked (`etc/systemd/system/dpkg-db-backup.timer -> /dev/null`, so even
   manual starts fail) and `etc/systemd/system-preset/10-dxp4800-timers.preset`
   carries `disable dpkg-db-backup.timer`, dropping the vendor enablement at
-  `preset-all` time. The built tree therefore carries no enablement and the
-  timer stays a probe-safe `distro-target` (the finalize gate proves the
-  absence; classification and converge tables are unchanged).
+  `preset-all` time, and `postinst` deletes the vendor enablement
+  symlink(s) outright so phase ordering cannot matter. The built tree
+  therefore carries no enablement and the timer stays a probe-safe
+  `distro-target` (the finalize gate proves the absence; classification
+  and converge tables are unchanged).
 - Heimdal (KDC bind) and Samba (reader bind) verify LDAPS against a
   `STATE_DIR`-anchored `ldap-trust-bundle.pem` written atomically
   (tmp + chmod + rename), instead of a per-start mktemp file. Same bytes

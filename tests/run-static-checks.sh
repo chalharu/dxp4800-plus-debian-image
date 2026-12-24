@@ -2271,6 +2271,7 @@ else
     bad "skeleton masks dpkg-db-backup.timer (NAS-20: no dpkg database backup on the appliance)"
 fi
 check_grep builder/mkosi.skeleton/etc/systemd/system-preset/10-dxp4800-timers.preset 'disable dpkg-db-backup.timer' "preset drops the dpkg-db-backup vendor enablement at preset-all (NAS-20)"
+check_grep builder/mkosi.postinst 'dpkg-db-backup.timer' "postinst drops the dpkg-db-backup enablement symlink regardless of preset timing (NAS-20)"
 check_grep builder/mkosi.skeleton/etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf 'StateDirectory=' "logind drop-in clears the ro-root StateDirectory"
 check_grep builder/mkosi.skeleton/etc/systemd/system/systemd-logind.service.d/dxp4800-ro-root.conf 'Restart=always' "logind drop-in documents the restart loop behind the reboot hang"
 check_grep tests/qemu-deployed-slot-test.sh 'LOGIN1_OK' "deployed-slot test proves login1 answers in the guest"

@@ -122,3 +122,13 @@ chroot "${BUILDROOT}" /usr/sbin/visudo -c -f /etc/sudoers.d/50-site-admin \
     || { echo "postinst: ERROR: site-admin sudoers failed visudo -c" >&2; exit 1; }
 chmod 440 "${SUDOERS_ADMIN}"
 echo "postinst: site-admin sudoers sealed 0440 (uid-based NOPASSWD)"
+
+# 8. NAS-20: dpkg-db-backup.timer must never fire on the appliance.
+# Drop the vendor enablement symlink(s) outright — the skeleton unit
+# mask (symlink to /dev/null) blocks even manual starts, and the
+# preset disable rule covers preset-all ordering either way. With no
+# enablement left, the built tree carries no such entity and the timer
+# gate records it probe-safe (classification stays distro-target).
+rm -f "${BUILDROOT}/usr/lib/systemd/system/timers.target.wants/dpkg-db-backup.timer" \
+    "${BUILDROOT}/etc/systemd/system/timers.target.wants/dpkg-db-backup.timer"
+echo "postinst: dpkg-db-backup enablement dropped (NAS-20)"
