@@ -712,7 +712,7 @@ dump_guest_converge_state() {
 # loudly and persist the digest-bound plan (no silent adoption, no
 # success yet).
 ssh_root "systemctl start dxp4800-site-converge.service && echo REFIRED" \
-    || { echo "WARN: Phase B — manual re-fire refused/failed (guest state:)" >&2; dump_guest_converge_state; }
+    || { echo "NOTE: Phase B — manual re-fire reported failure (expected when it collapses into the in-flight path-triggered run; guest state:)" >&2; dump_guest_converge_state; }
 PLAN_BY=$((SECONDS + 300))
 while ! ssh_root "test -f /persist/dxp4800-converge/datasets-plan.json" 2>/dev/null; do
     (( SECONDS >= PLAN_BY )) && {
@@ -762,8 +762,20 @@ echo "==> Boot 2: gate meets the adoption hold with default AUTO_REBOOT and hold
 wait_fail_count 2 "${TIMEOUT}" || exit 1
 [[ "$(grep -cF "${MARKER}" "${SERIAL_LOG}" 2>/dev/null || true)" -eq 0 ]] \
     || { echo "FAIL: Boot 2 — held boot was blessed (OK without approval)" >&2; exit 1; }
-grep -qF "adoption approval pending" "${SERIAL_LOG}" \
-    || { echo "FAIL: Boot 2 — gate did not name the adoption hold (bare degraded?)" >&2; exit 1; }
+if ! grep -qF "adoption approval pending" "${SERIAL_LOG}"; then
+    echo "FAIL: Boot 2 — gate did not name the adoption hold (bare degraded? guest state:)" >&2
+    echo "--- state dir:" >&2
+    ssh_root "ls -la --time-style=full-iso /persist/dxp4800-converge/ /persist/dxp4800-converge/receipts/ 2>&1 | head -n 30" >&2 || true
+    echo "--- datasets-held.json:" >&2
+    ssh_root "cat /persist/dxp4800-converge/datasets-held.json 2>&1; echo; cat /persist/dxp4800-converge/datasets-plan.json 2>&1 | head -c 600; echo" >&2 || true
+    echo "--- degraded marker reason:" >&2
+    ssh_root "cat /persist/dxp4800-converge/last-converge-degraded.json 2>&1" >&2 || true
+    echo "--- pools:" >&2
+    ssh_root "zpool list 2>&1; zfs list -o name,mounted,mountpoint 2>&1 | head -n 12" >&2 || true
+    echo "--- this-boot converge+gate journal:" >&2
+    ssh_root "journalctl -b -u dxp4800-site-converge --no-pager -o cat 2>&1 | tail -n 25; echo ===; journalctl -b -u dxp4800-boot-complete --no-pager -o cat 2>&1 | tail -n 25" >&2 || true
+    exit 1
+fi
 echo "PASS: Boot 2 — gate failed LOUD on the adoption hold (no bless)"
 # No hands: the gate must NOT have scheduled a reboot — the hold flag does
 # the work, not a manual stop. Then the machine must sit stable past the
