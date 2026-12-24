@@ -137,7 +137,7 @@ ssh_admin() {
     # once hid a dead guest behind an "empty but failed" step.
     ssh -i "${WORK}/admin" -p "${SSHPORT}" -o BatchMode=yes \
         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -o ConnectTimeout=10 "gitopsadmin@127.0.0.1" "$@"
+        -o ConnectTimeout=10 -o LogLevel=ERROR "gitopsadmin@127.0.0.1" "$@"
 }
 wait_ssh_admin() { # $1 = deadline seconds (plain login, no sudo)
     local start="${SECONDS}" out=""
@@ -575,7 +575,11 @@ grep -q ZFS_UP /tmp/fwd-zfs.log \
 echo "PASS: Phase B — ZFS up in guest"
 ssh_root "truncate -s 2G /persist/tank.img && echo TRUNCATE_OK" > /tmp/fwd-pool.log 2>&1 \
     || { echo "FAIL: Phase B — cannot allocate /persist/tank.img in guest (guest said):" >&2; sed 's/^/    /' /tmp/fwd-pool.log >&2; exit 1; }
-ssh_root "zpool create tank /persist/tank.img && echo CREATE_OK" >> /tmp/fwd-pool.log 2>&1 \
+# The slot root is read-only, so the pool root cannot take the default
+# /<pool> mountpoint (creating it fails); mount it at the deployed
+# /mnt/tank dir instead (degraded-root pattern: mounting over an
+# existing dir needs no writable parent).
+ssh_root "zpool create -f -m /mnt/tank -o cachefile=none -o ashift=12 tank /persist/tank.img && echo CREATE_OK" >> /tmp/fwd-pool.log 2>&1 \
     || { echo "FAIL: Phase B — zpool create tank failed in guest (guest said):" >&2; sed 's/^/    /' /tmp/fwd-pool.log >&2; classify_guest_failure; exit 1; }
 ssh_root "zfs set mountpoint=/mnt/tank tank && zpool list -H -o name" > /tmp/fwd-pool.log 2>&1 \
     || { echo "FAIL: Phase B — cannot set tank mountpoint in guest (guest said):" >&2; sed 's/^/    /' /tmp/fwd-pool.log >&2; exit 1; }
