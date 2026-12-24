@@ -690,12 +690,24 @@ echo PLACED" \
 echo "PASS: Phase B — new declaration + datasets file placed (fetch stand-in)"
 # The path unit re-fires converge: adoption must HOLD loudly and persist
 # the digest-bound plan (no silent adoption, no success yet).
+dump_guest_converge_state() {
+    # Decisive dump for a stuck converge: who holds converge.lock, when
+    # the service last ran, whether this is even the same boot, and how
+    # /persist is mounted. Journal output needs no -u filter games: the
+    # unit may have logged nothing if it never got past the lock.
+    ssh_root "cat /proc/sys/kernel/random/boot_id; echo BOOT-ID-ABOVE" 2>&1 | sed 's/^/    /' >&2
+    ssh_root "systemctl show dxp4800-site-converge.service -p ActiveState,SubState,Result,ExecMainStatus,ActiveEnterTimestamp,ExecMainStartTimestamp" 2>&1 | sed 's/^/    /' >&2
+    ssh_root "ps aux | grep -E 'site-converge|zpool |zfs |systemctl' | grep -v grep" 2>&1 | sed 's/^/    /' >&2
+    ssh_root "for p in \$(pgrep -f dxp4800-site-converge); do echo \"pid=\$p wchan=\$(cat /proc/\$p/wchan 2>/dev/null)\"; ls -l /proc/\$p/fd 2>/dev/null | grep -i lock; done" 2>&1 | sed 's/^/    /' >&2
+    ssh_root "findmnt -n -o SOURCE,TARGET,FSTYPE,OPTIONS /persist; stat -c '%i %h %y %n' /persist/dxp4800-converge /persist/dxp4800-converge/receipts 2>&1" 2>&1 | sed 's/^/    /' >&2
+    ssh_root "ls -la --time-style=full-iso /persist/dxp4800-converge/ 2>/dev/null | head -n 25" 2>&1 | sed 's/^/    /' >&2
+    ssh_root "journalctl --no-pager -n 40 2>&1 | tail -n 40" 2>&1 | sed 's/^/    /' >&2
+}
 PLAN_BY=$((SECONDS + 300))
 while ! ssh_root "test -f /persist/dxp4800-converge/datasets-plan.json" 2>/dev/null; do
     (( SECONDS >= PLAN_BY )) && {
         echo "FAIL: Phase B — no datasets plan after new declaration (guest converge state:)" >&2
-        ssh_root "systemctl is-active dxp4800-site-converge.path dxp4800-site-converge.service; systemctl show dxp4800-site-converge.service -p ActiveState,SubState,Result,ExecMainStatus" 2>&1 | sed 's/^/    /' >&2
-        ssh_root "ls -la --time-style=full-iso /persist/dxp4800-converge/ 2>/dev/null | head -n 20; journalctl -u dxp4800-site-converge.service --no-pager -n 25 2>/dev/null | tail -n 25" 2>&1 | sed 's/^/    /' >&2
+        dump_guest_converge_state
         exit 1
     }
     sleep "${POLL}"
