@@ -2562,13 +2562,14 @@ check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9b
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9c
 check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-gitops-9c
+check_apt_file_in_sync .github/apt/ci-qemu-9x.txt .github/workflows/ci.yml qemu-forward-compat
 # Split handoff: the raw disk goes only to the boot/bless job, the
 # tarball release set to the other QEMU jobs plus the verify-artifacts
 # job (it runs the tarball-content verifications); publish pulls both
 # halves with a pattern download. Nobody downloads what it never uses.
-if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 12 \
+if [[ "$(grep -c 'name: dxp4800-host-release' .github/workflows/ci.yml)" -eq 13 \
     && "$(grep -c 'name: dxp4800-host-raw' .github/workflows/ci.yml)" -eq 2 ]]; then
-    ok "split handoff: raw -> boot job, release set -> 10 QEMU jobs + verify, both -> publish"
+    ok "split handoff: raw -> boot job, release set -> 11 QEMU jobs + verify, both -> publish"
 else
     bad "artifact handoff must be split (raw -> boot-md, release -> rest)"
 fi

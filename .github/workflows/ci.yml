@@ -194,7 +194,7 @@ jobs:
   # Build once, test in parallel: the build job produces the release
   # artifacts (raw + tarball + SBOM + manifests) and runs every check that
   # needs no guest (tarball content, manifest, hermetic updater proofs).
-  # The four QEMU jobs then download those exact artifacts and run their
+  # The five QEMU jobs then download those exact artifacts and run their
   # guest proofs concurrently — same coverage as the old serial job at a
   # fraction of the wall time. What is tested is byte-for-byte what is
   # distributed: the tag-only publish-release job downloads this workflow

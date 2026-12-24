@@ -506,16 +506,25 @@ ssh_root "modprobe zfs && test -c /dev/zfs && echo ZFS_UP" > /tmp/fwd-zfs.log 2>
 grep -q ZFS_UP /tmp/fwd-zfs.log \
     || { echo "FAIL: Phase B — zfs module will not load in guest" >&2; exit 1; }
 echo "PASS: Phase B — ZFS up in guest"
-ssh_root "truncate -s 2G /persist/tank.img && zpool create tank /persist/tank.img && zfs set mountpoint=/mnt/tank tank && zpool list -H -o name | grep -qx tank" \
+ssh_root "truncate -s 2G /persist/tank.img && zpool create tank /persist/tank.img && zfs set mountpoint=/mnt/tank tank && zpool list -H -o name" > /tmp/fwd-pool.log 2>/dev/null \
     || { echo "FAIL: Phase B — cannot create pool tank in guest" >&2; exit 1; }
+grep -qx tank /tmp/fwd-pool.log \
+    || { echo "FAIL: Phase B — pool tank missing after create" >&2; exit 1; }
 echo "PASS: Phase B — pool tank created (real zpool)"
 # Pre-existing datasets WITHOUT provenance (the adoption case): share
 # matches its declared mountpoint (non-destructive adoption), timemachine
 # keeps the create-time default mountpoint (destructive adoption: mountpoint
 # change needs the double key).
-ssh_root "zfs create tank/share && zfs set mountpoint=/mnt/tank/share tank/share && zfs create tank/timemachine && zfs list -H -o name | grep -qx tank/share && zfs list -H -o name | grep -qx tank/timemachine" \
+ssh_root "zfs create tank/share && zfs set mountpoint=/mnt/tank/share tank/share && zfs create tank/timemachine && zfs list -H -o name" > /tmp/fwd-ds.log 2>/dev/null \
     || { echo "FAIL: Phase B — cannot create pre-existing datasets" >&2; exit 1; }
-ssh_root "zfs get -H -o value com.dxp4800:managed tank/share | grep -qx -- -" \
+if grep -qx tank/share /tmp/fwd-ds.log && grep -qx tank/timemachine /tmp/fwd-ds.log; then
+    :
+else
+    echo "FAIL: Phase B — created datasets missing from zfs list" >&2
+    exit 1
+fi
+ssh_root "zfs get -H -o value com.dxp4800:managed tank/share" > /tmp/fwd-prov.log 2>/dev/null || true
+grep -qx -- - /tmp/fwd-prov.log \
     || { echo "FAIL: Phase B — new dataset unexpectedly managed (cell premise broken)" >&2; exit 1; }
 echo "PASS: Phase B — pre-existing datasets present without provenance"
 # New declaration lands (stands in for the fetch transport, proven offline
@@ -654,12 +663,17 @@ CONV_FIRST="$(grep -m1 -n 'Starting dxp4800-site-converge' /tmp/fwd-order.log | 
 echo "PASS: Boot 2 — fetch ran before converge (transition ordering holds)"
 # Pool imported with mounts live, provenance set, holds cleared — by the
 # boot-time converge, with no hands on the machine since the reboot.
-ssh_root "zpool list -H -o name | grep -qx tank" \
+ssh_root "zpool list -H -o name" > /tmp/fwd-pool2.log 2>/dev/null || true
+grep -qx tank /tmp/fwd-pool2.log \
     || { echo "FAIL: Boot 2 — pool tank not imported (manual import needed?)" >&2; exit 1; }
 echo "PASS: Boot 2 — pool tank imported unattended"
-ssh_root "findmnt -n -o SOURCE /mnt/tank/share | grep -qx tank/share && findmnt -n -o SOURCE /mnt/tank/timemachine | grep -qx tank/timemachine" \
-    || { echo "FAIL: Boot 2 — declared mountpoints not live" >&2; exit 1; }
-echo "PASS: Boot 2 — declared datasets mounted with declared source"
+ssh_root "findmnt -n -o SOURCE /mnt/tank/share; findmnt -n -o SOURCE /mnt/tank/timemachine" > /tmp/fwd-mnt.log 2>/dev/null || true
+if grep -qx tank/share /tmp/fwd-mnt.log && grep -qx tank/timemachine /tmp/fwd-mnt.log; then
+    echo "PASS: Boot 2 — declared datasets mounted with declared source"
+else
+    echo "FAIL: Boot 2 — declared mountpoints not live" >&2
+    exit 1
+fi
 ssh_root "test \"\$(zfs get -H -o value com.dxp4800:managed tank/share)\" = 1 && test \"\$(zfs get -H -o value com.dxp4800:managed tank/timemachine)\" = 1" \
     || { echo "FAIL: Boot 2 — adoption provenance not set" >&2; exit 1; }
 echo "PASS: Boot 2 — batch adoption applied (provenance set, double key consumed)"
